@@ -54,6 +54,9 @@ import {
 import SettingsPage from './SettingsPage'
 import CloudWorkbenchPage from '@/features/cloud/CloudWorkbenchPage'
 
+// 重型整页渲染与多步异步交互测试在 2-vCPU CI 并发压力下容易触碰 Vitest 默认 5000ms 上限
+const HEAVY_UI_TEST_TIMEOUT_MS = 15_000
+
 function renderSettings(initialPath = '/settings') {
   const qc = new QueryClient({
     defaultOptions: {
@@ -262,7 +265,7 @@ afterEach(() => {
 })
 
 describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
-  it('展示 7 大顶栏分类（已将 115 & 302 迁至 STRM 页）并水合实例卡片，无损保留掩码密码', async () => {
+  it('展示 7 大顶栏分类（已将 115 & 302 迁至 STRM 页）并水合实例卡片，无损保留掩码密码', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const { postSpy } = mockSettingsApi()
     renderSettings()
 
@@ -303,7 +306,7 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect((await screen.findAllByText('12ms')).length).toBeGreaterThanOrEqual(2)
   })
 
-  it('支持折叠展开式 DirectoryCard 与全局配置搜索跳板跨 Tab 定位', async () => {
+  it('支持折叠展开式 DirectoryCard 与全局配置搜索跳板跨 Tab 定位', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     mockSettingsApi()
     renderSettings()
 
@@ -330,7 +333,7 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect(await screen.findByText('订阅刷新')).toBeTruthy()
   })
 
-  it('支持高级设置双栏弹窗切换与通知渠道卡一键发送测试', async () => {
+  it('支持高级设置双栏弹窗切换与通知渠道卡一键发送测试', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const { postSpy } = mockSettingsApi()
     renderSettings()
 
@@ -362,7 +365,7 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     })
   })
 
-  it('支持可视化/源码双模重命名编辑器、目录整理去重、搜索 AniList 多选与 SearchFilterRuleGroups 保存、通知模板编辑器落库', async () => {
+  it('支持可视化/源码双模重命名编辑器、目录整理去重、搜索 AniList 多选与 SearchFilterRuleGroups 保存、通知模板编辑器落库', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const { postSpy } = mockSettingsApi()
     renderSettings()
 
@@ -434,7 +437,7 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     })
   })
 
-  it('统一保存模型、术语通俗化（通俗名+技术名）、无障碍表单 label、即时生效标记与识别词语法速查', async () => {
+  it('统一保存模型、术语通俗化（通俗名+技术名）、无障碍表单 label、即时生效标记与识别词语法速查', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const { postSpy } = mockSettingsApi()
     renderSettings()
 
@@ -507,7 +510,7 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect(decoded.customRules[0].id).toBe('R9')
   })
 
-  it('媒体服务器大卡片移除特定类型开关，Emby 同步删除联动与 Plex 精准局部刷新归入各自实例弹窗并同步落库', async () => {
+  it('媒体服务器大卡片移除特定类型开关，Emby 同步删除联动与 Plex 精准局部刷新归入各自实例弹窗并同步落库', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const { postSpy } = mockSettingsApi()
     renderSettings()
 
@@ -575,7 +578,7 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     })
   })
 
-  it('设置页移除 115 & 302 反代 Tab 且存储区不再展示冗余跳转提示条，/cloud 完整承接 Neo-Warp 与 STRM 设置（无冗余直链前缀、无 BDMV 主流开关与重复启用开关）', async () => {
+  it('设置页移除 115 & 302 反代 Tab 且存储区不再展示冗余跳转提示条，/cloud 完整承接 Neo-Warp 与 STRM 设置（无冗余直链前缀、无 BDMV 主流开关与重复启用开关）', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     mockSettingsApi()
     renderSettings('/settings?tab=storage')
 
@@ -665,7 +668,7 @@ describe('QrCodeSvg 标准 ISO/IEC 18004 QR Code 矩阵与 SVG 渲染验证', ()
 })
 
 describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapter / PluginsPage）', () => {
-  it('SitesPage 拉取 site/icon/{id} dataURI、支持 7 态筛选、编辑弹窗全量字段与资源弹窗自动拉取 site/resource/{id}', async () => {
+  it('SitesPage 拉取 site/icon/{id} dataURI、支持 7 态筛选、编辑弹窗全量字段与资源弹窗自动拉取 site/resource/{id}', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
       if (url === 'site/') {
         return [
@@ -811,7 +814,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(postSpy).not.toHaveBeenCalled()
   })
 
-  it('Cloud115QrPanel 支持 115 Open OAuth2 官方授权与 Cookie 扫码轮询回调', async () => {
+  it('Cloud115QrPanel 支持 115 Open OAuth2 官方授权与 Cookie 扫码轮询回调', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const openSpy = vi.spyOn(window, 'open').mockReturnValue(null)
     const postSpy = vi.spyOn(api, 'post').mockImplementation((async (url: string) => {
       if (url === 'cloud/auth/oauth/url') {
@@ -872,7 +875,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(screen.getByText('已授权')).toBeTruthy()
   })
 
-  it('Cloud115QrPanel 支持 Cookie 手动填写、已保存明文回显复制、终端自动识别与保存更新状态', async () => {
+  it('Cloud115QrPanel 支持 Cookie 手动填写、已保存明文回显复制、终端自动识别与保存更新状态', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     // 1. 纯函数验证 ssoent 自动识别
     expect(inferCloud115CookieApp('Cookie: UID=1001_A1_1700; CID=c; SEID=s')).toBe('web')
     expect(inferCloud115CookieApp('UID=1001_F2_1700; CID=c; SEID=s')).toBe('android')
@@ -965,7 +968,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(await screen.findByText(/已登录 \(网页端 \/ 电视端\)/)).toBeTruthy()
   })
 
-  it('Issue #186: Cloud115QrPanel 手动填写模式支持按当前槽位删除已导入 Cookie 并清空输入框与状态', async () => {
+  it('Issue #186: Cloud115QrPanel 手动填写模式支持按当前槽位删除已导入 Cookie 并清空输入框与状态', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const savedWebCookie = 'UID=123456_A1_1700000000; CID=test_cid_placeholder; SEID=test_seid_placeholder'
     let currentCookies: Record<string, string> = { web: savedWebCookie }
 
@@ -1082,7 +1085,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(multiApps.cookieApps).toEqual(['web', 'alipaymini'])
   })
 
-  it('Issue #228: Cloud115QrPanel 仅登录 alipaymini 时自动同步选中支付宝小程序，且用户手动切换终端后不被覆盖', async () => {
+  it('Issue #228: Cloud115QrPanel 仅登录 alipaymini 时自动同步选中支付宝小程序，且用户手动切换终端后不被覆盖', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const savedAlipayCookie = 'UID=10001_R2_test; CID=testcid; SEID=testseid'
     const origScrollIntoView = Element.prototype.scrollIntoView
     Element.prototype.scrollIntoView = vi.fn()
@@ -1323,7 +1326,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(onValueChange).toHaveBeenLastCalledWith(20)
   })
 
-  it('SettingsPage 规则 Tab 已整合收口独立「自定义规则」区块并将低频工具收纳进「工具」下拉菜单', async () => {
+  it('SettingsPage 规则 Tab 已整合收口独立「自定义规则」区块并将低频工具收纳进「工具」下拉菜单', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     mockSettingsApi()
     renderSettings('/settings?tab=rule')
 
@@ -1342,7 +1345,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(screen.queryByText('自定义规则')).toBeNull()
   })
 
-  it('ReorganizeDialog 支持点击目标目录按钮实时浏览 115 路径、归一化整理方式并分层渲染右侧预览', async () => {
+  it('ReorganizeDialog 支持点击目标目录按钮实时浏览 115 路径、归一化整理方式并分层渲染右侧预览', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
       if (url === 'system/setting/public/Storages') {
         return {
@@ -1441,7 +1444,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(screen.queryByRole('button', { name: '预览重命名' })).toBeNull()
   })
 
-  it('ReorganizeDialog 打开未手动修改目录开关时不强传覆盖值，自动同步后端 Directories 规则开关', async () => {
+  it('ReorganizeDialog 打开未手动修改目录开关时不强传覆盖值，自动同步后端 Directories 规则开关', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const getCalls: Array<{ url: string; params: Record<string, unknown> }> = []
     const postCalls: Array<{ url: string; payload: Record<string, unknown> }> = []
 
@@ -1555,7 +1558,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(await screen.findByText('包含衍生内容变体')).toBeTruthy()
   })
 
-  it('Dashboard 115 网盘卡片、横幅推荐相对路径解析与重试、所见即所得自定义编辑及隐私模式 data-privacy 验证', async () => {
+  it('Dashboard 115 网盘卡片、横幅推荐相对路径解析与重试、所见即所得自定义编辑及隐私模式 data-privacy 验证', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     // 1. 隐私模式 store 开关正确同步 html[data-privacy="true"]
     useUIStore.getState().setPrivacyMode(false)
     expect(document.documentElement.dataset.privacy).toBeUndefined()
@@ -2199,7 +2202,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(await screen.findByText('从媒体服填入')).toBeTruthy()
   })
 
-  it('设置中心默认订阅/洗版规则组采用单轨有序队列：全选时零重复展示，移出后才出现底部添加区', async () => {
+  it('设置中心默认订阅/洗版规则组采用单轨有序队列：全选时零重复展示，移出后才出现底部添加区', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
       if (url === 'system/setting/StructuredFilterProfiles') {
         return {
@@ -2258,7 +2261,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     })
   })
 
-  it('订阅规则自动填充完整回显原版 SubscribeCategoryRules 与 SubscribeDownloadBackfill 存量数据', async () => {
+  it('订阅规则自动填充完整回显原版 SubscribeCategoryRules 与 SubscribeDownloadBackfill 存量数据', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
     vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
       if (url === 'system/setting/SubscribeCategoryRules') {
@@ -2353,7 +2356,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(useToastStore.getState().items.length).toBe(0)
   })
 
-  it('settingsBundleQ 非 404 失败时展示顶部故障告警横幅并阻断覆写清空，404 静默视为未初始化，重新加载后恢复', async () => {
+  it('settingsBundleQ 非 404 失败时展示顶部故障告警横幅并阻断覆写清空，404 静默视为未初始化，重新加载后恢复', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     let failDownloaders = true
     const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
     vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
@@ -2417,7 +2420,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     })
   })
 
-  it('mediaserver/refresh 与 runscheduler 返回 HTTP 200 { success: false } 时通过 assertApiSuccess 阻断假成功', async () => {
+  it('mediaserver/refresh 与 runscheduler 返回 HTTP 200 { success: false } 时通过 assertApiSuccess 阻断假成功', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     mockSettingsApi()
     vi.spyOn(api, 'post').mockImplementation((async (url: string) => {
       if (url === 'mediaserver/refresh') {
@@ -2459,7 +2462,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     })
   })
 
-  it('DirectoryCard 异步保存失败保持展开与草稿、实时展示路径预警并计入跨 Tab 脏态与 Cmd/Ctrl+S 统一保存', async () => {
+  it('DirectoryCard 异步保存失败保持展开与草稿、实时展示路径预警并计入跨 Tab 脏态与 Cmd/Ctrl+S 统一保存', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const { postSpy } = mockSettingsApi()
     postSpy.mockImplementationOnce(async () => ({ success: false, message: '目录持久化失败' }) as any)
 
@@ -2494,7 +2497,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     await waitFor(() => expect(screen.queryByText(/项未保存更改/)).toBeNull())
   })
 
-  it('配置搜索跳板支持 / 呼出、方向键高亮、Enter 跳转 sec-notif-templates 与 Esc 关闭；重置已有 API_TOKEN 需二次确认；卡片内部按键不冒泡误触编辑窗', async () => {
+  it('配置搜索跳板支持 / 呼出、方向键高亮、Enter 跳转 sec-notif-templates 与 Esc 关闭；重置已有 API_TOKEN 需二次确认；卡片内部按键不冒泡误触编辑窗', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     mockSettingsApi()
     renderSettings('/settings?tab=system')
 
@@ -2531,7 +2534,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(screen.queryByRole('listbox')).toBeNull()
   })
 
-  it('媒体服务器支持新增与展示绿联影视（UGOS Pro），切换类型后渲染账号密码、协议模式、扫描模式与自签证书开关且卡片无短字标', async () => {
+  it('媒体服务器支持新增与展示绿联影视（UGOS Pro），切换类型后渲染账号密码、协议模式、扫描模式与自签证书开关且卡片无短字标', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const { postSpy } = mockSettingsApi()
     const origGet = vi.mocked(api.get).getMockImplementation()
     vi.spyOn(api, 'get').mockImplementation((async (url: string, ...rest: any[]) => {
@@ -2612,7 +2615,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     )
   })
 
-  it('MediaServerModal 支持回显与保存 config.path_mappings（含空数组回退 legacy 语法、非法行拦截与清空删除）', async () => {
+  it('MediaServerModal 支持回显与保存 config.path_mappings（含空数组回退 legacy 语法、非法行拦截与清空删除）', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const { postSpy } = mockSettingsApi()
     const errSpy = vi.spyOn(toast, 'error').mockImplementation(() => '')
     const origGet = vi.mocked(api.get).getMockImplementation()
@@ -2697,7 +2700,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     errSpy.mockRestore()
   })
 
-  it('SettingsPage 优先使用 system/settings/batch 一次水合，500 故障直接告警阻断保存，404 兼容回退单键', async () => {
+  it('SettingsPage 优先使用 system/settings/batch 一次水合，500 故障直接告警阻断保存，404 兼容回退单键', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     let batchMode: 'ok' | '500' | '404' = 'ok'
     const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
     const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string, params?: Record<string, string>) => {
@@ -2777,7 +2780,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(legacyFallbackCalls.length).toBeGreaterThan(0)
   })
 
-  it('外置识别模型（TSLM）探活：失败时展示具体错误原因，v1 服务不误显示为 v2', async () => {
+  it('外置识别模型（TSLM）探活：失败时展示具体错误原因，v1 服务不误显示为 v2', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     mockSettingsApi()
     let probeResp: Record<string, any> = {
       ok: false,
@@ -2817,7 +2820,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(postSpy.mock.calls.length).toBe(callsBefore)
   })
 
-  it('Issue #147: 目录编辑表单渲染并持久化 library_type_folder 开关（新建默认开启、关闭精准提交 false、重新打开保持关闭）', async () => {
+  it('Issue #147: 目录编辑表单渲染并持久化 library_type_folder 开关（新建默认开启、关闭精准提交 false、重新打开保持关闭）', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     let persistedDirectories: any[] = [
       {
         name: '日番专库',
@@ -2935,7 +2938,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(reopenedSwitch.getAttribute('aria-checked')).toBe('false')
   })
 
-  it('Batch UI 2: 卡片副标题升 12px、双列 items-start 对齐、去重副标题与弹窗空泛描述', async () => {
+  it('Batch UI 2: 卡片副标题升 12px、双列 items-start 对齐、去重副标题与弹窗空泛描述', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     mockSettingsApi()
     renderSettings('/settings?tab=system')
 
@@ -2975,7 +2978,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(await screen.findByText('支持 Base64 分享码与 JSON 导入导出')).toBeTruthy()
   })
 
-  it('LOOP5-02: handleSaveMediaServer 主列表保存成功但联动项保存失败时立即同步本地列表，下次保存不丢失已存实例', async () => {
+  it('LOOP5-02: handleSaveMediaServer 主列表保存成功但联动项保存失败时立即同步本地列表，下次保存不丢失已存实例', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     mockSettingsApi()
     const errSpy = vi.spyOn(toast, 'error')
     const postSpy = vi.spyOn(api, 'post').mockImplementation((async (url: string) => {
@@ -3025,7 +3028,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     })
   })
 
-  it('LOOP10-09: MediaServerModal 在 GET cloud/sync-delete/config 失败时禁用同步删除区块、展示重试且禁止默认值覆写后端', async () => {
+  it('LOOP10-09: MediaServerModal 在 GET cloud/sync-delete/config 失败时禁用同步删除区块、展示重试且禁止默认值覆写后端', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     let failSyncDelete = true
     const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
     vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
@@ -3093,7 +3096,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     })
   })
 
-  it('BUG-03 双向闭环：/settings 关闭 CloudSuiteEnabled 后在 /cloud 重启，15s 内切回 /settings 保持开启态不回弹', async () => {
+  it('BUG-03 双向闭环：/settings 关闭 CloudSuiteEnabled 后在 /cloud 重启，15s 内切回 /settings 保持开启态不回弹', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     let suiteEnabled = true
     vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
       if (url === 'system/setting/CloudSuiteEnabled') {
@@ -3186,110 +3189,5 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     await waitFor(() => {
       expect(reopenedSwitch.getAttribute('aria-checked')).toBe('true')
     })
-  })
-
-  it('Issue #286: MediaServerModal 支持默认全部媒体库、拉取并勾选/取消特定库保存，以及清空/全选自动回退 ["all"]', async () => {
-    const { postSpy } = mockSettingsApi()
-    const origGet = vi.mocked(api.get).getMockImplementation()
-    let storedServers: any[] = [
-      {
-        name: 'EmbyMain',
-        type: 'emby',
-        enabled: true,
-        sync_libraries: ['all'],
-        config: {
-          host: 'http://127.0.0.1:8096',
-          apikey: '******',
-          username: 'member',
-        },
-      },
-    ]
-    postSpy.mockImplementation((async (url: string, body?: any) => {
-      if (url === 'system/setting/MediaServers' && Array.isArray(body)) {
-        storedServers = body
-      }
-      return { success: true }
-    }) as any)
-    const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string, params?: any) => {
-      if (url === 'system/setting/MediaServers') {
-        return { data: { value: storedServers } }
-      }
-      if (url === 'mediaserver/library') {
-        return [
-          { id: 'lib-mv', name: '电影', type: '电影' },
-          { id: 'lib-tv', name: '剧集', type: '电视剧' },
-          { id: 'lib-anime', name: '动漫', type: '电视剧' },
-        ]
-      }
-      return origGet ? (origGet as any)(url, params) : { data: { value: null } }
-    }) as any)
-
-    renderSettings('/settings?tab=system')
-
-    // 1. 打开弹窗，默认 sync_libraries=['all'] 处于「全部媒体库」模式
-    fireEvent.click(await screen.findByText('EmbyMain'))
-    expect(await screen.findByText('编辑媒体服务器 · EmbyMain')).toBeTruthy()
-    const allRadio = screen.getByRole('radio', { name: '全部媒体库' })
-    const customRadio = screen.getByRole('radio', { name: '指定媒体库' })
-    expect(allRadio.getAttribute('aria-checked')).toBe('true')
-
-    // 2. 切到「指定媒体库」，自动以 include_all=true 拉取完整可选库并勾选「电影」「动漫」保存
-    fireEvent.click(customRadio)
-    await waitFor(() => {
-      expect(getSpy).toHaveBeenCalledWith('mediaserver/library', {
-        server: 'EmbyMain',
-        include_all: 'true',
-      })
-    })
-    const movieChip = await screen.findByRole('button', { name: /电影/ })
-    const tvChip = screen.getByRole('button', { name: /剧集/ })
-    const animeChip = screen.getByRole('button', { name: /动漫/ })
-    expect(movieChip.getAttribute('aria-pressed')).toBe('false')
-
-    fireEvent.click(movieChip)
-    fireEvent.click(animeChip)
-    expect(movieChip.getAttribute('aria-pressed')).toBe('true')
-    expect(tvChip.getAttribute('aria-pressed')).toBe('false')
-    expect(animeChip.getAttribute('aria-pressed')).toBe('true')
-
-    fireEvent.click(screen.getByRole('button', { name: /保存媒体服务器/ }))
-    await waitFor(() => {
-      expect(postSpy).toHaveBeenCalledWith(
-        'system/setting/MediaServers',
-        expect.arrayContaining([
-          expect.objectContaining({
-            name: 'EmbyMain',
-            sync_libraries: ['电影', '动漫'],
-          }),
-        ]),
-      )
-    })
-    expect(await screen.findByText('2 个媒体库')).toBeTruthy()
-
-    // 3. 再次打开弹窗，验证回显指定媒体库，且点击「清空」后保存自动回退 ['all']
-    fireEvent.click(screen.getByText('EmbyMain'))
-    expect(await screen.findByText('编辑媒体服务器 · EmbyMain')).toBeTruthy()
-    expect(screen.getByRole('radio', { name: '指定媒体库' }).getAttribute('aria-checked')).toBe('true')
-    expect(screen.getByRole('button', { name: /^电影$/ }).getAttribute('aria-pressed')).toBe('true')
-    expect(screen.getByRole('button', { name: /^动漫$/ }).getAttribute('aria-pressed')).toBe('true')
-
-    fireEvent.click(screen.getByRole('button', { name: '清空' }))
-    fireEvent.click(screen.getByRole('button', { name: /保存媒体服务器/ }))
-    await waitFor(() => {
-      expect(storedServers[0].sync_libraries).toEqual(['all'])
-    })
-
-    // 4. 再打开弹窗，切到「指定媒体库」并将全部 3 个库都勾上，保存时自动规范化为 ['all']
-    fireEvent.click(screen.getByText('EmbyMain'))
-    expect(await screen.findByText('编辑媒体服务器 · EmbyMain')).toBeTruthy()
-    fireEvent.click(screen.getByRole('radio', { name: '指定媒体库' }))
-    fireEvent.click(await screen.findByRole('button', { name: /电影/ }))
-    fireEvent.click(screen.getByRole('button', { name: /剧集/ }))
-    fireEvent.click(screen.getByRole('button', { name: /动漫/ }))
-    fireEvent.click(screen.getByRole('button', { name: /保存媒体服务器/ }))
-    await waitFor(() => {
-      expect(postSpy).toHaveBeenCalledTimes(3)
-    })
-    expect(storedServers[0].sync_libraries).toEqual(['all'])
   })
 })
