@@ -15,7 +15,7 @@ import {
   ToggleGroup,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
-import { getResponseTotalCount } from '@/lib/api/responseMeta'
+import { getResponsePaginationMeta } from '@/lib/api/responseMeta'
 import { formatDepartmentLabel } from '@/lib/displayLabels'
 import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import type { PersonItem, SubscribeItem } from '@/lib/api/types'
@@ -184,21 +184,34 @@ export default function MediaBrowsePage() {
       }
       type BrowsePayload = Array<BrowseMediaItem | PersonItem> | { data?: Array<BrowseMediaItem | PersonItem> }
       const rawPayload = await api.get<BrowsePayload>(apiPath, params)
-      const totalCount = getResponseTotalCount(rawPayload)
+      const meta = getResponsePaginationMeta(rawPayload)
       const items = Array.isArray(rawPayload)
         ? rawPayload.filter(Boolean)
         : Array.isArray(rawPayload?.data)
           ? rawPayload.data.filter(Boolean)
           : []
-      return { items, total: totalCount }
+      return {
+        items,
+        total: meta?.total,
+        pageLimit: meta?.pageLimit,
+        maxOffset: meta?.maxOffset,
+      }
     },
     getNextPageParam: (lastPage, allPages) => {
       if (isBangumiCalendarRoute) return undefined
       const items = Array.isArray(lastPage?.items) ? lastPage.items : []
       if (items.length === 0) return undefined
+      const loadedCount = allPages.reduce((sum, p) => sum + (Array.isArray(p?.items) ? p.items.length : 0), 0)
+      if (typeof lastPage.maxOffset === 'number' && lastPage.maxOffset > 0) {
+        const step = typeof lastPage.pageLimit === 'number' && lastPage.pageLimit > 0 ? lastPage.pageLimit : 20
+        if (allPages.length * step >= lastPage.maxOffset || loadedCount >= lastPage.maxOffset) {
+          return undefined
+        }
+      }
       if (typeof lastPage.total === 'number' && lastPage.total >= 0) {
-        const loadedCount = allPages.reduce((sum, p) => sum + (Array.isArray(p?.items) ? p.items.length : 0), 0)
         if (loadedCount >= lastPage.total) return undefined
+      } else if (typeof lastPage.pageLimit === 'number' && lastPage.pageLimit > 0) {
+        if (items.length < lastPage.pageLimit) return undefined
       } else if (items.length < 10) {
         return undefined
       }

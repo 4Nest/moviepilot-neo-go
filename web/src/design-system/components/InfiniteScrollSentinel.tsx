@@ -11,6 +11,8 @@ export interface InfiniteScrollSentinelProps {
   onLoadMore: () => void
   loadedCount: number
   nextPageNumber?: number
+  /** 自定义底部结束提示文案（如达到上游 1000 条展示上限时的说明） */
+  endLabel?: string
   /** 提前预加载距离，默认 420px，确保滚到底前无感续载 */
   rootMargin?: string
   className?: string
@@ -28,6 +30,7 @@ export function InfiniteScrollSentinel({
   onLoadMore,
   loadedCount,
   nextPageNumber,
+  endLabel,
   rootMargin = '420px 0px',
   className,
 }: InfiniteScrollSentinelProps) {
@@ -99,8 +102,8 @@ export function InfiniteScrollSentinel({
           {nextPageNumber ? `加载更多（第 ${nextPageNumber} 页）` : '加载更多'}
         </Button>
       ) : loadedCount > 0 ? (
-        <div className="w-full max-w-xs">
-          <Separator label={`已展示全部 ${loadedCount} 项`} />
+        <div className={cn('w-full', endLabel ? 'max-w-md' : 'max-w-xs')}>
+          <Separator label={endLabel ?? `已展示全部 ${loadedCount} 项`} />
         </div>
       ) : null}
     </div>

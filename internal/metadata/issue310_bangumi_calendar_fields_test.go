@@ -156,7 +156,7 @@ func TestIssue310_BangumiCalendarNotTruncatedAndWeekdayFilter(t *testing.T) {
 		t.Fatalf("非法 weekday 应安全返回空列表，实际 len=%d err=%v", len(invalidRes.Items), err)
 	}
 
-	// 5. 非 calendar 探索列表（discover）默认分页 limit 仍保持 20
+	// 5. 非 calendar 探索列表（discover）索引轨默认分页 limit 提升至 50（遵循 OpenAPI maximum: 50）
 	discRes, err := agg.DiscoverWithMeta(context.Background(), DiscoverRequest{
 		Sources:     []string{SourceBangumi},
 		Category:    "discover",
@@ -165,8 +165,8 @@ func TestIssue310_BangumiCalendarNotTruncatedAndWeekdayFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiscoverWithMeta discover failed: %v", err)
 	}
-	if lastDiscoverLimit.Load() != 20 {
-		t.Fatalf("非 calendar 探索默认 limit 应保持 20，实际=%d", lastDiscoverLimit.Load())
+	if lastDiscoverLimit.Load() != 50 {
+		t.Fatalf("非 calendar 探索索引轨默认 limit 应为 50，实际=%d", lastDiscoverLimit.Load())
 	}
 	if !discRes.HasTotal || discRes.Total != 45 {
 		t.Fatalf("discover 应透传上游 total=45，实际 hasTotal=%v total=%d", discRes.HasTotal, discRes.Total)

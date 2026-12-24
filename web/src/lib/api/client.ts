@@ -1,8 +1,19 @@
 import { useAuthStore } from '@/stores/authStore'
 import { toast } from '@/design-system'
-import { attachResponseTotalCount, getResponseTotalCount, parseTotalCountHeader } from './responseMeta'
+import {
+  attachResponsePaginationMeta,
+  attachResponseTotalCount,
+  getResponsePaginationMeta,
+  getResponseTotalCount,
+  parsePaginationMetaHeaders,
+} from './responseMeta'
 
-export { attachResponseTotalCount, getResponseTotalCount }
+export {
+  attachResponsePaginationMeta,
+  attachResponseTotalCount,
+  getResponsePaginationMeta,
+  getResponseTotalCount,
+}
 
 const API_BASE = '/api/v1'
 
@@ -157,9 +168,9 @@ export async function apiRequest<T = any>(path: string, options: RequestOptions 
   }
 
   if (payload && typeof payload === 'object') {
-    const total = parseTotalCountHeader(res.headers)
-    if (total !== undefined) {
-      attachResponseTotalCount(payload, total)
+    const meta = parsePaginationMetaHeaders(res.headers)
+    if (meta.total !== undefined || meta.pageLimit !== undefined || meta.maxOffset !== undefined) {
+      attachResponsePaginationMeta(payload, meta)
     }
   }
 

@@ -19,7 +19,7 @@ vi.hoisted(() => {
   }
 })
 
-import { api, getResponseTotalCount } from './client'
+import { api, getResponsePaginationMeta, getResponseTotalCount } from './client'
 
 describe('api.get X-Total-Count 响应头透传 (WeakMap)', () => {
   afterEach(() => {
@@ -58,5 +58,28 @@ describe('api.get X-Total-Count 响应头透传 (WeakMap)', () => {
 
     const items = await api.get<Array<{ id: number; title: string }>>('discover/tmdb_movies', { page: 1 })
     expect(getResponseTotalCount(items)).toBeUndefined()
+  })
+
+  it('同时解析并绑定 X-Total-Count / X-Page-Limit / X-Max-Offset 响应头', async () => {
+    const mockFetch = vi.fn(async () =>
+      new Response(JSON.stringify([{ id: 3, title: '热度榜番剧' }]), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Total-Count': '2500',
+          'X-Page-Limit': '20',
+          'X-Max-Offset': '1000',
+        },
+      }),
+    )
+    vi.stubGlobal('fetch', mockFetch)
+
+    const items = await api.get<Array<{ id: number; title: string }>>('discover/bangumi', { sort: 'heat', page: 1 })
+    expect(getResponseTotalCount(items)).toBe(2500)
+    expect(getResponsePaginationMeta(items)).toEqual({
+      total: 2500,
+      pageLimit: 20,
+      maxOffset: 1000,
+    })
   })
 })
