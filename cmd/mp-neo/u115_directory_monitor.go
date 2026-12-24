@@ -460,45 +460,50 @@ func u115MonitorStateKeys(fid, pickCode, sha1, cloudPath string) []string {
 	return keys
 }
 
-func (s *u115MonitorStateStore) isProcessed(ctx context.Context, database *db.DB, fid, pickCode, sha1, cloudPath string, size int64) (bool, error) {
+func (s *u115MonitorStateStore) isProcessed(ctx context.Context, database *db.DB, fid, pickCode, sha1, cloudPath string, size int64) (processed bool, hadPriorState bool, err error) {
 	if s == nil || database == nil {
-		return false, nil
+		return false, false, nil
 	}
 	if err := s.ensureLoaded(ctx, database); err != nil {
-		return false, err
+		return false, false, err
 	}
 	normPath := normalizeU115CloudMonitorPath(cloudPath)
+	cleanFID := strings.TrimSpace(fid)
 	s.memMu.RLock()
 	defer s.memMu.RUnlock()
 
-	if id := strings.TrimSpace(fid); id != "" {
-		if _, ok := s.entries["fid:"+id]; ok {
-			return true, nil
+	if cleanFID != "" {
+		if _, ok := s.entries["fid:"+cleanFID]; ok {
+			return true, true, nil
 		}
 	}
 	if pc := strings.TrimSpace(pickCode); pc != "" {
 		if _, ok := s.entries["pc:"+pc]; ok {
-			return true, nil
+			return true, true, nil
 		}
 	}
 	if sh := strings.ToLower(strings.TrimSpace(sha1)); sh != "" && normPath != "" {
-		if _, ok := s.entries["sha1:"+sh+"|"+strings.ToLower(normPath)]; ok {
-			return true, nil
+		if ent, ok := s.entries["sha1:"+sh+"|"+strings.ToLower(normPath)]; ok {
+			// 同路径同 SHA1 但 RemoteFileID 明确变化（如删后重新秒传转存同片），视为全新文件对象并放行
+			if cleanFID != "" && ent.RemoteFileID != "" && ent.RemoteFileID != cleanFID {
+				return false, true, nil
+			}
+			return true, true, nil
 		}
 	}
 	if normPath != "" {
 		if ent, ok := s.entries["path:"+strings.ToLower(normPath)]; ok {
 			// 同路径存在新文件且 RemoteFileID 明确变化时，视为新转存同名文件，放行整理
-			if id := strings.TrimSpace(fid); id != "" && ent.RemoteFileID != "" && ent.RemoteFileID != id {
-				return false, nil
+			if cleanFID != "" && ent.RemoteFileID != "" && ent.RemoteFileID != cleanFID {
+				return false, true, nil
 			}
 			if size > 0 && ent.Size > 0 && ent.Size != size {
-				return false, nil
+				return false, true, nil
 			}
-			return true, nil
+			return true, true, nil
 		}
 	}
-	return false, nil
+	return false, false, nil
 }
 
 func (s *u115MonitorStateStore) recordProcessed(ctx context.Context, database *db.DB, entry u115MonitorProcessedEntry) error {
@@ -626,6 +631,11 @@ type u115VideoCandidate struct {
 	ScanRoot  string
 }
 
+type u115SelfOpRecord struct {
+	ExpiresAt    time.Time
+	RemoteFileID string
+}
+
 type u115DirectoryMonitor struct {
 	deps transferJobDeps
 	opts u115DirectoryMonitorOptions
@@ -635,7 +645,7 @@ type u115DirectoryMonitor struct {
 	pending           map[string]*u115PendingItem
 	pathIndex         map[string]string // lower(normCloudPath) -> DedupKey
 	timer             *time.Timer
-	recentSelfOps     map[string]time.Time
+	recentSelfOps     map[string]u115SelfOpRecord
 	inFlightSelfOps   map[string]int
 	lastOverlapWarnAt time.Time
 	lastGuardLogAt    time.Time
@@ -668,7 +678,7 @@ func newU115DirectoryMonitor(deps transferJobDeps, opts u115DirectoryMonitorOpti
 		opts:            opts,
 		pending:         make(map[string]*u115PendingItem),
 		pathIndex:       make(map[string]string),
-		recentSelfOps:   make(map[string]time.Time),
+		recentSelfOps:   make(map[string]u115SelfOpRecord),
 		inFlightSelfOps: make(map[string]int),
 		baseCtx:         baseCtx,
 		cancelFn:        cancelFn,
@@ -776,18 +786,24 @@ func (m *u115DirectoryMonitor) selfOpKeys(fid, pickCode, sha1, srcPath, destPath
 func (m *u115DirectoryMonitor) isRecentSelfOpLocked(now time.Time, fid, pickCode, sha1, cloudPath string) bool {
 	// 顺带懒清理过期指纹
 	if len(m.recentSelfOps) > 256 {
-		for k, exp := range m.recentSelfOps {
-			if now.After(exp) {
+		for k, rec := range m.recentSelfOps {
+			if now.After(rec.ExpiresAt) {
 				delete(m.recentSelfOps, k)
 			}
 		}
 	}
+	cleanFID := strings.TrimSpace(fid)
 	for _, k := range u115MonitorStateKeys(fid, pickCode, sha1, cloudPath) {
 		if m.inFlightSelfOps[k] > 0 {
 			return true
 		}
-		if exp, ok := m.recentSelfOps[k]; ok {
-			if now.Before(exp) {
+		if rec, ok := m.recentSelfOps[k]; ok {
+			if now.Before(rec.ExpiresAt) {
+				// 对于 sha1:/path: 键，若新事件携带了全新的 RemoteFileID，说明是删后重新转存的新对象，不误判为回环
+				if (strings.HasPrefix(k, "sha1:") || strings.HasPrefix(k, "path:")) &&
+					cleanFID != "" && rec.RemoteFileID != "" && rec.RemoteFileID != cleanFID {
+					continue
+				}
 				return true
 			}
 			delete(m.recentSelfOps, k)
@@ -809,6 +825,7 @@ func (m *u115DirectoryMonitor) beginSelfOp(fid, pickCode, sha1, srcPath, destPat
 func (m *u115DirectoryMonitor) finishSelfOp(inFlightKeys []string, commit bool, fid, pickCode, sha1, srcPath, destPath string) {
 	now := m.now()
 	exp := now.Add(m.opts.SelfOpTTL)
+	cleanFID := strings.TrimSpace(fid)
 	m.mu.Lock()
 	for _, k := range inFlightKeys {
 		if m.inFlightSelfOps[k] <= 1 {
@@ -819,7 +836,10 @@ func (m *u115DirectoryMonitor) finishSelfOp(inFlightKeys []string, commit bool, 
 	}
 	if commit {
 		for _, k := range m.selfOpKeys(fid, pickCode, sha1, srcPath, destPath) {
-			m.recentSelfOps[k] = exp
+			m.recentSelfOps[k] = u115SelfOpRecord{
+				ExpiresAt:    exp,
+				RemoteFileID: cleanFID,
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -1035,7 +1055,13 @@ func (m *u115DirectoryMonitor) armTimerLocked(now time.Time) {
 		m.timer.Stop()
 	}
 	m.timer = time.AfterFunc(delay, func() {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return
+		}
 		m.wg.Add(1)
+		m.mu.Unlock()
 		defer m.wg.Done()
 		if m.baseCtx.Err() != nil {
 			return
@@ -1425,7 +1451,7 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 		}
 
 		// 持久化状态幂等检查
-		processed, perr := stateStore.isProcessed(ctx, m.deps.DB, cand.FileID, cand.PickCode, cand.SHA1, cand.Path, cand.Size)
+		processed, hadPriorState, perr := stateStore.isProcessed(ctx, m.deps.DB, cand.FileID, cand.PickCode, cand.SHA1, cand.Path, cand.Size)
 		if perr != nil {
 			deferredItems = append(deferredItems, candidateToPendingItem(cand, now))
 			continue
@@ -1435,9 +1461,10 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 			continue
 		}
 
-		// transferhistory 历史成功路径补录并跳过
+		// transferhistory 历史成功路径补录并跳过：
+		// 仅对首次进入状态表（!hadPriorState）的路径按历史记录补录跳过；若状态表已记录旧 RemoteFileID 且本次为新对象重转存则放行整理。
 		srcKey := db.NormalizeTransferSrcKey(cand.Path)
-		if succeededSrcs[srcKey] || succeededSrcs[cand.Path] {
+		if !hadPriorState && (succeededSrcs[srcKey] || succeededSrcs[cand.Path]) {
 			_ = stateStore.recordProcessed(ctx, m.deps.DB, u115MonitorProcessedEntry{
 				RemoteFileID: cand.FileID,
 				PickCode:     cand.PickCode,

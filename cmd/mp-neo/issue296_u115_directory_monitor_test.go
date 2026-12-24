@@ -914,3 +914,186 @@ func TestIssue296_U115MonitorWithoutStrmAutoSyncAndNo115SilentSkip(t *testing.T)
 		t.Fatalf("期望按需驱动 LifeEvent 后自动完成云端整理，outcome=%+v moves=%v", gotOutcome, spyExec.moveCalls)
 	}
 }
+
+// TestIssue296_U115MonitorTimerAndCloseRaceFree 验证并发 OnLifeEvent 触发极短 auto timer 与 Close() 交错时，
+// 不会触发 sync.WaitGroup Add/Wait DATA RACE 或运行时 panic。
+func TestIssue296_U115MonitorTimerAndCloseRaceFree(t *testing.T) {
+	ctx := context.Background()
+	database := openIssue296TestDB(t)
+	strmRoot := t.TempDir()
+	spyExec := newSpyCloudExec()
+	tc, _, bus := newIssue296TransferEnv(t, database, spyExec, strmRoot)
+
+	if err := database.SetConfig(ctx, "Directories", []any{
+		map[string]any{
+			"name":            "115并发关闭测试",
+			"storage":         "u115",
+			"download_path":   "/待整理",
+			"monitor_type":    "monitor",
+			"transfer_type":   "move",
+			"library_storage": "u115",
+			"library_path":    "/媒体库",
+			"scraping":        false,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := transferJobDeps{
+		DB:                     database,
+		Recognizer:             fakeOfflineMediaRecognizer{},
+		TransferChain:          tc,
+		DefaultStrmRoot:        strmRoot,
+		DefaultRedirectBaseURL: "http://127.0.0.1:3801/redirect",
+		EventBus:               bus,
+	}
+
+	for round := 0; round < 30; round++ {
+		mon := newU115DirectoryMonitor(deps, u115DirectoryMonitorOptions{
+			StableWindow:     1 * time.Millisecond,
+			MaxBatchWait:     5 * time.Millisecond,
+			DisableAutoTimer: false,
+		})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func(r int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				mon.OnLifeEvent(ctx, cloud115.TreeChangeEvent{
+					Kind:         cloud115.TreeChangeAdd,
+					StorageSlug:  "u115",
+					RemoteFileID: "fid-race-" + string(rune('a'+r%26)) + "-" + string(rune('0'+i%10)),
+					CloudPath:    "/待整理/Race.Movie.2025.mkv",
+					FileSize:     1024,
+				})
+				time.Sleep(time.Millisecond)
+			}
+		}(round)
+		go func() {
+			defer wg.Done()
+			time.Sleep(5 * time.Millisecond)
+			closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			mon.Close(closeCtx)
+		}()
+		wg.Wait()
+	}
+}
+
+// TestIssue296_U115MonitorReTransferSameSHA1PathNewRemoteFileIDAllowed 验证：
+// 同一路径、同一 SHA1 的文件整理完成后，若用户删后通过 115 秒传重新转存得到全新 RemoteFileID，
+// 无论在近期内存防回环窗口内还是服务重启后，都必须放行重新整理，而不被旧 sha1:/path: 或 transferhistory 误杀。
+func TestIssue296_U115MonitorReTransferSameSHA1PathNewRemoteFileIDAllowed(t *testing.T) {
+	ctx := context.Background()
+	database := openIssue296TestDB(t)
+	strmRoot := t.TempDir()
+	spyExec := newSpyCloudExec()
+	tc, _, bus := newIssue296TransferEnv(t, database, spyExec, strmRoot)
+
+	if err := database.SetConfig(ctx, "U115StrmConfig", map[string]any{"strm_output_dir": strmRoot}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.SetConfig(ctx, "Directories", []any{
+		map[string]any{
+			"name":                    "115重转存测试",
+			"storage":                 "u115",
+			"download_path":           "/待整理",
+			"monitor_type":            "monitor",
+			"transfer_type":           "move",
+			"library_storage":         "u115",
+			"library_path":            "/媒体库",
+			"strm_output_dir":         strmRoot,
+			"renaming":                true,
+			"scraping":                false,
+			"library_type_folder":     true,
+			"library_category_folder": false,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	curNow := time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+	deps := transferJobDeps{
+		DB:                     database,
+		Recognizer:             fakeOfflineMediaRecognizer{},
+		TransferChain:          tc,
+		DefaultStrmRoot:        strmRoot,
+		DefaultRedirectBaseURL: "http://127.0.0.1:3801/redirect",
+		EventBus:               bus,
+	}
+	mon := newU115DirectoryMonitor(deps, u115DirectoryMonitorOptions{
+		NowFn:            func() time.Time { return curNow },
+		StableWindow:     0,
+		DisableAutoTimer: true,
+	})
+	defer mon.Close(context.Background())
+
+	// 第 1 次转存与整理
+	mon.OnLifeEvent(ctx, cloud115.TreeChangeEvent{
+		Kind:         cloud115.TreeChangeAdd,
+		StorageSlug:  "u115",
+		RemoteFileID: "fid-v1",
+		PickCode:     "pc-v1",
+		SHA1:         "SAME_SHA1_HASH",
+		CloudPath:    "/待整理/ReTransfer.Movie.2025.mkv",
+		FileSize:     4096,
+	})
+	st1, err := mon.FlushNow(ctx)
+	if err != nil || st1.Processed != 1 {
+		t.Fatalf("第 1 次整理应成功，err=%v stats=%+v", err, st1)
+	}
+
+	// 同 RemoteFileID 再次到达仍应被拦截
+	mon.OnLifeEvent(ctx, cloud115.TreeChangeEvent{
+		Kind:         cloud115.TreeChangeAdd,
+		StorageSlug:  "u115",
+		RemoteFileID: "fid-v1",
+		PickCode:     "pc-v1",
+		SHA1:         "SAME_SHA1_HASH",
+		CloudPath:    "/待整理/ReTransfer.Movie.2025.mkv",
+		FileSize:     4096,
+	})
+	if mon.PendingCount() != 0 {
+		t.Fatalf("相同 RemoteFileID 重放仍应被防回环拦截，pending=%d", mon.PendingCount())
+	}
+
+	// 第 2 次（同 SelfOpTTL 窗口内）：同 SHA1 + 同路径 + 全新 RemoteFileID，必须放行重新整理
+	curNow = curNow.Add(1 * time.Minute)
+	mon.OnLifeEvent(ctx, cloud115.TreeChangeEvent{
+		Kind:         cloud115.TreeChangeAdd,
+		StorageSlug:  "u115",
+		RemoteFileID: "fid-v2",
+		PickCode:     "pc-v2",
+		SHA1:         "SAME_SHA1_HASH",
+		CloudPath:    "/待整理/ReTransfer.Movie.2025.mkv",
+		FileSize:     4096,
+	})
+	st2, err := mon.FlushNow(ctx)
+	if err != nil || st2.Processed != 1 {
+		t.Fatalf("同 SHA1 + 同路径 + 全新 RemoteFileID(fid-v2) 必须放行重整，err=%v stats=%+v", err, st2)
+	}
+
+	// 第 3 次（模拟重启后全新实例）：同 SHA1 + 同路径 + 又一全新 RemoteFileID，必须通过持久化状态与 transferhistory 校验放行
+	monRestarted := newU115DirectoryMonitor(deps, u115DirectoryMonitorOptions{
+		NowFn:            func() time.Time { return curNow.Add(30 * time.Minute) },
+		StableWindow:     0,
+		DisableAutoTimer: true,
+	})
+	defer monRestarted.Close(context.Background())
+	monRestarted.OnLifeEvent(ctx, cloud115.TreeChangeEvent{
+		Kind:         cloud115.TreeChangeAdd,
+		StorageSlug:  "u115",
+		RemoteFileID: "fid-v3",
+		PickCode:     "pc-v3",
+		SHA1:         "SAME_SHA1_HASH",
+		CloudPath:    "/待整理/ReTransfer.Movie.2025.mkv",
+		FileSize:     4096,
+	})
+	st3, err := monRestarted.FlushNow(ctx)
+	if err != nil || st3.Processed != 1 {
+		t.Fatalf("重启后同 SHA1 + 同路径 + 全新 RemoteFileID(fid-v3) 必须放行重整，err=%v stats=%+v", err, st3)
+	}
+	if len(spyExec.moveCalls) != 3 {
+		t.Fatalf("期望 3 次不同 RemoteFileID 均完成移动，实际=%v", spyExec.moveCalls)
+	}
+}

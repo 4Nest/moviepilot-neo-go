@@ -75,6 +75,26 @@ type TreeSynchronizer struct {
 	pendingDateFilter    string
 	pendingCapturedMaxTS int64
 	pendingEvents        []lifeEventItem
+
+	// syncGate 串行化 SyncIncremental / SyncIncrementalForce 并发进入，避免游标覆写、seenAtCursor 竞态与重复发事件，同时感知 ctx 取消
+	syncGateOnce sync.Once
+	syncGate     chan struct{}
+}
+
+func (s *TreeSynchronizer) acquireSyncLock(ctx context.Context) (func(), error) {
+	s.syncGateOnce.Do(func() {
+		s.syncGate = make(chan struct{}, 1)
+	})
+	if ctx == nil {
+		s.syncGate <- struct{}{}
+		return func() { <-s.syncGate }, nil
+	}
+	select {
+	case s.syncGate <- struct{}{}:
+		return func() { <-s.syncGate }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 const maxPendingLifeEvents = 10000
@@ -298,6 +318,12 @@ func (s *TreeSynchronizer) SyncIncrementalForce(ctx context.Context) (*SyncResul
 }
 
 func (s *TreeSynchronizer) syncIncremental(ctx context.Context, force bool) (*SyncResult, error) {
+	release, err := s.acquireSyncLock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	startAt := time.Now()
 	logger := s.activeLogger()
 	if s.client.HasCookieChannel() {
