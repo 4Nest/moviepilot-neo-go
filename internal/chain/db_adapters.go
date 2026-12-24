@@ -341,6 +341,7 @@ func compactDecisionFromFull(h *SubscribeDecisionHistory) *SubscribeDecisionHist
 		for i, r := range h.Rounds {
 			r.Candidates = nil
 			r.transientFailedFingerprints = nil
+			r.deferredInFlightFingerprints = nil
 			cp.Rounds[i] = r
 		}
 	}

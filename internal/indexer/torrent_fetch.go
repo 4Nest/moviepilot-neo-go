@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +23,7 @@ const (
 	defaultTorrentFetchUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	maxTorrentBodyBytes   = 16 << 20
 	maxMTorrentRespBytes  = 2 << 20
+	maxDetailPageBytes    = 2 << 20
 )
 
 var (
@@ -543,4 +546,326 @@ func truncateSafeMessage(s string, maxRunes int) string {
 		return s
 	}
 	return string(runes[:maxRunes]) + "..."
+}
+
+// DetailDownloadFetchOptions 定义安全重拉站点种子详情页以实时还原有效下载链接的参数。
+type DetailDownloadFetchOptions struct {
+	PageURL           string
+	Cookie            string
+	APIKey            string
+	UA                string
+	SiteName          string
+	AllowedSiteDomain string
+	AllowedSiteURL    string
+	ExpectedInfoHash  string
+}
+
+var (
+	reDetailMagnetURI  = regexp.MustCompile(`(?i)magnet:\?[^\s"'<>]+`)
+	reDetailAttrLink   = regexp.MustCompile(`(?is)(?:href|value)\s*=\s*(?:"([^"]+)"|'([^']+)')`)
+	reDetailSensitiveP = regexp.MustCompile(`(?i)(?:^|[?&])(?:passkey|sign|token|key|authkey|auth|secret|apikey|api_key|rsskey|torrent_pass|downhash|access_token|signature|sig)=[^&#\s]+`)
+)
+
+func detailHostMatchesSite(host, siteHostOrDomain string) bool {
+	h := strings.ToLower(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host), "."), "www."))
+	d := NormalizeDomain(siteHostOrDomain)
+	if h == "" || d == "" {
+		return false
+	}
+	return h == d || strings.HasSuffix(h, "."+d) || strings.HasSuffix(d, "."+h)
+}
+
+func isConfiguredSiteLoopbackMatch(ctx context.Context, pageHost, allowedSiteURL string) bool {
+	if !isLoopbackOrRestrictedLiteralHost(ctx, pageHost) {
+		return false
+	}
+	su, err := url.Parse(strings.TrimSpace(allowedSiteURL))
+	if err != nil || su == nil || su.Hostname() == "" {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(pageHost), strings.TrimSpace(su.Hostname()))
+}
+
+// FetchDetailDownloadURL 按站点配置与 SSRF 防护安全重拉种子详情页，实时提取最新未脱敏下载链接。
+// 该链接仅在内存中返回供当次下载推送使用，严禁持久化落库或打印到日志。
+func FetchDetailDownloadURL(ctx context.Context, baseClient *http.Client, opts DetailDownloadFetchOptions) (string, error) {
+	rawPage := strings.TrimSpace(opts.PageURL)
+	if rawPage == "" {
+		return "", errors.New("缺少详情页地址")
+	}
+	pu, err := url.Parse(rawPage)
+	if err != nil || pu == nil || pu.Hostname() == "" {
+		return "", errors.New("详情页地址格式无效")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(pu.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("详情页协议不受支持: %s", scheme)
+	}
+	label := strings.TrimSpace(opts.SiteName)
+	if label == "" {
+		label = "站点"
+	}
+
+	// 若具备站点域名或站点 URL 配置，校验 PageURL 必须属于该站点，防止跨站发送站点 Cookie
+	allowedDom := strings.TrimSpace(opts.AllowedSiteDomain)
+	allowedURL := strings.TrimSpace(opts.AllowedSiteURL)
+	if allowedDom != "" || allowedURL != "" {
+		matched := false
+		if allowedDom != "" && detailHostMatchesSite(pu.Hostname(), allowedDom) {
+			matched = true
+		}
+		if !matched && allowedURL != "" {
+			if su, serr := url.Parse(allowedURL); serr == nil && su != nil && su.Hostname() != "" {
+				if strings.EqualFold(pu.Hostname(), su.Hostname()) || detailHostMatchesSite(pu.Hostname(), su.Hostname()) {
+					matched = true
+				}
+			}
+		}
+		if !matched {
+			return "", fmt.Errorf("%w: 详情页域名与所属站点不匹配", ErrTorrentRedirectBlocked)
+		}
+	}
+
+	// SSRF 校验：除显式配置为同一回环/内网地址的站点外，一律拒绝访问内网与回环目标
+	if !isConfiguredSiteLoopbackMatch(ctx, pu.Hostname(), allowedURL) {
+		if serr := validateTorrentHostSSRF(ctx, pu.Hostname(), baseClient); serr != nil {
+			return "", fmt.Errorf("%s 详情页访问被安全策略拦截: %w", label, serr)
+		}
+	}
+
+	ua := strings.TrimSpace(opts.UA)
+	if ua == "" {
+		ua = defaultTorrentFetchUA
+	}
+	cookie := strings.TrimSpace(opts.Cookie)
+	apiKey := strings.TrimSpace(opts.APIKey)
+
+	var capturedMagnet string
+	httpCli := cloneHTTPClientWithRedirect(baseClient, 10*time.Second, func(req *http.Request, via []*http.Request) error {
+		if strings.HasPrefix(strings.ToLower(req.URL.Scheme), "magnet") || strings.HasPrefix(strings.ToLower(req.URL.String()), "magnet:") {
+			capturedMagnet = req.URL.String()
+			return errTorrentMagnetRedirect
+		}
+		if len(via) >= 5 {
+			return errors.New("详情页重定向次数过多")
+		}
+		if rerr := validateTorrentRedirectURL(req.Context(), req.URL, via, baseClient); rerr != nil {
+			return rerr
+		}
+		// 仅在同协议同主机跳转时保留 Cookie，跨主机跳转一律剥离认证头
+		req.Header.Del("x-api-key")
+		if cookie != "" && len(via) > 0 &&
+			strings.EqualFold(req.URL.Host, via[0].URL.Host) &&
+			strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme) {
+			req.Header.Set("Cookie", cookie)
+		} else {
+			req.Header.Del("Cookie")
+		}
+		return nil
+	})
+
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawPage, nil)
+	if err != nil {
+		return "", fmt.Errorf("构造详情页请求失败: %s", redactSensitiveText(err.Error(), apiKey, cookie))
+	}
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		if capturedMagnet != "" {
+			return capturedMagnet, nil
+		}
+		return "", fmt.Errorf("抓取%s详情页失败: %s", label, redactSensitiveText(err.Error(), apiKey, cookie))
+	}
+	defer resp.Body.Close()
+
+	if capturedMagnet != "" {
+		return capturedMagnet, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("%s 详情页返回 HTTP %d", label, resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxDetailPageBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("读取%s详情页失败: %s", label, redactSensitiveText(err.Error(), apiKey, cookie))
+	}
+	if len(raw) > maxDetailPageBytes {
+		return "", fmt.Errorf("%s 详情页体积超过限制", label)
+	}
+	body := string(raw)
+	if looksLikeLoginRedirect(body) {
+		return "", fmt.Errorf("%s 详情页返回登录或拦截页，请检查站点 Cookie", label)
+	}
+	dlURL := ExtractDetailPageDownloadURL(rawPage, body, opts.ExpectedInfoHash)
+	if dlURL == "" {
+		return "", fmt.Errorf("未能从%s详情页解析出有效下载链接", label)
+	}
+	// 对提取出的 HTTP(S) 链接再次做基础协议与跨站 SSRF 校验
+	if low := strings.ToLower(dlURL); strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+		if du, derr := url.Parse(dlURL); derr != nil || du == nil || du.Hostname() == "" {
+			return "", fmt.Errorf("%s 详情页解析出的下载链接无效", label)
+		} else {
+			if scheme == "https" && strings.EqualFold(du.Scheme, "http") {
+				return "", fmt.Errorf("%w: 详情页下载链接禁止从 HTTPS 降级为 HTTP", ErrTorrentRedirectBlocked)
+			}
+			if !strings.EqualFold(du.Hostname(), pu.Hostname()) && !isConfiguredSiteLoopbackMatch(ctx, du.Hostname(), allowedURL) {
+				if serr := validateTorrentHostSSRF(ctx, du.Hostname(), baseClient); serr != nil {
+					return "", fmt.Errorf("%s 详情页下载目标被安全策略拦截: %w", label, serr)
+				}
+			}
+		}
+	}
+	return dlURL, nil
+}
+
+func detailURLHasAuthParam(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil || u == nil {
+		return reDetailSensitiveP.MatchString(s)
+	}
+	if u.RawQuery == "" {
+		return false
+	}
+	q := u.Query()
+	for k, vals := range q {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if isDetailSensitiveKey(lk) {
+			for _, v := range vals {
+				if strings.TrimSpace(v) != "" {
+					return true
+				}
+			}
+		}
+		if strings.EqualFold(u.Scheme, "magnet") && lk == "tr" {
+			for _, v := range vals {
+				if detailURLHasAuthParam(v) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isDetailSensitiveKey(lk string) bool {
+	switch lk {
+	case "passkey", "sign", "token", "key", "authkey", "auth",
+		"secret", "apikey", "api_key", "rsskey", "torrent_pass", "downhash", "access_token", "signature", "sig":
+		return true
+	}
+	for _, kw := range []string{"passkey", "authkey", "rsskey", "apikey", "secret", "token"} {
+		if strings.Contains(lk, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtractDetailPageDownloadURL 从站点种子详情页 HTML 中提取最匹配的下载链接（magnet 或 .torrent 下载地址）。
+func ExtractDetailPageDownloadURL(pageURL, htmlBody, expectedInfoHash string) string {
+	baseU, _ := url.Parse(strings.TrimSpace(pageURL))
+	expHash := strings.ToLower(strings.TrimSpace(expectedInfoHash))
+
+	type scoredCandidate struct {
+		url   string
+		score int
+	}
+	seen := make(map[string]struct{})
+	var cands []scoredCandidate
+	addCand := func(raw string, baseScore int) {
+		uStr := strings.TrimSpace(html.UnescapeString(strings.TrimSpace(raw)))
+		uStr = strings.TrimRight(uStr, `.,;'"`)
+		if uStr == "" {
+			return
+		}
+		low := strings.ToLower(uStr)
+		if strings.HasPrefix(low, "magnet:") {
+			if _, dup := seen[uStr]; dup {
+				return
+			}
+			seen[uStr] = struct{}{}
+			score := baseScore + 10
+			if detailURLHasAuthParam(uStr) {
+				score += 40
+			}
+			if expHash != "" && strings.Contains(low, expHash) {
+				score += 60
+			}
+			cands = append(cands, scoredCandidate{url: uStr, score: score})
+			return
+		}
+		if strings.HasPrefix(low, "javascript:") || strings.HasPrefix(low, "data:") || strings.HasPrefix(low, "mailto:") || strings.HasPrefix(low, "#") {
+			return
+		}
+		parsed, err := url.Parse(uStr)
+		if err != nil || parsed == nil {
+			return
+		}
+		if baseU != nil {
+			parsed = baseU.ResolveReference(parsed)
+		}
+		pScheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+		if pScheme != "http" && pScheme != "https" {
+			return
+		}
+		resolved := parsed.String()
+		lowResolved := strings.ToLower(resolved)
+		lowPath := strings.ToLower(parsed.Path)
+		looksLikeDownload := strings.Contains(lowPath, "download.php") ||
+			strings.Contains(lowPath, "/download/") ||
+			strings.HasSuffix(lowPath, "/download") ||
+			strings.Contains(lowPath, "/torrent/download") ||
+			strings.HasSuffix(lowPath, ".torrent") ||
+			strings.Contains(lowPath, "/torrent/gendltoken")
+		if !looksLikeDownload {
+			return
+		}
+		if _, dup := seen[resolved]; dup {
+			return
+		}
+		seen[resolved] = struct{}{}
+		score := baseScore
+		if detailURLHasAuthParam(resolved) {
+			score += 40
+		}
+		if strings.Contains(lowPath, "download.php") {
+			score += 15
+		}
+		if expHash != "" && strings.Contains(lowResolved, expHash) {
+			score += 30
+		}
+		cands = append(cands, scoredCandidate{url: resolved, score: score})
+	}
+
+	for _, m := range reDetailAttrLink.FindAllStringSubmatch(htmlBody, 256) {
+		val := m[1]
+		if val == "" {
+			val = m[2]
+		}
+		addCand(val, 20)
+	}
+	for _, m := range reDetailMagnetURI.FindAllString(htmlBody, 64) {
+		addCand(m, 15)
+	}
+	if len(cands) == 0 {
+		return ""
+	}
+	best := cands[0]
+	for _, c := range cands[1:] {
+		if c.score > best.score {
+			best = c
+		}
+	}
+	return best.url
 }

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"math/rand/v2"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -198,10 +199,11 @@ type CandidateDecisionRecord struct {
 	ContentVariant  string                   `json:"content_variant,omitempty"`
 	Title           string                   `json:"title"`
 	Description     string                   `json:"description,omitempty"`
-	SiteName        string                   `json:"site_name,omitempty"`
-	SiteDomain      string                   `json:"site_domain,omitempty"`
-	Enclosure       string                   `json:"enclosure,omitempty"`
-	PageURL         string                   `json:"page_url,omitempty"`
+	SiteName           string                   `json:"site_name,omitempty"`
+	SiteDomain         string                   `json:"site_domain,omitempty"`
+	Enclosure          string                   `json:"enclosure,omitempty"`
+	EnclosureSanitized bool                     `json:"enclosure_sanitized,omitempty"`
+	PageURL            string                   `json:"page_url,omitempty"`
 	InfoHash        string                   `json:"info_hash,omitempty"`
 	Size            int64                    `json:"size,omitempty"`
 	Seeders         int                      `json:"seeders,omitempty"`
@@ -235,6 +237,9 @@ type DecisionRoundSummary struct {
 
 	// transientFailedFingerprints 记录本轮因下载器离线/超时/5xx 等临时推送失败的 RSS 指纹，供 ProcessRSSBatch 跳过 seen 写入。
 	transientFailedFingerprints map[string]struct{} `json:"-"`
+	// deferredInFlightFingerprints 记录本轮因已有在途租约/同轮高优候选占坑而暂退的备选 RSS 指纹，
+	// 供 ProcessRSSBatch 跳过 6h seen 写入，确保在途主种失败后备选种可立刻兜底补推（R1-02）。
+	deferredInFlightFingerprints map[string]struct{} `json:"-"`
 }
 
 // SubscribeDecisionHistory 直接映射并持久化到存量 subscribe.decision_summary JSON 列（零改表，保留近 20 轮）。
@@ -508,6 +513,7 @@ type SubscribeChainDeps struct {
 	SubLock                *keylock.SubscribeLock
 	SubChecker             ExternalSubtitleChecker
 	DetailSubtitleFetcher  func(ctx context.Context, tor domain.TorrentInfo) (string, error)
+	DetailDownloadFetcher  func(ctx context.Context, tor domain.TorrentInfo) (string, error)
 	DefaultSiteIDs         func(ctx context.Context) []int64
 	CategoryRules          []SubscribeCategoryRule
 	CategoryRulesProvider  func(ctx context.Context) []SubscribeCategoryRule
@@ -538,6 +544,10 @@ type torrentPackInspectResult struct {
 
 type subscribeTorrentInspector interface {
 	InspectTVTorrent(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) (*torrentPackInspectResult, error)
+}
+
+type candidateDownloadURLResolver interface {
+	ResolveCandidateDownloadURL(ctx context.Context, tor domain.TorrentInfo) (string, error)
 }
 
 type evaluatedCand struct {
@@ -3896,6 +3906,7 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 	// 候选唯一维度统计口径：多版本循环下同一物理候选 pc.idx 仅按最高优先级归宿计数一次，
 	// 严格保证 selected + rejected_l1 + rejected_blacklist + covered_* + delta_insufficient + folded <= total_found。
 	bestOutcome := make([]string, len(preCands))
+	alreadyInDownloaderCandIdx := make(map[int]bool)
 	outcomeRank := func(o string) int {
 		switch o {
 		case "selected":
@@ -5099,30 +5110,17 @@ versionLoop:
 						continue
 					}
 					if errors.Is(derr, ErrTorrentAlreadyInDownloader) {
+						alreadyInDownloaderCandIdx[sel.candIdx] = true
 						if dispatchedHash != "" {
 							dlHash = strings.ToLower(strings.TrimSpace(dispatchedHash))
 							roundDispatchedHashes[dlHash] = true
 						}
 						if len(dispatchedEps) > 0 {
 							effectiveEpisodes = dispatchedEps
-						} else if !selIsDerivative && !dispatchBestVersion && effSub.Type == domain.MediaTypeTV && len(effectiveEpisodes) > 0 {
-							filtered := make([]int, 0, len(effectiveEpisodes))
-							for _, ep := range effectiveEpisodes {
-								if len(mergedMissing) > 0 {
-									if mergedMissing[ep] {
-										filtered = append(filtered, ep)
-									}
-									continue
-								}
-								if mergedCompleted[ep] {
-									continue
-								}
-								if effSub.StartEpisode > 1 && ep > 0 && ep < effSub.StartEpisode {
-									continue
-								}
-								filtered = append(filtered, ep)
-							}
-							effectiveEpisodes = filtered
+						} else {
+							effectiveEpisodes = filterEffectiveLeaseEpisodes(
+								effectiveEpisodes, selIsDerivative, dispatchBestVersion, effSub.Type, effSub.StartEpisode, mergedMissing, mergedCompleted,
+							)
 						}
 						dispatchedDest[destKey] = true
 						for _, ep := range effectiveEpisodes {
@@ -5179,10 +5177,14 @@ versionLoop:
 						"rejected_l1", fmt.Sprintf("推送下载器失败: %v", derr), sel.decision, 0,
 					)
 					errRec.ContentVariant = sel.variant
-					if round.transientFailedFingerprints == nil {
-						round.transientFailedFingerprints = make(map[string]struct{})
+					// 仅瞬态网络/下载器错误跳过 RSS seen 写入以便下轮重试；
+					// 401/403/404、无效种子、跨作品 hash 冲突等确认不可恢复的永久推送错误允许写入 seen 冷却，杜绝无限重推风暴。
+					if !isPermanentRSSDispatchError(derr) {
+						if round.transientFailedFingerprints == nil {
+							round.transientFailedFingerprints = make(map[string]struct{})
+						}
+						round.transientFailedFingerprints[indexer.RSSItemFingerprint(sel.item.Torrent)] = struct{}{}
 					}
-					round.transientFailedFingerprints[indexer.RSSItemFingerprint(sel.item.Torrent)] = struct{}{}
 					recordCandOutcome(sel.candIdx, errRec.Outcome)
 					round.Candidates = append(round.Candidates, errRec)
 					continue
@@ -5192,6 +5194,10 @@ versionLoop:
 				}
 				if len(dispatchedEps) > 0 {
 					effectiveEpisodes = dispatchedEps
+				} else {
+					effectiveEpisodes = filterEffectiveLeaseEpisodes(
+						effectiveEpisodes, selIsDerivative, dispatchBestVersion, effSub.Type, effSub.StartEpisode, mergedMissing, mergedCompleted,
+					)
 				}
 			}
 			dispatchedDest[destKey] = true
@@ -5449,7 +5455,7 @@ versionLoop:
 	}
 
 	// 按唯一候选最终归宿汇总本轮统计数字（杜绝多版本重复累加导致分项之和 > TotalFound）
-	for _, outcome := range bestOutcome {
+	for candIdx, outcome := range bestOutcome {
 		switch outcome {
 		case "selected":
 			round.SelectedCount++
@@ -5457,6 +5463,12 @@ versionLoop:
 			round.FoldedBySeasonPack++
 		case "rejected_inflight":
 			round.CoveredInFlight++
+			if !alreadyInDownloaderCandIdx[candIdx] && candIdx >= 0 && candIdx < len(preCands) {
+				if round.deferredInFlightFingerprints == nil {
+					round.deferredInFlightFingerprints = make(map[string]struct{})
+				}
+				round.deferredInFlightFingerprints[indexer.RSSItemFingerprint(preCands[candIdx].item.Torrent)] = struct{}{}
+			}
 		case "rejected_delta":
 			round.DeltaInsufficient++
 		case "rejected_existing":
@@ -5645,13 +5657,31 @@ func (c *SubscribeChain) ForceApproveCandidate(ctx context.Context, subID int64,
 		Size:        found.Size,
 		Seeders:     found.Seeders,
 	}
+	rawHit := false
 	if raw, ok := c.lookupRawCandidateURL(sub.ID, found.CandidateID); ok {
 		if raw.Enclosure != "" {
 			tor.Enclosure = raw.Enclosure
+			rawHit = true
 		}
 		if raw.PageURL != "" {
 			tor.PageURL = raw.PageURL
 		}
+	}
+	if !rawHit && needsForceApproveURLRecovery(found) {
+		resolvedURL, rerr := c.recoverForceApproveDownloadURL(ctx, found, tor)
+		if rerr != nil {
+			if c.deps.Logger != nil {
+				c.deps.Logger.WarnContext(ctx, "订阅强制放行缓存未命中且无法还原有效下载链接，已拒绝推送脱敏链接",
+					"sub_id", sub.ID,
+					"name", sub.Name,
+					"candidate_id", found.CandidateID,
+					"site", found.SiteName,
+					"reason", rerr.Error(),
+				)
+			}
+			return "", rerr
+		}
+		tor.Enclosure = resolvedURL
 	}
 	versionID := firstNonEmptyStr(found.VersionID, defaultVersionID(sub))
 	dispatchSub := sub
@@ -6710,10 +6740,14 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 		if round.SkipReason == "订阅处于暂停或待定态" || round.SkipReason == "订阅搜索期间已被删除或归档" {
 			return round.SelectedCount
 		}
-		// 仅将推送成功或确定性业务跳过的条目写入该订阅的 seen；临时下载器推送失败的条目绝不写入 seen
+		// 仅将推送成功、永久推送失败或确定性业务跳过的条目写入该订阅的 seen；
+		// 临时下载器推送失败以及因已有在途租约暂退的备选种（rejected_inflight）绝不写入 seen
 		settledFPs := make([]string, 0, len(w.matchingFPs))
 		for _, fp := range w.matchingFPs {
 			if _, transientFail := round.transientFailedFingerprints[fp]; transientFail {
+				continue
+			}
+			if _, deferredInFlight := round.deferredInFlightFingerprints[fp]; deferredInFlight {
 				continue
 			}
 			settledFPs = append(settledFPs, fp)
@@ -6916,6 +6950,10 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 		}
 
 		isMultiVersion := len(sub.VersionRules) > 0
+		var redirectedFromVersionID string
+		if isMultiVersion {
+			versionID, redirectedFromVersionID = resolveActiveIngestVersionID(sub, versionID, eps)
+		}
 		if sub.ExistingRelPaths == nil {
 			sub.ExistingRelPaths = make(map[int]string)
 		}
@@ -6923,6 +6961,11 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 		// 衍生变体（Pure/Plus/Special 等）入库只记录到 CompletedVariants 并释放对应变体租约，
 		// 绝不扣除正片 MissingEpisodes/LackEpisode，也不触发正片完结归档。
 		if eventVariant := c.resolveIngestEventVariant(sub, payload); eventVariant != "" {
+			if redirectedFromVersionID != "" {
+				for _, ep := range eps {
+					c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: redirectedFromVersionID, Variant: eventVariant})
+				}
+			}
 			c.applyVariantIngestLocked(sub, versionID, eventVariant, eps, isMultiVersion)
 			_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
 			if c.deps.Logger != nil {
@@ -6941,6 +6984,11 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 		}
 
 		if isMultiVersion {
+			if redirectedFromVersionID != "" {
+				for _, ep := range eps {
+					c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: redirectedFromVersionID})
+				}
+			}
 			c.applyMultiVersionIngestLocked(ctx, sub, versionID, seasonKey, eps, payload.MediaRelPath)
 		} else {
 			c.applySingleVersionIngestLocked(ctx, sub, versionID, seasonKey, eps, payload.MediaRelPath)
@@ -7350,6 +7398,9 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	if payload.SubscribeID <= 0 {
 		leaseFPs := c.collectLeaseFingerprints(payload.SubscribeID, payload.VersionID, normalizeVariantKey(payload.ContentVariant), dlHash, payload.Episodes)
 		fp := recordFailureFPs(leaseFPs)
+		if len(payload.Episodes) == 0 && dlHash != "" {
+			c.releaseLeasesByHash(dlHash)
+		}
 		if c.deps.Logger != nil {
 			if transientCancel {
 				c.deps.Logger.InfoContext(ctx, "整理因环境或中断故障中止（不拉黑坏种）",
@@ -7382,6 +7433,9 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	if err != nil || sub == nil {
 		leaseFPs := c.collectLeaseFingerprints(payload.SubscribeID, payload.VersionID, normalizeVariantKey(payload.ContentVariant), dlHash, payload.Episodes)
 		recordFailureFPs(leaseFPs)
+		if len(payload.Episodes) == 0 && dlHash != "" {
+			c.releaseLeasesByHash(dlHash)
+		}
 		return err
 	}
 	initSnap := cloneSubscribeUserSnapshot(sub)
@@ -7409,6 +7463,11 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	}
 	leaseFPs := c.collectLeaseFingerprints(payload.SubscribeID, versionID, eventVariant, dlHash, eps)
 	fp := recordFailureFPs(leaseFPs)
+	// 当整理失败事件未携带具体集号列表（如剧集整包损坏、目录空文件或电影任务级失败）时，
+	// 必须按 DownloadHash 兜底释放本订阅下绑定该失败任务的全部在途租约，杜绝 48h 假死锁。
+	if len(payload.Episodes) == 0 && dlHash != "" {
+		c.releaseLeasesForSubByHash(sub.ID, dlHash)
+	}
 	if eventVariant != "" {
 		if len(sub.VersionRules) > 0 {
 			if sub.VersionProgress != nil {
@@ -8439,13 +8498,65 @@ func (c *SubscribeChain) deleteLease(key EpisodeLeaseKey) {
 
 func (c *SubscribeChain) releaseLeasesByHash(hash string) []InFlightEpisodeLease {
 	norm := strings.ToLower(strings.TrimSpace(hash))
+	if norm == "" {
+		return nil
+	}
 	c.leaseMu.Lock()
 	defer c.leaseMu.Unlock()
 	var removed []InFlightEpisodeLease
 	for k, l := range c.leases {
-		if strings.EqualFold(l.DownloadHash, norm) {
+		if l != nil && strings.EqualFold(strings.TrimSpace(l.DownloadHash), norm) {
 			removed = append(removed, *l)
 			delete(c.leases, k)
+		}
+	}
+	return removed
+}
+
+func (c *SubscribeChain) releaseLeasesForSubByHash(subID int64, hash string) []InFlightEpisodeLease {
+	norm := strings.ToLower(strings.TrimSpace(hash))
+	if norm == "" {
+		return nil
+	}
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
+	var removed []InFlightEpisodeLease
+	for k, l := range c.leases {
+		if l == nil {
+			continue
+		}
+		if subID > 0 && k.SubscribeID != subID {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(l.DownloadHash), norm) {
+			removed = append(removed, *l)
+			delete(c.leases, k)
+		}
+	}
+	return removed
+}
+
+func (c *SubscribeChain) releaseLeasesByHashInScope(subID int64, versionID, variant, hash string) int {
+	norm := strings.ToLower(strings.TrimSpace(hash))
+	if norm == "" {
+		return 0
+	}
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
+	removed := 0
+	for k, l := range c.leases {
+		if l == nil {
+			continue
+		}
+		if subID > 0 && k.SubscribeID != subID {
+			continue
+		}
+		if k.VersionID != versionID || k.Variant != variant {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(l.DownloadHash), norm) {
+			delete(c.leases, k)
+			removed++
 		}
 	}
 	return removed
@@ -8520,6 +8631,9 @@ func (c *SubscribeChain) cancelSupersededLeases(
 				failedEps[ep] = true
 				continue
 			}
+			// 物理下载任务按 DownloadHash 整包撤回成功后，必须释放同一作用域下共享该 lowHash 的全部兄弟租约，
+			// 避免多集包其余未抢占集数遗留 48h 孤儿租约阻塞后续补抓。
+			c.releaseLeasesByHashInScope(sub.ID, versionID, variant, lowHash)
 			c.deleteLease(key)
 		}
 	}
@@ -11373,7 +11487,11 @@ func SanitizeDecisionRound(r *DecisionRoundSummary) *DecisionRoundSummary {
 			if cc.Description != "" {
 				cc.Description = strings.Join(strings.Fields(cc.Description), " ")
 			}
-			cc.Enclosure = SanitizeCandidateURL(c.Enclosure)
+			sanitizedEnc := SanitizeCandidateURL(c.Enclosure)
+			if sanitizedEnc != strings.TrimSpace(c.Enclosure) {
+				cc.EnclosureSanitized = true
+			}
+			cc.Enclosure = sanitizedEnc
 			cc.PageURL = SanitizeCandidateURL(c.PageURL)
 			if len(c.Episodes) > 0 {
 				cc.Episodes = append([]int(nil), c.Episodes...)
@@ -11437,6 +11555,225 @@ func (c *SubscribeChain) lookupRawCandidateURL(subID int64, candID string) (rawC
 	defer c.rawURLMu.Unlock()
 	v, ok := c.rawURLs[key]
 	return v, ok
+}
+
+// filterEffectiveLeaseEpisodes 在下载器未回填 DispatchedEpisodes 时过滤出真正应建立在途租约的目标集号，
+// 防止多集包/整季包为已入库旧集或低于起播集的集数建立 48h 孤儿租约（兼容 LOOP6-07 与正常成功推送分支）。
+func filterEffectiveLeaseEpisodes(
+	episodes []int,
+	isDerivative bool,
+	dispatchBestVersion bool,
+	mediaType domain.MediaType,
+	startEpisode int,
+	mergedMissing map[int]bool,
+	mergedCompleted map[int]bool,
+) []int {
+	if isDerivative || mediaType != domain.MediaTypeTV || len(episodes) == 0 {
+		return episodes
+	}
+	if !dispatchBestVersion {
+		filtered := make([]int, 0, len(episodes))
+		for _, ep := range episodes {
+			if len(mergedMissing) > 0 {
+				if mergedMissing[ep] && !mergedCompleted[ep] {
+					filtered = append(filtered, ep)
+				}
+				continue
+			}
+			if mergedCompleted[ep] {
+				continue
+			}
+			if startEpisode > 1 && ep > 0 && ep < startEpisode {
+				continue
+			}
+			filtered = append(filtered, ep)
+		}
+		return filtered
+	}
+	if startEpisode > 1 {
+		filtered := make([]int, 0, len(episodes))
+		for _, ep := range episodes {
+			if ep > 0 && ep < startEpisode && !mergedMissing[ep] {
+				continue
+			}
+			filtered = append(filtered, ep)
+		}
+		return filtered
+	}
+	return episodes
+}
+
+// resolveActiveIngestVersionID 在多版本订阅入库回消前校验 versionID 对应的子规则是否处于启用态；
+// 若在途任务对应的子规则已被禁用或移除，则回退归属到缺失对应集数的启用子版本桶（或默认启用桶），
+// 并返回原始禁用桶 ID 供调用方一并清理残留租约，防止入库写入禁用桶后聚合不可见引发重复下载。
+func resolveActiveIngestVersionID(sub *SubscribeRecord, versionID string, eps []int) (targetVersionID string, redirectedFrom string) {
+	if sub == nil || len(sub.VersionRules) == 0 {
+		return versionID, ""
+	}
+	if r := findVersionRuleByID(sub, versionID); r != nil && r.IsEnabled() {
+		return versionID, ""
+	}
+	enabled := enabledIndexedVersionRules(sub)
+	if len(enabled) == 0 {
+		return versionID, ""
+	}
+	fallbackVID := enabled[0].Rule.ResolvedID(enabled[0].Index)
+	if len(eps) > 0 && sub.VersionProgress != nil {
+		for _, ir := range enabled {
+			vid := ir.Rule.ResolvedID(ir.Index)
+			doneSet := intSliceToSet(sub.VersionProgress[vid].CompletedEpisodes)
+			missingAny := false
+			for _, ep := range eps {
+				if !doneSet[ep] {
+					missingAny = true
+					break
+				}
+			}
+			if missingAny {
+				fallbackVID = vid
+				break
+			}
+		}
+	}
+	if fallbackVID == versionID {
+		return versionID, ""
+	}
+	return fallbackVID, versionID
+}
+
+var rePermanentHTTPStatus = regexp.MustCompile(`(?i)(?:http|status)\s*[:：]?\s*(400|401|403|404|405|410|422|451)\b`)
+
+// isPermanentRSSDispatchError 判断 RSS 推送失败是否属于确认不可恢复的永久错误（如 401/403/404、无效种子、坏链、跨作品 hash 冲突）。
+// 对瞬态网络抖动、超时、连接拒绝、429/5xx 或未识别错误一律保守返回 false，确保绝不误锁可重试条目。
+func isPermanentRSSDispatchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(err.Error()))
+	for _, transientMarker := range []string{
+		"connection refused",
+		"connection reset",
+		"broken pipe",
+		"i/o timeout",
+		"timed out",
+		"timeout",
+		"offline",
+		"temporarily unavailable",
+		"too many requests",
+		"rate limit",
+		"http 408",
+		"http 429",
+		"http 500",
+		"http 502",
+		"http 503",
+		"http 504",
+		"502 bad gateway",
+		"503 service unavailable",
+		"504 gateway timeout",
+		"no such host",
+		"dial tcp",
+		"tls handshake",
+		"server misbehaving",
+		"eof",
+	} {
+		if strings.Contains(low, transientMarker) {
+			return false
+		}
+	}
+	if errors.Is(err, ErrTorrentCrossWorkHashConflict) ||
+		errors.Is(err, ErrPermanentDispatch) ||
+		errors.Is(err, indexer.ErrTorrentNotBencodeHTML) ||
+		errors.Is(err, indexer.ErrTorrentInvalidContent) ||
+		errors.Is(err, indexer.ErrMTorrentAuthFailed) ||
+		errors.Is(err, indexer.ErrTorrentRedirectBlocked) {
+		return true
+	}
+	if rePermanentHTTPStatus.MatchString(low) {
+		return true
+	}
+	for _, permMarker := range []string{
+		"已归属另一作品",
+		"种子下载链接为空",
+		"种子地址无效",
+		"种子文件校验失败",
+		"不是有效的 .torrent",
+		"换票链接无效",
+		"换票链接协议不受支持",
+		"换票链接缺少种子 id",
+		"invalid passkey",
+		"passkey expired",
+		"invalid torrent",
+		"corrupt torrent",
+		"bad torrent",
+		"bencode",
+		"invalid magnet",
+		"invalid url",
+		"unsupported protocol scheme",
+		"不支持的下载链接",
+	} {
+		if strings.Contains(low, permMarker) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSensitiveCandidateURLAuth(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	return SanitizeCandidateURL(trimmed) != trimmed
+}
+
+func needsForceApproveURLRecovery(found *CandidateDecisionRecord) bool {
+	return found != nil && found.EnclosureSanitized
+}
+
+func (c *SubscribeChain) recoverForceApproveDownloadURL(ctx context.Context, found *CandidateDecisionRecord, tor domain.TorrentInfo) (string, error) {
+	pageURL := strings.TrimSpace(tor.PageURL)
+	lowPage := strings.ToLower(pageURL)
+	if pageURL == "" || (!strings.HasPrefix(lowPage, "http://") && !strings.HasPrefix(lowPage, "https://")) {
+		return "", errors.New("该候选的原始下载链接缓存已失效（服务重启或超出缓存上限）且缺少详情页地址，已拒绝推送脱敏链接，请重新搜索获取最新链接后再放行")
+	}
+
+	var (
+		resolved string
+		rerr     error
+		tried    bool
+	)
+	if c.deps.DetailDownloadFetcher != nil {
+		tried = true
+		resolved, rerr = c.deps.DetailDownloadFetcher(ctx, tor)
+	} else if resolver, ok := c.deps.Dispatcher.(candidateDownloadURLResolver); ok && resolver != nil {
+		tried = true
+		resolved, rerr = resolver.ResolveCandidateDownloadURL(ctx, tor)
+	}
+	if !tried {
+		return "", errors.New("该候选的原始下载链接缓存已失效，当前未配置详情页安全重拉能力，已拒绝推送脱敏链接，请重新搜索获取最新链接后再放行")
+	}
+	if rerr != nil {
+		safeErr := reFallbackSensitiveCandidateParam.ReplaceAllString(SanitizeCandidateURL(strings.TrimSpace(rerr.Error())), "")
+		return "", fmt.Errorf("该候选的原始下载链接缓存已失效，重拉详情页还原下载链接失败（%s），已拒绝推送脱敏链接，请重新搜索获取最新链接后再放行", safeErr)
+	}
+
+	resolved = strings.TrimSpace(resolved)
+	lowResolved := strings.ToLower(resolved)
+	validScheme := strings.HasPrefix(lowResolved, "magnet:") || strings.HasPrefix(lowResolved, "http://") || strings.HasPrefix(lowResolved, "https://")
+	if resolved == "" || !validScheme {
+		return "", errors.New("该候选的原始下载链接缓存已失效，重拉详情页未获取到有效下载链接，已拒绝推送脱敏链接，请重新搜索获取最新链接后再放行")
+	}
+	if found != nil && found.EnclosureSanitized && !hasSensitiveCandidateURLAuth(resolved) {
+		return "", errors.New("该候选的原始下载链接缓存已失效，重拉详情页仍未获取到带有效鉴权参数的下载链接，已拒绝推送脱敏链接，请重新搜索获取最新链接后再放行")
+	}
+	return resolved, nil
 }
 
 func (c *SubscribeChain) hasActiveDerivativeLease(subID int64, now time.Time) bool {
