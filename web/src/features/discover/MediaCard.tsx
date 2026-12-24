@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Check, ChevronLeft, ChevronRight, Film, Heart, Search, Star, Tv } from 'lucide-react'
-import { Skeleton, cn } from '@/design-system'
+import { ShimmerSkeleton, cn } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { formatGenreName } from '@/lib/displayLabels'
 import { isInternalCategorySlug, resolveMediaImageUrl } from '@/lib/mediaImage'
@@ -858,7 +858,9 @@ export function MediaCard({
 
 /**
  * 与 `MediaCard` 保持像素级等高的骨架屏占位：
- * `showTitleBelow=true` 时同步预留外部下方 2 行片名槽位（mt-2 + h-[36px]），避免加载完成后发生 CLS 布局抖动。
+ * - 外层使用独立 `aspect-[2/3]` 容器 + 绝对定位铺满的 `ShimmerSkeleton`（显式覆盖 `.ui-shm` 默认 `height: 12px`），
+ *   保证真实浏览器中海报骨架严格按 2:3 展开；
+ * - `showTitleBelow=true` 时同步预留外部下方 2 行片名槽位（mt-2 + h-[36px]），避免加载完成后发生 CLS 布局抖动。
  */
 export function MediaCardSkeleton({
   showTitleBelow = false,
@@ -869,15 +871,26 @@ export function MediaCardSkeleton({
 }) {
   return (
     <div className={cn('w-full', className)} data-media-card-skeleton="">
-      <Skeleton className="aspect-[2/3] w-full rounded-[12px]" />
+      <div
+        className="relative aspect-[2/3] w-full overflow-hidden rounded-[12px]"
+        data-media-card-skeleton-poster=""
+      >
+        <ShimmerSkeleton
+          width="100%"
+          height="100%"
+          radius={12}
+          style={{ position: 'absolute', inset: 0 }}
+          className="h-full w-full rounded-[12px]"
+        />
+      </div>
       {showTitleBelow && (
         <div
           className="mt-2 h-[36px] px-0.5 pt-0.5 flex flex-col justify-start gap-1"
           data-media-card-skeleton-title=""
           aria-hidden="true"
         >
-          <Skeleton className="h-[14px] w-4/5 rounded-[4px]" />
-          <Skeleton className="h-[14px] w-3/5 rounded-[4px]" />
+          <ShimmerSkeleton height={14} radius={4} className="h-[14px] w-4/5 rounded-[4px]" />
+          <ShimmerSkeleton height={14} radius={4} className="h-[14px] w-3/5 rounded-[4px]" />
         </div>
       )}
     </div>
@@ -968,7 +981,7 @@ export function MediaRail({
           {loading
             ? Array.from({ length: 8 }).map((_, idx) => (
                 <div key={idx} className="w-[144px] sm:w-[158px] lg:w-[164px] shrink-0 snap-start">
-                  <Skeleton className="aspect-[2/3] w-full rounded-[12px]" />
+                  <MediaCardSkeleton />
                 </div>
               ))
             : items.map((item, idx) => (

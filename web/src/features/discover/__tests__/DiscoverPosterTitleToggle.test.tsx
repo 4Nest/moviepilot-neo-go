@@ -269,13 +269,34 @@ describe('MediaCard 与 MediaCardSkeleton「显示片名」及已入库检测零
     expect(await screen.findByTestId('detail-page')).toBeInTheDocument()
   })
 
-  it('MediaCardSkeleton 根据 showTitleBelow 同步预留或不预留外部片名骨架占位', () => {
+  it('MediaCardSkeleton 根据 showTitleBelow 同步预留外部片名占位，且海报与标题骨架显式覆盖 .ui-shm 默认 12px 高度', () => {
     const { container, rerender } = render(<MediaCardSkeleton showTitleBelow={false} />)
     expect(container.querySelector('[data-media-card-skeleton]')).not.toBeNull()
     expect(container.querySelector('[data-media-card-skeleton-title]')).toBeNull()
 
+    // 海报外框由独立 aspect-[2/3] 容器承托（不带 .ui-shm），内部 shimmer 显式铺满 100% 避免落回 .ui-shm 默认 12px 高度
+    const posterWrap = container.querySelector('[data-media-card-skeleton-poster]') as HTMLElement | null
+    expect(posterWrap).not.toBeNull()
+    expect(posterWrap!.className).toContain('aspect-[2/3]')
+    expect(posterWrap!.className).toContain('w-full')
+    expect(posterWrap!.className).not.toContain('ui-shm')
+
+    const posterShimmer = posterWrap!.querySelector('.ui-shm') as HTMLElement | null
+    expect(posterShimmer).not.toBeNull()
+    expect(posterShimmer!.style.height).toBe('100%')
+    expect(posterShimmer!.style.position).toBe('absolute')
+
     rerender(<MediaCardSkeleton showTitleBelow />)
-    expect(container.querySelector('[data-media-card-skeleton-title]')).not.toBeNull()
+    const titleWrap = container.querySelector('[data-media-card-skeleton-title]') as HTMLElement | null
+    expect(titleWrap).not.toBeNull()
+    expect(titleWrap!.className).toContain('mt-2')
+    expect(titleWrap!.className).toContain('h-[36px]')
+
+    const titleShimmers = Array.from(titleWrap!.querySelectorAll('.ui-shm')) as HTMLElement[]
+    expect(titleShimmers).toHaveLength(2)
+    for (const bar of titleShimmers) {
+      expect(bar.style.height).toBe('14px')
+    }
   })
 
   it('两种模式下右上角「已入库」实绿勾均正常渲染，实时切换模式不卸载节点、保留检测状态且后续进入视口仍触发 mediaserver/exists', async () => {
