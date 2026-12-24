@@ -15,6 +15,7 @@ import {
   ToggleGroup,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { getResponseTotalCount } from '@/lib/api/responseMeta'
 import { formatDepartmentLabel } from '@/lib/displayLabels'
 import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import type { PersonItem, SubscribeItem } from '@/lib/api/types'
@@ -182,18 +183,8 @@ export default function MediaBrowsePage() {
         })
       }
       type BrowsePayload = Array<BrowseMediaItem | PersonItem> | { data?: Array<BrowseMediaItem | PersonItem> }
-      let rawPayload: BrowsePayload
-      let totalCount: number | undefined
-      if (typeof api.getWithHeaders === 'function') {
-        const resp = await api.getWithHeaders<BrowsePayload>(apiPath, params)
-        rawPayload = resp.data
-        const rawHeader = resp.headers.get('X-Total-Count') ?? resp.headers.get('x-total-count')
-        if (rawHeader && /^\d+$/.test(rawHeader.trim())) {
-          totalCount = Number.parseInt(rawHeader.trim(), 10)
-        }
-      } else {
-        rawPayload = await api.get<BrowsePayload>(apiPath, params)
-      }
+      const rawPayload = await api.get<BrowsePayload>(apiPath, params)
+      const totalCount = getResponseTotalCount(rawPayload)
       const items = Array.isArray(rawPayload)
         ? rawPayload.filter(Boolean)
         : Array.isArray(rawPayload?.data)

@@ -1,5 +1,8 @@
 import { useAuthStore } from '@/stores/authStore'
 import { toast } from '@/design-system'
+import { attachResponseTotalCount, getResponseTotalCount, parseTotalCountHeader } from './responseMeta'
+
+export { attachResponseTotalCount, getResponseTotalCount }
 
 const API_BASE = '/api/v1'
 
@@ -79,15 +82,7 @@ function extractErrorMessage(payload: unknown, fallback: string): string {
   return fallback
 }
 
-export interface ApiResponseWithHeaders<T = any> {
-  data: T
-  headers: Headers
-}
-
-async function executeApiRequest<T = any>(
-  path: string,
-  options: RequestOptions = {},
-): Promise<ApiResponseWithHeaders<T>> {
+export async function apiRequest<T = any>(path: string, options: RequestOptions = {}): Promise<T> {
   const { params, body, formUrlEncoded, skipAuthRedirect, skipForbiddenToast, rawResponse, headers: inputHeaders, ...init } = options
   const url = buildApiUrl(path, params)
   const token = useAuthStore.getState().token
@@ -119,7 +114,7 @@ async function executeApiRequest<T = any>(
     if (!res.ok) {
       throw new ApiError(`请求失败 (${res.status})`, res.status)
     }
-    return { data: res as unknown as T, headers: res.headers }
+    return res as unknown as T
   }
 
   const contentType = res.headers.get('content-type') || ''
@@ -161,29 +156,19 @@ async function executeApiRequest<T = any>(
     throw new ApiError(extractErrorMessage(payload, `请求失败 (${res.status})`), res.status, payload)
   }
 
-  return { data: payload as T, headers: res.headers }
-}
+  if (payload && typeof payload === 'object') {
+    const total = parseTotalCountHeader(res.headers)
+    if (total !== undefined) {
+      attachResponseTotalCount(payload, total)
+    }
+  }
 
-export async function apiRequest<T = any>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { data } = await executeApiRequest<T>(path, options)
-  return data
-}
-
-export async function apiRequestWithHeaders<T = any>(
-  path: string,
-  options: RequestOptions = {},
-): Promise<ApiResponseWithHeaders<T>> {
-  return executeApiRequest<T>(path, options)
+  return payload as T
 }
 
 export const api = {
   get: <T = any>(path: string, params?: RequestOptions['params'], opts?: Omit<RequestOptions, 'params' | 'method'>) =>
     apiRequest<T>(path, { ...opts, method: 'GET', params }),
-  getWithHeaders: <T = any>(
-    path: string,
-    params?: RequestOptions['params'],
-    opts?: Omit<RequestOptions, 'params' | 'method'>,
-  ) => apiRequestWithHeaders<T>(path, { ...opts, method: 'GET', params }),
   post: <T = any>(path: string, body?: unknown, opts?: Omit<RequestOptions, 'body' | 'method'>) =>
     apiRequest<T>(path, { ...opts, method: 'POST', body }),
   put: <T = any>(path: string, body?: unknown, opts?: Omit<RequestOptions, 'body' | 'method'>) =>

@@ -37,6 +37,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { HEADER_TAB_SLOT_ID } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { attachResponseTotalCount } from '@/lib/api/responseMeta'
 import DiscoverPage, {
   getDiscoverExpectedPageSize,
   parseTotalCountHeader,
@@ -58,7 +59,6 @@ vi.mock('@/lib/api/client', () => ({
   },
   api: {
     get: vi.fn(async () => []),
-    getWithHeaders: vi.fn(),
     post: vi.fn(async () => ({ success: true })),
     postForm: vi.fn(async () => ({})),
     delete: vi.fn(async () => ({ success: true })),
@@ -66,7 +66,6 @@ vi.mock('@/lib/api/client', () => ({
 }))
 
 const mockedGet = vi.mocked(api.get)
-const mockedGetWithHeaders = vi.mocked(api.getWithHeaders)
 
 function createTestQueryClient() {
   return new QueryClient({
@@ -101,7 +100,6 @@ describe('Bangumi 每日放送星期筛选与分页末页判定 (Issue #310)', (
     window.sessionStorage.clear()
     clearDiscoverSession()
     mockedGet.mockReset()
-    mockedGetWithHeaders.mockReset()
     mockedGet.mockResolvedValue([])
 
     headerSlot = document.createElement('div')
@@ -193,13 +191,11 @@ describe('Bangumi 每日放送星期筛选与分页末页判定 (Issue #310)', (
     ]
 
     const calls: Array<{ path: string; params?: Record<string, unknown> }> = []
-    mockedGetWithHeaders.mockImplementation(async (path: string, params?: Record<string, unknown>) => {
+    mockedGet.mockImplementation(async (path: string, params?: Record<string, unknown>) => {
+      if (path === 'subscribe/') return []
       calls.push({ path, params })
       // 模拟即使接口返回全量 7 天条目，客户端 visibleItems 也能通过 extra.weekday_id/weekday_cn 精准过滤
-      return {
-        data: allWeekItems,
-        headers: new Headers({ 'X-Total-Count': String(allWeekItems.length) }),
-      }
+      return attachResponseTotalCount([...allWeekItems], allWeekItems.length)
     })
 
     render(
@@ -235,22 +231,17 @@ describe('Bangumi 每日放送星期筛选与分页末页判定 (Issue #310)', (
 
   it('Bangumi 索引分页结合 X-Total-Count 在第 2 页（15/35）精准止步，且未上榜条目不显示 #0', async () => {
     const requestedPages: number[] = []
-    mockedGetWithHeaders.mockImplementation(async (path: string, params?: Record<string, unknown>) => {
+    mockedGet.mockImplementation(async (path: string, params?: Record<string, unknown>) => {
+      if (path === 'subscribe/') return []
       if (path === 'discover/bangumi') {
         const page = Number(params?.page ?? 1)
         requestedPages.push(page)
         if (page === 1) {
-          return {
-            data: buildBangumiItems(1, 20),
-            headers: new Headers({ 'X-Total-Count': '35' }),
-          }
+          return attachResponseTotalCount(buildBangumiItems(1, 20), 35)
         }
-        return {
-          data: buildBangumiItems(21, 15),
-          headers: new Headers({ 'X-Total-Count': '35' }),
-        }
+        return attachResponseTotalCount(buildBangumiItems(21, 15), 35)
       }
-      return { data: [], headers: new Headers() }
+      return []
     })
 
     render(

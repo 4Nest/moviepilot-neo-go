@@ -356,7 +356,6 @@ export function isPluginMutatingMethod(method?: string): boolean {
 export function createScopedPluginSdkApi(baseApi: typeof api, onMutated?: () => void): typeof api {
   return {
     get: (...args) => baseApi.get(...args),
-    getWithHeaders: (...args) => baseApi.getWithHeaders(...args),
     post: async (...args) => {
       const res = await baseApi.post(...args)
       onMutated?.()

@@ -45,6 +45,7 @@ import {
 
 type RegionCode = NonNullable<ComponentProps<typeof RegionDach>['region']>
 import { api } from '@/lib/api/client'
+import { getResponseTotalCount, parseTotalCountHeader } from '@/lib/api/responseMeta'
 import type { SubscribeItem } from '@/lib/api/types'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
 import { useOpenEditAfterAddSubscribe, useQuickMovieSubscribe } from '@/features/subscribe/subscribePreferences'
@@ -312,13 +313,7 @@ export function resolveCalendarItemWeekday(item: ExtendedMediaItem): number {
   return parseWeekdayNumber(extra.weekday_cn)
 }
 
-export function parseTotalCountHeader(headers?: Pick<Headers, 'get'> | null): number | undefined {
-  if (!headers) return undefined
-  const raw = headers.get('X-Total-Count') ?? headers.get('x-total-count')
-  if (!raw || !/^\d+$/.test(raw.trim())) return undefined
-  const parsed = Number.parseInt(raw.trim(), 10)
-  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined
-}
+export { parseTotalCountHeader }
 
 export function getDiscoverExpectedPageSize(
   source: DiscoverSourceKey,
@@ -1646,22 +1641,11 @@ export default function DiscoverPage() {
       }
 
       const pageSize = getDiscoverExpectedPageSize(source, bangumiMode)
-      let rawPayload: ExtendedMediaItem[] | { data?: ExtendedMediaItem[] }
-      let totalCount: number | undefined
-
-      if (typeof api.getWithHeaders === 'function') {
-        const resp = await api.getWithHeaders<ExtendedMediaItem[] | { data?: ExtendedMediaItem[] }>(
-          endpointInfo.endpoint,
-          params,
-        )
-        rawPayload = resp.data
-        totalCount = parseTotalCountHeader(resp.headers)
-      } else {
-        rawPayload = await api.get<ExtendedMediaItem[] | { data?: ExtendedMediaItem[] }>(
-          endpointInfo.endpoint,
-          params,
-        )
-      }
+      const rawPayload = await api.get<ExtendedMediaItem[] | { data?: ExtendedMediaItem[] }>(
+        endpointInfo.endpoint,
+        params,
+      )
+      const totalCount = getResponseTotalCount(rawPayload)
       const items = Array.isArray(rawPayload) ? rawPayload : rawPayload?.data || []
       return { items, total: totalCount, pageSize }
     },
