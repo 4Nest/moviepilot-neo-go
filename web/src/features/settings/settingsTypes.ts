@@ -374,6 +374,7 @@ export const SUPPORTED_STORAGE_TYPES = new Set<string>(['local', 'u115', 'u139']
 
 export const CLOUD_STORAGE_TYPES = SUPPORTED_CLOUD_STORAGE_TYPES
 export const LOCAL_STORAGE_TYPES = SUPPORTED_LOCAL_STORAGE_TYPES
+export const DIRECTORY_MONITOR_SUPPORTED_STORAGES = new Set<string>(['local', 'u115'])
 
 /** 将受支持的存储类型及其别名归一化为标准标识（local / u115 / u139），未知类型返回原小写值。 */
 export function normalizeSupportedStorageType(type?: string | null): string {
@@ -392,6 +393,18 @@ export function isSupportedStorageType(type?: string | null): boolean {
 /** 判断存储类型是否属于受支持的网盘/云存储（u115 / u139，统一在「云盘与 STRM」页配置）。 */
 export function isCloudStorageType(type?: string | null): boolean {
   return CLOUD_STORAGE_TYPES.has(normalizeSupportedStorageType(type))
+}
+
+/** 判断指定源存储是否支持目录监控（仅本地存储 local 与 115 网盘 u115 支持）。 */
+export function supportsDirectoryMonitor(storage?: string | null): boolean {
+  const norm = normalizeSupportedStorageType(storage || 'local') || 'local'
+  return DIRECTORY_MONITOR_SUPPORTED_STORAGES.has(norm)
+}
+
+/** 判断自动整理触发方式是否启用了目录监控（monitor / all）。 */
+export function isDirectoryMonitorTrigger(monitorType?: string | null): boolean {
+  const norm = String(monitorType || '').trim().toLowerCase()
+  return norm === 'monitor' || norm === 'all'
 }
 
 export const NOTIFICATION_TYPE_META: Record<string, { label: string; short: string; toneClass: string }> = {
@@ -414,6 +427,7 @@ export const MONITOR_TYPE_LABELS: Record<string, string> = {
   '': '不整理',
   downloader: '下载器监控',
   monitor: '目录监控',
+  all: '全部监控',
   manual: '手动整理',
 }
 

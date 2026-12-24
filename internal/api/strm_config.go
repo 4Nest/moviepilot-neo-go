@@ -477,7 +477,7 @@ func extractCloudMappingsFromDirectories(ctx context.Context, database *db.DB, g
 		if dirName == "" {
 			dirName = cloudDir
 		}
-		explicitStrmDir := firstNonEmptyMapStr(m, "strm_dir", "strm_path")
+		explicitStrmDir := firstNonEmptyMapStr(m, "strm_output_dir", "strm_dir", "strm_path")
 		if explicitStrmDir == "" {
 			explicitStrmDir = DeriveMirrorStrmDir(globalStrmRoot, "/media", cloudDir)
 		}
