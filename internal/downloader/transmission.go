@@ -750,3 +750,17 @@ func (t *TransmissionClient) Reannounce(ctx context.Context, hashes []string) er
 	}
 	return t.callRPC(ctx, "torrent-reannounce", map[string]any{"ids": clean}, nil)
 }
+
+// RecheckTorrents 触发 Transmission 对指定种子执行本地数据校验（torrent-verify）。
+func (t *TransmissionClient) RecheckTorrents(ctx context.Context, hashes []string) error {
+	clean := normalizeHashes(hashes)
+	if len(clean) == 0 {
+		return nil
+	}
+	return t.callRPC(ctx, "torrent-verify", map[string]any{"ids": clean}, nil)
+}
+
+// ExportTorrent Transmission JSON-RPC 协议不提供远端下载原始 .torrent 字节的接口，显式返回不支持错误。
+func (t *TransmissionClient) ExportTorrent(_ context.Context, _ string) ([]byte, error) {
+	return nil, fmt.Errorf("%w: Transmission JSON-RPC 不支持远端导出原始 .torrent 文件", ErrTorrentExportUnsupported)
+}

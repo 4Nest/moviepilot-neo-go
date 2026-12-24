@@ -277,6 +277,42 @@ func (c *HostClient) DeleteTorrent(ctx context.Context, req DeleteTorrentRequest
 	return out.Deleted, out.Message, nil
 }
 
+// ControlTorrents 请求宿主对指定下载器的种子批量执行 start/stop/recheck/reannounce 操作（需 downloader:write）。
+func (c *HostClient) ControlTorrents(ctx context.Context, req ControlTorrentsRequest) (*ControlTorrentsResponse, error) {
+	var out ControlTorrentsResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/downloaders/control", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SetTorrentTags 请求宿主批量更新指定种子的标签与/或分类（需 downloader:write）。
+func (c *HostClient) SetTorrentTags(ctx context.Context, req SetTorrentTagsRequest) (*SetTorrentTagsResponse, error) {
+	var out SetTorrentTagsResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/downloaders/tags", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// AddTorrent 请求宿主向指定下载器添加种子（torrent_base64 / magnet / url 三选一，需 downloader:write）。
+func (c *HostClient) AddTorrent(ctx context.Context, req AddTorrentRequest) (*AddTorrentResponse, error) {
+	var out AddTorrentResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/downloaders/add", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TransferTorrent 请求宿主在进程内部将源下载器种子安全转种至目标下载器（原始 .torrent 绝不出宿主，需 downloader:write）。
+func (c *HostClient) TransferTorrent(ctx context.Context, req TransferTorrentRequest) (*TransferTorrentResponse, error) {
+	var out TransferTorrentResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/downloaders/transfer", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ---------------- 整理与上云安全锁 / 游标历史 ----------------
 
 // ListTransferSafetyItems 通过宿主一致快照分页接口完整拉取已整理且已上云安全记录列表。

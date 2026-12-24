@@ -83,6 +83,9 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 		deps.SubscribeRepo,
 		deps.Notifier,
 	)
+	if dlAdapter, ok := caps.Downloader.(*pluginDownloaderAdapter); ok && dlAdapter != nil {
+		dlAdapter.setConfig(deps.Config)
+	}
 	caps.SystemConfig = deps.DB
 	caps.EventBus = deps.Bus
 	caps.Directories = &pluginDirectoryAdapter{

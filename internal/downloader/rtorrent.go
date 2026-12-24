@@ -1203,6 +1203,21 @@ func (r *RTorrentClient) Reannounce(ctx context.Context, hashes []string) error 
 	return nil
 }
 
+// RecheckTorrents 调用 d.check_hash 触发 rTorrent 对指定种子重新校验。
+func (r *RTorrentClient) RecheckTorrents(ctx context.Context, hashes []string) error {
+	for _, h := range normalizeHashes(hashes) {
+		if _, err := r.callXMLRPC(ctx, "d.check_hash", toRTorrentRPCHash(h)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ExportTorrent rTorrent XML-RPC 不提供远端导出原始 .torrent 字节的接口，显式返回不支持错误。
+func (r *RTorrentClient) ExportTorrent(_ context.Context, _ string) ([]byte, error) {
+	return nil, fmt.Errorf("%w: rTorrent XML-RPC 不支持远端导出原始 .torrent 文件", ErrTorrentExportUnsupported)
+}
+
 func xmlrpcToString(v any) string {
 	switch x := v.(type) {
 	case nil:

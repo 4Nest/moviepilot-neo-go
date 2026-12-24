@@ -63,6 +63,7 @@ const (
 	HostFeatureCrossPluginRPC       = "plugin.call.v1"
 	HostFeatureUIESMCSS             = "ui.esm_css.v1"
 	HostFeatureAnnualStats          = "stats.annual.v1"
+	HostFeatureDownloaderControl    = "downloader.control.v1"
 )
 
 // InitRequest 由宿主在握手后下发给插件，包含当前持久化配置与运行环境上下文。
@@ -286,6 +287,107 @@ type DeleteTorrentRequest struct {
 type DeleteTorrentResponse struct {
 	Deleted bool   `json:"deleted"`
 	Message string `json:"message,omitempty"`
+}
+
+// 下载器控制动作与标签更新模式标准枚举。
+const (
+	DownloaderActionStart      = "start"
+	DownloaderActionStop       = "stop"
+	DownloaderActionRecheck    = "recheck"
+	DownloaderActionReannounce = "reannounce"
+
+	TorrentTagModeSet    = "set"
+	TorrentTagModeAppend = "append"
+	TorrentTagModeRemove = "remove"
+)
+
+// ControlTorrentsRequest 请求宿主对指定下载器的一批种子执行启停/重检/汇报操作。
+type ControlTorrentsRequest struct {
+	Downloader string   `json:"downloader"`
+	Hashes     []string `json:"hashes"`
+	Action     string   `json:"action"` // start | stop | recheck | reannounce
+}
+
+// ControlTorrentsResponse 是种子控制操作的响应摘要。
+type ControlTorrentsResponse struct {
+	Success    bool   `json:"success"`
+	Downloader string `json:"downloader,omitempty"`
+	Action     string `json:"action,omitempty"`
+	Affected   int    `json:"affected"`
+	Message    string `json:"message,omitempty"`
+}
+
+// SetTorrentTagsRequest 请求宿主批量更新指定种子的标签或分类。
+// Category 为指针语义：nil 表示不修改分类，非 nil（含空串）表示修改或清空分类。
+type SetTorrentTagsRequest struct {
+	Downloader string   `json:"downloader"`
+	Hashes     []string `json:"hashes"`
+	Tags       []string `json:"tags,omitempty"`
+	Mode       string   `json:"mode,omitempty"` // set | append | remove
+	Category   *string  `json:"category,omitempty"`
+}
+
+// SetTorrentTagsResponse 是更新种子标签/分类的响应摘要。
+type SetTorrentTagsResponse struct {
+	Success    bool   `json:"success"`
+	Downloader string `json:"downloader,omitempty"`
+	Affected   int    `json:"affected"`
+	Message    string `json:"message,omitempty"`
+}
+
+// AddTorrentRequest 请求宿主向指定下载器添加种子（torrent_base64 / magnet / url 三选一）。
+type AddTorrentRequest struct {
+	Downloader    string   `json:"downloader"`
+	TorrentBase64 string   `json:"torrent_base64,omitempty"`
+	Magnet        string   `json:"magnet,omitempty"`
+	URL           string   `json:"url,omitempty"`
+	FileName      string   `json:"file_name,omitempty"`
+	SavePath      string   `json:"save_path,omitempty"`
+	Paused        bool     `json:"paused,omitempty"`
+	SkipChecking  bool     `json:"skip_checking,omitempty"`
+	Tags          []string `json:"tags,omitempty"`
+	Category      string   `json:"category,omitempty"`
+	AutoTMM       *bool    `json:"auto_tmm,omitempty"`
+}
+
+// AddTorrentResponse 是添加种子后的响应摘要。
+type AddTorrentResponse struct {
+	Success       bool   `json:"success"`
+	Downloader    string `json:"downloader,omitempty"`
+	Hash          string `json:"hash,omitempty"`
+	Name          string `json:"name,omitempty"`
+	AlreadyExists bool   `json:"already_exists,omitempty"`
+	Unconfirmed   bool   `json:"unconfirmed,omitempty"`
+	Message       string `json:"message,omitempty"`
+}
+
+// TransferTorrentRequest 请求宿主在进程内部将源下载器的种子安全转种至目标下载器（原始 .torrent 绝不离开宿主进程）。
+type TransferTorrentRequest struct {
+	SourceDownloader string   `json:"source_downloader"`
+	TargetDownloader string   `json:"target_downloader"`
+	Hash             string   `json:"hash"`
+	SavePath         string   `json:"save_path,omitempty"`
+	Paused           bool     `json:"paused,omitempty"`
+	SkipChecking     bool     `json:"skip_checking,omitempty"`
+	Tags             []string `json:"tags,omitempty"`
+	Category         string   `json:"category,omitempty"`
+	AutoTMM          *bool    `json:"auto_tmm,omitempty"`
+	Recheck          bool     `json:"recheck,omitempty"`
+	StopSource       bool     `json:"stop_source,omitempty"`
+}
+
+// TransferTorrentResponse 是宿主内部跨下载器转种的结果摘要（不含原始 .torrent 字节或 tracker 凭据）。
+type TransferTorrentResponse struct {
+	Success          bool   `json:"success"`
+	SourceDownloader string `json:"source_downloader,omitempty"`
+	TargetDownloader string `json:"target_downloader,omitempty"`
+	SourceHash       string `json:"source_hash,omitempty"`
+	Hash             string `json:"hash,omitempty"`
+	Name             string `json:"name,omitempty"`
+	AlreadyExists    bool   `json:"already_exists,omitempty"`
+	SourceStopped    bool   `json:"source_stopped,omitempty"`
+	Rechecked        bool   `json:"rechecked,omitempty"`
+	Message          string `json:"message,omitempty"`
 }
 
 // TransferSafetyItem 表示宿主单次 SQL（transferhistory LEFT JOIN strm_record）返回的已整理安全记录。
