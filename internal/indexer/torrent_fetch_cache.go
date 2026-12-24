@@ -181,6 +181,8 @@ func fetchTorrentWithGuard(
 		return res, nil
 	}
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// 仅对 HTTP 429 限流写入底层负缓存并联动哨兵冷却；
+		// 非 429 错误（如拦截页/瞬态 5xx）不长期锁死底层，避免用户刷新 Cookie 后手动/MCP 重试被旧负缓存拦截。
 		if isRL, ra := IsRateLimitError(err); isRL {
 			negTTL := torrentFetchNegRateLimitTTL
 			if sent != nil && dom != "" {
@@ -197,25 +199,6 @@ func fetchTorrentWithGuard(
 				expiresAt: now.Add(negTTL),
 			}
 			torrentFetchCacheMu.Unlock()
-		} else if errors.Is(err, ErrTorrentInvalidContent) || errors.Is(err, ErrTorrentNotBencodeHTML) {
-			torrentFetchCacheMu.Lock()
-			pruneTorrentFetchCacheLocked(now)
-			torrentFetchCache[cacheKey] = torrentFetchCacheEntry{
-				err:       err,
-				expiresAt: now.Add(torrentFetchNegInvalidTTL),
-			}
-			torrentFetchCacheMu.Unlock()
-		} else {
-			var httpErr *HTTPStatusError
-			if errors.As(err, &httpErr) && httpErr.StatusCode >= 500 {
-				torrentFetchCacheMu.Lock()
-				pruneTorrentFetchCacheLocked(now)
-				torrentFetchCache[cacheKey] = torrentFetchCacheEntry{
-					err:       err,
-					expiresAt: now.Add(torrentFetchNegOtherTTL),
-				}
-				torrentFetchCacheMu.Unlock()
-			}
 		}
 	}
 	return res, err
