@@ -79,6 +79,7 @@ import { useUIStore } from '@/stores/uiStore'
 import { SiteAuthRequiredNotice } from '@/features/sites/SiteAuthRequiredNotice'
 import { isSiteAuthRequiredSignal, useSiteAuthStatus } from '@/features/sites/useSiteAuthStatus'
 import { SubscribeCard } from './SubscribeCard'
+import { MobileSubscribeGrid } from './MobileSubscribeGrid'
 import { SubscribeDecisionDialog } from './SubscribeDecisionDialog'
 import { SubscribeFilesDialog } from './SubscribeFilesDialog'
 import { SubscribeFormDialog } from './SubscribeFormDialog'
@@ -708,11 +709,11 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     }
   }
 
-  const openEditWithVersion = (sub: SubscribeItem, versionId?: string, addVersion = false) => {
+  const openEditWithVersion = useCallback((sub: SubscribeItem, versionId?: string, addVersion = false) => {
     setEditAddVersion(addVersion)
     setEditHighlightVersionId(versionId || null)
     setEditingSub(sub)
-  }
+  }, [])
 
   const filteredSubs = useMemo(() => {
     const base = filterAndSortSubscribes(allSubs, {
@@ -732,12 +733,25 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     })
   }, [allSubs, mediaTypeFilter, stateFilter, searchKeyword, sortBy, sortMode, customOrderIds])
 
-  const persistCustomOrder = async (nextIds: number[], prevIds: number[]) => {
+  const latestOrderContextRef = useRef({
+    filteredSubs,
+    customOrderIds,
+    draggingSubId,
+    orderConfigKey,
+  })
+  latestOrderContextRef.current = {
+    filteredSubs,
+    customOrderIds,
+    draggingSubId,
+    orderConfigKey,
+  }
+
+  const persistCustomOrder = useCallback(async (nextIds: number[], prevIds: number[]) => {
     setCustomOrderIds(nextIds)
     setSortBy('custom')
     try {
       const res = await api.post<ApiWriteResult>(
-        `user/config/${orderConfigKey}`,
+        `user/config/${latestOrderContextRef.current.orderConfigKey}`,
         nextIds.map(id => ({ id })),
       )
       const errMsg = getApiFailureMessage(res, '保存自定义排序失败')
@@ -751,9 +765,9 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
       setCustomOrderIds(prevIds)
       toast.error(err instanceof Error ? err.message : '保存自定义排序失败')
     }
-  }
+  }, [])
 
-  const handleCardDragStart = (e: React.DragEvent, id: number) => {
+  const handleCardDragStart = useCallback((e: React.DragEvent, id: number) => {
     setDraggingSubId(id)
     if (e.dataTransfer) {
       e.dataTransfer.effectAllowed = 'move'
@@ -763,55 +777,68 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         // 忽略测试环境 dataTransfer 限制
       }
     }
-  }
+  }, [])
 
-  const handleCardDragOver = (e: React.DragEvent, targetId: number) => {
+  const handleCardDragOver = useCallback((e: React.DragEvent, targetId: number) => {
     e.preventDefault()
-    if (draggingSubId !== null && draggingSubId !== targetId) {
-      setDragOverSubId(targetId)
+    const currentDraggingId = latestOrderContextRef.current.draggingSubId
+    if (currentDraggingId !== null && currentDraggingId !== targetId) {
+      setDragOverSubId(prev => (prev === targetId ? prev : targetId))
     }
-  }
+  }, [])
 
-  const handleCardDrop = (e: React.DragEvent, targetId: number) => {
-    e.preventDefault()
-    const sourceId = draggingSubId ?? Number(e.dataTransfer?.getData('text/plain'))
+  const handleCardDrop = useCallback(
+    (e: React.DragEvent, targetId: number) => {
+      e.preventDefault()
+      const { draggingSubId: curDraggingId, filteredSubs: curFiltered, customOrderIds: curCustomOrder } =
+        latestOrderContextRef.current
+      const sourceId = curDraggingId ?? Number(e.dataTransfer?.getData('text/plain'))
+      setDraggingSubId(null)
+      setDragOverSubId(null)
+      if (!sourceId || sourceId === targetId) return
+
+      const currentIds = curFiltered.map(s => s.id)
+      const fromIdx = currentIds.indexOf(sourceId)
+      const toIdx = currentIds.indexOf(targetId)
+      if (fromIdx < 0 || toIdx < 0) return
+
+      const reordered = [...currentIds]
+      const [moved] = reordered.splice(fromIdx, 1)
+      reordered.splice(toIdx, 0, moved)
+
+      // 合并未在当前过滤视图中的其他 ID 保持尾部顺序不丢
+      const visibleSet = new Set(reordered)
+      const rest = curCustomOrder.filter(id => !visibleSet.has(id))
+      void persistCustomOrder([...reordered, ...rest], curCustomOrder)
+    },
+    [persistCustomOrder],
+  )
+
+  const handleCardDragEnd = useCallback(() => {
     setDraggingSubId(null)
     setDragOverSubId(null)
-    if (!sourceId || sourceId === targetId) return
+  }, [])
 
-    const currentIds = filteredSubs.map(s => s.id)
-    const fromIdx = currentIds.indexOf(sourceId)
-    const toIdx = currentIds.indexOf(targetId)
-    if (fromIdx < 0 || toIdx < 0) return
+  const handleMoveSubOrder = useCallback(
+    (id: number, direction: 'up' | 'down') => {
+      const { filteredSubs: curFiltered, customOrderIds: curCustomOrder } = latestOrderContextRef.current
+      const currentIds = curFiltered.map(s => s.id)
+      const fromIdx = currentIds.indexOf(id)
+      if (fromIdx < 0) return
+      const toIdx = direction === 'up' ? fromIdx - 1 : fromIdx + 1
+      if (toIdx < 0 || toIdx >= currentIds.length) return
+      const reordered = [...currentIds]
+      const [moved] = reordered.splice(fromIdx, 1)
+      reordered.splice(toIdx, 0, moved)
+      const visibleSet = new Set(reordered)
+      const rest = curCustomOrder.filter(itemId => !visibleSet.has(itemId))
+      void persistCustomOrder([...reordered, ...rest], curCustomOrder)
+    },
+    [persistCustomOrder],
+  )
 
-    const reordered = [...currentIds]
-    const [moved] = reordered.splice(fromIdx, 1)
-    reordered.splice(toIdx, 0, moved)
-
-    // 合并未在当前过滤视图中的其他 ID 保持尾部顺序不丢
-    const visibleSet = new Set(reordered)
-    const rest = customOrderIds.filter(id => !visibleSet.has(id))
-    void persistCustomOrder([...reordered, ...rest], customOrderIds)
-  }
-
-  const handleCardDragEnd = () => {
-    setDraggingSubId(null)
-    setDragOverSubId(null)
-  }
-
-  const handleMoveSubOrder = (id: number, direction: 'up' | 'down') => {
-    const currentIds = filteredSubs.map(s => s.id)
-    const fromIdx = currentIds.indexOf(id)
-    if (fromIdx < 0) return
-    const toIdx = direction === 'up' ? fromIdx - 1 : fromIdx + 1
-    if (toIdx < 0 || toIdx >= currentIds.length) return
-    const reordered = [...currentIds]
-    const [moved] = reordered.splice(fromIdx, 1)
-    reordered.splice(toIdx, 0, moved)
-    const visibleSet = new Set(reordered)
-    const rest = customOrderIds.filter(itemId => !visibleSet.has(itemId))
-    void persistCustomOrder([...reordered, ...rest], customOrderIds)
-  }
+  const handleMoveSubUp = useCallback((id: number) => handleMoveSubOrder(id, 'up'), [handleMoveSubOrder])
+  const handleMoveSubDown = useCallback((id: number) => handleMoveSubOrder(id, 'down'), [handleMoveSubOrder])
 
   const calendarBySubId = useMemo(() => {
     const map = new Map<number, SubscribeCalendarItem>()
@@ -851,18 +878,20 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     [decisionDetailQuery.data, activeDecisionSub],
   )
 
-  const openDecisionDrawer = (sub: SubscribeItem) => {
+  const openDecisionDrawer = useCallback((sub: SubscribeItem) => {
     setDecisionSubRef(sub)
-  }
+  }, [])
 
   const activeFilterCount =
     (searchKeyword.trim() ? 1 : 0) +
     (stateFilter !== 'all' ? 1 : 0) +
     (sortBy !== 'last_update' ? 1 : 0)
 
-  const toggleSelectSub = (id: number) => {
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds])
+
+  const toggleSelectSub = useCallback((id: number) => {
     setSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]))
-  }
+  }, [])
 
   const handleSelectAll = () => {
     if (selectedIds.length === filteredSubs.length && filteredSubs.length > 0) {
@@ -1015,33 +1044,98 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     })
   }
 
-  const handleRecomputeProgress = (sub: SubscribeItem) => {
-    recomputeProgressMut.mutate(sub.id)
-  }
+  const searchNowMutate = searchNowMut.mutate
+  const forceReSearchMutate = forceReSearchMut.mutate
+  const toggleStateMutate = toggleStateMut.mutate
+  const recomputeProgressMutate = recomputeProgressMut.mutate
+  const clearProgressMutateAsync = clearProgressMut.mutateAsync
+  const deleteMutateAsync = deleteMut.mutateAsync
 
-  const handleClearProgress = (sub: SubscribeItem) => {
-    setConfirmDialog({
-      title: `清空「${sub.name}」的订阅进度？`,
-      description: '将重置已完成集记录与缺集计数，系统将在下轮巡检时重新评估缺集。',
-      impacts: ['清空该订阅的已完成集记录与进度计数', '不会删除媒体库已有文件与下载器历史任务'],
-      confirmLabel: '清空订阅进度',
-      onConfirm: async () => {
-        await clearProgressMut.mutateAsync(sub.id)
-      },
-    })
-  }
+  const handleEditSub = useCallback(
+    (sub: SubscribeItem) => {
+      openEditWithVersion(sub)
+    },
+    [openEditWithVersion],
+  )
 
-  const handleDeleteSub = (sub: SubscribeItem) => {
-    setConfirmDialog({
-      title: `取消订阅「${sub.name}」？`,
-      description: '取消后将停止该影视的自动搜种与追更监控。',
-      impacts: ['从订阅列表中永久移除该订阅记录', '不会删除媒体库已有文件'],
-      confirmLabel: '取消订阅',
-      onConfirm: async () => {
-        await deleteMut.mutateAsync(sub.id)
-      },
-    })
-  }
+  const handleAddVersionSub = useCallback(
+    (sub: SubscribeItem) => {
+      openEditWithVersion(sub, undefined, true)
+    },
+    [openEditWithVersion],
+  )
+
+  const handleForceSearchSub = useCallback(
+    (sub: SubscribeItem) => {
+      searchNowMutate(sub.id)
+    },
+    [searchNowMutate],
+  )
+
+  const handleForceReSearchSub = useCallback(
+    (sub: SubscribeItem) => {
+      forceReSearchMutate(sub.id)
+    },
+    [forceReSearchMutate],
+  )
+
+  const handleToggleStateSub = useCallback(
+    (sub: SubscribeItem) => {
+      toggleStateMutate(sub)
+    },
+    [toggleStateMutate],
+  )
+
+  const handleOpenMediaDetail = useCallback(
+    (route: string) => {
+      navigate(route)
+    },
+    [navigate],
+  )
+
+  const handleOpenSubLogs = useCallback(
+    (traceId: string) => {
+      openLogModal({ scope: 'subscribe', traceId })
+    },
+    [openLogModal],
+  )
+
+  const handleRecomputeProgress = useCallback(
+    (sub: SubscribeItem) => {
+      recomputeProgressMutate(sub.id)
+    },
+    [recomputeProgressMutate],
+  )
+
+  const handleClearProgress = useCallback(
+    (sub: SubscribeItem) => {
+      setConfirmDialog({
+        title: `清空「${sub.name}」的订阅进度？`,
+        description: '将重置已完成集记录与缺集计数，系统将在下轮巡检时重新评估缺集。',
+        impacts: ['清空该订阅的已完成集记录与进度计数', '不会删除媒体库已有文件与下载器历史任务'],
+        confirmLabel: '清空订阅进度',
+        onConfirm: async () => {
+          await clearProgressMutateAsync(sub.id)
+        },
+      })
+    },
+    [clearProgressMutateAsync],
+  )
+
+  const handleDeleteSub = useCallback(
+    (sub: SubscribeItem) => {
+      setConfirmDialog({
+        title: `取消订阅「${sub.name}」？`,
+        description: '取消后将停止该影视的自动搜种与追更监控。',
+        impacts: ['从订阅列表中永久移除该订阅记录', '不会删除媒体库已有文件'],
+        confirmLabel: '取消订阅',
+        onConfirm: async () => {
+          await deleteMutateAsync(sub.id)
+        },
+      })
+    },
+    [deleteMutateAsync],
+  )
 
   const handleExecuteConfirm = async () => {
     if (!confirmDialog || confirmBusy) return
@@ -1121,7 +1215,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         ),
         cell: ({ row }) => {
           const sub = row.original
-          const checked = selectedIds.includes(sub.id)
+          const checked = selectedIdSet.has(sub.id)
           return (
             <div onClick={e => e.stopPropagation()} className="flex items-center">
               <Checkbox
@@ -1489,7 +1583,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     )
 
     return cols
-  }, [batchMode, allSelected, selectedIds, filteredSubs, getEffectiveSearchStatus, navigate, openLogModal])
+  }, [batchMode, allSelected, selectedIdSet, filteredSubs, getEffectiveSearchStatus, navigate, openLogModal])
 
   // 排障串联目标订阅：优先用户点选「链路排障追踪」，否则仅在存在真实异常（last_error_trace_id）时自动展示，平时保持工作台安静
   const pipelineTargetSub = useMemo(() => {
@@ -2085,43 +2179,36 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
           />
         </Surface>
       ) : isMobile ? (
-        <div className="grid grid-cols-2 gap-2 auto-rows-fr items-stretch">
-          {filteredSubs.map((sub, idx) => (
-            <SubscribeCard
-              key={sub.id}
-              subscribe={sub}
-              calendarItem={calendarBySubId.get(sub.id)}
-              batchMode={batchMode}
-              selected={selectedIds.includes(sub.id)}
-              sortMode={sortMode}
-              canMoveUp={idx > 0}
-              canMoveDown={idx < filteredSubs.length - 1}
-              onMoveUp={id => handleMoveSubOrder(id, 'up')}
-              onMoveDown={id => handleMoveSubOrder(id, 'down')}
-              isDragOver={dragOverSubId === sub.id}
-              isMobile
-              searchStatus={getEffectiveSearchStatus(sub)}
-              onSelectToggle={toggleSelectSub}
-              onOpenDecision={openDecisionDrawer}
-              onEdit={s => openEditWithVersion(s)}
-              onForceSearch={s => searchNowMut.mutate(s.id)}
-              onForceReSearch={s => forceReSearchMut.mutate(s.id)}
-              onViewFiles={setFilesSubRef}
-              onManageVersions={setVersionsSubRef}
-              onAddVersion={s => openEditWithVersion(s, undefined, true)}
-              onToggleState={s => toggleStateMut.mutate(s)}
-              onDelete={handleDeleteSub}
-              onRecomputeProgress={handleRecomputeProgress}
-              onClearProgress={handleClearProgress}
-              onOpenMediaDetail={route => navigate(route)}
-              onOpenLogs={traceId => openLogModal({ scope: 'subscribe', traceId })}
-              onDragStart={handleCardDragStart}
-              onDragOver={handleCardDragOver}
-              onDrop={handleCardDrop}
-              onDragEnd={handleCardDragEnd}
-            />
-          ))}
-        </div>
+        <MobileSubscribeGrid
+          items={filteredSubs}
+          calendarBySubId={calendarBySubId}
+          batchMode={batchMode}
+          selectedIdSet={selectedIdSet}
+          sortMode={sortMode}
+          dragOverSubId={dragOverSubId}
+          submittingSearchIds={submittingSearchIds}
+          filterResetKey={`${mediaTypeFilter}|${stateFilter}|${searchKeyword.trim()}|${sortBy}`}
+          onMoveUp={handleMoveSubUp}
+          onMoveDown={handleMoveSubDown}
+          onSelectToggle={toggleSelectSub}
+          onOpenDecision={openDecisionDrawer}
+          onEdit={handleEditSub}
+          onForceSearch={handleForceSearchSub}
+          onForceReSearch={handleForceReSearchSub}
+          onViewFiles={setFilesSubRef}
+          onManageVersions={setVersionsSubRef}
+          onAddVersion={handleAddVersionSub}
+          onToggleState={handleToggleStateSub}
+          onDelete={handleDeleteSub}
+          onRecomputeProgress={handleRecomputeProgress}
+          onClearProgress={handleClearProgress}
+          onOpenMediaDetail={handleOpenMediaDetail}
+          onOpenLogs={handleOpenSubLogs}
+          onDragStart={handleCardDragStart}
+          onDragOver={handleCardDragOver}
+          onDrop={handleCardDrop}
+          onDragEnd={handleCardDragEnd}
+        />
       ) : viewMode === 'table' ? (
         <DataTable
           data={filteredSubs}
@@ -2137,29 +2224,29 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               subscribe={sub}
               calendarItem={calendarBySubId.get(sub.id)}
               batchMode={batchMode}
-              selected={selectedIds.includes(sub.id)}
+              selected={selectedIdSet.has(sub.id)}
               sortMode={sortMode}
               canMoveUp={idx > 0}
               canMoveDown={idx < filteredSubs.length - 1}
-              onMoveUp={id => handleMoveSubOrder(id, 'up')}
-              onMoveDown={id => handleMoveSubOrder(id, 'down')}
+              onMoveUp={handleMoveSubUp}
+              onMoveDown={handleMoveSubDown}
               isDragOver={dragOverSubId === sub.id}
               isMobile={false}
               searchStatus={getEffectiveSearchStatus(sub)}
               onSelectToggle={toggleSelectSub}
               onOpenDecision={openDecisionDrawer}
-              onEdit={s => openEditWithVersion(s)}
-              onForceSearch={s => searchNowMut.mutate(s.id)}
-              onForceReSearch={s => forceReSearchMut.mutate(s.id)}
+              onEdit={handleEditSub}
+              onForceSearch={handleForceSearchSub}
+              onForceReSearch={handleForceReSearchSub}
               onViewFiles={setFilesSubRef}
               onManageVersions={setVersionsSubRef}
-              onAddVersion={s => openEditWithVersion(s, undefined, true)}
-              onToggleState={s => toggleStateMut.mutate(s)}
+              onAddVersion={handleAddVersionSub}
+              onToggleState={handleToggleStateSub}
               onDelete={handleDeleteSub}
               onRecomputeProgress={handleRecomputeProgress}
               onClearProgress={handleClearProgress}
-              onOpenMediaDetail={route => navigate(route)}
-              onOpenLogs={traceId => openLogModal({ scope: 'subscribe', traceId })}
+              onOpenMediaDetail={handleOpenMediaDetail}
+              onOpenLogs={handleOpenSubLogs}
               onDragStart={handleCardDragStart}
               onDragOver={handleCardDragOver}
               onDrop={handleCardDrop}
