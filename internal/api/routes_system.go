@@ -902,13 +902,10 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 				val = clean
 			}
 		}
-<<<<<<< Updated upstream
-	} else {
-		val = sanitizeStructuredSettingValue(key, val)
-=======
 	} else if strings.EqualFold(key, "WordsSyncSources") {
 		val = mergePreservedWordsSyncSources(ctx, s.deps.DB, val)
->>>>>>> Stashed changes
+	} else {
+		val = sanitizeStructuredSettingValue(key, val)
 	}
 	if err := s.deps.DB.SetConfig(ctx, key, val); err != nil {
 		if s.deps.Logs != nil {
