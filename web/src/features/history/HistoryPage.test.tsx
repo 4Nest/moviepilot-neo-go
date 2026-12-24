@@ -6,8 +6,11 @@ import HistoryPage from './HistoryPage'
 import { toast } from '@/design-system'
 import { api } from '@/lib/api/client'
 
+// 整页渲染（含 50+ 条记录分页、防抖与弹窗交互）在 2-vCPU CI 并发压力下易触碰 Vitest 默认 5000ms 上限
+const HEAVY_HISTORY_TEST_TIMEOUT_MS = 15_000
+
 describe('HistoryPage 实时上传与秒传置顶记录行', () => {
-  it('将进行中的 115 上传任务直接作为置顶行融入表格，不再渲染顶部独立横幅', async () => {
+  it('将进行中的 115 上传任务直接作为置顶行融入表格，不再渲染顶部独立横幅', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation((url: string) => {
       if (url === 'transfer/queue') {
         return Promise.resolve([
@@ -105,7 +108,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     getSpy.mockRestore()
   })
 
-  it('批量重新整理不沿用首条旧 TMDB ID、季号与指定集数，支持右栏独立列表与后台加入整理队列', async () => {
+  it('批量重新整理不沿用首条旧 TMDB ID、季号与指定集数，支持右栏独立列表与后台加入整理队列', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
       if (path === 'history/transfer') {
         return {
@@ -220,7 +223,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     postSpy.mockRestore()
   })
 
-  it('分组模式 Shift 连选严格按当前可见渲染顺序切片，绝不越界误选无关分组或折叠分组', async () => {
+  it('分组模式 Shift 连选严格按当前可见渲染顺序切片，绝不越界误选无关分组或折叠分组', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
       if (url === 'transfer/queue') return []
       if (url === 'history/transfer') {
@@ -314,7 +317,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     getSpy.mockRestore()
   })
 
-  it('状态分段（失败）与关键词搜索支持正交叠加筛选', async () => {
+  it('状态分段（失败）与关键词搜索支持正交叠加筛选', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
       if (url === 'transfer/queue') return []
       if (url === 'history/transfer') {
@@ -374,7 +377,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     getSpy.mockRestore()
   })
 
-  it('队列接口出错时弹窗展示 QueryErrorState 与重试按钮，而非伪装为空队列', async () => {
+  it('队列接口出错时弹窗展示 QueryErrorState 与重试按钮，而非伪装为空队列', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
       if (url === 'transfer/queue') {
         throw new Error('队列服务连接超时')
@@ -406,7 +409,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     getSpy.mockRestore()
   })
 
-  it('正确渲染 upload_139 与 rapid_139 移动云盘传输模式标签', async () => {
+  it('正确渲染 upload_139 与 rapid_139 移动云盘传输模式标签', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
       if (url === 'history/transfer') {
         return {
@@ -461,7 +464,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     getSpy.mockRestore()
   })
 
-  it('勾选记录后呈现底部浮动批量栏，展开单条记录渲染 3 步状态生命线与 /logs?domain=transfer 直达入口', async () => {
+  it('勾选记录后呈现底部浮动批量栏，展开单条记录渲染 3 步状态生命线与 /logs?domain=transfer 直达入口', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
       if (url === 'transfer/queue') return []
       if (url === 'history/transfer') {
@@ -525,7 +528,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     getSpy.mockRestore()
   })
 
-  it('Batch UI 3：搜索框右置 <kbd>/</kbd> 且输入非空隐去，路径与时间戳列具备 tabular-nums', async () => {
+  it('Batch UI 3：搜索框右置 <kbd>/</kbd> 且输入非空隐去，路径与时间戳列具备 tabular-nums', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
       if (url === 'history/transfer') {
         return {
@@ -577,7 +580,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     getSpy.mockRestore()
   })
 
-  it('删除确认弹窗展示待删范围摘要，并在返回多条 warnings 时合并提示不丢弃', async () => {
+  it('删除确认弹窗展示待删范围摘要，并在返回多条 warnings 时合并提示不丢弃', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
       if (path === 'history/transfer') {
         return {
@@ -664,7 +667,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     getSpy.mockRestore()
   })
 
-  it('本地跨盘移动与刮削阶段置顶活跃行展示实时进度、速率与阶段徽标', async () => {
+  it('本地跨盘移动与刮削阶段置顶活跃行展示实时进度、速率与阶段徽标', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation((url: string) => {
       if (url === 'transfer/queue') {
         return Promise.resolve([
@@ -732,7 +735,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     getSpy.mockRestore()
   })
 
-  it('LOOP10-06: 删除最后一页末条记录后自动将页码钳制回 totalPages，不停留在越界空页', async () => {
+  it('LOOP10-06: 删除最后一页末条记录后自动将页码钳制回 totalPages，不停留在越界空页', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     let items = Array.from({ length: 51 }, (_, idx) => ({
       id: idx + 1,
       title: `示例影片-${idx + 1}`,
@@ -804,7 +807,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     delSpy.mockRestore()
   })
 
-  it('LOOP10-07: 首屏挂载 300ms 内翻到第 2 页不会被初始空搜索防抖定时器踢回第 1 页', async () => {
+  it('LOOP10-07: 首屏挂载 300ms 内翻到第 2 页不会被初始空搜索防抖定时器踢回第 1 页', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const items = Array.from({ length: 60 }, (_, idx) => ({
       id: idx + 1,
       title: `示例剧集-${idx + 1}`,
@@ -852,7 +855,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     getSpy.mockRestore()
   })
 
-  it('失败记录告警条中的「重新整理」直接后台重试，不弹出手动整理窗口且自动过滤云盘上传模式枚举', async () => {
+  it('失败记录告警条中的「重新整理」直接后台重试，不弹出手动整理窗口且自动过滤云盘上传模式枚举', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
       if (url === 'transfer/queue') return []
       if (url === 'history/transfer') {
@@ -926,7 +929,7 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     postSpy.mockRestore()
   })
 
-  it('同源记录重试进行中时在原位置替换为进度态，不分裂为顶部与底部两条，全新任务仍正常置顶', async () => {
+  it('同源记录重试进行中时在原位置替换为进度态，不分裂为顶部与底部两条，全新任务仍正常置顶', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
     const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
       if (url === 'transfer/queue') {
         return [

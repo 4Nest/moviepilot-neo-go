@@ -1133,7 +1133,28 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 			if scenePool != nil {
 				pool = scenePool.pool
 			} else {
-				pool = snap.orderedEnabledByNames(ordered)
+				orderedPool := snap.orderedEnabledByNames(ordered)
+				hasOrderedPre := false
+				for _, cand := range orderedPool {
+					if cand.name != cp.name && cand.raw.IsPreFilter {
+						hasOrderedPre = true
+						break
+					}
+				}
+				if hasOrderedPre {
+					pool = orderedPool
+				} else {
+					var fallbackPool *scenePrecomputedPool
+					if sc := strings.TrimSpace(mediaCtx.Scene); sc != "" {
+						fallbackPool = snap.scenePools[strings.ToLower(sc)]
+					}
+					if fallbackPool == nil {
+						fallbackPool = snap.defaultPool
+					}
+					if fallbackPool != nil {
+						pool = fallbackPool.pool
+					}
+				}
 			}
 			var explicitPres []*compiledProfile
 			for _, cand := range pool {
