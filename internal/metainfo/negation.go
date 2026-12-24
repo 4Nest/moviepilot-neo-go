@@ -73,19 +73,64 @@ var negationFastCheckAC = newACAutomaton(buildHintPatterns([]string{
 	"diy", "no", "not", "non",
 }), true)
 
-func isNegTargetLeadByte(b byte) bool {
-	if b >= 0x80 {
+// hasNegTargetPrefixAt 检查 text[j:] 是否以真实的英文否定目标词开头（diy/dolby/dovi/dv/dts/hdr/hlg/atmos/remux/truehd/flac）
+// 或非 ASCII 中文字符，彻底排除日语助词 "Sousou no Frieren" / 英文片名 "no Hero" / "no Time" / "no Dark" 等触发巨型正则！
+func hasNegTargetPrefixAt(text string, j int) bool {
+	if j >= len(text) {
+		return false
+	}
+	b0 := text[j]
+	if b0 >= 0x80 {
 		return true
 	}
-	if b >= 'A' && b <= 'Z' {
-		b += 'a' - 'A'
+	if b0 >= 'A' && b0 <= 'Z' {
+		b0 += 'a' - 'A'
 	}
-	return b == 'd' || b == 'h' || b == 'a' || b == 'r' || b == 't' || b == 'f'
+	rem := len(text) - j
+	if rem < 2 {
+		return false
+	}
+	b1 := text[j+1]
+	if b1 >= 'A' && b1 <= 'Z' {
+		b1 += 'a' - 'A'
+	}
+	switch b0 {
+	case 'd':
+		// diy / dolby / dovi / dv / dts
+		switch b1 {
+		case 'v':
+			return rem == 2 || !isASCIIAlphaNum(text[j+2])
+		case 'i':
+			return rem >= 3 && (text[j+2] == 'y' || text[j+2] == 'Y')
+		case 'o':
+			return rem >= 4 && ((text[j+2] == 'v' || text[j+2] == 'V') || (text[j+2] == 'l' || text[j+2] == 'L'))
+		case 't':
+			return rem >= 3 && (text[j+2] == 's' || text[j+2] == 'S')
+		}
+		return false
+	case 'h':
+		// hdr / hlg
+		return rem >= 3 && ((b1 == 'd' && (text[j+2] == 'r' || text[j+2] == 'R')) || (b1 == 'l' && (text[j+2] == 'g' || text[j+2] == 'G')))
+	case 'a':
+		// atmos
+		return rem >= 5 && b1 == 't' && (text[j+2] == 'm' || text[j+2] == 'M')
+	case 'r':
+		// remux
+		return rem >= 5 && b1 == 'e' && (text[j+2] == 'm' || text[j+2] == 'M')
+	case 't':
+		// truehd
+		return rem >= 6 && b1 == 'r' && (text[j+2] == 'u' || text[j+2] == 'U')
+	case 'f':
+		// flac
+		return rem >= 4 && b1 == 'l' && (text[j+2] == 'a' || text[j+2] == 'A')
+	default:
+		return false
+	}
 }
 
 // hasAdjacentNegTrigger 极速 O(N) DFA 预检是否存在真实可否定搭配：
-// 1) 任意中文否定词（如 无/非/不含/并非/没有），或
-// 2) 英文词边界 \bno\b / \bnot\b / \bnon 且紧随 0~4 字节分隔符后即为英文目标首字母 (d/h/a/r) 或中文字符，
+// 1) 任意中文否定词（如 无/非/不含/并非/没有），且排除高频无关固定词（禁转/无损/无水印/无删减/无职/非常/非凡）后紧跟可否定目标或季集；
+// 2) 英文词边界 \bno\b / \bnot\b / \bnon 且紧随 0~4 字节分隔符后即为精确目标词前缀或中文字符，
 // 彻底排除日语助词 "Sousou no Frieren" + 后续 "[简繁字幕]" 跨句误触发正则！
 func hasAdjacentNegTrigger(text string, allowDIY bool) bool {
 	if text == "" {
@@ -95,10 +140,25 @@ func hasAdjacentNegTrigger(text string, allowDIY bool) bool {
 	negationFastCheckAC.Walk(text, func(start, end, _ int) bool {
 		b0 := text[start]
 		if b0 >= 0x80 {
-			// 跳过高频 PT 标签「禁转 / 禁轉」，避免无关正文触发正则
-			if end-start == 3 && b0 == 0xE7 && text[start+1] == 0xA6 && text[start+2] == 0x81 {
-				if end+3 <= len(text) && text[end] == 0xE8 && text[end+1] == 0xBD && (text[end+2] == 0xAC || text[end+2] == 0x89) {
-					return true
+			// 跳过高频无关 PT/片名固定组合，避免触发正则回溯：禁转/禁轉、无损/無損、无水印/無水印、无删减/無刪減、无职/無職、非常、非凡
+			if end-start == 3 && end+3 <= len(text) {
+				if b0 == 0xE7 && text[start+1] == 0xA6 && text[start+2] == 0x81 { // 禁
+					if text[end] == 0xE8 && text[end+1] == 0xBD && (text[end+2] == 0xAC || text[end+2] == 0x89) { // 转/轉
+						return true
+					}
+				} else if (b0 == 0xE6 && text[start+1] == 0x97 && text[start+2] == 0xA0) || // 无
+					(b0 == 0xE7 && text[start+1] == 0x84 && text[start+2] == 0xA1) { // 無
+					tail := text[end:]
+					if strings.HasPrefix(tail, "损") || strings.HasPrefix(tail, "損") ||
+						strings.HasPrefix(tail, "水") || strings.HasPrefix(tail, "删") || strings.HasPrefix(tail, "刪") ||
+						strings.HasPrefix(tail, "职") || strings.HasPrefix(tail, "職") || strings.HasPrefix(tail, "间") || strings.HasPrefix(tail, "間") {
+						return true
+					}
+				} else if b0 == 0xE9 && text[start+1] == 0x9D && text[start+2] == 0x9E { // 非
+					tail := text[end:]
+					if strings.HasPrefix(tail, "常") || strings.HasPrefix(tail, "凡") || strings.HasPrefix(tail, "自") || strings.HasPrefix(tail, "法") {
+						return true
+					}
 				}
 			}
 			found = true
@@ -111,7 +171,7 @@ func hasAdjacentNegTrigger(text string, allowDIY bool) bool {
 			}
 			return true
 		}
-		// no / not / non：要求左词边界，且紧跟 <=4 个空白/标点后必须是目标首字母 (d/h/a/r) 或 UTF-8 中文
+		// no / not / non：要求左词边界，且紧跟 <=4 个空白/标点后必须是精确目标词前缀或 UTF-8 中文
 		if start > 0 && isASCIIAlphaNum(text[start-1]) {
 			return true
 		}
@@ -138,7 +198,7 @@ func hasAdjacentNegTrigger(text string, allowDIY bool) bool {
 				}
 				break
 			}
-			if j < len(text) && isNegTargetLeadByte(text[j]) {
+			if hasNegTargetPrefixAt(text, j) {
 				found = true
 				return false
 			}
@@ -199,30 +259,40 @@ func AnalyzeNegationAndDescription(title, subtitle string) NegationResult {
 				break
 			}
 		}
-		scanNegationInto(tagSub, &res.Negated)
+		subClauseMatched := scanNegationInto(tagSub, &res.Negated)
 		if res.HasPositiveDIY {
 			// 正向声明覆盖对照性否定
 			res.Negated.NoDIY = false
 		}
-		if cleanSub != "" && reNegatedSeasonEp.MatchString(cleanSub) {
+		if cleanSub != "" && (strings.Contains(cleanSub, "季") || strings.Contains(cleanSub, "集") || strings.Contains(cleanSub, "话") || strings.Contains(cleanSub, "話") || strings.Contains(cleanSub, "期") || strings.Contains(cleanSub, "幕")) && reNegatedSeasonEp.MatchString(cleanSub) {
 			res.BlockedSeasonEpi = true
 			cleanSub = reNegatedSeasonEp.ReplaceAllString(cleanSub, " ")
 		}
-		if cleanSub != "" {
-			cleanSub = strings.TrimSpace(reNegationClause.ReplaceAllString(cleanSub, " "))
+		if subClauseMatched {
+			if cleanSub == tagSub {
+				replaced := strings.TrimSpace(reNegationClause.ReplaceAllString(tagSub, " "))
+				cleanSub = replaced
+				tagSub = replaced
+			} else {
+				if cleanSub != "" {
+					cleanSub = strings.TrimSpace(reNegationClause.ReplaceAllString(cleanSub, " "))
+				}
+				tagSub = strings.TrimSpace(reNegationClause.ReplaceAllString(tagSub, " "))
+			}
 		}
-		tagSub = strings.TrimSpace(reNegationClause.ReplaceAllString(tagSub, " "))
 	}
 	res.CleanSubtitle = cleanSub
 	res.TagSubtitle = tagSub
 	return res
 }
 
-func scanNegationInto(text string, neg *domain.NegatedFeatures) {
+func scanNegationInto(text string, neg *domain.NegatedFeatures) bool {
 	if text == "" {
-		return
+		return false
 	}
+	clauseMatched := false
 	if matches := reNegationClause.FindAllStringSubmatchIndex(text, -1); len(matches) > 0 {
+		clauseMatched = true
 		for _, m := range matches {
 			if len(m) < 4 {
 				continue
@@ -271,9 +341,11 @@ func scanNegationInto(text string, neg *domain.NegatedFeatures) {
 			neg.NoChineseSub = true
 		}
 	}
-	if strings.ContainsAny(text, "/,&") || strings.Contains(text, "、") || strings.Contains(text, "，") || strings.Contains(text, "与") || strings.Contains(text, "和") {
+	if (clauseMatched || strings.Contains(text, "简体") || strings.Contains(text, "簡體") || strings.Contains(text, "繁体") || strings.Contains(text, "繁體")) &&
+		(strings.ContainsAny(text, "/,&") || strings.Contains(text, "、") || strings.Contains(text, "，") || strings.Contains(text, "与") || strings.Contains(text, "和")) {
 		scanChainedNegation(text, neg)
 	}
+	return clauseMatched
 }
 
 // looksLikeHTMLSubtitle 极速零分配判断副标题是否为 RSS HTML 富文本正文（如 DMHY/Nyaa 详情 HTML）。

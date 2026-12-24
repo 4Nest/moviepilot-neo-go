@@ -499,6 +499,7 @@ func (a *Aggregator) scrapeUncached(
 
 	// 若显式给了 TMDBID 且 MediaType 未知或仅由词法推测（未在锚点显式指定 type），并行试探 movie + tv 择优（轻量模式）
 	probedTMDB := false
+	var probedRes *TMDBDetailResult
 	if a.tmdb != nil && a.tmdb.IsConfigured() && q.TMDBID > 0 && (q.MediaType == "" || q.MediaType == domain.MediaTypeUnknown || q.TypeFromLexicalHint) {
 		var mvRes, tvRes *TMDBDetailResult
 		var probeWG sync.WaitGroup
@@ -520,23 +521,31 @@ func (a *Aggregator) scrapeUncached(
 		switch {
 		case mvRes != nil && tvRes == nil:
 			q.MediaType = domain.MediaTypeMovie
+			probedRes = mvRes
 		case tvRes != nil && mvRes == nil:
 			q.MediaType = domain.MediaTypeTV
+			probedRes = tvRes
 		case mvRes != nil && tvRes != nil:
 			mvScore := scoreTMDBProbeCandidate(q, mvRes, domain.MediaTypeMovie)
 			tvScore := scoreTMDBProbeCandidate(q, tvRes, domain.MediaTypeTV)
 			switch {
 			case mvScore > tvScore:
 				q.MediaType = domain.MediaTypeMovie
+				probedRes = mvRes
 			case tvScore > mvScore:
 				q.MediaType = domain.MediaTypeTV
+				probedRes = tvRes
 			default:
-				if q.MediaType != "" && q.MediaType != domain.MediaTypeUnknown {
-					// 同分保持原有类型提示
+				if q.MediaType == domain.MediaTypeMovie {
+					probedRes = mvRes
+				} else if q.MediaType == domain.MediaTypeTV {
+					probedRes = tvRes
 				} else if q.Season > 0 {
 					q.MediaType = domain.MediaTypeTV
+					probedRes = tvRes
 				} else {
 					q.MediaType = domain.MediaTypeMovie
+					probedRes = mvRes
 				}
 			}
 		}
@@ -611,31 +620,37 @@ func (a *Aggregator) scrapeUncached(
 	var fetchWG sync.WaitGroup
 
 	if a.tmdb != nil && a.tmdb.IsConfigured() && q.TMDBID > 0 {
-		fetchWG.Add(1)
-		go func() {
-			defer fetchWG.Done()
-			season := q.Season
-			if season <= 0 && q.IncludeCalendar && q.MediaType == domain.MediaTypeTV {
-				season = 1
-			}
-			phase2Force := q.ForceRefresh && (!probedTMDB || !isLite)
-			res, err := a.tmdb.getDetailWithOptions(ctx, q.MediaType, q.TMDBID, season, q.EpisodeGroup, isLite, wantTMDBCalendar, phase2Force)
-			if err != nil {
-				recordErr(SourceTMDB, err)
-				return
-			}
-			m := res.Media
-			calFailed := res.PartialErrors["season_calendar"] != "" || res.PartialErrors["episode_group_detail"] != ""
-			dataMu.Lock()
+		// 若阶段 1 已通过轻量双路探测拉取到匹配详情，且阶段 2 同为轻量无日历请求，直接复用避免二次调用与对象克隆
+		if probedRes != nil && isLite && !wantTMDBCalendar {
+			m := probedRes.Media
 			bySource[SourceTMDB] = &m
-			if len(res.Calendar) > 0 {
-				calendars[SourceTMDB] = res.Calendar
-			}
-			if calFailed {
-				tmdbCalPartialErr = true
-			}
-			dataMu.Unlock()
-		}()
+		} else {
+			fetchWG.Add(1)
+			go func() {
+				defer fetchWG.Done()
+				season := q.Season
+				if season <= 0 && q.IncludeCalendar && q.MediaType == domain.MediaTypeTV {
+					season = 1
+				}
+				phase2Force := q.ForceRefresh && (!probedTMDB || !isLite)
+				res, err := a.tmdb.getDetailWithOptions(ctx, q.MediaType, q.TMDBID, season, q.EpisodeGroup, isLite, wantTMDBCalendar, phase2Force)
+				if err != nil {
+					recordErr(SourceTMDB, err)
+					return
+				}
+				m := res.Media
+				calFailed := res.PartialErrors["season_calendar"] != "" || res.PartialErrors["episode_group_detail"] != ""
+				dataMu.Lock()
+				bySource[SourceTMDB] = &m
+				if len(res.Calendar) > 0 {
+					calendars[SourceTMDB] = res.Calendar
+				}
+				if calFailed {
+					tmdbCalPartialErr = true
+				}
+				dataMu.Unlock()
+			}()
+		}
 	}
 
 	if a.douban != nil && strings.TrimSpace(q.DoubanID) != "" {
