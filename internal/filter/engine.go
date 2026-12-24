@@ -782,7 +782,7 @@ var (
 	reFilterBareTS    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(TS)(?:$|[^A-Za-z0-9])`)
 	reFilterDIY       = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(DIY)(?:$|[^A-Za-z0-9])`)
 	reFilterNonSubFX     = regexp.MustCompile(`(?:视觉|視覺|电脑|電腦|特技|顶级|頂級|影视|影視|动作|動作|光影|数字|數字|后期|後期)特效|特效(?:大片|镜头|鏡頭|制作|製作|团队|團隊|场景|場景|画面|畫面|师|師|奖|獎|爆棚|炸裂|拉满|震撼)`)
-	reNegatedCNSubDirect = regexp.MustCompile(`(?i)(?:并非|並非|不是|不包含|不包括|不含|没有|沒有|未带|未帶|未含|未收录|未收錄|未附|未内封|未內封|未内嵌|未內嵌|未配|无需|無需|禁止|禁|无|無|非|缺|\bno\b|\bnot\b|\bnon[- ]?)[\s:：/._\-]{0,3}(?:(?:简繁|简体|簡體|繁体|繁體|双语|雙語|特效|中英)[\s/、]*){0,2}(?:中文字幕|简繁字幕|双语字幕|雙語字幕|中字|中文|简繁|简体|簡體|繁体|繁體|字幕|chs|cht|big5)`)
+	reNegatedCNSubDirect = regexp.MustCompile(`(?i)(?:并非|並非|不是|不包含|不包括|不含|没有|沒有|未带|未帶|未含|未收录|未收錄|未附|未内封|未內封|未内嵌|未內嵌|未配|无需|無需|禁止|禁|无|無|非|缺|\bno\b|\bnot\b|\bwithout\b|\bnon[-._ ]?|(?:^|[^a-z0-9])(?:no|not|without)_)[\s:：/._\-]{0,3}(?:(?:简繁|简体|簡體|繁体|繁體|双语|雙語|特效|中英)[\s/、]*){0,2}(?:中文字幕|简繁字幕|双语字幕|雙語字幕|中字|中文|简繁|简体|簡體|繁体|繁體|字幕|zh(?:[-._]?(?:cn|tw|hans|hant))|chs|cht|big5)(?:[\s/、,&]+(?:zh(?:[-._]?(?:cn|tw|hans|hant))|chs|cht|big5))*`)
 )
 
 func hasOfficialLabel(labels []string) bool {

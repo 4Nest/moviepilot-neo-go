@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"regexp"
 	"regexp/syntax"
+	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/dlclark/regexp2"
 )
@@ -67,9 +69,6 @@ type regexCacheEntry struct {
 }
 
 var (
-	reQuickNestedQuantifier = regexp.MustCompile(`\([^()]*(?:[+*]|\{\d*,\d*\})[^()]*\)\s*(?:[+*]|\{\d*,\d*\})`)
-	reQuickWildcardRun      = regexp.MustCompile(`(?:\.|\\[wWsSdD]|\[[^\]]+\])(?:[+*]|\{\d*,\d*\})`)
-
 	regexCache       sync.Map // string -> regexCacheEntry（只读热路径零锁访问）
 	regexCompileMu   sync.Mutex
 	regexCacheRing   []string
@@ -87,20 +86,485 @@ func HasReDoSRisk(pattern string) bool {
 	}
 	parsed, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
-		// 含 PCRE 扩展（如 lookaround）时采用保守静态扫描
+		// 含 PCRE 扩展（如 lookaround）时采用栈式词法静态扫描
 		return hasPCREQuickReDoSRisk(pattern)
 	}
 	return walkASTForReDoS(parsed, false)
 }
 
+type pcreBranchFirst struct {
+	set     bool
+	exact   bool
+	literal rune
+}
+
+type pcreQuantifierInfo struct {
+	hasQuant   bool
+	min        int
+	max        int // -1 表示无上界
+	unbounded  bool
+	ambiguous  bool
+	varOrAmbig bool
+	tooLarge   bool
+}
+
+type pcreGroupFrame struct {
+	isLookaround           bool
+	hasVarOrAmbigQuant     bool
+	hasAmbigAlt            bool
+	branchCount            int
+	altMayOverlap          bool
+	hasFirstBranchRune     bool
+	firstBranchRune        rune
+	seenFirstRunes         map[rune]struct{}
+	curFirst               pcreBranchFirst
+	wildcardRun            int
+	onlyUnboundedWildcards bool
+	hasBranchAtom          bool
+}
+
+func newPCREGroupFrame(isLookaround bool) pcreGroupFrame {
+	return pcreGroupFrame{
+		isLookaround:           isLookaround,
+		branchCount:            1,
+		onlyUnboundedWildcards: true,
+	}
+}
+
+func finalizePCREBranch(f *pcreGroupFrame) {
+	if !f.curFirst.set || !f.curFirst.exact {
+		f.altMayOverlap = true
+		return
+	}
+	r := f.curFirst.literal
+	if !f.hasFirstBranchRune {
+		f.hasFirstBranchRune = true
+		f.firstBranchRune = r
+		return
+	}
+	if f.seenFirstRunes == nil {
+		if r == f.firstBranchRune {
+			f.altMayOverlap = true
+			return
+		}
+		f.seenFirstRunes = map[rune]struct{}{
+			f.firstBranchRune: {},
+			r:                 {},
+		}
+		return
+	}
+	if _, dup := f.seenFirstRunes[r]; dup {
+		f.altMayOverlap = true
+		return
+	}
+	f.seenFirstRunes[r] = struct{}{}
+}
+
+// hasPCREQuickReDoSRisk 对含 PCRE 扩展特性（如前瞻/后顾）的正则执行 O(N) 栈式静态扫描：
+// 1. 拦截超大显式重复计数（> MaxExplicitRepeat）；
+// 2. 拦截任意嵌套深度括号包囊的可变/歧义量词（如 ((?:a+))+(?=!)）；
+// 3. 拦截任意嵌套深度重复包囊的歧义/重叠交替（如 (a|a)+(?=!)、(\w|\d)+(?=!)）；
+// 4. 按分组/分支局部检查连续 4 个及以上无界通配链（如 .*.*.*.*(?=!)），避免误杀合法多前瞻与非连续安全量词。
 func hasPCREQuickReDoSRisk(pattern string) bool {
-	if reQuickNestedQuantifier.MatchString(pattern) {
-		return true
+	n := len(pattern)
+	stack := make([]pcreGroupFrame, 1, 8)
+	stack[0] = newPCREGroupFrame(false)
+
+	i := 0
+	for i < n {
+		ch := pattern[i]
+		top := &stack[len(stack)-1]
+
+		switch ch {
+		case '|':
+			finalizePCREBranch(top)
+			top.branchCount++
+			top.curFirst = pcreBranchFirst{}
+			top.wildcardRun = 0
+			top.onlyUnboundedWildcards = false
+			top.hasBranchAtom = false
+			i++
+			continue
+
+		case '(':
+			nextIdx, isLookaround, isSkippedGroup := parsePCREGroupOpen(pattern, i)
+			i = nextIdx
+			if isSkippedGroup {
+				continue
+			}
+			stack = append(stack, newPCREGroupFrame(isLookaround))
+			continue
+
+		case ')':
+			i++
+			if len(stack) <= 1 {
+				continue
+			}
+			frame := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			parent := &stack[len(stack)-1]
+
+			finalizePCREBranch(&frame)
+			if frame.branchCount > 1 && frame.altMayOverlap {
+				frame.hasAmbigAlt = true
+			}
+
+			q, nextIdx := parsePCREQuantifier(pattern, i)
+			i = nextIdx
+			if q.tooLarge {
+				return true
+			}
+			if q.ambiguous && (frame.hasVarOrAmbigQuant || frame.hasAmbigAlt) {
+				return true
+			}
+
+			parent.hasVarOrAmbigQuant = parent.hasVarOrAmbigQuant || frame.hasVarOrAmbigQuant || q.varOrAmbig
+			parent.hasAmbigAlt = parent.hasAmbigAlt || frame.hasAmbigAlt
+
+			if frame.isLookaround {
+				// Lookaround 零宽断言独立作用域，不与外层拼接连续通配链
+				parent.wildcardRun = 0
+				parent.onlyUnboundedWildcards = false
+				continue
+			}
+
+			if !parent.curFirst.set {
+				if frame.branchCount == 1 && frame.curFirst.set && frame.curFirst.exact && (!q.hasQuant || q.min >= 1) {
+					parent.curFirst = frame.curFirst
+				} else if frame.hasBranchAtom || frame.branchCount > 1 {
+					parent.curFirst = pcreBranchFirst{set: true, exact: false}
+				}
+			}
+
+			if frame.branchCount == 1 && frame.hasBranchAtom && frame.onlyUnboundedWildcards && !q.hasQuant {
+				parent.hasBranchAtom = true
+				parent.wildcardRun += frame.wildcardRun
+				if parent.wildcardRun >= MaxUnboundedWildcards {
+					return true
+				}
+			} else {
+				if frame.hasBranchAtom || frame.branchCount > 1 {
+					parent.hasBranchAtom = true
+				}
+				parent.wildcardRun = 0
+				parent.onlyUnboundedWildcards = false
+			}
+			continue
+
+		case '^', '$':
+			top.wildcardRun = 0
+			top.onlyUnboundedWildcards = false
+			i++
+			continue
+		}
+
+		// 解析单个原子（字符类、点通配、转义或字面量）
+		var (
+			atomEnd            int
+			atomIsWildcardBase bool
+			atomIsAnchor       bool
+			atomExactLiteral   bool
+			atomRune           rune
+		)
+		switch ch {
+		case '[':
+			atomEnd = skipPCRECharClass(pattern, i)
+			atomIsWildcardBase = true
+		case '.':
+			atomEnd = i + 1
+			atomIsWildcardBase = true
+		case '\\':
+			atomEnd, atomIsWildcardBase, atomIsAnchor, atomExactLiteral, atomRune = parsePCREEscapeAtom(pattern, i)
+		default:
+			r, size := utf8.DecodeRuneInString(pattern[i:])
+			atomEnd = i + size
+			atomExactLiteral = true
+			atomRune = r
+		}
+		i = atomEnd
+
+		if atomIsAnchor {
+			top.wildcardRun = 0
+			top.onlyUnboundedWildcards = false
+			continue
+		}
+
+		q, nextIdx := parsePCREQuantifier(pattern, i)
+		i = nextIdx
+		if q.tooLarge {
+			return true
+		}
+		if q.varOrAmbig {
+			top.hasVarOrAmbigQuant = true
+		}
+
+		if !top.curFirst.set {
+			if atomExactLiteral && (!q.hasQuant || q.min >= 1) {
+				top.curFirst = pcreBranchFirst{set: true, exact: true, literal: unicode.ToLower(atomRune)}
+			} else {
+				top.curFirst = pcreBranchFirst{set: true, exact: false}
+			}
+		}
+
+		top.hasBranchAtom = true
+		if atomIsWildcardBase && q.unbounded {
+			top.wildcardRun++
+			if top.wildcardRun >= MaxUnboundedWildcards {
+				return true
+			}
+		} else {
+			top.wildcardRun = 0
+			top.onlyUnboundedWildcards = false
+		}
 	}
-	if len(reQuickWildcardRun.FindAllStringIndex(pattern, MaxUnboundedWildcards)) >= MaxUnboundedWildcards {
-		return true
-	}
+
 	return false
+}
+
+func parsePCREGroupOpen(pattern string, start int) (nextIdx int, isLookaround bool, isSkipped bool) {
+	n := len(pattern)
+	if start+1 >= n || pattern[start+1] != '?' {
+		return start + 1, false, false
+	}
+	if start+2 >= n {
+		return start + 2, false, false
+	}
+	switch pattern[start+2] {
+	case ':':
+		return start + 3, false, false
+	case '=', '!':
+		return start + 3, true, false
+	case '>':
+		return start + 3, false, false
+	case '<':
+		if start+3 < n && (pattern[start+3] == '=' || pattern[start+3] == '!') {
+			return start + 4, true, false
+		}
+		// 命名捕获组 (?<name>...)
+		if gt := strings.IndexByte(pattern[start+3:], '>'); gt >= 0 {
+			return start + 3 + gt + 1, false, false
+		}
+		return start + 3, false, false
+	case 'P':
+		if start+3 < n && pattern[start+3] == '<' {
+			if gt := strings.IndexByte(pattern[start+4:], '>'); gt >= 0 {
+				return start + 4 + gt + 1, false, false
+			}
+		}
+		return start + 3, false, false
+	case '#':
+		// PCRE 注释组 (?#...)
+		j := start + 3
+		for j < n {
+			if pattern[j] == '\\' && j+1 < n {
+				j += 2
+				continue
+			}
+			if pattern[j] == ')' {
+				return j + 1, false, true
+			}
+			j++
+		}
+		return n, false, true
+	default:
+		// 内联修饰标志 (?i) 或 (?i:...)
+		j := start + 2
+		for j < n {
+			c := pattern[j]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' {
+				j++
+				continue
+			}
+			if c == ')' {
+				return j + 1, false, true
+			}
+			if c == ':' {
+				return j + 1, false, false
+			}
+			break
+		}
+		return start + 2, false, false
+	}
+}
+
+func skipPCRECharClass(pattern string, start int) int {
+	n := len(pattern)
+	j := start + 1
+	if j < n && pattern[j] == '^' {
+		j++
+	}
+	if j < n && pattern[j] == ']' {
+		j++
+	}
+	for j < n {
+		if pattern[j] == '\\' && j+1 < n {
+			j += 2
+			continue
+		}
+		if pattern[j] == ']' {
+			return j + 1
+		}
+		j++
+	}
+	return n
+}
+
+func parsePCREEscapeAtom(pattern string, start int) (nextIdx int, isWildcardBase, isAnchor, isLiteral bool, litRune rune) {
+	n := len(pattern)
+	if start+1 >= n {
+		return n, false, false, true, '\\'
+	}
+	c := pattern[start+1]
+	switch c {
+	case 'w', 'W', 's', 'S', 'd', 'D':
+		return start + 2, true, false, false, 0
+	case 'b', 'B', 'A', 'z', 'Z', 'G':
+		return start + 2, false, true, false, 0
+	case 'p', 'P':
+		if start+2 < n && pattern[start+2] == '{' {
+			if closeIdx := strings.IndexByte(pattern[start+3:], '}'); closeIdx >= 0 {
+				return start + 3 + closeIdx + 1, true, false, false, 0
+			}
+		}
+		return start + 2, true, false, false, 0
+	case 'x':
+		if start+2 < n && pattern[start+2] == '{' {
+			if closeIdx := strings.IndexByte(pattern[start+3:], '}'); closeIdx >= 0 {
+				return start + 3 + closeIdx + 1, false, false, false, 0
+			}
+		}
+		end := start + 2
+		for k := 0; k < 2 && end < n && isHexByte(pattern[end]); k++ {
+			end++
+		}
+		return end, false, false, false, 0
+	case 'u':
+		end := start + 2
+		for k := 0; k < 4 && end < n && isHexByte(pattern[end]); k++ {
+			end++
+		}
+		return end, false, false, false, 0
+	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		// 反向引用或八进制转义，保守视为非确定字面量
+		return start + 2, false, false, false, 0
+	case 'n':
+		return start + 2, false, false, true, '\n'
+	case 'r':
+		return start + 2, false, false, true, '\r'
+	case 't':
+		return start + 2, false, false, true, '\t'
+	default:
+		r, size := utf8.DecodeRuneInString(pattern[start+1:])
+		return start + 1 + size, false, false, true, r
+	}
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func parsePCREQuantifier(pattern string, start int) (pcreQuantifierInfo, int) {
+	n := len(pattern)
+	if start >= n {
+		return pcreQuantifierInfo{}, start
+	}
+	var q pcreQuantifierInfo
+	next := start
+	switch pattern[start] {
+	case '*':
+		q = pcreQuantifierInfo{hasQuant: true, min: 0, max: -1, unbounded: true, ambiguous: true, varOrAmbig: true}
+		next = start + 1
+	case '+':
+		q = pcreQuantifierInfo{hasQuant: true, min: 1, max: -1, unbounded: true, ambiguous: true, varOrAmbig: true}
+		next = start + 1
+	case '?':
+		q = pcreQuantifierInfo{hasQuant: true, min: 0, max: 1, varOrAmbig: true}
+		next = start + 1
+	case '{':
+		parsed, endIdx, ok := parsePCREBraceQuantifier(pattern, start)
+		if !ok {
+			return pcreQuantifierInfo{}, start
+		}
+		q = parsed
+		next = endIdx
+	default:
+		return pcreQuantifierInfo{}, start
+	}
+	// 跳过懒惰 (?) 或占有 (+) 量词修饰符
+	if next < n && (pattern[next] == '?' || pattern[next] == '+') {
+		next++
+	}
+	return q, next
+}
+
+func parsePCREBraceQuantifier(pattern string, start int) (pcreQuantifierInfo, int, bool) {
+	n := len(pattern)
+	j := start + 1
+	minVal := 0
+	hasMin := false
+	for j < n && pattern[j] >= '0' && pattern[j] <= '9' {
+		hasMin = true
+		if minVal <= MaxExplicitRepeat+1 {
+			minVal = minVal*10 + int(pattern[j]-'0')
+		}
+		j++
+	}
+	if j >= n {
+		return pcreQuantifierInfo{}, start, false
+	}
+	if pattern[j] == '}' {
+		if !hasMin {
+			return pcreQuantifierInfo{}, start, false
+		}
+		q := pcreQuantifierInfo{
+			hasQuant:   true,
+			min:        minVal,
+			max:        minVal,
+			tooLarge:   minVal > MaxExplicitRepeat,
+			ambiguous:  minVal >= 20,
+			varOrAmbig: minVal >= 20,
+		}
+		return q, j + 1, true
+	}
+	if pattern[j] != ',' {
+		return pcreQuantifierInfo{}, start, false
+	}
+	j++
+	maxVal := 0
+	hasMax := false
+	for j < n && pattern[j] >= '0' && pattern[j] <= '9' {
+		hasMax = true
+		if maxVal <= MaxExplicitRepeat+1 {
+			maxVal = maxVal*10 + int(pattern[j]-'0')
+		}
+		j++
+	}
+	if j >= n || pattern[j] != '}' || (!hasMin && !hasMax) {
+		return pcreQuantifierInfo{}, start, false
+	}
+	if !hasMax {
+		q := pcreQuantifierInfo{
+			hasQuant:   true,
+			min:        minVal,
+			max:        -1,
+			unbounded:  true,
+			ambiguous:  true,
+			varOrAmbig: true,
+			tooLarge:   minVal > MaxExplicitRepeat,
+		}
+		return q, j + 1, true
+	}
+	ambig := (maxVal > minVal && maxVal > 1) || maxVal >= 20
+	varOrAmbig := maxVal != minVal || maxVal >= 20
+	q := pcreQuantifierInfo{
+		hasQuant:   true,
+		min:        minVal,
+		max:        maxVal,
+		ambiguous:  ambig,
+		varOrAmbig: varOrAmbig,
+		tooLarge:   minVal > MaxExplicitRepeat || maxVal > MaxExplicitRepeat,
+	}
+	return q, j + 1, true
 }
 
 func walkASTForReDoS(re *syntax.Regexp, insideRepeat bool) bool {
