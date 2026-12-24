@@ -57,7 +57,8 @@ export interface MediaServerConf {
   [key: string]: any
 }
 
-export type StorageType = 'local' | 'u115' | 'u139' | 'alipan' | 'openlist' | 'alist' | 'rclone' | 'smb' | 'custom'
+export type SupportedStorageType = 'local' | 'u115' | 'u139'
+export type StorageType = SupportedStorageType | 'alipan' | 'openlist' | 'alist' | 'rclone' | 'smb' | 'custom'
 
 export interface StorageConf {
   id?: string
@@ -367,12 +368,30 @@ export const STORAGE_TYPE_META: Record<string, { label: string; short: string; t
   custom: { label: '自定义存储', short: '盘', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]' },
 }
 
-export const CLOUD_STORAGE_TYPES = new Set<string>(['u115', 'u139', 'alipan', 'openlist', 'alist', 'rclone'])
-export const LOCAL_STORAGE_TYPES = new Set<string>(['local', 'smb'])
+export const SUPPORTED_CLOUD_STORAGE_TYPES = new Set<string>(['u115', 'u139'])
+export const SUPPORTED_LOCAL_STORAGE_TYPES = new Set<string>(['local'])
+export const SUPPORTED_STORAGE_TYPES = new Set<string>(['local', 'u115', 'u139'])
 
-/** 判断存储类型是否属于网盘/云存储（统一在「云盘与 STRM」页配置）。 */
+export const CLOUD_STORAGE_TYPES = SUPPORTED_CLOUD_STORAGE_TYPES
+export const LOCAL_STORAGE_TYPES = SUPPORTED_LOCAL_STORAGE_TYPES
+
+/** 将受支持的存储类型及其别名归一化为标准标识（local / u115 / u139），未知类型返回原小写值。 */
+export function normalizeSupportedStorageType(type?: string | null): string {
+  const s = String(type || '').trim().toLowerCase()
+  if (s === 'local' || s === '本地') return 'local'
+  if (s === 'u115' || s === '115') return 'u115'
+  if (s === 'u139' || s === '139' || s === '139yun' || s === 'cloud139' || s === 'mobile139') return 'u139'
+  return s
+}
+
+/** 判断存储类型是否属于 Neo-Go 原生支持的存储（local / u115 / u139）。 */
+export function isSupportedStorageType(type?: string | null): boolean {
+  return SUPPORTED_STORAGE_TYPES.has(normalizeSupportedStorageType(type))
+}
+
+/** 判断存储类型是否属于受支持的网盘/云存储（u115 / u139，统一在「云盘与 STRM」页配置）。 */
 export function isCloudStorageType(type?: string | null): boolean {
-  return CLOUD_STORAGE_TYPES.has(String(type || '').trim().toLowerCase())
+  return CLOUD_STORAGE_TYPES.has(normalizeSupportedStorageType(type))
 }
 
 export const NOTIFICATION_TYPE_META: Record<string, { label: string; short: string; toneClass: string }> = {

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   ArrowUp,
   Check,
   ChevronRight,
@@ -38,6 +39,7 @@ import {
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { FileItem } from '@/lib/api/types'
+import { STORAGE_TYPE_META, isSupportedStorageType, normalizeSupportedStorageType } from '@/features/settings/settingsTypes'
 import { useUIStore } from '@/stores/uiStore'
 
 export interface PathPickerStorageOption {
@@ -107,7 +109,15 @@ export function StoragePathPickerDialog({
   onSelect,
 }: StoragePathPickerDialogProps) {
   const selectableStorages = useMemo(() => {
-    const list = storageOptions.filter(o => o.value !== '')
+    const seen = new Set<string>()
+    const list: PathPickerStorageOption[] = []
+    for (const o of storageOptions) {
+      if (!o.value || !isSupportedStorageType(o.value)) continue
+      const norm = normalizeSupportedStorageType(o.value)
+      if (seen.has(norm)) continue
+      seen.add(norm)
+      list.push({ value: norm, label: o.label })
+    }
     if (list.length === 0) {
       return [
         { value: 'local', label: '本地存储' },
@@ -120,7 +130,9 @@ export function StoragePathPickerDialog({
 
   const resolveInitialStorage = () => {
     const clean = (storage || '').trim().toLowerCase()
-    if (clean && selectableStorages.some(s => s.value === clean)) return clean
+    if (clean && !isSupportedStorageType(clean)) return clean
+    const norm = normalizeSupportedStorageType(clean)
+    if (norm && selectableStorages.some(s => s.value === norm)) return norm
     return selectableStorages[0]?.value || 'local'
   }
 
@@ -157,9 +169,18 @@ export function StoragePathPickerDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, storage, initialPath])
 
+  const isUnsupportedLegacyStorage = !isSupportedStorageType(activeStorage)
+
+  const pickerStorageSelectOptions = useMemo(() => {
+    if (!isUnsupportedLegacyStorage) return selectableStorages
+    const legacyLabel = `${STORAGE_TYPE_META[activeStorage]?.label || activeStorage}（暂不支持）`
+    return [{ value: activeStorage, label: legacyLabel }, ...selectableStorages]
+  }, [isUnsupportedLegacyStorage, activeStorage, selectableStorages])
+
   const listQ = useQuery({
     queryKey: ['storage-picker', activeStorage, currentPath, currentFileId],
     queryFn: async () => {
+      if (!isSupportedStorageType(activeStorage)) return []
       const payload: Record<string, unknown> = {
         storage: activeStorage,
         type: 'dir',
@@ -177,7 +198,7 @@ export function StoragePathPickerDialog({
       }
       return Array.isArray(res) ? res : res?.data || []
     },
-    enabled: open,
+    enabled: open && !isUnsupportedLegacyStorage,
     placeholderData: keepPreviousData,
     staleTime: 15_000,
     retry: false,
@@ -295,13 +316,13 @@ export function StoragePathPickerDialog({
 
             {/* 一级工具栏：存储切换（多存储时展示） + 一体化面包屑路径栏 + 返回/新建/刷新 */}
             <div className="px-3 py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center gap-2 bg-[var(--bg-surface)]/45">
-              {selectableStorages.length > 1 && (
-                <div className="w-[144px] shrink-0">
+              {pickerStorageSelectOptions.length > 1 && (
+                <div className="w-[164px] shrink-0">
                   <Select
                     size="sm"
                     value={activeStorage}
                     onValueChange={handleSwitchStorage}
-                    options={selectableStorages}
+                    options={pickerStorageSelectOptions}
                   />
                 </div>
               )}
@@ -338,7 +359,7 @@ export function StoragePathPickerDialog({
                   className="h-8 w-8"
                   title="返回上一级"
                   aria-label="返回上一级"
-                  disabled={currentPath === '/'}
+                  disabled={isUnsupportedLegacyStorage || currentPath === '/'}
                   onClick={() => navigateInto(parentDirOf(currentPath))}
                 >
                   <ArrowUp className="h-3.5 w-3.5" />
@@ -350,6 +371,7 @@ export function StoragePathPickerDialog({
                   className="h-8 w-8"
                   title="新建文件夹"
                   aria-label="新建文件夹"
+                  disabled={isUnsupportedLegacyStorage}
                   onClick={() => setCreatingDir(prev => !prev)}
                 >
                   <FolderPlus className="h-3.5 w-3.5" />
@@ -361,6 +383,7 @@ export function StoragePathPickerDialog({
                   className="h-8 w-8"
                   title="刷新目录"
                   aria-label="刷新目录"
+                  disabled={isUnsupportedLegacyStorage}
                   onClick={() => void listQ.refetch()}
                 >
                   {listQ.isFetching ? <Spinner size={14} /> : <RefreshCw className="h-3.5 w-3.5" />}
@@ -450,7 +473,22 @@ export function StoragePathPickerDialog({
 
             {/* 目录列表主体（keepPreviousData 保证点击进出目录 0 闪烁） */}
             <ScrollArea maxHeight={310} className="min-h-[250px] p-1.5">
-              {listQ.isLoading && !listQ.data ? (
+              {isUnsupportedLegacyStorage ? (
+                <EmptyState
+                  icon={<AlertTriangle className="h-7 w-7 text-[var(--status-warn)]" />}
+                  title="该存储暂不支持目录浏览（迁移遗留）"
+                  description={`MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）与中国移动云盘（u139），无法浏览「${STORAGE_TYPE_META[activeStorage]?.label || activeStorage}」。请切换至受支持存储。`}
+                  action={
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      onClick={() => handleSwitchStorage(selectableStorages[0]?.value || 'local')}
+                    >
+                      切换到{selectableStorages[0]?.label || '本地存储'}
+                    </Button>
+                  }
+                />
+              ) : listQ.isLoading && !listQ.data ? (
                 <div className="p-2 space-y-1.5">
                   {Array.from({ length: 6 }).map((_, idx) => (
                     <Skeleton key={idx} className="h-8 w-full rounded-md" />
@@ -581,10 +619,16 @@ export function StoragePathPickerDialog({
               type="button"
               variant="primary"
               size="sm"
-              disabled={disallowRoot && selectedPath === '/'}
-              title={disallowRoot && selectedPath === '/' ? '不支持选择根目录 /，请选择或进入子目录' : undefined}
+              disabled={isUnsupportedLegacyStorage || (disallowRoot && selectedPath === '/')}
+              title={
+                isUnsupportedLegacyStorage
+                  ? '该存储类型暂不支持，请先切换为受支持存储'
+                  : disallowRoot && selectedPath === '/'
+                    ? '不支持选择根目录 /，请选择或进入子目录'
+                    : undefined
+              }
               onClick={() => {
-                if (disallowRoot && selectedPath === '/') return
+                if (isUnsupportedLegacyStorage || (disallowRoot && selectedPath === '/')) return
                 const res = onSelect({
                   storage: activeStorage,
                   path: selectedPath,

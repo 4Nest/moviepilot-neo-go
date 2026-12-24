@@ -51,6 +51,8 @@ import {
   formatBytes,
   formatSpeed,
   isMaskedSecret,
+  isSupportedStorageType,
+  normalizeSupportedStorageType,
   type CustomFilterRule,
   type DownloaderConf,
   type MediaServerConf,
@@ -697,13 +699,16 @@ export function StorageCard({
   onEdit: () => void
   onDelete: () => void
 }) {
-  const typeKey = String(storage.type || 'local').toLowerCase()
+  const rawTypeKey = String(storage.type || 'local').trim().toLowerCase()
+  const typeKey = normalizeSupportedStorageType(rawTypeKey)
+  const isUnsupportedLegacy = !isSupportedStorageType(rawTypeKey)
   const meta = STORAGE_TYPE_META[typeKey] || STORAGE_TYPE_META.custom
   const isLocal = typeKey === 'local'
   const isConfigured =
-    isLocal ||
-    Boolean(account?.user_name || (usage?.total && usage.total > 0)) ||
-    Object.keys(storage.config || {}).some(k => Boolean(storage.config?.[k]))
+    !isUnsupportedLegacy &&
+    (isLocal ||
+      Boolean(account?.user_name || (usage?.total && usage.total > 0)) ||
+      Object.keys(storage.config || {}).some(k => Boolean(storage.config?.[k])))
   const total = usage?.total || 0
   const used = usage?.used !== undefined ? usage.used : total > 0 && usage?.available !== undefined ? Math.max(0, total - usage.available) : 0
   const pct = total > 0 ? Math.min(100, Math.round((used / total) * 1000) / 10) : 0
@@ -745,12 +750,21 @@ export function StorageCard({
               <span
                 className={cn(
                   'h-[7px] w-[7px] rounded-full shrink-0',
-                  isConfigured ? 'bg-[var(--status-ok)]' : 'bg-[var(--fg-muted)]',
+                  isUnsupportedLegacy
+                    ? 'bg-[var(--status-warn)]'
+                    : isConfigured
+                      ? 'bg-[var(--status-ok)]'
+                      : 'bg-[var(--fg-muted)]',
                 )}
               />
               <span className="text-sm font-semibold text-[var(--fg-primary)] truncate" title={storage.name}>
                 {storage.name}
               </span>
+              {isUnsupportedLegacy && (
+                <Badge tone="warn" className="shrink-0">
+                  暂不支持（迁移遗留）
+                </Badge>
+              )}
               {typeKey === 'u115' && account?.vip_level && (
                 <span className="px-1.5 py-0.5 rounded-md mp-text-ui font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] shrink-0">
                   {account.vip_level}
@@ -783,6 +797,14 @@ export function StorageCard({
                   </span>
                 </span>
                 <span className="font-medium text-[var(--fg-secondary)] shrink-0 mp-privacy">{pct}%</span>
+              </div>
+            ) : isUnsupportedLegacy ? (
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[var(--status-warn)]">
+                <span className="shrink-0">{meta.label}</span>
+                <span aria-hidden="true">·</span>
+                <span className="mp-text-ui text-[var(--fg-muted)]">
+                  迁移遗留项，当前仅支持本地 / 115 / 移动云盘，可直接删除清理
+                </span>
               </div>
             ) : (
               <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
@@ -1164,17 +1186,31 @@ export function DirectoryCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const storageOptions = (storages.length > 0
-    ? storages
+  const supportedStorages = storages.filter(st => isSupportedStorageType(st.type))
+  const supportedStorageOptions = (supportedStorages.length > 0
+    ? supportedStorages
     : [
         { name: '本地存储', type: 'local' },
         { name: '115 网盘', type: 'u115' },
         { name: '中国移动云盘', type: 'u139' },
       ]
   ).map(st => ({
-    value: st.type,
-    label: `${st.name} (${st.type})`,
+    value: normalizeSupportedStorageType(st.type),
+    label: `${st.name} (${normalizeSupportedStorageType(st.type)})`,
   }))
+
+  const withLegacyOptionIfNeeded = (current?: string) => {
+    const clean = String(current || '').trim().toLowerCase()
+    if (!clean || isSupportedStorageType(clean)) return supportedStorageOptions
+    const metaLabel = STORAGE_TYPE_META[clean]?.label || clean
+    return [
+      ...supportedStorageOptions,
+      { value: clean, label: `${metaLabel} (${clean} · 暂不支持)` },
+    ]
+  }
+
+  const srcStorageOptions = withLegacyOptionIfNeeded(draft.storage)
+  const destStorageOptions = withLegacyOptionIfNeeded(draft.library_storage)
 
   const resolveStorageName = (type?: string) => {
     if (!type) return '本地'
@@ -1518,7 +1554,7 @@ export function DirectoryCard({
                     id={`${uid}-storage`}
                     value={draft.storage || 'local'}
                     onValueChange={v => updateDraft('storage', v)}
-                    options={storageOptions}
+                    options={srcStorageOptions}
                   />
                 </div>
                 <div>
@@ -1598,7 +1634,7 @@ export function DirectoryCard({
                     id={`${uid}-library-storage`}
                     value={draft.library_storage || 'local'}
                     onValueChange={v => updateDraft('library_storage', v)}
-                    options={storageOptions}
+                    options={destStorageOptions}
                   />
                 </div>
                 <div>
@@ -1757,7 +1793,7 @@ export function DirectoryCard({
           storageOptions={
             pathPickerField === 'strm_output_dir'
               ? [{ value: 'local', label: '本地存储 (local)' }]
-              : storageOptions
+              : supportedStorageOptions
           }
           title={
             pathPickerField === 'download_path'

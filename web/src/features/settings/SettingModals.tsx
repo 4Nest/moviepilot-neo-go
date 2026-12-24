@@ -64,6 +64,8 @@ import {
   SCRAPING_SECTIONS,
   STORAGE_TYPE_META,
   adaptDefaultInstanceName,
+  isSupportedStorageType,
+  normalizeSupportedStorageType,
   type CustomFilterRule,
   type DownloaderConf,
   type L2QualityTier,
@@ -1186,7 +1188,7 @@ export function StorageModal({
   open: boolean
   initial: StorageConf | null
   isNew: boolean
-  /** 控制可选存储类型：local 仅本地/NAS，cloud 仅网盘类，all 为全部 */
+  /** 控制可选存储类型：local 仅本地存储，cloud 仅受支持网盘（u115/u139），all 为全部受支持存储 */
   storageScope?: 'all' | 'local' | 'cloud'
   existingNames?: string[]
   saving?: boolean
@@ -1201,7 +1203,9 @@ export function StorageModal({
   const [cloudAuthedHint, setCloudAuthedHint] = useState<string | null>(null)
   const [confirmClearU139, setConfirmClearU139] = useState(false)
 
-  const typeKey = String(draft?.type || initial?.type || 'local').toLowerCase()
+  const rawTypeKey = String(draft?.type || initial?.type || 'local').trim().toLowerCase()
+  const typeKey = normalizeSupportedStorageType(rawTypeKey)
+  const isLegacyUnsupported = !isNew && !isSupportedStorageType(rawTypeKey)
 
   const u115InfoQ = useQuery({
     queryKey: ['storage', 'usage', 'u115'],
@@ -1309,16 +1313,21 @@ export function StorageModal({
     setDraft(prev => (prev ? { ...prev, config: { ...(prev.config || {}), [key]: val } } : prev))
 
   const handleSubmit = () => {
+    if (!isSupportedStorageType(draft.type)) {
+      toast.error('当前仅原生支持本地存储、115 网盘与中国移动云盘，不支持保存该迁移遗留存储类型')
+      return
+    }
     if (!draft.name.trim()) {
       toast.error('请填写存储名称')
       return
     }
     const nextConfig = { ...(draft.config || {}) }
-    if (String(draft.type || '').toLowerCase() === 'u115') {
+    if (normalizeSupportedStorageType(draft.type) === 'u115') {
       delete nextConfig.cookies
     }
     onSave({
       ...draft,
+      type: normalizeSupportedStorageType(draft.type),
       name: draft.name.trim(),
       config: nextConfig,
     })
@@ -1360,17 +1369,14 @@ export function StorageModal({
     { value: 'local', label: '本地存储' },
     { value: 'u115', label: '115 网盘' },
     { value: 'u139', label: '中国移动云盘' },
-    { value: 'alipan', label: '阿里云盘' },
-    { value: 'openlist', label: 'OpenList' },
-    { value: 'alist', label: 'Alist / WebDAV' },
-    { value: 'rclone', label: 'Rclone' },
-    { value: 'smb', label: 'SMB / NAS' },
   ]
-  const storageTypeOptions = allStorageOptions.filter(opt => {
-    if (storageScope === 'local') return opt.value === 'local' || opt.value === 'smb' || opt.value === typeKey
-    if (storageScope === 'cloud') return (opt.value !== 'local' && opt.value !== 'smb') || opt.value === typeKey
-    return true
-  })
+  const storageTypeOptions = isLegacyUnsupported
+    ? [{ value: typeKey, label: `${STORAGE_TYPE_META[typeKey]?.label || draft.type}（暂不支持）` }]
+    : allStorageOptions.filter(opt => {
+        if (storageScope === 'local') return opt.value === 'local'
+        if (storageScope === 'cloud') return opt.value === 'u115' || opt.value === 'u139'
+        return true
+      })
 
   return (
     <>
@@ -1386,13 +1392,24 @@ export function StorageModal({
           </DialogTitle>
         </DialogHeader>
         <DialogBody className="space-y-4">
+          {isLegacyUnsupported && (
+            <InlineNote tone="warn" role="status">
+              <div className="space-y-1">
+                <div className="font-semibold">暂不支持（迁移遗留）</div>
+                <p className="text-xs leading-5">
+                  MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）与中国移动云盘（u139）。此
+                  「{STORAGE_TYPE_META[typeKey]?.label || draft.type}」配置为旧版迁移遗留项，当前仅供只读查看，建议直接在存储列表中删除或改用受支持存储。
+                </p>
+              </div>
+            </InlineNote>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <Label htmlFor={`${idPrefix}-type`}>存储类型</Label>
               <Select
                 id={`${idPrefix}-type`}
                 value={typeKey}
-                disabled={!isNew && typeKey === 'local'}
+                disabled={isLegacyUnsupported || (!isNew && typeKey === 'local')}
                 onValueChange={v =>
                   setDraft(prev => {
                     if (!prev) return prev
@@ -1410,8 +1427,9 @@ export function StorageModal({
               <Input
                 id="storage-modal-name"
                 value={draft.name}
+                disabled={isLegacyUnsupported}
                 onChange={e => setDraft(prev => (prev ? { ...prev, name: e.target.value } : prev))}
-                placeholder={storageScope === 'local' ? '如：NAS 影音库' : '如：115 影音主盘'}
+                placeholder={storageScope === 'local' ? '如：本地影音库' : '如：115 影音主盘'}
               />
             </div>
 
@@ -1751,61 +1769,13 @@ export function StorageModal({
                 </div>
               </div>
             )}
-
-            {['openlist', 'alist', 'smb'].includes(typeKey) && (
-              <>
-                <div className="sm:col-span-2">
-                  <Label htmlFor="storage-modal-host">服务地址 / 主机</Label>
-                  <Input
-                    id="storage-modal-host"
-                    value={draft.config?.host || ''}
-                    onChange={e => updateCfg('host', e.target.value)}
-                    placeholder={typeKey === 'smb' ? '192.168.1.10' : 'http://192.168.1.10:5244'}
-                    className="font-mono text-xs mp-privacy"
-                  />
-                </div>
-                <div>
-                  <Label htmlFor="storage-modal-user">用户名</Label>
-                  <Input
-                    id="storage-modal-user"
-                    value={draft.config?.username || ''}
-                    onChange={e => updateCfg('username', e.target.value)}
-                    className="mp-privacy"
-                  />
-                </div>
-                <div>
-                  <Label htmlFor="storage-modal-pass">密码 / Token</Label>
-                  <SecretInput id="storage-modal-pass" value={draft.config?.password || ''} onChange={v => updateCfg('password', v)} />
-                </div>
-              </>
-            )}
-
-            {typeKey === 'rclone' && (
-              <div className="sm:col-span-2">
-                <Label htmlFor="storage-modal-remote">Remote 名称与根路径</Label>
-                <Input
-                  id="storage-modal-remote"
-                  value={draft.config?.remote || ''}
-                  onChange={e => updateCfg('remote', e.target.value)}
-                  placeholder="gdrive:/media"
-                  className="font-mono text-xs mp-privacy"
-                />
-              </div>
-            )}
-
-            {typeKey === 'alipan' && (
-              <div className="sm:col-span-2">
-                <Label htmlFor="storage-modal-alipan-token">Refresh Token</Label>
-                <SecretInput id="storage-modal-alipan-token" value={draft.config?.refresh_token || ''} onChange={v => updateCfg('refresh_token', v)} />
-              </div>
-            )}
           </div>
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>
-            取消
+            {isLegacyUnsupported ? '关闭' : '取消'}
           </Button>
-          <Button variant="primary" size="sm" loading={saving} onClick={handleSubmit}>
+          <Button variant="primary" size="sm" loading={saving} disabled={isLegacyUnsupported} onClick={handleSubmit}>
             <Save className="h-3.5 w-3.5" /> 保存存储
           </Button>
         </DialogFooter>

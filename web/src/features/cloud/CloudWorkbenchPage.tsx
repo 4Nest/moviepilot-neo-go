@@ -2085,7 +2085,7 @@ export default function CloudWorkbenchPage() {
               <span className="mp-text-ui text-[var(--fg-muted)]">即时生效</span>
             </div>
             <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
-              统一配置 115、移动云盘、阿里云盘、OpenList、Alist 与 Rclone 账号授权
+              统一配置 115 网盘与中国移动云盘账号授权
             </p>
           </div>
         </div>
@@ -2133,7 +2133,7 @@ export default function CloudWorkbenchPage() {
           {cloudStorageEntries.length === 0 && (
             <AddInstanceCard
               label="添加网盘存储"
-              hint="115 / 移动云盘 / 阿里云盘 / OpenList / Alist / Rclone"
+              hint="115 网盘 / 中国移动云盘"
               onClick={() => openAddCloudStorage('u115')}
             />
           )}

@@ -254,6 +254,9 @@ func TestBatchH02_Loop5_03_SystemSettingAndStrmMappingsGuard(t *testing.T) {
 	settingKeys := []string{"Directories", "Downloaders", "MediaServers", "Storages", "Notifications"}
 	for _, key := range settingKeys {
 		seed := `[{"name":"demo-item","type":"demo"}]`
+		if key == "Storages" {
+			seed = `[{"name":"demo-local","type":"local"}]`
+		}
 		if resp, raw := doRaw(http.MethodPost, "/api/v1/system/setting/"+key, seed); resp.StatusCode != http.StatusOK {
 			t.Fatalf("初始化 %s 失败: %d %s", key, resp.StatusCode, raw)
 		}

@@ -3531,13 +3531,13 @@ export default function SettingsPage() {
 
         return (
         <div key="settings-tab-directory" className="space-y-4 mp-anim-tab-in">
-          {/* 本地与局域网存储实例卡片网格（网盘类存储已收归「云盘与 STRM」页统一配置） */}
+          {/* 本地存储实例卡片网格（网盘类存储已收归「云盘与 STRM」页统一配置） */}
           <SettingSectionCard
             id="sec-dir-storage"
             icon={<HardDrive />}
             tone="info"
             title="存储实例"
-            subtitle="管理本地与 SMB / NAS 存储；115、移动云盘等网盘存储请前往「云盘与 STRM」配置"
+            subtitle="管理本地存储；115、移动云盘等网盘存储请前往「云盘与 STRM」配置"
             instant
             count={localStorageEntries.length}
             highlighted={pulseSectionId === 'sec-dir-storage'}
@@ -3572,7 +3572,7 @@ export default function SettingsPage() {
                     size="sm"
                     variant="secondary"
                     onClick={() =>
-                      setStorageModal({ open: true, index: -1, item: createDefaultStorage('smb', storages.length) })
+                      setStorageModal({ open: true, index: -1, item: createDefaultStorage('local', storages.length) })
                     }
                   >
                     <Plus className="h-3.5 w-3.5" /> 添加存储
@@ -3613,9 +3613,9 @@ export default function SettingsPage() {
               {localStorageEntries.length === 0 && (
                 <AddInstanceCard
                   label="添加存储"
-                  hint="本地存储 / SMB / NAS"
+                  hint="本地存储"
                   onClick={() =>
-                    setStorageModal({ open: true, index: -1, item: createDefaultStorage('smb', storages.length) })
+                    setStorageModal({ open: true, index: -1, item: createDefaultStorage('local', storages.length) })
                   }
                 />
               )}

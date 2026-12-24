@@ -56,6 +56,7 @@ import {
   getMediaIdLabel,
   type MediaDataSource,
 } from '@/features/search/MediaIdSelector'
+import { isSupportedStorageType, normalizeSupportedStorageType } from '@/features/settings/settingsTypes'
 import { StoragePathPickerDialog } from './StoragePathPickerDialog'
 
 export interface ReorganizeSourceItem {
@@ -147,8 +148,6 @@ const TRANSFER_TYPE_OPTIONS = [
   { value: 'copy', label: '复制' },
   { value: 'softlink', label: '软链接' },
   { value: 'link', label: '硬链接' },
-  { value: 'rclone_copy', label: 'Rclone 复制' },
-  { value: 'rclone_move', label: 'Rclone 移动' },
   { value: 'strm', label: '生成 STRM' },
 ]
 
@@ -172,10 +171,6 @@ function normalizeTransferType(raw?: string): string {
     case 'symlink':
     case '软链接':
       return 'softlink'
-    case 'rclone_copy':
-      return 'rclone_copy'
-    case 'rclone_move':
-      return 'rclone_move'
     case 'strm':
       return 'strm'
     default:
@@ -477,10 +472,18 @@ export function ReorganizeDialog({
     setQueueFilter('')
     setAdvancedOpen(false)
 
+    const normalizeTargetStorageOrAuto = (raw?: string) => {
+      const clean = (raw || '').trim().toLowerCase()
+      if (!clean || !isSupportedStorageType(clean)) return ''
+      return normalizeSupportedStorageType(clean)
+    }
+
     if (isFromHistory && firstHistory) {
       if (isBatchHistory) {
         // 批量重新整理禁止沿用首条记录的旧 TMDB ID / 季号 / 指定集数，避免误识别旧 ID 或单集号覆盖整批任务
-        const uniqStorages = new Set(historyItems.map(h => (h.dest_storage || '').trim().toLowerCase()).filter(Boolean))
+        const uniqStorages = new Set(
+          historyItems.map(h => normalizeTargetStorageOrAuto(h.dest_storage)).filter(Boolean),
+        )
         const uniqModes = new Set(historyItems.map(h => normalizeTransferType(h.mode)).filter(Boolean))
         const uniqTypes = new Set(historyItems.map(h => normalizeMediaTypeValue(h.type)).filter(Boolean))
         setTargetStorage(uniqStorages.size === 1 ? Array.from(uniqStorages)[0] : '')
@@ -493,7 +496,7 @@ export function ReorganizeDialog({
         setSeason('')
         setEpisodeDetail('')
       } else {
-        setTargetStorage((firstHistory.dest_storage || '').trim().toLowerCase())
+        setTargetStorage(normalizeTargetStorageOrAuto(firstHistory.dest_storage))
         setTargetPath(defaultTargetPath || '')
         setTransferType(normalizeTransferType(firstHistory.mode))
         setMediaType(normalizeMediaTypeValue(firstHistory.type || defaultMediaType))
@@ -518,7 +521,7 @@ export function ReorganizeDialog({
       setFromHistory(true)
       setCleanupOldDest(true)
     } else {
-      setTargetStorage(defaultStorage)
+      setTargetStorage(normalizeTargetStorageOrAuto(defaultStorage))
       setTargetPath(defaultTargetPath)
       setTransferType('')
       setMediaType(normalizeMediaTypeValue(defaultMediaType))
@@ -577,17 +580,21 @@ export function ReorganizeDialog({
       ['u115', '115 网盘'],
     ])
     for (const s of storagesQ.data || []) {
-      const k = (s.type || '').toLowerCase()
+      const rawKey = (s.type || '').trim().toLowerCase()
+      if (!rawKey || !isSupportedStorageType(rawKey)) continue
+      const k = normalizeSupportedStorageType(rawKey)
       const customName = (s.name || '').trim()
-      if (!k) continue
       if (byType.has(k)) {
         if (customName && k !== 'local') byType.set(k, customName)
       } else {
-        byType.set(k, customName || s.type)
+        byType.set(k, customName || formatStorageDisplayName(k))
       }
     }
-    if (targetStorage && !byType.has(targetStorage)) {
-      byType.set(targetStorage, formatStorageDisplayName(targetStorage))
+    if (targetStorage && isSupportedStorageType(targetStorage)) {
+      const normTarget = normalizeSupportedStorageType(targetStorage)
+      if (!byType.has(normTarget)) {
+        byType.set(normTarget, formatStorageDisplayName(normTarget))
+      }
     }
     return Array.from(byType.entries()).map(([value, label]) => ({ value, label }))
   }, [storagesQ.data, targetStorage])
