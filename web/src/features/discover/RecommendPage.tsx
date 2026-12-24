@@ -505,17 +505,17 @@ export default function RecommendPage() {
     [subscribesQ.data, openEditAfterAdd, quickSubscribeMovie],
   )
 
-  // 精选推荐横版宽银幕 Hero 轮播数据：优先抽取含高清横版 backdrop_path 的条目，确保横幅视觉质感
+  // 精选推荐横版宽银幕 Hero 轮播数据：只要当前分类下已加载出 >= 3 部含高清横版 backdrop_path 的作品，就纯粹展示横版剧照，不混入竖版凑数
   const featuredSlides = useMemo<RecommendHeroSlide[]>(() => {
     const withBackdrop: RecommendHeroSlide[] = []
     const posterOnly: RecommendHeroSlide[] = []
     const seen = new Set<string>()
-    for (let i = 0; i < visibleShelves.length && withBackdrop.length + posterOnly.length < 18; i++) {
+    for (let i = 0; i < visibleShelves.length && withBackdrop.length < 7; i++) {
       const shelf = visibleShelves[i]
       const list = shelfQueries[i]?.data
       if (!Array.isArray(list) || list.length === 0) continue
       for (const media of list) {
-        if (withBackdrop.length >= 7 && posterOnly.length >= 4) break
+        if (withBackdrop.length >= 7) break
         const title = (media.title || '').trim()
         const backdropPath = (media.backdrop_path || '').trim()
         const posterPath = (media.poster_path || '').trim()
@@ -540,10 +540,13 @@ export default function RecommendPage() {
         }
         if (backdropPath) {
           withBackdrop.push(slide)
-        } else {
+        } else if (posterOnly.length < 7) {
           posterOnly.push(slide)
         }
       }
+    }
+    if (withBackdrop.length >= 3) {
+      return withBackdrop.slice(0, 7)
     }
     return [...withBackdrop, ...posterOnly].slice(0, 7)
   }, [visibleShelves, shelfQueries, subscribedKeys])

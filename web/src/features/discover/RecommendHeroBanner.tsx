@@ -43,7 +43,7 @@ function sanitizeOverview(raw?: string): string {
  * 推荐页影院级横版宽银幕精选轮播：
  * - 优先使用 w1280 高清横版剧照铺满大舞台；无横版剧照时以柔焦氛围底图 + 右侧 2:3 海报立绘优雅降级。
  * - 纯 GPU 合成（opacity + transform）交叉淡入淡出，并提前预解码相邻帧消除闪白与掉帧。
- * - 左右切换按钮与页码绝对锚定在右下角固定坐标，不受片名长短影响，连点绝不移位。
+ * - 左右切换按钮与页码绝对锚定在右上角固定坐标，不受片名长短影响，连点绝不移位，也不遮挡海报或底部内容。
  */
 export function RecommendHeroBanner({ slides, onSubscribe }: RecommendHeroBannerProps) {
   const slideSignature = useMemo(() => slides.map(s => s.id).join('|'), [slides])
@@ -212,25 +212,14 @@ export function RecommendHeroBanner({ slides, onSubscribe }: RecommendHeroBanner
           >
             {url ? (
               isPosterFallback ? (
-                <>
-                  {/* 仅竖版海报时：静态暗化柔焦氛围底 + 右侧 2:3 高清立绘海报，突出重点且不拉伸人脸 */}
-                  <img
-                    src={url}
-                    alt=""
-                    decoding="async"
-                    onError={() => handleImgError(slide)}
-                    className="absolute inset-0 h-full w-full object-cover scale-110 blur-2xl opacity-45 brightness-[0.55]"
-                  />
-                  <div className="hidden sm:flex absolute right-8 lg:right-14 top-7 bottom-20 items-center justify-end">
-                    <img
-                      src={url}
-                      alt={slide.title}
-                      decoding="async"
-                      onError={() => handleImgError(slide)}
-                      className="h-full aspect-[2/3] object-cover rounded-[12px] shadow-[0_20px_50px_rgba(0,0,0,0.65)] ring-1 ring-white/15"
-                    />
-                  </div>
-                </>
+                /* 仅竖版海报时：底层铺满柔焦提色氛围底图，清晰 2:3 立绘层位于暗角遮罩之上（z-[3]）保持通透 */
+                <img
+                  src={url}
+                  alt=""
+                  decoding="async"
+                  onError={() => handleImgError(slide)}
+                  className="absolute inset-0 h-full w-full object-cover scale-125 blur-2xl opacity-70 brightness-[0.72] saturate-125"
+                />
               ) : (
                 <img
                   src={url}
@@ -251,25 +240,80 @@ export function RecommendHeroBanner({ slides, onSubscribe }: RecommendHeroBanner
       {/* 影院级双层渐变暗角遮罩：左侧字幕暗区 + 底部承托暗角，右侧保留通透剧照视野 */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 z-[2] bg-gradient-to-r from-[#0b0d13]/92 via-[#0b0d13]/58 to-[#0b0d13]/12"
+        className="pointer-events-none absolute inset-0 z-[2] bg-gradient-to-r from-[#0b0d13]/92 via-[#0b0d13]/52 to-transparent"
       />
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 z-[2] bg-gradient-to-t from-[#0b0d13]/95 via-[#0b0d13]/25 to-transparent"
+        className="pointer-events-none absolute inset-0 z-[2] bg-gradient-to-t from-[#0b0d13]/92 via-[#0b0d13]/22 to-transparent"
       />
 
-      {/* 顶部左角来源角标（固定位置） */}
-      <div className="absolute top-4 left-5 sm:top-5 sm:left-7 z-[4] flex items-center gap-2 pointer-events-none">
-        <span className="inline-flex items-center gap-1.5 h-7 px-3 rounded-full bg-black/45 backdrop-blur-md border border-white/12 text-[12px] font-medium text-white/92">
+      {/* 竖版海报高清立绘层（z-[3]，位于暗角遮罩之上、顶栏切换控台之下）：完整通透展示，零遮挡、无压暗 */}
+      {slides.map((slide, idx) => {
+        const shouldMount =
+          idx === activeIdx || idx === exitingIdx || idx === nextIdx || idx === prevNeighborIdx
+        if (!shouldMount) return null
+        const { url, isPosterFallback } = resolveSlideArt(slide)
+        if (!url || !isPosterFallback) return null
+        const isCurrent = idx === activeIdx
+
+        return (
+          <div
+            key={`poster-${slide.id}`}
+            aria-hidden={!isCurrent}
+            className={cn(
+              'mp-rec-hero__layer pointer-events-none hidden sm:flex absolute right-7 lg:right-12 top-[74px] bottom-7 items-center justify-end',
+              isCurrent ? 'mp-rec-hero__layer--active z-[3]' : 'mp-rec-hero__layer--idle z-[2]',
+            )}
+          >
+            <div className="relative h-full aspect-[2/3] rounded-[12px] overflow-hidden bg-black/30 shadow-[0_24px_56px_rgba(0,0,0,0.72)] ring-1 ring-white/20">
+              <img
+                src={url}
+                alt={slide.title}
+                decoding="async"
+                onError={() => handleImgError(slide)}
+                className="h-full w-full object-cover object-center"
+              />
+            </div>
+          </div>
+        )
+      })}
+
+      {/* 顶部对称栏：左侧来源角标 + 右侧绝对固定坐标切换控制台（永不遮挡右侧海报与底部内容） */}
+      <div className="absolute top-4 inset-x-5 sm:top-5 sm:inset-x-7 z-[4] flex items-center justify-between gap-3 pointer-events-none">
+        <span className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-black/45 backdrop-blur-md border border-white/12 text-[12px] font-medium text-white/92 min-w-0 max-w-[60%]">
           <Sparkles className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />
-          <span>精选推荐</span>
-          <span className="text-white/35">·</span>
-          <span className="text-white/75">{active.shelfTitle}</span>
+          <span className="shrink-0">精选推荐</span>
+          <span className="text-white/35 shrink-0">·</span>
+          <span className="text-white/75 truncate">{active.shelfTitle}</span>
         </span>
+
+        {count > 1 && (
+          <div className="pointer-events-auto inline-flex items-center gap-1 p-1 rounded-full bg-black/48 backdrop-blur-md border border-white/14 shrink-0">
+            <button
+              type="button"
+              aria-label="上一张精选"
+              onClick={() => goTo(cur => cur - 1)}
+              className="h-7 w-7 rounded-full inline-flex items-center justify-center text-white/90 hover:text-white hover:bg-white/15 active:scale-92 cursor-pointer transition-[background-color,transform] duration-150 focus-visible:outline-2 focus-visible:outline-white"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+            <span className="w-[50px] text-center text-[12px] font-medium tabular-nums text-white/85">
+              {counterText}
+            </span>
+            <button
+              type="button"
+              aria-label="下一张精选"
+              onClick={() => goTo(cur => cur + 1)}
+              className="h-7 w-7 rounded-full inline-flex items-center justify-center text-white/90 hover:text-white hover:bg-white/15 active:scale-92 cursor-pointer transition-[background-color,transform] duration-150 focus-visible:outline-2 focus-visible:outline-white"
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* 左下角主角信息与主次操作区（固定左边距与最大宽度，绝不挤压右下角按钮） */}
-      <div className="absolute left-5 sm:left-7 right-5 sm:right-[240px] lg:right-[340px] bottom-5 sm:bottom-7 z-[4] flex flex-col justify-end">
+      {/* 左下角主角信息与主次操作区（右侧留足竖版立绘安全距离，绝不碰撞） */}
+      <div className="absolute left-5 sm:left-7 right-5 sm:right-[230px] lg:right-[300px] bottom-6 sm:bottom-7 z-[4] flex flex-col justify-end">
         <div key={active.id} className="mp-rec-hero__copy space-y-3">
           {/* 类型 / 年份 / 评分 */}
           <div className="flex flex-wrap items-center gap-2 text-[12px] font-medium text-white/80">
@@ -301,7 +345,7 @@ export function RecommendHeroBanner({ slides, onSubscribe }: RecommendHeroBanner
           )}
         </div>
 
-        {/* 主次行动按钮（独立于文字动画外，切帧时按钮位置纹丝不动） */}
+        {/* 主次行动按钮 + 轻量化胶囊切帧圆点（单行齐平，永不遮挡右侧海报或剧照主体） */}
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <Link
             to={active.href}
@@ -332,86 +376,41 @@ export function RecommendHeroBanner({ slides, onSubscribe }: RecommendHeroBanner
               </>
             )}
           </button>
+
+          {count > 1 && (
+            <div className="ml-1 inline-flex items-center gap-1.5" role="tablist" aria-label="切换精选剧照">
+              {slides.map((slide, idx) => {
+                const isCurrent = idx === activeIdx
+                return (
+                  <button
+                    key={slide.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isCurrent}
+                    aria-label={`切换到 ${slide.title}`}
+                    title={slide.title}
+                    onClick={() => goTo(idx)}
+                    className="h-5 px-0.5 inline-flex items-center cursor-pointer focus-visible:outline-2 focus-visible:outline-white rounded-full"
+                  >
+                    <span
+                      className={cn(
+                        'block h-[5px] rounded-full transition-[width,background-color] duration-200',
+                        isCurrent ? 'w-5 bg-white' : 'w-[5px] bg-white/35 hover:bg-white/65',
+                      )}
+                    />
+                  </button>
+                )
+              })}
+            </div>
+          )}
         </div>
       </div>
 
-      {/* 右下角固定锚点控制台：切换按钮绝对固定位置，连点绝不漂移 */}
-      {count > 1 && (
-        <div className="absolute right-5 sm:right-7 bottom-5 sm:bottom-7 z-[4] flex flex-col items-end gap-3">
-          {/* 桌面端横版迷你剧照快切条 */}
-          <div className="hidden lg:flex items-center gap-1.5" role="tablist" aria-label="切换精选剧照">
-            {slides.map((slide, idx) => {
-              const isCurrent = idx === activeIdx
-              const thumb = resolveMediaImageUrl(slide.backdropPath || slide.posterPath, 'w342')
-              return (
-                <button
-                  key={slide.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={isCurrent}
-                  aria-label={`切换到 ${slide.title}`}
-                  title={slide.title}
-                  onClick={() => goTo(idx)}
-                  className={cn(
-                    'relative h-[34px] w-[58px] rounded-[7px] overflow-hidden cursor-pointer border transition-[transform,opacity,border-color] duration-200 focus-visible:outline-2 focus-visible:outline-white focus-visible:outline-offset-1',
-                    isCurrent
-                      ? 'border-white/85 opacity-100 scale-105 shadow-[0_6px_16px_-4px_rgba(0,0,0,0.75)]'
-                      : 'border-white/15 opacity-55 hover:opacity-90',
-                  )}
-                >
-                  {thumb ? (
-                    <img
-                      src={thumb}
-                      alt=""
-                      loading="lazy"
-                      decoding="async"
-                      className="h-full w-full object-cover"
-                    />
-                  ) : (
-                    <span className="block h-full w-full bg-white/10" />
-                  )}
-                  {isCurrent && !paused && !prefersReducedMotion && (
-                    <span
-                      key={`prog-${active.id}`}
-                      aria-hidden="true"
-                      className="mp-rec-hero__thumb-progress absolute inset-x-0 bottom-0 h-[2px] bg-white origin-left"
-                    />
-                  )}
-                </button>
-              )
-            })}
-          </div>
-
-          {/* 固定坐标切换控件组：[上一张] [01 / 09] [下一张] */}
-          <div className="inline-flex items-center gap-1.5 p-1 rounded-full bg-black/48 backdrop-blur-md border border-white/14">
-            <button
-              type="button"
-              aria-label="上一张精选"
-              onClick={() => goTo(cur => cur - 1)}
-              className="h-8 w-8 rounded-full inline-flex items-center justify-center text-white/90 hover:text-white hover:bg-white/15 active:scale-92 cursor-pointer transition-[background-color,transform] duration-150 focus-visible:outline-2 focus-visible:outline-white"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
-            <span className="w-[54px] text-center text-[12px] font-medium tabular-nums text-white/80">
-              {counterText}
-            </span>
-            <button
-              type="button"
-              aria-label="下一张精选"
-              onClick={() => goTo(cur => cur + 1)}
-              className="h-8 w-8 rounded-full inline-flex items-center justify-center text-white/90 hover:text-white hover:bg-white/15 active:scale-92 cursor-pointer transition-[background-color,transform] duration-150 focus-visible:outline-2 focus-visible:outline-white"
-            >
-              <ChevronRight className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* 底部极细自动切换进度线（小屏 / 中屏无缩略条时也能一眼感知自动轮播节奏） */}
+      {/* 底部极细自动切换进度线（hover / focus 暂停） */}
       {count > 1 && !prefersReducedMotion && (
         <div
           aria-hidden="true"
-          className="lg:hidden pointer-events-none absolute inset-x-0 bottom-0 z-[4] h-[2px] bg-white/10 overflow-hidden"
+          className="pointer-events-none absolute inset-x-0 bottom-0 z-[4] h-[2px] bg-white/10 overflow-hidden"
         >
           <span
             key={`bar-${active.id}`}
@@ -440,7 +439,6 @@ const heroCss = /* css */ `
 .mp-rec-hero__copy {
   animation: mp-rec-hero-copy-in 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-.mp-rec-hero__thumb-progress,
 .mp-rec-hero__bar {
   animation: mp-rec-hero-progress ${AUTOPLAY_MS}ms linear both;
 }
@@ -468,7 +466,6 @@ const heroCss = /* css */ `
     transform: none;
   }
   .mp-rec-hero__copy,
-  .mp-rec-hero__thumb-progress,
   .mp-rec-hero__bar {
     animation: none;
   }
