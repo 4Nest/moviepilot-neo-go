@@ -33,6 +33,89 @@ import {
 } from './MediaCard'
 import { RecommendHeroBanner, type RecommendHeroSlide } from './RecommendHeroBanner'
 import { SubscribeSeasonDialog } from './SubscribeSeasonDialog'
+import { resolveCalendarItemWeekday } from './DiscoverPage'
+
+export const RECOMMEND_BANGUMI_CALENDAR_MAX_ITEMS = 20
+
+const WEEKDAY_SHORT_LABELS: Record<number, string> = {
+  1: '周一',
+  2: '周二',
+  3: '周三',
+  4: '周四',
+  5: '周五',
+  6: '周六',
+  7: '周日',
+}
+
+function resolveBangumiDoingCount(item: ExtendedMediaItem): number {
+  const extra = item.extra && typeof item.extra === 'object' ? item.extra : null
+  if (!extra) return 0
+  const raw = extra.doing
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw
+  if (typeof raw === 'string') {
+    const parsed = Number(raw.trim())
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return 0
+}
+
+function resolveBangumiPositiveRank(item: ExtendedMediaItem): number {
+  const raw = item.rank
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0
+}
+
+/**
+ * 推荐页「Bangumi 每日放送」横滑栏精选逻辑：
+ * - 完整保留服务端 7 天数据（点击「更多」仍可浏览全周），横滑栏默认聚焦今日放送；
+ * - 按在看人数（extra.doing）降序排列，其次按真实排名升序（有排名优先于未上榜）、再按评分降序；
+ * - 若今日放送为空则回退全部 7 天按相同热度规则排序，并限制横滑栏最多展示 maxItems 条。
+ */
+export function selectRecommendBangumiCalendarItems(
+  items: ExtendedMediaItem[],
+  todayWeekday: number = new Date().getDay() || 7,
+  maxItems: number = RECOMMEND_BANGUMI_CALENDAR_MAX_ITEMS,
+): {
+  items: ExtendedMediaItem[]
+  showingToday: boolean
+  todayWeekday: number
+  subtitle?: string
+} {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { items: [], showingToday: false, todayWeekday }
+  }
+  const normalizedToday = todayWeekday >= 1 && todayWeekday <= 7 ? todayWeekday : 1
+  const todayItems = items.filter(it => resolveCalendarItemWeekday(it) === normalizedToday)
+  const showingToday = todayItems.length > 0
+  const pool = showingToday ? todayItems : items
+
+  const sorted = pool
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const doingDiff = resolveBangumiDoingCount(b.item) - resolveBangumiDoingCount(a.item)
+      if (doingDiff !== 0) return doingDiff
+      const rankA = resolveBangumiPositiveRank(a.item)
+      const rankB = resolveBangumiPositiveRank(b.item)
+      if (rankA > 0 && rankB > 0 && rankA !== rankB) return rankA - rankB
+      if (rankA > 0 && rankB === 0) return -1
+      if (rankA === 0 && rankB > 0) return 1
+      const scoreDiff = (b.item.vote_average || 0) - (a.item.vote_average || 0)
+      if (scoreDiff !== 0) return scoreDiff
+      return a.idx - b.idx
+    })
+    .map(entry => entry.item)
+
+  const capped = maxItems > 0 ? sorted.slice(0, maxItems) : sorted
+  const wdLabel = WEEKDAY_SHORT_LABELS[normalizedToday]
+  const subtitle = showingToday
+    ? `今日（${wdLabel}）· 按在看热度`
+    : '本周放送 · 按在看热度'
+  return {
+    items: capped,
+    showingToday,
+    todayWeekday: normalizedToday,
+    subtitle,
+  }
+}
 
 export type RecommendTabKey = 'all' | 'movie' | 'tv' | 'anime' | 'rank'
 
@@ -505,6 +588,19 @@ export default function RecommendPage() {
     [subscribesQ.data, openEditAfterAdd, quickSubscribeMovie],
   )
 
+  const shelfDisplayData = useMemo(
+    () =>
+      visibleShelves.map((shelf, index) => {
+        const raw = shelfQueries[index]?.data || []
+        if (shelf.id === 'bangumi_calendar') {
+          const picked = selectRecommendBangumiCalendarItems(raw)
+          return { items: picked.items, subtitle: picked.subtitle }
+        }
+        return { items: raw, subtitle: undefined as string | undefined }
+      }),
+    [visibleShelves, shelfQueries],
+  )
+
   // 精选推荐横版宽银幕 Hero 轮播数据：只要当前分类下已加载出 >= 3 部含高清横版 backdrop_path 的作品，就纯粹展示横版剧照，不混入竖版凑数
   const featuredSlides = useMemo<RecommendHeroSlide[]>(() => {
     const withBackdrop: RecommendHeroSlide[] = []
@@ -512,7 +608,7 @@ export default function RecommendPage() {
     const seen = new Set<string>()
     for (let i = 0; i < visibleShelves.length && withBackdrop.length < 7; i++) {
       const shelf = visibleShelves[i]
-      const list = shelfQueries[i]?.data
+      const list = shelfDisplayData[i]?.items
       if (!Array.isArray(list) || list.length === 0) continue
       for (const media of list) {
         if (withBackdrop.length >= 7) break
@@ -549,7 +645,7 @@ export default function RecommendPage() {
       return withBackdrop.slice(0, 7)
     }
     return [...withBackdrop, ...posterOnly].slice(0, 7)
-  }, [visibleShelves, shelfQueries, subscribedKeys])
+  }, [visibleShelves, shelfDisplayData, subscribedKeys])
 
   return (
     <div className="space-y-6">
@@ -650,8 +746,9 @@ export default function RecommendPage() {
               >
                 <MediaRail
                   title={shelf.title}
+                  subtitle={isActivated ? shelfDisplayData[index]?.subtitle : undefined}
                   moreHref={shelf.moreHref}
-                  items={isActivated ? q?.data || [] : []}
+                  items={isActivated ? shelfDisplayData[index]?.items || [] : []}
                   loading={!isActivated || Boolean(q?.isLoading)}
                   fallbackSource={shelf.source}
                   fallbackType={shelf.mediaType}

@@ -453,6 +453,7 @@ describe('DiscoverPage 工具栏「纯海报 / 显示片名」持久化切换与
     mockedGet.mockImplementation(async (path: string) => {
       if (path === 'subscribe/') return []
       if (path === 'discover/bangumi_calendar') {
+        const todayWd = new Date().getDay() || 7
         return [
           {
             source: 'bangumi',
@@ -461,7 +462,8 @@ describe('DiscoverPage 工具栏「纯海报 / 显示片名」持久化切换与
             year: '2026',
             bangumi_id: 500001,
             poster_path: 'https://lain.bgm.tv/pic/cover/l/demo.jpg',
-            extra: { weekday: 1, weekday_cn: '周一' },
+            weekday: todayWd,
+            extra: { weekday_id: todayWd },
           },
         ]
       }

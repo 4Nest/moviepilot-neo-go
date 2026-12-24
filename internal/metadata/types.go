@@ -91,11 +91,13 @@ type DiscoverItem struct {
 	Extra         map[string]any      `json:"extra,omitempty"`
 }
 
-// DiscoverPageResult 表示带上游分页总数的发现/推荐结果（供 API 层透传 X-Total-Count 响应头）。
+// DiscoverPageResult 表示带上游分页总数的发现/推荐结果（供 API 层透传 X-Total-Count / X-Page-Limit / X-Max-Offset 响应头）。
 type DiscoverPageResult struct {
-	Items    []DiscoverItem
-	Total    int
-	HasTotal bool
+	Items     []DiscoverItem
+	Total     int
+	HasTotal  bool
+	PageLimit int
+	MaxOffset int
 }
 
 // ToMediaInfo 将发现条目转换为标准 domain.MediaInfo。
@@ -143,6 +145,7 @@ type DiscoverRequest struct {
 	Limit             int              `json:"limit,omitempty"`
 	Year              int              `json:"year,omitempty"`
 	YearRaw           string           `json:"year_raw,omitempty"`
+	Month             int              `json:"month,omitempty"`
 	DateGte           string           `json:"date_gte,omitempty"`
 	DateLte           string           `json:"date_lte,omitempty"`
 	VoteAvgGte        string           `json:"vote_average_gte,omitempty"`

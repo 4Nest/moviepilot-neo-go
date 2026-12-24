@@ -1300,7 +1300,7 @@ func buildDiscoverCacheKey(req DiscoverRequest, isRecommend bool, tmdbLang strin
 			normSrcs = append(normSrcs, t)
 		}
 	}
-	return fmt.Sprintf("rec=%t|src=%s|mt=%s|cat=%s|sort=%s|genre=%s|net=%s|lang=%s|tags=%s|season=%s|yr=%d|yraw=%s|gte=%s|lte=%s|vg=%s|vc=%s|ch=%s|area=%s|kind=%s|style=%s|sver=%s|slang=%s|sst=%s|fin=%s|cr=%s|pay=%s|st=%d|scat=%s|wd=%d|nosd=%t|p=%d|l=%d|tl=%s",
+	return fmt.Sprintf("rec=%t|src=%s|mt=%s|cat=%s|sort=%s|genre=%s|net=%s|lang=%s|tags=%s|season=%s|yr=%d|yraw=%s|mon=%d|gte=%s|lte=%s|vg=%s|vc=%s|ch=%s|area=%s|kind=%s|style=%s|sver=%s|slang=%s|sst=%s|fin=%s|cr=%s|pay=%s|st=%d|scat=%s|wd=%d|nosd=%t|p=%d|l=%d|tl=%s",
 		isRecommend,
 		strings.Join(normSrcs, ","),
 		req.MediaType,
@@ -1313,6 +1313,7 @@ func buildDiscoverCacheKey(req DiscoverRequest, isRecommend bool, tmdbLang strin
 		strings.ToUpper(strings.TrimSpace(req.AnimeSeason)),
 		req.Year,
 		strings.TrimSpace(req.YearRaw),
+		req.Month,
 		strings.TrimSpace(req.DateGte),
 		strings.TrimSpace(req.DateLte),
 		strings.TrimSpace(req.VoteAvgGte),
@@ -1392,6 +1393,69 @@ func (a *Aggregator) tryBangumiStaleFallback(ctx context.Context, normReq Discov
 	return res, true
 }
 
+func buildBangumiDiscoverOptions(req DiscoverRequest, page, limit int) (BangumiDiscoverOptions, int, int) {
+	if page <= 0 {
+		page = 1
+	}
+	year, yearStart, yearEnd, ok := ParseBangumiYearParam(req.YearRaw)
+	if !ok {
+		year, yearStart, yearEnd = 0, 0, 0
+	}
+	if year == 0 && yearStart == 0 && req.Year > 0 {
+		year = req.Year
+	}
+	season, _ := NormalizeBangumiSeason(req.AnimeSeason)
+	month := req.Month
+	if month < 0 || month > 12 {
+		month = 0
+	}
+	if (season != "" || month > 0) && year == 0 && yearStart == 0 {
+		year = time.Now().Year()
+	}
+	sortBy, _ := NormalizeBangumiSort(req.SortBy)
+	var tags []string
+	if rawTags := strings.TrimSpace(req.Tags); rawTags != "" {
+		for _, part := range strings.Split(rawTags, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				tags = append(tags, t)
+			}
+		}
+	}
+	opts := BangumiDiscoverOptions{
+		SubjectType: req.SubjectType,
+		Cat:         strings.TrimSpace(req.SubjectCat),
+		SortBy:      sortBy,
+		Year:        year,
+		YearStart:   yearStart,
+		YearEnd:     yearEnd,
+		Month:       month,
+		Season:      season,
+		Tags:        tags,
+	}
+	useSearch := ShouldUseBangumiSearch(opts)
+	effectiveLimit := limit
+	maxOffset := 0
+	if useSearch {
+		if effectiveLimit <= 0 {
+			effectiveLimit = BangumiSearchDefaultLimit
+		}
+		if effectiveLimit > BangumiSearchMaxLimit {
+			effectiveLimit = BangumiSearchMaxLimit
+		}
+		maxOffset = BangumiSearchMaxOffset
+	} else {
+		if effectiveLimit <= 0 {
+			effectiveLimit = BangumiBrowseDefaultLimit
+		}
+		if effectiveLimit > BangumiBrowseMaxLimit {
+			effectiveLimit = BangumiBrowseMaxLimit
+		}
+	}
+	opts.Limit = effectiveLimit
+	opts.Offset = (page - 1) * effectiveLimit
+	return opts, effectiveLimit, maxOffset
+}
+
 func (a *Aggregator) aggregateListsWithMeta(ctx context.Context, req DiscoverRequest, isRecommend bool) (DiscoverPageResult, error) {
 	if err := ctx.Err(); err != nil {
 		return DiscoverPageResult{}, err
@@ -1439,6 +1503,28 @@ func (a *Aggregator) aggregateListsWithMeta(ctx context.Context, req DiscoverReq
 			Total:    total,
 			HasTotal: true,
 		}, nil
+	}
+
+	// Bangumi 探索列表按双轨路由确定默认分页大小（索引轨默认 50/页，搜索轨上限 20/页且 offset>=1000 短路）
+	if isBangumiDiscoverRequest(normReq) && strings.EqualFold(strings.TrimSpace(normReq.Category), "discover") {
+		opts, effectiveLimit, maxOffset := buildBangumiDiscoverOptions(normReq, normReq.Page, normReq.Limit)
+		normReq.Limit = effectiveLimit
+		if maxOffset > 0 && opts.Offset >= maxOffset {
+			return DiscoverPageResult{
+				Items:     []DiscoverItem{},
+				Total:     0,
+				HasTotal:  false,
+				PageLimit: effectiveLimit,
+				MaxOffset: maxOffset,
+			}, nil
+		}
+		res, err := a.aggregateListsCached(ctx, normReq, isRecommend)
+		if err != nil {
+			return DiscoverPageResult{}, err
+		}
+		res.PageLimit = effectiveLimit
+		res.MaxOffset = maxOffset
+		return res, nil
 	}
 
 	if normReq.Limit <= 0 {
@@ -1673,21 +1759,17 @@ func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverReq
 					return
 				}
 				if strings.EqualFold(strings.TrimSpace(req.Category), "discover") {
-					var bgmTotal int
-					items, bgmTotal, err = a.bangumi.BrowseSubjectsWithTotal(
-						ctx,
-						req.SubjectType,
-						req.SubjectCat,
-						req.SortBy,
-						req.Year,
-						limit,
-						(page-1)*limit,
-					)
-					if err == nil && len(sources) == 1 && bgmTotal >= 0 {
-						mu.Lock()
-						totalCount = bgmTotal
-						hasTotal = true
-						mu.Unlock()
+					opts, _, _ := buildBangumiDiscoverOptions(req, page, limit)
+					var bgmRes DiscoverPageResult
+					bgmRes, err = a.bangumi.DiscoverSubjects(ctx, opts)
+					if err == nil {
+						items = bgmRes.Items
+						if len(sources) == 1 && bgmRes.HasTotal && bgmRes.Total >= 0 {
+							mu.Lock()
+							totalCount = bgmRes.Total
+							hasTotal = true
+							mu.Unlock()
+						}
 					}
 				} else {
 					days, derr := a.bangumi.GetDailyCalendar(ctx)

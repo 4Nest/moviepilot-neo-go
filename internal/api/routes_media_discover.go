@@ -768,6 +768,10 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 			req.Weekday = weekday
 		} else {
 			req.Category = "discover"
+			if berr := parseBangumiDiscoverQuery(r, &req); berr != nil {
+				writeDetailError(w, http.StatusBadRequest, berr.Error())
+				return
+			}
 		}
 	case strings.HasPrefix(source, "anilist"):
 		req.Sources = []string{metadata.SourceAniList}
@@ -812,6 +816,12 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 	}
 	if res.HasTotal {
 		w.Header().Set("X-Total-Count", strconv.Itoa(res.Total))
+	}
+	if res.PageLimit > 0 {
+		w.Header().Set("X-Page-Limit", strconv.Itoa(res.PageLimit))
+	}
+	if res.MaxOffset > 0 {
+		w.Header().Set("X-Max-Offset", strconv.Itoa(res.MaxOffset))
 	}
 	items := res.Items
 	if items == nil {
@@ -882,6 +892,12 @@ func (s *Server) handleBangumiCalendar(w http.ResponseWriter, r *http.Request) {
 	}
 	if res.HasTotal {
 		w.Header().Set("X-Total-Count", strconv.Itoa(res.Total))
+	}
+	if res.PageLimit > 0 {
+		w.Header().Set("X-Page-Limit", strconv.Itoa(res.PageLimit))
+	}
+	if res.MaxOffset > 0 {
+		w.Header().Set("X-Max-Offset", strconv.Itoa(res.MaxOffset))
 	}
 	items := res.Items
 	if items == nil {
@@ -1158,4 +1174,69 @@ func parseBangumiWeekdayQuery(r *http.Request) (int, error) {
 		return 0, fmt.Errorf("无效的星期参数 weekday（仅支持 0 或 1..7）")
 	}
 	return n, nil
+}
+
+func parseBangumiDiscoverQuery(r *http.Request, req *metadata.DiscoverRequest) error {
+	qv := r.URL.Query()
+
+	if rawType := strings.TrimSpace(qv.Get("type")); rawType != "" {
+		n, err := strconv.Atoi(rawType)
+		if err != nil || n <= 0 || n > 100 {
+			return fmt.Errorf("无效的 Bangumi 条目类型参数 type")
+		}
+		req.SubjectType = n
+	}
+
+	if rawCat := strings.TrimSpace(qv.Get("cat")); rawCat != "" {
+		n, err := strconv.Atoi(rawCat)
+		if err != nil || n < 0 || n > 100 {
+			return fmt.Errorf("无效的 Bangumi 分类参数 cat")
+		}
+		req.SubjectCat = strconv.Itoa(n)
+	}
+
+	rawSort := firstNonEmptyQuery(r, "sort_by", "sort", "order")
+	normSort, ok := metadata.NormalizeBangumiSort(rawSort)
+	if !ok {
+		return fmt.Errorf("无效的 Bangumi 排序参数 sort（仅支持 rank / date / heat / score）")
+	}
+	req.SortBy = normSort
+
+	rawYear := strings.TrimSpace(qv.Get("year"))
+	year, yearStart, _, ok := metadata.ParseBangumiYearParam(rawYear)
+	if !ok {
+		return fmt.Errorf("无效的年份或年代参数 year（支持 4 位年份或如 2020s 的年代区间）")
+	}
+	req.Year = year
+	if yearStart > 0 {
+		req.YearRaw = strings.ToLower(rawYear)
+	} else if year > 0 {
+		req.YearRaw = strconv.Itoa(year)
+	} else {
+		req.YearRaw = ""
+	}
+
+	rawMonth := strings.TrimSpace(qv.Get("month"))
+	if rawMonth != "" {
+		m, err := strconv.Atoi(rawMonth)
+		if err != nil || m < 1 || m > 12 {
+			return fmt.Errorf("无效的月份参数 month（仅支持 1..12）")
+		}
+		req.Month = m
+	}
+
+	rawSeason := firstNonEmptyQuery(r, "season", "quarter")
+	normSeason, ok := metadata.NormalizeBangumiSeason(rawSeason)
+	if !ok {
+		return fmt.Errorf("无效的季度参数 season（仅支持 WINTER / SPRING / SUMMER / FALL 或 Q1..Q4）")
+	}
+	req.AnimeSeason = normSeason
+
+	if req.Month > 0 && req.AnimeSeason != "" {
+		return fmt.Errorf("月份参数 month 与季度参数 season 不能同时指定")
+	}
+	if yearStart > 0 && (req.Month > 0 || req.AnimeSeason != "") {
+		return fmt.Errorf("月份或季度筛选仅支持搭配单年份，不能与年代区间混用")
+	}
+	return nil
 }

@@ -903,6 +903,7 @@ export function MediaCardSkeleton({
  */
 export function MediaRail({
   title,
+  subtitle,
   moreHref,
   items,
   loading = false,
@@ -912,6 +913,7 @@ export function MediaRail({
   onSubscribe,
 }: {
   title: string
+  subtitle?: string
   moreHref?: string
   items: ExtendedMediaItem[]
   loading?: boolean
@@ -949,7 +951,12 @@ export function MediaRail({
   return (
     <section className="space-y-3">
       <div className="flex items-center justify-between gap-3">
-        <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)]">{title}</h2>
+        <div className="flex items-baseline gap-2 min-w-0">
+          <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] shrink-0">{title}</h2>
+          {subtitle && (
+            <span className="text-xs text-[var(--fg-muted)] truncate">{subtitle}</span>
+          )}
+        </div>
         {moreHref && (
           <Link
             to={moreHref}
