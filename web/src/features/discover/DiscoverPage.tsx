@@ -36,7 +36,6 @@ import {
   ProgressiveGrid,
   QueryErrorState,
   RegionDach,
-  Skeleton,
   Slider,
   ToggleGroup,
   cn,
@@ -51,6 +50,7 @@ import { useOpenEditAfterAddSubscribe, useQuickMovieSubscribe } from '@/features
 import {
   type ExtendedMediaItem,
   MediaCard,
+  MediaCardSkeleton,
   buildSubscribedMediaKeySet,
   findMatchingSubscribe,
   isMediaInSubscribedSet,
@@ -58,6 +58,13 @@ import {
   resolveMediaRouteId,
 } from './MediaCard'
 import { SubscribeSeasonDialog } from './SubscribeSeasonDialog'
+import {
+  DISCOVER_CARD_DISPLAY_MODE_KEY,
+  type DiscoverCardDisplayMode,
+  parseDiscoverCardDisplayMode,
+  readDiscoverCardDisplayMode,
+  writeDiscoverCardDisplayMode,
+} from './discoverDisplayPreference'
 import {
   clampLoadedPages,
   loadDiscoverSessionByFilterKey,
@@ -1139,6 +1146,26 @@ export default function DiscoverPage() {
   const [source, setSource] = useState<DiscoverSourceKey>(initialMount.filters.source)
   const [filtersExpanded, setFiltersExpanded] = useState<boolean>(initialMount.filtersExpanded)
   const [excludeShortDrama, setExcludeShortDrama] = useState<boolean>(initialMount.filters.excludeShortDrama)
+  const [cardDisplayMode, setCardDisplayMode] = useState<DiscoverCardDisplayMode>(() =>
+    readDiscoverCardDisplayMode(),
+  )
+  const showTitleBelow = cardDisplayMode === 'title'
+
+  const handleCardDisplayModeChange = useCallback((next: DiscoverCardDisplayMode) => {
+    setCardDisplayMode(next)
+    writeDiscoverCardDisplayMode(next)
+  }, [])
+
+  // 跨标签页同步卡片片名显示偏好
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== DISCOVER_CARD_DISPLAY_MODE_KEY) return
+      setCardDisplayMode(parseDiscoverCardDisplayMode(e.newValue))
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
 
   // TMDB 筛选状态（与 URL searchParams 及会话快照同步，切走返回不重置）
   const [tmdbType, setTmdbType] = useState<'movie' | 'tv'>(initialMount.filters.tmdbType)
@@ -2332,6 +2359,22 @@ export default function DiscoverPage() {
 
   const renderToolbarTrailing = (showShortDramaToggle: boolean, canCollapse = true) => (
     <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+      <div title="切换海报卡片展示模式：纯海报 / 显示片名" className="inline-flex shrink-0">
+        <ToggleGroup<DiscoverCardDisplayMode>
+          type="single"
+          size="sm"
+          variant="tray"
+          aria-label="卡片片名显示模式"
+          value={cardDisplayMode}
+          onChange={next => {
+            if (next) handleCardDisplayModeChange(next)
+          }}
+          items={[
+            { value: 'poster', label: '纯海报' },
+            { value: 'title', label: '显示片名' },
+          ]}
+        />
+      </div>
       {showShortDramaToggle && (
         <button
           type="button"
@@ -3128,7 +3171,7 @@ export default function DiscoverPage() {
       {listQuery.isLoading ? (
         <ProgressiveGrid minItemWidth={144} gap={16}>
           {Array.from({ length: 18 }).map((_, idx) => (
-            <Skeleton key={idx} className="aspect-[2/3] w-full rounded-[12px]" />
+            <MediaCardSkeleton key={idx} showTitleBelow={showTitleBelow} />
           ))}
         </ProgressiveGrid>
       ) : listQuery.isError && visibleItems.length === 0 ? (
@@ -3160,6 +3203,7 @@ export default function DiscoverPage() {
                 item={item}
                 fallbackSource={source}
                 fallbackType={endpointInfo.fallbackType}
+                showTitleBelow={showTitleBelow}
                 headingLevel="h2"
                 subscribed={isMediaInSubscribedSet(item, subscribedKeys)}
                 onSubscribe={handleCardSubscribe}
