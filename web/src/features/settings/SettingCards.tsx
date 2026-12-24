@@ -50,9 +50,11 @@ import {
   TRANSFER_TYPE_LABELS,
   formatBytes,
   formatSpeed,
+  isDirectoryMonitorTrigger,
   isMaskedSecret,
   isSupportedStorageType,
   normalizeSupportedStorageType,
+  supportsDirectoryMonitor,
   type CustomFilterRule,
   type DownloaderConf,
   type MediaServerConf,
@@ -1241,20 +1243,32 @@ export function DirectoryCard({
 
   // 实时路径与跨存储策略预警
   const normalizePath = (p?: string) => (p || '').trim().replace(/\/+$/, '') || ''
-  const srcStorage = (draft.storage || 'local').toLowerCase()
-  const dstStorage = (draft.library_storage || 'local').toLowerCase()
+  const srcStorage = normalizeSupportedStorageType(draft.storage || 'local') || 'local'
+  const dstStorage = normalizeSupportedStorageType(draft.library_storage || 'local') || 'local'
+  const monitorSupported = supportsDirectoryMonitor(srcStorage)
+  const isMonitorSelected = isDirectoryMonitorTrigger(draft.monitor_type)
+  const hasUnsupportedMonitorCombo = isMonitorSelected && !monitorSupported
   const srcPath = normalizePath(draft.download_path)
   const dstPath = normalizePath(draft.library_path)
   const needsOrganize = Boolean(draft.monitor_type)
   const warnings: string[] = []
+  if (hasUnsupportedMonitorCombo) {
+    warnings.push(
+      `仅本地存储与 115 云盘支持目录监控，当前源存储「${resolveStorageName(draft.storage)}」不支持该模式，请改选「仅手动整理」或「不整理」后再保存。`,
+    )
+  }
   if (!srcPath) {
     warnings.push('源目录路径为空，自动整理与监控将无法定位源文件。')
   }
   if (needsOrganize && !dstPath) {
     warnings.push('已开启整理触发，但目标媒体库路径为空，入库将无法完成。')
   }
-  if (needsOrganize && srcPath && dstPath && srcStorage === dstStorage && srcPath === dstPath) {
-    warnings.push('源目录路径与目标媒体库路径相同，可能引发重复扫描或覆盖风险。')
+  if (needsOrganize && srcPath && dstPath && srcStorage === dstStorage) {
+    if (srcPath === dstPath) {
+      warnings.push('源目录路径与目标媒体库路径相同，可能引发重复扫描或覆盖风险。')
+    } else if (srcPath.startsWith(`${dstPath}/`) || dstPath.startsWith(`${srcPath}/`)) {
+      warnings.push('源目录路径与目标媒体库路径互为父子目录，可能引发自循环或覆盖风险。')
+    }
   }
   if (needsOrganize && srcStorage !== dstStorage && (draft.transfer_type === 'link' || draft.transfer_type === 'move')) {
     warnings.push(
@@ -1264,8 +1278,30 @@ export function DirectoryCard({
     )
   }
 
+  const monitorTypeOptions = [
+    { value: 'downloader', label: '下载器监控' },
+    {
+      value: 'monitor',
+      label: '目录实时监控',
+      disabled: !monitorSupported,
+      description: !monitorSupported ? '仅本地存储与 115 云盘支持目录监控' : undefined,
+    },
+    ...(String(draft.monitor_type || '').trim().toLowerCase() === 'all'
+      ? [
+          {
+            value: 'all',
+            label: '全部监控',
+            disabled: !monitorSupported,
+            description: !monitorSupported ? '仅本地存储与 115 云盘支持目录监控' : undefined,
+          },
+        ]
+      : []),
+    { value: 'manual', label: '仅手动整理' },
+    { value: '', label: '不整理' },
+  ]
+
   const handleSaveClick = async () => {
-    if (saving || submitting) return
+    if (saving || submitting || hasUnsupportedMonitorCombo) return
     setSubmitting(true)
     try {
       const normalizedDraft: TransferDirectoryConf = {
@@ -1369,7 +1405,8 @@ export function DirectoryCard({
 
         {/* 模式与整理方式胶囊 */}
         <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-          <Badge tone="neutral">{monitorLabel}</Badge>
+          <Badge tone={hasUnsupportedMonitorCombo ? 'warn' : 'neutral'}>{monitorLabel}</Badge>
+          {hasUnsupportedMonitorCombo && <Badge tone="warn">目录监控暂不支持</Badge>}
           {draft.monitor_type && <Badge tone="accent">{transferLabel}</Badge>}
           {draft.monitor_type && (
             <Badge tone="neutral" title={folderLayoutTitle}>
@@ -1562,14 +1599,22 @@ export function DirectoryCard({
                   <Select
                     id={`${uid}-monitor-type`}
                     value={draft.monitor_type ?? 'downloader'}
-                    onValueChange={v => updateDraft('monitor_type', v)}
-                    options={[
-                      { value: 'downloader', label: '下载器监控' },
-                      { value: 'monitor', label: '目录实时监控' },
-                      { value: 'manual', label: '仅手动整理' },
-                      { value: '', label: '不整理' },
-                    ]}
+                    onValueChange={v => {
+                      if (isDirectoryMonitorTrigger(v) && !monitorSupported) return
+                      updateDraft('monitor_type', v)
+                    }}
+                    options={monitorTypeOptions}
                   />
+                  {srcStorage === 'u115' && isMonitorSelected && (
+                    <p className="mt-1 mp-text-ui text-[var(--fg-muted)]">
+                      复用 115 增量事件（LifeEvent）自动触发云端整理并联动生成 STRM。
+                    </p>
+                  )}
+                  {!monitorSupported && (
+                    <p className="mt-1 mp-text-ui text-[var(--fg-muted)]">
+                      仅本地存储与 115 云盘支持目录监控。
+                    </p>
+                  )}
                 </div>
                 <div className="sm:col-span-2">
                   <Label htmlFor={`dir-${index}-src-path`}>源目录路径</Label>
@@ -1738,10 +1783,22 @@ export function DirectoryCard({
 
           {warnings.length > 0 && (
             <InlineNote tone="warn" role="alert">
-              <div className="space-y-0.5">
+              <div className="space-y-1">
                 {warnings.map((msg, i) => (
                   <div key={i}>{msg}</div>
                 ))}
+                {hasUnsupportedMonitorCombo && (
+                  <div className="pt-1">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => updateDraft('monitor_type', 'manual')}
+                    >
+                      改为仅手动整理
+                    </Button>
+                  </div>
+                )}
               </div>
             </InlineNote>
           )}
@@ -1762,6 +1819,8 @@ export function DirectoryCard({
               size="sm"
               variant={isDirty ? 'primary' : 'secondary'}
               loading={saving || submitting}
+              disabled={saving || submitting || hasUnsupportedMonitorCombo}
+              title={hasUnsupportedMonitorCombo ? '仅本地存储与 115 云盘支持目录监控，请先切换触发方式' : undefined}
               onClick={() => void handleSaveClick()}
             >
               <Save className="h-3.5 w-3.5" /> 保存目录

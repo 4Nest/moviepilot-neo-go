@@ -1405,6 +1405,7 @@ type resolvedDirectoryPolicy struct {
 	SourceRoot     string
 	Mode           chain.TransferMode
 	DeleteSource   bool
+	Renaming       bool
 	Scraping       bool
 	OverwriteMode  string
 	UseTypeFolder  bool
@@ -1495,10 +1496,15 @@ func parseDirectoryEntryPolicyWithDefault(entry map[string]any, fallbackRoot, de
 	}
 	overwriteMode := strings.ToLower(strings.TrimSpace(firstMapString(entry, "overwrite_mode")))
 
+	srcStorage := normalizeCloudStorageSlug(firstMapString(entry, "storage", "download_storage"))
 	var mode chain.TransferMode
 	deleteSource := false
 	if isCloudStorageLabel(destStorage) {
-		mode = chain.TransferModeLocalUpload115
+		if isCloudStorageLabel(srcStorage) && srcStorage == destStorage {
+			mode = chain.TransferModeCloud115Move
+		} else {
+			mode = chain.TransferModeLocalUpload115
+		}
 		deleteSource = transferType == "move"
 	} else {
 		mode = transferModeFromType(transferType, chain.TransferModeLocalLink)
@@ -1519,6 +1525,7 @@ func parseDirectoryEntryPolicyWithDefault(entry map[string]any, fallbackRoot, de
 			hasFlags = true
 		}
 	}
+	renaming := parseDirectoryBoolField(entry, "renaming", true)
 	scraping := parseDirectoryBoolField(entry, "scraping", true)
 	return resolvedDirectoryPolicy{
 		DestStorage:    destStorage,
@@ -1526,6 +1533,7 @@ func parseDirectoryEntryPolicyWithDefault(entry map[string]any, fallbackRoot, de
 		SourceRoot:     sourceRoot,
 		Mode:           mode,
 		DeleteSource:   deleteSource,
+		Renaming:       renaming,
 		Scraping:       scraping,
 		OverwriteMode:  overwriteMode,
 		UseTypeFolder:  useType,
@@ -1591,6 +1599,12 @@ func directoryRuleMatchesMedia(m map[string]any, mediaType domain.MediaType, med
 // 当多条规则共享同一 download_path（如日番/国漫/欧美漫共用 /media/Raw/Anime，或 BT-Anime/BT-Movie 共用 /Seed/BT）时，
 // 优先命中媒体类型与二级分类匹配的规则，杜绝全落入 priority=0 第一条目录。
 func resolveDirectoryRuleForMediaSource(ctx context.Context, database *db.DB, srcPath string, mediaType domain.MediaType, mediaCategory, fallbackLocalRoot string) resolvedDirectoryPolicy {
+	return resolveDirectoryRuleForStorageMediaSource(ctx, database, "", srcPath, mediaType, mediaCategory, fallbackLocalRoot)
+}
+
+// resolveDirectoryRuleForStorageMediaSource 在 resolveDirectoryRuleForMediaSource 基础上支持按来源存储（local / u115 等）隔离匹配，
+// 防止本地存储与 115 云盘存在同名源目录（如 /待整理）时误串库；srcStorage 为空时保持向后兼容不按来源存储硬过滤。
+func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db.DB, srcStorage, srcPath string, mediaType domain.MediaType, mediaCategory, fallbackLocalRoot string) resolvedDirectoryPolicy {
 	defaultMode, defaultStorage, defaultOverwrite, defaultDeleteSource := resolveTransferPolicyDetailForDest(ctx, database, fallbackLocalRoot)
 	useType, useCat := resolveDirFolderFlagsFromDB(ctx, database)
 	fallback := resolvedDirectoryPolicy{
@@ -1598,6 +1612,8 @@ func resolveDirectoryRuleForMediaSource(ctx context.Context, database *db.DB, sr
 		DestRoot:       fallbackLocalRoot,
 		Mode:           defaultMode,
 		DeleteSource:   defaultDeleteSource,
+		Renaming:       true,
+		Scraping:       true,
 		OverwriteMode:  defaultOverwrite,
 		UseTypeFolder:  useType,
 		UseCatFolder:   useCat,
@@ -1614,7 +1630,12 @@ func resolveDirectoryRuleForMediaSource(ctx context.Context, database *db.DB, sr
 	if !ok {
 		return fallback
 	}
+	wantStorage := normalizeCloudStorageSlug(srcStorage)
+	isCloudSrc := isCloudStorageLabel(wantStorage)
 	cleanSrc := filepath.Clean(strings.TrimSpace(srcPath))
+	if isCloudSrc {
+		cleanSrc = normalizeWiringCloudPath(srcPath)
+	}
 	if cleanSrc == "" || cleanSrc == "." {
 		return fallback
 	}
@@ -1645,6 +1666,16 @@ func resolveDirectoryRuleForMediaSource(ctx context.Context, database *db.DB, sr
 		if !domain.IsDirectoryRuleEnabledForTransfer(firstMapString(m, "monitor_type")) {
 			continue
 		}
+		if wantStorage != "" {
+			entryStorage := normalizeCloudStorageSlug(firstMapString(m, "storage", "download_storage"))
+			if wantStorage == "local" {
+				if entryStorage != "" && entryStorage != "local" {
+					continue
+				}
+			} else if entryStorage != wantStorage {
+				continue
+			}
+		}
 		mediaOK, spec := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
 		if !mediaOK {
 			continue
@@ -1667,10 +1698,18 @@ func resolveDirectoryRuleForMediaSource(ctx context.Context, database *db.DB, sr
 			continue
 		}
 		cleanDL := filepath.Clean(dlRaw)
+		if isCloudSrc {
+			cleanDL = normalizeWiringCloudPath(dlRaw)
+		}
 		if cleanDL == "" || cleanDL == "." {
 			continue
 		}
-		matched := cleanSrc == cleanDL || (cleanDL == "/" && strings.HasPrefix(cleanSrc, "/")) || strings.HasPrefix(cleanSrc, cleanDL+string(filepath.Separator))
+		var matched bool
+		if isCloudSrc {
+			matched = cleanSrc == cleanDL || strings.HasPrefix(cleanSrc, cleanDL+"/")
+		} else {
+			matched = cleanSrc == cleanDL || (cleanDL == "/" && strings.HasPrefix(cleanSrc, "/")) || strings.HasPrefix(cleanSrc, cleanDL+string(filepath.Separator))
+		}
 		if !matched {
 			continue
 		}
@@ -1870,10 +1909,15 @@ type transferJobDeps struct {
 	TransferChain     *chain.TransferChain
 	SubscribeChain    *chain.SubscribeChain
 	SubscribeRepo     *chain.DBSubscribeRepository
-	RenameHooks       domain.TransferRenameHookInvoker
-	EpisodeRemapHooks domain.EpisodeRemapHookInvoker
-	CloudGuardChecker transferCloudGuardChecker
-	EventBus          interface{ WaitIdle(context.Context) error }
+	RenameHooks            domain.TransferRenameHookInvoker
+	EpisodeRemapHooks      domain.EpisodeRemapHookInvoker
+	CloudGuardChecker      transferCloudGuardChecker
+	Cloud115               *cloud115.Client
+	TreeSync               *cloud115.TreeSynchronizer
+	U115Monitor            *u115DirectoryMonitor
+	DefaultStrmRoot        string
+	DefaultRedirectBaseURL string
+	EventBus               interface{ WaitIdle(context.Context) error }
 	DefaultMediaRoot  string
 	Logger            interface {
 		DebugContext(context.Context, string, ...any)

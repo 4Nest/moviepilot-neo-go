@@ -715,6 +715,35 @@ func applyStrmRuntimeConfig(
 				CloudPath: m.CloudDir,
 			})
 		}
+		// 合并通过防自循环校验的 115 目录监控来源路径，确保整文件夹转存到监控目录时 LifeEvent 自动展开子树，
+		// 且未开启 STRM 自动同步时 OpenAPI 降级巡检也能覆盖监控来源目录。
+		u115Plan := collectU115DirectoryMonitorScanPlan(ctx, database, defaultStrmRoot, defaultRedirectBaseURL)
+		for _, monDir := range u115Plan.WatchRoots {
+			cleanCloudDir := path.Clean("/" + strings.TrimSpace(monDir))
+			if cleanCloudDir == "/" || cleanCloudDir == "." {
+				continue
+			}
+			key := strings.ToLower(cleanCloudDir)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			cid := ""
+			if database != nil {
+				for _, cand := range []string{cleanCloudDir, cleanCloudDir + "/"} {
+					if r, err := database.GetCloudFileCacheByPath(ctx, "u115", cand); err == nil && r != nil && r.IsDir {
+						if fid := strings.TrimSpace(r.RemoteFileID); fid != "" && fid != "0" {
+							cid = fid
+						}
+						break
+					}
+				}
+			}
+			watchRoots = append(watchRoots, cloud115.WatchRoot{
+				CID:       cid,
+				CloudPath: cleanCloudDir,
+			})
+		}
 		treeSync.SetWatchRoots(watchRoots)
 	}
 	return rtCfg

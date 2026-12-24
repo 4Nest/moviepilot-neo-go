@@ -104,9 +104,11 @@ import {
   createDefaultNotification,
   createDefaultStorage,
   isCloudStorageType,
+  isDirectoryMonitorTrigger,
   newSubscribeCategoryRuleId,
   normalizeSubscribeCategoryRule,
   serializeSubscribeCategoryRule,
+  supportsDirectoryMonitor,
   type CustomFilterRule,
   type DownloaderConf,
   type MediaServerConf,
@@ -2428,6 +2430,10 @@ export default function SettingsPage() {
     nextDir: TransferDirectoryConf,
     dirKey?: string,
   ): Promise<boolean> => {
+    if (isDirectoryMonitorTrigger(nextDir.monitor_type) && !supportsDirectoryMonitor(nextDir.storage)) {
+      toast.error('仅本地存储与 115 云盘支持目录监控，请改选「仅手动整理」或「不整理」')
+      return false
+    }
     const nextList = [...directories]
     nextList[idx] = {
       ...nextDir,

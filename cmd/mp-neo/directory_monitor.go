@@ -312,15 +312,54 @@ func runDirectoryMonitorWithOptions(
 			)
 		}
 	}
+	u115Res, u115Err := runU115DirectoryMonitorTick(ctx, deps, scheduler.IsManualTrigger(ctx))
 	if len(plan.ScanRoots) == 0 {
+		if !u115Res.HasRules {
+			emitOutcome(scheduler.JobOutcome{
+				Changed: false,
+				Summary: "未配置启用的本地目录监控规则，跳过扫描",
+			})
+			if report != nil {
+				report(100, "目录监控整理完成", nil)
+			}
+			return u115Err
+		}
+		var parts []string
+		if u115Res.Stats.Processed > 0 {
+			parts = append(parts, fmt.Sprintf("115 云盘入库 %d 个文件", u115Res.Stats.Processed))
+		}
+		if u115Res.Stats.Excluded > 0 {
+			parts = append(parts, fmt.Sprintf("屏蔽/过滤 %d 个", u115Res.Stats.Excluded))
+		}
+		if u115Res.Stats.Deferred > 0 {
+			parts = append(parts, fmt.Sprintf("风控暂缓 %d 个", u115Res.Stats.Deferred))
+		}
+		if u115Res.Stats.PendingLeft > 0 && u115Res.Stats.Deferred == 0 {
+			parts = append(parts, fmt.Sprintf("等待稳定 %d 项", u115Res.Stats.PendingLeft))
+		}
+		if u115Res.Stats.Failed > 0 {
+			parts = append(parts, fmt.Sprintf("失败 %d 个", u115Res.Stats.Failed))
+		}
+		summary := "目录监控 0 变更"
+		if len(parts) > 0 {
+			summary = "目录监控：" + strings.Join(parts, "，")
+		}
 		emitOutcome(scheduler.JobOutcome{
-			Changed: false,
-			Summary: "未配置启用的本地目录监控规则，跳过扫描",
+			Changed: u115Res.Stats.Processed > 0,
+			Summary: summary,
+			Metrics: map[string]any{
+				"count":        u115Res.Stats.Processed,
+				"u115_count":   u115Res.Stats.Processed,
+				"excluded":     u115Res.Stats.Excluded,
+				"deferred":     u115Res.Stats.Deferred,
+				"pending_left": u115Res.Stats.PendingLeft,
+				"failed":       u115Res.Stats.Failed,
+			},
 		})
 		if report != nil {
-			report(100, "目录监控整理完成", nil)
+			report(100, summary, nil)
 		}
-		return nil
+		return u115Err
 	}
 
 	// 单次读取内存状态快照（冷启动至多 1 次 DB 加载与 JSON 反序列化，热态零反序列化），
@@ -627,21 +666,50 @@ func runDirectoryMonitorWithOptions(
 	}
 
 	if len(candidates) == 0 {
+		totalTransferred := u115Res.Stats.Processed
+		totalExcluded := excludedSkipped + u115Res.Stats.Excluded
+		totalDeferred := u115Res.Stats.Deferred
+		totalFailed := u115Res.Stats.Failed
 		summary := "目录监控 0 变更"
-		if unstableSkipped > 0 {
+		if totalTransferred > 0 || totalDeferred > 0 || totalFailed > 0 {
+			var parts []string
+			if totalTransferred > 0 {
+				parts = append(parts, fmt.Sprintf("入库 %d 个文件", totalTransferred))
+			}
+			if unstableSkipped > 0 {
+				parts = append(parts, fmt.Sprintf("跳过未稳定 %d 个", unstableSkipped))
+			}
+			if totalExcluded > 0 {
+				parts = append(parts, fmt.Sprintf("屏蔽/过滤 %d 个", totalExcluded))
+			}
+			if totalDeferred > 0 {
+				parts = append(parts, fmt.Sprintf("风控暂缓 %d 个", totalDeferred))
+			}
+			if totalFailed > 0 {
+				parts = append(parts, fmt.Sprintf("失败 %d 个", totalFailed))
+			}
+			summary = "目录监控：" + strings.Join(parts, "，")
+		} else if unstableSkipped > 0 {
 			summary = fmt.Sprintf("目录监控暂跳过 %d 个写入未稳定文件", unstableSkipped)
-		} else if excludedSkipped > 0 {
-			summary = fmt.Sprintf("目录监控 0 变更（屏蔽/过滤 %d 个）", excludedSkipped)
+		} else if totalExcluded > 0 {
+			summary = fmt.Sprintf("目录监控 0 变更（屏蔽/过滤 %d 个）", totalExcluded)
 		}
 		emitOutcome(scheduler.JobOutcome{
-			Changed: false,
+			Changed: totalTransferred > 0,
 			Summary: summary,
-			Metrics: map[string]any{"count": 0, "unstable": unstableSkipped, "excluded": excludedSkipped},
+			Metrics: map[string]any{
+				"count":      totalTransferred,
+				"u115_count": u115Res.Stats.Processed,
+				"unstable":   unstableSkipped,
+				"excluded":   totalExcluded,
+				"deferred":   totalDeferred,
+				"failed":     totalFailed,
+			},
 		})
 		if report != nil {
 			report(100, summary, nil)
 		}
-		return nil
+		return u115Err
 	}
 
 	var (
@@ -793,7 +861,7 @@ func runDirectoryMonitorWithOptions(
 				}
 			}
 
-			dirRule := resolveDirectoryRuleForMediaSource(ctx, deps.DB, cand.path, media.Type, mediaCat, localRoot)
+			dirRule := resolveDirectoryRuleForStorageMediaSource(ctx, deps.DB, "local", cand.path, media.Type, mediaCat, localRoot)
 			relPath, rerr := buildStandardMediaRelPathWithFlags(ctx, deps.DB, deps.CategoryMatcher, parsed, media, cand.path, dirRule.HasFolderFlags, dirRule.UseTypeFolder, dirRule.UseCatFolder, deps.RenameHooks)
 			if rerr != nil {
 				failedFiles++
@@ -985,9 +1053,14 @@ func runDirectoryMonitorWithOptions(
 		cancel()
 	}
 
+	totalTransferred := transferredFiles + u115Res.Stats.Processed
+	totalExcluded := excludedSkipped + u115Res.Stats.Excluded
+	totalDeferred := guardDeferred + u115Res.Stats.Deferred
+	totalFailed := failedFiles + u115Res.Stats.Failed
+
 	var summaryParts []string
-	if transferredFiles > 0 {
-		summaryParts = append(summaryParts, fmt.Sprintf("入库 %d 个文件", transferredFiles))
+	if totalTransferred > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("入库 %d 个文件", totalTransferred))
 	}
 	if queuedFiles > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("排队上传 %d 个文件", queuedFiles))
@@ -995,14 +1068,14 @@ func runDirectoryMonitorWithOptions(
 	if unstableSkipped > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("跳过未稳定 %d 个", unstableSkipped))
 	}
-	if excludedSkipped > 0 {
-		summaryParts = append(summaryParts, fmt.Sprintf("屏蔽/过滤 %d 个", excludedSkipped))
+	if totalExcluded > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("屏蔽/过滤 %d 个", totalExcluded))
 	}
-	if guardDeferred > 0 {
-		summaryParts = append(summaryParts, fmt.Sprintf("风控暂缓 %d 个", guardDeferred))
+	if totalDeferred > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("风控暂缓 %d 个", totalDeferred))
 	}
-	if failedFiles > 0 {
-		summaryParts = append(summaryParts, fmt.Sprintf("失败 %d 个", failedFiles))
+	if totalFailed > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("失败 %d 个", totalFailed))
 	}
 	summary := "目录监控 0 变更"
 	if len(summaryParts) > 0 {
@@ -1010,21 +1083,22 @@ func runDirectoryMonitorWithOptions(
 	}
 
 	emitOutcome(scheduler.JobOutcome{
-		Changed: transferredFiles > 0 || queuedFiles > 0,
+		Changed: totalTransferred > 0 || queuedFiles > 0,
 		Summary: summary,
 		Metrics: map[string]any{
-			"count":    transferredFiles,
-			"queued":   queuedFiles,
-			"unstable": unstableSkipped,
-			"excluded": excludedSkipped,
-			"deferred": guardDeferred,
-			"failed":   failedFiles,
+			"count":      totalTransferred,
+			"u115_count": u115Res.Stats.Processed,
+			"queued":     queuedFiles,
+			"unstable":   unstableSkipped,
+			"excluded":   totalExcluded,
+			"deferred":   totalDeferred,
+			"failed":     totalFailed,
 		},
 	})
 	if report != nil {
 		report(100, summary, nil)
 	}
-	return nil
+	return u115Err
 }
 
 func canonicalMonitorPath(raw string) string {

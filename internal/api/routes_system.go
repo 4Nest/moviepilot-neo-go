@@ -864,6 +864,11 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 				return status, msg
 			}
 		}
+		if upperKey == "DIRECTORIES" {
+			if status, msg := s.validateDirectoriesSetting(arr); msg != "" {
+				return status, msg
+			}
+		}
 	case "STRUCTUREDFILTERPROFILES":
 		if !jsonParsed {
 			return http.StatusBadRequest, "StructuredFilterProfiles 必须是合法的 JSON 数组"
@@ -968,6 +973,50 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 func isNativeSupportedStorageType(raw string) bool {
 	norm := normalizeManualStorageSlug(raw)
 	return norm == "local" || IsSupportedCloudStorage(norm)
+}
+
+// isDirectoryMonitorSupportedStorage 判断源存储类型是否支持目录监控（仅 local / 空默认本地 与 u115 及其官方别名）。
+func isDirectoryMonitorSupportedStorage(raw string) bool {
+	norm := normalizeManualStorageSlug(raw)
+	return norm == "" || norm == "local" || norm == "u115"
+}
+
+// validateDirectoriesSetting 校验 POST /api/v1/system/setting/Directories 提交的目录规则：
+// 对启用的规则，若 monitor_type 为 monitor / all，仅允许源存储为 local（或空）与 u115，防止其余网盘保存无效监控配置。
+func (s *Server) validateDirectoriesSetting(arr []any) (int, string) {
+	for idx, rawItem := range arr {
+		m, ok := rawItem.(map[string]any)
+		if !ok {
+			return http.StatusBadRequest, fmt.Sprintf("Directories 第 %d 项必须是对象", idx+1)
+		}
+		if enRaw, hasEn := m["enabled"]; hasEn && enRaw != nil {
+			if enabled, ok := coerceFlexBool(enRaw); ok && !enabled {
+				continue
+			}
+		}
+		monitorType := firstNonEmptyMapStr(m, "monitor_type")
+		if !domain.IsDirectoryMonitorScanEnabled(monitorType) {
+			continue
+		}
+		rawStorage := firstNonEmptyMapStr(m, "storage", "download_storage")
+		if isDirectoryMonitorSupportedStorage(rawStorage) {
+			continue
+		}
+		normStorage := normalizeManualStorageSlug(rawStorage)
+		if normStorage == "" {
+			normStorage = strings.TrimSpace(rawStorage)
+		}
+		dirLabel := firstNonEmptyMapStr(m, "name", "download_path", "dir_src_path")
+		if dirLabel == "" {
+			dirLabel = fmt.Sprintf("第 %d 项", idx+1)
+		}
+		return http.StatusBadRequest, fmt.Sprintf(
+			"目录规则「%s」的源存储(%s)不支持目录监控，仅本地存储(local)与 115 云盘(u115)支持目录监控，请改选「仅手动整理」或「不整理」",
+			dirLabel,
+			normStorage,
+		)
+	}
+	return 0, ""
 }
 
 type legacyStorageSlot struct {

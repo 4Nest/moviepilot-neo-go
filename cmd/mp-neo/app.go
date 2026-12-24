@@ -83,6 +83,7 @@ type App struct {
 	TMDBClient           *metadata.TMDBClient
 	MetaAggregator       *metadata.Aggregator
 	TransferChain        *chain.TransferChain
+	U115DirMonitor       *u115DirectoryMonitor
 	SubscribeChain       *chain.SubscribeChain
 	SubscribeRepo        *chain.DBSubscribeRepository
 	NeoWarpCtrl          *neoWarpController
@@ -811,22 +812,28 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Logger:         logMgr.Logger,
 	})
 	tfJobDeps := transferJobDeps{
-		DB:                database,
-		Config:            cfgMgr,
-		Downloader:        dlMgr,
-		MediaChain:        mediaChain,
-		Recognizer:        recognizer,
-		CategoryMatcher:   catMatcher,
-		TransferChain:     transferChain,
-		SubscribeChain:    subChain,
-		SubscribeRepo:     subRepo,
-		RenameHooks:       transferRenameHooks,
-		EpisodeRemapHooks: episodeRemapHooks,
-		CloudGuardChecker: cloudClient,
-		EventBus:          bus,
-		DefaultMediaRoot:  defaultMediaRoot,
-		Logger:            logMgr.Logger(domain.ScopeTransfer),
+		DB:                     database,
+		Config:                 cfgMgr,
+		Downloader:             dlMgr,
+		MediaChain:             mediaChain,
+		Recognizer:             recognizer,
+		CategoryMatcher:        catMatcher,
+		TransferChain:          transferChain,
+		SubscribeChain:         subChain,
+		SubscribeRepo:          subRepo,
+		RenameHooks:            transferRenameHooks,
+		EpisodeRemapHooks:      episodeRemapHooks,
+		CloudGuardChecker:      cloudClient,
+		Cloud115:               cloudClient,
+		TreeSync:               treeSync,
+		DefaultStrmRoot:        defaultStrmRoot,
+		DefaultRedirectBaseURL: defaultRedirectBaseURL,
+		EventBus:               bus,
+		DefaultMediaRoot:       defaultMediaRoot,
+		Logger:                 logMgr.Logger(domain.ScopeTransfer),
 	}
+	u115DirMonitor := newU115DirectoryMonitor(tfJobDeps, u115DirectoryMonitorOptions{})
+	tfJobDeps.U115Monitor = u115DirMonitor
 	var (
 		apiServerRef atomic.Pointer[api.Server]
 		tgPollCtrl   *telegramPollingController
@@ -856,6 +863,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			// 交由调度器 TriggerAsync 纳入 baseCtx 与 inFlightWG，保证停机 Step 2 确定性排空且自动防重入合并
 			_ = sched.TriggerAsync(scheduler.JobTransfer)
 			_ = sched.TriggerAsync(scheduler.JobCloud115OfflineSync)
+			_ = sched.TriggerAsync(scheduler.JobDirectoryMonitor)
 		})
 	}
 
@@ -1039,6 +1047,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	eventUnsubs = append(eventUnsubs, bindNotificationEvents(bus, database, notifier, mediaChain, catMatcher, transferChain, dlMgr, recognizer))
 	eventUnsubs = append(eventUnsubs, bindSiteNotificationEvents(bus, database, notifier))
 	eventUnsubs = append(eventUnsubs, bindCloudLifeEventToStrm(bus, database, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, cloud115Log))
+	eventUnsubs = append(eventUnsubs, u115DirMonitor.Bind(bus))
 	if bus != nil {
 		eventUnsubs = append(eventUnsubs, bus.Subscribe(domain.EventMediaServerRefresh, func(_ context.Context, _ domain.Event) {
 			libraryChecker.InvalidatePresenceCache()
@@ -1131,6 +1140,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		TMDBClient:           tmdbCli,
 		MetaAggregator:       metaAgg,
 		TransferChain:        transferChain,
+		U115DirMonitor:       u115DirMonitor,
 		SubscribeChain:       subChain,
 		SubscribeRepo:        subRepo,
 		NeoWarpCtrl:          neoWarpCtrl,
@@ -1189,6 +1199,13 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 				go func() {
 					defer wg.Done()
 					whErr = a.WebhookProc.Shutdown(ctx)
+				}()
+			}
+			if a.U115DirMonitor != nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					a.U115DirMonitor.Close(ctx)
 				}()
 			}
 			wg.Wait()
@@ -1973,7 +1990,7 @@ func registerBuiltinSchedulerJobs(
 			localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
 			rtCfg := applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, auditor, treeSync, transferChain)
 
-			// 若既未配置任何启用云盘目录/STRM 同步目标（且无启用云盘存储）又无有效活跃通道，按需安静跳过，绝不空转刷 WARN。
+			// 若既未配置任何启用云盘目录/STRM 同步目标（且无启用 115 目录监控与云盘存储）又无有效活跃通道，按需安静跳过，绝不空转刷 WARN。
 			hasEnabledMapping := false
 			for _, m := range rtCfg.EffectiveMappings {
 				if m.Enabled && strings.TrimSpace(m.CloudDir) != "" {
@@ -1981,8 +1998,10 @@ func registerBuiltinSchedulerJobs(
 					break
 				}
 			}
+			u115MonitorPlan := collectU115DirectoryMonitorScanPlan(ctx, database, defaultStrmRoot, defaultRedirectBaseURL)
+			hasU115MonitorRules := len(u115MonitorPlan.WatchRoots) > 0
 			hasActive115Channel := has115OpenAPI || (has115Cookie && !cookieExpired)
-			if !manual && !hasEnabledMapping && !hasU115Storage && !hasU139Storage && !has139Creds && !hasActive115Channel {
+			if !manual && !hasEnabledMapping && !hasU115MonitorRules && !hasU115Storage && !hasU139Storage && !has139Creds && !hasActive115Channel {
 				if cloudLog != nil {
 					cloudLog.DebugContext(ctx, "未配置启用云盘目录/STRM 同步目标且无有效活跃通道，安静跳过本次巡检",
 						"reason", "no_active_cloud_target")
