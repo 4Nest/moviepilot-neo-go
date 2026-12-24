@@ -99,7 +99,7 @@ var (
 	reAnimeBodyPipeSE      = regexp.MustCompile(`(?i)\s+S0*(\d{1,2})\s*\|\s*(?:EP?)?0*(\d{1,4})(?:\s*[-~～–—]\s*(?:EP?)?0*(\d{1,4}))?(?:$|[\s\[【(（])`)
 	reTrailingSizeGB       = regexp.MustCompile(`(?i)\s+\d+(?:\.\d+)?\s*[KMGT]i?B$`)
 	reBracketCNEpExact     = regexp.MustCompile(`^第\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*(?:[集话話幕]?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*)?[集话話幕](?:$|[\s_vV（(].*)$`)
-	reAnimeBodyTechStart   = regexp.MustCompile(`(?i)(?:^|[\s_\[\(【（])(?:10-?bits?|(?:2160|1080|720)[pi]|BD[\s._]|BDRip|WEB-DL|WebRip|HEVC|AVC|x265|x264)(?:[\s_]|$)`)
+	reAnimeBodyTechStart   = regexp.MustCompile(`(?i)(?:^|[\s._\[\(【（])(?:10-?bits?|(?:2160|1080|720)[pi]|Blu-?Ray|BD[\s._]|BDRip|Remux|WEB-DL|WebRip|HEVC|AVC|x265|x264)(?:[\s._\-\]\)]|$)`)
 	reBracketDotSceneMovie = regexp.MustCompile(`(?i)[A-Za-z]+\..+(?:19|20)\d{2}.*(?:2160|1080|720)[pi]`)
 	reAliasCNMidSeason     = regexp.MustCompile(`\s*第\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*季(?:\s*(?:合集|全集|全|完[结結]|[（(][^）)]*[）)]))?`)
 	reLeadingAnimePromo    = regexp.MustCompile(`^[★☆\s]*(?:(?:\d{2,4}年)?(?:\d{1,2}月)?新?番)[★☆\s]*`)
@@ -110,7 +110,7 @@ var (
 	reTrailingBareEpFile   = regexp.MustCompile(`^(.+?)\s+(0[1-9]|[1-9]\d{1,3})$`)
 	reAliasENOrdinalEnd    = regexp.MustCompile(`(?i)\s+([2-9]|1\d)(?:nd|rd|th)$`)
 	reAliasENSeasonCompact = regexp.MustCompile(`(?i)(?:\s+|)(?:Season[\s._\-]*0*(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)[\s._\-]+Season)\s*$`)
-	reAliasTrailYear4      = regexp.MustCompile(`\s+((?:19|20)\d{2})$`)
+	reAliasTrailYear4      = regexp.MustCompile(`[\s._]+((?:19|20)\d{2})$`)
 	reLeadingChannelPrefix = regexp.MustCompile(`(?i)^(?:CCTV-?\d{0,2}|ZJTV|BTV|BRTV|JSTV|HNTV|DFTV|GDTV|SZTV)(?:[\s._\-]*(?:4K|8K|UHD|HD))?[\s._\-]+`)
 	reAudioMultiTrack      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(\d+Audios?)(?:$|[^A-Za-z0-9])`)
 	reIsolatedSubExtSeg    = regexp.MustCompile(`(?i)^\.(?:chs|cht|sc|tc|chi|zho|zh|eng|en|ja|jpn|ko|kor|forced|default|sdh|big5|gb)(?:\.[a-z0-9_-]+)*$`)
@@ -3014,12 +3014,12 @@ func parseAnimeMainBody(body string, isMovie bool, sceneStyleHyphen bool, ev *di
 		titlePart = strings.TrimSpace(reAnimeLangSlashTail.ReplaceAllString(titlePart, ""))
 	}
 
-	// 若明确剥离了技术区后缀且尚未提取年份/季集（单别名非斜杠片名），抽取紧邻技术区尾部的发行年份（如 `A New Dawn 2026 [BDRip 1080p` -> `A New Dawn` + `2026`）
+	// 若明确剥离了技术区后缀且尚未提取年份/季集（单别名非斜杠片名），抽取紧邻技术区尾部的发行年份（如 `A New Dawn 2026 [BDRip 1080p` 或 `LIVE.2026.1080i.BluRay`）
 	if hasTechTail && ev.Year == "" && ev.BeginEpisode == nil && ev.BeginSeason == nil && !strings.Contains(titlePart, "/") {
 		if m := reAliasTrailYear4.FindStringSubmatchIndex(titlePart); m != nil {
 			y := titlePart[m[2]:m[3]]
 			if y >= "1950" && y <= "2035" {
-				candPrefix := strings.TrimSpace(titlePart[:m[0]])
+				candPrefix := strings.TrimRight(strings.TrimSpace(titlePart[:m[0]]), "._ ")
 				if candPrefix != "" {
 					ev.Year = y
 					titlePart = candPrefix
@@ -3034,6 +3034,7 @@ func parseAnimeMainBody(body string, isMovie bool, sceneStyleHyphen bool, ev *di
 
 var animeBodyTechHintAC = newACAutomaton(buildHintPatterns([]string{
 	"10bit", "10-bit", "2160p", "2160i", "1080p", "1080i", "720p", "720i",
+	"bluray", "blu-ray", "remux",
 	"bd ", "bd.", "bd_", "bdrip", "web-dl", "webrip", "hevc", "avc", "x265", "x264",
 }), true)
 

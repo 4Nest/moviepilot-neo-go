@@ -1,11 +1,9 @@
-import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQueries, useQuery } from '@tanstack/react-query'
 import { AlertTriangle, CheckCheck, RefreshCw, SlidersHorizontal, Sparkles, XCircle } from 'lucide-react'
 import {
   Badge,
   Button,
-  CoverFlow,
   DangerConfirmDialog,
   Dialog,
   DialogBody,
@@ -17,15 +15,11 @@ import {
   HeaderTab,
   QueryErrorState,
   Switch,
-  TextReveal,
   Well,
   toast,
 } from '@/design-system'
-
-type CoverFlowItem = ComponentProps<typeof CoverFlow>['items'][number]
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
-import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import type { SubscribeItem } from '@/lib/api/types'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
 import { useOpenEditAfterAddSubscribe, useQuickMovieSubscribe } from '@/features/subscribe/subscribePreferences'
@@ -34,8 +28,10 @@ import {
   MediaRail,
   buildSubscribedMediaKeySet,
   findMatchingSubscribe,
+  isMediaInSubscribedSet,
   resolveMediaRouteId,
 } from './MediaCard'
+import { RecommendHeroBanner, type RecommendHeroSlide } from './RecommendHeroBanner'
 import { SubscribeSeasonDialog } from './SubscribeSeasonDialog'
 
 export type RecommendTabKey = 'all' | 'movie' | 'tv' | 'anime' | 'rank'
@@ -225,7 +221,6 @@ function isTvMedia(media: ExtendedMediaItem, fallbackType?: string): boolean {
  * 自定义推荐弹窗支持全选 / 全不选，持久化至 `/user/config/Recommend`（本地兜底）。
  */
 export default function RecommendPage() {
-  const navigate = useNavigate()
   const [activeTab, setActiveTab] = useState<RecommendTabKey>('all')
   const [configOpen, setConfigOpen] = useState(false)
   const [enableConfig, setEnableConfig] = useState<Record<string, boolean>>(() =>
@@ -488,41 +483,70 @@ export default function RecommendPage() {
       return Boolean(q) && !q.isLoading && !q.isError && (!q.data || q.data.length === 0)
     })
 
-  // 精选推荐 3D 剧照画廊数据（从当前已加载的首批榜单中抽取真实带海报条目）
-  const featuredGallery = useMemo(() => {
-    const entries: Array<{
-      cover: CoverFlowItem
-      href: string
-    }> = []
+  const handleSubscribeMedia = useCallback(
+    (media: ExtendedMediaItem, fallbackType?: string) => {
+      const matched = findMatchingSubscribe(media, subscribesQ.data)
+      if (matched) {
+        setSubTarget(null)
+        setSeasonSubTarget(null)
+        setEditingSub(matched)
+      } else if (isTvMedia(media, fallbackType)) {
+        setEditingSub(null)
+        setSubTarget(null)
+        setSeasonSubTarget(media)
+      } else if (openEditAfterAdd) {
+        setEditingSub(null)
+        setSeasonSubTarget(null)
+        setSubTarget(media)
+      } else {
+        void quickSubscribeMovie(media)
+      }
+    },
+    [subscribesQ.data, openEditAfterAdd, quickSubscribeMovie],
+  )
+
+  // 精选推荐横版宽银幕 Hero 轮播数据：优先抽取含高清横版 backdrop_path 的条目，确保横幅视觉质感
+  const featuredSlides = useMemo<RecommendHeroSlide[]>(() => {
+    const withBackdrop: RecommendHeroSlide[] = []
+    const posterOnly: RecommendHeroSlide[] = []
     const seen = new Set<string>()
-    for (let i = 0; i < visibleShelves.length && entries.length < 9; i++) {
+    for (let i = 0; i < visibleShelves.length && withBackdrop.length + posterOnly.length < 18; i++) {
       const shelf = visibleShelves[i]
       const list = shelfQueries[i]?.data
       if (!Array.isArray(list) || list.length === 0) continue
       for (const media of list) {
-        if (entries.length >= 9) break
-        const poster = resolveMediaImageUrl(media.poster_path || media.backdrop_path, 'w342')
+        if (withBackdrop.length >= 7 && posterOnly.length >= 4) break
         const title = (media.title || '').trim()
-        if (!poster || !title) continue
+        const backdropPath = (media.backdrop_path || '').trim()
+        const posterPath = (media.poster_path || '').trim()
+        if (!title || (!backdropPath && !posterPath)) continue
         const routeId = resolveMediaRouteId(media, shelf.source)
         if (!routeId || seen.has(routeId)) continue
         seen.add(routeId)
         const mediaType = media.type || shelf.mediaType || '电影'
-        const score = typeof media.vote_average === 'number' && media.vote_average > 0 ? ` · ★ ${media.vote_average.toFixed(1)}` : ''
-        entries.push({
-          cover: {
-            id: routeId,
-            title,
-            subtitle: `${media.year || shelf.title}${score}`,
-            image: poster,
-            alt: title,
-          },
+        const slide: RecommendHeroSlide = {
+          id: routeId,
+          title,
+          year: media.year ? String(media.year) : undefined,
+          rating: typeof media.vote_average === 'number' && media.vote_average > 0 ? media.vote_average : undefined,
+          mediaType,
+          shelfTitle: shelf.title,
+          overview: media.overview,
+          backdropPath: backdropPath || undefined,
+          posterPath: posterPath || undefined,
           href: `/media/${encodeURIComponent(routeId)}?type=${encodeURIComponent(mediaType)}`,
-        })
+          media,
+          subscribed: isMediaInSubscribedSet(media, subscribedKeys),
+        }
+        if (backdropPath) {
+          withBackdrop.push(slide)
+        } else {
+          posterOnly.push(slide)
+        }
       }
     }
-    return entries
-  }, [visibleShelves, shelfQueries])
+    return [...withBackdrop, ...posterOnly].slice(0, 7)
+  }, [visibleShelves, shelfQueries, subscribedKeys])
 
   return (
     <div className="space-y-6">
@@ -577,35 +601,8 @@ export default function RecommendPage() {
         />
       ) : (
         <div className="space-y-6">
-          {featuredGallery.length >= 3 && (
-            <section className="mp-well px-4 py-4 space-y-3 overflow-hidden">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Sparkles className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
-                  <TextReveal
-                    as="h2"
-                    by="char"
-                    text="精选推荐画廊"
-                    className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)]"
-                  />
-                </div>
-                <span className="mp-text-ui text-[var(--fg-muted)]">点击海报直达详情</span>
-              </div>
-              <CoverFlow
-                items={featuredGallery.map(entry => entry.cover)}
-                itemWidth={140}
-                itemHeight={208}
-                angle={42}
-                reflection={false}
-                controls
-                ticks
-                aria-label="精选推荐 3D 剧照画廊"
-                onSelect={(_item, idx) => {
-                  const target = featuredGallery[idx]
-                  if (target) navigate(target.href)
-                }}
-              />
-            </section>
+          {featuredSlides.length >= 1 && (
+            <RecommendHeroBanner slides={featuredSlides} onSubscribe={handleSubscribeMedia} />
           )}
 
           {visibleShelves.map((shelf, index) => {
@@ -656,24 +653,7 @@ export default function RecommendPage() {
                   fallbackSource={shelf.source}
                   fallbackType={shelf.mediaType}
                   subscribedKeys={subscribedKeys}
-                  onSubscribe={media => {
-                    const matched = findMatchingSubscribe(media, subscribesQ.data)
-                    if (matched) {
-                      setSubTarget(null)
-                      setSeasonSubTarget(null)
-                      setEditingSub(matched)
-                    } else if (isTvMedia(media, shelf.mediaType)) {
-                      setEditingSub(null)
-                      setSubTarget(null)
-                      setSeasonSubTarget(media)
-                    } else if (openEditAfterAdd) {
-                      setEditingSub(null)
-                      setSeasonSubTarget(null)
-                      setSubTarget(media)
-                    } else {
-                      void quickSubscribeMovie(media)
-                    }
-                  }}
+                  onSubscribe={media => handleSubscribeMedia(media, shelf.mediaType)}
                 />
               </div>
             )

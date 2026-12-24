@@ -1578,7 +1578,7 @@ export function NotificationTemplateDialog({
                     account={activePreviewSample.sample_label || '通知测试样例'}
                     amount={previewMediaKind === 'movie' ? '电影演练' : '剧集演练'}
                     status={activeTab === 'rich' ? 'Rich Message' : '普通消息'}
-                    agent="MoviePilot 通知引擎"
+                    agent="MoviePilot NEO GO 通知引擎"
                     attachment={null}
                     contacts={[
                       { name: '已启用通知渠道', email: `${previewMediaKind}@notify.local` },

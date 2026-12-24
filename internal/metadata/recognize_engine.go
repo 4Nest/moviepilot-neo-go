@@ -896,8 +896,8 @@ func scoreDiscoverCandidateWithRawKeywords(it DiscoverItem, keywords []string, e
 					titleScore = 14.0
 				}
 			}
-			// 前缀匹配或包含匹配
-			if strings.HasPrefix(ck, kw) || strings.HasPrefix(kw, ck) {
+			// 前缀匹配或包含匹配（单字符关键词仅允许第 882 行精确相等，严禁 1 字符碎片按前缀误命中长片名，如 "オ" -> "オデュッセイア"）
+			if kwRunes >= 2 && ckRunes >= 2 && (strings.HasPrefix(ck, kw) || strings.HasPrefix(kw, ck)) {
 				minLen := min(kwRunes, ckRunes)
 				maxLen := max(kwRunes, ckRunes)
 				ratio := float64(minLen) / float64(maxLen)

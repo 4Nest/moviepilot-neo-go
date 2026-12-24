@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"golang.org/x/sync/singleflight"
 
@@ -1353,6 +1354,9 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 		label := strings.ToUpper(strings.TrimSpace(ent.Label))
 		switch label {
 		case "TITLE", "TITLE_EN", "EN_TITLE", "EN_NAME":
+			if isTruncatedWordFragment(val, pm.OrgString) {
+				continue
+			}
 			allowCorrectEN := isHighConfEnt(ent) && (origNumAmbiguous || (len(pm.ENName) >= 56 && len(val) < len(pm.ENName)))
 			if !hasTitleEN && (preferModel || pm.ENName == "" || origTitleLowConf || allowCorrectEN) {
 				pm.ENName = val
@@ -1363,11 +1367,17 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 				applied = true
 			}
 		case "TITLE_ALT", "ALT_TITLE", "AKA":
+			if isTruncatedWordFragment(val, pm.OrgString) {
+				continue
+			}
 			if !hasTitleAlt && altFallbackEN == "" && src == "title" {
 				altFallbackEN = val
 				hasTitleAlt = true
 			}
 		case "TITLE_CN", "CN_TITLE", "CN_NAME":
+			if isTruncatedWordFragment(val, pm.OrgString) {
+				continue
+			}
 			allowCorrectCN := isHighConfEnt(ent) && len(pm.CNName) >= 48 && len(val) < len(pm.CNName)
 			if !hasTitleCN && (preferModel || pm.CNName == "" || origTitleLowConf || allowCorrectCN) {
 				pm.CNName = val
@@ -1382,6 +1392,9 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 				applied = true
 			}
 		case "TITLE_JP", "JP_TITLE", "JP_NAME":
+			if isTruncatedWordFragment(val, pm.OrgString) {
+				continue
+			}
 			setStr(&pm.JPName, &hasTitleJP, val, preferModel)
 		case "YEAR":
 			if !hasYear {
@@ -1668,4 +1681,66 @@ func extractIntRange(s string) (int, int, bool) {
 		return nums[0], nums[1], true
 	}
 	return nums[0], nums[0], true
+}
+
+// isTruncatedWordFragment 拦截外置模型把完整连续词腰斩为碎片（如 "オルケリア" -> "オ" / "Princess" -> "P"）的错误标题覆写，
+// 同时放行真正独立的单字片名（如 "影.2018.1080p" -> "影" 或 "X.2022.1080p" -> "X"）。
+func isTruncatedWordFragment(candidate, orgText string) bool {
+	cand := strings.TrimSpace(candidate)
+	if cand == "" {
+		return true
+	}
+	candRunes := []rune(cand)
+	if len(candRunes) > 2 {
+		return false
+	}
+	// 纯单假名（如 "オ" / "ア"）在无独立边界确认时天然高风险
+	last := candRunes[len(candRunes)-1]
+	first := candRunes[0]
+	isKana := func(r rune) bool {
+		return unicode.In(r, unicode.Katakana, unicode.Hiragana) || r == 'ー'
+	}
+	sameScript := func(a, b rune) bool {
+		switch {
+		case unicode.Is(unicode.Katakana, a) || a == 'ー':
+			return unicode.Is(unicode.Katakana, b) || b == 'ー'
+		case unicode.Is(unicode.Hiragana, a):
+			return unicode.Is(unicode.Hiragana, b)
+		case unicode.Is(unicode.Han, a):
+			return unicode.Is(unicode.Han, b)
+		case unicode.Is(unicode.Latin, a):
+			return unicode.Is(unicode.Latin, b)
+		default:
+			return false
+		}
+	}
+	if orgText == "" {
+		return len(candRunes) == 1 && isKana(first)
+	}
+	orgRunes := []rune(orgText)
+	matchedAny := false
+	hasCleanBoundary := false
+	for i := 0; i+len(candRunes) <= len(orgRunes); i++ {
+		eq := true
+		for k := 0; k < len(candRunes); k++ {
+			if unicode.ToLower(orgRunes[i+k]) != unicode.ToLower(candRunes[k]) {
+				eq = false
+				break
+			}
+		}
+		if !eq {
+			continue
+		}
+		matchedAny = true
+		leftJoined := i > 0 && sameScript(first, orgRunes[i-1])
+		rightJoined := i+len(candRunes) < len(orgRunes) && sameScript(last, orgRunes[i+len(candRunes)])
+		if !leftJoined && !rightJoined {
+			hasCleanBoundary = true
+			break
+		}
+	}
+	if matchedAny && !hasCleanBoundary {
+		return true
+	}
+	return len(candRunes) == 1 && isKana(first) && !hasCleanBoundary
 }

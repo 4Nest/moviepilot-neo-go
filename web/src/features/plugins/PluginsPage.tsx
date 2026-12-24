@@ -386,7 +386,7 @@ export default function PluginsPage() {
         <div className="mp-card overflow-hidden">
           {plugins.length === 0 && (
             <div className="pt-5 px-6 flex justify-center">
-              <IntegrationGrid columns={7} className="max-w-[420px]" label="MoviePilot 插件生态矩阵" />
+              <IntegrationGrid columns={7} className="w-full max-w-[420px]" label="MoviePilot NEO GO 插件生态矩阵" />
             </div>
           )}
           <EmptyState

@@ -597,7 +597,7 @@ function RecognizeModal({
             {/* 右栏：Hero 卡片 + 词法解析 + 识别前后对比 + 整理路径预览 */}
             <div
               ref={resultPanelRef}
-              className="shrink-0 lg:shrink lg:flex-1 min-w-0 p-4 sm:p-5 space-y-4 lg:min-h-0 lg:overflow-y-auto bg-[var(--surface-recessed)]/45"
+              className="shrink-0 lg:shrink lg:flex-1 min-w-0 p-4 sm:p-5 space-y-4 lg:min-h-0 lg:overflow-y-auto overflow-x-hidden bg-[var(--surface-recessed)]/45"
             >
               {recognizeMut.isPending && !meta ? (
                 <div className="space-y-4" aria-busy="true" aria-label="正在识别名称">
@@ -823,8 +823,8 @@ function RecognizeModal({
                   )}
 
                   {/* 6. 识别结果快捷操作栏：复制完整诊断摘要 / 重跑识别 */}
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <span className="mp-text-ui text-[var(--fg-muted)]">快捷操作：复制诊断摘要或重新识别</span>
+                  <div className="flex items-center justify-between gap-2 pt-1 min-w-0">
+                    <span className="mp-text-ui text-[var(--fg-muted)] truncate">快捷操作：复制诊断摘要或重新识别</span>
                     <MessageActions
                       quiet={false}
                       actions={['copy', 'regenerate']}
@@ -833,7 +833,7 @@ function RecognizeModal({
                       onCopy={() => toast.success('识别诊断摘要已复制')}
                       onRegenerate={() => submitRecognize()}
                       label="识别结果操作"
-                      className="w-auto"
+                      className="w-auto shrink-0"
                     />
                   </div>
                 </div>
@@ -1789,8 +1789,8 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
                 />
               )}
 
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <span className="mp-text-ui text-[var(--fg-muted)]">复制裁决账单或重新执行测试</span>
+              <div className="flex items-center justify-between gap-2 pt-1 min-w-0">
+                <span className="mp-text-ui text-[var(--fg-muted)] truncate">复制裁决账单或重新执行测试</span>
                 <MessageActions
                   quiet={false}
                   actions={['copy', 'regenerate']}
@@ -1801,7 +1801,7 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
                     if (title.trim() && !testMut.isPending) testMut.mutate()
                   }}
                   label="规则测试结果操作"
-                  className="w-auto"
+                  className="w-auto shrink-0"
                 />
               </div>
             </div>
