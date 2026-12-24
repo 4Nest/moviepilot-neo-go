@@ -15,7 +15,61 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    name: Detect Impacted Scopes
+    timeout-minutes: 5
+    outputs:
+      web: ${{ steps.filter.outputs.web }}
+      go: ${{ steps.filter.outputs.go }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Classify Changed Paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
+            echo "web=true" >> "$GITHUB_OUTPUT"
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only "${BASE_SHA}...HEAD" || true)"
+          echo "Changed files against ${BASE_SHA}:"
+          printf '%s\n' "$CHANGED"
+
+          if [ -z "$CHANGED" ]; then
+            echo "web=false" >> "$GITHUB_OUTPUT"
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 前端门禁：仅在触碰 web/、plugins/、UI 规范或 CI/门禁脚本本身时运行
+          if printf '%s\n' "$CHANGED" | grep -qE '^(web/|plugins/|DESIGN\.md$|docs/UI_SPEC\.md$|scripts/pr_gate\.sh$|\.github/workflows/ci\.yml$)'; then
+            echo "web=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "web=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Go/PG17/语料门禁：反白名单排除纯前端与纯文档改动，任何后端/脚本/构建/工作流改动一律运行
+          NON_GO_ONLY="$(printf '%s\n' "$CHANGED" | grep -vE '^(web/|docs/|.*\.md$|\.impeccable/)' || true)"
+          if [ -n "$NON_GO_ONLY" ]; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=false" >> "$GITHUB_OUTPUT"
+          fi
+
   web-quality:
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     name: Web & Plugin UI Gates
     timeout-minutes: 15
@@ -47,6 +101,8 @@ jobs:
           grep -Fq 'min-w-\[540px\]' dist/assets/*.css
 
   go-quality:
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     name: Go & Corpus Quality Gates
     timeout-minutes: 20
