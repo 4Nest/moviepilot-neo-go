@@ -74,7 +74,7 @@ function createTestQueryClient() {
   })
 }
 
-function buildMockPageItems(prefix: string, page: number, count = 12) {
+function buildMockPageItems(prefix: string, page: number, count = 20) {
   return Array.from({ length: count }, (_, idx) => {
     const seq = (page - 1) * count + idx + 1
     return {
@@ -198,12 +198,12 @@ describe('DiscoverPage 跳转搜索后返回保留探索进度与滚动位置 (I
       const page = Number(params?.page ?? 1)
       requestLog.push({ path, page, tags: typeof params?.tags === 'string' ? params.tags : undefined })
       if (path === 'discover/douban_tvs') {
-        return buildMockPageItems('douban-tv', page, 12)
+        return buildMockPageItems('douban-tv', page, 20)
       }
       if (path === 'discover/douban_movies') {
-        return buildMockPageItems('douban-movie', page, 12)
+        return buildMockPageItems('douban-movie', page, 20)
       }
-      return buildMockPageItems('tmdb-movie', page, 12)
+      return buildMockPageItems('tmdb-movie', page, 20)
     })
 
     render(
@@ -230,7 +230,7 @@ describe('DiscoverPage 跳转搜索后返回保留探索进度与滚动位置 (I
 
     // 2. 点击加载第 2 页
     fireEvent.click(await screen.findByRole('button', { name: /加载更多（第 2 页）/ }))
-    expect(await screen.findByText('douban-tv P2-#13')).toBeInTheDocument()
+    expect(await screen.findByText('douban-tv P2-#21')).toBeInTheDocument()
 
     // 3. 模拟滚动至 960px，随后路由跳转 /resource（卸载 DiscoverPage，即使路由切换将 window.scrollY 归零也不丢值）
     setWindowScrollY(960)
@@ -265,7 +265,7 @@ describe('DiscoverPage 跳转搜索后返回保留探索进度与滚动位置 (I
 
     expect(screen.getByRole('button', { name: /^筛选/ })).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByText('douban-tv P1-#1')).toBeInTheDocument()
-    expect(screen.getByText('douban-tv P2-#13')).toBeInTheDocument()
+    expect(screen.getByText('douban-tv P2-#21')).toBeInTheDocument()
 
     // 验证缓存命中不重拉整批数据
     expect(requestLog.filter(r => r.path === 'discover/douban_tvs').length).toBe(callsBeforeReturn)
@@ -286,9 +286,9 @@ describe('DiscoverPage 跳转搜索后返回保留探索进度与滚动位置 (I
       if (path === 'discover/tmdb_tvs') {
         if (page === 1) tmdbTvPage1Calls += 1
         if (page === 2) tmdbTvPage2Calls += 1
-        return buildMockPageItems('tmdb-tv', page, 12)
+        return buildMockPageItems('tmdb-tv', page, 20)
       }
-      return buildMockPageItems('tmdb-movie', page, 12)
+      return buildMockPageItems('tmdb-movie', page, 20)
     })
 
     render(
@@ -305,7 +305,7 @@ describe('DiscoverPage 跳转搜索后返回保留探索进度与滚动位置 (I
     // 展开筛选栏 + 加载第 2 页 + 滚动至 840
     fireEvent.click(screen.getByRole('button', { name: /^筛选/ }))
     fireEvent.click(await screen.findByRole('button', { name: /加载更多（第 2 页）/ }))
-    expect(await screen.findByText('tmdb-tv P2-#13')).toBeInTheDocument()
+    expect(await screen.findByText('tmdb-tv P2-#21')).toBeInTheDocument()
     expect(tmdbTvPage2Calls).toBe(1)
 
     setWindowScrollY(840)
@@ -326,7 +326,7 @@ describe('DiscoverPage 跳转搜索后返回保留探索进度与滚动位置 (I
 
     expect(screen.getByRole('button', { name: /^筛选/ })).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByText('tmdb-tv P1-#1')).toBeInTheDocument()
-    expect(screen.getByText('tmdb-tv P2-#13')).toBeInTheDocument()
+    expect(screen.getByText('tmdb-tv P2-#21')).toBeInTheDocument()
 
     // refetchOnMount: false，不应重拉第 1 页或第 2 页
     expect(tmdbTvPage1Calls).toBe(1)
@@ -353,7 +353,7 @@ describe('DiscoverPage 跳转搜索后返回保留探索进度与滚动位置 (I
       if (path === 'discover/douban_tvs') {
         const page = Number(params?.page ?? 1)
         requestedPages.push(page)
-        return buildMockPageItems('douban-tv-cold', page, 12)
+        return buildMockPageItems('douban-tv-cold', page, 20)
       }
       return []
     })
@@ -371,7 +371,7 @@ describe('DiscoverPage 跳转搜索后返回保留探索进度与滚动位置 (I
     expect(screen.getByRole('button', { name: /^筛选/ })).toHaveAttribute('aria-expanded', 'true')
 
     // 自动串行补拉第 1、2、3 页
-    expect(await screen.findByText('douban-tv-cold P3-#25')).toBeInTheDocument()
+    expect(await screen.findByText('douban-tv-cold P3-#41')).toBeInTheDocument()
     expect(requestedPages).toEqual([1, 2, 3])
 
     // 补页完成后精准恢复滚动位置
@@ -385,7 +385,7 @@ describe('DiscoverPage 跳转搜索后返回保留探索进度与滚动位置 (I
     mockedGet.mockImplementation(async (path: string, params?: Record<string, unknown>) => {
       if (path === 'subscribe/') return []
       const page = Number(params?.page ?? 1)
-      return buildMockPageItems(path.replace('discover/', ''), page, 12)
+      return buildMockPageItems(path.replace('discover/', ''), page, 20)
     })
 
     render(
@@ -401,7 +401,7 @@ describe('DiscoverPage 跳转搜索后返回保留探索进度与滚动位置 (I
     fireEvent.click(screen.getByRole('button', { name: '科幻' }))
     expect(await screen.findByText('tmdb_movies P1-#1')).toBeInTheDocument()
     fireEvent.click(await screen.findByRole('button', { name: /加载更多（第 2 页）/ }))
-    expect(await screen.findByText('tmdb_movies P2-#13')).toBeInTheDocument()
+    expect(await screen.findByText('tmdb_movies P2-#21')).toBeInTheDocument()
 
     setWindowScrollY(960)
     fireEvent.scroll(window)

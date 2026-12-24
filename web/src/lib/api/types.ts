@@ -124,6 +124,8 @@ export interface MediaItem {
   backdrop_path?: string
   vote_average?: number
   vote_count?: number
+  rank?: number
+  weekday?: number
   overview?: string
   category?: string
   genres?: string[]

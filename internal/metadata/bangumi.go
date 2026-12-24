@@ -473,24 +473,127 @@ type bgmSubject struct {
 	Eps           int       `json:"eps"`
 	TotalEpisodes int       `json:"total_episodes"`
 	Platform      string    `json:"platform"`
+	Rank          int       `json:"rank"`
 	Images        bgmImages `json:"images"`
 	Rating        struct {
 		Score float64 `json:"score"`
 		Total int     `json:"total"`
 		Rank  int     `json:"rank"`
 	} `json:"rating"`
-	Tags []struct {
+	Collection struct {
+		Wish    int `json:"wish"`
+		Collect int `json:"collect"`
+		Doing   int `json:"doing"`
+		OnHold  int `json:"on_hold"`
+		Dropped int `json:"dropped"`
+	} `json:"collection"`
+	MetaTags []string `json:"meta_tags"`
+	Tags     []struct {
 		Name  string `json:"name"`
 		Count int    `json:"count"`
 	} `json:"tags"`
 }
 
+func (s bgmSubject) effectiveRank() int {
+	if s.Rating.Rank > 0 {
+		return s.Rating.Rank
+	}
+	if s.Rank > 0 {
+		return s.Rank
+	}
+	return 0
+}
+
+func (s bgmSubject) effectiveEpisodes() int {
+	if s.TotalEpisodes > 0 {
+		return s.TotalEpisodes
+	}
+	if s.Eps > 0 {
+		return s.Eps
+	}
+	return 0
+}
+
 func bgmMediaType(sub bgmSubject) domain.MediaType {
 	plat := strings.ToLower(strings.TrimSpace(sub.Platform))
-	if plat == "剧场版" || plat == "movie" {
+	switch plat {
+	case "剧场版", "movie", "电影":
 		return domain.MediaTypeMovie
+	default:
+		return domain.MediaTypeTV
 	}
-	return domain.MediaTypeTV
+}
+
+// extractBangumiGenres 优先从上游 meta_tags 与 tags 提取去重保序的标签；两者皆空时按 subjectType 合理兜底。
+func extractBangumiGenres(s bgmSubject, fallbackSubjectType int) []string {
+	const maxGenres = 6
+	genres := make([]string, 0, maxGenres)
+	seen := make(map[string]struct{}, maxGenres)
+	appendTag := func(raw string) {
+		if len(genres) >= maxGenres {
+			return
+		}
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return
+		}
+		key := strings.ToLower(name)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		genres = append(genres, name)
+	}
+	for _, mt := range s.MetaTags {
+		appendTag(mt)
+	}
+	for _, t := range s.Tags {
+		appendTag(t.Name)
+	}
+	if len(genres) > 0 {
+		return genres
+	}
+	st := s.Type
+	if st <= 0 {
+		st = fallbackSubjectType
+	}
+	switch st {
+	case 2:
+		return []string{"动画"}
+	case 6:
+		if bgmMediaType(s) == domain.MediaTypeMovie {
+			return []string{"电影"}
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func buildBangumiDiscoverExtra(s bgmSubject, weekdayID int, weekdayCN string) map[string]any {
+	extra := make(map[string]any, 6)
+	if weekdayID > 0 {
+		extra["weekday_id"] = weekdayID
+	}
+	if cn := strings.TrimSpace(weekdayCN); cn != "" {
+		extra["weekday_cn"] = cn
+	}
+	if plat := strings.TrimSpace(s.Platform); plat != "" {
+		extra["platform"] = plat
+	}
+	if s.Eps > 0 {
+		extra["eps"] = s.Eps
+	}
+	if totalEps := s.effectiveEpisodes(); totalEps > 0 {
+		extra["total_episodes"] = totalEps
+	}
+	if s.Collection.Doing > 0 {
+		extra["doing"] = s.Collection.Doing
+	}
+	if len(extra) == 0 {
+		return nil
+	}
+	return extra
 }
 
 // SearchSubjects 使用 Bangumi API v0 POST /v0/search/subjects 检索番剧/剧集。
@@ -537,7 +640,7 @@ func (c *BangumiClient) SearchSubjects(ctx context.Context, keyword string, subj
 			VoteAverage:   s.Rating.Score,
 			VoteCount:     s.Rating.Total,
 			ReleaseDate:   rel,
-			Rank:          s.Rating.Rank,
+			Rank:          s.effectiveRank(),
 		})
 	}
 	return out, nil
@@ -553,19 +656,8 @@ func (c *BangumiClient) GetSubject(ctx context.Context, subjectID int) (*domain.
 		return nil, err
 	}
 	rel := firstNonEmpty(s.Date, s.AirDate)
-	eps := s.TotalEpisodes
-	if eps <= 0 {
-		eps = s.Eps
-	}
-	genres := make([]string, 0, min(6, len(s.Tags)))
-	for _, t := range s.Tags {
-		if name := strings.TrimSpace(t.Name); name != "" {
-			genres = append(genres, name)
-			if len(genres) >= 6 {
-				break
-			}
-		}
-	}
+	eps := s.effectiveEpisodes()
+	genres := extractBangumiGenres(s, 0)
 	return &domain.MediaInfo{
 		Source:           SourceBangumi,
 		Type:             bgmMediaType(s),
@@ -581,7 +673,7 @@ func (c *BangumiClient) GetSubject(ctx context.Context, subjectID int) (*domain.
 		ReleaseDate:      rel,
 		Extra: map[string]any{
 			"platform":     s.Platform,
-			"bangumi_rank": s.Rating.Rank,
+			"bangumi_rank": s.effectiveRank(),
 		},
 	}, nil
 }
@@ -659,7 +751,7 @@ func (c *BangumiClient) GetDailyCalendar(ctx context.Context) ([]BangumiCalendar
 	days := make([]BangumiCalendarDay, 0, len(raw))
 	for _, day := range raw {
 		items := make([]DiscoverItem, 0, len(day.Items))
-		for idx, s := range day.Items {
+		for _, s := range day.Items {
 			rel := firstNonEmpty(s.AirDate, s.Date)
 			items = append(items, DiscoverItem{
 				Source:        SourceBangumi,
@@ -673,13 +765,11 @@ func (c *BangumiClient) GetDailyCalendar(ctx context.Context) ([]BangumiCalendar
 				Overview:      SanitizePlainTextOverview(s.Summary),
 				VoteAverage:   s.Rating.Score,
 				VoteCount:     s.Rating.Total,
-				Genres:        []string{"动画"},
+				Genres:        extractBangumiGenres(s, 2),
 				ReleaseDate:   rel,
-				Rank:          idx + 1,
-				Extra: map[string]any{
-					"weekday_id": day.Weekday.ID,
-					"weekday_cn": day.Weekday.CN,
-				},
+				Rank:          s.effectiveRank(),
+				Weekday:       day.Weekday.ID,
+				Extra:         buildBangumiDiscoverExtra(s, day.Weekday.ID, day.Weekday.CN),
 			})
 		}
 		days = append(days, BangumiCalendarDay{
@@ -695,6 +785,12 @@ func (c *BangumiClient) GetDailyCalendar(ctx context.Context) ([]BangumiCalendar
 
 // BrowseSubjects 使用 Bangumi API v0 GET /v0/subjects 按排名/日期与分类浏览番剧条目。
 func (c *BangumiClient) BrowseSubjects(ctx context.Context, subjectType int, cat, sortBy string, year, limit, offset int) ([]DiscoverItem, error) {
+	items, _, err := c.BrowseSubjectsWithTotal(ctx, subjectType, cat, sortBy, year, limit, offset)
+	return items, err
+}
+
+// BrowseSubjectsWithTotal 使用 Bangumi API v0 GET /v0/subjects 浏览条目并返回上游分页总数 total。
+func (c *BangumiClient) BrowseSubjectsWithTotal(ctx context.Context, subjectType int, cat, sortBy string, year, limit, offset int) ([]DiscoverItem, int, error) {
 	if subjectType <= 0 {
 		subjectType = 2 // 默认动画
 	}
@@ -724,18 +820,15 @@ func (c *BangumiClient) BrowseSubjects(ctx context.Context, subjectType int, cat
 		q.Set("year", strconv.Itoa(year))
 	}
 	var resp struct {
-		Data []bgmSubject `json:"data"`
+		Total int          `json:"total"`
+		Data  []bgmSubject `json:"data"`
 	}
 	if err := c.doJSON(ctx, http.MethodGet, "/v0/subjects", q, nil, &resp); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := make([]DiscoverItem, 0, len(resp.Data))
-	for idx, s := range resp.Data {
+	for _, s := range resp.Data {
 		rel := firstNonEmpty(s.Date, s.AirDate)
-		rank := s.Rating.Rank
-		if rank <= 0 {
-			rank = offset + idx + 1
-		}
 		out = append(out, DiscoverItem{
 			Source:        SourceBangumi,
 			Category:      "discover",
@@ -748,10 +841,11 @@ func (c *BangumiClient) BrowseSubjects(ctx context.Context, subjectType int, cat
 			Overview:      SanitizePlainTextOverview(s.Summary),
 			VoteAverage:   s.Rating.Score,
 			VoteCount:     s.Rating.Total,
-			Genres:        []string{"动画"},
+			Genres:        extractBangumiGenres(s, subjectType),
 			ReleaseDate:   rel,
-			Rank:          rank,
+			Rank:          s.effectiveRank(),
+			Extra:         buildBangumiDiscoverExtra(s, 0, ""),
 		})
 	}
-	return out, nil
+	return out, resp.Total, nil
 }

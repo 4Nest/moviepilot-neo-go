@@ -162,6 +162,7 @@ export default function MediaBrowsePage() {
   const subscribedKeys = useMemo(() => buildSubscribedMediaKeySet(subscribesQ.data), [subscribesQ.data])
 
   const canQuery = isMediaSearchRoute ? Boolean(title) : Boolean(apiPath)
+  const isBangumiCalendarRoute = apiPath.includes('bangumi_calendar') || apiPath.includes('bangumi/calendar')
 
   const listQuery = useInfiniteQuery({
     queryKey: ['browse', 'results', apiPath, title, searchType, source],
@@ -180,20 +181,42 @@ export default function MediaBrowsePage() {
           if (key !== 'page' && val) params[key] = val
         })
       }
-      const res = await api.get<Array<BrowseMediaItem | PersonItem> | { data?: Array<BrowseMediaItem | PersonItem> }>(
-        apiPath,
-        params,
-      )
-      return Array.isArray(res) ? res.filter(Boolean) : Array.isArray(res?.data) ? res.data.filter(Boolean) : []
+      type BrowsePayload = Array<BrowseMediaItem | PersonItem> | { data?: Array<BrowseMediaItem | PersonItem> }
+      let rawPayload: BrowsePayload
+      let totalCount: number | undefined
+      if (typeof api.getWithHeaders === 'function') {
+        const resp = await api.getWithHeaders<BrowsePayload>(apiPath, params)
+        rawPayload = resp.data
+        const rawHeader = resp.headers.get('X-Total-Count') ?? resp.headers.get('x-total-count')
+        if (rawHeader && /^\d+$/.test(rawHeader.trim())) {
+          totalCount = Number.parseInt(rawHeader.trim(), 10)
+        }
+      } else {
+        rawPayload = await api.get<BrowsePayload>(apiPath, params)
+      }
+      const items = Array.isArray(rawPayload)
+        ? rawPayload.filter(Boolean)
+        : Array.isArray(rawPayload?.data)
+          ? rawPayload.data.filter(Boolean)
+          : []
+      return { items, total: totalCount }
     },
     getNextPageParam: (lastPage, allPages) => {
-      if (!Array.isArray(lastPage) || lastPage.length < 10) return undefined
+      if (isBangumiCalendarRoute) return undefined
+      const items = Array.isArray(lastPage?.items) ? lastPage.items : []
+      if (items.length === 0) return undefined
+      if (typeof lastPage.total === 'number' && lastPage.total >= 0) {
+        const loadedCount = allPages.reduce((sum, p) => sum + (Array.isArray(p?.items) ? p.items.length : 0), 0)
+        if (loadedCount >= lastPage.total) return undefined
+      } else if (items.length < 20) {
+        return undefined
+      }
       if (allPages.length >= 2) {
         const prevKeys = new Set<string>()
         for (let i = 0; i < allPages.length - 1; i++) {
-          for (const it of allPages[i]) prevKeys.add(getBrowseItemIdentity(it, isPersonMode, source))
+          for (const it of allPages[i].items) prevKeys.add(getBrowseItemIdentity(it, isPersonMode, source))
         }
-        const hasFresh = lastPage.some(it => !prevKeys.has(getBrowseItemIdentity(it, isPersonMode, source)))
+        const hasFresh = items.some(it => !prevKeys.has(getBrowseItemIdentity(it, isPersonMode, source)))
         if (!hasFresh) return undefined
       }
       return allPages.length + 1
@@ -207,8 +230,8 @@ export default function MediaBrowsePage() {
     const seen = new Set<string>()
     const merged: Array<BrowseMediaItem | PersonItem> = []
     for (const p of pages) {
-      if (!Array.isArray(p)) continue
-      for (const item of p) {
+      if (!Array.isArray(p?.items)) continue
+      for (const item of p.items) {
         const key = getBrowseItemIdentity(item, isPersonMode, source)
         if (!seen.has(key)) {
           seen.add(key)

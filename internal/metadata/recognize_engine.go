@@ -279,6 +279,12 @@ func (a *Aggregator) Close() {
 	if a.discoverStaleCache != nil {
 		a.discoverStaleCache.close()
 	}
+	if a.discoverTotalCache != nil {
+		a.discoverTotalCache.close()
+	}
+	if a.discoverStaleTotalCache != nil {
+		a.discoverStaleTotalCache.close()
+	}
 	if a.backdropCache != nil {
 		a.backdropCache.close()
 	}

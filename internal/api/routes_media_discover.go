@@ -631,7 +631,7 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 	excludeShort := excludeShortRaw != "0" && excludeShortRaw != "false"
 	req := metadata.DiscoverRequest{
 		Page:              page,
-		Limit:             parseIntQuery(r, "count", 0),
+		Limit:             parseOptionalPositiveIntQuery(r, "count", "limit"),
 		Category:          source,
 		SortBy:            firstNonEmptyQuery(r, "sort_by", "sort", "order"),
 		Genre:             r.URL.Query().Get("with_genres"),
@@ -760,6 +760,12 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 		req.Sources = []string{metadata.SourceBangumi}
 		if isRecommend || strings.Contains(source, "calendar") {
 			req.Category = "calendar"
+			weekday, werr := parseBangumiWeekdayQuery(r)
+			if werr != nil {
+				writeDetailError(w, http.StatusBadRequest, werr.Error())
+				return
+			}
+			req.Weekday = weekday
 		} else {
 			req.Category = "discover"
 		}
@@ -789,12 +795,12 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 		req.Sources = []string{source}
 	}
 
-	var items []metadata.DiscoverItem
+	var res metadata.DiscoverPageResult
 	var err error
 	if isRecommend {
-		items, err = s.deps.Metadata.Recommend(r.Context(), req)
+		res, err = s.deps.Metadata.RecommendWithMeta(r.Context(), req)
 	} else {
-		items, err = s.deps.Metadata.Discover(r.Context(), req)
+		res, err = s.deps.Metadata.DiscoverWithMeta(r.Context(), req)
 	}
 	if err != nil {
 		if !isRecommend {
@@ -804,6 +810,10 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
+	if res.HasTotal {
+		w.Header().Set("X-Total-Count", strconv.Itoa(res.Total))
+	}
+	items := res.Items
 	if items == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
@@ -855,14 +865,25 @@ func (s *Server) handleBangumiCalendar(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
-	items, err := s.deps.Metadata.Recommend(r.Context(), metadata.DiscoverRequest{
+	weekday, werr := parseBangumiWeekdayQuery(r)
+	if werr != nil {
+		writeDetailError(w, http.StatusBadRequest, werr.Error())
+		return
+	}
+	res, err := s.deps.Metadata.RecommendWithMeta(r.Context(), metadata.DiscoverRequest{
 		Sources:  []string{metadata.SourceBangumi},
 		Category: "calendar",
+		Weekday:  weekday,
+		Limit:    parseOptionalPositiveIntQuery(r, "count", "limit"),
 	})
 	if err != nil {
 		writeDetailError(w, http.StatusBadGateway, formatDiscoverUpstreamError("Bangumi 每日放送数据源暂时不可用", err))
 		return
 	}
+	if res.HasTotal {
+		w.Header().Set("X-Total-Count", strconv.Itoa(res.Total))
+	}
+	items := res.Items
 	if items == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
@@ -1113,4 +1134,28 @@ func firstNonEmptyQuery(r *http.Request, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+func parseOptionalPositiveIntQuery(r *http.Request, keys ...string) int {
+	raw := firstNonEmptyQuery(r, keys...)
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func parseBangumiWeekdayQuery(r *http.Request) (int, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("weekday"))
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > 7 {
+		return 0, fmt.Errorf("无效的星期参数 weekday（仅支持 0 或 1..7）")
+	}
+	return n, nil
 }

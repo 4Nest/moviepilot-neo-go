@@ -87,7 +87,15 @@ type DiscoverItem struct {
 	Genres        []string            `json:"genres,omitempty"`
 	Actors        []map[string]string `json:"actors,omitempty"`
 	Rank          int                 `json:"rank,omitempty"`
+	Weekday       int                 `json:"weekday,omitempty"`
 	Extra         map[string]any      `json:"extra,omitempty"`
+}
+
+// DiscoverPageResult 表示带上游分页总数的发现/推荐结果（供 API 层透传 X-Total-Count 响应头）。
+type DiscoverPageResult struct {
+	Items    []DiscoverItem
+	Total    int
+	HasTotal bool
 }
 
 // ToMediaInfo 将发现条目转换为标准 domain.MediaInfo。
@@ -157,6 +165,7 @@ type DiscoverRequest struct {
 	PayType           string           `json:"pay_type,omitempty"` // 腾讯 ipay / 芒果 chargeInfo
 	SubjectType       int              `json:"subject_type,omitempty"`
 	SubjectCat        string           `json:"subject_cat,omitempty"`
+	Weekday           int              `json:"weekday,omitempty"` // Bangumi 每日放送星期筛选（0=全部，1..7=周一..周日）
 	ExcludeShortDrama bool             `json:"exclude_short_drama,omitempty"`
 }
 

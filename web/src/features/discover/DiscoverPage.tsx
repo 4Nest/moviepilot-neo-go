@@ -262,6 +262,107 @@ const BANGUMI_WEEKDAY_OPTIONS = [
   { value: 7, label: '周日' },
 ]
 
+const WEEKDAY_CN_TO_ID: Record<string, number> = {
+  星期一: 1,
+  周一: 1,
+  星期二: 2,
+  周二: 2,
+  星期三: 3,
+  周三: 3,
+  星期四: 4,
+  周四: 4,
+  星期五: 5,
+  周五: 5,
+  星期六: 6,
+  周六: 6,
+  星期日: 7,
+  星期天: 7,
+  周日: 7,
+  周天: 7,
+}
+
+export interface DiscoverPageBatch {
+  items: ExtendedMediaItem[]
+  total?: number
+  pageSize: number
+}
+
+function parseWeekdayNumber(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 7) {
+    return raw
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return 0
+    if (/^[1-7]$/.test(trimmed)) return Number(trimmed)
+    return WEEKDAY_CN_TO_ID[trimmed] ?? 0
+  }
+  return 0
+}
+
+/** 兼容顶层 weekday / air_weekday 与 extra.weekday_id / extra.weekday_cn 解析 Bangumi 放送星期（1..7）。 */
+export function resolveCalendarItemWeekday(item: ExtendedMediaItem): number {
+  const rec = item as Record<string, unknown>
+  const topLevel = parseWeekdayNumber(rec.weekday ?? rec.air_weekday)
+  if (topLevel > 0) return topLevel
+  const extra = item.extra && typeof item.extra === 'object' ? item.extra : null
+  if (!extra) return 0
+  const fromId = parseWeekdayNumber(extra.weekday_id)
+  if (fromId > 0) return fromId
+  return parseWeekdayNumber(extra.weekday_cn)
+}
+
+export function parseTotalCountHeader(headers?: Pick<Headers, 'get'> | null): number | undefined {
+  if (!headers) return undefined
+  const raw = headers.get('X-Total-Count') ?? headers.get('x-total-count')
+  if (!raw || !/^\d+$/.test(raw.trim())) return undefined
+  const parsed = Number.parseInt(raw.trim(), 10)
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined
+}
+
+export function getDiscoverExpectedPageSize(
+  source: DiscoverSourceKey,
+  bangumiMode: 'index' | 'calendar',
+  excludeShortDrama: boolean,
+): number {
+  if (source === 'bangumi' && bangumiMode === 'calendar') return 0
+  if (source === 'bilibili' || source === 'tencentvideo' || source === 'mangguo') {
+    // 开启短剧过滤时单页实际返回可能少于默认 30，避免误把中间页判为末页
+    return excludeShortDrama ? 0 : 30
+  }
+  return 20
+}
+
+export function resolveDiscoverNextPageParam(
+  lastPage: DiscoverPageBatch,
+  allPages: DiscoverPageBatch[],
+  source: DiscoverSourceKey,
+  isCalendarMode: boolean,
+): number | undefined {
+  if (isCalendarMode) return undefined
+  const items = Array.isArray(lastPage?.items) ? lastPage.items : []
+  if (items.length === 0) return undefined
+
+  // 优先依据后端透传的上游总条数 X-Total-Count 精确判定末页（消除恰好满页或 10~19 条末页的多余空请求）
+  if (typeof lastPage.total === 'number' && lastPage.total >= 0) {
+    const loadedCount = allPages.reduce((sum, page) => sum + (Array.isArray(page?.items) ? page.items.length : 0), 0)
+    if (loadedCount >= lastPage.total) return undefined
+  } else if (lastPage.pageSize > 0 && items.length < lastPage.pageSize) {
+    return undefined
+  }
+
+  // 若本页所有条目均与已展示条目重复，自动停止避免无意义空翻页
+  if (allPages.length >= 2) {
+    const prevIds = new Set<string>()
+    for (let i = 0; i < allPages.length - 1; i++) {
+      for (const it of allPages[i].items) prevIds.add(resolveMediaRouteId(it, source))
+    }
+    const hasFresh = items.some(it => !prevIds.has(resolveMediaRouteId(it, source)))
+    if (!hasFresh) return undefined
+  }
+  return allPages.length + 1
+}
+
 /* ==================== AniList 7 维筛选项 ==================== */
 const ANILIST_SORT_OPTIONS = [
   { value: 'POPULARITY_DESC', label: '人气优先' },
@@ -1502,7 +1603,7 @@ export default function DiscoverPage() {
         if (excludeShortDrama) params.exclude_short_drama = true
       } else if (source === 'bangumi') {
         if (bangumiMode === 'calendar') {
-          params.weekday = bangumiWeekday
+          if (bangumiWeekday > 0) params.weekday = bangumiWeekday
         } else {
           params.type = 2
           params.sort = bangumiSort
@@ -1546,23 +1647,28 @@ export default function DiscoverPage() {
         params.exclude_short_drama = excludeShortDrama
       }
 
-      const res = await api.get<ExtendedMediaItem[] | { data?: ExtendedMediaItem[] }>(endpointInfo.endpoint, params)
-      return Array.isArray(res) ? res : res?.data || []
-    },
-    getNextPageParam: (lastPage, allPages) => {
-      if (isCalendarMode) return undefined
-      if (!Array.isArray(lastPage) || lastPage.length < 10) return undefined
-      // 若本页所有条目均与已展示条目重复，自动停止避免无意义空翻页
-      if (allPages.length >= 2) {
-        const prevIds = new Set<string>()
-        for (let i = 0; i < allPages.length - 1; i++) {
-          for (const it of allPages[i]) prevIds.add(resolveMediaRouteId(it, source))
-        }
-        const hasFresh = lastPage.some(it => !prevIds.has(resolveMediaRouteId(it, source)))
-        if (!hasFresh) return undefined
+      const pageSize = getDiscoverExpectedPageSize(source, bangumiMode, excludeShortDrama)
+      let rawPayload: ExtendedMediaItem[] | { data?: ExtendedMediaItem[] }
+      let totalCount: number | undefined
+
+      if (typeof api.getWithHeaders === 'function') {
+        const resp = await api.getWithHeaders<ExtendedMediaItem[] | { data?: ExtendedMediaItem[] }>(
+          endpointInfo.endpoint,
+          params,
+        )
+        rawPayload = resp.data
+        totalCount = parseTotalCountHeader(resp.headers)
+      } else {
+        rawPayload = await api.get<ExtendedMediaItem[] | { data?: ExtendedMediaItem[] }>(
+          endpointInfo.endpoint,
+          params,
+        )
       }
-      return allPages.length + 1
+      const items = Array.isArray(rawPayload) ? rawPayload : rawPayload?.data || []
+      return { items, total: totalCount, pageSize }
     },
+    getNextPageParam: (lastPage, allPages) =>
+      resolveDiscoverNextPageParam(lastPage, allPages, source, isCalendarMode),
     staleTime: 5 * 60_000,
     gcTime: 30 * 60_000,
     refetchOnMount: false,
@@ -1575,8 +1681,8 @@ export default function DiscoverPage() {
     const seen = new Set<string>()
     const merged: ExtendedMediaItem[] = []
     for (const p of pages) {
-      if (!Array.isArray(p)) continue
-      for (const it of p) {
+      if (!Array.isArray(p?.items)) continue
+      for (const it of p.items) {
         const k = resolveMediaRouteId(it, source)
         if (!seen.has(k)) {
           seen.add(k)
@@ -1889,15 +1995,9 @@ export default function DiscoverPage() {
       list = list.filter(it => (it.vote_average || 0) >= minScore)
     }
     if (source === 'bangumi' && bangumiMode === 'calendar' && bangumiWeekday > 0) {
-      const hasWeekdayField = list.some(
-        it => typeof (it as Record<string, unknown>).weekday === 'number' || typeof (it as Record<string, unknown>).air_weekday === 'number',
-      )
+      const hasWeekdayField = list.some(it => resolveCalendarItemWeekday(it) > 0)
       if (hasWeekdayField) {
-        list = list.filter(it => {
-          const rec = it as Record<string, unknown>
-          const w = Number(rec.weekday ?? rec.air_weekday ?? 0)
-          return w === bangumiWeekday
-        })
+        list = list.filter(it => resolveCalendarItemWeekday(it) === bangumiWeekday)
       }
     }
     return list
