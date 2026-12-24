@@ -1,5 +1,8 @@
 import { useAuthStore } from '@/stores/authStore'
 import { toast } from '@/design-system'
+import { attachResponseTotalCount, getResponseTotalCount, parseTotalCountHeader } from './responseMeta'
+
+export { attachResponseTotalCount, getResponseTotalCount }
 
 const API_BASE = '/api/v1'
 
@@ -151,6 +154,13 @@ export async function apiRequest<T = any>(path: string, options: RequestOptions 
 
   if (!res.ok) {
     throw new ApiError(extractErrorMessage(payload, `请求失败 (${res.status})`), res.status, payload)
+  }
+
+  if (payload && typeof payload === 'object') {
+    const total = parseTotalCountHeader(res.headers)
+    if (total !== undefined) {
+      attachResponseTotalCount(payload, total)
+    }
   }
 
   return payload as T
