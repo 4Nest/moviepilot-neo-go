@@ -29,7 +29,7 @@ import {
 } from '@/plugin-runtime/resolvePluginUrl'
 import { normalizeInstalledPlugin } from '@/api/plugins'
 import { useAuthStore } from '@/stores/authStore'
-import { useUIStore } from '@/stores/uiStore'
+import { applyThemeToDocument, syncSystemThemeListener, useUIStore, type ThemeMode } from '@/stores/uiStore'
 import { useToastStore } from '@/design-system'
 
 describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community iframe 桥', () => {
@@ -1041,6 +1041,273 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       act(() => {
         useUIStore.getState().resetAppearance()
       })
+    })
+
+    it('Issue #302: themePreference=system + 系统浅色 rehydrate 后 official/verified/community 插件均收到 light 与浅色变量，且运行期跟随系统切换', async () => {
+      const bridgeMod = await import('../../../docs/plugin-sdk/bridge.js')
+      const prevStorage = globalThis.localStorage
+      const prevMatchMedia = window.matchMedia
+      const memStorage = new Map<string, string>()
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: {
+          getItem: (key: string) => memStorage.get(key) ?? null,
+          setItem: (key: string, value: string) => memStorage.set(key, String(value)),
+          removeItem: (key: string) => memStorage.delete(key),
+          clear: () => memStorage.clear(),
+        },
+      })
+
+      let systemTheme: ThemeMode = 'light'
+      const darkListeners = new Set<(e: MediaQueryListEvent) => void>()
+      const darkMql = {
+        media: '(prefers-color-scheme: dark)',
+        get matches() {
+          return systemTheme === 'dark'
+        },
+        onchange: null,
+        addEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
+          if (type === 'change' && typeof fn === 'function') {
+            darkListeners.add(fn as (e: MediaQueryListEvent) => void)
+          }
+        },
+        removeEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
+          if (type === 'change' && typeof fn === 'function') {
+            darkListeners.delete(fn as (e: MediaQueryListEvent) => void)
+          }
+        },
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      }
+      const emitSystemTheme = (nextTheme: ThemeMode) => {
+        systemTheme = nextTheme
+        const ev = { matches: nextTheme === 'dark', media: '(prefers-color-scheme: dark)' } as MediaQueryListEvent
+        for (const fn of Array.from(darkListeners)) {
+          fn(ev)
+        }
+      }
+
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: vi.fn((query: string) => {
+          if (query === '(prefers-color-scheme: dark)') return darkMql
+          if (query === '(prefers-color-scheme: light)') {
+            return {
+              media: query,
+              get matches() {
+                return systemTheme === 'light'
+              },
+              onchange: null,
+              addEventListener: vi.fn(),
+              removeEventListener: vi.fn(),
+              addListener: vi.fn(),
+              removeListener: vi.fn(),
+              dispatchEvent: vi.fn(),
+            }
+          }
+          return {
+            media: query,
+            matches: false,
+            onchange: null,
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+            addListener: vi.fn(),
+            removeListener: vi.fn(),
+            dispatchEvent: vi.fn(),
+          }
+        }),
+      })
+
+      let cleanupCommunity: (() => void) | null = null
+      let managedOfficial: ReturnType<typeof createPluginMountContext> | null = null
+      let managedVerified: ReturnType<typeof createPluginMountContext> | null = null
+      let managedCommunity: ReturnType<typeof createPluginMountContext> | null = null
+
+      try {
+        // 复现条件：初始 DOM/store 为 dark，localStorage['mp-neo-ui'] 残留 theme='dark' + themePreference='system'，系统为浅色
+        applyThemeToDocument('dark')
+        useUIStore.setState({ theme: 'dark', themePreference: 'dark' })
+        localStorage.setItem(
+          'mp-neo-ui',
+          JSON.stringify({
+            state: { theme: 'dark', themePreference: 'system' },
+            version: 0,
+          }),
+        )
+
+        await act(async () => {
+          await useUIStore.persist.rehydrate()
+        })
+
+        // 1) store.theme 与 DOM 均收敛为 light
+        expect(useUIStore.getState().themePreference).toBe('system')
+        expect(useUIStore.getState().theme).toBe('light')
+        expect(document.documentElement.classList.contains('light')).toBe(true)
+        expect(document.documentElement.dataset.theme).toBe('light')
+
+        // collectHostDesignTokens 返回变量数不减少且浅色变量生效
+        const collectedLight = collectHostDesignTokens('light')
+        expect(Object.keys(collectedLight).length).toBe(getDesignSystemTokenNames().length)
+        expect(collectedLight['--bg-surface']).toBe('#ffffff')
+
+        // 2) official / verified / community 三种挂载路径 ctx.theme 与 ctx.getTheme() 均为 light
+        managedOfficial = createPluginMountContext({
+          pluginId: 'OfficialThemePlugin',
+          trustLevel: 'official',
+          portalRoot: null,
+        })
+        managedVerified = createPluginMountContext({
+          pluginId: 'VerifiedThemePlugin',
+          trustLevel: 'verified',
+          portalRoot: null,
+        })
+        managedCommunity = createPluginMountContext({
+          pluginId: 'CommunityThemePlugin',
+          trustLevel: 'community',
+          portalRoot: null,
+        })
+
+        expect(managedOfficial.ctx.theme).toBe('light')
+        expect(managedOfficial.ctx.getTheme()).toBe('light')
+        expect(managedVerified.ctx.theme).toBe('light')
+        expect(managedVerified.ctx.getTheme()).toBe('light')
+        expect(managedCommunity.ctx.theme).toBe('light')
+        expect(managedCommunity.ctx.getTheme()).toBe('light')
+
+        const officialChanges: ThemeMode[] = []
+        const verifiedChanges: ThemeMode[] = []
+        managedOfficial.ctx.onThemeChange(t => officialChanges.push(t))
+        managedVerified.ctx.onThemeChange(t => verifiedChanges.push(t))
+
+        // 2b) Shadow DOM 实际挂载（verified）首帧即同步 light，并跟随系统切换更新 data-theme
+        const shadowMountedThemes: ThemeMode[] = []
+        const verifiedLoader = vi.fn(async (): Promise<EsmModuleExports> => ({
+          mount: (_el, ctx) => {
+            shadowMountedThemes.push(ctx.getTheme())
+            return ctx.onThemeChange(next => shadowMountedThemes.push(next))
+          },
+        }))
+        const renderedVerified = render(
+          <EsmPluginMount
+            pluginId="VerifiedShadowThemePlugin"
+            trustLevel="verified"
+            esmUrl="ui/dist/index.mjs"
+            moduleLoader={verifiedLoader}
+          />,
+        )
+        await waitFor(() => {
+          expect(shadowMountedThemes).toEqual(['light'])
+        })
+        const shadowHost = renderedVerified.container.querySelector(
+          '[data-plugin-shadow-host="VerifiedShadowThemePlugin"]',
+        ) as HTMLElement
+        expect(shadowHost.dataset.theme).toBe('light')
+        expect(shadowHost.shadowRoot?.querySelector('[data-mp-plugin-root="true"]')?.getAttribute('data-theme')).toBe('light')
+
+        // 3) 社区插件 iframe bridge 握手即收到 light 与 --bg-surface: #ffffff（非暗色静态表 #181a20）
+        const sandboxDoc = document.implementation.createHTMLDocument('sandbox-system-theme')
+        Object.defineProperty(sandboxDoc, 'readyState', { value: 'complete', configurable: true })
+        const iframeListeners = new Map<string, Set<(e: unknown) => void>>()
+        const iframe = document.createElement('iframe')
+        iframe.setAttribute('sandbox', 'allow-scripts allow-forms')
+        const fakeContentWindow = {
+          postMessage: (msg: unknown) => {
+            for (const fn of iframeListeners.get('message') ?? []) {
+              fn({ source: fakeParent, data: msg })
+            }
+          },
+        } as unknown as Window
+        const fakeParent = {
+          postMessage: (msg: unknown) => {
+            window.dispatchEvent(new MessageEvent('message', { source: fakeContentWindow, data: msg }))
+          },
+        }
+        Object.defineProperty(iframe, 'contentWindow', {
+          value: fakeContentWindow,
+          configurable: true,
+        })
+
+        const detachHost = attachCommunityIframeBridge(iframe, managedCommunity.ctx)
+        const fakeIframeWin = {
+          parent: fakeParent,
+          btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+          atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
+          addEventListener: (type: string, fn: (e: unknown) => void) => {
+            if (!iframeListeners.has(type)) iframeListeners.set(type, new Set())
+            iframeListeners.get(type)!.add(fn)
+          },
+          removeEventListener: (type: string, fn: (e: unknown) => void) => {
+            iframeListeners.get(type)?.delete(fn)
+          },
+        }
+        const client = bridgeMod.createBridge(fakeIframeWin, sandboxDoc)
+        cleanupCommunity = () => {
+          client.destroy()
+          detachHost()
+        }
+
+        expect(sandboxDoc.documentElement.dataset.theme).toBe('light')
+        expect(sandboxDoc.documentElement.style.colorScheme).toBe('light')
+        expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-surface')).toBe('#ffffff')
+        expect(client.getTokens()['--bg-surface']).toBe('#ffffff')
+        expect(await client.getTheme()).toBe('light')
+
+        // 4) 运行期切换系统主题（浅 → 深 → 浅）：三类插件与社区 iframe 实时同步，无需刷新
+        act(() => {
+          emitSystemTheme('dark')
+        })
+        expect(useUIStore.getState().theme).toBe('dark')
+        expect(document.documentElement.dataset.theme).toBe('dark')
+        expect(managedOfficial.ctx.getTheme()).toBe('dark')
+        expect(managedVerified.ctx.getTheme()).toBe('dark')
+        expect(managedCommunity.ctx.getTheme()).toBe('dark')
+        expect(sandboxDoc.documentElement.dataset.theme).toBe('dark')
+        expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-surface')).toBe('#181a20')
+        expect(shadowHost.dataset.theme).toBe('dark')
+
+        act(() => {
+          emitSystemTheme('light')
+        })
+        expect(useUIStore.getState().theme).toBe('light')
+        expect(document.documentElement.dataset.theme).toBe('light')
+        expect(sandboxDoc.documentElement.dataset.theme).toBe('light')
+        expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-surface')).toBe('#ffffff')
+        expect(shadowHost.dataset.theme).toBe('light')
+        expect(shadowMountedThemes).toEqual(['light', 'dark', 'light'])
+        expect(officialChanges).toEqual(['dark', 'light'])
+        expect(verifiedChanges).toEqual(['dark', 'light'])
+
+        // 5) 切回手动 dark 偏好后，系统切浅色不再影响主站或插件
+        act(() => {
+          useUIStore.getState().setThemePreference('dark')
+        })
+        expect(sandboxDoc.documentElement.dataset.theme).toBe('dark')
+        act(() => {
+          emitSystemTheme('light')
+        })
+        expect(useUIStore.getState().theme).toBe('dark')
+        expect(sandboxDoc.documentElement.dataset.theme).toBe('dark')
+      } finally {
+        cleanupCommunity?.()
+        managedOfficial?.dispose()
+        managedVerified?.dispose()
+        managedCommunity?.dispose()
+        Object.defineProperty(window, 'matchMedia', {
+          configurable: true,
+          writable: true,
+          value: prevMatchMedia,
+        })
+        syncSystemThemeListener()
+        Object.defineProperty(globalThis, 'localStorage', {
+          configurable: true,
+          value: prevStorage,
+        })
+        act(() => {
+          useUIStore.getState().resetAppearance()
+        })
+      }
     })
   })
 
