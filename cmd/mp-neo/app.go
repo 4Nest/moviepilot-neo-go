@@ -288,11 +288,19 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			"username": msg.Username,
 		})
 	})
+	notifier.SetAdminRecipientsResolver(func(rctx context.Context) notify.AdminRecipients {
+		return loadActiveAdminRecipientsFromDB(rctx, database)
+	})
 	var notifReloadMu sync.Mutex
 	reloadNotifiersLocked := func(c context.Context) *notify.TelegramClient {
 		notifReloadMu.Lock()
 		defer notifReloadMu.Unlock()
 		return loadNotifiersFromDB(c, database, notifier, sysLog, notifLog)
+	}
+	reloadNotificationScopesLocked := func(c context.Context) {
+		notifReloadMu.Lock()
+		defer notifReloadMu.Unlock()
+		notifier.SetGlobalScopes(loadGlobalNotificationScopes(c, database))
 	}
 	tgClient := reloadNotifiersLocked(ctx)
 	notifier.Start(context.Background())
@@ -1001,9 +1009,11 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	// 通知渠道与代理/元数据配置保存后同步原子刷新驱动，彻底消除刚点保存立刻推消息或点自检命中旧客户端的竞态
 	apiServer.SetOnConfigSaved(func(c context.Context, key string) {
 		switch key {
-		case "Notifications", "NotificationSwitchs":
+		case "Notifications":
 			tgCli := reloadNotifiersLocked(c)
 			syncTelegramClient(tgCli)
+		case "NotificationSwitchs":
+			reloadNotificationScopesLocked(c)
 		case "PROXY_HOST", "Env:PROXY_HOST":
 			tgCli := reloadNotifiersLocked(c)
 			syncTelegramClient(tgCli)
@@ -1100,6 +1110,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		defaultRedirectBaseURL,
 		sysLog,
 		reloadNotifiersLocked,
+		reloadNotificationScopesLocked,
 		reloadMetadataLocked,
 		msSnapshotSyncer,
 		tgPollCtrl,
@@ -3509,43 +3520,82 @@ func buildTelegramHTTPClient(ctx context.Context, database *db.DB, apiURL string
 	}
 }
 
-// loadGlobalDisabledSwitches 读取 NotificationSwitchs 中显式关闭的通知分类（缺省全部开启）。
-func loadGlobalDisabledSwitches(ctx context.Context, database *db.DB) map[string]bool {
-	disabled := make(map[string]bool)
+// loadActiveAdminRecipientsFromDB 从进程内原子用户快照缓存读取当前全部活跃超管
+// （is_superuser=true && is_active=true）个人资料中的渠道定向 ID，写后即刻生效无需重启。
+func loadActiveAdminRecipientsFromDB(ctx context.Context, database *db.DB) notify.AdminRecipients {
 	if database == nil {
-		return disabled
+		return notify.AdminRecipients{}
+	}
+	users, err := database.ListActiveSuperusers(ctx)
+	if err != nil || len(users) == 0 {
+		return notify.AdminRecipients{}
+	}
+	var out notify.AdminRecipients
+	for _, u := range users {
+		if len(u.Settings) == 0 {
+			continue
+		}
+		out.TelegramUserIDs = append(out.TelegramUserIDs, parseStringListAny(u.Settings["telegram_userid"])...)
+		out.WeComUserIDs = append(out.WeComUserIDs, parseStringListAny(u.Settings["wechat_userid"])...)
+	}
+	return out
+}
+
+// loadGlobalNotificationScopes 读取 NotificationSwitchs 中的全局场景通知范围（all / admin / off）。
+// 兼容新面板字段 { mtype, action } 与旧格式 { type, action / enabled }，并统一经 NormalizeNotificationCategory 归一化。
+func loadGlobalNotificationScopes(ctx context.Context, database *db.DB) map[string]notify.NotificationScope {
+	scopes := make(map[string]notify.NotificationScope)
+	if database == nil {
+		return scopes
 	}
 	raw, ok, err := database.GetConfig(ctx, "NotificationSwitchs")
 	if err != nil || !ok || raw == nil {
-		return disabled
+		return scopes
 	}
-	arr, ok := raw.([]any)
-	if !ok {
-		return disabled
+	var items []map[string]any
+	switch arr := raw.(type) {
+	case []any:
+		for _, it := range arr {
+			if m, ok := it.(map[string]any); ok {
+				items = append(items, m)
+			}
+		}
+	case []map[string]any:
+		items = arr
+	default:
+		return scopes
 	}
-	for _, it := range arr {
-		m, ok := it.(map[string]any)
-		if !ok {
+	for _, m := range items {
+		rawCat := strings.TrimSpace(firstMapString(m, "mtype", "type"))
+		if rawCat == "" {
 			continue
 		}
-		tp := strings.TrimSpace(firstMapString(m, "type"))
-		if tp == "" {
+		normCat := notify.NormalizeNotificationCategory(rawCat)
+		if normCat == "" {
 			continue
 		}
 		if enRaw, exists := m["enabled"]; exists {
 			if b, ok := parseFlexBool(enRaw); ok && !b {
-				disabled[tp] = true
+				scopes[normCat] = notify.NotificationScopeOff
 				continue
 			}
 		}
 		if actRaw, exists := m["action"]; exists {
-			act := strings.ToLower(strings.TrimSpace(fmt.Sprint(actRaw)))
-			if act == "" || act == "none" || act == "off" || act == "false" || act == "disabled" {
-				disabled[tp] = true
+			act := ""
+			if actRaw != nil {
+				act = strings.ToLower(strings.TrimSpace(fmt.Sprint(actRaw)))
+			}
+			switch act {
+			case "", "none", "off", "false", "disabled", "0":
+				scopes[normCat] = notify.NotificationScopeOff
+			case "admin", "admin_only", "admins":
+				scopes[normCat] = notify.NotificationScopeAdmin
+			case "all", "true", "enabled", "1":
+				scopes[normCat] = notify.NotificationScopeAll
 			}
 		}
 	}
-	return disabled
+	return scopes
 }
 
 // loadNotifiersFromDB 从 systemconfig("Notifications") 加载全部已启用通知渠道并原子替换至 Dispatcher，
@@ -3651,6 +3701,8 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 					agentID := parseFlexInt(cfgMap["WECHAT_APP_ID"], cfgMap["agent_id"], cfgMap["agentid"])
 					proxyURL := firstMapString(cfgMap, "WECHAT_PROXY", "proxy_url", "proxy")
 					toUser := firstMapString(cfgMap, "WECHAT_ADMINS", "default_to_user", "to_user")
+					wechatAdmins := append([]string{}, parseStringListAny(cfgMap["WECHAT_ADMINS"])...)
+					wechatAdmins = append(wechatAdmins, parseStringListAny(cfgMap["admin_user_ids"])...)
 					msgType := firstMapString(cfgMap, "WECHAT_MSG_TYPE", "msg_type")
 					if corpID == "" || appSecret == "" {
 						continue
@@ -3667,6 +3719,7 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 							AgentID:       agentID,
 							ProxyURL:      proxyURL,
 							DefaultToUser: toUser,
+							AdminUserIDs:  wechatAdmins,
 							MsgType:       msgType,
 						}),
 						Type:     "wechat",
@@ -3734,7 +3787,7 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 			}
 		}
 	}
-	dispatcher.ReplaceAllWithMeta(regs, loadGlobalDisabledSwitches(ctx, database))
+	dispatcher.ReplaceAllWithScopes(regs, loadGlobalNotificationScopes(ctx, database))
 	return firstTG
 }
 
@@ -4483,6 +4536,7 @@ func bindConfigHotReload(
 		WarnContext(context.Context, string, ...any)
 	},
 	reloadNotifiersFn func(context.Context) *notify.TelegramClient,
+	reloadNotificationScopesFn func(context.Context),
 	reloadMetadataFn func(context.Context),
 	msSnapshotSyncer *mediaServerSnapshotSyncer,
 	tgPollCtrl *telegramPollingController,
@@ -4498,6 +4552,7 @@ func bindConfigHotReload(
 		}
 		reloadLex := false
 		reloadNotifiers := false
+		reloadNotifScopes := false
 		reloadMetadata := false
 		reloadPluginProxy := false
 		for _, key := range keys {
@@ -4519,8 +4574,10 @@ func bindConfigHotReload(
 				if apiServer != nil {
 					apiServer.InvalidateDashboardStatCache()
 				}
-			case "Notifications", "NotificationSwitchs":
+			case "Notifications":
 				reloadNotifiers = true
+			case "NotificationSwitchs":
+				reloadNotifScopes = true
 			case "PROXY_HOST", "Env:PROXY_HOST":
 				reloadNotifiers = true
 				reloadMetadata = true
@@ -4579,6 +4636,12 @@ func bindConfigHotReload(
 			}
 			if tgPollCtrl != nil {
 				tgPollCtrl.Sync(tgCli)
+			}
+		} else if reloadNotifScopes {
+			if reloadNotificationScopesFn != nil {
+				reloadNotificationScopesFn(ctx)
+			} else if notifier != nil {
+				notifier.SetGlobalScopes(loadGlobalNotificationScopes(ctx, database))
 			}
 		}
 		if reloadMetadata && reloadMetadataFn != nil {
@@ -4811,9 +4874,7 @@ func parseStringListAny(raw any) []string {
 	case []any:
 		var out []string
 		for _, item := range v {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, strings.TrimSpace(s))
-			}
+			out = append(out, parseStringListAny(item)...)
 		}
 		return out
 	case string:
@@ -4824,6 +4885,23 @@ func parseStringListAny(raw any) []string {
 			}
 		}
 		return out
+	case json.Number:
+		if s := strings.TrimSpace(v.String()); s != "" {
+			return []string{s}
+		}
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			if math.Trunc(v) == v {
+				return []string{strconv.FormatInt(int64(v), 10)}
+			}
+			return []string{strconv.FormatFloat(v, 'f', -1, 64)}
+		}
+	case int:
+		return []string{strconv.Itoa(v)}
+	case int64:
+		return []string{strconv.FormatInt(v, 10)}
+	case uint64:
+		return []string{strconv.FormatUint(v, 10)}
 	}
 	return nil
 }

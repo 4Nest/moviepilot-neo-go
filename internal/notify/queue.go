@@ -159,6 +159,37 @@ type ChannelDriver interface {
 	Edit(ctx context.Context, msg domain.NotificationMessage) error
 }
 
+// NotificationScope 定义全局场景通知开关的投递范围。
+type NotificationScope string
+
+const (
+	// NotificationScopeAll 允许向渠道默认目标推送（缺省行为）。
+	NotificationScopeAll NotificationScope = "all"
+	// NotificationScopeAdmin 仅向已校验的管理员专属目标定向推送（无有效目标时 Fail-Closed 跳过，绝不回退群组/频道）。
+	NotificationScopeAdmin NotificationScope = "admin"
+	// NotificationScopeOff 全局关闭该分类通知（所有渠道及外部转发观察者均不推送）。
+	NotificationScopeOff NotificationScope = "off"
+)
+
+// AdminRecipients 表示当前活跃超管（is_superuser=true && is_active=true）个人资料中绑定的各渠道定向 ID。
+type AdminRecipients struct {
+	TelegramUserIDs []string
+	WeComUserIDs    []string
+}
+
+// AdminRecipientsResolver 动态查询当前活跃超管的个人资料定向 ID（支持运行期增删改超管零重启生效）。
+type AdminRecipientsResolver func(ctx context.Context) AdminRecipients
+
+// AdminTargetedDriver 是支持定向投递给管理员账号的通知渠道驱动可选扩展接口。
+// 未实现该接口的公共/广播渠道（如 Webhook/Bark/Gotify/PushPlus）在命中 admin 分类时将 Fail-Closed 跳过。
+type AdminTargetedDriver interface {
+	ResolveAdminTargets(extra AdminRecipients) []string
+}
+
+type adminTargetMatcher interface {
+	MatchAdminTarget(rawUserID string, adminTargets []string) (string, bool)
+}
+
 // QueueOptions 配置通知分发队列容量、重试策略与错误回调。
 type QueueOptions struct {
 	Capacity       int
@@ -202,16 +233,19 @@ type workerHandle struct {
 type Dispatcher struct {
 	opts QueueOptions
 
-	mu             sync.RWMutex
-	channels       map[string]ChannelDriver
-	channelTypes   map[string]string
-	channelSwitchs map[string]map[string]bool
-	globalSwitchs  map[string]bool // 显式配置为关闭（false）的分类
-	workers        map[string]*channelWorker
-	detached       []workerHandle
-	running        bool
-	closed         bool
-	baseCtx        context.Context
+	mu                sync.RWMutex
+	channels          map[string]ChannelDriver
+	channelTypes      map[string]string
+	channelSwitchs    map[string]map[string]bool
+	globalSwitchs     map[string]bool // 显式配置为关闭（off）的分类
+	globalAdminOnly   map[string]bool // 显式配置为仅管理员（admin）的分类
+	globalAllExplicit map[string]bool // 显式配置为全员（all）的分类（供插件独立覆盖“系统与插件”用）
+	adminResolver     AdminRecipientsResolver
+	workers           map[string]*channelWorker
+	detached          []workerHandle
+	running           bool
+	closed            bool
+	baseCtx           context.Context
 }
 
 // 编译期断言 Dispatcher 满足 L0 domain.NotificationSender 窄接口。
@@ -238,13 +272,25 @@ func NewDispatcher(opts QueueOptions) *Dispatcher {
 		opts.DrainTimeout = DefaultDrainTimeout
 	}
 	return &Dispatcher{
-		opts:           opts,
-		channels:       make(map[string]ChannelDriver),
-		channelTypes:   make(map[string]string),
-		channelSwitchs: make(map[string]map[string]bool),
-		globalSwitchs:  make(map[string]bool),
-		workers:        make(map[string]*channelWorker),
+		opts:              opts,
+		channels:          make(map[string]ChannelDriver),
+		channelTypes:      make(map[string]string),
+		channelSwitchs:    make(map[string]map[string]bool),
+		globalSwitchs:     make(map[string]bool),
+		globalAdminOnly:   make(map[string]bool),
+		globalAllExplicit: make(map[string]bool),
+		workers:           make(map[string]*channelWorker),
 	}
+}
+
+// SetAdminRecipientsResolver 注入运行期活跃超管定向 ID 解析器（如从数据库用户快照缓存动态读取）。
+func (d *Dispatcher) SetAdminRecipientsResolver(fn AdminRecipientsResolver) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.adminResolver = fn
+	d.mu.Unlock()
 }
 
 // SetLogger 注入消息通知板块结构化日志记录器（由 L4 装配 ScopeNotification）。
@@ -268,6 +314,7 @@ func (d *Dispatcher) SetOnDispatch(fn func(msg domain.NotificationMessage)) {
 }
 
 // EmitDispatch 在未配置主通知渠道但存在观察者（如 WeChatForward 插件）时，按全局分类开关安全广播通知事件。
+// 命中全局关闭（off）或仅管理员（admin）分类时按 Fail-Closed 策略跳过广播，防止泄露至外部公共转发插件。
 func (d *Dispatcher) EmitDispatch(msg domain.NotificationMessage) {
 	if d == nil || msg.SkipDispatchHook {
 		return
@@ -278,8 +325,18 @@ func (d *Dispatcher) EmitDispatch(msg domain.NotificationMessage) {
 		return
 	}
 	normCat := normalizeNotificationCategory(msg.MType)
-	if normCat != "" && d.globalSwitchs[normCat] {
+	scope := d.resolveGlobalScopeLocked(normCat)
+	if scope == NotificationScopeOff || scope == NotificationScopeAdmin {
+		logger := d.opts.Logger
 		d.mu.RUnlock()
+		if scope == NotificationScopeAdmin && logger != nil {
+			logger.Warn("仅管理员分类通知跳过外部事件广播（Fail-Closed）",
+				"mtype", msg.MType,
+				"category", normCat,
+				"title", msg.Title,
+				"reason", "admin_only_dispatch_hook_blocked",
+			)
+		}
 		return
 	}
 	cb := d.opts.OnDispatch
@@ -415,6 +472,57 @@ func (d *Dispatcher) ReplaceAll(drivers []ChannelDriver) {
 
 // ReplaceAllWithMeta 原子替换全部渠道驱动、渠道级 switchs 及全局分类开关（globalDisabled 为 true 表示该分类全局关闭）。
 func (d *Dispatcher) ReplaceAllWithMeta(regs []ChannelRegistration, globalDisabled map[string]bool) {
+	scopes := make(map[string]NotificationScope, len(globalDisabled))
+	for cat, disabled := range globalDisabled {
+		if disabled {
+			scopes[cat] = NotificationScopeOff
+		}
+	}
+	d.ReplaceAllWithScopes(regs, scopes)
+}
+
+func buildGlobalScopeMaps(globalScopes map[string]NotificationScope) (disabled, adminOnly, allExplicit map[string]bool) {
+	disabled = make(map[string]bool)
+	adminOnly = make(map[string]bool)
+	allExplicit = make(map[string]bool)
+	for cat, scope := range globalScopes {
+		norm := normalizeNotificationCategory(cat)
+		if norm == "" {
+			continue
+		}
+		switch scope {
+		case NotificationScopeOff:
+			disabled[norm] = true
+			delete(adminOnly, norm)
+			delete(allExplicit, norm)
+		case NotificationScopeAdmin:
+			adminOnly[norm] = true
+			delete(disabled, norm)
+			delete(allExplicit, norm)
+		case NotificationScopeAll:
+			allExplicit[norm] = true
+			delete(disabled, norm)
+			delete(adminOnly, norm)
+		}
+	}
+	return disabled, adminOnly, allExplicit
+}
+
+// SetGlobalScopes 原子热更新全局场景通知开关（all / admin / off），不重建通知渠道驱动与长轮询连接。
+func (d *Dispatcher) SetGlobalScopes(globalScopes map[string]NotificationScope) {
+	if d == nil {
+		return
+	}
+	nextDisabled, nextAdminOnly, nextAllExplicit := buildGlobalScopeMaps(globalScopes)
+	d.mu.Lock()
+	d.globalSwitchs = nextDisabled
+	d.globalAdminOnly = nextAdminOnly
+	d.globalAllExplicit = nextAllExplicit
+	d.mu.Unlock()
+}
+
+// ReplaceAllWithScopes 原子替换全部渠道驱动、渠道级 switchs 及全局场景通知范围（all / admin / off）。
+func (d *Dispatcher) ReplaceAllWithScopes(regs []ChannelRegistration, globalScopes map[string]NotificationScope) {
 	next := make(map[string]ChannelDriver, len(regs))
 	nextTypes := make(map[string]string, len(regs))
 	nextSwitches := make(map[string]map[string]bool, len(regs))
@@ -442,20 +550,15 @@ func (d *Dispatcher) ReplaceAllWithMeta(regs []ChannelRegistration, globalDisabl
 			}
 		}
 	}
-	nextGlobal := make(map[string]bool)
-	for cat, disabled := range globalDisabled {
-		if disabled {
-			if norm := normalizeNotificationCategory(cat); norm != "" {
-				nextGlobal[norm] = true
-			}
-		}
-	}
+	nextDisabled, nextAdminOnly, nextAllExplicit := buildGlobalScopeMaps(globalScopes)
 	var removed []workerHandle
 	d.mu.Lock()
 	d.channels = next
 	d.channelTypes = nextTypes
 	d.channelSwitchs = nextSwitches
-	d.globalSwitchs = nextGlobal
+	d.globalSwitchs = nextDisabled
+	d.globalAdminOnly = nextAdminOnly
+	d.globalAllExplicit = nextAllExplicit
 	for k, cw := range d.workers {
 		if _, keep := next[k]; !keep {
 			delete(d.workers, k)
@@ -473,8 +576,9 @@ func (d *Dispatcher) ReplaceAllWithMeta(regs []ChannelRegistration, globalDisabl
 	}
 }
 
-// normalizeNotificationCategory 归一化通知分类别名，确保 "整理"/"整理入库"、"下载"/"资源下载" 等完全互通。
-func normalizeNotificationCategory(raw string) string {
+// NormalizeNotificationCategory 归一化通知分类别名，确保面板分类（含「系统」「115风控」「媒体服务器」等）
+// 与各业务模块实际 MType、旧版渠道 switchs 完整互通。
+func NormalizeNotificationCategory(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
@@ -488,17 +592,63 @@ func normalizeNotificationCategory(raw string) string {
 		return "订阅"
 	case "站点", "site", "sitemessage":
 		return "站点"
-	case "媒体服务器", "mediaserver":
+	case "115风控", "115 风控", "cloudguard", "cloud115", "u115":
+		return "115风控"
+	case "媒体服务器", "媒体库", "媒体库通知", "媒体播放", "媒体入库", "mediaserver", "media_server":
 		return "媒体服务器"
 	case "手动处理", "manual":
 		return "手动处理"
 	case "插件", "插件消息", "plugin":
 		return "插件"
-	case "其它", "其他", "other", "系统", "系统通知", "system":
-		return "其它"
+	case "系统", "系统通知", "system", "其它", "其他", "other", "工作流", "workflow":
+		return "系统"
 	default:
 		return s
 	}
+}
+
+// normalizeNotificationCategory 为包内别名，保持调用精简。
+func normalizeNotificationCategory(raw string) string {
+	return NormalizeNotificationCategory(raw)
+}
+
+func (d *Dispatcher) resolveGlobalScopeLocked(normCat string) NotificationScope {
+	if normCat == "" {
+		return NotificationScopeAll
+	}
+	if d.globalSwitchs[normCat] {
+		return NotificationScopeOff
+	}
+	if d.globalAdminOnly[normCat] {
+		return NotificationScopeAdmin
+	}
+	if d.globalAllExplicit[normCat] {
+		return NotificationScopeAll
+	}
+	// 面板「系统与插件」写入 mtype="系统"：当未对「插件」单独配置全局开关时，自动继承「系统」范围
+	if normCat == "插件" {
+		if d.globalSwitchs["系统"] {
+			return NotificationScopeOff
+		}
+		if d.globalAdminOnly["系统"] {
+			return NotificationScopeAdmin
+		}
+	}
+	return NotificationScopeAll
+}
+
+func channelAllowsCategory(swSet map[string]bool, normCat string) bool {
+	if normCat == "" || len(swSet) == 0 {
+		return true
+	}
+	if swSet[normCat] {
+		return true
+	}
+	// 兼容旧版 8 项渠道 switchs（含「其它」即归一化「系统」，尚未单独勾选「115风控」）
+	if normCat == "115风控" && swSet["系统"] {
+		return true
+	}
+	return false
 }
 
 // Channels 返回已注册渠道名列表。
@@ -636,8 +786,8 @@ func (d *Dispatcher) prepareDispatchMsgLocked(msg domain.NotificationMessage) do
 	return msg
 }
 
-func shouldDispatchNotice(msg domain.NotificationMessage, resolveErr error, globallyDisabled bool) bool {
-	if msg.SkipDispatchHook || globallyDisabled {
+func shouldDispatchNotice(msg domain.NotificationMessage, resolveErr error, scope NotificationScope) bool {
+	if msg.SkipDispatchHook || scope == NotificationScopeOff || scope == NotificationScopeAdmin {
 		return false
 	}
 	if resolveErr == nil {
@@ -650,6 +800,100 @@ func shouldDispatchNotice(msg domain.NotificationMessage, resolveErr error, glob
 	return false
 }
 
+type channelDeliveryPlan struct {
+	key    string
+	driver ChannelDriver
+	msgs   []domain.NotificationMessage
+}
+
+func resolveAdminMessagesForDriver(
+	drv ChannelDriver,
+	msg domain.NotificationMessage,
+	extra AdminRecipients,
+	logger *slog.Logger,
+) []domain.NotificationMessage {
+	if drv == nil {
+		return nil
+	}
+	targeted, ok := drv.(AdminTargetedDriver)
+	if !ok {
+		if logger != nil {
+			logger.Warn("仅管理员分类通知已跳过不支持管理员定向的公共推送渠道（Fail-Closed）",
+				"channel", drv.Name(),
+				"mtype", msg.MType,
+				"title", msg.Title,
+				"reason", "admin_only_channel_unsupported",
+			)
+		}
+		return nil
+	}
+	adminTargets := targeted.ResolveAdminTargets(extra)
+	if len(adminTargets) == 0 {
+		if logger != nil {
+			logger.Warn("仅管理员分类通知已跳过：未找到有效管理员私聊/定向目标（Fail-Closed，严禁回退公开群组/频道）",
+				"channel", drv.Name(),
+				"mtype", msg.MType,
+				"title", msg.Title,
+				"reason", "admin_only_no_valid_recipients",
+			)
+		}
+		return nil
+	}
+
+	explicitUser := strings.TrimSpace(msg.UserID)
+	if explicitUser != "" {
+		var (
+			matchedID string
+			matched   bool
+		)
+		if matcher, ok := drv.(adminTargetMatcher); ok {
+			matchedID, matched = matcher.MatchAdminTarget(explicitUser, adminTargets)
+		} else {
+			for _, allowed := range adminTargets {
+				if allowed == explicitUser {
+					matchedID = allowed
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			if logger != nil {
+				logger.Warn("仅管理员分类通知已拦截非管理员定向目标（Fail-Closed）",
+					"channel", drv.Name(),
+					"mtype", msg.MType,
+					"title", msg.Title,
+					"reason", "admin_only_non_admin_target",
+				)
+			}
+			return nil
+		}
+		clone := msg
+		clone.UserID = matchedID
+		return []domain.NotificationMessage{clone}
+	}
+
+	out := make([]domain.NotificationMessage, 0, len(adminTargets))
+	for _, uid := range adminTargets {
+		clone := msg
+		clone.UserID = uid
+		out = append(out, clone)
+	}
+	return out
+}
+
+func (d *Dispatcher) resolveAdminRecipients(ctx context.Context, resolver AdminRecipientsResolver) AdminRecipients {
+	if resolver == nil {
+		return AdminRecipients{}
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+	}
+	return resolver(ctx)
+}
+
 // Enqueue 非阻塞按目标渠道拆路压入各自独立有界队列；单渠道慢/故障绝不阻塞其他健康渠道。
 func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 	type fullDrop struct {
@@ -657,14 +901,22 @@ func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 		qLen int
 		qCap int
 	}
+	type candidate struct {
+		key string
+		drv ChannelDriver
+	}
 	var (
 		enqueued     int
+		attempted    int
 		fullDrops    []fullDrop
 		logger       *slog.Logger
 		onDispatch   func(domain.NotificationMessage)
 		onError      func(string, domain.NotificationMessage, error)
+		resolver     AdminRecipientsResolver
 		dispatchMsg  domain.NotificationMessage
 		fireDispatch bool
+		scope        NotificationScope
+		candidates   []candidate
 	)
 	d.mu.Lock()
 	if d.closed {
@@ -673,9 +925,11 @@ func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 	}
 	onDispatch = d.opts.OnDispatch
 	onError = d.opts.OnError
-	targetKeys, globallyDisabled, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType)
+	logger = d.opts.Logger
+	resolver = d.adminResolver
+	targetKeys, scope, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType)
 	dispatchMsg = d.prepareDispatchMsgLocked(msg)
-	fireDispatch = onDispatch != nil && shouldDispatchNotice(dispatchMsg, err, globallyDisabled)
+	fireDispatch = onDispatch != nil && shouldDispatchNotice(dispatchMsg, err, scope)
 	if err != nil {
 		d.mu.Unlock()
 		if fireDispatch {
@@ -693,22 +947,70 @@ func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 		}
 		return nil
 	}
-	logger = d.opts.Logger
-	// 在持锁临界区内执行非阻塞 select 入队，杜绝与 Close/Unregister/ReplaceAllWithMeta 的竞态遗漏
-	for _, k := range targetKeys {
-		cw := d.ensureWorkerLocked(k)
-		select {
-		case cw.queue <- queuedTask{msg: msg}:
-			enqueued++
-		default:
-			fullDrops = append(fullDrops, fullDrop{
-				key:  cw.key,
-				qLen: len(cw.queue),
-				qCap: cap(cw.queue),
-			})
+	if scope != NotificationScopeAdmin {
+		// 普通全员（all）路径：在持锁临界区内直接非阻塞入队，杜绝与 Close/Unregister/ReplaceAllWithScopes 的竞态遗漏
+		for _, k := range targetKeys {
+			cw := d.ensureWorkerLocked(k)
+			attempted++
+			select {
+			case cw.queue <- queuedTask{msg: msg}:
+				enqueued++
+			default:
+				fullDrops = append(fullDrops, fullDrop{
+					key:  cw.key,
+					qLen: len(cw.queue),
+					qCap: cap(cw.queue),
+				})
+			}
 		}
+		d.mu.Unlock()
+	} else {
+		// 仅管理员（admin）路径：先快照候选驱动，锁外动态解析最新超管目标并展开定向消息，再加锁入队
+		candidates = make([]candidate, 0, len(targetKeys))
+		for _, k := range targetKeys {
+			if drv, ok := d.channels[k]; ok && drv != nil {
+				candidates = append(candidates, candidate{key: k, drv: drv})
+			}
+		}
+		d.mu.Unlock()
+
+		extra := d.resolveAdminRecipients(nil, resolver)
+		plans := make([]channelDeliveryPlan, 0, len(candidates))
+		for _, cand := range candidates {
+			msgs := resolveAdminMessagesForDriver(cand.drv, msg, extra, logger)
+			if len(msgs) > 0 {
+				plans = append(plans, channelDeliveryPlan{key: cand.key, driver: cand.drv, msgs: msgs})
+			}
+		}
+		if len(plans) == 0 {
+			return nil
+		}
+		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			return ErrDispatcherClosed
+		}
+		for _, plan := range plans {
+			if _, ok := d.channels[plan.key]; !ok {
+				continue
+			}
+			cw := d.ensureWorkerLocked(plan.key)
+			for _, m := range plan.msgs {
+				attempted++
+				select {
+				case cw.queue <- queuedTask{msg: m}:
+					enqueued++
+				default:
+					fullDrops = append(fullDrops, fullDrop{
+						key:  cw.key,
+						qLen: len(cw.queue),
+						qCap: cap(cw.queue),
+					})
+				}
+			}
+		}
+		d.mu.Unlock()
 	}
-	d.mu.Unlock()
 
 	if logger != nil {
 		for _, fd := range fullDrops {
@@ -726,7 +1028,7 @@ func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 	if fireDispatch {
 		onDispatch(dispatchMsg)
 	}
-	if enqueued == 0 {
+	if attempted > 0 && enqueued == 0 {
 		return ErrQueueFull
 	}
 	return nil
@@ -753,15 +1055,17 @@ func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationM
 	}
 	onDispatch := d.opts.OnDispatch
 	onError := d.opts.OnError
-	targetKeys, globallyDisabled, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType)
+	logger := d.opts.Logger
+	resolver := d.adminResolver
+	targetKeys, scope, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType)
 	dispatchMsg := d.prepareDispatchMsgLocked(msg)
-	fireDispatch := onDispatch != nil && shouldDispatchNotice(dispatchMsg, err, globallyDisabled)
-	var targets []ChannelDriver
+	fireDispatch := onDispatch != nil && shouldDispatchNotice(dispatchMsg, err, scope)
+	var plans []channelDeliveryPlan
 	if err == nil && len(targetKeys) > 0 {
-		targets = make([]ChannelDriver, 0, len(targetKeys))
+		plans = make([]channelDeliveryPlan, 0, len(targetKeys))
 		for _, k := range targetKeys {
-			if drv, ok := d.channels[k]; ok {
-				targets = append(targets, drv)
+			if drv, ok := d.channels[k]; ok && drv != nil {
+				plans = append(plans, channelDeliveryPlan{key: k, driver: drv})
 			}
 		}
 	}
@@ -773,17 +1077,38 @@ func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationM
 		}
 		return "", 0, err
 	}
-	if len(targets) == 0 {
+	if len(plans) == 0 {
 		if fireDispatch {
 			onDispatch(dispatchMsg)
 		}
 		return "", 0, nil
 	}
+
+	if scope == NotificationScopeAdmin {
+		extra := d.resolveAdminRecipients(ctx, resolver)
+		filtered := plans[:0]
+		for _, plan := range plans {
+			msgs := resolveAdminMessagesForDriver(plan.driver, msg, extra, logger)
+			if len(msgs) > 0 {
+				plan.msgs = msgs
+				filtered = append(filtered, plan)
+			}
+		}
+		plans = filtered
+		if len(plans) == 0 {
+			return "", 0, nil
+		}
+	} else {
+		for i := range plans {
+			plans[i].msgs = []domain.NotificationMessage{msg}
+		}
+	}
+
 	if fireDispatch {
 		onDispatch(dispatchMsg)
 	}
-	if len(targets) == 1 {
-		id, serr := d.sendWithRetry(ctx, targets[0], msg)
+	if len(plans) == 1 && len(plans[0].msgs) == 1 {
+		id, serr := d.sendWithRetry(ctx, plans[0].driver, plans[0].msgs[0])
 		if serr != nil {
 			return id, 0, serr
 		}
@@ -797,29 +1122,31 @@ func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationM
 		firstErr  error
 		succeeded int
 	)
-	for _, drv := range targets {
+	for _, plan := range plans {
 		wg.Add(1)
-		go func(driver ChannelDriver) {
+		go func(p channelDeliveryPlan) {
 			defer wg.Done()
-			id, serr := d.sendWithRetry(ctx, driver, msg)
-			if serr != nil {
+			for _, m := range p.msgs {
+				id, serr := d.sendWithRetry(ctx, p.driver, m)
+				if serr != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = serr
+					}
+					mu.Unlock()
+					if onError != nil {
+						onError(p.driver.Name(), m, serr)
+					}
+					continue
+				}
 				mu.Lock()
-				if firstErr == nil {
-					firstErr = serr
+				succeeded++
+				if firstID == "" && id != "" {
+					firstID = id
 				}
 				mu.Unlock()
-				if onError != nil {
-					onError(driver.Name(), msg, serr)
-				}
-				return
 			}
-			mu.Lock()
-			succeeded++
-			if firstID == "" && id != "" {
-				firstID = id
-			}
-			mu.Unlock()
-		}(drv)
+		}(plan)
 	}
 	wg.Wait()
 
@@ -844,21 +1171,20 @@ func (d *Dispatcher) Edit(ctx context.Context, msg domain.NotificationMessage) e
 	return firstErr
 }
 
-func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string) ([]string, bool, error) {
+func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string) ([]string, NotificationScope, error) {
 	normCat := normalizeNotificationCategory(mtype)
-	if normCat != "" && d.globalSwitchs[normCat] {
-		return nil, true, nil
+	scope := d.resolveGlobalScopeLocked(normCat)
+	if scope == NotificationScopeOff {
+		return nil, NotificationScopeOff, nil
 	}
 
 	ch := strings.ToLower(strings.TrimSpace(channel))
 	if ch != "" {
 		if _, ok := d.channels[ch]; ok {
-			if normCat != "" {
-				if swSet := d.channelSwitchs[ch]; len(swSet) > 0 && !swSet[normCat] {
-					return nil, false, nil
-				}
+			if !channelAllowsCategory(d.channelSwitchs[ch], normCat) {
+				return nil, scope, nil
 			}
-			return []string{ch}, false, nil
+			return []string{ch}, scope, nil
 		}
 		names := make([]string, 0)
 		matchedByType := false
@@ -872,21 +1198,19 @@ func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string) ([]string, b
 			sort.Strings(names)
 			out := make([]string, 0, len(names))
 			for _, k := range names {
-				if normCat != "" {
-					if swSet := d.channelSwitchs[k]; len(swSet) > 0 && !swSet[normCat] {
-						continue
-					}
+				if !channelAllowsCategory(d.channelSwitchs[k], normCat) {
+					continue
 				}
 				if _, ok := d.channels[k]; ok {
 					out = append(out, k)
 				}
 			}
-			return out, false, nil
+			return out, scope, nil
 		}
-		return nil, false, fmt.Errorf("%w: %s", ErrChannelNotFound, channel)
+		return nil, scope, fmt.Errorf("%w: %s", ErrChannelNotFound, channel)
 	}
 	if len(d.channels) == 0 {
-		return nil, false, ErrChannelNotFound
+		return nil, scope, ErrChannelNotFound
 	}
 	names := make([]string, 0, len(d.channels))
 	for k := range d.channels {
@@ -895,14 +1219,12 @@ func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string) ([]string, b
 	sort.Strings(names)
 	out := make([]string, 0, len(names))
 	for _, k := range names {
-		if normCat != "" {
-			if swSet := d.channelSwitchs[k]; len(swSet) > 0 && !swSet[normCat] {
-				continue
-			}
+		if !channelAllowsCategory(d.channelSwitchs[k], normCat) {
+			continue
 		}
 		out = append(out, k)
 	}
-	return out, false, nil
+	return out, scope, nil
 }
 
 func (d *Dispatcher) resolveTargetsForMessage(channel, mtype string) ([]ChannelDriver, error) {

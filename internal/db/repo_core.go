@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -300,6 +301,29 @@ func (d *DB) CountUsers(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return snap.count, nil
+}
+
+// ListActiveSuperusers 返回当前全部活跃超级管理员（is_superuser=true && is_active=true），
+// 命中进程内原子快照缓存且在任意 user 表写操作后自动失效，确保运行期变更零重启实时生效。
+func (d *DB) ListActiveSuperusers(ctx context.Context) ([]User, error) {
+	snap, err := d.loadUserSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, len(snap.byID))
+	for id, u := range snap.byID {
+		if u != nil && u.IsSuperuser && u.IsActive {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	out := make([]User, 0, len(ids))
+	for _, id := range ids {
+		if cp := cloneUser(snap.byID[id]); cp != nil {
+			out = append(out, *cp)
+		}
+	}
+	return out, nil
 }
 
 // CreateUser 创建新用户并返回持久化后的记录。
