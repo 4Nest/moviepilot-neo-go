@@ -1487,6 +1487,56 @@ func (q *QBittorrentClient) Reannounce(ctx context.Context, hashes []string) err
 	return err
 }
 
+// RecheckTorrents 触发 qBittorrent 对指定种子执行重新校验（支持 v2/旧版端点回退）。
+func (q *QBittorrentClient) RecheckTorrents(ctx context.Context, hashes []string) error {
+	clean := normalizeHashes(hashes)
+	if len(clean) == 0 {
+		return nil
+	}
+	pipe := strings.Join(clean, "|")
+	csv := strings.Join(clean, ",")
+	attempts := []qbAttempt{
+		{method: http.MethodPost, path: "/api/v2/torrents/recheck", form: url.Values{"hashes": {pipe}}},
+		{method: http.MethodPost, path: "/api/v2/torrents/recheck/", form: url.Values{"hashes": {pipe}}},
+		{method: http.MethodPost, path: "/command/recheck", form: url.Values{"hashes": {pipe}}},
+		{method: http.MethodPost, path: "/command/recheck", form: url.Values{"hashes": {csv}}},
+		{method: http.MethodGet, path: "/command/recheck", params: url.Values{"hashes": {pipe}}},
+	}
+	_, _, err := q.requestWithFallbackUnlocked(ctx, attempts)
+	return err
+}
+
+// ExportTorrent 调用 qBittorrent WebUI /api/v2/torrents/export 导出原始 .torrent Bencode 字节。
+// 返回数据仅允许在宿主内部流转，所有错误信息严禁包含响应体原文以防泄露 passkey/announce。
+func (q *QBittorrentClient) ExportTorrent(ctx context.Context, hash string) ([]byte, error) {
+	nh := NormalizeHash(hash)
+	if nh == "" || nh == "all" || strings.Contains(nh, "|") {
+		return nil, &DriverError{Driver: TypeQBittorrent, Message: "缺少合法的种子 hash"}
+	}
+	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/export", url.Values{"hash": {nh}}, "", nil)
+	if err != nil {
+		var dErr *DriverError
+		if errors.As(err, &dErr) {
+			switch dErr.StatusCode {
+			case http.StatusNotFound:
+				return nil, &DriverError{Driver: TypeQBittorrent, Message: "导出种子失败：下载器未找到该种子或不支持 /api/v2/torrents/export", StatusCode: dErr.StatusCode}
+			case http.StatusConflict:
+				return nil, &DriverError{Driver: TypeQBittorrent, Message: "导出种子失败：qBittorrent 无法读取该种子的原始 .torrent 文件", StatusCode: dErr.StatusCode}
+			default:
+				return nil, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("导出种子失败：HTTP %d", dErr.StatusCode), StatusCode: dErr.StatusCode}
+			}
+		}
+		return nil, &DriverError{Driver: TypeQBittorrent, Message: "导出种子请求失败"}
+	}
+	if len(resp.body) == 0 {
+		return nil, &DriverError{Driver: TypeQBittorrent, Message: "导出的 .torrent 内容为空"}
+	}
+	if _, berr := ExtractRawInfoBytes(resp.body); berr != nil {
+		return nil, &DriverError{Driver: TypeQBittorrent, Message: "导出的内容不是有效的 .torrent Bencode 数据"}
+	}
+	return resp.body, nil
+}
+
 // FetchTrackerMessages 按需批量查询指定种子的 Tracker 状态消息（用于 SeedCleaner 识别红种/未注册等 tracker_msg）。
 // 跳过内置伪条目（** [DHT] / [PeX] / [LSD]）及空消息，单次最多查询 60 个种子以防拖慢全量扫描。
 func (q *QBittorrentClient) FetchTrackerMessages(ctx context.Context, hashes []string) map[string]string {

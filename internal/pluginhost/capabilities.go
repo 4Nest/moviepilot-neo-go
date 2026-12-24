@@ -36,6 +36,15 @@ type DownloaderGateway interface {
 	DeleteTorrent(ctx context.Context, req pluginsdk.DeleteTorrentRequest) (bool, string, error)
 }
 
+// DownloaderControlGateway 为 DownloaderGateway 的可选扩展子接口，提供种子控制、标签/分类更新、安全加种与宿主内跨下载器转种能力。
+// 严禁向插件暴露原始 .torrent 导出接口；AddTorrent 的 decodedTorrent 参数由宿主桥解码或经 SSRF 护栏下载后在内存传入。
+type DownloaderControlGateway interface {
+	ControlTorrents(ctx context.Context, req pluginsdk.ControlTorrentsRequest) (*pluginsdk.ControlTorrentsResponse, error)
+	SetTorrentTags(ctx context.Context, req pluginsdk.SetTorrentTagsRequest) (*pluginsdk.SetTorrentTagsResponse, error)
+	AddTorrent(ctx context.Context, req pluginsdk.AddTorrentRequest, decodedTorrent []byte) (*pluginsdk.AddTorrentResponse, error)
+	TransferTorrent(ctx context.Context, req pluginsdk.TransferTorrentRequest) (*pluginsdk.TransferTorrentResponse, error)
+}
+
 // TransferSafetyProvider 为 SeedCleaner 提供单次 SQL 整理安全锁记录（可由 domain.TransferSafetyChecker 适配）。
 type TransferSafetyProvider interface {
 	ListSafeTransferredItems(ctx context.Context) ([]pluginsdk.TransferSafetyItem, error)
@@ -92,6 +101,21 @@ var ErrDownloadContextNotFound = errors.New("未找到对应下载上下文记�
 
 // ErrDownloadContextUnavailable 表示宿主下载上下文查询网关未配置（Host Bridge 映射为 HTTP 503）。
 var ErrDownloadContextUnavailable = errors.New("下载上下文查询网关未配置")
+
+// ErrDownloaderBadRequest 表示下载器控制请求参数非法（Host Bridge 映射为 HTTP 400）。
+var ErrDownloaderBadRequest = errors.New("下载器请求参数无效")
+
+// ErrDownloaderPolicyDenied 表示下载器控制请求触发宿主安全策略拦截（Host Bridge 映射为 HTTP 403 policy）。
+var ErrDownloaderPolicyDenied = errors.New("下载器安全策略拒绝访问")
+
+// ErrDownloaderNotFound 表示目标下载器实例或指定种子不存在（Host Bridge 映射为 HTTP 404）。
+var ErrDownloaderNotFound = errors.New("未找到对应下载器或种子任务")
+
+// ErrDownloaderUnsupported 表示目标下载器驱动不支持所请求的操作（如远端导出 .torrent，Host Bridge 映射为 HTTP 501）。
+var ErrDownloaderUnsupported = errors.New("当前下载器不支持该操作")
+
+// ErrDownloaderUnavailable 表示宿主下载器网关未配置或不可用（Host Bridge 映射为 HTTP 503）。
+var ErrDownloaderUnavailable = errors.New("下载器网关未配置或不可用")
 
 // LibraryRequestContext 携带单次媒体库只读能力桥调用的实时插件身份与实时授权目录边界。
 type LibraryRequestContext struct {

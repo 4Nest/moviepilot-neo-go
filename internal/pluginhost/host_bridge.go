@@ -32,6 +32,12 @@ import (
 const (
 	// MaxStorageWriteBytes 限制插件通过 /host/v1/storage/write 写入的单文件大小上限（20 MB）。
 	MaxStorageWriteBytes = 20 << 20
+	// MaxDownloaderControlHashes 限制单次下载器批量控制或标签更新请求的种子数量上限。
+	MaxDownloaderControlHashes = 200
+	// MaxPluginTorrentBytes 限制插件通过 /host/v1/downloaders/add 传入或宿主拉取的单份 .torrent 解码体积上限（10 MB）。
+	MaxPluginTorrentBytes = 10 << 20
+	// MaxPluginMagnetBytes 限制单条磁力链接的最大字节长度（64 KB）。
+	MaxPluginMagnetBytes = 64 << 10
 	// MaxCrossPluginCallDepth 限制跨插件 RPC 嵌套调用最大深度。
 	MaxCrossPluginCallDepth = 4
 	// CrossPluginCallTimeout 限制单次跨插件 RPC 调用超时上限。
@@ -202,6 +208,11 @@ func (m *Manager) HostFeatures() []string {
 	}
 	if m.caps.DownloadContext != nil {
 		features = append(features, pluginsdk.HostFeatureDownloadContext)
+	}
+	if m.caps.Downloader != nil {
+		if _, ok := m.caps.Downloader.(DownloaderControlGateway); ok {
+			features = append(features, pluginsdk.HostFeatureDownloaderControl)
+		}
 	}
 	if m.caps.AnnualStats != nil {
 		features = append(features, pluginsdk.HostFeatureAnnualStats)
@@ -410,6 +421,344 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, pluginsdk.DeleteTorrentResponse{Deleted: ok, Message: msg})
+	}))
+
+	// 下载器种子控制（start / stop / recheck / reannounce），复用 downloader:write 权限
+	mux.HandleFunc("/host/v1/downloaders/control", withAuth(pluginsdk.PermDownloaderWrite, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		ctrl, ok := m.caps.Downloader.(DownloaderControlGateway)
+		if !ok || ctrl == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrDownloaderUnavailable.Error()})
+			return
+		}
+		var req pluginsdk.ControlTorrentsRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "请求体解析失败: " + err.Error()})
+			return
+		}
+		req.Downloader = strings.TrimSpace(req.Downloader)
+		if req.Downloader == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "downloader 参数必填"})
+			return
+		}
+		cleanHashes, herr := sanitizeDownloaderHashes(req.Hashes)
+		if herr != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: herr.Error()})
+			return
+		}
+		req.Hashes = cleanHashes
+		req.Action = strings.ToLower(strings.TrimSpace(req.Action))
+		switch req.Action {
+		case pluginsdk.DownloaderActionStart,
+			pluginsdk.DownloaderActionStop,
+			pluginsdk.DownloaderActionRecheck,
+			pluginsdk.DownloaderActionReannounce:
+		default:
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
+				Success: false,
+				Message: "action 仅支持 start、stop、recheck 或 reannounce",
+			})
+			return
+		}
+		resp, err := ctrl.ControlTorrents(r.Context(), req)
+		if err != nil {
+			writeDownloaderBridgeError(w, err)
+			return
+		}
+		if resp == nil {
+			resp = &pluginsdk.ControlTorrentsResponse{
+				Success:    true,
+				Downloader: req.Downloader,
+				Action:     req.Action,
+				Affected:   len(req.Hashes),
+			}
+		}
+		writeBridgeJSON(w, http.StatusOK, resp)
+	}))
+
+	// 下载器种子标签/分类维护（mode: set / append / remove；category 指针区分不修改与修改/清空），复用 downloader:write 权限
+	mux.HandleFunc("/host/v1/downloaders/tags", withAuth(pluginsdk.PermDownloaderWrite, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		ctrl, ok := m.caps.Downloader.(DownloaderControlGateway)
+		if !ok || ctrl == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrDownloaderUnavailable.Error()})
+			return
+		}
+		var req pluginsdk.SetTorrentTagsRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "请求体解析失败: " + err.Error()})
+			return
+		}
+		req.Downloader = strings.TrimSpace(req.Downloader)
+		if req.Downloader == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "downloader 参数必填"})
+			return
+		}
+		cleanHashes, herr := sanitizeDownloaderHashes(req.Hashes)
+		if herr != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: herr.Error()})
+			return
+		}
+		req.Hashes = cleanHashes
+		req.Mode = strings.ToLower(strings.TrimSpace(req.Mode))
+		req.Tags = sanitizeDownloaderTags(req.Tags)
+
+		switch req.Mode {
+		case "":
+			if len(req.Tags) > 0 {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
+					Success: false,
+					Message: "提供 tags 时必须指定 mode（set、append 或 remove）",
+				})
+				return
+			}
+		case pluginsdk.TorrentTagModeSet:
+			// set 允许空标签列表以清空现有标签
+		case pluginsdk.TorrentTagModeAppend, pluginsdk.TorrentTagModeRemove:
+			if len(req.Tags) == 0 {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
+					Success: false,
+					Message: fmt.Sprintf("mode=%s 时 tags 不能为空", req.Mode),
+				})
+				return
+			}
+		default:
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
+				Success: false,
+				Message: "mode 仅支持 set、append 或 remove",
+			})
+			return
+		}
+		if req.Category != nil {
+			cat := strings.TrimSpace(*req.Category)
+			if strings.ContainsAny(cat, "\x00\r\n") {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "category 包含非法控制字符"})
+				return
+			}
+			req.Category = &cat
+		}
+		if req.Mode == "" && req.Category == nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
+				Success: false,
+				Message: "必须至少提供 tags（配合有效 mode）或 category 之一",
+			})
+			return
+		}
+		resp, err := ctrl.SetTorrentTags(r.Context(), req)
+		if err != nil {
+			writeDownloaderBridgeError(w, err)
+			return
+		}
+		if resp == nil {
+			resp = &pluginsdk.SetTorrentTagsResponse{
+				Success:    true,
+				Downloader: req.Downloader,
+				Affected:   len(req.Hashes),
+			}
+		}
+		writeBridgeJSON(w, http.StatusOK, resp)
+	}))
+
+	// 下载器安全加种（torrent_base64 / magnet / url 三选一；url 经宿主 SSRF 护栏代拉限体 10MB，save_path 经路径安全校验），复用 downloader:write 权限
+	mux.HandleFunc("/host/v1/downloaders/add", withAuth(pluginsdk.PermDownloaderWrite, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		ctrl, ok := m.caps.Downloader.(DownloaderControlGateway)
+		if !ok || ctrl == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrDownloaderUnavailable.Error()})
+			return
+		}
+		// 15 MiB 封顶，足以覆盖 10 MiB .torrent 的 Base64 编码与元数据字段
+		const maxAddBodyBytes = 15 << 20
+		limitedBody := io.LimitReader(r.Body, maxAddBodyBytes+1)
+		rawBody, rerr := io.ReadAll(limitedBody)
+		if rerr != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "读取请求体失败: " + rerr.Error()})
+			return
+		}
+		if int64(len(rawBody)) > maxAddBodyBytes {
+			writeBridgeJSON(w, http.StatusRequestEntityTooLarge, pluginsdk.APIResponse{
+				Success: false,
+				Message: "请求体体积超过上限",
+			})
+			return
+		}
+		var req pluginsdk.AddTorrentRequest
+		if err := json.Unmarshal(rawBody, &req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "请求体解析失败: " + err.Error()})
+			return
+		}
+		req.Downloader = strings.TrimSpace(req.Downloader)
+		if req.Downloader == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "downloader 参数必填"})
+			return
+		}
+
+		// 来源三选一互斥校验
+		rawB64 := strings.TrimSpace(req.TorrentBase64)
+		rawMagnet := strings.TrimSpace(req.Magnet)
+		rawURL := strings.TrimSpace(req.URL)
+		sourceCount := 0
+		if rawB64 != "" {
+			sourceCount++
+		}
+		if rawMagnet != "" {
+			sourceCount++
+		}
+		if rawURL != "" {
+			sourceCount++
+		}
+		if sourceCount != 1 {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
+				Success: false,
+				Message: "torrent_base64、magnet 与 url 必须恰好提供其中一个",
+			})
+			return
+		}
+
+		// save_path 路径安全校验
+		cleanSavePath, spStatus, spMsg := m.validateDownloaderSavePath(req.SavePath)
+		if spStatus != http.StatusOK {
+			if spStatus == http.StatusForbidden {
+				writeBridgePolicyDenied(w, spMsg)
+			} else {
+				writeBridgeJSON(w, spStatus, pluginsdk.APIResponse{Success: false, Message: spMsg})
+			}
+			return
+		}
+		req.SavePath = cleanSavePath
+		req.Tags = sanitizeDownloaderTags(req.Tags)
+		req.Category = strings.TrimSpace(req.Category)
+		if strings.ContainsAny(req.Category, "\x00\r\n") {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "category 包含非法控制字符"})
+			return
+		}
+		req.FileName = sanitizeTorrentFileName(req.FileName)
+
+		var decodedTorrent []byte
+		switch {
+		case rawB64 != "":
+			raw, bStatus, bErr := decodePluginTorrentBase64(rawB64)
+			if bErr != nil {
+				writeBridgeJSON(w, bStatus, pluginsdk.APIResponse{Success: false, Message: bErr.Error()})
+				return
+			}
+			decodedTorrent = raw
+			req.TorrentBase64 = ""
+		case rawMagnet != "":
+			if len(rawMagnet) > MaxPluginMagnetBytes {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "magnet 链接长度超过 64 KB 上限"})
+				return
+			}
+			if strings.ContainsAny(rawMagnet, "\x00\r\n") || !strings.HasPrefix(strings.ToLower(rawMagnet), "magnet:?") {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "magnet 必须以 magnet:? 开头且不含控制字符"})
+				return
+			}
+			req.Magnet = rawMagnet
+		case rawURL != "":
+			// 宿主先做 SSRF 强校验并通过受控 HTTP Client 限体下载 .torrent，严禁将 URL 透传给下载器引发间接 SSRF
+			if err := validateExternalFetchURL(r.Context(), rawURL); err != nil {
+				writeBridgePolicyDenied(w, sanitizeDownloaderBridgeError(err.Error()))
+				return
+			}
+			fetched, fStatus, fErr := m.fetchPluginTorrentURL(r.Context(), rawURL)
+			if fErr != nil {
+				if fStatus == http.StatusForbidden {
+					writeBridgePolicyDenied(w, sanitizeDownloaderBridgeError(fErr.Error()))
+				} else {
+					writeBridgeJSON(w, fStatus, pluginsdk.APIResponse{Success: false, Message: sanitizeDownloaderBridgeError(fErr.Error())})
+				}
+				return
+			}
+			decodedTorrent = fetched
+			req.URL = ""
+		}
+
+		resp, err := ctrl.AddTorrent(r.Context(), req, decodedTorrent)
+		if err != nil {
+			writeDownloaderBridgeError(w, err)
+			return
+		}
+		if resp == nil {
+			resp = &pluginsdk.AddTorrentResponse{Success: true, Downloader: req.Downloader}
+		}
+		resp.Message = sanitizeDownloaderBridgeError(resp.Message)
+		writeBridgeJSON(w, http.StatusOK, resp)
+	}))
+
+	// 宿主内部跨下载器转种（.torrent 全程留在宿主内存中，严禁向插件暴露原始字节或 passkey/announce），复用 downloader:write 权限
+	mux.HandleFunc("/host/v1/downloaders/transfer", withAuth(pluginsdk.PermDownloaderWrite, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		ctrl, ok := m.caps.Downloader.(DownloaderControlGateway)
+		if !ok || ctrl == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrDownloaderUnavailable.Error()})
+			return
+		}
+		var req pluginsdk.TransferTorrentRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "请求体解析失败: " + err.Error()})
+			return
+		}
+		req.SourceDownloader = strings.TrimSpace(req.SourceDownloader)
+		req.TargetDownloader = strings.TrimSpace(req.TargetDownloader)
+		if req.SourceDownloader == "" || req.TargetDownloader == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "source_downloader 与 target_downloader 均为必填"})
+			return
+		}
+		if strings.EqualFold(req.SourceDownloader, req.TargetDownloader) {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "source_downloader 与 target_downloader 不能为同一下载器实例"})
+			return
+		}
+		cleanHash, herr := sanitizeSingleTorrentHash(req.Hash)
+		if herr != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: herr.Error()})
+			return
+		}
+		req.Hash = cleanHash
+
+		cleanSavePath, spStatus, spMsg := m.validateDownloaderSavePath(req.SavePath)
+		if spStatus != http.StatusOK {
+			if spStatus == http.StatusForbidden {
+				writeBridgePolicyDenied(w, spMsg)
+			} else {
+				writeBridgeJSON(w, spStatus, pluginsdk.APIResponse{Success: false, Message: spMsg})
+			}
+			return
+		}
+		req.SavePath = cleanSavePath
+		req.Tags = sanitizeDownloaderTags(req.Tags)
+		req.Category = strings.TrimSpace(req.Category)
+		if strings.ContainsAny(req.Category, "\x00\r\n") {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "category 包含非法控制字符"})
+			return
+		}
+
+		resp, err := ctrl.TransferTorrent(r.Context(), req)
+		if err != nil {
+			writeDownloaderBridgeError(w, err)
+			return
+		}
+		if resp == nil {
+			resp = &pluginsdk.TransferTorrentResponse{
+				Success:          true,
+				SourceDownloader: req.SourceDownloader,
+				TargetDownloader: req.TargetDownloader,
+				SourceHash:       req.Hash,
+			}
+		}
+		resp.Message = sanitizeDownloaderBridgeError(resp.Message)
+		writeBridgeJSON(w, http.StatusOK, resp)
 	}))
 
 	// 严格脱敏下载上下文只读查询（按 hash 精确查询，禁止无 hash 全表导出，复用 downloader:read 权限）
@@ -2439,12 +2788,16 @@ func writeBridgePolicyDenied(w http.ResponseWriter, msg string) {
 
 var (
 	validDownloadContextHashRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	// validTorrentHashRe 严格校验 BitTorrent v1 (40-hex) 与 v2 (64-hex) InfoHash，杜绝 qB "all" 或 "|" 注入。
+	validTorrentHashRe = regexp.MustCompile(`^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
 	// reSensitiveKVInText 匹配文本或 URL Query 中夹带的常见敏感凭据参数，强制脱敏为 <key><sep>******。
 	reSensitiveKVInText = regexp.MustCompile(`(?i)\b(passkey|authkey|rsskey|api_?key|access_?token|token|sign|signature|secret|cookie|password|pwd|credential|auth_?token)\s*([=:])\s*([^\s&;,"'<>()\[\]{}]+)`)
 	// reURLUserInfoInText 匹配任意 URL 中内嵌的 user:pass@ 凭据并掩码。
 	reURLUserInfoInText = regexp.MustCompile(`(?i)(https?|socks5h?)://[^/\s@]+@`)
 	// reInlineDownloadURLInText 匹配可能夹带站点私有下载链接（download.php / .torrent / 含敏感查询参数）的 URL。
 	reInlineDownloadURLInText = regexp.MustCompile(`(?i)https?://[^\s"'<>()\[\]{}]+`)
+	// reTrackerURLInText 匹配错误文本中可能残留的 http/https/udp tracker/announce URL。
+	reTrackerURLInText = regexp.MustCompile(`(?i)(?:https?|udp)://[^\s"'<>()\[\]{}]+`)
 )
 
 // SanitizeDownloadContextText 对下载上下文中的种子标题/副标题文本执行安全脱敏：
@@ -2479,6 +2832,218 @@ func sanitizeBridgeErrorText(raw string) string {
 	s = reURLUserInfoInText.ReplaceAllString(s, "$1://******@")
 	s = reSensitiveKVInText.ReplaceAllString(s, "$1$2******")
 	return s
+}
+
+// sanitizeDownloaderBridgeError 对下载器桥响应与错误文本做增强脱敏，
+// 额外清除 tracker/announce URL、.torrent 链接及 passkey/token/userinfo，防止凭据外泄。
+func sanitizeDownloaderBridgeError(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = reTrackerURLInText.ReplaceAllStringFunc(s, func(match string) string {
+		low := strings.ToLower(match)
+		if strings.Contains(low, "announce") ||
+			strings.Contains(low, "download.php") ||
+			strings.Contains(low, ".torrent") ||
+			reSensitiveKVInText.MatchString(match) ||
+			strings.Contains(match, "@") {
+			return "[redacted-url]"
+		}
+		return match
+	})
+	return sanitizeBridgeErrorText(s)
+}
+
+func sanitizeSingleTorrentHash(raw string) (string, error) {
+	h := strings.TrimSpace(raw)
+	if !validTorrentHashRe.MatchString(h) {
+		return "", errors.New("hash 必须为合法的 40 位或 64 位十六进制种子哈希")
+	}
+	return strings.ToLower(h), nil
+}
+
+func sanitizeDownloaderHashes(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("hashes 不能为空")
+	}
+	seen := make(map[string]struct{}, min(len(raw), MaxDownloaderControlHashes))
+	out := make([]string, 0, min(len(raw), MaxDownloaderControlHashes))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if !validTorrentHashRe.MatchString(trimmed) {
+			return nil, fmt.Errorf("包含非法的种子 hash（仅允许 40 位或 64 位十六进制）")
+		}
+		low := strings.ToLower(trimmed)
+		if _, dup := seen[low]; dup {
+			continue
+		}
+		seen[low] = struct{}{}
+		out = append(out, low)
+		if len(out) > MaxDownloaderControlHashes {
+			return nil, fmt.Errorf("单次请求 hashes 数量超过上限 (%d)", MaxDownloaderControlHashes)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("hashes 不能为空")
+	}
+	return out, nil
+}
+
+func sanitizeDownloaderTags(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			tag := strings.TrimSpace(part)
+			if tag == "" || strings.ContainsAny(tag, "\x00\r\n") {
+				continue
+			}
+			key := strings.ToLower(tag)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, tag)
+		}
+	}
+	return out
+}
+
+func sanitizeTorrentFileName(raw string) string {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return ""
+	}
+	name = strings.ReplaceAll(name, `\`, "/")
+	name = filepath.Base(name)
+	if name == "." || name == "/" || name == ".." || strings.ContainsAny(name, "\x00\r\n") {
+		return ""
+	}
+	return name
+}
+
+func decodePluginTorrentBase64(raw string) ([]byte, int, error) {
+	compact := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, raw)
+	if compact == "" {
+		return nil, http.StatusBadRequest, errors.New("torrent_base64 不能为空")
+	}
+	maxEncodedLen := base64.StdEncoding.EncodedLen(MaxPluginTorrentBytes) + 4
+	if len(compact) > maxEncodedLen {
+		return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("torrent_base64 超过最大允许体积 (%d MB)", MaxPluginTorrentBytes>>20)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(compact)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(compact)
+		if err != nil {
+			return nil, http.StatusBadRequest, errors.New("torrent_base64 解码失败：无效的 Base64 编码")
+		}
+	}
+	if len(decoded) == 0 {
+		return nil, http.StatusBadRequest, errors.New("torrent_base64 解码结果为空")
+	}
+	if len(decoded) > MaxPluginTorrentBytes {
+		return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("种子文件超过最大允许体积 (%d MB)", MaxPluginTorrentBytes>>20)
+	}
+	return decoded, http.StatusOK, nil
+}
+
+func (m *Manager) validateDownloaderSavePath(raw string) (string, int, string) {
+	sp := strings.TrimSpace(raw)
+	if sp == "" {
+		return "", http.StatusOK, ""
+	}
+	opts := domain.PathGuardOptions{}
+	if cd := strings.TrimSpace(m.cfg.ConfigDir); cd != "" {
+		opts.ProtectedDirs = append(opts.ProtectedDirs, cd)
+	}
+	if pd := strings.TrimSpace(m.cfg.PluginsDir); pd != "" {
+		opts.ProtectedDirs = append(opts.ProtectedDirs, pd)
+	}
+	clean, status, msg := domain.ValidateSafeLocalPath(sp, opts)
+	if status != domain.PathStatusOK {
+		if status == domain.PathStatusForbidden {
+			return "", http.StatusForbidden, "不安全的保存路径 save_path: " + msg
+		}
+		return "", http.StatusBadRequest, "无效的保存路径 save_path: " + msg
+	}
+	if domain.IsProtectedOrAncestorPath(clean, opts) {
+		return "", http.StatusForbidden, "禁止将敏感系统或配置目录设为 save_path"
+	}
+	return clean, http.StatusOK, ""
+}
+
+func (m *Manager) fetchPluginTorrentURL(ctx context.Context, rawURL string) ([]byte, int, error) {
+	resolved := m.resolveHostProxy(ctx)
+	cli, tr := newSSRFSafeHTTPClientWithProxy(20*time.Second, resolved.proxyFn, resolved.allowedProxyAddrs)
+	if tr != nil {
+		defer tr.CloseIdleConnections()
+	}
+	return fetchTorrentBytesWithClient(ctx, cli, rawURL, MaxPluginTorrentBytes)
+}
+
+func fetchTorrentBytesWithClient(ctx context.Context, cli *http.Client, rawURL string, maxBytes int64) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(rawURL), nil)
+	if err != nil {
+		return nil, http.StatusBadRequest, errors.New("构造种子下载请求失败")
+	}
+	req.Header.Set("User-Agent", "MoviePilot-Neo-Go/1.0")
+	resp, err := cli.Do(req)
+	if err != nil {
+		if strings.Contains(err.Error(), "SSRF") {
+			return nil, http.StatusForbidden, err
+		}
+		return nil, http.StatusBadGateway, errors.New("拉取远程种子文件失败")
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, http.StatusBadGateway, fmt.Errorf("拉取远程种子文件失败：上游返回 HTTP %d", resp.StatusCode)
+	}
+	data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if rerr != nil {
+		return nil, http.StatusBadGateway, errors.New("读取远程种子响应失败")
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("远程种子文件体积超过上限 (%d MB)", maxBytes>>20)
+	}
+	if len(data) == 0 {
+		return nil, http.StatusBadRequest, errors.New("远程种子文件内容为空")
+	}
+	return data, http.StatusOK, nil
+}
+
+func writeDownloaderBridgeError(w http.ResponseWriter, err error) {
+	cleanMsg := sanitizeDownloaderBridgeError(err.Error())
+	switch {
+	case errors.Is(err, ErrDownloaderPolicyDenied):
+		writeBridgePolicyDenied(w, cleanMsg)
+	case errors.Is(err, ErrDownloaderBadRequest):
+		writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	case errors.Is(err, ErrDownloaderNotFound):
+		writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	case errors.Is(err, ErrDownloaderUnsupported):
+		writeBridgeJSON(w, http.StatusNotImplemented, pluginsdk.APIResponse{
+			Success: false,
+			Message: cleanMsg,
+			Data:    map[string]any{"code": "unsupported_operation"},
+		})
+	case errors.Is(err, ErrDownloaderUnavailable):
+		writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	default:
+		writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	}
 }
 
 func validateExternalIP(ctx context.Context, ip net.IP) error {

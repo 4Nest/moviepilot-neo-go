@@ -39,6 +39,10 @@ var (
 	ErrUnsupportedType = errors.New("不支持的下载器类型")
 	// ErrInvalidConfig 表示下载器配置缺失或非法。
 	ErrInvalidConfig = errors.New("下载器配置无效")
+	// ErrTorrentExportUnsupported 表示当前下载器驱动不支持远端导出原始 .torrent 字节。
+	ErrTorrentExportUnsupported = errors.New("当前下载器不支持远端导出原始 .torrent 文件")
+	// ErrActionUnsupported 表示当前下载器驱动不支持指定的控制操作。
+	ErrActionUnsupported = errors.New("当前下载器不支持该控制操作")
 )
 
 // progressRatioToPercent 将 [0, 1] 原始下载进度比例转换为 0 ~ 100 百分比（保留两位小数）。
@@ -1010,6 +1014,49 @@ type TagRemover interface {
 	RemoveTorrentTags(ctx context.Context, hashes []string, tags []string) error
 }
 
+// TorrentRechecker 可选能力接口：触发下载器对指定种子执行本地数据重新校验。
+type TorrentRechecker interface {
+	RecheckTorrents(ctx context.Context, hashes []string) error
+}
+
+// TorrentExporter 可选能力接口：从下载器导出指定种子的原始 .torrent Bencode 字节（仅限宿主进程内部内存流转，严禁外泄）。
+type TorrentExporter interface {
+	ExportTorrent(ctx context.Context, hash string) ([]byte, error)
+}
+
+// RecheckTorrents 触发指定种子重新校验；若底层驱动不支持则返回 ErrActionUnsupported（绝不静默成功）。
+func RecheckTorrents(ctx context.Context, drv Downloader, hashes []string) error {
+	if drv == nil {
+		return ErrDownloaderNotFound
+	}
+	clean := normalizeHashes(hashes)
+	if len(clean) == 0 {
+		return nil
+	}
+	rc, ok := drv.(TorrentRechecker)
+	if !ok {
+		return fmt.Errorf("%w: %s 不支持 recheck", ErrActionUnsupported, drv.Type())
+	}
+	return rc.RecheckTorrents(ctx, clean)
+}
+
+// ExportTorrent 从下载器导出单个种子的原始 .torrent 字节（仅限宿主内部转种流转）；
+// 若底层驱动不支持则返回 ErrTorrentExportUnsupported。
+func ExportTorrent(ctx context.Context, drv Downloader, hash string) ([]byte, error) {
+	if drv == nil {
+		return nil, ErrDownloaderNotFound
+	}
+	nh := NormalizeHash(hash)
+	if nh == "" || nh == "all" || strings.Contains(nh, "|") {
+		return nil, &DriverError{Driver: drv.Type(), Message: "缺少合法的种子 hash"}
+	}
+	exp, ok := drv.(TorrentExporter)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s 不支持远端导出 .torrent", ErrTorrentExportUnsupported, drv.Type())
+	}
+	return exp.ExportTorrent(ctx, nh)
+}
+
 // RemoveTorrentTags 安全移除指定种子上的目标标签（大小写不敏感匹配）：
 // 优先使用驱动原生 TagRemover 实现；否则先查现有标签，仅在命中待移除标签时以过滤后的标签集写回，无命中时保持零副作用。
 func RemoveTorrentTags(ctx context.Context, drv Downloader, hashes []string, tags []string) error {
@@ -1789,6 +1836,67 @@ func (l *loggedDownloader) SetWantedFiles(ctx context.Context, hash string, want
 
 func (l *loggedDownloader) Reannounce(ctx context.Context, hashes []string) error {
 	return l.inner.Reannounce(ctx, hashes)
+}
+
+func (l *loggedDownloader) RecheckTorrents(ctx context.Context, hashes []string) error {
+	startAt := time.Now()
+	err := RecheckTorrents(ctx, l.inner, hashes)
+	elapsedMs := time.Since(startAt).Milliseconds()
+	firstHash := firstHashSample(hashes)
+	if err != nil {
+		reason, status := classifyDriverError(err)
+		l.logger.WarnContext(ctx, fmt.Sprintf("下载器[%s]触发种子校验失败：%s", l.inner.Name(), reason),
+			"downloader", l.inner.Name(),
+			"type", l.inner.Type(),
+			"action", "recheck",
+			"count", len(hashes),
+			"hash", firstHash,
+			"reason", reason,
+			"status", status,
+			"span_ms", elapsedMs,
+			"error", err.Error(),
+		)
+		return err
+	}
+	l.logger.InfoContext(ctx, fmt.Sprintf("下载器[%s]已触发 %d 个种子重新校验", l.inner.Name(), len(hashes)),
+		"downloader", l.inner.Name(),
+		"type", l.inner.Type(),
+		"action", "recheck",
+		"count", len(hashes),
+		"hash", firstHash,
+		"span_ms", elapsedMs,
+	)
+	return nil
+}
+
+func (l *loggedDownloader) ExportTorrent(ctx context.Context, hash string) ([]byte, error) {
+	startAt := time.Now()
+	raw, err := ExportTorrent(ctx, l.inner, hash)
+	elapsedMs := time.Since(startAt).Milliseconds()
+	nh := NormalizeHash(hash)
+	if err != nil {
+		reason, status := classifyDriverError(err)
+		l.logger.WarnContext(ctx, fmt.Sprintf("下载器[%s]导出种子元数据失败：%s", l.inner.Name(), reason),
+			"downloader", l.inner.Name(),
+			"type", l.inner.Type(),
+			"action", "export_torrent",
+			"hash", nh,
+			"reason", reason,
+			"status", status,
+			"span_ms", elapsedMs,
+		)
+		return nil, err
+	}
+	// 严禁在日志中输出原始 .torrent 字节或其内含 tracker/passkey，仅记录字节长度。
+	l.logger.InfoContext(ctx, fmt.Sprintf("下载器[%s]已导出种子元数据至宿主内存（%d bytes）", l.inner.Name(), len(raw)),
+		"downloader", l.inner.Name(),
+		"type", l.inner.Type(),
+		"action", "export_torrent",
+		"hash", nh,
+		"bytes_len", len(raw),
+		"span_ms", elapsedMs,
+	)
+	return raw, nil
 }
 
 func firstHashSample(hashes []string) string {
