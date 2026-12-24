@@ -935,7 +935,7 @@ func SettingsDomainsMeta() []SettingDomainMeta {
 			ID:    "connections",
 			Title: "连接与节点",
 			Modules: []SettingModuleMeta{
-				{ID: "storage_115", Title: "115 与存储实例", Description: "115 PKCE + 多端 Cookie 双通道、QoS 限流与 CloudGuard 护盾、本地/WebDAV 存储", ConfigKeys: []string{"Storages", "Cloud115Config"}},
+				{ID: "storage_115", Title: "115 与存储实例", Description: "115 PKCE + 多端 Cookie 双通道、移动云盘(u139)、QoS 限流与 CloudGuard 护盾、本地存储", ConfigKeys: []string{"Storages", "Cloud115Config"}},
 				{ID: "downloaders", Title: "下载器与路径映射", Description: "qBittorrent / Transmission / rTorrent 实例管理、容器路径映射与排除标签", ConfigKeys: []string{"Downloaders", "TransferExcludeTags"}},
 				{ID: "mediaservers", Title: "媒体服务器", Description: "Emby / Jellyfin / Plex / 绿联影视多实例、防抖局部刷新策略与 Emby 删片二次确认总开关", ConfigKeys: []string{"MediaServers", "EmbyDeleteConfirmEnabled"}},
 				{ID: "sites_network", Title: "站点认证、同步与网络代理", Description: "站点认证状态卡、CookieCloud、全局代理、GitHub 加速前缀与 SiteHealthSentinel 熔断阈值", ConfigKeys: []string{"UserSiteAuthParams", "COOKIECLOUD_HOST", "COOKIECLOUD_KEY", "PROXY_HOST", "GITHUB_PROXY"}},

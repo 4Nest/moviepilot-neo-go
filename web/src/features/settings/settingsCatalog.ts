@@ -34,7 +34,7 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     description: '115 自建应用/Cookie 双扫码、中国移动云盘（139）Basic 授权与自动续期、直链通道优先级与 CloudGuard',
     pinyin: '115ydypyccsl u115 u139 139 cloudguard',
     envKeys: ['U115_AUTH_MODE', 'U115_QPS_LIMIT', 'U115_DOWNURL_QPS', 'STORAGE_CONF'],
-    keywords: ['115', '139', '移动云盘', 'u139', '云盘', 'PKCE', 'Cookie', '扫码', 'CloudGuard', 'QPS', 'WebDAV', 'OpenList', '存储'],
+    keywords: ['115', '139', '移动云盘', 'u139', '云盘', 'PKCE', 'Cookie', '扫码', 'CloudGuard', 'QPS', '存储'],
   },
   {
     id: 'downloaders',
@@ -339,9 +339,9 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
     tab: 'directory',
     sectionId: 'sec-dir-storage',
     title: '存储实例',
-    subtitle: '本地 / 115 / 阿里云盘 / OpenList / Rclone / SMB 存储与容量监控',
+    subtitle: '本地存储 / 115 网盘 / 中国移动云盘存储与容量监控',
     envKeys: ['STORAGE_CONF'],
-    keywords: ['存储', '本地', '115', '阿里云盘', 'openlist', 'alist', 'rclone', 'smb', '容量', 'cc'],
+    keywords: ['存储', '本地', '115', '139', '移动云盘', 'u139', '容量', 'cc'],
   },
   {
     id: 'sec-dir-list',

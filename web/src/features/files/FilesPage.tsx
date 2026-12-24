@@ -89,6 +89,7 @@ import { api, apiRequest } from '@/lib/api/client'
 import { stripHtmlToPlainText } from '@/lib/plainText'
 import { resolveRecognizeDialectBadge, resolveRecognizeModelBadge } from '@/lib/recognizeMetaDisplay'
 import type { Cloud115AccountInfo, FileItem, MediaItem, ParsedMetaInfo } from '@/lib/api/types'
+import { STORAGE_TYPE_META, isSupportedStorageType, normalizeSupportedStorageType } from '@/features/settings/settingsTypes'
 import { useUIStore } from '@/stores/uiStore'
 import { FileInfoDrawer } from './FileInfoDrawer'
 import { ReorganizeDialog } from './ReorganizeDialog'
@@ -702,31 +703,39 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
     }
   }
 
-  const storageOptions = useMemo<StorageOption[]>(() => {
-    const byType = new Map<string, StorageOption>([
+  const storageOptions = useMemo<Array<StorageOption & { unsupported?: boolean }>>(() => {
+    const byType = new Map<string, StorageOption & { unsupported?: boolean }>([
       ['local', { type: 'local', name: '本地存储' }],
       ['u115', { type: 'u115', name: '115 网盘' }],
     ])
     for (const s of storagesQ.data || []) {
-      const key = (s.type || '').toLowerCase()
-      if (!key) continue
+      const rawKey = (s.type || '').trim().toLowerCase()
+      if (!rawKey) continue
+      const supported = isSupportedStorageType(rawKey)
+      const key = supported ? normalizeSupportedStorageType(rawKey) : rawKey
       const customName = (s.name || '').trim()
       if (byType.has(key)) {
         if (customName && key !== 'local') {
-          byType.set(key, { type: key, name: customName })
+          byType.set(key, { type: key, name: customName, unsupported: !supported })
         }
       } else {
-        byType.set(key, { type: key, name: customName || s.type })
+        byType.set(key, {
+          type: key,
+          name: customName || STORAGE_TYPE_META[key]?.label || s.type,
+          unsupported: !supported,
+        })
       }
     }
     return Array.from(byType.values())
   }, [storagesQ.data])
 
-  const isCloudStorage = storage === 'u115' || storage === 'u139'
+  const normalizedStorage = normalizeSupportedStorageType(storage)
+  const isUnsupportedLegacyStorage = !isSupportedStorageType(storage)
+  const isCloudStorage = normalizedStorage === 'u115' || normalizedStorage === 'u139'
 
   const u115UsageQ = useQuery({
-    queryKey: ['storage', 'usage', storage],
-    queryFn: () => api.get<Cloud115AccountInfo>(`storage/usage/${storage}`).catch(() => null),
+    queryKey: ['storage', 'usage', normalizedStorage],
+    queryFn: () => api.get<Cloud115AccountInfo>(`storage/usage/${normalizedStorage}`).catch(() => null),
     enabled: isCloudStorage,
     staleTime: 60_000,
   })
@@ -735,6 +744,9 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
 
   const fetchDirList = useCallback(
     async (st: string, path: string, fileid?: string, force = false): Promise<FileItem[]> => {
+      if (!isSupportedStorageType(st)) {
+        return []
+      }
       const dedupKey = `${st}:${path}`
       if (!force) {
         const pending = inFlightDirRequestsRef.current.get(dedupKey)
@@ -811,7 +823,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
   const listQ = useQuery({
     queryKey: ['storage', 'list', storage, currentPath, currentFileId],
     queryFn: () => fetchDirList(storage, currentPath, currentFileId || undefined),
-    enabled: !waitingInitialPathResolve,
+    enabled: !waitingInitialPathResolve && !isUnsupportedLegacyStorage,
     placeholderData: keepPreviousData,
     staleTime: 15_000,
   })
@@ -860,7 +872,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
   )
 
   useEffect(() => {
-    if (waitingInitialPathResolve) return
+    if (waitingInitialPathResolve || isUnsupportedLegacyStorage) return
     if (!treeOpen) return
     const rootKey = `${storage}:/`
     if (treeCache[rootKey]?.loaded || treeCache[rootKey]?.loading || inFlightTreeNodesRef.current.has(rootKey)) return
@@ -869,6 +881,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
     void loadTreeNode('/')
   }, [
     waitingInitialPathResolve,
+    isUnsupportedLegacyStorage,
     treeOpen,
     storage,
     currentPath,
@@ -881,7 +894,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
 
   // 当右侧导航进入深层子目录时，自动展开并按需加载左侧目录树的全部祖先路径，确保左右高亮同步
   useEffect(() => {
-    if (waitingInitialPathResolve || !treeOpen) return
+    if (waitingInitialPathResolve || isUnsupportedLegacyStorage || !treeOpen) return
     const parts = currentPath.split('/').filter(Boolean)
     if (parts.length === 0) return
     const ancestors: string[] = ['/']
@@ -908,7 +921,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
         void loadTreeNode(p)
       }
     }
-  }, [waitingInitialPathResolve, treeOpen, storage, currentPath, treeCache, loadTreeNode])
+  }, [waitingInitialPathResolve, isUnsupportedLegacyStorage, treeOpen, storage, currentPath, treeCache, loadTreeNode])
 
   // 持久化目录树开关与宽度
   useEffect(() => {
@@ -1847,6 +1860,11 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                     <HardDrive className="h-3.5 w-3.5 text-[var(--fg-secondary)]" />
                   )}
                   <span className="flex-1">{opt.name}</span>
+                  {opt.unsupported && (
+                    <Badge tone="warn" className="shrink-0">
+                      暂不支持
+                    </Badge>
+                  )}
                   {opt.type === storage && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
                 </DropdownMenuItem>
               ))}
@@ -2283,7 +2301,21 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
 
             {/* 文件列表内容舞台（桌面端独立滚动，移动端走主页面滚动流避免双层滚动） */}
             <div className={cn('flex-1 md:overflow-y-auto relative', multiSelectMode && 'max-sm:pb-20')}>
-              {listQ.isLoading && !listQ.data ? (
+              {isUnsupportedLegacyStorage ? (
+                <EmptyState
+                  icon={<AlertTriangle className="h-8 w-8 text-[var(--status-warn)]" />}
+                  title="该存储类型暂不支持（迁移遗留）"
+                  description={`MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）与中国移动云盘（u139）。此「${currentStorageMeta?.name || STORAGE_TYPE_META[storage]?.label || storage}」配置来自旧版 V2 迁移遗留，无法进行目录浏览，建议前往设置清理。`}
+                  action={
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <GoCloudAuthButton to="/settings?tab=directory" label="前往设置清理" />
+                      <Button size="sm" variant="secondary" onClick={() => switchStorage('local')}>
+                        切回本地存储
+                      </Button>
+                    </div>
+                  }
+                />
+              ) : listQ.isLoading && !listQ.data ? (
                 <div className="p-4 space-y-2">
                   {Array.from({ length: 8 }).map((_, i) => (
                     <Skeleton key={i} className="h-9 w-full rounded-lg" />

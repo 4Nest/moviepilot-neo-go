@@ -535,7 +535,7 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 		"fileitems":          "批量手动整理文件项列表（云盘目录会自动递归展开正片视频）",
 		"target_path":        "目标媒体库路径（留空则按目录配置自动路由）",
 		"target_storage":     "目标存储标识（local | u115 | u139）",
-		"transfer_type":      "整理方式：copy | move | link | softlink | rclone_copy | rclone_move",
+		"transfer_type":      "整理方式：copy | move | link | softlink",
 		"type_name":          "媒体类型覆盖：电影 | 电视剧",
 		"tmdbid":             "强制指定 TMDB ID",
 		"season":             "强制指定季号（0-100）",

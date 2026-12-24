@@ -859,6 +859,11 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 				return http.StatusBadRequest, fmt.Sprintf("%s 第 %d 项必须是对象", key, idx+1)
 			}
 		}
+		if upperKey == "STORAGES" {
+			if status, msg := s.validateStoragesSetting(ctx, arr); msg != "" {
+				return status, msg
+			}
+		}
 	case "STRUCTUREDFILTERPROFILES":
 		if !jsonParsed {
 			return http.StatusBadRequest, "StructuredFilterProfiles 必须是合法的 JSON 数组"
@@ -955,6 +960,101 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 				}
 			}
 		}
+	}
+	return 0, ""
+}
+
+// isNativeSupportedStorageType 判断存储类型是否属于原生支持的 local / u115 / u139（含受支持别名）。
+func isNativeSupportedStorageType(raw string) bool {
+	norm := normalizeManualStorageSlug(raw)
+	return norm == "local" || IsSupportedCloudStorage(norm)
+}
+
+type legacyStorageSlot struct {
+	id        string
+	typeLower string
+	nameLower string
+	used      bool
+}
+
+// validateStoragesSetting 校验 POST /api/v1/system/setting/Storages 提交的存储数组：
+// 1. 原生受支持类型（local / u115 / u139 及其别名）直接放行；
+// 2. 已存在于旧持久化配置中的 V2 迁移遗留不支持类型允许原样保留或删除（1:1 槽位匹配，防扩增与冒充）；
+// 3. 严禁新增不支持类型，或将已有受支持存储的 type 改为不支持类型。
+func (s *Server) validateStoragesSetting(ctx context.Context, arr []any) (int, string) {
+	existingSupportedIDs := make(map[string]bool)
+	var legacySlots []legacyStorageSlot
+	if s != nil && s.deps.DB != nil {
+		for _, item := range s.loadConfigMapSlice(ctx, "Storages") {
+			oldType := strings.TrimSpace(stringVal(item, "type", ""))
+			oldID := strings.TrimSpace(stringVal(item, "id", ""))
+			oldName := strings.TrimSpace(stringVal(item, "name", ""))
+			if isNativeSupportedStorageType(oldType) {
+				if oldID != "" {
+					existingSupportedIDs[oldID] = true
+				}
+				continue
+			}
+			if oldType != "" {
+				legacySlots = append(legacySlots, legacyStorageSlot{
+					id:        oldID,
+					typeLower: strings.ToLower(oldType),
+					nameLower: strings.ToLower(oldName),
+				})
+			}
+		}
+	}
+
+	consumeLegacySlot := func(itemID, lowType, lowName string) bool {
+		if itemID != "" {
+			for i := range legacySlots {
+				if !legacySlots[i].used && legacySlots[i].id != "" && legacySlots[i].id == itemID && legacySlots[i].typeLower == lowType {
+					legacySlots[i].used = true
+					return true
+				}
+			}
+		}
+		for i := range legacySlots {
+			if legacySlots[i].used || legacySlots[i].typeLower != lowType || legacySlots[i].nameLower != lowName {
+				continue
+			}
+			if itemID != "" && legacySlots[i].id != "" && legacySlots[i].id != itemID {
+				continue
+			}
+			legacySlots[i].used = true
+			return true
+		}
+		return false
+	}
+
+	for idx, rawItem := range arr {
+		m, ok := rawItem.(map[string]any)
+		if !ok {
+			return http.StatusBadRequest, fmt.Sprintf("Storages 第 %d 项必须是对象", idx+1)
+		}
+		rawType := strings.TrimSpace(stringVal(m, "type", ""))
+		if rawType == "" {
+			return http.StatusBadRequest, fmt.Sprintf("Storages 第 %d 项缺少有效的存储类型", idx+1)
+		}
+		if isNativeSupportedStorageType(rawType) {
+			continue
+		}
+		itemID := strings.TrimSpace(stringVal(m, "id", ""))
+		if itemID != "" && existingSupportedIDs[itemID] {
+			return http.StatusBadRequest, fmt.Sprintf(
+				"当前仅原生支持本地存储(local)、115网盘(u115)与中国移动云盘(u139)，不支持将已有存储修改为不支持的类型: %s",
+				rawType,
+			)
+		}
+		lowType := strings.ToLower(rawType)
+		lowName := strings.ToLower(strings.TrimSpace(stringVal(m, "name", "")))
+		if consumeLegacySlot(itemID, lowType, lowName) {
+			continue
+		}
+		return http.StatusBadRequest, fmt.Sprintf(
+			"当前仅原生支持本地存储(local)、115网盘(u115)与中国移动云盘(u139)，不支持新增存储类型: %s",
+			rawType,
+		)
 	}
 	return 0, ""
 }
