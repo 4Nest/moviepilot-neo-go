@@ -45,6 +45,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { formatCountryLabel, formatDepartmentLabel, formatGenreName } from '@/lib/displayLabels'
 import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import { stripHtmlToPlainText } from '@/lib/plainText'
@@ -1479,14 +1480,11 @@ export default function MediaDetailPage() {
                       openSubscribe()
                     } else if (key === 'share') {
                       const shareUrl = typeof window !== 'undefined' ? window.location.href : ''
-                      if (shareUrl && navigator.clipboard?.writeText) {
-                        void navigator.clipboard
-                          .writeText(shareUrl)
-                          .then(() => toast.success('详情链接已复制到剪贴板'))
-                          .catch(() => toast.info('当前环境不支持自动复制链接'))
-                      } else {
-                        toast.info('当前环境不支持自动复制链接')
-                      }
+                      if (!shareUrl) return
+                      void copyTextToClipboard(shareUrl).then(ok => {
+                        if (ok) toast.success('详情链接已复制到剪贴板')
+                        else toast.error('复制失败，请手动复制地址栏链接')
+                      })
                     }
                   }}
                 />

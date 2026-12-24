@@ -57,6 +57,7 @@ import {
   useUnsavedGuard,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import {
   PLAIN_TOOLBAR_ACTIONS,
   RICH_TOOLBAR_ACTIONS,
@@ -953,34 +954,9 @@ export function NotificationTemplateDialog({
     }
   }
 
-  // 兼容安全上下文与局域网 HTTP 环境的一键复制
+  // 兼容安全上下文、局域网 HTTP 与 Radix Dialog 焦点陷阱的一键复制
   const copyHelpSnippet = async (snippet: string) => {
-    let copied = false
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(snippet)
-        copied = true
-      }
-    } catch {
-      copied = false
-    }
-
-    if (!copied && typeof document !== 'undefined') {
-      const el = document.createElement('textarea')
-      el.value = snippet
-      el.setAttribute('readonly', '')
-      el.style.position = 'fixed'
-      el.style.opacity = '0'
-      document.body.appendChild(el)
-      el.select()
-      try {
-        copied = document.execCommand('copy')
-      } catch {
-        copied = false
-      } finally {
-        document.body.removeChild(el)
-      }
-    }
+    const copied = await copyTextToClipboard(snippet)
 
     if (copied) {
       setCopiedHelpSnippet(snippet)

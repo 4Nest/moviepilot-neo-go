@@ -1,6 +1,7 @@
 "use client";
 
 import { Fragment, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
+import { copyTextToClipboard } from "@/lib/clipboard";
 
 /*
  * Message Actions (Clean) – the small bar under an AI chat message, in one self-contained file.
@@ -237,14 +238,21 @@ export function MessageActions({
     return () => window.clearTimeout(t);
   }, [copied]);
   const copy = () => {
-    try {
-      if (text !== undefined) navigator.clipboard?.writeText(text).catch(() => {});
-    } catch {
-      // No clipboard here (insecure page, old browser) – the check still confirms the press
+    if (text === undefined) {
+      onCopy?.(text);
+      setCopied(Date.now());
+      announce("Copied");
+      return;
     }
-    onCopy?.(text);
-    setCopied(Date.now());
-    announce("Copied");
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) {
+        announce("Copy failed");
+        return;
+      }
+      onCopy?.(text);
+      setCopied(Date.now());
+      announce("Copied");
+    });
   };
 
   /* ----- Regenerate ----- */

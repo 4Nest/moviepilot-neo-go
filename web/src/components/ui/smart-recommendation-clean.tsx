@@ -30,17 +30,15 @@ export type SmartRecommendationProps = {
   className?: string;
 };
 
-const signalText = ["No signal", "Weak signal", "Good signal", "Strong signal"];
+const signalText = ["弱信号", "参考建议", "建议采纳", "强烈推荐"];
 /** Any signal outside 0–3 (NaN, "3", 7, -1) is read as the nearest valid level, NaN as no signal */
 const level = (s: unknown): 0 | 1 | 2 | 3 => {
   const n = Math.round(Number(s));
   return (Number.isFinite(n) ? Math.min(3, Math.max(0, n)) : 0) as 0 | 1 | 2 | 3;
 };
-/** "Incremental sync" → "incremental sync", but "AWS backup" and "S3 sync" keep their capitals */
-const lowerFirst = (s: string) => (/^\p{Lu}\p{Ll}/u.test(s) ? s.charAt(0).toLowerCase() + s.slice(1) : s);
 
 export function SmartRecommendation({
-  title = "Smart recommendation",
+  title = "智能建议",
   options,
   onAccept,
   onUndo,
@@ -84,7 +82,7 @@ export function SmartRecommendation({
   const isRecommended = at === 0;
   const done = accepted === at;
   const signal = level(current.signal);
-  const acceptText = `Accept ${lowerFirst(String(current.label))}`;
+  const acceptText = String(current.label);
 
   return (
     <>
@@ -97,7 +95,7 @@ export function SmartRecommendation({
           <span className="ui-src__title" dir="auto" title={title}>
             {title}
           </span>
-          {!isRecommended && <span className="ui-src__pill">Alternative</span>}
+          {!isRecommended && <span className="ui-src__pill">备选</span>}
           <span className="ui-src__chevron">
             <Icon d="m4.5 6.25 3.5 3.5 3.5-3.5" />
           </span>
@@ -110,7 +108,7 @@ export function SmartRecommendation({
 
         <footer className="ui-src__foot">
           <span className="ui-src__signal" data-level={signal} title={signalText[signal]}>
-            <span className="ui-src__bars" aria-hidden="true">
+            <span className="ui-src__bars" data-level={signal} aria-hidden="true">
               {[1, 2, 3].map((n) => (
                 <span key={n} data-on={signal >= n || undefined} />
               ))}
@@ -129,7 +127,7 @@ export function SmartRecommendation({
                   onClick={() => setMenu((m) => !m)}
                 >
                   <Icon d="M5 12.5v-9M2.75 5.75 5 3.5l2.25 2.25M11 3.5v9M8.75 10.25 11 12.5l2.25-2.25" />
-                  Alternatives
+                  其他方案
                 </button>
                 {menu && (
                   <div className="ui-src__menu" role="menu" data-flip={flip || undefined}>
@@ -150,7 +148,7 @@ export function SmartRecommendation({
                           <span className="ui-src__option-name" dir="auto" title={o.label}>
                             {o.label}
                           </span>
-                          {i === 0 && <span className="ui-src__tag">Recommended</span>}
+                          {i === 0 && <span className="ui-src__tag">推荐</span>}
                         </span>
                         <span className="ui-src__mini" data-level={level(o.signal)} aria-label={signalText[level(o.signal)]}>
                           {[1, 2, 3].map((n) => (
@@ -167,21 +165,23 @@ export function SmartRecommendation({
               <>
                 <span className="ui-src__done" role="status">
                   <Icon d="m3.5 8.5 3 3 6-7" />
-                  <span className="ui-src__done-text" title={`${current.label} accepted`}>
-                    <bdi>{current.label}</bdi> accepted
+                  <span className="ui-src__done-text" title={`已应用：${current.label}`}>
+                    已应用 <bdi>{current.label}</bdi>
                   </span>
                 </span>
-                <button
-                  type="button"
-                  className="ui-src__btn ui-src__btn--icon"
-                  onClick={() => {
-                    setAccepted(null);
-                    onUndo?.(current);
-                  }}
-                >
-                  <Icon d="M3.5 6.5h6.25a2.75 2.75 0 0 1 0 5.5H8M5.75 4.25 3.5 6.5l2.25 2.25" />
-                  Undo
-                </button>
+                {onUndo && (
+                  <button
+                    type="button"
+                    className="ui-src__btn ui-src__btn--icon"
+                    onClick={() => {
+                      setAccepted(null);
+                      onUndo(current);
+                    }}
+                  >
+                    <Icon d="M3.5 6.5h6.25a2.75 2.75 0 0 1 0 5.5H8M5.75 4.25 3.5 6.5l2.25 2.25" />
+                    撤销
+                  </button>
+                )}
               </>
             ) : (
               <button
