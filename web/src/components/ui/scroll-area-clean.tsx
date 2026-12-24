@@ -237,6 +237,7 @@ const css = /* css */ `
 @property --ui-sac-x-start { syntax: "<length>"; inherits: true; initial-value: 0px; }
 @property --ui-sac-x-end { syntax: "<length>"; inherits: true; initial-value: 0px; }
 
+@layer aui {
 /* Colors and sizes as variables – override them on .ui-sac (see Theming in the docs) */
 .ui-sac {
   --ui-sac-thumb: rgba(0, 0, 0, 0.2);
@@ -370,5 +371,6 @@ const css = /* css */ `
   --ui-sac-thumb-hover: rgba(255, 255, 255, 0.34);
   --ui-sac-thumb-active: rgba(255, 255, 255, 0.46);
   --ui-sac-focus: var(--aui-focus, rgba(77, 141, 255, 0.8));
+}
 }
 `;

@@ -230,7 +230,7 @@ export function ModelWheel({
     <div ref={root} className={["ui-mw", className].filter(Boolean).join(" ")} role="img" aria-label={label}>
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-model-wheel" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <div className="ui-mw-fill" aria-hidden="true" />
       <div className="ui-mw-drum" aria-hidden="true">

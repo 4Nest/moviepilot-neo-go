@@ -130,7 +130,7 @@ export function ToolCallCard({
     >
       {/* React 19 hoists this into <head> once, no matter how many cards render */}
       <style href="ui-tool-call-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <span className="ui-tclc-sr" role="status" aria-live="polite">
         {announce}
@@ -169,7 +169,7 @@ export function ToolCallCard({
           )}
           {status === "error" && <ErrorIcon />}
           <span className="ui-tclc__time">
-            {status === "error" ? "Failed" : ms != null ? formatMs(ms, status === "running") : null}
+            {status === "error" ? "失败" : ms != null ? formatMs(ms, status === "running") : null}
           </span>
         </span>
         <Chevron />
@@ -181,31 +181,31 @@ export function ToolCallCard({
             {status === "error" && (
               <div className="ui-tclc__error">
                 <ErrorIcon />
-                <p className="ui-tclc__error-text" dir="auto">{error ?? "The tool call failed."}</p>
+                <p className="ui-tclc__error-text" dir="auto">{error ?? "调用执行失败"}</p>
                 {onRetry && (
                   <button type="button" className="ui-tclc__retry" onClick={onRetry}>
                     <svg viewBox="0 0 16 16" aria-hidden="true">
                       <path d="M2.75 8a5.25 5.25 0 1 0 1.6-3.77" />
                       <path d="M2.5 2.5v2.75h2.75" />
                     </svg>
-                    Retry
+                    重试
                   </button>
                 )}
               </div>
             )}
-            {args !== undefined && <CodeSection label="Arguments" value={args} cap={maxCodeHeight} />}
+            {args !== undefined && <CodeSection label="输入参数" value={args} cap={maxCodeHeight} />}
             {result !== undefined ? (
-              <CodeSection label="Result" value={result} cap={maxCodeHeight} />
+              <CodeSection label="返回结果" value={result} cap={maxCodeHeight} />
             ) : status === "running" ? (
               <div className="ui-tclc__section">
                 <div className="ui-tclc__section-head">
-                  <span className="ui-tclc__label">Result</span>
+                  <span className="ui-tclc__label">返回结果</span>
                 </div>
-                <p className="ui-tclc__pending">Waiting for result…</p>
+                <p className="ui-tclc__pending">等待执行结果…</p>
               </div>
             ) : null}
             {args === undefined && result === undefined && status === "success" && (
-              <p className="ui-tclc__pending">No arguments or result.</p>
+              <p className="ui-tclc__pending">无参数与输出明细</p>
             )}
           </div>
         </div>
@@ -219,7 +219,7 @@ export function ToolCallCard({
 export function ToolCallGroup({
   children,
   label,
-  runningLabel = "Using tools…",
+  runningLabel = "正在执行…",
   duration,
   defaultOpen = false,
   open: openProp,
@@ -247,7 +247,7 @@ export function ToolCallGroup({
   const sum = calls.length && calls.every((c) => c.duration != null) ? calls.reduce((t, c) => t + (c.duration ?? 0), 0) : null;
   const ms = running ? measured : (duration ?? sum ?? measured);
 
-  const count = `Used ${calls.length.toLocaleString("en-US")} ${calls.length === 1 ? "tool" : "tools"}`;
+  const count = `共 ${calls.length.toLocaleString("zh-CN")} 项调用`;
   const title = running ? runningLabel : (label ?? count);
   const icons = calls.slice(-3);
 
@@ -258,10 +258,10 @@ export function ToolCallGroup({
       data-open={open || undefined}
     >
       <style href="ui-tool-call-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <span className="ui-tclc-sr" role="status" aria-live="polite">
-        {running ? runningLabel : `${count}${failed ? `, ${failed} failed` : ""}`}
+        {running ? runningLabel : `${count}${failed ? `，${failed} 项失败` : ""}`}
       </span>
 
       <button
@@ -285,7 +285,7 @@ export function ToolCallGroup({
           <span className={running ? "ui-tclc-group__label ui-tclc__shine" : "ui-tclc-group__label"} data-text={title}>
             {title}
           </span>
-          {!running && failed > 0 && <span className="ui-tclc-group__failed">· {failed} failed</span>}
+          {!running && failed > 0 && <span className="ui-tclc-group__failed">· {failed} 项失败</span>}
           {ms != null && <span className="ui-tclc-group__time">· {formatMs(ms, running)}</span>}
         </span>
         <Chevron />
@@ -666,7 +666,7 @@ const css = /* css */ `
 .ui-tclc__spinner path { stroke: var(--ui-tclc-accent); stroke-width: 1.6; }
 .ui-tclc__spinner { animation: ui-tclc-spin 800ms linear infinite; }
 /* Done: a solid blue dot whose white check draws itself */
-.ui-tclc__ok { animation: ui-tclc-pop 460ms cubic-bezier(0.34, 1.56, 0.64, 1) both; }
+.ui-tclc__ok { animation: ui-tclc-pop 460ms var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1)) both; }
 .ui-tclc__ok circle { fill: var(--ui-tclc-accent); }
 .ui-tclc__ok path { stroke: #fff; stroke-width: 1.5; stroke-dasharray: 1; stroke-dashoffset: 1; animation: ui-tclc-draw 360ms var(--ui-tclc-ease) 160ms forwards; }
 .ui-tclc__err circle { fill: var(--ui-tclc-red); }

@@ -304,7 +304,7 @@ export function DatePicker({
     >
       {/* React 19 hoists this into <head> once, no matter how many pickers render */}
       <style href="ui-date-picker-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       {label != null && (
         <div className="ui-dpkc__head">
@@ -519,7 +519,7 @@ const css = /* css */ `
   --ui-dpkc-danger-edge: color-mix(in srgb, var(--aui-red, #f04438) 55%, transparent);
   --ui-dpkc-focus: var(--aui-focus, rgba(0, 96, 226, 0.7));
   --ui-dpkc-ease: var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1));
-  --ui-dpkc-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ui-dpkc-pick-ease: var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1));
 
   --h: 32px;
   --px: 10px;
@@ -587,7 +587,7 @@ const css = /* css */ `
 .ui-dpkc__panel {
   position: fixed;
   inset: auto;
-  z-index: 1000;
+  z-index: var(--z-popover, 70);
   width: calc(var(--cell) * 7 + 16px);
   max-width: calc(100vw - 16px);
   margin: 0;
@@ -645,7 +645,7 @@ const css = /* css */ `
 .ui-dpkc__day[aria-current="date"] { color: var(--ui-dpkc-accent); font-weight: 500; }
 .ui-dpkc__day[aria-current="date"]::after { content: ""; position: absolute; left: 50%; bottom: 3px; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%; background: currentColor; }
 /* The chosen day: a dark chip that pops in */
-.ui-dpkc__day[data-chosen] { background: var(--ui-dpkc-chip); color: var(--ui-dpkc-on-chip); font-weight: 500; animation: ui-dpkc-pick 380ms var(--ui-dpkc-spring); }
+.ui-dpkc__day[data-chosen] { background: var(--ui-dpkc-chip); color: var(--ui-dpkc-on-chip); font-weight: 500; animation: ui-dpkc-pick 380ms var(--ui-dpkc-pick-ease); }
 .ui-dpkc__day[data-chosen][aria-current="date"]::after { background: var(--ui-dpkc-today-on-chip); }
 
 .ui-dpkc__message { margin: 0; font-size: 12px; line-height: 16px; color: var(--ui-dpkc-subtle); overflow-wrap: anywhere; animation: ui-dpkc-message 260ms var(--ui-dpkc-ease); }

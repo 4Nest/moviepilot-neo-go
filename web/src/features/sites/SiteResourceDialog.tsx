@@ -406,6 +406,7 @@ export function SiteResourceDialog({
     <Dialog open={Boolean(site)} onOpenChange={onOpenChange}>
       <DialogContent
         size="full"
+        fullscreenMobile
         className="max-w-[1160px] h-[84vh] p-0 overflow-hidden max-sm:w-screen max-sm:max-w-none max-sm:h-[100dvh] max-sm:max-h-[100dvh] max-sm:rounded-none max-sm:border-0 max-sm:pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px))] max-sm:pb-[var(--safe-bottom)]"
       >
         {site && (

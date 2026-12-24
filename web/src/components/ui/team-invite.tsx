@@ -37,7 +37,7 @@ export function TeamInvite({ avatars, className, label }: TeamInviteProps) {
     >
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-team-invite" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
 
       <svg className="ui-ti-lines" viewBox="0 0 600 400" aria-hidden="true">

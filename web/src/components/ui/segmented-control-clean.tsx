@@ -397,6 +397,7 @@ const css = /* css */ `
 @property --ui-segc-fade-l { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --ui-segc-fade-r { syntax: "<length>"; inherits: false; initial-value: 0px; }
 
+@layer aui {
 .ui-segc {
   --ui-segc-ink: var(--aui-ink, rgba(0, 0, 0, 0.88));
   --ui-segc-text: var(--aui-muted, rgba(0, 0, 0, 0.61));
@@ -614,4 +615,5 @@ const css = /* css */ `
 }
 :where(.dark, [data-theme="dark"]) .ui-segc__icon { color: var(--aui-muted, rgba(255, 255, 255, 0.46)); }
 :where(.dark, [data-theme="dark"]) .ui-segc__opt[data-active] .ui-segc__icon { color: var(--ui-segc-ink); }
+}
 `;

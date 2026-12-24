@@ -362,7 +362,7 @@ export function CoverFlow({
     >
       {/* React 19 hoists this into <head> once, no matter how many cover flows render */}
       <style href="ui-cover-flow" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
 
       <div
@@ -485,7 +485,7 @@ const css = /* css */ `
   gap: 4px;
   width: 100%;
   min-width: 0;
-  font-family: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-family: var(--aui-font, "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif);
   -webkit-font-smoothing: antialiased;
 }
 

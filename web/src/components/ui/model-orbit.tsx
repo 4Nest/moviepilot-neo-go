@@ -321,7 +321,7 @@ export function ModelOrbit({
       onKeyDown={onKey}
     >
       <style href="ui-model-orbit" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <svg className="ui-mor-art" viewBox={`0 0 ${W} ${H}`} aria-hidden="true">
         <defs>

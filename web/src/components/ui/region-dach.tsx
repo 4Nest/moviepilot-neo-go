@@ -97,7 +97,7 @@ export function RegionDach({
     >
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-region-dach" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <div
         className="ui-rd-map"
@@ -684,7 +684,7 @@ const css = /* css */ `
   transform: scale(0.6);
   transition:
     opacity 160ms ease-out,
-    transform 260ms cubic-bezier(0.34, 1.5, 0.64, 1);
+    transform 260ms var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1));
 }
 .ui-rd-check svg {
   display: block;

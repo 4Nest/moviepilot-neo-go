@@ -87,7 +87,7 @@ export function LayerStack({ items = defaultItems, defaultIndex = 0, interval = 
     >
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-layer-stack" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
 
       <svg className="ui-lyr-stack" viewBox="0 0 600 400" aria-hidden="true">
@@ -197,7 +197,7 @@ const css = /* css */ `
   width: 100%;
   aspect-ratio: 3 / 2;
   container-type: inline-size;
-  font-family: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-family: var(--aui-font, "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif);
   -webkit-font-smoothing: antialiased;
 }
 .ui-lyr *, .ui-lyr *::before, .ui-lyr *::after { box-sizing: border-box; }

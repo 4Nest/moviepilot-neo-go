@@ -230,7 +230,7 @@ export function ContextMenu({
     <>
       {/* React 19 hoists this into <head> once, no matter how many menus render */}
       <style href="ui-context-menu-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       {area$}
       {at && list.length > 0 && (
@@ -788,7 +788,7 @@ const css = /* css */ `
 .ui-ctxc__panel {
   position: fixed;
   inset: auto;
-  z-index: 1000;
+  z-index: var(--z-popover, 70);
   display: flex;
   flex-direction: column;
   box-sizing: border-box;

@@ -110,7 +110,7 @@ export function FormField({
     >
       {/* React 19 hoists this into <head> once, no matter how many fields render */}
       <style href="ui-form-field-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       {label != null && (
         <div className="ui-fldc__head">

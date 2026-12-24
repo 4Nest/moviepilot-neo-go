@@ -384,7 +384,7 @@ export function IntegrationBeam({
     >
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-integration-beam" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
 
       <svg ref={svgRef} className="ui-ibm__beams" aria-hidden="true">
@@ -588,7 +588,7 @@ const css = /* css */ `
   position: relative;
   width: 100%;
   container-type: inline-size;
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: var(--aui-font, "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif);
   font-size: 13px;
   color: var(--ui-ibm-text);
   -webkit-tap-highlight-color: transparent;

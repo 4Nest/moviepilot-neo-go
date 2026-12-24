@@ -28,7 +28,7 @@ export function EnrichmentOrbit({
     <div className={["ui-eo", className].filter(Boolean).join(" ")} role="img" aria-label={label}>
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-enrichment-orbit" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <svg className="ui-eo-art" viewBox="0 0 320 240" aria-hidden="true">
         <defs>

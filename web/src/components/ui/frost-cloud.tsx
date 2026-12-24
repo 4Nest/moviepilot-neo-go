@@ -219,7 +219,7 @@ export function FrostCloud({
     >
       {/* React 19 hoists this into <head> once, no matter how many clouds render */}
       <style href="ui-frost-cloud" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <svg viewBox="0 0 240 240" aria-hidden="true">
         <defs>

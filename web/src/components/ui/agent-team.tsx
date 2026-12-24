@@ -80,7 +80,7 @@ export function AgentTeam({ prompt = "Build a team to work my inbound pipeline",
     >
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-agent-team" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
 
       <svg className="ui-atm-lines" viewBox="0 0 600 400" aria-hidden="true">
@@ -201,13 +201,13 @@ const css = /* css */ `
   --ui-atm-tool-ring: #e5e5e5;
   --ui-atm-shadow: 0 calc(10 * var(--u)) calc(24 * var(--u)) rgba(0, 0, 0, 0.07), 0 calc(2 * var(--u)) calc(5 * var(--u)) rgba(0, 0, 0, 0.05);
   --ui-atm-ease: cubic-bezier(0.7, 0, 0.25, 1);
-  --ui-atm-pop: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --ui-atm-pop: var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1));
   position: relative;
   width: 100%;
   aspect-ratio: 3 / 2;
   overflow: hidden;
   container-type: inline-size;
-  font-family: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-family: var(--aui-font, "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif);
   -webkit-font-smoothing: antialiased;
 }
 .ui-atm *, .ui-atm *::before, .ui-atm *::after { box-sizing: border-box; }

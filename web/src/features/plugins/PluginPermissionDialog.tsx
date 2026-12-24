@@ -311,15 +311,24 @@ export function PluginPermissionDialog({
             )}
           </div>
           {inspectData && (
-            <DialogDescription className="flex items-center gap-2 flex-wrap mt-1">
+            <DialogDescription className="flex items-center gap-1.5 flex-wrap mt-1 text-xs">
               <span className="font-medium text-[var(--fg-secondary)]">{inspectData.name}</span>
-              <span className="font-mono mp-text-ui">{inspectData.plugin_id}</span>
+              <span aria-hidden="true" className="text-[var(--fg-muted)]">·</span>
+              <span className="font-mono mp-text-ui text-[var(--fg-muted)]">{inspectData.plugin_id}</span>
               {inspectData.is_upgrade && inspectData.current_version ? (
-                <span className="tabular-nums mp-text-ui text-[var(--accent-text)]">
-                  v{inspectData.current_version} → v{inspectData.version}
-                </span>
+                <>
+                  <span aria-hidden="true" className="text-[var(--fg-muted)]">·</span>
+                  <span className="tabular-nums mp-text-ui text-[var(--accent-text)]">
+                    v{inspectData.current_version} → v{inspectData.version}
+                  </span>
+                </>
               ) : (
-                inspectData.version && <span className="tabular-nums mp-text-ui">v{inspectData.version}</span>
+                inspectData.version && (
+                  <>
+                    <span aria-hidden="true" className="text-[var(--fg-muted)]">·</span>
+                    <span className="tabular-nums mp-text-ui text-[var(--fg-muted)]">v{inspectData.version}</span>
+                  </>
+                )
               )}
             </DialogDescription>
           )}
@@ -327,10 +336,9 @@ export function PluginPermissionDialog({
 
         <DialogBody className="space-y-4">
           {inspectQ.isLoading ? (
-            <div className="space-y-3 py-2">
-              <Skeleton className="h-12 w-full" />
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-16 w-full" />
+            <div className="space-y-3 py-1">
+              <Skeleton className="h-10 w-full rounded-[10px]" />
+              <Skeleton className="h-36 w-full rounded-[10px]" />
             </div>
           ) : inspectQ.isError ? (
             <InlineNote tone="err">
@@ -356,24 +364,24 @@ export function PluginPermissionDialog({
                 </InlineNote>
               )}
 
-              {/* 2. community 插件风险提示（审批模式为高危警告；已授权审计模式改为精简隔离说明） */}
+              {/* 2. community 风险提示 / 只读审计摘要 */}
               {isCommunity && !isAuditMode && (
                 <InlineNote tone="err" icon={<ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />}>
                   <p className="font-semibold">高风险提示：社区来源 / 本地导入插件未经官方签名验证</p>
                   <p className="mt-0.5 leading-relaxed opacity-95">
-                    该插件仅校验包体 SHA-256 哈希，不受官方签名担保。自定义前端将强制运行于无同源权限的沙箱 iframe 中以隔离主站登录态；后端进程将按你本次授予的权限快照执行。请逐项核对并勾选确认全部请求权限后再提交。
+                    仅校验包体 SHA-256 哈希；自定义前端将强制隔离于无同源权限沙箱 iframe，后端按本次授权快照执行。请逐项核对并确认以下权限。
                   </p>
                 </InlineNote>
               )}
 
               {isAuditMode && (
                 <InlineNote tone="ok" icon={<ShieldCheck className="h-4 w-4 shrink-0 mt-0.5" />}>
-                  当前插件声明的全部权限均已授权生效（只读审计视图）。
-                  {isCommunity && '该社区插件前端强制隔离在无同源权限的沙箱 iframe 中运行。'}
+                  全部声明权限均已授权生效（只读审计）。
+                  {isCommunity && '前端强制运行于无同源权限沙箱 iframe。'}
                 </InlineNote>
               )}
 
-              {/* 3. 合并次级注意事项（代理回退 / 新增权限 / 缺失命令 / 预检告警）为单条提示，降低警报疲劳 */}
+              {/* 3. 合并次级注意事项 */}
               {advisoryItems.length === 1 && (
                 <InlineNote tone="warn" icon={<AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />}>
                   {advisoryItems[0].content}
@@ -389,21 +397,17 @@ export function PluginPermissionDialog({
                 </InlineNote>
               )}
 
-              {/* 4. 权限风险目录清单 */}
+              {/* 4. 权限清单：统一无边框 Well 凹槽 + 发丝分隔，消除卡片套娃与徽章堆砌 */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-xs font-semibold text-[var(--fg-secondary)]">
+                  <h3 className="text-xs font-medium text-[var(--fg-secondary)] tabular-nums">
                     {isAuditMode
                       ? `已授予的宿主权限（${sortedPermissions.length}）`
                       : `申请的宿主权限（${sortedPermissions.length}）`}
                   </h3>
                   <div className="flex items-center gap-1.5">
-                    {highRiskCount > 0 && (
-                      <Badge tone="err">含 {highRiskCount} 项高危权限</Badge>
-                    )}
-                    {addedCount > 0 && (
-                      <Badge tone="warn">新增 {addedCount} 项</Badge>
-                    )}
+                    {highRiskCount > 0 && <Badge tone="err">高危 {highRiskCount}</Badge>}
+                    {addedCount > 0 && <Badge tone="warn">新增 {addedCount}</Badge>}
                   </div>
                 </div>
 
@@ -413,20 +417,17 @@ export function PluginPermissionDialog({
                     该插件未声明任何宿主敏感权限。
                   </Well>
                 ) : (
-                  <div className="space-y-2">
+                  <Well padding="none" className="overflow-hidden divide-y divide-[var(--border-subtle)]">
                     {sortedPermissions.map(item => {
                       const highRisk = isHighRiskPermission(item.permission, item.risk, item.high_risk)
                       const needsCheck = !isAuditMode && (isCommunity || highRisk)
                       const checked = Boolean(checkedPerms[item.permission])
 
                       const rowClassName = cn(
-                        'flex items-start gap-3 rounded-[10px] p-3 transition-colors',
-                        needsCheck && 'cursor-pointer',
-                        highRisk
-                          ? 'bg-[var(--status-err-soft)] border border-[var(--status-err)]/35'
-                          : item.is_new
-                            ? 'bg-[var(--status-warn-soft)]/70 border border-[var(--status-warn)]/30'
-                            : 'bg-[var(--surface-recessed)] border border-transparent',
+                        'flex items-start gap-3 px-3.5 py-2.5 transition-colors',
+                        needsCheck && 'cursor-pointer hover:bg-[var(--tile-hover-bg)]/60',
+                        !isAuditMode && highRisk && 'bg-[var(--status-err-soft)]/45',
+                        !isAuditMode && !highRisk && item.is_new && 'bg-[var(--status-warn-soft)]/40',
                       )
 
                       const rowContent = (
@@ -439,33 +440,46 @@ export function PluginPermissionDialog({
                                 onCheckedChange={val => togglePerm(item.permission, val === true)}
                               />
                             ) : (
-                              <CheckCircle2 className="h-4 w-4 text-[var(--status-ok)]" />
+                              <CheckCircle2 className="h-4 w-4 text-[var(--status-ok)]" aria-hidden="true" />
                             )}
                           </div>
 
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              {highRisk && <ShieldAlert className="h-3.5 w-3.5 text-[var(--status-err)] shrink-0" />}
-                              <span
-                                className={cn(
-                                  'text-[13px] font-semibold',
-                                  highRisk ? 'text-[var(--status-err)]' : 'text-[var(--fg-primary)]',
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+                                {highRisk && (
+                                  <ShieldAlert
+                                    className="h-3.5 w-3.5 text-[var(--status-err)] shrink-0"
+                                    aria-hidden="true"
+                                  />
                                 )}
-                              >
-                                {item.name}
-                              </span>
-                              <code className="px-1.5 py-0.5 rounded-md bg-[var(--tile-bg)] font-mono mp-text-ui text-[var(--fg-secondary)]">
-                                {item.permission}
-                              </code>
-                              {highRisk && <Badge tone="err">高危</Badge>}
-                              {!highRisk && item.risk === 'medium' && <Badge tone="warn">中危</Badge>}
-                              {!highRisk && item.risk === 'low' && <Badge tone="neutral">低危</Badge>}
-                              {item.granted && !item.is_new && <Badge tone="ok">已授权</Badge>}
-                              {item.is_new && (
-                                <Badge tone="accent">{isGrantMode ? '待授权' : '新增权限'}</Badge>
-                              )}
+                                <span
+                                  className={cn(
+                                    'text-[13px] font-medium leading-5',
+                                    highRisk && !isAuditMode
+                                      ? 'text-[var(--status-err)]'
+                                      : 'text-[var(--fg-primary)]',
+                                  )}
+                                >
+                                  {item.name}
+                                </span>
+                                <code className="font-mono mp-text-ui text-[var(--fg-muted)]">
+                                  {item.permission}
+                                </code>
+                              </div>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                {highRisk && <Badge tone="err">高危</Badge>}
+                                {!highRisk && item.risk === 'medium' && <Badge tone="warn">中危</Badge>}
+                                {!isAuditMode && item.granted && !item.is_new && (
+                                  <Badge tone="ok">已授权</Badge>
+                                )}
+                                {!isAuditMode && item.is_new && (
+                                  <Badge tone="accent">{isGrantMode ? '待授权' : '新增权限'}</Badge>
+                                )}
+                              </div>
                             </div>
-                            <p className="text-xs text-[var(--fg-secondary)] leading-relaxed">{item.description}</p>
+                            <p className="text-xs text-[var(--fg-muted)] leading-relaxed">{item.description}</p>
                           </div>
                         </>
                       )
@@ -496,28 +510,30 @@ export function PluginPermissionDialog({
                         </div>
                       )
                     })}
-                  </div>
+                  </Well>
                 )}
               </div>
 
-              {/* 5. community 审批模式强制风险总确认 */}
+              {/* 5. community 审批模式强制风险总确认（统一 Well 柔和底色，无硬描边套娃） */}
               {isCommunity && !isAuditMode && (
-                <label className="flex items-start gap-2 rounded-[10px] bg-[var(--status-err-soft)]/75 border border-[var(--status-err)]/40 p-3 cursor-pointer">
-                  <Checkbox
-                    aria-label="我已知晓社区插件风险并确认授予上述全部权限"
-                    checked={communityRiskAck}
-                    onCheckedChange={val => setCommunityRiskAck(val === true)}
-                    className="mt-0.5"
-                  />
-                  <span className="text-xs text-[var(--fg-primary)] leading-relaxed">
-                    我已核实该社区插件来源，知晓其未经官方签名验证，并确认逐项授予上述全部权限。
-                  </span>
-                </label>
+                <Well padding="sm" className="bg-[var(--status-err-soft)]/55">
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <Checkbox
+                      aria-label="我已知晓社区插件风险并确认授予上述全部权限"
+                      checked={communityRiskAck}
+                      onCheckedChange={val => setCommunityRiskAck(val === true)}
+                      className="mt-0.5"
+                    />
+                    <span className="text-xs text-[var(--fg-primary)] leading-relaxed">
+                      我已核实该社区插件来源，知晓其未经官方签名验证，并确认逐项授予上述全部权限。
+                    </span>
+                  </label>
+                </Well>
               )}
 
               {!isAuditMode && !allRequiredChecked && requiredPermKeys.length > 0 && (
-                <div className="flex items-center gap-1.5 text-xs text-[var(--fg-muted)]">
-                  <Lock className="h-3.5 w-3.5 shrink-0" />
+                <div className="flex items-center gap-1.5 text-xs text-[var(--fg-muted)] tabular-nums">
+                  <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>
                     {isCommunity
                       ? `请先逐项勾选确认全部 ${requiredPermKeys.length} 项权限及风险提示后再提交`

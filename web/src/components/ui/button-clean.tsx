@@ -3,7 +3,6 @@
 import {
   isValidElement,
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
   type ComponentPropsWithRef,
@@ -53,41 +52,19 @@ export function Button({
   const tone = VARIANTS.includes(variant) ? variant : "primary";
   const scale = SIZES.includes(size) ? size : "md";
 
-  // Morph: when label or icon change, the width glides to its new size and the new content blurs in.
-  // Nothing animates on the first render.
+  // Quiet Workbench: keep button width changes instant so toolbars never reflow-jiggle sibling actions.
   const inner = useRef<HTMLButtonElement | null>(null);
-  const lastWidth = useRef(0);
   const [ready, setReady] = useState(false);
   useEffect(() => setReady(true), []);
   const labelKey = text ?? "label";
   const iconKey = loading && icon ? "spinner" : contentKey(icon);
   const iconRightKey = contentKey(iconRight);
 
-  const content = `${labelKey}|${iconKey}|${iconRightKey}`;
-  const lastContent = useRef(content);
-
-  // Runs after every render, so the remembered width is always current
-  useLayoutEffect(() => {
-    const el = inner.current;
-    if (!el) return;
-    const width = el.getBoundingClientRect().width;
-    const from = lastWidth.current;
-    const changed = lastContent.current !== content;
-    lastWidth.current = width;
-    lastContent.current = content;
-    if (!changed || !from || Math.abs(from - width) < 0.5) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    el.animate([{ width: `${from}px` }, { width: `${width}px` }], {
-      duration: 480,
-      easing: "cubic-bezier(0.25, 1, 0.5, 1)",
-    });
-  });
-
   return (
     <>
       {/* React 19 hoists this into <head> once, no matter how many buttons render */}
       <style href="ui-button-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <button
         type={type}

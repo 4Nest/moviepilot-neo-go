@@ -165,7 +165,7 @@ export function Popover({
     >
       {/* React 19 hoists this into <head> once, no matter how many popovers render */}
       <style href="ui-popover-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       {hasHead && (
         <div className="ui-popc__head">
@@ -278,7 +278,7 @@ const css = /* css */ `
   /* A white card in the top layer: a 0.5px edge and a soft drop */
   position: fixed;
   inset: auto;
-  z-index: 1000;
+  z-index: var(--z-popover, 70);
   display: block;
   box-sizing: border-box;
   max-height: calc(100vh - 16px);

@@ -34,7 +34,7 @@ export function SideFolder({
     <div className={["ui-sf", className].filter(Boolean).join(" ")} role="img" aria-label={label}>
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-side-folder" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <div className="ui-sf-icon" aria-hidden="true">
         {/* Back of the folder */}

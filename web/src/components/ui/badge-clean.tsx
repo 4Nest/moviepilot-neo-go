@@ -45,7 +45,7 @@ export function Badge({ tone = "neutral", size = "sm", dot, live, icon, count, m
     <>
       {/* React 19 hoists this into <head> once, no matter how many badges render */}
       <style href="ui-badge-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <span
         className={["ui-bdgc", className].filter(Boolean).join(" ")}

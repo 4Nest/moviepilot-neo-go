@@ -33,7 +33,7 @@ const len = (v: number | string | undefined) => (typeof v === "number" ? `${v}px
 
 const Style = () => (
   <style href="ui-shimmer-loader" precedence="default">
-    {css}
+    {`@layer aui {\n${css}\n}`}
   </style>
 );
 

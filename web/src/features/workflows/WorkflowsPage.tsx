@@ -184,7 +184,7 @@ function WorkflowSmoothStepEdge({
               simState === 'matched'
                 ? 'border-[var(--status-ok)]/60 text-[var(--status-ok)]'
                 : selected
-                  ? 'border-[var(--accent-primary)] text-[var(--accent-primary)]'
+                  ? 'border-[var(--accent-primary)] text-[var(--accent-text)]'
                   : 'border-[var(--border-strong)] text-[var(--fg-primary)]',
             )}
           >

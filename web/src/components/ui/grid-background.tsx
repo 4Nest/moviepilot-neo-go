@@ -111,6 +111,7 @@ const css = /* css */ `
   initial-value: 0%;
 }
 
+@layer aui {
 .ui-gb {
   --ui-gb-color: rgba(0, 0, 0, 0.07);
   --ui-gb-ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -181,5 +182,6 @@ const css = /* css */ `
 /* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */
 :where(.dark, [data-theme="dark"]) .ui-gb {
   --ui-gb-color: rgba(255, 255, 255, 0.07);
+}
 }
 `;

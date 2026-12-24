@@ -309,7 +309,7 @@ export function TreeView({
     >
       {/* React 19 hoists this into <head> once, no matter how many trees render */}
       <style href="ui-tree-view-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       {level(roots)}
     </ul>

@@ -58,7 +58,7 @@ export function DecisionInbox({ decisions, onDecide, className }: DecisionInboxP
   return (
     <>
       <style href="ui-decision-inbox-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <section className={["ui-dic", className].filter(Boolean).join(" ")} data-clear={open === 0 || undefined}>
         <header className="ui-dic__head" aria-live="polite">
@@ -66,13 +66,13 @@ export function DecisionInbox({ decisions, onDecide, className }: DecisionInboxP
             <>
               <AlertIcon />
               <span>
-                {count} {open === 1 ? "needs" : "need"} your input
+                {count} 项待处理
               </span>
             </>
           ) : (
             <>
               <DoneIcon />
-              <span>All caught up</span>
+              <span>全部已处理</span>
             </>
           )}
         </header>
@@ -124,7 +124,7 @@ export function DecisionInbox({ decisions, onDecide, className }: DecisionInboxP
               </div>
             );
           })}
-          <p className="ui-dic__empty">Nothing waiting on you – new decisions show up here.</p>
+          <p className="ui-dic__empty">暂无待确认事项，新的审批请求会显示在这里。</p>
         </div>
       </section>
     </>

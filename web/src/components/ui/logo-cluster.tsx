@@ -93,7 +93,7 @@ export function LogoCluster({
     <div ref={setRoot} className={["ui-lc", className].filter(Boolean).join(" ")} data-shown={shown || undefined} role="img" aria-label={label}>
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-logo-cluster" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <div className="ui-lc-frame" aria-hidden="true">
         <div className="ui-lc-orbit">
@@ -143,7 +143,7 @@ const css = /* css */ `
   --ui-lc-shadow: 0 1px 2px rgba(0, 0, 0, 0.05), 0 8px 20px -8px rgba(0, 0, 0, 0.12);
   --ui-lc-shadow-hover: 0 2px 4px rgba(0, 0, 0, 0.06), 0 14px 28px -10px rgba(0, 0, 0, 0.18);
   --ui-lc-ink: #171717;
-  --ui-lc-ease-out: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ui-lc-ease-out: var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1));
   --ui-lc-spin: 48s;
   container-type: inline-size;
   width: 100%;

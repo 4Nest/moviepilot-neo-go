@@ -304,7 +304,7 @@ function SchedulePosterCard({
     <article
       className={cn(
         'group relative rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] p-3 flex items-center gap-3 overflow-hidden min-w-0 transition-[background-color,border-color,box-shadow] duration-150 ease-linear',
-        'hover:border-[var(--border-strong)] hover:[box-shadow:var(--card-hover-shadow)] hover:-translate-y-0.5 focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/40',
+        'hover:border-[var(--border-strong)] hover:[box-shadow:var(--card-hover-shadow)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/40',
       )}
     >
       <CalendarPoster src={item.poster} alt={item.name} />

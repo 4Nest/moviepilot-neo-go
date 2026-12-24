@@ -370,7 +370,7 @@ export function TimePicker({
     >
       {/* React 19 hoists this into <head> once, no matter how many pickers render */}
       <style href="ui-time-picker-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       {label != null && (
         <div className="ui-tpkc__head">
@@ -647,7 +647,7 @@ const css = /* css */ `
 .ui-tpkc__list {
   position: fixed;
   inset: auto;
-  z-index: 1000;
+  z-index: var(--z-popover, 70);
   margin: 0;
   padding: 4px;
   border: 0;

@@ -1089,7 +1089,7 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
     expect((await screen.findAllByText('葬送的芙莉莲')).length).toBeGreaterThan(0)
 
     // affectUI Pagination 原生每页条数下拉包含 500 与 1000 选项
-    const pageSizeSelect = screen.getByRole('combobox', { name: 'Rows per page' })
+    const pageSizeSelect = screen.getByRole('combobox', { name: '每页条数' })
     expect(pageSizeSelect).toBeInTheDocument()
     const optionValues = Array.from(pageSizeSelect.querySelectorAll('option')).map(o => o.value)
     expect(optionValues).toContain('500')
@@ -1173,7 +1173,7 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
     expect(screen.getAllByText(/606\.87 MB/).length).toBeGreaterThan(0)
     // 明确文字的「分组视图」切换与数字分页条（total=120, pageSize=50 -> 3 页）
     expect(screen.getByRole('button', { name: '切换分组视图' })).toHaveTextContent('分组视图')
-    const page2Btn = screen.getByRole('button', { name: /^(Page )?2$/ })
+    const page2Btn = screen.getByRole('button', { name: /^(第 2 页|Page 2|2)$/ })
     fireEvent.click(page2Btn)
     await waitFor(() => {
       expect(getSpy).toHaveBeenCalledWith('history/transfer', expect.objectContaining({ page: 2, count: 50 }))

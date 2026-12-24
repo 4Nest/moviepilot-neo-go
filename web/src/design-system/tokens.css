@@ -1,3 +1,4 @@
+@layer theme, base, aui, components, utilities;
 @import "tailwindcss";
 /* 独立插件仓 ESM UI 共享主站 CSS：显式保留外部官方/社区插件使用的栅格与语义样式白名单，彻底解除主仓对插件源码的构建耦合 */
 @source inline("{md:,lg:}col-span-{1..12} bg-[var(--accent)] bg-[var(--accent-subtle)] border-[color-mix(in_srgb,var(--status-ok)_35%,transparent)] border-[var(--accent)] border-[var(--accent)]/40 h-[110px] hover:border-[var(--border-subtle)] hover:text-[var(--accent-primary)] max-h-24 max-w-[420px] min-h-[36px] min-w-[540px] pr-5 py-7 self-end text-2xl w-[74px]");
@@ -105,6 +106,7 @@ html.dark {
   --status-info: #60AEFF;
   --status-info-soft: rgba(77, 163, 255, 0.14);
   --status-ok: #34D399;
+  --status-ok-solid: #15803D;
   --status-ok-soft: rgba(52, 211, 153, 0.14);
   --status-warn: #F5B74F;
   --status-warn-soft: rgba(245, 183, 79, 0.15);
@@ -303,6 +305,7 @@ html.light {
   --status-info: #1D4ED8;
   --status-info-soft: rgba(29, 78, 216, 0.1);
   --status-ok: #147437;
+  --status-ok-solid: #147437;
   --status-ok-soft: rgba(20, 116, 55, 0.1);
   --status-warn: #A14A08;
   --status-warn-soft: rgba(161, 74, 8, 0.11);
@@ -1463,6 +1466,76 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   flex-shrink: 0;
 }
 
+/* affectUI Clean 主题对齐护栏（unlayered，稳定覆盖 @layer aui 默认值）：
+   1. 修复暗色模式 Switch 开启态黑滑块与悬停闪白，亮/暗双模式均锚定主站鸢尾紫与纯白滑块；
+   2. 收口硬编码系统蓝至主站 --accent-primary（联动 12 套用户强调色）；
+   3. 恢复 TextArea 凹槽材质与鸢尾紫焦点环；
+   4. 兜底抬升 affectUI 10px 微字至 DESIGN.md 11px 下限。 */
+.ui-swc {
+  --ui-swc-off: var(--mp-switch-off-bg);
+  --ui-swc-off-hover: color-mix(in srgb, var(--mp-switch-off-bg) 82%, var(--fg-primary));
+  --ui-swc-on: var(--accent-primary);
+  --ui-swc-on-hover: var(--accent-hover);
+  --ui-swc-thumb: #ffffff;
+  --ui-swc-focus: var(--accent-primary);
+}
+
+:where(.dark, [data-theme="dark"]) .ui-swc__input:checked + .ui-swc__track .ui-swc__thumb {
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+.ui-fmc {
+  --ui-fmc-accent: var(--accent-primary);
+}
+
+.ui-pmc {
+  --ui-pmc-accent: var(--accent-text);
+}
+
+.ui-pmc .ui-pmc__fill {
+  background: var(--accent-primary);
+}
+
+.ui-tclc,
+.ui-tclc-group {
+  --ui-tclc-accent: var(--accent-primary);
+}
+
+.ui-nsc {
+  --ui-nsc-accent: var(--accent-primary);
+  --ui-nsc-accent-bg: var(--accent-soft);
+}
+
+.ui-dpkc {
+  --ui-dpkc-accent: var(--accent-text);
+}
+
+.ui-otpc {
+  --ui-otpc-accent: var(--accent-primary);
+}
+
+.ui-segc {
+  --ui-segc-accent: var(--accent-primary);
+  --ui-segc-accent-soft: var(--accent-soft);
+}
+
+.ui-tac__box {
+  background: transparent;
+  box-shadow: none;
+  border: 0;
+  padding: 0;
+}
+
+.ui-tclc__label,
+.ui-nsc__badge,
+.ui-dpkc__weekday,
+.ui-fmc kbd,
+.ui-tagc__avatar,
+.ui-segc__count {
+  font-size: max(11px, var(--text-ui-min));
+}
+
 /* 固定尺寸插画包装盒：防止 affectUI 插画内联 unlayered width: 100% 覆盖 Tailwind w-9/w-11 */
 .mp-illus-box {
   position: relative;
@@ -1527,7 +1600,7 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   }
 
   /* 下拉选择器、ToggleGroup、分页按钮移动端同步升级舒适触控高度 */
-  .ui-selectc__trigger {
+  .ui-selc__trigger {
     min-height: 38px;
   }
 
@@ -1536,7 +1609,8 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
     padding-inline: 10px;
   }
 
-  .ui-pgnc__btn {
+  .ui-pgnc__num,
+  .ui-pgnc__step {
     min-width: 36px;
     min-height: 36px;
   }
@@ -1636,6 +1710,10 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   }
   .mp-hover-area:hover .mp-hover-lift {
     transform: none;
+  }
+  [class*="hover:-translate-y-"]:hover,
+  .group:hover [class*="group-hover:-translate-y-"] {
+    transform: none !important;
   }
   /* 抑制封面悬浮缩放与按钮按压缩放，降级为纯色/透明度清晰反馈 */
   [class*="group-hover:scale-"] {

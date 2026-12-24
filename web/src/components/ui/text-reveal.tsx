@@ -96,7 +96,7 @@ export function TextReveal({ text, by = "word", stagger = 40, delay = 0, duratio
     >
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-text-reveal" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <span className="ui-trv__sr">{text}</span>
       <span aria-hidden="true">{parts}</span>

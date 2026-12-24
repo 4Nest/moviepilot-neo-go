@@ -50,7 +50,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
-  FilterMenu,
   InlineNote,
   MessageActions,
   Popover,
@@ -1495,39 +1494,6 @@ export function LogConsolePanel({
                       {reverseOrder ? '最新在前' : '最早在前'}
                     </span>
                   </Button>
-                </div>
-
-                <div className="pt-2 border-t border-[var(--mp-hairline)]">
-                  <FilterMenu
-                    title="快速组合筛选"
-                    hints={false}
-                    defaultOpen={[]}
-                    className="max-w-none"
-                    groups={[
-                      {
-                        id: 'display',
-                        label: '阅读开关',
-                        options: [
-                          { id: 'pills', label: '显示行内字段' },
-                          { id: 'collapse', label: '折叠重复日志' },
-                          { id: 'wrap', label: '摘要自动换行' },
-                        ],
-                      },
-                    ]}
-                    value={{
-                      display: [
-                        ...(showFieldPills ? ['pills'] : []),
-                        ...(collapseRepeats ? ['collapse'] : []),
-                        ...(wrapLines ? ['wrap'] : []),
-                      ],
-                    }}
-                    onChange={next => {
-                      const sel = next.display || []
-                      setShowFieldPills(sel.includes('pills'))
-                      setCollapseRepeats(sel.includes('collapse'))
-                      setWrapLines(sel.includes('wrap'))
-                    }}
-                  />
                 </div>
 
                 {/* 移动端服务端采集深度开关 */}

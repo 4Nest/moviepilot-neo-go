@@ -57,7 +57,7 @@ export function GhostedChat({
     <div ref={root} className={["ui-gc", className].filter(Boolean).join(" ")} role="img" aria-label={label}>
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-ghosted-chat" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <div
         className="ui-gc-stage"
@@ -103,7 +103,7 @@ const css = /* css */ `
   width: 100%;
   aspect-ratio: 3 / 2;
   overflow: hidden;
-  font-family: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-family: var(--aui-font, "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif);
 }
 .ui-gc *, .ui-gc *::before, .ui-gc *::after { box-sizing: border-box; margin: 0; }
 
@@ -273,7 +273,7 @@ const css = /* css */ `
   opacity: 0;
   transform: translateY(14px) scale(0.92);
   transform-origin: bottom left;
-  transition: opacity 0.35s ease, transform 0.45s cubic-bezier(0.34, 1.4, 0.64, 1);
+  transition: opacity 0.35s ease, transform 0.45s var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1));
   pointer-events: none;
 }
 /* Hover hides the status texts via their color, so the arrival animation (opacity) is left alone */

@@ -245,7 +245,7 @@ export function Select({
     >
       {/* React 19 hoists this into <head> once, no matter how many selects render */}
       <style href="ui-select-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       {label != null && (
         <div className="ui-selc__head">
@@ -455,7 +455,7 @@ const css = /* css */ `
 .ui-selc__list {
   position: fixed;
   inset: auto;
-  z-index: 1000;
+  z-index: var(--z-popover, 70);
   box-sizing: border-box;
   margin: 0;
   padding: 4px;

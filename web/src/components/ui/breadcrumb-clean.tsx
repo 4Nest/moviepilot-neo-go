@@ -131,7 +131,7 @@ export function Breadcrumb({
     >
       {/* React 19 hoists this into <head> once, no matter how many breadcrumbs render */}
       <style href="ui-breadcrumb-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <ol ref={list} className="ui-bcrc__list">
         {nodes}
@@ -497,7 +497,7 @@ const css = /* css */ `
 .ui-bcrc__menu {
   position: fixed;
   inset: auto;
-  z-index: 1000;
+  z-index: var(--z-popover, 70);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-content: start;

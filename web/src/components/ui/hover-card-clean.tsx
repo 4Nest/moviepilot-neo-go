@@ -241,7 +241,7 @@ export function HoverCard({
     <>
       {/* React 19 hoists this into <head> once, no matter how many cards render */}
       <style href="ui-hover-card-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       {trig}
       {open && (
@@ -366,7 +366,7 @@ const css = /* css */ `
   /* A white card in the top layer: a 0.5px edge and a soft drop. It fits its content up to 320px; width lifts the cap */
   position: fixed;
   inset: auto;
-  z-index: 1000;
+  z-index: var(--z-popover, 70);
   display: block;
   box-sizing: border-box;
   width: max-content;

@@ -35,7 +35,7 @@ export function Switch({ label, description, placement = "start", size = "md", c
     >
       {/* React 19 hoists this into <head> once, no matter how many switches render */}
       <style href="ui-switch-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <label className="ui-swc__row" htmlFor={inputId}>
         <span className="ui-swc__control">
@@ -152,12 +152,11 @@ const css = /* css */ `
 :where(.dark, [data-theme="dark"]) .ui-swc {
   --ui-swc-ink: var(--aui-ink, rgba(255, 255, 255, 0.9));
   --ui-swc-subtle: var(--aui-muted, rgba(255, 255, 255, 0.46));
-  --ui-swc-off: rgba(255, 255, 255, 0.16);
+  --ui-swc-off: var(--mp-switch-off-bg, rgba(255, 255, 255, 0.16));
   --ui-swc-off-hover: rgba(255, 255, 255, 0.22);
-  --ui-swc-on: var(--aui-primary, rgba(255, 255, 255, 0.9));
-  --ui-swc-on-hover: rgba(255, 255, 255, 0.8);
+  --ui-swc-on: var(--aui-primary, #6C5AE0);
+  --ui-swc-on-hover: var(--accent-hover, color-mix(in srgb, var(--aui-primary, #6C5AE0) 86%, white));
   --ui-swc-thumb: #ffffff;
-  --ui-swc-focus: var(--aui-focus, rgba(77, 141, 255, 0.8));
+  --ui-swc-focus: var(--aui-focus, rgba(108, 90, 224, 0.8));
 }
-:where(.dark, [data-theme="dark"]) .ui-swc__input:checked + .ui-swc__track .ui-swc__thumb { background: #161618; box-shadow: none; }
 `;

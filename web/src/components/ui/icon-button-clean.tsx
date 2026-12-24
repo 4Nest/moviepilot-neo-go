@@ -44,7 +44,7 @@ export function IconButton({
     <>
       {/* React 19 hoists this into <head> once, no matter how many buttons render */}
       <style href="ui-icon-button-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <button
         type={type}

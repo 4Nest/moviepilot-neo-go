@@ -144,7 +144,7 @@ export function NumberTicker({ value, format, locale, duration = 900, delay = 0,
   return (
     <>
       <style href="ui-number-ticker" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <span ref={root} className={["ui-nt", className].filter(Boolean).join(" ")} aria-live="polite">
         <span className="ui-nt__sr">{text}</span>

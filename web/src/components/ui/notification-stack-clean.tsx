@@ -81,7 +81,7 @@ export function NotificationStack({ notices, onDismiss, className }: Notificatio
   return (
     <>
       <style href="ui-notification-stack-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <section
         className={["ui-nsc", className].filter(Boolean).join(" ")}

@@ -68,10 +68,13 @@ export function HeaderTab({
   title,
   heading = true,
 }: HeaderTabProps) {
-  const [slotEl, setSlotEl] = useState<HTMLElement | null>(null)
+  const [slotEl, setSlotEl] = useState<HTMLElement | null>(() =>
+    !inline && typeof document !== 'undefined' ? document.getElementById(HEADER_TAB_SLOT_ID) : null,
+  )
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const itemRefs = useRef<Record<string, HTMLButtonElement | null>>({})
   const mountedRef = useRef(false)
+  const prevSlotRef = useRef<HTMLElement | null>(slotEl)
   const [canScrollLeft, setCanScrollLeft] = useState(false)
   const [canScrollRight, setCanScrollRight] = useState(false)
   const [indicator, setIndicator] = useState<{
@@ -113,7 +116,9 @@ export function HeaderTab({
   )
 
   useLayoutEffect(() => {
-    measureIndicator(mountedRef.current)
+    const slotChanged = prevSlotRef.current !== slotEl
+    prevSlotRef.current = slotEl
+    measureIndicator(!slotChanged && mountedRef.current)
     mountedRef.current = true
   }, [measureIndicator, items.length, slotEl])
 
@@ -132,10 +137,26 @@ export function HeaderTab({
       updateScrollArrows()
     })
     ro.observe(el)
+    const activeBtn = itemRefs.current[value]
+    if (activeBtn) ro.observe(activeBtn)
     return () => ro.disconnect()
-  }, [measureIndicator, updateScrollArrows, slotEl])
+  }, [measureIndicator, updateScrollArrows, slotEl, value])
 
   useEffect(() => {
+    if (typeof document === 'undefined' || !('fonts' in document)) return
+    let cancelled = false
+    void document.fonts.ready.then(() => {
+      if (!cancelled) {
+        measureIndicator(false)
+        updateScrollArrows()
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [measureIndicator, updateScrollArrows])
+
+  useLayoutEffect(() => {
     if (inline || typeof document === 'undefined') {
       setSlotEl(null)
       return

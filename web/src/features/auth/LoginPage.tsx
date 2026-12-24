@@ -547,7 +547,7 @@ export default function LoginPage() {
                 disabled={isConfirmed}
                 className={cn(
                   'w-full font-semibold tracking-[0.01em] transition-[background-color,box-shadow,transform] duration-200',
-                  isConfirmed && '!bg-[var(--status-ok)] !text-white !opacity-100',
+                  isConfirmed && '!bg-[var(--status-ok-solid,#15803D)] !text-white !opacity-100',
                 )}
               >
                 {isConfirmed ? (
@@ -718,7 +718,7 @@ export default function LoginPage() {
                 disabled={isConfirmed}
                 className={cn(
                   'w-full font-semibold tracking-[0.02em] transition-[background-color,box-shadow,transform] duration-200',
-                  isConfirmed && '!bg-[var(--status-ok)] !text-white !opacity-100',
+                  isConfirmed && '!bg-[var(--status-ok-solid,#15803D)] !text-white !opacity-100',
                 )}
               >
                 {isConfirmed ? (

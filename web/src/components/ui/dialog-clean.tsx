@@ -391,7 +391,7 @@ function Layer({
     >
       {/* React 19 hoists this into <head> once, no matter how many dialogs render */}
       <style href="ui-dialog-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <div ref={panel} className="ui-dlgc__panel" data-size={size} data-alert={alert || undefined} tabIndex={-1} style={panelStyle}>
         <div className="ui-dlgc__head">
@@ -535,7 +535,7 @@ const css = /* css */ `
   /* The layer: the whole window (or its frame when contained), dimmed, the card in the middle */
   position: fixed;
   inset: 0;
-  z-index: 1000;
+  z-index: var(--z-modal, 60);
   display: flex;
   align-items: center;
   justify-content: center;

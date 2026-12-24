@@ -122,13 +122,13 @@ export function Pagination({
     >
       {/* React 19 hoists this into <head> once, no matter how many pagers render */}
       <style href="ui-pagination-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
 
       <div className="ui-pgnc__info">
         {sizes && (
           <label className="ui-pgnc__size">
-            <span className="ui-pgnc__size-label">Rows per page</span>
+            <span className="ui-pgnc__size-label">每页条数</span>
             <span className="ui-pgnc__select">
               <select
                 id={`${uid}-size`}
@@ -155,15 +155,15 @@ export function Pagination({
         <span className="ui-pgnc__range" aria-live="polite" aria-atomic="true">
           {rows != null ? (
             rows === 0 ? (
-              "0 of 0"
+              "共 0 条"
             ) : (
               <>
-                {fmt.format(first)}–{fmt.format(last)} <span className="ui-pgnc__of">of</span> {fmt.format(rows)}
+                第 {fmt.format(first)}–{fmt.format(last)} 条 <span className="ui-pgnc__of">· 共</span> {fmt.format(rows)} 条
               </>
             )
           ) : (
             <>
-              Page {fmt.format(page)} <span className="ui-pgnc__of">of</span> {fmt.format(count)}
+              第 {fmt.format(page)} <span className="ui-pgnc__of">/</span> {fmt.format(count)} 页
             </>
           )}
         </span>
@@ -174,7 +174,7 @@ export function Pagination({
           <button
             type="button"
             className="ui-pgnc__step"
-            aria-label="Previous page"
+            aria-label="上一页"
             aria-disabled={disabled || page <= 1 || undefined}
             onClick={() => go(page - 1)}
           >
@@ -193,7 +193,7 @@ export function Pagination({
                   type="button"
                   className="ui-pgnc__num"
                   data-page={p}
-                  aria-label={`Page ${fmt.format(p)}`}
+                  aria-label={`第 ${fmt.format(p)} 页`}
                   aria-current={p === page ? "page" : undefined}
                   aria-disabled={disabled || undefined}
                   onClick={() => go(p, true)}
@@ -207,7 +207,7 @@ export function Pagination({
           <button
             type="button"
             className="ui-pgnc__step"
-            aria-label="Next page"
+            aria-label="下一页"
             aria-disabled={disabled || page >= count || undefined}
             onClick={() => go(page + 1)}
           >

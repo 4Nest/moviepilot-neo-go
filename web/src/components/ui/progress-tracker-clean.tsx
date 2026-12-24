@@ -83,7 +83,7 @@ export function ProgressTracker({
     >
       {/* React 19 hoists this into <head> once, no matter how many trackers render */}
       <style href="ui-progress-tracker-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
 
       <div className="ui-progressc__head">

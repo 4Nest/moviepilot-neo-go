@@ -100,7 +100,7 @@ export function CodeBlock({
     >
       {/* React 19 hoists this into <head> once, no matter how many blocks render */}
       <style href="ui-code-block-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       {header && (
         <figcaption className="ui-codec__head">

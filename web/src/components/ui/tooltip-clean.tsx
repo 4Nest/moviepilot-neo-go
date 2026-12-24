@@ -239,7 +239,7 @@ export function Tooltip({
         >
           {/* React 19 hoists this into <head> once, no matter how many tooltips render */}
           <style href="ui-tooltip-clean" precedence="default">
-            {css}
+            {`@layer aui {\n${css}\n}`}
           </style>
           <span className="ui-tipc__text" dir="auto">
             {content}
@@ -315,7 +315,7 @@ const css = /* css */ `
   /* A small dark label in the top layer – it fits its text and wraps at 240px */
   position: fixed;
   inset: auto;
-  z-index: 1001;
+  z-index: var(--z-tooltip, 120);
   display: flex;
   align-items: baseline;
   gap: 6px;

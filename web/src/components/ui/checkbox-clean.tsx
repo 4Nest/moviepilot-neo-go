@@ -56,7 +56,7 @@ export function Checkbox({
     >
       {/* React 19 hoists this into <head> once, no matter how many checkboxes render */}
       <style href="ui-checkbox-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <label className="ui-chkc__row" htmlFor={inputId}>
         <span className="ui-chkc__control">

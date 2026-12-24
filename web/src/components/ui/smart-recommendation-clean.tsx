@@ -89,7 +89,7 @@ export function SmartRecommendation({
   return (
     <>
       <style href="ui-smart-recommendation-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <section className={["ui-src", className].filter(Boolean).join(" ")} aria-label={title} data-accepted={done || undefined}>
         <button type="button" className="ui-src__head" aria-expanded={open} onClick={() => setOpen((o) => !o)}>

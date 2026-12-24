@@ -2241,7 +2241,10 @@ export function SubscribeFormDialog({
   return (
     <>
     <Dialog open={open} onOpenChange={handleDialogOpenChange}>
-      <DialogContent className="max-w-[736px] max-sm:w-screen max-sm:h-[100dvh] max-sm:max-h-[100dvh] max-sm:rounded-none">
+      <DialogContent
+        fullscreenMobile
+        className="max-w-[736px] max-sm:w-screen max-sm:h-[100dvh] max-sm:max-h-[100dvh] max-sm:rounded-none"
+      >
         {/* 头栏：主色图标 + 标题 + 副标题（移动端叠加安全区顶部留白） */}
         <DialogHeader className="py-3.5 px-5.5 pr-12 border-b-0 pb-2.5 max-sm:pt-[calc(14px+var(--safe-top)+var(--pwa-top-buffer,0px))]">
           <div className="flex items-center justify-between gap-2 min-w-0">

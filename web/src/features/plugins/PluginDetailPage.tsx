@@ -33,8 +33,6 @@ import {
   Skeleton,
   Spinner,
   StatusDot,
-  ToolCallCard,
-  ToolCallGroup,
   Tooltip,
   TooltipContent,
   TooltipProvider,
@@ -582,28 +580,6 @@ export default function PluginDetailPage() {
           </div>
         )}
       </div>
-
-      {plugin && plugin.permissions.length > 0 && (
-        <ToolCallGroup
-          label={`权限与运行时能力（已授 ${plugin.granted_permissions.length}/${plugin.permissions.length}）`}
-          defaultOpen={false}
-          className="max-w-none"
-        >
-          {plugin.permissions.map(perm => {
-            const granted = plugin.granted_permissions.includes(perm)
-            return (
-              <ToolCallCard
-                key={perm}
-                name={perm}
-                summary={granted ? '已授权调用' : '待审批或已撤销'}
-                status={granted ? 'success' : 'error'}
-                error={granted ? undefined : '未获授权的能力调用将被宿主拦截（403）'}
-                className="max-w-none"
-              />
-            )
-          })}
-        </ToolCallGroup>
-      )}
 
       <PluginPermissionDialog
         open={grantDialogOpen}

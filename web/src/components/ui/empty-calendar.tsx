@@ -25,7 +25,7 @@ export function EmptyCalendar({
     <div className={["ui-ec", className].filter(Boolean).join(" ")} role="img" aria-label={label}>
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-empty-calendar" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <svg className="ui-ec-art" viewBox="0 0 320 240" aria-hidden="true">
         <defs>
@@ -134,7 +134,7 @@ const css = /* css */ `
   width: 100%;
   aspect-ratio: 3 / 2;
   overflow: hidden;
-  font-family: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-family: var(--aui-font, "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif);
 }
 .ui-ec-art {
   position: absolute;

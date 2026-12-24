@@ -101,34 +101,42 @@ export function TextArea({
     el.style.height = "auto";
     const needed = el.scrollHeight;
     const next = Math.min(Math.max(needed, min), max);
-    // Back to the old height and a read, so a glide starts from there and not from "auto"
-    el.style.height = before;
-    void el.offsetHeight;
+    if (gliding && before) {
+      // Only force a reflow start frame when explicitly toggling expand/collapse
+      el.style.height = before;
+      void el.offsetHeight;
+    }
     el.style.height = `${next}px`;
     el.style.overflowY = needed > max + 1 ? "auto" : "hidden";
   };
 
-  useLayoutEffect(fit, [text, expanded, minRows, maxRows, expandedRows]); // eslint-disable-line react-hooks/exhaustive-deps
+  const fitRef = useRef(fit);
+  fitRef.current = fit;
 
-  // A narrower or wider field wraps differently – measure again
+  useLayoutEffect(() => {
+    fitRef.current();
+  }, [text, expanded, minRows, maxRows, expandedRows]);
+
+  // A narrower or wider field wraps differently – measure again (mounted once, never churned per render)
   useEffect(() => {
     const el = area.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     let width = el.clientWidth;
+    const onResize = () => fitRef.current();
     const ro = new ResizeObserver(() => {
       if (el.clientWidth === width) return;
       width = el.clientWidth;
-      fit();
+      onResize();
     });
     // A new text size (a touch screen, a zoom) changes the line height too
     const mq = window.matchMedia("(pointer: coarse)");
-    mq.addEventListener("change", fit);
+    mq.addEventListener("change", onResize);
     ro.observe(el);
     return () => {
       ro.disconnect();
-      mq.removeEventListener("change", fit);
+      mq.removeEventListener("change", onResize);
     };
-  }); // eslint-disable-line react-hooks/exhaustive-deps
+  }, []);
 
   // An uncontrolled field follows form.reset(), so the count and the height don't keep the old text
   useEffect(() => {
@@ -158,7 +166,7 @@ export function TextArea({
     >
       {/* React 19 hoists this into <head> once, no matter how many fields render */}
       <style href="ui-text-area-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       {label != null && (
         <div className="ui-tac__head">

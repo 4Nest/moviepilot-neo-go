@@ -85,7 +85,7 @@ export function ProfileMenu({
   return (
     <>
       <style href="ui-profile-menu-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
       <section ref={rootRef} className={["ui-pmc", className].filter(Boolean).join(" ")} data-filled={filled || undefined}>
         <div className="ui-pmc__card">
@@ -138,7 +138,7 @@ function SetupProgress({ done: rawDone, total: rawTotal, next, onContinue }: Pro
   return (
     <div className="ui-pmc__setup">
       <div className="ui-pmc__setup-head">
-        <span className="ui-pmc__setup-title">Profile setup</span>
+        <span className="ui-pmc__setup-title">配置进度</span>
         <span className="ui-pmc__setup-count">
           {count.format(done)}/{count.format(total)}
         </span>
@@ -146,7 +146,7 @@ function SetupProgress({ done: rawDone, total: rawTotal, next, onContinue }: Pro
       <span
         className="ui-pmc__track"
         role="progressbar"
-        aria-label="Profile setup"
+        aria-label="配置进度"
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent}
@@ -156,7 +156,7 @@ function SetupProgress({ done: rawDone, total: rawTotal, next, onContinue }: Pro
       {open && (
         <button type="button" className="ui-pmc__next" onClick={onContinue}>
           <span className="ui-pmc__next-label" dir="auto" title={next}>
-            <span className="ui-pmc__next-hint">Next:</span> {next}
+            <span className="ui-pmc__next-hint">下一步：</span> {next}
           </span>
           <ArrowIcon />
         </button>

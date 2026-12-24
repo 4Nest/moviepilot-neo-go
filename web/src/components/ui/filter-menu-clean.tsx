@@ -178,7 +178,7 @@ export function FilterMenu({
     <div className={["ui-fmc", className].filter(Boolean).join(" ")}>
       {/* React 19 hoists this into <head> once, no matter how many menus render */}
       <style href="ui-filter-menu-clean" precedence="default">
-        {css}
+        {`@layer aui {\n${css}\n}`}
       </style>
 
       <div className="ui-fmc__head">
@@ -186,7 +186,7 @@ export function FilterMenu({
           {title}
         </span>
         <button type="button" className="ui-fmc__clear" disabled={chips.length === 0} onClick={() => commit({})}>
-          Clear all
+          清空全部
         </button>
       </div>
 
@@ -208,7 +208,7 @@ export function FilterMenu({
               <span className="ui-fmc__chip-label" dir="auto" title={c.label}>
                 {c.label}
               </span>
-              <button type="button" className="ui-fmc__chip-x" aria-label={`Remove ${c.label}`} onClick={() => toggle(c.group.id, c.option.id)}>
+              <button type="button" className="ui-fmc__chip-x" aria-label={`移除 ${c.label}`} onClick={() => toggle(c.group.id, c.option.id)}>
                 <svg viewBox="0 0 16 16" aria-hidden="true">
                   <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
                 </svg>
@@ -219,7 +219,7 @@ export function FilterMenu({
             <span
               className="ui-fmc__chip ui-fmc__more"
               title={hidden.map((c) => c.label).join(", ")}
-              aria-label={`${hidden.length} more: ${hidden.map((c) => c.label).join(", ")}`}
+              aria-label={`其余 ${hidden.length} 项：${hidden.map((c) => c.label).join("、")}`}
             >
               <span key={hidden.length} className="ui-fmc__roll">
                 +{hidden.length}
@@ -256,7 +256,7 @@ export function FilterMenu({
                 <span className="ui-fmc__group-picked" aria-live="polite">
                   {count > 0 && (
                     <span key={count} className="ui-fmc__roll">
-                      {`${count} filter${count === 1 ? "" : "s"}`}
+                      {`已选 ${count} 项`}
                     </span>
                   )}
                 </span>
@@ -304,11 +304,11 @@ export function FilterMenu({
           <span className="ui-fmc__hint">
             <kbd>↑</kbd>
             <kbd>↓</kbd>
-            <span>to navigate</span>
+            <span>切换</span>
           </span>
           <span className="ui-fmc__hint">
             <kbd>↵</kbd>
-            <span>to select</span>
+            <span>选择</span>
           </span>
         </div>
       )}
@@ -361,7 +361,7 @@ const css = /* css */ `
   /* Strokes are shadows: a 0.5px hairline plus a soft lift */
   --ui-fmc-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.06), 0 1px 1px -1px rgba(0, 0, 0, 0.1), 0 1px 2px 0 rgba(0, 0, 0, 0.05);
   --ui-fmc-ease: var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1));
-  --ui-fmc-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ui-fmc-spring: var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1));
   box-sizing: border-box;
   width: 100%;
   max-width: 400px;

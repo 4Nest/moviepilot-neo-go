@@ -16,10 +16,13 @@ export function DialogContent({
   children,
   size = 'md',
   hideClose = false,
+  fullscreenMobile = false,
   ...props
 }: React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
   size?: 'sm' | 'md' | 'lg' | 'xl' | 'full'
   hideClose?: boolean
+  /** 移动端全屏（100dvh）弹窗启用时，自动为右上角关闭按钮叠加安全区顶部/右侧避让 */
+  fullscreenMobile?: boolean
 }) {
   return (
     <DialogPrimitive.Portal>
@@ -43,7 +46,11 @@ export function DialogContent({
         {!hideClose && (
           <DialogPrimitive.Close
             aria-label="关闭"
-            className="mp-touch-target shrink-0 absolute right-3.5 top-3.5 rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] active:scale-95 transition-[background-color,color,transform] duration-150 cursor-pointer"
+            className={cn(
+              'mp-touch-target shrink-0 absolute right-3.5 top-3.5 rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] active:scale-95 transition-[background-color,color,transform] duration-150 cursor-pointer',
+              fullscreenMobile &&
+                'max-sm:top-[calc(14px+var(--safe-top)+var(--pwa-top-buffer,0px))] max-sm:right-[calc(14px+var(--safe-right))]',
+            )}
           >
             <X className="h-4 w-4" />
           </DialogPrimitive.Close>
