@@ -231,9 +231,97 @@ interface UIState {
   resetSidebarConfig: () => void
 }
 
+const SYSTEM_THEME_DARK_QUERY = '(prefers-color-scheme: dark)'
+
 function resolveSystemTheme(): ThemeMode {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return 'dark'
   return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+}
+
+function resolveRehydratedTheme(
+  persisted: Partial<UIState> | undefined,
+  merged: UIState,
+): ThemeMode {
+  if (merged.themePreference === 'system') {
+    return resolveSystemTheme()
+  }
+  if (persisted?.themePreference === 'light' || persisted?.themePreference === 'dark') {
+    return persisted.themePreference
+  }
+  return merged.theme === 'light' ? 'light' : 'dark'
+}
+
+let activeSystemThemeMatchMedia: typeof window.matchMedia | null = null
+let activeSystemThemeCleanup: (() => void) | null = null
+
+/**
+ * 安全挂载 prefers-color-scheme 变化监听（防 SSR / 无 matchMedia / 旧版 addListener / HMR 与测试重复注册）。
+ * 仅当 themePreference === 'system' 时将系统深浅色切换同步到 DOM 与 store.theme。
+ */
+export function syncSystemThemeListener(): () => void {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    activeSystemThemeCleanup?.()
+    activeSystemThemeCleanup = null
+    activeSystemThemeMatchMedia = null
+    return () => {}
+  }
+
+  if (activeSystemThemeCleanup && activeSystemThemeMatchMedia === window.matchMedia) {
+    return activeSystemThemeCleanup
+  }
+
+  activeSystemThemeCleanup?.()
+
+  const matchMediaFn = window.matchMedia
+  const mql = matchMediaFn.call(window, SYSTEM_THEME_DARK_QUERY)
+  if (!mql) {
+    activeSystemThemeMatchMedia = null
+    activeSystemThemeCleanup = null
+    return () => {}
+  }
+
+  const handleChange = (event?: MediaQueryListEvent) => {
+    const state = useUIStore.getState()
+    if (state.themePreference !== 'system') return
+    const isDark = typeof event?.matches === 'boolean' ? event.matches : Boolean(mql.matches)
+    const nextTheme: ThemeMode = isDark ? 'dark' : 'light'
+    applyThemeToDocument(nextTheme, state.accentColor || DEFAULT_DARK_ACCENT)
+    if (state.theme !== nextTheme) {
+      useUIStore.setState({ theme: nextTheme })
+    }
+  }
+
+  let cleanup: () => void
+  if (typeof mql.addEventListener === 'function') {
+    mql.addEventListener('change', handleChange)
+    cleanup = () => {
+      mql.removeEventListener('change', handleChange)
+      if (activeSystemThemeCleanup === cleanup) {
+        activeSystemThemeCleanup = null
+        activeSystemThemeMatchMedia = null
+      }
+    }
+  } else if (typeof mql.addListener === 'function') {
+    mql.addListener(handleChange)
+    cleanup = () => {
+      mql.removeListener?.(handleChange)
+      if (activeSystemThemeCleanup === cleanup) {
+        activeSystemThemeCleanup = null
+        activeSystemThemeMatchMedia = null
+      }
+    }
+  } else {
+    cleanup = () => {
+      if (activeSystemThemeCleanup === cleanup) {
+        activeSystemThemeCleanup = null
+        activeSystemThemeMatchMedia = null
+      }
+    }
+  }
+
+  activeSystemThemeMatchMedia = matchMediaFn
+  activeSystemThemeCleanup = cleanup
+  return cleanup
 }
 
 function hexToRgb(hex: string): [number, number, number] | null {
@@ -454,6 +542,9 @@ export const useUIStore = create<UIState>()(
         const resolved = pref === 'system' ? resolveSystemTheme() : pref
         applyThemeToDocument(resolved, get().accentColor)
         set({ themePreference: pref, theme: resolved })
+        if (pref === 'system') {
+          syncSystemThemeListener()
+        }
       },
       toggleTheme: () => {
         const next: ThemeMode = get().theme === 'dark' ? 'light' : 'dark'
@@ -633,9 +724,29 @@ export const useUIStore = create<UIState>()(
         sidebarGroupOrder: state.sidebarGroupOrder,
         sidebarItemOrder: state.sidebarItemOrder,
       }),
+      merge: (persistedState, currentState) => {
+        const persisted =
+          persistedState && typeof persistedState === 'object'
+            ? (persistedState as Partial<UIState>)
+            : undefined
+        const merged: UIState = {
+          ...currentState,
+          ...persisted,
+        }
+        merged.theme = resolveRehydratedTheme(persisted, merged)
+        return merged
+      },
       onRehydrateStorage: () => state => {
         if (state) {
-          const resolved = state.themePreference === 'system' ? resolveSystemTheme() : state.theme || 'dark'
+          const resolved: ThemeMode =
+            state.themePreference === 'system'
+              ? resolveSystemTheme()
+              : state.theme === 'light'
+                ? 'light'
+                : 'dark'
+          if (state.theme !== resolved) {
+            state.theme = resolved
+          }
           applyThemeToDocument(resolved, state.accentColor || DEFAULT_DARK_ACCENT)
           applyDensityToDocument(state.density || 'default')
           applyContentWidthToDocument(state.contentWidth || 'standard')
@@ -668,8 +779,17 @@ export const useUIStore = create<UIState>()(
               state.bentoWidgets = cleaned
             }
           }
+          syncSystemThemeListener()
         }
       },
     },
   ),
 )
+
+syncSystemThemeListener()
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    activeSystemThemeCleanup?.()
+  })
+}
