@@ -200,6 +200,9 @@ func buildReleaseGroupMatcher(customGroups []string) *releaseGroupMatcher {
 			continue
 		}
 		if strings.ContainsAny(cg, `()[]{}*+?|^$\`) {
+			if hasOverlayReDoSRisk(cg) {
+				continue
+			}
 			hasBounds := customRegexHasExplicitBounds(cg)
 			if re, err := regexp.Compile("(?i)(?:" + cg + ")"); err == nil {
 				customRe = append(customRe, customGroupRegex{re: re, hasOwnBounds: hasBounds})

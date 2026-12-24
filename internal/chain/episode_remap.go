@@ -24,6 +24,11 @@ func ApplyTransferEpisodeRemap(
 	if invoker == nil || (parsed == nil && strings.TrimSpace(srcPath) == "") {
 		return parsed, false
 	}
+	// 识别词（CustomIdentifiers）已显式干预季集时遵从用户识别词，不再让 episode.remap 插件改写。
+	// 该守卫覆盖整理、整理预览、目录监控、115 云盘监控与工作流整理全部调用点。
+	if hasIdentifierEpisodeOverride(parsed) {
+		return parsed, false
+	}
 	title := strings.TrimSpace(filepath.Base(strings.TrimSpace(srcPath)))
 	if title == "" || title == "." || title == "/" {
 		if parsed != nil {
@@ -57,6 +62,22 @@ func ApplyTransferEpisodeRemap(
 		return parsed, false
 	}
 	return parsed, false
+}
+
+// hasIdentifierEpisodeOverride 判定识别词（CustomIdentifiers）是否已对季集做了显式干预。
+// 口径与 cmd/mp-neo/transfer_wiring.go 的 hasOffsetApplyWord 保持一致：识别词含 ">>"（集号偏移公式）
+// 即视为用户已亲手决定季集，宿主不应再放行 episode.remap 插件改写。
+// 仅含 "=>"（组名/清晰度替换）的识别词不改季集，不阻断插件分季修正能力。
+func hasIdentifierEpisodeOverride(parsed *domain.ParsedMedia) bool {
+	if parsed == nil {
+		return false
+	}
+	for _, w := range parsed.ApplyWords {
+		if strings.Contains(w, ">>") {
+			return true
+		}
+	}
+	return false
 }
 
 func subEpisodeGroupString(sub *SubscribeRecord) string {

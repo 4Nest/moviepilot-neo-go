@@ -962,10 +962,14 @@ type TextWordKey = (typeof TEXT_WORD_TABS)[number]['key']
 type WordSectionKey = TextWordKey | 'WordsSyncSources'
 
 interface WordsSyncSourceItem {
+  id?: string
+  name?: string
   url: string
   enabled: boolean
   interval_days: number
   tables: string[]
+  words?: string[]
+  last_sync_at?: string
 }
 
 const SYNC_TABLE_LABELS: Array<{ id: string; label: string }> = [
@@ -995,7 +999,7 @@ function normalizeSyncSources(val: unknown): WordsSyncSourceItem[] {
     .filter(item => item && typeof item === 'object')
     .map(item => {
       const obj = item as Record<string, unknown>
-      return {
+      const out: WordsSyncSourceItem = {
         url: typeof obj.url === 'string' ? obj.url : '',
         enabled: obj.enabled !== false,
         interval_days: typeof obj.interval_days === 'number' && obj.interval_days > 0 ? obj.interval_days : 7,
@@ -1003,6 +1007,11 @@ function normalizeSyncSources(val: unknown): WordsSyncSourceItem[] {
           ? obj.tables.map(t => String(t)).filter(Boolean)
           : SYNC_TABLE_LABELS.map(t => t.id),
       }
+      if (typeof obj.id === 'string' && obj.id.trim()) out.id = obj.id
+      if (typeof obj.name === 'string' && obj.name.trim()) out.name = obj.name
+      if (Array.isArray(obj.words)) out.words = obj.words.map(w => String(w))
+      if (typeof obj.last_sync_at === 'string' && obj.last_sync_at.trim()) out.last_sync_at = obj.last_sync_at
+      return out
     })
 }
 

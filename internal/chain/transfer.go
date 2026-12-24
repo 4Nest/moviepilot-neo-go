@@ -448,6 +448,9 @@ type TransferChainDeps struct {
 	StagingPrefixesResolver func() []string
 	SourceDirGuard          func(ctx context.Context) func(dir string) bool
 	Prober                  LocalMediaProber
+	// ShouldProbeLocal 动态判定是否允许执行本地 MediaInfo 探测（nil 时默认 true，保持本地默认行为兼容；
+	// 当用户将 TransferMediaInfoProbe 设为 false 时返回 false，跳过所有 ProbeLocal 调用）。
+	ShouldProbeLocal        func(ctx context.Context) bool
 	StrmStore           domain.StrmMetaStore
 	HistoryStore        TransferHistoryStore
 	Refresher               domain.MediaServerRefresher
@@ -554,6 +557,16 @@ func NewTransferChain(deps TransferChainDeps) *TransferChain {
 		drainCh:      make(chan struct{}),
 		graceTimeout: deps.ShutdownGraceTimeout,
 	}
+}
+
+func (c *TransferChain) shouldProbeLocal(ctx context.Context) bool {
+	if c == nil || c.deps.Prober == nil {
+		return false
+	}
+	if c.deps.ShouldProbeLocal != nil {
+		return c.deps.ShouldProbeLocal(ctx)
+	}
+	return true
 }
 
 // IsClosing 返回整理链是否已进入停机排空状态。
@@ -1444,7 +1457,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 
 		// Step A: 本地先 5ms 探测媒体头（不阻塞 115 播放，供 Neo-Warp 0 次 ffprobe 秒开与真实 MediaInfo 洗版）
 		var probedInfo *domain.StrmMediaInfo
-		if c.deps.Prober != nil && strings.TrimSpace(task.SrcPath) != "" {
+		if c.shouldProbeLocal(ctx) && strings.TrimSpace(task.SrcPath) != "" {
 			if info, perr := c.deps.Prober.ProbeLocal(ctx, task.SrcPath); perr == nil && info != nil {
 				probedInfo = info
 			}
@@ -2094,7 +2107,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		}
 		outcome.DestPath = destPath
 		outcome.CompanionErrors = compFailures
-		if c.deps.Prober != nil && c.deps.StrmStore != nil {
+		if c.shouldProbeLocal(ctx) && c.deps.StrmStore != nil {
 			probeTarget := destPath
 			if isBlurayDir {
 				probeTarget = FindBlurayMainStreamFile(destPath)
@@ -3294,7 +3307,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	// Step A: 本地 5ms 探测 BDMV 主正片流，供入库 MediaInfo 缓存
 	var probedInfo *domain.StrmMediaInfo
 	mainStreamLocal := FindBlurayMainStreamFile(task.SrcPath)
-	if c.deps.Prober != nil && mainStreamLocal != "" {
+	if c.shouldProbeLocal(ctx) && mainStreamLocal != "" {
 		if info, perr := c.deps.Prober.ProbeLocal(ctx, mainStreamLocal); perr == nil && info != nil {
 			probedInfo = info
 		}

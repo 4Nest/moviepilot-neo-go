@@ -40,11 +40,9 @@ import (
 )
 
 var publicSettingKeys = map[string]bool{
-	"TMDB_IMAGE_DOMAIN":  true,
-	"GLOBAL_IMAGE_CACHE": true,
-	"ADVANCED_MODE":      true,
-	"RECOGNIZE_SOURCE":   true,
-	"SEARCH_SOURCE":      true,
+	"TMDB_IMAGE_DOMAIN": true,
+	"ADVANCED_MODE":     true,
+	"RECOGNIZE_SOURCE":  true,
 }
 
 // actorFromContext 提取当前请求操作人用户名，用于管理与安全审计日志。
@@ -159,11 +157,10 @@ func (s *Server) handleSystemGlobal(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	info := map[string]any{
-		"TMDB_IMAGE_DOMAIN":  s.deps.Config.GetString(ctx, "TMDB_IMAGE_DOMAIN", "image.tmdb.org"),
-		"GLOBAL_IMAGE_CACHE": s.deps.Config.GetBool(ctx, "GLOBAL_IMAGE_CACHE", false),
-		"ADVANCED_MODE":      s.deps.Config.GetBool(ctx, "ADVANCED_MODE", false),
-		"FRONTEND_VERSION":   config.AppVersion,
-		"BACKEND_VERSION":    config.AppVersion,
+		"TMDB_IMAGE_DOMAIN": s.deps.Config.GetString(ctx, "TMDB_IMAGE_DOMAIN", "image.tmdb.org"),
+		"ADVANCED_MODE":     s.deps.Config.GetBool(ctx, "ADVANCED_MODE", false),
+		"FRONTEND_VERSION":  config.AppVersion,
+		"BACKEND_VERSION":   config.AppVersion,
 	}
 	if s.deps.Config.Bootstrap != nil && s.deps.Config.Bootstrap.Dev {
 		info["BACKEND_DEV"] = true
@@ -189,7 +186,6 @@ func (s *Server) handleSystemGlobalUser(w http.ResponseWriter, r *http.Request) 
 	siteAuthenticated, siteAuthLevel, primarySite, siteAuthManaged := s.siteAuthSummary(ctx)
 	info := map[string]any{
 		"RECOGNIZE_SOURCE":            s.deps.Config.GetString(ctx, "RECOGNIZE_SOURCE", "themoviedb"),
-		"SEARCH_SOURCE":               s.deps.Config.GetString(ctx, "SEARCH_SOURCE", "themoviedb"),
 		"TV_RENAME_FORMAT_HAS_VARIANT": strings.Contains(tvFmt, "variant"),
 		"site_authenticated":          siteAuthenticated,
 		"site_auth_level":             siteAuthLevel,
@@ -429,20 +425,222 @@ var apiTokenAccessibleSettingKeys = map[string]bool{
 	"CUSTOMIZATION":               true, // 自定义占位符
 	"CUSTOMIZATIONMARKERS":        true, // 自定义标记词
 	"TRANSFEREXCLUDEWORDS":        true, // 整理屏蔽词
-	"DEFAULTFILTERRULES":          true, // 默认过滤规则
 	"CUSTOMFILTERRULES":           true, // 自定义过滤规则
 	"STRUCTUREDFILTERPROFILES":    true, // 结构化过滤策略组
 	"SEARCHFILTERRULEGROUPS":      true, // 搜索过滤规则组
 	"SUBSCRIBEFILTERRULEGROUPS":   true, // 订阅过滤规则组
 	"BESTVERSIONFILTERRULEGROUPS": true, // 洗版过滤规则组
-	"USERFILTERRULEGROUPS":        true, // 用户过滤规则组
-	"TORRENTPRIORITY":             true, // 种子优先级
+	"USERFILTERRULEGROUPS":        true, // 用户过滤规则组（启动迁移兼容白名单）
 	"SUBSCRIBECATEGORYRULES":      true, // 二级分类自动填充规则
 	"SUBSCRIBEDOWNLOADBACKFILL":   true, // 订阅下载后自动回填字段
-	"SUBSCRIBEDEFAULTSITES":       true, // 订阅默认站点
 	"RSSSITES":                    true, // RSS 站点列表
 	"INDEXERSITES":                true, // 默认搜索站点列表
-	"SEARCHSITES":                 true, // 搜索站点列表（兼容旧键）
+}
+
+// scrapingSwitchAllowedKeys 与 internal/metadata/local_scraper.go 的 12 项活子键严格对齐。
+var scrapingSwitchAllowedKeys = map[string]bool{
+	"movie_nfo":      true,
+	"movie_poster":   true,
+	"movie_backdrop": true,
+	"movie_logo":     true,
+	"movie_thumb":    true,
+	"tv_nfo":         true,
+	"tv_poster":      true,
+	"tv_backdrop":    true,
+	"tv_logo":        true,
+	"season_poster":  true,
+	"episode_nfo":    true,
+	"episode_thumb":  true,
+}
+
+// u115StrmAllowedKeys 为 U115StrmConfig 的合法运行期活子键白名单（public_url 另行归一至 MP_PUBLIC_URL）。
+var u115StrmAllowedKeys = map[string]bool{
+	"strm_output_dir":             true,
+	"strm_url_template":           true,
+	"strm_follow_subtitles":       true,
+	"lifeevent_interval_sec":      true,
+	"audit_12libs_cron":           true,
+	"staging_prefixes":            true,
+	"custom_mappings":             true,
+	"channel_priority":            true,
+	"api_qps":                     true,
+	"downurl_qps":                 true,
+	"cloudguard_cooldown_min":     true,
+	"multi_playback":              true,
+	"multi_playback_temp_dir":     true,
+	"multi_playback_delete_delay": true,
+}
+
+// u115StrmLegacyAliases 将历史别名无损迁移至标准键名。
+var u115StrmLegacyAliases = map[string]string{
+	"dir_strm_output":       "strm_output_dir",
+	"dir_strm_template":     "strm_url_template",
+	"u115_channel_priority": "channel_priority",
+	"u115_api_qps":          "api_qps",
+	"u115_downurl_qps":      "downurl_qps",
+}
+
+func sanitizeU115StrmConfigMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]any, len(u115StrmAllowedKeys))
+	// 先保留全部已知标准活键
+	for k, v := range src {
+		if u115StrmAllowedKeys[k] {
+			out[k] = v
+		}
+	}
+	// 再按需迁移兼容别名（标准键已存在且非空时不覆盖）
+	for alias, canonical := range u115StrmLegacyAliases {
+		rawVal, exists := src[alias]
+		if !exists || rawVal == nil {
+			continue
+		}
+		if cur, hasCur := out[canonical]; hasCur && cur != nil {
+			if s, ok := cur.(string); !ok || strings.TrimSpace(s) != "" {
+				continue
+			}
+		}
+		out[canonical] = rawVal
+	}
+	return out
+}
+
+func sanitizeScrapingSwitchesValue(val any) any {
+	m, ok := val.(map[string]any)
+	if !ok || m == nil {
+		return val
+	}
+	out := make(map[string]any, len(scrapingSwitchAllowedKeys))
+	for k, v := range m {
+		if scrapingSwitchAllowedKeys[k] {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func sanitizeDirectoriesSettingValue(val any) any {
+	arr, ok := val.([]any)
+	if !ok {
+		return val
+	}
+	out := make([]any, len(arr))
+	for i, item := range arr {
+		m, isMap := item.(map[string]any)
+		if !isMap {
+			out[i] = item
+			continue
+		}
+		cleaned := make(map[string]any, len(m))
+		for k, v := range m {
+			switch k {
+			case "download_type_folder", "download_category_folder", "monitor_mode", "notify":
+				continue
+			default:
+				cleaned[k] = v
+			}
+		}
+		out[i] = cleaned
+	}
+	return out
+}
+
+func sanitizeMediaServersSettingValue(val any) any {
+	arr, ok := val.([]any)
+	if !ok {
+		return val
+	}
+	out := make([]any, len(arr))
+	for i, item := range arr {
+		m, isMap := item.(map[string]any)
+		if !isMap {
+			out[i] = item
+			continue
+		}
+		cleaned := make(map[string]any, len(m))
+		for k, v := range m {
+			if k == "partial_refresh" {
+				continue
+			}
+			if k == "config" {
+				if cfgMap, isCfg := v.(map[string]any); isCfg {
+					cleanedCfg := make(map[string]any, len(cfgMap))
+					for ck, cv := range cfgMap {
+						if ck == "partial_refresh" {
+							continue
+						}
+						cleanedCfg[ck] = cv
+					}
+					cleaned[k] = cleanedCfg
+					continue
+				}
+			}
+			cleaned[k] = v
+		}
+		out[i] = cleaned
+	}
+	return out
+}
+
+func sanitizeDownloadersSettingValue(val any) any {
+	arr, ok := val.([]any)
+	if !ok {
+		return val
+	}
+	out := make([]any, len(arr))
+	for i, item := range arr {
+		m, isMap := item.(map[string]any)
+		if !isMap {
+			out[i] = item
+			continue
+		}
+		cleaned := make(map[string]any, len(m))
+		for k, v := range m {
+			if k == "config" {
+				if cfgMap, isCfg := v.(map[string]any); isCfg {
+					cleanedCfg := make(map[string]any, len(cfgMap))
+					for ck, cv := range cfgMap {
+						if ck == "force_resume" || ck == "first_last_piece" {
+							continue
+						}
+						cleanedCfg[ck] = cv
+					}
+					cleaned[k] = cleanedCfg
+					continue
+				}
+			}
+			cleaned[k] = v
+		}
+		out[i] = cleaned
+	}
+	return out
+}
+
+// sanitizeStructuredSettingValue 对结构化 JSON 系统配置裁剪历史废弃子键与未知脏键，
+// 防止老库透传或前端对象展开写回将死字段永久留在 systemconfig。
+func sanitizeStructuredSettingValue(key string, val any) any {
+	if val == nil {
+		return nil
+	}
+	switch normalizeSettingKey(key) {
+	case "SCRAPINGSWITCHS":
+		return sanitizeScrapingSwitchesValue(val)
+	case "U115STRMCONFIG":
+		if m, ok := val.(map[string]any); ok {
+			return sanitizeU115StrmConfigMap(m)
+		}
+		return val
+	case "DIRECTORIES":
+		return sanitizeDirectoriesSettingValue(val)
+	case "MEDIASERVERS":
+		return sanitizeMediaServersSettingValue(val)
+	case "DOWNLOADERS":
+		return sanitizeDownloadersSettingValue(val)
+	default:
+		return val
+	}
 }
 
 func normalizeSettingKey(key string) string {
@@ -489,6 +687,9 @@ func (s *Server) readSettingValueForPrincipal(ctx context.Context, p *Principal,
 			val = withIDs
 			_ = s.deps.DB.SetConfig(ctx, key, withIDs)
 		}
+	}
+	if val != nil {
+		val = sanitizeStructuredSettingValue(key, val)
 	}
 	// 默认对任意嵌套结构化配置执行递归脱敏；仅交互式超管前端显式请求 ?reveal=1/all 时返回原文（API 令牌永不解掩码）
 	if val != nil && (!p.Interactive || !reveal) {
@@ -691,6 +892,7 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 				}
 				delete(cfgMap, "public_url")
 			}
+			val = sanitizeU115StrmConfigMap(cfgMap)
 		}
 	} else if normKey == MPPublicURLConfigKey {
 		if val == nil {
@@ -700,6 +902,10 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 				val = clean
 			}
 		}
+	} else if strings.EqualFold(key, "WordsSyncSources") {
+		val = mergePreservedWordsSyncSources(ctx, s.deps.DB, val)
+	} else {
+		val = sanitizeStructuredSettingValue(key, val)
 	}
 	if err := s.deps.DB.SetConfig(ctx, key, val); err != nil {
 		if s.deps.Logs != nil {
@@ -4038,7 +4244,6 @@ func mergeSetupDirectory(existing []map[string]any, in setupWizardDirectoryInput
 		"download_path":           dlPath,
 		"priority":                len(out),
 		"monitor_type":            "downloader",
-		"monitor_mode":            "fast",
 		"media_type":              "",
 		"media_category":          "",
 		"transfer_type":           transferType,
@@ -4048,7 +4253,6 @@ func mergeSetupDirectory(existing []map[string]any, in setupWizardDirectoryInput
 		"library_category_folder": true,
 		"renaming":                true,
 		"scraping":                true,
-		"notify":                  true,
 		"overwrite_mode":          "size",
 	}
 	out = append(out, entry)
@@ -4424,4 +4628,73 @@ func validateStaticGitHubProxyPrefix(ctx context.Context, raw string) error {
 		return fmt.Errorf("GITHUB_PROXY 安全策略拦截：禁止非规范数字 IP 主机名 %q", u.Hostname())
 	}
 	return nil
+}
+
+// mergePreservedWordsSyncSources 在写入 WordsSyncSources 前从 DB 合并保留已同步的远程 words 与 last_sync_at，
+// 防止仅提交元数据字段（url/enabled/interval_days/tables）的前端保存把远程已同步词库整组清空造成最长 6h 词表真空。
+func mergePreservedWordsSyncSources(ctx context.Context, database *db.DB, incoming any) any {
+	if database == nil || incoming == nil {
+		return incoming
+	}
+	rawOld, ok, err := database.GetConfig(ctx, "WordsSyncSources")
+	if err != nil || !ok || rawOld == nil {
+		return incoming
+	}
+	oldBytes, err := json.Marshal(rawOld)
+	if err != nil {
+		return incoming
+	}
+	var oldSources []metainfo.WordsSyncSource
+	if json.Unmarshal(oldBytes, &oldSources) != nil || len(oldSources) == 0 {
+		return incoming
+	}
+	newBytes, err := json.Marshal(incoming)
+	if err != nil {
+		return incoming
+	}
+	var newRawItems []map[string]any
+	if json.Unmarshal(newBytes, &newRawItems) != nil {
+		return incoming
+	}
+	byID := make(map[string]metainfo.WordsSyncSource, len(oldSources))
+	byURL := make(map[string]metainfo.WordsSyncSource, len(oldSources))
+	for _, src := range oldSources {
+		if id := strings.TrimSpace(src.ID); id != "" {
+			byID[id] = src
+		}
+		if u := strings.ToLower(strings.TrimSpace(src.URL)); u != "" {
+			byURL[u] = src
+		}
+	}
+	for _, item := range newRawItems {
+		if item == nil {
+			continue
+		}
+		var prev metainfo.WordsSyncSource
+		var found bool
+		if id, ok := item["id"].(string); ok && strings.TrimSpace(id) != "" {
+			prev, found = byID[strings.TrimSpace(id)]
+		}
+		if !found {
+			if u, ok := item["url"].(string); ok && strings.TrimSpace(u) != "" {
+				prev, found = byURL[strings.ToLower(strings.TrimSpace(u))]
+			}
+		}
+		if !found {
+			continue
+		}
+		if _, hasWords := item["words"]; !hasWords && len(prev.Words) > 0 {
+			item["words"] = prev.Words
+		}
+		if _, hasLastSync := item["last_sync_at"]; !hasLastSync && strings.TrimSpace(prev.LastSyncAt) != "" {
+			item["last_sync_at"] = prev.LastSyncAt
+		}
+		if _, hasID := item["id"]; !hasID && strings.TrimSpace(prev.ID) != "" {
+			item["id"] = prev.ID
+		}
+		if _, hasName := item["name"]; !hasName && strings.TrimSpace(prev.Name) != "" {
+			item["name"] = prev.Name
+		}
+	}
+	return newRawItems
 }

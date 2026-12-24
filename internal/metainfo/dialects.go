@@ -4473,6 +4473,12 @@ func parseSubtitleAlias(alias string, mainEv *dialectEvidence, headerSeasons *[2
 				sNum, errS := strconv.Atoi(m[1])
 				b, errB := strconv.Atoi(m[2])
 				if errS == nil && errB == nil && sNum >= 0 && sNum <= 100 && b >= 0 && b <= 9999 {
+					// 若主标题已明确季号且副标题季号冲突（如主标题 S01 季包 + 副标题 S02E05），禁止跨季灌入集号；
+					// 若主标题带有显式外部 ID 重映射锚点（如将 S03 映射至 TMDB 单季 S01 并偏移集数），则放行提取原始集号参与偏移计算。
+					hasExplicitRemapAnchor := mainEv != nil && (mainEv.ExplicitAnchor.TMDBID != nil || mainEv.ExplicitAnchor.BangumiID != nil || mainEv.ExplicitAnchor.DoubanID != "")
+					if mainEv != nil && mainEv.BeginSeason != nil && *mainEv.BeginSeason != sNum && !hasExplicitRemapAnchor {
+						return
+					}
 					if m[3] != "" {
 						e, errE := strconv.Atoi(m[3])
 						if errE != nil || e < b || e > 9999 {

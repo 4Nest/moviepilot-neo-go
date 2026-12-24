@@ -953,6 +953,7 @@ func parseWithCompiled(
 
 	// 解析副标题并遵循主标题优先原则融合（HTML 富文本副标题跳过季集/片名/变体提取，防止历史说明污染）
 	if preparedSub != "" && !negRes.IsHTMLSubtitle {
+		mergeAnchor(&ev.ExplicitAnchor, overlayRes.Anchor)
 		subEv := parseSubtitleEvidence(negRes.CleanSubtitle, negRes.TagSubtitle, &ev)
 		if seasonStrippedByWords {
 			// 自定义识别词已主动剥离原主标题季号（归入独立作品第 1 季），禁止被副标题残留的旧季号（如「第二季」）覆写回原季

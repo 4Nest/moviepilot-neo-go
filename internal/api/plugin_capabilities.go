@@ -2550,15 +2550,24 @@ func (a *pluginMetadataOptionsAdapter) GetMetadataOptions(ctx context.Context) (
 		TargetStorages: []string{"local", "u115", "u139"},
 	}
 	if a.db != nil {
-		if raw, ok, err := a.db.GetConfig(ctx, "UserFilterRuleGroups"); err == nil && ok {
-			if list, ok := raw.([]any); ok {
-				seen := make(map[string]bool)
-				for _, it := range list {
-					m, _ := it.(map[string]any)
-					name := strings.TrimSpace(fmt.Sprint(m["name"]))
-					if name != "" && name != "<nil>" && !seen[name] {
-						seen[name] = true
-						out.FilterGroups = append(out.FilterGroups, name)
+		seen := make(map[string]bool)
+		for _, p := range LoadStructuredFilterProfiles(ctx, a.db) {
+			name := strings.TrimSpace(p.Name)
+			if name != "" && !seen[name] {
+				seen[name] = true
+				out.FilterGroups = append(out.FilterGroups, name)
+			}
+		}
+		if len(out.FilterGroups) == 0 {
+			if raw, ok, err := a.db.GetConfig(ctx, "UserFilterRuleGroups"); err == nil && ok {
+				if list, ok := raw.([]any); ok {
+					for _, it := range list {
+						m, _ := it.(map[string]any)
+						name := strings.TrimSpace(fmt.Sprint(m["name"]))
+						if name != "" && name != "<nil>" && !seen[name] {
+							seen[name] = true
+							out.FilterGroups = append(out.FilterGroups, name)
+						}
 					}
 				}
 			}

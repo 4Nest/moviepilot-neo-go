@@ -41,7 +41,7 @@ API_TOKEN=legacy_api_token_abcdef123456
 TMDB_API_KEY=tmdb_secret_key_9876543210
 PROXY_HOST=http://user:my_secret_pass@127.0.0.1:7890
 MOVIE_RENAME_FORMAT="{{title}} ({{year}})"
-GLOBAL_IMAGE_CACHE=true
+ADVANCED_MODE=true
 # 以下是需要被彻底清理的废弃项
 RUST_ACCEL=true
 PLUGIN_MARKET=https://example.com/plugins
@@ -49,6 +49,10 @@ CLOAKBROWSER_MIRROR=https://example.com/cb
 EXTERNAL_MUVYO_URL=http://127.0.0.1:7811
 AUTO_UPDATE_RESOURCE=true
 PLEX_PROXY_ENABLE=true
+FANART_ENABLE=true
+USAGE_STATISTIC_SHARE=true
+WORKFLOW_STATISTIC_SHARE=true
+GLOBAL_IMAGE_CACHE=true
 `
 	if err := os.WriteFile(envPath, []byte(origContent), 0o644); err != nil {
 		t.Fatal(err)
@@ -74,19 +78,21 @@ PLEX_PROXY_ENABLE=true
 	}
 
 	// 2. 废弃项必须被识别并忽略，绝不写入 systemconfig
-	if len(report.IgnoredDeprecated) != 6 {
-		t.Fatalf("应检出 6 项废弃配置，实际=%v", report.IgnoredDeprecated)
+	if len(report.IgnoredDeprecated) != 10 {
+		t.Fatalf("应检出 10 项废弃配置，实际=%v", report.IgnoredDeprecated)
 	}
-	if _, exists := store.data["Env:RUST_ACCEL"]; exists {
-		t.Fatalf("废弃项 RUST_ACCEL 不应写入 systemconfig")
+	for _, depKey := range []string{"Env:RUST_ACCEL", "Env:FANART_ENABLE", "Env:USAGE_STATISTIC_SHARE", "Env:WORKFLOW_STATISTIC_SHARE", "Env:GLOBAL_IMAGE_CACHE"} {
+		if _, exists := store.data[depKey]; exists {
+			t.Fatalf("废弃项 %s 不应写入 systemconfig", depKey)
+		}
 	}
 	if _, exists := store.data["Env:SECRET_KEY"]; exists {
 		t.Fatalf("引导安全键 SECRET_KEY 不应吸收为业务键")
 	}
 
 	// 3. 业务键成功吸收并支持脱敏投影
-	if store.data["Env:GLOBAL_IMAGE_CACHE"] != true {
-		t.Fatalf("GLOBAL_IMAGE_CACHE 吸收值异常: %v", store.data["Env:GLOBAL_IMAGE_CACHE"])
+	if store.data["Env:ADVANCED_MODE"] != true {
+		t.Fatalf("ADVANCED_MODE 吸收值异常: %v", store.data["Env:ADVANCED_MODE"])
 	}
 	proj, err := mgr.EnvProjection(ctx, true)
 	if err != nil {

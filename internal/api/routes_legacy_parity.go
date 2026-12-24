@@ -168,13 +168,19 @@ func (s *Server) buildTMDBDirectClient(ctx context.Context) (*metadata.TMDBClien
 	if apiKey == "" {
 		return nil, "", "", ""
 	}
+	tmdbLocale := "zh-CN"
+	if s.deps.Config != nil {
+		if loc := strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_LOCALE", "zh-CN")); loc != "" {
+			tmdbLocale = loc
+		}
+	}
 	httpCli := s.newConfiguredHTTPClient(ctx, 15*time.Second, true)
 	cli := metadata.NewTMDBClient(metadata.TMDBConfig{
 		APIKeyOrToken:   apiKey,
 		BaseURL:         baseURL,
 		ImageBaseURL:    imgBaseURL,
 		BackdropBaseURL: bgBaseURL,
-		Language:        "zh-CN",
+		Language:        tmdbLocale,
 		HTTPClient:      httpCli,
 	})
 	return cli, apiKey, baseURL, imgBaseURL
