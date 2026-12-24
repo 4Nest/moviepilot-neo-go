@@ -336,7 +336,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		defer metaReloadMu.Unlock()
 		applyMetadataHTTPAndDomainConfig(c, cfgMgr, database, tmdbCli, tvdbCli, doubanCli, bangumiCli, anilistCli)
 		if metaAgg != nil {
-			metaAgg.ClearDiscoverCache()
+			metaAgg.ClearRecognizeCache()
 		}
 	}
 	reloadMetadataLocked(ctx)
@@ -5000,6 +5000,7 @@ func syncRemoteWordsSources(ctx context.Context, database *db.DB, report schedul
 		return 0, 0
 	}
 	cli := &http.Client{Timeout: 15 * time.Second}
+	now := time.Now().UTC()
 	updatedSources := 0
 	totalWords := 0
 	for i := range sources {
@@ -5007,6 +5008,15 @@ func syncRemoteWordsSources(ctx context.Context, database *db.DB, report schedul
 		u := strings.TrimSpace(src.URL)
 		if !src.Enabled || u == "" {
 			continue
+		}
+		// 遵守各同步源配置的 interval_days（已有缓存词且未到期时跳过重复远程拉取）
+		if src.IntervalDays > 0 && len(src.Words) > 0 && strings.TrimSpace(src.LastSyncAt) != "" {
+			if lastSync, perr := time.Parse(time.RFC3339, strings.TrimSpace(src.LastSyncAt)); perr == nil {
+				if now.Sub(lastSync) < time.Duration(src.IntervalDays)*24*time.Hour {
+					totalWords += len(src.Words)
+					continue
+				}
+			}
 		}
 		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if rerr != nil {
@@ -5030,6 +5040,7 @@ func syncRemoteWordsSources(ctx context.Context, database *db.DB, report schedul
 			words = append(words, ln)
 		}
 		src.Words = words
+		src.LastSyncAt = now.Format(time.RFC3339)
 		updatedSources++
 		totalWords += len(words)
 		if report != nil {

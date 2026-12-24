@@ -4217,14 +4217,20 @@ func (a *mcpTransferAdapter) Preview(ctx context.Context, args map[string]any) (
 	if parsed == nil || (media == nil && mediaID == "") {
 		if a.deps.MediaChain != nil {
 			qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			p, m, _ := a.deps.MediaChain.Recognize(qCtx, baseInput, subtitle, dirChain, isFile)
-			cancel()
-			if parsed == nil {
+			if parsed != nil {
+				// 已有临时词表解析结果时直接复用 RecognizeMedia 刮削，确保 custom_words 生效到元数据匹配与重命名路径
+				m, _ := a.deps.MediaChain.RecognizeMedia(qCtx, parsed)
+				if media == nil {
+					media = m
+				}
+			} else {
+				p, m, _ := a.deps.MediaChain.Recognize(qCtx, baseInput, subtitle, dirChain, isFile)
 				parsed = p
+				if media == nil {
+					media = m
+				}
 			}
-			if media == nil {
-				media = m
-			}
+			cancel()
 		} else if parsed == nil && a.deps.Recognizer != nil {
 			parsed, _ = a.deps.Recognizer.Parse(ctx, baseInput, subtitle, dirChain, isFile)
 		}
@@ -4698,6 +4704,34 @@ func LoadNeoLexOptions(ctx context.Context, database *db.DB) metainfo.ParseOptio
 			var srcs []metainfo.WordsSyncSource
 			if json.Unmarshal(b, &srcs) == nil {
 				opts.WordsSyncSources = srcs
+				appendUniqueStrings := func(dst *[]string, items []string) {
+					seen := make(map[string]struct{}, len(*dst)+len(items))
+					for _, s := range *dst {
+						seen[s] = struct{}{}
+					}
+					for _, rawLine := range items {
+						s := strings.TrimSpace(rawLine)
+						if s == "" || strings.HasPrefix(s, "#") {
+							continue
+						}
+						if _, exists := seen[s]; exists {
+							continue
+						}
+						seen[s] = struct{}{}
+						*dst = append(*dst, s)
+					}
+				}
+				for _, src := range srcs {
+					if !src.Enabled || len(src.Words) == 0 {
+						continue
+					}
+					if src.IncludesReleaseGroups() {
+						appendUniqueStrings(&opts.CustomReleaseGroups, src.Words)
+					}
+					if src.IncludesCustomization() {
+						appendUniqueStrings(&opts.CustomizationMarkers, src.Words)
+					}
+				}
 			}
 		}
 	}

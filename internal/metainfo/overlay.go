@@ -37,12 +37,14 @@ type EpisodeFormatRule struct {
 
 // WordsSyncSource 描述远程词表同步源（WordsSyncSources）。
 type WordsSyncSource struct {
-	ID      string   `json:"id,omitempty"`
-	Name    string   `json:"name,omitempty"`
-	URL     string   `json:"url,omitempty"`
-	Enabled bool     `json:"enabled"`
-	Tables  []string `json:"tables,omitempty"`
-	Words   []string `json:"words,omitempty"`
+	ID           string   `json:"id,omitempty"`
+	Name         string   `json:"name,omitempty"`
+	URL          string   `json:"url,omitempty"`
+	Enabled      bool     `json:"enabled"`
+	IntervalDays int      `json:"interval_days,omitempty"`
+	LastSyncAt   string   `json:"last_sync_at,omitempty"`
+	Tables       []string `json:"tables,omitempty"`
+	Words        []string `json:"words,omitempty"`
 }
 
 // IncludesIdentifiers 判断远程词表同步源是否面向自定义识别词（未显式限定 Tables 时兼容默认包含 identifiers）。
@@ -52,6 +54,28 @@ func (s WordsSyncSource) IncludesIdentifiers() bool {
 	}
 	for _, t := range s.Tables {
 		if strings.EqualFold(strings.TrimSpace(t), "identifiers") {
+			return true
+		}
+	}
+	return false
+}
+
+// IncludesReleaseGroups 判断远程词表同步源是否勾选了自定义制作组（releaseGroups）。
+func (s WordsSyncSource) IncludesReleaseGroups() bool {
+	for _, t := range s.Tables {
+		norm := strings.ToLower(strings.TrimSpace(t))
+		if norm == "releasegroups" || norm == "release_groups" || norm == "customreleasegroups" {
+			return true
+		}
+	}
+	return false
+}
+
+// IncludesCustomization 判断远程词表同步源是否勾选了自定义占位符（customization）。
+func (s WordsSyncSource) IncludesCustomization() bool {
+	for _, t := range s.Tables {
+		norm := strings.ToLower(strings.TrimSpace(t))
+		if norm == "customization" || norm == "customizationmarkers" || norm == "customization_markers" {
 			return true
 		}
 	}
@@ -565,18 +589,103 @@ func hasOverlayReDoSRisk(pattern string) bool {
 }
 
 var (
-	reQuickNestedQuant = regexp.MustCompile(`\([^()]*(?:[+*]|\{\d*,\d*\})[^()]*\)\s*(?:[+*]|\{\d*,\d*\})`)
-	reQuickWildcard    = regexp.MustCompile(`(?:\.|\\[wWsSdD]|\[[^\]]+\])(?:[+*]|\{\d*,\d*\})`)
+	reQuickNestedQuant    = regexp.MustCompile(`\([^()]*(?:[+*]|\{\d*,\d*\})[^()]*\)\s*(?:[+*]|\{\d*,\d*\})`)
+	reQuickWildcard       = regexp.MustCompile(`(?:\.|\\[wWsSdD]|\[[^\]]+\])(?:[+*]|\{\d*,\d*\})`)
+	reAdjacentRepeatChain = regexp.MustCompile(`(?:(?:\\.|\[[^\]]+\]|[^\\()|[\]*+?{}])(?:[+*]|\{\d+,\d*\})){3,}`)
 )
 
 func quickPCREBacktrackRisk(pattern string) bool {
-	if reQuickNestedQuant.MatchString(pattern) {
+	if reQuickNestedQuant.MatchString(pattern) || hasNestedQuantifierBalanced(pattern) {
 		return true
 	}
 	if len(reQuickWildcard.FindAllStringIndex(pattern, maxOverlayWildcards)) >= maxOverlayWildcards {
 		return true
 	}
+	if hasAdjacentRepeatChainText(pattern) {
+		return true
+	}
 	return false
+}
+
+// hasNestedQuantifierBalanced 通过括号栈追踪任意嵌套深度（含内嵌括号如 ((a)+)+ / (?:(a)+)+），
+// 弥补非递归正则 [^()]* 无法穿透内层括号的盲区。
+func hasNestedQuantifierBalanced(pattern string) bool {
+	type frame struct {
+		hasQuant bool
+	}
+	var stack []frame
+	inClass := false
+	n := len(pattern)
+	isQuantAfter := func(pos int) bool {
+		for pos < n && (pattern[pos] == ' ' || pattern[pos] == '\t') {
+			pos++
+		}
+		if pos >= n {
+			return false
+		}
+		if pattern[pos] == '+' || pattern[pos] == '*' {
+			return true
+		}
+		if pattern[pos] == '{' {
+			end := strings.IndexByte(pattern[pos:], '}')
+			if end > 1 {
+				body := pattern[pos+1 : pos+end]
+				if strings.Contains(body, ",") {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for i := 0; i < n; i++ {
+		c := pattern[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if inClass {
+			if c == ']' {
+				inClass = false
+			}
+			continue
+		}
+		switch c {
+		case '[':
+			inClass = true
+		case '(':
+			stack = append(stack, frame{})
+		case ')':
+			if len(stack) == 0 {
+				continue
+			}
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			quantified := isQuantAfter(i + 1)
+			if top.hasQuant && quantified {
+				return true
+			}
+			if (top.hasQuant || quantified) && len(stack) > 0 {
+				stack[len(stack)-1].hasQuant = true
+			}
+		case '+', '*':
+			if len(stack) > 0 {
+				stack[len(stack)-1].hasQuant = true
+			}
+		case '{':
+			end := strings.IndexByte(pattern[i:], '}')
+			if end > 1 && strings.Contains(pattern[i+1:i+end], ",") {
+				if len(stack) > 0 {
+					stack[len(stack)-1].hasQuant = true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// hasAdjacentRepeatChainText 检测 PCRE 模式下连续 >=3 个可变重复单元（如 a+a+a+ 或 (?=.)a+a+a+）构成的多项式/指数回溯链。
+func hasAdjacentRepeatChainText(pattern string) bool {
+	return reAdjacentRepeatChain.MatchString(pattern)
 }
 
 func walkRegexSyntaxForReDoS(re *syntax.Regexp, insideRepeat bool) bool {
@@ -586,6 +695,8 @@ func walkRegexSyntaxForReDoS(re *syntax.Regexp, insideRepeat bool) bool {
 	switch re.Op {
 	case syntax.OpConcat:
 		wildcards := 0
+		var prevAtom *syntax.Regexp
+		sameRepeatRun := 0
 		for _, sub := range re.Sub {
 			if isUnboundedWildcard(sub) {
 				wildcards++
@@ -594,6 +705,21 @@ func walkRegexSyntaxForReDoS(re *syntax.Regexp, insideRepeat bool) bool {
 				}
 			} else {
 				wildcards = 0
+			}
+			if isVariableRepeatOp(sub) && len(sub.Sub) == 1 {
+				atom := sub.Sub[0]
+				if prevAtom != nil && atomsMayOverlap(prevAtom, atom) {
+					sameRepeatRun++
+					if sameRepeatRun >= 3 {
+						return true
+					}
+				} else {
+					prevAtom = atom
+					sameRepeatRun = 1
+				}
+			} else {
+				prevAtom = nil
+				sameRepeatRun = 0
 			}
 			if walkRegexSyntaxForReDoS(sub, insideRepeat) {
 				return true
@@ -666,6 +792,61 @@ func isUnboundedWildcard(re *syntax.Regexp) bool {
 	}
 	sub := re.Sub[0]
 	return sub.Op == syntax.OpAnyChar || sub.Op == syntax.OpAnyCharNotNL || sub.Op == syntax.OpCharClass
+}
+
+func isVariableRepeatOp(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	switch re.Op {
+	case syntax.OpStar, syntax.OpPlus:
+		return true
+	case syntax.OpRepeat:
+		return re.Max < 0 || re.Max > re.Min+1
+	default:
+		return false
+	}
+}
+
+func atomsMayOverlap(a, b *syntax.Regexp) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Op == syntax.OpAnyChar || a.Op == syntax.OpAnyCharNotNL || b.Op == syntax.OpAnyChar || b.Op == syntax.OpAnyCharNotNL {
+		return true
+	}
+	if a.Op == syntax.OpLiteral && b.Op == syntax.OpLiteral && len(a.Rune) > 0 && len(b.Rune) > 0 {
+		return a.Rune[len(a.Rune)-1] == b.Rune[0]
+	}
+	if a.Op == syntax.OpCharClass && b.Op == syntax.OpCharClass {
+		for i := 0; i+1 < len(a.Rune); i += 2 {
+			for j := 0; j+1 < len(b.Rune); j += 2 {
+				if a.Rune[i] <= b.Rune[j+1] && b.Rune[j] <= a.Rune[i+1] {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if a.Op == syntax.OpLiteral && b.Op == syntax.OpCharClass && len(a.Rune) > 0 {
+		r := a.Rune[len(a.Rune)-1]
+		for j := 0; j+1 < len(b.Rune); j += 2 {
+			if r >= b.Rune[j] && r <= b.Rune[j+1] {
+				return true
+			}
+		}
+		return false
+	}
+	if b.Op == syntax.OpLiteral && a.Op == syntax.OpCharClass && len(b.Rune) > 0 {
+		r := b.Rune[0]
+		for i := 0; i+1 < len(a.Rune); i += 2 {
+			if r >= a.Rune[i] && r <= a.Rune[i+1] {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }
 
 func alternateMayOverlap(subs []*syntax.Regexp) bool {

@@ -902,8 +902,13 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 				val = clean
 			}
 		}
+<<<<<<< Updated upstream
 	} else {
 		val = sanitizeStructuredSettingValue(key, val)
+=======
+	} else if strings.EqualFold(key, "WordsSyncSources") {
+		val = mergePreservedWordsSyncSources(ctx, s.deps.DB, val)
+>>>>>>> Stashed changes
 	}
 	if err := s.deps.DB.SetConfig(ctx, key, val); err != nil {
 		if s.deps.Logs != nil {
@@ -4626,4 +4631,73 @@ func validateStaticGitHubProxyPrefix(ctx context.Context, raw string) error {
 		return fmt.Errorf("GITHUB_PROXY 安全策略拦截：禁止非规范数字 IP 主机名 %q", u.Hostname())
 	}
 	return nil
+}
+
+// mergePreservedWordsSyncSources 在写入 WordsSyncSources 前从 DB 合并保留已同步的远程 words 与 last_sync_at，
+// 防止仅提交元数据字段（url/enabled/interval_days/tables）的前端保存把远程已同步词库整组清空造成最长 6h 词表真空。
+func mergePreservedWordsSyncSources(ctx context.Context, database *db.DB, incoming any) any {
+	if database == nil || incoming == nil {
+		return incoming
+	}
+	rawOld, ok, err := database.GetConfig(ctx, "WordsSyncSources")
+	if err != nil || !ok || rawOld == nil {
+		return incoming
+	}
+	oldBytes, err := json.Marshal(rawOld)
+	if err != nil {
+		return incoming
+	}
+	var oldSources []metainfo.WordsSyncSource
+	if json.Unmarshal(oldBytes, &oldSources) != nil || len(oldSources) == 0 {
+		return incoming
+	}
+	newBytes, err := json.Marshal(incoming)
+	if err != nil {
+		return incoming
+	}
+	var newRawItems []map[string]any
+	if json.Unmarshal(newBytes, &newRawItems) != nil {
+		return incoming
+	}
+	byID := make(map[string]metainfo.WordsSyncSource, len(oldSources))
+	byURL := make(map[string]metainfo.WordsSyncSource, len(oldSources))
+	for _, src := range oldSources {
+		if id := strings.TrimSpace(src.ID); id != "" {
+			byID[id] = src
+		}
+		if u := strings.ToLower(strings.TrimSpace(src.URL)); u != "" {
+			byURL[u] = src
+		}
+	}
+	for _, item := range newRawItems {
+		if item == nil {
+			continue
+		}
+		var prev metainfo.WordsSyncSource
+		var found bool
+		if id, ok := item["id"].(string); ok && strings.TrimSpace(id) != "" {
+			prev, found = byID[strings.TrimSpace(id)]
+		}
+		if !found {
+			if u, ok := item["url"].(string); ok && strings.TrimSpace(u) != "" {
+				prev, found = byURL[strings.ToLower(strings.TrimSpace(u))]
+			}
+		}
+		if !found {
+			continue
+		}
+		if _, hasWords := item["words"]; !hasWords && len(prev.Words) > 0 {
+			item["words"] = prev.Words
+		}
+		if _, hasLastSync := item["last_sync_at"]; !hasLastSync && strings.TrimSpace(prev.LastSyncAt) != "" {
+			item["last_sync_at"] = prev.LastSyncAt
+		}
+		if _, hasID := item["id"]; !hasID && strings.TrimSpace(prev.ID) != "" {
+			item["id"] = prev.ID
+		}
+		if _, hasName := item["name"]; !hasName && strings.TrimSpace(prev.Name) != "" {
+			item["name"] = prev.Name
+		}
+	}
+	return newRawItems
 }

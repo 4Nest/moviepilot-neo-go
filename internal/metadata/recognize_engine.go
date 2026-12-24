@@ -174,7 +174,10 @@ func (a *Aggregator) ClearRecognizeCache() {
 		return
 	}
 	if a.recogCache != nil {
+		a.cacheGen.Add(1)
 		a.recogCache.clear()
+	} else {
+		a.cacheGen.Add(1)
 	}
 	if a.detailCache != nil {
 		a.detailCache.clear()
@@ -341,6 +344,7 @@ func buildRecognizeCacheKey(q ScrapeQuery) string {
 		normRecognizeTitle(q.OriginalTitle),
 		year,
 		strings.ToLower(strings.TrimSpace(string(q.MediaType))),
+		strconv.FormatBool(q.TypeFromLexicalHint),
 		strconv.Itoa(season),
 		strings.ToLower(strings.TrimSpace(q.Language)),
 	}
@@ -1745,7 +1749,17 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 			go func(k string, slot *candSlot, tmdbID int) {
 				defer wg.Done()
 				res, err := a.tmdb.getDetailWithOptions(ctx, domain.MediaTypeTV, tmdbID, 0, "", true, false, q.ForceRefresh)
-				if err != nil || res == nil {
+				if err != nil {
+					if !strings.Contains(strings.ToLower(err.Error()), "404") {
+						enrichMu.Lock()
+						if lastErr == nil {
+							lastErr = err
+						}
+						enrichMu.Unlock()
+					}
+					return
+				}
+				if res == nil {
 					return
 				}
 				meta := &tvStructMeta{
@@ -1826,7 +1840,17 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 			go func(k string, slot *candSlot) {
 				defer wg.Done()
 				res, err := a.tmdb.getDetailWithOptions(ctx, slot.item.Type, slot.item.TMDBID, 0, "", true, false, q.ForceRefresh)
-				if err != nil || res == nil {
+				if err != nil {
+					if !strings.Contains(strings.ToLower(err.Error()), "404") {
+						enrichMu.Lock()
+						if lastErr == nil {
+							lastErr = err
+						}
+						enrichMu.Unlock()
+					}
+					return
+				}
+				if res == nil {
 					return
 				}
 				var extraNames []string

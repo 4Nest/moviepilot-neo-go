@@ -49,6 +49,13 @@ var (
 	reDescStarNote = regexp.MustCompile(`\*[^*]+\*`)
 
 	// 中文与英文否定窗口：匹配「非/无/無/不含/不包含/不包括/没有/沒有/未带/未含/未收录/未附/缺/禁/禁止/无需/no/not/non + 目标特征词」
+	// 双重否定短语（如 "并非无DV" / "不是没有中字" / "非无字幕"），实为正向声明，扫描否定前须先掩码防正则拆出内层 "无/没有" 误杀正向特征
+	reDoubleNegationClause = regexp.MustCompile(
+		`(?i)(?:并非|並非|不是|非)\s*(?:不包含|不包括|不含|没有|沒有|未带|未帶|未含|未收录|未收錄|未附|无|無|缺)` +
+			`[\s:：/._\-]{0,3}` +
+			`(?:DIY|原盘DIY|原盤DIY|国语|國語|国配|國配|粤语|粵語|粤配|粵配|特效字幕|特效|中字|中文|中文字幕|简繁字幕|简繁|字幕|字|` +
+			`杜比视界|杜比視界|杜比全景声|杜比全景聲|杜比|Dolby[\s.\-]*Vision|Dolby[\s.\-]*Atmos|DoVi|DV|HDR10\+|HDR10|HDR[\s._\-]*Vivid|菁彩HDR|HDR|HLG|Atmos|REMUX|TrueHD|FLAC|DTS[\s.\-]*HD(?:\s*MA)?)`,
+	)
 	reNegationClause = regexp.MustCompile(
 		`(?i)(?:并非|並非|不是|不包含|不包括|不含|没有|沒有|未带|未帶|未含|未收录|未收錄|未附|未内封|未內封|未内嵌|未內嵌|未配|无需|無需|禁止|禁|无|無|非|缺|\bno\b|\bnot\b|\bnon[- ]?)` +
 			`[\s:：/._\-]{0,3}` +
@@ -286,10 +293,21 @@ func AnalyzeNegationAndDescription(title, subtitle string) NegationResult {
 	return res
 }
 
+func maskDoubleNegation(text string) string {
+	if text == "" {
+		return text
+	}
+	if !strings.Contains(text, "非") && !strings.Contains(text, "不是") {
+		return text
+	}
+	return reDoubleNegationClause.ReplaceAllString(text, " ")
+}
+
 func scanNegationInto(text string, neg *domain.NegatedFeatures) bool {
 	if text == "" {
 		return false
 	}
+	text = maskDoubleNegation(text)
 	clauseMatched := false
 	if matches := reNegationClause.FindAllStringSubmatchIndex(text, -1); len(matches) > 0 {
 		clauseMatched = true
