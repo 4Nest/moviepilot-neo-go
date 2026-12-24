@@ -208,7 +208,7 @@ export default function MediaBrowsePage() {
       if (typeof lastPage.total === 'number' && lastPage.total >= 0) {
         const loadedCount = allPages.reduce((sum, p) => sum + (Array.isArray(p?.items) ? p.items.length : 0), 0)
         if (loadedCount >= lastPage.total) return undefined
-      } else if (items.length < 20) {
+      } else if (items.length < 10) {
         return undefined
       }
       if (allPages.length >= 2) {

@@ -323,14 +323,12 @@ export function parseTotalCountHeader(headers?: Pick<Headers, 'get'> | null): nu
 export function getDiscoverExpectedPageSize(
   source: DiscoverSourceKey,
   bangumiMode: 'index' | 'calendar',
-  excludeShortDrama: boolean,
 ): number {
-  if (source === 'bangumi' && bangumiMode === 'calendar') return 0
-  if (source === 'bilibili' || source === 'tencentvideo' || source === 'mangguo') {
-    // 开启短剧过滤时单页实际返回可能少于默认 30，避免误把中间页判为末页
-    return excludeShortDrama ? 0 : 30
+  if (source === 'bangumi') {
+    return bangumiMode === 'calendar' ? 0 : 20
   }
-  return 20
+  // 非 Bangumi 源不透传 X-Total-Count，且可能因短剧过滤或服务端去重返回 10~19 条中间页，保留原安全兜底阈值 10
+  return 10
 }
 
 export function resolveDiscoverNextPageParam(
@@ -1647,7 +1645,7 @@ export default function DiscoverPage() {
         params.exclude_short_drama = excludeShortDrama
       }
 
-      const pageSize = getDiscoverExpectedPageSize(source, bangumiMode, excludeShortDrama)
+      const pageSize = getDiscoverExpectedPageSize(source, bangumiMode)
       let rawPayload: ExtendedMediaItem[] | { data?: ExtendedMediaItem[] }
       let totalCount: number | undefined
 

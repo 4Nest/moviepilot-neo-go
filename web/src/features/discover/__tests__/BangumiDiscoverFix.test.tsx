@@ -38,6 +38,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { HEADER_TAB_SLOT_ID } from '@/design-system'
 import { api } from '@/lib/api/client'
 import DiscoverPage, {
+  getDiscoverExpectedPageSize,
   parseTotalCountHeader,
   resolveCalendarItemWeekday,
   resolveDiscoverNextPageParam,
@@ -144,9 +145,26 @@ describe('Bangumi 每日放送星期筛选与分页末页判定 (Issue #310)', (
     expect(resolveDiscoverNextPageParam(p1, [p1], 'bangumi', false)).toBe(2)
     expect(resolveDiscoverNextPageParam(p2, [p1, p2], 'bangumi', false)).toBeUndefined()
 
-    // 4. 无 total 响应头时，10~19 条末页按 pageSize=20 准确停止（不再因旧硬编码 < 10 发空请求）
-    const partialNoTotal: DiscoverPageBatch = { items: buildBangumiItems(1, 15), pageSize: 20 }
+    // 4. Bangumi 索引无 total 响应头时，10~19 条末页按 pageSize=20 准确停止（不再因旧硬编码 < 10 发空请求）
+    const partialNoTotal: DiscoverPageBatch = {
+      items: buildBangumiItems(1, 15),
+      pageSize: getDiscoverExpectedPageSize('bangumi', 'index'),
+    }
     expect(resolveDiscoverNextPageParam(partialNoTotal, [partialNoTotal], 'bangumi', false)).toBeUndefined()
+
+    // 5. 非 Bangumi 源（TMDB / 豆瓣等）无 X-Total-Count 且单页返回 15 条时保留原安全兜底阈值 < 10，仍允许翻下一页
+    const nonBangumiMidPage: DiscoverPageBatch = {
+      items: buildBangumiItems(1, 15),
+      pageSize: getDiscoverExpectedPageSize('douban', 'index'),
+    }
+    expect(resolveDiscoverNextPageParam(nonBangumiMidPage, [nonBangumiMidPage], 'douban', false)).toBe(2)
+    expect(resolveDiscoverNextPageParam(nonBangumiMidPage, [nonBangumiMidPage], 'tmdb', false)).toBe(2)
+
+    const nonBangumiShortLast: DiscoverPageBatch = {
+      items: buildBangumiItems(1, 9),
+      pageSize: getDiscoverExpectedPageSize('tmdb', 'index'),
+    }
+    expect(resolveDiscoverNextPageParam(nonBangumiShortLast, [nonBangumiShortLast], 'tmdb', false)).toBeUndefined()
   })
 
   it('每日放送仅返回 extra.weekday_id/weekday_cn 时点击周一～周日芯片立即准确过滤且无翻页请求', async () => {
