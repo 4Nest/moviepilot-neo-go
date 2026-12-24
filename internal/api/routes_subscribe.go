@@ -2001,14 +2001,28 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		_ = s.deps.SubscribeChain.ApplyLiveTVSeasonTotalRefresh(r.Context(), &merged)
 	}
 
-	if err := s.saveSubscribeWithoutDecision(r.Context(), &merged); err != nil {
+	exitedHold := existing.State == chain.SubscribeStateHold && merged.State != chain.SubscribeStateHold
+	var saveErr error
+	if exitedHold && s.deps.SubscribeRepo != nil {
+		if !mediaSwitched {
+			if full, gerr := s.deps.SubscribeRepo.GetSubscribe(r.Context(), merged.ID); gerr == nil && full != nil && full.DecisionSummary != nil {
+				ds := *full.DecisionSummary
+				ds.HoldMode = false
+				merged.DecisionSummary = &ds
+			}
+		}
+		saveErr = s.deps.SubscribeRepo.SaveSubscribe(r.Context(), &merged)
+	} else {
+		saveErr = s.saveSubscribeWithoutDecision(r.Context(), &merged)
+	}
+	if saveErr != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "更新订阅配置失败",
 				"sub_id", merged.ID,
 				"name", merged.Name,
 				"season", merged.Season,
 				"actor", actorFromContext(r.Context()),
-				"error", err.Error(),
+				"error", saveErr.Error(),
 			)
 		}
 		writeDetailError(w, http.StatusInternalServerError, "更新订阅失败")
@@ -2131,6 +2145,14 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	state = chain.NormalizeSubscribeState(state)
+	if s.deps.SubscribeChain != nil {
+		unlock, lerr := s.deps.SubscribeChain.AcquireSubscribeLock(ctx, id)
+		if lerr != nil {
+			writeDetailError(w, http.StatusInternalServerError, "获取订阅锁失败")
+			return
+		}
+		defer unlock()
+	}
 	var subName, prevState string
 	var subSeason int
 	if s.deps.SubscribeRepo != nil {

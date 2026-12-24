@@ -1836,37 +1836,22 @@ func (c *SubscribeChain) RebuildSubscribeProgress(ctx context.Context, sub *Subs
 		return
 	}
 
-	startEp := sub.StartEpisode
-	if startEp <= 0 {
-		startEp = 1
-	}
-	completedSet := make(map[int]struct{}, len(sub.CompletedEpisodes))
 	if !resetCompleted {
-		keptCompleted := make([]int, 0, len(sub.CompletedEpisodes))
-		for _, ep := range sub.CompletedEpisodes {
-			if ep >= 1 && ep <= sub.TotalEpisode {
-				if _, seen := completedSet[ep]; !seen {
-					completedSet[ep] = struct{}{}
-					keptCompleted = append(keptCompleted, ep)
+		sub.CompletedEpisodes = normalizePositiveEpisodes(sub.CompletedEpisodes, sub.TotalEpisode)
+		if len(sub.VersionProgress) > 0 {
+			for vid, vp := range sub.VersionProgress {
+				if len(vp.CompletedEpisodes) > 0 {
+					vp.CompletedEpisodes = normalizePositiveEpisodes(vp.CompletedEpisodes, sub.TotalEpisode)
+					sub.VersionProgress[vid] = vp
 				}
 			}
 		}
-		sort.Ints(keptCompleted)
-		sub.CompletedEpisodes = keptCompleted
 	}
-
-	missing := make([]int, 0, sub.TotalEpisode)
-	for ep := startEp; ep <= sub.TotalEpisode; ep++ {
-		if _, done := completedSet[ep]; !done {
-			missing = append(missing, ep)
-		}
-	}
-	sub.MissingEpisodes = map[string][]int{strconv.Itoa(season): missing}
-	sub.LackEpisode = len(missing)
 
 	if !sub.SkipLibraryCheck && c != nil && c.deps.LibraryChecker != nil {
 		_, _ = c.applyLibraryPresenceToSub(ctx, sub)
 	}
+	c.reconcileTVProgressLocked(sub)
 }
 
 // RecomputeSubscribeProgress 重新基于实时媒体库、元数据季集数、整理历史与订阅已有进度重算缺集与完成状态：
@@ -8004,6 +7989,11 @@ func applyUserSnapshotRebase(sub, latest *SubscribeRecord, initSnap subscribeUse
 	}
 	if latest.State == SubscribeStatePaused || latest.State == SubscribeStatePending {
 		sub.State = latest.State
+	} else if initSnap.State != "" && latest.State != "" && latest.State != initSnap.State {
+		sub.State = latest.State
+	}
+	if sub.State != SubscribeStateHold && sub.DecisionSummary != nil && sub.DecisionSummary.HoldMode {
+		sub.DecisionSummary.HoldMode = false
 	}
 	if latest.TMDBID != initSnap.TMDBID && sub.TMDBID == initSnap.TMDBID {
 		sub.TMDBID = latest.TMDBID
@@ -8087,6 +8077,10 @@ func (c *SubscribeChain) rebaseAndSaveStateOnlyLocked(
 	}
 	if latest, err := c.getSubscribeLite(ctx, sub.ID); err == nil && latest != nil {
 		applyUserSnapshotRebase(sub, latest, initSnap)
+		// 若外部并发将 H 态切出为非 H 态，同步走完整保存以清理 decision_summary.hold_mode
+		if initSnap.State == SubscribeStateHold && sub.State != SubscribeStateHold {
+			return c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
+		}
 	}
 	cleanEmptyMissingSeasonKeys(sub)
 	sub.LastUpdate = c.deps.NowFunc().Format("2006-01-02 15:04:05")
@@ -8275,33 +8269,50 @@ func (c *SubscribeChain) rebaseSearchOutcomeAndSaveLocked(
 			}
 		}
 	}
-	// 5. 同步本轮探测到的媒体库/已入库覆盖集数，避免出现「媒体库已覆盖 N」但进度未同步落库
-	if (delta.coveredMovie || len(delta.coveredEpisodes) > 0) && !(len(latest.CompletedEpisodes) == 0 && len(sub.CompletedEpisodes) > 0) {
-		targetSeason := latest.Season
-		if targetSeason < 0 || (targetSeason == 0 && !isExplicitSpecialSeason(latest)) {
-			targetSeason = 1
+	// 5. 同步本轮探测到的媒体库/已入库覆盖集数，避免出现「媒体库已覆盖 N」但进度未同步落库。
+	// 仅在作品身份与剧集季号（含显式 S00 与剧集分组）未发生并发变更时合入，且 SeasonEpisodes 键固定使用源快照 sub.Season，
+	// 防止跨季/换剧并发 PUT 后把旧季覆盖集写入新目标导致真实缺集被抹除。
+	sameMediaIdentity := latest.Type == sub.Type &&
+		latest.TMDBID == sub.TMDBID &&
+		latest.BangumiID == sub.BangumiID &&
+		strings.EqualFold(strings.TrimSpace(latest.DoubanID), strings.TrimSpace(sub.DoubanID))
+	sameTVSeason := latest.Season == sub.Season &&
+		isExplicitSpecialSeason(latest) == isExplicitSpecialSeason(sub) &&
+		normalizeSubscribeEpisodeGroup(latest.EpisodeGroup) == normalizeSubscribeEpisodeGroup(sub.EpisodeGroup)
+	applyCoveredMovie := delta.coveredMovie && sameMediaIdentity && latest.Type == domain.MediaTypeMovie
+	applyCoveredEpisodes := len(delta.coveredEpisodes) > 0 && sameMediaIdentity && latest.Type == domain.MediaTypeTV && sameTVSeason
+	if (applyCoveredMovie || applyCoveredEpisodes) && !(len(latest.CompletedEpisodes) == 0 && len(sub.CompletedEpisodes) > 0) {
+		pres := LibraryPresence{
+			MovieExists: applyCoveredMovie,
 		}
-		var eps []int
-		for ep := range delta.coveredEpisodes {
-			if ep > 0 {
-				eps = append(eps, ep)
+		if applyCoveredEpisodes {
+			sourceSeason := sub.Season
+			if sourceSeason < 0 || (sourceSeason == 0 && !isExplicitSpecialSeason(sub)) {
+				sourceSeason = 1
+			}
+			var eps []int
+			for ep := range delta.coveredEpisodes {
+				if ep > 0 {
+					eps = append(eps, ep)
+				}
+			}
+			sort.Ints(eps)
+			if len(eps) > 0 {
+				pres.SeasonEpisodes = map[int][]int{
+					sourceSeason: eps,
+				}
 			}
 		}
-		sort.Ints(eps)
-		pres := LibraryPresence{
-			MovieExists: delta.coveredMovie,
-			SeasonEpisodes: map[int][]int{
-				targetSeason: eps,
-			},
-		}
-		if changed, _ := c.applyPresenceResultToSub(ctx, latest, pres); changed && c.deps.Logger != nil {
-			c.deps.Logger.InfoContext(ctx, "订阅调度同步媒体库已覆盖进度",
-				"sub_id", latest.ID,
-				"name", latest.Name,
-				"season", latest.Season,
-				"completed_count", len(latest.CompletedEpisodes),
-				"lack_episode", latest.LackEpisode,
-			)
+		if pres.MovieExists || len(pres.SeasonEpisodes) > 0 {
+			if changed, _ := c.applyPresenceResultToSub(ctx, latest, pres); changed && c.deps.Logger != nil {
+				c.deps.Logger.InfoContext(ctx, "订阅调度同步媒体库已覆盖进度",
+					"sub_id", latest.ID,
+					"name", latest.Name,
+					"season", latest.Season,
+					"completed_count", len(latest.CompletedEpisodes),
+					"lack_episode", latest.LackEpisode,
+				)
+			}
 		}
 	}
 	// 6. 合并本轮决策摘要（保留并发写入的历史轮次，避免重复脱敏存量轮次）
