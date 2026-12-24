@@ -774,7 +774,7 @@ func (s *QoSScheduler) TripGuard(ctx context.Context, reason string, customCoold
 		}
 		s.sendNotificationAsync(domain.NotificationMessage{
 			Channel: "telegram",
-			MType:   "系统通知",
+			MType:   "115风控",
 			Title:   "115 CloudGuard 风控护盾触发",
 			Text:    "存储 [" + s.storageSlug + "] 触发限流冷却（原因：" + reason + "），已自动冻结 P1/P2 后台任务保号，P0 播放优先使用直链缓存。",
 		})
@@ -974,7 +974,7 @@ func (s *QoSScheduler) RecordChannelRateLimit(ctx context.Context, channelKey, r
 	if shouldNotify {
 		s.sendNotificationAsync(domain.NotificationMessage{
 			Channel: "telegram",
-			MType:   "系统通知",
+			MType:   "115风控",
 			Title:   fmt.Sprintf("115 通道[%s]阶梯冷却 L%d", channelKey, tier),
 			Text: fmt.Sprintf("通道：%s\n档位：L%d（冷却 %d 分钟）\n原因：%s\n说明：其他健康通道与 P0 播放缓存不受影响，恢复后自动降档。",
 				channelKey, tier, int(math.Ceil(wait.Minutes())), reason),
