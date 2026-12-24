@@ -32,7 +32,7 @@ export function TabOverload({
     <div className={["ui-to", className].filter(Boolean).join(" ")} role="img" aria-label={label}>
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-tab-overload" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <svg className="ui-to-art" viewBox="0 0 360 240" aria-hidden="true">
         <defs>

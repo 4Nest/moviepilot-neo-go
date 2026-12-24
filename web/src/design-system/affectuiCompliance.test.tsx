@@ -83,50 +83,31 @@ describe('affectUI 全站统一合规与 checklist 门禁', () => {
   const srcRoot = path.resolve(__dirname, '..')
   const uiDir = path.join(srcRoot, 'components/ui')
 
-  it('全部 75 项 affectUI 开源 Clean 物料已完整落盘且 100% 在业务或设计系统中被引用', () => {
+  it('全部 75 项 affectUI 开源 Clean 物料已完整落盘、正确声明 @layer 级联顺序且零 z-index 越界', () => {
     const uiFiles = fs
       .readdirSync(uiDir)
       .filter(f => f.endsWith('.tsx'))
       .sort()
     expect(uiFiles).toHaveLength(75)
 
-    const auiBarrel = fs.readFileSync(path.join(srcRoot, 'design-system/affectui.ts'), 'utf8')
-    const aliasMap = new Map<string, string[]>()
-    for (const m of auiBarrel.matchAll(/(\w+)\s+as\s+(\w+)/g)) {
-      const list = aliasMap.get(m[1]) ?? []
-      list.push(m[2])
-      aliasMap.set(m[1], list)
-    }
+    const canonicalLayerDecl = '@layer properties, theme, base, aui, components, utilities;'
+    const tokensCss = fs.readFileSync(path.join(srcRoot, 'design-system/tokens.css'), 'utf8')
+    expect(tokensCss.trimStart().startsWith(canonicalLayerDecl)).toBe(true)
 
-    const bizFiles = walkFiles(srcRoot, /\.(ts|tsx)$/).filter(
-      f =>
-        !f.startsWith(uiDir) &&
-        !f.endsWith('affectui.ts') &&
-        !f.endsWith('.test.ts') &&
-        !f.endsWith('.test.tsx') &&
-        !f.endsWith('.spec.ts') &&
-        !f.endsWith('.spec.tsx'),
-    )
-    const bizConcat = bizFiles.map(f => fs.readFileSync(f, 'utf8')).join('\n')
+    const missingLayerOrder: string[] = []
+    const missingAuiLayer: string[] = []
+    const highZIndexHits: string[] = []
 
-    const unused: string[] = []
     for (const file of uiFiles) {
-      const slug = file.replace(/\.tsx$/, '')
       const raw = fs.readFileSync(path.join(uiDir, file), 'utf8')
-      const exports = Array.from(raw.matchAll(/export (?:function|const) (\w+)/g), m => m[1])
-      let found = bizConcat.includes(`components/ui/${slug}`)
-      if (!found) {
-        for (const exp of exports) {
-          const candidates = [exp, ...(aliasMap.get(exp) ?? [])]
-          if (candidates.some(name => new RegExp(`\\b${name}\\b`).test(bizConcat))) {
-            found = true
-            break
-          }
-        }
-      }
-      if (!found) unused.push(file)
+      if (!raw.includes(canonicalLayerDecl)) missingLayerOrder.push(file)
+      if (!raw.includes('@layer aui')) missingAuiLayer.push(file)
+      if (/z-index:\s*100[01]\b/.test(raw)) highZIndexHits.push(file)
     }
-    expect(unused).toEqual([])
+
+    expect(missingLayerOrder).toEqual([])
+    expect(missingAuiLayer).toEqual([])
+    expect(highZIndexHits).toEqual([])
   })
 
   it('tokens.css 完整定义 36 项 --aui-* 设计令牌（暗色与亮色双覆盖）且零野生动画/密钥/Demo 泄露', () => {

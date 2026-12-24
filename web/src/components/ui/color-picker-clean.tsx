@@ -176,7 +176,7 @@ export function ColorPicker({
     <span ref={wrap} className={["ui-clpc", className].filter(Boolean).join(" ")} data-size={size === "sm" ? "sm" : "md"}>
       {/* React 19 hoists this into <head> once, no matter how many pickers render */}
       <style href="ui-color-picker-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <button
         {...rest}
@@ -221,7 +221,7 @@ export function ColorPickerPanel({ value: valueProp, defaultValue, onValueChange
   return (
     <div {...rest} className={["ui-clpc", "ui-clpc--inline", className].filter(Boolean).join(" ")}>
       <style href="ui-color-picker-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <Panel value={value} onChange={setValue} alpha={alpha} presets={presets} />
     </div>

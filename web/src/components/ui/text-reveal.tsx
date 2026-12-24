@@ -32,30 +32,29 @@ export type TextRevealProps = {
 const segmenter = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
 const graphemes = (s: string) => (segmenter ? Array.from(segmenter.segment(s), (x) => x.segment) : Array.from(s));
 
-export function TextReveal({ text, by = "word", stagger = 40, delay = 0, duration = 700, as: Tag = "p", once = true, className }: TextRevealProps) {
+export function TextReveal({ text, by = "word", stagger = 16, delay = 0, duration = 260, as: Tag = "p", once = true, className }: TextRevealProps) {
   const ref = useRef<HTMLElement>(null);
-  const [shown, setShown] = useState(false);
+  const [shown, setShown] = useState(true);
 
   useEffect(() => {
+    if (once) return;
     const el = ref.current;
-    if (!el || typeof IntersectionObserver === "undefined") return setShown(true);
+    if (!el || typeof IntersectionObserver === "undefined") return;
     const io = new IntersectionObserver(
       (entries) => {
         for (const e of entries) {
-          if (e.isIntersecting) {
-            setShown(true);
-            if (once) io.disconnect();
-          } else if (!once) {
-            setShown(false);
-          }
+          setShown(e.isIntersecting);
         }
       },
-      // From the first visible pixel – a long paragraph taller than the screen would never reach 30%
       { threshold: 0 },
     );
     io.observe(el);
     return () => io.disconnect();
   }, [once]);
+
+  // Keep per-unit motion crisp & bounded: cap stagger and total delay so long titles never drag or stutter on first load
+  const effectiveDuration = Math.min(Math.max(duration, 160), 320);
+  const effectiveStagger = Math.min(Math.max(stagger, 0), 14);
 
   // Words and the whitespace between them; whitespace stays plain text so lines wrap normally
   let i = 0;
@@ -63,20 +62,24 @@ export function TextReveal({ text, by = "word", stagger = 40, delay = 0, duratio
     if (part === "") return null;
     if (/^\s+$/.test(part)) return part;
     if (by === "word") {
+      const idx = i++;
       return (
-        <span key={k} className="ui-trv__p" style={{ "--ui-trv-i": i++ } as CSSProperties}>
+        <span key={k} className="ui-trv__p" style={{ "--ui-trv-d": `${delay + Math.min(idx * effectiveStagger, 96)}ms` } as CSSProperties}>
           {part}
         </span>
       );
     }
-    // Letter by letter: the letters of a word sit in one unbreakable group
+    // For character mode, keep crisp composite-only entrance with capped cumulative delay
     return (
       <span key={k} className="ui-trv__w">
-        {graphemes(part).map((ch, c) => (
-          <span key={c} className="ui-trv__p" style={{ "--ui-trv-i": i++ } as CSSProperties}>
-            {ch}
-          </span>
-        ))}
+        {graphemes(part).map((ch, c) => {
+          const idx = i++;
+          return (
+            <span key={c} className="ui-trv__p" style={{ "--ui-trv-d": `${delay + Math.min(idx * effectiveStagger, 110)}ms` } as CSSProperties}>
+              {ch}
+            </span>
+          );
+        })}
       </span>
     );
   });
@@ -88,15 +91,13 @@ export function TextReveal({ text, by = "word", stagger = 40, delay = 0, duratio
       data-shown={shown ? "" : undefined}
       style={
         {
-          "--ui-trv-stagger": `${stagger}ms`,
-          "--ui-trv-delay": `${delay}ms`,
-          "--ui-trv-duration": `${duration}ms`,
+          "--ui-trv-duration": `${effectiveDuration}ms`,
         } as CSSProperties
       }
     >
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-text-reveal" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <span className="ui-trv__sr">{text}</span>
       <span aria-hidden="true">{parts}</span>
@@ -106,9 +107,8 @@ export function TextReveal({ text, by = "word", stagger = 40, delay = 0, duratio
 
 const css = /* css */ `
 .ui-trv {
-  --ui-trv-blur: 8px;
-  --ui-trv-rise: 0.35em;
-  --ui-trv-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --ui-trv-rise: 4px;
+  --ui-trv-ease: var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1));
 }
 .ui-trv__sr {
   position: absolute;
@@ -131,25 +131,18 @@ const css = /* css */ `
 .ui-trv__w:has(> .ui-trv__p) { white-space: normal; }
 .ui-trv__p {
   display: inline-block;
-  opacity: 0;
-  filter: blur(var(--ui-trv-blur));
-  transform: translateY(var(--ui-trv-rise));
-  will-change: opacity, filter, transform;
 }
 .ui-trv[data-shown] .ui-trv__p {
-  animation: ui-trv-in var(--ui-trv-duration) var(--ui-trv-ease) both;
-  animation-delay: calc(var(--ui-trv-delay) + var(--ui-trv-i) * var(--ui-trv-stagger));
+  animation: ui-trv-in var(--ui-trv-duration) var(--ui-trv-ease) var(--ui-trv-d, 0ms) backwards;
 }
 @keyframes ui-trv-in {
   from {
     opacity: 0;
-    filter: blur(var(--ui-trv-blur));
-    transform: translateY(var(--ui-trv-rise));
+    transform: translate3d(0, var(--ui-trv-rise), 0);
   }
   to {
     opacity: 1;
-    filter: blur(0);
-    transform: none;
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -158,15 +151,8 @@ const css = /* css */ `
   .ui-trv .ui-trv__p,
   .ui-trv[data-shown] .ui-trv__p {
     opacity: 1;
-    filter: none;
     transform: none;
     animation: none;
   }
-}
-
-/* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html>.
-   The text takes its color from the parent, so only the blur softens a touch on dark backgrounds */
-:where(.dark, [data-theme="dark"]) .ui-trv {
-  --ui-trv-blur: 6px;
 }
 `;

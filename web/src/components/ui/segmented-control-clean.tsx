@@ -392,6 +392,7 @@ export function SegmentedControl<T extends string = string>({
 const countText = (c: number | string | undefined) => (typeof c === "number" ? (Number.isFinite(c) ? c.toLocaleString("en-US") : null) : c);
 
 const css = /* css */ `
+@layer properties, theme, base, aui, components, utilities;
 /* Animatable custom properties: the equal segment width and the soft edges glide too */
 @property --ui-segc-min { syntax: "<length>"; inherits: true; initial-value: 0px; }
 @property --ui-segc-fade-l { syntax: "<length>"; inherits: false; initial-value: 0px; }

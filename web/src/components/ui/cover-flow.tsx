@@ -362,7 +362,7 @@ export function CoverFlow({
     >
       {/* React 19 hoists this into <head> once, no matter how many cover flows render */}
       <style href="ui-cover-flow" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
 
       <div

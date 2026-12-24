@@ -40,7 +40,7 @@ export function Skeleton({ width = "100%", height = 12, radius, line, className,
     <>
       {/* React 19 hoists this into <head> once, no matter how many skeletons render */}
       <style href="ui-skeleton-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       {line ? (
         <span
@@ -71,7 +71,7 @@ export function Loading({ label = "Loading", className, children, ...rest }: Loa
   return (
     <div {...rest} className={["ui-sklc-loading", className].filter(Boolean).join(" ")} role="status" aria-busy="true" aria-label={label}>
       <style href="ui-skeleton-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       {children}
     </div>

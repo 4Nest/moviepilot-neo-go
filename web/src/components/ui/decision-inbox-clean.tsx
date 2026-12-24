@@ -58,7 +58,7 @@ export function DecisionInbox({ decisions, onDecide, className }: DecisionInboxP
   return (
     <>
       <style href="ui-decision-inbox-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <section className={["ui-dic", className].filter(Boolean).join(" ")} data-clear={open === 0 || undefined}>
         <header className="ui-dic__head" aria-live="polite">

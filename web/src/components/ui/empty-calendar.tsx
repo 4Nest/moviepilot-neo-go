@@ -25,7 +25,7 @@ export function EmptyCalendar({
     <div className={["ui-ec", className].filter(Boolean).join(" ")} role="img" aria-label={label}>
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-empty-calendar" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <svg className="ui-ec-art" viewBox="0 0 320 240" aria-hidden="true">
         <defs>

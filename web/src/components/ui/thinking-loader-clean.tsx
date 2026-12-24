@@ -157,7 +157,7 @@ export function ThinkingLoader({
     >
       {/* React 19 hoists this into <head> once, no matter how many loaders render */}
       <style href="ui-thinking-loader-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
 
       <span className="ui-tlc__icon" aria-hidden="true">

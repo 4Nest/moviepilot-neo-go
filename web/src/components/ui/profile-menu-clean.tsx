@@ -85,7 +85,7 @@ export function ProfileMenu({
   return (
     <>
       <style href="ui-profile-menu-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <section ref={rootRef} className={["ui-pmc", className].filter(Boolean).join(" ")} data-filled={filled || undefined}>
         <div className="ui-pmc__card">

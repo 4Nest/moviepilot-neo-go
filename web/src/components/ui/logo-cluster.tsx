@@ -93,7 +93,7 @@ export function LogoCluster({
     <div ref={setRoot} className={["ui-lc", className].filter(Boolean).join(" ")} data-shown={shown || undefined} role="img" aria-label={label}>
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-logo-cluster" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <div className="ui-lc-frame" aria-hidden="true">
         <div className="ui-lc-orbit">

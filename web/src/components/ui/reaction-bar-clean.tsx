@@ -60,7 +60,7 @@ export function ReactionBar({ reactions = {}, onReact, actions: actionsProp = ["
   return (
     <>
       <style href="ui-reaction-bar-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <div className={["ui-rbc", className].filter(Boolean).join(" ")} role="group" aria-label="Reactions">
         {actions.map((key) => {

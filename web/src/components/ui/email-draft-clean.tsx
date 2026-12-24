@@ -192,7 +192,7 @@ export function EmailDraft({
   return (
     <div className={["ui-edc", className].filter(Boolean).join(" ")} data-phase={phase}>
       <style href="ui-email-draft-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
 
       {/* The record the email is about */}

@@ -53,10 +53,7 @@ import {
   GhostedChat,
   HeaderTab,
   Input,
-  IntegrationBeam,
   Label,
-  ModelOrbit,
-  ModelWheel,
   NumberInput,
   ProgressiveGrid,
   SegmentedControl,
@@ -3327,47 +3324,8 @@ export default function SettingsPage() {
                     </span>
                   </div>
                 )}
-
-                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-2 border-t border-[var(--aui-border,var(--mp-hairline))] items-center">
-                  <div className="md:col-span-7 rounded-[var(--aui-radius-lg,10px)] border border-[var(--aui-border,var(--border-hairline))] bg-[var(--aui-subtle,var(--surface-recessed))] p-2 overflow-hidden">
-                    <ModelOrbit labels={false} label="AI 辅助识别模型协同轨道" />
-                  </div>
-                  <div className="md:col-span-5 rounded-[var(--aui-radius-lg,10px)] border border-[var(--aui-border,var(--border-hairline))] bg-[var(--aui-subtle,var(--surface-recessed))] p-2 overflow-hidden">
-                    <ModelWheel hold={2200} label="外置识别引擎与模型转盘" />
-                  </div>
-                </div>
               </div>
             </SettingSectionCard>
-          </div>
-
-          {/* 服务连接拓扑（下载器 → MoviePilot → 媒体服务器） */}
-          <div className="mp-setting-card p-3 overflow-hidden">
-            {typeof SVGPathElement !== 'undefined' && typeof SVGPathElement.prototype.getTotalLength === 'function' ? (
-              <IntegrationBeam
-                center={{ name: 'MoviePilot', logo: <Server className="h-5 w-5 text-white" /> }}
-                left={
-                  downloaders.length > 0
-                    ? downloaders.slice(0, 3).map(dl => ({
-                        name: dl.name || dl.type || '下载器',
-                        logo: <Download className="h-4 w-4 text-[var(--status-info)]" />,
-                      }))
-                    : [{ name: '下载器（待添加）', logo: <Download className="h-4 w-4 text-[var(--fg-muted)]" /> }]
-                }
-                right={
-                  mediaServers.length > 0
-                    ? mediaServers.slice(0, 3).map(ms => ({
-                        name: ms.name || ms.type || '媒体服务器',
-                        logo: <Tv className="h-4 w-4 text-[var(--status-ok)]" />,
-                      }))
-                    : [{ name: '媒体服务器（待添加）', logo: <Tv className="h-4 w-4 text-[var(--fg-muted)]" /> }]
-                }
-                label="下载器与媒体服务器连接拓扑"
-              />
-            ) : (
-              <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-1 text-xs text-[var(--fg-secondary)]">
-                <span>服务连接拓扑：{downloaders.length} 个下载器 → MoviePilot → {mediaServers.length} 个媒体服务器</span>
-              </div>
-            )}
           </div>
 
           {/* 行 2：下载器 | 媒体服务器 */}

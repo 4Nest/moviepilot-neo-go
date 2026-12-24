@@ -239,7 +239,7 @@ export function Tooltip({
         >
           {/* React 19 hoists this into <head> once, no matter how many tooltips render */}
           <style href="ui-tooltip-clean" precedence="default">
-            {`@layer aui {\n${css}\n}`}
+            {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
           </style>
           <span className="ui-tipc__text" dir="auto">
             {content}

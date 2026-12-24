@@ -231,6 +231,7 @@ function assign<T>(ref: Ref<T> | undefined, el: T | null) {
 /* ---------- Styles ---------- */
 
 const css = /* css */ `
+@layer properties, theme, base, aui, components, utilities;
 /* The fades' lengths animate as you near an end */
 @property --ui-sac-y-start { syntax: "<length>"; inherits: true; initial-value: 0px; }
 @property --ui-sac-y-end { syntax: "<length>"; inherits: true; initial-value: 0px; }

@@ -33,7 +33,7 @@ const len = (v: number | string | undefined) => (typeof v === "number" ? `${v}px
 
 const Style = () => (
   <style href="ui-shimmer-loader" precedence="default">
-    {`@layer aui {\n${css}\n}`}
+    {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
   </style>
 );
 
@@ -76,16 +76,19 @@ export function ShimmerText({ children, duration = 2, className }: ShimmerTextPr
 const css = /* css */ `
 .ui-shm,
 .ui-shm-text {
-  --ui-shm-base: #ececec;
-  --ui-shm-glow: rgba(255, 255, 255, 0.9);
+  --ui-shm-base: var(--tile-bg, #ececec);
+  --ui-shm-glow: rgba(255, 255, 255, 0.55);
   --ui-shm-text: #a3a3a3;
   --ui-shm-text-glow: #ffffff;
-  --ui-shm-dur: 2.2s;
+  --ui-shm-dur: 1.8s;
 }
 
-/* Skeleton: one fixed gradient for the whole viewport, so all blocks sweep together */
+/* Skeleton: pure GPU-composited transform sweep (zero background-attachment:fixed / main-thread repaint) */
 .ui-shm {
+  position: relative;
   display: block;
+  overflow: hidden;
+  contain: paint;
   /* Fixed sizes keep their size in a row; a % width shrinks to the room that's left */
   flex: 0 1 auto;
   min-width: 0;
@@ -94,22 +97,24 @@ const css = /* css */ `
   max-width: 100%;
   border-radius: 6px;
   background-color: var(--ui-shm-base);
+}
+.ui-shm::after {
+  content: "";
+  position: absolute;
+  inset: 0;
   background-image: linear-gradient(
     100deg,
-    transparent 0%,
-    transparent 30%,
+    transparent 15%,
     var(--ui-shm-glow) 50%,
-    transparent 70%,
-    transparent 100%
+    transparent 85%
   );
-  background-size: 150vw 100%;
-  background-repeat: repeat-x;
-  background-attachment: fixed;
-  animation: ui-shm-sweep var(--ui-shm-dur) linear infinite;
+  transform: translate3d(-100%, 0, 0);
+  animation: ui-shm-sweep var(--ui-shm-dur) cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
 }
 @keyframes ui-shm-sweep {
-  from { background-position: -50vw 0; }
-  to { background-position: 100vw 0; }
+  from { transform: translate3d(-100%, 0, 0); }
+  to { transform: translate3d(100%, 0, 0); }
 }
 
 /* Text: a highlight band runs through the letters */
@@ -137,15 +142,15 @@ const css = /* css */ `
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ui-shm { animation: none; background-image: none; }
+  .ui-shm::after { animation: none; display: none; }
   .ui-shm-text { animation: none; background-image: none; -webkit-text-fill-color: currentColor; }
 }
 
 /* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */
 :where(.dark, [data-theme="dark"]) .ui-shm,
 :where(.dark, [data-theme="dark"]) .ui-shm-text {
-  --ui-shm-base: #2f2f33;
-  --ui-shm-glow: rgba(255, 255, 255, 0.08);
+  --ui-shm-base: var(--tile-bg, #1c1f26);
+  --ui-shm-glow: rgba(255, 255, 255, 0.065);
   --ui-shm-text: #6e6e73;
   --ui-shm-text-glow: #f5f5f5;
 }

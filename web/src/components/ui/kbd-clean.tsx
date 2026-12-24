@@ -36,7 +36,7 @@ export function Kbd({ keys, size = "sm", platform, className, children, ...rest 
     <>
       {/* React 19 hoists this into <head> once, no matter how many chips render */}
       <style href="ui-kbd-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <kbd
         className={["ui-kbdc", className].filter(Boolean).join(" ")}

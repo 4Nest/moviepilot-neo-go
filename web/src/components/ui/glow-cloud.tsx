@@ -218,7 +218,7 @@ export function GlowCloud({
     >
       {/* React 19 hoists this into <head> once, no matter how many clouds render */}
       <style href="ui-glow-cloud" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <svg viewBox="0 0 240 240" aria-hidden="true">
         <defs>

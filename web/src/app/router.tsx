@@ -1,34 +1,35 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react'
 import { Navigate, createBrowserRouter, useLocation, useNavigate } from 'react-router-dom'
 import { ArrowLeft, Compass, Home } from 'lucide-react'
-import { Button, GridBackground, Skeleton } from '@/design-system'
+import { Button, Skeleton } from '@/design-system'
 import { AppShell } from './AppShell'
 import { RouteErrorElement } from './RouteErrorBoundary'
+import { routeLoaders } from './routePrefetch'
 import { useAuthStore } from '@/stores/authStore'
 
-const LoginPage = lazy(() => import('@/features/auth/LoginPage'))
+const LoginPage = lazy(routeLoaders.login)
 
-const DashboardPage = lazy(() => import('@/features/dashboard/DashboardPage'))
-const RecommendPage = lazy(() => import('@/features/discover/RecommendPage'))
-const DiscoverPage = lazy(() => import('@/features/discover/DiscoverPage'))
-const BroadcastCalendarPage = lazy(() => import('@/features/calendar/BroadcastCalendarPage'))
-const MediaBrowsePage = lazy(() => import('@/features/discover/MediaBrowsePage'))
-const MediaDetailPage = lazy(() => import('@/features/media/MediaDetailPage'))
-const PersonDetailPage = lazy(() => import('@/features/media/PersonDetailPage'))
-const SearchPage = lazy(() => import('@/features/search/SearchPage'))
-const SubscribePage = lazy(() => import('@/features/subscribe/SubscribePage'))
-const DownloadsPage = lazy(() => import('@/features/downloads/DownloadsPage'))
-const FilesPage = lazy(() => import('@/features/files/FilesPage'))
-const HistoryPage = lazy(() => import('@/features/history/HistoryPage'))
-const CloudWorkbenchPage = lazy(() => import('@/features/cloud/CloudWorkbenchPage'))
-const SitesPage = lazy(() => import('@/features/sites/SitesPage'))
-const WorkflowsPage = lazy(() => import('@/features/workflows/WorkflowsPage'))
-const SettingsPage = lazy(() => import('@/features/settings/SettingsPage'))
-const PluginsPage = lazy(() => import('@/features/plugins/PluginsPage'))
-const PluginDetailPage = lazy(() => import('@/features/plugins/PluginDetailPage'))
-const LogsPage = lazy(() => import('@/features/logs/LogsPage'))
-const ProfilePage = lazy(() => import('@/features/profile/ProfilePage'))
-const SetupWizardPage = lazy(() => import('@/features/setup/SetupWizardPage'))
+const DashboardPage = lazy(routeLoaders.dashboard)
+const RecommendPage = lazy(routeLoaders.recommend)
+const DiscoverPage = lazy(routeLoaders.discover)
+const BroadcastCalendarPage = lazy(routeLoaders.calendar)
+const MediaBrowsePage = lazy(routeLoaders.browse)
+const MediaDetailPage = lazy(routeLoaders.media)
+const PersonDetailPage = lazy(routeLoaders.person)
+const SearchPage = lazy(routeLoaders.search)
+const SubscribePage = lazy(routeLoaders.subscribe)
+const DownloadsPage = lazy(routeLoaders.downloads)
+const FilesPage = lazy(routeLoaders.files)
+const HistoryPage = lazy(routeLoaders.history)
+const CloudWorkbenchPage = lazy(routeLoaders.cloud)
+const SitesPage = lazy(routeLoaders.sites)
+const WorkflowsPage = lazy(routeLoaders.workflows)
+const SettingsPage = lazy(routeLoaders.settings)
+const PluginsPage = lazy(routeLoaders.plugins)
+const PluginDetailPage = lazy(routeLoaders.pluginDetail)
+const LogsPage = lazy(routeLoaders.logs)
+const ProfilePage = lazy(routeLoaders.profile)
+const SetupWizardPage = lazy(routeLoaders.setup)
 
 /**
  * 路由分包加载兜底：延迟 180ms 再淡入骨架屏，避免局域网快速刷新/切页时闪现空白灰块。
@@ -61,12 +62,7 @@ export function NotFoundPage() {
   const homeLabel = isSuperuser ? '返回仪表板' : '返回推荐页'
 
   return (
-    <GridBackground
-      size={44}
-      speed={10}
-      fade={76}
-      className="rounded-[16px] py-12 px-4 mp-anim-page-in"
-    >
+    <div className="rounded-[16px] py-12 px-4 mp-anim-page-in">
       <div className="flex items-center justify-center">
         <div className="w-full max-w-[560px] mp-card p-6 space-y-4">
           <div className="flex items-start gap-3">
@@ -98,7 +94,7 @@ export function NotFoundPage() {
           </div>
         </div>
       </div>
-    </GridBackground>
+    </div>
   )
 }
 

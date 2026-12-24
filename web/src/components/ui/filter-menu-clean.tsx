@@ -178,7 +178,7 @@ export function FilterMenu({
     <div className={["ui-fmc", className].filter(Boolean).join(" ")}>
       {/* React 19 hoists this into <head> once, no matter how many menus render */}
       <style href="ui-filter-menu-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
 
       <div className="ui-fmc__head">

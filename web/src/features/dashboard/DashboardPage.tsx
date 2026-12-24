@@ -1944,7 +1944,7 @@ export default function DashboardPage() {
         <NotificationStack
           notices={dashboardNotices}
           onDismiss={notice => setDismissedNotices(prev => (prev.includes(notice.id) ? prev : [...prev, notice.id]))}
-          className="w-full"
+          className="w-full max-w-none"
         />
       )}
 
@@ -1952,7 +1952,7 @@ export default function DashboardPage() {
         <DecisionInbox
           decisions={dashboardDecisions}
           onDecide={handleDashboardDecision}
-          className="w-full"
+          className="w-full max-w-none"
         />
       )}
 

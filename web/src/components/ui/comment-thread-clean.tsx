@@ -129,7 +129,7 @@ export function CommentThread({
   return (
     <>
       <style href="ui-comment-thread-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <section className={["ui-ctc", className].filter(Boolean).join(" ")} aria-label={title}>
         <header className="ui-ctc__head">

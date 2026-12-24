@@ -41,7 +41,7 @@ export function Separator({ orientation = "horizontal", decorative = true, label
     <>
       {/* React 19 hoists this into <head> once, no matter how many separators render */}
       <style href="ui-separator-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <div
         className={["ui-sepc", className].filter(Boolean).join(" ")}

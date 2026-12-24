@@ -87,7 +87,7 @@ export function LayerStack({ items = defaultItems, defaultIndex = 0, interval = 
     >
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
       <style href="ui-layer-stack" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
 
       <svg className="ui-lyr-stack" viewBox="0 0 600 400" aria-hidden="true">

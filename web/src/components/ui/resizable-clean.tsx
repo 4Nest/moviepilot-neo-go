@@ -155,7 +155,7 @@ export function ResizablePanelGroup({ direction = "horizontal", onLayout, keyboa
     <Ctx.Provider value={group}>
       {/* React 19 hoists this into <head> once, no matter how many groups render */}
       <style href="ui-resizable-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <div ref={setRef} className={["ui-rszc", className].filter(Boolean).join(" ")} data-direction={direction} style={style} {...rest}>
         {children}

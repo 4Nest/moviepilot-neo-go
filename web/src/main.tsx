@@ -3,14 +3,10 @@ import ReactDOM from 'react-dom/client'
 import { RouterProvider } from 'react-router-dom'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { GlobalTooltipHost, ToastViewport, TooltipProvider } from '@/design-system'
-import { initHostPluginSDK } from '@/plugin-runtime/hostBridge'
 import { queryClient } from '@/app/queryClient'
 import { AppErrorBoundary } from '@/app/RouteErrorBoundary'
 import { router } from '@/app/router'
 import '@/design-system/tokens.css'
-
-// 启动即暴露 Host Singleton Bridge，供共享 ESM 插件无冲突复用 React/Query/UI 原语
-initHostPluginSDK()
 
 // 主动探测 Service Worker 更新，新版本接管后自动重载一次，避免浏览器停留在旧版预缓存壳
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {

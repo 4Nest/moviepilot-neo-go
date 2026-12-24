@@ -380,7 +380,7 @@ export function TestimonialWall({
   return (
     <>
       <style href="ui-testimonial-wall-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <div
         ref={root}

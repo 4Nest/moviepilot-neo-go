@@ -216,7 +216,7 @@ export function DropdownMenu({
     <span ref={anchor} className={["ui-dmc", className].filter(Boolean).join(" ")} onKeyDown={onKeyDown} onBlur={onBlur}>
       {/* React 19 hoists this into <head> once, no matter how many menus render */}
       <style href="ui-dropdown-menu-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       {trigger({ open, toggle, triggerProps })}
       {open && (

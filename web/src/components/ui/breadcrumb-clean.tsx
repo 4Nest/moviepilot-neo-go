@@ -131,7 +131,7 @@ export function Breadcrumb({
     >
       {/* React 19 hoists this into <head> once, no matter how many breadcrumbs render */}
       <style href="ui-breadcrumb-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <ol ref={list} className="ui-bcrc__list">
         {nodes}

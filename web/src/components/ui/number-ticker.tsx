@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 
 /*
  * Number Ticker – animated numbers like an odometer, in a single self-contained file.
@@ -48,7 +48,7 @@ const place = (el: HTMLElement, pos: number) => {
 
 type Roll = { pos: number; from: number; to: number };
 
-export function NumberTicker({ value, format, locale, duration = 900, delay = 0, className }: NumberTickerProps) {
+export function NumberTicker({ value, format, locale, duration = 360, className }: NumberTickerProps) {
   const fmtKey = JSON.stringify(format ?? {});
   const text = useMemo(
     // NaN or ∞ (no data yet, a division by zero) shows a dash instead of the raw word
@@ -61,12 +61,20 @@ export function NumberTicker({ value, format, locale, duration = 900, delay = 0,
   const root = useRef<HTMLSpanElement>(null);
   const rolls = useRef(new Map<string, Roll>());
   const stacks = useRef(new Map<string, HTMLElement>());
-  const prev = useRef(0);
+  const prev = useRef(value);
   const up = useRef(true);
   const mounted = useRef(false);
   const entering = useRef(new Set<string>());
   const seen = useRef(new Set<string>());
-  const [started, setStarted] = useState(false);
+
+  // Seed initial digit positions synchronously on first render so first load lands crisp with zero 0→N rAF stutter
+  if (!mounted.current) {
+    for (const p of parts) {
+      if ("digit" in p && !rolls.current.has(p.key)) {
+        rolls.current.set(p.key, { pos: p.digit, from: p.digit, to: p.digit });
+      }
+    }
+  }
 
   // Columns that show up after the first render slide in (e.g. 9,999 → 10,000)
   const keysNow = new Set(parts.filter((p) => "digit" in p).map((p) => p.key));
@@ -74,47 +82,33 @@ export function NumberTicker({ value, format, locale, duration = 900, delay = 0,
   for (const k of entering.current) if (!keysNow.has(k)) entering.current.delete(k);
   seen.current = keysNow;
 
-  // Start once the number scrolls into view
+  // Roll digit columns smoothly only on subsequent live value updates (never stall initial mount with concurrent rAF loops)
   useEffect(() => {
-    mounted.current = true;
-    const el = root.current;
-    if (!el || typeof IntersectionObserver === "undefined") {
-      setStarted(true);
+    if (!mounted.current) {
+      mounted.current = true;
+      prev.current = value;
+      for (const p of parts) {
+        if (!("digit" in p)) continue;
+        rolls.current.set(p.key, { pos: p.digit, from: p.digit, to: p.digit });
+        const el = stacks.current.get(p.key);
+        if (el) place(el, p.digit);
+      }
       return;
     }
-    let timer = 0;
-    const io = new IntersectionObserver(
-      ([e]) => {
-        if (!e.isIntersecting) return;
-        io.disconnect();
-        timer = window.setTimeout(() => setStarted(true), delay);
-      },
-      { threshold: 0.3 },
-    );
-    io.observe(el);
-    return () => {
-      io.disconnect();
-      clearTimeout(timer);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Roll every digit column to its new value
-  useEffect(() => {
-    if (!started) return;
-    // Same value again (e.g. a format change) keeps the last direction
     if (value !== prev.current) up.current = value > prev.current;
     prev.current = value;
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const reduce = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     const keys = new Set<string>();
+    let needsAnim = false;
 
     for (const p of parts) {
       if (!("digit" in p)) continue;
       keys.add(p.key);
-      const r = rolls.current.get(p.key) ?? { pos: 0, from: 0, to: 0 };
+      const r = rolls.current.get(p.key) ?? { pos: p.digit, from: p.digit, to: p.digit };
       const delta = up.current ? mod10(p.digit - r.pos) : -mod10(r.pos - p.digit);
       r.from = r.pos;
       r.to = r.pos + delta;
+      if (Math.abs(delta) > 0.001) needsAnim = true;
       if (reduce) r.pos = r.from = r.to;
       rolls.current.set(p.key, r);
     }
@@ -126,12 +120,13 @@ export function NumberTicker({ value, format, locale, duration = 900, delay = 0,
         if (el) place(el, r.pos);
       }
     };
-    if (reduce) return apply();
+    if (reduce || !needsAnim) return apply();
 
     let raf = 0;
+    const effectiveDur = Math.min(Math.max(duration, 180), 480);
     const t0 = performance.now();
     const tick = (now: number) => {
-      const t = Math.min(1, (now - t0) / duration);
+      const t = Math.min(1, (now - t0) / effectiveDur);
       const e = ease(t);
       for (const r of rolls.current.values()) r.pos = r.from + (r.to - r.from) * e;
       apply();
@@ -139,14 +134,14 @@ export function NumberTicker({ value, format, locale, duration = 900, delay = 0,
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [parts, started, value, duration]);
+  }, [parts, value, duration]);
 
   return (
     <>
       <style href="ui-number-ticker" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
-      <span ref={root} className={["ui-nt", className].filter(Boolean).join(" ")} aria-live="polite">
+      <span ref={root} className={["ui-nt", className].filter(Boolean).join(" ")}>
         <span className="ui-nt__sr">{text}</span>
         <span className="ui-nt__track" aria-hidden="true">
           {parts.map((p) =>
@@ -157,7 +152,7 @@ export function NumberTicker({ value, format, locale, duration = 900, delay = 0,
                   ref={(el) => {
                     if (!el) return;
                     stacks.current.set(p.key, el);
-                    place(el, rolls.current.get(p.key)?.pos ?? 0);
+                    place(el, rolls.current.get(p.key)?.pos ?? p.digit);
                     return () => {
                       if (stacks.current.get(p.key) === el) stacks.current.delete(p.key);
                     };
@@ -219,11 +214,10 @@ const css = /* css */ `
   -webkit-mask-image: linear-gradient(transparent, #000 14%, #000 86%, transparent);
   mask-image: linear-gradient(transparent, #000 14%, #000 86%, transparent);
 }
-.ui-nt__col[data-enter] { animation: ui-nt-in 450ms var(--ui-nt-ease) both; }
+.ui-nt__col[data-enter] { animation: ui-nt-in 280ms var(--ui-nt-ease) both; }
 .ui-nt__stack {
   display: flex;
   flex-direction: column;
-  will-change: transform;
 }
 .ui-nt__cell,
 .ui-nt__static {

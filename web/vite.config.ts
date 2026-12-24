@@ -114,9 +114,21 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     rollupOptions: {
+      treeshake: {
+        // affectUI 75 项组件与导出桥均为纯组件模块（无顶层副作用），声明为无副作用后
+        // Rollup 可跨 @/design-system 桶边界精确按路由拆包，避免首屏强绑近 900KB 未用组件
+        moduleSideEffects(id) {
+          if (id.includes('/src/components/ui/') || id.endsWith('/src/design-system/affectui.ts')) {
+            return false
+          }
+          return true
+        },
+      },
       output: {
         manualChunks(id) {
           if (id.includes('/src/components/ui/')) {
+            // 仅将全站高频核心原语聚拢为一个轻量共享包，其余中低频组件/插画交由 Rollup 按路由自动按需分包，
+            // 避免打开单个常规页面时被强制下载解析 400KB+ 无关组件代码
             if (
               /\/(?:button|badge|card|checkbox|switch|select|skeleton|spinner|shimmer-loader|empty-state|kbd|tooltip|popover|dropdown-menu|dialog|text-field|text-area|separator|scroll-area|avatar|icon-button)-clean\.tsx$|\/shimmer-loader\.tsx$/.test(
                 id,
@@ -124,14 +136,7 @@ export default defineConfig({
             ) {
               return 'affectui-core'
             }
-            if (
-              /\/(?:agent-team|cover-flow|empty-calendar|enrichment-orbit|frost-cloud|ghosted-chat|glow-cloud|integration-beam|integration-grid|layer-stack|lead-sourcing|logo-cluster|model-orbit|model-wheel|region-dach|side-folder|tab-overload|team-invite|logo-marquee-clean|testimonial-wall-clean)\.tsx$/.test(
-                id,
-              )
-            ) {
-              return 'affectui-illustrations'
-            }
-            return 'affectui-widgets'
+            return
           }
           if (!id.includes('node_modules')) return
           if (

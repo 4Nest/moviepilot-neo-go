@@ -48,28 +48,21 @@ export function GridBackground({
   className,
 }: GridBackgroundProps) {
   const ref = useRef<HTMLDivElement>(null);
-  const [shown, setShown] = useState(!reveal);
+  const [inView, setInView] = useState(true);
 
-  // Reveal once the grid scrolls into view (right away with reduced motion or without IntersectionObserver)
+  // Pause non-essential background drift when scrolled offscreen so offscreen grids burn zero GPU
   useEffect(() => {
-    if (!reveal) return setShown(true);
     const el = ref.current;
-    if (!el || typeof IntersectionObserver === "undefined" || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      setShown(true);
-      return;
-    }
+    if (!el || typeof IntersectionObserver === "undefined") return;
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setShown(true);
-          io.disconnect();
-        }
+        setInView(entries.some((e) => e.isIntersecting));
       },
-      { threshold: 0.2 },
+      { threshold: 0 },
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [reveal]);
+  }, []);
 
   const [dx, dy] = offsets[direction] ?? offsets.diagonal;
   const style = {
@@ -87,7 +80,8 @@ export function GridBackground({
       className={["ui-gb", className].filter(Boolean).join(" ")}
       style={style}
       data-reveal={reveal ? "" : undefined}
-      data-shown={shown ? "" : undefined}
+      data-shown={inView ? "" : undefined}
+      data-paused={!inView ? "" : undefined}
       data-static={speed > 0 ? undefined : ""}
     >
       {/* React 19 hoists this into <head> once, no matter how many instances render */}
@@ -105,12 +99,7 @@ export function GridBackground({
 }
 
 const css = /* css */ `
-@property --ui-gb-r {
-  syntax: "<percentage>";
-  inherits: false;
-  initial-value: 0%;
-}
-
+@layer properties, theme, base, aui, components, utilities;
 @layer aui {
 .ui-gb {
   --ui-gb-color: rgba(0, 0, 0, 0.07);
@@ -130,19 +119,14 @@ const css = /* css */ `
   mask-image: radial-gradient(ellipse at center, #000 20%, transparent var(--ui-gb-fade));
 }
 
-/* Reveal: a circle from the center grows until it reaches the corners */
+/* Reveal: lightweight opacity fade (no full-viewport per-frame @property radial-mask repaint) */
 .ui-gb-reveal {
   position: absolute;
   inset: 0;
   overflow: hidden;
 }
 .ui-gb[data-reveal] .ui-gb-reveal {
-  --ui-gb-r: 0%;
-  -webkit-mask-image: radial-gradient(circle farthest-corner at center, #000 var(--ui-gb-r), transparent calc(var(--ui-gb-r) + 12%));
-  mask-image: radial-gradient(circle farthest-corner at center, #000 var(--ui-gb-r), transparent calc(var(--ui-gb-r) + 12%));
-}
-.ui-gb[data-reveal][data-shown] .ui-gb-reveal {
-  animation: ui-gb-reveal 1.6s var(--ui-gb-ease) forwards;
+  animation: ui-gb-fade-in 320ms var(--ui-gb-ease) backwards;
 }
 
 /* The lines: one cell larger on every side, so a shift by one cell loops seamlessly */
@@ -158,6 +142,9 @@ const css = /* css */ `
 .ui-gb[data-static] .ui-gb-lines {
   animation: none;
 }
+.ui-gb[data-paused] .ui-gb-lines {
+  animation-play-state: paused;
+}
 
 .ui-gb-content {
   position: relative;
@@ -169,14 +156,14 @@ const css = /* css */ `
   from { transform: translate3d(0, 0, 0); }
   to { transform: translate3d(var(--ui-gb-dx), var(--ui-gb-dy), 0); }
 }
-@keyframes ui-gb-reveal {
-  from { --ui-gb-r: 0%; }
-  to { --ui-gb-r: 100%; }
+@keyframes ui-gb-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .ui-gb-lines { animation: none; }
-  .ui-gb[data-reveal] .ui-gb-reveal { -webkit-mask-image: none; mask-image: none; animation: none; }
+  .ui-gb[data-reveal] .ui-gb-reveal { animation: none; }
 }
 
 /* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */

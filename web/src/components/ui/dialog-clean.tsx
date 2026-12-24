@@ -391,7 +391,7 @@ function Layer({
     >
       {/* React 19 hoists this into <head> once, no matter how many dialogs render */}
       <style href="ui-dialog-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <div ref={panel} className="ui-dlgc__panel" data-size={size} data-alert={alert || undefined} tabIndex={-1} style={panelStyle}>
         <div className="ui-dlgc__head">

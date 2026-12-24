@@ -78,7 +78,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
-  GridBackground,
   HeaderTab,
   InlineNote,
   Input,
@@ -1009,13 +1008,6 @@ function WorkflowCanvasWorkspace({
           onDragOver={handleDragOver}
           onDrop={handleDrop}
         >
-          <GridBackground
-            size={36}
-            speed={0}
-            reveal={false}
-            fade={82}
-            className="!absolute inset-0 pointer-events-none opacity-65"
-          />
           <ReactFlow
             nodes={nodes}
             edges={renderedEdges}

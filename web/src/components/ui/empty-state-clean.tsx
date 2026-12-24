@@ -32,7 +32,7 @@ export function EmptyState({ title, text, action, icon = FILE, bare, tall, class
     <>
       {/* React 19 hoists this into <head> once, no matter how many render */}
       <style href="ui-empty-state-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <div className={["ui-estc", className].filter(Boolean).join(" ")} data-bare={bare || undefined} data-tall={tall || undefined} {...rest}>
         {/* icon={null}: no tile at all, the title moves up */}

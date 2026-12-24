@@ -46,7 +46,7 @@ export function TipsPanel({ title = "Tips", tips, onClose, closeLabel = "Close",
   return (
     <>
       <style href="ui-tips-panel-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <section className={["ui-tpc", className].filter(Boolean).join(" ")} aria-label={title}>
         <header className="ui-tpc__head">

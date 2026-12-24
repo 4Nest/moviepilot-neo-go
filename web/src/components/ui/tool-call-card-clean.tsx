@@ -130,7 +130,7 @@ export function ToolCallCard({
     >
       {/* React 19 hoists this into <head> once, no matter how many cards render */}
       <style href="ui-tool-call-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <span className="ui-tclc-sr" role="status" aria-live="polite">
         {announce}
@@ -258,7 +258,7 @@ export function ToolCallGroup({
       data-open={open || undefined}
     >
       <style href="ui-tool-call-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <span className="ui-tclc-sr" role="status" aria-live="polite">
         {running ? runningLabel : `${count}${failed ? `，${failed} 项失败` : ""}`}

@@ -1,4 +1,4 @@
-@layer theme, base, aui, components, utilities;
+@layer properties, theme, base, aui, components, utilities;
 @import "tailwindcss";
 /* 独立插件仓 ESM UI 共享主站 CSS：显式保留外部官方/社区插件使用的栅格与语义样式白名单，彻底解除主仓对插件源码的构建耦合 */
 @source inline("{md:,lg:}col-span-{1..12} bg-[var(--accent)] bg-[var(--accent-subtle)] border-[color-mix(in_srgb,var(--status-ok)_35%,transparent)] border-[var(--accent)] border-[var(--accent)]/40 h-[110px] hover:border-[var(--border-subtle)] hover:text-[var(--accent-primary)] max-h-24 max-w-[420px] min-h-[36px] min-w-[540px] pr-5 py-7 self-end text-2xl w-[74px]");
@@ -458,23 +458,19 @@ html.light {
 
 @keyframes mp-tab-panel-in {
   from {
-    opacity: 0;
-    transform: translate3d(0, 3px, 0);
+    opacity: 0.01;
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes mp-page-in {
   from {
-    opacity: 0;
-    transform: translate3d(0, 4px, 0);
+    opacity: 0.01;
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -637,11 +633,11 @@ html.light {
 }
 
 .mp-anim-tab-in {
-  animation: mp-tab-panel-in var(--mp-dur-fast) var(--mp-ease-std) backwards;
+  animation: mp-tab-panel-in 120ms var(--mp-ease-out) backwards;
 }
 
 .mp-anim-page-in {
-  animation: mp-page-in var(--mp-dur-normal) var(--mp-ease-std) backwards;
+  animation: mp-page-in 140ms var(--mp-ease-out) backwards;
 }
 
 /* ==================== 丝绒暗房登录 & 幕启舒展（Curtain Aperture）三层错峰进场 ==================== */
@@ -1509,6 +1505,37 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
 
 .ui-dpkc {
   --ui-dpkc-accent: var(--accent-text);
+  --ui-dpkc-surface: var(--field-bg);
+  --ui-dpkc-shadow: inset 0 0 0 1px var(--border-subtle);
+  --ui-dpkc-shadow-hover: inset 0 0 0 1px var(--border-hairline);
+  --ui-dpkc-shadow-open: inset 0 0 0 1px var(--accent-primary), 0 0 0 2px color-mix(in srgb, var(--accent-primary) 30%, transparent);
+  --ui-dpkc-focus: var(--accent-primary);
+  --h: 34px;
+  --radius: 8px;
+}
+
+.ui-dpkc[data-size="sm"] {
+  --h: 32px;
+  --px: 10px;
+  --fs: 12px;
+  --radius: 8px;
+}
+
+.ui-selc {
+  --ui-selc-surface: var(--field-bg);
+  --ui-selc-shadow: inset 0 0 0 1px var(--border-subtle);
+  --ui-selc-shadow-hover: inset 0 0 0 1px var(--border-hairline);
+  --ui-selc-shadow-open: inset 0 0 0 1px var(--accent-primary), 0 0 0 2px color-mix(in srgb, var(--accent-primary) 30%, transparent);
+  --ui-selc-focus: var(--accent-primary);
+  --h: 34px;
+  --radius: 8px;
+}
+
+.ui-selc[data-size="sm"] {
+  --h: 32px;
+  --px: 10px;
+  --fs: 12px;
+  --radius: 8px;
 }
 
 .ui-otpc {

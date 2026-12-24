@@ -106,7 +106,7 @@ export function MessageText({ version, children, className }: { version: string 
   return (
     <div className={["ui-mac-text", className].filter(Boolean).join(" ")} style={{ height }}>
       <style href="ui-message-actions-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <div ref={inner} className="ui-mac-text__inner" dir="auto">
         <Swap id={String(version)} className="ui-mac-text__swap">
@@ -497,7 +497,7 @@ export function MessageActions({
       data-active={active ? "" : undefined}
     >
       <style href="ui-message-actions-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
 
       <div className="ui-mac__bar" role="group" aria-label={label}>

@@ -304,7 +304,7 @@ export function DatePicker({
     >
       {/* React 19 hoists this into <head> once, no matter how many pickers render */}
       <style href="ui-date-picker-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       {label != null && (
         <div className="ui-dpkc__head">

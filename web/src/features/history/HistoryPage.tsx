@@ -1183,6 +1183,13 @@ export default function HistoryPage() {
     const timeMeta = formatCompactNaturalTime(item.date, item.date_ts)
     const fileSize = getHistoryFileSize(item)
     const episodeMeta = getSeasonEpisodeTagMeta(item)
+    const episodeBadgeTitle =
+      episodeMeta.full &&
+      (episodeMeta.short !== episodeMeta.full ||
+        /[–\-~,，]/.test(episodeMeta.full) ||
+        episodeMeta.full.length > 10)
+        ? episodeMeta.full
+        : undefined
     const qualityTag = getQualityTag(item)
     const secondaryLine = item.category || [item.year, item.type].filter(Boolean).join(' · ') || item.type || ''
     const pathExpanded = Boolean(desktopExpandedPaths[item.id])
@@ -1246,7 +1253,7 @@ export default function HistoryPage() {
               >
                 {episodeMeta.full ? (
                   <span
-                    title={episodeMeta.full}
+                    title={episodeBadgeTitle}
                     className="inline-block max-w-[140px] truncate align-middle px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums"
                   >
                     {episodeMeta.short || episodeMeta.full}
@@ -1263,7 +1270,7 @@ export default function HistoryPage() {
                 <span>{item.title || '未识别'}</span>
                 {episodeMeta.full && (
                   <span
-                    title={episodeMeta.full}
+                    title={episodeBadgeTitle}
                     className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums"
                   >
                     {episodeMeta.short || episodeMeta.full}

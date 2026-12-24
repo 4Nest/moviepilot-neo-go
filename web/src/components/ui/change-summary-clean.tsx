@@ -32,7 +32,7 @@ export function ChangeSummary({ title = "What's changed", period, icon, changes,
   return (
     <>
       <style href="ui-change-summary-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <section className={["ui-csc", className].filter(Boolean).join(" ")} aria-label={title}>
         <header className="ui-csc__head">

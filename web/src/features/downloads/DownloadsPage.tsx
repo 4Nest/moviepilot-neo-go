@@ -46,7 +46,6 @@ import {
   EmptyState,
   HeaderTab,
   InlineNote,
-  NumberTicker,
   ProgressiveGrid,
   QueryErrorState,
   SearchInput,
@@ -1083,11 +1082,9 @@ export default function DownloadsPage() {
               <ArrowDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span className="sr-only">总下载速率 </span>
               <span className="mp-privacy tabular-nums inline-flex items-baseline gap-0.5">
-                <NumberTicker
-                  value={dlSpeed.value}
-                  format={{ maximumFractionDigits: dlSpeed.fractionDigits }}
-                  duration={450}
-                />
+                <span>
+                  {new Intl.NumberFormat(undefined, { maximumFractionDigits: dlSpeed.fractionDigits }).format(dlSpeed.value)}
+                </span>
                 <span>{dlSpeed.unit}</span>
               </span>
             </span>
@@ -1095,18 +1092,16 @@ export default function DownloadsPage() {
               <ArrowUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span className="sr-only">总上传速率 </span>
               <span className="mp-privacy tabular-nums inline-flex items-baseline gap-0.5">
-                <NumberTicker
-                  value={ulSpeed.value}
-                  format={{ maximumFractionDigits: ulSpeed.fractionDigits }}
-                  duration={450}
-                />
+                <span>
+                  {new Intl.NumberFormat(undefined, { maximumFractionDigits: ulSpeed.fractionDigits }).format(ulSpeed.value)}
+                </span>
                 <span>{ulSpeed.unit}</span>
               </span>
             </span>
             <span className="text-[var(--fg-muted)] inline-flex items-baseline gap-1">
               <span>共</span>
-              <strong className="font-semibold text-[var(--fg-secondary)]">
-                <NumberTicker value={rawTasks.length} duration={450} />
+              <strong className="font-semibold text-[var(--fg-secondary)] tabular-nums">
+                {rawTasks.length}
               </strong>
               <span>项活跃任务</span>
             </span>

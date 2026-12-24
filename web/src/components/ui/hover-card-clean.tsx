@@ -241,7 +241,7 @@ export function HoverCard({
     <>
       {/* React 19 hoists this into <head> once, no matter how many cards render */}
       <style href="ui-hover-card-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       {trig}
       {open && (

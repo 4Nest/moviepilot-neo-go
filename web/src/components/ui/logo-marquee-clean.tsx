@@ -342,7 +342,7 @@ export function LogoMarquee({
   return (
     <>
       <style href="ui-logo-marquee-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <div
         ref={root}

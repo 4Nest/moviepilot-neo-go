@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { AppErrorBoundary } from './RouteErrorBoundary'
+import { prefetchRoute } from './routePrefetch'
 import { TransferQueueNavbarIndicator, useTransferQueue } from '@/features/history/TransferQueuePanel'
 import { ACTIVE_DOWNLOADS_QUERY_KEY, LOGGING_SCOPES_QUERY_KEY } from '@/lib/api/queryInvalidation'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -2502,6 +2503,8 @@ function HorizontalNavBar({
                       key={item.key ?? item.to}
                       to={item.to}
                       end={item.exact}
+                      onPointerEnter={() => prefetchRoute(item.to)}
+                      onFocus={() => prefetchRoute(item.to)}
                       className={cn(
                         'h-[34px] px-3 rounded-[8px] inline-flex items-center gap-2 text-[13px] border transition-[background-color,color,border-color,box-shadow]',
                         active
@@ -2575,6 +2578,8 @@ function HorizontalNavBar({
                           key={item.key ?? item.to}
                           type="button"
                           role="menuitem"
+                          onPointerEnter={() => prefetchRoute(item.to)}
+                          onFocus={() => prefetchRoute(item.to)}
                           onClick={() => {
                             setOpenGroupId(null)
                             navigate(item.to)
@@ -3253,6 +3258,8 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
               const linkNode = (
                 <Link
                   to={item.to}
+                  onPointerEnter={() => prefetchRoute(item.to)}
+                  onFocus={() => prefetchRoute(item.to)}
                   onClick={onSelectItem}
                   title={collapsed ? item.label : undefined}
                   aria-label={collapsed ? item.label : undefined}
@@ -3779,6 +3786,8 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
               <Link
                 key={tab.to}
                 to={tab.to}
+                onPointerEnter={() => prefetchRoute(tab.to)}
+                onFocus={() => prefetchRoute(tab.to)}
                 className={cn(
                   'h-[46px] rounded-[10px] flex flex-col items-center justify-center gap-0.5 mp-text-ui border transition-colors',
                   active

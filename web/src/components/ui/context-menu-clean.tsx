@@ -230,7 +230,7 @@ export function ContextMenu({
     <>
       {/* React 19 hoists this into <head> once, no matter how many menus render */}
       <style href="ui-context-menu-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       {area$}
       {at && list.length > 0 && (

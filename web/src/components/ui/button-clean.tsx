@@ -64,7 +64,7 @@ export function Button({
     <>
       {/* React 19 hoists this into <head> once, no matter how many buttons render */}
       <style href="ui-button-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <button
         type={type}

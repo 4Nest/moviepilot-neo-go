@@ -22,7 +22,7 @@ export function Spinner({ size = 14, label, className, ...rest }: SpinnerProps) 
     <>
       {/* React 19 hoists this into <head> once, no matter how many spinners render */}
       <style href="ui-spinner-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <svg
         {...rest}

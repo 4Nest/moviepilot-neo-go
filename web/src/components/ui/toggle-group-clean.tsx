@@ -137,7 +137,7 @@ export function ToggleGroup<T extends string = string>(props: ToggleGroupProps<T
     >
       {/* React 19 hoists this into <head> once, no matter how many groups render */}
       <style href="ui-toggle-group-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       {items.map((it) => {
         const pressed = on.includes(it.value);

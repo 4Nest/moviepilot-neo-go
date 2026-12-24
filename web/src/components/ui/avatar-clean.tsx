@@ -73,7 +73,7 @@ export function Avatar({
     <>
       {/* React 19 hoists this into <head> once, no matter how many avatars render */}
       <style href="ui-avatar-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <span
         className={["ui-avtc", className].filter(Boolean).join(" ")}
@@ -136,7 +136,7 @@ export function AvatarGroup({ max = 4, size = 32, total, className, children, ..
   return (
     <>
       <style href="ui-avatar-clean" precedence="default">
-        {`@layer aui {\n${css}\n}`}
+        {`@layer properties, theme, base, aui, components, utilities;\n@layer aui {\n${css}\n}`}
       </style>
       <div role="group" className={["ui-avtc__group", className].filter(Boolean).join(" ")} data-size={scale} {...rest}>
         {shown.map((item) => (item.type === Avatar ? cloneElement(item, { size: scale }) : item))}
