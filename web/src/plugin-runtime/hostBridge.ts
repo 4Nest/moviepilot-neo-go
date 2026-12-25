@@ -298,47 +298,209 @@ export function getPluginProxyBaseUrl(pluginId: string): string {
   return `/api/v1/plugin/proxy/${encodeURIComponent(pluginId)}`
 }
 
+const ENCODED_TRAVERSAL_PATTERN = /%(?:2e|2f|5c|00|23)/i
+const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/
+const URL_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
+
+function assertSafePluginId(pluginId: string): string {
+  const clean = (pluginId || '').trim()
+  if (
+    !clean ||
+    clean === '.' ||
+    clean === '..' ||
+    clean.includes('/') ||
+    clean.includes('\\') ||
+    clean.includes('?') ||
+    clean.includes('#') ||
+    CONTROL_CHAR_PATTERN.test(clean)
+  ) {
+    throw new Error('插件标识非法，无法构造插件请求路径')
+  }
+  return clean
+}
+
+function splitPathAndQuery(raw: string): { pathPart: string; queryPart: string } {
+  const qIdx = raw.indexOf('?')
+  if (qIdx < 0) {
+    return { pathPart: raw, queryPart: '' }
+  }
+  return {
+    pathPart: raw.slice(0, qIdx),
+    queryPart: raw.slice(qIdx),
+  }
+}
+
+function assertNoPathTraversal(pathPart: string, rawForError: string): void {
+  if (ENCODED_TRAVERSAL_PATTERN.test(pathPart)) {
+    throw new Error(`插件请求越界：禁止编码路径穿越或分隔符 (${rawForError})`)
+  }
+  for (const seg of pathPart.split('/')) {
+    if (seg === '.' || seg === '..') {
+      throw new Error(`插件请求越界：禁止路径穿越段 (${rawForError})`)
+    }
+  }
+  try {
+    const decoded = decodeURIComponent(pathPart)
+    if (
+      decoded.includes('\\') ||
+      decoded.includes('?') ||
+      decoded.includes('#') ||
+      CONTROL_CHAR_PATTERN.test(decoded)
+    ) {
+      throw new Error(`插件请求越界：路径包含非法字符 (${rawForError})`)
+    }
+    for (const seg of decoded.split('/')) {
+      if (seg === '.' || seg === '..') {
+        throw new Error(`插件请求越界：路径解码后包含穿越段 (${rawForError})`)
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('插件请求越界')) {
+      throw err
+    }
+    throw new Error(`插件请求越界：无效的 URL 编码路径 (${rawForError})`)
+  }
+}
+
+function matchPluginNamespacePrefix(pathPart: string, prefixes: string[]): string | null {
+  for (const prefix of prefixes) {
+    if (pathPart === prefix) return ''
+    if (pathPart.startsWith(`${prefix}/`)) {
+      return pathPart.slice(prefix.length)
+    }
+  }
+  return null
+}
+
 /**
  * 将插件发起的相对路径或完整 proxy 路径严格约束在本插件 /api/v1/plugin/proxy/<id> 范围内。
- * 拒绝任何外站 URL、跨插件路径或 .. 路径穿越。
+ * 拒绝任何外站 URL、跨插件路径、编码穿越、hash 绕过或 .. 路径穿越。
  */
 export function resolveScopedProxyUrl(pluginId: string, input: string): string {
+  const cleanPluginId = assertSafePluginId(pluginId)
   const trimmed = (input || '').trim()
   if (!trimmed) {
     throw new Error('插件请求路径不能为空')
   }
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) || trimmed.startsWith('//') || trimmed.includes('\\')) {
+  if (
+    URL_SCHEME_PATTERN.test(trimmed) ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('#') ||
+    CONTROL_CHAR_PATTERN.test(trimmed)
+  ) {
     throw new Error(`插件请求越界：禁止访问外部或非代理地址 (${trimmed})`)
   }
 
-  const proxyBase = getPluginProxyBaseUrl(pluginId)
-  const rawProxyBase = `/api/v1/plugin/proxy/${pluginId}`
+  const { pathPart, queryPart } = splitPathAndQuery(trimmed)
+  assertNoPathTraversal(pathPart, trimmed)
+
+  const proxyBase = getPluginProxyBaseUrl(cleanPluginId)
+  const rawProxyBase = `/api/v1/plugin/proxy/${cleanPluginId}`
 
   let candidate: string
-  if (trimmed === proxyBase || trimmed.startsWith(`${proxyBase}/`) || trimmed.startsWith(`${proxyBase}?`)) {
-    candidate = trimmed
-  } else if (
-    trimmed === rawProxyBase ||
-    trimmed.startsWith(`${rawProxyBase}/`) ||
-    trimmed.startsWith(`${rawProxyBase}?`)
-  ) {
-    candidate = `${proxyBase}${trimmed.slice(rawProxyBase.length)}`
-  } else if (trimmed.startsWith('/api/')) {
+  const matchedSuffix = matchPluginNamespacePrefix(pathPart, [proxyBase, rawProxyBase])
+  if (matchedSuffix !== null) {
+    candidate = `${proxyBase}${matchedSuffix}${queryPart}`
+  } else if (/^\/api\//i.test(pathPart)) {
     throw new Error(`插件请求越界：仅允许访问本插件代理前缀 ${proxyBase}`)
   } else {
-    const rel = trimmed.replace(/^\/+/, '')
-    candidate = `${proxyBase}/${rel}`
+    const rel = pathPart.replace(/^\/+/, '')
+    candidate = rel ? `${proxyBase}/${rel}${queryPart}` : `${proxyBase}${queryPart}`
   }
 
   const parsed = new URL(candidate, 'http://mp-plugin-scope.invalid')
   if (parsed.origin !== 'http://mp-plugin-scope.invalid') {
     throw new Error('插件请求越界：非法目标源')
   }
+  if (parsed.hash) {
+    throw new Error('插件请求越界：禁止包含 URL Fragment')
+  }
   if (parsed.pathname !== proxyBase && !parsed.pathname.startsWith(`${proxyBase}/`)) {
     throw new Error(`插件请求越界：路径规范化后逃逸出代理前缀 ${proxyBase}`)
   }
 
   return `${parsed.pathname}${parsed.search}`
+}
+
+/**
+ * 将声明式 JSON UI Schema 中的 data_action / submit_action / actions[].action 严格收敛至当前 pluginId 命名空间：
+ * - 允许相对动作路径（如 config/get、/config?format=schema）-> plugin/<id>/action/<rel>
+ * - 允许显式本插件动作路径 /api/v1/plugin/<id>/action/<rel> -> plugin/<id>/action/<rel>
+ * - 允许显式本插件代理路径 /api/v1/plugin/proxy/<id>/<rel> -> /api/v1/plugin/proxy/<id>/<rel>
+ * - 严格拒绝任意宿主 /api/*、跨插件路径、协议 URL、// 协议相对 URL、# hash、编码穿越及 _internal/_proxy 内部端点。
+ */
+export function resolveDeclarativeActionUrl(pluginId: string, actionPath: string): string {
+  const cleanPluginId = assertSafePluginId(pluginId)
+  const trimmed = (actionPath || '').trim()
+  if (!trimmed) {
+    throw new Error('插件动作路径不能为空')
+  }
+  if (
+    URL_SCHEME_PATTERN.test(trimmed) ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('#') ||
+    CONTROL_CHAR_PATTERN.test(trimmed)
+  ) {
+    throw new Error(`插件动作越界：禁止访问外部或非法地址 (${trimmed})`)
+  }
+
+  const { pathPart, queryPart } = splitPathAndQuery(trimmed)
+  assertNoPathTraversal(pathPart, trimmed)
+
+  const encodedId = encodeURIComponent(cleanPluginId)
+  const proxyBase = getPluginProxyBaseUrl(cleanPluginId)
+  const rawProxyBase = `/api/v1/plugin/proxy/${cleanPluginId}`
+  const actionBase = `/api/v1/plugin/${encodedId}/action`
+  const rawActionBase = `/api/v1/plugin/${cleanPluginId}/action`
+
+  // 显式 /api/* 路径仅放行当前插件自身的 proxy 或 action 命名空间，绝不允许直通宿主 API
+  if (/^\/api\//i.test(pathPart)) {
+    if (matchPluginNamespacePrefix(pathPart, [proxyBase, rawProxyBase]) !== null) {
+      return resolveScopedProxyUrl(cleanPluginId, trimmed)
+    }
+    const actionSuffix = matchPluginNamespacePrefix(pathPart, [actionBase, rawActionBase])
+    if (actionSuffix === null) {
+      throw new Error(`插件动作越界：禁止访问当前插件命名空间之外的宿主接口 (${trimmed})`)
+    }
+    const rel = actionSuffix.replace(/^\/+/, '')
+    if (!rel) {
+      throw new Error('插件动作越界：缺少具体动作子路径')
+    }
+    return buildScopedActionRelativePath(encodedId, rel, queryPart, trimmed)
+  }
+
+  const rel = pathPart.replace(/^\/+/, '')
+  if (!rel) {
+    throw new Error('插件动作越界：动作路径不能为空')
+  }
+  return buildScopedActionRelativePath(encodedId, rel, queryPart, trimmed)
+}
+
+function buildScopedActionRelativePath(
+  encodedId: string,
+  relPath: string,
+  queryPart: string,
+  rawForError: string,
+): string {
+  const expectedPrefix = `/api/v1/plugin/${encodedId}/action/`
+  const parsed = new URL(`${expectedPrefix}${relPath}${queryPart}`, 'http://mp-plugin-scope.invalid')
+  if (parsed.origin !== 'http://mp-plugin-scope.invalid' || parsed.hash) {
+    throw new Error(`插件动作越界：非法动作路径 (${rawForError})`)
+  }
+  if (!parsed.pathname.startsWith(expectedPrefix)) {
+    throw new Error(`插件动作越界：路径规范化后逃逸出插件动作命名空间 (${rawForError})`)
+  }
+  const normalizedRel = parsed.pathname.slice(expectedPrefix.length)
+  if (!normalizedRel) {
+    throw new Error(`插件动作越界：缺少有效动作子路径 (${rawForError})`)
+  }
+  const firstSeg = normalizedRel.split('/')[0].toLowerCase()
+  if (firstSeg === '_internal' || firstSeg === '_proxy') {
+    throw new Error(`插件动作越界：禁止访问插件内部端点 (${rawForError})`)
+  }
+  return `plugin/${encodedId}/action/${normalizedRel}${parsed.search}`
 }
 
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])

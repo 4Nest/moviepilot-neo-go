@@ -1,5 +1,6 @@
 import { QueryClient } from '@tanstack/react-query'
 import { ApiError } from '@/lib/api/client'
+import { registerAuthSessionCleanup } from '@/stores/authStore'
 
 function extractHttpStatus(error: unknown): number | null {
   if (error instanceof ApiError && Number.isFinite(error.status)) {
@@ -42,4 +43,9 @@ export const queryClient = new QueryClient({
       retry: 0,
     },
   },
+})
+
+// 在任意登出、401 会话失效或切换账号时统一清空全局查询缓存，杜绝跨账号缓存命中与提权泄露
+registerAuthSessionCleanup(() => {
+  queryClient.clear()
 })
