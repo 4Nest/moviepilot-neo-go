@@ -341,13 +341,13 @@ function sanitizeDirectoryForSave(source: TransferDirectoryConf, priority: numbe
   const cleaned: Record<string, any> = {
     ...source,
     priority,
+    download_type_folder: Boolean(source.download_type_folder),
+    download_category_folder: Boolean(source.download_category_folder),
     library_type_folder: Boolean(source.library_type_folder !== false),
     library_category_folder: Boolean(source.library_category_folder !== false),
     renaming: Boolean(source.renaming !== false),
     scraping: Boolean(source.scraping !== false),
   }
-  delete cleaned.download_type_folder
-  delete cleaned.download_category_folder
   delete cleaned.monitor_mode
   delete cleaned.notify
   return cleaned as TransferDirectoryConf

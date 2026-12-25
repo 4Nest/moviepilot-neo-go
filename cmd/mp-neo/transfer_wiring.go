@@ -1740,7 +1740,8 @@ func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db
 	return pol
 }
 
-// resolveDownloadDirForMedia 按媒体类型与二级分类从 Directories 中解析最匹配的 download_path（供订阅/搜索未指定 save_path 时回填）。
+// resolveDownloadDirForMedia 按媒体类型与二级分类从 Directories 中解析最匹配的 download_path（供订阅/搜索未指定 save_path 时回填），
+// 并按命中规则的 download_type_folder / download_category_folder 开关（默认均为 false）安全拼接子目录。
 func resolveDownloadDirForMedia(ctx context.Context, database *db.DB, mediaType domain.MediaType, mediaCategory string) string {
 	if database == nil {
 		return ""
@@ -1753,40 +1754,7 @@ func resolveDownloadDirForMedia(ctx context.Context, database *db.DB, mediaType 
 	if !ok {
 		return ""
 	}
-	var (
-		bestPath string
-		bestSpec = -1
-		bestPrio = 0
-	)
-	for _, item := range arr {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if en, exists := m["enabled"]; exists {
-			if b, isB := en.(bool); isB && !b {
-				continue
-			}
-		}
-		if !domain.IsDownloaderMonitorType(firstMapString(m, "monitor_type")) {
-			continue
-		}
-		dlPath := strings.TrimSpace(firstMapString(m, "download_path", "dir_src_path"))
-		if dlPath == "" {
-			continue
-		}
-		mediaOK, spec := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
-		if !mediaOK {
-			continue
-		}
-		prio := toIntDirectoryPriority(m["priority"])
-		if bestPath == "" || spec > bestSpec || (spec == bestSpec && prio < bestPrio) {
-			bestPath = dlPath
-			bestSpec = spec
-			bestPrio = prio
-		}
-	}
-	return bestPath
+	return domain.ResolveDownloadDirFromRules(arr, mediaType, mediaCategory)
 }
 
 // resolveLocalLibraryRoot 动态读取 systemconfig("Directories") 解析默认本地媒体库 LocalRoot，

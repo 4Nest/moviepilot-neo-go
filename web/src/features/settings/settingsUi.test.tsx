@@ -3218,8 +3218,8 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     const savedDir0 = (dirCall?.[1] as any[])?.[0]
     expect(savedDir0?.monitor_mode).toBeUndefined()
     expect(savedDir0?.notify).toBeUndefined()
-    expect(savedDir0?.download_type_folder).toBeUndefined()
-    expect(savedDir0?.download_category_folder).toBeUndefined()
+    expect(savedDir0?.download_type_folder).toBe(false)
+    expect(savedDir0?.download_category_folder).toBe(false)
 
     // 3. 搜索 & 下载 Tab：不再渲染媒体检索数据源、单站搜索超时、命中高档即早停、多片名扩展搜索、种子下载优选排序
     fireEvent.click(screen.getByRole('tab', { name: '搜索 & 下载' }))
@@ -3251,5 +3251,103 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(savedStrat.best_version_rule_group).toBeUndefined()
     expect(savedStrat.first_download_backfill).toBeUndefined()
     expect(savedStrat.subscribe_mode).toBe('rss')
+  })
+
+  it('Issue #322: 目录编辑表单渲染并持久化 download_type_folder / download_category_folder 开关（新建默认关闭、开启精准提交 true、重新打开保持开启）', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
+    let persistedDirectories: any[] = [
+      {
+        name: '通用下载目录',
+        storage: 'local',
+        download_path: '/Media1/Downloads',
+        download_type_folder: true,
+        download_category_folder: false,
+        monitor_type: 'downloader',
+        transfer_type: 'link',
+        library_storage: 'local',
+        library_path: '/Media1/Library',
+        library_type_folder: true,
+        library_category_folder: true,
+        renaming: true,
+        scraping: true,
+      },
+    ]
+
+    const postSpy = vi.spyOn(api, 'post').mockImplementation((async (url: string, payload: any) => {
+      if (url === 'system/setting/Directories' && Array.isArray(payload)) {
+        persistedDirectories = structuredClone(payload)
+      }
+      return { success: true }
+    }) as any)
+
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'system/env') return { data: {} }
+      if (url === 'system/setting/Storages') {
+        return { data: { value: [{ name: '本地存储', type: 'local', config: { path: '/media' } }] } }
+      }
+      if (url === 'system/setting/Directories') {
+        return { data: { value: structuredClone(persistedDirectories) } }
+      }
+      if (url.startsWith('system/settings/batch')) {
+        return {
+          data: {
+            values: {
+              Storages: [{ name: '本地存储', type: 'local', config: { path: '/media' } }],
+              Directories: structuredClone(persistedDirectories),
+            },
+          },
+        }
+      }
+      return { data: { value: [] } }
+    }) as any)
+
+    // 1. 回显已有目录：download_type_folder=true、download_category_folder=false
+    const view1 = renderSettings('/settings?tab=directory')
+    fireEvent.click(await screen.findByText('通用下载目录'))
+    const existingDlTypeSwitch = await screen.findByRole('switch', { name: '下载按类型建目录' })
+    const existingDlCatSwitch = screen.getByRole('switch', { name: '下载按二级分类建目录' })
+    expect(existingDlTypeSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(existingDlCatSwitch.getAttribute('aria-checked')).toBe('false')
+
+    // 2. 点击「添加目录」新建目录：下载侧两个开关默认均为 false，手动全部开启并保存
+    fireEvent.click(screen.getByRole('button', { name: /添加目录/ }))
+    const allDlTypeSwitches = await screen.findAllByRole('switch', { name: '下载按类型建目录' })
+    const allDlCatSwitches = screen.getAllByRole('switch', { name: '下载按二级分类建目录' })
+    const newDlTypeSwitch = allDlTypeSwitches[allDlTypeSwitches.length - 1]
+    const newDlCatSwitch = allDlCatSwitches[allDlCatSwitches.length - 1]
+    expect(newDlTypeSwitch.getAttribute('aria-checked')).toBe('false')
+    expect(newDlCatSwitch.getAttribute('aria-checked')).toBe('false')
+
+    fireEvent.click(newDlTypeSwitch)
+    fireEvent.click(newDlCatSwitch)
+    expect(newDlTypeSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(newDlCatSwitch.getAttribute('aria-checked')).toBe('true')
+
+    const saveButtons = screen.getAllByRole('button', { name: /保存目录/ })
+    fireEvent.click(saveButtons[saveButtons.length - 1])
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenLastCalledWith(
+        'system/setting/Directories',
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: '目录配置 2',
+            download_type_folder: true,
+            download_category_folder: true,
+          }),
+        ]),
+      )
+    })
+    expect(persistedDirectories).toHaveLength(2)
+    expect(persistedDirectories[1].download_type_folder).toBe(true)
+    expect(persistedDirectories[1].download_category_folder).toBe(true)
+
+    view1.unmount()
+
+    // 3. 重新挂载并展开新建目录，验证 download_type_folder / download_category_folder 回显保持开启
+    renderSettings('/settings?tab=directory')
+    fireEvent.click(await screen.findByText('目录配置 2'))
+    const reopenedType = await screen.findByRole('switch', { name: '下载按类型建目录' })
+    const reopenedCat = screen.getByRole('switch', { name: '下载按二级分类建目录' })
+    expect(reopenedType.getAttribute('aria-checked')).toBe('true')
+    expect(reopenedCat.getAttribute('aria-checked')).toBe('true')
   })
 })

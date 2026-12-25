@@ -576,6 +576,11 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 					}
 				}
 			}
+			if cat == "" {
+				if meta := chain.SubscribeDispatchMetaFromContext(rctx); meta != nil {
+					cat = strings.TrimSpace(meta.MediaCategory)
+				}
+			}
 			return resolveDownloadDirForMedia(rctx, database, sub.Type, cat)
 		})
 	searchChain := chain.NewSearchChain(siteChain, searchEng, recognizer, torrentFilter)
@@ -5532,6 +5537,12 @@ func (g *workflowDownloadGateway) DownloadSingle(ctx context.Context, req workfl
 		sub.Season = 1
 	}
 	dispatchCtx := ctx
+	var dispatchMeta chain.SubscribeDispatchMeta
+	hasDispatchMeta := false
+	if req.Torrent.MediaInfo != nil && strings.TrimSpace(req.Torrent.MediaInfo.Category) != "" {
+		dispatchMeta.MediaCategory = strings.TrimSpace(req.Torrent.MediaInfo.Category)
+		hasDispatchMeta = true
+	}
 	if req.OnlyLack && len(req.ExistingEpisodes) > 0 {
 		completedSet := make(map[int]bool, len(req.ExistingEpisodes))
 		for _, ep := range req.ExistingEpisodes {
@@ -5540,10 +5551,12 @@ func (g *workflowDownloadGateway) DownloadSingle(ctx context.Context, req workfl
 			}
 		}
 		if len(completedSet) > 0 {
-			dispatchCtx = chain.WithSubscribeDispatchMeta(ctx, chain.SubscribeDispatchMeta{
-				CompletedSet: completedSet,
-			})
+			dispatchMeta.CompletedSet = completedSet
+			hasDispatchMeta = true
 		}
+	}
+	if hasDispatchMeta {
+		dispatchCtx = chain.WithSubscribeDispatchMeta(ctx, dispatchMeta)
 	}
 	hash, err := g.dlAdapter.DispatchDownload(dispatchCtx, sub, *req.Torrent.TorrentInfo, "")
 	if hash != "" && strings.TrimSpace(req.Labels) != "" && g.dlMgr != nil && (err == nil || errors.Is(err, chain.ErrTorrentAlreadyInDownloader)) {
