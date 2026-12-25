@@ -253,3 +253,99 @@ func TestIssue307NotificationSwitchsHotReloadAdminOffAndDynamicSuperuser(t *test
 		t.Fatalf("切回 all 后应发往默认频道 -10099887766，实际=%v", gotRestored)
 	}
 }
+
+func TestDefaultNotificationScopesProtectChannelBeforeExplicitSave(t *testing.T) {
+	ctx := context.Background()
+	app, _, authReq, cleanup := newTestAppAndAuth(t)
+	defer cleanup()
+
+	var (
+		mu          sync.Mutex
+		sentChatIDs []string
+	)
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var payload map[string]any
+		_ = json.Unmarshal(raw, &payload)
+		mu.Lock()
+		if cid, ok := payload["chat_id"]; ok {
+			b, _ := json.Marshal(cid)
+			sentChatIDs = append(sentChatIDs, strings.Trim(string(b), `"`))
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":911}}`))
+	}))
+	defer tgSrv.Close()
+
+	// 仅保存 Telegram 公开频道，刻意不保存 NotificationSwitchs（模拟全新安装或只看过默认面板未点保存的现场）
+	saveNotif := authReq(http.MethodPost, "/api/v1/system/setting/Notifications", []map[string]any{
+		{
+			"name":    "TG公开频道",
+			"type":    "telegram",
+			"enabled": true,
+			"config": map[string]any{
+				"TELEGRAM_TOKEN":        "123456:DEFAULT_SCOPE_TOKEN",
+				"TELEGRAM_CHAT_ID":      "-10088776655",
+				"TELEGRAM_API_URL":      tgSrv.URL,
+				"TELEGRAM_RICH_MESSAGE": false,
+			},
+		},
+	})
+	saveNotif.Body.Close()
+	if saveNotif.StatusCode != http.StatusOK {
+		t.Fatalf("保存 Notifications 失败: %d", saveNotif.StatusCode)
+	}
+
+	// 1. 默认 admin 的 5 类通知在无管理员 ID 时必须 Fail-Closed（0 条发往频道）
+	for _, mt := range []string{"站点", "115风控", "媒体服务器", "系统", "插件"} {
+		_, del, err := app.Notifier.SendWithStats(ctx, domain.NotificationMessage{
+			MType: mt,
+			Title: "默认仅管理员保护-" + mt,
+			Text:  "绝不可发到频道",
+		})
+		if err != nil || del != 0 {
+			t.Fatalf("未保存 NotificationSwitchs 时分类 %q 默认应 Fail-Closed 不发频道，实际 delivered=%d err=%v", mt, del, err)
+		}
+	}
+	// 默认 all 的「整理入库」应正常发往频道
+	_, delOrg, err := app.Notifier.SendWithStats(ctx, domain.NotificationMessage{
+		MType: "整理入库",
+		Title: "默认全员分类",
+		Text:  "应发往频道",
+	})
+	if err != nil || delOrg != 1 {
+		t.Fatalf("默认 all 的整理入库应送达频道，实际 delivered=%d err=%v", delOrg, err)
+	}
+	mu.Lock()
+	gotStep1 := append([]string(nil), sentChatIDs...)
+	sentChatIDs = nil
+	mu.Unlock()
+	if !reflect.DeepEqual(gotStep1, []string{"-10088776655"}) {
+		t.Fatalf("仅应有整理入库发往频道，实际=%v", gotStep1)
+	}
+
+	// 2. 绑定活跃超管私聊 ID 后，默认仅管理员分类应精准私聊管理员，频道仍 0 条
+	adminUser, err := app.DB.GetUserByName(ctx, "admin")
+	if err != nil || adminUser == nil {
+		t.Fatalf("查询默认超管失败: err=%v user=%+v", err, adminUser)
+	}
+	if err := app.DB.UpdateUserProfile(ctx, adminUser.ID, nil, nil, nil, map[string]any{"telegram_userid": "778899"}); err != nil {
+		t.Fatalf("更新 admin telegram_userid 失败: %v", err)
+	}
+	_, delAdmin, err := app.Notifier.SendWithStats(ctx, domain.NotificationMessage{
+		MType: "站点",
+		Title: "站点熔断告警",
+		Text:  "应仅私聊超管",
+	})
+	if err != nil || delAdmin != 1 {
+		t.Fatalf("绑定超管后站点通知应仅发管理员，实际 delivered=%d err=%v", delAdmin, err)
+	}
+	mu.Lock()
+	gotStep2 := append([]string(nil), sentChatIDs...)
+	sentChatIDs = nil
+	mu.Unlock()
+	if !reflect.DeepEqual(gotStep2, []string{"778899"}) {
+		t.Fatalf("默认仅管理员通知应仅私聊 778899，绝不发往频道，实际=%v", gotStep2)
+	}
+}

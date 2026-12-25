@@ -407,9 +407,14 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 	if targetUser == "" {
 		targetUser = strings.TrimSpace(req.ChatID)
 	}
+	// 插件未显式声明分类时默认归入「插件」，使其严格受「系统与插件」场景通知权限（all/admin/off）约束，防止绕过发往公开频道
+	mtype := strings.TrimSpace(req.MType)
+	if mtype == "" {
+		mtype = "插件"
+	}
 	nmsg := domain.NotificationMessage{
 		Channel:          req.Channel,
-		MType:            req.MType,
+		MType:            mtype,
 		Title:            req.Title,
 		Text:             req.Text,
 		Image:            req.Image,

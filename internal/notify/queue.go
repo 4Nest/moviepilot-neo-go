@@ -171,6 +171,20 @@ const (
 	NotificationScopeOff NotificationScope = "off"
 )
 
+// DefaultGlobalNotificationScopes 返回与前端「场景通知开关」面板完全一致的默认全局范围基线：
+// 站点、115风控、媒体服务器、系统默认仅通知管理员（Fail-Closed，严禁在未手动保存前泄露到公开群组/频道）。
+func DefaultGlobalNotificationScopes() map[string]NotificationScope {
+	return map[string]NotificationScope{
+		"资源下载":  NotificationScopeAll,
+		"整理入库":  NotificationScopeAll,
+		"订阅":    NotificationScopeAll,
+		"站点":    NotificationScopeAdmin,
+		"115风控": NotificationScopeAdmin,
+		"媒体服务器": NotificationScopeAdmin,
+		"系统":    NotificationScopeAdmin,
+	}
+}
+
 // AdminRecipients 表示当前活跃超管（is_superuser=true && is_active=true）个人资料中绑定的各渠道定向 ID。
 type AdminRecipients struct {
 	TelegramUserIDs []string
@@ -586,21 +600,21 @@ func NormalizeNotificationCategory(raw string) string {
 	switch strings.ToLower(s) {
 	case "下载", "资源下载", "download", "downloadadded":
 		return "资源下载"
-	case "整理", "整理入库", "入库", "organize", "organizesuccess":
+	case "整理", "整理入库", "入库", "organize", "organizesuccess", "transfer", "strm":
 		return "整理入库"
-	case "订阅", "subscribe", "subscribeadded", "subscribecomplete":
+	case "订阅", "订阅动态", "subscribe", "subscribeadded", "subscribecomplete":
 		return "订阅"
-	case "站点", "site", "sitemessage":
+	case "站点", "站点与签到", "站点签到", "site", "sitemessage":
 		return "站点"
-	case "115风控", "115 风控", "cloudguard", "cloud115", "u115":
+	case "115风控", "115 风控", "115", "cloudguard", "cloud115", "u115", "cloud139", "u139":
 		return "115风控"
-	case "媒体服务器", "媒体库", "媒体库通知", "媒体播放", "媒体入库", "mediaserver", "media_server":
+	case "媒体服务器", "媒体库", "媒体库通知", "媒体播放", "媒体入库", "mediaserver", "media_server", "emby", "jellyfin", "plex":
 		return "媒体服务器"
 	case "手动处理", "manual":
 		return "手动处理"
 	case "插件", "插件消息", "plugin":
 		return "插件"
-	case "系统", "系统通知", "system", "其它", "其他", "other", "工作流", "workflow":
+	case "系统", "系统通知", "系统与插件", "system", "其它", "其他", "other", "工作流", "workflow", "告警", "alert":
 		return "系统"
 	default:
 		return s

@@ -87,3 +87,39 @@ func TestDomainNotifyAdapter_ReportsZeroDeliveryAndNormalizesCategories(t *testi
 		t.Fatalf("expected Success=true with external forwarder, got res=%+v err=%v", resForwarded, err)
 	}
 }
+
+type stubAdminNotifyDriver struct {
+	stubNotifyDriver
+	admins []string
+}
+
+func (s *stubAdminNotifyDriver) ResolveAdminTargets(_ notify.AdminRecipients) []string {
+	return s.admins
+}
+
+func TestDomainNotifyAdapter_EmptyMTypeDefaultsToPluginAndRespectsAdminScope(t *testing.T) {
+	disp := notify.NewDispatcher(notify.QueueOptions{})
+	drv := &stubAdminNotifyDriver{
+		stubNotifyDriver: stubNotifyDriver{name: "tg-channel"},
+		admins:           []string{"88001"},
+	}
+	disp.ReplaceAllWithScopes(
+		[]notify.ChannelRegistration{{Driver: drv, Type: "telegram"}},
+		map[string]notify.NotificationScope{
+			"系统": notify.NotificationScopeAdmin,
+		},
+	)
+
+	adapter := DomainNotifyAdapter{Sender: disp}
+	res, err := adapter.SendMessage(context.Background(), pluginsdk.NotifyMessageRequest{
+		MType: "",
+		Title: "未填分类的插件通知",
+		Text:  "应自动归入插件并继承系统仅管理员策略",
+	})
+	if err != nil || res == nil || !res.Success || res.Delivered != 1 {
+		t.Fatalf("expected admin-only delivery=1, got res=%+v err=%v", res, err)
+	}
+	if len(drv.sent) != 1 || drv.sent[0].MType != "插件" || drv.sent[0].UserID != "88001" {
+		t.Fatalf("expected MType=插件 and UserID=88001 (never broadcast to channel), got %+v", drv.sent)
+	}
+}

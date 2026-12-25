@@ -3567,9 +3567,10 @@ func loadActiveAdminRecipientsFromDB(ctx context.Context, database *db.DB) notif
 }
 
 // loadGlobalNotificationScopes 读取 NotificationSwitchs 中的全局场景通知范围（all / admin / off）。
-// 兼容新面板字段 { mtype, action } 与旧格式 { type, action / enabled }，并统一经 NormalizeNotificationCategory 归一化。
+// 以 notify.DefaultGlobalNotificationScopes() 作为与前端面板一致的默认基线（站点/115风控/媒体服务器/系统默认 admin），
+// 再叠加数据库中的用户显式配置，兼容新面板字段 { mtype, action }、旧格式 { type, action / enabled } 与 JSON 字符串存储。
 func loadGlobalNotificationScopes(ctx context.Context, database *db.DB) map[string]notify.NotificationScope {
-	scopes := make(map[string]notify.NotificationScope)
+	scopes := notify.DefaultGlobalNotificationScopes()
 	if database == nil {
 		return scopes
 	}
@@ -3587,6 +3588,14 @@ func loadGlobalNotificationScopes(ctx context.Context, database *db.DB) map[stri
 		}
 	case []map[string]any:
 		items = arr
+	case string:
+		trimmed := strings.TrimSpace(arr)
+		if strings.HasPrefix(trimmed, "[") {
+			var parsed []map[string]any
+			if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+				items = parsed
+			}
+		}
 	default:
 		return scopes
 	}

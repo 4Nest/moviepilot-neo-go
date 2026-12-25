@@ -2039,7 +2039,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                   {allFilteredSelected ? '取消全选' : '全选'}
                 </Button>
                 {selectedArray.length > 0 && (
-                  <div className="hidden sm:flex items-center gap-1.5">
+                  <div className="hidden sm:flex flex-wrap items-center gap-1.5">
                     <Badge tone="neutral">已选 {selectedArray.length} 项</Badge>
                     <Button size="xs" variant="secondary" onClick={() => openScrapeDialog(selectedArray)}>
                       <Sparkles className="h-3 w-3" />
@@ -2049,7 +2049,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                       <Wand2 className="h-3 w-3" />
                       批量整理
                     </Button>
-                    <Button size="xs" variant="secondary" disabled={moveRunning} onClick={() => openMoveDialog(selectedArray)}>
+                    <Button size="xs" variant="secondary" disabled={moveRunning} title="批量移动所选项目" onClick={() => openMoveDialog(selectedArray)}>
                       <FolderInput className="h-3 w-3" />
                       移动
                     </Button>
@@ -2275,7 +2275,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
               </div>
             )}
 
-            {/* 桌面 36px 常驻列头（切路径保持挂载不闪烁） */}
+            {/* 桌面 36px 常驻列头（切路径保持挂载不闪烁；操作列宽度随 max-md / 触控粗指针 36px 按钮自动扩至 196px，杜绝与修改时间重叠） */}
             <div className="hidden sm:flex h-9 px-4 border-b border-[var(--mp-hairline)] items-center gap-3 text-xs font-medium text-[var(--fg-muted)] shrink-0 select-none">
               <button
                 type="button"
@@ -2286,21 +2286,21 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                 {sortBy === 'name' &&
                   (sortAsc ? <ArrowUp className="h-3 w-3 shrink-0" /> : <ArrowDown className="h-3 w-3 shrink-0" />)}
               </button>
-              <div className="w-[100px] text-right shrink-0">大小</div>
+              <div className="w-[88px] lg:w-[100px] text-right shrink-0">大小</div>
               <button
                 type="button"
                 onClick={() => toggleSort('time')}
-                className="w-[144px] text-right shrink-0 hover:text-[var(--fg-primary)] transition-colors cursor-pointer inline-flex items-center justify-end gap-1"
+                className="hidden md:inline-flex w-[124px] lg:w-[144px] text-right shrink-0 whitespace-nowrap hover:text-[var(--fg-primary)] transition-colors cursor-pointer items-center justify-end gap-1"
               >
                 修改时间
                 {sortBy === 'time' &&
                   (sortAsc ? <ArrowUp className="h-3 w-3 shrink-0" /> : <ArrowDown className="h-3 w-3 shrink-0" />)}
               </button>
-              <div className="w-[152px] text-right shrink-0">操作</div>
+              <div className="w-[196px] md:w-[160px] [@media(pointer:coarse)]:w-[196px] text-right shrink-0">操作</div>
             </div>
 
             {/* 文件列表内容舞台（桌面端独立滚动，移动端走主页面滚动流避免双层滚动） */}
-            <div className={cn('flex-1 md:overflow-y-auto relative', multiSelectMode && 'max-sm:pb-20')}>
+            <div className={cn('flex-1 md:overflow-y-auto relative', multiSelectMode && 'max-sm:pb-36')}>
               {isUnsupportedLegacyStorage ? (
                 <EmptyState
                   icon={<AlertTriangle className="h-8 w-8 text-[var(--status-warn)]" />}
@@ -2389,16 +2389,58 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                     const ctxIsLocal =
                       ctxItem.type === 'file' && (ctxItem.storage || storage || 'local').toLowerCase() === 'local'
                     const ctxIsImg = isImageFileItem(ctxItem)
+                    const useBatchCtx = multiSelectMode && selectedArray.length > 1 && Boolean(selectedPaths[ctxItem.path])
+                    if (useBatchCtx) {
+                      return [
+                        {
+                          label: `批量整理已选 ${selectedArray.length} 项`,
+                          icon: <Wand2 className="h-3.5 w-3.5" />,
+                          onSelect: () => openTransferDialog(selectedArray),
+                        },
+                        {
+                          label: `批量刮削已选 ${selectedArray.length} 项`,
+                          icon: <Sparkles className="h-3.5 w-3.5" />,
+                          onSelect: () => openScrapeDialog(selectedArray),
+                        },
+                        {
+                          label: `批量移动已选 ${selectedArray.length} 项…`,
+                          icon: <FolderInput className="h-3.5 w-3.5" />,
+                          disabled: moveRunning,
+                          onSelect: () => openMoveDialog(selectedArray),
+                        },
+                        {
+                          label: `批量删除已选 ${selectedArray.length} 项`,
+                          icon: <Trash2 className="h-3.5 w-3.5" />,
+                          danger: true,
+                          divider: true,
+                          onSelect: () => openDeleteDialog(selectedArray),
+                        },
+                      ]
+                    }
                     return [
+                      ...(!multiSelectMode
+                        ? [
+                            {
+                              label: '多选此项',
+                              icon: <CheckSquare className="h-3.5 w-3.5" />,
+                              onSelect: () => {
+                                setMultiSelectMode(true)
+                                setSelectedPaths({ [ctxItem.path]: ctxItem })
+                              },
+                            },
+                          ]
+                        : []),
                       ctxItem.type === 'dir'
                         ? {
                             label: '打开文件夹',
                             icon: <FolderOpen className="h-3.5 w-3.5" />,
+                            divider: !multiSelectMode,
                             onSelect: () => navigateTo(ctxItem.path, ctxItem.fileid),
                           }
                         : {
                             label: '文件信息',
                             icon: <Info className="h-3.5 w-3.5" />,
+                            divider: !multiSelectMode,
                             onSelect: () => setInfoTarget(ctxItem),
                           },
                       ...(ctxIsImg && ctxIsLocal
@@ -2593,19 +2635,19 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                         </div>
 
                         {/* 大小 */}
-                        <div className="hidden sm:block w-[100px] text-right text-xs tabular-nums text-[var(--fg-muted)] shrink-0">
+                        <div className="hidden sm:block w-[88px] lg:w-[100px] text-right text-xs tabular-nums text-[var(--fg-muted)] shrink-0 whitespace-nowrap">
                           {item.type === 'dir' ? '—' : formatBytes(item.size)}
                         </div>
 
-                        {/* 修改时间 */}
-                        <div className="hidden sm:block w-[144px] text-right text-xs tabular-nums text-[var(--fg-muted)] shrink-0">
+                        {/* 修改时间（md 及以上展示，避免 640~767px 窄窗下与 36px 触控按钮互相挤压） */}
+                        <div className="hidden md:block w-[124px] lg:w-[144px] text-right text-xs tabular-nums text-[var(--fg-muted)] shrink-0 whitespace-nowrap truncate">
                           {compactTime}
                         </div>
 
-                        {/* 桌面行右操作：手动整理 / 识别媒体 / 重命名 / 移动 + 「更多」菜单（含原地刮削与删除） */}
+                        {/* 桌面行右操作：手动整理 / 识别媒体 / 重命名 / 移动 + 「更多」菜单；宽度随 max-md / pointer:coarse 36px 按钮自动扩至 196px，零溢出重叠 */}
                         <div
                           className={cn(
-                            'hidden sm:flex w-[152px] items-center justify-end gap-0.5 shrink-0 opacity-100 [@media(hover:hover)]:opacity-65 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:has-[[data-state=open]]:opacity-100 transition-opacity duration-150',
+                            'hidden sm:flex w-[196px] md:w-[160px] [@media(pointer:coarse)]:w-[196px] items-center justify-end gap-0.5 shrink-0 opacity-100 [@media(hover:hover)]:opacity-65 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:has-[[data-state=open]]:opacity-100 transition-opacity duration-150',
                             infoActive && '[@media(hover:hover)]:opacity-100',
                           )}
                         >
@@ -2744,12 +2786,13 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
         </ResizablePanelGroup>
       </div>
 
-      {/* 移动端底部吸底拇指多选动作栏（常规操作与危险删除明确分隔，防误触） */}
+      {/* 移动端底部悬浮拇指多选动作栏（浮于移动端底部导航上方并抬升层级，常规操作与危险删除明确分隔，防误触） */}
       {multiSelectMode && (
         <div
           role="region"
           aria-label="批量操作栏"
-          className="sm:hidden fixed inset-x-0 bottom-0 z-[var(--z-dropdown)] bg-[var(--bg-elevated)] border-t border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] px-4 pt-2.5 pb-[calc(10px+var(--safe-bottom))] flex items-center gap-2"
+          data-testid="files-mobile-batch-bar"
+          className="sm:hidden fixed inset-x-3 bottom-[calc(4.75rem+var(--safe-bottom))] z-[var(--z-popover)] rounded-[12px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] px-3 py-2 flex items-center gap-2 mp-anim-popover-in"
         >
           <span className="text-xs font-medium text-[var(--fg-secondary)] tabular-nums shrink-0">
             已选 {selectedArray.length} 项
