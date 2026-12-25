@@ -380,3 +380,93 @@ func TestManagerFindMediaPresence_TimeoutNeverNegativeCached(t *testing.T) {
 		t.Fatalf("超时后严禁写负缓存，应重试回源 2 次，实际=%d", calls.Load())
 	}
 }
+
+type stubNotQueriedPresenceClient struct {
+	cfg   ServerConfig
+	calls atomic.Int64
+}
+
+func (s *stubNotQueriedPresenceClient) Config() ServerConfig                                        { return s.cfg }
+func (s *stubNotQueriedPresenceClient) TestConnection(context.Context) error                        { return nil }
+func (s *stubNotQueriedPresenceClient) GetLibraries(context.Context) ([]Library, error)             { return nil, nil }
+func (s *stubNotQueriedPresenceClient) GetItemMeta(context.Context, string) (*domain.MediaServerItemMeta, error) {
+	return nil, nil
+}
+func (s *stubNotQueriedPresenceClient) GetNextEpisodes(context.Context, string, int) ([]domain.MediaServerItemMeta, error) {
+	return nil, nil
+}
+func (s *stubNotQueriedPresenceClient) ListUsers(context.Context) ([]domain.MediaServerUser, error) {
+	return nil, nil
+}
+func (s *stubNotQueriedPresenceClient) RefreshByPaths(context.Context, []string) error { return nil }
+func (s *stubNotQueriedPresenceClient) RefreshRoot(context.Context) error              { return nil }
+func (s *stubNotQueriedPresenceClient) FindMediaPresence(
+	_ context.Context,
+	_ domain.MediaType,
+	_ int,
+	_, _, _ string,
+) (MediaPresence, error) {
+	s.calls.Add(1)
+	return MediaPresence{
+		QueriedAny:     false,
+		SeasonEpisodes: make(map[int][]int),
+	}, nil
+}
+
+func TestManagerFindMediaPresence_NotQueriedAnyNoFailedServerAndNoNegativeCache(t *testing.T) {
+	var okCalls atomic.Int64
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/emby/Users":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Id": "u1", "Name": "admin"}})
+		case "/emby/Users/u1/Items":
+			if r.URL.Query().Get("AnyProviderIdEquals") != "" {
+				okCalls.Add(1)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer okSrv.Close()
+
+	mgr := NewManager(DefaultRefreshDebounce, nil)
+	defer func() { _ = mgr.Close(context.Background()) }()
+	if _, err := mgr.Register(ServerConfig{
+		Name:    "EmbyOK",
+		Type:    ServerTypeEmby,
+		Host:    okSrv.URL,
+		APIKey:  "k1",
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stub := &stubNotQueriedPresenceClient{
+		cfg: ServerConfig{Name: "SkipServer", Type: ServerTypeEmby, Enabled: true},
+	}
+	mgr.mu.Lock()
+	mgr.clients[stub.cfg.Name] = stub
+	mgr.mu.Unlock()
+	mgr.configVersion.Add(1)
+	mgr.InvalidatePresenceCache()
+
+	ctx := context.Background()
+	p1 := mgr.FindMediaPresence(ctx, domain.MediaTypeMovie, 945001, "", "Skipped Query Movie", "2026")
+	if len(p1.FailedServers) != 0 {
+		t.Fatalf("客户端返回 err==nil && !QueriedAny 时不应写入 FailedServers，实际=%v", p1.FailedServers)
+	}
+	if !p1.QueriedAny {
+		t.Fatalf("其他正常实例完成查询时应保留 QueriedAny=true: %+v", p1)
+	}
+
+	// 因存在未实际完成查询的实例，绝不可写入负缓存，后续查询必须重试回源
+	p2 := mgr.FindMediaPresence(ctx, domain.MediaTypeMovie, 945001, "", "Skipped Query Movie", "2026")
+	if len(p2.FailedServers) != 0 {
+		t.Fatalf("第 2 次查询同样不应污染 FailedServers，实际=%v", p2.FailedServers)
+	}
+	if stub.calls.Load() != 2 || okCalls.Load() != 2 {
+		t.Fatalf("未全部实际查询时严禁写负缓存，后续请求应重试回源，实际 stub=%d ok=%d", stub.calls.Load(), okCalls.Load())
+	}
+}

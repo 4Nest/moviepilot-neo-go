@@ -917,7 +917,7 @@ func (m *Manager) FindMediaPresence(
 			go func(f MediaPresenceFinder, name string) {
 				defer wg.Done()
 				p, err := f.FindMediaPresence(flightCtx, mtype, tmdbID, imdbID, title, year)
-				if err != nil || !p.QueriedAny {
+				if err != nil {
 					mu.Lock()
 					failedCount++
 					if name != "" {
@@ -927,8 +927,12 @@ func (m *Manager) FindMediaPresence(
 					return
 				}
 				mu.Lock()
-				succeededCount++
-				res.QueriedAny = true
+				if p.QueriedAny {
+					succeededCount++
+					res.QueriedAny = true
+				} else {
+					failedCount++
+				}
 				if p.MovieExists {
 					res.MovieExists = true
 				}
