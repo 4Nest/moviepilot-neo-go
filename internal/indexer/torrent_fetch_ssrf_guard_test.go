@@ -177,6 +177,71 @@ func TestFetchTorrent_BlocksDNSRebindingTOCTOUInDialContext(t *testing.T) {
 	}
 }
 
+func TestFetchTorrent_NilAndDefaultClientEnforceDialContextDNSRebindingGuard(t *testing.T) {
+	ResetTorrentFetchCaches()
+	t.Cleanup(ResetTorrentFetchCaches)
+
+	// 清理代理环境变量，确保 ProxyFromEnvironment 无代理时同样走拨号层守卫
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		t.Setenv(k, "")
+	}
+
+	cases := []struct {
+		name       string
+		client     *http.Client
+		rebindIP   string
+		mtorrent   bool
+	}{
+		{name: "NilClientRebindToIMDS", client: nil, rebindIP: "169.254.169.254"},
+		{name: "NilClientRebindToLoopback", client: nil, rebindIP: "127.0.0.1"},
+		{name: "DefaultClientRebindToIMDS", client: &http.Client{Timeout: 5 * time.Second}, rebindIP: "169.254.169.254"},
+		{name: "DefaultClientRebindToLoopback", client: &http.Client{Timeout: 5 * time.Second}, rebindIP: "127.0.0.1"},
+		{name: "EnvProxyNoEnvTransportRebindToLoopback", client: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}, rebindIP: "127.0.0.1"},
+		{name: "ExchangeMTorrentNilClientRebindToIMDS", client: nil, rebindIP: "169.254.169.254", mtorrent: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetTorrentFetchCaches()
+			var lookupCount atomic.Int32
+			restore := SetTorrentFetchLookupIPAddrForTest(func(_ context.Context, host string) ([]net.IPAddr, error) {
+				if !strings.EqualFold(host, "rebind-default.example.invalid") {
+					return nil, errors.New("unexpected host: " + host)
+				}
+				if lookupCount.Add(1) == 1 {
+					return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+				}
+				return []net.IPAddr{{IP: net.ParseIP(tc.rebindIP)}}, nil
+			})
+			defer restore()
+
+			var err error
+			if tc.mtorrent {
+				_, err = ExchangeMTorrentDlToken(
+					context.Background(),
+					tc.client,
+					"http://rebind-default.example.invalid/api/torrent/genDlToken?id=42",
+					"placeholder_api_key",
+					"",
+					"",
+					"RebindMT",
+				)
+			} else {
+				_, err = FetchTorrent(context.Background(), tc.client, TorrentFetchOptions{
+					URL:      "http://rebind-default.example.invalid/item.torrent",
+					SiteName: "RebindDefault",
+				})
+			}
+			if err == nil || !strings.Contains(err.Error(), ErrTorrentRedirectBlocked.Error()) {
+				t.Fatalf("%s: DNS Rebinding 到 %s 必须在拨号层拦截并返回 ErrTorrentRedirectBlocked，实际 err=%v", tc.name, tc.rebindIP, err)
+			}
+			if lookupCount.Load() < 2 {
+				t.Fatalf("%s: 期望前置校验与拨号层均触发 DNS 解析（>=2 次），实际=%d", tc.name, lookupCount.Load())
+			}
+		})
+	}
+}
+
 func TestFetchTorrent_AllowsConfiguredSiteAndStripsCrossOriginRedirectAuth(t *testing.T) {
 	ResetTorrentFetchCaches()
 	t.Cleanup(ResetTorrentFetchCaches)

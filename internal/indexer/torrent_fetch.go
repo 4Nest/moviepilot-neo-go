@@ -245,7 +245,8 @@ func fetchTorrentUncached(ctx context.Context, baseClient *http.Client, opts Tor
 	}
 
 	var capturedMagnet string
-	httpCli, closeIdle := cloneHTTPClientWithSSRFGuard(baseClient, 25*time.Second, allowedDialHostPort, func(req *http.Request, via []*http.Request) error {
+	parsedTargetURL, _ := url.Parse(targetURL)
+	httpCli, closeIdle := cloneHTTPClientWithSSRFGuard(baseClient, 25*time.Second, parsedTargetURL, allowedDialHostPort, func(req *http.Request, via []*http.Request) error {
 		if strings.HasPrefix(strings.ToLower(req.URL.Scheme), "magnet") || strings.HasPrefix(strings.ToLower(req.URL.String()), "magnet:") {
 			capturedMagnet = req.URL.String()
 			return errTorrentMagnetRedirect
@@ -421,14 +422,15 @@ func exchangeMTorrentDlTokenWithGuard(ctx context.Context, baseClient *http.Clie
 		ua = defaultTorrentFetchUA
 	}
 
-	endpoint := (&url.URL{
+	endpointURL := &url.URL{
 		Scheme: u.Scheme,
 		Host:   u.Host,
 		Path:   u.Path,
-	}).String()
+	}
+	endpoint := endpointURL.String()
 	formBody := url.Values{"id": {torrentID}}.Encode()
 
-	httpCli, closeIdle := cloneHTTPClientWithSSRFGuard(baseClient, 20*time.Second, allowedDialHostPort, func(req *http.Request, via []*http.Request) error {
+	httpCli, closeIdle := cloneHTTPClientWithSSRFGuard(baseClient, 20*time.Second, endpointURL, allowedDialHostPort, func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 6 {
 			return errors.New("换票请求重定向次数过多")
 		}
@@ -705,6 +707,20 @@ func isLoopbackOrRestrictedLiteralHost(ctx context.Context, rawHost string) bool
 	return domain.IsNonCanonicalNumericIPv4Host(lowHost)
 }
 
+func transportHasActiveProxy(tr *http.Transport, targetURL *url.URL) bool {
+	if tr == nil || tr.Proxy == nil {
+		return false
+	}
+	probeU := targetURL
+	if probeU == nil {
+		probeU, _ = url.Parse("https://proxy-probe.example.invalid/")
+	}
+	probeReq := &http.Request{Method: http.MethodGet, URL: probeU}
+	proxyURL, err := tr.Proxy(probeReq)
+	// 若配置了有效代理 URL，或代理函数返回 fail-closed 错误（如非法 PROXY_HOST），均保留原代理 Transport，绝不静默降级直连
+	return proxyURL != nil || err != nil
+}
+
 func hasExplicitProxyOrCustomTransport(baseClient *http.Client) (usesProxy bool, customRT bool) {
 	if baseClient == nil || baseClient.Transport == nil {
 		return false, false
@@ -713,7 +729,7 @@ func hasExplicitProxyOrCustomTransport(baseClient *http.Client) (usesProxy bool,
 	if !ok {
 		return false, true
 	}
-	return tr.Proxy != nil, false
+	return transportHasActiveProxy(tr, nil), false
 }
 
 func validateTorrentTargetHost(ctx context.Context, rawHost string, baseClient *http.Client, allowConfiguredPrivate bool) error {
@@ -830,7 +846,7 @@ func validateTorrentRedirectURLWithAllow(ctx context.Context, target *url.URL, v
 	return validateTorrentHostSSRF(ctx, target.Hostname(), baseClient, true)
 }
 
-func cloneHTTPClientWithSSRFGuard(base *http.Client, fallbackTimeout time.Duration, allowDialHostPort string, checkRedirect func(req *http.Request, via []*http.Request) error) (*http.Client, func()) {
+func cloneHTTPClientWithSSRFGuard(base *http.Client, fallbackTimeout time.Duration, targetURL *url.URL, allowDialHostPort string, checkRedirect func(req *http.Request, via []*http.Request) error) (*http.Client, func()) {
 	cli := &http.Client{
 		Timeout:       fallbackTimeout,
 		CheckRedirect: checkRedirect,
@@ -848,19 +864,20 @@ func cloneHTTPClientWithSSRFGuard(base *http.Client, fallbackTimeout time.Durati
 	}
 
 	var srcTr *http.Transport
-	if base != nil && base.Transport != nil {
+	hasExplicitTransport := base != nil && base.Transport != nil
+	if hasExplicitTransport {
 		srcTr = base.Transport.(*http.Transport)
+		// 仅当调用方显式传入 Transport 且针对目标确实激活代理（或代理返回 fail-closed 错误）时保留代理 Transport；
+		// 当 base == nil / base.Transport == nil 或 ProxyFromEnvironment 无代理环境变量时，绝不因 DefaultTransport.Proxy 跳过拨号层守卫。
+		if transportHasActiveProxy(srcTr, targetURL) {
+			cli.Transport = srcTr
+			return cli, func() {}
+		}
 	} else {
 		srcTr = http.DefaultTransport.(*http.Transport)
 	}
 
-	// 显式代理模式下 DialContext 连接的是代理服务器而非目标主机，保留代理 Transport 并由前置 + CheckRedirect 拦截受限目标
-	if srcTr.Proxy != nil {
-		cli.Transport = srcTr
-		return cli, func() {}
-	}
-
-	// 直连模式：克隆 Transport 并注入拨号层 IP 复检与固定（彻底抵御非规范 IP 与 DNS Rebinding TOCTOU）
+	// 直连模式：克隆 Transport、显式禁用环境代理并注入拨号层 IP 复检与固定（彻底抵御非规范 IP 与 DNS Rebinding TOCTOU）
 	tr := srcTr.Clone()
 	tr.Proxy = nil
 	baseDial := tr.DialContext
