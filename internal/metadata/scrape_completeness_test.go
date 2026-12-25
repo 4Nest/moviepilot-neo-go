@@ -136,8 +136,9 @@ func TestLocalScraperMovieCompletenessAndLiteEnrichment(t *testing.T) {
 	}
 
 	scraper := NewLocalScraper(LocalScraperDeps{
-		TMDB:       tmdb,
-		HTTPClient: srv.Client(),
+		TMDB:                  tmdb,
+		HTTPClient:            srv.Client(),
+		AllowPrivateImageURLs: true,
 	})
 
 	movieDir := filepath.Join(t.TempDir(), "Starfield Journey (2025)")
@@ -322,9 +323,10 @@ func TestLocalScraperTVCompletenessMultiEpisodeSpecialsAndBDMVRoot(t *testing.T)
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	scraper := NewLocalScraper(LocalScraperDeps{
-		TMDB:       tmdb,
-		HTTPClient: srv.Client(),
-		Logger:     logger,
+		TMDB:                  tmdb,
+		HTTPClient:            srv.Client(),
+		Logger:                logger,
+		AllowPrivateImageURLs: true,
 	})
 
 	baseMedia := &domain.MediaInfo{

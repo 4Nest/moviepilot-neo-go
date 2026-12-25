@@ -11,13 +11,17 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -198,13 +202,50 @@ func (sw ScrapingSwitches) WithoutOverwrite() ScrapingSwitches {
 	}
 }
 
+// ErrScrapeImageSSRFBlocked 表示刮削图片下载地址或重定向目标被 SSRF 安全策略拦截。
+var ErrScrapeImageSSRFBlocked = errors.New("刮削图片下载目标被 SSRF 安全策略拦截")
+
+var (
+	localScraperLookupMu     sync.RWMutex
+	localScraperLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return net.DefaultResolver.LookupIPAddr(ctx, host)
+	}
+)
+
+// SetLocalScraperLookupIPAddrForTest 允许单元测试注入自定义 DNS 解析器（用于验证拨号层 DNS Rebinding 拦截），返回恢复函数。
+func SetLocalScraperLookupIPAddrForTest(fn func(ctx context.Context, host string) ([]net.IPAddr, error)) func() {
+	localScraperLookupMu.Lock()
+	prev := localScraperLookupIPAddr
+	if fn != nil {
+		localScraperLookupIPAddr = fn
+	} else {
+		localScraperLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return net.DefaultResolver.LookupIPAddr(ctx, host)
+		}
+	}
+	localScraperLookupMu.Unlock()
+	return func() {
+		localScraperLookupMu.Lock()
+		localScraperLookupIPAddr = prev
+		localScraperLookupMu.Unlock()
+	}
+}
+
+func lookupScrapeImageIPAddrs(ctx context.Context, host string) ([]net.IPAddr, error) {
+	localScraperLookupMu.RLock()
+	fn := localScraperLookupIPAddr
+	localScraperLookupMu.RUnlock()
+	return fn(ctx, host)
+}
+
 // LocalScraperDeps 定义本地 NFO 与海报/单集剧照落盘刮削器依赖。
 type LocalScraperDeps struct {
-	Aggregator       *Aggregator
-	TMDB             *TMDBClient
-	HTTPClient       *http.Client
-	HTTPClientGetter func(context.Context) *http.Client
-	Logger           *slog.Logger
+	Aggregator            *Aggregator
+	TMDB                  *TMDBClient
+	HTTPClient            *http.Client
+	HTTPClientGetter      func(context.Context) *http.Client
+	Logger                *slog.Logger
+	AllowPrivateImageURLs bool // 仅用于本地 httptest 单元测试放行回环 mock 图片服务，生产环境严禁开启
 }
 
 // LocalScraper 负责在整理入库或手动刮削后，按 ScrapingSwitchs 原子写入 Kodi/Emby 兼容 NFO 及封面图片。
@@ -995,22 +1036,295 @@ func (s *LocalScraper) fetchSeasonAndEpisodesInfo(
 	return seasonCal, epMap, nil
 }
 
+func isAlwaysBlockedScrapeIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	return addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsMulticast() ||
+		addr.IsInterfaceLocalMulticast()
+}
+
+func isAlwaysBlockedScrapeHost(lowHost string) bool {
+	switch lowHost {
+	case "", "metadata.google.internal", "metadata.goog", "metadata", "instance-data":
+		return true
+	}
+	if addr, err := netip.ParseAddr(lowHost); err == nil {
+		return isAlwaysBlockedScrapeIP(net.IP(addr.Unmap().AsSlice()))
+	}
+	if ip := net.ParseIP(lowHost); ip != nil {
+		return isAlwaysBlockedScrapeIP(ip)
+	}
+	return domain.IsNonCanonicalNumericIPv4Host(lowHost)
+}
+
+func scrapeTransportHasActiveProxy(tr *http.Transport, targetURL *url.URL) bool {
+	if tr == nil || tr.Proxy == nil {
+		return false
+	}
+	probeU := targetURL
+	if probeU == nil {
+		probeU, _ = url.Parse("https://proxy-probe.example.invalid/")
+	}
+	probeReq := &http.Request{Method: http.MethodGet, URL: probeU}
+	proxyURL, err := tr.Proxy(probeReq)
+	// 若配置了有效代理 URL，或代理函数返回 fail-closed 错误（如非法 PROXY_HOST），均保留原代理 Transport，绝不静默降级直连
+	return proxyURL != nil || err != nil
+}
+
+func scrapeClientUsesProxyOrCustomRT(base *http.Client, targetURL *url.URL) (usesProxy bool, customRT bool) {
+	if base == nil || base.Transport == nil {
+		return false, false
+	}
+	tr, ok := base.Transport.(*http.Transport)
+	if !ok {
+		return false, true
+	}
+	return scrapeTransportHasActiveProxy(tr, targetURL), false
+}
+
+func normalizedScrapeURLOrigin(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	port := strings.TrimSpace(u.Port())
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else if scheme == "http" {
+			port = "80"
+		}
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
+func validateScrapeImageURL(ctx context.Context, rawURL string, baseClient *http.Client, allowPrivate bool) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: 图片地址为空", ErrScrapeImageSSRFBlocked)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return nil, fmt.Errorf("%w: 无效图片地址", ErrScrapeImageSSRFBlocked)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("%w: 仅允许 http/https 协议", ErrScrapeImageSSRFBlocked)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("%w: 禁止图片地址内嵌凭据", ErrScrapeImageSSRFBlocked)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return nil, fmt.Errorf("%w: 图片地址缺少主机名", ErrScrapeImageSSRFBlocked)
+	}
+	if allowPrivate {
+		return u, nil
+	}
+
+	lowHost := strings.ToLower(strings.TrimSuffix(host, "."))
+	if isAlwaysBlockedScrapeHost(lowHost) {
+		return nil, fmt.Errorf("%w: 拒绝访问云元数据、链路本地、未指定或非规范数字 IP 地址", ErrScrapeImageSSRFBlocked)
+	}
+	if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") ||
+		strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal") {
+		return nil, fmt.Errorf("%w: 拒绝访问本机或内网保留域名 %q", ErrScrapeImageSSRFBlocked, host)
+	}
+	if addr, perr := netip.ParseAddr(lowHost); perr == nil {
+		ip := net.IP(addr.Unmap().AsSlice())
+		if isAlwaysBlockedScrapeIP(ip) || domain.IsBlockedExternalIP(ctx, ip) {
+			return nil, fmt.Errorf("%w: 拒绝访问回环或内网受限 IP %s", ErrScrapeImageSSRFBlocked, ip.String())
+		}
+		return u, nil
+	}
+	if ip := net.ParseIP(lowHost); ip != nil {
+		if isAlwaysBlockedScrapeIP(ip) || domain.IsBlockedExternalIP(ctx, ip) {
+			return nil, fmt.Errorf("%w: 拒绝访问回环或内网受限 IP %s", ErrScrapeImageSSRFBlocked, ip.String())
+		}
+		return u, nil
+	}
+
+	usesProxy, customRT := scrapeClientUsesProxyOrCustomRT(baseClient, u)
+	if customRT {
+		return u, nil
+	}
+	ips, lerr := lookupScrapeImageIPAddrs(ctx, lowHost)
+	if lerr != nil || len(ips) == 0 {
+		if usesProxy {
+			return u, nil
+		}
+		return nil, fmt.Errorf("%w: 图片域名 %q 解析失败", ErrScrapeImageSSRFBlocked, host)
+	}
+	for _, item := range ips {
+		if isAlwaysBlockedScrapeIP(item.IP) || domain.IsBlockedExternalIP(ctx, item.IP) {
+			return nil, fmt.Errorf("%w: 图片域名 %q 解析包含受限内网或回环地址", ErrScrapeImageSSRFBlocked, host)
+		}
+	}
+	return u, nil
+}
+
+func cloneScrapeImageHTTPClient(base *http.Client, targetURL *url.URL, allowPrivate bool) (*http.Client, func()) {
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("%w: 图片下载重定向次数超过上限", ErrScrapeImageSSRFBlocked)
+		}
+		if req == nil || req.URL == nil {
+			return fmt.Errorf("%w: 图片下载重定向目标为空", ErrScrapeImageSSRFBlocked)
+		}
+		scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
+		if scheme != "http" && scheme != "https" {
+			return fmt.Errorf("%w: 不支持的重定向协议 %q", ErrScrapeImageSSRFBlocked, scheme)
+		}
+		if req.URL.User != nil {
+			return fmt.Errorf("%w: 禁止重定向目标内嵌凭据", ErrScrapeImageSSRFBlocked)
+		}
+		for _, prev := range via {
+			if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") && scheme != "https" {
+				return fmt.Errorf("%w: 禁止从 HTTPS 降级重定向至 HTTP", ErrScrapeImageSSRFBlocked)
+			}
+		}
+		if !allowPrivate {
+			if _, err := validateScrapeImageURL(req.Context(), req.URL.String(), base, false); err != nil {
+				return err
+			}
+		}
+		// 跨源重定向自动剥离敏感认证与 Cookie 请求头，防止凭据外泄
+		if len(via) > 0 && via[len(via)-1] != nil && via[len(via)-1].URL != nil {
+			if normalizedScrapeURLOrigin(via[len(via)-1].URL) != normalizedScrapeURLOrigin(req.URL) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Proxy-Authorization")
+				req.Header.Del("Cookie")
+				req.Header.Del("X-Api-Key")
+				req.Header.Del("X-Auth-Token")
+			}
+		}
+		return nil
+	}
+
+	cli := &http.Client{
+		Timeout:       12 * time.Second,
+		CheckRedirect: checkRedirect,
+	}
+	if base != nil && base.Timeout > 0 {
+		cli.Timeout = base.Timeout
+	}
+
+	if allowPrivate {
+		if base != nil && base.Transport != nil {
+			cli.Transport = base.Transport
+		}
+		return cli, func() {}
+	}
+
+	// 自定义 RoundTripper（如测试 stub）保留原样，依赖前置校验与 CheckRedirect 守卫
+	if base != nil && base.Transport != nil {
+		if _, ok := base.Transport.(*http.Transport); !ok {
+			cli.Transport = base.Transport
+			return cli, func() {}
+		}
+	}
+
+	var srcTr *http.Transport
+	if base != nil && base.Transport != nil {
+		srcTr = base.Transport.(*http.Transport)
+		// 仅当调用方显式传入 Transport 且针对目标确实激活代理（或代理返回 fail-closed 错误）时保留代理 Transport；
+		// 当 base == nil / base.Transport == nil 或 ProxyFromEnvironment 无代理环境变量时，绝不因 DefaultTransport.Proxy 跳过拨号层守卫。
+		if scrapeTransportHasActiveProxy(srcTr, targetURL) {
+			cli.Transport = srcTr
+			return cli, func() {}
+		}
+	} else {
+		srcTr = http.DefaultTransport.(*http.Transport)
+	}
+
+	// 直连模式：克隆 Transport、显式禁用环境代理并注入拨号层 IP 复检与固定（彻底抵御非规范 IP 与 DNS Rebinding TOCTOU）
+	tr := srcTr.Clone()
+	tr.Proxy = nil
+	baseDial := tr.DialContext
+	if baseDial == nil {
+		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		baseDial = d.DialContext
+	}
+	tr.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		lowHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if isAlwaysBlockedScrapeHost(lowHost) {
+			return nil, fmt.Errorf("%w: 拨号层拒绝访问云元数据、链路本地、未指定或非规范数字 IP 地址", ErrScrapeImageSSRFBlocked)
+		}
+		if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") ||
+			strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal") {
+			return nil, fmt.Errorf("%w: 拨号层拒绝访问本机或内网保留域名", ErrScrapeImageSSRFBlocked)
+		}
+		if parsedAddr, perr := netip.ParseAddr(lowHost); perr == nil {
+			ip := net.IP(parsedAddr.Unmap().AsSlice())
+			if isAlwaysBlockedScrapeIP(ip) || domain.IsBlockedExternalIP(dctx, ip) {
+				return nil, fmt.Errorf("%w: 拨号层拒绝访问受限地址 %s", ErrScrapeImageSSRFBlocked, ip.String())
+			}
+			return baseDial(dctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		if ip := net.ParseIP(lowHost); ip != nil {
+			if isAlwaysBlockedScrapeIP(ip) || domain.IsBlockedExternalIP(dctx, ip) {
+				return nil, fmt.Errorf("%w: 拨号层拒绝访问受限地址 %s", ErrScrapeImageSSRFBlocked, ip.String())
+			}
+			return baseDial(dctx, network, net.JoinHostPort(ip.String(), port))
+		}
+
+		ips, lerr := lookupScrapeImageIPAddrs(dctx, lowHost)
+		if lerr != nil {
+			return nil, fmt.Errorf("%w: 拨号层域名解析失败", ErrScrapeImageSSRFBlocked)
+		}
+		var safeIP net.IP
+		for _, item := range ips {
+			if isAlwaysBlockedScrapeIP(item.IP) || domain.IsBlockedExternalIP(dctx, item.IP) {
+				return nil, fmt.Errorf("%w: 拨号层检测到域名解析包含受限内网或回环地址", ErrScrapeImageSSRFBlocked)
+			}
+			if safeIP == nil {
+				safeIP = item.IP
+			}
+		}
+		if safeIP == nil {
+			return nil, fmt.Errorf("%w: 拨号层未解析到可用公网 IP", ErrScrapeImageSSRFBlocked)
+		}
+		return baseDial(dctx, network, net.JoinHostPort(safeIP.String(), port))
+	}
+	cli.Transport = tr
+	return cli, tr.CloseIdleConnections
+}
+
 func (s *LocalScraper) downloadImageAtomic(ctx context.Context, imgURL, dstPath string) error {
 	dlCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
-	var cli *http.Client
+	var baseCli *http.Client
 	if s.deps.HTTPClientGetter != nil {
-		cli = s.deps.HTTPClientGetter(dlCtx)
+		baseCli = s.deps.HTTPClientGetter(dlCtx)
 	}
-	if cli == nil {
-		cli = s.deps.HTTPClient
-	}
-	if cli == nil {
-		cli = &http.Client{Timeout: 12 * time.Second}
+	if baseCli == nil {
+		baseCli = s.deps.HTTPClient
 	}
 
-	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, imgURL, nil)
+	parsedURL, err := validateScrapeImageURL(dlCtx, imgURL, baseCli, s.deps.AllowPrivateImageURLs)
+	if err != nil {
+		return err
+	}
+
+	cli, closeIdle := cloneScrapeImageHTTPClient(baseCli, parsedURL, s.deps.AllowPrivateImageURLs)
+	defer closeIdle()
+
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, parsedURL.String(), nil)
 	if err != nil {
 		return err
 	}

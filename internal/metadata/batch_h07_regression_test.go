@@ -44,7 +44,7 @@ func TestBatchH07_DownloadImageAtomicRejectsOversized15MiB(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	scraper := NewLocalScraper(LocalScraperDeps{HTTPClient: srv.Client()})
+	scraper := NewLocalScraper(LocalScraperDeps{HTTPClient: srv.Client(), AllowPrivateImageURLs: true})
 	dir := t.TempDir()
 
 	for _, tc := range []struct {
@@ -120,7 +120,7 @@ func TestBatchH07_ScrapeLocalMediaPreservesPartialSwitches(t *testing.T) {
 		t.Fatalf("写入测试视频失败: %v", err)
 	}
 
-	scraper := NewLocalScraper(LocalScraperDeps{HTTPClient: srv.Client()})
+	scraper := NewLocalScraper(LocalScraperDeps{HTTPClient: srv.Client(), AllowPrivateImageURLs: true})
 	report, err := scraper.ScrapeLocalMedia(ctx, LocalScrapeRequest{
 		DestPath: videoPath,
 		Media: &domain.MediaInfo{

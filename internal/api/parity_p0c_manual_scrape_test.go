@@ -185,9 +185,10 @@ func TestParityD503_ManualScrapeCrossYearAndEpisodeZero(t *testing.T) {
 	metaAgg := metadata.NewAggregator(metadata.AggregatorConfig{TMDB: tmdbCli})
 	defer metaAgg.Close()
 	localScraper := metadata.NewLocalScraper(metadata.LocalScraperDeps{
-		Aggregator: metaAgg,
-		TMDB:       tmdbCli,
-		HTTPClient: tmdbSrv.Client(),
+		Aggregator:            metaAgg,
+		TMDB:                  tmdbCli,
+		HTTPClient:            tmdbSrv.Client(),
+		AllowPrivateImageURLs: true,
 	})
 
 	srv := NewServer(Dependencies{
