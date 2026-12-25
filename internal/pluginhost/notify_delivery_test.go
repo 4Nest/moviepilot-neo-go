@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -121,5 +122,114 @@ func TestDomainNotifyAdapter_EmptyMTypeDefaultsToPluginAndRespectsAdminScope(t *
 	}
 	if len(drv.sent) != 1 || drv.sent[0].MType != "插件" || drv.sent[0].UserID != "88001" {
 		t.Fatalf("expected MType=插件 and UserID=88001 (never broadcast to channel), got %+v", drv.sent)
+	}
+}
+
+func TestDomainNotifyAdapter_CustomMTypeInheritsAdminScopeAndRespectsExplicitConfig(t *testing.T) {
+	disp := notify.NewDispatcher(notify.QueueOptions{Capacity: 16})
+	var drvMu sync.Mutex
+	drv := &stubAdminNotifyDriver{
+		stubNotifyDriver: stubNotifyDriver{name: "tg-public"},
+		admins:           []string{"88001"},
+	}
+
+	disp.ReplaceAllWithScopes(
+		[]notify.ChannelRegistration{{Driver: drv, Type: "telegram", Switches: nil}},
+		notify.DefaultGlobalNotificationScopes(),
+	)
+
+	var (
+		hookMu   sync.Mutex
+		hookMsgs []domain.NotificationMessage
+	)
+	disp.SetOnDispatch(func(msg domain.NotificationMessage) {
+		hookMu.Lock()
+		hookMsgs = append(hookMsgs, msg)
+		hookMu.Unlock()
+	})
+
+	adapter := DomainNotifyAdapter{Sender: disp}
+	ctx := context.Background()
+
+	// 1. 默认「系统=admin」基线下，插件传入任意非空自定义 MType 必须继承「插件 -> 系统 = admin」：
+	//    仅私聊管理员 88001，绝不发往公开默认目标(UserID="")，且绝不触发 OnDispatch 外部转发 hook。
+	resCustom, err := adapter.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
+		MType: "MyCustomPluginMType",
+		Title: "自定义 MType 插件通知",
+		Text:  "must inherit admin scope",
+	})
+	if err != nil || resCustom == nil || !resCustom.Success || resCustom.Delivered != 1 {
+		t.Fatalf("自定义 MType 在有管理员目标时应定向管理员送达 1 次: res=%+v err=%v", resCustom, err)
+	}
+	drvMu.Lock()
+	if len(drv.sent) != 1 || drv.sent[0].UserID != "88001" {
+		t.Fatalf("自定义 MType 必须仅发管理员 88001，严禁发公开渠道，实际 sent=%+v", drv.sent)
+	}
+	drv.sent = nil
+	drvMu.Unlock()
+	hookMu.Lock()
+	if len(hookMsgs) != 0 {
+		t.Fatalf("默认 admin 基线下自定义 MType 严禁触发 OnDispatch 外部转发，实际 hook=%d", len(hookMsgs))
+	}
+	hookMu.Unlock()
+
+	// 2. 无有效管理员目标时 Fail-Closed（delivered=0，0 公开投递，0 外部转发）
+	drv.admins = nil
+	resNoAdmin, err := adapter.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
+		MType: "MyCustomPluginMType",
+		Title: "无管理员应 Fail-Closed",
+		Text:  "never leak to public",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resNoAdmin == nil || resNoAdmin.Success || resNoAdmin.Delivered != 0 {
+		t.Fatalf("无管理员目标时应 Fail-Closed 跳过，实际 res=%+v", resNoAdmin)
+	}
+	if len(drv.sent) != 0 {
+		t.Fatalf("无管理员目标时不应向公开渠道投递，实际 sent=%+v", drv.sent)
+	}
+	hookMu.Lock()
+	if len(hookMsgs) != 0 {
+		t.Fatalf("无管理员目标时不应触发 OnDispatch hook，实际=%d", len(hookMsgs))
+	}
+	hookMu.Unlock()
+
+	// 3. 管理员在 NotificationSwitchs 显式配置该自定义 MType 为 all 时，严格尊重显式配置
+	drv.admins = []string{"88001"}
+	explicitAll := notify.DefaultGlobalNotificationScopes()
+	explicitAll["MyCustomPluginMType"] = notify.NotificationScopeAll
+	disp.SetGlobalScopes(explicitAll)
+
+	resExplicit, err := adapter.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
+		MType: "MyCustomPluginMType",
+		Title: "显式公开自定义分类",
+		Text:  "explicitly allowed",
+	})
+	if err != nil || resExplicit == nil || !resExplicit.Success || resExplicit.Delivered != 1 {
+		t.Fatalf("显式配置为 all 的自定义 MType 应正常送达，实际 res=%+v err=%v", resExplicit, err)
+	}
+	if len(drv.sent) != 1 || drv.sent[0].UserID != "" {
+		t.Fatalf("显式配置为 all 后应发往公开默认目标(UserID=\"\")，实际 sent=%+v", drv.sent)
+	}
+	hookMu.Lock()
+	if len(hookMsgs) != 1 {
+		t.Fatalf("显式配置为 all 后应触发 OnDispatch hook 1 次，实际=%d", len(hookMsgs))
+	}
+	hookMsgs = nil
+	hookMu.Unlock()
+	drv.sent = nil
+
+	// 4. 管理员将「插件」显式设为 off 时，未单独配置的自定义 MType 继承 off 被完全拦截
+	pluginOff := notify.DefaultGlobalNotificationScopes()
+	pluginOff["插件"] = notify.NotificationScopeOff
+	disp.SetGlobalScopes(pluginOff)
+	resPluginOff, err := adapter.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
+		MType: "AnotherCustomMType",
+		Title: "继承插件 off",
+		Text:  "should be dropped",
+	})
+	if err != nil || resPluginOff == nil || resPluginOff.Success || resPluginOff.Delivered != 0 || len(drv.sent) != 0 {
+		t.Fatalf("插件=off 时自定义 MType 应继承 off 拦截，实际 res=%+v err=%v sent=%+v", resPluginOff, err, drv.sent)
 	}
 }

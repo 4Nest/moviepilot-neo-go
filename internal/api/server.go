@@ -68,6 +68,11 @@ type DirectoryMonitorStateForgetter interface {
 	ClearProcessedState(ctx context.Context) error
 }
 
+// DirectoryMonitorHintForgetter 为可选扩展接口：除源路径外，同步传递云端 file_id 与 pickcode 以便精准遗忘 115 目录监控主记录与内存自环缓存。
+type DirectoryMonitorHintForgetter interface {
+	ForgetProcessedHints(ctx context.Context, paths []string, fileIDs []string, pickCodes []string) error
+}
+
 // Dependencies 汇总 L4 Server 所需的全部基础设施与 L2/L3/L4 引擎依赖。
 type Dependencies struct {
 	Config *config.Manager

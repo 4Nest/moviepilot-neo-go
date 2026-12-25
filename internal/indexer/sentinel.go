@@ -575,10 +575,17 @@ func (s *SiteHealthSentinel) CheckRateLimit(domainRaw string, limitInterval, lim
 	return s.WaitRateLimit(context.Background(), domainRaw, limitInterval, limitCount, limitSeconds, 0)
 }
 
+func (s *SiteHealthSentinel) currentTime() time.Time {
+	if s != nil && s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
+}
+
 // WaitRateLimit 检查站点滑动窗口流控并在短窗口内平滑等待退避：
 // - 若立即可放行：记录本次时间戳并返回 limited=false；
 // - 若距下次放行时间 <= maxWait 且不超出 ctx 截止时间：在锁外按 ctx 可取消地等待后再重判；
-// - 若需等待时间超过 maxWait 或 ctx 被取消：立即返回 limited=true 及原因，避免长阻塞。
+// - 若需等待时间超过 maxWait、ctx 被取消、或逻辑时钟停滞/回拨导致冷却未解除：返回 limited=true 及原因，避免提前放行或长阻塞。
 func (s *SiteHealthSentinel) WaitRateLimit(
 	ctx context.Context,
 	domainRaw string,
@@ -594,49 +601,67 @@ func (s *SiteHealthSentinel) WaitRateLimit(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// 先检查跨链路 HTTP 429 限流冷却，确保即使站点未配置 Limit* 参数也受 429 退避保护
-	if rlActive, rlUntil := s.RateLimitedUntil(norm); rlActive && rlUntil != nil {
-		now := time.Now()
-		if s.nowFunc != nil {
-			now = s.nowFunc()
+
+	// 统一以真实单调墙钟起点核算本次等待总预算，与 ctx.Deadline()/time.NewTimer 保持同一物理时间轴；
+	// 哨兵逻辑状态（429 冷却截止与滑动窗口日志）统一基于 s.currentTime()（nowFunc）计算相对剩余时长。
+	waitStart := time.Now()
+
+	// 先检查跨链路 HTTP 429 限流冷却，确保即使站点未配置 Limit* 参数也受 429 退避保护；
+	// 等待结束后必须复查冷却状态，防止冻结时钟或期间并发 429 续期导致提前放行。
+	for {
+		if ctx.Err() != nil {
+			return true, "context_cancelled"
 		}
+		rlActive, rlUntil := s.RateLimitedUntil(norm)
+		if !rlActive || rlUntil == nil {
+			break
+		}
+		now := s.currentTime()
 		rem := rlUntil.Sub(now)
-		if rem > 0 {
-			if maxWait <= 0 || rem > maxWait {
-				return true, "站点处于 HTTP 429 限流冷却中"
-			}
-			if dl, hasDL := ctx.Deadline(); hasDL && !time.Now().Add(rem).Before(dl) {
-				return true, "站点处于 HTTP 429 限流冷却中"
-			}
-			timer := time.NewTimer(rem)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
+		if rem <= 0 {
+			break
+		}
+		if maxWait <= 0 {
+			return true, "站点处于 HTTP 429 限流冷却中"
+		}
+		budgetLeft := maxWait - time.Since(waitStart)
+		if budgetLeft <= 0 || rem > budgetLeft {
+			return true, "站点处于 HTTP 429 限流冷却中"
+		}
+		if dl, hasDL := ctx.Deadline(); hasDL && !time.Now().Add(rem).Before(dl) {
+			return true, "站点处于 HTTP 429 限流冷却中"
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
 				}
-				return true, "context_cancelled"
 			}
+			return true, "context_cancelled"
+		}
+		// 若睡眠后逻辑时钟未前进（冻结/回拨时钟）且 429 冷却仍处于激活态，立即 Fail-Closed 拒绝而非提前放行或空转耗尽预算
+		if !s.currentTime().After(now) {
+			if stillActive, _ := s.RateLimitedUntil(norm); stillActive {
+				return true, "站点处于 HTTP 429 限流冷却中"
+			}
+			break
 		}
 	}
 	if !hasWindow && !hasInterval {
 		return false, ""
 	}
 
-	var startWall time.Time
 	for {
 		if ctx.Err() != nil {
 			return true, "context_cancelled"
 		}
 
 		s.rateMu.Lock()
-		now := s.nowFunc()
-		if startWall.IsZero() {
-			startWall = now
-		}
+		now := s.currentTime()
 		logs := s.rateLogs[norm]
 		if hasWindow {
 			cutoff := now.Add(-time.Duration(limitInterval) * time.Second)
@@ -694,11 +719,12 @@ func (s *SiteHealthSentinel) WaitRateLimit(
 		if maxWait <= 0 {
 			return true, limReason
 		}
-		remaining := maxWait - now.Sub(startWall)
+		remaining := maxWait - time.Since(waitStart)
 		if remaining <= 0 || wait > remaining {
 			return true, limReason
 		}
-		if dl, hasDL := ctx.Deadline(); hasDL && !now.Add(wait).Before(dl) {
+		// ctx.Deadline() 始终基于真实墙钟，统一用真实墙钟叠加相对等待时长 wait 比较，避免偏移 nowFunc 误判超时
+		if dl, hasDL := ctx.Deadline(); hasDL && !time.Now().Add(wait).Before(dl) {
 			return true, limReason
 		}
 
@@ -713,6 +739,10 @@ func (s *SiteHealthSentinel) WaitRateLimit(
 				}
 			}
 			return true, "context_cancelled"
+		}
+		// 逻辑时钟停滞/回拨保护：睡眠结束后逻辑时间未推进则直接限流返回，杜绝死循环
+		if !s.currentTime().After(now) {
+			return true, limReason
 		}
 	}
 }

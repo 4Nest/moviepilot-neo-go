@@ -273,7 +273,8 @@ func isContradictoryDirectoryMonitorFingerprint(fp directoryMonitorFileFingerpri
 }
 
 type directoryMonitorStateForgetter struct {
-	db *db.DB
+	db          *db.DB
+	u115Monitor *u115DirectoryMonitor
 }
 
 func newDirectoryMonitorStateForgetter(database *db.DB) *directoryMonitorStateForgetter {
@@ -283,8 +284,20 @@ func newDirectoryMonitorStateForgetter(database *db.DB) *directoryMonitorStateFo
 	return &directoryMonitorStateForgetter{db: database}
 }
 
+func (f *directoryMonitorStateForgetter) WithU115Monitor(m *u115DirectoryMonitor) *directoryMonitorStateForgetter {
+	if f == nil {
+		return nil
+	}
+	f.u115Monitor = m
+	return f
+}
+
 func (f *directoryMonitorStateForgetter) ForgetProcessedPaths(ctx context.Context, paths []string) error {
-	if f == nil || f.db == nil || len(paths) == 0 {
+	return f.ForgetProcessedHints(ctx, paths, nil, nil)
+}
+
+func (f *directoryMonitorStateForgetter) ForgetProcessedHints(ctx context.Context, paths, fileIDs, pickCodes []string) error {
+	if f == nil || f.db == nil || (len(paths) == 0 && len(fileIDs) == 0 && len(pickCodes) == 0) {
 		return nil
 	}
 	seen := make(map[string]struct{}, len(paths)*2)
@@ -324,7 +337,10 @@ func (f *directoryMonitorStateForgetter) ForgetProcessedPaths(ctx context.Contex
 			return changed
 		})
 	}
-	u115Err := getU115MonitorStateStore(f.db).forgetProcessedPaths(ctx, f.db, paths)
+	u115Err := getU115MonitorStateStore(f.db).forgetProcessedEntries(ctx, f.db, paths, fileIDs, pickCodes)
+	if f.u115Monitor != nil {
+		f.u115Monitor.forgetRecentSelfOps(paths, fileIDs, pickCodes)
+	}
 	return errors.Join(localErr, u115Err)
 }
 
@@ -340,6 +356,9 @@ func (f *directoryMonitorStateForgetter) ClearProcessedState(ctx context.Context
 		return true
 	})
 	u115Err := getU115MonitorStateStore(f.db).clear(ctx, f.db)
+	if f.u115Monitor != nil {
+		f.u115Monitor.clearRecentSelfOps()
+	}
 	return errors.Join(localErr, u115Err)
 }
 

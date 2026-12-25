@@ -6267,6 +6267,23 @@ func extractFileIDFromJSON(raw string) string {
 	return ""
 }
 
+func extractPickCodeFromJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(trimmed), &m) != nil {
+		return ""
+	}
+	for _, k := range []string{"pickcode", "pick_code"} {
+		if v := strings.TrimSpace(flexAnyToStr(m[k])); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 type historyTransferDeleteRequest struct {
 	ID            int64 `json:"id,omitempty"`
 	LogID         int64 `json:"logid,omitempty"`
@@ -6427,12 +6444,13 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 
 	transferLog := s.transferLogger()
 	var (
-		srcDeleted      bool
-		destDeleted     bool
-		torrentsDeleted int
-		warnings        []string
-		fileErrs        []string
-		deletedSrcPath  string
+		srcDeleted         bool
+		destDeleted        bool
+		torrentsDeleted    int
+		warnings           []string
+		fileErrs           []string
+		deletedSrcPath     string
+		deletedSrcFileItem string
 	)
 	recordFileWarn := func(msg string, attrs ...any) {
 		if msg == "" {
@@ -6459,6 +6477,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 			return
 		} else if rowErr == nil && snap != nil {
 			deletedSrcPath = strings.TrimSpace(snap.Src)
+			deletedSrcFileItem = snap.SrcFileItem
 			src := snap.Src
 			srcFileItem := snap.SrcFileItem
 			dest := snap.Dest
@@ -6975,11 +6994,12 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// 仅删历史记录时（未触发 snap 查询），删除前轻量补查 src 以便删库成功后联动清理目录监控已处理指纹
-	if deletedSrcPath == "" && s.deps.DirectoryMonitorState != nil && s.deps.DB != nil {
-		var rawSrc string
-		if qErr := s.deps.DB.QueryRow(ctx, `SELECT COALESCE(src, '') FROM transferhistory WHERE id = ? LIMIT 1`, id).Scan(&rawSrc); qErr == nil {
+	// 仅删历史记录时（未触发 snap 查询），删除前轻量补查 src 与 src_fileitem 以便删库成功后联动清理本地/115 目录监控已处理指纹
+	if deletedSrcPath == "" && deletedSrcFileItem == "" && s.deps.DirectoryMonitorState != nil && s.deps.DB != nil {
+		var rawSrc, rawSrcItem string
+		if qErr := s.deps.DB.QueryRow(ctx, `SELECT COALESCE(src, ''), COALESCE(src_fileitem, '') FROM transferhistory WHERE id = ? LIMIT 1`, id).Scan(&rawSrc, &rawSrcItem); qErr == nil {
 			deletedSrcPath = strings.TrimSpace(rawSrc)
+			deletedSrcFileItem = rawSrcItem
 		}
 	}
 
@@ -6992,13 +7012,33 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 		writeDetailError(w, http.StatusNotFound, "整理历史记录不存在")
 		return
 	}
-	if deletedSrcPath != "" && s.deps.DirectoryMonitorState != nil {
-		if ferr := s.deps.DirectoryMonitorState.ForgetProcessedPaths(ctx, []string{deletedSrcPath}); ferr != nil && transferLog != nil {
-			transferLog.WarnContext(ctx, "清理目录监控已处理指纹失败",
-				"transfer_id", id,
-				"file", filepath.Base(deletedSrcPath),
-				"error", ferr.Error(),
-			)
+	if s.deps.DirectoryMonitorState != nil {
+		srcFID := extractFileIDFromJSON(deletedSrcFileItem)
+		srcPC := extractPickCodeFromJSON(deletedSrcFileItem)
+		var paths, fids, pcs []string
+		if deletedSrcPath != "" {
+			paths = []string{deletedSrcPath}
+		}
+		if srcFID != "" {
+			fids = []string{srcFID}
+		}
+		if srcPC != "" {
+			pcs = []string{srcPC}
+		}
+		if len(paths) > 0 || len(fids) > 0 || len(pcs) > 0 {
+			var ferr error
+			if hintForgetter, ok := s.deps.DirectoryMonitorState.(DirectoryMonitorHintForgetter); ok {
+				ferr = hintForgetter.ForgetProcessedHints(ctx, paths, fids, pcs)
+			} else if len(paths) > 0 {
+				ferr = s.deps.DirectoryMonitorState.ForgetProcessedPaths(ctx, paths)
+			}
+			if ferr != nil && transferLog != nil {
+				transferLog.WarnContext(ctx, "清理目录监控已处理指纹失败",
+					"transfer_id", id,
+					"file", filepath.Base(deletedSrcPath),
+					"error", ferr.Error(),
+				)
+			}
 		}
 	}
 	if transferLog != nil {

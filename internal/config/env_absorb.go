@@ -588,12 +588,11 @@ func (m *Manager) UpdateEnv(ctx context.Context, updates map[string]any) (succee
 			if err := m.Store.SetConfig(ctx, EnvConfigKeyPrefix+upper, storeVal); err != nil {
 				return succeeded, nil, ignoredDeprecated, err
 			}
-			// 若历史上曾通过 /system/setting/API_TOKEN 写过裸键 API_TOKEN，同步覆写消除双键阴影
-			if upper == "API_TOKEN" {
-				if _, bareExists, berr := m.Store.GetConfig(ctx, "API_TOKEN"); berr == nil && bareExists {
-					if err := m.Store.SetConfig(ctx, "API_TOKEN", storeVal); err != nil {
-						return succeeded, nil, ignoredDeprecated, err
-					}
+			// 若历史上曾通过 /system/setting/<UPPER> 写过同名全大写裸键（如 API_TOKEN / EMBY_REFRESH_DEBOUNCE_SEC 等），
+			// 同步覆写消除 Env:<UPPER> 与历史裸键之间的双键阴影，确保修改或清空（""）均立即生效。
+			if _, bareExists, berr := m.Store.GetConfig(ctx, upper); berr == nil && bareExists {
+				if err := m.Store.SetConfig(ctx, upper, storeVal); err != nil {
+					return succeeded, nil, ignoredDeprecated, err
 				}
 			}
 		}
