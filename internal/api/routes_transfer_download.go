@@ -9424,8 +9424,6 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 		return nil
 	}
 	cleanSrc := filepath.Clean(strings.TrimSpace(srcPath))
-	mt := strings.TrimSpace(string(mediaType))
-	mc := strings.TrimSpace(mediaCategory)
 	normDest := strings.TrimRight(strings.TrimSpace(destRoot), "/")
 
 	strField := func(m map[string]any, keys ...string) string {
@@ -9455,18 +9453,21 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 	}
 
 	var (
-		exactDestEntry map[string]any
-		exactDestSpec  = -1
-		exactDestPrio  = 0
+		exactDestEntry     map[string]any
+		exactDestSpec      = -1
+		exactDestUnmatched = 0
+		exactDestPrio      = 0
 
-		bestEntry map[string]any
-		bestLen   = -1
-		bestSpec  = -1
-		bestPrio  = 0
+		bestEntry     map[string]any
+		bestLen       = -1
+		bestSpec      = -1
+		bestUnmatched = 0
+		bestPrio      = 0
 
-		mediaFallback map[string]any
-		fallbackSpec  = -1
-		fallbackPrio  = 0
+		mediaFallback     map[string]any
+		fallbackSpec      = -1
+		fallbackUnmatched = 0
+		fallbackPrio      = 0
 	)
 	for _, item := range arr {
 		m, isMap := item.(map[string]any)
@@ -9481,32 +9482,18 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 		if !domain.IsDirectoryRuleEnabledForTransfer(strField(m, "monitor_type")) {
 			continue
 		}
-		ruleType := strField(m, "media_type")
-		ruleCat := strField(m, "media_category")
-		specScore := 0
-		if ruleType != "" {
-			if mt != "" && !strings.EqualFold(ruleType, mt) {
-				continue
-			}
-			if mt != "" {
-				specScore += 2
-			}
-		}
-		if ruleCat != "" {
-			if mc != "" && !strings.EqualFold(ruleCat, mc) {
-				continue
-			}
-			if mc != "" {
-				specScore += 4
-			}
+		mediaOK, specScore, unmatched := domain.MatchDirectoryRuleMedia(m, mediaType, mediaCategory)
+		if !mediaOK {
+			continue
 		}
 		prio := intPriority(m["priority"])
 
 		if normDest != "" {
 			lp := strings.TrimRight(strField(m, "library_path", "dir_dest_path"), "/")
 			if lp != "" && lp == normDest {
-				if specScore > exactDestSpec || (specScore == exactDestSpec && (exactDestEntry == nil || prio < exactDestPrio)) {
+				if domain.IsBetterDirectoryRuleCandidate(exactDestEntry != nil, specScore, unmatched, prio, exactDestSpec, exactDestUnmatched, exactDestPrio) {
 					exactDestSpec = specScore
+					exactDestUnmatched = unmatched
 					exactDestPrio = prio
 					exactDestEntry = m
 				}
@@ -9519,10 +9506,10 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 			if cleanSrc == cleanDL || strings.HasPrefix(cleanSrc, cleanDL+string(filepath.Separator)) {
 				dlLen := len(cleanDL)
 				if dlLen > bestLen ||
-					(dlLen == bestLen && specScore > bestSpec) ||
-					(dlLen == bestLen && specScore == bestSpec && (bestEntry == nil || prio < bestPrio)) {
+					(dlLen == bestLen && domain.IsBetterDirectoryRuleCandidate(bestEntry != nil, specScore, unmatched, prio, bestSpec, bestUnmatched, bestPrio)) {
 					bestLen = dlLen
 					bestSpec = specScore
+					bestUnmatched = unmatched
 					bestPrio = prio
 					bestEntry = m
 				}
@@ -9530,8 +9517,9 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 			}
 		}
 		// 若未命中 download_path，则当规则明确匹配了媒体类型/二级分类时作为次优候选
-		if specScore > 0 && (specScore > fallbackSpec || (specScore == fallbackSpec && (mediaFallback == nil || prio < fallbackPrio))) {
+		if specScore > 0 && domain.IsBetterDirectoryRuleCandidate(mediaFallback != nil, specScore, unmatched, prio, fallbackSpec, fallbackUnmatched, fallbackPrio) {
 			fallbackSpec = specScore
+			fallbackUnmatched = unmatched
 			fallbackPrio = prio
 			mediaFallback = m
 		}
