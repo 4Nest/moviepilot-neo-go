@@ -1,20 +1,20 @@
 # STRM 与 Neo-Warp 302 播放
 
-## 1. 清爽可读的 STRM 路径格式
+## 1. 符合 RFC 3986 的极简 STRM 路径格式
 
-MoviePilot-Neo-Go 为多云生成零冗余查询参数的清爽 `.strm` 链接，完整保留可读文件名以便 Emby / Jellyfin / Infuse / Plex 准确识别分辨率、HDR/DV 与字幕匹配：
+MoviePilot-Neo-Go 为多云生成零冗余查询参数的极简 `.strm` 链接，尾部文件名统一按 RFC 3986 做全量百分号编码（空格编码为 `%20`、`[]{}()` 及中文 UTF-8 均按大写 `%XX` 编码），兼顾路径尾部容器扩展名识别与严格 URL 解析器（Yamby、Emby、Jellyfin、Infuse、curl、FFmpeg 等）100% 稳定兼容：
 
 - **115 网盘（默认）**：
   ```text
-  http://<host>:<port>/redirect/p/<pick_code>/<sig16>/<可读文件名.mkv>
+  http://<host>:<port>/redirect/p/<pick_code>/<sig16>/<RFC3986编码文件名.mkv>
   ```
 - **中国移动云盘（`u139`）**：
   ```text
-  http://<host>:<port>/redirect/s/u139/f/<file_id>/<sig16>/<可读文件名.mkv>
+  http://<host>:<port>/redirect/s/u139/f/<file_id>/<sig16>/<RFC3986编码文件名.mkv>
   ```
 - **115 分享直挂**：
   ```text
-  http://<host>:<port>/redirect/share/<share_code>/<file_id>/<sig16>/<可读文件名.mkv>
+  http://<host>:<port>/redirect/share/<share_code>/<file_id>/<sig16>/<RFC3986编码文件名.mkv>
   ```
 
 所有路径均带 16 位 HMAC-SHA256 签名（由 `RESOURCE_SECRET_KEY` 或 `SECRET_KEY` 确定性派生），防未授权枚举。在 **云盘与 STRM → 参数设置** 支持自定义模板变量（`{{redirect_base}}`、`{{filename}}`、`{{pick_code}}`、`{{file_id}}`、`{{storage}}`、`{{sig}}` 等）与存量 `.strm` 保 `mtime` 无感重写（不触发 Emby 全库重扫）。
