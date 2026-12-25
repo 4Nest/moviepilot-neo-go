@@ -233,9 +233,15 @@ func IsBetterDirectoryRuleCandidate(hasCurrent bool, spec, unmatched, prio, best
 
 // ResolveDownloadDirFromRules 按媒体类型与二级分类从 Directories 配置项中匹配最优下载规则，
 // 并按命中规则的 download_type_folder / download_category_folder 开关（默认均为 false）追加安全子目录。
+// 当 mediaType 为空或未知（MediaTypeUnknown）时，仅匹配未声明 media_type 的通用规则，
+// 避免按 priority 跨类型误选带有 media_type 限制的目录；无匹配通用规则时返回空字符串。
 func ResolveDownloadDirFromRules(rules []any, mediaType MediaType, mediaCategory string) string {
 	if len(rules) == 0 {
 		return ""
+	}
+	mt := strings.TrimSpace(string(mediaType))
+	if mt == string(MediaTypeUnknown) || strings.EqualFold(mt, "unknown") {
+		mt = ""
 	}
 	mc := strings.TrimSpace(mediaCategory)
 
@@ -263,7 +269,11 @@ func ResolveDownloadDirFromRules(rules []any, mediaType MediaType, mediaCategory
 		if dlPath == "" {
 			continue
 		}
-		mediaOK, spec, unmatched := MatchDirectoryRuleMedia(m, mediaType, mc)
+		// 未知媒体类型时不得按 priority 跨类型匹配限定了 media_type 的规则，仅允许匹配通用规则
+		if mt == "" && directoryRuleMapString(m, "media_type") != "" {
+			continue
+		}
+		mediaOK, spec, unmatched := MatchDirectoryRuleMedia(m, MediaType(mt), mc)
 		if !mediaOK {
 			continue
 		}
@@ -281,7 +291,7 @@ func ResolveDownloadDirFromRules(rules []any, mediaType MediaType, mediaCategory
 	}
 	useType := directoryRuleBoolDefaultFalse(bestEntry, "download_type_folder")
 	useCat := directoryRuleBoolDefaultFalse(bestEntry, "download_category_folder")
-	return AppendDownloadSubdirs(bestPath, mediaType, mc, useType, useCat)
+	return AppendDownloadSubdirs(bestPath, MediaType(mt), mc, useType, useCat)
 }
 
 func directoryRuleMatchesMediaTypeAndCategory(m map[string]any, mt, mc string) (ok bool, spec int, unmatched int) {
