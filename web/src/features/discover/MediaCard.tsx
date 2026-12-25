@@ -342,7 +342,7 @@ export interface MediaCardProps {
  * 常态左上类型微圆点胶囊、右上已入库实绿勾或金星评分胶囊、右下数据源标；
  * 缺图态双主题编目底签；Hover 时上浮+海报微放 1.035× + 全幅深色渐变遮罩 + 固定双行元信息槽位 + 等宽「搜索」「订阅/已订阅」按钮。
  */
-export function MediaCard({
+function MediaCardInner({
   item,
   fallbackSource = 'tmdb',
   fallbackType,
@@ -855,6 +855,9 @@ export function MediaCard({
     </div>
   )
 }
+
+export const MediaCard = React.memo(MediaCardInner)
+MediaCard.displayName = 'MediaCard'
 
 /**
  * 与 `MediaCard` 保持像素级等高的骨架屏占位：
