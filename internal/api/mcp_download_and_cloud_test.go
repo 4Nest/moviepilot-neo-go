@@ -127,11 +127,11 @@ func TestMCPDownloadAddSiteParamProxySavePathAndHistory(t *testing.T) {
 		t.Fatalf("写入 Directories 失败: %v", err)
 	}
 
-	// 站点域名刻意与 siteSrv URL 域名不同，确保必须通过 Schema 参数 args["site"] 命中该站点
+	// 站点 Domain 与 siteSrv 不同，同时在 URL 中显式注册测试仿真站地址以通过同站凭据隔离与 SSRF 校验
 	siteRow, err := database.UpsertSite(ctx, &db.SiteRow{
 		Name:       "ProxyPrivateSite",
 		Domain:     "private-site.example.test",
-		URL:        "https://private-site.example.test",
+		URL:        siteSrv.URL,
 		APIKey:     testSiteAPIKey,
 		Proxy:      1,
 		Public:     0,

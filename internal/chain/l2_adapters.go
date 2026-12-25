@@ -365,6 +365,7 @@ type DownloaderDispatcherAdapter struct {
 	episodeRemapHook    domain.EpisodeRemapHookInvoker
 	downloadDirResolver func(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) string
 	onDownloadCanceled  func(downloadHash string)
+	testAllowedSiteURL  string // 仅供同包单测显式声明 httptest.Server 仿真站点地址，生产代码恒为空
 }
 
 // NewDownloaderDispatcherAdapter 创建下载器多实例分发适配器。
@@ -415,20 +416,39 @@ func (d *DownloaderDispatcherAdapter) WithEpisodeRemapHook(h domain.EpisodeRemap
 	return d
 }
 
-func (d *DownloaderDispatcherAdapter) fetchTorrentForSubscribe(ctx context.Context, tor domain.TorrentInfo) ([]byte, string, error) {
+// withTestAllowedSiteURL 仅供同包单元测试声明本地 httptest.Server 模拟站点地址，生产环境禁止使用。
+func (d *DownloaderDispatcherAdapter) withTestAllowedSiteURL(rawURL string) *DownloaderDispatcherAdapter {
+	d.testAllowedSiteURL = strings.TrimSpace(rawURL)
+	return d
+}
+
+func (d *DownloaderDispatcherAdapter) fetchTorrentForSubscribe(ctx context.Context, tor domain.TorrentInfo, matchedSite *db.SiteRow) ([]byte, string, error) {
 	cli := d.httpClient
 	if d.httpClientFactory != nil {
 		if dynamic := d.httpClientFactory(ctx, tor.SiteProxy); dynamic != nil {
 			cli = dynamic
 		}
 	}
+	allowedDom := strings.TrimSpace(tor.SiteDomain)
+	allowedURL := ""
+	if matchedSite != nil {
+		if strings.TrimSpace(matchedSite.Domain) != "" {
+			allowedDom = strings.TrimSpace(matchedSite.Domain)
+		}
+		allowedURL = strings.TrimSpace(matchedSite.URL)
+	}
+	if allowedURL == "" && d.testAllowedSiteURL != "" {
+		allowedURL = d.testAllowedSiteURL
+	}
 	res, err := indexer.FetchTorrent(ctx, cli, indexer.TorrentFetchOptions{
-		URL:      tor.Enclosure,
-		Cookie:   tor.SiteCookie,
-		APIKey:   tor.SiteAPIKey,
-		UA:       tor.SiteUA,
-		Referer:  tor.PageURL,
-		SiteName: tor.SiteName,
+		URL:               tor.Enclosure,
+		Cookie:            tor.SiteCookie,
+		APIKey:            tor.SiteAPIKey,
+		UA:                tor.SiteUA,
+		Referer:           tor.PageURL,
+		SiteName:          tor.SiteName,
+		AllowedSiteDomain: allowedDom,
+		AllowedSiteURL:    allowedURL,
 		ValidateTorrent: func(b []byte) error {
 			_, verr := downloader.ExtractRawInfoBytes(bytes.TrimSpace(b))
 			return verr
@@ -594,8 +614,8 @@ func (d *DownloaderDispatcherAdapter) InspectTVTorrent(ctx context.Context, sub 
 	inspectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	tor, _ = d.enrichTorrentWithSiteRow(inspectCtx, tor)
-	tBytes, magnetRedir, ferr := d.fetchTorrentForSubscribe(inspectCtx, tor)
+	tor, matchedSite := d.enrichTorrentWithSiteRow(inspectCtx, tor)
+	tBytes, magnetRedir, ferr := d.fetchTorrentForSubscribe(inspectCtx, tor, matchedSite)
 	if ferr != nil {
 		return nil, ferr
 	}
@@ -672,7 +692,7 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	} else if strings.HasPrefix(strings.ToLower(enc), "magnet:") {
 		opts.Magnet = enc
 	} else if strings.HasPrefix(strings.ToLower(enc), "http://") || strings.HasPrefix(strings.ToLower(enc), "https://") {
-		tBytes, magnetRedir, ferr := d.fetchTorrentForSubscribe(ctx, tor)
+		tBytes, magnetRedir, ferr := d.fetchTorrentForSubscribe(ctx, tor, matchedSite)
 		if ferr != nil {
 			prefetchErr = ferr
 			if d.logger != nil {

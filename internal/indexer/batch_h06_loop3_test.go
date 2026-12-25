@@ -353,8 +353,9 @@ func TestBatchH06_Loop3_05_TorrentFetchSSRFAndTrimAndMTorrent(t *testing.T) {
 		defer outerSrv.Close()
 
 		_, err := FetchTorrent(context.Background(), outerSrv.Client(), TorrentFetchOptions{
-			URL:      outerSrv.URL + "/download.php?id=1",
-			SiteName: "TestSite",
+			URL:            outerSrv.URL + "/download.php?id=1",
+			SiteName:       "TestSite",
+			AllowedSiteURL: outerSrv.URL,
 		})
 		if err == nil {
 			t.Fatalf("302 跳转回环地址必须被 SSRF 防护阻断")
@@ -374,8 +375,9 @@ func TestBatchH06_Loop3_05_TorrentFetchSSRFAndTrimAndMTorrent(t *testing.T) {
 
 		var validatedFirst byte
 		res, err := FetchTorrent(context.Background(), srv.Client(), TorrentFetchOptions{
-			URL:      srv.URL + "/download.php?id=2",
-			SiteName: "TestSite",
+			URL:            srv.URL + "/download.php?id=2",
+			SiteName:       "TestSite",
+			AllowedSiteURL: srv.URL,
 			ValidateTorrent: func(b []byte) error {
 				if len(b) == 0 || b[0] != 'd' {
 					return errors.New("not starting with d")

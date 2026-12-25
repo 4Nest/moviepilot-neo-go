@@ -89,7 +89,7 @@ func TestDispatchDownload_BackfillsSiteProxyAndDropsDownloaderCookie(t *testing.
 	siteProxyRow, err := database.UpsertSite(ctx, &db.SiteRow{
 		Name:     "ProxyPrivatePT",
 		Domain:   "proxy-pt.example",
-		URL:      "https://proxy-pt.example",
+		URL:      proxySiteSrv.URL,
 		Cookie:   "c_secure_uid=supersecret",
 		Proxy:    1,
 		IsActive: true,
@@ -101,7 +101,7 @@ func TestDispatchDownload_BackfillsSiteProxyAndDropsDownloaderCookie(t *testing.
 	siteDirectRow, err := database.UpsertSite(ctx, &db.SiteRow{
 		Name:     "DirectPrivatePT",
 		Domain:   "direct-pt.example",
-		URL:      "https://direct-pt.example",
+		URL:      directSrv.URL,
 		Cookie:   "c_secure_uid=directsecret",
 		Proxy:    0,
 		IsActive: true,

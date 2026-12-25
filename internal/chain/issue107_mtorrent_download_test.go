@@ -220,6 +220,11 @@ func TestIssue107_DispatchDownload_UnconfirmedURLRejectsSuccess(t *testing.T) {
 	unreachSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	unreachURL := unreachSrv.URL + "/public/10002.torrent"
 	unreachSrv.Close()
+	if _, err := database.Exec(ctx, `
+		INSERT INTO site (id, name, domain, url, public, is_active)
+		VALUES (102, 'TestPublicSite', 'public.tracker.example', ?, 1, 1)`, unreachSrv.URL); err != nil {
+		t.Fatalf("写入公开测试站点失败: %v", err)
+	}
 
 	mgr := downloader.NewMultiManager(nil)
 	stubDrv := &unconfirmedStubDriver{}

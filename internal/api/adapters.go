@@ -3834,10 +3834,19 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			ua := ""
 			referer := strings.TrimSpace(pageURL)
 			siteName := strings.TrimSpace(siteNameHint)
+			allowedSiteDomain := ""
+			allowedSiteURL := ""
 			useProxy := false
 			hasSiteCtx := siteRow != nil || strings.TrimSpace(siteNameHint) != "" || siteIDRaw != nil
 			isPublicSite := false
 			if siteRow != nil {
+				if !indexer.TorrentURLMatchesSite(ctx, enclosure, siteRow.Domain, siteRow.URL) {
+					if a.deps.Logs != nil {
+						a.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "MCP 推送下载链接与指定站点域名不匹配，已拒绝发送站点凭据",
+							"channel", "MCP", "downloader", dlName, "site", siteRow.Name, "site_id", siteRow.ID, "reason", "site_domain_mismatch")
+					}
+					return false, indexer.ErrTorrentSiteMismatch.Error(), nil, indexer.ErrTorrentSiteMismatch
+				}
 				cookie = siteRow.Cookie
 				apiKey = strings.TrimSpace(siteRow.APIKey)
 				if apiKey == "" {
@@ -3852,6 +3861,8 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 					siteName = siteRow.Name
 				}
 				isPublicSite = siteRow.Public != 0
+				allowedSiteDomain = strings.TrimSpace(siteRow.Domain)
+				allowedSiteURL = strings.TrimSpace(siteRow.URL)
 			}
 			pool := a.httpPool
 			if pool == nil {
@@ -3859,12 +3870,14 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			}
 			httpCli := pool.newHTTPClient(ctx, a.deps, 25*time.Second, useProxy)
 			fetched, ferr := fetchTorrentWithSiteClient(ctx, httpCli, indexer.TorrentFetchOptions{
-				URL:      enclosure,
-				Cookie:   cookie,
-				APIKey:   apiKey,
-				UA:       ua,
-				Referer:  referer,
-				SiteName: siteName,
+				URL:               enclosure,
+				Cookie:            cookie,
+				APIKey:            apiKey,
+				UA:                ua,
+				Referer:           referer,
+				SiteName:          siteName,
+				AllowedSiteDomain: allowedSiteDomain,
+				AllowedSiteURL:    allowedSiteURL,
 			})
 			if ferr != nil {
 				if indexer.ShouldBlockDirectURLFallback(indexer.FallbackBlockCheck{

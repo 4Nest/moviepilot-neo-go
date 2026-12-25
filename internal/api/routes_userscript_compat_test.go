@@ -190,12 +190,12 @@ func TestUserscriptPushV2V3Compatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 写入测试站点（根域 m-team.cc，开代理 proxy=1，有真实 Cookie）
+	// 写入测试站点（根域 m-team.cc，开代理 proxy=1，有真实 Cookie，URL 绑定测试仿真站地址）
 	const realCookie = "uid=9527; pass=real_secret_pass_8888"
 	insertedSite, err := database.UpsertSite(ctx, &db.SiteRow{
 		Name:     "M-Team",
 		Domain:   "m-team.cc",
-		URL:      "https://m-team.cc",
+		URL:      ptSrv.URL,
 		Pri:      1,
 		Cookie:   realCookie,
 		Proxy:    1,

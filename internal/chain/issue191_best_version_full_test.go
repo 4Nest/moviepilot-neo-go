@@ -287,7 +287,7 @@ func TestIssue191_BestVersionFullNoOngoingSingleUpgrade(t *testing.T) {
 		drv.defaultFiles = multiDLFiles
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client()).withTestAllowedSiteURL(srv.URL)
 		scE2E, repoE2E := issue191NewTestChain(t, adapter)
 		subIDE2E, err := repoE2E.CreateSubscribe(ctx, &SubscribeRecord{
 			Name:              "示例连载剧",

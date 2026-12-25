@@ -23,8 +23,9 @@ func TestBatchH06_Loop3_05_DownloadDispatchTrimSpaceAndSSRF(t *testing.T) {
 	defer srv.Close()
 
 	res, err := fetchTorrentWithSiteClient(context.Background(), srv.Client(), indexer.TorrentFetchOptions{
-		URL:      srv.URL + "/download.php?id=1",
-		SiteName: "TestSite",
+		URL:            srv.URL + "/download.php?id=1",
+		SiteName:       "TestSite",
+		AllowedSiteURL: srv.URL,
 	})
 	if err != nil {
 		t.Fatalf("fetchTorrentWithSiteClient 对前导空白合法种子应成功: %v", err)
@@ -46,8 +47,9 @@ func TestBatchH06_Loop3_05_DownloadDispatchTrimSpaceAndSSRF(t *testing.T) {
 	defer redirectSrv.Close()
 
 	if _, err := fetchTorrentWithSiteClient(context.Background(), redirectSrv.Client(), indexer.TorrentFetchOptions{
-		URL:      redirectSrv.URL + "/dl",
-		SiteName: "TestSite",
+		URL:            redirectSrv.URL + "/dl",
+		SiteName:       "TestSite",
+		AllowedSiteURL: redirectSrv.URL,
 	}); err == nil {
 		t.Fatalf("302 跳转回环地址必须被拦截")
 	}
