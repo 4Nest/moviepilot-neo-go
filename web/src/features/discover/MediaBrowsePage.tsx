@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { AlertTriangle, ArrowLeft, Film, RefreshCw, Search, User } from 'lucide-react'
@@ -161,6 +161,38 @@ export default function MediaBrowsePage() {
   })
 
   const subscribedKeys = useMemo(() => buildSubscribedMediaKeySet(subscribesQ.data), [subscribesQ.data])
+
+  const subscribeActionDepsRef = useRef({
+    subscribes: subscribesQ.data,
+    openEditAfterAdd,
+    quickSubscribeMovie,
+  })
+  subscribeActionDepsRef.current = {
+    subscribes: subscribesQ.data,
+    openEditAfterAdd,
+    quickSubscribeMovie,
+  }
+
+  const handleCardSubscribe = useCallback((media: ExtendedMediaItem) => {
+    const { subscribes, openEditAfterAdd: openEdit, quickSubscribeMovie: quickSub } =
+      subscribeActionDepsRef.current
+    const matched = findMatchingSubscribe(media, subscribes)
+    if (matched) {
+      setSubTarget(null)
+      setSeasonSubTarget(null)
+      setEditingSub(matched)
+    } else if (normalizeMediaTypeText(media.type) === '电视剧') {
+      setEditingSub(null)
+      setSubTarget(null)
+      setSeasonSubTarget({ ...media, type: '电视剧' })
+    } else if (openEdit) {
+      setEditingSub(null)
+      setSeasonSubTarget(null)
+      setSubTarget(media)
+    } else {
+      void quickSub(media)
+    }
+  }, [])
 
   const canQuery = isMediaSearchRoute ? Boolean(title) : Boolean(apiPath)
   const isBangumiCalendarRoute = apiPath.includes('bangumi_calendar') || apiPath.includes('bangumi/calendar')
@@ -401,31 +433,14 @@ export default function MediaBrowsePage() {
                     fallbackSource={source}
                   />
                 ))
-              : (accumulated as BrowseMediaItem[]).map((item, idx) => (
+              : (accumulated as BrowseMediaItem[]).map(item => (
                   <MediaCard
-                    key={`${getBrowseItemIdentity(item, false, source)}-${idx}`}
+                    key={getBrowseItemIdentity(item, false, source)}
                     item={item}
                     fallbackSource={fallbackCardSource}
                     subscribed={isMediaInSubscribedSet(item, subscribedKeys)}
                     exists={Boolean(item.exists)}
-                    onSubscribe={media => {
-                      const matched = findMatchingSubscribe(media, subscribesQ.data)
-                      if (matched) {
-                        setSubTarget(null)
-                        setSeasonSubTarget(null)
-                        setEditingSub(matched)
-                      } else if (normalizeMediaTypeText(media.type) === '电视剧') {
-                        setEditingSub(null)
-                        setSubTarget(null)
-                        setSeasonSubTarget({ ...media, type: '电视剧' })
-                      } else if (openEditAfterAdd) {
-                        setEditingSub(null)
-                        setSeasonSubTarget(null)
-                        setSubTarget(media)
-                      } else {
-                        void quickSubscribeMovie(media)
-                      }
-                    }}
+                    onSubscribe={handleCardSubscribe}
                   />
                 ))}
           </ProgressiveGrid>

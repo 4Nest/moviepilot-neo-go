@@ -71,6 +71,13 @@ type configCacheSnapshot struct {
 	values map[string]any
 }
 
+type configSnapshotFlight struct {
+	gen  uint64
+	done chan struct{}
+	snap *configCacheSnapshot
+	err  error
+}
+
 // DB 封装 SQLite 读写分离双池或 PostgreSQL 连接池，并内置高频小表（site/user/systemconfig）写穿失效原子快照缓存。
 type DB struct {
 	Dialect        Dialect
@@ -85,10 +92,13 @@ type DB struct {
 	userCache           atomic.Pointer[userCacheSnapshot]
 	userCacheGen        atomic.Uint64
 	userCacheMu         sync.Mutex
-	configCache         atomic.Pointer[configCacheSnapshot]
-	configCacheGen      atomic.Uint64
-	configCacheMu       sync.Mutex
-	schedWrites         atomic.Int64
+	configCache                      atomic.Pointer[configCacheSnapshot]
+	configCacheGen                   atomic.Uint64
+	configCacheMu                    sync.Mutex
+	configCacheFlight                *configSnapshotFlight
+	configSnapshotLoads              atomic.Int64
+	testConfigSnapshotAfterQueryHook func()
+	schedWrites                      atomic.Int64
 	pgTVDBIsIntState    atomic.Int32 // 0=未探测，1=非整型(VARCHAR)，2=整型(存量 Python PG INTEGER)
 	pgSiteUserIDColKind atomic.Int32 // 0=未探测，1=非整型(VARCHAR/TEXT)，2=bigint，3=integer，4=smallint
 	pgMsgUserIDColKind  atomic.Int32 // 0=未探测，1=非整型(VARCHAR/TEXT)，2=bigint，3=integer，4=smallint
@@ -255,6 +265,7 @@ func (d *DB) invalidateConfigCache() {
 	d.configCacheMu.Lock()
 	d.configCacheGen.Add(1)
 	d.configCache.Store(nil)
+	d.configCacheFlight = nil
 	d.configCacheMu.Unlock()
 }
 

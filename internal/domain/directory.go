@@ -203,15 +203,39 @@ func joinDownloadPathSegments(base string, segs []string) string {
 	return trimmed + "/" + joined
 }
 
+// MatchDirectoryRuleMedia 判断单条 Directories 规则与媒体类型、二级分类的匹配结果。
+// 返回值供下载侧与整理侧共用：
+//   - ok: 规则与显式传入的媒体类型/二级分类不存在冲突；
+//   - spec: 精准命中特异度分值（媒体类型 +2，二级分类 +4）；
+//   - unmatched: 规则限定了条件但入参为空的未满足项数（用于在同 spec 下惩罚限定规则，使通配规则优先，避免空分类媒体被排在前面的限定规则截胡）。
+func MatchDirectoryRuleMedia(rule map[string]any, mediaType MediaType, mediaCategory string) (ok bool, spec int, unmatched int) {
+	mt := strings.TrimSpace(string(mediaType))
+	if mt == string(MediaTypeUnknown) {
+		mt = ""
+	}
+	mc := strings.TrimSpace(mediaCategory)
+	return directoryRuleMatchesMediaTypeAndCategory(rule, mt, mc)
+}
+
+// IsBetterDirectoryRuleCandidate 判断新候选规则在 (spec 降序, unmatched 升序, priority 升序) 上是否严格优于当前最优候选。
+func IsBetterDirectoryRuleCandidate(hasCurrent bool, spec, unmatched, prio, bestSpec, bestUnmatched, bestPrio int) bool {
+	if !hasCurrent {
+		return true
+	}
+	if spec != bestSpec {
+		return spec > bestSpec
+	}
+	if unmatched != bestUnmatched {
+		return unmatched < bestUnmatched
+	}
+	return prio < bestPrio
+}
+
 // ResolveDownloadDirFromRules 按媒体类型与二级分类从 Directories 配置项中匹配最优下载规则，
 // 并按命中规则的 download_type_folder / download_category_folder 开关（默认均为 false）追加安全子目录。
 func ResolveDownloadDirFromRules(rules []any, mediaType MediaType, mediaCategory string) string {
 	if len(rules) == 0 {
 		return ""
-	}
-	mt := strings.TrimSpace(string(mediaType))
-	if mt == string(MediaTypeUnknown) {
-		mt = ""
 	}
 	mc := strings.TrimSpace(mediaCategory)
 
@@ -239,15 +263,12 @@ func ResolveDownloadDirFromRules(rules []any, mediaType MediaType, mediaCategory
 		if dlPath == "" {
 			continue
 		}
-		mediaOK, spec, unmatched := directoryRuleMatchesMediaTypeAndCategory(m, mt, mc)
+		mediaOK, spec, unmatched := MatchDirectoryRuleMedia(m, mediaType, mc)
 		if !mediaOK {
 			continue
 		}
 		prio := directoryRulePriority(m["priority"])
-		if bestEntry == nil ||
-			spec > bestSpec ||
-			(spec == bestSpec && unmatched < bestUnmatched) ||
-			(spec == bestSpec && unmatched == bestUnmatched && prio < bestPrio) {
+		if IsBetterDirectoryRuleCandidate(bestEntry != nil, spec, unmatched, prio, bestSpec, bestUnmatched, bestPrio) {
 			bestEntry = m
 			bestPath = dlPath
 			bestSpec = spec

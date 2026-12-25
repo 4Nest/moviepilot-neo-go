@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -28,6 +29,15 @@ type Manager struct {
 	debouncer *RefreshDebouncer
 	publisher domain.EventPublisher
 	logger    *slog.Logger
+
+	configVersion    atomic.Uint64
+	presenceFlightMu sync.Mutex
+	presenceFlights  map[string]*presenceFlight
+	presenceNegMu    sync.RWMutex
+	presenceNegCache map[string]time.Time
+	presenceNegGen   uint64
+	presenceNegKeyGen map[string]uint64
+	presenceNegTTL   time.Duration
 }
 
 // SetLogger 注入媒体服务器板块结构化日志记录器（由 L4 装配 ScopeMediaServer）。
@@ -135,6 +145,8 @@ func (m *Manager) Register(cfg ServerConfig) (ServerClient, error) {
 	m.mu.Lock()
 	m.clients[cfg.Name] = cli
 	m.mu.Unlock()
+	m.configVersion.Add(1)
+	m.InvalidatePresenceCache()
 	return cli, nil
 }
 
@@ -143,6 +155,8 @@ func (m *Manager) Unregister(name string) {
 	m.mu.Lock()
 	delete(m.clients, name)
 	m.mu.Unlock()
+	m.configVersion.Add(1)
+	m.InvalidatePresenceCache()
 }
 
 // ListNames 返回全部已注册媒体服务器实例名列表。
@@ -378,6 +392,7 @@ func (m *Manager) GetStatistics(ctx context.Context) (Statistic, bool) {
 // - Emby / Jellyfin / Plex 统一进入异步路径防抖批量局部刷新队列（UpdateType=Created；Plex 刷盘时执行最长前缀匹配），绝不在整理/写 STRM 主路径上同步阻塞发 HTTP；
 // - 若 serverName 为空，则向全部已注册媒体服分别调度。
 func (m *Manager) ScheduleRefresh(ctx context.Context, serverName string, targetPath string, mediaType domain.MediaType) error {
+	m.InvalidatePresenceCache()
 	return m.scheduleRefreshWithType(ctx, serverName, targetPath, mediaType, "Created")
 }
 
@@ -385,6 +400,7 @@ func (m *Manager) ScheduleRefresh(ctx context.Context, serverName string, target
 // - Emby / Jellyfin：使用 UpdateType="Deleted" 进入防抖队列，触发媒体库移除已删条目/版本；
 // - Plex：按已删文件的父目录进入防抖队列发起精准局部扫描。
 func (m *Manager) ScheduleDeleteRefresh(ctx context.Context, serverName string, targetPath string, mediaType domain.MediaType) error {
+	m.InvalidatePresenceCache()
 	return m.scheduleRefreshWithType(ctx, serverName, targetPath, mediaType, "Deleted")
 }
 

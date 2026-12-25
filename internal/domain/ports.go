@@ -21,6 +21,12 @@ type SystemConfigStore interface {
 	ListConfigs(ctx context.Context) (map[string]any, error)
 }
 
+// SystemConfigPrefixLister 为 SystemConfigStore 的可选前缀查询扩展接口，
+// 供配置投影等路径仅复制匹配前缀的配置项，避免深拷贝无关配置与大对象。
+type SystemConfigPrefixLister interface {
+	ListConfigsByPrefix(ctx context.Context, prefix string) (map[string]any, error)
+}
+
 // CloudLinkRequest 表示向 115 / 云盘网关请求直链的统一入参。
 type CloudLinkRequest struct {
 	StorageSlug      string      `json:"storage_slug"`

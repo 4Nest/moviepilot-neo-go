@@ -350,3 +350,61 @@ func TestResolveDownloadDirFromRules(t *testing.T) {
 		t.Fatalf("MediaTypeUnknown 应回退默认规则 /downloads/default，实际=%q", got)
 	}
 }
+
+func TestMatchDirectoryRuleMedia_And_UnmatchedPenalty(t *testing.T) {
+	animeRule := map[string]any{
+		"name":           "动漫规则",
+		"priority":       1,
+		"monitor_type":   "downloader",
+		"media_type":     "电视剧",
+		"media_category": "动漫",
+		"download_path":  "/downloads/anime",
+	}
+	wildcardTVRule := map[string]any{
+		"name":           "普通剧集通配规则",
+		"priority":       2,
+		"monitor_type":   "downloader",
+		"media_type":     "电视剧",
+		"media_category": "",
+		"download_path":  "/downloads/tv",
+	}
+
+	// 1. mediaCategory == "" 时，限定分类规则应记录 unmatched=1，通配规则 unmatched=0
+	okA, specA, unmA := MatchDirectoryRuleMedia(animeRule, MediaTypeTV, "")
+	if !okA || specA != 2 || unmA != 1 {
+		t.Fatalf("animeRule(TV, \"\") = (%v, %d, %d), want (true, 2, 1)", okA, specA, unmA)
+	}
+	okW, specW, unmW := MatchDirectoryRuleMedia(wildcardTVRule, MediaTypeTV, "")
+	if !okW || specW != 2 || unmW != 0 {
+		t.Fatalf("wildcardTVRule(TV, \"\") = (%v, %d, %d), want (true, 2, 0)", okW, specW, unmW)
+	}
+	if !IsBetterDirectoryRuleCandidate(true, specW, unmW, 2, specA, unmA, 1) {
+		t.Fatalf("同 spec 下 unmatched 更小的通配规则应胜过更高 priority 的限定规则")
+	}
+
+	// 2. 精准命中分类
+	okHit, specHit, unmHit := MatchDirectoryRuleMedia(animeRule, MediaTypeTV, "动漫")
+	if !okHit || specHit != 6 || unmHit != 0 {
+		t.Fatalf("animeRule(TV, \"动漫\") = (%v, %d, %d), want (true, 6, 0)", okHit, specHit, unmHit)
+	}
+
+	// 3. 非空分类不匹配应直接拒绝
+	okMiss, _, _ := MatchDirectoryRuleMedia(animeRule, MediaTypeTV, "纪录片")
+	if okMiss {
+		t.Fatalf("animeRule(TV, \"纪录片\") 应返回 false")
+	}
+
+	// 4. MediaTypeUnknown 应归一化为空，累计 unmatched 而不冲突拒绝
+	okUnk, specUnk, unmUnk := MatchDirectoryRuleMedia(animeRule, MediaTypeUnknown, "")
+	if !okUnk || specUnk != 0 || unmUnk != 2 {
+		t.Fatalf("animeRule(Unknown, \"\") = (%v, %d, %d), want (true, 0, 2)", okUnk, specUnk, unmUnk)
+	}
+
+	// 5. 下载侧端到端：限定规则 priority 更高但 mediaCategory == "" 时应命中通配规则；无通配规则时兼容兜底
+	if got := ResolveDownloadDirFromRules([]any{animeRule, wildcardTVRule}, MediaTypeTV, ""); got != "/downloads/tv" {
+		t.Fatalf("空二级分类应命中通配规则 /downloads/tv，实际=%q", got)
+	}
+	if got := ResolveDownloadDirFromRules([]any{animeRule}, MediaTypeTV, ""); got != "/downloads/anime" {
+		t.Fatalf("无通配规则且空二级分类应兼容兜底命中 /downloads/anime，实际=%q", got)
+	}
+}
