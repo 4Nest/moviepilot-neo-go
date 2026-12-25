@@ -97,9 +97,9 @@ func TestIssue318_FindSucceededTransferSrcLatestTimes(t *testing.T) {
 
 func TestIssue318_FindSucceededTransferSrcLatestTimesPGSQLCompat(t *testing.T) {
 	// 验证 SQL 模板经 PostgreSQL 方言占位符重写后无 GROUP BY 强类型歧义，占位符顺序正确
-	rawSQL := `SELECT COALESCE(src, ''), COALESCE(date, '') FROM transferhistory WHERE status = ? AND src IN (?,?)`
+	rawSQL := `SELECT COALESCE(src, ''), status, COALESCE(date, '') FROM transferhistory WHERE src IN (?,?)`
 	pgSQL := db.RebindForDialect(db.DialectPostgres, rawSQL)
-	want := `SELECT COALESCE(src, ''), COALESCE(date, '') FROM transferhistory WHERE status = $1 AND src IN ($2,$3)`
+	want := `SELECT COALESCE(src, ''), status, COALESCE(date, '') FROM transferhistory WHERE src IN ($1,$2)`
 	if pgSQL != want {
 		t.Fatalf("PostgreSQL SQL 重写不符:\ngot:  %s\nwant: %s", pgSQL, want)
 	}
