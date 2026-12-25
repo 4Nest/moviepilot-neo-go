@@ -53,6 +53,7 @@ type SubscribeDispatchMeta struct {
 	PrefetchedTorrentBytes []byte
 	PrefetchedMagnet       string
 	DispatchedEpisodes     *[]int
+	MediaCategory          string
 }
 
 type subscribeDispatchMetaCtxKey struct{}

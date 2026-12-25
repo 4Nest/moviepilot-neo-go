@@ -536,8 +536,14 @@ func sanitizeDirectoriesSettingValue(val any) any {
 		cleaned := make(map[string]any, len(m))
 		for k, v := range m {
 			switch k {
-			case "download_type_folder", "download_category_folder", "monitor_mode", "notify":
+			case "monitor_mode", "notify":
 				continue
+			case "download_type_folder", "download_category_folder":
+				if b, okBool := coerceFlexBool(v); okBool {
+					cleaned[k] = b
+				} else if v == nil {
+					cleaned[k] = false
+				}
 			default:
 				cleaned[k] = v
 			}
@@ -4239,21 +4245,23 @@ func mergeSetupDirectory(existing []map[string]any, in setupWizardDirectoryInput
 		name = fmt.Sprintf("目录配置 %d", len(out)+1)
 	}
 	entry := map[string]any{
-		"name":                    name,
-		"storage":                 storage,
-		"download_path":           dlPath,
-		"priority":                len(out),
-		"monitor_type":            "downloader",
-		"media_type":              "",
-		"media_category":          "",
-		"transfer_type":           transferType,
-		"library_storage":         libStorage,
-		"library_path":            libPath,
-		"library_type_folder":     true,
-		"library_category_folder": true,
-		"renaming":                true,
-		"scraping":                true,
-		"overwrite_mode":          "size",
+		"name":                     name,
+		"storage":                  storage,
+		"download_path":            dlPath,
+		"download_type_folder":     false,
+		"download_category_folder": false,
+		"priority":                 len(out),
+		"monitor_type":             "downloader",
+		"media_type":               "",
+		"media_category":           "",
+		"transfer_type":            transferType,
+		"library_storage":          libStorage,
+		"library_path":             libPath,
+		"library_type_folder":      true,
+		"library_category_folder":  true,
+		"renaming":                 true,
+		"scraping":                 true,
+		"overwrite_mode":           "size",
 	}
 	out = append(out, entry)
 	return out, true

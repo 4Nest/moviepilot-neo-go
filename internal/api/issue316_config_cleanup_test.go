@@ -285,10 +285,14 @@ func TestIssue316_StructuredJSONDirtyKeyPruning(t *testing.T) {
 	}
 	rawDirs, _, _ := database.GetConfig(ctx, "Directories")
 	dir0 := rawDirs.([]any)[0].(map[string]any)
-	for _, dirty := range []string{"download_type_folder", "download_category_folder", "monitor_mode", "notify"} {
+	for _, dirty := range []string{"monitor_mode", "notify"} {
 		if _, exists := dir0[dirty]; exists {
 			t.Fatalf("Directories 写回未剔除废弃子键 %s: %v", dirty, dir0)
 		}
+	}
+	// Issue #322：download_type_folder / download_category_folder 已正式接入并纳入白名单保留
+	if dir0["download_type_folder"] != true || dir0["download_category_folder"] != false {
+		t.Fatalf("Directories 应保留 download_type_folder/download_category_folder 活跃字段: %v", dir0)
 	}
 
 	rec = doJSON(http.MethodPost, "/api/v1/system/setting/MediaServers", []map[string]any{

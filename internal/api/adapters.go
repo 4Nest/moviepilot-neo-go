@@ -3754,6 +3754,8 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			}
 			if strings.TrimSpace(med.Category) != "" {
 				mediaCat = strings.TrimSpace(med.Category)
+			} else if a.deps.CategoryMatcher != nil {
+				mediaCat = strings.TrimSpace(a.deps.CategoryMatcher.MatchMediaInfo(med))
 			}
 			if med.TMDBID > 0 {
 				tmdbID = med.TMDBID

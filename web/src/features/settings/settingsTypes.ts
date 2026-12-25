@@ -83,6 +83,8 @@ export interface TransferDirectoryConf {
   name: string
   storage?: string
   download_path?: string
+  download_type_folder?: boolean
+  download_category_folder?: boolean
   priority?: number
   monitor_type?: '' | 'downloader' | 'monitor' | 'manual' | string
   media_type?: '' | '电影' | '电视剧' | string
@@ -1071,6 +1073,8 @@ export function createDefaultDirectory(existingCount = 0): TransferDirectoryConf
     name: `目录配置 ${existingCount + 1}`,
     storage: 'local',
     download_path: '/downloads',
+    download_type_folder: false,
+    download_category_folder: false,
     priority: existingCount,
     monitor_type: 'downloader',
     media_type: '',

@@ -1306,11 +1306,12 @@ export function DirectoryCard({
     try {
       const normalizedDraft: TransferDirectoryConf = {
         ...draft,
+        download_type_folder: Boolean(draft.download_type_folder),
+        download_category_folder: Boolean(draft.download_category_folder),
         library_type_folder: Boolean(draft.library_type_folder !== false),
         library_category_folder: Boolean(draft.library_category_folder !== false),
         renaming: Boolean(draft.renaming !== false),
         scraping: Boolean(draft.scraping !== false),
-        notify: Boolean(draft.notify !== false),
       }
       const ok = await onSave(normalizedDraft)
       if (ok) {
@@ -1666,6 +1667,28 @@ export function DirectoryCard({
                     ]}
                   />
                 </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                <SettingSwitchTile
+                  label="下载按类型建目录"
+                  help={{
+                    summary:
+                      '开启后自动下载时在源目录路径下追加一级媒体类型子目录（如 电影/、电视剧/）；默认关闭保持平铺。',
+                    recommended: '多类型共用下载根目录且需按类保种时可开启',
+                  }}
+                  checked={Boolean(draft.download_type_folder)}
+                  onCheckedChange={v => updateDraft('download_type_folder', v)}
+                />
+                <SettingSwitchTile
+                  label="下载按二级分类建目录"
+                  help={{
+                    summary:
+                      '开启后按二级分类规则在下载目录下追加子目录（如 国漫/、日番/、华语电影/）；显式指定保存路径时不受影响。',
+                  }}
+                  checked={Boolean(draft.download_category_folder)}
+                  onCheckedChange={v => updateDraft('download_category_folder', v)}
+                />
               </div>
             </div>
 

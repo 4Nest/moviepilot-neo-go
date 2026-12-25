@@ -1381,70 +1381,7 @@ func resolveDownloadPathFromDirectories(ctx context.Context, database *db.DB, me
 	if !ok {
 		return ""
 	}
-	mt := strings.TrimSpace(mediaType)
-	mc := strings.TrimSpace(mediaCategory)
-	var (
-		bestPath string
-		bestSpec = -1
-		bestPrio = 0
-	)
-	for _, it := range arr {
-		m, ok := it.(map[string]any)
-		if !ok {
-			continue
-		}
-		if en, exists := m["enabled"]; exists {
-			if b, isB := en.(bool); isB && !b {
-				continue
-			}
-		}
-		strFromMap := func(k string) string {
-			v, _ := m[k].(string)
-			return strings.TrimSpace(v)
-		}
-		if !domain.IsDownloaderMonitorType(strFromMap("monitor_type")) {
-			continue
-		}
-		dlPath := strFromMap("download_path")
-		if dlPath == "" {
-			dlPath = strFromMap("dir_src_path")
-		}
-		if dlPath == "" {
-			continue
-		}
-		ruleType := strFromMap("media_type")
-		ruleCat := strFromMap("media_category")
-		spec := 0
-		if ruleType != "" {
-			if mt != "" && !strings.EqualFold(ruleType, mt) {
-				continue
-			}
-			if mt != "" {
-				spec += 2
-			}
-		}
-		if ruleCat != "" {
-			if mc != "" && !strings.EqualFold(ruleCat, mc) {
-				continue
-			}
-			if mc != "" {
-				spec += 4
-			}
-		}
-		prio := 0
-		switch pv := m["priority"].(type) {
-		case float64:
-			prio = int(pv)
-		case int:
-			prio = pv
-		}
-		if bestPath == "" || spec > bestSpec || (spec == bestSpec && prio < bestPrio) {
-			bestPath = dlPath
-			bestSpec = spec
-			bestPrio = prio
-		}
-	}
-	return bestPath
+	return domain.ResolveDownloadDirFromRules(arr, domain.MediaType(strings.TrimSpace(mediaType)), mediaCategory)
 }
 
 func formatETASeconds(sec int64) string {
@@ -1854,9 +1791,28 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	if savePath == "" && s.deps.DB != nil {
 		mType := ""
 		mCat := ""
+		tmdbID := 0
 		if req.MediaIn != nil {
 			mType = normalizeMediaTypeLabel(string(req.MediaIn.Type))
 			mCat = strings.TrimSpace(string(req.MediaIn.Category))
+			tmdbID = int(req.MediaIn.TMDBID)
+			if tmdbID <= 0 {
+				tmdbID = int(req.MediaIn.TMDBIDAlt)
+			}
+		}
+		if mCat == "" && tmdbID > 0 && s.deps.MediaChain != nil {
+			dctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			detail, derr := s.deps.MediaChain.GetDetail(dctx, "tmdb", strconv.Itoa(tmdbID), domain.NormalizeMediaType(mType))
+			cancel()
+			if derr == nil && detail != nil {
+				if mType == "" && detail.Type != "" && detail.Type != domain.MediaTypeUnknown {
+					mType = string(detail.Type)
+				}
+				mCat = strings.TrimSpace(detail.Category)
+				if mCat == "" && s.deps.CategoryMatcher != nil {
+					mCat = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(detail))
+				}
+			}
 		}
 		if mCat == "" && req.TorrentIn != nil && strings.TrimSpace(string(req.TorrentIn.Category)) != "" {
 			mCat = strings.TrimSpace(string(req.TorrentIn.Category))
