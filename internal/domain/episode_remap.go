@@ -80,6 +80,24 @@ type EpisodeRemapHookInvoker interface {
 	InvokeEpisodeRemap(ctx context.Context, in EpisodeRemapHookInput) EpisodeRemapHookResult
 }
 
+// HasIdentifierEpisodeOverride 判定自定义识别词（CustomIdentifiers / CustomWords）或显式季集锚点
+// 是否已对季集做了显式干预。命中时整理、搜索、RSS、订阅与种子选集等全链路均应遵从用户设定，
+// 跳过 episode.remap 插件二次覆写。
+func HasIdentifierEpisodeOverride(parsed *ParsedMedia) bool {
+	if parsed == nil {
+		return false
+	}
+	if parsed.IdentifierSeasonEpOverride {
+		return true
+	}
+	for _, w := range parsed.ApplyWords {
+		if strings.Contains(w, ">>") {
+			return true
+		}
+	}
+	return false
+}
+
 func cloneIntPtrVal(p *int) *int {
 	if p == nil {
 		return nil

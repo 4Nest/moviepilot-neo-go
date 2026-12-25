@@ -645,6 +645,9 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 		VoteAvgGte:        strings.TrimSpace(r.URL.Query().Get("vote_average.gte")),
 		VoteCountGte:      firstNonEmptyQuery(r, "vote_count.gte", "vote_count"),
 		AnimeSeason:       strings.TrimSpace(r.URL.Query().Get("season")),
+		Format:            strings.TrimSpace(r.URL.Query().Get("format")),
+		Status:            strings.TrimSpace(r.URL.Query().Get("status")),
+		Country:           strings.TrimSpace(r.URL.Query().Get("country")),
 		Channel:           strings.TrimSpace(r.URL.Query().Get("mtype")),
 		Area:              firstNonEmptyQuery(r, "area", "iarea"),
 		Kind:              firstNonEmptyQuery(r, "kind", "itype"),
@@ -679,11 +682,23 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 		} else if strings.Contains(source, "movie") {
 			req.MediaType = domain.MediaTypeMovie
 		}
+		hasTMDBFilters := strings.TrimSpace(req.Language) != "" ||
+			strings.TrimSpace(req.Genre) != "" ||
+			strings.TrimSpace(req.Networks) != "" ||
+			strings.TrimSpace(req.SortBy) != "" ||
+			req.Year > 0 ||
+			strings.TrimSpace(req.DateGte) != "" ||
+			strings.TrimSpace(req.DateLte) != "" ||
+			strings.TrimSpace(req.VoteAvgGte) != "" ||
+			strings.TrimSpace(req.VoteCountGte) != ""
 		if strings.Contains(source, "trending") {
 			req.Category = "trending"
-		} else if !isRecommend {
-			// /api/v1/discover/tmdb_* 必须走真正的 /discover 接口让全部筛选条件生效
+		} else if !isRecommend || hasTMDBFilters {
+			// /api/v1/discover/tmdb_* 以及携带语言/筛选参数的 /api/v1/recommend/tmdb_* 必须走真正的 /discover 接口让筛选条件生效
 			req.Category = "discover"
+			if isRecommend && strings.TrimSpace(req.SortBy) == "" {
+				req.SortBy = "popularity.desc"
+			}
 		} else {
 			req.Category = "popular"
 		}
@@ -775,7 +790,11 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 		}
 	case strings.HasPrefix(source, "anilist"):
 		req.Sources = []string{metadata.SourceAniList}
-		req.Category = "trending"
+		if isRecommend {
+			req.Category = "trending"
+		} else {
+			req.Category = "discover"
+		}
 		// anilist_popular_this_season 等「热门」榜按人气排序，避免与「正在热播」(TRENDING_DESC) 榜单重复
 		if req.SortBy == "" && strings.Contains(source, "popular") {
 			req.SortBy = "POPULARITY_DESC"

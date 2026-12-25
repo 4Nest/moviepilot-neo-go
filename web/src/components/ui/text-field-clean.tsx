@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type ComponentPropsWithRef, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ComponentPropsWithRef, type ReactNode } from "react";
 import { copyTextToClipboard } from "@/lib/clipboard";
 
 /*
@@ -69,6 +69,14 @@ export function TextField({
   const messageId = `${autoId}-message`;
   const counterId = `${autoId}-count`;
   const input = useRef<HTMLInputElement | null>(null);
+  const setInputRef = useCallback(
+    (el: HTMLInputElement | null) => {
+      input.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
 
   // The current text, for the count and the × – follows value when controlled, the input itself otherwise
   const [own, setOwn] = useState(String(defaultValue ?? ""));
@@ -158,11 +166,7 @@ export function TextField({
         )}
         <input
           {...rest}
-          ref={(el) => {
-            input.current = el;
-            if (typeof ref === "function") ref(el);
-            else if (ref) ref.current = el;
-          }}
+          ref={setInputRef}
           id={inputId}
           className={["ui-tfc__input", inputClassName].filter(Boolean).join(" ")}
           type={isPassword && revealed ? "text" : type}

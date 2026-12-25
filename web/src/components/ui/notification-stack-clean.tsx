@@ -54,7 +54,13 @@ export function NotificationStack({ notices, onDismiss, className }: Notificatio
       const next: Record<string, number> = {};
       // The full height, also for a card behind that is cut to the front card's height
       refs.current.forEach((el, id) => (next[id] = el.scrollHeight + el.offsetHeight - el.clientHeight));
-      setHeights(next);
+      setHeights((prev) => {
+        const nextKeys = Object.keys(next);
+        if (nextKeys.length === Object.keys(prev).length && nextKeys.every((k) => prev[k] === next[k])) {
+          return prev;
+        }
+        return next;
+      });
     };
     measure();
     const ro = new ResizeObserver(measure);

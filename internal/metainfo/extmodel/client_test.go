@@ -699,6 +699,95 @@ func TestExtModelUpdateConfigHotReloadAndProvenanceFlags(t *testing.T) {
 	}
 }
 
+func TestMergePredictionIntoMedia_LockSeasonPreservedOnHighConfidenceVariant(t *testing.T) {
+	t.Run("识别词与显式锚点锁定S00E01时高置信VARIANT不得清季", func(t *testing.T) {
+		eng := metainfo.NewEngine(metainfo.ParseOptions{
+			CustomIdentifiers: []string{
+				`\[SP(\d{2})\] => Show S00E\1 {[tmdbid=12345;s=0;e=1]}`,
+			},
+		})
+		pm, err := eng.Parse(context.Background(), "Show [SP01] OVA 1080p.mkv", "", nil, true)
+		if err != nil || pm == nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		mergePredictionIntoMedia(pm, &Prediction{
+			Protocol:   "tslm_v2",
+			Confidence: 0.95,
+			Entities: []EntitySpan{
+				{Label: "SEASON", Text: "S00", Source: "title"},
+				{Label: "VARIANT", Text: "OVA", Source: "title"},
+			},
+		}, true)
+		if pm.BeginSeason == nil || *pm.BeginSeason != 0 {
+			t.Fatalf("lockSeason 应保留 BeginSeason=0，实际=%v", pm.BeginSeason)
+		}
+		if pm.SeasonEpisode != "S00E01" {
+			t.Fatalf("期望保留 SeasonEpisode=S00E01，实际=%q", pm.SeasonEpisode)
+		}
+	})
+
+	t.Run("识别词锁定S02E05时高置信VARIANT无论是否附带SEASON均不得清季", func(t *testing.T) {
+		mkPM := func() *domain.ParsedMedia {
+			s2, e5 := 2, 5
+			return &domain.ParsedMedia{
+				OrgString:     "Some.Show.S02E05.OVA.1080p.mkv",
+				Type:          domain.MediaTypeTV,
+				Title:         "Some Show",
+				ENName:        "Some Show",
+				BeginSeason:   &s2,
+				BeginEpisode:  &e5,
+				TotalSeason:   1,
+				SeasonEpisode: "S02E05",
+				ApplyWords:    []string{"Some.Show => Some.Show S02"},
+			}
+		}
+
+		pmA := mkPM()
+		mergePredictionIntoMedia(pmA, &Prediction{
+			Protocol:   "local",
+			Confidence: 0.95,
+			Entities:   []EntitySpan{{Label: "VARIANT", Text: "OVA", Source: "title"}},
+		}, true)
+		if pmA.BeginSeason == nil || *pmA.BeginSeason != 2 || pmA.TotalSeason != 1 || pmA.SeasonEpisode != "S02E05" {
+			t.Fatalf("仅 VARIANT 不得清零锁定季，实际 S=%v TotalSeason=%d SE=%q", pmA.BeginSeason, pmA.TotalSeason, pmA.SeasonEpisode)
+		}
+
+		pmB := mkPM()
+		mergePredictionIntoMedia(pmB, &Prediction{
+			Protocol:   "local",
+			Confidence: 0.95,
+			Entities: []EntitySpan{
+				{Label: "SEASON", Text: "1", Source: "title"},
+				{Label: "VARIANT", Text: "SP", Source: "title"},
+			},
+		}, true)
+		if pmB.BeginSeason == nil || *pmB.BeginSeason != 2 || pmB.SeasonEpisode != "S02E05" {
+			t.Fatalf("SEASON+VARIANT 不得击穿锁定季，实际 S=%v SE=%q", pmB.BeginSeason, pmB.SeasonEpisode)
+		}
+	})
+
+	t.Run("未锁季时高置信衍生变体仍按原规则清除假阳性季号", func(t *testing.T) {
+		s1, e1 := 1, 1
+		pm := &domain.ParsedMedia{
+			OrgString:     "Some.Show.OVA.01.1080p.mkv",
+			Type:          domain.MediaTypeTV,
+			Title:         "Some Show",
+			BeginSeason:   &s1,
+			BeginEpisode:  &e1,
+			TotalSeason:   1,
+			SeasonEpisode: "S01E01",
+		}
+		mergePredictionIntoMedia(pm, &Prediction{
+			Protocol:   "local",
+			Confidence: 0.95,
+			Entities:   []EntitySpan{{Label: "VARIANT", Text: "OVA", Source: "title"}},
+		}, true)
+		if pm.BeginSeason != nil || pm.TotalSeason != 0 {
+			t.Fatalf("未锁季的假阳性季号应继续被高置信 VARIANT 清理，实际 S=%v TotalSeason=%d", pm.BeginSeason, pm.TotalSeason)
+		}
+	})
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if len(sub) > 0 && !containsStr(s, sub) {

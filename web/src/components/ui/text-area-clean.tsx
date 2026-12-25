@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentPropsWithRef, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentPropsWithRef, type ReactNode } from "react";
 
 /*
  * Text Area – a single self-contained file, clean style.
@@ -70,6 +70,14 @@ export function TextArea({
   const messageId = `${autoId}-message`;
   const counterId = `${autoId}-count`;
   const area = useRef<HTMLTextAreaElement | null>(null);
+  const setAreaRef = useCallback(
+    (el: HTMLTextAreaElement | null) => {
+      area.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
 
   // The current text, for the count and the height – follows value when controlled, the field itself otherwise
   const [own, setOwn] = useState(String(defaultValue ?? ""));
@@ -179,11 +187,7 @@ export function TextArea({
       <div className="ui-tac__box">
         <textarea
           {...rest}
-          ref={(el) => {
-            area.current = el;
-            if (typeof ref === "function") ref(el);
-            else if (ref) ref.current = el;
-          }}
+          ref={setAreaRef}
           id={inputId}
           className={["ui-tac__input", inputClassName].filter(Boolean).join(" ")}
           rows={minRows}

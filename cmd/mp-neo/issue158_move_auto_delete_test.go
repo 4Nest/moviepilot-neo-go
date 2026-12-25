@@ -492,8 +492,9 @@ func TestIssue158TransferScraperEndToEndWithMissingOnly(t *testing.T) {
 		HTTPClient:    srv.Client(),
 	})
 	localScraper := metadata.NewLocalScraper(metadata.LocalScraperDeps{
-		TMDB:       tmdbCli,
-		HTTPClient: srv.Client(),
+		TMDB:                  tmdbCli,
+		HTTPClient:            srv.Client(),
+		AllowPrivateImageURLs: true,
 	})
 	tc := chain.NewTransferChain(chain.TransferChainDeps{
 		Projector:    domain.PathProjector{LocalRoot: libRoot},

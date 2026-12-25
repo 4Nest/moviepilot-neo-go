@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 
 /*
  * Select – a single self-contained file, clean style.
@@ -86,6 +86,14 @@ export function Select({
   const trigger = useRef<HTMLButtonElement | null>(null);
   const list = useRef<HTMLDivElement | null>(null);
   const typed = useRef({ text: "", at: 0 });
+  const setTriggerRef = useCallback(
+    (el: HTMLButtonElement | null) => {
+      trigger.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
 
   const invalid = Boolean(error);
   const message = shows(error) ? error : shows(hint) ? hint : null;
@@ -135,7 +143,23 @@ export function Select({
     const up = below < Math.min(want, 160) && above > below;
     const width = Math.max(r.width, 180);
     const left = Math.min(Math.max(edge, r.left), window.innerWidth - width - edge);
-    setPlace({ top: up ? r.top - gap : r.bottom + gap, left, width, maxHeight: Math.max(120, Math.min(288, up ? above : below)), up });
+    const next = {
+      top: up ? r.top - gap : r.bottom + gap,
+      left,
+      width,
+      maxHeight: Math.max(120, Math.min(288, up ? above : below)),
+      up,
+    };
+    setPlace((prev) =>
+      prev &&
+      prev.top === next.top &&
+      prev.left === next.left &&
+      prev.width === next.width &&
+      prev.maxHeight === next.maxHeight &&
+      prev.up === next.up
+        ? prev
+        : next,
+    );
   };
 
   useLayoutEffect(() => {
@@ -144,7 +168,11 @@ export function Select({
     // The top layer, so no overflow cuts it and no z-index fights it
     if (el && "showPopover" in el && !el.matches(":popover-open")) el.showPopover();
     measure();
-    const update = () => measure();
+    const update = (e?: Event) => {
+      // 下拉列表自身滚动不应触发外部定位重测，防止正反馈更新循环
+      if (e?.type === "scroll" && e.target instanceof Node && list.current?.contains(e.target)) return;
+      measure();
+    };
     window.addEventListener("resize", update);
     window.addEventListener("scroll", update, true);
     return () => {
@@ -171,9 +199,11 @@ export function Select({
     if (!open || active < 0) return;
     const row = list.current?.querySelector<HTMLElement>(`[data-index="${active}"]`);
     if (!row) return;
-    setGlow({ top: row.offsetTop, height: row.offsetHeight });
+    const top = row.offsetTop;
+    const height = row.offsetHeight;
+    setGlow((prev) => (prev && prev.top === top && prev.height === height ? prev : { top, height }));
     row.scrollIntoView({ block: "nearest" });
-  }, [active, open, place]);
+  }, [active, open]);
 
   // Typing letters jumps to the next option that starts with them, like a native select
   const typeahead = (key: string) => {
@@ -256,11 +286,7 @@ export function Select({
         </div>
       )}
       <button
-        ref={(el) => {
-          trigger.current = el;
-          if (typeof ref === "function") ref(el);
-          else if (ref) ref.current = el;
-        }}
+        ref={setTriggerRef}
         id={triggerId}
         type="button"
         className="ui-selc__trigger"

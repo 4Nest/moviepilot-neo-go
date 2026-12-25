@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useMemo, useRef, useState, type ComponentPropsWithRef, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ComponentPropsWithRef, type ReactNode } from "react";
 
 /*
  * Number Input – a single self-contained file, clean style.
@@ -85,6 +85,14 @@ export function NumberInput({
   const inputId = id ?? `${autoId}-input`;
   const messageId = `${autoId}-message`;
   const input = useRef<HTMLInputElement | null>(null);
+  const setInputRef = useCallback(
+    (el: HTMLInputElement | null) => {
+      input.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
 
   const [own, setOwn] = useState<number | null>(defaultValue);
   const controlled = value !== undefined;
@@ -268,11 +276,7 @@ export function NumberInput({
         {prefix != null && <span className="ui-nmic__affix" data-side="start">{prefix}</span>}
         <input
           {...rest}
-          ref={(el) => {
-            input.current = el;
-            if (typeof ref === "function") ref(el);
-            else if (ref) ref.current = el;
-          }}
+          ref={setInputRef}
           id={inputId}
           className={["ui-nmic__input", inputClassName].filter(Boolean).join(" ")}
           type="text"

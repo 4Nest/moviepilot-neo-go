@@ -143,8 +143,9 @@ func TestLocalScraperTVEpisodeMissingOnlyWithExistingShowAssets(t *testing.T) {
 		HTTPClient:    srv.Client(),
 	})
 	scraper := NewLocalScraper(LocalScraperDeps{
-		TMDB:       tmdb,
-		HTTPClient: srv.Client(),
+		TMDB:                  tmdb,
+		HTTPClient:            srv.Client(),
+		AllowPrivateImageURLs: true,
 	})
 
 	tmp := t.TempDir()

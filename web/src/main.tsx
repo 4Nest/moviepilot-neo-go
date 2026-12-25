@@ -31,7 +31,7 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <AppErrorBoundary fullScreen>
+    <AppErrorBoundary fullScreen boundaryName="RootErrorBoundary">
       <QueryClientProvider client={queryClient}>
         <TooltipProvider delayDuration={250}>
           <RouterProvider router={router} />

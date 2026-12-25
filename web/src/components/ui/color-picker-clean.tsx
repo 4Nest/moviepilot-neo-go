@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -91,6 +92,14 @@ export function ColorPicker({
   const uid = useId();
   const wrap = useRef<HTMLSpanElement>(null);
   const button = useRef<HTMLButtonElement | null>(null);
+  const setButtonRef = useCallback(
+    (el: HTMLButtonElement | null) => {
+      button.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
   const card = useRef<HTMLDivElement>(null);
   const setOpenRef = useRef(setOpen);
   setOpenRef.current = setOpen;
@@ -180,11 +189,7 @@ export function ColorPicker({
       </style>
       <button
         {...rest}
-        ref={(el) => {
-          button.current = el;
-          if (typeof ref === "function") ref(el);
-          else if (ref) ref.current = el;
-        }}
+        ref={setButtonRef}
         type="button"
         className="ui-clpc__trigger"
         data-bare={!showValue || undefined}

@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
+	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 )
 
 // 真实识别词（user.db systemconfig.CustomIdentifiers index 32）：
@@ -155,6 +157,7 @@ func TestHasIdentifierEpisodeOverride(t *testing.T) {
 		{name: "仅 => 组名替换", in: &domain.ParsedMedia{ApplyWords: []string{`A => B`}}, want: false},
 		{name: "含 >> 偏移", in: &domain.ParsedMedia{ApplyWords: []string{`A => B && C <> D >> EP-12`}}, want: true},
 		{name: "多词其中一条含 >>", in: &domain.ParsedMedia{ApplyWords: []string{`A => B`, `X >> EP+1`}}, want: true},
+		{name: "结构化显式季集干预标记", in: &domain.ParsedMedia{IdentifierSeasonEpOverride: true}, want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -162,5 +165,218 @@ func TestHasIdentifierEpisodeOverride(t *testing.T) {
 				t.Fatalf("hasIdentifierEpisodeOverride()=%v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestApplyTransferEpisodeRemap_ReplaceAndAnchorOverrideSkipsPlugin(t *testing.T) {
+	ctx := context.Background()
+
+	mkOverwriteHook := func() *customRemapHookFunc {
+		s1, e17 := 1, 17
+		return &customRemapHookFunc{
+			fn: func(domain.EpisodeRemapHookInput) domain.EpisodeRemapHookResult {
+				return domain.EpisodeRemapHookResult{Results: []domain.EpisodeRemapItemResult{{
+					Index:        0,
+					Updated:      true,
+					Source:       "StubAnimeRemap",
+					BeginSeason:  &s1,
+					BeginEpisode: &e17,
+				}}}
+			},
+		}
+	}
+
+	t.Run("纯=>替换词显式改写无季编号为S02E05时跳过插件", func(t *testing.T) {
+		eng := metainfo.NewEngine(metainfo.ParseOptions{
+			CustomIdentifiers: []string{
+				`\[ExampleSub\] Magic Sisters \[\s*(\d{1,3}) => [ExampleSub] Magic Sisters S02E\1`,
+			},
+		})
+		rawFile := "[ExampleSub] Magic Sisters [05][1080P][HEVC-10bit].mkv"
+		parsed, err := eng.Parse(ctx, rawFile, "", nil, true)
+		if err != nil || parsed == nil {
+			t.Fatalf("解析失败: %v", err)
+		}
+		if parsed.BeginSeason == nil || *parsed.BeginSeason != 2 || parsed.BeginEpisode == nil || *parsed.BeginEpisode != 5 {
+			t.Fatalf("期望识别词解析出 S02E05，实际 S=%v E=%v", parsed.BeginSeason, parsed.BeginEpisode)
+		}
+
+		hook := mkOverwriteHook()
+		got, remapped := ApplyTransferEpisodeRemap(ctx, hook, "/downloads/"+rawFile, "", parsed, nil, 0, nil, "")
+		if hook.calls.Load() != 0 || remapped || got != parsed {
+			t.Fatalf("纯 => 显式季集替换应跳过 episode.remap 插件，actual calls=%d remapped=%v", hook.calls.Load(), remapped)
+		}
+		if got.BeginSeason == nil || *got.BeginSeason != 2 || got.BeginEpisode == nil || *got.BeginEpisode != 5 {
+			t.Fatalf("应保留识别词指定的 S02E05，实际 S=%v E=%v", got.BeginSeason, got.BeginEpisode)
+		}
+	})
+
+	t.Run("纯=>替换词改写既有季集或硬编码写入S02E17时跳过插件", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			rule     string
+			input    string
+			wantSeas int
+			wantEp   int
+		}{
+			{name: "硬编码写入S02E17", rule: "FooBar => FooBar S02E17", input: "FooBar [1080p].mkv", wantSeas: 2, wantEp: 17},
+			{name: "改写原S01E05为S02E05", rule: "S01E05 => S02E05", input: "Some.Show.S01E05.1080p.mkv", wantSeas: 2, wantEp: 5},
+			{name: "改写原S02E05为S01E05", rule: "S02E05 => S01E05", input: "Some.Show.S02E05.1080p.mkv", wantSeas: 1, wantEp: 5},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				eng := metainfo.NewEngine(metainfo.ParseOptions{CustomIdentifiers: []string{tc.rule}})
+				parsed, err := eng.Parse(ctx, tc.input, "", nil, true)
+				if err != nil || parsed == nil {
+					t.Fatalf("解析失败: %v", err)
+				}
+				hook := mkOverwriteHook()
+				got, remapped := ApplyTransferEpisodeRemap(ctx, hook, "/downloads/"+tc.input, "", parsed, &domain.MediaInfo{Type: domain.MediaTypeTV}, 0, nil, "")
+				if hook.calls.Load() != 0 || remapped {
+					t.Fatalf("期望跳过 episode.remap 插件，actual calls=%d remapped=%v", hook.calls.Load(), remapped)
+				}
+				if got.BeginSeason == nil || *got.BeginSeason != tc.wantSeas || got.BeginEpisode == nil || *got.BeginEpisode != tc.wantEp {
+					t.Fatalf("期望保留 S%02dE%02d，实际 S=%v E=%v", tc.wantSeas, tc.wantEp, got.BeginSeason, got.BeginEpisode)
+				}
+			})
+		}
+	})
+
+	t.Run("显式季集锚点跳过插件而纯tmdbid锚点不阻断插件", func(t *testing.T) {
+		eng := metainfo.NewEngine(metainfo.ParseOptions{})
+		rawWithSE := "Some.Anime.S01E17 {[tmdbid=990321;s=2;e=5]}.mkv"
+		parsedSE, err := eng.Parse(ctx, rawWithSE, "", nil, true)
+		if err != nil || parsedSE == nil {
+			t.Fatalf("解析失败: %v", err)
+		}
+		hook1 := mkOverwriteHook()
+		gotSE, remappedSE := ApplyTransferEpisodeRemap(ctx, hook1, "/downloads/"+rawWithSE, "", parsedSE, nil, 0, nil, "")
+		if hook1.calls.Load() != 0 || remappedSE {
+			t.Fatalf("显式季集锚点应跳过插件，actual calls=%d remapped=%v", hook1.calls.Load(), remappedSE)
+		}
+		if gotSE.BeginSeason == nil || *gotSE.BeginSeason != 2 || gotSE.BeginEpisode == nil || *gotSE.BeginEpisode != 5 {
+			t.Fatalf("应保留锚点 S02E05，实际 S=%v E=%v", gotSE.BeginSeason, gotSE.BeginEpisode)
+		}
+
+		// 仅绑定 tmdbid 而未显式指定 s=/e= 时，不应阻断 episode.remap 插件
+		rawTMDBOnly := "Some.Anime.S01E13 {[tmdbid=990321]}.mkv"
+		parsedTMDB, err := eng.Parse(ctx, rawTMDBOnly, "", nil, true)
+		if err != nil || parsedTMDB == nil {
+			t.Fatalf("解析失败: %v", err)
+		}
+		hook2 := mkOverwriteHook()
+		gotTMDB, remappedTMDB := ApplyTransferEpisodeRemap(ctx, hook2, "/downloads/"+rawTMDBOnly, "", parsedTMDB, nil, 0, nil, "")
+		if hook2.calls.Load() != 1 || !remappedTMDB || gotTMDB.BeginEpisode == nil || *gotTMDB.BeginEpisode != 17 {
+			t.Fatalf("仅绑定 tmdbid 锚点不应阻断 episode.remap 插件，calls=%d remapped=%v parsed=%+v", hook2.calls.Load(), remappedTMDB, gotTMDB)
+		}
+	})
+}
+
+func TestSubscribeAndTorrentClassify_IdentifierOverrideSkipsEpisodeRemap(t *testing.T) {
+	ctx := context.Background()
+	_, subRepo, closeDB := openFix2KChainDB(t)
+	defer closeDB()
+
+	const offsetWord = `\[ExampleSub\] Magic Sisters \[\s*(\d{1,3}) => [ExampleSub] Magic Sisters S02E\1 && S02E <> \[1080P >> EP-12`
+	sub := &SubscribeRecord{
+		Name:         "Magic Sisters",
+		Type:         domain.MediaTypeTV,
+		TMDBID:       990322,
+		Season:       2,
+		TotalEpisode: 12,
+		StartEpisode: 1,
+		LackEpisode:  12,
+		CustomWords:  offsetWord,
+		State:        SubscribeStateRunning,
+	}
+	subID, err := subRepo.CreateSubscribe(ctx, sub)
+	if err != nil {
+		t.Fatalf("CreateSubscribe 失败: %v", err)
+	}
+	sub.ID = subID
+
+	dispatcher := &issue224StubDispatcher{}
+	s1, e17 := 1, 17
+	remapHook := &customRemapHookFunc{
+		fn: func(in domain.EpisodeRemapHookInput) domain.EpisodeRemapHookResult {
+			res := make([]domain.EpisodeRemapItemResult, 0, len(in.Items))
+			for _, it := range in.Items {
+				res = append(res, domain.EpisodeRemapItemResult{
+					Index:        it.Index,
+					Updated:      true,
+					Source:       "StubAnimeRemap",
+					BeginSeason:  &s1,
+					BeginEpisode: &e17,
+				})
+			}
+			return domain.EpisodeRemapHookResult{Results: res}
+		},
+	}
+
+	rec := metainfo.NewEngine(metainfo.ParseOptions{})
+	sc := NewSubscribeChain(SubscribeChainDeps{
+		Repo:             subRepo,
+		Dispatcher:       dispatcher,
+		Recognizer:       rec,
+		EpisodeRemapHook: remapHook,
+	})
+
+	torTitle := "[ExampleSub] Magic Sisters [17][1080P][HEVC-10bit]"
+
+	// 1. RSS 批处理：命中 >> 识别词时跳过 episode.remap，保留 S02E05 并成功命中第 2 季订阅
+	rssTor := domain.TorrentInfo{
+		SiteID:    1,
+		SiteName:  "AnimeExample",
+		Title:     torTitle,
+		PubDate:   "2026-12-24 20:00:00",
+		TMDBID:    990322,
+		InfoHash:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Enclosure: "https://tracker.example.test/override-rss.torrent",
+	}
+	selected, err := sc.ProcessRSSBatchWithSubs(ctx, []domain.TorrentInfo{rssTor}, []*SubscribeRecord{sub})
+	if err != nil {
+		t.Fatalf("ProcessRSSBatchWithSubs 失败: %v", err)
+	}
+	if remapHook.calls.Load() != 0 {
+		t.Fatalf("RSS 批处理对命中 >> 识别词的条目不得调用 episode.remap 插件，实际 calls=%d", remapHook.calls.Load())
+	}
+	if selected != 1 {
+		t.Fatalf("RSS 批处理应保留 S02E05 并命中第 2 季订阅，实际 selected=%d", selected)
+	}
+
+	// 2. 订阅主动搜索执行（executeSubscribeSearchWithOpts）：命中识别词的条目同样跳过 episode.remap
+	searchTor := domain.TorrentInfo{
+		SiteID:    1,
+		SiteName:  "AnimeExample",
+		Title:     "[ExampleSub] Magic Sisters [18][1080P][HEVC-10bit]",
+		PubDate:   "2026-12-24 21:00:00",
+		TMDBID:    990322,
+		InfoHash:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		Enclosure: "https://tracker.example.test/override-search.torrent",
+	}
+	round, err := sc.executeSubscribeSearchWithOpts(
+		ctx, sub.ID, "manual",
+		[]indexer.SearchResultItem{{Torrent: searchTor}},
+		subscribeSearchOpts{},
+	)
+	if err != nil {
+		t.Fatalf("executeSubscribeSearchWithOpts 失败: %v", err)
+	}
+	if remapHook.calls.Load() != 0 {
+		t.Fatalf("订阅搜索阶段对命中识别词的条目不得调用 episode.remap 插件，实际 calls=%d", remapHook.calls.Load())
+	}
+	if round.SelectedCount != 1 {
+		t.Fatalf("订阅搜索应保留 S02E06 并命中下载，实际 selected=%d round=%+v", round.SelectedCount, round)
+	}
+
+	// 3. 种子内部文件分类（classifyTVTorrentFilesBatch）：跳过插件并准确归类为目标季第 5 集
+	classified := classifyTVTorrentFilesBatch(ctx, []tvTorrentFileEntry{
+		{Path: torTitle + ".mkv", Size: 500 * 1024 * 1024},
+	}, sub, rec, remapHook)
+	if remapHook.calls.Load() != 0 {
+		t.Fatalf("种子文件分类对命中识别词的条目不得调用 episode.remap 插件，实际 calls=%d", remapHook.calls.Load())
+	}
+	if len(classified) != 1 || classified[0].Kind != tvFileTargetSeason || len(classified[0].Eps) != 1 || classified[0].Eps[0] != 5 {
+		t.Fatalf("期望分类为目标季第 5 集，实际=%+v", classified)
 	}
 }

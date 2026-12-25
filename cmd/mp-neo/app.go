@@ -339,6 +339,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		applyMetadataHTTPAndDomainConfig(c, cfgMgr, database, tmdbCli, tvdbCli, doubanCli, bangumiCli, anilistCli)
 		if metaAgg != nil {
 			metaAgg.ClearRecognizeCache()
+			metaAgg.ClearDiscoverCache()
+		}
+		if lruCache != nil {
+			lruCache.DeleteByPrefix("cal:")
 		}
 	}
 	reloadMetadataLocked(ctx)

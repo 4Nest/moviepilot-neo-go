@@ -147,26 +147,27 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 	}
 	isRecognizeCache := q.RecognizeMode && !q.IncludeCalendar
 	recogKey := buildRecognizeCacheKey(q)
+	recogNegKey := buildRecognizeNegCacheKey(q)
 	detailKey := buildDetailScrapeCacheKey(q)
 
-	// 1. 识别映射缓存（24h 正缓存 / 30m 负缓存）与详情/日历缓存（6h 详情 / 3h 季日历），支持 ForceRefresh 旁路
+	// 1. 识别映射缓存（24h 正缓存按集数分桶 / 30m 负缓存跨集共享）与详情/日历缓存（6h 详情 / 3h 季日历），支持 ForceRefresh 旁路
 	if !q.ForceRefresh {
 		if isRecognizeCache && a.recogCache != nil {
-			if cached, rem, hit := a.recogCache.getWithTTL(recogKey); hit {
-				if cached == nil {
-					remStr := formatCacheRemainingTTL(rem)
-					if a.logger != nil {
-						a.logger.DebugContext(ctx, fmt.Sprintf("元数据识别命中负缓存：%s", scrapeQueryLabel(q)),
-							"query", scrapeQueryLabel(q),
-							"remaining_ttl", remStr,
-							"remaining_sec", int(rem.Seconds()),
-						)
-					}
-					return nil, fmt.Errorf("缓存命中：未匹配到对应影视条目（负缓存剩余 %s）", remStr)
-				}
+			if cached, _, hit := a.recogCache.getPosWithTTL(recogKey); hit && cached != nil {
 				cp := cloneScrapeResult(cached)
 				sanitizeScrapeResult(cp)
 				return cp, nil
+			}
+			if rem, hit := a.recogCache.getNegWithTTL(recogNegKey); hit {
+				remStr := formatCacheRemainingTTL(rem)
+				if a.logger != nil {
+					a.logger.DebugContext(ctx, fmt.Sprintf("元数据识别命中负缓存：%s", scrapeQueryLabel(q)),
+						"query", scrapeQueryLabel(q),
+						"remaining_ttl", remStr,
+						"remaining_sec", int(rem.Seconds()),
+					)
+				}
+				return nil, fmt.Errorf("缓存命中：未匹配到对应影视条目（负缓存剩余 %s）", remStr)
 			}
 		} else if !isRecognizeCache && a.detailCache != nil {
 			if cached, hit := a.detailCache.get(detailKey); hit && cached != nil {
@@ -179,7 +180,7 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 
 	startGen := a.cacheGen.Load()
 	execScrape := func(callCtx context.Context) (*ScrapeResult, error) {
-		return a.scrapeUncached(callCtx, q, isRecognizeCache, recogKey, detailKey, startGen)
+		return a.scrapeUncached(callCtx, q, isRecognizeCache, recogKey, recogNegKey, detailKey, startGen)
 	}
 
 	var (
@@ -280,7 +281,13 @@ func shouldWriteRecognizePosCache(tmdbConfigured bool, hasExplicitNonTMDBID bool
 		}
 		return true
 	}
-	return len(errs) == 0
+	for k, v := range errs {
+		if k == "tmdb_sibling_probe" || strings.TrimSpace(v) == "" {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // shouldWriteRecognizePosCacheForQuery 在基础正缓存守卫之上增加纯名识别异年防毒化检查：
@@ -349,6 +356,81 @@ func shouldWriteRecognizePosCacheForQuery(tmdbConfigured bool, hasExplicitNonTMD
 		}
 	}
 	return false, "year_mismatch"
+}
+
+// isSurvivedTMDBProbeConfirmed 判断显式 TMDBID 双路探测中“单侧成功、兄弟侧遭遇瞬时非 404 错误”时，
+// 存活侧是否已具备正向证据确认即目标主源，从而允许写入 24h 正缓存（而不阻断合法主源缓存或毒化跨类型撞车场景）。
+func isSurvivedTMDBProbeConfirmed(q ScrapeQuery, origType, survivedType domain.MediaType, survivedRes *TMDBDetailResult) bool {
+	if survivedRes == nil {
+		return false
+	}
+	hasTitleHint := false
+	qNames := make([]string, 0, 5)
+	for _, raw := range []string{q.Title, q.CNName, q.ENName, q.SubtitleCNName, q.OriginalTitle} {
+		if k := normRecognizeTitle(raw); k != "" {
+			hasTitleHint = true
+			qNames = append(qNames, k)
+		}
+	}
+	if hasTitleHint {
+		m := &survivedRes.Media
+		cNames := make([]string, 0, 8)
+		for _, raw := range []string{m.Title, m.EnTitle, m.OriginalTitle} {
+			if k := normTitleKey(raw); k != "" {
+				cNames = append(cNames, k)
+			}
+		}
+		if m.Extra != nil {
+			if list, ok := m.Extra["names"].([]string); ok {
+				for _, raw := range list {
+					if k := normTitleKey(raw); k != "" {
+						cNames = append(cNames, k)
+					}
+				}
+			}
+		}
+		titleMatched := false
+		for _, qn := range qNames {
+			qLen := len([]rune(qn))
+			for _, cn := range cNames {
+				if qn == cn || (qLen >= 3 && len([]rune(cn)) >= 3 && (strings.Contains(qn, cn) || strings.Contains(cn, qn))) {
+					titleMatched = true
+					break
+				}
+			}
+			if titleMatched {
+				break
+			}
+		}
+		if !titleMatched {
+			return false
+		}
+	}
+	if qYearStr := extractYearStr(q.Year); qYearStr != "" {
+		if mYearStr := extractYearStr(survivedRes.Media.Year); mYearStr != "" {
+			qY, errQ := strconv.Atoi(qYearStr)
+			mY, errM := strconv.Atoi(mYearStr)
+			if errQ == nil && errM == nil {
+				diff := qY - mY
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff > 1 && !(survivedType == domain.MediaTypeTV && (q.Season > 1 || q.Episode >= 20) && qY >= mY) {
+					return false
+				}
+			}
+		}
+	}
+	if hasTitleHint {
+		return true
+	}
+	if origType != "" && origType != domain.MediaTypeUnknown {
+		return origType == survivedType
+	}
+	if q.Season > 0 || q.Episode > 0 {
+		return survivedType == domain.MediaTypeTV
+	}
+	return survivedType == domain.MediaTypeMovie
 }
 
 // scoreTMDBProbeCandidate 对显式 TMDBID 双路探测（movie vs tv）的候选结果进行标题+年份+词法提示综合打分，
@@ -456,6 +538,7 @@ func (a *Aggregator) scrapeUncached(
 	q ScrapeQuery,
 	isRecognizeCache bool,
 	recogKey string,
+	recogNegKey string,
 	detailKey string,
 	startGen uint64,
 ) (*ScrapeResult, error) {
@@ -505,6 +588,7 @@ func (a *Aggregator) scrapeUncached(
 	probedTMDB := false
 	var probedRes *TMDBDetailResult
 	if a.tmdb != nil && a.tmdb.IsConfigured() && q.TMDBID > 0 && (q.MediaType == "" || q.MediaType == domain.MediaTypeUnknown || q.TypeFromLexicalHint) {
+		origType := q.MediaType
 		var mvRes, tvRes *TMDBDetailResult
 		var mvErr, tvErr error
 		var probeWG sync.WaitGroup
@@ -519,7 +603,9 @@ func (a *Aggregator) scrapeUncached(
 		}()
 		probeWG.Wait()
 		probedTMDB = mvRes != nil || tvRes != nil
-		// 若单侧遭遇非 404 瞬时错误（500/429/timeout），记录错误阻断将“唯一存活侧”错误类型写入 24h 正缓存
+		// 若单侧遭遇非 404 瞬时错误（500/429/timeout）：
+		// - 当存活侧已能确认为主源（如匹配原词法类型且无标题/年份冲突）时，仅记入诊断键 tmdb_sibling_probe，不阻断 24h 正缓存；
+		// - 否则记入 tmdb_enrich_detail 阻断将“唯一存活侧”误判类型写入 24h 正缓存。
 		isProbeNon404Err := func(e error) bool {
 			return e != nil && !strings.Contains(strings.ToLower(e.Error()), "404")
 		}
@@ -528,13 +614,21 @@ func (a *Aggregator) scrapeUncached(
 			q.MediaType = domain.MediaTypeMovie
 			probedRes = mvRes
 			if isProbeNon404Err(tvErr) {
-				recordErr("tmdb_enrich_detail", tvErr)
+				if isSurvivedTMDBProbeConfirmed(q, origType, domain.MediaTypeMovie, mvRes) {
+					recordErr("tmdb_sibling_probe", tvErr)
+				} else {
+					recordErr("tmdb_enrich_detail", tvErr)
+				}
 			}
 		case tvRes != nil && mvRes == nil:
 			q.MediaType = domain.MediaTypeTV
 			probedRes = tvRes
 			if isProbeNon404Err(mvErr) {
-				recordErr("tmdb_enrich_detail", mvErr)
+				if isSurvivedTMDBProbeConfirmed(q, origType, domain.MediaTypeTV, tvRes) {
+					recordErr("tmdb_sibling_probe", mvErr)
+				} else {
+					recordErr("tmdb_enrich_detail", mvErr)
+				}
 			}
 		case mvRes != nil && tvRes != nil:
 			mvScore := scoreTMDBProbeCandidate(q, mvRes, domain.MediaTypeMovie)
@@ -869,9 +963,9 @@ func (a *Aggregator) scrapeUncached(
 	}
 
 	if len(bySource) == 0 {
-		// 仅当主源未遇瞬时故障、上下文未取消且缓存代际未变更时写入 30m 负缓存
+		// 仅当主源未遇瞬时故障、上下文未取消且缓存代际未变更时写入 30m 负缓存（跨集共享 recogNegKey）
 		if isRecognizeCache && a.recogCache != nil && a.cacheGen.Load() == startGen && shouldWriteRecognizeNegCache(a.tmdb != nil && a.tmdb.IsConfigured(), q, errs, ctx) {
-			a.recogCache.set(recogKey, nil, recognizeNegCacheTTL)
+			a.recogCache.set(recogNegKey, nil, recognizeNegCacheTTL)
 		}
 		if a.logger != nil && !errors.Is(ctx.Err(), context.Canceled) {
 			if q.SearchMode && len(errs) == 0 {
@@ -954,6 +1048,7 @@ func (a *Aggregator) scrapeUncached(
 		if isRecognizeCache && a.recogCache != nil {
 			if okWrite, skipReason := shouldWriteRecognizePosCacheForQuery(tmdbConfigured, hasExplicitNonTMDBID, q, merged, result.Seasons, errs, ctx); okWrite {
 				a.recogCache.set(recogKey, cloneScrapeResult(result), recognizePosCacheTTL)
+				a.recogCache.deleteNeg(recogNegKey)
 			} else if skipReason == "year_mismatch" && a.logger != nil {
 				a.logger.WarnContext(ctx, fmt.Sprintf("元数据纯名识别年份偏差较大，已跳过写入 24h 正缓存：%s（请求年 %s / 命中年 %s）", merged.Title, extractYearStr(q.Year), extractYearStr(merged.Year)),
 					"query", queryLabel,
@@ -1366,7 +1461,7 @@ func buildDiscoverCacheKey(req DiscoverRequest, isRecommend bool, tmdbLang strin
 			normSrcs = append(normSrcs, t)
 		}
 	}
-	return fmt.Sprintf("rec=%t|src=%s|mt=%s|cat=%s|sort=%s|genre=%s|net=%s|lang=%s|tags=%s|season=%s|yr=%d|yraw=%s|mon=%d|gte=%s|lte=%s|vg=%s|vc=%s|ch=%s|area=%s|kind=%s|style=%s|sver=%s|slang=%s|sst=%s|fin=%s|cr=%s|pay=%s|st=%d|scat=%s|wd=%d|nosd=%t|p=%d|l=%d|tl=%s",
+	return fmt.Sprintf("rec=%t|src=%s|mt=%s|cat=%s|sort=%s|genre=%s|net=%s|lang=%s|tags=%s|season=%s|fmt=%s|alst=%s|ctry=%s|yr=%d|yraw=%s|mon=%d|gte=%s|lte=%s|vg=%s|vc=%s|ch=%s|area=%s|kind=%s|style=%s|sver=%s|slang=%s|sst=%s|fin=%s|cr=%s|pay=%s|st=%d|scat=%s|wd=%d|nosd=%t|p=%d|l=%d|tl=%s",
 		isRecommend,
 		strings.Join(normSrcs, ","),
 		req.MediaType,
@@ -1377,6 +1472,9 @@ func buildDiscoverCacheKey(req DiscoverRequest, isRecommend bool, tmdbLang strin
 		strings.TrimSpace(req.Language),
 		strings.TrimSpace(req.Tags),
 		strings.ToUpper(strings.TrimSpace(req.AnimeSeason)),
+		strings.ToUpper(strings.TrimSpace(req.Format)),
+		strings.ToUpper(strings.TrimSpace(req.Status)),
+		strings.ToUpper(strings.TrimSpace(req.Country)),
 		req.Year,
 		strings.TrimSpace(req.YearRaw),
 		req.Month,
@@ -1716,7 +1814,72 @@ func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverReq
 				if a.tmdb == nil || !a.tmdb.IsConfigured() {
 					return
 				}
-				switch strings.ToLower(strings.TrimSpace(req.Category)) {
+				cat := strings.ToLower(strings.TrimSpace(req.Category))
+				hasTMDBFilters := strings.TrimSpace(req.Language) != "" ||
+					strings.TrimSpace(req.Genre) != "" ||
+					strings.TrimSpace(req.Networks) != "" ||
+					strings.TrimSpace(req.SortBy) != "" ||
+					req.Year > 0 ||
+					strings.TrimSpace(req.DateGte) != "" ||
+					strings.TrimSpace(req.DateLte) != "" ||
+					strings.TrimSpace(req.VoteAvgGte) != "" ||
+					strings.TrimSpace(req.VoteCountGte) != ""
+				runTMDBDiscover := func(defaultPopularSort bool) {
+					target := mt
+					if target == domain.MediaTypeUnknown {
+						target = domain.MediaTypeMovie
+					}
+					params := map[string]string{"page": strconv.Itoa(page)}
+					if req.Year > 0 {
+						if target == domain.MediaTypeMovie {
+							params["primary_release_year"] = strconv.Itoa(req.Year)
+						} else {
+							params["first_air_date_year"] = strconv.Itoa(req.Year)
+						}
+					}
+					if req.DateGte != "" {
+						if target == domain.MediaTypeMovie {
+							params["primary_release_date.gte"] = req.DateGte
+						} else {
+							params["first_air_date.gte"] = req.DateGte
+						}
+					}
+					if req.DateLte != "" {
+						if target == domain.MediaTypeMovie {
+							params["primary_release_date.lte"] = req.DateLte
+						} else {
+							params["first_air_date.lte"] = req.DateLte
+						}
+					}
+					sortVal := strings.TrimSpace(req.SortBy)
+					if sortVal == "" && defaultPopularSort {
+						sortVal = "popularity.desc"
+					}
+					if sortVal != "" {
+						// 剧集自动将电影专属排序字段 primary_release_date 映射为 first_air_date
+						if target == domain.MediaTypeTV && strings.HasPrefix(sortVal, "primary_release_date.") {
+							sortVal = strings.Replace(sortVal, "primary_release_date.", "first_air_date.", 1)
+						}
+						params["sort_by"] = sortVal
+					}
+					if req.Genre != "" {
+						params["with_genres"] = req.Genre
+					}
+					if req.Networks != "" {
+						params["with_networks"] = req.Networks
+					}
+					if req.Language != "" {
+						params["with_original_language"] = req.Language
+					}
+					if req.VoteAvgGte != "" {
+						params["vote_average.gte"] = req.VoteAvgGte
+					}
+					if req.VoteCountGte != "" {
+						params["vote_count.gte"] = req.VoteCountGte
+					}
+					items, err = a.tmdb.Discover(ctx, target, params)
+				}
+				switch cat {
 				case "trending":
 					items, err = a.tmdb.Trending(ctx, mt, "week", page)
 				case "top_rated":
@@ -1726,65 +1889,22 @@ func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverReq
 					}
 					items, err = a.tmdb.TopRated(ctx, target, page)
 				case "popular":
-					target := mt
-					if target == domain.MediaTypeUnknown {
-						target = domain.MediaTypeMovie
-					}
-					items, err = a.tmdb.Popular(ctx, target, page)
-				default:
-					if isRecommend {
-						items, err = a.tmdb.Trending(ctx, mt, "week", page)
+					if hasTMDBFilters {
+						runTMDBDiscover(true)
 					} else {
 						target := mt
 						if target == domain.MediaTypeUnknown {
 							target = domain.MediaTypeMovie
 						}
-						params := map[string]string{"page": strconv.Itoa(page)}
-						if req.Year > 0 {
-							if target == domain.MediaTypeMovie {
-								params["primary_release_year"] = strconv.Itoa(req.Year)
-							} else {
-								params["first_air_date_year"] = strconv.Itoa(req.Year)
-							}
-						}
-						if req.DateGte != "" {
-							if target == domain.MediaTypeMovie {
-								params["primary_release_date.gte"] = req.DateGte
-							} else {
-								params["first_air_date.gte"] = req.DateGte
-							}
-						}
-						if req.DateLte != "" {
-							if target == domain.MediaTypeMovie {
-								params["primary_release_date.lte"] = req.DateLte
-							} else {
-								params["first_air_date.lte"] = req.DateLte
-							}
-						}
-						if req.SortBy != "" {
-							sortVal := req.SortBy
-							// 剧集自动将电影专属排序字段 primary_release_date 映射为 first_air_date
-							if target == domain.MediaTypeTV && strings.HasPrefix(sortVal, "primary_release_date.") {
-								sortVal = strings.Replace(sortVal, "primary_release_date.", "first_air_date.", 1)
-							}
-							params["sort_by"] = sortVal
-						}
-						if req.Genre != "" {
-							params["with_genres"] = req.Genre
-						}
-						if req.Networks != "" {
-							params["with_networks"] = req.Networks
-						}
-						if req.Language != "" {
-							params["with_original_language"] = req.Language
-						}
-						if req.VoteAvgGte != "" {
-							params["vote_average.gte"] = req.VoteAvgGte
-						}
-						if req.VoteCountGte != "" {
-							params["vote_count.gte"] = req.VoteCountGte
-						}
-						items, err = a.tmdb.Discover(ctx, target, params)
+						items, err = a.tmdb.Popular(ctx, target, page)
+					}
+				case "discover":
+					runTMDBDiscover(isRecommend)
+				default:
+					if isRecommend && !hasTMDBFilters {
+						items, err = a.tmdb.Trending(ctx, mt, "week", page)
+					} else {
+						runTMDBDiscover(isRecommend)
 					}
 				}
 
@@ -1855,7 +1975,28 @@ func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverReq
 				if sortBy == "" && isRecommend {
 					sortBy = "TRENDING_DESC"
 				}
-				items, err = a.anilist.GetSeasonChart(ctx, req.AnimeSeason, req.Year, sortBy, page, limit)
+				var genres []string
+				if rawGenre := strings.TrimSpace(req.Genre); rawGenre != "" {
+					for _, part := range strings.FieldsFunc(rawGenre, func(r rune) bool { return r == ',' || r == '|' }) {
+						if g := strings.TrimSpace(part); g != "" {
+							genres = append(genres, g)
+						}
+					}
+				}
+				cat := strings.ToLower(strings.TrimSpace(req.Category))
+				defaultCurrent := isRecommend || cat == "trending" || cat == "season"
+				items, err = a.anilist.DiscoverMedia(ctx, AniListDiscoverOptions{
+					Season:         req.AnimeSeason,
+					SeasonYear:     req.Year,
+					SortBy:         sortBy,
+					Format:         req.Format,
+					Genres:         genres,
+					Status:         req.Status,
+					Country:        req.Country,
+					DefaultCurrent: defaultCurrent,
+					Page:           page,
+					PerPage:        limit,
+				})
 
 			case SourceBilibili:
 				if a.streaming == nil {
@@ -1896,8 +2037,17 @@ func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverReq
 	}
 	wg.Wait()
 
-	// 交错合并多源结果并按多键集合（各 provider ID + 规范化 type|title|year / 原名）跨源去重与元数据补全
-	seenIdx := make(map[string]int)
+	// 交错合并多源结果并按多键集合（各 provider ID + 规范化 type|title|year / 原名）跨源去重与元数据补全；
+	// 命中标题+年份键前必须校验双方无互相冲突的同源外部 ID，防止同年同名不同作品（如 TV 与 OVA）被误吞。
+	seenByKey := make(map[string][]int)
+	addSeenKey := func(k string, idx int) {
+		for _, cur := range seenByKey[k] {
+			if cur == idx {
+				return
+			}
+		}
+		seenByKey[k] = append(seenByKey[k], idx)
+	}
 	var merged []DiscoverItem
 	maxLen := 0
 	for _, list := range resultsBySource {
@@ -1916,19 +2066,44 @@ func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverReq
 			}
 			keys := discoverDedupeKeys(it)
 			existingIdx := -1
+			// 优先按权威外部 ID 键匹配，再按 ty: 标题+年份键匹配，均需无同源外部 ID 冲突
 			for _, k := range keys {
-				if idx, ok := seenIdx[k]; ok {
-					existingIdx = idx
+				if strings.HasPrefix(k, "ty:") {
+					continue
+				}
+				for _, idx := range seenByKey[k] {
+					if !hasConflictingProviderID(merged[idx], it) {
+						existingIdx = idx
+						break
+					}
+				}
+				if existingIdx >= 0 {
 					break
+				}
+			}
+			if existingIdx < 0 {
+				for _, k := range keys {
+					if !strings.HasPrefix(k, "ty:") {
+						continue
+					}
+					for _, idx := range seenByKey[k] {
+						if !hasConflictingProviderID(merged[idx], it) {
+							existingIdx = idx
+							break
+						}
+					}
+					if existingIdx >= 0 {
+						break
+					}
 				}
 			}
 			if existingIdx >= 0 {
 				mergeDiscoverItem(&merged[existingIdx], it)
 				for _, k := range keys {
-					seenIdx[k] = existingIdx
+					addSeenKey(k, existingIdx)
 				}
 				for _, k := range discoverDedupeKeys(merged[existingIdx]) {
-					seenIdx[k] = existingIdx
+					addSeenKey(k, existingIdx)
 				}
 				continue
 			}
@@ -1938,7 +2113,7 @@ func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverReq
 			newIdx := len(merged)
 			merged = append(merged, it)
 			for _, k := range keys {
-				seenIdx[k] = newIdx
+				addSeenKey(k, newIdx)
 			}
 		}
 	}
@@ -2042,6 +2217,37 @@ func discoverDedupeKeys(it DiscoverItem) []string {
 		addKey(discoverDedupeKey(it))
 	}
 	return keys
+}
+
+// hasConflictingProviderID 判断两条发现候选是否持有互相冲突的同源外部 ID，
+// 避免同年同名的不同作品（例如同页 TV 与 OVA、或两部同年同名电影）被 ty: 标题键错误合并。
+func hasConflictingProviderID(a, b DiscoverItem) bool {
+	if a.TMDBID > 0 && b.TMDBID > 0 && a.TMDBID != b.TMDBID {
+		return true
+	}
+	if a.BangumiID > 0 && b.BangumiID > 0 && a.BangumiID != b.BangumiID {
+		return true
+	}
+	if a.AniListID > 0 && b.AniListID > 0 && a.AniListID != b.AniListID {
+		return true
+	}
+	if idA, idB := strings.TrimSpace(a.DoubanID), strings.TrimSpace(b.DoubanID); idA != "" && idB != "" && idA != idB {
+		return true
+	}
+	if idA, idB := strings.ToLower(strings.TrimSpace(a.IMDBID)), strings.ToLower(strings.TrimSpace(b.IMDBID)); idA != "" && idB != "" && idA != idB {
+		return true
+	}
+	if idA, idB := strings.TrimSpace(a.TVDBID), strings.TrimSpace(b.TVDBID); idA != "" && idB != "" && idA != idB {
+		return true
+	}
+	srcA := strings.ToLower(strings.TrimSpace(a.Source))
+	srcB := strings.ToLower(strings.TrimSpace(b.Source))
+	midA := strings.TrimSpace(a.MediaID)
+	midB := strings.TrimSpace(b.MediaID)
+	if srcA != "" && srcA == srcB && midA != "" && midB != "" && midA != midB {
+		return true
+	}
+	return false
 }
 
 // mergeDiscoverItem 合并跨源命中的同一影视条目，优先保留 TMDB 主数据并补全 DoubanID 等跨源字段。

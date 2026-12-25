@@ -53,13 +53,13 @@ var (
 	reDoubleNegationClause = regexp.MustCompile(
 		`(?i)(?:并非|並非|不是|非)\s*(?:不包含|不包括|不含|没有|沒有|未带|未帶|未含|未收录|未收錄|未附|无|無|缺)` +
 			`[\s:：/._\-]{0,3}` +
-			`(?:DIY|原盘DIY|原盤DIY|国语|國語|国配|國配|粤语|粵語|粤配|粵配|特效字幕|特效|中字|中文|中文字幕|简繁字幕|简繁|字幕|字|` +
+			`(?:DIY|原盘DIY|原盤DIY|国语|國語|国配|國配|粤语|粵語|粤配|粵配|特效字幕|特效|中字|中文|中文字幕|简繁字幕|簡繁字幕|简繁|簡繁|字幕|字|` +
 			`杜比视界|杜比視界|杜比全景声|杜比全景聲|杜比|Dolby[\s.\-]*Vision|Dolby[\s.\-]*Atmos|DoVi|DV|HDR10\+|HDR10|HDR[\s._\-]*Vivid|菁彩HDR|HDR|HLG|Atmos|REMUX|TrueHD|FLAC|DTS[\s.\-]*HD(?:\s*MA)?)`,
 	)
 	reNegationClause = regexp.MustCompile(
 		`(?i)(?:并非|並非|不是|不包含|不包括|不含|没有|沒有|未带|未帶|未含|未收录|未收錄|未附|未内封|未內封|未内嵌|未內嵌|未配|无需|無需|禁止|禁|无|無|非|缺|\bno\b|\bnot\b|\bnon[- ]?)` +
 			`[\s:：/._\-]{0,3}` +
-			`(DIY|原盘DIY|原盤DIY|国语|國語|国配|國配|粤语|粵語|粤配|粵配|特效字幕|特效|中字|中文|中文字幕|简繁字幕|简繁|字幕|字|` +
+			`(DIY|原盘DIY|原盤DIY|国语|國語|国配|國配|粤语|粵語|粤配|粵配|特效字幕|特效|中字|中文|中文字幕|简繁字幕|簡繁字幕|简繁|簡繁|字幕|字|` +
 			`杜比视界|杜比視界|杜比全景声|杜比全景聲|杜比|Dolby[\s.\-]*Vision|Dolby[\s.\-]*Atmos|DoVi|DV|HDR10\+|HDR10|HDR[\s._\-]*Vivid|菁彩HDR|HDR|HLG|Atmos|REMUX|TrueHD|FLAC|DTS[\s.\-]*HD(?:\s*MA)?)`,
 	)
 	reRawNoSubClause = regexp.MustCompile(`(?:纯|純)?生肉`)
@@ -195,7 +195,7 @@ func hasAdjacentNegTrigger(text string, allowDIY bool) bool {
 			j := end
 			for j < lim {
 				c := text[j]
-				if c == ' ' || c == '\t' || c == ':' || c == '/' || c == '.' || c == '_' || c == '-' {
+				if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == ':' || c == '/' || c == '.' || c == '_' || c == '-' {
 					j++
 					continue
 				}
@@ -216,7 +216,7 @@ func hasAdjacentNegTrigger(text string, allowDIY bool) bool {
 }
 
 var negationTargetAC = newACAutomaton(buildHintPatterns([]string{
-	"diy", "国语", "國語", "国配", "國配", "粤语", "粵語", "粤配", "粵配", "特效", "中字", "中文", "简繁", "字幕", "字", "生肉",
+	"diy", "国语", "國語", "国配", "國配", "粤语", "粵語", "粤配", "粵配", "特效", "中字", "中文", "简繁", "簡繁", "简体", "簡體", "繁体", "繁體", "字幕", "字", "生肉",
 	"杜比", "dolby", "dovi", "dv", "hdr", "hlg", "vivid", "菁彩", "atmos", "remux", "truehd", "flac", "dts",
 	"季", "集", "话", "話", "期", "幕",
 }), true)
@@ -327,7 +327,7 @@ func scanNegationInto(text string, neg *domain.NegatedFeatures) bool {
 				neg.NoCantonese = true
 			case strings.Contains(target, "特效"):
 				neg.NoEffectSub = true
-			case strings.Contains(target, "中字") || strings.Contains(target, "中文") || strings.Contains(target, "简繁") || strings.Contains(target, "字幕"):
+			case strings.Contains(target, "中字") || strings.Contains(target, "中文") || strings.Contains(target, "简繁") || strings.Contains(target, "簡繁") || strings.Contains(target, "字幕"):
 				neg.NoChineseSub = true
 			case target == "字":
 				if strings.HasPrefix(full, "无") || strings.HasPrefix(full, "無") || strings.HasPrefix(full, "没有") || strings.HasPrefix(full, "沒有") || strings.HasPrefix(full, "缺") || strings.HasPrefix(full, "不含") {
@@ -388,7 +388,7 @@ func looksLikeHTMLSubtitle(s string) bool {
 }
 
 const chainedNegTokenAlt = `(?:` +
-	`[国國粤粵][语語配]|简繁字幕|简繁|简体|簡體|繁体|繁體|中文|中字|字幕|特效字幕|特效|DIY|` +
+	`[国國粤粵][语語配]|简繁字幕|簡繁字幕|简繁|簡繁|简体|簡體|繁体|繁體|中文|中字|字幕|特效字幕|特效|DIY|` +
 	`Dolby[\s.\-]*Vision|Dolby[\s.\-]*Atmos|杜比[视視]界|杜比全景[声聲]|杜比|DoVi|DV|` +
 	`HDR10\+|HDR10|HDR[\s._\-]*Vivid|菁彩HDR|HDR|HLG|Atmos|REMUX|TrueHD|FLAC|DTS[\s.\-]*HD(?:\s*MA)?` +
 	`)`

@@ -1475,8 +1475,11 @@ kwLoop:
 				if epGroup == "" && req.ExpectedMedia != nil {
 					epGroup = strings.TrimSpace(req.ExpectedMedia.EpisodeGroup)
 				}
-				remapInputs := make([]domain.EpisodeRemapItemInput, len(pageItems))
+				remapInputs := make([]domain.EpisodeRemapItemInput, 0, len(pageItems))
 				for i, item := range pageItems {
+					if domain.HasIdentifierEpisodeOverride(item.Parsed) {
+						continue
+					}
 					in := domain.BuildEpisodeRemapItemInput(
 						i,
 						item.Torrent.Title,
@@ -1506,24 +1509,26 @@ kwLoop:
 					if in.MediaType == "" && req.MediaType != "" && req.MediaType != domain.MediaTypeUnknown {
 						in.MediaType = string(req.MediaType)
 					}
-					remapInputs[i] = in
+					remapInputs = append(remapInputs, in)
 				}
-				remapOut := req.EpisodeRemapHook.InvokeEpisodeRemap(siteCtx, domain.EpisodeRemapHookInput{
-					Scene: remapScene,
-					Items: remapInputs,
-				})
-				for _, r := range remapOut.Results {
-					if r.Index < 0 || r.Index >= len(pageItems) || !r.Updated {
-						continue
-					}
-					if r.Skip {
-						if remappedSkip == nil {
-							remappedSkip = make([]bool, len(pageItems))
+				if len(remapInputs) > 0 {
+					remapOut := req.EpisodeRemapHook.InvokeEpisodeRemap(siteCtx, domain.EpisodeRemapHookInput{
+						Scene: remapScene,
+						Items: remapInputs,
+					})
+					for _, r := range remapOut.Results {
+						if r.Index < 0 || r.Index >= len(pageItems) || !r.Updated {
+							continue
 						}
-						remappedSkip[r.Index] = true
-						continue
+						if r.Skip {
+							if remappedSkip == nil {
+								remappedSkip = make([]bool, len(pageItems))
+							}
+							remappedSkip[r.Index] = true
+							continue
+						}
+						pageItems[r.Index].Parsed = domain.ApplyEpisodeRemap(pageItems[r.Index].Parsed, r, req.RequireSeason)
 					}
-					pageItems[r.Index].Parsed = domain.ApplyEpisodeRemap(pageItems[r.Index].Parsed, r, req.RequireSeason)
 				}
 			}
 

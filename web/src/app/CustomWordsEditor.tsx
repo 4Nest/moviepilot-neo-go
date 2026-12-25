@@ -63,6 +63,7 @@ interface SandboxRecognizeResult {
     year?: string
     season_episode?: string
     org_string?: string
+    apply_words?: string[]
     applied_words?: string[]
   }
   media_info?: {
@@ -1168,26 +1169,34 @@ export function CustomWordsEditor({
                 )}
               </div>
 
-              {Array.isArray(sandboxResult.meta_info.applied_words) && sandboxResult.meta_info.applied_words.length > 0 ? (
-                <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--mp-hairline)]">
-                  <span className="mp-text-ui text-[var(--fg-muted)] shrink-0">
-                    命中 ({sandboxResult.meta_info.applied_words.length})：
-                  </span>
-                  {sandboxResult.meta_info.applied_words.map((w, idx) => (
-                    <button
-                      key={`${w}-${idx}`}
-                      type="button"
-                      onClick={() => locateAppliedWord(w)}
-                      title="点击定位到词表对应行"
-                      className="inline-flex items-center px-1.5 py-0.5 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono mp-text-ui text-left break-all hover:underline cursor-pointer"
-                    >
-                      {w}
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <div className="mp-text-ui text-[var(--fg-muted)]">未命中自定义识别词</div>
-              )}
+              {(() => {
+                const hitWords = Array.isArray(sandboxResult.meta_info.apply_words)
+                  ? sandboxResult.meta_info.apply_words
+                  : Array.isArray(sandboxResult.meta_info.applied_words)
+                    ? sandboxResult.meta_info.applied_words
+                    : []
+                if (hitWords.length === 0) {
+                  return <div className="mp-text-ui text-[var(--fg-muted)]">未命中自定义识别词</div>
+                }
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--mp-hairline)]">
+                    <span className="mp-text-ui text-[var(--fg-muted)] shrink-0">
+                      命中 ({hitWords.length})：
+                    </span>
+                    {hitWords.map((w, idx) => (
+                      <button
+                        key={`${w}-${idx}`}
+                        type="button"
+                        onClick={() => locateAppliedWord(w)}
+                        title="点击定位到词表对应行"
+                        className="inline-flex items-center px-1.5 py-0.5 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono mp-text-ui text-left break-all hover:underline cursor-pointer"
+                      >
+                        {w}
+                      </button>
+                    ))}
+                  </div>
+                )
+              })()}
             </div>
           )}
         </div>

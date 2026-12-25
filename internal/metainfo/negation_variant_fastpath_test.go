@@ -46,3 +46,54 @@ func TestVariantSubtitleFastPath_PreservesTrueVariants(t *testing.T) {
 		t.Fatalf("expected VariantExtra for standalone bonus disc, got %q", v)
 	}
 }
+
+func TestNegationFastPath_SimplifiedTraditionalChainedNegation(t *testing.T) {
+	negCases := []struct {
+		name  string
+		title string
+		sub   string
+	}{
+		{"不含简体/繁体", "Some.Show.2024.1080p.WEB-DL", "不含简体/繁体"},
+		{"无简体、繁体", "Some.Show.2024.1080p.WEB-DL", "无简体、繁体"},
+		{"没有簡體/繁體", "Some.Show.2024.1080p.WEB-DL", "没有簡體/繁體"},
+		{"不含簡繁", "Some.Show.2024.1080p.WEB-DL", "不含簡繁/国语"},
+	}
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := AnalyzeNegationAndDescription(tc.title, tc.sub)
+			if !res.Negated.NoChineseSub {
+				t.Fatalf("AnalyzeNegationAndDescription(%q, %q) expected NoChineseSub=true, got %+v", tc.title, tc.sub, res.Negated)
+			}
+		})
+	}
+
+	// 正向简繁声明不得误判为否定
+	posRes := AnalyzeNegationAndDescription("Some.Show.2024.1080p.WEB-DL", "内封简体/繁体双语")
+	if posRes.Negated.NoChineseSub {
+		t.Fatalf("unexpected NoChineseSub for positive simplified/traditional subtitle: %+v", posRes.Negated)
+	}
+}
+
+func TestNegationFastPath_WhitespaceDelimiters(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		check func(n domain.NegatedFeatures) bool
+	}{
+		{"no LF dv", "Movie.2024.No\nDV.1080p", func(n domain.NegatedFeatures) bool { return n.NoDV }},
+		{"not CRLF hdr", "Movie.2024.Not\r\nHDR10.2160p", func(n domain.NegatedFeatures) bool { return n.NoHDR }},
+		{"no LF chinese sub", "Movie.2024.no\n中字.1080p", func(n domain.NegatedFeatures) bool { return n.NoChineseSub }},
+		{"no FF remux", "Movie.2024.No\fRemux.1080p", func(n domain.NegatedFeatures) bool { return n.NoRemux }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !hasAdjacentNegTrigger(tc.input, false) {
+				t.Fatalf("hasAdjacentNegTrigger(%q) expected true", tc.input)
+			}
+			res := AnalyzeNegationAndDescription(tc.input, "")
+			if !tc.check(res.Negated) {
+				t.Fatalf("AnalyzeNegationAndDescription(%q) missed expected negation, got %+v", tc.input, res.Negated)
+			}
+		})
+	}
+}

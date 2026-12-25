@@ -163,17 +163,21 @@ func (s *Server) resolveTMDBDirectConfig(ctx context.Context) (apiKey, baseURL, 
 	return apiKey, baseURL, imgBaseURL, bgBaseURL
 }
 
+func (s *Server) resolveTMDBLocale(ctx context.Context) string {
+	if s != nil && s.deps.Config != nil {
+		if loc := strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_LOCALE", "zh-CN")); loc != "" {
+			return loc
+		}
+	}
+	return "zh-CN"
+}
+
 func (s *Server) buildTMDBDirectClient(ctx context.Context) (*metadata.TMDBClient, string, string, string) {
 	apiKey, baseURL, imgBaseURL, bgBaseURL := s.resolveTMDBDirectConfig(ctx)
 	if apiKey == "" {
 		return nil, "", "", ""
 	}
-	tmdbLocale := "zh-CN"
-	if s.deps.Config != nil {
-		if loc := strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_LOCALE", "zh-CN")); loc != "" {
-			tmdbLocale = loc
-		}
-	}
+	tmdbLocale := s.resolveTMDBLocale(ctx)
 	httpCli := s.newConfiguredHTTPClient(ctx, 15*time.Second, true)
 	cli := metadata.NewTMDBClient(metadata.TMDBConfig{
 		APIKeyOrToken:   apiKey,
@@ -233,8 +237,9 @@ func (s *Server) handleTMDBSeasonEpisodes(w http.ResponseWriter, r *http.Request
 		return
 	}
 	epGroup := strings.TrimSpace(r.URL.Query().Get("episode_group"))
+	tmdbLocale := s.resolveTMDBLocale(ctx)
 
-	cacheKey := fmt.Sprintf("cal:tmdb_season:%d:%d:%s", tmdbID, seasonNum, epGroup)
+	cacheKey := fmt.Sprintf("cal:tmdb_season:%d:%d:%s:%s", tmdbID, seasonNum, epGroup, tmdbLocale)
 	if s.deps.Cache != nil {
 		if cached, ok := s.deps.Cache.Get(cacheKey); ok {
 			if list, ok := cached.([]tmdbSeasonEpisodeView); ok {
@@ -313,8 +318,9 @@ func (s *Server) handleMediaGroupSeasons(w http.ResponseWriter, r *http.Request)
 	if tmdbID <= 0 {
 		tmdbID = parseIntQuery(r, "tmdb_id", 0)
 	}
+	tmdbLocale := s.resolveTMDBLocale(ctx)
 
-	cacheKey := fmt.Sprintf("cal:ep_group:%s:%d", groupID, tmdbID)
+	cacheKey := fmt.Sprintf("cal:ep_group:%s:%d:%s", groupID, tmdbID, tmdbLocale)
 	if s.deps.Cache != nil {
 		if cached, ok := s.deps.Cache.Get(cacheKey); ok {
 			if list, ok := cached.([]episodeGroupSeasonView); ok {
@@ -432,7 +438,8 @@ func (s *Server) fetchTMDBEpisodeGroupDirect(ctx context.Context, groupID string
 	if apiKey == "" || baseURL == "" {
 		return nil, errors.New("TMDB 未配置")
 	}
-	reqURL := baseURL + "/tv/episode_group/" + url.PathEscape(groupID) + "?language=zh-CN"
+	tmdbLocale := s.resolveTMDBLocale(ctx)
+	reqURL := baseURL + "/tv/episode_group/" + url.PathEscape(groupID) + "?language=" + url.QueryEscape(tmdbLocale)
 	isV3 := metadata.IsTMDBV3APIKey(apiKey)
 	if isV3 {
 		reqURL += "&api_key=" + url.QueryEscape(apiKey)
@@ -1636,16 +1643,91 @@ func collectTVScrapeTargets(rootDir string) (targets []string, warnings []string
 	return targets, warnings, nil
 }
 
+// scrapeFlexOptionalInt 兼容 JSON 整数、数字字符串、空串与 null，精确区分「未填写」与「显式填写 0（如 Specials/E00）」。
+type scrapeFlexOptionalInt struct {
+	Set   bool
+	Value int
+}
+
+func (f *scrapeFlexOptionalInt) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		f.Set = false
+		f.Value = 0
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			f.Set = false
+			f.Value = 0
+			return nil
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return fmt.Errorf("无效整数字段 %q", s)
+		}
+		f.Set = true
+		f.Value = n
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(trimmed, &n); err != nil {
+		return err
+	}
+	f.Set = true
+	f.Value = n
+	return nil
+}
+
+// scrapeFlexString 兼容 JSON 字符串、数字与 null（如年份 year 既可传 "2020" 也可传 2020）。
+type scrapeFlexString string
+
+func (f *scrapeFlexString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = ""
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*f = scrapeFlexString(strings.TrimSpace(s))
+		return nil
+	}
+	var num json.Number
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&num); err != nil {
+		return err
+	}
+	*f = scrapeFlexString(strings.TrimSpace(num.String()))
+	return nil
+}
+
 type mediaScrapeRequest struct {
-	Storage      string `json:"storage,omitempty"`
-	Path         string `json:"path"`
-	Name         string `json:"name,omitempty"`
-	Type         string `json:"type,omitempty"`
-	MediaSource  string `json:"media_source,omitempty"`
-	MediaID      string `json:"media_id,omitempty"`
-	TMDBID       int    `json:"tmdbid,omitempty"`
-	TypeName     string `json:"type_name,omitempty"`
-	EpisodeGroup string `json:"episode_group,omitempty"`
+	Storage      string                `json:"storage,omitempty"`
+	Path         string                `json:"path"`
+	Name         string                `json:"name,omitempty"`
+	Type         string                `json:"type,omitempty"`
+	MediaSource  string                `json:"media_source,omitempty"`
+	MediaID      scrapeFlexString      `json:"media_id,omitempty"`
+	TMDBID       scrapeFlexOptionalInt `json:"tmdbid,omitempty"`
+	DoubanID     scrapeFlexString      `json:"doubanid,omitempty"`
+	BangumiID    scrapeFlexOptionalInt `json:"bangumiid,omitempty"`
+	TypeName     string                `json:"type_name,omitempty"`
+	MediaType    string                `json:"media_type,omitempty"`
+	EpisodeGroup string                `json:"episode_group,omitempty"`
+	Title        string                `json:"title,omitempty"`
+	Year         scrapeFlexString      `json:"year,omitempty"`
+	Season       scrapeFlexOptionalInt `json:"season,omitempty"`
+	Episode      scrapeFlexOptionalInt `json:"episode,omitempty"`
 }
 
 func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
@@ -1706,21 +1788,88 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 	if mediaSource == "" {
 		mediaSource = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("media_source")))
 	}
-	mediaID := strings.TrimSpace(req.MediaID)
+	mediaID := strings.TrimSpace(string(req.MediaID))
 	if mediaID == "" {
 		mediaID = strings.TrimSpace(r.URL.Query().Get("media_id"))
 	}
-	tmdbID := req.TMDBID
+	tmdbID := 0
+	if req.TMDBID.Set {
+		tmdbID = req.TMDBID.Value
+	}
 	if tmdbID <= 0 {
 		tmdbID = parseIntQuery(r, "tmdbid", 0)
 	}
+	doubanID := strings.TrimSpace(string(req.DoubanID))
+	if doubanID == "" {
+		doubanID = strings.TrimSpace(r.URL.Query().Get("doubanid"))
+	}
+	bangumiID := 0
+	if req.BangumiID.Set {
+		bangumiID = req.BangumiID.Value
+	}
+	if bangumiID <= 0 {
+		bangumiID = parseIntQuery(r, "bangumiid", 0)
+	}
 	typeHint := domain.NormalizeMediaType(req.TypeName)
 	if typeHint == domain.MediaTypeUnknown {
+		typeHint = domain.NormalizeMediaType(req.MediaType)
+	}
+	if typeHint == domain.MediaTypeUnknown {
 		typeHint = domain.NormalizeMediaType(r.URL.Query().Get("type_name"))
+	}
+	if typeHint == domain.MediaTypeUnknown {
+		typeHint = domain.NormalizeMediaType(r.URL.Query().Get("media_type"))
 	}
 	epGroup := strings.TrimSpace(req.EpisodeGroup)
 	if epGroup == "" {
 		epGroup = strings.TrimSpace(r.URL.Query().Get("episode_group"))
+	}
+
+	explicitTitle := strings.TrimSpace(req.Title)
+	if explicitTitle == "" {
+		explicitTitle = strings.TrimSpace(r.URL.Query().Get("title"))
+	}
+	explicitYear := strings.TrimSpace(string(req.Year))
+	if explicitYear == "" {
+		explicitYear = strings.TrimSpace(r.URL.Query().Get("year"))
+	}
+
+	explicitSeason := 0
+	hasExplicitSeason := false
+	if req.Season.Set {
+		if req.Season.Value < 0 {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "季号不能为负数"})
+			return
+		}
+		explicitSeason = req.Season.Value
+		hasExplicitSeason = true
+	} else if rawSeason := strings.TrimSpace(r.URL.Query().Get("season")); rawSeason != "" {
+		sn, serr := strconv.Atoi(rawSeason)
+		if serr != nil || sn < 0 {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "季号参数无效"})
+			return
+		}
+		explicitSeason = sn
+		hasExplicitSeason = true
+	}
+
+	explicitEpisode := 0
+	hasExplicitEpisode := false
+	if req.Episode.Set {
+		if req.Episode.Value < 0 {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "集号不能为负数"})
+			return
+		}
+		explicitEpisode = req.Episode.Value
+		hasExplicitEpisode = true
+	} else if rawEpisode := strings.TrimSpace(r.URL.Query().Get("episode")); rawEpisode != "" {
+		ep, eerr := strconv.Atoi(rawEpisode)
+		if eerr != nil || ep < 0 {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "集号参数无效"})
+			return
+		}
+		explicitEpisode = ep
+		hasExplicitEpisode = true
 	}
 
 	dirChain := extractDirChain(cleanPath)
@@ -1733,40 +1882,141 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 		recogErrs []string
 	)
 
-	// 若调用方显式指定了 tmdbid / media_id，直接走精确刮削；否则走 MediaChain.Recognize
-	if (tmdbID > 0 || mediaID != "") && s.deps.Metadata != nil {
+	explicitExternalID := tmdbID > 0 || mediaID != "" || doubanID != "" || bangumiID > 0
+
+	// 若调用方显式指定了 tmdbid / media_id / doubanid / bangumiid，严格走精确刮削；
+	// 查询失败或未命中时必须 Fail-Closed 报错，严禁静默回退文件名 stub 覆盖磁盘已有 NFO。
+	if explicitExternalID {
 		if s.deps.Recognizer != nil {
 			if p, perr := s.deps.Recognizer.Parse(ctx, baseName, "", dirChain, isFile); perr == nil {
 				parsed = p
 			}
 		}
-		sq := metadata.ScrapeQuery{MediaType: typeHint}
-		if tmdbID > 0 {
+		if s.deps.Metadata == nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "刮削失败：元数据服务未配置，无法按指定媒体 ID 精确查询"})
+			return
+		}
+		sq := metadata.ScrapeQuery{
+			MediaType:    typeHint,
+			EpisodeGroup: epGroup,
+		}
+		if hasExplicitSeason {
+			sq.Season = explicitSeason
+		}
+		if hasExplicitEpisode {
+			sq.Episode = explicitEpisode
+		}
+		idLabel := ""
+		switch {
+		case tmdbID > 0:
 			sq.TMDBID = tmdbID
-		} else if mediaID != "" {
+			idLabel = fmt.Sprintf("tmdbid=%d", tmdbID)
+		case doubanID != "":
+			sq.DoubanID = doubanID
+			idLabel = fmt.Sprintf("doubanid=%s", doubanID)
+		case bangumiID > 0:
+			sq.BangumiID = bangumiID
+			idLabel = fmt.Sprintf("bangumiid=%d", bangumiID)
+		case mediaID != "":
 			switch mediaSource {
 			case "douban":
 				sq.DoubanID = mediaID
+				idLabel = fmt.Sprintf("douban:%s", mediaID)
 			case "bangumi":
-				sq.BangumiID, _ = strconv.Atoi(mediaID)
+				bid, berr := strconv.Atoi(mediaID)
+				if berr != nil || bid <= 0 {
+					writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: fmt.Sprintf("刮削失败：指定的 Bangumi ID %q 无效", mediaID)})
+					return
+				}
+				sq.BangumiID = bid
+				idLabel = fmt.Sprintf("bangumi:%d", bid)
 			case "anilist":
-				sq.AniListID, _ = strconv.Atoi(mediaID)
+				aid, aerr := strconv.Atoi(mediaID)
+				if aerr != nil || aid <= 0 {
+					writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: fmt.Sprintf("刮削失败：指定的 AniList ID %q 无效", mediaID)})
+					return
+				}
+				sq.AniListID = aid
+				idLabel = fmt.Sprintf("anilist:%d", aid)
 			default:
-				sq.TMDBID, _ = strconv.Atoi(mediaID)
+				tid, terr := strconv.Atoi(mediaID)
+				if terr != nil || tid <= 0 {
+					writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: fmt.Sprintf("刮削失败：指定的 TMDB ID %q 无效", mediaID)})
+					return
+				}
+				sq.TMDBID = tid
+				idLabel = fmt.Sprintf("tmdbid=%d", tid)
 			}
 		}
-		if res, serr := s.deps.Metadata.Scrape(ctx, sq); serr == nil && res != nil && res.Media != nil {
-			media = res.Media
-		} else if serr != nil {
-			recogErrs = append(recogErrs, serr.Error())
+		res, serr := s.deps.Metadata.Scrape(ctx, sq)
+		if serr != nil || res == nil || res.Media == nil {
+			msg := fmt.Sprintf("刮削失败：未能查询到指定媒体（%s），已中止以保护现有 NFO 不被覆盖", idLabel)
+			if serr != nil {
+				msg = msg + ": " + serr.Error()
+			}
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: msg})
+			return
 		}
+		mediaCopy := *res.Media
+		media = &mediaCopy
 	}
 
-	if media == nil {
-		if s.deps.MediaChain != nil {
+	if !explicitExternalID && media == nil {
+		if explicitTitle != "" || explicitYear != "" {
+			if s.deps.Recognizer != nil {
+				if p, perr := s.deps.Recognizer.Parse(ctx, baseName, "", dirChain, isFile); perr == nil {
+					parsed = p
+				}
+			} else if s.deps.MediaChain != nil {
+				if p, m, rerr := s.deps.MediaChain.Recognize(ctx, baseName, "", dirChain, isFile); rerr == nil {
+					parsed = p
+					if m != nil && s.deps.Metadata == nil {
+						mediaCopy := *m
+						media = &mediaCopy
+					}
+				} else if rerr != nil {
+					recogErrs = append(recogErrs, rerr.Error())
+				}
+			}
+			queryTitle := explicitTitle
+			if queryTitle == "" && parsed != nil {
+				queryTitle = strings.TrimSpace(parsed.Title)
+			}
+			queryYear := explicitYear
+			if queryYear == "" && parsed != nil {
+				queryYear = strings.TrimSpace(parsed.Year)
+			}
+			queryType := typeHint
+			if queryType == domain.MediaTypeUnknown && parsed != nil {
+				queryType = parsed.Type
+			}
+			if s.deps.Metadata != nil && queryTitle != "" {
+				sq := metadata.ScrapeQuery{
+					Title:        queryTitle,
+					Year:         queryYear,
+					MediaType:    queryType,
+					EpisodeGroup: epGroup,
+				}
+				if hasExplicitSeason {
+					sq.Season = explicitSeason
+				}
+				if hasExplicitEpisode {
+					sq.Episode = explicitEpisode
+				}
+				if res, serr := s.deps.Metadata.Scrape(ctx, sq); serr == nil && res != nil && res.Media != nil {
+					mediaCopy := *res.Media
+					media = &mediaCopy
+				} else if serr != nil {
+					recogErrs = append(recogErrs, serr.Error())
+				}
+			}
+		} else if s.deps.MediaChain != nil {
 			p, m, rerr := s.deps.MediaChain.Recognize(ctx, baseName, "", dirChain, isFile)
 			parsed = p
-			media = m
+			if m != nil {
+				mediaCopy := *m
+				media = &mediaCopy
+			}
 			if rerr != nil {
 				recogErrs = append(recogErrs, rerr.Error())
 			}
@@ -1777,15 +2027,23 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 			}
 			if parsed != nil && s.deps.Metadata != nil && strings.TrimSpace(parsed.Title) != "" {
 				sq := metadata.ScrapeQuery{
-					Title:     parsed.Title,
-					Year:      parsed.Year,
-					MediaType: parsed.Type,
+					Title:        parsed.Title,
+					Year:         parsed.Year,
+					MediaType:    parsed.Type,
+					EpisodeGroup: epGroup,
+				}
+				if hasExplicitSeason {
+					sq.Season = explicitSeason
+				}
+				if hasExplicitEpisode {
+					sq.Episode = explicitEpisode
 				}
 				if parsed.ExplicitTMDBID != nil && *parsed.ExplicitTMDBID > 0 {
 					sq.TMDBID = *parsed.ExplicitTMDBID
 				}
 				if res, serr := s.deps.Metadata.Scrape(ctx, sq); serr == nil && res != nil && res.Media != nil {
-					media = res.Media
+					mediaCopy := *res.Media
+					media = &mediaCopy
 				} else if serr != nil {
 					recogErrs = append(recogErrs, serr.Error())
 				}
@@ -1793,22 +2051,36 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 若未命中远端元数据但本地解析出有效标题，使用解析结果构造基础 MediaInfo 完成本地 NFO 写入
-	if media == nil && parsed != nil && strings.TrimSpace(parsed.Title) != "" {
-		mt := typeHint
-		if mt == domain.MediaTypeUnknown {
-			mt = parsed.Type
+	// 若未指定外部 ID 且未命中远端元数据，使用显式覆盖片名或本地解析标题构造基础 MediaInfo 完成本地 NFO 写入
+	if !explicitExternalID && media == nil {
+		fallbackTitle := explicitTitle
+		if fallbackTitle == "" && parsed != nil {
+			fallbackTitle = strings.TrimSpace(parsed.Title)
 		}
-		if mt == domain.MediaTypeUnknown {
-			mt = domain.MediaTypeMovie
+		fallbackYear := explicitYear
+		if fallbackYear == "" && parsed != nil {
+			fallbackYear = strings.TrimSpace(parsed.Year)
 		}
-		media = &domain.MediaInfo{
-			Title: strings.TrimSpace(parsed.Title),
-			Year:  strings.TrimSpace(parsed.Year),
-			Type:  mt,
-		}
-		if parsed.ExplicitTMDBID != nil {
-			media.TMDBID = *parsed.ExplicitTMDBID
+		if fallbackTitle != "" {
+			mt := typeHint
+			if mt == domain.MediaTypeUnknown && parsed != nil {
+				mt = parsed.Type
+			}
+			if mt == domain.MediaTypeUnknown {
+				if hasExplicitSeason || hasExplicitEpisode {
+					mt = domain.MediaTypeTV
+				} else {
+					mt = domain.MediaTypeMovie
+				}
+			}
+			media = &domain.MediaInfo{
+				Title: fallbackTitle,
+				Year:  fallbackYear,
+				Type:  mt,
+			}
+			if parsed != nil && parsed.ExplicitTMDBID != nil {
+				media.TMDBID = *parsed.ExplicitTMDBID
+			}
 		}
 	}
 	if media == nil {
@@ -1818,6 +2090,12 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: msg})
 		return
+	}
+	if explicitTitle != "" {
+		media.Title = explicitTitle
+	}
+	if explicitYear != "" {
+		media.Year = explicitYear
 	}
 	if typeHint != domain.MediaTypeUnknown {
 		media.Type = typeHint
@@ -1884,6 +2162,14 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 			season = *targetParsed.BeginSeason
 			hasSeason = true
 		}
+		episodes := extractScrapeEpisodesFromParsed(targetParsed)
+		if hasExplicitSeason {
+			season = explicitSeason
+			hasSeason = true
+		}
+		if hasExplicitEpisode {
+			episodes = []int{explicitEpisode}
+		}
 		targetSW := switches
 		if seenShowRoot && media.Type == domain.MediaTypeTV {
 			// 多集目录批刮时，避免后续单集重复覆写同一套剧集根目录资产
@@ -1909,7 +2195,7 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 			Parsed:       targetParsed,
 			Season:       season,
 			HasSeason:    hasSeason,
-			Episodes:     extractScrapeEpisodesFromParsed(targetParsed),
+			Episodes:     episodes,
 			EpisodeGroup: epGroup,
 			Switches:     targetSW,
 			Logger:       logger,

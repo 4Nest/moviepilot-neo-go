@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentPropsWithRef, type CSSProperties } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentPropsWithRef, type CSSProperties } from "react";
 
 /*
  * Pagination – a single self-contained file, clean style.
@@ -59,6 +59,14 @@ export function Pagination({
 
   // Too narrow for the numbers: only the range and the arrows (checked before paint, again when it gets wider)
   const nav = useRef<HTMLElement | null>(null);
+  const setNavRef = useCallback(
+    (el: HTMLElement | null) => {
+      nav.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
   const [tight, setTight] = useState(false);
   const tightAt = useRef(0);
   // More pages (wider numbers) or other slots: measure again
@@ -110,11 +118,7 @@ export function Pagination({
   return (
     <nav
       {...rest}
-      ref={(el) => {
-        nav.current = el;
-        if (typeof ref === "function") ref(el);
-        else if (ref) ref.current = el;
-      }}
+      ref={setNavRef}
       aria-label={ariaLabel}
       className={["ui-pgnc", className].filter(Boolean).join(" ")}
       data-disabled={disabled || undefined}

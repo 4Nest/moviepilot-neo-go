@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode, type Ref } from "react";
+import { useCallback, useId, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode, type Ref } from "react";
 
 /*
  * Tag Input – a single self-contained file, clean style.
@@ -78,6 +78,14 @@ export function TagInput({
   const [flash, setFlash] = useState<{ tag: string; n: number } | null>(null);
   const [said, setSaid] = useState("");
   const input = useRef<HTMLInputElement | null>(null);
+  const setInputRef = useCallback(
+    (el: HTMLInputElement | null) => {
+      input.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
   const box = useRef<HTMLDivElement | null>(null);
 
   const full = max != null && tags.length >= max;
@@ -247,11 +255,7 @@ export function TagInput({
           </span>
         ))}
         <input
-          ref={(el) => {
-            input.current = el;
-            if (typeof ref === "function") ref(el);
-            else if (ref) ref.current = el;
-          }}
+          ref={setInputRef}
           id={inputId}
           className="ui-tagc__input"
           value={draft}

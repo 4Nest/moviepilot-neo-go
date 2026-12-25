@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 
 /*
  * Time Picker – a single self-contained file, clean style.
@@ -192,6 +192,14 @@ export function TimePicker({
   const center = useRef(false);
 
   const input = useRef<HTMLInputElement | null>(null);
+  const setInputRef = useCallback(
+    (el: HTMLInputElement | null) => {
+      input.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
   const box = useRef<HTMLDivElement | null>(null);
   const list = useRef<HTMLDivElement | null>(null);
 
@@ -385,11 +393,7 @@ export function TimePicker({
           <ClockIcon />
         </span>
         <input
-          ref={(el) => {
-            input.current = el;
-            if (typeof ref === "function") ref(el);
-            else if (ref) ref.current = el;
-          }}
+          ref={setInputRef}
           id={inputId}
           className="ui-tpkc__input"
           type="text"

@@ -312,6 +312,14 @@ SearchInput.displayName = 'SearchInput'
 export const Textarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTMLAttributes<HTMLTextAreaElement>>(
   ({ className, rows, 'aria-invalid': ariaInvalid, ...props }, ref) => {
     const innerRef = React.useRef<HTMLTextAreaElement | null>(null)
+    const setTextareaRef = React.useCallback(
+      (el: HTMLTextAreaElement | null) => {
+        innerRef.current = el
+        if (typeof ref === 'function') ref(el)
+        else if (ref) ref.current = el
+      },
+      [ref],
+    )
     React.useLayoutEffect(() => {
       const el = innerRef.current
       if (!el || ariaInvalid === undefined) return
@@ -319,11 +327,7 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTML
     }, [ariaInvalid])
     return (
       <AuiTextArea
-        ref={el => {
-          innerRef.current = el
-          if (typeof ref === 'function') ref(el)
-          else if (ref) ref.current = el
-        }}
+        ref={setTextareaRef}
         minRows={rows ?? 3}
         maxRows={Math.max(rows ?? 3, 12)}
         aria-invalid={ariaInvalid}

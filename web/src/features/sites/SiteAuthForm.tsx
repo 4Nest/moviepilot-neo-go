@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useId, useMemo, useState } from 'react'
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { QueryClientContext } from '@tanstack/react-query'
 import { CheckCircle2, Copy, Eye, EyeOff, RefreshCw } from 'lucide-react'
 import {
@@ -80,6 +80,10 @@ export function SiteAuthForm({
 }: SiteAuthFormProps) {
   const qc = useContext(QueryClientContext)
   const formId = useId()
+  const onStatusChangeRef = useRef(onStatusChange)
+  onStatusChangeRef.current = onStatusChange
+  const onDraftChangeRef = useRef(onDraftChange)
+  onDraftChangeRef.current = onDraftChange
 
   const [fetchedStatus, setFetchedStatus] = useState<NormalizedSiteAuthStatus | null>(null)
   const [loadingStatus, setLoadingStatus] = useState(
@@ -104,7 +108,7 @@ export function SiteAuthForm({
       // 若接口返回有效站点列表或认证字段则更新状态，防止空桩覆盖父级传入的有效快照
       if (normalized.available_sites.length > 0 || normalized.authenticated || !initialStatus) {
         setFetchedStatus(normalized)
-        onStatusChange?.(normalized)
+        onStatusChangeRef.current?.(normalized)
       }
       return normalized
     } catch {
@@ -112,7 +116,7 @@ export function SiteAuthForm({
     } finally {
       setLoadingStatus(false)
     }
-  }, [initialStatus, onStatusChange])
+  }, [initialStatus])
 
   useEffect(() => {
     if (!fetchOnMount) {
@@ -130,7 +134,7 @@ export function SiteAuthForm({
         const normalized = normalizeSiteAuthStatus(res)
         if (normalized.available_sites.length > 0 || normalized.authenticated || !initialStatus) {
           setFetchedStatus(normalized)
-          onStatusChange?.(normalized)
+          onStatusChangeRef.current?.(normalized)
         }
       })
       .catch(() => {
@@ -142,7 +146,7 @@ export function SiteAuthForm({
     return () => {
       cancelled = true
     }
-  }, [fetchOnMount, initialStatus, onStatusChange])
+  }, [fetchOnMount, initialStatus])
 
   useEffect(() => {
     if (!authData) return
@@ -163,8 +167,8 @@ export function SiteAuthForm({
   )
 
   useEffect(() => {
-    onDraftChange?.({ siteKey: authSiteKey, hasInput: hasAuthParamInput })
-  }, [authSiteKey, hasAuthParamInput, onDraftChange])
+    onDraftChangeRef.current?.({ siteKey: authSiteKey, hasInput: hasAuthParamInput })
+  }, [authSiteKey, hasAuthParamInput])
 
   const handleSubmit = async () => {
     if (!authSiteKey) {
@@ -217,7 +221,7 @@ export function SiteAuthForm({
           last_verified_at: new Date().toISOString(),
           available_sites: base?.available_sites || [],
         }
-        onStatusChange?.(next)
+        onStatusChangeRef.current?.(next)
         return next
       })
       toast.success(msg)
