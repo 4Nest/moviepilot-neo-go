@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
@@ -350,5 +351,207 @@ func TestIssue358_ManualDownloadPreRecognizeAndConsistentPath(t *testing.T) {
 		if gotSP != wantSP {
 			t.Fatalf("push log save_path for %q = %q, want %q", title, gotSP, wantSP)
 		}
+	}
+}
+
+func TestIssue358_ManualDownloadTMDBCategoryPrecedesTorrentCategory(t *testing.T) {
+	ctx := context.Background()
+	srv, database, jwtTok, _ := setupIssue316Server(t)
+
+	logMgr, err := logging.NewManager(logging.Config{
+		LogDir: filepath.Join(t.TempDir(), "logs"),
+	})
+	if err != nil {
+		t.Fatalf("init log manager: %v", err)
+	}
+	t.Cleanup(func() { _ = logMgr.Close(ctx) })
+
+	catMatcher, err := metainfo.NewCategoryMatcherFromYAML(`
+movie: {}
+tv:
+  动漫:
+    genre_ids: '16'
+`)
+	if err != nil {
+		t.Fatalf("init category matcher: %v", err)
+	}
+	metaProvider := &issue322StubMetadataProvider{
+		details: map[string]*domain.MediaInfo{
+			"20001": {
+				Title:    "示例动漫",
+				Type:     domain.MediaTypeTV,
+				TMDBID:   20001,
+				GenreIDs: []int{16},
+			},
+		},
+	}
+	mediaChain := chain.NewMediaChain(nil, metaProvider)
+	mediaChain.SetCategorizer(catMatcher.MatchMediaInfo)
+
+	dlMgr := downloader.NewMultiManager(nil)
+	drv := &issue358CaptureDriver{}
+	dlMgr.RegisterDriver(downloader.InstanceConfig{
+		Name:    "qB-Issue358",
+		Type:    downloader.TypeQBittorrent,
+		Default: true,
+		Enabled: true,
+	}, drv)
+
+	srv.deps.Downloader = dlMgr
+	srv.deps.Recognizer = metainfo.NewEngine(metainfo.ParseOptions{})
+	srv.deps.MediaChain = mediaChain
+	srv.deps.CategoryMatcher = catMatcher
+	srv.deps.Logs = logMgr
+
+	dirs := []any{
+		map[string]any{
+			"name":           "动漫",
+			"storage":        "local",
+			"media_type":     "电视剧",
+			"media_category": "动漫",
+			"download_path":  "/media/download/anime",
+			"monitor_type":   "downloader",
+			"priority":       0,
+		},
+		map[string]any{
+			"name":           "电影",
+			"storage":        "local",
+			"media_type":     "电影",
+			"media_category": "",
+			"download_path":  "/movies/download/movie",
+			"monitor_type":   "downloader",
+			"priority":       1,
+		},
+		map[string]any{
+			"name":           "电视剧",
+			"storage":        "local",
+			"media_type":     "电视剧",
+			"media_category": "",
+			"download_path":  "/media/download/tv",
+			"monitor_type":   "downloader",
+			"priority":       2,
+		},
+	}
+	if err := database.SetConfig(ctx, "Directories", dirs); err != nil {
+		t.Fatalf("set Directories: %v", err)
+	}
+
+	h := srv.Handler()
+	postDownload := func(payload map[string]any) {
+		t.Helper()
+		var body bytes.Buffer
+		if err := json.NewEncoder(&body).Encode(payload); err != nil {
+			t.Fatalf("encode payload: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/download", &body)
+		req.Header.Set("Authorization", "Bearer "+jwtTok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/download status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp APIResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if !resp.Success {
+			t.Fatalf("expected success=true, got body=%s", rec.Body.String())
+		}
+	}
+
+	// 场景 A：tmdbID > 0、MediaIn.Type="电视剧"、MediaIn.Category=""、TorrentIn.Category="HDTV"
+	// 必须先走 MediaChain/CategoryMatcher 得到 "动漫"，命中 /media/download/anime，不可被 "HDTV" 截胡
+	animeTitle := "Example Anime S01E05 1080p WEB-DL H.264-GROUP"
+	postDownload(map[string]any{
+		"magnet": "magnet:?xt=urn:btih:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+		"torrent_in": map[string]any{
+			"title":     animeTitle,
+			"category":  "HDTV",
+			"site_name": "DemoSite",
+		},
+		"media_in": map[string]any{
+			"title":    "示例动漫",
+			"type":     "电视剧",
+			"tmdbid":   20001,
+			"category": "",
+		},
+	})
+
+	// 场景 B：显式传入 save_path 时不走 Directories 解析，但 TorrentIn.Category="动漫" 仍可在落库时兜底推导媒体类型
+	explicitTitle := "Explicit Anime OVA 2025 1080p WEB-DL-GROUP"
+	postDownload(map[string]any{
+		"magnet":    "magnet:?xt=urn:btih:ffffffffffffffffffffffffffffffffffffffff",
+		"save_path": "/custom/explicit/anime",
+		"torrent_in": map[string]any{
+			"title":     explicitTitle,
+			"category":  "动漫",
+			"site_name": "DemoSite",
+		},
+		"media_in": map[string]any{
+			"type":     "",
+			"tmdbid":   0,
+			"category": "",
+		},
+	})
+
+	drv.mu.Lock()
+	gotOpts := append([]downloader.AddOptions(nil), drv.captured...)
+	drv.mu.Unlock()
+	if len(gotOpts) != 2 {
+		t.Fatalf("expected 2 AddTorrent calls, got %d", len(gotOpts))
+	}
+	if gotOpts[0].SavePath != "/media/download/anime" {
+		t.Fatalf("TMDB CategoryMatcher 应优先于 TorrentIn.Category=HDTV，期望 /media/download/anime，实际=%q", gotOpts[0].SavePath)
+	}
+	if gotOpts[1].SavePath != "/custom/explicit/anime" {
+		t.Fatalf("显式 save_path 不应被覆盖，期望 /custom/explicit/anime，实际=%q", gotOpts[1].SavePath)
+	}
+
+	hist, err := database.ListDownloadHistory(ctx, 1, 10)
+	if err != nil {
+		t.Fatalf("list download history: %v", err)
+	}
+	byTitle := make(map[string]struct {
+		Path     string
+		Type     string
+		Seasons  string
+		Episodes string
+	}, len(hist))
+	for _, row := range hist {
+		byTitle[row.TorrentName] = struct {
+			Path     string
+			Type     string
+			Seasons  string
+			Episodes string
+		}{
+			Path:     row.Path,
+			Type:     row.Type,
+			Seasons:  row.Seasons,
+			Episodes: row.Episodes,
+		}
+	}
+	if r, ok := byTitle[animeTitle]; !ok || r.Path != "/media/download/anime" || r.Type != string(domain.MediaTypeTV) || r.Seasons != "S01" || r.Episodes != "E05" {
+		t.Fatalf("anime downloadhistory mismatch: ok=%v got=%+v", ok, r)
+	}
+	if r, ok := byTitle[explicitTitle]; !ok || r.Path != "/custom/explicit/anime" || r.Type != string(domain.MediaTypeTV) {
+		t.Fatalf("explicit downloadhistory mismatch: ok=%v got=%+v", ok, r)
+	}
+
+	dlLogs, err := logMgr.Query(domain.LogQueryParams{Scope: domain.ScopeDownload, Limit: 50})
+	if err != nil {
+		t.Fatalf("query download logs: %v", err)
+	}
+	foundAnimeLog := false
+	for _, item := range dlLogs.Items {
+		if strings.Contains(item.Message, "已推送下载任务至") && fmt.Sprint(item.Fields["title"]) == animeTitle {
+			if got := fmt.Sprint(item.Fields["save_path"]); got != "/media/download/anime" {
+				t.Fatalf("push log save_path = %q, want /media/download/anime", got)
+			}
+			foundAnimeLog = true
+		}
+	}
+	if !foundAnimeLog {
+		t.Fatalf("missing push log for title=%q", animeTitle)
 	}
 }

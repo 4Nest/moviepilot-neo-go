@@ -1804,12 +1804,14 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	torrentName := strings.TrimSpace(string(req.TName))
 	torrentDesc := ""
 	torrentSite := ""
+	torrentCat := ""
 	if req.TorrentIn != nil {
 		if torrentName == "" {
 			torrentName = strings.TrimSpace(string(req.TorrentIn.Title))
 		}
 		torrentDesc = strings.TrimSpace(string(req.TorrentIn.Description))
 		torrentSite = strings.TrimSpace(string(req.TorrentIn.SiteName))
+		torrentCat = strings.TrimSpace(string(req.TorrentIn.Category))
 	}
 	if torrentSite == "" && siteRow != nil {
 		torrentSite = siteRow.Name
@@ -1870,10 +1872,6 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			backdropURL = posterURL
 		}
 	}
-	if mCat == "" && req.TorrentIn != nil && strings.TrimSpace(string(req.TorrentIn.Category)) != "" {
-		mCat = strings.TrimSpace(string(req.TorrentIn.Category))
-	}
-
 	var parsedTorrent *domain.ParsedMedia
 	parsedTorrentAttempted := false
 	if (mType == "" || seasons == "" || episodes == "") && s.deps.Recognizer != nil && torrentName != "" {
@@ -1938,6 +1936,12 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+		}
+		if mCat == "" && torrentCat != "" {
+			mCat = torrentCat
+		}
+		if mType == "" && mCat != "" {
+			mType = inferKnownMediaTypeFromHint(mCat)
 		}
 		savePath = stripLocalStoragePrefix(resolveDownloadPathFromDirectories(r.Context(), s.deps.DB, mType, mCat))
 	}
@@ -2274,6 +2278,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+		}
+		if mType == "" && torrentCat != "" {
+			mType = inferKnownMediaTypeFromHint(torrentCat)
 		}
 		mediaType := string(domain.MediaTypeUnknown)
 		if mType != "" {
