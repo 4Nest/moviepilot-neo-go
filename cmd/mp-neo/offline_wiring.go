@@ -339,17 +339,21 @@ func resolveCloud115OfflineDirectoryPolicy(
 	defaultTransferType := resolveEnvDefaultTransferType(ctx, database)
 
 	var (
-		bestPrefixEntry map[string]any
-		bestPrefixLen   = -1
-		bestPrefixSpec  = -1
-		bestPrefixPrio  = 0
+		bestPrefixEntry     map[string]any
+		bestPrefixLen       = -1
+		bestPrefixSpec      = -1
+		bestPrefixUnmatched = 0
+		bestPrefixPrio      = 0
 
-		mediaFallbackEntry map[string]any
-		mediaFallbackSpec  = -1
-		mediaFallbackPrio  = 0
+		mediaFallbackEntry     map[string]any
+		mediaFallbackSpec      = -1
+		mediaFallbackUnmatched = 0
+		mediaFallbackPrio      = 0
 
-		genericFallbackEntry map[string]any
-		genericFallbackPrio  = 0
+		genericFallbackEntry     map[string]any
+		genericFallbackSpec      = -1
+		genericFallbackUnmatched = 0
+		genericFallbackPrio      = 0
 	)
 
 	for _, item := range arr {
@@ -360,16 +364,17 @@ func resolveCloud115OfflineDirectoryPolicy(
 		if _, valid := isCloud115DestRuleEntry(m, stagingPrefixes); !valid {
 			continue
 		}
-		mediaOK, spec := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
+		mediaOK, spec, unmatched := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
 		if !mediaOK {
 			continue
 		}
 		prio := toIntDirectoryPriority(m["priority"])
 
 		if spec > 0 {
-			if mediaFallbackEntry == nil || spec > mediaFallbackSpec || (spec == mediaFallbackSpec && prio < mediaFallbackPrio) {
+			if domain.IsBetterDirectoryRuleCandidate(mediaFallbackEntry != nil, spec, unmatched, prio, mediaFallbackSpec, mediaFallbackUnmatched, mediaFallbackPrio) {
 				mediaFallbackEntry = m
 				mediaFallbackSpec = spec
+				mediaFallbackUnmatched = unmatched
 				mediaFallbackPrio = prio
 			}
 		}
@@ -377,8 +382,10 @@ func resolveCloud115OfflineDirectoryPolicy(
 		srcStorage := normalizeCloudStorageSlug(firstMapString(m, "storage", "download_storage"))
 		dlRaw := strings.TrimSpace(firstMapString(m, "download_path", "dir_src_path"))
 		if dlRaw == "" {
-			if genericFallbackEntry == nil || prio < genericFallbackPrio {
+			if domain.IsBetterDirectoryRuleCandidate(genericFallbackEntry != nil, spec, unmatched, prio, genericFallbackSpec, genericFallbackUnmatched, genericFallbackPrio) {
 				genericFallbackEntry = m
+				genericFallbackSpec = spec
+				genericFallbackUnmatched = unmatched
 				genericFallbackPrio = prio
 			}
 			continue
@@ -387,17 +394,19 @@ func resolveCloud115OfflineDirectoryPolicy(
 			cleanDL := normalizeWiringCloudPath(dlRaw)
 			if cleanDL != "" && (cleanSrc == cleanDL || (cleanDL == "/" && strings.HasPrefix(cleanSrc, "/")) || strings.HasPrefix(cleanSrc, cleanDL+"/")) {
 				if len(cleanDL) > bestPrefixLen ||
-					(len(cleanDL) == bestPrefixLen && spec > bestPrefixSpec) ||
-					(len(cleanDL) == bestPrefixLen && spec == bestPrefixSpec && prio < bestPrefixPrio) {
+					(len(cleanDL) == bestPrefixLen && domain.IsBetterDirectoryRuleCandidate(bestPrefixEntry != nil, spec, unmatched, prio, bestPrefixSpec, bestPrefixUnmatched, bestPrefixPrio)) {
 					bestPrefixEntry = m
 					bestPrefixLen = len(cleanDL)
 					bestPrefixSpec = spec
+					bestPrefixUnmatched = unmatched
 					bestPrefixPrio = prio
 				}
 			}
-		} else if genericFallbackEntry == nil || prio < genericFallbackPrio {
+		} else if domain.IsBetterDirectoryRuleCandidate(genericFallbackEntry != nil, spec, unmatched, prio, genericFallbackSpec, genericFallbackUnmatched, genericFallbackPrio) {
 			// 无 storage=u115 源路径前缀匹配的 u115 媒体库规则可作为最终 u115-only 兜底
 			genericFallbackEntry = m
+			genericFallbackSpec = spec
+			genericFallbackUnmatched = unmatched
 			genericFallbackPrio = prio
 		}
 	}

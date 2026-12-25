@@ -261,10 +261,11 @@ func resolveU115MonitorDirectoryPolicy(
 	defaultTransferType := resolveEnvDefaultTransferType(ctx, database)
 
 	var (
-		bestEntry map[string]any
-		bestLen   = -1
-		bestSpec  = -1
-		bestPrio  = 0
+		bestEntry     map[string]any
+		bestLen       = -1
+		bestSpec      = -1
+		bestUnmatched = 0
+		bestPrio      = 0
 	)
 	for _, item := range arr {
 		m, isMap := item.(map[string]any)
@@ -311,17 +312,17 @@ func resolveU115MonitorDirectoryPolicy(
 		if !isSameOrSubCloudPath(normSrc, normDL) {
 			continue
 		}
-		mediaOK, spec := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
+		mediaOK, spec, unmatched := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
 		if !mediaOK {
 			continue
 		}
 		prio := toIntDirectoryPriority(m["priority"])
 		if len(normDL) > bestLen ||
-			(len(normDL) == bestLen && spec > bestSpec) ||
-			(len(normDL) == bestLen && spec == bestSpec && prio < bestPrio) {
+			(len(normDL) == bestLen && domain.IsBetterDirectoryRuleCandidate(bestEntry != nil, spec, unmatched, prio, bestSpec, bestUnmatched, bestPrio)) {
 			bestEntry = m
 			bestLen = len(normDL)
 			bestSpec = spec
+			bestUnmatched = unmatched
 			bestPrio = prio
 		}
 	}
