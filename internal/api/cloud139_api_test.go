@@ -119,12 +119,12 @@ func TestCloud139StorageEndpointsAndStrmRedirectFlow(t *testing.T) {
 		t.Fatalf("WriteAtomic failed: %v", err)
 	}
 	strmURL := strings.TrimSpace(res.Content)
-	if !strings.Contains(strmURL, "/redirect/s/u139/f/f139-1/") || !strings.HasSuffix(strmURL, "/Dune (2024).mkv") {
+	if !strings.Contains(strmURL, "/redirect/s/u139/f/f139-1/") || !strings.HasSuffix(strmURL, "/Dune%20%282024%29.mkv") {
 		t.Fatalf("unexpected u139 strm url: %q", strmURL)
 	}
 
 	rh := strm.NewRedirectHandler(c139, memStore, nil, secret)
-	reqURL := strings.ReplaceAll(strings.TrimPrefix(strmURL, "http://127.0.0.1:4500"), " ", "%20")
+	reqURL := strings.TrimPrefix(strmURL, "http://127.0.0.1:4500")
 	req := httptest.NewRequest(http.MethodGet, reqURL, nil)
 	rec := httptest.NewRecorder()
 	rh.ServeHTTP(rec, req)

@@ -673,41 +673,24 @@ func (w *Writer) PreviewRedirectURL(overrideBaseURL, overrideTemplate string, in
 	return tmp.BuildRedirectURL(in)
 }
 
-// escapeCleanStrmFilename 构造类 Muvyo 的原味可读 STRM 尾部文件名：
-// 完整保留汉字、空格、[]、{}、() 等可读字符（Emby 媒体信息面板直接呈现清爽文件名，告别 %20/%5B%5D 乱码），
-// 仅转义会截断或破坏 HTTP 路径解析的极少数字符（%、?、#、/、\ 及控制字符）。
-func escapeCleanStrmFilename(name string) string {
+// escapeStrmPathSegment 按 RFC 3986 §2.3 unreserved 规则对 STRM URL 路径段做全量百分号编码：
+// 仅保留 ASCII 字母数字及 - _ . ~，其余字节（空格、[]{}()、<>"\^|`、#?%&+:、控制字符及中文等非 ASCII UTF-8）
+// 统一编码为大写 %XX，确保 curl、Yamby、Dart Uri、Java URI、OkHttp、Apple NSURL、Emby、Infuse、FFmpeg 等
+// 严格解析 URL 的客户端均能稳定解析而不报错（Issue #346）。
+func escapeStrmPathSegment(name string) string {
 	var b strings.Builder
-	b.Grow(len(name) + 8)
+	b.Grow(len(name) * 2)
+	const upperHex = "0123456789ABCDEF"
 	for i := 0; i < len(name); i++ {
 		c := name[i]
-		if c < 0x20 || c == 0x7f || c == '%' || c == '?' || c == '#' || c == '/' || c == '\\' {
-			fmt.Fprintf(&b, "%%%02X", c)
-		} else {
-			b.WriteByte(c)
-		}
-	}
-	return b.String()
-}
-
-// escapeReadablePathSegment 对文件名做严格路径编码（编码空格与括号，保留中文 UTF-8），供自定义模板 {{encoded_filename}} 选用。
-func escapeReadablePathSegment(name string) string {
-	var b strings.Builder
-	b.Grow(len(name) + 16)
-	for i := 0; i < len(name); {
-		c := name[i]
-		if c >= 0x80 {
-			b.WriteByte(c)
-			i++
-			continue
-		}
 		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '-' || c == '_' || c == '.' || c == '~' || c == '(' || c == ')' {
+			c == '-' || c == '_' || c == '.' || c == '~' {
 			b.WriteByte(c)
 		} else {
-			fmt.Fprintf(&b, "%%%02X", c)
+			b.WriteByte('%')
+			b.WriteByte(upperHex[c>>4])
+			b.WriteByte(upperHex[c&0x0f])
 		}
-		i++
 	}
 	return b.String()
 }
@@ -719,15 +702,15 @@ func escapeReadablePathSegments(relPath string) string {
 		if seg == "" {
 			continue
 		}
-		parts[i] = escapeCleanStrmFilename(seg)
+		parts[i] = escapeStrmPathSegment(seg)
 	}
 	return strings.Join(parts, "/")
 }
 
-// escapeQueryPercent20 按 RFC 3986 编码查询参数值：将空格编码为 %20 而非 '+'（'+' 编码为 %2B、'&' 编码为 %26），
-// 防止 full_compat 等模板在 Query 中将空格转为 '+' 后与 PathUnescape 候选签名错位。
+// escapeQueryPercent20 按 RFC 3986 编码查询参数值：仅保留 unreserved 字符，空格编码为 %20 而非 '+'
+//（'+' 编码为 %2B、'&' 编码为 %26），防止 full_compat 等模板在 Query 中将空格转为 '+' 后与 PathUnescape 候选签名错位。
 func escapeQueryPercent20(s string) string {
-	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+	return escapeStrmPathSegment(s)
 }
 
 func appendQueryParam(rawURL, key, escapedVal string) string {
@@ -740,9 +723,10 @@ func appendQueryParam(rawURL, key, escapedVal string) string {
 	return rawURL + "?" + key + "=" + escapedVal
 }
 
-// BuildRedirectURL 生成清爽可读的 .strm HTTP 重定向 URL：
-// 默认将 pick_code/sig 置于前导路径段，原味可读文件名置于路径最末尾（零 %20 编码与 ?pick_code=... 尾巴）：
-//   http://<host>:<port>/redirect/p/<pick_code>[/<sig>]/<可读原味文件名>
+// BuildRedirectURL 生成符合 RFC 3986 的 .strm HTTP 重定向 URL：
+// 默认将 pick_code/sig 置于前导路径段，百分号编码后的文件名置于路径最末尾（零 query 尾巴，兼容严格 URL 解析器）：
+//
+//	http://<host>:<port>/redirect/p/<pick_code>[/<sig>]/<RFC3986编码文件名>
 func (w *Writer) BuildRedirectURL(in WriteInput) string {
 	w.mu.RLock()
 	base := strings.TrimRight(strings.TrimSpace(w.cfg.RedirectBaseURL), "/")
@@ -790,9 +774,9 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 			}
 			pathRepls := map[string]string{
 				"{{redirect_base}}":    base,
-				"{{filename}}":         escapeCleanStrmFilename(fileName),
-				"{{encoded_filename}}": escapeReadablePathSegment(fileName),
-				"{{raw_filename}}":     escapeCleanStrmFilename(fileName),
+				"{{filename}}":         escapeStrmPathSegment(fileName),
+				"{{encoded_filename}}": escapeStrmPathSegment(fileName),
+				"{{raw_filename}}":     escapeStrmPathSegment(fileName),
 				"{{storage}}":          url.PathEscape(slug),
 				"{{pick_code}}":        url.PathEscape(in.PickCode),
 				"{{pickcode}}":         url.PathEscape(in.PickCode),
@@ -806,7 +790,7 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 			queryRepls := map[string]string{
 				"{{redirect_base}}":    base,
 				"{{filename}}":         escapeQueryPercent20(fileName),
-				"{{encoded_filename}}": escapeReadablePathSegment(fileName),
+				"{{encoded_filename}}": escapeQueryPercent20(fileName),
 				"{{raw_filename}}":     escapeQueryPercent20(fileName),
 				"{{storage}}":          escapeQueryPercent20(slug),
 				"{{pick_code}}":        escapeQueryPercent20(in.PickCode),
@@ -840,10 +824,10 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 			// 当 pick_code 为空且存在 RemoteFileID，而模板未显式输出 {{file_id}}（或非 u115 未输出 {{storage}}）时自动补全必要标识。
 			if in.PickCode == "" && in.RemoteFileID != "" && (strings.Contains(tpl, "{{pick_code}}") || strings.Contains(tpl, "{{pickcode}}")) {
 				if !strings.Contains(tpl, "{{file_id}}") {
-					out = appendQueryParam(out, "file_id", url.QueryEscape(in.RemoteFileID))
+					out = appendQueryParam(out, "file_id", escapeQueryPercent20(in.RemoteFileID))
 				}
 				if slug != "u115" && !strings.Contains(tpl, "{{storage}}") {
-					out = appendQueryParam(out, "storage", url.QueryEscape(slug))
+					out = appendQueryParam(out, "storage", escapeQueryPercent20(slug))
 				}
 			}
 
@@ -904,10 +888,10 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 
 	cleanFile := ""
 	if fileName != "" && fileName != "." && fileName != "/" {
-		cleanFile = escapeCleanStrmFilename(fileName)
+		cleanFile = escapeStrmPathSegment(fileName)
 	}
 
-	// 1. 主流场景：自有 115 / 云盘文件（有 pick_code）-> 路径前缀承载元数据，干净原味文件名居路径最末尾，零 query 尾巴
+	// 1. 主流场景：自有 115 / 云盘文件（有 pick_code）-> 路径前缀承载元数据，RFC 3986 编码文件名居路径最末尾，零 query 尾巴
 	if in.PickCode != "" && in.ShareCode == "" {
 		var pb strings.Builder
 		pb.WriteString(base)
@@ -971,7 +955,7 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 		}
 		if in.ShareReceiveCode != "" {
 			pb.WriteString("?receive_code=")
-			pb.WriteString(url.QueryEscape(in.ShareReceiveCode))
+			pb.WriteString(escapeQueryPercent20(in.ShareReceiveCode))
 		}
 		return pb.String()
 	}
@@ -987,10 +971,11 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 	if sig != "" {
 		q.Set("sig", sig)
 	}
+	encodedQuery := strings.ReplaceAll(q.Encode(), "+", "%20")
 	if cleanFile != "" {
-		return base + "/" + cleanFile + "?" + q.Encode()
+		return base + "/" + cleanFile + "?" + encodedQuery
 	}
-	return base + "?" + q.Encode()
+	return base + "?" + encodedQuery
 }
 
 func extractOriginPrefix(rawURL string) string {

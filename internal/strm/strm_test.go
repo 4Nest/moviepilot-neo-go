@@ -315,7 +315,7 @@ func TestTwelvePartitionAuditShareMountPlayHealthAndRedirectPlusAmp(t *testing.T
 		t.Fatalf("未无损保留 + 与 & 路径字符: %s", capturedReq.CloudPath)
 	}
 
-	// 5. 自有 115 网盘文件（ShareCode 为空，RemoteFileID 非空）BuildRedirectURL 路径前置参数 + 尾部原味文件名与 RedirectHandler 签名对称性验证
+	// 5. 自有 115 网盘文件（ShareCode 为空，RemoteFileID 非空）BuildRedirectURL 路径前置参数 + 尾部 RFC 3986 编码文件名与 RedirectHandler 签名对称性验证
 	relOwn, _ := domain.NewMediaRelPath("电影/外语电影/Signal (2016)/Signal (2016) - [1080p].mkv")
 	ownURL := writer.BuildRedirectURL(WriteInput{
 		MediaRelPath:  relOwn,
@@ -325,23 +325,27 @@ func TestTwelvePartitionAuditShareMountPlayHealthAndRedirectPlusAmp(t *testing.T
 		CloudPath:     "/media/Test/strm_e2e/Signal (2016).mkv",
 		CloudUploaded: true,
 	})
-	if strings.Contains(ownURL, "?") || strings.Contains(ownURL, "%20") || strings.Contains(ownURL, "storage=u115") {
-		t.Fatalf("自有 115 默认 URL 应无 query 尾巴且无 %%20 乱码，实际=%s", ownURL)
+	if strings.Contains(ownURL, "?") || strings.Contains(ownURL, " ") || strings.Contains(ownURL, "storage=u115") {
+		t.Fatalf("自有 115 默认 URL 应无 query 尾巴且不含裸空格，实际=%s", ownURL)
 	}
-	if !strings.Contains(ownURL, "/redirect/p/evbc3q74lgoiqzsc9/") || !strings.HasSuffix(ownURL, "/Signal (2016) - [1080p].mkv") {
-		t.Fatalf("默认 URL 应将 pick_code/sig 置于前导路径段且以原味文件名收尾: %s", ownURL)
+	wantOwnSuffix := "/" + escapeStrmPathSegment("Signal (2016) - [1080p].mkv")
+	if !strings.Contains(ownURL, "/redirect/p/evbc3q74lgoiqzsc9/") || !strings.HasSuffix(ownURL, wantOwnSuffix) {
+		t.Fatalf("默认 URL 应将 pick_code/sig 置于前导路径段且以 RFC 3986 编码文件名收尾: got=%s wantSuffix=%s", ownURL, wantOwnSuffix)
 	}
 	uOwn, err := url.Parse(ownURL)
 	if err != nil {
 		t.Fatalf("解析自有网盘 URL 失败: %v", err)
 	}
+	if !strings.HasSuffix(uOwn.Path, "/Signal (2016) - [1080p].mkv") {
+		t.Fatalf("URL 解码后应还原完整文件名，实际 path=%s", uOwn.Path)
+	}
 	ownRec := httptest.NewRecorder()
-	redir.ServeHTTP(ownRec, httptest.NewRequest(http.MethodGet, uOwn.RequestURI(), nil))
+	redir.ServeHTTP(ownRec, httptest.NewRequest(http.MethodGet, ownURL, nil))
 	if ownRec.Code != http.StatusFound {
 		t.Fatalf("自有网盘 .strm URL 重定向签名校验必须返回 302，实际=%d body=%s url=%s", ownRec.Code, ownRec.Body.String(), ownURL)
 	}
 
-	// 6. 中文片名直读保留验证（路径最末尾为完整原味文件名，保留空格与 [] 括号，告别 %20/%5B%5D）
+	// 6. 中文片名 RFC 3986 编码验证（路径最末尾按 RFC 3986 百分号编码，解码还原完整中文/空格/[] 括号，严格 URL 解析器直接可用）
 	relCN, _ := domain.NewMediaRelPath("Anime/日番/桃源暗鬼 (2025)/Season 02/桃源暗鬼 - S02E11 - [1080p].mkv")
 	cnURL := writer.BuildRedirectURL(WriteInput{
 		MediaRelPath:  relCN,
@@ -349,15 +353,19 @@ func TestTwelvePartitionAuditShareMountPlayHealthAndRedirectPlusAmp(t *testing.T
 		PickCode:      "aymzw87jr9udehjpl",
 		CloudUploaded: true,
 	})
-	if !strings.Contains(cnURL, "/redirect/p/aymzw87jr9udehjpl/") || !strings.HasSuffix(cnURL, "/桃源暗鬼 - S02E11 - [1080p].mkv") {
-		t.Fatalf("中文片名应原味直读置于路径最末尾，实际=%s", cnURL)
+	wantCNSuffix := "/" + escapeStrmPathSegment("桃源暗鬼 - S02E11 - [1080p].mkv")
+	if !strings.Contains(cnURL, "/redirect/p/aymzw87jr9udehjpl/") || !strings.HasSuffix(cnURL, wantCNSuffix) {
+		t.Fatalf("中文片名应以 RFC 3986 编码置于路径最末尾，实际=%s wantSuffix=%s", cnURL, wantCNSuffix)
 	}
 	uCN, err := url.Parse(cnURL)
 	if err != nil {
 		t.Fatalf("中文精简 URL 解析失败: %v", err)
 	}
+	if !strings.HasSuffix(uCN.Path, "/桃源暗鬼 - S02E11 - [1080p].mkv") {
+		t.Fatalf("中文 URL 解码后应还原完整文件名，实际 path=%s", uCN.Path)
+	}
 	cnRec := httptest.NewRecorder()
-	redir.ServeHTTP(cnRec, httptest.NewRequest(http.MethodGet, uCN.RequestURI(), nil))
+	redir.ServeHTTP(cnRec, httptest.NewRequest(http.MethodGet, cnURL, nil))
 	if cnRec.Code != http.StatusFound {
 		t.Fatalf("中文精简 .strm URL 重定向校验必须返回 302，实际=%d body=%s", cnRec.Code, cnRec.Body.String())
 	}
@@ -430,7 +438,8 @@ func TestWriterCustomTemplateAndRewriteKeepMtime(t *testing.T) {
 		t.Fatal(err)
 	}
 	gotURL := strings.TrimSpace(string(gotRaw))
-	if !strings.HasPrefix(gotURL, "http://192.168.2.110:4500/redirect/p/pc999/") || !strings.HasSuffix(gotURL, "/Inception (2010) - [2160p].mkv") {
+	wantRewriteSuffix := "/" + escapeStrmPathSegment("Inception (2010) - [2160p].mkv")
+	if !strings.HasPrefix(gotURL, "http://192.168.2.110:4500/redirect/p/pc999/") || !strings.HasSuffix(gotURL, wantRewriteSuffix) {
 		t.Fatalf("重写后 STRM URL 格式不符合预期: %s", gotURL)
 	}
 

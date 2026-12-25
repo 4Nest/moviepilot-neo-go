@@ -48,7 +48,7 @@ func TestBug086_U139BuiltinPresetsVerifyAndRedirectEndToEnd(t *testing.T) {
 				RemoteFileID: "Y3B2f139fileid9988",
 				CloudPath:    "/media/电影/外语电影/沙丘2 (2024)/沙丘2 (2024).mkv",
 			})
-			req := httptest.NewRequest(http.MethodGet, strings.ReplaceAll(u, " ", "%20"), nil)
+			req := httptest.NewRequest(http.MethodGet, u, nil)
 			rr := httptest.NewRecorder()
 			handler.ServeHTTP(rr, req)
 			if rr.Code != http.StatusFound {
@@ -120,7 +120,7 @@ func TestBug180And181_CustomTemplatesContractAndControlCharRejection(t *testing.
 		if strings.ContainsAny(u, "\r\n") {
 			t.Fatalf("生成 URL 含非法换行: %q", u)
 		}
-		req := httptest.NewRequest(http.MethodGet, strings.ReplaceAll(u, " ", "%20"), nil)
+		req := httptest.NewRequest(http.MethodGet, u, nil)
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
 		if rr.Code != http.StatusFound {
