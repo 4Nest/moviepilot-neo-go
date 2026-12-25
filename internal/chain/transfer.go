@@ -88,6 +88,11 @@ func isCloudUploadOrRapidMode(mode TransferMode) bool {
 	}
 }
 
+// IsCloudTransferMode 判断整理模式是否属于云盘上传/秒传/云端改名移动管线。
+func IsCloudTransferMode(mode TransferMode) bool {
+	return isCloudUploadOrRapidMode(mode) || mode == TransferModeCloud115Move
+}
+
 func isCloudRapidMode(mode TransferMode) bool {
 	return mode == TransferModeLocalRapid115 || mode == TransferModeLocalRapid139
 }
@@ -1327,7 +1332,12 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 	}
 
 	srcIsLocal := strings.EqualFold(firstNonEmptyStr(task.SrcStorage, "local"), "local")
+	srcIsStrm := srcIsLocal && IsStrmExt(filepath.Ext(strings.TrimSpace(task.SrcPath)))
 	isBlurayDir := srcIsLocal && IsLocalBlurayDir(task.SrcPath)
+	// 底线护栏：本地 .strm 索引文件仅支持本地整理（copy/move/link/softlink），严禁触发上传云盘或二次生成 .strm
+	if srcIsStrm && (IsCloudTransferMode(task.Mode) || isCloudStorageName(task.DestStorage)) {
+		return c.failTask(ctx, task, outcome, fmt.Errorf("本地 .strm 索引文件仅支持本地整理，禁止上传云盘或二次生成 .strm: %s", task.SrcPath), startedAt)
+	}
 	// 底线护栏：本地普通文件夹（非 BDMV 蓝光原盘）严禁按单文件执行整理/上传，防止目录被当成 .mkv 重命名或移动失败
 	if srcIsLocal && !isBlurayDir && strings.TrimSpace(task.SrcPath) != "" {
 		if st, serr := os.Stat(task.SrcPath); serr == nil && st.IsDir() {
@@ -2107,7 +2117,9 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		}
 		outcome.DestPath = destPath
 		outcome.CompanionErrors = compFailures
-		if c.shouldProbeLocal(ctx) && c.deps.StrmStore != nil {
+		// .strm 本质是纯文本 URL 索引，严禁对其执行 mediainfo/ffprobe 二进制流探测（防报错、防 SSRF 与上游风控）
+		destIsStrm := IsStrmExt(filepath.Ext(strings.TrimSpace(destPath)))
+		if c.shouldProbeLocal(ctx) && c.deps.StrmStore != nil && !srcIsStrm && !destIsStrm {
 			probeTarget := destPath
 			if isBlurayDir {
 				probeTarget = FindBlurayMainStreamFile(destPath)
@@ -4093,6 +4105,7 @@ func (c *TransferChain) cleanupLatestModeOldVersions(
 		return
 	}
 
+	targetIsStrm := IsStrmExt(filepath.Ext(cleanTarget))
 	var snapshots []ReplacedTargetSnapshot
 	for _, ent := range entries {
 		if ent.IsDir() {
@@ -4103,7 +4116,7 @@ func (c *TransferChain) cleanupLatestModeOldVersions(
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(name))
-		if isCloudDest {
+		if isCloudDest || targetIsStrm {
 			if ext != ".strm" {
 				continue
 			}
@@ -5551,9 +5564,20 @@ func BuildBlurayTargetRelPath(
 	return domain.NewMediaRelPath(baseDir)
 }
 
-// IsSupportedLocalVideoExt 判断扩展名是否属于可整理的本地视频/光盘镜像文件。
+// IsSupportedLocalVideoExt 判断扩展名是否属于真实音视频流/光盘镜像文件（不含 .strm 纯文本索引）。
+// 云盘监控（115/139）、离线整理、云端目录展开与媒体头探测均依赖本语义过滤真实视频，严禁在此混入 .strm。
 func IsSupportedLocalVideoExt(ext string) bool {
 	return supportedLocalVideoExts[strings.ToLower(strings.TrimSpace(ext))]
+}
+
+// IsStrmExt 判断扩展名是否为 .strm 纯文本索引文件。
+func IsStrmExt(ext string) bool {
+	return strings.EqualFold(strings.TrimSpace(ext), ".strm")
+}
+
+// IsSupportedLocalOrganizeMediaExt 判断扩展名是否属于本地目录可整理媒体文件（真实音视频/光盘镜像 + 本地 .strm 索引）。
+func IsSupportedLocalOrganizeMediaExt(ext string) bool {
+	return IsSupportedLocalVideoExt(ext) || IsStrmExt(ext)
 }
 
 // IsSupportedLocalCompanionExt 判断扩展名是否属于本地视频伴生字幕/外挂音轨文件。
@@ -5561,14 +5585,14 @@ func IsSupportedLocalCompanionExt(ext string) bool {
 	return supportedCompanionExts[strings.ToLower(strings.TrimSpace(ext))]
 }
 
-// FindSiblingLocalCompanions 扫描与单个本地视频文件同目录、严格同 stem 的伴生字幕/音轨文件。
-// 内部委托统一原语 FindSiblingMediaSidecars（仅本地视频、不含刮削资产），保持向后兼容。
+// FindSiblingLocalCompanions 扫描与单个本地视频或 .strm 主文件同目录、严格同 stem 的伴生字幕/音轨文件。
+// 内部委托统一原语 FindSiblingMediaSidecars（不含刮削资产），保持向后兼容。
 func FindSiblingLocalCompanions(videoPath string) []string {
 	cleanVideo := filepath.Clean(strings.TrimSpace(videoPath))
 	if !filepath.IsAbs(cleanVideo) || cleanVideo == "/" || cleanVideo == "." {
 		return nil
 	}
-	if !IsSupportedLocalVideoExt(filepath.Ext(filepath.Base(cleanVideo))) {
+	if !IsSupportedLocalOrganizeMediaExt(filepath.Ext(filepath.Base(cleanVideo))) {
 		return nil
 	}
 	return FindSiblingMediaSidecars(cleanVideo, false)
@@ -5947,7 +5971,7 @@ func countVideosInSingleDir(dir string) int {
 	}
 	n := 0
 	for _, ent := range entries {
-		if !ent.IsDir() && !strings.HasPrefix(ent.Name(), ".") && supportedLocalVideoExts[strings.ToLower(filepath.Ext(ent.Name()))] {
+		if !ent.IsDir() && !strings.HasPrefix(ent.Name(), ".") && IsSupportedLocalOrganizeMediaExt(filepath.Ext(ent.Name())) {
 			n++
 		}
 	}

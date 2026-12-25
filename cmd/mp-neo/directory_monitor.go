@@ -642,7 +642,7 @@ func runDirectoryMonitorWithOptions(
 				return nil
 			}
 
-			if isIncompleteOrHiddenMonitorFile(name) || !isSupportedVideoFile(cleanPath) {
+			if isIncompleteOrHiddenMonitorFile(name) || !isSupportedLocalMonitorMediaFile(cleanPath) {
 				return nil
 			}
 			info, serr := os.Stat(cleanPath)
@@ -986,6 +986,16 @@ func runDirectoryMonitorWithOptions(
 			}
 
 			dirRule := resolveDirectoryRuleForStorageMediaSource(ctx, deps.DB, "local", cand.path, media.Type, mediaCat, localRoot)
+			// 严禁本地 .strm 索引文件触发上传云盘或二次生成 .strm
+			if chain.IsStrmExt(filepath.Ext(cand.path)) &&
+				(isCloudStorageLabel(dirRule.DestStorage) || chain.IsCloudTransferMode(dirRule.Mode)) {
+				excludedSkipped++
+				if deps.Logger != nil {
+					deps.Logger.WarnContext(ctx, "目录监控跳过本地 .strm 文件：目标为云盘存储，禁止二次上传或重复生成 .strm",
+						"file", baseName, "path", cand.path, "dest_storage", dirRule.DestStorage, "mode", string(dirRule.Mode))
+				}
+				return
+			}
 			relPath, rerr := buildStandardMediaRelPathWithFlags(ctx, deps.DB, deps.CategoryMatcher, parsed, media, cand.path, dirRule.HasFolderFlags, dirRule.UseTypeFolder, dirRule.UseCatFolder, deps.RenameHooks)
 			if rerr != nil {
 				failedFiles++
