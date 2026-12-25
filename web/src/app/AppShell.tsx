@@ -3762,7 +3762,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                 ),
           )}
         >
-          <AppErrorBoundary resetKey={`${location.pathname}${location.search}`}>
+          <AppErrorBoundary resetKey={`${location.pathname}${location.search}`} boundaryName="RouteErrorBoundary">
             <div key={location.pathname} className={loginEntrance ? 'mp-entrance-main' : 'mp-anim-page-in'}>
               <Outlet />
             </div>

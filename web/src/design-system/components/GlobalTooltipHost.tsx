@@ -113,6 +113,11 @@ export const GlobalTooltipHost: React.FC = () => {
   const openTimerRef = useRef<number | null>(null)
   const activeTargetRef = useRef<Element | null>(null)
   const lastClosedAtRef = useRef<number>(0)
+  const measureGuardRef = useRef<{ target: Element | null; text: string; count: number }>({
+    target: null,
+    text: '',
+    count: 0,
+  })
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -138,7 +143,12 @@ export const GlobalTooltipHost: React.FC = () => {
     const scheduleShow = (el: Element, text: string, immediate = false) => {
       clearOpenTimer()
       if (activeTargetRef.current === el) {
-        setTip(prev => (prev && prev.target === el ? { ...prev, text } : prev))
+        setTip(prev => {
+          if (!prev || prev.target !== el) return prev
+          if (prev.text === text) return prev
+          // 文案变化时先复位离屏自然测量，避免右缘窄列折行扭曲尺寸
+          return { ...prev, text, left: 0, top: 0, ready: false }
+        })
         return
       }
       const isWarm = activeTargetRef.current !== null || Date.now() - lastClosedAtRef.current < WARM_WINDOW_MS
@@ -160,12 +170,13 @@ export const GlobalTooltipHost: React.FC = () => {
           return
         }
         activeTargetRef.current = el
+        // 未就绪测量阶段固定置于 (0, 0) 离屏（visibility: hidden），防止贴近右缘 shrink-to-fit 折行
         setTip({
           target: el,
           text: latestText,
           placement: 'top',
-          left: rect.left + rect.width / 2,
-          top: rect.top - SIDE_OFFSET,
+          left: 0,
+          top: 0,
           ready: false,
         })
       }
@@ -254,25 +265,46 @@ export const GlobalTooltipHost: React.FC = () => {
     }
   }, [])
 
+  const tipTarget = tip?.target ?? null
+  const tipText = tip?.text ?? ''
+
   useLayoutEffect(() => {
-    if (!tip || !tipRef.current) return
-    if (!tip.target.isConnected) {
+    if (!tipTarget || !tipRef.current) {
+      measureGuardRef.current = { target: null, text: '', count: 0 }
+      return
+    }
+    if (!tipTarget.isConnected) {
       activeTargetRef.current = null
+      measureGuardRef.current = { target: null, text: '', count: 0 }
       setTip(null)
       return
     }
-    const targetRect = tip.target.getBoundingClientRect()
+    // 同一 (target, text) 最多测量 2 次，彻底阻断边界尺寸抖动导致的同步更新循环
+    const guard = measureGuardRef.current
+    if (guard.target !== tipTarget || guard.text !== tipText) {
+      guard.target = tipTarget
+      guard.text = tipText
+      guard.count = 0
+    }
+    if (guard.count >= 2) return
+    guard.count += 1
+
+    const targetRect = tipTarget.getBoundingClientRect()
     const tipRect = tipRef.current.getBoundingClientRect()
     const pos = computeTooltipPosition(targetRect, tipRect.width || 120, tipRect.height || 28)
-    if (
-      !tip.ready ||
-      Math.abs(pos.left - tip.left) > 0.5 ||
-      Math.abs(pos.top - tip.top) > 0.5 ||
-      pos.placement !== tip.placement
-    ) {
-      setTip(prev => (prev && prev.target === tip.target ? { ...prev, ...pos, ready: true } : prev))
-    }
-  }, [tip])
+    setTip(prev => {
+      if (!prev || prev.target !== tipTarget || prev.text !== tipText) return prev
+      if (
+        prev.ready &&
+        Math.abs(pos.left - prev.left) <= 0.5 &&
+        Math.abs(pos.top - prev.top) <= 0.5 &&
+        pos.placement === prev.placement
+      ) {
+        return prev
+      }
+      return { ...prev, ...pos, ready: true }
+    })
+  }, [tipTarget, tipText])
 
   if (!tip || typeof document === 'undefined') return null
 
@@ -284,8 +316,8 @@ export const GlobalTooltipHost: React.FC = () => {
       data-side={tip.placement}
       style={{
         position: 'fixed',
-        left: `${Math.round(tip.left)}px`,
-        top: `${Math.round(tip.top)}px`,
+        left: tip.ready ? `${Math.round(tip.left)}px` : '0px',
+        top: tip.ready ? `${Math.round(tip.top)}px` : '0px',
         visibility: tip.ready ? 'visible' : 'hidden',
       }}
       className={cn(

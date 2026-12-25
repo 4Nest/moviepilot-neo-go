@@ -2,6 +2,7 @@
 
 import {
   isValidElement,
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -54,6 +55,14 @@ export function Button({
 
   // Quiet Workbench: keep button width changes instant so toolbars never reflow-jiggle sibling actions.
   const inner = useRef<HTMLButtonElement | null>(null);
+  const setButtonRef = useCallback(
+    (el: HTMLButtonElement | null) => {
+      inner.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
   const [ready, setReady] = useState(false);
   useEffect(() => setReady(true), []);
   const labelKey = text ?? "label";
@@ -76,11 +85,7 @@ export function Button({
         data-icon-left={(!iconOnly && Boolean(icon)) || undefined}
         data-icon-right={(!iconOnly && Boolean(iconRight)) || undefined}
         data-ready={ready || undefined}
-        ref={(el) => {
-          inner.current = el;
-          if (typeof ref === "function") ref(el);
-          else if (ref) ref.current = el;
-        }}
+        ref={setButtonRef}
         disabled={disabled}
         aria-busy={loading || undefined}
         aria-disabled={loading || undefined}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useLayoutEffect, useRef, type ComponentPropsWithoutRef, type ReactNode, type Ref, type RefObject } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, type ComponentPropsWithoutRef, type ReactNode, type Ref, type RefObject } from "react";
 
 /*
  * Popover – a single self-contained file, clean style.
@@ -60,6 +60,14 @@ export function Popover({
   const titleId = `${uid}-title`;
   const descId = `${uid}-desc`;
   const panel = useRef<HTMLDivElement | null>(null);
+  const setPanelRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      panel.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
   const close = useRef(onClose);
   close.current = onClose;
   // Open from the start (a demo, a restored view) leaves the focus where it is – only an opening moves it
@@ -147,11 +155,7 @@ export function Popover({
   return (
     <div
       {...rest}
-      ref={(el) => {
-        panel.current = el;
-        if (typeof ref === "function") ref(el);
-        else if (ref) ref.current = el;
-      }}
+      ref={setPanelRef}
       className={["ui-popc", className].filter(Boolean).join(" ")}
       data-unstyled={unstyled || undefined}
       role={role}

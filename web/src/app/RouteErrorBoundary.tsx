@@ -7,8 +7,109 @@ import { copyTextToClipboard } from '@/lib/clipboard'
 interface ParsedErrorInfo {
   title: string
   description: string
-  detail: string
+  errorText: string
+  stack: string
   isChunkError: boolean
+}
+
+const SENSITIVE_QUERY_KEY_RE =
+  /^(token|access_token|api_?key|password|passwd|secret|cookie|auth|authorization|code|sig|signature)$/i
+
+/**
+ * 脱敏用于报错诊断的路由字符串：仅保留 pathname + 脱敏后的 search + hash，剔除 origin 与敏感 query 参数值。
+ */
+export function sanitizeUrlForReport(rawHref?: string): string {
+  const input = (rawHref !== undefined ? rawHref : typeof window !== 'undefined' ? window.location.href : '').trim()
+  if (!input) return '/'
+
+  const formatSearch = (search: string): string => {
+    if (!search) return ''
+    const rawQuery = search.startsWith('?') ? search.slice(1) : search
+    if (!rawQuery) return ''
+    const pairs = rawQuery
+      .split('&')
+      .filter(Boolean)
+      .map(segment => {
+        const eqIdx = segment.indexOf('=')
+        const rawKey = eqIdx >= 0 ? segment.slice(0, eqIdx) : segment
+        let decodedKey = rawKey
+        try {
+          decodedKey = decodeURIComponent(rawKey)
+        } catch {
+          // 忽略非法百分号编码
+        }
+        if (SENSITIVE_QUERY_KEY_RE.test(decodedKey.trim())) {
+          return `${rawKey}=[REDACTED]`
+        }
+        return segment
+      })
+    return pairs.length > 0 ? `?${pairs.join('&')}` : ''
+  }
+
+  try {
+    const parsed = new URL(input, 'http://local.invalid')
+    const pathname = parsed.pathname || '/'
+    const search = formatSearch(parsed.search)
+    const hash = parsed.hash || ''
+    return `${pathname}${search}${hash}`
+  } catch {
+    // 兜底非法 URL 输入：剥离协议与主机段，并脱敏查询参数
+    const withoutOrigin = input.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/i, '')
+    const hashIdx = withoutOrigin.indexOf('#')
+    const beforeHash = hashIdx >= 0 ? withoutOrigin.slice(0, hashIdx) : withoutOrigin
+    const hash = hashIdx >= 0 ? withoutOrigin.slice(hashIdx) : ''
+    const queryIdx = beforeHash.indexOf('?')
+    const pathPart = (queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash) || '/'
+    const searchPart = queryIdx >= 0 ? formatSearch(beforeHash.slice(queryIdx)) : ''
+    const normalizedPath = pathPart.startsWith('/') ? pathPart : `/${pathPart}`
+    return `${normalizedPath}${searchPart}${hash}`
+  }
+}
+
+/** 采集单行安全运行时上下文（无外部依赖、SSR/jsdom 安全） */
+export function collectRuntimeContext(): string {
+  const time = new Date().toISOString()
+  const mode = (typeof import.meta !== 'undefined' && import.meta.env?.MODE) || 'unknown'
+  let theme = 'unknown'
+  let nav = 'unknown'
+
+  if (typeof document !== 'undefined') {
+    const root = document.documentElement
+    const domTheme = root?.dataset?.theme
+    if (domTheme) {
+      theme = domTheme
+    } else if (root?.classList?.contains('dark')) {
+      theme = 'dark'
+    } else if (root?.classList?.contains('light')) {
+      theme = 'light'
+    }
+    const domNav = root?.dataset?.navLayout
+    if (domNav) nav = domNav
+  }
+
+  if (typeof window !== 'undefined') {
+    try {
+      const rawUi = window.localStorage?.getItem('mp-neo-ui')
+      if (rawUi) {
+        const parsed = JSON.parse(rawUi) as { state?: { theme?: string; navLayout?: string } }
+        if (theme === 'unknown' && typeof parsed?.state?.theme === 'string' && parsed.state.theme) {
+          theme = parsed.state.theme
+        }
+        if (nav === 'unknown' && typeof parsed?.state?.navLayout === 'string' && parsed.state.navLayout) {
+          nav = parsed.state.navLayout
+        }
+      }
+    } catch {
+      // 忽略受限环境下的存储读取异常
+    }
+  }
+
+  const viewport =
+    typeof window !== 'undefined' && typeof window.innerWidth === 'number' && typeof window.innerHeight === 'number'
+      ? `${window.innerWidth}x${window.innerHeight}`
+      : '0x0'
+
+  return `time=${time} · mode=${mode} · theme=${theme} · nav=${nav} · viewport=${viewport}`
 }
 
 function parseUnknownError(err: unknown): ParsedErrorInfo {
@@ -18,7 +119,8 @@ function parseUnknownError(err: unknown): ParsedErrorInfo {
     return {
       title: err.status === 404 ? '页面不存在' : `请求异常（${err.status}）`,
       description: statusText || '当前访问的页面地址无效或暂时不可用。',
-      detail: `${err.status} ${statusText}\n${detail}`.trim(),
+      errorText: `${err.status} ${statusText}`.trim(),
+      stack: detail.trim(),
       isChunkError: false,
     }
   }
@@ -32,7 +134,9 @@ function parseUnknownError(err: unknown): ParsedErrorInfo {
           ? String((err as Record<string, unknown>).message)
           : '发生未知前端运行时异常'
 
-  const stack = err instanceof Error && err.stack ? err.stack : String(err ?? '')
+  const errorName = err instanceof Error && err.name ? `${err.name}: ` : ''
+  const errorText = `${errorName}${message}`.trim()
+  const stack = err instanceof Error && err.stack ? err.stack.trim() : String(err ?? '').trim()
   const isChunkError =
     /Failed to fetch dynamically imported module|Importing a module script failed|ChunkLoadError|Loading chunk|Unable to preload CSS/i.test(
       message,
@@ -42,7 +146,8 @@ function parseUnknownError(err: unknown): ParsedErrorInfo {
     return {
       title: '前端资源版本已更新',
       description: '当前浏览器标签页缓存了旧版静态资源，刷新页面即可加载最新版本。',
-      detail: `${message}\n\n${stack}`.trim(),
+      errorText,
+      stack,
       isChunkError: true,
     }
   }
@@ -50,27 +155,72 @@ function parseUnknownError(err: unknown): ParsedErrorInfo {
   return {
     title: '页面渲染出现异常',
     description: message || '当前视图遇到了未预期的数据格式或运行时错误，可尝试重试或返回首页。',
-    detail: stack || message,
+    errorText,
+    stack,
     isChunkError: false,
   }
 }
 
+function buildDiagnosticReport(params: {
+  title: string
+  boundaryName?: string
+  route: string
+  errorText: string
+  context: string
+  componentStack?: string
+  stack?: string
+}): string {
+  const header = params.boundaryName ? `[${params.title}] (${params.boundaryName})` : `[${params.title}]`
+  const lines = [
+    header,
+    `Route: ${params.route}`,
+    `Error: ${params.errorText}`,
+    `Context: ${params.context}`,
+  ]
+  const trimmedComponentStack = (params.componentStack || '').trim()
+  if (trimmedComponentStack) {
+    lines.push(`Component Stack:\n${trimmedComponentStack}`)
+  }
+  const trimmedStack = (params.stack || '').trim()
+  if (trimmedStack) {
+    lines.push(`Stack:\n${trimmedStack}`)
+  }
+  return lines.join('\n\n')
+}
+
 function ErrorFallbackCard({
   error,
+  componentStack,
+  boundaryName,
   onReset,
   fullScreen = false,
 }: {
   error: unknown
+  componentStack?: string
+  boundaryName?: string
   onReset?: () => void
   fullScreen?: boolean
 }) {
   const [showDetail, setShowDetail] = React.useState(false)
   const [copied, setCopied] = React.useState(false)
   const info = parseUnknownError(error)
+  const contextLine = React.useMemo(() => collectRuntimeContext(), [error, componentStack])
+  const diagnosticReport = React.useMemo(
+    () =>
+      buildDiagnosticReport({
+        title: info.title,
+        boundaryName,
+        route: sanitizeUrlForReport(),
+        errorText: info.errorText,
+        context: contextLine,
+        componentStack,
+        stack: info.stack,
+      }),
+    [info.title, info.errorText, info.stack, boundaryName, contextLine, componentStack],
+  )
 
   const handleCopy = async () => {
-    const text = `[${info.title}]\nURL: ${typeof window !== 'undefined' ? window.location.href : ''}\n${info.detail}`
-    const ok = await copyTextToClipboard(text)
+    const ok = await copyTextToClipboard(diagnosticReport)
     if (ok) {
       setCopied(true)
       toast.success('已复制报错详情')
@@ -137,7 +287,7 @@ function ErrorFallbackCard({
             </Button>
           </div>
 
-          {info.detail && (
+          {diagnosticReport && (
             <div className="pt-2 border-t border-[var(--mp-hairline)]">
               <button
                 type="button"
@@ -149,7 +299,7 @@ function ErrorFallbackCard({
               </button>
               {showDetail && (
                 <pre className="mt-2 p-3 rounded-[8px] bg-[var(--surface-recessed)] border border-[var(--border-subtle)] mp-text-ui font-mono text-[var(--fg-secondary)] overflow-x-auto max-h-[220px] whitespace-pre-wrap break-all">
-                  {info.detail}
+                  {diagnosticReport}
                 </pre>
               )}
             </div>
@@ -163,43 +313,53 @@ function ErrorFallbackCard({
 /** React Router 路由级 errorElement，替代框架默认英文开发错误页 */
 export function RouteErrorElement({ fullScreen = true }: { fullScreen?: boolean }) {
   const error = useRouteError()
-  return <ErrorFallbackCard error={error} fullScreen={fullScreen} />
+  return <ErrorFallbackCard error={error} boundaryName="RouteErrorElement" fullScreen={fullScreen} />
 }
 
 interface AppErrorBoundaryProps {
   resetKey?: string
   fullScreen?: boolean
+  boundaryName?: string
   children: React.ReactNode
 }
 
 interface AppErrorBoundaryState {
   error: Error | null
+  componentStack: string
 }
 
 /** 壳层内主内容区 ErrorBoundary：单页报错时不拖垮侧边栏和顶栏导航，切路由自动复位 */
 export class AppErrorBoundary extends React.Component<AppErrorBoundaryProps, AppErrorBoundaryState> {
-  state: AppErrorBoundaryState = { error: null }
+  state: AppErrorBoundaryState = { error: null, componentStack: '' }
 
   static getDerivedStateFromError(error: Error): AppErrorBoundaryState {
-    return { error }
+    return { error, componentStack: '' }
   }
 
   componentDidUpdate(prevProps: AppErrorBoundaryProps) {
     if (this.state.error && prevProps.resetKey !== this.props.resetKey) {
-      this.setState({ error: null })
+      this.setState({ error: null, componentStack: '' })
     }
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     console.error('[AppErrorBoundary]', error, info.componentStack)
+    const stack = (info.componentStack || '').trim()
+    if (stack) {
+      this.setState(prev => (prev.componentStack === stack ? null : { componentStack: stack }))
+    }
   }
 
   render() {
     if (this.state.error) {
+      const boundaryName =
+        this.props.boundaryName || (this.props.fullScreen ? 'RootErrorBoundary' : 'RouteErrorBoundary')
       return (
         <ErrorFallbackCard
           error={this.state.error}
-          onReset={() => this.setState({ error: null })}
+          componentStack={this.state.componentStack}
+          boundaryName={boundaryName}
+          onReset={() => this.setState({ error: null, componentStack: '' })}
           fullScreen={this.props.fullScreen ?? false}
         />
       )
