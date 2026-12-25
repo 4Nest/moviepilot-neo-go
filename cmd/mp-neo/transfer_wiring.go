@@ -143,11 +143,28 @@ func (e *localTransferExecutor) TransferLocalWithProgress(
 	// 移动时必须进入 case "move" 原子替换目标符号链接，绝不能在 sameLocalFile 处误删源文件。
 	skipSameFileForSymlinkTarget := normMode == "move" && isSymlinkTargetFromRegularSource(src, dst)
 	if !skipSameFileForSymlinkTarget && sameLocalFile(src, dst, srcInfo) {
-		if normMode == "move" && isDistinctHardlinkPair(src, dst) {
-			if rerr := os.Remove(src); rerr != nil && !os.IsNotExist(rerr) {
-				return "", "", fmt.Errorf("同文件硬链接移动解绑源文件失败: %w", rerr)
+		if normMode == "move" {
+			distinctHardlink, needsCaseRename := inspectSameFileEntryRelation(src, dst)
+			if distinctHardlink {
+				if rerr := os.Remove(src); rerr != nil && !os.IsNotExist(rerr) {
+					return "", "", fmt.Errorf("同文件硬链接移动解绑源文件失败: %w", rerr)
+				}
+				return chain.TransferModeLocalMove, "", nil
 			}
-			return chain.TransferModeLocalMove, "", nil
+			if needsCaseRename {
+				if rerr := renameSameDirEntryTwoStep(src, dst); rerr != nil {
+					return "", "", fmt.Errorf("同目录大小写重命名失败: %w", rerr)
+				}
+				if onProgress != nil && srcInfo.Size() > 0 {
+					onProgress(chain.LocalTransferProgress{
+						Stage:            "moving",
+						TransferredBytes: srcInfo.Size(),
+						TotalBytes:       srcInfo.Size(),
+						Percent:          100,
+					})
+				}
+				return chain.TransferModeLocalMove, "", nil
+			}
 		}
 		return mode, "", nil
 	}
@@ -510,37 +527,93 @@ func isSymlinkTargetFromRegularSource(src, dst string) bool {
 	return true
 }
 
-// isDistinctHardlinkPair 严格判断 src 与 dst 是否为指向同一 inode 的两个不同真实目录项（硬链接对），
-// 排除符号链接文件与父目录 symlink 别名，任何解析失败均保守返回 false。
-func isDistinctHardlinkPair(src, dst string) bool {
+// inspectSameFileEntryRelation 严格区分同 inode 路径对是“两个独立硬链接目录项”还是“同一目录项的大小写/规范化别名”：
+//   - 若父目录不同（!os.SameFile）且 Nlink>=2：必然是两个独立硬链接目录项（distinctHardlink=true）；
+//   - 若父目录相同（os.SameFile）且 Base 不同：通过 os.ReadDir 检查目录内是否同时精确存在 baseSrc 与 baseDst；
+//     仅当两者均精确存在且 Nlink>=2 时才是两个独立硬链接目录项（如大小写敏感 FS 上的同目录大小写硬链对）；
+//     若不同时精确存在，说明底层文件系统将两者折叠为同一唯一目录项（如 macOS APFS 大小写不敏感改名），
+//     此时绝不判定为 distinctHardlink，若磁盘当前目录项名不是 baseDst 则标记 sameEntryNeedsRename=true 走两步临时名改名。
+//   - 任何元数据或目录读取失败均 Fail-Closed 返回 (false, false)。
+func inspectSameFileEntryRelation(src, dst string) (distinctHardlink bool, sameEntryNeedsRename bool) {
 	absSrc, err1 := filepath.Abs(src)
 	absDst, err2 := filepath.Abs(dst)
 	if err1 != nil || err2 != nil {
-		return false
+		return false, false
 	}
 	srcLInfo, err := os.Lstat(absSrc)
 	if err != nil || srcLInfo.Mode()&os.ModeSymlink != 0 || srcLInfo.IsDir() {
-		return false
+		return false, false
 	}
 	dstLInfo, err := os.Lstat(absDst)
 	if err != nil || dstLInfo.Mode()&os.ModeSymlink != 0 || dstLInfo.IsDir() {
-		return false
+		return false, false
 	}
 	if !os.SameFile(srcLInfo, dstLInfo) {
-		return false
+		return false, false
 	}
-	if !hasMultipleHardlinks(srcLInfo) || !hasMultipleHardlinks(dstLInfo) {
-		return false
-	}
-	realSrcDir, err := filepath.EvalSymlinks(filepath.Dir(absSrc))
+	srcDir := filepath.Dir(absSrc)
+	dstDir := filepath.Dir(absDst)
+	srcDirInfo, err := os.Stat(srcDir)
 	if err != nil {
-		return false
+		return false, false
 	}
-	realDstDir, err := filepath.EvalSymlinks(filepath.Dir(absDst))
+	dstDirInfo, err := os.Stat(dstDir)
 	if err != nil {
-		return false
+		return false, false
 	}
-	return filepath.Join(realSrcDir, filepath.Base(absSrc)) != filepath.Join(realDstDir, filepath.Base(absDst))
+	multiLink := hasMultipleHardlinks(srcLInfo) && hasMultipleHardlinks(dstLInfo)
+	if !os.SameFile(srcDirInfo, dstDirInfo) {
+		return multiLink, false
+	}
+
+	baseSrc := filepath.Base(absSrc)
+	baseDst := filepath.Base(absDst)
+	if baseSrc == baseDst {
+		return false, false
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return false, false
+	}
+	hasExactSrc := false
+	hasExactDst := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == baseSrc {
+			hasExactSrc = true
+		}
+		if name == baseDst {
+			hasExactDst = true
+		}
+		if hasExactSrc && hasExactDst {
+			break
+		}
+	}
+	if hasExactSrc && hasExactDst {
+		return multiLink, false
+	}
+	return false, !hasExactDst
+}
+
+// isDistinctHardlinkPair 严格判断 src 与 dst 是否为指向同一 inode 的两个不同真实目录项（硬链接对），
+// 排除符号链接文件、父目录 symlink 别名及大小写不敏感文件系统上的同目录项大小写变体，任何解析失败均保守返回 false。
+func isDistinctHardlinkPair(src, dst string) bool {
+	distinctHardlink, _ := inspectSameFileEntryRelation(src, dst)
+	return distinctHardlink
+}
+
+// renameSameDirEntryTwoStep 在大小写不敏感文件系统上对同一目录项执行两步临时名重命名（src -> tmp -> dst），
+// 既确保目标大小写精确落盘，又保留原 inode 与所有外部做种硬链接，绝不调用 os.Remove 删除唯一目录项。
+func renameSameDirEntryTwoStep(src, dst string) error {
+	tmp := tempSiblingPath(dst)
+	if err := os.Rename(src, tmp); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Rename(tmp, src)
+		return err
+	}
+	return nil
 }
 
 func tempSiblingPath(dst string) string {
