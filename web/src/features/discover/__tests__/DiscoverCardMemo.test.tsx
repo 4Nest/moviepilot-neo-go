@@ -475,8 +475,9 @@ describe('DiscoverPage / MediaCard 翻页防重复渲染与回调稳定性 (Issu
     const createDialog = await screen.findByTestId('mock-subscribe-dialog')
     expect(createDialog).toHaveAttribute('data-mode', 'create')
     expect(createDialog).toHaveAttribute('data-media-title', '探索影片 P1-#2')
-    // 没有额外错误发起一键 POST subscribe/
-    expect(mockedPost).toHaveBeenCalledTimes(1)
+    // 没有额外错误发起一键 POST subscribe/（排除 mediaserver/exists_batch 批量入库检测）
+    const subscribePostCalls = mockedPost.mock.calls.filter(([path]) => path === 'subscribe/')
+    expect(subscribePostCalls).toHaveLength(1)
   })
 
   it('MediaBrowsePage 无限翻页追加新卡片时，已挂载卡片同样不发生重复渲染', async () => {
