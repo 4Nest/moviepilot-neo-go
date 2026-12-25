@@ -1,5 +1,19 @@
 import { useAuthStore } from '@/stores/authStore'
 import { toast } from '@/design-system'
+import {
+  attachResponsePaginationMeta,
+  attachResponseTotalCount,
+  getResponsePaginationMeta,
+  getResponseTotalCount,
+  parsePaginationMetaHeaders,
+} from './responseMeta'
+
+export {
+  attachResponsePaginationMeta,
+  attachResponseTotalCount,
+  getResponsePaginationMeta,
+  getResponseTotalCount,
+}
 
 const API_BASE = '/api/v1'
 
@@ -151,6 +165,13 @@ export async function apiRequest<T = any>(path: string, options: RequestOptions 
 
   if (!res.ok) {
     throw new ApiError(extractErrorMessage(payload, `请求失败 (${res.status})`), res.status, payload)
+  }
+
+  if (payload && typeof payload === 'object') {
+    const meta = parsePaginationMetaHeaders(res.headers)
+    if (meta.total !== undefined || meta.pageLimit !== undefined || meta.maxOffset !== undefined) {
+      attachResponsePaginationMeta(payload, meta)
+    }
   }
 
   return payload as T

@@ -593,14 +593,21 @@ func (m *ContentVariantMatcher) MatchSubtitleSafe(subtitle string) domain.Conten
 	if sub == "" {
 		return domain.VariantMain
 	}
+	// 护栏 0（前置零分配 DFA 快速短路）：sanitizeSubtitleForVariant 仅做截断不新增字符，
+	// 若整段 sub 完全不含任何自定义规则、中/英变体词根、特典、SxxExx 或 E00 线索，直接 20ns 返回正片，连正则截断也完全跳过！
+	hasRules := m != nil && len(m.rules) > 0
+	if !hasRules && !enVariantHintAC.ContainsAny(sub) &&
+		!(containsChinese(sub) && zhVariantHintAC.ContainsAny(sub)) &&
+		!strings.Contains(sub, "特典") &&
+		!containsFastSEHint(sub) && !containsFastE00(sub) {
+		return domain.VariantMain
+	}
 	head := sanitizeSubtitleForVariant(sub)
 	if head == "" {
 		return domain.VariantMain
 	}
 
-	// 护栏 0：若无自定义规则且 head 完全不含任何中/英变体词根、特典、SxxExx 或 E00 触发线索，
-	// 无论后续剥离护栏如何删减子串，最终 Match(head) 必然返回正片，直接 20ns 零正则短路！
-	hasRules := m != nil && len(m.rules) > 0
+	// 二次快速短路：截断长尾后若剩余 head 已不含任何变体线索，直接短路跳过后续全部剥离正则
 	if !hasRules && !enVariantHintAC.ContainsAny(head) &&
 		!(containsChinese(head) && zhVariantHintAC.ContainsAny(head)) &&
 		!strings.Contains(head, "特典") &&
@@ -717,9 +724,11 @@ func isWholeSeasonBundledVariant(s string) bool {
 }
 
 func sanitizeSubtitleForVariant(sub string) string {
-	// 先截断显式剧情简介/备注/招人长尾
-	if loc := reTagInfoCutoff.FindStringIndex(sub); loc != nil {
-		sub = strings.TrimSpace(sub[:loc[0]])
+	// 先截断显式剧情简介/备注/招人长尾（AC 预检守卫，零无效正则回溯）
+	if tagInfoCutoffAC.ContainsAny(sub) {
+		if loc := reTagInfoCutoff.FindStringIndex(sub); loc != nil {
+			sub = strings.TrimSpace(sub[:loc[0]])
+		}
 	}
 	if sub == "" {
 		return ""

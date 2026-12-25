@@ -130,6 +130,19 @@ var deprecatedExactKeys = map[string]bool{
 	"SITEDATA_REFRESH_INTERVAL":     true,
 	"SITE_CIRCUIT_BREAKER_COOLDOWN": true,
 	"SITE_SENTINEL_ALERT":           true,
+	"FANART_ENABLE":                 true,
+	"USAGE_STATISTIC_SHARE":         true,
+	"WORKFLOW_STATISTIC_SHARE":      true,
+	"PLEX_LOCAL_REFRESH":            true,
+	"SEARCH_MULTIPLE_NAME":          true,
+	"META_CACHE_EXPIRE":             true,
+	"SCRAP_SOURCE":                  true,
+	"SEARCH_SOURCE":                 true,
+	"USER_AGENT":                    true,
+	"MESSAGER_TIME_RANGE":           true,
+	"LOG_LEVEL":                     true,
+	"DEBUG":                         true,
+	"GLOBAL_IMAGE_CACHE":            true,
 }
 
 // deprecatedPrefixes 彻底清理的废弃配置前缀族。

@@ -1840,11 +1840,41 @@ func (d *DB) HasHandledTransferByHash(ctx context.Context, downloadHash string) 
 	return st.Handled && !st.HasPendingCloudGuard, nil
 }
 
-// FindSucceededTransferSrcs 批量查询 transferhistory 中 status=true 的源文件路径集合（key 为 NormalizeTransferSrcKey）。
-func (d *DB) FindSucceededTransferSrcs(ctx context.Context, srcs []string) (map[string]bool, error) {
-	out := make(map[string]bool)
+// ParseTransferHistoryDate 解析 transferhistory.date 字符串为绝对时间。
+// 优先解析带显式时区/偏移量的格式（如 RFC3339），再按服务端本地时区 (time.Local) 解析无时区格式（如 "2006-01-02 15:04:05"）。
+func ParseTransferHistoryDate(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05 -0700 MST",
+		"2006-01-02 15:04:05 -0700",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	for _, layout := range []string{
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+	} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func normalizeTransferSrcCandidates(srcs []string) []string {
 	if len(srcs) == 0 {
-		return out, nil
+		return nil
 	}
 	seen := make(map[string]struct{}, len(srcs)*2)
 	uniq := make([]string, 0, len(srcs)*2)
@@ -1863,6 +1893,30 @@ func (d *DB) FindSucceededTransferSrcs(ctx context.Context, srcs []string) (map[
 		addCandidate(raw)
 		addCandidate(NormalizeTransferSrcKey(raw))
 	}
+	return uniq
+}
+
+func buildTransferSrcPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+func buildFindSucceededTransferSrcsSQL(n int) string {
+	return `SELECT COALESCE(src, ''), status FROM transferhistory WHERE src IN (` + buildTransferSrcPlaceholders(n) + `)`
+}
+
+func buildFindSucceededTransferSrcLatestTimesSQL(n int) string {
+	return `SELECT COALESCE(src, ''), status, COALESCE(date, '') FROM transferhistory WHERE src IN (` + buildTransferSrcPlaceholders(n) + `)`
+}
+
+// FindSucceededTransferSrcs 批量查询 transferhistory 中 status=true 的源文件路径集合（key 为 NormalizeTransferSrcKey）。
+// 仅在 WHERE 中使用 src IN (...) 以稳定命中 ix_transferhistory_src，在 Go 侧过滤 status，
+// 避免 SQLite 无 ANALYZE 统计信息时误选低选择性的 ix_transferhistory_status_date，同时天然兼容 PostgreSQL 17 强类型查询。
+func (d *DB) FindSucceededTransferSrcs(ctx context.Context, srcs []string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	uniq := normalizeTransferSrcCandidates(srcs)
 	if len(uniq) == 0 {
 		return out, nil
 	}
@@ -1874,26 +1928,85 @@ func (d *DB) FindSucceededTransferSrcs(ctx context.Context, srcs []string) (map[
 			end = len(uniq)
 		}
 		chunk := uniq[start:end]
-		placeholders := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)+1)
-		args = append(args, true)
+		args := make([]any, len(chunk))
 		for i, s := range chunk {
-			placeholders[i] = "?"
-			args = append(args, s)
+			args[i] = s
 		}
-		q := `SELECT DISTINCT COALESCE(src, '') FROM transferhistory WHERE status = ? AND src IN (` + strings.Join(placeholders, ",") + `)`
+		q := buildFindSucceededTransferSrcsSQL(len(chunk))
 		rows, err := d.Query(ctx, q, args...)
 		if err != nil {
 			return out, err
 		}
 		for rows.Next() {
 			var src string
-			if err := rows.Scan(&src); err != nil {
+			var status sql.NullBool
+			if err := rows.Scan(&src, &status); err != nil {
 				_ = rows.Close()
 				return out, err
 			}
+			if !status.Valid || !status.Bool {
+				continue
+			}
 			if norm := NormalizeTransferSrcKey(src); norm != "" {
 				out[norm] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return out, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+// FindSucceededTransferSrcLatestTimes 批量查询 transferhistory 中 status=true 的源文件路径及其最新有效成功时间（key 为 NormalizeTransferSrcKey）。
+// 仅在 WHERE 中使用 src IN (...) 以稳定命中 ix_transferhistory_src，在 Go 侧校验 status 并解析 date 归并最大值，
+// 既避免 SQLite 无 ANALYZE 统计信息时误选低选择性的 ix_transferhistory_status_date，也避免混合日期格式下的字符串 MAX 误排序，
+// 并天然兼容 SQLite 与 PostgreSQL 17 强类型查询。
+func (d *DB) FindSucceededTransferSrcLatestTimes(ctx context.Context, srcs []string) (map[string]time.Time, error) {
+	out := make(map[string]time.Time)
+	uniq := normalizeTransferSrcCandidates(srcs)
+	if len(uniq) == 0 {
+		return out, nil
+	}
+
+	const chunkSize = 500
+	for start := 0; start < len(uniq); start += chunkSize {
+		end := start + chunkSize
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		chunk := uniq[start:end]
+		args := make([]any, len(chunk))
+		for i, s := range chunk {
+			args[i] = s
+		}
+		q := buildFindSucceededTransferSrcLatestTimesSQL(len(chunk))
+		rows, err := d.Query(ctx, q, args...)
+		if err != nil {
+			return out, err
+		}
+		for rows.Next() {
+			var src, rawDate string
+			var status sql.NullBool
+			if err := rows.Scan(&src, &status, &rawDate); err != nil {
+				_ = rows.Close()
+				return out, err
+			}
+			if !status.Valid || !status.Bool {
+				continue
+			}
+			norm := NormalizeTransferSrcKey(src)
+			if norm == "" {
+				continue
+			}
+			ts, ok := ParseTransferHistoryDate(rawDate)
+			if !ok || ts.IsZero() {
+				continue
+			}
+			if prev, exists := out[norm]; !exists || ts.After(prev) {
+				out[norm] = ts
 			}
 		}
 		if err := rows.Err(); err != nil {

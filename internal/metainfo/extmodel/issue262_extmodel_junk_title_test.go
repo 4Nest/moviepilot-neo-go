@@ -106,6 +106,10 @@ func TestIssue262ExtModelJunkTitleGuard(t *testing.T) {
 			"(1080p)Title":        "(1080p)Title",
 			"(":                   "",
 			"(2019)":              "",
+			"—":                   "",
+			"（":                   "",
+			"（2019）":              "",
+			"【2019】":              "",
 		}
 		for in, want := range cases {
 			got, ok := sanitizeModelTitleValue(in)
@@ -131,6 +135,29 @@ func TestIssue262ExtModelJunkTitleGuard(t *testing.T) {
 			if _, ok := cleanModelYearValue(in); !ok {
 				t.Fatalf("cleanModelYearValue(%q) 应通过", in)
 			}
+		}
+	})
+
+	t.Run("TITLE_JP 分支同样清洗全角碎片与行首年份前缀", func(t *testing.T) {
+		pm := newBase("1917", "2019")
+		mergePredictionIntoMedia(pm, &Prediction{
+			Protocol: "v2", Confidence: 0.9,
+			Entities: []EntitySpan{
+				{Label: "TITLE_JP", Text: "（2019）", Confidence: 0.9, Source: "title"},
+			},
+		}, true)
+		if pm.JPName != "" {
+			t.Fatalf("全角括号年份碎片不应写入 JPName，got=%q", pm.JPName)
+		}
+
+		mergePredictionIntoMedia(pm, &Prediction{
+			Protocol: "v2", Confidence: 0.9,
+			Entities: []EntitySpan{
+				{Label: "TITLE_JP", Text: "（2022）サクラノオト", Confidence: 0.9, Source: "title"},
+			},
+		}, true)
+		if pm.JPName != "サクラノオト" {
+			t.Fatalf("TITLE_JP 剥离年份前缀失败，got=%q want=%q", pm.JPName, "サクラノオト")
 		}
 	})
 }

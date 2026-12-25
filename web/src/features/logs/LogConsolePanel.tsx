@@ -51,7 +51,6 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   InlineNote,
-  MessageActions,
   Popover,
   PopoverContent,
   PopoverTrigger,
@@ -113,10 +112,10 @@ function RouterActionButton({
         e.preventDefault()
         useUIStore.getState().closeLogModal()
       }}
-      className={className}
+      className={cn('shrink-0 whitespace-nowrap', className)}
     >
       <span>{label}</span>
-      <ArrowRight className="h-3 w-3" />
+      <ArrowRight className="h-3 w-3 shrink-0" />
     </a>
   )
 }
@@ -139,10 +138,10 @@ function InnerRouterActionButton({
         useUIStore.getState().closeLogModal()
         navigate(to)
       }}
-      className={className}
+      className={cn('shrink-0 whitespace-nowrap', className)}
     >
       <span>{label}</span>
-      <ArrowRight className="h-3 w-3" />
+      <ArrowRight className="h-3 w-3 shrink-0" />
     </button>
   )
 }
@@ -2155,25 +2154,18 @@ export function LogConsolePanel({
                                 <RouterActionButton
                                   to={contextLinkHint.to}
                                   label={contextLinkHint.actionLabel}
-                                  className="mp-touch-target h-6 px-2 rounded-md bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--accent-text)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                  className="mp-touch-target h-7 px-2.5 rounded-md bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--accent-text)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
                                 />
                               )}
                               <Button
                                 size="xs"
                                 variant="ghost"
-                                className="mp-touch-target shrink-0"
+                                className="mp-touch-target shrink-0 whitespace-nowrap"
                                 onClick={() => handleCopyLogRecord(activeRec)}
                               >
                                 <Copy className="h-3 w-3" />
                                 复制日志
                               </Button>
-                              <MessageActions
-                                quiet={false}
-                                actions={['copy']}
-                                text={buildCopyableLogText(activeRec, resolveScopeLabel(activeRec.scope))}
-                                onCopy={() => toast.success('已复制日志内容')}
-                                label="快捷复制日志"
-                              />
                             </div>
                           </div>
 

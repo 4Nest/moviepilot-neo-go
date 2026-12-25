@@ -735,6 +735,17 @@ func dirHasLiveFeatureVideo(dir string) bool {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
+		if ext == ".strm" {
+			rel, err := filepath.Rel(dir, p)
+			if err != nil {
+				rel = d.Name()
+			}
+			if !isLocalNoiseVideoFile(filepath.ToSlash(rel), "") {
+				found = true
+				return filepath.SkipAll
+			}
+			return nil
+		}
 		if !isAnyVideoExt(ext) {
 			return nil
 		}
@@ -763,11 +774,79 @@ func directDirHasLiveFeatureVideo(dir string) bool {
 		}
 		name := ent.Name()
 		ext := strings.ToLower(filepath.Ext(name))
+		if ext == ".strm" && !isLocalNoiseVideoFile(name, "") {
+			return true
+		}
 		if isAnyVideoExt(ext) && !IsIgnorableTorrentRemnantFile(name) {
 			return true
 		}
 	}
 	return false
+}
+
+// isSourceSubtitleContainerDirName 判断目录名是否属于常见的外挂字幕容器目录（仅允许向上跳出此类容器层）。
+func isSourceSubtitleContainerDirName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "subs", "subtitles", "subtitle", "sub", "字幕", "外挂字幕":
+		return true
+	default:
+		return false
+	}
+}
+
+// hasLiveAncestorMediaUnderRoots 检查 cur 所属的直接媒体宿主目录是否仍存在存活正片视频或 .strm，
+// 用于防止多集剧集尚未移完时提前清理 Subs/（含嵌套子目录 Subs/<pack>/）下的邻集字幕。
+// 仅当 cur 本身是字幕容器目录或位于字幕容器目录树内时，才向上跳出字幕容器层到达直接媒体宿主目录检查存活正片；
+// 若 cur 本身是媒体宿主目录（如 Collection/MovieA (2024)），其子树已由 inspectHarmlessSourceSubtree 验证 0 存活正片，
+// 严禁跨层爬升到合集/分类父目录扫描兄弟作品，直接返回 false。
+func hasLiveAncestorMediaUnderRoots(cur string, cleanRoots []string) bool {
+	subContainerDir := ""
+	walk := cur
+	for depth := 0; depth <= 2; depth++ {
+		if walk == "" {
+			break
+		}
+		if _, underRoot := isStrictlyUnderAnyCleanupRoot(walk, cleanRoots); !underRoot {
+			break
+		}
+		if isSourceSubtitleContainerDirName(filepath.Base(walk)) {
+			subContainerDir = walk
+			break
+		}
+		next := filepath.Dir(walk)
+		if next == "" || next == walk {
+			break
+		}
+		walk = next
+	}
+	if subContainerDir == "" {
+		return false
+	}
+
+	mediaHostDir := filepath.Dir(subContainerDir)
+	for depth := 0; depth < maxCleanupParentDepth; depth++ {
+		if mediaHostDir == "" || mediaHostDir == subContainerDir {
+			return false
+		}
+		if _, underRoot := isStrictlyUnderAnyCleanupRoot(mediaHostDir, cleanRoots); !underRoot {
+			break
+		}
+		if !isSourceSubtitleContainerDirName(filepath.Base(mediaHostDir)) {
+			break
+		}
+		next := filepath.Dir(mediaHostDir)
+		if next == "" || next == mediaHostDir {
+			break
+		}
+		mediaHostDir = next
+	}
+	if mediaHostDir == "" || mediaHostDir == cur {
+		return false
+	}
+	if _, underRoot := isStrictlyUnderAnyCleanupRoot(mediaHostDir, cleanRoots); underRoot {
+		return dirHasLiveFeatureVideo(mediaHostDir)
+	}
+	return directDirHasLiveFeatureVideo(mediaHostDir)
 }
 
 // CleanupHarmlessSourceDirParents 在源下载侧安全清理仅剩无害 PT 杂项的目录并向上回收空目录。
@@ -827,14 +906,9 @@ func CleanupHarmlessSourceDirParents(
 		if !cleanable {
 			break
 		}
-		// 防护多集文件夹未移完时提前清空 Subs/ 下邻集外挂字幕
+		// 防护多集文件夹未移完时提前清空 Subs/（含嵌套子目录 Subs/<pack>/）下邻集外挂字幕
 		if hasSubtitles {
-			parent := filepath.Dir(validCur)
-			if _, parentUnderRoot := isStrictlyUnderAnyCleanupRoot(parent, cleanRoots); parentUnderRoot {
-				if dirHasLiveFeatureVideo(parent) {
-					break
-				}
-			} else if directDirHasLiveFeatureVideo(parent) {
+			if hasLiveAncestorMediaUnderRoots(validCur, cleanRoots) {
 				break
 			}
 		}

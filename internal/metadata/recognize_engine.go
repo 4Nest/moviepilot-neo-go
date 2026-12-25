@@ -174,7 +174,10 @@ func (a *Aggregator) ClearRecognizeCache() {
 		return
 	}
 	if a.recogCache != nil {
+		a.cacheGen.Add(1)
 		a.recogCache.clear()
+	} else {
+		a.cacheGen.Add(1)
 	}
 	if a.detailCache != nil {
 		a.detailCache.clear()
@@ -279,6 +282,12 @@ func (a *Aggregator) Close() {
 	if a.discoverStaleCache != nil {
 		a.discoverStaleCache.close()
 	}
+	if a.discoverTotalCache != nil {
+		a.discoverTotalCache.close()
+	}
+	if a.discoverStaleTotalCache != nil {
+		a.discoverStaleTotalCache.close()
+	}
 	if a.backdropCache != nil {
 		a.backdropCache.close()
 	}
@@ -335,6 +344,7 @@ func buildRecognizeCacheKey(q ScrapeQuery) string {
 		normRecognizeTitle(q.OriginalTitle),
 		year,
 		strings.ToLower(strings.TrimSpace(string(q.MediaType))),
+		strconv.FormatBool(q.TypeFromLexicalHint),
 		strconv.Itoa(season),
 		strings.ToLower(strings.TrimSpace(q.Language)),
 	}
@@ -407,6 +417,43 @@ var tradToSimpMap = map[rune]rune{
 	'蒼': '苍', '鷺': '鹭', '爾': '尔', '螢': '萤', '魯': '鲁', '獻': '献', '滾': '滚', '敗': '败',
 	'瑪': '玛', '奧': '奥', '滿': '满', '燙': '烫', '馳': '驰', '鬧': '闹', '節': '节', '隱': '隐',
 	'騷': '骚', '輻': '辐', '紙': '纸', '魷': '鱿', '寫': '写', '讀': '读', '榮': '荣',
+	// 补充高频港台繁体影视/动漫常见异形字（严格去重，提升繁中字幕组首轮精确匹配率）
+	'總': '总', '齊': '齐', '澤': '泽', '濱': '滨', '廣': '广', '廟': '庙', '廢': '废', '盡': '尽',
+	'監': '监', '盤': '盘', '眾': '众', '確': '确', '禮': '礼', '稱': '称', '積': '积', '競': '竞',
+	'筆': '笔', '範': '范', '簽': '签', '籌': '筹', '籃': '篮', '細': '细', '給': '给', '絲': '丝',
+	'綜': '综', '維': '维', '緊': '紧', '緒': '绪', '編': '编', '緩': '缓', '練': '练', '緣': '缘',
+	'縛': '缚', '縮': '缩', '縱': '纵', '績': '绩', '繪': '绘', '繼': '继', '羅': '罗', '習': '习',
+	'聞': '闻', '聰': '聪', '腦': '脑', '腳': '脚', '臉': '脸', '臨': '临', '興': '兴', '舉': '举',
+	'舊': '旧', '艱': '艰', '蘇': '苏', '蘭': '兰', '處': '处', '虛': '虚', '襲': '袭', '覽': '览',
+	'觀': '观', '觸': '触', '訊': '讯', '討': '讨', '訓': '训', '許': '许', '訴': '诉', '詩': '诗',
+	'誠': '诚', '誕': '诞', '詳': '详', '誤': '误', '誰': '谁', '課': '课', '調': '调', '請': '请',
+	'諸': '诸', '謊': '谎', '謝': '谢', '謹': '谨', '譜': '谱', '譽': '誉', '讚': '赞', '貨': '货',
+	'費': '费', '賀': '贺', '資': '资', '賞': '赏', '賠': '赔', '賭': '赌', '賴': '赖', '購': '购',
+	'賽': '赛', '贈': '赠', '趕': '赶', '趨': '趋', '躍': '跃', '軀': '躯', '軟': '软', '輕': '轻',
+	'載': '载', '較': '较', '輔': '辅', '輛': '辆', '輩': '辈', '輯': '辑', '轟': '轰', '辦': '办',
+	'辭': '辞', '辯': '辩', '連': '连', '週': '周', '達': '达', '違': '违', '遙': '遥', '遠': '远',
+	'適': '适', '遲': '迟', '遷': '迁', '邁': '迈', '邏': '逻', '郵': '邮', '鄰': '邻', '鄭': '郑',
+	'釋': '释', '針': '针', '釣': '钓', '錦': '锦', '錯': '错', '鍵': '键', '鍛': '锻', '鑄': '铸',
+	'鑑': '鉴', '鑰': '钥', '鑽': '钻', '閉': '闭', '問': '问', '閒': '闲', '悶': '闷', '閱': '阅',
+	'閻': '阎', '闊': '阔', '階': '阶', '陸': '陆', '陳': '陈', '險': '险', '隨': '随', '隻': '只',
+	'難': '难', '頂': '顶', '項': '项', '順': '顺', '須': '须', '頑': '顽', '顧': '顾', '頓': '顿',
+	'預': '预', '領': '领', '頗': '颇', '頸': '颈', '頻': '频', '顆': '颗', '題': '题', '額': '额',
+	'顏': '颜', '顛': '颠', '顯': '显', '飄': '飘', '飲': '饮', '飽': '饱', '餅': '饼', '養': '养',
+	'馴': '驯', '駐': '驻', '駕': '驾', '駛': '驶', '駭': '骇', '駱': '骆', '駿': '骏', '騙': '骗',
+	'驅': '驱', '驕': '骄', '驛': '驿', '驟': '骤', '髮': '发', '鬱': '郁', '鯨': '鲸', '鳴': '鸣',
+	'鴉': '鸦', '鴻': '鸿', '鷹': '鹰', '鹽': '盐', '麗': '丽', '麥': '麦', '麵': '面', '齋': '斋',
+	'齒': '齿', '龜': '龟',
+}
+
+// jpShinjitaiToSimpMap 日语常见新字体汉字向简体中文单向归一化映射（仅用于标题比对，不参与简→繁反向派生）。
+var jpShinjitaiToSimpMap = map[rune]rune{
+	'桜': '樱', '剣': '剑', '竜': '龙', '転': '转', '戦': '战', '黒': '黑', '悪': '恶', '図': '图',
+	'気': '气', '売': '卖', '読': '读', '続': '续', '訳': '译', '変': '变', '観': '观', '発': '发',
+	'広': '广', '楽': '乐', '実': '实', '鉄': '铁', '絵': '绘', '総': '总', '験': '验', '獣': '兽',
+	'闘': '斗', '霊': '灵', '響': '响', '隠': '隐', '歳': '岁', '帰': '归', '聴': '听', '覚': '觉',
+	'辺': '边', '遅': '迟', '関': '关', '暁': '晓', '姫': '姬', '沢': '泽', '浜': '滨', '県': '县',
+	'駅': '驿', '団': '团', '専': '专', '対': '对', '伝': '传', '価': '价', '児': '儿', '両': '两',
+	'厳': '严', '単': '单', '圧': '压', '栄': '荣',
 }
 
 // simpToTradSafeMap 从 tradToSimpMap 自动派生的一对一确定简→繁映射（剔除一对多歧义字，供 TMDB 港台繁体条目回退搜索）。
@@ -450,6 +497,9 @@ func toSimplifiedZH(s string) string {
 	rs := []rune(s)
 	for i, r := range rs {
 		if simp, ok := tradToSimpMap[r]; ok && simp != r {
+			rs[i] = simp
+			changed = true
+		} else if simp, ok := jpShinjitaiToSimpMap[r]; ok && simp != r {
 			rs[i] = simp
 			changed = true
 		}
@@ -496,6 +546,25 @@ func extractSequelBaseAndNum(raw string) (baseKey string, seqNum int) {
 	return normTitleKey(s), 0
 }
 
+var (
+	sequelRomanUnicode = map[rune]int{
+		'Ⅱ': 2, 'ⅱ': 2, 'Ⅲ': 3, 'ⅲ': 3, 'Ⅳ': 4, 'ⅳ': 4, 'Ⅴ': 5, 'ⅴ': 5,
+		'Ⅵ': 6, 'ⅵ': 6, 'Ⅶ': 7, 'ⅶ': 7, 'Ⅷ': 8, 'ⅷ': 8, 'Ⅸ': 9, 'ⅸ': 9, 'Ⅹ': 10, 'ⅹ': 10,
+	}
+	sequelCNOrd = map[string]int{
+		"2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9, "10": 10,
+		"二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+	}
+	sequelRomanWord = map[string]int{
+		"ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7, "viii": 8,
+	}
+	sequelWordNum = map[string]int{
+		"2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9,
+		"ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6,
+		"two": 2, "three": 3, "four": 4, "five": 5,
+	}
+)
+
 func extractSequelBaseAndNumSingle(raw string) (baseKey string, seqNum int) {
 	s := toSimplifiedZH(strings.TrimSpace(raw))
 	if s == "" {
@@ -509,24 +578,18 @@ func extractSequelBaseAndNumSingle(raw string) (baseKey string, seqNum int) {
 	}
 	rs := []rune(s)
 	last := rs[len(rs)-1]
-	romanUnicode := map[rune]int{
-		'Ⅱ': 2, 'ⅱ': 2, 'Ⅲ': 3, 'ⅲ': 3, 'Ⅳ': 4, 'ⅳ': 4, 'Ⅴ': 5, 'ⅴ': 5,
-		'Ⅵ': 6, 'ⅵ': 6, 'Ⅶ': 7, 'ⅶ': 7, 'Ⅷ': 8, 'ⅷ': 8, 'Ⅸ': 9, 'ⅸ': 9, 'Ⅹ': 10, 'ⅹ': 10,
-	}
-	if num, ok := romanUnicode[last]; ok && len(rs) >= 2 {
+	if num, ok := sequelRomanUnicode[last]; ok && len(rs) >= 2 {
 		if b := normTitleKey(string(rs[:len(rs)-1])); len([]rune(b)) >= 2 {
 			return b, num
 		}
 	}
-	cnOrd := map[string]int{
-		"2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9, "10": 10,
-		"二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
-	}
-	for tok, num := range cnOrd {
-		suffix := "第" + tok + "部"
-		if strings.HasSuffix(s, suffix) {
-			if b := normTitleKey(strings.TrimSuffix(s, suffix)); len([]rune(b)) >= 2 {
-				return b, num
+	if strings.HasSuffix(s, "部") {
+		for tok, num := range sequelCNOrd {
+			suffix := "第" + tok + "部"
+			if strings.HasSuffix(s, suffix) {
+				if b := normTitleKey(strings.TrimSuffix(s, suffix)); len([]rune(b)) >= 2 {
+					return b, num
+				}
 			}
 		}
 	}
@@ -536,22 +599,14 @@ func extractSequelBaseAndNumSingle(raw string) (baseKey string, seqNum int) {
 	})
 	if len(fields) >= 2 {
 		lastTok := fields[len(fields)-1]
-		romanWord := map[string]int{
-			"ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7, "viii": 8,
-		}
-		wordNum := map[string]int{
-			"2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9,
-			"ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6,
-			"two": 2, "three": 3, "four": 4, "five": 5,
-		}
 		if len(fields) >= 3 && fields[len(fields)-2] == "part" {
-			if num, ok := wordNum[lastTok]; ok {
+			if num, ok := sequelWordNum[lastTok]; ok {
 				if b := normTitleKey(strings.Join(fields[:len(fields)-2], " ")); len([]rune(b)) >= 2 {
 					return b, num
 				}
 			}
 		}
-		if num, ok := romanWord[lastTok]; ok {
+		if num, ok := sequelRomanWord[lastTok]; ok {
 			if b := normTitleKey(strings.Join(fields[:len(fields)-1], " ")); len([]rune(b)) >= 2 {
 				return b, num
 			}
@@ -828,17 +883,124 @@ func scoreLatinTokenSubsequence(rawKW, rawCand string) float64 {
 	return 5.0 + charRatio*4.0
 }
 
+type preparedKeyword struct {
+	raw        string
+	norm       string
+	runes      int
+	base       string
+	seq        int
+	latinToks  []string
+	latinCnt   int
+	latinCChar int
+	latinChars int
+}
+
+func prepareScoreKeywords(keywords []string) []preparedKeyword {
+	out := make([]preparedKeyword, 0, len(keywords))
+	for _, rawKW := range keywords {
+		kw := normTitleKey(rawKW)
+		kwRunes := len([]rune(kw))
+		if kwRunes == 0 {
+			continue
+		}
+		kwBase, kwSeq := extractSequelBaseAndNum(rawKW)
+		pk := preparedKeyword{
+			raw:   rawKW,
+			norm:  kw,
+			runes: kwRunes,
+			base:  kwBase,
+			seq:   kwSeq,
+		}
+		if toks := tokenizeLatinTitle(rawKW); len(toks) >= 2 {
+			cnt, cChars, chars := 0, 0, 0
+			for _, tok := range toks {
+				chars += len(tok)
+				if !isTitleStopword(tok) {
+					cnt++
+					cChars += len(tok)
+				}
+			}
+			if cnt >= 2 && cChars >= 6 {
+				pk.latinToks = toks
+				pk.latinCnt = cnt
+				pk.latinCChar = cChars
+				pk.latinChars = chars
+			}
+		}
+		out = append(out, pk)
+	}
+	return out
+}
+
+func scorePreparedLatinSubsequence(pk *preparedKeyword, rawCand string) float64 {
+	if len(pk.latinToks) < 2 {
+		return 0
+	}
+	candTokens := tokenizeLatinTitle(rawCand)
+	if len(candTokens) <= len(pk.latinToks) || len(candTokens) > 16 {
+		return 0
+	}
+	firstPos := -1
+	ci := 0
+	for ki, kt := range pk.latinToks {
+		found := false
+		for ci < len(candTokens) {
+			if candTokens[ci] == kt {
+				if ki == 0 {
+					firstPos = ci
+				}
+				ci++
+				found = true
+				break
+			}
+			ci++
+		}
+		if !found {
+			return 0
+		}
+	}
+	candContentCount := 0
+	candChars := 0
+	for _, tok := range candTokens {
+		candChars += len(tok)
+		if !isTitleStopword(tok) {
+			candContentCount++
+		}
+	}
+	if candContentCount == 0 || candChars == 0 {
+		return 0
+	}
+	contentRatio := float64(pk.latinCnt) / float64(candContentCount)
+	charRatio := float64(pk.latinChars) / float64(candChars)
+	anchoredFirst := firstPos == 0 || (firstPos == 1 && isTitleStopword(candTokens[0]))
+	if anchoredFirst {
+		if contentRatio < 0.40 || charRatio < 0.35 || len(candTokens) > len(pk.latinToks)+4 {
+			return 0
+		}
+		return 5.5 + charRatio*6.0
+	}
+	if contentRatio < 0.65 || charRatio < 0.50 || len(candTokens) > len(pk.latinToks)+2 {
+		return 0
+	}
+	return 5.0 + charRatio*4.0
+}
+
 // scoreDiscoverCandidate 计算单条 TMDB 候选与查询的多维联合得分（标题匹配 + 续集编号一致性 + 年份/续季/长番容差 + 类型硬互斥 + 人气投票消歧）。
 func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases []string, wantYear int, wantType domain.MediaType, season int, episode int) (total float64, titleScore float64) {
-	return scoreDiscoverCandidateWithRawKeywords(it, normKeywords, extraAliases, wantYear, wantType, season, episode)
+	return scoreDiscoverCandidateWithPrepared(it, prepareScoreKeywords(normKeywords), extraAliases, wantYear, wantType, season, episode)
 }
 
 func scoreDiscoverCandidateWithRawKeywords(it DiscoverItem, keywords []string, extraAliases []string, wantYear int, wantType domain.MediaType, season int, episode int) (total float64, titleScore float64) {
+	return scoreDiscoverCandidateWithPrepared(it, prepareScoreKeywords(keywords), extraAliases, wantYear, wantType, season, episode)
+}
+
+func scoreDiscoverCandidateWithPrepared(it DiscoverItem, prepared []preparedKeyword, extraAliases []string, wantYear int, wantType domain.MediaType, season int, episode int) (total float64, titleScore float64) {
 	type titleEntry struct {
-		raw  string
-		norm string
-		base string
-		seq  int
+		raw   string
+		norm  string
+		runes int
+		base  string
+		seq   int
 	}
 	candEntries := make([]titleEntry, 0, 4+len(extraAliases))
 	candSeen := make(map[string]struct{}, 4+len(extraAliases))
@@ -849,7 +1011,7 @@ func scoreDiscoverCandidateWithRawKeywords(it DiscoverItem, keywords []string, e
 			}
 			candSeen[k] = struct{}{}
 			base, seq := extractSequelBaseAndNum(s)
-			candEntries = append(candEntries, titleEntry{raw: s, norm: k, base: base, seq: seq})
+			candEntries = append(candEntries, titleEntry{raw: s, norm: k, runes: len([]rune(k)), base: base, seq: seq})
 		}
 	}
 	for _, s := range []string{it.Title, it.OriginalTitle, it.EnTitle} {
@@ -868,16 +1030,14 @@ func scoreDiscoverCandidateWithRawKeywords(it DiscoverItem, keywords []string, e
 	// 1. 标题匹配分（精确=20，前缀/强包含按覆盖比 8~16；严格阻断续集编号冲突如 "复仇者联盟5" vs "复仇者联盟" / "Soul Land II: ..." vs "Soul Land"）
 	sequelConflictOnly := false
 	exactMatched := false
-	for _, rawKW := range keywords {
-		kw := normTitleKey(rawKW)
-		kwRunes := len([]rune(kw))
-		if kwRunes == 0 {
-			continue
-		}
-		kwBase, kwSeq := extractSequelBaseAndNum(rawKW)
+	for i := range prepared {
+		pk := &prepared[i]
+		kw := pk.norm
+		kwRunes := pk.runes
+		kwBase, kwSeq := pk.base, pk.seq
 		for _, ce := range candEntries {
 			ck := ce.norm
-			ckRunes := len([]rune(ck))
+			ckRunes := ce.runes
 			if kw == ck {
 				if titleScore < 20 {
 					titleScore = 20
@@ -896,8 +1056,8 @@ func scoreDiscoverCandidateWithRawKeywords(it DiscoverItem, keywords []string, e
 					titleScore = 14.0
 				}
 			}
-			// 前缀匹配或包含匹配
-			if strings.HasPrefix(ck, kw) || strings.HasPrefix(kw, ck) {
+			// 前缀匹配或包含匹配（单字符关键词仅允许第 882 行精确相等，严禁 1 字符碎片按前缀误命中长片名，如 "オ" -> "オデュッセイア"）
+			if kwRunes >= 2 && ckRunes >= 2 && (strings.HasPrefix(ck, kw) || strings.HasPrefix(kw, ck)) {
 				minLen := min(kwRunes, ckRunes)
 				maxLen := max(kwRunes, ckRunes)
 				ratio := float64(minLen) / float64(maxLen)
@@ -914,7 +1074,7 @@ func scoreDiscoverCandidateWithRawKeywords(it DiscoverItem, keywords []string, e
 				if sc > titleScore {
 					titleScore = sc
 				}
-			} else if sc := scoreLatinTokenSubsequence(rawKW, ce.raw); sc > titleScore {
+			} else if sc := scorePreparedLatinSubsequence(pk, ce.raw); sc > titleScore {
 				titleScore = sc
 			}
 		}
@@ -1125,7 +1285,7 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 	}
 
 	pickFromPool := func() (*DiscoverItem, float64, float64) {
-		scoreKws := activeScoreKeywords()
+		preparedKws := prepareScoreKeywords(activeScoreKeywords())
 		var best *DiscoverItem
 		bestScore := -1e9
 		bestTitleScore := 0.0
@@ -1134,7 +1294,7 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 			if explicitTV && slot.item.Type == domain.MediaTypeMovie {
 				continue
 			}
-			sc, ts := scoreDiscoverCandidateWithRawKeywords(slot.item, scoreKws, altAliases[key], wantYear, wantType, q.Season, q.Episode)
+			sc, ts := scoreDiscoverCandidateWithPrepared(slot.item, preparedKws, altAliases[key], wantYear, wantType, q.Season, q.Episode)
 			if slot.item.Type == domain.MediaTypeTV {
 				sc += scoreTVStructuralFit(tvMeta[key], wantYear, q.Season, q.Episode)
 			}
@@ -1450,6 +1610,9 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		runSearch(keywords[0], wantType, "", "ja-JP")
 	}
 
+	// 共享锁保护并发核验阶段（enrichAltTitles 与 enrichTVStructMeta 并行执行时对 altAliases / tvMeta / slot.item / lastErr 的读写安全）
+	var enrichMu sync.Mutex
+
 	// 拉取高潜候选的 TMDB alternative_titles 补全罗马音/多语言官方别名核验（解决 /search 接口不返回 Romaji/英文别名导致零分）
 	enrichAltTitles := func() {
 		if aborted || ctx.Err() != nil {
@@ -1457,10 +1620,12 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		}
 		type rankedKey struct {
 			key   string
-			slot  *candSlot
+			item  DiscoverItem
+			order int
 			score float64
 		}
 		scoreKws := activeScoreKeywords()
+		enrichMu.Lock()
 		candidates := make([]rankedKey, 0, len(pool))
 		for key, slot := range pool {
 			if altFetched[key] {
@@ -1469,51 +1634,57 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 			if explicitTV && slot.item.Type == domain.MediaTypeMovie {
 				continue
 			}
-			sc, _ := scoreDiscoverCandidateWithRawKeywords(slot.item, scoreKws, altAliases[key], wantYear, wantType, q.Season, q.Episode)
+			itCopy := slot.item
+			aliasesCopy := append([]string(nil), altAliases[key]...)
+			sc, _ := scoreDiscoverCandidateWithRawKeywords(itCopy, scoreKws, aliasesCopy, wantYear, wantType, q.Season, q.Episode)
 			// 给精确同年同类型候选额外排序优先权，防止其因初始未命中别名而排在 Top N 之外被漏检
-			if wantYear > 0 && !isWeakPlaceholder(&slot.item) {
-				if cy, _ := strconv.Atoi(extractYearStr(slot.item.Year)); cy == wantYear {
+			if wantYear > 0 && !isWeakPlaceholder(&itCopy) {
+				if cy, _ := strconv.Atoi(extractYearStr(itCopy.Year)); cy == wantYear {
 					sc += 6.0
 				}
 			}
-			candidates = append(candidates, rankedKey{key: key, slot: slot, score: sc})
-		}
-		if len(candidates) == 0 {
-			return
+			candidates = append(candidates, rankedKey{key: key, item: itCopy, order: slot.order, score: sc})
 		}
 		sort.SliceStable(candidates, func(i, j int) bool {
 			if candidates[i].score != candidates[j].score {
 				return candidates[i].score > candidates[j].score
 			}
-			return candidates[i].slot.order < candidates[j].slot.order
+			return candidates[i].order < candidates[j].order
 		})
 		limit := min(len(candidates), 4)
-		var wg sync.WaitGroup
-		var mu sync.Mutex
+		selected := make([]rankedKey, limit)
 		for i := 0; i < limit; i++ {
-			c := candidates[i]
-			altFetched[c.key] = true
+			selected[i] = candidates[i]
+			altFetched[candidates[i].key] = true
+		}
+		enrichMu.Unlock()
+		if limit == 0 {
+			return
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < limit; i++ {
+			c := selected[i]
 			wg.Add(1)
 			go func(k string, it DiscoverItem) {
 				defer wg.Done()
 				aliases, err := a.tmdb.getAlternativeTitles(ctx, it.Type, it.TMDBID, q.ForceRefresh)
 				if err != nil {
 					if !strings.Contains(strings.ToLower(err.Error()), "404") {
-						mu.Lock()
+						enrichMu.Lock()
 						if lastErr == nil {
 							lastErr = err
 						}
-						mu.Unlock()
+						enrichMu.Unlock()
 					}
 					return
 				}
 				if len(aliases) == 0 {
 					return
 				}
-				mu.Lock()
+				enrichMu.Lock()
 				altAliases[k] = dedupeStrings(append(altAliases[k], aliases...))
-				mu.Unlock()
-			}(c.key, c.slot.item)
+				enrichMu.Unlock()
+			}(c.key, c.item)
 		}
 		wg.Wait()
 	}
@@ -1527,13 +1698,17 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		if wantType == domain.MediaTypeMovie {
 			return
 		}
+		enrichMu.Lock()
 		if countSameTypePeers(domain.MediaTypeTV) < 2 {
+			enrichMu.Unlock()
 			return
 		}
 		type rankedKey struct {
-			key   string
-			slot  *candSlot
-			score float64
+			key    string
+			slot   *candSlot
+			tmdbID int
+			order  int
+			score  float64
 		}
 		scoreKws := activeScoreKeywords()
 		candidates := make([]rankedKey, 0, len(pool))
@@ -1541,34 +1716,50 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 			if slot.item.Type != domain.MediaTypeTV || tvMetaFetched[key] || isWeakPlaceholder(&slot.item) {
 				continue
 			}
-			sc, _ := scoreDiscoverCandidateWithRawKeywords(slot.item, scoreKws, altAliases[key], wantYear, wantType, q.Season, q.Episode)
+			itCopy := slot.item
+			aliasesCopy := append([]string(nil), altAliases[key]...)
+			sc, _ := scoreDiscoverCandidateWithRawKeywords(itCopy, scoreKws, aliasesCopy, wantYear, wantType, q.Season, q.Episode)
 			if wantYear > 0 {
-				if cy, _ := strconv.Atoi(extractYearStr(slot.item.Year)); cy == wantYear {
+				if cy, _ := strconv.Atoi(extractYearStr(itCopy.Year)); cy == wantYear {
 					sc += 4.0
 				}
 			}
-			candidates = append(candidates, rankedKey{key: key, slot: slot, score: sc})
-		}
-		if len(candidates) == 0 {
-			return
+			candidates = append(candidates, rankedKey{key: key, slot: slot, tmdbID: itCopy.TMDBID, order: slot.order, score: sc})
 		}
 		sort.SliceStable(candidates, func(i, j int) bool {
 			if candidates[i].score != candidates[j].score {
 				return candidates[i].score > candidates[j].score
 			}
-			return candidates[i].slot.order < candidates[j].slot.order
+			return candidates[i].order < candidates[j].order
 		})
 		limit := min(len(candidates), 3)
-		var wg sync.WaitGroup
-		var mu sync.Mutex
+		selected := make([]rankedKey, limit)
 		for i := 0; i < limit; i++ {
-			c := candidates[i]
-			tvMetaFetched[c.key] = true
+			selected[i] = candidates[i]
+			tvMetaFetched[candidates[i].key] = true
+		}
+		enrichMu.Unlock()
+		if limit == 0 {
+			return
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < limit; i++ {
+			c := selected[i]
 			wg.Add(1)
-			go func(k string, slot *candSlot) {
+			go func(k string, slot *candSlot, tmdbID int) {
 				defer wg.Done()
-				res, err := a.tmdb.getDetailWithOptions(ctx, domain.MediaTypeTV, slot.item.TMDBID, 0, "", true, false, q.ForceRefresh)
-				if err != nil || res == nil {
+				res, err := a.tmdb.getDetailWithOptions(ctx, domain.MediaTypeTV, tmdbID, 0, "", true, false, q.ForceRefresh)
+				if err != nil {
+					if !strings.Contains(strings.ToLower(err.Error()), "404") {
+						enrichMu.Lock()
+						if lastErr == nil {
+							lastErr = err
+						}
+						enrichMu.Unlock()
+					}
+					return
+				}
+				if res == nil {
 					return
 				}
 				meta := &tvStructMeta{
@@ -1591,7 +1782,7 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 				if names, ok := res.Media.Extra["names"].([]string); ok && len(names) > 0 {
 					extraNames = names
 				}
-				mu.Lock()
+				enrichMu.Lock()
 				tvMeta[k] = meta
 				if slot.item.EnTitle == "" && res.Media.EnTitle != "" {
 					slot.item.EnTitle = res.Media.EnTitle
@@ -1599,8 +1790,8 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 				if len(extraNames) > 0 {
 					altAliases[k] = dedupeStrings(append(altAliases[k], extraNames...))
 				}
-				mu.Unlock()
-			}(c.key, c.slot)
+				enrichMu.Unlock()
+			}(c.key, c.slot, c.tmdbID)
 		}
 		wg.Wait()
 	}
@@ -1649,7 +1840,17 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 			go func(k string, slot *candSlot) {
 				defer wg.Done()
 				res, err := a.tmdb.getDetailWithOptions(ctx, slot.item.Type, slot.item.TMDBID, 0, "", true, false, q.ForceRefresh)
-				if err != nil || res == nil {
+				if err != nil {
+					if !strings.Contains(strings.ToLower(err.Error()), "404") {
+						enrichMu.Lock()
+						if lastErr == nil {
+							lastErr = err
+						}
+						enrichMu.Unlock()
+					}
+					return
+				}
+				if res == nil {
 					return
 				}
 				var extraNames []string
@@ -1678,12 +1879,29 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 			(isWeakPlaceholder(curBest) && hasRicherPeer(curBest)) ||
 			((isYearMismatchedCandidate(curBest) || hasExactYearPeer(curBest)) && hasYearMatchedPeer(curBest)) ||
 			(wantType == domain.MediaTypeTV && (q.Season >= 2 || q.Episode >= 20) && countCompetingTVPeers() >= 2)
-		if needAlt {
-			enrichAltTitles()
-		}
-		if curBest2, _, ts2 := pickFromPool(); countSameTypePeers(domain.MediaTypeTV) >= 2 &&
-			(q.Season >= 2 || q.Episode >= 15 || hasExactYearPeer(curBest2) || ts2 < 18) {
-			enrichTVStructMeta()
+		needTVStructNow := countSameTypePeers(domain.MediaTypeTV) >= 2 &&
+			(q.Season >= 2 || q.Episode >= 15 || hasExactYearPeer(curBest) || ts < 18)
+		// 两组核验互不依赖，同时需要时并发重叠执行以将双轮 RTT 压缩为单轮 RTT
+		if needAlt && needTVStructNow {
+			var enrichWG sync.WaitGroup
+			enrichWG.Add(2)
+			go func() {
+				defer enrichWG.Done()
+				enrichAltTitles()
+			}()
+			go func() {
+				defer enrichWG.Done()
+				enrichTVStructMeta()
+			}()
+			enrichWG.Wait()
+		} else {
+			if needAlt {
+				enrichAltTitles()
+			}
+			if curBest2, _, ts2 := pickFromPool(); countSameTypePeers(domain.MediaTypeTV) >= 2 &&
+				(q.Season >= 2 || q.Episode >= 15 || hasExactYearPeer(curBest2) || ts2 < 18) {
+				enrichTVStructMeta()
+			}
 		}
 		if _, _, ts3 := pickFromPool(); ts3 < 5 {
 			enrichLiteTranslations()

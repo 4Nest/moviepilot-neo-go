@@ -311,7 +311,6 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
             COOKIECLOUD_HOST: 'https://cc.test',
             COOKIECLOUD_KEY: 'uuid-1234',
             COOKIECLOUD_PASSWORD: 'e2e-password',
-            PLEX_LOCAL_REFRESH: true,
           },
         }
       }

@@ -121,7 +121,7 @@ const css = /* css */ `
   --ui-csc-ease: var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1));
   box-sizing: border-box;
   width: 100%;
-  max-width: 480px;
+  max-width: 100%;
   container-type: inline-size;
   overflow: hidden;
   border-radius: var(--aui-radius-lg, 10px);

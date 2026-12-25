@@ -149,6 +149,8 @@ export function DownloaderModal({
     }
     delete nextConfig.path_mapping
     delete nextConfig.path_mappings
+    delete nextConfig.force_resume
+    delete nextConfig.first_last_piece
     onSave({
       ...draft,
       name: draft.name.trim(),
@@ -311,7 +313,6 @@ export interface MediaServerSaveExtra {
     enabled: boolean
     mode: MediaServerSyncDeleteMode
   }
-  plexLocalRefresh?: boolean
 }
 
 interface SyncDeleteConfigSnapshot {
@@ -429,7 +430,6 @@ export function MediaServerModal({
   isNew,
   existingNames = [],
   saving,
-  plexLocalRefresh = true,
   onOpenChange,
   onSave,
   onNavigateSyncDelete,
@@ -439,7 +439,6 @@ export function MediaServerModal({
   isNew: boolean
   existingNames?: string[]
   saving?: boolean
-  plexLocalRefresh?: boolean
   onOpenChange: (open: boolean) => void
   onSave: (next: MediaServerConf, extra?: MediaServerSaveExtra) => void
   onNavigateSyncDelete?: () => void
@@ -459,8 +458,6 @@ export function MediaServerModal({
   const [syncDeleteHydrated, setSyncDeleteHydrated] = useState(false)
   const [syncDeleteDirty, setSyncDeleteDirty] = useState(false)
   const [autoBothConfirmed, setAutoBothConfirmed] = useState(false)
-  const [plexPartialRefresh, setPlexPartialRefresh] = useState(true)
-  const [plexRefreshDirty, setPlexRefreshDirty] = useState(false)
 
   const typeKey = String(draft?.type || initial?.type || 'emby').toLowerCase()
 
@@ -582,21 +579,8 @@ export function MediaServerModal({
       setSyncDeleteHydrated(false)
       setSyncDeleteDirty(false)
       setAutoBothConfirmed(false)
-      setPlexRefreshDirty(false)
-      setPlexPartialRefresh(
-        typeof cloned.config.partial_refresh === 'boolean' ? cloned.config.partial_refresh : plexLocalRefresh !== false,
-      )
     }
-    // plexLocalRefresh 单独同步，避免后台刷新设置时清空用户未保存编辑
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initial])
-
-  useEffect(() => {
-    if (!open || plexRefreshDirty || !initial) return
-    if (typeof initial.config?.partial_refresh !== 'boolean') {
-      setPlexPartialRefresh(plexLocalRefresh !== false)
-    }
-  }, [open, initial, plexRefreshDirty, plexLocalRefresh])
 
   useEffect(() => {
     if (!open || typeKey !== 'emby' || syncDeleteHydrated || syncDeleteDirty || !syncDeleteQ.data) return
@@ -612,8 +596,7 @@ export function MediaServerModal({
       draft &&
       ((baselineJson &&
         JSON.stringify({ draft, mappingText, syncLibMode, selectedLibs }) !== baselineJson) ||
-        syncDeleteDirty ||
-        plexRefreshDirty),
+        syncDeleteDirty),
   )
   const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
 
@@ -672,6 +655,7 @@ export function MediaServerModal({
     }
     delete nextConfig.path_mapping
     delete nextConfig.sync_libraries
+    delete nextConfig.partial_refresh
     if (parsedMappings.length > 0) {
       nextConfig.path_mappings = parsedMappings
     } else {
@@ -687,12 +671,6 @@ export function MediaServerModal({
         mode: syncDeleteMode,
       }
     }
-    if (typeKey === 'plex') {
-      nextConfig.partial_refresh = plexPartialRefresh
-      if (plexRefreshDirty || isNew) {
-        extra.plexLocalRefresh = plexPartialRefresh
-      }
-    }
     const nextRoot: MediaServerConf = {
       ...draft,
       name: draft.name.trim(),
@@ -701,6 +679,7 @@ export function MediaServerModal({
     }
     delete nextRoot.path_mappings
     delete nextRoot.path_mapping
+    delete nextRoot.partial_refresh
     onSave(nextRoot, extra)
   }
 
@@ -1094,21 +1073,6 @@ export function MediaServerModal({
               <p className="text-xs text-[var(--fg-muted)] leading-4">
                 与「STRM → 同步删除」共用同一份配置；Scripter-X 安装与待确认列表请前往该页面管理。
               </p>
-            </div>
-          )}
-
-          {typeKey === 'plex' && (
-            <div className="mp-well p-3 space-y-1.5">
-              <SettingSwitchTile
-                label="Plex 精准局部刷新"
-                description="入库后按最长前缀匹配精准刷新目录，避免全库扫描"
-                checked={plexPartialRefresh}
-                onCheckedChange={v => {
-                  setPlexPartialRefresh(v)
-                  setPlexRefreshDirty(true)
-                  updateCfg('partial_refresh', v)
-                }}
-              />
             </div>
           )}
 
@@ -2103,12 +2067,12 @@ export function NotificationChannelModal({
 // ==================== 8. 高级设置双栏弹窗（Antigravity IDE 范式 1:1 复刻） ====================
 
 const ADVANCED_NAV_ITEMS: Array<{ id: AdvancedSettingTabId; label: string; desc: string; icon: React.ReactNode }> = [
-  { id: 'system', label: '系统', desc: '缓存、内存与资源包更新', icon: <Sliders className="h-4 w-4" /> },
-  { id: 'media', label: '媒体', desc: 'TMDB、识别源与三态刮削', icon: <Tv className="h-4 w-4" /> },
-  { id: 'network', label: '网络', desc: 'GitHub 加速、DoH 与图片白名单', icon: <Globe className="h-4 w-4" /> },
+  { id: 'system', label: '系统', desc: '高阶模式与基础运行选项', icon: <Sliders className="h-4 w-4" /> },
+  { id: 'media', label: '媒体', desc: 'TMDB、刮削语言、识别源与三态刮削', icon: <Tv className="h-4 w-4" /> },
+  { id: 'network', label: '网络', desc: '全局代理、GitHub 加速与图片白名单', icon: <Globe className="h-4 w-4" /> },
   { id: 'data', label: '数据', desc: '历史记录自动清理周期', icon: <Database className="h-4 w-4" /> },
-  { id: 'log', label: '日志', desc: '日志级别与文件滚动上限', icon: <FileText className="h-4 w-4" /> },
-  { id: 'lab', label: '实验室', desc: '信息密度、并发协程与热重载', icon: <FlaskConical className="h-4 w-4" /> },
+  { id: 'log', label: '日志', desc: '单文件日志滚动上限', icon: <FileText className="h-4 w-4" /> },
+  { id: 'lab', label: '实验室', desc: '信息密度与并发整理协程', icon: <FlaskConical className="h-4 w-4" /> },
 ]
 
 export function AdvancedSettingsModal({
@@ -2156,7 +2120,6 @@ export function AdvancedSettingsModal({
       setTab(initialTab)
       const e = envData || {}
       const nextForm = {
-        GLOBAL_IMAGE_CACHE: Boolean(e.GLOBAL_IMAGE_CACHE),
         ADVANCED_MODE: Boolean(e.ADVANCED_MODE),
         DB_WAL_ENABLE: e.DB_WAL_ENABLE !== false,
         RECOGNIZE_SOURCE: e.RECOGNIZE_SOURCE || 'themoviedb',
@@ -2164,7 +2127,6 @@ export function AdvancedSettingsModal({
         TMDB_IMAGE_DOMAIN: e.TMDB_IMAGE_DOMAIN || 'image.tmdb.org',
         TMDB_API_KEY: e.TMDB_API_KEY || '',
         TMDB_LOCALE: e.TMDB_LOCALE || 'zh-CN',
-        META_CACHE_EXPIRE: Number(e.META_CACHE_EXPIRE || 7),
         PROXY_HOST: e.PROXY_HOST || '',
         GITHUB_PROXY: e.GITHUB_PROXY || '',
         SECURITY_IMAGE_DOMAINS: Array.isArray(e.SECURITY_IMAGE_DOMAINS)
@@ -2174,7 +2136,6 @@ export function AdvancedSettingsModal({
         DATA_CLEANUP_MESSAGE_DAYS: Number(e.DATA_CLEANUP_MESSAGE_DAYS || 90),
         DATA_CLEANUP_DOWNLOAD_HISTORY_DAYS: Number(e.DATA_CLEANUP_DOWNLOAD_HISTORY_DAYS || 180),
         DATA_CLEANUP_TRANSFER_HISTORY_DAYS: Number(e.DATA_CLEANUP_TRANSFER_HISTORY_DAYS || 1095),
-        LOG_LEVEL: e.LOG_LEVEL || (e.DEBUG ? 'DEBUG' : 'INFO'),
         LOG_MAX_FILE_SIZE: Number(e.LOG_MAX_FILE_SIZE || 10),
         TRANSFER_THREADS: Number(e.TRANSFER_THREADS || 2),
       }
@@ -2254,11 +2215,6 @@ export function AdvancedSettingsModal({
                 <>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <SettingSwitchTile
-                      label="全局图片本地缓存"
-                      checked={Boolean(form.GLOBAL_IMAGE_CACHE)}
-                      onCheckedChange={v => setField('GLOBAL_IMAGE_CACHE', v)}
-                    />
-                    <SettingSwitchTile
                       label="高阶专业模式"
                       checked={Boolean(form.ADVANCED_MODE)}
                       onCheckedChange={v => setField('ADVANCED_MODE', v)}
@@ -2313,22 +2269,12 @@ export function AdvancedSettingsModal({
                         className="font-mono text-xs"
                       />
                     </div>
-                    <div>
+                    <div className="sm:col-span-2">
                       <Label htmlFor={`${idPrefix}-tmdb-api-key`}>TMDB API Key（可选覆写）</Label>
                       <SecretInput
                         id={`${idPrefix}-tmdb-api-key`}
                         value={form.TMDB_API_KEY || ''}
                         onChange={v => setField('TMDB_API_KEY', v)}
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor={`${idPrefix}-meta-cache-expire`}>元数据缓存</Label>
-                      <NumberInput
-                        id={`${idPrefix}-meta-cache-expire`}
-                        min={0}
-                        unit="天"
-                        value={form.META_CACHE_EXPIRE ?? 7}
-                        onValueChange={v => setField('META_CACHE_EXPIRE', v)}
                       />
                     </div>
                   </div>
@@ -2445,20 +2391,6 @@ export function AdvancedSettingsModal({
                 <div className="space-y-4">
                   <div className="mp-well p-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                      <Label htmlFor={`${idPrefix}-log-level`}>全局日志级别</Label>
-                      <Select
-                        id={`${idPrefix}-log-level`}
-                        value={form.LOG_LEVEL || 'INFO'}
-                        onValueChange={v => setField('LOG_LEVEL', v)}
-                        options={[
-                          { value: 'DEBUG', label: 'DEBUG' },
-                          { value: 'INFO', label: 'INFO（推荐）' },
-                          { value: 'WARNING', label: 'WARNING' },
-                          { value: 'ERROR', label: 'ERROR' },
-                        ]}
-                      />
-                    </div>
-                    <div>
                       <Label htmlFor={`${idPrefix}-log-max-size`}>单文件滚动上限</Label>
                       <NumberInput
                         id={`${idPrefix}-log-max-size`}
@@ -2516,7 +2448,6 @@ export function AdvancedSettingsModal({
                 onClick={() => {
                   const envPayload = {
                     ...form,
-                    DEBUG: String(form.LOG_LEVEL || 'INFO').toUpperCase() === 'DEBUG',
                     SECURITY_IMAGE_DOMAINS: String(form.SECURITY_IMAGE_DOMAINS || '')
                       .split(',')
                       .map(s => s.trim())

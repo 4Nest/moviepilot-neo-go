@@ -1306,11 +1306,12 @@ export function DirectoryCard({
     try {
       const normalizedDraft: TransferDirectoryConf = {
         ...draft,
+        download_type_folder: Boolean(draft.download_type_folder),
+        download_category_folder: Boolean(draft.download_category_folder),
         library_type_folder: Boolean(draft.library_type_folder !== false),
         library_category_folder: Boolean(draft.library_category_folder !== false),
         renaming: Boolean(draft.renaming !== false),
         scraping: Boolean(draft.scraping !== false),
-        notify: Boolean(draft.notify !== false),
       }
       const ok = await onSave(normalizedDraft)
       if (ok) {
@@ -1667,31 +1668,41 @@ export function DirectoryCard({
                   />
                 </div>
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                <SettingSwitchTile
+                  label="下载按类型建目录"
+                  help={{
+                    summary:
+                      '开启后自动下载时在源目录路径下追加一级媒体类型子目录（如 电影/、电视剧/）；默认关闭保持平铺。',
+                    recommended: '多类型共用下载根目录且需按类保种时可开启',
+                  }}
+                  checked={Boolean(draft.download_type_folder)}
+                  onCheckedChange={v => updateDraft('download_type_folder', v)}
+                />
+                <SettingSwitchTile
+                  label="下载按二级分类建目录"
+                  help={{
+                    summary:
+                      '开启后按二级分类规则在下载目录下追加子目录（如 国漫/、日番/、华语电影/）；显式指定保存路径时不受影响。',
+                  }}
+                  checked={Boolean(draft.download_category_folder)}
+                  onCheckedChange={v => updateDraft('download_category_folder', v)}
+                />
+              </div>
             </div>
 
             {/* 右列：媒体库入库 */}
             <div className="mp-well p-4 space-y-3">
               <div className="text-xs font-semibold text-[var(--fg-primary)]">目标媒体库与入库行为</div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
+                <div className="sm:col-span-2">
                   <Label htmlFor={`${uid}-library-storage`}>目标存储</Label>
                   <Select
                     id={`${uid}-library-storage`}
                     value={draft.library_storage || 'local'}
                     onValueChange={v => updateDraft('library_storage', v)}
                     options={destStorageOptions}
-                  />
-                </div>
-                <div>
-                  <Label htmlFor={`${uid}-monitor-mode`}>监控模式</Label>
-                  <Select
-                    id={`${uid}-monitor-mode`}
-                    value={draft.monitor_mode || 'fast'}
-                    onValueChange={v => updateDraft('monitor_mode', v)}
-                    options={[
-                      { value: 'fast', label: '性能模式 (inotify)' },
-                      { value: 'compatibility', label: '兼容模式 (轮询)' },
-                    ]}
                   />
                 </div>
                 <div className="sm:col-span-2">
@@ -1771,11 +1782,6 @@ export function DirectoryCard({
                   }}
                   checked={draft.library_category_folder !== false}
                   onCheckedChange={v => updateDraft('library_category_folder', v)}
-                />
-                <SettingSwitchTile
-                  label="发送入库通知"
-                  checked={draft.notify !== false}
-                  onCheckedChange={v => updateDraft('notify', v)}
                 />
               </div>
             </div>

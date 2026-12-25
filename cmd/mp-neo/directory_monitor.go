@@ -22,9 +22,11 @@ import (
 )
 
 const (
-	directoryMonitorStateConfigKey      = "DirectoryMonitorProcessedState"
-	directoryMonitorDefaultStableWindow = 30 * time.Second
-	maxDirectoryMonitorStateEntries     = 20000
+	directoryMonitorStateConfigKey             = "DirectoryMonitorProcessedState"
+	directoryMonitorDefaultStableWindow        = 30 * time.Second
+	directoryMonitorBackfillSkewTolerance      = 2 * time.Second
+	directoryMonitorContradictionSkewTolerance = 5 * time.Second
+	maxDirectoryMonitorStateEntries            = 20000
 )
 
 type directoryMonitorFileFingerprint struct {
@@ -258,6 +260,85 @@ func mutateDirectoryMonitorState(
 	return store.persistLatest(ctx, database, targetGen)
 }
 
+// isContradictoryDirectoryMonitorFingerprint 判断单条目录监控指纹是否自相矛盾：
+// 正常文件只能先写入再被目录监控处理（mtime <= processed_at + 容差）；
+// 若 processed_at > 0 且 mtime 明显晚于 processed_at + 容差，说明该指纹无效，应自愈清理以恢复重整。
+// 对 ProcessedAt <= 0 的旧数据或零值不触发清理，严防误伤存量文件。
+func isContradictoryDirectoryMonitorFingerprint(fp directoryMonitorFileFingerprint) bool {
+	if fp.ProcessedAt <= 0 || fp.MtimeUnixNano <= 0 {
+		return false
+	}
+	maxAllowedMtime := time.Unix(fp.ProcessedAt, 0).Add(directoryMonitorContradictionSkewTolerance).UnixNano()
+	return fp.MtimeUnixNano > maxAllowedMtime
+}
+
+type directoryMonitorStateForgetter struct {
+	db *db.DB
+}
+
+func newDirectoryMonitorStateForgetter(database *db.DB) *directoryMonitorStateForgetter {
+	if database == nil {
+		return nil
+	}
+	return &directoryMonitorStateForgetter{db: database}
+}
+
+func (f *directoryMonitorStateForgetter) ForgetProcessedPaths(ctx context.Context, paths []string) error {
+	if f == nil || f.db == nil || len(paths) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(paths)*2)
+	keys := make([]string, 0, len(paths)*2)
+	addKey := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		for _, cand := range []string{
+			db.NormalizeTransferSrcKey(trimmed),
+			db.NormalizeTransferSrcKey(filepath.Clean(trimmed)),
+		} {
+			if cand == "" {
+				continue
+			}
+			if _, dup := seen[cand]; dup {
+				continue
+			}
+			seen[cand] = struct{}{}
+			keys = append(keys, cand)
+		}
+	}
+	for _, p := range paths {
+		addKey(p)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	return mutateDirectoryMonitorState(ctx, f.db, func(state map[string]directoryMonitorFileFingerprint) bool {
+		changed := false
+		for _, k := range keys {
+			if _, ok := state[k]; ok {
+				delete(state, k)
+				changed = true
+			}
+		}
+		return changed
+	})
+}
+
+func (f *directoryMonitorStateForgetter) ClearProcessedState(ctx context.Context) error {
+	if f == nil || f.db == nil {
+		return nil
+	}
+	return mutateDirectoryMonitorState(ctx, f.db, func(state map[string]directoryMonitorFileFingerprint) bool {
+		if len(state) == 0 {
+			return false
+		}
+		clear(state)
+		return true
+	})
+}
+
 func runDirectoryMonitorJob(ctx context.Context, deps transferJobDeps, report scheduler.ProgressReporter) error {
 	return runDirectoryMonitorWithOptions(ctx, deps, report, directoryMonitorOptions{})
 }
@@ -377,6 +458,36 @@ func runDirectoryMonitorWithOptions(
 			report(100, "目录监控状态加载失败，已中止本轮扫描", nil)
 		}
 		return fmt.Errorf("目录监控加载已处理状态失败: %w", snapErr)
+	}
+
+	// 轻量自愈：清理自相矛盾的持久化指纹（ProcessedAt > 0 且 MtimeUnixNano 明显晚于 ProcessedAt + 容差），
+	// 使异常污染的指纹在下次扫描时自动恢复整理；对 ProcessedAt <= 0 的旧数据不触发自愈。
+	if len(initialState) > 0 {
+		var contradictory map[string]directoryMonitorFileFingerprint
+		for k, fp := range initialState {
+			if isContradictoryDirectoryMonitorFingerprint(fp) {
+				if contradictory == nil {
+					contradictory = make(map[string]directoryMonitorFileFingerprint)
+				}
+				contradictory[k] = fp
+				delete(initialState, k)
+			}
+		}
+		if len(contradictory) > 0 {
+			if deps.Logger != nil {
+				deps.Logger.InfoContext(ctx, "目录监控：检测到自相矛盾的历史指纹，已自动清理以恢复扫描", "count", len(contradictory))
+			}
+			_ = mutateDirectoryMonitorState(ctx, deps.DB, func(latest map[string]directoryMonitorFileFingerprint) bool {
+				changed := false
+				for k, badFP := range contradictory {
+					if cur, ok := latest[k]; ok && cur == badFP {
+						delete(latest, k)
+						changed = true
+					}
+				}
+				return changed
+			})
+		}
 	}
 
 	excludeMatcher := chain.LoadTransferExcludeMatcher(ctx, deps.DB, asSlogLogger(deps.Logger))
@@ -531,7 +642,7 @@ func runDirectoryMonitorWithOptions(
 				return nil
 			}
 
-			if isIncompleteOrHiddenMonitorFile(name) || !isSupportedVideoFile(cleanPath) {
+			if isIncompleteOrHiddenMonitorFile(name) || !isSupportedLocalMonitorMediaFile(cleanPath) {
 				return nil
 			}
 			info, serr := os.Stat(cleanPath)
@@ -616,10 +727,12 @@ func runDirectoryMonitorWithOptions(
 		}
 	}
 
-	// 平滑兼容已有 transferhistory 成功记录：仅对首次进入状态表（!hadState）的候选文件查库补录指纹并跳过，
-	// 若已有指纹但文件被覆盖更新（hadState=true 且 size/mtime 改变）则正常触发重整；查询失败必须 Fail-Closed 中止本轮扫描。
+	// 平滑兼容已有 transferhistory 成功记录：仅对首次进入状态表（!hadState）且存在有效历史成功时间、
+	// 同时满足 cand.mtime <= histAt + 时钟容差的候选文件补录指纹并跳过；
+	// 若文件 mtime 明显晚于历史成功记录时间（重新下载/覆盖同名文件），不得补录当前指纹跳过，必须进入本轮重整。
+	// 查询失败必须 Fail-Closed 中止本轮扫描。
 	if len(untrackedCandPaths) > 0 {
-		succeededSrcs, herr := deps.DB.FindSucceededTransferSrcs(ctx, untrackedCandPaths)
+		succeededSrcTimes, herr := deps.DB.FindSucceededTransferSrcLatestTimes(ctx, untrackedCandPaths)
 		if herr != nil {
 			if deps.Logger != nil {
 				deps.Logger.WarnContext(ctx, "目录监控查询历史成功记录失败，Fail-Closed 中止本轮扫描以防重复整理", "error", herr.Error())
@@ -633,19 +746,30 @@ func runDirectoryMonitorWithOptions(
 			}
 			return fmt.Errorf("目录监控查询历史成功记录失败: %w", herr)
 		}
-		if len(succeededSrcs) > 0 {
+		if len(succeededSrcTimes) > 0 {
 			backfill := make(map[string]directoryMonitorFileFingerprint)
 			filtered := make([]candidateFile, 0, len(candidates))
 			nowUnix := nowFn().Unix()
 			for _, cand := range candidates {
-				if !cand.hadState && succeededSrcs[cand.stateKey] {
-					backfill[cand.stateKey] = directoryMonitorFileFingerprint{
-						Path:          cand.path,
-						Size:          cand.size,
-						MtimeUnixNano: cand.mtime,
-						ProcessedAt:   nowUnix,
+				if !cand.hadState {
+					if histAt, ok := succeededSrcTimes[cand.stateKey]; ok && !histAt.IsZero() {
+						if cand.mtime <= histAt.Add(directoryMonitorBackfillSkewTolerance).UnixNano() {
+							backfill[cand.stateKey] = directoryMonitorFileFingerprint{
+								Path:          cand.path,
+								Size:          cand.size,
+								MtimeUnixNano: cand.mtime,
+								ProcessedAt:   nowUnix,
+							}
+							continue
+						}
+						if deps.Logger != nil {
+							deps.Logger.InfoContext(ctx, "目录监控：源文件比历史成功记录更新，重新触发整理",
+								"file", filepath.Base(cand.path),
+								"file_mtime", time.Unix(0, cand.mtime).Format("2006-01-02 15:04:05"),
+								"history_ok_at", histAt.Format("2006-01-02 15:04:05"),
+							)
+						}
 					}
-					continue
 				}
 				filtered = append(filtered, cand)
 			}
@@ -862,6 +986,16 @@ func runDirectoryMonitorWithOptions(
 			}
 
 			dirRule := resolveDirectoryRuleForStorageMediaSource(ctx, deps.DB, "local", cand.path, media.Type, mediaCat, localRoot)
+			// 严禁本地 .strm 索引文件触发上传云盘或二次生成 .strm
+			if chain.IsStrmExt(filepath.Ext(cand.path)) &&
+				(isCloudStorageLabel(dirRule.DestStorage) || chain.IsCloudTransferMode(dirRule.Mode)) {
+				excludedSkipped++
+				if deps.Logger != nil {
+					deps.Logger.WarnContext(ctx, "目录监控跳过本地 .strm 文件：目标为云盘存储，禁止二次上传或重复生成 .strm",
+						"file", baseName, "path", cand.path, "dest_storage", dirRule.DestStorage, "mode", string(dirRule.Mode))
+				}
+				return
+			}
 			relPath, rerr := buildStandardMediaRelPathWithFlags(ctx, deps.DB, deps.CategoryMatcher, parsed, media, cand.path, dirRule.HasFolderFlags, dirRule.UseTypeFolder, dirRule.UseCatFolder, deps.RenameHooks)
 			if rerr != nil {
 				failedFiles++

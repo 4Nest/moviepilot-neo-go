@@ -192,12 +192,22 @@ export default function ProfilePage() {
   const uid = useId()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
+  const token = useAuthStore(s => s.token)
   const user = useAuthStore(s => s.user)
   const remember = useAuthStore(s => s.remember)
   const setUser = useAuthStore(s => s.setUser)
   const logout = useAuthStore(s => s.logout)
   const setCustomizerOpen = useUIStore(s => s.setCustomizerOpen)
   const avatarDropzoneRef = useRef<HTMLDivElement | null>(null)
+  const isAuthenticated = Boolean(token || user)
+  const userKey = user?.id != null ? `uid:${user.id}` : user?.name ? `user:${user.name}` : 'anon'
+
+  const performLogout = async () => {
+    await queryClient.cancelQueries()
+    await logout()
+    queryClient.clear()
+    navigate('/login', { replace: true })
+  }
 
   const initialBase = readProfileBaseline(user)
   const [nickname, setNickname] = useState(initialBase.nickname)
@@ -242,10 +252,11 @@ export default function ProfilePage() {
   // 退出确认弹窗
   const [logoutOpen, setLogoutOpen] = useState(false)
 
-  // 拉取最新用户信息
+  // 拉取最新用户信息（按当前登录用户标识隔离 queryKey，双保险杜绝跨账号缓存命中）
   const currentUserQ = useQuery({
-    queryKey: ['user', 'current'],
+    queryKey: ['user', 'current', userKey],
     queryFn: () => api.get<CurrentUser>('user/current'),
+    enabled: isAuthenticated,
   })
 
   const draftValuesRef = useRef({ nickname, email, wechatUserId, telegramUserId })
@@ -254,6 +265,12 @@ export default function ProfilePage() {
   useEffect(() => {
     const u = currentUserQ.data
     if (!u) return
+    const authState = useAuthStore.getState()
+    if (!authState.token && !authState.user) return
+    if (authState.user) {
+      if (authState.user.id != null && u.id != null && authState.user.id !== u.id) return
+      if (authState.user.name && u.name && authState.user.name !== u.name) return
+    }
     setUser(u)
     const prevBase = readProfileBaseline(lastSyncedUserRef.current)
     const draft = draftValuesRef.current
@@ -274,29 +291,31 @@ export default function ProfilePage() {
   }, [currentUserQ.data, setUser])
 
   const mcpKeysQ = useQuery({
-    queryKey: ['mcp', 'keys'],
+    queryKey: ['mcp', 'keys', userKey],
     queryFn: async () => {
       const res = await api.get<McpApiKeyWithScopes[]>('mcp/keys')
       return Array.isArray(res) ? res : []
     },
+    enabled: isAuthenticated,
   })
 
   const passkeysQ = useQuery({
-    queryKey: ['mfa', 'passkey', 'list'],
+    queryKey: ['mfa', 'passkey', 'list', userKey],
     queryFn: async () => {
       const res = await api.get<PasskeyItem[] | { data?: PasskeyItem[] }>('mfa/passkey/list')
       if (Array.isArray(res)) return res
       return Array.isArray(res?.data) ? res.data : []
     },
+    enabled: isAuthenticated,
   })
 
   const envQ = useQuery({
-    queryKey: ['system', 'env', 'api-token'],
+    queryKey: ['system', 'env', 'api-token', userKey],
     queryFn: async () => {
       const res = await api.get<{ data?: Record<string, any> }>('system/env', { reveal: 'tokens' })
       return res?.data || {}
     },
-    enabled: Boolean(user?.is_superuser),
+    enabled: isAuthenticated && Boolean(user?.is_superuser),
   })
 
   const activeUser = currentUserQ.data || user
@@ -388,9 +407,7 @@ export default function ProfilePage() {
       setNewPassword('')
       setConfirmPassword('')
       toast.success('密码已更新，当前会话已退出，请重新登录')
-      void logout().finally(() => {
-        navigate('/login', { replace: true })
-      })
+      void performLogout()
     },
     onError: err => {
       const msg = err instanceof Error ? err.message : '修改密码失败'
@@ -1869,8 +1886,7 @@ export default function ProfilePage() {
         cancelText="取消"
         tone="danger"
         onConfirm={async () => {
-          await logout()
-          navigate('/login', { replace: true })
+          await performLogout()
         }}
       />
 

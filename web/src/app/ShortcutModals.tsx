@@ -168,23 +168,31 @@ function RecognizeModal({
   const [previewPath, setPreviewPath] = useState<string>('')
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewCopied, setPreviewCopied] = useState(false)
+  const [recResetKey, setRecResetKey] = useState(0)
   const previewSeqRef = useRef(0)
   const resultPanelRef = useRef<HTMLDivElement | null>(null)
+  const customWordsInputRef = useRef<HTMLTextAreaElement | null>(null)
+  const recUndoSnapshotRef = useRef<
+    Record<string, { customWords: string; isFile: boolean; mergeGlobalWords: boolean; autoRerun: boolean }>
+  >({})
 
   const savableWords = useMemo(() => parseSavableCustomWordLines(customWords), [customWords])
 
   const recognizeMut = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (override?: { customWords?: string; isFile?: boolean; mergeGlobalWords?: boolean }) => {
       const cleanTitle = title.trim()
       const cleanSubtitle = subtitle.trim()
-      const rawLines = customWords
+      const nextCustomWords = override?.customWords ?? customWords
+      const nextIsFile = override?.isFile ?? isFile
+      const nextMergeGlobal = override?.mergeGlobalWords ?? mergeGlobalWords
+      const rawLines = nextCustomWords
         .split(/\r?\n/)
         .map(line => line.trim())
         .filter(Boolean)
 
       let effectiveCustomWords: string | undefined
       if (rawLines.length > 0) {
-        if (mergeGlobalWords) {
+        if (nextMergeGlobal) {
           const hasGlobal = rawLines.some(line => line.toLowerCase() === '@global')
           effectiveCustomWords = hasGlobal ? rawLines.join('\n') : `@global\n${rawLines.join('\n')}`
         } else {
@@ -196,12 +204,12 @@ function RecognizeModal({
         title: cleanTitle,
         subtitle: cleanSubtitle || undefined,
         custom_words: effectiveCustomWords,
-        isfile: isFile ? 'true' : undefined,
+        isfile: nextIsFile ? 'true' : undefined,
       })
       assertApiSuccess(data, '名称识别失败')
-      return { data, cleanTitle, cleanSubtitle, effectiveCustomWords }
+      return { data, cleanTitle, cleanSubtitle, effectiveCustomWords, nextIsFile }
     },
-    onSuccess: async ({ data, cleanTitle, cleanSubtitle, effectiveCustomWords }) => {
+    onSuccess: async ({ data, cleanTitle, cleanSubtitle, effectiveCustomWords, nextIsFile }) => {
       setResult(data)
       setPreviewPath('')
       // 移动端单列纵向排布时，识别完成后自动定位至结果区，避免停留在表单区看不到新结果
@@ -228,7 +236,7 @@ function RecognizeModal({
           custom_words: effectiveCustomWords,
           filetype: filetype || undefined,
           tmdbid: tmdbid ? String(tmdbid) : undefined,
-          isfile: isFile ? 'true' : undefined,
+          isfile: nextIsFile ? 'true' : undefined,
         })
         if (previewSeqRef.current === reqSeq && prev?.data?.name) {
           setPreviewPath(prev.data.name)
@@ -250,7 +258,9 @@ function RecognizeModal({
       return
     }
     if (recognizeMut.isPending) return
-    recognizeMut.mutate()
+    recUndoSnapshotRef.current = {}
+    setRecResetKey(k => k + 1)
+    recognizeMut.mutate(undefined)
   }
 
   const handleShortcutKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement | HTMLInputElement>) => {
@@ -391,86 +401,145 @@ function RecognizeModal({
   const recognizeRecommendations = useMemo(() => {
     if (!meta) return []
     const items: Array<{ id: string; label: string; reason: string; signal: 0 | 1 | 2 | 3 }> = []
+    const displayBase = (meta.title || title.trim()).replace(/\s+/g, ' ').slice(0, 48)
 
     if (!media) {
       items.push({
         id: 'add-replace-rule',
-        label: '填入纠偏替换词',
-        reason: `未匹配到 TMDB 媒体，可将「${meta.title || title.trim()}」写入临时自定义识别词进行替换或指定 {[tmdbid=...]} 锚点后重跑。`,
+        label: '填入片名替换词',
+        reason: `未匹配到 TMDB 媒体：将自动把「${displayBase}」填入左侧临时词表并选中待替换片名，直接输入正确片名后按 Ctrl/⌘+Enter 即可重跑验证。`,
         signal: 3,
+      })
+      items.push({
+        id: 'add-tmdb-anchor',
+        label: '填入 TMDB ID 锚点',
+        reason: `若已知该作品的 TMDB 编号，可直接写入 {[tmdbid=...]} 精准锚定，绕过片名差异直连元数据。`,
+        signal: 2,
       })
       if (!isFile) {
         items.push({
           id: 'toggle-file-mode',
-          label: '切换文件路径模式',
-          reason: '若输入包含多级目录结构或文件名后缀，开启「按文件路径模式识别」可保留目录上下文辅助定位季号。',
+          label: '切换文件路径模式并重跑',
+          reason: '若输入包含多级目录或扩展名，开启「按文件路径模式识别」可保留目录上下文辅助定位季号并立即重新识别。',
           signal: 2,
         })
       }
-    } else if (typeof meta.overall_confidence === 'number' && meta.overall_confidence > 0 && meta.overall_confidence < 0.85) {
+    } else {
+      if (
+        media.tmdb_id &&
+        ((typeof meta.overall_confidence === 'number' && meta.overall_confidence > 0 && meta.overall_confidence < 0.85) ||
+          appliedWords.length === 0)
+      ) {
+        const isLowConf =
+          typeof meta.overall_confidence === 'number' && meta.overall_confidence > 0 && meta.overall_confidence < 0.85
+        items.push({
+          id: 'anchor-tmdb',
+          label: '生成 TMDB 锚点词并验证',
+          reason: isLowConf
+            ? `当前识别置信度 ${(meta.overall_confidence! * 100).toFixed(0)}% 偏低，可锁定「${media.title}」(TMDB #${media.tmdb_id}) 锚点词并立即试跑验证，避免后续误匹配。`
+            : `已命中「${media.title}」(TMDB #${media.tmdb_id})，如该番剧或系列易混淆多季，可一键写入锚点词并试跑，确认后追加到全局词表。`,
+          signal: isLowConf ? 2 : 3,
+        })
+      }
       items.push({
-        id: 'anchor-tmdb',
-        label: '生成 TMDB 锚点词',
-        reason: `当前识别置信度 ${(meta.overall_confidence * 100).toFixed(0)}% 偏低，可将「${media.title}」锁定为 TMDB #${media.tmdb_id} 锚点规则，避免后续误匹配。`,
+        id: 'add-replace-rule',
+        label: '识别有误，填入纠偏词',
+        reason: `若当前匹配的「${media.title}」并非目标作品，可一键填入「${displayBase} => 正确片名」并定位光标，直接改名重跑纠偏。`,
         signal: 2,
-      })
-    } else if (media.tmdb_id && appliedWords.length === 0) {
-      items.push({
-        id: 'anchor-tmdb',
-        label: '生成 TMDB 锚点词',
-        reason: `已成功匹配「${media.title}」(TMDB #${media.tmdb_id})，如该番剧或系列存在多季混淆，可一键生成精准锚点识别词沉淀至词表。`,
-        signal: 3,
       })
     }
 
     if (!mergeGlobalWords && appliedWords.length === 0) {
       items.push({
         id: 'enable-global-words',
-        label: '开启叠加全局词表',
-        reason: '当前已关闭全局词表叠加，开启后可自动复用站内维护的识别词与屏蔽规则。',
+        label: '开启叠加全局词表并重跑',
+        reason: '当前未叠加全局词表，开启后将自动复用站内维护的自定义识别词与屏蔽规则并立即重跑。',
         signal: 2,
       })
     }
 
-    if (onOpenWords && items.length > 0) {
-      items.push({
-        id: 'open-words-modal',
-        label: '前往全局词表维护',
-        reason: '打开 NeoLex v2 语法高亮词表编辑器，查看并批量管理长期生效的自定义识别词。',
-        signal: 1,
-      })
-    }
     return items
-  }, [meta, media, title, isFile, appliedWords.length, mergeGlobalWords, onOpenWords])
+  }, [meta, media, title, isFile, appliedWords.length, mergeGlobalWords])
+
+  const focusCustomWordsPlaceholder = (nextText: string, placeholder: string) => {
+    window.requestAnimationFrame(() => {
+      const el = customWordsInputRef.current
+      if (!el) return
+      el.focus()
+      const idx = nextText.lastIndexOf(placeholder)
+      if (idx >= 0) {
+        el.setSelectionRange(idx, idx + placeholder.length)
+      }
+    })
+  }
 
   const handleAcceptRecognizeRecommendation = (optionId: string) => {
+    const base = (meta?.title || media?.title || title.trim()).replace(/\s+/g, ' ').slice(0, 60)
+    const inferredType = (media?.type || meta?.type) === '电视剧' ? 'tv' : 'movie'
+    const appendLine = (line: string) => (customWords.trim() ? `${customWords.trim()}\n${line}` : line)
+
     if (optionId === 'add-replace-rule') {
-      const base = (meta?.title || title.trim()).replace(/\s+/g, ' ').slice(0, 60)
-      const draftLine = `${base} => 正确片名 {[tmdbid=0;type=tv]}`
-      setCustomWords(prev => (prev.trim() ? `${prev.trim()}\n${draftLine}` : draftLine))
-      toast.info('已填入临时替换词模板，修改后点击「开始识别」验证')
+      recUndoSnapshotRef.current[optionId] = { customWords, isFile, mergeGlobalWords, autoRerun: false }
+      const placeholder = '正确片名'
+      const nextWords = appendLine(`${base} => ${placeholder}`)
+      setCustomWords(nextWords)
+      focusCustomWordsPlaceholder(nextWords, placeholder)
+      toast.info('已填入替换词模板并选中占位符，直接输入正确片名后按 ⌘/Ctrl+Enter 验证')
+      return
+    }
+    if (optionId === 'add-tmdb-anchor') {
+      recUndoSnapshotRef.current[optionId] = { customWords, isFile, mergeGlobalWords, autoRerun: false }
+      const placeholder = '12345'
+      const nextWords = appendLine(`${base} => {[tmdbid=${placeholder};type=${inferredType}]}`)
+      setCustomWords(nextWords)
+      focusCustomWordsPlaceholder(nextWords, placeholder)
+      toast.info('已填入 TMDB 锚点模板并选中 ID，输入编号后按 ⌘/Ctrl+Enter 验证')
       return
     }
     if (optionId === 'anchor-tmdb' && media?.tmdb_id) {
-      const base = (meta?.title || media.title || title.trim()).replace(/\s+/g, ' ').slice(0, 60)
-      const typeToken = media.type === '电视剧' ? 'tv' : 'movie'
-      const anchorLine = `${base} => ${media.title || base} {[tmdbid=${media.tmdb_id};type=${typeToken}]}`
-      setCustomWords(prev => (prev.trim() ? `${prev.trim()}\n${anchorLine}` : anchorLine))
-      toast.success('已生成 TMDB 精准锚点词至临时词表')
+      recUndoSnapshotRef.current[optionId] = { customWords, isFile, mergeGlobalWords, autoRerun: true }
+      const anchorLine = `${base} => ${media.title || base} {[tmdbid=${media.tmdb_id};type=${inferredType}]}`
+      const nextWords = appendLine(anchorLine)
+      setCustomWords(nextWords)
+      toast.success('已写入 TMDB 锚点词并自动重跑验证')
+      if (title.trim() && !recognizeMut.isPending) {
+        recognizeMut.mutate({ customWords: nextWords })
+      }
       return
     }
     if (optionId === 'toggle-file-mode') {
+      recUndoSnapshotRef.current[optionId] = { customWords, isFile, mergeGlobalWords, autoRerun: true }
       setIsFile(true)
-      toast.info('已切换为文件路径模式，请重新点击「开始识别」')
+      toast.info('已开启文件路径模式并自动重跑识别')
+      if (title.trim() && !recognizeMut.isPending) {
+        recognizeMut.mutate({ isFile: true })
+      }
       return
     }
     if (optionId === 'enable-global-words') {
+      recUndoSnapshotRef.current[optionId] = { customWords, isFile, mergeGlobalWords, autoRerun: true }
       setMergeGlobalWords(true)
-      toast.info('已开启叠加全局词表')
-      return
+      toast.info('已开启叠加全局词表并自动重跑识别')
+      if (title.trim() && !recognizeMut.isPending) {
+        recognizeMut.mutate({ mergeGlobalWords: true })
+      }
     }
-    if (optionId === 'open-words-modal' && onOpenWords) {
-      onOpenWords()
+  }
+
+  const handleUndoRecognizeRecommendation = (optionId: string) => {
+    const snap = recUndoSnapshotRef.current[optionId]
+    if (!snap) return
+    delete recUndoSnapshotRef.current[optionId]
+    setCustomWords(snap.customWords)
+    setIsFile(snap.isFile)
+    setMergeGlobalWords(snap.mergeGlobalWords)
+    toast.info('已撤销刚才的纠偏修改')
+    if (snap.autoRerun && title.trim() && !recognizeMut.isPending) {
+      recognizeMut.mutate({
+        customWords: snap.customWords,
+        isFile: snap.isFile,
+        mergeGlobalWords: snap.mergeGlobalWords,
+      })
     }
   }
 
@@ -547,6 +616,7 @@ function RecognizeModal({
                   )}
                 </div>
                 <Textarea
+                  ref={customWordsInputRef}
                   id="recognize-custom-words"
                   rows={4}
                   value={customWords}
@@ -597,7 +667,7 @@ function RecognizeModal({
             {/* 右栏：Hero 卡片 + 词法解析 + 识别前后对比 + 整理路径预览 */}
             <div
               ref={resultPanelRef}
-              className="shrink-0 lg:shrink lg:flex-1 min-w-0 p-4 sm:p-5 space-y-4 lg:min-h-0 lg:overflow-y-auto bg-[var(--surface-recessed)]/45"
+              className="shrink-0 lg:shrink lg:flex-1 min-w-0 p-4 sm:p-5 space-y-4 lg:min-h-0 lg:overflow-y-auto overflow-x-hidden bg-[var(--surface-recessed)]/45"
             >
               {recognizeMut.isPending && !meta ? (
                 <div className="space-y-4" aria-busy="true" aria-label="正在识别名称">
@@ -815,16 +885,18 @@ function RecognizeModal({
                   {/* 5. 纠偏与锚点智能建议（SmartRecommendation） */}
                   {recognizeRecommendations.length > 0 && (
                     <SmartRecommendation
+                      key={recResetKey}
                       title="识别纠偏与词表建议"
                       options={recognizeRecommendations}
                       onAccept={opt => handleAcceptRecognizeRecommendation(opt.id)}
+                      onUndo={opt => handleUndoRecognizeRecommendation(opt.id)}
                       className="max-w-none"
                     />
                   )}
 
                   {/* 6. 识别结果快捷操作栏：复制完整诊断摘要 / 重跑识别 */}
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <span className="mp-text-ui text-[var(--fg-muted)]">快捷操作：复制诊断摘要或重新识别</span>
+                  <div className="flex items-center justify-between gap-2 pt-1 min-w-0">
+                    <span className="mp-text-ui text-[var(--fg-muted)] truncate">快捷操作：复制诊断摘要或重新识别</span>
                     <MessageActions
                       quiet={false}
                       actions={['copy', 'regenerate']}
@@ -833,7 +905,7 @@ function RecognizeModal({
                       onCopy={() => toast.success('识别诊断摘要已复制')}
                       onRegenerate={() => submitRecognize()}
                       label="识别结果操作"
-                      className="w-auto"
+                      className="w-auto shrink-0"
                     />
                   </div>
                 </div>
@@ -890,10 +962,14 @@ type TextWordKey = (typeof TEXT_WORD_TABS)[number]['key']
 type WordSectionKey = TextWordKey | 'WordsSyncSources'
 
 interface WordsSyncSourceItem {
+  id?: string
+  name?: string
   url: string
   enabled: boolean
   interval_days: number
   tables: string[]
+  words?: string[]
+  last_sync_at?: string
 }
 
 const SYNC_TABLE_LABELS: Array<{ id: string; label: string }> = [
@@ -923,7 +999,7 @@ function normalizeSyncSources(val: unknown): WordsSyncSourceItem[] {
     .filter(item => item && typeof item === 'object')
     .map(item => {
       const obj = item as Record<string, unknown>
-      return {
+      const out: WordsSyncSourceItem = {
         url: typeof obj.url === 'string' ? obj.url : '',
         enabled: obj.enabled !== false,
         interval_days: typeof obj.interval_days === 'number' && obj.interval_days > 0 ? obj.interval_days : 7,
@@ -931,6 +1007,11 @@ function normalizeSyncSources(val: unknown): WordsSyncSourceItem[] {
           ? obj.tables.map(t => String(t)).filter(Boolean)
           : SYNC_TABLE_LABELS.map(t => t.id),
       }
+      if (typeof obj.id === 'string' && obj.id.trim()) out.id = obj.id
+      if (typeof obj.name === 'string' && obj.name.trim()) out.name = obj.name
+      if (Array.isArray(obj.words)) out.words = obj.words.map(w => String(w))
+      if (typeof obj.last_sync_at === 'string' && obj.last_sync_at.trim()) out.last_sync_at = obj.last_sync_at
+      return out
     })
 }
 
@@ -1599,12 +1680,17 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
     [profilesQ.data],
   )
 
+  const [ruleRecResetKey, setRuleRecResetKey] = useState(0)
+  const ruleUndoSnapshotRef = useRef<Record<string, { profile: string; subtitle: string }>>({})
+
   const testMut = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (override?: { profile?: string; subtitle?: string }) => {
+      const nextProfile = override?.profile ?? profile
+      const nextSubtitle = override?.subtitle ?? subtitle
       const res = await api.get<{ success?: boolean; message?: string; data?: RuleTestResultPayload }>('system/ruletest', {
         title: title.trim(),
-        subtitle: subtitle.trim() || undefined,
-        rulegroup_name: profile.trim() || undefined,
+        subtitle: nextSubtitle.trim() || undefined,
+        rulegroup_name: nextProfile.trim() || undefined,
       })
       assertApiSuccess(res, '规则测试失败')
       return res?.data || null
@@ -1712,7 +1798,9 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
                     toast.warning('请输入测试标题')
                     return
                   }
-                  testMut.mutate()
+                  ruleUndoSnapshotRef.current = {}
+                  setRuleRecResetKey(k => k + 1)
+                  testMut.mutate(undefined)
                 }}
               >
                 执行测试
@@ -1774,23 +1862,38 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
 
               {ruleTestRecommendations.length > 0 && (
                 <SmartRecommendation
+                  key={ruleRecResetKey}
                   title="拦截排查建议"
                   options={ruleTestRecommendations}
                   className="max-w-none"
                   onAccept={opt => {
+                    ruleUndoSnapshotRef.current[opt.id] = { profile, subtitle }
                     if (opt.id === 'try-default-profile') {
                       setProfile('')
-                      toast.info('已切换为默认规则组，可重新执行测试对比')
+                      toast.info('已切换为默认规则组并自动重跑对比')
+                      if (title.trim() && !testMut.isPending) testMut.mutate({ profile: '' })
                     } else if (opt.id === 'clear-subtitle') {
                       setSubtitle('')
-                      toast.info('已清空副标题，可重新执行测试对比')
+                      toast.info('已清空副标题并自动重跑对比')
+                      if (title.trim() && !testMut.isPending) testMut.mutate({ subtitle: '' })
+                    }
+                  }}
+                  onUndo={opt => {
+                    const snap = ruleUndoSnapshotRef.current[opt.id]
+                    if (!snap) return
+                    delete ruleUndoSnapshotRef.current[opt.id]
+                    setProfile(snap.profile)
+                    setSubtitle(snap.subtitle)
+                    toast.info('已撤销排查切换并还原测试条件')
+                    if (title.trim() && !testMut.isPending) {
+                      testMut.mutate({ profile: snap.profile, subtitle: snap.subtitle })
                     }
                   }}
                 />
               )}
 
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <span className="mp-text-ui text-[var(--fg-muted)]">复制裁决账单或重新执行测试</span>
+              <div className="flex items-center justify-between gap-2 pt-1 min-w-0">
+                <span className="mp-text-ui text-[var(--fg-muted)] truncate">复制裁决账单或重新执行测试</span>
                 <MessageActions
                   quiet={false}
                   actions={['copy', 'regenerate']}
@@ -1798,10 +1901,14 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
                   regenerating={testMut.isPending}
                   onCopy={() => toast.success('规则测试账单已复制')}
                   onRegenerate={() => {
-                    if (title.trim() && !testMut.isPending) testMut.mutate()
+                    if (title.trim() && !testMut.isPending) {
+                      ruleUndoSnapshotRef.current = {}
+                      setRuleRecResetKey(k => k + 1)
+                      testMut.mutate(undefined)
+                    }
                   }}
                   label="规则测试结果操作"
-                  className="w-auto"
+                  className="w-auto shrink-0"
                 />
               </div>
             </div>

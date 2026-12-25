@@ -253,7 +253,7 @@ const BUILTIN_PERMISSION_CATALOG: Record<
   },
   'user:read': {
     name: '读取本地用户列表',
-    description: '读取 MoviePilot 本地用户摘要（不含密码哈希）。',
+    description: '读取 MoviePilot NEO GO 本地用户摘要（不含密码哈希）。',
     risk: 'low',
   },
   'user:write': {

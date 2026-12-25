@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"golang.org/x/sync/singleflight"
 
@@ -77,15 +79,129 @@ func (c *Config) withDefaults() Config {
 	if out.CircuitCooldown <= 0 {
 		out.CircuitCooldown = 60 * time.Second
 	}
-	if out.HTTPClient == nil {
-		out.HTTPClient = &http.Client{
-			Timeout: out.Timeout,
+	out.HTTPClient = wrapSafeExtHTTPClient(out.HTTPClient, out.Timeout)
+	return out
+}
+
+func isBlockedExtModelAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast()
+}
+
+// parseLegacyIPv4Host 解析十六进制（0xa9fea9fe）、纯十进制（2852039166）、八进制（0251.0376.0251.0376）
+// 或 2/3 段短写 IPv4 字面量，防止非标准 IP 形态绕过 netip.ParseAddr 链路本地检查。
+func parseLegacyIPv4Host(host string) (netip.Addr, bool) {
+	if host == "" || strings.Contains(host, ":") {
+		return netip.Addr{}, false
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, p := range parts {
+		if p == "" {
+			return netip.Addr{}, false
+		}
+		v, err := strconv.ParseUint(p, 0, 32)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		vals[i] = v
+	}
+	var ip uint32
+	switch len(vals) {
+	case 1:
+		ip = uint32(vals[0])
+	case 2:
+		if vals[0] > 0xff || vals[1] > 0xffffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1])
+	case 3:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2])
+	case 4:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2]<<8 | vals[3])
+	}
+	return netip.AddrFrom4([4]byte{byte(ip >> 24), byte(ip >> 16), byte(ip >> 8), byte(ip)}), true
+}
+
+func wrapSafeExtHTTPClient(hc *http.Client, timeout time.Duration) *http.Client {
+	if hc == nil {
+		baseTr := http.DefaultTransport.(*http.Transport).Clone()
+		baseTr.DialContext = wrapSafeExtDialContext(baseTr.DialContext)
+		return &http.Client{
+			Timeout:   timeout,
+			Transport: baseTr,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		}
 	}
-	return out
+	cp := *hc
+	if cp.CheckRedirect == nil {
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	if cp.Transport == nil {
+		baseTr := http.DefaultTransport.(*http.Transport).Clone()
+		baseTr.DialContext = wrapSafeExtDialContext(baseTr.DialContext)
+		cp.Transport = baseTr
+	} else if tr, ok := cp.Transport.(*http.Transport); ok {
+		trCopy := tr.Clone()
+		trCopy.DialContext = wrapSafeExtDialContext(trCopy.DialContext)
+		cp.Transport = trCopy
+	}
+	return &cp
+}
+
+func wrapSafeExtDialContext(orig func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if orig == nil {
+		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		orig = d.DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		lowerHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if lowerHost == "metadata.google.internal" || lowerHost == "metadata.goog" {
+			return nil, errors.New("extmodel: 禁止访问云元数据地址")
+		}
+		if ipAddr, err := netip.ParseAddr(lowerHost); err == nil {
+			if isBlockedExtModelAddr(ipAddr) {
+				return nil, errors.New("extmodel: 禁止访问链路本地、未指定或组播地址")
+			}
+			return orig(ctx, network, addr)
+		}
+		if legacyIP, ok := parseLegacyIPv4Host(lowerHost); ok {
+			if isBlockedExtModelAddr(legacyIP) {
+				return nil, errors.New("extmodel: 禁止访问链路本地、未指定或组播地址")
+			}
+			return orig(ctx, network, net.JoinHostPort(legacyIP.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", lowerHost)
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range ips {
+			if isBlockedExtModelAddr(ip) {
+				return nil, errors.New("extmodel: 禁止访问解析至链路本地、未指定或组播地址的目标主机")
+			}
+		}
+		if len(ips) > 0 {
+			return orig(ctx, network, net.JoinHostPort(ips[0].Unmap().String(), port))
+		}
+		return orig(ctx, network, addr)
+	}
 }
 
 // Capabilities 表示 GET /api/capabilities 返回的 TSLM v2 能力探测响应。
@@ -151,11 +267,87 @@ type cacheEntry struct {
 	pred *Prediction
 }
 
+type predFlightCall struct {
+	done    chan struct{}
+	val     *Prediction
+	err     error
+	waiters int
+	cancel  context.CancelFunc
+}
+
+type predFlightGroup struct {
+	mu    sync.Mutex
+	calls map[string]*predFlightCall
+}
+
+func (g *predFlightGroup) Do(ctx context.Context, key string, fn func(context.Context) (*Prediction, error)) (*Prediction, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[string]*predFlightCall)
+	}
+	if c, ok := g.calls[key]; ok {
+		c.waiters++
+		g.mu.Unlock()
+		return g.wait(ctx, key, c)
+	}
+	callCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	c := &predFlightCall{
+		done:    make(chan struct{}),
+		waiters: 1,
+		cancel:  cancel,
+	}
+	g.calls[key] = c
+	g.mu.Unlock()
+
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				c.err = fmt.Errorf("extmodel singleflight panic: %v", r)
+			}
+			cancel()
+			g.mu.Lock()
+			if g.calls[key] == c {
+				delete(g.calls, key)
+			}
+			g.mu.Unlock()
+			close(c.done)
+		}()
+		c.val, c.err = fn(callCtx)
+	}()
+
+	return g.wait(ctx, key, c)
+}
+
+func (g *predFlightGroup) wait(ctx context.Context, key string, c *predFlightCall) (*Prediction, error) {
+	select {
+	case <-c.done:
+		return c.val, c.err
+	case <-ctx.Done():
+		var toCancel context.CancelFunc
+		g.mu.Lock()
+		c.waiters--
+		if c.waiters <= 0 {
+			if g.calls[key] == c {
+				delete(g.calls, key)
+			}
+			toCancel = c.cancel
+		}
+		g.mu.Unlock()
+		if toCancel != nil {
+			toCancel()
+		}
+		return nil, ctx.Err()
+	}
+}
+
 // Client 封装 TSLM v1/v2 HTTP 通信、能力探测、LRU 缓存、singleflight 去重与 3 次失败 60s 熔断器。
 type Client struct {
 	cfgMu sync.RWMutex
 	cfg   Config
-	sf    singleflight.Group
+	sf    predFlightGroup
 	capSF singleflight.Group
 
 	capMu    sync.RWMutex
@@ -216,6 +408,10 @@ func (c *Client) UpdateConfig(cfg Config) {
 		c.caps = nil
 		c.capsDone = false
 		c.capMu.Unlock()
+		c.cacheMu.Lock()
+		c.cacheList.Init()
+		clear(c.cacheMap)
+		c.cacheMu.Unlock()
 	}
 	c.cbMu.Lock()
 	c.consecFails = 0
@@ -255,12 +451,19 @@ func validateEndpoint(endpoint string) error {
 		return errors.New("extmodel: 禁止访问云元数据地址")
 	}
 	if addr, err := netip.ParseAddr(lowerHost); err == nil {
-		addr = addr.Unmap()
-		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
+		if isBlockedExtModelAddr(addr) {
+			return errors.New("extmodel: 禁止访问链路本地、未指定或组播地址")
+		}
+	} else if legacyIP, ok := parseLegacyIPv4Host(lowerHost); ok {
+		if isBlockedExtModelAddr(legacyIP) {
 			return errors.New("extmodel: 禁止访问链路本地、未指定或组播地址")
 		}
 	}
 	return nil
+}
+
+func isCallerCanceled(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled)
 }
 
 func truncateRunes(s string, maxLen int) string {
@@ -286,7 +489,9 @@ func (c *Client) ProbeCapabilities(ctx context.Context) (*Capabilities, error) {
 
 	resp, err := cfg.HTTPClient.Do(req)
 	if err != nil {
-		c.recordFailure()
+		if !isCallerCanceled(ctx, err) {
+			c.recordFailure()
+		}
 		return nil, err
 	}
 
@@ -294,7 +499,9 @@ func (c *Client) ProbeCapabilities(ctx context.Context) (*Capabilities, error) {
 		drainAndClose(resp.Body)
 		caps, perr := c.probeV1Predict(ctx)
 		if perr != nil {
-			c.recordFailure()
+			if !isCallerCanceled(ctx, perr) {
+				c.recordFailure()
+			}
 			return nil, perr
 		}
 		c.setCapabilities(caps)
@@ -503,7 +710,10 @@ func (c *Client) recordSuccess() {
 }
 
 func (c *Client) makeCacheKey(title, subtitle, modelHash string) string {
+	endpoint := c.Config().Endpoint
 	h := sha1.New()
+	_, _ = io.WriteString(h, endpoint)
+	_, _ = io.WriteString(h, "\x00")
 	_, _ = io.WriteString(h, title)
 	_, _ = io.WriteString(h, "\x00")
 	_, _ = io.WriteString(h, subtitle)
@@ -575,35 +785,35 @@ func (c *Client) predictWithCaps(ctx context.Context, title, subtitle string, ca
 		return hit, nil
 	}
 
-	v, err, _ := c.sf.Do(cacheKey, func() (any, error) {
+	pred, err := c.sf.Do(ctx, cacheKey, func(callCtx context.Context) (*Prediction, error) {
 		if hit := c.getCache(cacheKey); hit != nil {
 			return hit, nil
 		}
 		if c.isCircuitOpen() {
 			return nil, ErrCircuitOpen
 		}
-		var pred *Prediction
-		var err error
+		var p *Prediction
+		var perr error
 		if caps.SupportsV2 {
-			batch, berr := c.callV2Batch(ctx, []domain.RecognizeInput{{Title: title, Subtitle: subtitle}}, caps.ModelHash)
+			batch, berr := c.callV2Batch(callCtx, []domain.RecognizeInput{{Title: title, Subtitle: subtitle}}, caps.ModelHash)
 			if berr == nil && len(batch) == 1 {
-				pred = batch[0]
+				p = batch[0]
 			} else {
-				err = berr
+				perr = berr
 			}
 		} else {
-			pred, err = c.callV1Single(ctx, title, subtitle, caps.ModelHash)
+			p, perr = c.callV1Single(callCtx, title, subtitle, caps.ModelHash)
 		}
-		if err != nil {
-			return nil, err
+		if perr != nil {
+			return nil, perr
 		}
-		c.putCache(cacheKey, pred)
-		return pred, nil
+		c.putCache(cacheKey, p)
+		return p, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return v.(*Prediction), nil
+	return pred, nil
 }
 
 // PredictBatch 批量 MicroBatch 预测（v2 直发 /api/v2/predict/batch，v1 自动逐条回退，命中缓存项跳过请求）。
@@ -711,7 +921,9 @@ func (c *Client) callV1Single(ctx context.Context, title, subtitle, modelHash st
 
 	resp, err := cfg.HTTPClient.Do(req)
 	if err != nil {
-		c.recordFailure()
+		if !isCallerCanceled(ctx, err) {
+			c.recordFailure()
+		}
 		return nil, err
 	}
 	defer drainAndClose(resp.Body)
@@ -722,7 +934,9 @@ func (c *Client) callV1Single(ctx context.Context, title, subtitle, modelHash st
 	}
 	var out v1PredictResp
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&out); err != nil {
-		c.recordFailure()
+		if !isCallerCanceled(ctx, err) {
+			c.recordFailure()
+		}
 		return nil, err
 	}
 	c.recordSuccess()
@@ -779,7 +993,9 @@ func (c *Client) callV2Batch(ctx context.Context, items []domain.RecognizeInput,
 
 	resp, err := cfg.HTTPClient.Do(req)
 	if err != nil {
-		c.recordFailure()
+		if !isCallerCanceled(ctx, err) {
+			c.recordFailure()
+		}
 		return nil, err
 	}
 	defer drainAndClose(resp.Body)
@@ -790,7 +1006,9 @@ func (c *Client) callV2Batch(ctx context.Context, items []domain.RecognizeInput,
 	}
 	var out v2BatchResp
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&out); err != nil {
-		c.recordFailure()
+		if !isCallerCanceled(ctx, err) {
+			c.recordFailure()
+		}
 		return nil, err
 	}
 	if len(out.Items) != len(items) {
@@ -819,7 +1037,7 @@ func (c *Client) callV2Batch(ctx context.Context, items []domain.RecognizeInput,
 	return preds, nil
 }
 
-// alignRuneSpans 严格按 []rune 码点偏移切片提取并校验实体文本，杜绝 UTF-8 字节与 Python/Unicode 码点错位或前导空白静默篡改。
+// alignRuneSpans 严格按 []rune 码点偏移切片提取并校验实体文本，杜绝 UTF-8 字节与 Python/Unicode 码点错位、越界伪造注入或重复子串首处误定位。
 func alignRuneSpans(title, subtitle string, spans []EntitySpan) []EntitySpan {
 	titleRunes := []rune(title)
 	subRunes := []rune(subtitle)
@@ -831,21 +1049,51 @@ func alignRuneSpans(title, subtitle string, spans []EntitySpan) []EntitySpan {
 			srcRunes = subRunes
 			srcStr = subtitle
 		}
-		if sp.Start >= 0 && sp.End > sp.Start && sp.End <= len(srcRunes) {
-			sliced := string(srcRunes[sp.Start:sp.End])
-			if sp.Text == "" || sliced == sp.Text {
-				sp.Text = sliced
-			} else if sp.Text != "" {
-				// 偏移与服务端原文不一致时（例如历史服务误 .strip()），尝试精确子串回退定位；无法定位则丢弃损坏 span
-				idx := strings.Index(srcStr, sp.Text)
-				if idx < 0 {
-					continue
-				}
-				startRune := len([]rune(srcStr[:idx]))
-				endRune := startRune + len([]rune(sp.Text))
-				sp.Start = startRune
-				sp.End = endRune
+		// 兼容旧版 TSLM v1 仅返回 text 未返回 start/end（全零）的纯文本实体；
+		// 只要携带了任意非零偏移量，则必须严格校验 [0 <= Start < End <= len(srcRunes)]，越界或负偏移一律丢弃防伪造注入。
+		if sp.Start == 0 && sp.End == 0 {
+			if sp.Text != "" {
+				out = append(out, sp)
 			}
+			continue
+		}
+		if sp.Start < 0 || sp.End <= sp.Start || sp.End > len(srcRunes) {
+			continue
+		}
+		sliced := string(srcRunes[sp.Start:sp.End])
+		if sp.Text == "" || sliced == sp.Text {
+			sp.Text = sliced
+		} else {
+			// 偏移与服务端原文不一致时（例如历史服务误 .strip()），按距原 sp.Start 最近的精确子串重定位；无法定位则丢弃
+			bestStartRune := -1
+			bestDist := 1<<31 - 1
+			textRuneLen := len([]rune(sp.Text))
+			searchFrom := 0
+			for searchFrom <= len(srcStr) {
+				rel := strings.Index(srcStr[searchFrom:], sp.Text)
+				if rel < 0 {
+					break
+				}
+				bytePos := searchFrom + rel
+				candStart := len([]rune(srcStr[:bytePos]))
+				dist := candStart - sp.Start
+				if dist < 0 {
+					dist = -dist
+				}
+				if dist < bestDist {
+					bestDist = dist
+					bestStartRune = candStart
+				}
+				searchFrom = bytePos + len(sp.Text)
+				if len(sp.Text) == 0 {
+					break
+				}
+			}
+			if bestStartRune < 0 {
+				continue
+			}
+			sp.Start = bestStartRune
+			sp.End = bestStartRune + textRuneLen
 		}
 		if sp.Text != "" {
 			out = append(out, sp)
@@ -1314,6 +1562,11 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 	}
 
 	applied := false
+	hasExplicitAnchor := pm.ExplicitTMDBID != nil || pm.ExplicitBangumiID != nil || pm.ExplicitAnilistID != nil ||
+		strings.TrimSpace(pm.ExplicitDoubanID) != "" || pm.ExplicitType != ""
+	hasOverlayRule := len(pm.ApplyWords) > 0
+	lockSeason := (hasExplicitAnchor || hasOverlayRule) && pm.BeginSeason != nil
+	lockEpisode := (hasExplicitAnchor || hasOverlayRule) && pm.BeginEpisode != nil
 	origTitleLowConf := pm.TitleConfidence < 0.85 || len(pm.AmbiguityFlags) > 0
 	origNumAmbiguous := isNumericAmbiguousTitle(pm.Title) || isNumericAmbiguousTitle(pm.ENName)
 	highConfPred := pred.Confidence >= 0.88
@@ -1353,6 +1606,9 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 		label := strings.ToUpper(strings.TrimSpace(ent.Label))
 		switch label {
 		case "TITLE", "TITLE_EN", "EN_TITLE", "EN_NAME":
+			if isTruncatedWordFragment(val, pm.OrgString) {
+				continue
+			}
 			// Issue #262 残留回归护栏：模型常把行首括号年份前缀切成碎片实体（"(" / "2019)1917"），
 			// 合并前必须清洗，否则宿主正确的纯数字片名会被改写成 "(" 并落盘成 "( (2019)" 脏目录。
 			canonVal, okVal := sanitizeModelTitleValue(val)
@@ -1370,6 +1626,9 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 				applied = true
 			}
 		case "TITLE_ALT", "ALT_TITLE", "AKA":
+			if isTruncatedWordFragment(val, pm.OrgString) {
+				continue
+			}
 			if !hasTitleAlt && altFallbackEN == "" && src == "title" {
 				if canonVal, okVal := sanitizeModelTitleValue(val); okVal {
 					altFallbackEN = canonVal
@@ -1377,6 +1636,9 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 				}
 			}
 		case "TITLE_CN", "CN_TITLE", "CN_NAME":
+			if isTruncatedWordFragment(val, pm.OrgString) {
+				continue
+			}
 			canonCN, okCN := sanitizeModelTitleValue(val)
 			if !okCN {
 				continue
@@ -1396,7 +1658,14 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 				applied = true
 			}
 		case "TITLE_JP", "JP_TITLE", "JP_NAME":
-			setStr(&pm.JPName, &hasTitleJP, val, preferModel)
+			if isTruncatedWordFragment(val, pm.OrgString) {
+				continue
+			}
+			canonJP, okJP := sanitizeModelTitleValue(val)
+			if !okJP {
+				continue
+			}
+			setStr(&pm.JPName, &hasTitleJP, canonJP, preferModel)
 		case "YEAR":
 			if !hasYear {
 				// 污染文本（"2019)1917"）必须整体拒绝，绝不截取子串当成年份
@@ -1416,6 +1685,9 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 				}
 			}
 		case "SEASON":
+			if lockSeason {
+				continue
+			}
 			if s1, s2, ok := extractSeasonRange(val); ok {
 				if !hasSeason {
 					if preferModel || pm.BeginSeason == nil {
@@ -1452,6 +1724,9 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 				}
 			}
 		case "EPISODE":
+			if lockEpisode {
+				continue
+			}
 			if total, isTotal := extractTotalEpisode(val); isTotal {
 				if !hasTotalEp && (preferModel || pm.TotalEpisode <= 1) {
 					pm.TotalEpisode = total
@@ -1537,6 +1812,7 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 	}
 
 	if applied {
+		pm.SeasonEpisode = metainfo.FormatSeasonEpisode(pm)
 		pm.ExtModelApplied = true
 		if preferModel {
 			pm.SourceEngine = pred.Protocol
@@ -1692,4 +1968,66 @@ func extractIntRange(s string) (int, int, bool) {
 		return nums[0], nums[1], true
 	}
 	return nums[0], nums[0], true
+}
+
+// isTruncatedWordFragment 拦截外置模型把完整连续词腰斩为碎片（如 "オルケリア" -> "オ" / "Princess" -> "P"）的错误标题覆写，
+// 同时放行真正独立的单字片名（如 "影.2018.1080p" -> "影" 或 "X.2022.1080p" -> "X"）。
+func isTruncatedWordFragment(candidate, orgText string) bool {
+	cand := strings.TrimSpace(candidate)
+	if cand == "" {
+		return true
+	}
+	candRunes := []rune(cand)
+	if len(candRunes) > 2 {
+		return false
+	}
+	// 纯单假名（如 "オ" / "ア"）在无独立边界确认时天然高风险
+	last := candRunes[len(candRunes)-1]
+	first := candRunes[0]
+	isKana := func(r rune) bool {
+		return unicode.In(r, unicode.Katakana, unicode.Hiragana) || r == 'ー'
+	}
+	sameScript := func(a, b rune) bool {
+		switch {
+		case unicode.Is(unicode.Katakana, a) || a == 'ー':
+			return unicode.Is(unicode.Katakana, b) || b == 'ー'
+		case unicode.Is(unicode.Hiragana, a):
+			return unicode.Is(unicode.Hiragana, b)
+		case unicode.Is(unicode.Han, a):
+			return unicode.Is(unicode.Han, b)
+		case unicode.Is(unicode.Latin, a):
+			return unicode.Is(unicode.Latin, b)
+		default:
+			return false
+		}
+	}
+	if orgText == "" {
+		return len(candRunes) == 1 && isKana(first)
+	}
+	orgRunes := []rune(orgText)
+	matchedAny := false
+	hasCleanBoundary := false
+	for i := 0; i+len(candRunes) <= len(orgRunes); i++ {
+		eq := true
+		for k := 0; k < len(candRunes); k++ {
+			if unicode.ToLower(orgRunes[i+k]) != unicode.ToLower(candRunes[k]) {
+				eq = false
+				break
+			}
+		}
+		if !eq {
+			continue
+		}
+		matchedAny = true
+		leftJoined := i > 0 && sameScript(first, orgRunes[i-1])
+		rightJoined := i+len(candRunes) < len(orgRunes) && sameScript(last, orgRunes[i+len(candRunes)])
+		if !leftJoined && !rightJoined {
+			hasCleanBoundary = true
+			break
+		}
+	}
+	if matchedAny && !hasCleanBoundary {
+		return true
+	}
+	return len(candRunes) == 1 && isKana(first) && !hasCleanBoundary
 }

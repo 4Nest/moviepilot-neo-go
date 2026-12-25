@@ -38,17 +38,19 @@ func (f fakeOfflineMediaRecognizer) ParseBatch(ctx context.Context, items []doma
 }
 
 type fakeOfflineCloudServer struct {
-	mu               sync.Mutex
-	httpCalls        atomic.Int32
-	listTaskCalls    atomic.Int32
-	moveFailRemain   int
-	renamed          map[string]string
-	moved            map[string]string
-	tasks            []map[string]any
-	infoByID         map[string]map[string]any
-	dirChildren      map[string][]map[string]any
-	folderByPath     map[string]string
-	nextFolderID     int
+	mu             sync.Mutex
+	httpCalls      atomic.Int32
+	listTaskCalls  atomic.Int32
+	moveFailRemain int
+	renamed        map[string]string
+	moved          map[string]string
+	tasks          []map[string]any
+	infoByID       map[string]map[string]any
+	dirChildren    map[string][]map[string]any
+	folderByPath   map[string]string
+	nextFolderID   int
+	onListFiles    func(cid string)
+	onMove         func(fileIDs []string)
 }
 
 func newFakeOfflineCloudServer() *fakeOfflineCloudServer {
@@ -139,8 +141,14 @@ func (f *fakeOfflineCloudServer) handler() http.Handler {
 			})
 		case "/open/ufile/files":
 			cid := r.URL.Query().Get("cid")
-			entries := f.dirChildren[cid]
+			entries := append([]map[string]any(nil), f.dirChildren[cid]...)
+			hook := f.onListFiles
+			f.mu.Unlock()
+			if hook != nil {
+				hook(cid)
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": entries})
+			f.mu.Lock()
 		case "/open/ufile/update":
 			_ = r.ParseForm()
 			fid := r.FormValue("file_id")
@@ -156,12 +164,21 @@ func (f *fakeOfflineCloudServer) handler() http.Handler {
 			}
 			fids := strings.Split(r.FormValue("file_ids"), ",")
 			toCID := r.FormValue("to_cid")
+			movedIDs := make([]string, 0, len(fids))
 			for _, fid := range fids {
-				if strings.TrimSpace(fid) != "" {
-					f.moved[strings.TrimSpace(fid)] = toCID
+				trimmed := strings.TrimSpace(fid)
+				if trimmed != "" {
+					f.moved[trimmed] = toCID
+					movedIDs = append(movedIDs, trimmed)
 				}
 			}
+			hook := f.onMove
+			f.mu.Unlock()
+			if hook != nil {
+				hook(movedIDs)
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "state": true})
+			f.mu.Lock()
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "state": true})
 		}
@@ -477,5 +494,282 @@ func TestCloud115OfflineSync_EndToEndDirAndSingleFileCacheRefreshAndRetryCap(t *
 	_ = runCloud115OfflineSyncJob(ctx, deps, nil)
 	if fake.listTaskCalls.Load() != callsAfterFail {
 		t.Fatalf("转 failed 后不应再触发 115 API 轮询")
+	}
+}
+
+func TestShouldSkipOfflineVideoCandidate_RootPathRelativeAndEdgeCases(t *testing.T) {
+	matcher := chain.CompileTransferExcludeMatcher([]string{
+		`^ArchiveVault$`,
+		`Season 01/BehindScenes/.*\.mkv$`,
+		`\bBonusCut\b`,
+		`CustomTag`,
+	}, nil)
+
+	cases := []struct {
+		name     string
+		filePath string
+		rootPath string
+		matcher  *chain.TransferExcludeMatcher
+		wantSkip bool
+	}{
+		{
+			name:     "自定义子目录名正则命中（不依赖硬编码目录名 switch）",
+			filePath: "/云下载/Nebula.Saga.S01/ArchiveVault/Nebula.Saga.S01E01.1080p.mkv",
+			rootPath: "/云下载/Nebula.Saga.S01",
+			matcher:  matcher,
+			wantSkip: true,
+		},
+		{
+			name:     "多级嵌套子目录相对路径正则命中",
+			filePath: "/云下载/Nebula.Saga.S01/Season 01/BehindScenes/MakingOf.mkv",
+			rootPath: "/云下载/Nebula.Saga.S01",
+			matcher:  matcher,
+			wantSkip: true,
+		},
+		{
+			name:     "rootPath 含尾部斜杠仍正确命中自定义子目录",
+			filePath: "/云下载/Nebula.Saga.S01/ArchiveVault/Nebula.Saga.S01E02.mkv",
+			rootPath: "/云下载/Nebula.Saga.S01/",
+			matcher:  matcher,
+			wantSkip: true,
+		},
+		{
+			name:     "rootPath 前缀包含屏蔽词本身绝不误伤正片（与云盘目录展开一致）",
+			filePath: "/云下载/ArchiveVault/Nebula.Saga.S01E01.1080p.mkv",
+			rootPath: "/云下载/ArchiveVault",
+			matcher:  matcher,
+			wantSkip: false,
+		},
+		{
+			name:     "单文件离线任务父目录含屏蔽词或硬编码噪音名绝不误伤",
+			filePath: "/云下载/SPs/Orbit.Feature.2025.2160p.mkv",
+			rootPath: "/云下载/SPs",
+			matcher:  matcher,
+			wantSkip: false,
+		},
+		{
+			name:     "单文件离线任务根目录位于根路径时正常放行正片",
+			filePath: "/Orbit.Feature.2025.2160p.mkv",
+			rootPath: "/",
+			matcher:  matcher,
+			wantSkip: false,
+		},
+		{
+			name:     "单文件离线任务文件名命中屏蔽词时跳过",
+			filePath: "/云下载/Orbit.Feature.2025.BonusCut.mkv",
+			rootPath: "/云下载",
+			matcher:  matcher,
+			wantSkip: true,
+		},
+		{
+			name:     "空 rootPath 时文件名规则正常命中",
+			filePath: "/云下载/Nebula.Saga.CustomTag.mkv",
+			rootPath: "",
+			matcher:  matcher,
+			wantSkip: true,
+		},
+		{
+			name:     "空 rootPath 时普通正片不误伤且不崩溃",
+			filePath: "/云下载/ArchiveVault/Nebula.Saga.S01E01.mkv",
+			rootPath: "",
+			matcher:  matcher,
+			wantSkip: false,
+		},
+		{
+			name:     "空 rootPath 时硬编码噪音目录兜底不回归",
+			filePath: "/云下载/Nebula.Saga/SPs/Nebula.Saga.OVA.mkv",
+			rootPath: "",
+			matcher:  nil,
+			wantSkip: true,
+		},
+		{
+			name:     "隐藏文件与空路径直接跳过",
+			filePath: "/云下载/Nebula.Saga/.hidden.mkv",
+			rootPath: "/云下载/Nebula.Saga",
+			matcher:  matcher,
+			wantSkip: true,
+		},
+		{
+			name:     "空路径直接跳过",
+			filePath: "",
+			rootPath: "/云下载/Nebula.Saga",
+			matcher:  matcher,
+			wantSkip: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := shouldSkipOfflineVideoCandidate(tc.filePath, tc.rootPath, tc.matcher)
+			if got != tc.wantSkip {
+				t.Fatalf("shouldSkipOfflineVideoCandidate(%q, %q) = %v, want %v", tc.filePath, tc.rootPath, got, tc.wantSkip)
+			}
+		})
+	}
+}
+
+func TestCloud115OfflineSync_ExcludeCustomSubdirAndRefreshAfterWalkAndBeforeMove(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeOfflineCloudServer()
+	database, _, deps, _ := setupOfflineWiringFixture(t, fake)
+
+	_ = database.SetConfig(ctx, "Directories", []any{
+		map[string]any{
+			"name":                    "115 剧集库",
+			"storage":                 "u115",
+			"download_path":           "/云下载",
+			"media_type":              "电视剧",
+			"library_storage":         "u115",
+			"library_path":            "/media/TV",
+			"monitor_type":            "downloader",
+			"library_type_folder":     false,
+			"library_category_folder": false,
+		},
+	})
+	// 初始仅配置自定义目录名屏蔽词（不在硬编码 switch 名单中）
+	_ = database.SetConfig(ctx, "TransferExcludeWords", []string{`^ArchiveVault$`})
+
+	hDir := "eeee000000000000000000000000000000000005"
+	_ = database.UpsertOfflineTaskTrack(ctx, db.OfflineTaskTrackRecord{
+		StorageSlug:   "u115",
+		InfoHash:      hDir,
+		Name:          "Aurora.Files.S01.1080p",
+		Status:        "0",
+		Percent:       0,
+		TransferState: "pending",
+	})
+	fake.tasks = []map[string]any{
+		{"info_hash": hDir, "name": "Aurora.Files.S01.1080p", "status": 2, "percentDone": 100, "file_id": "dir-aurora", "wp_path_id": "wp-dl"},
+	}
+	fake.infoByID["dir-aurora"] = map[string]any{
+		"file_id":       "dir-aurora",
+		"file_name":     "Aurora.Files.S01.1080p",
+		"file_category": "0",
+		"paths":         []map[string]any{{"file_id": "0", "file_name": "根目录"}, {"file_id": "wp-dl", "file_name": "云下载"}},
+	}
+	fake.dirChildren["dir-aurora"] = []map[string]any{
+		{"fid": "vid-ep1", "fn": "Aurora.Files.S01E01.1080p.mkv", "fc": "1", "fs": 104857600, "pc": "pc-a1"},
+		{"fid": "vid-walk-excl", "fn": "Aurora.Files.S01E02.WalkUpdatedClip.1080p.mkv", "fc": "1", "fs": 104857600, "pc": "pc-a2"},
+		{"fid": "vid-move-excl", "fn": "Aurora.Files.S01E03.MoveUpdatedClip.1080p.mkv", "fc": "1", "fs": 104857600, "pc": "pc-a3"},
+		{"fid": "dir-vault", "fn": "ArchiveVault", "fc": "0"},
+	}
+	fake.dirChildren["dir-vault"] = []map[string]any{
+		{"fid": "vid-custom-dir", "fn": "Aurora.Files.S01E04.1080p.mkv", "fc": "1", "fs": 104857600, "pc": "pc-a4"},
+	}
+	for _, item := range []struct {
+		id, name, pc string
+	}{
+		{"vid-ep1", "Aurora.Files.S01E01.1080p.mkv", "pc-a1"},
+		{"vid-walk-excl", "Aurora.Files.S01E02.WalkUpdatedClip.1080p.mkv", "pc-a2"},
+		{"vid-move-excl", "Aurora.Files.S01E03.MoveUpdatedClip.1080p.mkv", "pc-a3"},
+		{"vid-custom-dir", "Aurora.Files.S01E04.1080p.mkv", "pc-a4"},
+	} {
+		fake.infoByID[item.id] = map[string]any{
+			"file_id":       item.id,
+			"file_name":     item.name,
+			"file_category": "1",
+			"pick_code":     item.pc,
+			"size_byte":     104857600,
+		}
+	}
+
+	// 1. 模拟在大目录遍历子目录期间，用户动态追加针对 WalkUpdatedClip 的屏蔽词
+	fake.onListFiles = func(cid string) {
+		if cid == "dir-vault" {
+			_ = database.SetConfig(ctx, "TransferExcludeWords", []string{`^ArchiveVault$`, `WalkUpdatedClip`})
+		}
+	}
+	// 2. 模拟在第一个正片移动完成后，用户继续动态追加针对 MoveUpdatedClip 的屏蔽词
+	fake.onMove = func(fileIDs []string) {
+		for _, id := range fileIDs {
+			if id == "vid-ep1" {
+				_ = database.SetConfig(ctx, "TransferExcludeWords", []string{`^ArchiveVault$`, `WalkUpdatedClip`, `MoveUpdatedClip`})
+			}
+		}
+	}
+
+	if err := runCloud115OfflineSyncJob(ctx, deps, nil); err != nil {
+		t.Fatalf("离线整理执行失败: %v", err)
+	}
+
+	row, _ := database.GetOfflineTaskTrack(ctx, "u115", hDir)
+	if row == nil || row.TransferState != "transferred" {
+		t.Fatalf("含有效正片的离线任务应标记为 transferred，实际=%+v", row)
+	}
+	if _, ok := fake.moved["vid-ep1"]; !ok {
+		t.Fatalf("正片 vid-ep1 应被整理入库")
+	}
+	if _, ok := fake.moved["vid-custom-dir"]; ok {
+		t.Fatalf("自定义子目录 ArchiveVault 下的视频应由 TransferExcludeWords 目录段正则拦截，不应被整理")
+	}
+	if _, ok := fake.moved["vid-walk-excl"]; ok {
+		t.Fatalf("遍历期间新增屏蔽词 WalkUpdatedClip 应在当轮过滤阶段生效，不应被整理")
+	}
+	if _, ok := fake.moved["vid-move-excl"]; ok {
+		t.Fatalf("逐文件移动期间新增屏蔽词 MoveUpdatedClip 应在移动前重检生效，不应被整理")
+	}
+}
+
+func TestCloud115OfflineSync_SingleFileExcludedAfterCompanionListMarksSkipped(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeOfflineCloudServer()
+	database, _, deps, _ := setupOfflineWiringFixture(t, fake)
+
+	_ = database.SetConfig(ctx, "Directories", []any{
+		map[string]any{
+			"name":                    "115 电影库",
+			"storage":                 "u115",
+			"download_path":           "/云下载",
+			"media_type":              "电影",
+			"library_storage":         "u115",
+			"library_path":            "/media/Movie",
+			"monitor_type":            "downloader",
+			"library_type_folder":     false,
+			"library_category_folder": false,
+		},
+	})
+
+	hSingle := "ffff000000000000000000000000000000000006"
+	_ = database.UpsertOfflineTaskTrack(ctx, db.OfflineTaskTrackRecord{
+		StorageSlug:   "u115",
+		InfoHash:      hSingle,
+		Name:          "Solar.Drift.2025.LateBlocked.mkv",
+		Status:        "0",
+		Percent:       0,
+		TransferState: "pending",
+	})
+	fake.tasks = []map[string]any{
+		{"info_hash": hSingle, "name": "Solar.Drift.2025.LateBlocked.mkv", "status": 2, "percentDone": 100, "file_id": "vid-single", "wp_path_id": "wp-dl"},
+	}
+	fake.infoByID["vid-single"] = map[string]any{
+		"file_id":       "vid-single",
+		"file_name":     "Solar.Drift.2025.LateBlocked.mkv",
+		"file_category": "1",
+		"pick_code":     "pc-single",
+		"size_byte":     209715200,
+		"paths":         []map[string]any{{"file_id": "0", "file_name": "根目录"}, {"file_id": "wp-dl", "file_name": "云下载"}},
+	}
+	fake.dirChildren["wp-dl"] = []map[string]any{
+		{"fid": "vid-single", "fn": "Solar.Drift.2025.LateBlocked.mkv", "fc": "1", "fs": 209715200, "pc": "pc-single"},
+	}
+	// 模拟单文件在预加载同目录伴生字幕期间，用户追加了屏蔽词
+	fake.onListFiles = func(cid string) {
+		if cid == "wp-dl" {
+			_ = database.SetConfig(ctx, "TransferExcludeWords", []string{"LateBlocked"})
+		}
+	}
+
+	if err := runCloud115OfflineSyncJob(ctx, deps, nil); err != nil {
+		t.Fatalf("单文件离线整理执行失败: %v", err)
+	}
+	if len(fake.moved) != 0 {
+		t.Fatalf("移动前被最新屏蔽词拦截的单文件不应执行云端移动，moved=%v", fake.moved)
+	}
+	row, _ := database.GetOfflineTaskTrack(ctx, "u115", hSingle)
+	if row == nil || row.TransferState != "skipped" {
+		t.Fatalf("全部候选被最新屏蔽词跳过时应标记为 skipped，实际=%+v", row)
+	}
+	if !strings.Contains(row.LastError, "屏蔽词") {
+		t.Fatalf("skipped 原因应明确说明命中屏蔽词过滤，实际=%q", row.LastError)
 	}
 }

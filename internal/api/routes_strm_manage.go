@@ -153,6 +153,7 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 			}
 		}
 		delete(merged, "public_url")
+		merged = sanitizeU115StrmConfigMap(merged)
 		if err := s.deps.DB.SetConfig(ctx, U115StrmConfigKey, merged); err != nil {
 			writeDetailError(w, http.StatusInternalServerError, "保存 STRM 配置失败")
 			return
@@ -401,6 +402,7 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 	if req.StagingPrefixes != nil {
 		merged["staging_prefixes"] = cleanStaging
 	}
+	merged = sanitizeU115StrmConfigMap(merged)
 	if err := s.deps.DB.SetConfig(ctx, U115StrmConfigKey, merged); err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "保存 STRM 映射失败")
 		return
@@ -637,6 +639,7 @@ func (s *Server) handleCloudStrmRewrite(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 			merged["strm_url_template"] = strings.TrimSpace(*req.StrmURLTemplate)
+			merged = sanitizeU115StrmConfigMap(merged)
 			if err := s.deps.DB.SetConfig(ctx, U115StrmConfigKey, merged); err != nil {
 				writeDetailError(w, http.StatusInternalServerError, "保存 STRM 格式配置失败")
 				return

@@ -386,7 +386,7 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 
 | 端点 | Go SDK 方法 | 所需权限 | 说明 |
 |---|---|---|---|
-| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `hook.episode_remap.v1`、`hook.transfer_rename.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`library.lite.v1`、`ui.esm_css.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
+| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`library.lite.v1`、`ui.esm_css.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
 
 ### 5.1 存储、KV 与配置
 
@@ -429,6 +429,10 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 | `GET /host/v1/downloaders` | `downloader:read` | 下载器任务与空间快照 |
 | `GET /host/v1/download/context?hash=<download_hash>` | `downloader:read` | 按 `hash` 精确查询单条脱敏下载上下文（能力标识 `download.context.v1`，禁止无 `hash` 全表导出）。`hash` 必填且限 `1~128` 位 `[A-Za-z0-9_-]`，复用宿主 `downloadhistory`（兼容 SQLite 与 PostgreSQL 17）。仅白名单返回 `download_hash`、`title`、`year`、`type`、`tmdbid`、`seasons`、`episodes`、`torrent_name`、`torrent_description`、`date`、`created_at`、`media_category`；自动对标题/描述中夹带的 `passkey=`/`authkey=`/`token=`/`sign=`/`cookie=` 等凭据与私有下载链接做掩码脱敏；**严禁返回**宿主机本地路径（`path`/`src`/`dest`）、下载器名称/地址/密码、私有站点域名/URL、种子下载链接及任何凭据明文。错误码：`400`（缺失或非法 `hash`）、`403`（未授权 `downloader:read`）、`404`（查无记录）、`503`（下载上下文网关未配置） |
 | `POST /host/v1/downloaders/delete` | `downloader:write` | 删除指定种子 |
+| `POST /host/v1/downloaders/control` | `downloader:write` | 批量控制种子状态（能力标识 `downloader.control.v1`）：请求含 `downloader`、`hashes`（非空、40/64 位 hex 去重、上限 200）、`action`（白名单 `start` / `stop` / `recheck` / `reannounce`）；对不支持对应操作的驱动返回结构化 `501` 错误 |
+| `POST /host/v1/downloaders/tags` | `downloader:write` | 批量维护种子标签与分类（能力标识 `downloader.control.v1`）：请求含 `downloader`、`hashes`（≤200）、可选 `tags`+`mode`（`set` / `append` / `remove`）及指针语义 `category`（`null` 表示不修改，空串/非空串表示清空/修改分类），需至少提供标签或分类之一 |
+| `POST /host/v1/downloaders/add` | `downloader:write` | 安全添加种子（能力标识 `downloader.control.v1`）：`torrent_base64`（解码上限 10 MB）/ `magnet`（校验 `magnet:?` 前缀）/ `url`（经宿主 SSRF 护栏校验与受控 HTTP Client 限体 10 MB 代拉，严禁回环/私网/云元数据与 `file://`）三者互斥必填其一；`save_path` 强制拒绝 NUL、`..` 路径穿越及系统/配置敏感路径 |
+| `POST /host/v1/downloaders/transfer` | `downloader:write` | 宿主内部跨下载器安全转种（能力标识 `downloader.control.v1`）：传入 `source_downloader`、`target_downloader`、`hash` 及可选 `save_path`、`paused`、`skip_checking`、`tags`、`category`、`auto_tmm`、`recheck`、`stop_source`。**安全红线**：宿主严禁暴露 `/host/v1/downloaders/export` 返回原始 `.torrent` 字节；转种过程原始 `.torrent` 仅在宿主内存中流转且绝不写入日志或响应体（不泄露私有站 `passkey`/`announce`），若源下载器（如 Transmission/rTorrent）不支持远端导出则返回结构化 `501` 错误 |
 | `GET /host/v1/subscribes` | `subscribe:read` | 查询活跃订阅 |
 | `POST /host/v1/subscribes/{exists\|add\|history\|delete}` | `subscribe:read` / `subscribe:write` | 订阅查重、提交、归档与清理 |
 | `GET /host/v1/users` / `POST /host/v1/users/{status\|rename\|delete}` | `user:read` / `user:write` | 本地非超管用户管理 |

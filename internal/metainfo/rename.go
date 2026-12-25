@@ -279,6 +279,10 @@ func BuildRenameContext(pm *domain.ParsedMedia, media *domain.MediaInfo, fileExt
 			}
 		}
 
+		// 若 releaseGroup 头部重复携带了已被 webSource 单独表达的平台短码（含大小写与别名，如 NF@ADWeb / Netflix@ADWeb / NF@NF@ADWeb），
+		// 在渲染上下文层剔除该冗余前缀，防止模板拼出 NF@NF@ADWeb，同时保留解析层 ReleaseGroupSource 与合法多段 @ 组名链。
+		releaseGroup = trimRedundantWebSourcePrefix(releaseGroup, webSource)
+
 		edition := FormatEditionCombined(pm)
 		if edition == "" {
 			if resourceType != "" && effect != "" {
@@ -717,6 +721,73 @@ func dedupeVideoCodecBit(tpl string, ctx map[string]any) {
 	if codec != "" && bit != "" && strings.Contains(strings.ToLower(codec), strings.ToLower(bit)) {
 		ctx["videoBit"] = ""
 	}
+}
+
+// trimRedundantWebSourcePrefix 剔除 releaseGroup 头部已被 webSource 单独表达的重复平台前缀
+// （如 webSource="NF" 且 releaseGroup="NF@ADWeb" / "nf@ADWeb" / "Netflix@ADWeb" / "NF@NF@ADWeb"），
+// 保留多段 `@` 组名链剩余部分（如 "NF@ADWeb@SEEE" -> "ADWeb@SEEE"），剥空时返回 "" 避免尾随 `@`。
+func trimRedundantWebSourcePrefix(releaseGroup, webSource string) string {
+	ws := strings.TrimSpace(webSource)
+	rg := strings.TrimSpace(releaseGroup)
+	if ws == "" || rg == "" || strings.IndexByte(rg, '@') < 0 {
+		return releaseGroup
+	}
+	parts := strings.Split(rg, "@")
+	idx := 0
+	stripped := false
+	for idx < len(parts) {
+		seg := strings.TrimSpace(parts[idx])
+		if seg == "" {
+			if !stripped {
+				break
+			}
+			idx++
+			continue
+		}
+		if sameWebSourcePlatform(seg, ws) {
+			stripped = true
+			idx++
+			continue
+		}
+		break
+	}
+	if !stripped {
+		return releaseGroup
+	}
+	if idx >= len(parts) {
+		return ""
+	}
+	return strings.TrimSpace(strings.Join(parts[idx:], "@"))
+}
+
+// sameWebSourcePlatform 判断发布组段与 webSource 是否指向同一流媒体平台（含大小写与别名规范化）。
+func sameWebSourcePlatform(seg, webSource string) bool {
+	s := strings.TrimSpace(seg)
+	ws := strings.TrimSpace(webSource)
+	if s == "" || ws == "" {
+		return false
+	}
+	lowSeg := strings.ToLower(s)
+	// 大小写敏感高危短码：iT 必须是精确 iT，不把 It 误判为 iTunes 平台
+	if lowSeg == "it" && s != "iT" {
+		return false
+	}
+	if strings.EqualFold(s, ws) {
+		return true
+	}
+	mappedSeg, ok := streamingPlatformMap[lowSeg]
+	if !ok {
+		return false
+	}
+	// 高歧义短码别名（如 BG -> B-Global）仅在全大写时视为平台短码，避免误伤同名小写压制者
+	if _, upperOnly := uppercaseOnlyPlatformTokens[strings.ToUpper(lowSeg)]; upperOnly && !isAllASCIIUpper(s) {
+		return false
+	}
+	canonWS := ws
+	if mappedWS, okWS := streamingPlatformMap[strings.ToLower(ws)]; okWS {
+		canonWS = mappedWS
+	}
+	return strings.EqualFold(mappedSeg, canonWS)
 }
 
 func sanitizeIllegalColon(s string) string {

@@ -3103,8 +3103,9 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     setExtraNotifications([])
     setNotifyPage(1)
     setNotifyHasMore(false)
-    queryClient.clear()
+    await queryClient.cancelQueries()
     await logout()
+    queryClient.clear()
     navigate('/login', { replace: true })
   }
 

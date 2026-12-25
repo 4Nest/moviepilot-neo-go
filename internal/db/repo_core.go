@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +47,60 @@ func encodeJSONValue(v any) (sql.NullString, error) {
 
 // ==================== SystemConfig (实现 domain.SystemConfigStore) ====================
 
+const cloud115LifeCursorKeyPrefix = "Cloud115LifeCursor:"
+
+// runtimeStateConfigKeys 标识存储在 systemconfig 中、但属于高频或大体积运行状态的键。
+// 这些键与常规系统配置快照完全解耦：
+//   - 不进入常规配置全表快照（SQL 层面直接过滤，避免读取与解码数 MB 状态 JSON）；
+//   - 写入/删除这些键不失效常规配置缓存；
+//   - 仍可通过 GetConfigRaw（无损 64 位整数）或 GetConfig（单键索引直查）随时读写，保持零迁移向后兼容。
+var runtimeStateConfigKeys = []string{
+	"DirectoryMonitorProcessedState",
+	"U115DirectoryMonitorProcessedState",
+	"Cloud115PendingResumes",
+	"Cloud115UploadHashCache",
+	"NotificationReadState",
+	"SiteMessageSentState",
+}
+
+func isRuntimeStateConfigKey(key string) bool {
+	if strings.HasPrefix(key, cloud115LifeCursorKeyPrefix) {
+		return true
+	}
+	for _, k := range runtimeStateConfigKeys {
+		if key == k {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	loadConfigSnapshotSQL  = buildLoadConfigSnapshotSQL()
+	loadConfigSnapshotArgs = buildLoadConfigSnapshotArgs()
+)
+
+func buildLoadConfigSnapshotSQL() string {
+	placeholders := make([]string, len(runtimeStateConfigKeys))
+	for i := range placeholders {
+		placeholders[i] = "?"
+	}
+	return fmt.Sprintf(
+		`SELECT key, value FROM systemconfig WHERE key NOT IN (%s) AND SUBSTR(key, 1, %d) <> ? ORDER BY id ASC`,
+		strings.Join(placeholders, ", "),
+		len(cloud115LifeCursorKeyPrefix),
+	)
+}
+
+func buildLoadConfigSnapshotArgs() []any {
+	args := make([]any, 0, len(runtimeStateConfigKeys)+1)
+	for _, k := range runtimeStateConfigKeys {
+		args = append(args, k)
+	}
+	args = append(args, cloud115LifeCursorKeyPrefix)
+	return args
+}
+
 func cloneConfigValue(v any) any {
 	switch x := v.(type) {
 	case map[string]any:
@@ -65,12 +120,9 @@ func cloneConfigValue(v any) any {
 	}
 }
 
-func (d *DB) loadConfigSnapshot(ctx context.Context) (*configCacheSnapshot, error) {
-	if snap := d.configCache.Load(); snap != nil {
-		return snap, nil
-	}
-	genBefore := d.configCacheGen.Load()
-	rows, err := d.Query(ctx, `SELECT key, value FROM systemconfig ORDER BY id ASC`)
+func (d *DB) queryConfigSnapshot(ctx context.Context) (*configCacheSnapshot, error) {
+	d.configSnapshotLoads.Add(1)
+	rows, err := d.Query(ctx, loadConfigSnapshotSQL, loadConfigSnapshotArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -89,17 +141,105 @@ func (d *DB) loadConfigSnapshot(ctx context.Context) (*configCacheSnapshot, erro
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	snap := &configCacheSnapshot{values: vals}
+	_ = rows.Close()
+	if hook := d.testConfigSnapshotAfterQueryHook; hook != nil {
+		hook()
+	}
+	return &configCacheSnapshot{values: vals}, nil
+}
+
+func (d *DB) loadConfigSnapshot(ctx context.Context) (*configCacheSnapshot, error) {
+	if snap := d.configCache.Load(); snap != nil {
+		return snap, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+
 	d.configCacheMu.Lock()
-	if d.configCacheGen.Load() == genBefore {
+	if snap := d.configCache.Load(); snap != nil {
+		d.configCacheMu.Unlock()
+		return snap, nil
+	}
+	gen := d.configCacheGen.Load()
+	if flight := d.configCacheFlight; flight != nil && flight.gen == gen {
+		d.configCacheMu.Unlock()
+		if ctx != nil {
+			select {
+			case <-flight.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		} else {
+			<-flight.done
+		}
+		return flight.snap, flight.err
+	}
+	flight := &configSnapshotFlight{
+		gen:  gen,
+		done: make(chan struct{}),
+	}
+	d.configCacheFlight = flight
+	d.configCacheMu.Unlock()
+
+	completed := false
+	defer func() {
+		if !completed {
+			d.configCacheMu.Lock()
+			flight.err = errors.New("加载 systemconfig 快照异常中断")
+			if d.configCacheFlight == flight {
+				d.configCacheFlight = nil
+			}
+			close(flight.done)
+			d.configCacheMu.Unlock()
+		}
+	}()
+
+	// 使用 WithoutCancel 隔离单个等待者的取消信号，防止拖垮同代合并的并发读请求。
+	queryCtx := context.Background()
+	if ctx != nil {
+		queryCtx = context.WithoutCancel(ctx)
+	}
+	snap, err := d.queryConfigSnapshot(queryCtx)
+
+	d.configCacheMu.Lock()
+	flight.snap = snap
+	flight.err = err
+	if err == nil && d.configCacheGen.Load() == gen {
 		d.configCache.Store(snap)
 	}
+	if d.configCacheFlight == flight {
+		d.configCacheFlight = nil
+	}
+	completed = true
+	close(flight.done)
 	d.configCacheMu.Unlock()
+
+	if err != nil {
+		return nil, err
+	}
 	return snap, nil
 }
 
-// GetConfig 读取 systemconfig 中指定键的值（命中进程内原子快照缓存，写操作自动失效）。
+func (d *DB) getConfigDirect(ctx context.Context, key string) (any, bool, error) {
+	var raw sql.NullString
+	err := d.QueryRow(ctx, `SELECT value FROM systemconfig WHERE key = ? ORDER BY id DESC LIMIT 1`, key).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return decodeJSONValue(raw), true, nil
+}
+
+// GetConfig 读取 systemconfig 中指定键的值（常规配置命中进程内原子快照缓存，运行状态键按单键索引按需直查）。
 func (d *DB) GetConfig(ctx context.Context, key string) (any, bool, error) {
+	if isRuntimeStateConfigKey(key) {
+		return d.getConfigDirect(ctx, key)
+	}
 	snap, err := d.loadConfigSnapshot(ctx)
 	if err != nil {
 		return nil, false, err
@@ -133,33 +273,58 @@ func (d *DB) SetConfig(ctx context.Context, key string, value any) error {
 	if err != nil {
 		return err
 	}
-	_, err = d.Exec(ctx,
-		`INSERT INTO systemconfig (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-		key, encoded,
-	)
+	const upsertSQL = `INSERT INTO systemconfig (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`
+	if isRuntimeStateConfigKey(key) {
+		// 运行状态键不进入常规配置快照，直接写库避免误伤常规配置缓存
+		_, err = d.WritePool.ExecContext(ctx, d.Rebind(upsertSQL), key, encoded)
+		return err
+	}
+	_, err = d.Exec(ctx, upsertSQL, key, encoded)
 	return err
 }
 
 // DeleteConfig 删除 systemconfig 中指定键。
 func (d *DB) DeleteConfig(ctx context.Context, key string) error {
-	_, err := d.Exec(ctx, `DELETE FROM systemconfig WHERE key = ?`, key)
+	const deleteSQL = `DELETE FROM systemconfig WHERE key = ?`
+	if isRuntimeStateConfigKey(key) {
+		_, err := d.WritePool.ExecContext(ctx, d.Rebind(deleteSQL), key)
+		return err
+	}
+	_, err := d.Exec(ctx, deleteSQL, key)
 	return err
 }
 
-// ListConfigs 返回全部 systemconfig 键值对映射（命中进程内原子快照缓存并返回独立副本）。
-func (d *DB) ListConfigs(ctx context.Context) (map[string]any, error) {
+// ListConfigsByPrefix 按键前缀返回匹配的常规 systemconfig 键值对独立副本（命中进程内原子快照缓存，仅深拷贝匹配项）。
+func (d *DB) ListConfigsByPrefix(ctx context.Context, prefix string) (map[string]any, error) {
 	snap, err := d.loadConfigSnapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]any, len(snap.values))
+	if prefix == "" {
+		out := make(map[string]any, len(snap.values))
+		for k, v := range snap.values {
+			out[k] = cloneConfigValue(v)
+		}
+		return out, nil
+	}
+	out := make(map[string]any)
 	for k, v := range snap.values {
-		out[k] = cloneConfigValue(v)
+		if strings.HasPrefix(k, prefix) {
+			out[k] = cloneConfigValue(v)
+		}
 	}
 	return out, nil
 }
 
-var _ domain.SystemConfigStore = (*DB)(nil)
+// ListConfigs 返回全部常规 systemconfig 键值对映射（命中进程内原子快照缓存并返回独立副本）。
+func (d *DB) ListConfigs(ctx context.Context) (map[string]any, error) {
+	return d.ListConfigsByPrefix(ctx, "")
+}
+
+var (
+	_ domain.SystemConfigStore        = (*DB)(nil)
+	_ domain.SystemConfigPrefixLister = (*DB)(nil)
+)
 
 // ==================== User & UserConfig ====================
 
@@ -300,6 +465,29 @@ func (d *DB) CountUsers(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return snap.count, nil
+}
+
+// ListActiveSuperusers 返回当前全部活跃超级管理员（is_superuser=true && is_active=true），
+// 命中进程内原子快照缓存且在任意 user 表写操作后自动失效，确保运行期变更零重启实时生效。
+func (d *DB) ListActiveSuperusers(ctx context.Context) ([]User, error) {
+	snap, err := d.loadUserSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, len(snap.byID))
+	for id, u := range snap.byID {
+		if u != nil && u.IsSuperuser && u.IsActive {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	out := make([]User, 0, len(ids))
+	for _, id := range ids {
+		if cp := cloneUser(snap.byID[id]); cp != nil {
+			out = append(out, *cp)
+		}
+	}
+	return out, nil
 }
 
 // CreateUser 创建新用户并返回持久化后的记录。

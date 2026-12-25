@@ -1,6 +1,9 @@
 package extmodel
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // stripLeadingBracketYearPrefix 剥离模型实体文本中常见的行首括号年份/日期前缀，
 // 例如 "(2019)1917"、"（2022.02.25）古树旋律"、"【2019】Joker"。
@@ -124,22 +127,20 @@ func isCleanNumericTitleValue(s string) bool {
 	return true
 }
 
-// containsTitleLetter 文本中是否含片名字母（ASCII 或非 ASCII 均可）。
+// containsTitleLetter 按 Unicode rune 判断文本中是否含片名字母（排除全角标点与符号）。
 func containsTitleLetter(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80 {
+	for _, r := range s {
+		if unicode.IsLetter(r) {
 			return true
 		}
 	}
 	return false
 }
 
-// containsAlphaNum 文本中是否含任何字母或数字。
+// containsAlphaNum 按 Unicode rune 判断文本中是否含字母或数字（排除纯全角标点如 "—"、"（"）。
 func containsAlphaNum(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80 {
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			return true
 		}
 	}

@@ -837,4 +837,34 @@ describe('Issue #165：文件移动、冲突跳过、重命名冲突与网盘回
     expect(within(localDlg).getByText(/永久删除所选内容（含文件夹及子项），无法恢复/)).toBeInTheDocument()
     expect(within(localDlg).getByRole('button', { name: '永久删除 2 项' })).toBeInTheDocument()
   })
+
+  it('桌面操作列按粗指针自适应防与修改时间重叠，且支持桌面/移动端/长按右键批量移动', async () => {
+    const { container } = renderPage()
+    await screen.findByRole('button', { name: 'Movies' })
+
+    // 1. 表头与行内操作列采用自适应响应式宽度（md 细指针 160px，max-md 与 pointer:coarse 196px）
+    const actionHeader = screen.getByText('操作')
+    expect(actionHeader.className).toContain('w-[196px]')
+    expect(actionHeader.className).toContain('md:w-[160px]')
+    expect(actionHeader.className).toContain('[@media(pointer:coarse)]:w-[196px]')
+
+    // 2. 进入多选并全选：桌面端与移动端均有「移动」按钮，且移动端悬浮批量栏浮于底栏之上（bottom + z-popover）
+    fireEvent.click(screen.getByRole('button', { name: /多选/ }))
+    fireEvent.click(screen.getByRole('button', { name: '全选' }))
+
+    expect(screen.getAllByRole('button', { name: /^移动$/ }).length).toBeGreaterThanOrEqual(2)
+    const mobileBatchBar = screen.getByTestId('files-mobile-batch-bar')
+    expect(mobileBatchBar.className).toContain('bottom-[calc(4.75rem+var(--safe-bottom))]')
+    expect(mobileBatchBar.className).toContain('z-[var(--z-popover)]')
+    expect(within(mobileBatchBar).getByRole('button', { name: /^移动$/ })).toBeEnabled()
+
+    // 3. 多选态右键/长按已勾选项弹出「批量移动已选 2 项…」并打开批量移动弹窗
+    const firstRow = container.querySelector('[data-file-path="/Movies"]') as HTMLElement
+    expect(firstRow).toBeTruthy()
+    fireEvent.contextMenu(firstRow, { clientX: 120, clientY: 160 })
+
+    const batchMoveMenuItem = await screen.findByText('批量移动已选 2 项…')
+    fireEvent.click(batchMoveMenuItem)
+    expect(await screen.findByText(/移动所选 2 项/)).toBeInTheDocument()
+  })
 })

@@ -2164,7 +2164,8 @@ func isSystemNotificationMType(mtype string) bool {
 		strings.Contains(mtype, "系统") ||
 		strings.Contains(mtype, "站点") ||
 		strings.Contains(mtype, "插件") ||
-		strings.Contains(mtype, "告警")
+		strings.Contains(mtype, "告警") ||
+		strings.Contains(mtype, "风控")
 }
 
 func parseConfigInt64(raw any) int64 {

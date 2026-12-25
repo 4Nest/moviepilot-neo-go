@@ -658,10 +658,12 @@ const css = /* css */ `
 .ui-cf__tick[aria-current]:hover::before { background: var(--ui-cf-ink); }
 .ui-cf__caption {
   display: grid;
-  min-width: min(220px, 50vw);
+  width: min(280px, 56vw);
+  max-width: min(280px, 56vw);
   text-align: center;
+  overflow: hidden;
 }
-.ui-cf__caption-in { animation: ui-cf-in 420ms var(--ui-cf-ease) both; }
+.ui-cf__caption-in { animation: ui-cf-in 420ms var(--ui-cf-ease) both; min-width: 0; }
 .ui-cf__caption-in[data-dir="prev"] { animation-name: ui-cf-in-prev; }
 .ui-cf__title {
   color: var(--ui-cf-ink);
@@ -669,6 +671,9 @@ const css = /* css */ `
   font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .ui-cf__subtitle {
   color: var(--ui-cf-muted);

@@ -4,6 +4,29 @@ import { createJSONStorage, persist, type StateStorage } from 'zustand/middlewar
 export const AUTH_PERSIST_KEY = 'mp-neo-auth'
 export const LOGIN_REMEMBER_KEY = 'mp-neo-login-remember'
 
+type AuthSessionCleanupListener = () => void
+const sessionCleanupListeners = new Set<AuthSessionCleanupListener>()
+
+/**
+ * 注册会话变更/退出清理回调（如清理全局 queryClient 缓存），避免 authStore 与 queryClient/api 循环依赖。
+ */
+export function registerAuthSessionCleanup(listener: AuthSessionCleanupListener): () => void {
+  sessionCleanupListeners.add(listener)
+  return () => {
+    sessionCleanupListeners.delete(listener)
+  }
+}
+
+function notifyAuthSessionCleanup(): void {
+  for (const listener of Array.from(sessionCleanupListeners)) {
+    try {
+      listener()
+    } catch {
+      // 忽略单个清理器异常，确保认证状态重置与其余清理继续执行
+    }
+  }
+}
+
 function safeGet(storage: Storage | undefined, key: string): string | null {
   try {
     if (storage && typeof storage.getItem === 'function') {
@@ -156,12 +179,20 @@ export const useAuthStore = create<AuthState>()(
         set({ remember })
       },
       setSession: (token, user = null, remember) => {
-        const nextRemember = typeof remember === 'boolean' ? remember : get().remember
+        const prev = get()
+        const identityChanged =
+          prev.token !== token ||
+          (prev.user?.id ?? null) !== (user?.id ?? null) ||
+          (prev.user?.name ?? null) !== (user?.name ?? null)
+        const nextRemember = typeof remember === 'boolean' ? remember : prev.remember
         activeRemember = nextRemember
         if (nextRemember) {
           safeRemove(getSession(), AUTH_PERSIST_KEY)
         } else {
           safeRemove(getLocal(), AUTH_PERSIST_KEY)
+        }
+        if (identityChanged) {
+          notifyAuthSessionCleanup()
         }
         set({ token, user, remember: nextRemember })
       },
@@ -169,6 +200,7 @@ export const useAuthStore = create<AuthState>()(
         safeRemove(getLocal(), AUTH_PERSIST_KEY)
         safeRemove(getSession(), AUTH_PERSIST_KEY)
         set({ token: null, user: null })
+        notifyAuthSessionCleanup()
       },
       logout: async () => {
         const token = get().token

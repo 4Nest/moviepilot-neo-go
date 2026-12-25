@@ -42,11 +42,8 @@ export interface SettingsHydrationBundle {
   transferExcludeTags?: any
   transferExcludeWords?: any
   siteNetwork?: any
-  mountedLocalDiskDeleteEmptyDirs?: any
   transferMediaInfoProbe?: any
-  searchStrategy?: any
   filterSubscribeStrategy?: any
-  searchSourceSetting?: any
   searchFilterRuleGroups?: any
   subscribeFilterRuleGroups?: any
   bestVersionFilterRuleGroups?: any
@@ -295,9 +292,7 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
     ['MOVIE_RENAME_FORMAT', 'movie_rename_format'],
     ['TV_RENAME_FORMAT', 'tv_rename_format'],
     ['U115_AUTH_MODE', 'u115_channel_priority'],
-    ['CUSTOMIZATION_PLACEHOLDER', 'customization_placeholder'],
     ['TORRENT_TAG', 'torrent_tag'],
-    ['SEARCH_SOURCE', 'search_source'],
     ['SUBSCRIBE_SEARCH_INTERVAL', 'subscribe_search_interval'],
   ]
   for (const [envKey, field] of envStringMap) {
@@ -308,7 +303,6 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
     ['U115_QPS_LIMIT', 'u115_api_qps'],
     ['U115_DOWNURL_QPS', 'u115_downurl_qps'],
     ['NEOWARP_PORT', 'neowarp_port'],
-    ['META_CACHE_EXPIRE', 'meta_cache_days'],
     ['EMBY_REFRESH_DEBOUNCE_SEC', 'emby_refresh_debounce'],
     ['SEARCH_RESOURCE_PAGES', 'search_resource_pages'],
   ]
@@ -321,10 +315,6 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
   }
   const delConfirmEnv = envLookup('EMBY_DELETE_CONFIRM_ENABLED')
   if (typeof delConfirmEnv === 'boolean') patch.emby_delete_confirm = delConfirmEnv
-  const plexLocalEnv = envLookup('PLEX_LOCAL_REFRESH')
-  if (typeof plexLocalEnv === 'boolean') patch.plex_local_refresh = plexLocalEnv
-  const searchMultiEnv = envLookup('SEARCH_MULTIPLE_NAME')
-  if (typeof searchMultiEnv === 'boolean') patch.search_multiple_name = searchMultiEnv
   const subIntervalNorm = normalizeSubscribeSearchIntervalValue(envLookup('SUBSCRIBE_SEARCH_INTERVAL'))
   if (subIntervalNorm !== null) {
     patch.subscribe_search_interval = subIntervalNorm
@@ -479,18 +469,8 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
       patch.sentinel_fail_threshold = Number(sn.sentinel_fail_threshold)
     }
   }
-  if (typeof bundle.mountedLocalDiskDeleteEmptyDirs === 'boolean') {
-    patch.mounted_delete_empty_dirs = bundle.mountedLocalDiskDeleteEmptyDirs
-  }
   if (typeof bundle.transferMediaInfoProbe === 'boolean') {
     patch.transfer_mediainfo_probe = bundle.transferMediaInfoProbe
-  }
-  if (bundle.searchStrategy && typeof bundle.searchStrategy === 'object') {
-    const ss = bundle.searchStrategy
-    if (typeof ss.search_early_stop === 'boolean') patch.search_early_stop = ss.search_early_stop
-    if (Number.isFinite(Number(ss.search_timeout_sec)) && Number(ss.search_timeout_sec) > 0) {
-      patch.search_timeout_sec = Number(ss.search_timeout_sec)
-    }
   }
   if (bundle.filterSubscribeStrategy && typeof bundle.filterSubscribeStrategy === 'object') {
     const fs = bundle.filterSubscribeStrategy
@@ -507,16 +487,11 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
     if (Number.isFinite(Number(fs.subscribe_search_timeout)) && Number(fs.subscribe_search_timeout) > 0) {
       patch.subscribe_search_timeout = Number(fs.subscribe_search_timeout)
     }
-    if (nonEmptyStr(fs.default_sub_rule_group)) patch.default_sub_rule_group = nonEmptyStr(fs.default_sub_rule_group)
-    if (nonEmptyStr(fs.best_version_rule_group)) patch.best_version_rule_group = nonEmptyStr(fs.best_version_rule_group)
     if (typeof fs.subscribe_local_check === 'boolean') {
       patch.subscribe_local_check = fs.subscribe_local_check
     }
     if (typeof fs.subscribe_skip_existing_episodes === 'boolean') {
       patch.subscribe_skip_existing_episodes = fs.subscribe_skip_existing_episodes
-    }
-    if (typeof fs.first_download_backfill === 'boolean') {
-      patch.first_download_backfill = fs.first_download_backfill
     }
     const fsIntervalNorm = normalizeSubscribeSearchIntervalValue(fs.subscribe_search_interval)
     if (fsIntervalNorm !== null && subIntervalNorm === null) {
@@ -531,10 +506,7 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
     }
   }
 
-  // 搜索源与多选有序过滤规则组水合
-  const searchSrcSetting = toCommaString(bundle.searchSourceSetting)
-  if (searchSrcSetting) patch.search_source = searchSrcSetting
-
+  // 多选有序过滤规则组水合
   const normalizeRuleGroupNames = (raw: unknown): string[] | undefined => {
     if (Array.isArray(raw)) {
       const out = raw.map(v => String(v || '').trim()).filter(Boolean)
@@ -558,14 +530,10 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
   const subGroups = normalizeRuleGroupNames(bundle.subscribeFilterRuleGroups)
   if (subGroups !== undefined) {
     patch.subscribe_filter_rule_groups = subGroups
-  } else if (patch.default_sub_rule_group) {
-    patch.subscribe_filter_rule_groups = [patch.default_sub_rule_group]
   }
   const bestGroups = normalizeRuleGroupNames(bundle.bestVersionFilterRuleGroups)
   if (bestGroups !== undefined) {
     patch.best_version_filter_rule_groups = bestGroups
-  } else if (patch.best_version_rule_group) {
-    patch.best_version_filter_rule_groups = [patch.best_version_rule_group]
   }
 
   // 9. /api/v1/mediaproxy/config (Neo-Warp)

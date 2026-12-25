@@ -1,11 +1,9 @@
-import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQueries, useQuery } from '@tanstack/react-query'
 import { AlertTriangle, CheckCheck, RefreshCw, SlidersHorizontal, Sparkles, XCircle } from 'lucide-react'
 import {
   Badge,
   Button,
-  CoverFlow,
   DangerConfirmDialog,
   Dialog,
   DialogBody,
@@ -17,15 +15,11 @@ import {
   HeaderTab,
   QueryErrorState,
   Switch,
-  TextReveal,
   Well,
   toast,
 } from '@/design-system'
-
-type CoverFlowItem = ComponentProps<typeof CoverFlow>['items'][number]
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
-import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import type { SubscribeItem } from '@/lib/api/types'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
 import { useOpenEditAfterAddSubscribe, useQuickMovieSubscribe } from '@/features/subscribe/subscribePreferences'
@@ -34,9 +28,94 @@ import {
   MediaRail,
   buildSubscribedMediaKeySet,
   findMatchingSubscribe,
+  isMediaInSubscribedSet,
   resolveMediaRouteId,
 } from './MediaCard'
+import { RecommendHeroBanner, type RecommendHeroSlide } from './RecommendHeroBanner'
 import { SubscribeSeasonDialog } from './SubscribeSeasonDialog'
+import { resolveCalendarItemWeekday } from './DiscoverPage'
+
+export const RECOMMEND_BANGUMI_CALENDAR_MAX_ITEMS = 20
+
+const WEEKDAY_SHORT_LABELS: Record<number, string> = {
+  1: '周一',
+  2: '周二',
+  3: '周三',
+  4: '周四',
+  5: '周五',
+  6: '周六',
+  7: '周日',
+}
+
+function resolveBangumiDoingCount(item: ExtendedMediaItem): number {
+  const extra = item.extra && typeof item.extra === 'object' ? item.extra : null
+  if (!extra) return 0
+  const raw = extra.doing
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw
+  if (typeof raw === 'string') {
+    const parsed = Number(raw.trim())
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return 0
+}
+
+function resolveBangumiPositiveRank(item: ExtendedMediaItem): number {
+  const raw = item.rank
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0
+}
+
+/**
+ * 推荐页「Bangumi 每日放送」横滑栏精选逻辑：
+ * - 完整保留服务端 7 天数据（点击「更多」仍可浏览全周），横滑栏默认聚焦今日放送；
+ * - 按在看人数（extra.doing）降序排列，其次按真实排名升序（有排名优先于未上榜）、再按评分降序；
+ * - 若今日放送为空则回退全部 7 天按相同热度规则排序，并限制横滑栏最多展示 maxItems 条。
+ */
+export function selectRecommendBangumiCalendarItems(
+  items: ExtendedMediaItem[],
+  todayWeekday: number = new Date().getDay() || 7,
+  maxItems: number = RECOMMEND_BANGUMI_CALENDAR_MAX_ITEMS,
+): {
+  items: ExtendedMediaItem[]
+  showingToday: boolean
+  todayWeekday: number
+  subtitle?: string
+} {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { items: [], showingToday: false, todayWeekday }
+  }
+  const normalizedToday = todayWeekday >= 1 && todayWeekday <= 7 ? todayWeekday : 1
+  const todayItems = items.filter(it => resolveCalendarItemWeekday(it) === normalizedToday)
+  const showingToday = todayItems.length > 0
+  const pool = showingToday ? todayItems : items
+
+  const sorted = pool
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const doingDiff = resolveBangumiDoingCount(b.item) - resolveBangumiDoingCount(a.item)
+      if (doingDiff !== 0) return doingDiff
+      const rankA = resolveBangumiPositiveRank(a.item)
+      const rankB = resolveBangumiPositiveRank(b.item)
+      if (rankA > 0 && rankB > 0 && rankA !== rankB) return rankA - rankB
+      if (rankA > 0 && rankB === 0) return -1
+      if (rankA === 0 && rankB > 0) return 1
+      const scoreDiff = (b.item.vote_average || 0) - (a.item.vote_average || 0)
+      if (scoreDiff !== 0) return scoreDiff
+      return a.idx - b.idx
+    })
+    .map(entry => entry.item)
+
+  const capped = maxItems > 0 ? sorted.slice(0, maxItems) : sorted
+  const wdLabel = WEEKDAY_SHORT_LABELS[normalizedToday]
+  const subtitle = showingToday
+    ? `今日（${wdLabel}）· 按在看热度`
+    : '本周放送 · 按在看热度'
+  return {
+    items: capped,
+    showingToday,
+    todayWeekday: normalizedToday,
+    subtitle,
+  }
+}
 
 export type RecommendTabKey = 'all' | 'movie' | 'tv' | 'anime' | 'rank'
 
@@ -225,7 +304,6 @@ function isTvMedia(media: ExtendedMediaItem, fallbackType?: string): boolean {
  * 自定义推荐弹窗支持全选 / 全不选，持久化至 `/user/config/Recommend`（本地兜底）。
  */
 export default function RecommendPage() {
-  const navigate = useNavigate()
   const [activeTab, setActiveTab] = useState<RecommendTabKey>('all')
   const [configOpen, setConfigOpen] = useState(false)
   const [enableConfig, setEnableConfig] = useState<Record<string, boolean>>(() =>
@@ -488,41 +566,86 @@ export default function RecommendPage() {
       return Boolean(q) && !q.isLoading && !q.isError && (!q.data || q.data.length === 0)
     })
 
-  // 精选推荐 3D 剧照画廊数据（从当前已加载的首批榜单中抽取真实带海报条目）
-  const featuredGallery = useMemo(() => {
-    const entries: Array<{
-      cover: CoverFlowItem
-      href: string
-    }> = []
+  const handleSubscribeMedia = useCallback(
+    (media: ExtendedMediaItem, fallbackType?: string) => {
+      const matched = findMatchingSubscribe(media, subscribesQ.data)
+      if (matched) {
+        setSubTarget(null)
+        setSeasonSubTarget(null)
+        setEditingSub(matched)
+      } else if (isTvMedia(media, fallbackType)) {
+        setEditingSub(null)
+        setSubTarget(null)
+        setSeasonSubTarget(media)
+      } else if (openEditAfterAdd) {
+        setEditingSub(null)
+        setSeasonSubTarget(null)
+        setSubTarget(media)
+      } else {
+        void quickSubscribeMovie(media)
+      }
+    },
+    [subscribesQ.data, openEditAfterAdd, quickSubscribeMovie],
+  )
+
+  const shelfDisplayData = useMemo(
+    () =>
+      visibleShelves.map((shelf, index) => {
+        const raw = shelfQueries[index]?.data || []
+        if (shelf.id === 'bangumi_calendar') {
+          const picked = selectRecommendBangumiCalendarItems(raw)
+          return { items: picked.items, subtitle: picked.subtitle }
+        }
+        return { items: raw, subtitle: undefined as string | undefined }
+      }),
+    [visibleShelves, shelfQueries],
+  )
+
+  // 精选推荐横版宽银幕 Hero 轮播数据：只要当前分类下已加载出 >= 3 部含高清横版 backdrop_path 的作品，就纯粹展示横版剧照，不混入竖版凑数
+  const featuredSlides = useMemo<RecommendHeroSlide[]>(() => {
+    const withBackdrop: RecommendHeroSlide[] = []
+    const posterOnly: RecommendHeroSlide[] = []
     const seen = new Set<string>()
-    for (let i = 0; i < visibleShelves.length && entries.length < 9; i++) {
+    for (let i = 0; i < visibleShelves.length && withBackdrop.length < 7; i++) {
       const shelf = visibleShelves[i]
-      const list = shelfQueries[i]?.data
+      const list = shelfDisplayData[i]?.items
       if (!Array.isArray(list) || list.length === 0) continue
       for (const media of list) {
-        if (entries.length >= 9) break
-        const poster = resolveMediaImageUrl(media.poster_path || media.backdrop_path, 'w342')
+        if (withBackdrop.length >= 7) break
         const title = (media.title || '').trim()
-        if (!poster || !title) continue
+        const backdropPath = (media.backdrop_path || '').trim()
+        const posterPath = (media.poster_path || '').trim()
+        if (!title || (!backdropPath && !posterPath)) continue
         const routeId = resolveMediaRouteId(media, shelf.source)
         if (!routeId || seen.has(routeId)) continue
         seen.add(routeId)
         const mediaType = media.type || shelf.mediaType || '电影'
-        const score = typeof media.vote_average === 'number' && media.vote_average > 0 ? ` · ★ ${media.vote_average.toFixed(1)}` : ''
-        entries.push({
-          cover: {
-            id: routeId,
-            title,
-            subtitle: `${media.year || shelf.title}${score}`,
-            image: poster,
-            alt: title,
-          },
+        const slide: RecommendHeroSlide = {
+          id: routeId,
+          title,
+          year: media.year ? String(media.year) : undefined,
+          rating: typeof media.vote_average === 'number' && media.vote_average > 0 ? media.vote_average : undefined,
+          mediaType,
+          shelfTitle: shelf.title,
+          overview: media.overview,
+          backdropPath: backdropPath || undefined,
+          posterPath: posterPath || undefined,
           href: `/media/${encodeURIComponent(routeId)}?type=${encodeURIComponent(mediaType)}`,
-        })
+          media,
+          subscribed: isMediaInSubscribedSet(media, subscribedKeys),
+        }
+        if (backdropPath) {
+          withBackdrop.push(slide)
+        } else if (posterOnly.length < 7) {
+          posterOnly.push(slide)
+        }
       }
     }
-    return entries
-  }, [visibleShelves, shelfQueries])
+    if (withBackdrop.length >= 3) {
+      return withBackdrop.slice(0, 7)
+    }
+    return [...withBackdrop, ...posterOnly].slice(0, 7)
+  }, [visibleShelves, shelfDisplayData, subscribedKeys])
 
   return (
     <div className="space-y-6">
@@ -577,35 +700,8 @@ export default function RecommendPage() {
         />
       ) : (
         <div className="space-y-6">
-          {featuredGallery.length >= 3 && (
-            <section className="mp-well px-4 py-4 space-y-3 overflow-hidden">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Sparkles className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
-                  <TextReveal
-                    as="h2"
-                    by="char"
-                    text="精选推荐画廊"
-                    className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)]"
-                  />
-                </div>
-                <span className="mp-text-ui text-[var(--fg-muted)]">点击海报直达详情</span>
-              </div>
-              <CoverFlow
-                items={featuredGallery.map(entry => entry.cover)}
-                itemWidth={140}
-                itemHeight={208}
-                angle={42}
-                reflection={false}
-                controls
-                ticks
-                aria-label="精选推荐 3D 剧照画廊"
-                onSelect={(_item, idx) => {
-                  const target = featuredGallery[idx]
-                  if (target) navigate(target.href)
-                }}
-              />
-            </section>
+          {featuredSlides.length >= 1 && (
+            <RecommendHeroBanner slides={featuredSlides} onSubscribe={handleSubscribeMedia} />
           )}
 
           {visibleShelves.map((shelf, index) => {
@@ -650,30 +746,14 @@ export default function RecommendPage() {
               >
                 <MediaRail
                   title={shelf.title}
+                  subtitle={isActivated ? shelfDisplayData[index]?.subtitle : undefined}
                   moreHref={shelf.moreHref}
-                  items={isActivated ? q?.data || [] : []}
+                  items={isActivated ? shelfDisplayData[index]?.items || [] : []}
                   loading={!isActivated || Boolean(q?.isLoading)}
                   fallbackSource={shelf.source}
                   fallbackType={shelf.mediaType}
                   subscribedKeys={subscribedKeys}
-                  onSubscribe={media => {
-                    const matched = findMatchingSubscribe(media, subscribesQ.data)
-                    if (matched) {
-                      setSubTarget(null)
-                      setSeasonSubTarget(null)
-                      setEditingSub(matched)
-                    } else if (isTvMedia(media, shelf.mediaType)) {
-                      setEditingSub(null)
-                      setSubTarget(null)
-                      setSeasonSubTarget(media)
-                    } else if (openEditAfterAdd) {
-                      setEditingSub(null)
-                      setSeasonSubTarget(null)
-                      setSubTarget(media)
-                    } else {
-                      void quickSubscribeMovie(media)
-                    }
-                  }}
+                  onSubscribe={media => handleSubscribeMedia(media, shelf.mediaType)}
                 />
               </div>
             )

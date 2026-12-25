@@ -143,11 +143,28 @@ func (e *localTransferExecutor) TransferLocalWithProgress(
 	// 移动时必须进入 case "move" 原子替换目标符号链接，绝不能在 sameLocalFile 处误删源文件。
 	skipSameFileForSymlinkTarget := normMode == "move" && isSymlinkTargetFromRegularSource(src, dst)
 	if !skipSameFileForSymlinkTarget && sameLocalFile(src, dst, srcInfo) {
-		if normMode == "move" && isDistinctHardlinkPair(src, dst) {
-			if rerr := os.Remove(src); rerr != nil && !os.IsNotExist(rerr) {
-				return "", "", fmt.Errorf("同文件硬链接移动解绑源文件失败: %w", rerr)
+		if normMode == "move" {
+			distinctHardlink, needsCaseRename := inspectSameFileEntryRelation(src, dst)
+			if distinctHardlink {
+				if rerr := os.Remove(src); rerr != nil && !os.IsNotExist(rerr) {
+					return "", "", fmt.Errorf("同文件硬链接移动解绑源文件失败: %w", rerr)
+				}
+				return chain.TransferModeLocalMove, "", nil
 			}
-			return chain.TransferModeLocalMove, "", nil
+			if needsCaseRename {
+				if rerr := renameSameDirEntryTwoStep(src, dst); rerr != nil {
+					return "", "", fmt.Errorf("同目录大小写重命名失败: %w", rerr)
+				}
+				if onProgress != nil && srcInfo.Size() > 0 {
+					onProgress(chain.LocalTransferProgress{
+						Stage:            "moving",
+						TransferredBytes: srcInfo.Size(),
+						TotalBytes:       srcInfo.Size(),
+						Percent:          100,
+					})
+				}
+				return chain.TransferModeLocalMove, "", nil
+			}
 		}
 		return mode, "", nil
 	}
@@ -510,37 +527,93 @@ func isSymlinkTargetFromRegularSource(src, dst string) bool {
 	return true
 }
 
-// isDistinctHardlinkPair 严格判断 src 与 dst 是否为指向同一 inode 的两个不同真实目录项（硬链接对），
-// 排除符号链接文件与父目录 symlink 别名，任何解析失败均保守返回 false。
-func isDistinctHardlinkPair(src, dst string) bool {
+// inspectSameFileEntryRelation 严格区分同 inode 路径对是“两个独立硬链接目录项”还是“同一目录项的大小写/规范化别名”：
+//   - 若父目录不同（!os.SameFile）且 Nlink>=2：必然是两个独立硬链接目录项（distinctHardlink=true）；
+//   - 若父目录相同（os.SameFile）且 Base 不同：通过 os.ReadDir 检查目录内是否同时精确存在 baseSrc 与 baseDst；
+//     仅当两者均精确存在且 Nlink>=2 时才是两个独立硬链接目录项（如大小写敏感 FS 上的同目录大小写硬链对）；
+//     若不同时精确存在，说明底层文件系统将两者折叠为同一唯一目录项（如 macOS APFS 大小写不敏感改名），
+//     此时绝不判定为 distinctHardlink，若磁盘当前目录项名不是 baseDst 则标记 sameEntryNeedsRename=true 走两步临时名改名。
+//   - 任何元数据或目录读取失败均 Fail-Closed 返回 (false, false)。
+func inspectSameFileEntryRelation(src, dst string) (distinctHardlink bool, sameEntryNeedsRename bool) {
 	absSrc, err1 := filepath.Abs(src)
 	absDst, err2 := filepath.Abs(dst)
 	if err1 != nil || err2 != nil {
-		return false
+		return false, false
 	}
 	srcLInfo, err := os.Lstat(absSrc)
 	if err != nil || srcLInfo.Mode()&os.ModeSymlink != 0 || srcLInfo.IsDir() {
-		return false
+		return false, false
 	}
 	dstLInfo, err := os.Lstat(absDst)
 	if err != nil || dstLInfo.Mode()&os.ModeSymlink != 0 || dstLInfo.IsDir() {
-		return false
+		return false, false
 	}
 	if !os.SameFile(srcLInfo, dstLInfo) {
-		return false
+		return false, false
 	}
-	if !hasMultipleHardlinks(srcLInfo) || !hasMultipleHardlinks(dstLInfo) {
-		return false
-	}
-	realSrcDir, err := filepath.EvalSymlinks(filepath.Dir(absSrc))
+	srcDir := filepath.Dir(absSrc)
+	dstDir := filepath.Dir(absDst)
+	srcDirInfo, err := os.Stat(srcDir)
 	if err != nil {
-		return false
+		return false, false
 	}
-	realDstDir, err := filepath.EvalSymlinks(filepath.Dir(absDst))
+	dstDirInfo, err := os.Stat(dstDir)
 	if err != nil {
-		return false
+		return false, false
 	}
-	return filepath.Join(realSrcDir, filepath.Base(absSrc)) != filepath.Join(realDstDir, filepath.Base(absDst))
+	multiLink := hasMultipleHardlinks(srcLInfo) && hasMultipleHardlinks(dstLInfo)
+	if !os.SameFile(srcDirInfo, dstDirInfo) {
+		return multiLink, false
+	}
+
+	baseSrc := filepath.Base(absSrc)
+	baseDst := filepath.Base(absDst)
+	if baseSrc == baseDst {
+		return false, false
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return false, false
+	}
+	hasExactSrc := false
+	hasExactDst := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == baseSrc {
+			hasExactSrc = true
+		}
+		if name == baseDst {
+			hasExactDst = true
+		}
+		if hasExactSrc && hasExactDst {
+			break
+		}
+	}
+	if hasExactSrc && hasExactDst {
+		return multiLink, false
+	}
+	return false, !hasExactDst
+}
+
+// isDistinctHardlinkPair 严格判断 src 与 dst 是否为指向同一 inode 的两个不同真实目录项（硬链接对），
+// 排除符号链接文件、父目录 symlink 别名及大小写不敏感文件系统上的同目录项大小写变体，任何解析失败均保守返回 false。
+func isDistinctHardlinkPair(src, dst string) bool {
+	distinctHardlink, _ := inspectSameFileEntryRelation(src, dst)
+	return distinctHardlink
+}
+
+// renameSameDirEntryTwoStep 在大小写不敏感文件系统上对同一目录项执行两步临时名重命名（src -> tmp -> dst），
+// 既确保目标大小写精确落盘，又保留原 inode 与所有外部做种硬链接，绝不调用 os.Remove 删除唯一目录项。
+func renameSameDirEntryTwoStep(src, dst string) error {
+	tmp := tempSiblingPath(dst)
+	if err := os.Rename(src, tmp); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Rename(tmp, src)
+		return err
+	}
+	return nil
 }
 
 func tempSiblingPath(dst string) string {
@@ -725,6 +798,10 @@ func (p *localProberAdapter) ProbeLocal(ctx context.Context, localPath string) (
 		return nil, errors.New("LocalProber 未初始化")
 	}
 	target := strings.TrimSpace(localPath)
+	// .strm 为纯文本 URL 索引，优雅跳过本地流探测，绝不拉起 mediainfo/ffprobe 或访问内部链接
+	if chain.IsStrmExt(filepath.Ext(target)) {
+		return nil, nil
+	}
 	if st, err := os.Stat(target); err == nil && st.IsDir() {
 		mainStream := chain.FindBlurayMainStreamFile(target)
 		if mainStream == "" {
@@ -1562,37 +1639,8 @@ func resolveDirectoryRuleForSource(ctx context.Context, database *db.DB, srcPath
 	return resolveDirectoryRuleForMediaSource(ctx, database, srcPath, "", "", fallbackLocalRoot)
 }
 
-func directoryRuleMatchesMedia(m map[string]any, mediaType domain.MediaType, mediaCategory string) (ok bool, specScore int) {
-	ruleType := strings.TrimSpace(firstMapString(m, "media_type"))
-	ruleCat := strings.TrimSpace(firstMapString(m, "media_category"))
-	mt := strings.TrimSpace(string(mediaType))
-	mc := strings.TrimSpace(mediaCategory)
-
-	if ruleType != "" {
-		if mt != "" {
-			normRule := domain.NormalizeMediaType(ruleType)
-			normMT := domain.NormalizeMediaType(mt)
-			matched := false
-			if normRule != domain.MediaTypeUnknown && normMT != domain.MediaTypeUnknown {
-				matched = normRule == normMT
-			} else {
-				matched = strings.EqualFold(ruleType, mt)
-			}
-			if !matched {
-				return false, 0
-			}
-			specScore += 2
-		}
-	}
-	if ruleCat != "" {
-		if mc != "" && !strings.EqualFold(ruleCat, mc) {
-			return false, 0
-		}
-		if mc != "" {
-			specScore += 4
-		}
-	}
-	return true, specScore
+func directoryRuleMatchesMedia(m map[string]any, mediaType domain.MediaType, mediaCategory string) (ok bool, specScore int, unmatched int) {
+	return domain.MatchDirectoryRuleMedia(m, mediaType, mediaCategory)
 }
 
 // resolveDirectoryRuleForMediaSource 综合 download_path 最长前缀与 media_type / media_category 精确匹配 Directories 规则。
@@ -1641,17 +1689,21 @@ func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db
 	}
 
 	var (
-		bestEntry map[string]any
-		bestLen   = -1
-		bestSpec  = -1
-		bestPrio  = 0
+		bestEntry     map[string]any
+		bestLen       = -1
+		bestSpec      = -1
+		bestUnmatched = 0
+		bestPrio      = 0
 
-		mediaFallbackEntry map[string]any
-		mediaFallbackSpec  = -1
-		mediaFallbackPrio  = 0
+		mediaFallbackEntry     map[string]any
+		mediaFallbackSpec      = -1
+		mediaFallbackUnmatched = 0
+		mediaFallbackPrio      = 0
 
-		genericFallbackEntry map[string]any
-		genericFallbackPrio  = 0
+		genericFallbackEntry     map[string]any
+		genericFallbackSpec      = -1
+		genericFallbackUnmatched = 0
+		genericFallbackPrio      = 0
 	)
 	for _, item := range arr {
 		m, ok := item.(map[string]any)
@@ -1676,23 +1728,26 @@ func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db
 				continue
 			}
 		}
-		mediaOK, spec := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
+		mediaOK, spec, unmatched := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
 		if !mediaOK {
 			continue
 		}
 		prio := toIntDirectoryPriority(m["priority"])
 		if spec > 0 {
-			if mediaFallbackEntry == nil || spec > mediaFallbackSpec || (spec == mediaFallbackSpec && prio < mediaFallbackPrio) {
+			if domain.IsBetterDirectoryRuleCandidate(mediaFallbackEntry != nil, spec, unmatched, prio, mediaFallbackSpec, mediaFallbackUnmatched, mediaFallbackPrio) {
 				mediaFallbackEntry = m
 				mediaFallbackSpec = spec
+				mediaFallbackUnmatched = unmatched
 				mediaFallbackPrio = prio
 			}
 		}
 
 		dlRaw := strings.TrimSpace(firstMapString(m, "download_path", "dir_src_path"))
 		if dlRaw == "" {
-			if genericFallbackEntry == nil || prio < genericFallbackPrio {
+			if domain.IsBetterDirectoryRuleCandidate(genericFallbackEntry != nil, spec, unmatched, prio, genericFallbackSpec, genericFallbackUnmatched, genericFallbackPrio) {
 				genericFallbackEntry = m
+				genericFallbackSpec = spec
+				genericFallbackUnmatched = unmatched
 				genericFallbackPrio = prio
 			}
 			continue
@@ -1714,11 +1769,11 @@ func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db
 			continue
 		}
 		if len(cleanDL) > bestLen ||
-			(len(cleanDL) == bestLen && spec > bestSpec) ||
-			(len(cleanDL) == bestLen && spec == bestSpec && prio < bestPrio) {
+			(len(cleanDL) == bestLen && domain.IsBetterDirectoryRuleCandidate(bestEntry != nil, spec, unmatched, prio, bestSpec, bestUnmatched, bestPrio)) {
 			bestEntry = m
 			bestLen = len(cleanDL)
 			bestSpec = spec
+			bestUnmatched = unmatched
 			bestPrio = prio
 		}
 	}
@@ -1740,7 +1795,8 @@ func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db
 	return pol
 }
 
-// resolveDownloadDirForMedia 按媒体类型与二级分类从 Directories 中解析最匹配的 download_path（供订阅/搜索未指定 save_path 时回填）。
+// resolveDownloadDirForMedia 按媒体类型与二级分类从 Directories 中解析最匹配的 download_path（供订阅/搜索未指定 save_path 时回填），
+// 并按命中规则的 download_type_folder / download_category_folder 开关（默认均为 false）安全拼接子目录。
 func resolveDownloadDirForMedia(ctx context.Context, database *db.DB, mediaType domain.MediaType, mediaCategory string) string {
 	if database == nil {
 		return ""
@@ -1753,40 +1809,7 @@ func resolveDownloadDirForMedia(ctx context.Context, database *db.DB, mediaType 
 	if !ok {
 		return ""
 	}
-	var (
-		bestPath string
-		bestSpec = -1
-		bestPrio = 0
-	)
-	for _, item := range arr {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if en, exists := m["enabled"]; exists {
-			if b, isB := en.(bool); isB && !b {
-				continue
-			}
-		}
-		if !domain.IsDownloaderMonitorType(firstMapString(m, "monitor_type")) {
-			continue
-		}
-		dlPath := strings.TrimSpace(firstMapString(m, "download_path", "dir_src_path"))
-		if dlPath == "" {
-			continue
-		}
-		mediaOK, spec := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
-		if !mediaOK {
-			continue
-		}
-		prio := toIntDirectoryPriority(m["priority"])
-		if bestPath == "" || spec > bestSpec || (spec == bestSpec && prio < bestPrio) {
-			bestPath = dlPath
-			bestSpec = spec
-			bestPrio = prio
-		}
-	}
-	return bestPath
+	return domain.ResolveDownloadDirFromRules(arr, mediaType, mediaCategory)
 }
 
 // resolveLocalLibraryRoot 动态读取 systemconfig("Directories") 解析默认本地媒体库 LocalRoot，
@@ -4201,7 +4224,7 @@ func ensureUniqueBatchRelPath(rel domain.MediaRelPath, used map[string]int, vf, 
 	// 先尝试提取相对路径里的特典/碟号标记（如 SP01 / OVA02 / Menu01 / Extra01 / Disc2）插在扩展名前；
 	// 注意 BDMV 原盘目标目录无视频扩展名，避免 path.Ext 误把含点号的目录名（如 S.H.I.E.L.D. / Vol.1）截断。
 	ext := path.Ext(raw)
-	if !chain.IsSupportedLocalVideoExt(ext) {
+	if !chain.IsSupportedLocalOrganizeMediaExt(ext) {
 		ext = ""
 	}
 	stem := strings.TrimSuffix(raw, ext)
@@ -4376,6 +4399,14 @@ func isSupportedVideoFile(p string) bool {
 		return false
 	}
 	return chain.IsSupportedLocalVideoExt(filepath.Ext(base))
+}
+
+func isSupportedLocalMonitorMediaFile(p string) bool {
+	base := filepath.Base(p)
+	if strings.HasPrefix(base, ".") {
+		return false
+	}
+	return chain.IsSupportedLocalOrganizeMediaExt(filepath.Ext(base))
 }
 
 func buildDirChainForFile(filePath, rootPath string) []string {

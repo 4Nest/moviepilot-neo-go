@@ -30,6 +30,7 @@ import {
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import { copyTextToClipboard } from '@/lib/clipboard'
+import { resolveDeclarativeActionUrl } from './hostBridge'
 
 // 100% 对齐 pkg/pluginsdk/ui_schema.go 协议
 export interface PluginKPICard {
@@ -242,14 +243,11 @@ export function DeclarativeRenderer({
   }, [formSections])
 
   const buildActionUrl = useCallback(
-    (actionPath: string) =>
-      actionPath.startsWith('/api/')
-        ? actionPath
-        : `plugin/${encodeURIComponent(pluginId)}/action/${actionPath.replace(/^\/+/, '')}`,
+    (actionPath: string) => resolveDeclarativeActionUrl(pluginId, actionPath),
     [pluginId],
   )
 
-  // 拉取各区块声明的 data_action 初始数据，并在失败时记录错误而非静默吞错
+  // 拉取各区块声明的 data_action 初始数据，并在越界拦截或失败时记录错误而非静默吞错
   useEffect(() => {
     const actionsToFetch = new Set<string>()
     for (const sec of allSections) {
@@ -274,15 +272,26 @@ export function DeclarativeRenderer({
 
     let active = true
     const initLoading: Record<string, boolean> = {}
-    actionsToFetch.forEach(act => {
-      initLoading[act] = true
-    })
-    setLoadingActions(initLoading)
-    setActionErrors({})
+    const blockedErrors: Record<string, unknown> = {}
+    const validActions: Array<{ act: string; url: string }> = []
 
     actionsToFetch.forEach(act => {
+      try {
+        const url = buildActionUrl(act)
+        initLoading[act] = true
+        validActions.push({ act, url })
+      } catch (err) {
+        initLoading[act] = false
+        blockedErrors[act] =
+          err instanceof Error ? err : new Error(String(err || '插件动作路径越界，已被安全拦截'))
+      }
+    })
+    setLoadingActions(initLoading)
+    setActionErrors(blockedErrors)
+
+    validActions.forEach(({ act, url }) => {
       api
-        .get<any>(buildActionUrl(act))
+        .get<any>(url)
         .then(res => {
           if (!active) return
           assertApiSuccess(res, '加载插件数据失败')
@@ -449,6 +458,12 @@ export function DeclarativeRenderer({
     bodyOverride?: unknown,
     onSuccessSnapshot?: Record<string, any>,
   ) => {
+    try {
+      buildActionUrl(btn.action)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '插件动作路径越界，已被安全拦截')
+      return
+    }
     if (btn.confirm_message || btn.confirm_title) {
       setPendingConfirm({ btn, bodyOverride, onSuccessSnapshot })
       return

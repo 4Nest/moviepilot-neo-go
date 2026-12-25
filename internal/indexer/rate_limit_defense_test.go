@@ -140,8 +140,9 @@ func TestFetchTorrent_SingleflightAnd429NegativeCache(t *testing.T) {
 	defer srv.Close()
 
 	opts := TorrentFetchOptions{
-		URL:      srv.URL + "/download.php?id=555",
-		SiteName: "MockSite",
+		URL:            srv.URL + "/download.php?id=555",
+		SiteName:       "MockSite",
+		AllowedSiteURL: srv.URL,
 	}
 
 	var wg sync.WaitGroup

@@ -113,10 +113,11 @@ func TestFetchTorrent_MTorrentGenDlTokenFlow(t *testing.T) {
 	defer apiSrv.Close()
 
 	res, err := FetchTorrent(context.Background(), apiSrv.Client(), TorrentFetchOptions{
-		URL:      apiSrv.URL + "/api/torrent/genDlToken?id=" + testID,
-		APIKey:   testAPIKey,
-		Cookie:   "session=should_not_leak",
-		SiteName: "TestMTorrent",
+		URL:            apiSrv.URL + "/api/torrent/genDlToken?id=" + testID,
+		APIKey:         testAPIKey,
+		Cookie:         "session=should_not_leak",
+		SiteName:       "TestMTorrent",
+		AllowedSiteURL: apiSrv.URL,
 	})
 	if err != nil {
 		t.Fatalf("MTorrent 换票预拉取失败: %v", err)
@@ -142,9 +143,10 @@ func TestFetchTorrent_MTorrentFailureCasesAndRedaction(t *testing.T) {
 		defer apiSrv.Close()
 
 		_, err := FetchTorrent(context.Background(), apiSrv.Client(), TorrentFetchOptions{
-			URL:      apiSrv.URL + "/api/torrent/genDlToken?id=10001",
-			APIKey:   testAPIKey,
-			SiteName: "TestMTorrent",
+			URL:            apiSrv.URL + "/api/torrent/genDlToken?id=10001",
+			APIKey:         testAPIKey,
+			SiteName:       "TestMTorrent",
+			AllowedSiteURL: apiSrv.URL,
 		})
 		if !errors.Is(err, ErrMTorrentAuthFailed) {
 			t.Fatalf("期望返回 ErrMTorrentAuthFailed，实际=%v", err)
@@ -154,8 +156,9 @@ func TestFetchTorrent_MTorrentFailureCasesAndRedaction(t *testing.T) {
 		}
 
 		_, errNoKey := FetchTorrent(context.Background(), apiSrv.Client(), TorrentFetchOptions{
-			URL:      apiSrv.URL + "/api/torrent/genDlToken?id=10001",
-			SiteName: "TestMTorrent",
+			URL:            apiSrv.URL + "/api/torrent/genDlToken?id=10001",
+			SiteName:       "TestMTorrent",
+			AllowedSiteURL: apiSrv.URL,
 		})
 		if !errors.Is(errNoKey, ErrMTorrentAuthFailed) {
 			t.Fatalf("缺少 API Key 时应返回 ErrMTorrentAuthFailed，实际=%v", errNoKey)
@@ -174,9 +177,10 @@ func TestFetchTorrent_MTorrentFailureCasesAndRedaction(t *testing.T) {
 		defer apiSrv.Close()
 
 		_, err := FetchTorrent(context.Background(), apiSrv.Client(), TorrentFetchOptions{
-			URL:      apiSrv.URL + "/api/torrent/genDlToken?id=10001",
-			APIKey:   testAPIKey,
-			SiteName: "TestMTorrent",
+			URL:            apiSrv.URL + "/api/torrent/genDlToken?id=10001",
+			APIKey:         testAPIKey,
+			SiteName:       "TestMTorrent",
+			AllowedSiteURL: apiSrv.URL,
 		})
 		if !errors.Is(err, ErrMTorrentAuthFailed) {
 			t.Fatalf("业务码 401 应返回 ErrMTorrentAuthFailed，实际=%v", err)
@@ -205,18 +209,20 @@ func TestFetchTorrent_MTorrentFailureCasesAndRedaction(t *testing.T) {
 
 		mode = "empty"
 		if _, err := FetchTorrent(context.Background(), srv.Client(), TorrentFetchOptions{
-			URL:      srv.URL + "/api/torrent/genDlToken?id=10001",
-			APIKey:   testAPIKey,
-			SiteName: "TestMTorrent",
+			URL:            srv.URL + "/api/torrent/genDlToken?id=10001",
+			APIKey:         testAPIKey,
+			SiteName:       "TestMTorrent",
+			AllowedSiteURL: srv.URL,
 		}); err == nil {
 			t.Fatalf("data 为空时必须报错")
 		}
 
 		mode = "bad_body"
 		_, err := FetchTorrent(context.Background(), srv.Client(), TorrentFetchOptions{
-			URL:      srv.URL + "/api/torrent/genDlToken?id=10001",
-			APIKey:   testAPIKey,
-			SiteName: "TestMTorrent",
+			URL:            srv.URL + "/api/torrent/genDlToken?id=10001",
+			APIKey:         testAPIKey,
+			SiteName:       "TestMTorrent",
+			AllowedSiteURL: srv.URL,
 		})
 		if !errors.Is(err, ErrTorrentInvalidContent) {
 			t.Fatalf("下载链接返回 JSON 时必须返回 ErrTorrentInvalidContent，实际=%v", err)

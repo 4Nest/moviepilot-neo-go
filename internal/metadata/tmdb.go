@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -133,6 +134,7 @@ type TMDBClient struct {
 	sem               chan struct{}
 	maxRetryAfter     time.Duration
 	default429Backoff time.Duration
+	cacheGen          atomic.Uint64
 
 	detailCache    *ttlLRUCache[*TMDBDetailResult]
 	calendarCache  *ttlLRUCache[*SeasonAirCalendar]
@@ -192,11 +194,12 @@ func NewTMDBClient(cfg TMDBConfig) *TMDBClient {
 	}
 }
 
-// ClearCache 清空 TMDB 客户端详情、分集日历、搜索与别名缓存。
+// ClearCache 清空 TMDB 客户端详情、分集日历、搜索与别名缓存，并递增代际阻断在途旧响应回填。
 func (c *TMDBClient) ClearCache() {
 	if c == nil {
 		return
 	}
+	c.cacheGen.Add(1)
 	c.detailCache.clear()
 	c.calendarCache.clear()
 	c.epGroupCache.clear()
@@ -227,6 +230,33 @@ func (c *TMDBClient) languageSnapshot() string {
 		return "zh-CN"
 	}
 	return lang
+}
+
+// Language 返回当前生效的 TMDB 刮削语言代码（默认 zh-CN）。
+func (c *TMDBClient) Language() string {
+	return c.languageSnapshot()
+}
+
+// SetLanguage 并发安全地热更新 TMDB 刮削语言代码（空串回退 zh-CN；语言变更时清空缓存以确保立即生效）。
+func (c *TMDBClient) SetLanguage(language string) {
+	if c == nil {
+		return
+	}
+	next := strings.TrimSpace(language)
+	if next == "" {
+		next = "zh-CN"
+	}
+	c.mu.Lock()
+	prev := strings.TrimSpace(c.language)
+	if prev == "" {
+		prev = "zh-CN"
+	}
+	c.language = next
+	changed := prev != next
+	c.mu.Unlock()
+	if changed {
+		c.ClearCache()
+	}
 }
 
 // IsConfigured 返回 TMDB 凭证是否已配置。
@@ -859,18 +889,20 @@ func (c *TMDBClient) getDetailWithOptions(
 	}
 
 	if res == nil {
+		startGen := c.cacheGen.Load()
 		fetchBase := func(callCtx context.Context) (*TMDBDetailResult, error) {
-			return c.fetchDetailBase(callCtx, kind, tmdbID, lang, lite)
+			return c.fetchDetailBase(callCtx, kind, tmdbID, lang, lite, startGen)
 		}
 		var (
 			fetched *TMDBDetailResult
 			err     error
 		)
-		// ForceRefresh 同样必须经过 detailSF 单飞合并（使用独立 refresh key），避免多季并发强刷打出 N 路重复 /tv/{id} 请求
+		// ForceRefresh 同样必须经过 detailSF 单飞合并（使用独立 refresh key），避免多季并发强刷打出 N 路重复 /tv/{id} 请求；
+		// 混入 cacheGen 防止切域名/换 Key 清缓存后搭上旧代际在途请求。
 		if c.detailSF != nil {
-			sfKey := baseKey
+			sfKey := fmt.Sprintf("g%d:%s", startGen, baseKey)
 			if forceRefresh {
-				sfKey = "refresh:" + baseKey
+				sfKey = "refresh:" + sfKey
 			}
 			fetched, err = c.detailSF.Do(ctx, sfKey, fetchBase)
 		} else {
@@ -879,7 +911,7 @@ func (c *TMDBClient) getDetailWithOptions(
 		if err != nil {
 			return nil, err
 		}
-		if forceRefresh && c.detailCache != nil {
+		if forceRefresh && c.detailCache != nil && c.cacheGen.Load() == startGen {
 			if lite {
 				// 若 fullKey 已有缓存，原地同步其总集数/季信息与状态字段，而非直接删除导致紧随其后的 GetEpisodeAirDates 再次穿透 /tv/{id}
 				if fullCached, ok := c.detailCache.get(fullKey); ok && fullCached != nil && fetched != nil {
@@ -940,7 +972,7 @@ func (c *TMDBClient) getDetailWithOptions(
 	return res, nil
 }
 
-func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID int, lang string, lite bool) (*TMDBDetailResult, error) {
+func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID int, lang string, lite bool, startGen uint64) (*TMDBDetailResult, error) {
 	basePath := fmt.Sprintf("/%s/%d", kind, tmdbID)
 
 	appendFields := "credits,external_ids,release_dates,images,alternative_titles,translations,recommendations"
@@ -1221,7 +1253,7 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 		if len(partialErrs) > 0 {
 			res.PartialErrors = partialErrs
 		}
-		if c.detailCache != nil && !hasTransientTMDBPartialErr(partialErrs) {
+		if c.detailCache != nil && !hasTransientTMDBPartialErr(partialErrs) && c.cacheGen.Load() == startGen {
 			cacheKey := fmt.Sprintf("%s:%d:%s:true", kind, tmdbID, lang)
 			c.detailCache.set(cacheKey, cloneTMDBDetailResult(res), tmdbDetailCacheTTL)
 		}
@@ -1402,7 +1434,7 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 	if len(partialErrs) > 0 {
 		res.PartialErrors = partialErrs
 	}
-	if c.detailCache != nil && !hasTransientTMDBPartialErr(partialErrs) {
+	if c.detailCache != nil && !hasTransientTMDBPartialErr(partialErrs) && c.cacheGen.Load() == startGen {
 		cacheKey := fmt.Sprintf("%s:%d:%s:false", kind, tmdbID, lang)
 		c.detailCache.set(cacheKey, cloneTMDBDetailResult(res), tmdbDetailCacheTTL)
 	}

@@ -169,17 +169,13 @@ describe('v1.0.9 Batch 4 全链路回归验证（C-01 ~ C-07 + A-10）', () => {
         if (path === 'system/env') {
           return {
             data: {
-              SEARCH_SOURCE: 'themoviedb',
               TORRENT_TAG: 'MOVIEPILOT',
               SEARCH_RESOURCE_PAGES: 1,
-              SEARCH_MULTIPLE_NAME: false,
             },
           }
         }
         if (path === 'system/setting/SearchFilterRuleGroups') return { data: { value: [] } }
         if (path === 'system/setting/TransferExcludeTags') return { data: { value: [] } }
-        if (path === 'system/setting/TorrentsPriority') return { data: { value: ['torrent', 'site', 'seeder'] } }
-        if (path === 'system/setting/SearchStrategy') return { data: { value: { search_early_stop: false, search_timeout_sec: 25 } } }
         if (path === 'system/setting/StructuredFilterProfiles') return { data: { value: [] } }
         if (path === 'site/') return []
         return { data: { value: null } }
@@ -187,8 +183,8 @@ describe('v1.0.9 Batch 4 全链路回归验证（C-01 ~ C-07 + A-10）', () => {
 
       let failNextSave = true
       const postSpy = vi.spyOn(api, 'post').mockImplementation(async (path: string) => {
-        if (path === 'system/setting/SearchStrategy' && failNextSave) {
-          return { success: false, message: '搜索超时策略非法' }
+        if (path === 'system/setting/TransferExcludeTags' && failNextSave) {
+          return { success: false, message: '排除标签保存失败' }
         }
         return { success: true }
       })
@@ -211,7 +207,7 @@ describe('v1.0.9 Batch 4 全链路回归验证（C-01 ~ C-07 + A-10）', () => {
       // 首次保存：后端返回 HTTP 200 { success: false } -> 不得清脏态
       fireEvent.click(saveButtons[0])
       await waitFor(() => {
-        expect(postSpy).toHaveBeenCalledWith('system/setting/SearchStrategy', expect.anything())
+        expect(postSpy).toHaveBeenCalledWith('system/setting/TransferExcludeTags', expect.anything())
       })
       expect(screen.getByText(/有 1 项未保存更改/)).toBeInTheDocument()
 
@@ -229,10 +225,8 @@ describe('v1.0.9 Batch 4 全链路回归验证（C-01 ~ C-07 + A-10）', () => {
         if (path === 'system/env') {
           return {
             data: {
-              SCRAP_SOURCE: 'themoviedb',
               MOVIE_RENAME_FORMAT: '{{title}} ({{year}})',
               TV_RENAME_FORMAT: '{{title}}/Season {{season}}',
-              CUSTOMIZATION_PLACEHOLDER: 'custom',
               SUBSCRIBE_MODE: 'rss',
               SUBSCRIBE_RSS_INTERVAL: 30,
               SUBSCRIBE_SEARCH_INTERVAL: 24,
@@ -264,8 +258,8 @@ describe('v1.0.9 Batch 4 全链路回归验证（C-01 ~ C-07 + A-10）', () => {
           </MemoryRouter>
         </QueryClientProvider>,
       )
-      const cleanEmptySwitch = await screen.findByRole('switch', { name: /挂载盘自动清理空目录/ })
-      fireEvent.click(cleanEmptySwitch)
+      const probeSwitch = await screen.findByRole('switch', { name: /缺参按需 MediaInfo 探测/ })
+      fireEvent.click(probeSwitch)
       expect(await screen.findByText(/有 1 项未保存更改/)).toBeInTheDocument()
       fireEvent.click(screen.getAllByRole('button', { name: /保存/ })[0])
       await waitFor(() => {
@@ -446,6 +440,7 @@ describe('v1.0.9 Batch 4 全链路回归验证（C-01 ~ C-07 + A-10）', () => {
       )
 
       expect(await screen.findByText(/Lv\.2 已认证/)).toBeInTheDocument()
+      expect(screen.queryByText('全局 User-Agent')).not.toBeInTheDocument()
       expect(getSpy.mock.calls.filter(([p]) => p === 'site/auth')).toHaveLength(1)
     })
 

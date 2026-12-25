@@ -50,7 +50,6 @@ import {
   AuiBadge,
   Badge,
   Button,
-  ChangeSummary,
   NumberTicker,
   Popover,
   PopoverContent,
@@ -1210,20 +1209,6 @@ export function MediaStatisticWidget({
     },
   ]
 
-  const monthChanges = useMemo(() => {
-    const list: Array<{ label: string; change: string; tone: 'good'; direction: 'up' }> = []
-    if (typeof stat?.movie_count_month === 'number' && stat.movie_count_month > 0) {
-      list.push({ label: '电影', change: `+${stat.movie_count_month.toLocaleString()}`, tone: 'good', direction: 'up' })
-    }
-    if (typeof stat?.tv_count_month === 'number' && stat.tv_count_month > 0) {
-      list.push({ label: '剧集', change: `+${stat.tv_count_month.toLocaleString()}`, tone: 'good', direction: 'up' })
-    }
-    if (typeof stat?.episode_count_month === 'number' && stat.episode_count_month > 0) {
-      list.push({ label: '集数', change: `+${stat.episode_count_month.toLocaleString()}`, tone: 'good', direction: 'up' })
-    }
-    return list
-  }, [stat?.movie_count_month, stat?.tv_count_month, stat?.episode_count_month])
-
   return (
     <DashboardCard
       title="媒体统计"
@@ -1239,7 +1224,7 @@ export function MediaStatisticWidget({
           ))}
         </div>
       ) : (
-        <div className="@container my-auto space-y-3">
+        <div className="@container my-auto">
           <div className="grid grid-cols-2 @[540px]:grid-cols-4 gap-2 @[540px]:gap-0 @[540px]:divide-x @[540px]:divide-[var(--mp-hairline)]">
             {cells.map((cell, idx) => {
               const Icon = cell.icon
@@ -1294,14 +1279,6 @@ export function MediaStatisticWidget({
               )
             })}
           </div>
-          {monthChanges.length > 0 && (
-            <ChangeSummary
-              title="本月新增入库"
-              period="本月"
-              changes={monthChanges}
-              className="mp-privacy"
-            />
-          )}
         </div>
       )}
     </DashboardCard>

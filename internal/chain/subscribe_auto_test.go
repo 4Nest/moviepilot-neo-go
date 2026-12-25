@@ -455,6 +455,12 @@ func TestDownloaderDispatcherPreFetchTorrentAndHistoryPersistence(t *testing.T) 
 	}
 	defer database.Close()
 
+	if _, err := database.Exec(ctx, `
+		INSERT INTO site (id, name, domain, url, public, is_active)
+		VALUES (1, 'MockPT', 'mock-pt.example.invalid', ?, 0, 1)`, srv.URL); err != nil {
+		t.Fatalf("写入测试站点失败: %v", err)
+	}
+
 	mgr := downloader.NewMultiManager(nil)
 	drv := &captureDownloaderDriver{name: "qb-main"}
 	mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb-main", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
@@ -494,6 +500,7 @@ func TestDownloaderDispatcherPreFetchTorrentAndHistoryPersistence(t *testing.T) 
 	// 2. 私有站错误 Cookie 拉回 HTML 时必须报错拦截，绝不把 HTML 推给下载器
 	if _, err := adapter.DispatchDownload(ctx, sub, domain.TorrentInfo{
 		Title:      "BadCookie",
+		SiteName:   "MockPT",
 		SiteCookie: "c_secure_uid=expired",
 		Enclosure:  srv.URL + "/download.php",
 	}, "default"); err == nil {
@@ -503,6 +510,7 @@ func TestDownloaderDispatcherPreFetchTorrentAndHistoryPersistence(t *testing.T) 
 	// 3. 302 跳转 magnet: 链接时自动转为 opts.Magnet 推送
 	mHash, err := adapter.DispatchDownload(ctx, sub, domain.TorrentInfo{
 		Title:     "MagnetRedir",
+		SiteName:  "MockPT",
 		Enclosure: srv.URL + "/magnet-redir",
 	}, "default")
 	if err != nil || mHash != "0123456789abcdef0123456789abcdef01234567" {

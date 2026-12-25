@@ -83,19 +83,17 @@ const (
 
 // defaultRuntimeEnv 定义核心业务运行期默认值（兼容旧前端与 /api/v1/system/env 契约）。
 var defaultRuntimeEnv = map[string]any{
-	"TMDB_IMAGE_DOMAIN":   "image.tmdb.org",
-	"TMDB_API_DOMAIN":     "api.themoviedb.org",
-	"GLOBAL_IMAGE_CACHE":  false,
-	"ADVANCED_MODE":       false,
-	"RECOGNIZE_SOURCE":    "themoviedb",
-	"SEARCH_SOURCE":       "themoviedb",
-	"MOVIE_RENAME_FORMAT": "{{title}}{% if year %} ({{year}}){% endif %}/{{title}}{% if year %} ({{year}}){% endif %}{% if part %}-{{part}}{% endif %}{% if videoFormat %} - {{videoFormat}}{% endif %}{{fileExt}}",
-	"TV_RENAME_FORMAT":    "{{title}}{% if year %} ({{year}}){% endif %}/Season {{(season|string).zfill(2)}}/{{title}} - {{season_episode}}{% if variant %} [{{variant}}]{% endif %}{% if part %}-{{part}}{% endif %}{% if episode %} - 第 {{episode}} 集{% endif %}{{fileExt}}",
-	"OCR_HOST":                 "https://movie-pilot.org",
-	"COOKIECLOUD_HOST":         "https://movie-pilot.org/cookiecloud",
-	"COOKIECLOUD_INTERVAL":     1440,
-	"COOKIECLOUD_ENABLE_LOCAL": false,
-	"LOG_LEVEL":                 "INFO",
+	"TMDB_IMAGE_DOMAIN":         "image.tmdb.org",
+	"TMDB_API_DOMAIN":           "api.themoviedb.org",
+	"TMDB_LOCALE":               "zh-CN",
+	"EMBY_REFRESH_DEBOUNCE_SEC": 3,
+	"ADVANCED_MODE":             false,
+	"RECOGNIZE_SOURCE":          "themoviedb",
+	"MOVIE_RENAME_FORMAT":       "{{title}}{% if year %} ({{year}}){% endif %}/{{title}}{% if year %} ({{year}}){% endif %}{% if part %}-{{part}}{% endif %}{% if videoFormat %} - {{videoFormat}}{% endif %}{{fileExt}}",
+	"TV_RENAME_FORMAT":          "{{title}}{% if year %} ({{year}}){% endif %}/Season {{(season|string).zfill(2)}}/{{title}} - {{season_episode}}{% if variant %} [{{variant}}]{% endif %}{% if part %}-{{part}}{% endif %}{% if episode %} - 第 {{episode}} 集{% endif %}{{fileExt}}",
+	"COOKIECLOUD_HOST":          "https://movie-pilot.org/cookiecloud",
+	"COOKIECLOUD_INTERVAL":      1440,
+	"COOKIECLOUD_ENABLE_LOCAL":  false,
 	"LOG_MAX_FILE_SIZE":         10,
 	"TRANSFER_THREADS":          2,
 	"PROXY_HOST":                "",
@@ -295,17 +293,6 @@ func isNonEmptyConfigValue(raw any) bool {
 	return true
 }
 
-func isLegacySubscribeSearchFalse(allCfg map[string]any) bool {
-	for _, k := range []string{EnvConfigKeyPrefix + "SUBSCRIBE_SEARCH", "SUBSCRIBE_SEARCH"} {
-		if raw, exists := allCfg[k]; exists && raw != nil {
-			if b, ok := parseConfigBoolValue(raw); ok && !b {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func parseConfigBoolValue(raw any) (bool, bool) {
 	switch v := raw.(type) {
 	case bool:
@@ -403,15 +390,64 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 		}
 	}
 
+	var envCfg map[string]any
+	var allCfg map[string]any
 	if m.Store != nil {
-		allCfg, err := m.Store.ListConfigs(ctx)
+		var err error
+		if prefixLister, ok := m.Store.(domain.SystemConfigPrefixLister); ok {
+			envCfg, err = prefixLister.ListConfigsByPrefix(ctx, EnvConfigKeyPrefix)
+		} else {
+			allCfg, err = m.Store.ListConfigs(ctx)
+			envCfg = allCfg
+		}
 		if err != nil {
 			return nil, err
 		}
+
+		getFallbackKey := func(key string) (any, bool) {
+			if allCfg != nil {
+				v, ok := allCfg[key]
+				return v, ok
+			}
+			v, ok, gerr := m.Store.GetConfig(ctx, key)
+			if gerr != nil || !ok {
+				return nil, false
+			}
+			return v, true
+		}
+
+		var (
+			stratLoaded bool
+			stratMap    map[string]any
+		)
+		getFilterSubscribeStrategy := func() (map[string]any, bool) {
+			if !stratLoaded {
+				stratLoaded = true
+				if raw, ok := getFallbackKey("FilterSubscribeStrategy"); ok {
+					stratMap, _ = raw.(map[string]any)
+				}
+			}
+			return stratMap, stratMap != nil
+		}
+
+		isLegacySearchFalse := func() bool {
+			if raw, exists := envCfg[EnvConfigKeyPrefix+"SUBSCRIBE_SEARCH"]; exists && raw != nil {
+				if b, ok := parseConfigBoolValue(raw); ok && !b {
+					return true
+				}
+			}
+			if raw, exists := getFallbackKey("SUBSCRIBE_SEARCH"); exists && raw != nil {
+				if b, ok := parseConfigBoolValue(raw); ok && !b {
+					return true
+				}
+			}
+			return false
+		}
+
 		hasExplicitSubscribeMode := false
 		hasExplicitSearchInterval := false
 		legacySearchDisabled := false
-		for k, v := range allCfg {
+		for k, v := range envCfg {
 			if !strings.HasPrefix(k, EnvConfigKeyPrefix) {
 				continue
 			}
@@ -446,59 +482,63 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 			}
 		}
 		if !hasExplicitSubscribeMode {
-			if mode, valid := parseSubscribeModeValue(allCfg["SUBSCRIBE_MODE"]); valid {
-				out["SUBSCRIBE_MODE"] = mode
-			} else if strat, ok := allCfg["FilterSubscribeStrategy"].(map[string]any); ok {
-				if mode, valid := parseSubscribeModeValue(strat["subscribe_mode"]); valid {
+			if rawMode, ok := getFallbackKey("SUBSCRIBE_MODE"); ok {
+				if mode, valid := parseSubscribeModeValue(rawMode); valid {
 					out["SUBSCRIBE_MODE"] = mode
+					hasExplicitSubscribeMode = true
+				}
+			}
+			if !hasExplicitSubscribeMode {
+				if strat, ok := getFilterSubscribeStrategy(); ok {
+					if mode, valid := parseSubscribeModeValue(strat["subscribe_mode"]); valid {
+						out["SUBSCRIBE_MODE"] = mode
+					}
 				}
 			}
 		}
 		if !hasExplicitSearchInterval {
-			if plainIV, hasPlain := allCfg["SUBSCRIBE_SEARCH_INTERVAL"]; hasPlain && isNonEmptyConfigValue(plainIV) {
+			if plainIV, hasPlain := getFallbackKey("SUBSCRIBE_SEARCH_INTERVAL"); hasPlain && isNonEmptyConfigValue(plainIV) {
 				out["SUBSCRIBE_SEARCH_INTERVAL"] = plainIV
 				hasExplicitSearchInterval = true
 			}
 		}
-		if strat, ok := allCfg["FilterSubscribeStrategy"].(map[string]any); ok {
+		if strat, ok := getFilterSubscribeStrategy(); ok {
 			if b, ok2 := parseConfigBoolValue(strat["subscribe_search_schedule"]); ok2 && !b {
 				out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
 			} else if !hasExplicitSearchInterval {
 				if iv, hasIV := strat["subscribe_search_interval"]; hasIV && isNonEmptyConfigValue(iv) {
 					out["SUBSCRIBE_SEARCH_INTERVAL"] = iv
-				} else if legacySearchDisabled || isLegacySubscribeSearchFalse(allCfg) {
+				} else if legacySearchDisabled || isLegacySearchFalse() {
 					out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
 				}
 			}
-		} else if !hasExplicitSearchInterval && (legacySearchDisabled || isLegacySubscribeSearchFalse(allCfg)) {
+		} else if !hasExplicitSearchInterval && (legacySearchDisabled || isLegacySearchFalse()) {
 			out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
 		}
-	}
-	if _, exists := out["CORS_ALLOW_ORIGINS"]; !exists {
-		hasBareCORS := false
-		if m.Store != nil {
-			if raw, ok, err := m.Store.GetConfig(ctx, "CORS_ALLOW_ORIGINS"); err == nil && ok {
-				hasBareCORS = true
+
+		if _, exists := out["CORS_ALLOW_ORIGINS"]; !exists {
+			if raw, ok := getFallbackKey("CORS_ALLOW_ORIGINS"); ok {
 				out["CORS_ALLOW_ORIGINS"] = raw
-			}
-		}
-		if !hasBareCORS {
-			if envVal := strings.TrimSpace(os.Getenv("CORS_ALLOW_ORIGINS")); envVal != "" {
+			} else if envVal := strings.TrimSpace(os.Getenv("CORS_ALLOW_ORIGINS")); envVal != "" {
 				out["CORS_ALLOW_ORIGINS"] = envVal
 			}
 		}
-	}
-	if m.Store != nil {
-		_, hasEnvGH, _ := m.Store.GetConfig(ctx, EnvConfigKeyPrefix+"GITHUB_PROXY")
-		if !hasEnvGH {
-			if raw, ok, err := m.Store.GetConfig(ctx, "GITHUB_PROXY"); err == nil && ok {
+		if _, hasEnvGH := envCfg[EnvConfigKeyPrefix+"GITHUB_PROXY"]; !hasEnvGH {
+			if raw, ok := getFallbackKey("GITHUB_PROXY"); ok {
 				out["GITHUB_PROXY"] = raw
 			} else if envVal := strings.TrimSpace(os.Getenv("GITHUB_PROXY")); envVal != "" {
 				out["GITHUB_PROXY"] = envVal
 			}
 		}
-	} else if envVal := strings.TrimSpace(os.Getenv("GITHUB_PROXY")); envVal != "" {
-		out["GITHUB_PROXY"] = envVal
+	} else {
+		if _, exists := out["CORS_ALLOW_ORIGINS"]; !exists {
+			if envVal := strings.TrimSpace(os.Getenv("CORS_ALLOW_ORIGINS")); envVal != "" {
+				out["CORS_ALLOW_ORIGINS"] = envVal
+			}
+		}
+		if envVal := strings.TrimSpace(os.Getenv("GITHUB_PROXY")); envVal != "" {
+			out["GITHUB_PROXY"] = envVal
+		}
 	}
 
 	out["VERSION"] = AppVersion
@@ -935,9 +975,9 @@ func SettingsDomainsMeta() []SettingDomainMeta {
 			ID:    "connections",
 			Title: "连接与节点",
 			Modules: []SettingModuleMeta{
-				{ID: "storage_115", Title: "115 与存储实例", Description: "115 PKCE + 多端 Cookie 双通道、移动云盘(u139)、QoS 限流与 CloudGuard 护盾、本地存储", ConfigKeys: []string{"Storages", "Cloud115Config"}},
+				{ID: "storage_115", Title: "115 与存储实例", Description: "115 PKCE + 多端 Cookie 双通道、移动云盘(u139)、QoS 限流与 CloudGuard 护盾、本地存储", ConfigKeys: []string{"Storages", "U115StrmConfig"}},
 				{ID: "downloaders", Title: "下载器与路径映射", Description: "qBittorrent / Transmission / rTorrent 实例管理、容器路径映射与排除标签", ConfigKeys: []string{"Downloaders", "TransferExcludeTags"}},
-				{ID: "mediaservers", Title: "媒体服务器", Description: "Emby / Jellyfin / Plex / 绿联影视多实例、防抖局部刷新策略与 Emby 删片二次确认总开关", ConfigKeys: []string{"MediaServers", "EmbyDeleteConfirmEnabled"}},
+				{ID: "mediaservers", Title: "媒体服务器", Description: "Emby / Jellyfin / Plex / 绿联影视多实例、防抖局部刷新策略与 Emby 删片二次确认总开关", ConfigKeys: []string{"MediaServers", "EmbyDeleteConfirmEnabled", "EMBY_REFRESH_DEBOUNCE_SEC"}},
 				{ID: "sites_network", Title: "站点认证、同步与网络代理", Description: "站点认证状态卡、CookieCloud、全局代理、GitHub 加速前缀与 SiteHealthSentinel 熔断阈值", ConfigKeys: []string{"UserSiteAuthParams", "COOKIECLOUD_HOST", "COOKIECLOUD_KEY", "PROXY_HOST", "GITHUB_PROXY"}},
 			},
 		},
@@ -946,8 +986,8 @@ func SettingsDomainsMeta() []SettingDomainMeta {
 			Title: "直链与反代 (Neo-Warp)",
 			Modules: []SettingModuleMeta{
 				{ID: "neowarp_core", Title: "Emby/Jellyfin/绿联 302 反代总控", Description: "反代监听端口、/redirect 签名、PlaybackInfo 强制直连与 Web 跨域补丁（不含 Plex 反代）", ConfigKeys: []string{"NeoWarpConfig"}},
-				{ID: "neowarp_prewarm", Title: "极速起播与预热缓存", Description: "直链缓存 TTL、UA/IP 分桶、详情页 T-3s 抢跑与片尾 T-180s 预解析、MediaStreams 持久化", ConfigKeys: []string{"NeoWarpPrewarmConfig"}},
-				{ID: "neowarp_edge", Title: "字幕、图片缓存与客户端管控", Description: "海报/字幕热缓存、Emby SRT->ASS 安全转换模板与客户端 UA 黑白名单", ConfigKeys: []string{"NeoWarpEdgeConfig"}},
+				{ID: "neowarp_prewarm", Title: "极速起播与预热缓存", Description: "直链缓存 TTL、UA/IP 分桶、详情页 T-3s 抢跑与片尾 T-180s 预解析、MediaStreams 持久化", ConfigKeys: []string{"NeoWarpConfig"}},
+				{ID: "neowarp_edge", Title: "字幕、图片缓存与客户端管控", Description: "海报/字幕热缓存、Emby SRT->ASS 安全转换模板与客户端 UA 黑白名单", ConfigKeys: []string{"NeoWarpConfig"}},
 			},
 		},
 		{
@@ -956,7 +996,7 @@ func SettingsDomainsMeta() []SettingDomainMeta {
 			Modules: []SettingModuleMeta{
 				{ID: "neolex_words", Title: "Go 词法 (NeoLex v2) 与词表", Description: "四类 CustomIdentifiers、集偏移、内容变体词、自定义制作组与远程词表同步", ConfigKeys: []string{"CustomIdentifiers", "CustomReleaseGroups", "WordsSyncSources"}},
 				{ID: "extmodel_tslm", Title: "外置 TSLM 模型网关", Description: "extmodel Endpoint、5 档协同模式、置信度阈值、熔断与探活", ConfigKeys: []string{"ExtModelConfig"}},
-				{ID: "metadata_category", Title: "元数据源与二级分类", Description: "TMDB / 豆瓣 / Bangumi / TVDB 优先级、刮削开关与内置可视化二级分类编排", ConfigKeys: []string{"RECOGNIZE_SOURCE", "TMDB_API_KEY", "TMDB_IMAGE_DOMAIN", "ScrapingSwitchs", "CategoryConfig", "CategoryYAML"}},
+				{ID: "metadata_category", Title: "元数据源与二级分类", Description: "TMDB / 豆瓣 / Bangumi / TVDB 优先级、刮削开关与内置可视化二级分类编排", ConfigKeys: []string{"RECOGNIZE_SOURCE", "TMDB_API_KEY", "TMDB_IMAGE_DOMAIN", "TMDB_LOCALE", "ScrapingSwitchs", "CategoryConfig", "CategoryYAML"}},
 			},
 		},
 		{
@@ -965,15 +1005,15 @@ func SettingsDomainsMeta() []SettingDomainMeta {
 			Modules: []SettingModuleMeta{
 				{ID: "directories", Title: "目录整理与入库流水线", Description: "源目录到目标存储映射、联动 STRM 输出目录与排除词", ConfigKeys: []string{"Directories", "TransferExcludeWords"}},
 				{ID: "rename_templates", Title: "重命名模板与占位符", Description: "电影/剧集 Jinja2 (pongo2) 模板、一键预设与自定义占位符", ConfigKeys: []string{"MOVIE_RENAME_FORMAT", "TV_RENAME_FORMAT", "Customization"}},
-				{ID: "strm_lifeevent", Title: "STRM 策略与 LifeEvent 同步", Description: "STRM URL 模板、伴生字幕跟随、115 生活事件游标轮询与 12 子库周期审计", ConfigKeys: []string{"StrmPolicyConfig"}},
+				{ID: "strm_lifeevent", Title: "STRM 策略与 LifeEvent 同步", Description: "STRM URL 模板、伴生字幕跟随、115 生活事件游标轮询与 12 子库周期审计", ConfigKeys: []string{"U115StrmConfig"}},
 			},
 		},
 		{
 			ID:    "rules_system",
 			Title: "规则、通知与系统",
 			Modules: []SettingModuleMeta{
-				{ID: "filter_subscribe", Title: "过滤洗版与订阅搜索策略", Description: "L1+L2+L3 三层规则组、同档分差、二级分类自动填充与跨站早停策略", ConfigKeys: []string{"StructuredFilterProfiles", "SubscribeCategoryRules", "SearchFilterRuleGroup", "SubscribeFilterRuleGroup"}},
-				{ID: "notify_auth_sys", Title: "通知、权限外观与系统维护", Description: "Telegram / 企业微信 / AppPush、用户与 MFA/MCP 令牌、主题密度、定时任务与备份", ConfigKeys: []string{"Notifications", "NotificationTemplates", "ADVANCED_MODE", "LOG_LEVEL"}},
+				{ID: "filter_subscribe", Title: "过滤洗版与订阅搜索策略", Description: "L1+L2+L3 三层规则组、同档分差与二级分类自动填充", ConfigKeys: []string{"StructuredFilterProfiles", "SubscribeCategoryRules", "SearchFilterRuleGroups", "SubscribeFilterRuleGroups"}},
+				{ID: "notify_auth_sys", Title: "通知、权限外观与系统维护", Description: "Telegram / 企业微信 / AppPush、用户与 MFA/MCP 令牌、主题密度、定时任务与备份", ConfigKeys: []string{"Notifications", "NotificationTemplates", "ADVANCED_MODE", "LOG_MAX_FILE_SIZE"}},
 			},
 		},
 	}

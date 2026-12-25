@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useId, useRef, useState, type ComponentPropsWithRef, type ReactNode } from "react";
+import { copyTextToClipboard } from "@/lib/clipboard";
 
 /*
  * Text Field – a single self-contained file, clean style.
@@ -109,10 +110,9 @@ export function TextField({
   };
 
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      // No clipboard (an insecure page or a denied permission): select the text, so ⌘C works
+    const ok = await copyTextToClipboard(text);
+    if (!ok) {
+      // 所有复制通道受限时选中文本，方便手动 ⌘C / Ctrl+C
       input.current?.select();
       return;
     }

@@ -254,6 +254,7 @@ type TelegramClient struct {
 	allowedChats      map[string]bool
 	allowedUsers      map[string]bool
 	adminUsers        map[string]bool
+	adminUserOrder    []string
 	apiBaseURL        string
 	webhookSecret     string
 	richEnabled       bool
@@ -319,9 +320,20 @@ func NewTelegramClient(cfg TelegramConfig) *TelegramClient {
 	for _, uid := range cfg.AllowedUserIDs {
 		addIDTokens(allowedUsers, uid)
 	}
+	var adminUserOrder []string
 	for _, uid := range cfg.AdminUserIDs {
-		addIDTokens(allowedUsers, uid)
-		addIDTokens(adminUsers, uid)
+		parts := strings.FieldsFunc(uid, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+		})
+		for _, p := range parts {
+			if s := strings.TrimSpace(p); s != "" {
+				allowedUsers[s] = true
+				if !adminUsers[s] {
+					adminUsers[s] = true
+					adminUserOrder = append(adminUserOrder, s)
+				}
+			}
+		}
 	}
 	pollTimeoutDur := time.Duration(pollSec+20) * time.Second
 	pollHC := &http.Client{
@@ -337,6 +349,7 @@ func NewTelegramClient(cfg TelegramConfig) *TelegramClient {
 		allowedChats:      allowedChats,
 		allowedUsers:      allowedUsers,
 		adminUsers:        adminUsers,
+		adminUserOrder:    adminUserOrder,
 		apiBaseURL:        strings.TrimRight(firstNonEmpty(cfg.APIBaseURL, defaultTelegramAPIBase), "/"),
 		webhookSecret:     strings.TrimSpace(cfg.WebhookSecret),
 		richEnabled:       cfg.RichMessageEnabled,
@@ -352,6 +365,72 @@ func NewTelegramClient(cfg TelegramConfig) *TelegramClient {
 }
 
 func (t *TelegramClient) Name() string { return t.name }
+
+// ParsePositiveTelegramUserID 严格校验并归一化 Telegram 个人私聊正整数 ID，
+// 拒绝 <=0 的群组/频道负数 ID、@username、正负号前缀及任意非法字符。
+func ParsePositiveTelegramUserID(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return "", false
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 {
+		return "", false
+	}
+	return strconv.FormatInt(n, 10), true
+}
+
+func collectPositiveTelegramUserIDs(sources ...[]string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, list := range sources {
+		for _, raw := range list {
+			parts := strings.FieldsFunc(raw, func(r rune) bool {
+				return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+			})
+			for _, p := range parts {
+				id, ok := ParsePositiveTelegramUserID(p)
+				if !ok {
+					continue
+				}
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				seen[id] = struct{}{}
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+// ResolveAdminTargets 实现 AdminTargetedDriver：合并去重渠道 TELEGRAM_ADMINS 与活跃超管个人资料 telegram_userid，
+// 严格仅保留正整数私聊 ID，绝不回退 defaultChatID（公开群组/频道）。
+func (t *TelegramClient) ResolveAdminTargets(extra AdminRecipients) []string {
+	if t == nil {
+		return nil
+	}
+	return collectPositiveTelegramUserIDs(t.adminUserOrder, extra.TelegramUserIDs)
+}
+
+// MatchAdminTarget 判断显式传入的 msg.UserID 是否属于已校验的有效管理员私聊 ID。
+func (t *TelegramClient) MatchAdminTarget(rawUserID string, adminTargets []string) (string, bool) {
+	id, ok := ParsePositiveTelegramUserID(rawUserID)
+	if !ok {
+		return "", false
+	}
+	for _, allowed := range adminTargets {
+		if allowed == id {
+			return id, true
+		}
+	}
+	return "", false
+}
 
 // IsRichCircuitOpen 返回当前是否处于旧网关 404/501 熔断降级冷却期。
 func (t *TelegramClient) IsRichCircuitOpen() bool {
@@ -839,8 +918,12 @@ func (t *TelegramClient) Send(ctx context.Context, msg domain.NotificationMessag
 	}
 
 	// 2. 传统发送模式（支持 sendPhoto 封面海报 + 续段 sendMessage + 自动纯文本终极兜底）
+	// 当 ForcePlain=true，或渠道关闭 Rich Message（且非 ForceRich）且消息未显式提供 RichHTML/RichMarkdown 时，
+	// 统一走 BuildPlainLegacyHTML，确保实际事件推送与普通模板测试（mode=plain）渲染一致，
+	// 避免普通模板误入 BuildRichHTMLCard 触发启发式键值表格化及两两拼行降级。
 	var legacyHTML string
-	if msg.ForcePlain {
+	hasExplicitRich := strings.TrimSpace(msg.RichHTML) != "" || strings.TrimSpace(msg.RichMarkdown) != ""
+	if msg.ForcePlain || (!t.richEnabled && !msg.ForceRich && !hasExplicitRich) {
 		legacyHTML = BuildPlainLegacyHTML(msg)
 	} else {
 		if fallbackRichHTML == "" {

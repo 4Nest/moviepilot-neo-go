@@ -2213,21 +2213,232 @@ func (m *Manager) GetPluginUISchema(ctx context.Context, pluginID string) (map[s
 	if err := callPluginJSON(callCtx, rt.Client(), rt.Token(), http.MethodGet, "/_internal/ui-schema", nil, &schema); err != nil {
 		return nil, err
 	}
-	if schema != nil && !uiESMAuthorized {
-		// Fail-Closed：未获 ui:esm 授权时剥离插件在声明式 Schema 中私自注入的任何前端脚本/iframe 入口
-		delete(schema, "esm_entry")
-		delete(schema, "esm_css")
-		delete(schema, "iframe_entry")
-		delete(schema, "mount_protocol")
-		if rm, ok := schema["render_mode"].(string); ok {
-			switch strings.ToLower(strings.TrimSpace(rm)) {
-			case pluginsdk.RenderModeESM, pluginsdk.RenderModeHybrid:
-				schema["render_mode"] = pluginsdk.RenderModeJSONSchema
+	if schema != nil {
+		// 强制对齐 plugin_id 为宿主清单真值，防止插件伪造跨插件标识
+		schema["plugin_id"] = manifest.ID
+		if !uiESMAuthorized {
+			// Fail-Closed：未获 ui:esm 授权时剥离插件在声明式 Schema 中私自注入的任何前端脚本/iframe 入口
+			delete(schema, "esm_entry")
+			delete(schema, "esm_css")
+			delete(schema, "iframe_entry")
+			delete(schema, "mount_protocol")
+			if rm, ok := schema["render_mode"].(string); ok {
+				switch strings.ToLower(strings.TrimSpace(rm)) {
+				case pluginsdk.RenderModeESM, pluginsdk.RenderModeHybrid:
+					schema["render_mode"] = pluginsdk.RenderModeJSONSchema
+				}
 			}
+			schema["ui_esm_authorized"] = false
 		}
-		schema["ui_esm_authorized"] = false
+		// 覆盖全部声明式 Schema 返回路径（正常声明式与降级声明式）：Fail-Closed 校验并剥离越界动作字段
+		if stripped := sanitizePluginUISchema(manifest.ID, schema); stripped > 0 {
+			m.logHost("WARN", "plugin:"+manifest.ID, "声明式 UI Schema 包含越界动作路径，已 Fail-Closed 剥离", map[string]any{
+				"stripped_actions": stripped,
+			})
+		}
 	}
 	return schema, nil
+}
+
+// SanitizeDeclarativeActionPath 校验声明式 UI Schema 中的动作路径，严格约束在当前插件命名空间内：
+// - 允许本插件相对动作路径（支持合法 query，如 /config?format=schema、config/get）；
+// - 允许本插件完整动作路径 /api/v1/plugin/<id>/action/<rel>（归一化为 /<rel>[?query]）；
+// - 允许本插件完整代理路径 /api/v1/plugin/proxy/<id>/<rel>；
+// - 严格拒绝任意宿主 /api/*、跨插件路径、协议 URL、// 协议相对 URL、# hash、编码穿越及 _internal/_proxy 内部端点。
+func SanitizeDeclarativeActionPath(pluginID, raw string) (string, error) {
+	pid := strings.TrimSpace(pluginID)
+	if pid == "" || pid == "." || pid == ".." || strings.ContainsAny(pid, "/\\?#\x00\r\n") {
+		return "", errors.New("非法的插件标识")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("插件声明式动作路径不能为空")
+	}
+	if strings.HasPrefix(trimmed, "//") || strings.ContainsAny(trimmed, "\\#\x00\r\n") {
+		return "", errors.New("插件声明式动作越界：包含禁止前缀或字符")
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return "", errors.New("插件声明式动作越界：包含控制字符")
+		}
+	}
+	if hasURLSchemePrefix(trimmed) {
+		return "", errors.New("插件声明式动作越界：禁止使用外站或协议 URL")
+	}
+
+	pathPart := trimmed
+	queryPart := ""
+	if qIdx := strings.IndexByte(trimmed, '?'); qIdx >= 0 {
+		pathPart = trimmed[:qIdx]
+		queryPart = trimmed[qIdx:]
+	}
+	if pathPart == "" {
+		return "", errors.New("插件声明式动作越界：缺少路径段")
+	}
+
+	escapedID := url.PathEscape(pid)
+	if strings.HasPrefix(strings.ToLower(pathPart), "/api/") {
+		// 1. 本插件 proxy 命名空间：/api/v1/plugin/proxy/<id>[/<sub...>]
+		proxyPrefixes := []string{
+			"/api/v1/plugin/proxy/" + escapedID,
+			"/api/v1/plugin/proxy/" + pid,
+		}
+		if sub, matched := matchPluginScopedPrefix(pathPart, proxyPrefixes); matched {
+			cleanSub, err := SanitizePluginActionPath(sub)
+			if err != nil {
+				return "", fmt.Errorf("插件声明式代理动作越界: %w", err)
+			}
+			if cleanSub == "/" {
+				return "/api/v1/plugin/proxy/" + escapedID + queryPart, nil
+			}
+			return "/api/v1/plugin/proxy/" + escapedID + cleanSub + queryPart, nil
+		}
+
+		// 2. 本插件 action 命名空间：/api/v1/plugin/<id>/action/<sub...>
+		actionPrefixes := []string{
+			"/api/v1/plugin/" + escapedID + "/action",
+			"/api/v1/plugin/" + pid + "/action",
+		}
+		if sub, matched := matchPluginScopedPrefix(pathPart, actionPrefixes); matched {
+			cleanSub, err := SanitizePluginActionPath(sub)
+			if err != nil || cleanSub == "/" {
+				return "", errors.New("插件声明式动作越界：缺少合法动作子路径")
+			}
+			return cleanSub + queryPart, nil
+		}
+
+		return "", errors.New("插件声明式动作越界：禁止访问非本插件命名空间接口")
+	}
+
+	cleanSub, err := SanitizePluginActionPath(pathPart)
+	if err != nil || cleanSub == "/" {
+		return "", errors.New("插件声明式动作越界：非法的相对动作路径")
+	}
+	return cleanSub + queryPart, nil
+}
+
+func hasURLSchemePrefix(s string) bool {
+	colon := strings.IndexByte(s, ':')
+	if colon <= 0 {
+		return false
+	}
+	for i := 0; i < colon; i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+		} else if !isLetter && !isDigit && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func matchPluginScopedPrefix(pathPart string, prefixes []string) (string, bool) {
+	for _, prefix := range prefixes {
+		if pathPart == prefix {
+			return "", true
+		}
+		if strings.HasPrefix(pathPart, prefix+"/") {
+			return pathPart[len(prefix):], true
+		}
+	}
+	return "", false
+}
+
+// sanitizePluginUISchema 递归清洗声明式 UI Schema 中的所有动作字段（data_action、submit_action、actions[].action、
+// header_actions[].action 及嵌套组件中的同名动作字段），对越界动作执行 Fail-Closed 剥离。
+func sanitizePluginUISchema(pluginID string, schema map[string]any) int {
+	if schema == nil {
+		return 0
+	}
+	return sanitizeUISchemaNode(pluginID, schema, false)
+}
+
+func sanitizeUISchemaNode(pluginID string, node any, isActionList bool) int {
+	stripped := 0
+	switch v := node.(type) {
+	case map[string]any:
+		for _, field := range []string{"data_action", "submit_action", "action"} {
+			rawVal, exists := v[field]
+			if !exists || rawVal == nil {
+				continue
+			}
+			strVal, ok := rawVal.(string)
+			if !ok {
+				delete(v, field)
+				if field == "submit_action" {
+					delete(v, "submit_method")
+				}
+				stripped++
+				continue
+			}
+			if strings.TrimSpace(strVal) == "" {
+				delete(v, field)
+				if field == "submit_action" {
+					delete(v, "submit_method")
+				}
+				continue
+			}
+			clean, err := SanitizeDeclarativeActionPath(pluginID, strVal)
+			if err != nil {
+				delete(v, field)
+				if field == "submit_action" {
+					delete(v, "submit_method")
+				}
+				stripped++
+				continue
+			}
+			v[field] = clean
+		}
+
+		for k, child := range v {
+			// 表格展示行（rows）与选项列表（options）属于纯展示数据而非动作定义，跳过避免误杀同名业务列
+			if k == "rows" || k == "options" {
+				continue
+			}
+			if k == "actions" || k == "header_actions" {
+				if arr, ok := child.([]any); ok {
+					filtered := make([]any, 0, len(arr))
+					for _, item := range arr {
+						btn, ok := item.(map[string]any)
+						if !ok {
+							stripped++
+							continue
+						}
+						rawAct, hasAct := btn["action"]
+						strAct, isStr := rawAct.(string)
+						if !hasAct || !isStr {
+							stripped++
+							continue
+						}
+						cleanAct, err := SanitizeDeclarativeActionPath(pluginID, strAct)
+						if err != nil {
+							stripped++
+							continue
+						}
+						btn["action"] = cleanAct
+						stripped += sanitizeUISchemaNode(pluginID, btn, false)
+						filtered = append(filtered, btn)
+					}
+					v[k] = filtered
+					continue
+				}
+			}
+			stripped += sanitizeUISchemaNode(pluginID, child, false)
+		}
+	case []any:
+		if isActionList {
+			return stripped
+		}
+		for _, item := range v {
+			stripped += sanitizeUISchemaNode(pluginID, item, false)
+		}
+	}
+	return stripped
 }
 
 // SanitizePluginActionPath 严格规范化并校验插件动作路径，彻底阻断 ..、编码斜杠/反斜杠及 _internal/_proxy 穿越。

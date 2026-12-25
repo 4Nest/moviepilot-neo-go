@@ -236,7 +236,11 @@ func (p *MediaInfoProber) ProbeLocalAndPersist(ctx context.Context, localVideoPa
 }
 
 // ProbeFile 探测单个本地媒体文件（支持 mediainfo -> ffprobe -> 内置容器头快速解析三级降级）。
+// 对纯文本 .strm 索引文件直接拒绝探测，严禁对其拉起 mediainfo/ffprobe 子进程或触发内部 URL 请求。
 func (p *MediaInfoProber) ProbeFile(ctx context.Context, filePath string) (*domain.StrmMediaInfo, error) {
+	if strings.EqualFold(filepath.Ext(strings.TrimSpace(filePath)), ".strm") {
+		return nil, fmt.Errorf("跳过 .strm 索引文件的流媒体探测: %s", filepath.Base(filePath))
+	}
 	fi, err := os.Stat(filePath)
 	if err != nil {
 		return nil, err
@@ -980,7 +984,11 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 		return failWithDiag("http_status", fmt.Errorf("云端探测 HTTP %d", resp.StatusCode), &httpDiag)
 	}
 
-	tmp, err := os.CreateTemp("", "mp-cloud-probe-*"+filepath.Ext(rec.MediaRelPath))
+	tmpExt := filepath.Ext(rec.MediaRelPath)
+	if strings.EqualFold(tmpExt, ".strm") {
+		tmpExt = ".bin"
+	}
+	tmp, err := os.CreateTemp("", "mp-cloud-probe-*"+tmpExt)
 	if err != nil {
 		return fail("create_temp", err)
 	}

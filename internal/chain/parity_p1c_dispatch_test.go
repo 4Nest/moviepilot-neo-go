@@ -119,7 +119,7 @@ func TestParityP1C_D403_ExistingSeasonPackAppendMissingAndRemoveTag(t *testing.T
 	mgr := downloader.NewMultiManager(nil)
 	mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
 
-	adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client())
+	adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client()).withTestAllowedSiteURL(torrentSrv.URL)
 	sub := &SubscribeRecord{ID: 77, Name: "Example Series", Type: domain.MediaTypeTV, Season: 1, TMDBID: 90101}
 	var dispatchedEps []int
 	dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{

@@ -36,7 +36,6 @@ import {
   ProgressiveGrid,
   QueryErrorState,
   RegionDach,
-  Skeleton,
   Slider,
   ToggleGroup,
   cn,
@@ -45,12 +44,14 @@ import {
 
 type RegionCode = NonNullable<ComponentProps<typeof RegionDach>['region']>
 import { api } from '@/lib/api/client'
+import { getResponsePaginationMeta, parseTotalCountHeader } from '@/lib/api/responseMeta'
 import type { SubscribeItem } from '@/lib/api/types'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
 import { useOpenEditAfterAddSubscribe, useQuickMovieSubscribe } from '@/features/subscribe/subscribePreferences'
 import {
   type ExtendedMediaItem,
   MediaCard,
+  MediaCardSkeleton,
   buildSubscribedMediaKeySet,
   findMatchingSubscribe,
   isMediaInSubscribedSet,
@@ -58,6 +59,13 @@ import {
   resolveMediaRouteId,
 } from './MediaCard'
 import { SubscribeSeasonDialog } from './SubscribeSeasonDialog'
+import {
+  DISCOVER_CARD_DISPLAY_MODE_KEY,
+  type DiscoverCardDisplayMode,
+  parseDiscoverCardDisplayMode,
+  readDiscoverCardDisplayMode,
+  writeDiscoverCardDisplayMode,
+} from './discoverDisplayPreference'
 import {
   clampLoadedPages,
   loadDiscoverSessionByFilterKey,
@@ -240,6 +248,8 @@ const BANGUMI_CAT_OPTIONS = [
 
 const BANGUMI_SORT_OPTIONS = [
   { value: 'rank', label: '排名' },
+  { value: 'heat', label: '热度' },
+  { value: 'score', label: '评分' },
   { value: 'date', label: '日期' },
 ]
 
@@ -249,7 +259,32 @@ const BANGUMI_YEAR_OPTIONS = [
     const y = String(CURRENT_YEAR - i)
     return { value: y, label: y }
   }),
+  { value: '2020s', label: '2020s' },
+  { value: '2010s', label: '2010s' },
+  { value: '2000s', label: '2000s' },
+  { value: '1990s', label: '1990s' },
+  { value: '1980s', label: '1980s' },
 ]
+
+const BANGUMI_SEASON_OPTIONS = [
+  { value: '', label: '全部' },
+  { value: 'WINTER', label: '1月 · 冬季' },
+  { value: 'SPRING', label: '4月 · 春季' },
+  { value: 'SUMMER', label: '7月 · 夏季' },
+  { value: 'FALL', label: '10月 · 秋季' },
+]
+
+export const BANGUMI_SEARCH_MAX_OFFSET = 1000
+
+export function isBangumiDecadeYear(year: string): boolean {
+  return /^\d{3}0s$/i.test(year.trim())
+}
+
+/** 判定当前 Bangumi 索引筛选是否命中 POST /v0/search/subjects 搜索轨（20/页、1000 条上限）。 */
+export function isBangumiSearchRoute(sort: string, year: string, season: string): boolean {
+  const s = sort.trim().toLowerCase()
+  return s === 'heat' || s === 'score' || isBangumiDecadeYear(year) || Boolean(season.trim())
+}
 
 const BANGUMI_WEEKDAY_OPTIONS = [
   { value: 0, label: '全部' },
@@ -261,6 +296,111 @@ const BANGUMI_WEEKDAY_OPTIONS = [
   { value: 6, label: '周六' },
   { value: 7, label: '周日' },
 ]
+
+const WEEKDAY_CN_TO_ID: Record<string, number> = {
+  星期一: 1,
+  周一: 1,
+  星期二: 2,
+  周二: 2,
+  星期三: 3,
+  周三: 3,
+  星期四: 4,
+  周四: 4,
+  星期五: 5,
+  周五: 5,
+  星期六: 6,
+  周六: 6,
+  星期日: 7,
+  星期天: 7,
+  周日: 7,
+  周天: 7,
+}
+
+export interface DiscoverPageBatch {
+  items: ExtendedMediaItem[]
+  total?: number
+  pageSize: number
+  maxOffset?: number
+}
+
+function parseWeekdayNumber(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 7) {
+    return raw
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return 0
+    if (/^[1-7]$/.test(trimmed)) return Number(trimmed)
+    return WEEKDAY_CN_TO_ID[trimmed] ?? 0
+  }
+  return 0
+}
+
+/** 兼容顶层 weekday / air_weekday 与 extra.weekday_id / extra.weekday_cn 解析 Bangumi 放送星期（1..7）。 */
+export function resolveCalendarItemWeekday(item: ExtendedMediaItem): number {
+  const rec = item as Record<string, unknown>
+  const topLevel = parseWeekdayNumber(rec.weekday ?? rec.air_weekday)
+  if (topLevel > 0) return topLevel
+  const extra = item.extra && typeof item.extra === 'object' ? item.extra : null
+  if (!extra) return 0
+  const fromId = parseWeekdayNumber(extra.weekday_id)
+  if (fromId > 0) return fromId
+  return parseWeekdayNumber(extra.weekday_cn)
+}
+
+export { parseTotalCountHeader }
+
+export function getDiscoverExpectedPageSize(
+  source: DiscoverSourceKey,
+  bangumiMode: 'index' | 'calendar',
+  bangumiSearchRoute = false,
+): number {
+  if (source === 'bangumi') {
+    if (bangumiMode === 'calendar') return 0
+    return bangumiSearchRoute ? 20 : 50
+  }
+  // 非 Bangumi 源不透传 X-Total-Count，且可能因短剧过滤或服务端去重返回 10~19 条中间页，保留原安全兜底阈值 10
+  return 10
+}
+
+export function resolveDiscoverNextPageParam(
+  lastPage: DiscoverPageBatch,
+  allPages: DiscoverPageBatch[],
+  source: DiscoverSourceKey,
+  isCalendarMode: boolean,
+): number | undefined {
+  if (isCalendarMode) return undefined
+  const items = Array.isArray(lastPage?.items) ? lastPage.items : []
+  if (items.length === 0) return undefined
+
+  const loadedCount = allPages.reduce((sum, page) => sum + (Array.isArray(page?.items) ? page.items.length : 0), 0)
+
+  // 搜索接口存在上游 Meilisearch 偏移上限（如 Bangumi POST /v0/search/subjects 的 1000 条上限）时立即止步
+  if (typeof lastPage.maxOffset === 'number' && lastPage.maxOffset > 0) {
+    const step = lastPage.pageSize > 0 ? lastPage.pageSize : 20
+    if (allPages.length * step >= lastPage.maxOffset || loadedCount >= lastPage.maxOffset) {
+      return undefined
+    }
+  }
+
+  // 优先依据后端透传的上游总条数 X-Total-Count 精确判定末页（消除恰好满页或不足整页的多余空请求）
+  if (typeof lastPage.total === 'number' && lastPage.total >= 0) {
+    if (loadedCount >= lastPage.total) return undefined
+  } else if (lastPage.pageSize > 0 && items.length < lastPage.pageSize) {
+    return undefined
+  }
+
+  // 若本页所有条目均与已展示条目重复，自动停止避免无意义空翻页
+  if (allPages.length >= 2) {
+    const prevIds = new Set<string>()
+    for (let i = 0; i < allPages.length - 1; i++) {
+      for (const it of allPages[i].items) prevIds.add(resolveMediaRouteId(it, source))
+    }
+    const hasFresh = items.some(it => !prevIds.has(resolveMediaRouteId(it, source)))
+    if (!hasFresh) return undefined
+  }
+  return allPages.length + 1
+}
 
 /* ==================== AniList 7 维筛选项 ==================== */
 const ANILIST_SORT_OPTIONS = [
@@ -704,23 +844,31 @@ function FilterChip({
   active,
   label,
   badge,
+  disabled = false,
+  title,
   onClick,
 }: {
   active: boolean
   label: string
   badge?: string
+  disabled?: boolean
+  title?: string
   onClick: () => void
 }) {
   return (
     <button
       type="button"
-      onClick={onClick}
-      aria-pressed={active}
+      disabled={disabled}
+      title={title}
+      onClick={disabled ? undefined : onClick}
+      aria-pressed={disabled ? false : active}
       className={cn(
-        'mp-touch-target h-[26px] px-2.5 rounded-[6px] border text-xs tabular-nums whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer',
-        active
-          ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-          : 'border-[var(--border-hairline)] bg-transparent text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] font-normal',
+        'mp-touch-target h-[26px] px-2.5 rounded-[6px] border text-xs tabular-nums whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors duration-150',
+        disabled
+          ? 'border-[var(--border-hairline)] bg-transparent text-[var(--fg-muted)] opacity-45 cursor-not-allowed'
+          : active
+            ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold cursor-pointer'
+            : 'border-[var(--border-hairline)] bg-transparent text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] font-normal cursor-pointer',
       )}
     >
       <span>{label}</span>
@@ -907,6 +1055,7 @@ interface DiscoverFilterState {
   bangumiCat: string
   bangumiSort: string
   bangumiYear: string
+  bangumiSeason: string
   bangumiWeekday: number
   anilistSort: string
   anilistFormat: string
@@ -965,6 +1114,14 @@ function parseDiscoverFilterState(sp: URLSearchParams): DiscoverFilterState {
   const initBgmDayRaw = sp.get('bgm_day')
   const initBgmDay =
     initBgmDayRaw !== null && Number.isFinite(Number(initBgmDayRaw)) ? Number(initBgmDayRaw) : TODAY_WEEKDAY
+  const initBgmYear = (sp.get('bgm_year') || '').trim()
+  const rawBgmSeason = (sp.get('bgm_season') || '').trim().toUpperCase()
+  const initBgmSeason = isBangumiDecadeYear(initBgmYear) ? '' : rawBgmSeason
+  const rawBgmSort = (sp.get('bgm_sort') || 'rank').trim().toLowerCase() || 'rank'
+  const initBgmSort =
+    rawBgmSort === 'date' && (isBangumiDecadeYear(initBgmYear) || Boolean(initBgmSeason))
+      ? 'rank'
+      : rawBgmSort
 
   return {
     source: DISCOVER_SOURCE_TABS.some(t => t.value === initSource) ? initSource : 'tmdb',
@@ -985,8 +1142,9 @@ function parseDiscoverFilterState(sp: URLSearchParams): DiscoverFilterState {
     doubanYear: sp.get('db_year') || '',
     bangumiMode: sp.get('bgm_mode') === 'calendar' ? 'calendar' : 'index',
     bangumiCat: sp.get('bgm_cat') || '',
-    bangumiSort: sp.get('bgm_sort') || 'rank',
-    bangumiYear: sp.get('bgm_year') || '',
+    bangumiSort: initBgmSort,
+    bangumiYear: initBgmYear,
+    bangumiSeason: initBgmSeason,
     bangumiWeekday: initBgmDay,
     anilistSort: sp.get('ali_sort') || 'POPULARITY_DESC',
     anilistFormat: sp.get('ali_fmt') || '',
@@ -1047,6 +1205,7 @@ function serializeDiscoverFilterState(state: DiscoverFilterState): URLSearchPara
       if (state.bangumiCat) next.set('bgm_cat', state.bangumiCat)
       if (state.bangumiSort !== 'rank') next.set('bgm_sort', state.bangumiSort)
       if (state.bangumiYear) next.set('bgm_year', state.bangumiYear)
+      if (state.bangumiSeason) next.set('bgm_season', state.bangumiSeason)
     }
   } else if (state.source === 'anilist') {
     if (state.anilistSort !== 'POPULARITY_DESC') next.set('ali_sort', state.anilistSort)
@@ -1092,7 +1251,7 @@ function buildDiscoverFilterKey(state: DiscoverFilterState): string {
       : state.source === 'douban'
         ? `${state.doubanType}:${state.doubanSort}:${state.doubanGenre}:${state.doubanZone}:${state.doubanYear}:${state.excludeShortDrama}`
         : state.source === 'bangumi'
-          ? `${state.bangumiMode}:${state.bangumiCat}:${state.bangumiSort}:${state.bangumiYear}:${state.bangumiWeekday}`
+          ? `${state.bangumiMode}:${isBangumiSearchRoute(state.bangumiSort, state.bangumiYear, state.bangumiSeason) ? '' : state.bangumiCat}:${state.bangumiSort}:${state.bangumiYear}:${state.bangumiSeason}:${state.bangumiWeekday}`
           : state.source === 'bilibili'
             ? `${state.biliChannel}:${state.biliOrder}:${state.biliArea}:${state.biliStyle}:${state.biliYear}:${state.biliFinish}:${state.biliSpoken}:${state.biliCopyright}:${state.biliPay}:${state.excludeShortDrama}`
             : state.source === 'tencentvideo'
@@ -1139,6 +1298,26 @@ export default function DiscoverPage() {
   const [source, setSource] = useState<DiscoverSourceKey>(initialMount.filters.source)
   const [filtersExpanded, setFiltersExpanded] = useState<boolean>(initialMount.filtersExpanded)
   const [excludeShortDrama, setExcludeShortDrama] = useState<boolean>(initialMount.filters.excludeShortDrama)
+  const [cardDisplayMode, setCardDisplayMode] = useState<DiscoverCardDisplayMode>(() =>
+    readDiscoverCardDisplayMode(),
+  )
+  const showTitleBelow = cardDisplayMode === 'title'
+
+  const handleCardDisplayModeChange = useCallback((next: DiscoverCardDisplayMode) => {
+    setCardDisplayMode(next)
+    writeDiscoverCardDisplayMode(next)
+  }, [])
+
+  // 跨标签页同步卡片片名显示偏好
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== DISCOVER_CARD_DISPLAY_MODE_KEY) return
+      setCardDisplayMode(parseDiscoverCardDisplayMode(e.newValue))
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
 
   // TMDB 筛选状态（与 URL searchParams 及会话快照同步，切走返回不重置）
   const [tmdbType, setTmdbType] = useState<'movie' | 'tv'>(initialMount.filters.tmdbType)
@@ -1163,6 +1342,7 @@ export default function DiscoverPage() {
   const [bangumiCat, setBangumiCat] = useState<string>(initialMount.filters.bangumiCat)
   const [bangumiSort, setBangumiSort] = useState<string>(initialMount.filters.bangumiSort)
   const [bangumiYear, setBangumiYear] = useState<string>(initialMount.filters.bangumiYear)
+  const [bangumiSeason, setBangumiSeason] = useState<string>(initialMount.filters.bangumiSeason)
   const [bangumiWeekday, setBangumiWeekday] = useState<number>(initialMount.filters.bangumiWeekday)
 
   // AniList 7 维状态
@@ -1225,6 +1405,7 @@ export default function DiscoverPage() {
       bangumiCat,
       bangumiSort,
       bangumiYear,
+      bangumiSeason,
       bangumiWeekday,
       anilistSort,
       anilistFormat,
@@ -1276,6 +1457,7 @@ export default function DiscoverPage() {
       bangumiCat,
       bangumiSort,
       bangumiYear,
+      bangumiSeason,
       bangumiWeekday,
       anilistSort,
       anilistFormat,
@@ -1355,21 +1537,6 @@ export default function DiscoverPage() {
     }
   }
 
-  const handleCardSubscribe = (media: ExtendedMediaItem) => {
-    const matched = findMatchingSubscribe(media, subscribesQ.data)
-    if (matched) {
-      setSubTarget(null)
-      setEditingSub(matched)
-    } else if (normalizeMediaTypeText(media.type) === '电视剧') {
-      setSeasonSubTarget({ ...media, type: '电视剧' })
-    } else if (openEditAfterAdd) {
-      setEditingSub(null)
-      setSubTarget(media)
-    } else {
-      void quickSubscribeMovie(media)
-    }
-  }
-
   const subscribesQ = useQuery({
     queryKey: ['subscribe', 'list', 'for-cards'],
     queryFn: async () => {
@@ -1381,6 +1548,36 @@ export default function DiscoverPage() {
   })
 
   const subscribedKeys = useMemo(() => buildSubscribedMediaKeySet(subscribesQ.data), [subscribesQ.data])
+
+  // 通过 ref 保持最新订阅列表与偏好配置，配合空依赖 useCallback 使传给 MediaCard 的回调引用恒定，
+  // 避免翻页或单卡订阅变更触发所有已挂载卡片重渲染，同时彻底杜绝 stale closure。
+  const subscribeActionDepsRef = useRef({
+    subscribes: subscribesQ.data,
+    openEditAfterAdd,
+    quickSubscribeMovie,
+  })
+  subscribeActionDepsRef.current = {
+    subscribes: subscribesQ.data,
+    openEditAfterAdd,
+    quickSubscribeMovie,
+  }
+
+  const handleCardSubscribe = useCallback((media: ExtendedMediaItem) => {
+    const { subscribes, openEditAfterAdd: openEdit, quickSubscribeMovie: quickSub } =
+      subscribeActionDepsRef.current
+    const matched = findMatchingSubscribe(media, subscribes)
+    if (matched) {
+      setSubTarget(null)
+      setEditingSub(matched)
+    } else if (normalizeMediaTypeText(media.type) === '电视剧') {
+      setSeasonSubTarget({ ...media, type: '电视剧' })
+    } else if (openEdit) {
+      setEditingSub(null)
+      setSubTarget(media)
+    } else {
+      void quickSub(media)
+    }
+  }, [])
 
   const handleBiliChannelChange = (ch: string) => {
     if (ch === biliChannel) return
@@ -1455,6 +1652,37 @@ export default function DiscoverPage() {
   }, [source, tmdbType, doubanType, bangumiMode, biliChannel, txChannel, mgChannel])
 
   const isCalendarMode = source === 'bangumi' && bangumiMode === 'calendar'
+  const bangumiInSearchRoute = isBangumiSearchRoute(bangumiSort, bangumiYear, bangumiSeason)
+
+  const handleBangumiSortChange = (nextSort: string) => {
+    setBangumiSort(nextSort)
+    if (nextSort === 'date') {
+      if (isBangumiDecadeYear(bangumiYear)) setBangumiYear('')
+      if (bangumiSeason) setBangumiSeason('')
+    }
+  }
+
+  const handleBangumiYearChange = (nextYear: string) => {
+    setBangumiYear(nextYear)
+    if (!nextYear || isBangumiDecadeYear(nextYear)) {
+      setBangumiSeason('')
+    }
+    if (isBangumiDecadeYear(nextYear) && bangumiSort === 'date') {
+      setBangumiSort('rank')
+    }
+  }
+
+  const handleBangumiSeasonChange = (nextSeason: string) => {
+    setBangumiSeason(nextSeason)
+    if (nextSeason) {
+      if (!bangumiYear || isBangumiDecadeYear(bangumiYear)) {
+        setBangumiYear(String(CURRENT_YEAR))
+      }
+      if (bangumiSort === 'date') {
+        setBangumiSort('rank')
+      }
+    }
+  }
 
   const listQuery = useInfiniteQuery({
     queryKey: ['discover', 'list', filterKey],
@@ -1502,12 +1730,13 @@ export default function DiscoverPage() {
         if (excludeShortDrama) params.exclude_short_drama = true
       } else if (source === 'bangumi') {
         if (bangumiMode === 'calendar') {
-          params.weekday = bangumiWeekday
+          if (bangumiWeekday > 0) params.weekday = bangumiWeekday
         } else {
           params.type = 2
           params.sort = bangumiSort
-          if (bangumiCat) params.cat = bangumiCat
+          if (!bangumiInSearchRoute && bangumiCat) params.cat = bangumiCat
           if (bangumiYear) params.year = bangumiYear
+          if (bangumiSeason) params.season = bangumiSeason
         }
       } else if (source === 'anilist') {
         params.sort_by = anilistSort
@@ -1546,23 +1775,23 @@ export default function DiscoverPage() {
         params.exclude_short_drama = excludeShortDrama
       }
 
-      const res = await api.get<ExtendedMediaItem[] | { data?: ExtendedMediaItem[] }>(endpointInfo.endpoint, params)
-      return Array.isArray(res) ? res : res?.data || []
+      const expectedPageSize = getDiscoverExpectedPageSize(source, bangumiMode, bangumiInSearchRoute)
+      const rawPayload = await api.get<ExtendedMediaItem[] | { data?: ExtendedMediaItem[] }>(
+        endpointInfo.endpoint,
+        params,
+      )
+      const meta = getResponsePaginationMeta(rawPayload)
+      const pageSize = meta?.pageLimit ?? expectedPageSize
+      const maxOffset =
+        meta?.maxOffset ??
+        (source === 'bangumi' && bangumiMode === 'index' && bangumiInSearchRoute
+          ? BANGUMI_SEARCH_MAX_OFFSET
+          : undefined)
+      const items = Array.isArray(rawPayload) ? rawPayload : rawPayload?.data || []
+      return { items, total: meta?.total, pageSize, maxOffset }
     },
-    getNextPageParam: (lastPage, allPages) => {
-      if (isCalendarMode) return undefined
-      if (!Array.isArray(lastPage) || lastPage.length < 10) return undefined
-      // 若本页所有条目均与已展示条目重复，自动停止避免无意义空翻页
-      if (allPages.length >= 2) {
-        const prevIds = new Set<string>()
-        for (let i = 0; i < allPages.length - 1; i++) {
-          for (const it of allPages[i]) prevIds.add(resolveMediaRouteId(it, source))
-        }
-        const hasFresh = lastPage.some(it => !prevIds.has(resolveMediaRouteId(it, source)))
-        if (!hasFresh) return undefined
-      }
-      return allPages.length + 1
-    },
+    getNextPageParam: (lastPage, allPages) =>
+      resolveDiscoverNextPageParam(lastPage, allPages, source, isCalendarMode),
     staleTime: 5 * 60_000,
     gcTime: 30 * 60_000,
     refetchOnMount: false,
@@ -1575,8 +1804,8 @@ export default function DiscoverPage() {
     const seen = new Set<string>()
     const merged: ExtendedMediaItem[] = []
     for (const p of pages) {
-      if (!Array.isArray(p)) continue
-      for (const it of p) {
+      if (!Array.isArray(p?.items)) continue
+      for (const it of p.items) {
         const k = resolveMediaRouteId(it, source)
         if (!seen.has(k)) {
           seen.add(k)
@@ -1889,15 +2118,9 @@ export default function DiscoverPage() {
       list = list.filter(it => (it.vote_average || 0) >= minScore)
     }
     if (source === 'bangumi' && bangumiMode === 'calendar' && bangumiWeekday > 0) {
-      const hasWeekdayField = list.some(
-        it => typeof (it as Record<string, unknown>).weekday === 'number' || typeof (it as Record<string, unknown>).air_weekday === 'number',
-      )
+      const hasWeekdayField = list.some(it => resolveCalendarItemWeekday(it) > 0)
       if (hasWeekdayField) {
-        list = list.filter(it => {
-          const rec = it as Record<string, unknown>
-          const w = Number(rec.weekday ?? rec.air_weekday ?? 0)
-          return w === bangumiWeekday
-        })
+        list = list.filter(it => resolveCalendarItemWeekday(it) === bangumiWeekday)
       }
     }
     return list
@@ -1923,9 +2146,10 @@ export default function DiscoverPage() {
       if (bangumiMode === 'calendar') {
         if (bangumiWeekday !== TODAY_WEEKDAY) count += 1
       } else {
-        if (bangumiCat) count += 1
+        if (!bangumiInSearchRoute && bangumiCat) count += 1
         if (bangumiSort !== 'rank') count += 1
         if (bangumiYear) count += 1
+        if (bangumiSeason) count += 1
       }
     } else if (source === 'anilist') {
       if (anilistSort !== 'POPULARITY_DESC') count += 1
@@ -1978,6 +2202,8 @@ export default function DiscoverPage() {
     bangumiCat,
     bangumiSort,
     bangumiYear,
+    bangumiSeason,
+    bangumiInSearchRoute,
     bangumiWeekday,
     anilistSort,
     anilistFormat,
@@ -2031,6 +2257,7 @@ export default function DiscoverPage() {
         setBangumiCat('')
         setBangumiSort('rank')
         setBangumiYear('')
+        setBangumiSeason('')
       }
     } else if (source === 'bilibili') {
       setBiliOrder('2')
@@ -2100,7 +2327,7 @@ export default function DiscoverPage() {
     if (doubanYear) collapsedPills.push({ key: 'year', label: `年代：${doubanYear}`, onRemove: () => setDoubanYear('') })
   } else if (source === 'bangumi') {
     if (bangumiMode === 'index') {
-      if (bangumiCat) {
+      if (!bangumiInSearchRoute && bangumiCat) {
         collapsedPills.push({
           key: 'cat',
           label: `分类：${optionLabel(BANGUMI_CAT_OPTIONS, bangumiCat)}`,
@@ -2108,7 +2335,18 @@ export default function DiscoverPage() {
         })
       }
       if (bangumiYear) {
-        collapsedPills.push({ key: 'year', label: `年份：${bangumiYear}`, onRemove: () => setBangumiYear('') })
+        collapsedPills.push({
+          key: 'year',
+          label: `年份：${bangumiYear}`,
+          onRemove: () => handleBangumiYearChange(''),
+        })
+      }
+      if (bangumiSeason) {
+        collapsedPills.push({
+          key: 'season',
+          label: `季度：${optionLabel(BANGUMI_SEASON_OPTIONS, bangumiSeason)}`,
+          onRemove: () => setBangumiSeason(''),
+        })
       }
     }
   } else if (source === 'anilist') {
@@ -2330,8 +2568,40 @@ export default function DiscoverPage() {
   const loadedPageCount = listQuery.data?.pages.length || 1
   const hasMore = Boolean(listQuery.hasNextPage)
 
+  const bangumiSearchLimitNotice = useMemo(() => {
+    if (hasMore || visibleItems.length === 0 || source !== 'bangumi' || bangumiMode !== 'index') {
+      return undefined
+    }
+    const pages = listQuery.data?.pages || []
+    const lastBatch = pages[pages.length - 1]
+    const maxOffset = lastBatch?.maxOffset
+    if (!maxOffset || maxOffset <= 0) return undefined
+    const step = lastBatch.pageSize > 0 ? lastBatch.pageSize : 20
+    const loadedOffset = pages.length * step
+    const reachedCap = loadedOffset >= maxOffset || accumulated.length >= maxOffset
+    const hasMoreUpstream = lastBatch.total === undefined || lastBatch.total > maxOffset
+    if (!reachedCap || !hasMoreUpstream) return undefined
+    return `当前筛选榜单最多展示前 ${maxOffset} 条`
+  }, [hasMore, visibleItems.length, source, bangumiMode, listQuery.data, accumulated.length])
+
   const renderToolbarTrailing = (showShortDramaToggle: boolean, canCollapse = true) => (
     <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+      <div title="切换海报卡片展示模式：纯海报 / 显示片名" className="inline-flex shrink-0">
+        <ToggleGroup<DiscoverCardDisplayMode>
+          type="single"
+          size="sm"
+          variant="tray"
+          aria-label="卡片片名显示模式"
+          value={cardDisplayMode}
+          onChange={next => {
+            if (next) handleCardDisplayModeChange(next)
+          }}
+          items={[
+            { value: 'poster', label: '纯海报' },
+            { value: 'title', label: '显示片名' },
+          ]}
+        />
+      </div>
       {showShortDramaToggle && (
         <button
           type="button"
@@ -2701,7 +2971,7 @@ export default function DiscoverPage() {
                   icon={<ArrowUpDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />}
                   value={bangumiSort}
                   options={BANGUMI_SORT_OPTIONS}
-                  onChange={setBangumiSort}
+                  onChange={handleBangumiSortChange}
                 />
               )}
             </div>
@@ -2726,11 +2996,22 @@ export default function DiscoverPage() {
           ) : (
             renderCollapsible(
               <>
-                <FilterRow label="分类">
+                <FilterRow
+                  label="分类"
+                  trailing={
+                    bangumiInSearchRoute ? (
+                      <span className="mp-text-ui text-[var(--fg-muted)] whitespace-nowrap">
+                        热度/评分榜及年代/季度暂不支持精确分类
+                      </span>
+                    ) : undefined
+                  }
+                >
                   {BANGUMI_CAT_OPTIONS.map(opt => (
                     <FilterChip
                       key={opt.value}
-                      active={bangumiCat === opt.value}
+                      active={!bangumiInSearchRoute && bangumiCat === opt.value}
+                      disabled={bangumiInSearchRoute}
+                      title={bangumiInSearchRoute ? '热度/评分榜及年代/季度区间暂不支持精确分类筛选' : undefined}
                       label={opt.label}
                       onClick={() => setBangumiCat(opt.value)}
                     />
@@ -2743,7 +3024,18 @@ export default function DiscoverPage() {
                       key={opt.value}
                       active={bangumiYear === opt.value}
                       label={opt.label}
-                      onClick={() => setBangumiYear(opt.value)}
+                      onClick={() => handleBangumiYearChange(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+
+                <FilterRow label="季度">
+                  {BANGUMI_SEASON_OPTIONS.map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={bangumiSeason === opt.value}
+                      label={opt.label}
+                      onClick={() => handleBangumiSeasonChange(opt.value)}
                     />
                   ))}
                 </FilterRow>
@@ -3128,7 +3420,7 @@ export default function DiscoverPage() {
       {listQuery.isLoading ? (
         <ProgressiveGrid minItemWidth={144} gap={16}>
           {Array.from({ length: 18 }).map((_, idx) => (
-            <Skeleton key={idx} className="aspect-[2/3] w-full rounded-[12px]" />
+            <MediaCardSkeleton key={idx} showTitleBelow={showTitleBelow} />
           ))}
         </ProgressiveGrid>
       ) : listQuery.isError && visibleItems.length === 0 ? (
@@ -3154,12 +3446,13 @@ export default function DiscoverPage() {
       ) : (
         <>
           <ProgressiveGrid minItemWidth={144} gap={16}>
-            {visibleItems.map((item, idx) => (
+            {visibleItems.map(item => (
               <MediaCard
-                key={`${resolveMediaRouteId(item, source)}-${idx}`}
+                key={resolveMediaRouteId(item, source)}
                 item={item}
                 fallbackSource={source}
                 fallbackType={endpointInfo.fallbackType}
+                showTitleBelow={showTitleBelow}
                 headingLevel="h2"
                 subscribed={isMediaInSubscribedSet(item, subscribedKeys)}
                 onSubscribe={handleCardSubscribe}
@@ -3199,6 +3492,7 @@ export default function DiscoverPage() {
               }}
               loadedCount={visibleItems.length}
               nextPageNumber={loadedPageCount + 1}
+              endLabel={bangumiSearchLimitNotice}
             />
           )}
         </>

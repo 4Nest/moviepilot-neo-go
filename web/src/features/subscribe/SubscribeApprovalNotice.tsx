@@ -12,6 +12,7 @@ import {
   DialogTitle,
   toast,
 } from '@/design-system'
+import { copyTextToClipboard } from '@/lib/clipboard'
 
 type ApprovalDecision = ComponentProps<typeof DecisionInbox>['decisions'][number]
 
@@ -131,14 +132,10 @@ export function SubscribeApprovalModal() {
 
   const handleApprovalDecision = (_decision: ApprovalDecision, answer: 'primary' | 'secondary') => {
     if (answer === 'secondary' && notice.requestId) {
-      if (navigator.clipboard?.writeText) {
-        void navigator.clipboard
-          .writeText(notice.requestId)
-          .then(() => toast.success('审批单号已复制'))
-          .catch(() => toast.info(`审批单号：${notice.requestId}`))
-      } else {
-        toast.info(`审批单号：${notice.requestId}`)
-      }
+      void copyTextToClipboard(notice.requestId).then(ok => {
+        if (ok) toast.success('审批单号已复制')
+        else toast.info(`审批单号：${notice.requestId}`)
+      })
       return
     }
     clearSubscribeApprovalNotice()

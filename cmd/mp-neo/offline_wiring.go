@@ -339,17 +339,21 @@ func resolveCloud115OfflineDirectoryPolicy(
 	defaultTransferType := resolveEnvDefaultTransferType(ctx, database)
 
 	var (
-		bestPrefixEntry map[string]any
-		bestPrefixLen   = -1
-		bestPrefixSpec  = -1
-		bestPrefixPrio  = 0
+		bestPrefixEntry     map[string]any
+		bestPrefixLen       = -1
+		bestPrefixSpec      = -1
+		bestPrefixUnmatched = 0
+		bestPrefixPrio      = 0
 
-		mediaFallbackEntry map[string]any
-		mediaFallbackSpec  = -1
-		mediaFallbackPrio  = 0
+		mediaFallbackEntry     map[string]any
+		mediaFallbackSpec      = -1
+		mediaFallbackUnmatched = 0
+		mediaFallbackPrio      = 0
 
-		genericFallbackEntry map[string]any
-		genericFallbackPrio  = 0
+		genericFallbackEntry     map[string]any
+		genericFallbackSpec      = -1
+		genericFallbackUnmatched = 0
+		genericFallbackPrio      = 0
 	)
 
 	for _, item := range arr {
@@ -360,16 +364,17 @@ func resolveCloud115OfflineDirectoryPolicy(
 		if _, valid := isCloud115DestRuleEntry(m, stagingPrefixes); !valid {
 			continue
 		}
-		mediaOK, spec := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
+		mediaOK, spec, unmatched := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
 		if !mediaOK {
 			continue
 		}
 		prio := toIntDirectoryPriority(m["priority"])
 
 		if spec > 0 {
-			if mediaFallbackEntry == nil || spec > mediaFallbackSpec || (spec == mediaFallbackSpec && prio < mediaFallbackPrio) {
+			if domain.IsBetterDirectoryRuleCandidate(mediaFallbackEntry != nil, spec, unmatched, prio, mediaFallbackSpec, mediaFallbackUnmatched, mediaFallbackPrio) {
 				mediaFallbackEntry = m
 				mediaFallbackSpec = spec
+				mediaFallbackUnmatched = unmatched
 				mediaFallbackPrio = prio
 			}
 		}
@@ -377,8 +382,10 @@ func resolveCloud115OfflineDirectoryPolicy(
 		srcStorage := normalizeCloudStorageSlug(firstMapString(m, "storage", "download_storage"))
 		dlRaw := strings.TrimSpace(firstMapString(m, "download_path", "dir_src_path"))
 		if dlRaw == "" {
-			if genericFallbackEntry == nil || prio < genericFallbackPrio {
+			if domain.IsBetterDirectoryRuleCandidate(genericFallbackEntry != nil, spec, unmatched, prio, genericFallbackSpec, genericFallbackUnmatched, genericFallbackPrio) {
 				genericFallbackEntry = m
+				genericFallbackSpec = spec
+				genericFallbackUnmatched = unmatched
 				genericFallbackPrio = prio
 			}
 			continue
@@ -387,17 +394,19 @@ func resolveCloud115OfflineDirectoryPolicy(
 			cleanDL := normalizeWiringCloudPath(dlRaw)
 			if cleanDL != "" && (cleanSrc == cleanDL || (cleanDL == "/" && strings.HasPrefix(cleanSrc, "/")) || strings.HasPrefix(cleanSrc, cleanDL+"/")) {
 				if len(cleanDL) > bestPrefixLen ||
-					(len(cleanDL) == bestPrefixLen && spec > bestPrefixSpec) ||
-					(len(cleanDL) == bestPrefixLen && spec == bestPrefixSpec && prio < bestPrefixPrio) {
+					(len(cleanDL) == bestPrefixLen && domain.IsBetterDirectoryRuleCandidate(bestPrefixEntry != nil, spec, unmatched, prio, bestPrefixSpec, bestPrefixUnmatched, bestPrefixPrio)) {
 					bestPrefixEntry = m
 					bestPrefixLen = len(cleanDL)
 					bestPrefixSpec = spec
+					bestPrefixUnmatched = unmatched
 					bestPrefixPrio = prio
 				}
 			}
-		} else if genericFallbackEntry == nil || prio < genericFallbackPrio {
+		} else if domain.IsBetterDirectoryRuleCandidate(genericFallbackEntry != nil, spec, unmatched, prio, genericFallbackSpec, genericFallbackUnmatched, genericFallbackPrio) {
 			// 无 storage=u115 源路径前缀匹配的 u115 媒体库规则可作为最终 u115-only 兜底
 			genericFallbackEntry = m
+			genericFallbackSpec = spec
+			genericFallbackUnmatched = unmatched
 			genericFallbackPrio = prio
 		}
 	}
@@ -466,10 +475,16 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 	}
 
 	preloadedDirEntries := make(map[string][]cloud115.FileItem)
-	matcher := chain.LoadTransferExcludeMatcher(ctx, deps.Transfer.DB)
 	var candidates []offlineVideoCandidate
 	var skippedBlurays int
 	var excludedByWords int
+	excludeRootPath := rootItem.Path
+	if !rootItem.IsDir {
+		excludeRootPath = path.Dir(rootItem.Path)
+	}
+	loadExcludeMatcher := func() *chain.TransferExcludeMatcher {
+		return chain.LoadTransferExcludeMatcher(ctx, deps.Transfer.DB, asSlogLogger(deps.Logger))
+	}
 
 	if rootItem.IsDir {
 		rawList, bdSkipped, walkErr := walkCloud115OfflineVideoFiles(ctx, deps.Cloud115, rootItem.FileID, rootItem.Path, preloadedDirEntries)
@@ -480,8 +495,10 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 			return recordOfflineTransferFailure(ctx, deps, rec, "遍历离线目录失败: "+walkErr.Error())
 		}
 		skippedBlurays = bdSkipped
+		// 大目录遍历受 QPS 限制可能耗时较长，遍历结束后进入候选过滤前再加载最新整理屏蔽词快照
+		matcher := loadExcludeMatcher()
 		for _, cand := range rawList {
-			if shouldSkipOfflineVideoCandidate(cand.Path, rootItem.Path, matcher) {
+			if shouldSkipOfflineVideoCandidate(cand.Path, excludeRootPath, matcher) {
 				excludedByWords++
 				continue
 			}
@@ -496,7 +513,8 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 			_, _ = deps.Cloud115.UpdateOfflineTaskState(ctx, rec.InfoHash, "skipped", "离线落地文件非支持视频格式，已跳过整理", false)
 			return "skipped"
 		}
-		if shouldSkipOfflineVideoCandidate(rootItem.Path, path.Dir(rootItem.Path), matcher) {
+		matcher := loadExcludeMatcher()
+		if shouldSkipOfflineVideoCandidate(rootItem.Path, excludeRootPath, matcher) {
 			_, _ = deps.Cloud115.UpdateOfflineTaskState(ctx, rec.InfoHash, "skipped", "离线视频命中整理屏蔽词或样本噪音规则，已跳过", false)
 			return "skipped"
 		}
@@ -541,6 +559,18 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 		}
 		if cooling, _, _ := checkTransferCloudGuard(deps.Transfer); cooling {
 			return "deferred"
+		}
+		// 逐文件整理前轻量刷新整理屏蔽词（DB 配置快照与编译规则均命中进程内缓存），
+		// 消除大任务逐文件移动窗口期内用户新增/更新 TransferExcludeWords 后的规则滞后。
+		if latestMatcher := loadExcludeMatcher(); latestMatcher != nil && !latestMatcher.IsEmpty() {
+			if matched, rule := latestMatcher.Match(cand.Path, excludeRootPath); matched {
+				excludedByWords++
+				if deps.Logger != nil {
+					deps.Logger.InfoContext(ctx, "115 离线整理命中最新整理屏蔽词，已跳过文件",
+						"mode", "offline_transfer", "hash", rec.InfoHash, "file", cand.Name, "path", cand.Path, "rule", rule)
+				}
+				continue
+			}
 		}
 
 		parsed, media, recErr := recognizeOfflineCandidate(ctx, deps.Transfer, cand, rootItem.Path, rec.Name)
@@ -619,6 +649,8 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 		reason := "无匹配的 115 媒体库目录规则，已跳过自动整理"
 		if skippedCount > 0 {
 			reason = fmt.Sprintf("共 %d 个视频未匹配到 115 目标目录规则，已跳过", skippedCount)
+		} else if excludedByWords > 0 {
+			reason = "离线目录内视频全部命中屏蔽词/样片过滤，已跳过"
 		}
 		_, _ = deps.Cloud115.UpdateOfflineTaskState(ctx, rec.InfoHash, "skipped", reason, false)
 		return "skipped"
@@ -823,15 +855,29 @@ func walkCloud115OfflineVideoFiles(
 
 func shouldSkipOfflineVideoCandidate(filePath, rootPath string, matcher *chain.TransferExcludeMatcher) bool {
 	base := strings.TrimSpace(path.Base(filePath))
-	if base == "" || strings.HasPrefix(base, ".") {
+	if base == "" || base == "/" || strings.HasPrefix(base, ".") {
 		return true
 	}
 	if matcher != nil {
-		if matched, _ := matcher.Match(filePath, base); matched {
+		if matched, _ := matcher.Match(filePath, rootPath); matched {
 			return true
 		}
 	}
-	rel := strings.TrimPrefix(strings.TrimPrefix(filePath, rootPath), "/")
+	cleanFile := path.Clean(strings.ReplaceAll(strings.TrimSpace(filePath), "\\", "/"))
+	cleanRoot := ""
+	if trimmedRoot := strings.TrimSpace(rootPath); trimmedRoot != "" {
+		cleanRoot = path.Clean(strings.ReplaceAll(trimmedRoot, "\\", "/"))
+	}
+	rel := strings.TrimPrefix(cleanFile, "/")
+	if cleanRoot != "" && cleanRoot != "." {
+		if cleanRoot == "/" {
+			rel = strings.TrimPrefix(cleanFile, "/")
+		} else if cleanFile == cleanRoot {
+			rel = ""
+		} else if strings.HasPrefix(cleanFile, cleanRoot+"/") {
+			rel = strings.TrimPrefix(cleanFile, cleanRoot+"/")
+		}
+	}
 	lowRel := strings.ToLower(rel)
 	for _, seg := range strings.Split(lowRel, "/") {
 		switch strings.TrimSpace(seg) {

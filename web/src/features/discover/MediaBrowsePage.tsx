@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { AlertTriangle, ArrowLeft, Film, RefreshCw, Search, User } from 'lucide-react'
@@ -15,6 +15,7 @@ import {
   ToggleGroup,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { getResponsePaginationMeta } from '@/lib/api/responseMeta'
 import { formatDepartmentLabel } from '@/lib/displayLabels'
 import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import type { PersonItem, SubscribeItem } from '@/lib/api/types'
@@ -161,7 +162,40 @@ export default function MediaBrowsePage() {
 
   const subscribedKeys = useMemo(() => buildSubscribedMediaKeySet(subscribesQ.data), [subscribesQ.data])
 
+  const subscribeActionDepsRef = useRef({
+    subscribes: subscribesQ.data,
+    openEditAfterAdd,
+    quickSubscribeMovie,
+  })
+  subscribeActionDepsRef.current = {
+    subscribes: subscribesQ.data,
+    openEditAfterAdd,
+    quickSubscribeMovie,
+  }
+
+  const handleCardSubscribe = useCallback((media: ExtendedMediaItem) => {
+    const { subscribes, openEditAfterAdd: openEdit, quickSubscribeMovie: quickSub } =
+      subscribeActionDepsRef.current
+    const matched = findMatchingSubscribe(media, subscribes)
+    if (matched) {
+      setSubTarget(null)
+      setSeasonSubTarget(null)
+      setEditingSub(matched)
+    } else if (normalizeMediaTypeText(media.type) === '电视剧') {
+      setEditingSub(null)
+      setSubTarget(null)
+      setSeasonSubTarget({ ...media, type: '电视剧' })
+    } else if (openEdit) {
+      setEditingSub(null)
+      setSeasonSubTarget(null)
+      setSubTarget(media)
+    } else {
+      void quickSub(media)
+    }
+  }, [])
+
   const canQuery = isMediaSearchRoute ? Boolean(title) : Boolean(apiPath)
+  const isBangumiCalendarRoute = apiPath.includes('bangumi_calendar') || apiPath.includes('bangumi/calendar')
 
   const listQuery = useInfiniteQuery({
     queryKey: ['browse', 'results', apiPath, title, searchType, source],
@@ -180,20 +214,45 @@ export default function MediaBrowsePage() {
           if (key !== 'page' && val) params[key] = val
         })
       }
-      const res = await api.get<Array<BrowseMediaItem | PersonItem> | { data?: Array<BrowseMediaItem | PersonItem> }>(
-        apiPath,
-        params,
-      )
-      return Array.isArray(res) ? res.filter(Boolean) : Array.isArray(res?.data) ? res.data.filter(Boolean) : []
+      type BrowsePayload = Array<BrowseMediaItem | PersonItem> | { data?: Array<BrowseMediaItem | PersonItem> }
+      const rawPayload = await api.get<BrowsePayload>(apiPath, params)
+      const meta = getResponsePaginationMeta(rawPayload)
+      const items = Array.isArray(rawPayload)
+        ? rawPayload.filter(Boolean)
+        : Array.isArray(rawPayload?.data)
+          ? rawPayload.data.filter(Boolean)
+          : []
+      return {
+        items,
+        total: meta?.total,
+        pageLimit: meta?.pageLimit,
+        maxOffset: meta?.maxOffset,
+      }
     },
     getNextPageParam: (lastPage, allPages) => {
-      if (!Array.isArray(lastPage) || lastPage.length < 10) return undefined
+      if (isBangumiCalendarRoute) return undefined
+      const items = Array.isArray(lastPage?.items) ? lastPage.items : []
+      if (items.length === 0) return undefined
+      const loadedCount = allPages.reduce((sum, p) => sum + (Array.isArray(p?.items) ? p.items.length : 0), 0)
+      if (typeof lastPage.maxOffset === 'number' && lastPage.maxOffset > 0) {
+        const step = typeof lastPage.pageLimit === 'number' && lastPage.pageLimit > 0 ? lastPage.pageLimit : 20
+        if (allPages.length * step >= lastPage.maxOffset || loadedCount >= lastPage.maxOffset) {
+          return undefined
+        }
+      }
+      if (typeof lastPage.total === 'number' && lastPage.total >= 0) {
+        if (loadedCount >= lastPage.total) return undefined
+      } else if (typeof lastPage.pageLimit === 'number' && lastPage.pageLimit > 0) {
+        if (items.length < lastPage.pageLimit) return undefined
+      } else if (items.length < 10) {
+        return undefined
+      }
       if (allPages.length >= 2) {
         const prevKeys = new Set<string>()
         for (let i = 0; i < allPages.length - 1; i++) {
-          for (const it of allPages[i]) prevKeys.add(getBrowseItemIdentity(it, isPersonMode, source))
+          for (const it of allPages[i].items) prevKeys.add(getBrowseItemIdentity(it, isPersonMode, source))
         }
-        const hasFresh = lastPage.some(it => !prevKeys.has(getBrowseItemIdentity(it, isPersonMode, source)))
+        const hasFresh = items.some(it => !prevKeys.has(getBrowseItemIdentity(it, isPersonMode, source)))
         if (!hasFresh) return undefined
       }
       return allPages.length + 1
@@ -207,8 +266,8 @@ export default function MediaBrowsePage() {
     const seen = new Set<string>()
     const merged: Array<BrowseMediaItem | PersonItem> = []
     for (const p of pages) {
-      if (!Array.isArray(p)) continue
-      for (const item of p) {
+      if (!Array.isArray(p?.items)) continue
+      for (const item of p.items) {
         const key = getBrowseItemIdentity(item, isPersonMode, source)
         if (!seen.has(key)) {
           seen.add(key)
@@ -374,31 +433,14 @@ export default function MediaBrowsePage() {
                     fallbackSource={source}
                   />
                 ))
-              : (accumulated as BrowseMediaItem[]).map((item, idx) => (
+              : (accumulated as BrowseMediaItem[]).map(item => (
                   <MediaCard
-                    key={`${getBrowseItemIdentity(item, false, source)}-${idx}`}
+                    key={getBrowseItemIdentity(item, false, source)}
                     item={item}
                     fallbackSource={fallbackCardSource}
                     subscribed={isMediaInSubscribedSet(item, subscribedKeys)}
                     exists={Boolean(item.exists)}
-                    onSubscribe={media => {
-                      const matched = findMatchingSubscribe(media, subscribesQ.data)
-                      if (matched) {
-                        setSubTarget(null)
-                        setSeasonSubTarget(null)
-                        setEditingSub(matched)
-                      } else if (normalizeMediaTypeText(media.type) === '电视剧') {
-                        setEditingSub(null)
-                        setSubTarget(null)
-                        setSeasonSubTarget({ ...media, type: '电视剧' })
-                      } else if (openEditAfterAdd) {
-                        setEditingSub(null)
-                        setSeasonSubTarget(null)
-                        setSubTarget(media)
-                      } else {
-                        void quickSubscribeMovie(media)
-                      }
-                    }}
+                    onSubscribe={handleCardSubscribe}
                   />
                 ))}
           </ProgressiveGrid>

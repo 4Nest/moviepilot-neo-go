@@ -18,8 +18,6 @@ export interface DownloaderConf {
     apikey?: string
     category?: boolean
     sequential?: boolean
-    force_resume?: boolean
-    first_last_piece?: boolean
     incomplete_files_ext?: boolean
     path_mapping?: Array<[string, string]> | string
     [key: string]: any
@@ -85,9 +83,10 @@ export interface TransferDirectoryConf {
   name: string
   storage?: string
   download_path?: string
+  download_type_folder?: boolean
+  download_category_folder?: boolean
   priority?: number
   monitor_type?: '' | 'downloader' | 'monitor' | 'manual' | string
-  monitor_mode?: 'fast' | 'compatibility' | string
   media_type?: '' | '电影' | '电视剧' | string
   media_category?: string
   transfer_type?: 'move' | 'copy' | 'link' | 'softlink' | 'rclone_copy' | 'rclone_move' | string
@@ -97,10 +96,7 @@ export interface TransferDirectoryConf {
   library_category_folder?: boolean
   renaming?: boolean
   scraping?: boolean
-  notify?: boolean
   overwrite_mode?: 'never' | 'size' | 'always' | 'latest' | string
-  download_type_folder?: boolean
-  download_category_folder?: boolean
   strm_output_dir?: string
   [key: string]: any
 }
@@ -430,20 +426,6 @@ export const MONITOR_TYPE_LABELS: Record<string, string> = {
   all: '全部监控',
   manual: '手动整理',
 }
-
-export const TORRENT_PRIORITY_OPTIONS = [
-  { value: 'torrent', label: '资源优先级（规则组）' },
-  { value: 'site', label: '站点优先级' },
-  { value: 'seeder', label: '做种人数优先' },
-  { value: 'upload', label: '站点上传量优先' },
-]
-
-export const SEARCH_SOURCE_OPTIONS = [
-  { value: 'themoviedb', label: 'TMDB (TheMovieDb)', desc: '主力影视元数据与全语种海报' },
-  { value: 'douban', label: '豆瓣 (Douban)', desc: '中文片名、简介与国产剧集补全' },
-  { value: 'bangumi', label: 'Bangumi 番组计划', desc: '日番/动画分季与放送信息' },
-  { value: 'anilist', label: 'AniList', desc: '国际动漫索引与罗马音/英文别名' },
-] as const
 
 export const SUBSCRIBE_SEARCH_INTERVAL_OPTIONS = [
   { value: '0', label: '关闭' },
@@ -1046,7 +1028,6 @@ export function createDefaultDownloader(type: DownloaderType = 'qbittorrent', ex
       password: '',
       category: true,
       sequential: false,
-      force_resume: false,
     },
   }
 }
@@ -1092,9 +1073,10 @@ export function createDefaultDirectory(existingCount = 0): TransferDirectoryConf
     name: `目录配置 ${existingCount + 1}`,
     storage: 'local',
     download_path: '/downloads',
+    download_type_folder: false,
+    download_category_folder: false,
     priority: existingCount,
     monitor_type: 'downloader',
-    monitor_mode: 'fast',
     media_type: '',
     media_category: '',
     transfer_type: 'link',
@@ -1104,7 +1086,6 @@ export function createDefaultDirectory(existingCount = 0): TransferDirectoryConf
     library_category_folder: true,
     renaming: true,
     scraping: true,
-    notify: true,
     overwrite_mode: 'size',
     strm_output_dir: '/media/strm',
   }

@@ -1381,70 +1381,7 @@ func resolveDownloadPathFromDirectories(ctx context.Context, database *db.DB, me
 	if !ok {
 		return ""
 	}
-	mt := strings.TrimSpace(mediaType)
-	mc := strings.TrimSpace(mediaCategory)
-	var (
-		bestPath string
-		bestSpec = -1
-		bestPrio = 0
-	)
-	for _, it := range arr {
-		m, ok := it.(map[string]any)
-		if !ok {
-			continue
-		}
-		if en, exists := m["enabled"]; exists {
-			if b, isB := en.(bool); isB && !b {
-				continue
-			}
-		}
-		strFromMap := func(k string) string {
-			v, _ := m[k].(string)
-			return strings.TrimSpace(v)
-		}
-		if !domain.IsDownloaderMonitorType(strFromMap("monitor_type")) {
-			continue
-		}
-		dlPath := strFromMap("download_path")
-		if dlPath == "" {
-			dlPath = strFromMap("dir_src_path")
-		}
-		if dlPath == "" {
-			continue
-		}
-		ruleType := strFromMap("media_type")
-		ruleCat := strFromMap("media_category")
-		spec := 0
-		if ruleType != "" {
-			if mt != "" && !strings.EqualFold(ruleType, mt) {
-				continue
-			}
-			if mt != "" {
-				spec += 2
-			}
-		}
-		if ruleCat != "" {
-			if mc != "" && !strings.EqualFold(ruleCat, mc) {
-				continue
-			}
-			if mc != "" {
-				spec += 4
-			}
-		}
-		prio := 0
-		switch pv := m["priority"].(type) {
-		case float64:
-			prio = int(pv)
-		case int:
-			prio = pv
-		}
-		if bestPath == "" || spec > bestSpec || (spec == bestSpec && prio < bestPrio) {
-			bestPath = dlPath
-			bestSpec = spec
-			bestPrio = prio
-		}
-	}
-	return bestPath
+	return domain.ResolveDownloadDirFromRules(arr, domain.MediaType(strings.TrimSpace(mediaType)), mediaCategory)
 }
 
 func formatETASeconds(sec int64) string {
@@ -1854,9 +1791,28 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	if savePath == "" && s.deps.DB != nil {
 		mType := ""
 		mCat := ""
+		tmdbID := 0
 		if req.MediaIn != nil {
 			mType = normalizeMediaTypeLabel(string(req.MediaIn.Type))
 			mCat = strings.TrimSpace(string(req.MediaIn.Category))
+			tmdbID = int(req.MediaIn.TMDBID)
+			if tmdbID <= 0 {
+				tmdbID = int(req.MediaIn.TMDBIDAlt)
+			}
+		}
+		if mCat == "" && tmdbID > 0 && s.deps.MediaChain != nil {
+			dctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			detail, derr := s.deps.MediaChain.GetDetail(dctx, "tmdb", strconv.Itoa(tmdbID), domain.NormalizeMediaType(mType))
+			cancel()
+			if derr == nil && detail != nil {
+				if mType == "" && detail.Type != "" && detail.Type != domain.MediaTypeUnknown {
+					mType = string(detail.Type)
+				}
+				mCat = strings.TrimSpace(detail.Category)
+				if mCat == "" && s.deps.CategoryMatcher != nil {
+					mCat = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(detail))
+				}
+			}
 		}
 		if mCat == "" && req.TorrentIn != nil && strings.TrimSpace(string(req.TorrentIn.Category)) != "" {
 			mCat = strings.TrimSpace(string(req.TorrentIn.Category))
@@ -1904,9 +1860,21 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		referer := ""
 		useProxy := false
 		siteName := ""
+		allowedSiteDomain := ""
+		allowedSiteURL := ""
 		hasSiteCtx := siteRow != nil || req.TorrentIn != nil
 		isPublicSite := false
 		if siteRow != nil {
+			// 同站凭据隔离：绑定了数据库站点时，HTTP(S) 链接主机必须归属该站点配置域名/地址，严禁跨站外泄站点 Cookie 或 x-api-key
+			if (strings.HasPrefix(strings.ToLower(uri), "http://") || strings.HasPrefix(strings.ToLower(uri), "https://")) &&
+				!indexer.TorrentURLMatchesSite(r.Context(), uri, siteRow.Domain, siteRow.URL) {
+				if s.deps.Logs != nil {
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载链接与指定站点域名不匹配，已拒绝发送站点凭据",
+						"downloader", dlName, "site", siteRow.Name, "site_id", siteRow.ID, "reason", "site_domain_mismatch")
+				}
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: indexer.ErrTorrentSiteMismatch.Error()})
+				return
+			}
 			cookie = siteRow.Cookie
 			apiKey = strings.TrimSpace(siteRow.APIKey)
 			if apiKey == "" {
@@ -1917,6 +1885,8 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			useProxy = siteRow.Proxy > 0
 			siteName = siteRow.Name
 			isPublicSite = siteRow.Public != 0
+			allowedSiteDomain = strings.TrimSpace(siteRow.Domain)
+			allowedSiteURL = strings.TrimSpace(siteRow.URL)
 		}
 		if req.TorrentIn != nil {
 			if cookie == "" && strings.TrimSpace(string(req.TorrentIn.SiteCookie)) != "" && !isMaskedSecretValue(string(req.TorrentIn.SiteCookie)) {
@@ -1938,7 +1908,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				isPublicSite = true
 			}
 		}
-		torrentBytes, magnetRedirect, fetchErr := s.fetchTorrentBytes(r.Context(), uri, cookie, apiKey, ua, referer, useProxy, siteName)
+		torrentBytes, magnetRedirect, fetchErr := s.fetchTorrentBytes(r.Context(), uri, cookie, apiKey, ua, referer, useProxy, siteName, allowedSiteDomain, allowedSiteURL)
 		if fetchErr != nil {
 			// 仅无认证公开直链允许回退交由下载器直拉；私有站、API Key/Cookie 认证、genDlToken 换票接口或非法种子内容必须直接报错
 			if indexer.ShouldBlockDirectURLFallback(indexer.FallbackBlockCheck{
@@ -2516,18 +2486,20 @@ func matchSiteForDownloadWithDB(ctx context.Context, database *db.DB, uri, pageU
 	return nil
 }
 
-func (s *Server) fetchTorrentBytes(ctx context.Context, uri, cookie, apiKey, ua, referer string, useProxy bool, siteName string) ([]byte, string, error) {
+func (s *Server) fetchTorrentBytes(ctx context.Context, uri, cookie, apiKey, ua, referer string, useProxy bool, siteName, allowedSiteDomain, allowedSiteURL string) ([]byte, string, error) {
 	httpCli := &http.Client{
 		Timeout:   25 * time.Second,
 		Transport: s.sharedHTTPTransport(ctx, useProxy),
 	}
 	res, err := fetchTorrentWithSiteClient(ctx, httpCli, indexer.TorrentFetchOptions{
-		URL:      uri,
-		Cookie:   cookie,
-		APIKey:   apiKey,
-		UA:       ua,
-		Referer:  referer,
-		SiteName: siteName,
+		URL:               uri,
+		Cookie:            cookie,
+		APIKey:            apiKey,
+		UA:                ua,
+		Referer:           referer,
+		SiteName:          siteName,
+		AllowedSiteDomain: allowedSiteDomain,
+		AllowedSiteURL:    allowedSiteURL,
 	})
 	if err != nil {
 		return nil, "", err
@@ -4349,6 +4321,7 @@ func (s *Server) handleTransferNow(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.deps.Scheduler != nil {
 		_ = s.deps.Scheduler.TriggerAsync(scheduler.JobTransfer)
+		_ = s.deps.Scheduler.TriggerAsync(scheduler.JobDirectoryMonitor)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已触发立即整理"})
 }
@@ -6302,6 +6275,118 @@ type historyTransferDeleteRequest struct {
 	DeleteDestAlt any   `json:"delete_dest,omitempty"`
 }
 
+func isHistoryCloudNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, cloud115.ErrNotFound) || errors.Is(err, cloud139.ErrNotFound) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "code=430004") ||
+		strings.Contains(low, "code=50003") ||
+		strings.Contains(low, "code=990009") ||
+		strings.Contains(low, "不存在") ||
+		strings.Contains(low, "not found")
+}
+
+func normalizeHistoryCloudPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	return path.Clean("/" + strings.TrimLeft(strings.ReplaceAll(trimmed, `\`, "/"), "/"))
+}
+
+// checkHistoryCloudDeleteProtected 对历史联动删除的云端目标/源路径与 file_id 执行统一受保护根目录校验（Fail-Closed）。
+func (s *Server) checkHistoryCloudDeleteProtected(
+	ctx context.Context,
+	storageSlug, rawCloudPath, knownFID, actualFID, actualPath string,
+) (reason string, auditReason string, blocked bool) {
+	if hasCloudPathParentTraversal(rawCloudPath) || hasCloudPathParentTraversal(actualPath) {
+		return "云盘路径包含非法路径穿越片段（..），已保护跳过云端删除", "invalid_cloud_path", true
+	}
+	normRaw := normalizeHistoryCloudPath(rawCloudPath)
+	normActual := normalizeHistoryCloudPath(actualPath)
+	if normRaw == "/" || normActual == "/" {
+		return "禁止删除云盘根目录，已保护跳过云端删除", "protected_cloud_root", true
+	}
+	trimmedKnown := strings.TrimSpace(knownFID)
+	trimmedActual := strings.TrimSpace(actualFID)
+	if (trimmedKnown != "" && s.isCloudRootID(storageSlug, trimmedKnown)) ||
+		(trimmedActual != "" && s.isCloudRootID(storageSlug, trimmedActual)) {
+		return "禁止删除云盘根目录，已保护跳过云端删除", "protected_cloud_root", true
+	}
+
+	protectedRoots := s.collectProtectedStorageRoots(ctx, storageSlug)
+	if normRaw != "" {
+		if blockedRoot, hit := matchProtectedCloudRoot(normRaw, protectedRoots); hit {
+			return fmt.Sprintf("禁止删除受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s），已保护跳过云端删除", blockedRoot), "protected_configured_root", true
+		}
+	}
+	if normActual != "" && normActual != normRaw {
+		if blockedRoot, hit := matchProtectedCloudRoot(normActual, protectedRoots); hit {
+			return fmt.Sprintf("禁止删除受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s），已保护跳过云端删除", blockedRoot), "protected_configured_root", true
+		}
+	}
+	if len(protectedRoots) > 0 && (trimmedKnown != "" || trimmedActual != "") {
+		protectedIDs := s.collectProtectedCloudRootIDs(ctx, storageSlug, protectedRoots)
+		for _, checkID := range []string{trimmedActual, trimmedKnown} {
+			if checkID == "" {
+				continue
+			}
+			if blockedPath, hit := protectedIDs[checkID]; hit {
+				return fmt.Sprintf("禁止删除受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s），已保护跳过云端删除", blockedPath), "protected_configured_root", true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// checkHistoryCloudSharedFileIDProtected 检查待删除云端 file_id 是否仍被目标正片或其他有效 STRM 记录共享引用。
+func (s *Server) checkHistoryCloudSharedFileIDProtected(
+	ctx context.Context,
+	storageSlug, fid, targetCloudPath, ignoreStrmPath string,
+	selfDestStorage, selfDestCloudPath, selfDestFID string,
+	protectSelfDest bool,
+) (reason string, activeStrmPath string, activeCloudPath string, blocked bool) {
+	trimmedFID := strings.TrimSpace(fid)
+	if trimmedFID == "" {
+		return "", "", "", false
+	}
+	normTarget := normalizeHistoryCloudPath(targetCloudPath)
+
+	if protectSelfDest && selfDestStorage == storageSlug {
+		normDest := normalizeHistoryCloudPath(selfDestCloudPath)
+		if strings.TrimSpace(selfDestFID) == trimmedFID && normDest != "" && (normTarget == "" || normDest != normTarget) {
+			return "云端源文件 ID 与目标库正片共享同一远程文件，已保护跳过云端删除", "", selfDestCloudPath, true
+		}
+	}
+
+	if s.deps.DB == nil {
+		return "", "", "", false
+	}
+	sharedRecs, serr := s.deps.DB.ListStrmsByRemoteFileID(ctx, storageSlug, trimmedFID)
+	if serr != nil || len(sharedRecs) == 0 {
+		return "", "", "", false
+	}
+	for _, other := range sharedRecs {
+		if strings.TrimSpace(other.ShareCode) != "" {
+			continue
+		}
+		otherStrm := filepath.Clean(strings.TrimSpace(other.StrmPath))
+		if otherStrm == "" || otherStrm == "." || (ignoreStrmPath != "" && otherStrm == ignoreStrmPath) {
+			continue
+		}
+		otherCloud := normalizeHistoryCloudPath(other.CloudPath)
+		_, stErr := os.Stat(otherStrm)
+		if (normTarget != "" && otherCloud != "" && otherCloud != normTarget) || stErr == nil {
+			return "云端文件仍被其他有效 STRM 路径引用，已保护跳过云端删除", otherStrm, other.CloudPath, true
+		}
+	}
+	return "", "", "", false
+}
+
 func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := parseInt64Query(r, "id", 0)
@@ -6346,6 +6431,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 		torrentsDeleted int
 		warnings        []string
 		fileErrs        []string
+		deletedSrcPath  string
 	)
 	recordFileWarn := func(msg string, attrs ...any) {
 		if msg == "" {
@@ -6371,6 +6457,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 			writeDetailError(w, http.StatusInternalServerError, "查询整理记录文件路径失败: "+rowErr.Error())
 			return
 		} else if rowErr == nil && snap != nil {
+			deletedSrcPath = strings.TrimSpace(snap.Src)
 			src := snap.Src
 			srcFileItem := snap.SrcFileItem
 			dest := snap.Dest
@@ -6379,56 +6466,186 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 			strmPath := snap.StrmPath
 			srcStor := normalizeManualStorageSlug(snap.SrcStorage)
 			destStor := normalizeManualStorageSlug(snap.DestStorage)
+			cleanCurStrm := ""
+			if strings.TrimSpace(strmPath) != "" {
+				cleanCurStrm = filepath.Clean(strings.TrimSpace(strmPath))
+			}
+			selfDestCloudPath := strings.TrimSpace(cloudPath)
+			if selfDestCloudPath == "" {
+				selfDestCloudPath = strings.TrimSpace(dest)
+			}
+			selfDestFID := strings.TrimSpace(remoteFileID)
+			if selfDestFID == "" {
+				selfDestFID = strings.TrimSpace(extractFileIDFromJSON(snap.DestFileItem))
+			}
+			selfDestCloudSlug := NormalizeCloudStorageSlug(destStor)
+			if selfDestCloudSlug == "" && strings.TrimSpace(cloudPath) != "" {
+				selfDestCloudSlug = "u115"
+			}
 
 			if deleteSrc && (strings.TrimSpace(src) != "" || strings.TrimSpace(snap.DownloadHash) != "") {
-				if srcStor == "u139" && strings.TrimSpace(src) != "" {
-					if s.deps.Cloud139 != nil {
-						fid := extractFileIDFromJSON(srcFileItem)
-						if fid == "" {
-							if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(ctx, "u139", src); cerr == nil && cached != nil {
-								fid = cached.RemoteFileID
-							}
+				if (srcStor == "u139" || srcStor == "u115") && strings.TrimSpace(src) != "" {
+					rawSrcCloud := strings.TrimSpace(src)
+					normSrcCloud := normalizeHistoryCloudPath(rawSrcCloud)
+					knownSrcFID := strings.TrimSpace(extractFileIDFromJSON(srcFileItem))
+					if knownSrcFID == "" && s.deps.DB != nil {
+						if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(ctx, srcStor, rawSrcCloud); cerr == nil && cached != nil {
+							knownSrcFID = strings.TrimSpace(cached.RemoteFileID)
 						}
-						if fid == "" {
-							if cItem, gerr := s.deps.Cloud139.GetItemStrict(ctx, src); gerr == nil && cItem != nil {
-								fid = cItem.FileID
-							}
-						}
-						if fid == "" {
-							recordFileWarn("未定位到移动云盘源文件 ID，未删除", "transfer_id", id, "storage", "u139", "file", filepath.Base(src))
-						} else if err := s.deps.Cloud139.Trash(ctx, []string{fid}, false); err != nil {
-							recordFileWarn("删除移动云盘源文件失败: "+err.Error(), "transfer_id", id, "storage", "u139", "file", filepath.Base(src), "error", err.Error())
-						} else {
-							srcDeleted = true
-							_ = s.deps.DB.DeleteCloudFileCache(ctx, "u139", fid)
-							if transferLog != nil {
-								transferLog.InfoContext(ctx, fmt.Sprintf("已删除移动云盘源文件：%s", filepath.Base(src)), "transfer_id", id, "storage", "u139")
-							}
-						}
-					} else {
-						recordFileWarn("移动云盘客户端未初始化，未删除云端源文件", "transfer_id", id, "storage", "u139")
 					}
-				} else if srcStor == "u115" && strings.TrimSpace(src) != "" {
-					if s.deps.Cloud115 != nil {
-						fid := extractFileIDFromJSON(srcFileItem)
-						if fid == "" {
-							if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(ctx, "u115", src); cerr == nil && cached != nil {
-								fid = cached.RemoteFileID
+					ignoreStrmForSrc := ""
+					if deleteDest {
+						ignoreStrmForSrc = cleanCurStrm
+					}
+					skipSrcCloudDelete := false
+					if reason, auditReason, blocked := s.checkHistoryCloudDeleteProtected(ctx, srcStor, rawSrcCloud, knownSrcFID, "", ""); blocked {
+						skipSrcCloudDelete = true
+						recordFileWarn(reason,
+							"transfer_id", id, "storage", srcStor, "target", "src",
+							"cloud_path", rawSrcCloud, "remote_file_id", knownSrcFID, "reason", auditReason)
+					} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
+						ctx, srcStor, knownSrcFID, rawSrcCloud, ignoreStrmForSrc,
+						selfDestCloudSlug, selfDestCloudPath, selfDestFID, !deleteDest,
+					); blocked {
+						skipSrcCloudDelete = true
+						recordFileWarn(reason,
+							"transfer_id", id, "storage", srcStor, "target", "src",
+							"remote_file_id", knownSrcFID, "src_cloud_path", rawSrcCloud,
+							"active_strm_path", activeStrm, "active_cloud_path", activeCloud,
+							"reason", "shared_remote_file_id_protected")
+					}
+
+					if !skipSrcCloudDelete {
+						if normSrcCloud == "" {
+							recordFileWarn("缺少源云端路径，出于安全考虑已拒绝仅凭 file_id 删除云端源文件",
+								"transfer_id", id, "storage", srcStor, "target", "src", "remote_file_id", knownSrcFID)
+						} else if srcStor == "u139" {
+							if s.deps.Cloud139 == nil {
+								recordFileWarn("移动云盘客户端未初始化，未删除云端源文件", "transfer_id", id, "storage", "u139")
+							} else {
+								cItem, gerr := s.deps.Cloud139.GetItemStrict(ctx, rawSrcCloud)
+								if gerr != nil {
+									if isHistoryCloudNotFound(gerr) {
+										if knownSrcFID != "" {
+											_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", knownSrcFID, rawSrcCloud)
+										}
+										if transferLog != nil {
+											transferLog.InfoContext(ctx, fmt.Sprintf("移动云盘源路径已不存在，跳过云端源删除：%s", filepath.Base(rawSrcCloud)),
+												"transfer_id", id, "storage", "u139", "cloud_path", rawSrcCloud)
+										}
+									} else {
+										recordFileWarn("校验移动云盘源路径失败（Fail-Closed 已中止云端删除）: "+gerr.Error(),
+											"transfer_id", id, "storage", "u139", "file", filepath.Base(rawSrcCloud), "error", gerr.Error())
+									}
+								} else if cItem == nil {
+									if knownSrcFID != "" {
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", knownSrcFID, rawSrcCloud)
+									}
+									if transferLog != nil {
+										transferLog.InfoContext(ctx, fmt.Sprintf("移动云盘源路径已不存在，跳过云端源删除：%s", filepath.Base(rawSrcCloud)),
+											"transfer_id", id, "storage", "u139", "cloud_path", rawSrcCloud)
+									}
+								} else if actualPath := strings.TrimSpace(cItem.Path); actualPath != "" && normalizeHistoryCloudPath(actualPath) != normSrcCloud {
+									recordFileWarn("移动云盘源文件当前实际路径与历史源路径不符，已保护跳过云端删除",
+										"transfer_id", id, "storage", "u139", "expected_path", normSrcCloud, "actual_path", actualPath)
+								} else if knownSrcFID != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != knownSrcFID {
+									recordFileWarn("移动云盘源路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
+										"transfer_id", id, "storage", "u139", "expected_fid", knownSrcFID, "actual_fid", cItem.FileID, "cloud_path", rawSrcCloud)
+								} else {
+									delID := strings.TrimSpace(cItem.FileID)
+									if delID == "" {
+										delID = knownSrcFID
+									}
+									if delID == "" {
+										recordFileWarn("未定位到移动云盘源文件 ID，未删除", "transfer_id", id, "storage", "u139", "file", filepath.Base(rawSrcCloud))
+									} else if reason, auditReason, blocked := s.checkHistoryCloudDeleteProtected(ctx, "u139", rawSrcCloud, knownSrcFID, delID, cItem.Path); blocked {
+										recordFileWarn(reason,
+											"transfer_id", id, "storage", "u139", "target", "src",
+											"cloud_path", rawSrcCloud, "remote_file_id", delID, "reason", auditReason)
+									} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
+										ctx, "u139", delID, rawSrcCloud, ignoreStrmForSrc,
+										selfDestCloudSlug, selfDestCloudPath, selfDestFID, !deleteDest,
+									); blocked {
+										recordFileWarn(reason,
+											"transfer_id", id, "storage", "u139", "target", "src",
+											"remote_file_id", delID, "src_cloud_path", rawSrcCloud,
+											"active_strm_path", activeStrm, "active_cloud_path", activeCloud,
+											"reason", "shared_remote_file_id_protected")
+									} else if err := s.deps.Cloud139.Trash(ctx, []string{delID}, cItem.IsDir); err != nil && !isHistoryCloudNotFound(err) {
+										recordFileWarn("删除移动云盘源文件失败: "+err.Error(), "transfer_id", id, "storage", "u139", "file", filepath.Base(rawSrcCloud), "error", err.Error())
+									} else {
+										srcDeleted = true
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", delID, rawSrcCloud)
+										if transferLog != nil {
+											transferLog.InfoContext(ctx, fmt.Sprintf("已删除移动云盘源文件：%s", filepath.Base(rawSrcCloud)), "transfer_id", id, "storage", "u139")
+										}
+									}
+								}
 							}
-						}
-						if err := s.deps.Cloud115.Delete(ctx, cloud115.FileItem{FileID: fid, Path: src}); err != nil {
-							recordFileWarn("删除 115 源文件失败: "+err.Error(), "transfer_id", id, "storage", "u115", "file", filepath.Base(src), "error", err.Error())
 						} else {
-							srcDeleted = true
-							if fid != "" {
-								_ = s.deps.DB.DeleteCloudFileCache(ctx, "u115", fid)
-							}
-							if transferLog != nil {
-								transferLog.InfoContext(ctx, fmt.Sprintf("已删除 115 源文件：%s", filepath.Base(src)), "transfer_id", id, "storage", "u115")
+							if s.deps.Cloud115 == nil {
+								recordFileWarn("115 客户端未初始化，未删除云端源文件", "transfer_id", id, "storage", "u115")
+							} else {
+								cItem, gerr := s.deps.Cloud115.GetItemStrict(ctx, rawSrcCloud)
+								if gerr != nil {
+									if isHistoryCloudNotFound(gerr) {
+										if knownSrcFID != "" {
+											_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", knownSrcFID, rawSrcCloud)
+										}
+										if transferLog != nil {
+											transferLog.InfoContext(ctx, fmt.Sprintf("115 源路径已不存在，跳过云端源删除：%s", filepath.Base(rawSrcCloud)),
+												"transfer_id", id, "storage", "u115", "cloud_path", rawSrcCloud)
+										}
+									} else {
+										recordFileWarn("校验 115 源路径失败（Fail-Closed 已中止云端删除）: "+gerr.Error(),
+											"transfer_id", id, "storage", "u115", "file", filepath.Base(rawSrcCloud), "error", gerr.Error())
+									}
+								} else if cItem == nil {
+									if knownSrcFID != "" {
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", knownSrcFID, rawSrcCloud)
+									}
+									if transferLog != nil {
+										transferLog.InfoContext(ctx, fmt.Sprintf("115 源路径已不存在，跳过云端源删除：%s", filepath.Base(rawSrcCloud)),
+											"transfer_id", id, "storage", "u115", "cloud_path", rawSrcCloud)
+									}
+								} else if actualPath := strings.TrimSpace(cItem.Path); actualPath != "" && normalizeHistoryCloudPath(actualPath) != normSrcCloud {
+									recordFileWarn("115 源文件当前实际路径与历史源路径不符，已保护跳过云端删除",
+										"transfer_id", id, "storage", "u115", "expected_path", normSrcCloud, "actual_path", actualPath)
+								} else if knownSrcFID != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != knownSrcFID {
+									recordFileWarn("115 源路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
+										"transfer_id", id, "storage", "u115", "expected_fid", knownSrcFID, "actual_fid", cItem.FileID, "cloud_path", rawSrcCloud)
+								} else {
+									delID := strings.TrimSpace(cItem.FileID)
+									if delID == "" {
+										delID = knownSrcFID
+									}
+									if delID == "" {
+										recordFileWarn("未定位到 115 源文件 ID，未删除", "transfer_id", id, "storage", "u115", "file", filepath.Base(rawSrcCloud))
+									} else if reason, auditReason, blocked := s.checkHistoryCloudDeleteProtected(ctx, "u115", rawSrcCloud, knownSrcFID, delID, cItem.Path); blocked {
+										recordFileWarn(reason,
+											"transfer_id", id, "storage", "u115", "target", "src",
+											"cloud_path", rawSrcCloud, "remote_file_id", delID, "reason", auditReason)
+									} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
+										ctx, "u115", delID, rawSrcCloud, ignoreStrmForSrc,
+										selfDestCloudSlug, selfDestCloudPath, selfDestFID, !deleteDest,
+									); blocked {
+										recordFileWarn(reason,
+											"transfer_id", id, "storage", "u115", "target", "src",
+											"remote_file_id", delID, "src_cloud_path", rawSrcCloud,
+											"active_strm_path", activeStrm, "active_cloud_path", activeCloud,
+											"reason", "shared_remote_file_id_protected")
+									} else if err := s.deps.Cloud115.Delete(ctx, *cItem); err != nil && !isHistoryCloudNotFound(err) {
+										recordFileWarn("删除 115 源文件失败: "+err.Error(), "transfer_id", id, "storage", "u115", "file", filepath.Base(rawSrcCloud), "error", err.Error())
+									} else {
+										srcDeleted = true
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", delID, rawSrcCloud)
+										if transferLog != nil {
+											transferLog.InfoContext(ctx, fmt.Sprintf("已删除 115 源文件：%s", filepath.Base(rawSrcCloud)), "transfer_id", id, "storage", "u115")
+										}
+									}
+								}
 							}
 						}
-					} else {
-						recordFileWarn("115 客户端未初始化，未删除云端源文件", "transfer_id", id, "storage", "u115")
 					}
 				} else {
 					var (
@@ -6513,61 +6730,30 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 						targetCloudPath = strings.TrimSpace(dest)
 					}
 					fid := strings.TrimSpace(remoteFileID)
-					normTargetCloud := ""
-					if targetCloudPath != "" {
-						normTargetCloud = path.Clean("/" + strings.TrimLeft(strings.ReplaceAll(targetCloudPath, `\`, "/"), "/"))
-					}
+					normTargetCloud := normalizeHistoryCloudPath(targetCloudPath)
 					storageSlug := NormalizeCloudStorageSlug(destStor)
 					if storageSlug == "" {
 						storageSlug = "u115"
 					}
-					cleanCurStrm := ""
-					if strings.TrimSpace(strmPath) != "" {
-						cleanCurStrm = filepath.Clean(strings.TrimSpace(strmPath))
-					}
 
-					isCloudNotFound := func(err error) bool {
-						if err == nil {
-							return false
-						}
-						if errors.Is(err, cloud115.ErrNotFound) || errors.Is(err, cloud139.ErrNotFound) {
-							return true
-						}
-						low := strings.ToLower(err.Error())
-						return strings.Contains(low, "code=430004") ||
-							strings.Contains(low, "code=50003") ||
-							strings.Contains(low, "code=990009") ||
-							strings.Contains(low, "不存在") ||
-							strings.Contains(low, "not found")
-					}
-
-					// Issue #182/#184 防线 1 (V-2)：DB 共享 remote_file_id 引用硬护栏，防止按旧历史记录误删已迁新路径的有效云端文件
+					// 防线 0：受保护云盘根目录与边界目录校验（Fail-Closed）
+					// 防线 1 (Issue #182/#184 V-2)：DB 共享 remote_file_id 引用硬护栏，防止按旧历史记录误删已迁新路径的有效云端文件
 					skipCloudDelete := false
-					if fid != "" && s.deps.DB != nil {
-						if sharedRecs, serr := s.deps.DB.ListStrmsByRemoteFileID(ctx, storageSlug, fid); serr == nil && len(sharedRecs) > 0 {
-							for _, other := range sharedRecs {
-								if strings.TrimSpace(other.ShareCode) != "" {
-									continue
-								}
-								otherStrm := filepath.Clean(strings.TrimSpace(other.StrmPath))
-								if otherStrm == "" || otherStrm == "." || (cleanCurStrm != "" && otherStrm == cleanCurStrm) {
-									continue
-								}
-								otherCloud := ""
-								if strings.TrimSpace(other.CloudPath) != "" {
-									otherCloud = path.Clean("/" + strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(other.CloudPath), `\`, "/"), "/"))
-								}
-								_, stErr := os.Stat(otherStrm)
-								if (normTargetCloud != "" && otherCloud != "" && otherCloud != normTargetCloud) || stErr == nil {
-									skipCloudDelete = true
-									recordFileWarn("云端文件仍被其他有效 STRM 路径引用，已保护跳过云端删除",
-										"transfer_id", id, "storage", storageSlug, "remote_file_id", fid,
-										"target_cloud_path", targetCloudPath, "active_strm_path", otherStrm,
-										"active_cloud_path", other.CloudPath, "reason", "shared_remote_file_id_protected")
-									break
-								}
-							}
-						}
+					destProtectedBlocked := false
+					if reason, auditReason, blocked := s.checkHistoryCloudDeleteProtected(ctx, storageSlug, targetCloudPath, fid, "", ""); blocked {
+						skipCloudDelete = true
+						destProtectedBlocked = true
+						recordFileWarn(reason,
+							"transfer_id", id, "storage", storageSlug, "target", "dest",
+							"target_cloud_path", targetCloudPath, "remote_file_id", fid, "reason", auditReason)
+					} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
+						ctx, storageSlug, fid, targetCloudPath, cleanCurStrm, "", "", "", false,
+					); blocked {
+						skipCloudDelete = true
+						recordFileWarn(reason,
+							"transfer_id", id, "storage", storageSlug, "remote_file_id", fid,
+							"target_cloud_path", targetCloudPath, "active_strm_path", activeStrm,
+							"active_cloud_path", activeCloud, "reason", "shared_remote_file_id_protected")
 					}
 
 					if !skipCloudDelete {
@@ -6578,7 +6764,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 							if s.deps.Cloud139 != nil {
 								cItem, gerr := s.deps.Cloud139.GetItemStrict(ctx, targetCloudPath)
 								if gerr != nil {
-									if isCloudNotFound(gerr) {
+									if isHistoryCloudNotFound(gerr) {
 										if fid != "" {
 											_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", fid, targetCloudPath)
 										}
@@ -6594,6 +6780,9 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 									if fid != "" {
 										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", fid, targetCloudPath)
 									}
+								} else if actualPath := strings.TrimSpace(cItem.Path); actualPath != "" && normalizeHistoryCloudPath(actualPath) != normTargetCloud {
+									recordFileWarn("移动云盘目标文件当前实际路径与历史记录不符，已保护跳过云端删除",
+										"transfer_id", id, "storage", "u139", "expected_path", normTargetCloud, "actual_path", actualPath)
 								} else if fid != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != fid {
 									recordFileWarn("移动云盘目标路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
 										"transfer_id", id, "storage", "u139", "expected_fid", fid, "actual_fid", cItem.FileID, "cloud_path", targetCloudPath)
@@ -6604,7 +6793,19 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 									}
 									if delID == "" {
 										recordFileWarn("未定位到移动云盘目标文件 ID，未删除", "transfer_id", id, "storage", "u139", "file", filepath.Base(targetCloudPath))
-									} else if err := s.deps.Cloud139.Trash(ctx, []string{delID}, cItem.IsDir); err != nil && !isCloudNotFound(err) {
+									} else if reason, auditReason, blocked := s.checkHistoryCloudDeleteProtected(ctx, "u139", targetCloudPath, fid, delID, cItem.Path); blocked {
+										destProtectedBlocked = true
+										recordFileWarn(reason,
+											"transfer_id", id, "storage", "u139", "target", "dest",
+											"target_cloud_path", targetCloudPath, "remote_file_id", delID, "reason", auditReason)
+									} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
+										ctx, "u139", delID, targetCloudPath, cleanCurStrm, "", "", "", false,
+									); blocked {
+										recordFileWarn(reason,
+											"transfer_id", id, "storage", "u139", "remote_file_id", delID,
+											"target_cloud_path", targetCloudPath, "active_strm_path", activeStrm,
+											"active_cloud_path", activeCloud, "reason", "shared_remote_file_id_protected")
+									} else if err := s.deps.Cloud139.Trash(ctx, []string{delID}, cItem.IsDir); err != nil && !isHistoryCloudNotFound(err) {
 										recordFileWarn("删除移动云盘目标文件失败: "+err.Error(), "transfer_id", id, "storage", "u139", "file", filepath.Base(targetCloudPath), "error", err.Error())
 									} else {
 										destDeleted = true
@@ -6622,7 +6823,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 						} else if s.deps.Cloud115 != nil {
 							cItem, gerr := s.deps.Cloud115.GetItemStrict(ctx, targetCloudPath)
 							if gerr != nil {
-								if isCloudNotFound(gerr) {
+								if isHistoryCloudNotFound(gerr) {
 									if fid != "" {
 										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", fid, targetCloudPath)
 									}
@@ -6638,18 +6839,33 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 								if fid != "" {
 									_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", fid, targetCloudPath)
 								}
+							} else if actualPath := strings.TrimSpace(cItem.Path); actualPath != "" && normalizeHistoryCloudPath(actualPath) != normTargetCloud {
+								recordFileWarn("115 目标文件当前实际路径与历史记录不符，已保护跳过云端删除",
+									"transfer_id", id, "storage", "u115", "expected_path", normTargetCloud, "actual_path", actualPath)
 							} else if fid != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != fid {
 								recordFileWarn("115 目标路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
 									"transfer_id", id, "storage", "u115", "expected_fid", fid, "actual_fid", cItem.FileID, "cloud_path", targetCloudPath)
 							} else {
-								if err := s.deps.Cloud115.Delete(ctx, *cItem); err != nil && !isCloudNotFound(err) {
+								delID := strings.TrimSpace(cItem.FileID)
+								if delID == "" {
+									delID = fid
+								}
+								if reason, auditReason, blocked := s.checkHistoryCloudDeleteProtected(ctx, "u115", targetCloudPath, fid, delID, cItem.Path); blocked {
+									destProtectedBlocked = true
+									recordFileWarn(reason,
+										"transfer_id", id, "storage", "u115", "target", "dest",
+										"target_cloud_path", targetCloudPath, "remote_file_id", delID, "reason", auditReason)
+								} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
+									ctx, "u115", delID, targetCloudPath, cleanCurStrm, "", "", "", false,
+								); blocked {
+									recordFileWarn(reason,
+										"transfer_id", id, "storage", "u115", "remote_file_id", delID,
+										"target_cloud_path", targetCloudPath, "active_strm_path", activeStrm,
+										"active_cloud_path", activeCloud, "reason", "shared_remote_file_id_protected")
+								} else if err := s.deps.Cloud115.Delete(ctx, *cItem); err != nil && !isHistoryCloudNotFound(err) {
 									recordFileWarn("删除 115 目标文件失败: "+err.Error(), "transfer_id", id, "storage", "u115", "file", filepath.Base(targetCloudPath), "error", err.Error())
 								} else {
 									destDeleted = true
-									delID := strings.TrimSpace(cItem.FileID)
-									if delID == "" {
-										delID = fid
-									}
 									if delID != "" {
 										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", delID, targetCloudPath)
 									}
@@ -6665,7 +6881,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 						}
 					}
 
-					if strings.TrimSpace(strmPath) != "" {
+					if !destProtectedBlocked && strings.TrimSpace(strmPath) != "" {
 						cleanStrm := filepath.Clean(strings.TrimSpace(strmPath))
 						strmCleanupOK := false
 						if s.deps.StrmWriter != nil {
@@ -6758,6 +6974,14 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// 仅删历史记录时（未触发 snap 查询），删除前轻量补查 src 以便删库成功后联动清理目录监控已处理指纹
+	if deletedSrcPath == "" && s.deps.DirectoryMonitorState != nil && s.deps.DB != nil {
+		var rawSrc string
+		if qErr := s.deps.DB.QueryRow(ctx, `SELECT COALESCE(src, '') FROM transferhistory WHERE id = ? LIMIT 1`, id).Scan(&rawSrc); qErr == nil {
+			deletedSrcPath = strings.TrimSpace(rawSrc)
+		}
+	}
+
 	deleted, err := s.deps.DB.DeleteTransferHistoryChecked(ctx, id)
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "删除整理历史失败")
@@ -6766,6 +6990,15 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 	if !deleted {
 		writeDetailError(w, http.StatusNotFound, "整理历史记录不存在")
 		return
+	}
+	if deletedSrcPath != "" && s.deps.DirectoryMonitorState != nil {
+		if ferr := s.deps.DirectoryMonitorState.ForgetProcessedPaths(ctx, []string{deletedSrcPath}); ferr != nil && transferLog != nil {
+			transferLog.WarnContext(ctx, "清理目录监控已处理指纹失败",
+				"transfer_id", id,
+				"file", filepath.Base(deletedSrcPath),
+				"error", ferr.Error(),
+			)
+		}
 	}
 	if transferLog != nil {
 		transferLog.InfoContext(ctx, fmt.Sprintf("已删除整理历史记录 #%d", id),
@@ -6797,7 +7030,13 @@ func (s *Server) handleHistoryTransferEmpty(w http.ResponseWriter, r *http.Reque
 		writeDetailError(w, http.StatusInternalServerError, "清空整理历史失败")
 		return
 	}
-	if transferLog := s.transferLogger(); transferLog != nil {
+	transferLog := s.transferLogger()
+	if s.deps.DirectoryMonitorState != nil {
+		if ferr := s.deps.DirectoryMonitorState.ClearProcessedState(r.Context()); ferr != nil && transferLog != nil {
+			transferLog.WarnContext(r.Context(), "清空目录监控已处理指纹失败", "error", ferr.Error())
+		}
+	}
+	if transferLog != nil {
 		transferLog.InfoContext(r.Context(), fmt.Sprintf("已清空全部整理历史记录（共 %d 条）", deleted), "deleted", deleted)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{
@@ -6916,6 +7155,19 @@ type storageListRequest struct {
 	Storage string `json:"storage"`
 	Path    string `json:"path"`
 	FileID  string `json:"fileid,omitempty"`
+}
+
+type localStorageListItem struct {
+	Storage       string `json:"storage"`
+	Type          string `json:"type"`
+	Name          string `json:"name"`
+	Path          string `json:"path"`
+	Basename      string `json:"basename"`
+	Extension     string `json:"extension"`
+	Size          int64  `json:"size"`
+	ModifyTime    int64  `json:"modify_time"`
+	IsSymlink     bool   `json:"is_symlink,omitempty"`
+	BrokenSymlink bool   `json:"broken_symlink,omitempty"`
 }
 
 func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
@@ -7202,7 +7454,9 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, status, msg := s.validateSafeLocalStoragePath(req.Path, true, false)
+	// 单次请求内预编译保护路径与符号链接解析上下文，避免逐项重复解析配置目录与父目录祖先段
+	pathGuard := domain.CompilePathGuard(s.localPathGuardOptions(true, false))
+	target, status, msg := pathGuard.ValidateSafeLocalPath(req.Path)
 	if status != 0 {
 		writeDetailError(w, status, msg)
 		return
@@ -7212,28 +7466,29 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
-	out := make([]map[string]any, 0, len(entries))
+	sep := string(os.PathSeparator)
+	targetPrefix := target
+	if targetPrefix != sep && !strings.HasSuffix(targetPrefix, sep) {
+		targetPrefix += sep
+	}
+	dirGuard := pathGuard.NewLocalDirPathGuard(target)
+	out := make([]localStorageListItem, 0, len(entries))
 	for _, e := range entries {
-		entryPath := filepath.Join(target, e.Name())
+		name := e.Name()
+		entryPath := targetPrefix + name
 		isSymlink := e.Type()&os.ModeSymlink != 0
 		var info os.FileInfo
 		kind := "file"
 		brokenSymlink := false
 		if isSymlink {
-			// BUG-179：对软链接使用受控 os.Stat 读取目标真实大小、类型与修改时间，目标失效或越界时优雅回退
-			if _, stStatus, _ := s.validateSafeLocalStoragePath(entryPath, false, true); stStatus == 0 {
-				if st, serr := os.Stat(entryPath); serr == nil {
-					info = st
-					if st.IsDir() {
-						kind = "dir"
-					}
-				} else {
-					brokenSymlink = true
+			// BUG-179：对软链接使用受控目标解析读取真实大小、类型与修改时间，目标失效或越界时优雅回退
+			if st, ok := dirGuard.InspectSymlinkEntry(entryPath); ok {
+				info = st
+				if st.IsDir() {
+					kind = "dir"
 				}
 			} else {
 				brokenSymlink = true
-			}
-			if info == nil {
 				info, _ = e.Info()
 			}
 		} else {
@@ -7248,23 +7503,18 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 			sz = info.Size()
 			mtime = info.ModTime().Unix()
 		}
-		row := map[string]any{
-			"storage":     "local",
-			"type":        kind,
-			"name":        e.Name(),
-			"path":        entryPath,
-			"basename":    e.Name(),
-			"extension":   strings.TrimPrefix(filepath.Ext(e.Name()), "."),
-			"size":        sz,
-			"modify_time": mtime,
-		}
-		if isSymlink {
-			row["is_symlink"] = true
-			if brokenSymlink {
-				row["broken_symlink"] = true
-			}
-		}
-		out = append(out, row)
+		out = append(out, localStorageListItem{
+			Storage:       "local",
+			Type:          kind,
+			Name:          name,
+			Path:          entryPath,
+			Basename:      name,
+			Extension:     strings.TrimPrefix(filepath.Ext(name), "."),
+			Size:          sz,
+			ModifyTime:    mtime,
+			IsSymlink:     isSymlink,
+			BrokenSymlink: isSymlink && brokenSymlink,
+		})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -9185,8 +9435,6 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 		return nil
 	}
 	cleanSrc := filepath.Clean(strings.TrimSpace(srcPath))
-	mt := strings.TrimSpace(string(mediaType))
-	mc := strings.TrimSpace(mediaCategory)
 	normDest := strings.TrimRight(strings.TrimSpace(destRoot), "/")
 
 	strField := func(m map[string]any, keys ...string) string {
@@ -9216,18 +9464,21 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 	}
 
 	var (
-		exactDestEntry map[string]any
-		exactDestSpec  = -1
-		exactDestPrio  = 0
+		exactDestEntry     map[string]any
+		exactDestSpec      = -1
+		exactDestUnmatched = 0
+		exactDestPrio      = 0
 
-		bestEntry map[string]any
-		bestLen   = -1
-		bestSpec  = -1
-		bestPrio  = 0
+		bestEntry     map[string]any
+		bestLen       = -1
+		bestSpec      = -1
+		bestUnmatched = 0
+		bestPrio      = 0
 
-		mediaFallback map[string]any
-		fallbackSpec  = -1
-		fallbackPrio  = 0
+		mediaFallback     map[string]any
+		fallbackSpec      = -1
+		fallbackUnmatched = 0
+		fallbackPrio      = 0
 	)
 	for _, item := range arr {
 		m, isMap := item.(map[string]any)
@@ -9242,32 +9493,18 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 		if !domain.IsDirectoryRuleEnabledForTransfer(strField(m, "monitor_type")) {
 			continue
 		}
-		ruleType := strField(m, "media_type")
-		ruleCat := strField(m, "media_category")
-		specScore := 0
-		if ruleType != "" {
-			if mt != "" && !strings.EqualFold(ruleType, mt) {
-				continue
-			}
-			if mt != "" {
-				specScore += 2
-			}
-		}
-		if ruleCat != "" {
-			if mc != "" && !strings.EqualFold(ruleCat, mc) {
-				continue
-			}
-			if mc != "" {
-				specScore += 4
-			}
+		mediaOK, specScore, unmatched := domain.MatchDirectoryRuleMedia(m, mediaType, mediaCategory)
+		if !mediaOK {
+			continue
 		}
 		prio := intPriority(m["priority"])
 
 		if normDest != "" {
 			lp := strings.TrimRight(strField(m, "library_path", "dir_dest_path"), "/")
 			if lp != "" && lp == normDest {
-				if specScore > exactDestSpec || (specScore == exactDestSpec && (exactDestEntry == nil || prio < exactDestPrio)) {
+				if domain.IsBetterDirectoryRuleCandidate(exactDestEntry != nil, specScore, unmatched, prio, exactDestSpec, exactDestUnmatched, exactDestPrio) {
 					exactDestSpec = specScore
+					exactDestUnmatched = unmatched
 					exactDestPrio = prio
 					exactDestEntry = m
 				}
@@ -9280,10 +9517,10 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 			if cleanSrc == cleanDL || strings.HasPrefix(cleanSrc, cleanDL+string(filepath.Separator)) {
 				dlLen := len(cleanDL)
 				if dlLen > bestLen ||
-					(dlLen == bestLen && specScore > bestSpec) ||
-					(dlLen == bestLen && specScore == bestSpec && (bestEntry == nil || prio < bestPrio)) {
+					(dlLen == bestLen && domain.IsBetterDirectoryRuleCandidate(bestEntry != nil, specScore, unmatched, prio, bestSpec, bestUnmatched, bestPrio)) {
 					bestLen = dlLen
 					bestSpec = specScore
+					bestUnmatched = unmatched
 					bestPrio = prio
 					bestEntry = m
 				}
@@ -9291,8 +9528,9 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 			}
 		}
 		// 若未命中 download_path，则当规则明确匹配了媒体类型/二级分类时作为次优候选
-		if specScore > 0 && (specScore > fallbackSpec || (specScore == fallbackSpec && (mediaFallback == nil || prio < fallbackPrio))) {
+		if specScore > 0 && domain.IsBetterDirectoryRuleCandidate(mediaFallback != nil, specScore, unmatched, prio, fallbackSpec, fallbackUnmatched, fallbackPrio) {
 			fallbackSpec = specScore
+			fallbackUnmatched = unmatched
 			fallbackPrio = prio
 			mediaFallback = m
 		}

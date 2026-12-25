@@ -97,10 +97,14 @@ func (p *LocalProber) ClearCache() {
 
 // ProbeFile 探测本地媒体文件头并输出精简 domain.StrmMediaInfo。
 // 优先直接对原始路径执行 mediainfo；若非 ASCII 路径直跑失败则仅尝试零拷贝 ASCII 硬链，严禁整文件拷贝，跨挂载点失败直接降级 ffprobe。
+// 对纯文本 .strm 索引文件直接拒绝探测，防止触发外部进程无意义报错或潜在 SSRF 隐式请求。
 func (p *LocalProber) ProbeFile(ctx context.Context, filePath string) (*domain.StrmMediaInfo, error) {
 	absPath, err := filepath.Abs(filePath)
 	if err != nil {
 		absPath = filePath
+	}
+	if strings.EqualFold(filepath.Ext(absPath), ".strm") {
+		return nil, fmt.Errorf("跳过 .strm 索引文件的本地流探测: %s", filepath.Base(absPath))
 	}
 	st, err := os.Stat(absPath)
 	if err != nil || st.IsDir() {

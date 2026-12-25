@@ -42,20 +42,22 @@ type WeComConfig struct {
 	AgentID       int
 	ProxyURL      string
 	DefaultToUser string
+	AdminUserIDs  []string
 	MsgType       string // auto | text | news | markdown
 	HTTPClient    *http.Client
 }
 
 // WeComClient 实现企业微信 access_token 缓存刷新与文本/图文/Markdown 消息发送。
 type WeComClient struct {
-	name          string
-	corpID        string
-	appSecret     string
-	agentID       int
-	baseURL       string
-	defaultToUser string
-	msgType       string
-	client        *http.Client
+	name           string
+	corpID         string
+	appSecret      string
+	agentID        int
+	baseURL        string
+	defaultToUser  string
+	adminUserOrder []string
+	msgType        string
+	client         *http.Client
 
 	mu          sync.Mutex
 	accessToken string
@@ -80,15 +82,16 @@ func NewWeComClient(cfg WeComConfig) *WeComClient {
 		toUser = "@all"
 	}
 	return &WeComClient{
-		name:          name,
-		corpID:        strings.TrimSpace(cfg.CorpID),
-		appSecret:     strings.TrimSpace(cfg.AppSecret),
-		agentID:       cfg.AgentID,
-		baseURL:       strings.TrimRight(firstNonEmpty(cfg.ProxyURL, defaultWeComBaseURL), "/"),
-		defaultToUser: toUser,
-		msgType:       strings.ToLower(strings.TrimSpace(cfg.MsgType)),
-		client:        hc,
-		nowFn:         time.Now,
+		name:           name,
+		corpID:         strings.TrimSpace(cfg.CorpID),
+		appSecret:      strings.TrimSpace(cfg.AppSecret),
+		agentID:        cfg.AgentID,
+		baseURL:        strings.TrimRight(firstNonEmpty(cfg.ProxyURL, defaultWeComBaseURL), "/"),
+		defaultToUser:  toUser,
+		adminUserOrder: collectWeComAdminUserIDs(cfg.AdminUserIDs),
+		msgType:        strings.ToLower(strings.TrimSpace(cfg.MsgType)),
+		client:         hc,
+		nowFn:          time.Now,
 	}
 }
 
@@ -159,6 +162,53 @@ func shouldWeComFallbackToText(err error) bool {
 }
 
 func (w *WeComClient) Name() string { return w.name }
+
+func collectWeComAdminUserIDs(sources ...[]string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, list := range sources {
+		for _, raw := range list {
+			parts := strings.FieldsFunc(raw, func(r rune) bool {
+				return r == ',' || r == ';' || r == '|' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+			})
+			for _, p := range parts {
+				uid := strings.TrimSpace(p)
+				if uid == "" || strings.EqualFold(uid, "@all") {
+					continue
+				}
+				if _, dup := seen[uid]; dup {
+					continue
+				}
+				seen[uid] = struct{}{}
+				out = append(out, uid)
+			}
+		}
+	}
+	return out
+}
+
+// ResolveAdminTargets 实现 AdminTargetedDriver：合并去重渠道 WECHAT_ADMINS 与活跃超管个人资料 wechat_userid，
+// 严格过滤 @all，无有效管理员 ID 时返回空切片（Fail-Closed，绝不广播全员）。
+func (w *WeComClient) ResolveAdminTargets(extra AdminRecipients) []string {
+	if w == nil {
+		return nil
+	}
+	return collectWeComAdminUserIDs(w.adminUserOrder, extra.WeComUserIDs)
+}
+
+// MatchAdminTarget 判断显式传入的 msg.UserID 是否属于已校验的企微管理员 UserID。
+func (w *WeComClient) MatchAdminTarget(rawUserID string, adminTargets []string) (string, bool) {
+	uid := strings.TrimSpace(rawUserID)
+	if uid == "" || strings.EqualFold(uid, "@all") {
+		return "", false
+	}
+	for _, allowed := range adminTargets {
+		if allowed == uid {
+			return uid, true
+		}
+	}
+	return "", false
+}
 
 func (w *WeComClient) ensureAccessToken(ctx context.Context, forceRefresh bool) (string, error) {
 	if w.corpID == "" || w.appSecret == "" {

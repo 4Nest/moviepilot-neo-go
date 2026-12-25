@@ -771,6 +771,17 @@ func assertSiteAndUserDataPG(t *testing.T, ctx context.Context, d *DB, legacy bo
 func assertMediaServerItemPG(t *testing.T, ctx context.Context, d *DB, legacy bool) {
 	t.Helper()
 
+	var idxDef string
+	if err := d.QueryRow(ctx, `
+		SELECT COALESCE(indexdef, '')
+		FROM pg_indexes
+		WHERE schemaname = current_schema()
+		  AND tablename = 'mediaserveritem'
+		  AND indexname = 'ix_mediaserveritem_title_year_item_type'
+	`).Scan(&idxDef); err != nil || !strings.Contains(idxDef, "(title, year, item_type)") {
+		t.Fatalf("mediaserveritem 缺少片名优先复合索引 ix_mediaserveritem_title_year_item_type (legacy=%v): def=%q err=%v", legacy, idxDef, err)
+	}
+
 	firstBatch := []MediaServerItemRow{
 		{
 			Server:        "EmbyMain",

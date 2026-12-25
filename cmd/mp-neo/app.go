@@ -9,7 +9,9 @@ import (
 	"io/fs"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -288,11 +290,19 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			"username": msg.Username,
 		})
 	})
+	notifier.SetAdminRecipientsResolver(func(rctx context.Context) notify.AdminRecipients {
+		return loadActiveAdminRecipientsFromDB(rctx, database)
+	})
 	var notifReloadMu sync.Mutex
 	reloadNotifiersLocked := func(c context.Context) *notify.TelegramClient {
 		notifReloadMu.Lock()
 		defer notifReloadMu.Unlock()
 		return loadNotifiersFromDB(c, database, notifier, sysLog, notifLog)
+	}
+	reloadNotificationScopesLocked := func(c context.Context) {
+		notifReloadMu.Lock()
+		defer notifReloadMu.Unlock()
+		notifier.SetGlobalScopes(loadGlobalNotificationScopes(c, database))
 	}
 	tgClient := reloadNotifiersLocked(ctx)
 	notifier.Start(context.Background())
@@ -312,7 +322,11 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	if tvdbKey == "" {
 		tvdbKey = defaultTVDBV4APIKey
 	}
-	tmdbCli := metadata.NewTMDBClient(metadata.TMDBConfig{APIKeyOrToken: tmdbKey})
+	tmdbLocale := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_LOCALE", "zh-CN"))
+	if tmdbLocale == "" {
+		tmdbLocale = "zh-CN"
+	}
+	tmdbCli := metadata.NewTMDBClient(metadata.TMDBConfig{APIKeyOrToken: tmdbKey, Language: tmdbLocale})
 	tvdbCli := metadata.NewTVDBClient(metadata.TVDBConfig{APIKey: tvdbKey})
 	doubanCli := metadata.NewDoubanClient(metadata.DoubanConfig{})
 	bangumiCli := metadata.NewBangumiClient(metadata.BangumiConfig{})
@@ -324,7 +338,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		defer metaReloadMu.Unlock()
 		applyMetadataHTTPAndDomainConfig(c, cfgMgr, database, tmdbCli, tvdbCli, doubanCli, bangumiCli, anilistCli)
 		if metaAgg != nil {
-			metaAgg.ClearDiscoverCache()
+			metaAgg.ClearRecognizeCache()
 		}
 	}
 	reloadMetadataLocked(ctx)
@@ -338,7 +352,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	})
 	unregMetaCaches := metaAgg.RegisterCaches(cacheReg)
 
-	msMgr := mediaserver.NewManager(mediaserver.DefaultRefreshDebounce, bus)
+	msMgr := mediaserver.NewManager(resolveMediaServerRefreshDebounce(ctx, cfgMgr, database), bus)
 	msMgr.SetLogger(logMgr.Logger(domain.ScopeMediaServer))
 	loadMediaServersFromDB(ctx, database, msMgr, sysLog)
 	authSvc.SetMediaServerAuth(msMgr)
@@ -564,6 +578,11 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 					}
 				}
 			}
+			if cat == "" {
+				if meta := chain.SubscribeDispatchMetaFromContext(rctx); meta != nil {
+					cat = strings.TrimSpace(meta.MediaCategory)
+				}
+			}
 			return resolveDownloadDirForMedia(rctx, database, sub.Type, cat)
 		})
 	searchChain := chain.NewSearchChain(siteChain, searchEng, recognizer, torrentFilter)
@@ -607,7 +626,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		SourceDirGuard: func(gCtx context.Context) func(string) bool {
 			return chain.NewActiveTorrentDirGuard(gCtx, dlMgr)
 		},
-		Prober:             &localProberAdapter{prober: localProber},
+		Prober: &localProberAdapter{prober: localProber},
+		ShouldProbeLocal: func(pCtx context.Context) bool {
+			return resolveTransferMediaInfoProbeEnabled(pCtx, database)
+		},
 		StrmStore:          database,
 		HistoryStore:       transferStore,
 		Refresher:          msMgr,
@@ -971,9 +993,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		MediaServer:       msMgr,
 		WebhookProc:       webhookProc,
 		PluginManager:     pluginMgr,
-		PluginHost:        pluginMgr,
-		SiteAuth:          siteAuthMgr,
-		DashboardProvider: api.NewDashboardProvider(dlMgr, sched),
+		PluginHost:            pluginMgr,
+		SiteAuth:              siteAuthMgr,
+		DashboardProvider:     api.NewDashboardProvider(dlMgr, sched),
+		DirectoryMonitorState: newDirectoryMonitorStateForgetter(database),
 	}
 
 	mcpAuth := mcp.NewAuthenticator(mcp.AuthConfig{
@@ -1001,9 +1024,11 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	// 通知渠道与代理/元数据配置保存后同步原子刷新驱动，彻底消除刚点保存立刻推消息或点自检命中旧客户端的竞态
 	apiServer.SetOnConfigSaved(func(c context.Context, key string) {
 		switch key {
-		case "Notifications", "NotificationSwitchs":
+		case "Notifications":
 			tgCli := reloadNotifiersLocked(c)
 			syncTelegramClient(tgCli)
+		case "NotificationSwitchs":
+			reloadNotificationScopesLocked(c)
 		case "PROXY_HOST", "Env:PROXY_HOST":
 			tgCli := reloadNotifiersLocked(c)
 			syncTelegramClient(tgCli)
@@ -1012,18 +1037,23 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				pluginMgr.RefreshProxyConfig()
 			}
 		case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN",
-			"TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
+			"TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TMDB_LOCALE", "Env:TMDB_LOCALE",
+			"TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
 			reloadMetadataLocked(c)
+		case "EMBY_REFRESH_DEBOUNCE_SEC", "Env:EMBY_REFRESH_DEBOUNCE_SEC":
+			if msMgr != nil {
+				msMgr.SetDebounce(resolveMediaServerRefreshDebounce(c, cfgMgr, database))
+			}
 		case "LOG_MAX_FILE_SIZE", "Env:LOG_MAX_FILE_SIZE":
 			applyLogRotateSizeFromConfig(c, cfgMgr, logMgr)
 		case "COOKIECLOUD_INTERVAL", "Env:COOKIECLOUD_INTERVAL":
 			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobCookieCloud, "COOKIECLOUD_INTERVAL", "", "", time.Minute)
 		case "SUBSCRIBE_RSS_INTERVAL", "Env:SUBSCRIBE_RSS_INTERVAL":
-			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval", time.Minute)
+			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "", "subscribe_rss_interval", time.Minute)
 		case "SUBSCRIBE_SEARCH_INTERVAL", "Env:SUBSCRIBE_SEARCH_INTERVAL", "SUBSCRIBE_SEARCH", "Env:SUBSCRIBE_SEARCH":
 			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeSearch, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval", time.Hour)
 		case "FilterSubscribeStrategy":
-			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval", time.Minute)
+			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "", "subscribe_rss_interval", time.Minute)
 			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeSearch, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval", time.Hour)
 		case "NeoWarpConfig":
 			syncNeoWarpFromConfig(c, database, neoWarpCtrl, sysLog)
@@ -1100,6 +1130,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		defaultRedirectBaseURL,
 		sysLog,
 		reloadNotifiersLocked,
+		reloadNotificationScopesLocked,
 		reloadMetadataLocked,
 		msSnapshotSyncer,
 		tgPollCtrl,
@@ -2161,7 +2192,7 @@ func registerBuiltinSchedulerJobs(
 		},
 	}
 	overrides := make(map[string]scheduler.BuiltinOverride)
-	if cfg, disabled, mins := resolveBuiltinIntervalSetting(context.Background(), cfgMgr, database, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval"); cfg {
+	if cfg, disabled, mins := resolveBuiltinIntervalSetting(context.Background(), cfgMgr, database, "SUBSCRIBE_RSS_INTERVAL", "", "subscribe_rss_interval"); cfg {
 		if disabled {
 			overrides[scheduler.JobSubscribeRefresh] = scheduler.BuiltinOverride{Disabled: true}
 		} else if mins > 0 {
@@ -3063,16 +3094,23 @@ func loadMediaServersFromDB(ctx context.Context, database *db.DB, mgr *mediaserv
 	if database == nil || mgr == nil {
 		return
 	}
-	// 读取 SyncDeleteConfig + StrmPolicyConfig 构造默认 STRM 本地 -> 媒体服路径映射兜底
+	// 读取 SyncDeleteConfig + U115StrmConfig（兼容回退 StrmPolicyConfig）构造默认 STRM 本地 -> 媒体服路径映射兜底
 	var fallbackMappings []mediaserver.PathMapping
 	if rawSD, ok, _ := database.GetConfig(ctx, api.SyncDeleteConfigKey); ok {
 		if sdMap, isMap := rawSD.(map[string]any); isMap {
 			embyPrefix := strings.TrimRight(strings.TrimSpace(firstMapString(sdMap, "emby_path_prefix")), "/")
 			if embyPrefix != "" {
 				localStrm := ""
-				if rawSP, spOK, _ := database.GetConfig(ctx, "StrmPolicyConfig"); spOK {
-					if spMap, isSP := rawSP.(map[string]any); isSP {
-						localStrm = strings.TrimRight(strings.TrimSpace(firstMapString(spMap, "strm_output_dir", "local_strm_root")), "/")
+				if rawU115, uOK, _ := database.GetConfig(ctx, api.U115StrmConfigKey); uOK {
+					if uMap, isU := rawU115.(map[string]any); isU {
+						localStrm = strings.TrimRight(strings.TrimSpace(firstMapString(uMap, "strm_output_dir", "dir_strm_output")), "/")
+					}
+				}
+				if localStrm == "" {
+					if rawSP, spOK, _ := database.GetConfig(ctx, "StrmPolicyConfig"); spOK {
+						if spMap, isSP := rawSP.(map[string]any); isSP {
+							localStrm = strings.TrimRight(strings.TrimSpace(firstMapString(spMap, "strm_output_dir", "local_strm_root")), "/")
+						}
 					}
 				}
 				if localStrm != "" && localStrm != embyPrefix {
@@ -3429,6 +3467,7 @@ func applyMetadataHTTPAndDomainConfig(
 		tmdbCli.SetHTTPClient(cli20)
 		apiDomain := "api.themoviedb.org"
 		imgDomain := "image.tmdb.org"
+		locale := "zh-CN"
 		if cfgMgr != nil {
 			if k := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_API_KEY", "")); k != "" {
 				tmdbCli.SetAPIKey(k)
@@ -3441,7 +3480,11 @@ func applyMetadataHTTPAndDomainConfig(
 			if d := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_IMAGE_DOMAIN", "")); d != "" {
 				imgDomain = d
 			}
+			if loc := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_LOCALE", "zh-CN")); loc != "" {
+				locale = loc
+			}
 		}
+		tmdbCli.SetLanguage(locale)
 		tmdbCli.SetDomains(
 			normalizeTMDBDomainBaseURL(apiDomain, "/3"),
 			normalizeTMDBDomainBaseURL(imgDomain, "/t/p/w500"),
@@ -3509,43 +3552,91 @@ func buildTelegramHTTPClient(ctx context.Context, database *db.DB, apiURL string
 	}
 }
 
-// loadGlobalDisabledSwitches 读取 NotificationSwitchs 中显式关闭的通知分类（缺省全部开启）。
-func loadGlobalDisabledSwitches(ctx context.Context, database *db.DB) map[string]bool {
-	disabled := make(map[string]bool)
+// loadActiveAdminRecipientsFromDB 从进程内原子用户快照缓存读取当前全部活跃超管
+// （is_superuser=true && is_active=true）个人资料中的渠道定向 ID，写后即刻生效无需重启。
+func loadActiveAdminRecipientsFromDB(ctx context.Context, database *db.DB) notify.AdminRecipients {
 	if database == nil {
-		return disabled
+		return notify.AdminRecipients{}
+	}
+	users, err := database.ListActiveSuperusers(ctx)
+	if err != nil || len(users) == 0 {
+		return notify.AdminRecipients{}
+	}
+	var out notify.AdminRecipients
+	for _, u := range users {
+		if len(u.Settings) == 0 {
+			continue
+		}
+		out.TelegramUserIDs = append(out.TelegramUserIDs, parseStringListAny(u.Settings["telegram_userid"])...)
+		out.WeComUserIDs = append(out.WeComUserIDs, parseStringListAny(u.Settings["wechat_userid"])...)
+	}
+	return out
+}
+
+// loadGlobalNotificationScopes 读取 NotificationSwitchs 中的全局场景通知范围（all / admin / off）。
+// 以 notify.DefaultGlobalNotificationScopes() 作为与前端面板一致的默认基线（站点/115风控/媒体服务器/系统默认 admin），
+// 再叠加数据库中的用户显式配置，兼容新面板字段 { mtype, action }、旧格式 { type, action / enabled } 与 JSON 字符串存储。
+func loadGlobalNotificationScopes(ctx context.Context, database *db.DB) map[string]notify.NotificationScope {
+	scopes := notify.DefaultGlobalNotificationScopes()
+	if database == nil {
+		return scopes
 	}
 	raw, ok, err := database.GetConfig(ctx, "NotificationSwitchs")
 	if err != nil || !ok || raw == nil {
-		return disabled
+		return scopes
 	}
-	arr, ok := raw.([]any)
-	if !ok {
-		return disabled
+	var items []map[string]any
+	switch arr := raw.(type) {
+	case []any:
+		for _, it := range arr {
+			if m, ok := it.(map[string]any); ok {
+				items = append(items, m)
+			}
+		}
+	case []map[string]any:
+		items = arr
+	case string:
+		trimmed := strings.TrimSpace(arr)
+		if strings.HasPrefix(trimmed, "[") {
+			var parsed []map[string]any
+			if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+				items = parsed
+			}
+		}
+	default:
+		return scopes
 	}
-	for _, it := range arr {
-		m, ok := it.(map[string]any)
-		if !ok {
+	for _, m := range items {
+		rawCat := strings.TrimSpace(firstMapString(m, "mtype", "type"))
+		if rawCat == "" {
 			continue
 		}
-		tp := strings.TrimSpace(firstMapString(m, "type"))
-		if tp == "" {
+		normCat := notify.NormalizeNotificationCategory(rawCat)
+		if normCat == "" {
 			continue
 		}
 		if enRaw, exists := m["enabled"]; exists {
 			if b, ok := parseFlexBool(enRaw); ok && !b {
-				disabled[tp] = true
+				scopes[normCat] = notify.NotificationScopeOff
 				continue
 			}
 		}
 		if actRaw, exists := m["action"]; exists {
-			act := strings.ToLower(strings.TrimSpace(fmt.Sprint(actRaw)))
-			if act == "" || act == "none" || act == "off" || act == "false" || act == "disabled" {
-				disabled[tp] = true
+			act := ""
+			if actRaw != nil {
+				act = strings.ToLower(strings.TrimSpace(fmt.Sprint(actRaw)))
+			}
+			switch act {
+			case "", "none", "off", "false", "disabled", "0":
+				scopes[normCat] = notify.NotificationScopeOff
+			case "admin", "admin_only", "admins":
+				scopes[normCat] = notify.NotificationScopeAdmin
+			case "all", "true", "enabled", "1":
+				scopes[normCat] = notify.NotificationScopeAll
 			}
 		}
 	}
-	return disabled
+	return scopes
 }
 
 // loadNotifiersFromDB 从 systemconfig("Notifications") 加载全部已启用通知渠道并原子替换至 Dispatcher，
@@ -3651,6 +3742,8 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 					agentID := parseFlexInt(cfgMap["WECHAT_APP_ID"], cfgMap["agent_id"], cfgMap["agentid"])
 					proxyURL := firstMapString(cfgMap, "WECHAT_PROXY", "proxy_url", "proxy")
 					toUser := firstMapString(cfgMap, "WECHAT_ADMINS", "default_to_user", "to_user")
+					wechatAdmins := append([]string{}, parseStringListAny(cfgMap["WECHAT_ADMINS"])...)
+					wechatAdmins = append(wechatAdmins, parseStringListAny(cfgMap["admin_user_ids"])...)
 					msgType := firstMapString(cfgMap, "WECHAT_MSG_TYPE", "msg_type")
 					if corpID == "" || appSecret == "" {
 						continue
@@ -3667,6 +3760,7 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 							AgentID:       agentID,
 							ProxyURL:      proxyURL,
 							DefaultToUser: toUser,
+							AdminUserIDs:  wechatAdmins,
 							MsgType:       msgType,
 						}),
 						Type:     "wechat",
@@ -3734,7 +3828,7 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 			}
 		}
 	}
-	dispatcher.ReplaceAllWithMeta(regs, loadGlobalDisabledSwitches(ctx, database))
+	dispatcher.ReplaceAllWithScopes(regs, loadGlobalNotificationScopes(ctx, database))
 	return firstTG
 }
 
@@ -4483,6 +4577,7 @@ func bindConfigHotReload(
 		WarnContext(context.Context, string, ...any)
 	},
 	reloadNotifiersFn func(context.Context) *notify.TelegramClient,
+	reloadNotificationScopesFn func(context.Context),
 	reloadMetadataFn func(context.Context),
 	msSnapshotSyncer *mediaServerSnapshotSyncer,
 	tgPollCtrl *telegramPollingController,
@@ -4498,6 +4593,7 @@ func bindConfigHotReload(
 		}
 		reloadLex := false
 		reloadNotifiers := false
+		reloadNotifScopes := false
 		reloadMetadata := false
 		reloadPluginProxy := false
 		for _, key := range keys {
@@ -4519,8 +4615,10 @@ func bindConfigHotReload(
 				if apiServer != nil {
 					apiServer.InvalidateDashboardStatCache()
 				}
-			case "Notifications", "NotificationSwitchs":
+			case "Notifications":
 				reloadNotifiers = true
+			case "NotificationSwitchs":
+				reloadNotifScopes = true
 			case "PROXY_HOST", "Env:PROXY_HOST":
 				reloadNotifiers = true
 				reloadMetadata = true
@@ -4539,8 +4637,12 @@ func bindConfigHotReload(
 				if extClient != nil && database != nil {
 					extClient.UpdateConfig(api.LoadExtModelConfig(ctx, database))
 				}
-			case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN", "TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
+			case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN", "TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TMDB_LOCALE", "Env:TMDB_LOCALE", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
 				reloadMetadata = true
+			case "EMBY_REFRESH_DEBOUNCE_SEC", "Env:EMBY_REFRESH_DEBOUNCE_SEC":
+				if msMgr != nil {
+					msMgr.SetDebounce(resolveMediaServerRefreshDebounce(ctx, cfgMgr, database))
+				}
 			case "Directories", "U115StrmConfig", "MP_PUBLIC_URL", "Env:MP_PUBLIC_URL", "PUBLIC_URL", "Env:PUBLIC_URL", "APP_DOMAIN", "Env:APP_DOMAIN", "CategoryYAML", api.CategoryConfigKey:
 				if database != nil {
 					var activeCatMatcher *metainfo.CategoryMatcher
@@ -4579,6 +4681,12 @@ func bindConfigHotReload(
 			}
 			if tgPollCtrl != nil {
 				tgPollCtrl.Sync(tgCli)
+			}
+		} else if reloadNotifScopes {
+			if reloadNotificationScopesFn != nil {
+				reloadNotificationScopesFn(ctx)
+			} else if notifier != nil {
+				notifier.SetGlobalScopes(loadGlobalNotificationScopes(ctx, database))
 			}
 		}
 		if reloadMetadata && reloadMetadataFn != nil {
@@ -4811,9 +4919,7 @@ func parseStringListAny(raw any) []string {
 	case []any:
 		var out []string
 		for _, item := range v {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, strings.TrimSpace(s))
-			}
+			out = append(out, parseStringListAny(item)...)
 		}
 		return out
 	case string:
@@ -4824,6 +4930,23 @@ func parseStringListAny(raw any) []string {
 			}
 		}
 		return out
+	case json.Number:
+		if s := strings.TrimSpace(v.String()); s != "" {
+			return []string{s}
+		}
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			if math.Trunc(v) == v {
+				return []string{strconv.FormatInt(int64(v), 10)}
+			}
+			return []string{strconv.FormatFloat(v, 'f', -1, 64)}
+		}
+	case int:
+		return []string{strconv.Itoa(v)}
+	case int64:
+		return []string{strconv.FormatInt(v, 10)}
+	case uint64:
+		return []string{strconv.FormatUint(v, 10)}
 	}
 	return nil
 }
@@ -4876,8 +4999,177 @@ func syncNeoWarpFromConfig(ctx context.Context, database *db.DB, ctrl *neoWarpCo
 	}
 }
 
+var (
+	wordsSyncLookupMu     sync.RWMutex
+	wordsSyncLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return net.DefaultResolver.LookupIPAddr(ctx, host)
+	}
+)
+
+func lookupWordsSyncIPAddrs(ctx context.Context, host string) ([]net.IPAddr, error) {
+	wordsSyncLookupMu.RLock()
+	fn := wordsSyncLookupIPAddr
+	wordsSyncLookupMu.RUnlock()
+	return fn(ctx, host)
+}
+
+func validateWordsSyncFetchURL(ctx context.Context, rawURL string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, errors.New("远程词表地址不能为空")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return nil, fmt.Errorf("无效 URL: %w", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("%w: 仅允许 http/https 协议", notify.ErrSSRFBlocked)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("%w: 禁止 URL 内嵌用户名或密码凭据", notify.ErrSSRFBlocked)
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return nil, fmt.Errorf("%w: 缺少主机名", notify.ErrSSRFBlocked)
+	}
+	switch host {
+	case "localhost", "metadata.google.internal", "metadata.goog", "metadata", "instance-data":
+		return nil, fmt.Errorf("%w: 禁止访问本机或云元数据主机名 %q", notify.ErrSSRFBlocked, host)
+	}
+	if strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return nil, fmt.Errorf("%w: 禁止访问本机或内网保留域名 %q", notify.ErrSSRFBlocked, host)
+	}
+	if addr, perr := netip.ParseAddr(host); perr == nil {
+		unmapped := addr.Unmap()
+		if domain.IsRestrictedIP(net.IP(unmapped.AsSlice())) {
+			return nil, fmt.Errorf("%w: 禁止访问受限 IP %s", notify.ErrSSRFBlocked, unmapped.String())
+		}
+		return u, nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if domain.IsRestrictedIP(ip) {
+			return nil, fmt.Errorf("%w: 禁止访问受限 IP %s", notify.ErrSSRFBlocked, ip.String())
+		}
+		return u, nil
+	}
+	if domain.IsNonCanonicalNumericIPv4Host(host) {
+		return nil, fmt.Errorf("%w: 禁止非规范数字 IPv4 主机名 %q", notify.ErrSSRFBlocked, u.Hostname())
+	}
+	addrs, rerr := lookupWordsSyncIPAddrs(ctx, host)
+	if rerr != nil || len(addrs) == 0 {
+		return nil, fmt.Errorf("%w: 域名 %q 解析失败", notify.ErrSSRFBlocked, host)
+	}
+	for _, a := range addrs {
+		if domain.IsRestrictedIP(a.IP) {
+			return nil, fmt.Errorf("%w: 域名 %q 解析包含受限地址", notify.ErrSSRFBlocked, host)
+		}
+	}
+	return u, nil
+}
+
+// newWordsSyncSafeHTTPClient 构造带拨号层 IP 固定与每跳重定向 SSRF 校验的远程词表拉取客户端。
+func newWordsSyncSafeHTTPClient(timeout time.Duration, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) (*http.Client, func()) {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	if baseDial == nil {
+		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		baseDial = d.DialContext
+	}
+	tr := &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			lowHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+			if lowHost == "" || lowHost == "localhost" ||
+				strings.HasSuffix(lowHost, ".localhost") ||
+				strings.HasSuffix(lowHost, ".local") ||
+				strings.HasSuffix(lowHost, ".internal") ||
+				lowHost == "metadata.google.internal" ||
+				lowHost == "metadata.goog" ||
+				lowHost == "metadata" ||
+				lowHost == "instance-data" {
+				return nil, fmt.Errorf("%w: 拨号层拒绝访问保留主机名 %q", notify.ErrSSRFBlocked, lowHost)
+			}
+			if parsedAddr, perr := netip.ParseAddr(lowHost); perr == nil {
+				ip := net.IP(parsedAddr.Unmap().AsSlice())
+				if domain.IsRestrictedIP(ip) {
+					return nil, fmt.Errorf("%w: 拨号层拒绝连接受限 IP %s", notify.ErrSSRFBlocked, ip.String())
+				}
+				return baseDial(dctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			if ip := net.ParseIP(lowHost); ip != nil {
+				if domain.IsRestrictedIP(ip) {
+					return nil, fmt.Errorf("%w: 拨号层拒绝连接受限 IP %s", notify.ErrSSRFBlocked, ip.String())
+				}
+				return baseDial(dctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			if domain.IsNonCanonicalNumericIPv4Host(lowHost) {
+				return nil, fmt.Errorf("%w: 拨号层拒绝非规范数字 IPv4 主机名 %q", notify.ErrSSRFBlocked, host)
+			}
+			ips, lerr := lookupWordsSyncIPAddrs(dctx, lowHost)
+			if lerr != nil {
+				return nil, lerr
+			}
+			var safeIP net.IP
+			for _, item := range ips {
+				if domain.IsRestrictedIP(item.IP) {
+					return nil, fmt.Errorf("%w: 拨号层检测到域名解析包含受限地址", notify.ErrSSRFBlocked)
+				}
+				if safeIP == nil {
+					safeIP = item.IP
+				}
+			}
+			if safeIP == nil {
+				return nil, fmt.Errorf("%w: 无可用安全公网 IP", notify.ErrSSRFBlocked)
+			}
+			return baseDial(dctx, network, net.JoinHostPort(safeIP.String(), port))
+		},
+	}
+	cli := &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("远程词表重定向次数过多")
+			}
+			for _, prev := range via {
+				if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return fmt.Errorf("%w: 禁止从 HTTPS 降级重定向至 HTTP", notify.ErrSSRFBlocked)
+				}
+			}
+			if _, err := validateWordsSyncFetchURL(req.Context(), req.URL.String()); err != nil {
+				return err
+			}
+			if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme)) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+				req.Header.Del("X-API-Key")
+			}
+			return nil
+		},
+	}
+	return cli, tr.CloseIdleConnections
+}
+
 // syncRemoteWordsSources 从 WordsSyncSources 中启用的远程 HTTP 词表拉取词条并持久化回 systemconfig，返回更新源数与词条总数。
 func syncRemoteWordsSources(ctx context.Context, database *db.DB, report scheduler.ProgressReporter) (int, int) {
+	cli, closeIdle := newWordsSyncSafeHTTPClient(15*time.Second, nil)
+	defer closeIdle()
+	return syncRemoteWordsSourcesWithClient(ctx, database, report, cli)
+}
+
+func syncRemoteWordsSourcesWithClient(ctx context.Context, database *db.DB, report scheduler.ProgressReporter, cli *http.Client) (int, int) {
 	if database == nil {
 		return 0, 0
 	}
@@ -4893,13 +5185,30 @@ func syncRemoteWordsSources(ctx context.Context, database *db.DB, report schedul
 	if err := json.Unmarshal(b, &sources); err != nil || len(sources) == 0 {
 		return 0, 0
 	}
-	cli := &http.Client{Timeout: 15 * time.Second}
+	if cli == nil {
+		var closeIdle func()
+		cli, closeIdle = newWordsSyncSafeHTTPClient(15*time.Second, nil)
+		defer closeIdle()
+	}
+	now := time.Now().UTC()
 	updatedSources := 0
 	totalWords := 0
 	for i := range sources {
 		src := &sources[i]
 		u := strings.TrimSpace(src.URL)
 		if !src.Enabled || u == "" {
+			continue
+		}
+		// 遵守各同步源配置的 interval_days（已有缓存词且未到期时跳过重复远程拉取）
+		if src.IntervalDays > 0 && len(src.Words) > 0 && strings.TrimSpace(src.LastSyncAt) != "" {
+			if lastSync, perr := time.Parse(time.RFC3339, strings.TrimSpace(src.LastSyncAt)); perr == nil {
+				if now.Sub(lastSync) < time.Duration(src.IntervalDays)*24*time.Hour {
+					totalWords += len(src.Words)
+					continue
+				}
+			}
+		}
+		if _, verr := validateWordsSyncFetchURL(ctx, u); verr != nil {
 			continue
 		}
 		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -4924,6 +5233,7 @@ func syncRemoteWordsSources(ctx context.Context, database *db.DB, report schedul
 			words = append(words, ln)
 		}
 		src.Words = words
+		src.LastSyncAt = now.Format(time.RFC3339)
 		updatedSources++
 		totalWords += len(words)
 		if report != nil {
@@ -5080,9 +5390,83 @@ func resolveBuiltinIntervalSetting(
 	return configured, false, interval
 }
 
+// resolveMediaServerRefreshDebounce 解析并限幅 EMBY_REFRESH_DEBOUNCE_SEC（合法范围 [1, 300] 秒，默认 3 秒）。
+func resolveMediaServerRefreshDebounce(ctx context.Context, cfgMgr *config.Manager, database *db.DB) time.Duration {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	parseSec := func(raw any) (int, bool) {
+		switch v := raw.(type) {
+		case int:
+			return v, true
+		case int64:
+			return int(v), true
+		case float64:
+			return int(v), true
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				return int(n), true
+			}
+		case string:
+			s := strings.TrimSpace(v)
+			if s == "" {
+				return 0, false
+			}
+			if f, err := strconv.ParseFloat(s, 64); err == nil {
+				return int(f), true
+			}
+		}
+		return 0, false
+	}
+	clamp := func(sec int) time.Duration {
+		if sec < mediaserver.MinRefreshDebounceSec {
+			sec = mediaserver.MinRefreshDebounceSec
+		}
+		if sec > mediaserver.MaxRefreshDebounceSec {
+			sec = mediaserver.MaxRefreshDebounceSec
+		}
+		return time.Duration(sec) * time.Second
+	}
+	if database != nil {
+		for _, k := range []string{config.EnvConfigKeyPrefix + "EMBY_REFRESH_DEBOUNCE_SEC", "EMBY_REFRESH_DEBOUNCE_SEC"} {
+			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+				if sec, valid := parseSec(raw); valid && sec > 0 {
+					return clamp(sec)
+				}
+			}
+		}
+	}
+	if cfgMgr != nil {
+		if raw, ok := cfgMgr.GetRuntimeEnv(ctx, "EMBY_REFRESH_DEBOUNCE_SEC"); ok && raw != nil {
+			if sec, valid := parseSec(raw); valid && sec > 0 {
+				return clamp(sec)
+			}
+		}
+	}
+	return mediaserver.DefaultRefreshDebounce
+}
+
+// resolveTransferMediaInfoProbeEnabled 读取 TransferMediaInfoProbe 开关（默认 true 保持本地探测兼容，显式 false 时跳过 ProbeLocal）。
+func resolveTransferMediaInfoProbeEnabled(ctx context.Context, database *db.DB) bool {
+	if database == nil {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	raw, ok, err := database.GetConfig(ctx, "TransferMediaInfoProbe")
+	if err != nil || !ok || raw == nil {
+		return true
+	}
+	if b, valid := parseFlexBool(raw); valid {
+		return b
+	}
+	return true
+}
+
 // isSubscribeRSSDisabled 判断定时 RSS 巡检是否已被用户显式关闭。
 func isSubscribeRSSDisabled(ctx context.Context, cfgMgr *config.Manager, database *db.DB) bool {
-	_, disabled, _ := resolveBuiltinIntervalSetting(ctx, cfgMgr, database, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval")
+	_, disabled, _ := resolveBuiltinIntervalSetting(ctx, cfgMgr, database, "SUBSCRIBE_RSS_INTERVAL", "", "subscribe_rss_interval")
 	return disabled
 }
 
@@ -5331,6 +5715,12 @@ func (g *workflowDownloadGateway) DownloadSingle(ctx context.Context, req workfl
 		sub.Season = 1
 	}
 	dispatchCtx := ctx
+	var dispatchMeta chain.SubscribeDispatchMeta
+	hasDispatchMeta := false
+	if req.Torrent.MediaInfo != nil && strings.TrimSpace(req.Torrent.MediaInfo.Category) != "" {
+		dispatchMeta.MediaCategory = strings.TrimSpace(req.Torrent.MediaInfo.Category)
+		hasDispatchMeta = true
+	}
 	if req.OnlyLack && len(req.ExistingEpisodes) > 0 {
 		completedSet := make(map[int]bool, len(req.ExistingEpisodes))
 		for _, ep := range req.ExistingEpisodes {
@@ -5339,10 +5729,12 @@ func (g *workflowDownloadGateway) DownloadSingle(ctx context.Context, req workfl
 			}
 		}
 		if len(completedSet) > 0 {
-			dispatchCtx = chain.WithSubscribeDispatchMeta(ctx, chain.SubscribeDispatchMeta{
-				CompletedSet: completedSet,
-			})
+			dispatchMeta.CompletedSet = completedSet
+			hasDispatchMeta = true
 		}
+	}
+	if hasDispatchMeta {
+		dispatchCtx = chain.WithSubscribeDispatchMeta(ctx, dispatchMeta)
 	}
 	hash, err := g.dlAdapter.DispatchDownload(dispatchCtx, sub, *req.Torrent.TorrentInfo, "")
 	if hash != "" && strings.TrimSpace(req.Labels) != "" && g.dlMgr != nil && (err == nil || errors.Is(err, chain.ErrTorrentAlreadyInDownloader)) {

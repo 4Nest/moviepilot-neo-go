@@ -816,6 +816,20 @@ type pluginDownloaderAdapter struct {
 	mu       sync.RWMutex
 	dl       *downloader.MultiManager
 	subChain *chain.SubscribeChain
+	cfg      *config.Manager
+}
+
+func (a *pluginDownloaderAdapter) setConfig(cfg *config.Manager) {
+	a.mu.Lock()
+	a.cfg = cfg
+	a.mu.Unlock()
+}
+
+func (a *pluginDownloaderAdapter) getConfig() *config.Manager {
+	a.mu.RLock()
+	cfg := a.cfg
+	a.mu.RUnlock()
+	return cfg
 }
 
 func (a *pluginDownloaderAdapter) setSubChain(subChain *chain.SubscribeChain) {
@@ -936,6 +950,328 @@ func (a *pluginDownloaderAdapter) DeleteTorrent(ctx context.Context, req plugins
 		releaseSubscribeLeasesForTorrent(a.getSubChain(), normHash, targetHash, matchedItem)
 	}
 	return deleted, "ok", nil
+}
+
+func (a *pluginDownloaderAdapter) validateSavePath(raw string) (string, error) {
+	sp := strings.TrimSpace(raw)
+	if sp == "" {
+		return "", nil
+	}
+	var opts domain.PathGuardOptions
+	if cfg := a.getConfig(); cfg != nil && cfg.Bootstrap != nil {
+		if cd := strings.TrimSpace(cfg.Bootstrap.ConfigDir); cd != "" {
+			opts.ProtectedDirs = append(opts.ProtectedDirs, cd)
+		}
+		if dbp := strings.TrimSpace(cfg.Bootstrap.DBSQLitePath); dbp != "" {
+			opts.ProtectedFiles = append(opts.ProtectedFiles, dbp, dbp+"-wal", dbp+"-shm")
+		}
+	}
+	clean, status, msg := domain.ValidateSafeLocalPath(sp, opts)
+	if status != domain.PathStatusOK {
+		if status == domain.PathStatusForbidden {
+			return "", fmt.Errorf("%w: %s", pluginhost.ErrDownloaderPolicyDenied, msg)
+		}
+		return "", fmt.Errorf("%w: %s", pluginhost.ErrDownloaderBadRequest, msg)
+	}
+	if domain.IsProtectedOrAncestorPath(clean, opts) {
+		return "", fmt.Errorf("%w: 禁止将敏感系统或配置目录设为 save_path", pluginhost.ErrDownloaderPolicyDenied)
+	}
+	return clean, nil
+}
+
+func resolveTorrentHashesInDriver(ctx context.Context, drv downloader.Downloader, dlName string, hashes []string) ([]string, error) {
+	listed, err := drv.ListTorrents(ctx, downloader.ListFilter{Hashes: hashes})
+	if err != nil {
+		return nil, err
+	}
+	resolved := make([]string, 0, len(hashes))
+	seen := make(map[string]struct{}, len(hashes))
+	for _, rawHash := range hashes {
+		matchedHash := ""
+		for _, item := range listed {
+			if actual, ok := downloader.MatchTorrentByHash(item, rawHash); ok {
+				matchedHash = actual
+				break
+			}
+		}
+		if matchedHash == "" {
+			// 回退处理 BEP-52 Hybrid v1/v2 等索引 hash 差异场景
+			_, actual, found, ferr := findTorrentInDriver(ctx, drv, rawHash)
+			if ferr != nil {
+				return nil, ferr
+			}
+			if !found {
+				return nil, fmt.Errorf("%w: 下载器 %s 中未找到种子 %s", pluginhost.ErrDownloaderNotFound, dlName, rawHash)
+			}
+			matchedHash = actual
+		}
+		if _, dup := seen[matchedHash]; !dup {
+			seen[matchedHash] = struct{}{}
+			resolved = append(resolved, matchedHash)
+		}
+	}
+	return resolved, nil
+}
+
+func (a *pluginDownloaderAdapter) ControlTorrents(ctx context.Context, req pluginsdk.ControlTorrentsRequest) (*pluginsdk.ControlTorrentsResponse, error) {
+	if a.dl == nil {
+		return nil, pluginhost.ErrDownloaderUnavailable
+	}
+	dlName := strings.TrimSpace(req.Downloader)
+	drv, err := a.dl.Get(dlName)
+	if err != nil || drv == nil {
+		return nil, fmt.Errorf("%w: 下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dlName)
+	}
+	targetHashes, err := resolveTorrentHashesInDriver(ctx, drv, dlName, req.Hashes)
+	if err != nil {
+		return nil, err
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case pluginsdk.DownloaderActionStart:
+		if err := drv.StartTorrents(ctx, targetHashes); err != nil {
+			return nil, err
+		}
+	case pluginsdk.DownloaderActionStop:
+		if err := drv.StopTorrents(ctx, targetHashes); err != nil {
+			return nil, err
+		}
+	case pluginsdk.DownloaderActionRecheck:
+		if err := downloader.RecheckTorrents(ctx, drv, targetHashes); err != nil {
+			if errors.Is(err, downloader.ErrActionUnsupported) {
+				return nil, fmt.Errorf("%w: %s", pluginhost.ErrDownloaderUnsupported, err.Error())
+			}
+			return nil, err
+		}
+	case pluginsdk.DownloaderActionReannounce:
+		if err := drv.Reannounce(ctx, targetHashes); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("%w: 不支持的下载器控制动作 %q", pluginhost.ErrDownloaderBadRequest, req.Action)
+	}
+	return &pluginsdk.ControlTorrentsResponse{
+		Success:    true,
+		Downloader: dlName,
+		Action:     action,
+		Affected:   len(targetHashes),
+		Message:    "ok",
+	}, nil
+}
+
+func (a *pluginDownloaderAdapter) SetTorrentTags(ctx context.Context, req pluginsdk.SetTorrentTagsRequest) (*pluginsdk.SetTorrentTagsResponse, error) {
+	if a.dl == nil {
+		return nil, pluginhost.ErrDownloaderUnavailable
+	}
+	dlName := strings.TrimSpace(req.Downloader)
+	drv, err := a.dl.Get(dlName)
+	if err != nil || drv == nil {
+		return nil, fmt.Errorf("%w: 下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dlName)
+	}
+	targetHashes, err := resolveTorrentHashesInDriver(ctx, drv, dlName, req.Hashes)
+	if err != nil {
+		return nil, err
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if req.Category != nil {
+		cat := strings.TrimSpace(*req.Category)
+		if cat == "" && (drv.Type() == downloader.TypeTransmission || drv.Type() == downloader.TypeRTorrent) {
+			return nil, fmt.Errorf("%w: %s 无独立分类字段，不支持清空分类操作", pluginhost.ErrDownloaderUnsupported, drv.Type())
+		}
+	}
+
+	switch mode {
+	case "":
+		// 仅更新分类
+	case pluginsdk.TorrentTagModeSet:
+		if err := drv.SetTorrentTags(ctx, targetHashes, req.Tags, false); err != nil {
+			return nil, err
+		}
+	case pluginsdk.TorrentTagModeAppend:
+		if err := drv.SetTorrentTags(ctx, targetHashes, req.Tags, true); err != nil {
+			return nil, err
+		}
+	case pluginsdk.TorrentTagModeRemove:
+		if err := downloader.RemoveTorrentTags(ctx, drv, targetHashes, req.Tags); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("%w: 不支持的标签更新模式 %q", pluginhost.ErrDownloaderBadRequest, req.Mode)
+	}
+
+	if req.Category != nil {
+		if err := drv.SetTorrentCategory(ctx, targetHashes, strings.TrimSpace(*req.Category)); err != nil {
+			return nil, err
+		}
+	}
+	return &pluginsdk.SetTorrentTagsResponse{
+		Success:    true,
+		Downloader: dlName,
+		Affected:   len(targetHashes),
+		Message:    "ok",
+	}, nil
+}
+
+func (a *pluginDownloaderAdapter) AddTorrent(ctx context.Context, req pluginsdk.AddTorrentRequest, decodedTorrent []byte) (*pluginsdk.AddTorrentResponse, error) {
+	if a.dl == nil {
+		return nil, pluginhost.ErrDownloaderUnavailable
+	}
+	dlName := strings.TrimSpace(req.Downloader)
+	drv, err := a.dl.Get(dlName)
+	if err != nil || drv == nil {
+		return nil, fmt.Errorf("%w: 下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dlName)
+	}
+	cleanSavePath, err := a.validateSavePath(req.SavePath)
+	if err != nil {
+		return nil, err
+	}
+
+	opts := downloader.AddOptions{
+		FileName:     strings.TrimSpace(req.FileName),
+		SavePath:     cleanSavePath,
+		Category:     strings.TrimSpace(req.Category),
+		Tags:         downloader.NormalizeTags(req.Tags),
+		Paused:       req.Paused,
+		SkipChecking: req.SkipChecking,
+		AutoTMM:      req.AutoTMM,
+	}
+	switch {
+	case len(decodedTorrent) > 0:
+		if _, berr := downloader.ExtractRawInfoBytes(bytes.TrimSpace(decodedTorrent)); berr != nil {
+			return nil, fmt.Errorf("%w: 种子内容不是有效的 .torrent Bencode 文件", pluginhost.ErrDownloaderBadRequest)
+		}
+		opts.TorrentBytes = decodedTorrent
+	case strings.TrimSpace(req.Magnet) != "":
+		if _, merr := downloader.ExtractMagnetInfoHashes(req.Magnet); merr != nil {
+			return nil, fmt.Errorf("%w: 无效的磁力链接（缺少合法 btih/btmh 哈希）", pluginhost.ErrDownloaderBadRequest)
+		}
+		opts.Magnet = strings.TrimSpace(req.Magnet)
+	default:
+		return nil, fmt.Errorf("%w: 缺少有效的种子数据或磁力链接", pluginhost.ErrDownloaderBadRequest)
+	}
+
+	res, err := drv.AddTorrent(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	out := &pluginsdk.AddTorrentResponse{
+		Success:    true,
+		Downloader: dlName,
+		Message:    "ok",
+	}
+	if res != nil {
+		out.Hash = res.Hash
+		out.Name = res.Name
+		out.AlreadyExists = res.AlreadyExists
+		out.Unconfirmed = res.Unconfirmed
+		if strings.TrimSpace(res.Warning) != "" {
+			out.Message = res.Warning
+		}
+	}
+	return out, nil
+}
+
+func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req pluginsdk.TransferTorrentRequest) (*pluginsdk.TransferTorrentResponse, error) {
+	if a.dl == nil {
+		return nil, pluginhost.ErrDownloaderUnavailable
+	}
+	srcName := strings.TrimSpace(req.SourceDownloader)
+	dstName := strings.TrimSpace(req.TargetDownloader)
+	if srcName == "" || dstName == "" || strings.EqualFold(srcName, dstName) {
+		return nil, fmt.Errorf("%w: source_downloader 与 target_downloader 必须有效且互不相同", pluginhost.ErrDownloaderBadRequest)
+	}
+	srcDrv, err := a.dl.Get(srcName)
+	if err != nil || srcDrv == nil {
+		return nil, fmt.Errorf("%w: 源下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, srcName)
+	}
+	dstDrv, err := a.dl.Get(dstName)
+	if err != nil || dstDrv == nil {
+		return nil, fmt.Errorf("%w: 目标下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dstName)
+	}
+	cleanSavePath, err := a.validateSavePath(req.SavePath)
+	if err != nil {
+		return nil, err
+	}
+
+	srcItem, srcActualHash, found, err := findTorrentInDriver(ctx, srcDrv, req.Hash)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("%w: 源下载器 %s 中未找到种子 %s", pluginhost.ErrDownloaderNotFound, srcName, req.Hash)
+	}
+
+	// 先在宿主内存导出原始 .torrent 并校验有效，避免源驱动不支持导出时误暂停源种。
+	rawTorrent, err := downloader.ExportTorrent(ctx, srcDrv, srcActualHash)
+	if err != nil {
+		if errors.Is(err, downloader.ErrTorrentExportUnsupported) {
+			return nil, fmt.Errorf("%w: 源下载器 %s(%s) 不支持远端导出原始 .torrent 文件", pluginhost.ErrDownloaderUnsupported, srcName, srcDrv.Type())
+		}
+		return nil, fmt.Errorf("从源下载器 %s 导出种子失败: %w", srcName, err)
+	}
+	if _, berr := downloader.ExtractRawInfoBytes(rawTorrent); berr != nil {
+		return nil, errors.New("源下载器导出的种子数据格式无效")
+	}
+
+	sourceStopped := false
+	if req.StopSource {
+		if err := srcDrv.StopTorrents(ctx, []string{srcActualHash}); err != nil {
+			return nil, fmt.Errorf("转种前暂停源下载器 %s 种子失败: %w", srcName, err)
+		}
+		sourceStopped = true
+	}
+
+	addRes, err := dstDrv.AddTorrent(ctx, downloader.AddOptions{
+		TorrentBytes: rawTorrent,
+		FileName:     srcActualHash + ".torrent",
+		SavePath:     cleanSavePath,
+		Category:     strings.TrimSpace(req.Category),
+		Tags:         downloader.NormalizeTags(req.Tags),
+		Paused:       req.Paused,
+		SkipChecking: req.SkipChecking,
+		AutoTMM:      req.AutoTMM,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("写入目标下载器 %s 失败: %w", dstName, err)
+	}
+
+	targetHash := srcActualHash
+	targetName := srcItem.Name
+	alreadyExists := false
+	if addRes != nil {
+		if h := downloader.NormalizeHash(addRes.Hash); h != "" {
+			targetHash = h
+		}
+		if strings.TrimSpace(addRes.Name) != "" {
+			targetName = strings.TrimSpace(addRes.Name)
+		}
+		alreadyExists = addRes.AlreadyExists
+	}
+
+	rechecked := false
+	if req.Recheck && targetHash != "" {
+		if err := downloader.RecheckTorrents(ctx, dstDrv, []string{targetHash}); err != nil {
+			if errors.Is(err, downloader.ErrActionUnsupported) {
+				return nil, fmt.Errorf("%w: 种子已添加至目标下载器 %s，但目标驱动不支持 recheck", pluginhost.ErrDownloaderUnsupported, dstName)
+			}
+			return nil, fmt.Errorf("种子已添加至目标下载器 %s，但触发 recheck 失败: %w", dstName, err)
+		}
+		rechecked = true
+	}
+
+	return &pluginsdk.TransferTorrentResponse{
+		Success:          true,
+		SourceDownloader: srcName,
+		TargetDownloader: dstName,
+		SourceHash:       srcActualHash,
+		Hash:             targetHash,
+		Name:             targetName,
+		AlreadyExists:    alreadyExists,
+		SourceStopped:    sourceStopped,
+		Rechecked:        rechecked,
+		Message:          "ok",
+	}, nil
 }
 
 type pluginLocalUserAdapter struct{ db *db.DB }
@@ -3418,6 +3754,8 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			}
 			if strings.TrimSpace(med.Category) != "" {
 				mediaCat = strings.TrimSpace(med.Category)
+			} else if a.deps.CategoryMatcher != nil {
+				mediaCat = strings.TrimSpace(a.deps.CategoryMatcher.MatchMediaInfo(med))
 			}
 			if med.TMDBID > 0 {
 				tmdbID = med.TMDBID
@@ -3496,10 +3834,19 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			ua := ""
 			referer := strings.TrimSpace(pageURL)
 			siteName := strings.TrimSpace(siteNameHint)
+			allowedSiteDomain := ""
+			allowedSiteURL := ""
 			useProxy := false
 			hasSiteCtx := siteRow != nil || strings.TrimSpace(siteNameHint) != "" || siteIDRaw != nil
 			isPublicSite := false
 			if siteRow != nil {
+				if !indexer.TorrentURLMatchesSite(ctx, enclosure, siteRow.Domain, siteRow.URL) {
+					if a.deps.Logs != nil {
+						a.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "MCP 推送下载链接与指定站点域名不匹配，已拒绝发送站点凭据",
+							"channel", "MCP", "downloader", dlName, "site", siteRow.Name, "site_id", siteRow.ID, "reason", "site_domain_mismatch")
+					}
+					return false, indexer.ErrTorrentSiteMismatch.Error(), nil, indexer.ErrTorrentSiteMismatch
+				}
 				cookie = siteRow.Cookie
 				apiKey = strings.TrimSpace(siteRow.APIKey)
 				if apiKey == "" {
@@ -3514,6 +3861,8 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 					siteName = siteRow.Name
 				}
 				isPublicSite = siteRow.Public != 0
+				allowedSiteDomain = strings.TrimSpace(siteRow.Domain)
+				allowedSiteURL = strings.TrimSpace(siteRow.URL)
 			}
 			pool := a.httpPool
 			if pool == nil {
@@ -3521,12 +3870,14 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			}
 			httpCli := pool.newHTTPClient(ctx, a.deps, 25*time.Second, useProxy)
 			fetched, ferr := fetchTorrentWithSiteClient(ctx, httpCli, indexer.TorrentFetchOptions{
-				URL:      enclosure,
-				Cookie:   cookie,
-				APIKey:   apiKey,
-				UA:       ua,
-				Referer:  referer,
-				SiteName: siteName,
+				URL:               enclosure,
+				Cookie:            cookie,
+				APIKey:            apiKey,
+				UA:                ua,
+				Referer:           referer,
+				SiteName:          siteName,
+				AllowedSiteDomain: allowedSiteDomain,
+				AllowedSiteURL:    allowedSiteURL,
 			})
 			if ferr != nil {
 				if indexer.ShouldBlockDirectURLFallback(indexer.FallbackBlockCheck{
@@ -3881,14 +4232,20 @@ func (a *mcpTransferAdapter) Preview(ctx context.Context, args map[string]any) (
 	if parsed == nil || (media == nil && mediaID == "") {
 		if a.deps.MediaChain != nil {
 			qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			p, m, _ := a.deps.MediaChain.Recognize(qCtx, baseInput, subtitle, dirChain, isFile)
-			cancel()
-			if parsed == nil {
+			if parsed != nil {
+				// 已有临时词表解析结果时直接复用 RecognizeMedia 刮削，确保 custom_words 生效到元数据匹配与重命名路径
+				m, _ := a.deps.MediaChain.RecognizeMedia(qCtx, parsed)
+				if media == nil {
+					media = m
+				}
+			} else {
+				p, m, _ := a.deps.MediaChain.Recognize(qCtx, baseInput, subtitle, dirChain, isFile)
 				parsed = p
+				if media == nil {
+					media = m
+				}
 			}
-			if media == nil {
-				media = m
-			}
+			cancel()
 		} else if parsed == nil && a.deps.Recognizer != nil {
 			parsed, _ = a.deps.Recognizer.Parse(ctx, baseInput, subtitle, dirChain, isFile)
 		}
@@ -4362,6 +4719,34 @@ func LoadNeoLexOptions(ctx context.Context, database *db.DB) metainfo.ParseOptio
 			var srcs []metainfo.WordsSyncSource
 			if json.Unmarshal(b, &srcs) == nil {
 				opts.WordsSyncSources = srcs
+				appendUniqueStrings := func(dst *[]string, items []string) {
+					seen := make(map[string]struct{}, len(*dst)+len(items))
+					for _, s := range *dst {
+						seen[s] = struct{}{}
+					}
+					for _, rawLine := range items {
+						s := strings.TrimSpace(rawLine)
+						if s == "" || strings.HasPrefix(s, "#") {
+							continue
+						}
+						if _, exists := seen[s]; exists {
+							continue
+						}
+						seen[s] = struct{}{}
+						*dst = append(*dst, s)
+					}
+				}
+				for _, src := range srcs {
+					if !src.Enabled || len(src.Words) == 0 {
+						continue
+					}
+					if src.IncludesReleaseGroups() {
+						appendUniqueStrings(&opts.CustomReleaseGroups, src.Words)
+					}
+					if src.IncludesCustomization() {
+						appendUniqueStrings(&opts.CustomizationMarkers, src.Words)
+					}
+				}
 			}
 		}
 	}

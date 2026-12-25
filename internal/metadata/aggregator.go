@@ -48,10 +48,13 @@ type Aggregator struct {
 	priority      []string
 	recogCache         *recognizeCache
 	detailCache        *ttlLRUCache[*ScrapeResult]
-	discoverCache      *ttlLRUCache[[]DiscoverItem]
-	discoverStaleCache *ttlLRUCache[[]DiscoverItem]
-	backdropCache      *ttlLRUCache[heroBackdropCacheEntry]
+	discoverCache           *ttlLRUCache[[]DiscoverItem]
+	discoverStaleCache      *ttlLRUCache[[]DiscoverItem]
+	discoverTotalCache      *ttlLRUCache[int]
+	discoverStaleTotalCache *ttlLRUCache[int]
+	backdropCache           *ttlLRUCache[heroBackdropCacheEntry]
 	discoverGen        atomic.Uint64
+	cacheGen           atomic.Uint64
 	bangumiFreshTTL    time.Duration // 仅用于单测覆盖 Bangumi fresh TTL，零值走 discoverBangumiCacheTTL
 	bangumiStaleTTL    time.Duration // 仅用于单测覆盖 Bangumi stale TTL，零值走 discoverBangumiStaleTTL
 	scrapeSF           *singleflightGroup[*ScrapeResult]
@@ -79,9 +82,11 @@ func NewAggregator(cfg AggregatorConfig) *Aggregator {
 		priority:      prio,
 		recogCache:         newRecognizeCache(),
 		detailCache:        newTTLLRUCache[*ScrapeResult](tmdbDetailCacheMax),
-		discoverCache:      newTTLLRUCache[[]DiscoverItem](discoverCacheMax),
-		discoverStaleCache: newTTLLRUCache[[]DiscoverItem](discoverCacheMax),
-		backdropCache:      newTTLLRUCache[heroBackdropCacheEntry](heroBackdropCacheMax),
+		discoverCache:           newTTLLRUCache[[]DiscoverItem](discoverCacheMax),
+		discoverStaleCache:      newTTLLRUCache[[]DiscoverItem](discoverCacheMax),
+		discoverTotalCache:      newTTLLRUCache[int](discoverCacheMax),
+		discoverStaleTotalCache: newTTLLRUCache[int](discoverCacheMax),
+		backdropCache:           newTTLLRUCache[heroBackdropCacheEntry](heroBackdropCacheMax),
 		scrapeSF:      newSingleflightGroup[*ScrapeResult](),
 		discoverSF:    newSingleflightGroup[[]DiscoverItem](),
 		backdropSF:    newSingleflightGroup[heroBackdropCacheEntry](),
@@ -172,19 +177,21 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 		}
 	}
 
+	startGen := a.cacheGen.Load()
 	execScrape := func(callCtx context.Context) (*ScrapeResult, error) {
-		return a.scrapeUncached(callCtx, q, isRecognizeCache, recogKey, detailKey)
+		return a.scrapeUncached(callCtx, q, isRecognizeCache, recogKey, detailKey, startGen)
 	}
 
 	var (
 		res *ScrapeResult
 		err error
 	)
-	// ForceRefresh 仅绕过读缓存，仍须经由 scrapeSF 单飞合并并发强刷请求，杜绝多季/并发刷新同时穿透 TMDB
+	// ForceRefresh 仅绕过读缓存，仍须经由 scrapeSF 单飞合并并发强刷请求，杜绝多季/并发刷新同时穿透 TMDB；
+	// 混入 cacheGen 防止清缓存/切域名后新请求搭上旧代际在途 flight 拿到陈旧结果。
 	if a.scrapeSF != nil {
-		sfKey := "detail:" + detailKey
+		sfKey := fmt.Sprintf("g%d:detail:%s", startGen, detailKey)
 		if isRecognizeCache {
-			sfKey = "recog:" + recogKey
+			sfKey = fmt.Sprintf("g%d:recog:%s", startGen, recogKey)
 		}
 		if q.ForceRefresh {
 			sfKey = "refresh:" + sfKey
@@ -450,6 +457,7 @@ func (a *Aggregator) scrapeUncached(
 	isRecognizeCache bool,
 	recogKey string,
 	detailKey string,
+	startGen uint64,
 ) (*ScrapeResult, error) {
 	startAt := time.Now()
 	isLite := q.RecognizeMode || q.Lightweight
@@ -495,44 +503,60 @@ func (a *Aggregator) scrapeUncached(
 
 	// 若显式给了 TMDBID 且 MediaType 未知或仅由词法推测（未在锚点显式指定 type），并行试探 movie + tv 择优（轻量模式）
 	probedTMDB := false
+	var probedRes *TMDBDetailResult
 	if a.tmdb != nil && a.tmdb.IsConfigured() && q.TMDBID > 0 && (q.MediaType == "" || q.MediaType == domain.MediaTypeUnknown || q.TypeFromLexicalHint) {
 		var mvRes, tvRes *TMDBDetailResult
+		var mvErr, tvErr error
 		var probeWG sync.WaitGroup
 		probeWG.Add(2)
 		go func() {
 			defer probeWG.Done()
-			if r, err := a.tmdb.getDetailWithOptions(ctx, domain.MediaTypeMovie, q.TMDBID, 0, "", true, false, q.ForceRefresh); err == nil {
-				mvRes = r
-			}
+			mvRes, mvErr = a.tmdb.getDetailWithOptions(ctx, domain.MediaTypeMovie, q.TMDBID, 0, "", true, false, q.ForceRefresh)
 		}()
 		go func() {
 			defer probeWG.Done()
-			if r, err := a.tmdb.getDetailWithOptions(ctx, domain.MediaTypeTV, q.TMDBID, q.Season, q.EpisodeGroup, true, false, q.ForceRefresh); err == nil {
-				tvRes = r
-			}
+			tvRes, tvErr = a.tmdb.getDetailWithOptions(ctx, domain.MediaTypeTV, q.TMDBID, q.Season, q.EpisodeGroup, true, false, q.ForceRefresh)
 		}()
 		probeWG.Wait()
 		probedTMDB = mvRes != nil || tvRes != nil
+		// 若单侧遭遇非 404 瞬时错误（500/429/timeout），记录错误阻断将“唯一存活侧”错误类型写入 24h 正缓存
+		isProbeNon404Err := func(e error) bool {
+			return e != nil && !strings.Contains(strings.ToLower(e.Error()), "404")
+		}
 		switch {
 		case mvRes != nil && tvRes == nil:
 			q.MediaType = domain.MediaTypeMovie
+			probedRes = mvRes
+			if isProbeNon404Err(tvErr) {
+				recordErr("tmdb_enrich_detail", tvErr)
+			}
 		case tvRes != nil && mvRes == nil:
 			q.MediaType = domain.MediaTypeTV
+			probedRes = tvRes
+			if isProbeNon404Err(mvErr) {
+				recordErr("tmdb_enrich_detail", mvErr)
+			}
 		case mvRes != nil && tvRes != nil:
 			mvScore := scoreTMDBProbeCandidate(q, mvRes, domain.MediaTypeMovie)
 			tvScore := scoreTMDBProbeCandidate(q, tvRes, domain.MediaTypeTV)
 			switch {
 			case mvScore > tvScore:
 				q.MediaType = domain.MediaTypeMovie
+				probedRes = mvRes
 			case tvScore > mvScore:
 				q.MediaType = domain.MediaTypeTV
+				probedRes = tvRes
 			default:
-				if q.MediaType != "" && q.MediaType != domain.MediaTypeUnknown {
-					// 同分保持原有类型提示
+				if q.MediaType == domain.MediaTypeMovie {
+					probedRes = mvRes
+				} else if q.MediaType == domain.MediaTypeTV {
+					probedRes = tvRes
 				} else if q.Season > 0 {
 					q.MediaType = domain.MediaTypeTV
+					probedRes = tvRes
 				} else {
 					q.MediaType = domain.MediaTypeMovie
+					probedRes = mvRes
 				}
 			}
 		}
@@ -561,7 +585,7 @@ func (a *Aggregator) scrapeUncached(
 		// 仅当 TMDB 未命中或未配置时，才降级尝试 Douban / Bangumi 兜底（彻底杜绝欧美片被塞入无关 BangumiID 及豆瓣 5 路风暴）
 		if q.TMDBID <= 0 && ctx.Err() == nil {
 			var fallbackWG sync.WaitGroup
-			var idMu sync.Mutex
+			var doubanCand, bangumiCand *DiscoverItem
 			if a.douban != nil {
 				fallbackWG.Add(1)
 				go func() {
@@ -572,9 +596,8 @@ func (a *Aggregator) scrapeUncached(
 						return
 					}
 					if best := pickBestMatch(items, kw, q.Year); best != nil {
-						idMu.Lock()
-						q.DoubanID = best.DoubanID
-						idMu.Unlock()
+						cp := *best
+						doubanCand = &cp
 					}
 				}()
 			}
@@ -589,13 +612,46 @@ func (a *Aggregator) scrapeUncached(
 						return
 					}
 					if best := pickBestMatch(items, kw, q.Year); best != nil {
-						idMu.Lock()
-						q.BangumiID = best.BangumiID
-						idMu.Unlock()
+						cp := *best
+						bangumiCand = &cp
 					}
 				}()
 			}
 			fallbackWG.Wait()
+
+			// 防止豆瓣与 Bangumi 各自命中完全无关的作品被拼盘合并入 24h 正缓存：
+			// 仅当两者类型一致、年份差 <= 1 且规范化标题吻合时才允许共存；否则按查询匹配度只保留单一最佳源 ID。
+			switch {
+			case doubanCand != nil && bangumiCand == nil:
+				q.DoubanID = doubanCand.DoubanID
+			case bangumiCand != nil && doubanCand == nil:
+				q.BangumiID = bangumiCand.BangumiID
+			case doubanCand != nil && bangumiCand != nil:
+				sameType := doubanCand.Type == "" || bangumiCand.Type == "" ||
+					doubanCand.Type == domain.MediaTypeUnknown || bangumiCand.Type == domain.MediaTypeUnknown ||
+					doubanCand.Type == bangumiCand.Type
+				dy, _ := strconv.Atoi(extractYearStr(doubanCand.Year))
+				by, _ := strconv.Atoi(extractYearStr(bangumiCand.Year))
+				yearClose := dy == 0 || by == 0 || (dy-by >= -1 && dy-by <= 1)
+				dn := normTitleKey(doubanCand.Title)
+				bn := normTitleKey(bangumiCand.Title)
+				bnOrig := normTitleKey(bangumiCand.OriginalTitle)
+				titleConsistent := dn != "" && ((bn != "" && (dn == bn || strings.Contains(dn, bn) || strings.Contains(bn, dn))) ||
+					(bnOrig != "" && (dn == bnOrig || strings.Contains(dn, bnOrig) || strings.Contains(bnOrig, dn))))
+				if sameType && yearClose && titleConsistent {
+					q.DoubanID = doubanCand.DoubanID
+					q.BangumiID = bangumiCand.BangumiID
+				} else {
+					wantY, _ := strconv.Atoi(extractYearStr(q.Year))
+					dScore, _ := scoreDiscoverCandidateWithRawKeywords(*doubanCand, []string{kw}, nil, wantY, q.MediaType, q.Season, q.Episode)
+					bScore, _ := scoreDiscoverCandidateWithRawKeywords(*bangumiCand, []string{kw}, nil, wantY, q.MediaType, q.Season, q.Episode)
+					if bScore > dScore {
+						q.BangumiID = bangumiCand.BangumiID
+					} else {
+						q.DoubanID = doubanCand.DoubanID
+					}
+				}
+			}
 		}
 	}
 
@@ -607,31 +663,37 @@ func (a *Aggregator) scrapeUncached(
 	var fetchWG sync.WaitGroup
 
 	if a.tmdb != nil && a.tmdb.IsConfigured() && q.TMDBID > 0 {
-		fetchWG.Add(1)
-		go func() {
-			defer fetchWG.Done()
-			season := q.Season
-			if season <= 0 && q.IncludeCalendar && q.MediaType == domain.MediaTypeTV {
-				season = 1
-			}
-			phase2Force := q.ForceRefresh && (!probedTMDB || !isLite)
-			res, err := a.tmdb.getDetailWithOptions(ctx, q.MediaType, q.TMDBID, season, q.EpisodeGroup, isLite, wantTMDBCalendar, phase2Force)
-			if err != nil {
-				recordErr(SourceTMDB, err)
-				return
-			}
-			m := res.Media
-			calFailed := res.PartialErrors["season_calendar"] != "" || res.PartialErrors["episode_group_detail"] != ""
-			dataMu.Lock()
+		// 若阶段 1 已通过轻量双路探测拉取到匹配详情，且阶段 2 同为轻量无日历请求，直接复用避免二次调用与对象克隆
+		if probedRes != nil && isLite && !wantTMDBCalendar {
+			m := probedRes.Media
 			bySource[SourceTMDB] = &m
-			if len(res.Calendar) > 0 {
-				calendars[SourceTMDB] = res.Calendar
-			}
-			if calFailed {
-				tmdbCalPartialErr = true
-			}
-			dataMu.Unlock()
-		}()
+		} else {
+			fetchWG.Add(1)
+			go func() {
+				defer fetchWG.Done()
+				season := q.Season
+				if season <= 0 && q.IncludeCalendar && q.MediaType == domain.MediaTypeTV {
+					season = 1
+				}
+				phase2Force := q.ForceRefresh && (!probedTMDB || !isLite)
+				res, err := a.tmdb.getDetailWithOptions(ctx, q.MediaType, q.TMDBID, season, q.EpisodeGroup, isLite, wantTMDBCalendar, phase2Force)
+				if err != nil {
+					recordErr(SourceTMDB, err)
+					return
+				}
+				m := res.Media
+				calFailed := res.PartialErrors["season_calendar"] != "" || res.PartialErrors["episode_group_detail"] != ""
+				dataMu.Lock()
+				bySource[SourceTMDB] = &m
+				if len(res.Calendar) > 0 {
+					calendars[SourceTMDB] = res.Calendar
+				}
+				if calFailed {
+					tmdbCalPartialErr = true
+				}
+				dataMu.Unlock()
+			}()
+		}
 	}
 
 	if a.douban != nil && strings.TrimSpace(q.DoubanID) != "" {
@@ -720,8 +782,12 @@ func (a *Aggregator) scrapeUncached(
 	}
 	fetchWG.Wait()
 
-	// 若豆瓣/Bangumi/AniList 详情尚未命中 TMDB，触发反向互查补全海报/背景/译名与季集信息
-	if bySource[SourceTMDB] == nil && a.tmdb != nil && a.tmdb.IsConfigured() {
+	// 若豆瓣/Bangumi/AniList 详情尚未命中 TMDB，触发反向互查补全海报/背景/译名与季集信息；
+	// 若阶段 1 tmdb_search 已触发限流(429)或瞬时故障，直接跳过反向 TMDB 搜索防放大请求风暴。
+	errMu.Lock()
+	phase1TMDBSearchErr := errs["tmdb_search"]
+	errMu.Unlock()
+	if bySource[SourceTMDB] == nil && a.tmdb != nil && a.tmdb.IsConfigured() && !isTransientMetadataErrMsg(phase1TMDBSearchErr) {
 		var discoveredIMDb, discoveredTVDB string
 		var primary *domain.MediaInfo
 		for _, srcName := range []string{SourceDouban, SourceBangumi, SourceAniList, SourceTVDB} {
@@ -751,7 +817,7 @@ func (a *Aggregator) scrapeUncached(
 				recordErr("tmdb_enrich_tvdb", findErr)
 			}
 		}
-		// 豆瓣 Rexxar 常缺 imdb 字段：回退按中文片名 + 原名 + 年份 + 类型做高置信度 TMDB 消歧联动
+		// 豆瓣 Rexxar 常缺 imdb 字段：回退按中文片名 + 原名 + 年份 + 类型 + 季集做高置信度 TMDB 消歧联动
 		if found == nil && primary != nil && (primary.Title != "" || primary.OriginalTitle != "" || primary.EnTitle != "") {
 			linkQ := ScrapeQuery{
 				Title:         primary.Title,
@@ -760,6 +826,8 @@ func (a *Aggregator) scrapeUncached(
 				OriginalTitle: primary.OriginalTitle,
 				Year:          primary.Year,
 				MediaType:     primary.Type,
+				Season:        q.Season,
+				Episode:       q.Episode,
 				RecognizeMode: q.RecognizeMode,
 				SearchMode:    q.SearchMode,
 				ForceRefresh:  q.ForceRefresh,
@@ -801,8 +869,8 @@ func (a *Aggregator) scrapeUncached(
 	}
 
 	if len(bySource) == 0 {
-		// 仅当主源未遇瞬时故障且上下文未取消时写入 30m 负缓存（辅助源风控不影响主源空结果负缓存）
-		if isRecognizeCache && a.recogCache != nil && shouldWriteRecognizeNegCache(a.tmdb != nil && a.tmdb.IsConfigured(), q, errs, ctx) {
+		// 仅当主源未遇瞬时故障、上下文未取消且缓存代际未变更时写入 30m 负缓存
+		if isRecognizeCache && a.recogCache != nil && a.cacheGen.Load() == startGen && shouldWriteRecognizeNegCache(a.tmdb != nil && a.tmdb.IsConfigured(), q, errs, ctx) {
 			a.recogCache.set(recogKey, nil, recognizeNegCacheTTL)
 		}
 		if a.logger != nil && !errors.Is(ctx.Err(), context.Canceled) {
@@ -882,24 +950,26 @@ func (a *Aggregator) scrapeUncached(
 	if len(errs) > 0 {
 		result.Errors = errs
 	}
-	if isRecognizeCache && a.recogCache != nil {
-		if okWrite, skipReason := shouldWriteRecognizePosCacheForQuery(tmdbConfigured, hasExplicitNonTMDBID, q, merged, result.Seasons, errs, ctx); okWrite {
-			a.recogCache.set(recogKey, cloneScrapeResult(result), recognizePosCacheTTL)
-		} else if skipReason == "year_mismatch" && a.logger != nil {
-			a.logger.WarnContext(ctx, fmt.Sprintf("元数据纯名识别年份偏差较大，已跳过写入 24h 正缓存：%s（请求年 %s / 命中年 %s）", merged.Title, extractYearStr(q.Year), extractYearStr(merged.Year)),
-				"query", queryLabel,
-				"title", merged.Title,
-				"tmdb_id", merged.TMDBID,
-				"query_year", extractYearStr(q.Year),
-				"matched_year", extractYearStr(merged.Year),
-			)
+	if a.cacheGen.Load() == startGen {
+		if isRecognizeCache && a.recogCache != nil {
+			if okWrite, skipReason := shouldWriteRecognizePosCacheForQuery(tmdbConfigured, hasExplicitNonTMDBID, q, merged, result.Seasons, errs, ctx); okWrite {
+				a.recogCache.set(recogKey, cloneScrapeResult(result), recognizePosCacheTTL)
+			} else if skipReason == "year_mismatch" && a.logger != nil {
+				a.logger.WarnContext(ctx, fmt.Sprintf("元数据纯名识别年份偏差较大，已跳过写入 24h 正缓存：%s（请求年 %s / 命中年 %s）", merged.Title, extractYearStr(q.Year), extractYearStr(merged.Year)),
+					"query", queryLabel,
+					"title", merged.Title,
+					"tmdb_id", merged.TMDBID,
+					"query_year", extractYearStr(q.Year),
+					"matched_year", extractYearStr(merged.Year),
+				)
+			}
+		} else if !isRecognizeCache && a.detailCache != nil && len(errs) == 0 && !tmdbCalPartialErr {
+			ttl := tmdbDetailCacheTTL
+			if q.IncludeCalendar {
+				ttl = tmdbCalendarCacheTTL
+			}
+			a.detailCache.set(detailKey, cloneScrapeResult(result), ttl)
 		}
-	} else if !isRecognizeCache && a.detailCache != nil && len(errs) == 0 && !tmdbCalPartialErr {
-		ttl := tmdbDetailCacheTTL
-		if q.IncludeCalendar {
-			ttl = tmdbCalendarCacheTTL
-		}
-		a.detailCache.set(detailKey, cloneScrapeResult(result), ttl)
 	}
 	if a.logger != nil && !errors.Is(ctx.Err(), context.Canceled) {
 		elapsedMs := time.Since(startAt).Milliseconds()
@@ -1178,12 +1248,24 @@ func groupCalendarBySeason(eps []EpisodeAirInfo) []SeasonAirCalendar {
 
 // Discover 面向 /discover 路由提供多源并发榜单发现聚合（任一来源失败自动降级不影响其他源）。
 func (a *Aggregator) Discover(ctx context.Context, req DiscoverRequest) ([]DiscoverItem, error) {
-	return a.aggregateLists(ctx, req, false)
+	res, err := a.DiscoverWithMeta(ctx, req)
+	return res.Items, err
+}
+
+// DiscoverWithMeta 执行探索聚合并返回带上游分页总数元信息的结果。
+func (a *Aggregator) DiscoverWithMeta(ctx context.Context, req DiscoverRequest) (DiscoverPageResult, error) {
+	return a.aggregateListsWithMeta(ctx, req, false)
 }
 
 // Recommend 面向 /recommend 路由提供多榜单推荐流聚合（融合 TMDB Trending、豆瓣热映/热门、Bangumi 每日放送、AniList 热门季番）。
 func (a *Aggregator) Recommend(ctx context.Context, req DiscoverRequest) ([]DiscoverItem, error) {
-	return a.aggregateLists(ctx, req, true)
+	res, err := a.RecommendWithMeta(ctx, req)
+	return res.Items, err
+}
+
+// RecommendWithMeta 执行推荐聚合并返回带上游分页总数元信息的结果。
+func (a *Aggregator) RecommendWithMeta(ctx context.Context, req DiscoverRequest) (DiscoverPageResult, error) {
+	return a.aggregateListsWithMeta(ctx, req, true)
 }
 
 const (
@@ -1195,6 +1277,57 @@ const (
 
 func isBangumiDiscoverRequest(req DiscoverRequest) bool {
 	return len(req.Sources) == 1 && strings.EqualFold(strings.TrimSpace(req.Sources[0]), SourceBangumi)
+}
+
+func isBangumiCalendarRequest(req DiscoverRequest) bool {
+	return isBangumiDiscoverRequest(req) && !strings.EqualFold(strings.TrimSpace(req.Category), "discover")
+}
+
+func discoverItemWeekday(it DiscoverItem) int {
+	if it.Weekday >= 1 && it.Weekday <= 7 {
+		return it.Weekday
+	}
+	if it.Extra == nil {
+		return 0
+	}
+	switch v := it.Extra["weekday_id"].(type) {
+	case int:
+		if v >= 1 && v <= 7 {
+			return v
+		}
+	case int64:
+		if v >= 1 && v <= 7 {
+			return int(v)
+		}
+	case float64:
+		n := int(v)
+		if n >= 1 && n <= 7 {
+			return n
+		}
+	}
+	return 0
+}
+
+func filterCalendarItems(items []DiscoverItem, weekday, limit int) ([]DiscoverItem, int) {
+	if weekday < 0 || weekday > 7 {
+		return []DiscoverItem{}, 0
+	}
+	var filtered []DiscoverItem
+	if weekday >= 1 && weekday <= 7 {
+		filtered = make([]DiscoverItem, 0, len(items))
+		for _, it := range items {
+			if discoverItemWeekday(it) == weekday {
+				filtered = append(filtered, it)
+			}
+		}
+	} else {
+		filtered = items
+	}
+	total := len(filtered)
+	if limit > 0 && len(filtered) > limit {
+		filtered = filtered[:limit]
+	}
+	return filtered, total
 }
 
 func (a *Aggregator) effectiveBangumiFreshTTL() time.Duration {
@@ -1233,7 +1366,7 @@ func buildDiscoverCacheKey(req DiscoverRequest, isRecommend bool, tmdbLang strin
 			normSrcs = append(normSrcs, t)
 		}
 	}
-	return fmt.Sprintf("rec=%t|src=%s|mt=%s|cat=%s|sort=%s|genre=%s|net=%s|lang=%s|tags=%s|season=%s|yr=%d|yraw=%s|gte=%s|lte=%s|vg=%s|vc=%s|ch=%s|area=%s|kind=%s|style=%s|sver=%s|slang=%s|sst=%s|fin=%s|cr=%s|pay=%s|st=%d|scat=%s|nosd=%t|p=%d|l=%d|tl=%s",
+	return fmt.Sprintf("rec=%t|src=%s|mt=%s|cat=%s|sort=%s|genre=%s|net=%s|lang=%s|tags=%s|season=%s|yr=%d|yraw=%s|mon=%d|gte=%s|lte=%s|vg=%s|vc=%s|ch=%s|area=%s|kind=%s|style=%s|sver=%s|slang=%s|sst=%s|fin=%s|cr=%s|pay=%s|st=%d|scat=%s|wd=%d|nosd=%t|p=%d|l=%d|tl=%s",
 		isRecommend,
 		strings.Join(normSrcs, ","),
 		req.MediaType,
@@ -1246,6 +1379,7 @@ func buildDiscoverCacheKey(req DiscoverRequest, isRecommend bool, tmdbLang strin
 		strings.ToUpper(strings.TrimSpace(req.AnimeSeason)),
 		req.Year,
 		strings.TrimSpace(req.YearRaw),
+		req.Month,
 		strings.TrimSpace(req.DateGte),
 		strings.TrimSpace(req.DateLte),
 		strings.TrimSpace(req.VoteAvgGte),
@@ -1262,6 +1396,7 @@ func buildDiscoverCacheKey(req DiscoverRequest, isRecommend bool, tmdbLang strin
 		strings.TrimSpace(req.PayType),
 		req.SubjectType,
 		strings.TrimSpace(req.SubjectCat),
+		req.Weekday,
 		req.ExcludeShortDrama,
 		req.Page,
 		req.Limit,
@@ -1281,21 +1416,27 @@ func (a *Aggregator) ClearDiscoverCache() {
 	if a.discoverStaleCache != nil {
 		a.discoverStaleCache.clear()
 	}
+	if a.discoverTotalCache != nil {
+		a.discoverTotalCache.clear()
+	}
+	if a.discoverStaleTotalCache != nil {
+		a.discoverStaleTotalCache.clear()
+	}
 	if a.backdropCache != nil {
 		a.backdropCache.clear()
 	}
 }
 
-func (a *Aggregator) tryBangumiStaleFallback(ctx context.Context, normReq DiscoverRequest, cacheKey string, startGen uint64, err error) ([]DiscoverItem, bool) {
+func (a *Aggregator) tryBangumiStaleFallback(ctx context.Context, normReq DiscoverRequest, cacheKey string, startGen uint64, err error) (DiscoverPageResult, bool) {
 	if !isBangumiDiscoverRequest(normReq) || a.discoverStaleCache == nil || a.discoverGen.Load() != startGen {
-		return nil, false
+		return DiscoverPageResult{}, false
 	}
 	if !isBangumiStaleFallbackErr(err) {
-		return nil, false
+		return DiscoverPageResult{}, false
 	}
 	stale, ok := a.discoverStaleCache.get(cacheKey)
 	if !ok || len(stale) == 0 {
-		return nil, false
+		return DiscoverPageResult{}, false
 	}
 	if a.logger != nil {
 		a.logger.WarnContext(ctx, "Bangumi 探索榜单刷新失败，已回退至缓存旧快照",
@@ -1308,12 +1449,82 @@ func (a *Aggregator) tryBangumiStaleFallback(ctx context.Context, normReq Discov
 	}
 	out := cloneDiscoverItems(stale)
 	sanitizeDiscoverItemsInPlace(out)
-	return out, true
+	res := DiscoverPageResult{Items: out}
+	if a.discoverStaleTotalCache != nil {
+		if total, hasTotal := a.discoverStaleTotalCache.get(cacheKey); hasTotal {
+			res.Total = total
+			res.HasTotal = true
+		}
+	}
+	return res, true
 }
 
-func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, isRecommend bool) ([]DiscoverItem, error) {
+func buildBangumiDiscoverOptions(req DiscoverRequest, page, limit int) (BangumiDiscoverOptions, int, int) {
+	if page <= 0 {
+		page = 1
+	}
+	year, yearStart, yearEnd, ok := ParseBangumiYearParam(req.YearRaw)
+	if !ok {
+		year, yearStart, yearEnd = 0, 0, 0
+	}
+	if year == 0 && yearStart == 0 && req.Year > 0 {
+		year = req.Year
+	}
+	season, _ := NormalizeBangumiSeason(req.AnimeSeason)
+	month := req.Month
+	if month < 0 || month > 12 {
+		month = 0
+	}
+	if (season != "" || month > 0) && year == 0 && yearStart == 0 {
+		year = time.Now().Year()
+	}
+	sortBy, _ := NormalizeBangumiSort(req.SortBy)
+	var tags []string
+	if rawTags := strings.TrimSpace(req.Tags); rawTags != "" {
+		for _, part := range strings.Split(rawTags, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				tags = append(tags, t)
+			}
+		}
+	}
+	opts := BangumiDiscoverOptions{
+		SubjectType: req.SubjectType,
+		Cat:         strings.TrimSpace(req.SubjectCat),
+		SortBy:      sortBy,
+		Year:        year,
+		YearStart:   yearStart,
+		YearEnd:     yearEnd,
+		Month:       month,
+		Season:      season,
+		Tags:        tags,
+	}
+	useSearch := ShouldUseBangumiSearch(opts)
+	effectiveLimit := limit
+	maxOffset := 0
+	if useSearch {
+		if effectiveLimit <= 0 {
+			effectiveLimit = BangumiSearchDefaultLimit
+		}
+		if effectiveLimit > BangumiSearchMaxLimit {
+			effectiveLimit = BangumiSearchMaxLimit
+		}
+		maxOffset = BangumiSearchMaxOffset
+	} else {
+		if effectiveLimit <= 0 {
+			effectiveLimit = BangumiBrowseDefaultLimit
+		}
+		if effectiveLimit > BangumiBrowseMaxLimit {
+			effectiveLimit = BangumiBrowseMaxLimit
+		}
+	}
+	opts.Limit = effectiveLimit
+	opts.Offset = (page - 1) * effectiveLimit
+	return opts, effectiveLimit, maxOffset
+}
+
+func (a *Aggregator) aggregateListsWithMeta(ctx context.Context, req DiscoverRequest, isRecommend bool) (DiscoverPageResult, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return DiscoverPageResult{}, err
 	}
 	sources := req.Sources
 	if len(sources) == 0 {
@@ -1323,10 +1534,6 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 	if page <= 0 {
 		page = 1
 	}
-	limit := req.Limit
-	if limit <= 0 {
-		limit = 20
-	}
 	mt := req.MediaType
 	if mt == "" {
 		mt = domain.MediaTypeUnknown
@@ -1335,9 +1542,64 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 	normReq := req
 	normReq.Sources = sources
 	normReq.Page = page
-	normReq.Limit = limit
 	normReq.MediaType = mt
 
+	// Bangumi 每日放送默认完整返回 7 天全部条目（不被 20 条默认值截断），并共享 7 天全量快照按需过滤星期与显式 limit。
+	if isBangumiCalendarRequest(normReq) {
+		if normReq.Weekday < 0 || normReq.Weekday > 7 {
+			return DiscoverPageResult{Items: []DiscoverItem{}, Total: 0, HasTotal: true}, nil
+		}
+		requestedWeekday := normReq.Weekday
+		requestedLimit := normReq.Limit
+		if requestedLimit < 0 {
+			requestedLimit = 0
+		}
+		baseReq := normReq
+		baseReq.Weekday = 0
+		baseReq.Limit = 0
+		baseReq.Page = 1
+
+		baseRes, err := a.aggregateListsCached(ctx, baseReq, isRecommend)
+		if err != nil {
+			return DiscoverPageResult{}, err
+		}
+		filtered, total := filterCalendarItems(baseRes.Items, requestedWeekday, requestedLimit)
+		return DiscoverPageResult{
+			Items:    filtered,
+			Total:    total,
+			HasTotal: true,
+		}, nil
+	}
+
+	// Bangumi 探索列表按双轨路由确定默认分页大小（索引轨默认 50/页，搜索轨上限 20/页且 offset>=1000 短路）
+	if isBangumiDiscoverRequest(normReq) && strings.EqualFold(strings.TrimSpace(normReq.Category), "discover") {
+		opts, effectiveLimit, maxOffset := buildBangumiDiscoverOptions(normReq, normReq.Page, normReq.Limit)
+		normReq.Limit = effectiveLimit
+		if maxOffset > 0 && opts.Offset >= maxOffset {
+			return DiscoverPageResult{
+				Items:     []DiscoverItem{},
+				Total:     0,
+				HasTotal:  false,
+				PageLimit: effectiveLimit,
+				MaxOffset: maxOffset,
+			}, nil
+		}
+		res, err := a.aggregateListsCached(ctx, normReq, isRecommend)
+		if err != nil {
+			return DiscoverPageResult{}, err
+		}
+		res.PageLimit = effectiveLimit
+		res.MaxOffset = maxOffset
+		return res, nil
+	}
+
+	if normReq.Limit <= 0 {
+		normReq.Limit = 20
+	}
+	return a.aggregateListsCached(ctx, normReq, isRecommend)
+}
+
+func (a *Aggregator) aggregateListsCached(ctx context.Context, normReq DiscoverRequest, isRecommend bool) (DiscoverPageResult, error) {
 	tmdbLang := ""
 	if a.tmdb != nil {
 		tmdbLang = a.tmdb.languageSnapshot()
@@ -1345,11 +1607,20 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 	cacheKey := buildDiscoverCacheKey(normReq, isRecommend, tmdbLang)
 	startGen := a.discoverGen.Load()
 	isBangumiOnly := isBangumiDiscoverRequest(normReq)
+
+	readCachedTotal := func() (int, bool) {
+		if a.discoverTotalCache == nil {
+			return 0, false
+		}
+		return a.discoverTotalCache.get(cacheKey)
+	}
+
 	if a.discoverCache != nil {
 		if cached, ok := a.discoverCache.get(cacheKey); ok && len(cached) > 0 {
 			out := cloneDiscoverItems(cached)
 			sanitizeDiscoverItemsInPlace(out)
-			return out, nil
+			total, hasTotal := readCachedTotal()
+			return DiscoverPageResult{Items: out, Total: total, HasTotal: hasTotal}, nil
 		}
 	}
 
@@ -1361,24 +1632,35 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 				return out, nil
 			}
 		}
-		res, hadPartialErr, err := a.aggregateListsUncached(callCtx, normReq, isRecommend)
+		res, total, hasTotal, hadPartialErr, err := a.aggregateListsUncached(callCtx, normReq, isRecommend)
 		if err != nil {
 			if stale, ok := a.tryBangumiStaleFallback(callCtx, normReq, cacheKey, startGen, err); ok {
-				return stale, nil
+				if stale.HasTotal && a.discoverTotalCache != nil {
+					a.discoverTotalCache.set(cacheKey, stale.Total, a.effectiveBangumiFreshTTL())
+				}
+				return stale.Items, nil
 			}
 			return nil, err
 		}
 		sanitizeDiscoverItemsInPlace(res)
-		// 仅在全部源无报错、结果非空且期间未发生缓存失效/配置重载时入缓存，避免降级或过期结果滞留
-		if !hadPartialErr && len(res) > 0 && a.discoverCache != nil && a.discoverGen.Load() == startGen {
+		// 仅在全部源无报错且期间未发生缓存失效/配置重载时写入缓存；分页总数即使在空末页也记录以透传 X-Total-Count
+		if !hadPartialErr && a.discoverGen.Load() == startGen {
 			freshTTL := discoverCacheTTL
 			if isBangumiOnly {
 				freshTTL = a.effectiveBangumiFreshTTL()
 			}
-			snapshot := cloneDiscoverItems(res)
-			a.discoverCache.set(cacheKey, snapshot, freshTTL)
-			if isBangumiOnly && a.discoverStaleCache != nil {
-				a.discoverStaleCache.set(cacheKey, cloneDiscoverItems(snapshot), a.effectiveBangumiStaleTTL())
+			if hasTotal && a.discoverTotalCache != nil {
+				a.discoverTotalCache.set(cacheKey, total, freshTTL)
+				if isBangumiOnly && a.discoverStaleTotalCache != nil {
+					a.discoverStaleTotalCache.set(cacheKey, total, a.effectiveBangumiStaleTTL())
+				}
+			}
+			if len(res) > 0 && a.discoverCache != nil {
+				snapshot := cloneDiscoverItems(res)
+				a.discoverCache.set(cacheKey, snapshot, freshTTL)
+				if isBangumiOnly && a.discoverStaleCache != nil {
+					a.discoverStaleCache.set(cacheKey, cloneDiscoverItems(snapshot), a.effectiveBangumiStaleTTL())
+				}
 			}
 		}
 		return res, nil
@@ -1392,16 +1674,22 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 					return stale, nil
 				}
 			}
-			return nil, err
+			return DiscoverPageResult{}, err
 		}
 		out := cloneDiscoverItems(res)
 		sanitizeDiscoverItemsInPlace(out)
-		return out, nil
+		total, hasTotal := readCachedTotal()
+		return DiscoverPageResult{Items: out, Total: total, HasTotal: hasTotal}, nil
 	}
-	return fetchFn(ctx)
+	res, err := fetchFn(ctx)
+	if err != nil {
+		return DiscoverPageResult{}, err
+	}
+	total, hasTotal := readCachedTotal()
+	return DiscoverPageResult{Items: res, Total: total, HasTotal: hasTotal}, nil
 }
 
-func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverRequest, isRecommend bool) ([]DiscoverItem, bool, error) {
+func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverRequest, isRecommend bool) ([]DiscoverItem, int, bool, bool, error) {
 	sources := req.Sources
 	page := req.Page
 	limit := req.Limit
@@ -1411,6 +1699,8 @@ func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverReq
 	errCount := 0
 	var mu sync.Mutex
 	var lastErr error
+	var totalCount int
+	var hasTotal bool
 	var wg sync.WaitGroup
 
 	for idx, rawSrc := range sources {
@@ -1535,15 +1825,18 @@ func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverReq
 					return
 				}
 				if strings.EqualFold(strings.TrimSpace(req.Category), "discover") {
-					items, err = a.bangumi.BrowseSubjects(
-						ctx,
-						req.SubjectType,
-						req.SubjectCat,
-						req.SortBy,
-						req.Year,
-						limit,
-						(page-1)*limit,
-					)
+					opts, _, _ := buildBangumiDiscoverOptions(req, page, limit)
+					var bgmRes DiscoverPageResult
+					bgmRes, err = a.bangumi.DiscoverSubjects(ctx, opts)
+					if err == nil {
+						items = bgmRes.Items
+						if len(sources) == 1 && bgmRes.HasTotal && bgmRes.Total >= 0 {
+							mu.Lock()
+							totalCount = bgmRes.Total
+							hasTotal = true
+							mu.Unlock()
+						}
+					}
 				} else {
 					days, derr := a.bangumi.GetDailyCalendar(ctx)
 					err = derr
@@ -1639,7 +1932,7 @@ func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverReq
 				}
 				continue
 			}
-			if len(merged) >= limit {
+			if limit > 0 && len(merged) >= limit {
 				continue
 			}
 			newIdx := len(merged)
@@ -1650,9 +1943,9 @@ func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverReq
 		}
 	}
 	if len(merged) == 0 && lastErr != nil && errCount > 0 {
-		return nil, true, lastErr
+		return nil, 0, false, true, lastErr
 	}
-	return merged, errCount > 0, nil
+	return merged, totalCount, hasTotal, errCount > 0, nil
 }
 
 // ResolveStreamingItem 查询内置流媒体探索条目缓存，未命中时回查 B 站/腾讯视频单条详情接口。
@@ -1777,6 +2070,9 @@ func mergeDiscoverItem(dst *DiscoverItem, src DiscoverItem) {
 	}
 	if dst.BangumiID == 0 && src.BangumiID > 0 {
 		dst.BangumiID = src.BangumiID
+	}
+	if dst.Weekday == 0 && src.Weekday > 0 {
+		dst.Weekday = src.Weekday
 	}
 	if dst.AniListID == 0 && src.AniListID > 0 {
 		dst.AniListID = src.AniListID

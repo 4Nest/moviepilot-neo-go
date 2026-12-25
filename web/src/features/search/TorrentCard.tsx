@@ -31,6 +31,7 @@ import {
 
 type ContextMenuItem = Extract<ComponentProps<typeof ContextMenu>['items'], readonly unknown[]>[number]
 import type { FilterTrace, SearchResultContext } from '@/lib/api/types'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { useUIStore } from '@/stores/uiStore'
 import {
   getEditionLabel,
@@ -487,14 +488,10 @@ function TorrentCardInner({
       icon: <Copy className="h-3.5 w-3.5" />,
       onSelect: () => {
         const text = t.title || mediaTitle
-        if (navigator.clipboard?.writeText) {
-          void navigator.clipboard
-            .writeText(text)
-            .then(() => toast.success('种子标题已复制'))
-            .catch(() => toast.info('当前环境不支持自动复制'))
-        } else {
-          toast.info('当前环境不支持自动复制')
-        }
+        void copyTextToClipboard(text).then(ok => {
+          if (ok) toast.success('种子标题已复制')
+          else toast.error('复制失败，请手动复制')
+        })
       },
     },
     ...(ft
