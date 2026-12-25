@@ -1230,7 +1230,13 @@ func (s *u115MonitorStateStore) recordProcessedBatch(ctx context.Context, databa
 
 // forgetProcessedPaths 按源云端路径同步清理内存与持久化主记录及其全部别名（供删历史清指纹联动使用）。
 func (s *u115MonitorStateStore) forgetProcessedPaths(ctx context.Context, database *db.DB, paths []string) error {
-	if s == nil || database == nil || len(paths) == 0 {
+	return s.forgetProcessedEntries(ctx, database, paths, nil, nil)
+}
+
+// forgetProcessedEntries 按源云端路径、RemoteFileID 或 PickCode 同步清理内存与持久化主记录及其全部别名，
+// 兼容新独立表 u115_monitor_state 与冷启动尚未迁移的旧 systemconfig JSON 快照。
+func (s *u115MonitorStateStore) forgetProcessedEntries(ctx context.Context, database *db.DB, paths, fileIDs, pickCodes []string) error {
+	if s == nil || database == nil || (len(paths) == 0 && len(fileIDs) == 0 && len(pickCodes) == 0) {
 		return nil
 	}
 	s.writeMu.Lock()
@@ -1241,23 +1247,42 @@ func (s *u115MonitorStateStore) forgetProcessedPaths(ctx context.Context, databa
 	}
 
 	var toRemove []*u115MonitorStateRecord
-	seen := make(map[string]struct{}, len(paths))
-	for _, rawPath := range paths {
-		norm := normalizeU115CloudMonitorPath(rawPath)
-		if norm == "" {
-			continue
+	seen := make(map[string]struct{}, len(paths)+len(fileIDs)+len(pickCodes))
+	collectAlias := func(aliasKey string) {
+		if aliasKey == "" {
+			return
 		}
-		aliasKey := "path:" + strings.ToLower(norm)
 		recKey, ok := s.aliases[aliasKey]
 		if !ok {
-			continue
+			if rec, direct := s.records[aliasKey]; direct {
+				recKey = rec.key
+				ok = true
+			}
+		}
+		if !ok {
+			return
 		}
 		if _, dup := seen[recKey]; dup {
-			continue
+			return
 		}
 		if rec, exists := s.records[recKey]; exists {
 			seen[recKey] = struct{}{}
 			toRemove = append(toRemove, rec)
+		}
+	}
+	for _, rawPath := range paths {
+		if norm := normalizeU115CloudMonitorPath(rawPath); norm != "" {
+			collectAlias("path:" + strings.ToLower(norm))
+		}
+	}
+	for _, rawFID := range fileIDs {
+		if id := strings.TrimSpace(rawFID); id != "" {
+			collectAlias("fid:" + id)
+		}
+	}
+	for _, rawPC := range pickCodes {
+		if pc := strings.TrimSpace(rawPC); pc != "" {
+			collectAlias("pc:" + pc)
 		}
 	}
 	if len(toRemove) == 0 {
@@ -1567,6 +1592,88 @@ func (m *u115DirectoryMonitor) finishSelfOp(inFlightKeys []string, commit bool, 
 			}
 		}
 	}
+	m.mu.Unlock()
+}
+
+// forgetRecentSelfOps 清理指定源路径/file_id/pickcode 对应的内存自环缓存，
+// 确保同进程删除整理历史后可立即重整而不必等待 SelfOpTTL 过期或重启。
+func (m *u115DirectoryMonitor) forgetRecentSelfOps(paths, fileIDs, pickCodes []string) {
+	if m == nil || (len(paths) == 0 && len(fileIDs) == 0 && len(pickCodes) == 0) {
+		return
+	}
+	normLowerPaths := make(map[string]struct{}, len(paths))
+	fidSet := make(map[string]struct{}, len(fileIDs))
+	pcSet := make(map[string]struct{}, len(pickCodes))
+	for _, p := range paths {
+		if norm := normalizeU115CloudMonitorPath(p); norm != "" {
+			normLowerPaths[strings.ToLower(norm)] = struct{}{}
+		}
+	}
+	for _, id := range fileIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			fidSet[trimmed] = struct{}{}
+		}
+	}
+	for _, pc := range pickCodes {
+		if trimmed := strings.TrimSpace(pc); trimmed != "" {
+			pcSet[trimmed] = struct{}{}
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.recentSelfOps) == 0 {
+		return
+	}
+	// 若按 path 匹配到了带 RemoteFileID 的条目，顺带联动清理其 fid: 键
+	for k, rec := range m.recentSelfOps {
+		if strings.HasPrefix(k, "path:") {
+			if _, hit := normLowerPaths[strings.TrimPrefix(k, "path:")]; hit && rec.RemoteFileID != "" {
+				fidSet[rec.RemoteFileID] = struct{}{}
+			}
+		}
+	}
+	for k, rec := range m.recentSelfOps {
+		if strings.HasPrefix(k, "path:") {
+			if _, hit := normLowerPaths[strings.TrimPrefix(k, "path:")]; hit {
+				delete(m.recentSelfOps, k)
+				continue
+			}
+		}
+		if strings.HasPrefix(k, "sha1:") {
+			if sep := strings.IndexByte(k, '|'); sep > 0 {
+				if _, hit := normLowerPaths[k[sep+1:]]; hit {
+					delete(m.recentSelfOps, k)
+					continue
+				}
+			}
+		}
+		if strings.HasPrefix(k, "fid:") {
+			if _, hit := fidSet[strings.TrimPrefix(k, "fid:")]; hit {
+				delete(m.recentSelfOps, k)
+				continue
+			}
+		}
+		if strings.HasPrefix(k, "pc:") {
+			if _, hit := pcSet[strings.TrimPrefix(k, "pc:")]; hit {
+				delete(m.recentSelfOps, k)
+				continue
+			}
+		}
+		if rec.RemoteFileID != "" {
+			if _, hit := fidSet[rec.RemoteFileID]; hit {
+				delete(m.recentSelfOps, k)
+			}
+		}
+	}
+}
+
+// clearRecentSelfOps 清空内存自环防抖缓存（供清空全部整理历史联动调用）。
+func (m *u115DirectoryMonitor) clearRecentSelfOps() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	clear(m.recentSelfOps)
 	m.mu.Unlock()
 }
 

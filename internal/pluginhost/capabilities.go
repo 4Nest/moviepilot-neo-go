@@ -407,7 +407,8 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 	if targetUser == "" {
 		targetUser = strings.TrimSpace(req.ChatID)
 	}
-	// 插件未显式声明分类时默认归入「插件」，使其严格受「系统与插件」场景通知权限（all/admin/off）约束，防止绕过发往公开频道
+	// 插件未显式声明分类时默认归入「插件」；若传入自定义非内置 MType，保留原值供显式策略匹配与日志追踪，
+	// 同时由 Dispatcher 按 Fail-Closed 自动继承「插件 -> 系统（默认 admin）」全局基线，严防绕过直发公开渠道或外部转发 hook。
 	mtype := strings.TrimSpace(req.MType)
 	if mtype == "" {
 		mtype = "插件"
@@ -486,7 +487,7 @@ func (a DomainNotifyAdapter) EditMessage(ctx context.Context, req pluginsdk.Noti
 	}
 	return a.Sender.Edit(ctx, domain.NotificationMessage{
 		Channel:   req.Channel,
-		MType:     req.MType,
+		MType:     strings.TrimSpace(req.MType),
 		Title:     req.Title,
 		Text:      req.Text,
 		Image:     req.Image,

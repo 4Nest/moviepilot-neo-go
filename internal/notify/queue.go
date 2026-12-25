@@ -626,6 +626,20 @@ func normalizeNotificationCategory(raw string) string {
 	return NormalizeNotificationCategory(raw)
 }
 
+// IsKnownNotificationCategory 判断给定通知分类（含别名）是否属于内置标准通知分类。
+func IsKnownNotificationCategory(raw string) bool {
+	return isKnownNotificationCategory(NormalizeNotificationCategory(raw))
+}
+
+func isKnownNotificationCategory(normCat string) bool {
+	switch normCat {
+	case "资源下载", "整理入库", "订阅", "站点", "115风控", "媒体服务器", "手动处理", "插件", "系统":
+		return true
+	default:
+		return false
+	}
+}
+
 func (d *Dispatcher) resolveGlobalScopeLocked(normCat string) NotificationScope {
 	if normCat == "" {
 		return NotificationScopeAll
@@ -637,6 +651,27 @@ func (d *Dispatcher) resolveGlobalScopeLocked(normCat string) NotificationScope 
 		return NotificationScopeAdmin
 	}
 	if d.globalAllExplicit[normCat] {
+		return NotificationScopeAll
+	}
+	// 非内置自定义分类（常见于第三方插件自定义 MType）：
+	// 若管理员未在 NotificationSwitchs 中为该自定义 MType 显式配置策略，
+	// 则严格按 Fail-Closed 继承「插件 -> 系统」全局策略（默认基线为 admin），绝不因未知分类默认泄向公开渠道或外部转发 hook。
+	if !isKnownNotificationCategory(normCat) {
+		if d.globalSwitchs["插件"] {
+			return NotificationScopeOff
+		}
+		if d.globalAdminOnly["插件"] {
+			return NotificationScopeAdmin
+		}
+		if d.globalAllExplicit["插件"] {
+			return NotificationScopeAll
+		}
+		if d.globalSwitchs["系统"] {
+			return NotificationScopeOff
+		}
+		if d.globalAdminOnly["系统"] {
+			return NotificationScopeAdmin
+		}
 		return NotificationScopeAll
 	}
 	// 面板「系统与插件」写入 mtype="系统"：当未对「插件」单独配置全局开关时，自动继承「系统」范围
@@ -660,6 +695,10 @@ func channelAllowsCategory(swSet map[string]bool, normCat string) bool {
 	}
 	// 兼容旧版 8 项渠道 switchs（含「其它」即归一化「系统」，尚未单独勾选「115风控」）
 	if normCat == "115风控" && swSet["系统"] {
+		return true
+	}
+	// 自定义/未知分类（常见于插件自定义 MType）匹配渠道的「插件」开关
+	if !isKnownNotificationCategory(normCat) && swSet["插件"] {
 		return true
 	}
 	return false

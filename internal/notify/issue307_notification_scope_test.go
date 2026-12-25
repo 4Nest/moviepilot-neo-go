@@ -515,6 +515,81 @@ func TestDispatcherSystemAndPluginGlobalScopeInheritanceAndChannelCompat(t *test
 	}
 }
 
+func TestDispatcherCustomCategoryFailClosedAndChannelPluginSwitch(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		sent     []domain.NotificationMessage
+		hookMsgs []domain.NotificationMessage
+	)
+	drv := &captureAdminDriver{
+		name:   "tg-custom-cat",
+		admins: []string{"10001"},
+		onSend: func(msg domain.NotificationMessage) {
+			mu.Lock()
+			sent = append(sent, msg)
+			mu.Unlock()
+		},
+	}
+
+	disp := NewDispatcher(QueueOptions{Capacity: 16, MaxRetries: 0, BaseRetryDelay: time.Millisecond})
+	disp.SetOnDispatch(func(msg domain.NotificationMessage) {
+		mu.Lock()
+		hookMsgs = append(hookMsgs, msg)
+		mu.Unlock()
+	})
+
+	// 默认基线下（系统=admin），渠道勾选了「插件」但未列举自定义 MType
+	disp.ReplaceAllWithScopes([]ChannelRegistration{
+		{
+			Driver:   drv,
+			Type:     "telegram",
+			Switches: []string{"整理入库", "插件", "其它"},
+		},
+	}, DefaultGlobalNotificationScopes())
+
+	// 1. 未显式配置的自定义 MType 严格继承「插件 -> 系统 = admin」：仅私聊 10001，绝不触发 OnDispatch 外部转发
+	_, n1, err := disp.SendWithStats(context.Background(), domain.NotificationMessage{
+		MType: "ThirdPartyDailySummary",
+		Title: "自定义分类默认保护",
+	})
+	if err != nil || n1 != 1 {
+		t.Fatalf("期望自定义 MType 在渠道勾选插件且有管理员时定向送达 1 次，实际 delivered=%d err=%v", n1, err)
+	}
+	// EmitDispatch 同样对自定义 MType 按 Fail-Closed 拦截
+	disp.EmitDispatch(domain.NotificationMessage{
+		MType: "ThirdPartyDailySummary",
+		Title: "EmitDispatch 拦截检查",
+	})
+	mu.Lock()
+	if len(sent) != 1 || sent[0].UserID != "10001" {
+		t.Fatalf("自定义 MType 必须定向管理员 10001，实际 sent=%+v", sent)
+	}
+	if len(hookMsgs) != 0 {
+		t.Fatalf("默认 admin 基线下自定义 MType 严禁触发 OnDispatch 外部转发，实际=%d", len(hookMsgs))
+	}
+	sent = nil
+	hookMsgs = nil
+	mu.Unlock()
+
+	// 2. 管理员在全局开关显式将该自定义 MType 设为 all 时，尊重显式策略发往默认公开目标并触发 hook
+	explicitScopes := DefaultGlobalNotificationScopes()
+	explicitScopes["ThirdPartyDailySummary"] = NotificationScopeAll
+	disp.SetGlobalScopes(explicitScopes)
+
+	_, n2, err := disp.SendWithStats(context.Background(), domain.NotificationMessage{
+		MType: "ThirdPartyDailySummary",
+		Title: "显式公开的自定义分类",
+	})
+	if err != nil || n2 != 1 {
+		t.Fatalf("显式设为 all 的自定义 MType 应正常送达，实际 delivered=%d err=%v", n2, err)
+	}
+	mu.Lock()
+	if len(sent) != 1 || sent[0].UserID != "" || len(hookMsgs) != 1 {
+		t.Fatalf("显式 all 后应发往默认公开目标且触发 hook=1，实际 sent=%+v hook=%d", sent, len(hookMsgs))
+	}
+	mu.Unlock()
+}
+
 type captureAdminDriver struct {
 	name   string
 	admins []string

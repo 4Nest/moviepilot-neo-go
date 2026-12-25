@@ -100,6 +100,7 @@ import {
   createDefaultMediaServer,
   createDefaultNotification,
   createDefaultStorage,
+  hydrateNotificationSwitches,
   isCloudStorageType,
   isDirectoryMonitorTrigger,
   newSubscribeCategoryRuleId,
@@ -111,7 +112,6 @@ import {
   type MediaServerConf,
   type NotificationConf,
   type NotificationSwitchItem,
-  type NotificationSwitchScope,
   type ScrapingPolicyValue,
   type StorageConf,
   type StructuredFilterProfile,
@@ -1442,88 +1442,7 @@ export default function SettingsPage() {
       setSelectedRssSites(b.rssSites.map(Number).filter(Number.isFinite))
     }
     if (!failedKeySet.has('NotificationSwitchs') && Array.isArray(b.notificationSwitchs) && b.notificationSwitchs.length > 0) {
-      const normalizeMType = (raw: string): string => {
-        const s = raw.trim()
-        switch (s.toLowerCase()) {
-          case '下载':
-          case '资源下载':
-          case 'download':
-          case 'downloadadded':
-            return '资源下载'
-          case '整理':
-          case '整理入库':
-          case '入库':
-          case 'organize':
-          case 'organizesuccess':
-          case 'transfer':
-          case 'strm':
-            return '整理入库'
-          case '订阅':
-          case '订阅动态':
-          case 'subscribe':
-          case 'subscribeadded':
-          case 'subscribecomplete':
-            return '订阅'
-          case '站点':
-          case '站点与签到':
-          case '站点签到':
-          case 'site':
-          case 'sitemessage':
-            return '站点'
-          case '115风控':
-          case '115 风控':
-          case '115':
-          case 'cloudguard':
-          case 'cloud115':
-          case 'u115':
-            return '115风控'
-          case '媒体服务器':
-          case '媒体库':
-          case '媒体库通知':
-          case '媒体播放':
-          case '媒体入库':
-          case 'mediaserver':
-          case 'media_server':
-            return '媒体服务器'
-          case '系统':
-          case '系统通知':
-          case '系统与插件':
-          case 'system':
-          case '其它':
-          case '其他':
-          case 'other':
-          case '工作流':
-          case 'workflow':
-            return '系统'
-          default:
-            return s
-        }
-      }
-      const normalizeAction = (item: Record<string, unknown>): NotificationSwitchScope | null => {
-        if (item.enabled === false || item.enabled === 'false' || item.enabled === 0) return 'off'
-        if (item.action === undefined || item.action === null) return null
-        const act = String(item.action).trim().toLowerCase()
-        if (act === '' || act === 'none' || act === 'off' || act === 'false' || act === 'disabled' || act === '0') {
-          return 'off'
-        }
-        if (act === 'admin' || act === 'admin_only' || act === 'admins') return 'admin'
-        if (act === 'all' || act === 'true' || act === 'enabled' || act === '1') return 'all'
-        return null
-      }
-      const switchMap = new Map<string, NotificationSwitchScope>()
-      for (const rawItem of b.notificationSwitchs) {
-        const item = rawItem as Record<string, unknown> | null
-        if (!item) continue
-        const mtype = normalizeMType(String(item.mtype || item.type || ''))
-        const action = normalizeAction(item)
-        if (mtype && action) switchMap.set(mtype, action)
-      }
-      setNotifSwitches(
-        DEFAULT_NOTIFICATION_SCENARIOS.map(sc => ({
-          ...sc,
-          action: switchMap.get(sc.mtype) || sc.action,
-        })),
-      )
+      setNotifSwitches(hydrateNotificationSwitches(b.notificationSwitchs))
     }
     if (!failedKeySet.has('SubscribeCategoryRules') && Array.isArray(b.subscribeCategoryRules)) {
       setSubCategoryRules(b.subscribeCategoryRules.map((item, idx) => normalizeSubscribeCategoryRule(item, idx)))

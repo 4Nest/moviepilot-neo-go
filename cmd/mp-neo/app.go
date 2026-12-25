@@ -996,7 +996,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		PluginHost:            pluginMgr,
 		SiteAuth:              siteAuthMgr,
 		DashboardProvider:     api.NewDashboardProvider(dlMgr, sched),
-		DirectoryMonitorState: newDirectoryMonitorStateForgetter(database),
+		DirectoryMonitorState: newDirectoryMonitorStateForgetter(database).WithU115Monitor(u115DirMonitor),
 	}
 
 	mcpAuth := mcp.NewAuthenticator(mcp.AuthConfig{
@@ -3575,8 +3575,13 @@ func loadActiveAdminRecipientsFromDB(ctx context.Context, database *db.DB) notif
 
 // loadGlobalNotificationScopes 读取 NotificationSwitchs 中的全局场景通知范围（all / admin / off）。
 // 以 notify.DefaultGlobalNotificationScopes() 作为与前端面板一致的默认基线（站点/115风控/媒体服务器/系统默认 admin），
-// 再叠加数据库中的用户显式配置，兼容新面板字段 { mtype, action }、旧格式 { type, action / enabled } 与 JSON 字符串存储。
+// 再叠加数据库中的用户显式配置，兼容新面板字段 { mtype, action/scope }、旧格式 { type, action / scope / enabled } 与 JSON 字符串存储。
+// 对于不含 action/scope 的旧格式 { type, enabled: true }：
+// - 默认公开的常规用户业务类（资源下载/整理入库/订阅）显式恢复为 all（可覆盖前序 off/admin 条目）；
+// - 默认仅管理员的运维/系统类（站点/115风控/媒体服务器/系统）与插件/未知自定义分类严守 Fail-Closed admin 基线，
+//   防止旧版无三态概念的 enabled:true 在升级后意外泄向公开群组；若需公开须显式配置 action/scope="all"。
 func loadGlobalNotificationScopes(ctx context.Context, database *db.DB) map[string]notify.NotificationScope {
+	defaults := notify.DefaultGlobalNotificationScopes()
 	scopes := notify.DefaultGlobalNotificationScopes()
 	if database == nil {
 		return scopes
@@ -3615,13 +3620,22 @@ func loadGlobalNotificationScopes(ctx context.Context, database *db.DB) map[stri
 		if normCat == "" {
 			continue
 		}
+		enabledTrue := false
 		if enRaw, exists := m["enabled"]; exists {
-			if b, ok := parseFlexBool(enRaw); ok && !b {
-				scopes[normCat] = notify.NotificationScopeOff
-				continue
+			if b, ok := parseFlexBool(enRaw); ok {
+				if !b {
+					scopes[normCat] = notify.NotificationScopeOff
+					continue
+				}
+				enabledTrue = true
 			}
 		}
-		if actRaw, exists := m["action"]; exists {
+		actRaw, hasAct := m["action"]
+		if !hasAct {
+			actRaw, hasAct = m["scope"]
+		}
+		matchedAction := false
+		if hasAct {
 			act := ""
 			if actRaw != nil {
 				act = strings.ToLower(strings.TrimSpace(fmt.Sprint(actRaw)))
@@ -3629,10 +3643,21 @@ func loadGlobalNotificationScopes(ctx context.Context, database *db.DB) map[stri
 			switch act {
 			case "", "none", "off", "false", "disabled", "0":
 				scopes[normCat] = notify.NotificationScopeOff
+				matchedAction = true
 			case "admin", "admin_only", "admins":
 				scopes[normCat] = notify.NotificationScopeAdmin
+				matchedAction = true
 			case "all", "true", "enabled", "1":
 				scopes[normCat] = notify.NotificationScopeAll
+				matchedAction = true
+			}
+		}
+		if !matchedAction && enabledTrue {
+			if defScope, hasDef := defaults[normCat]; hasDef && defScope == notify.NotificationScopeAll {
+				scopes[normCat] = notify.NotificationScopeAll
+			} else {
+				// 站点/115风控/媒体服务器/系统/插件/未知自定义分类在仅有旧版 enabled:true 时严守 Fail-Closed admin 基线
+				scopes[normCat] = notify.NotificationScopeAdmin
 			}
 		}
 	}
@@ -5428,11 +5453,19 @@ func resolveMediaServerRefreshDebounce(ctx context.Context, cfgMgr *config.Manag
 		return time.Duration(sec) * time.Second
 	}
 	if database != nil {
-		for _, k := range []string{config.EnvConfigKeyPrefix + "EMBY_REFRESH_DEBOUNCE_SEC", "EMBY_REFRESH_DEBOUNCE_SEC"} {
-			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+		// 优先读取 Env:EMBY_REFRESH_DEBOUNCE_SEC：若该键已显式持久化（含通过 /api/v1/system/env 清空为 "" / nil / 0），
+		// 直接按该键生效或回退默认值 3s，绝不向下回落被历史残留裸键阴影阻塞。
+		if raw, ok, err := database.GetConfig(ctx, config.EnvConfigKeyPrefix+"EMBY_REFRESH_DEBOUNCE_SEC"); err == nil && ok {
+			if raw != nil {
 				if sec, valid := parseSec(raw); valid && sec > 0 {
 					return clamp(sec)
 				}
+			}
+			return mediaserver.DefaultRefreshDebounce
+		}
+		if raw, ok, err := database.GetConfig(ctx, "EMBY_REFRESH_DEBOUNCE_SEC"); err == nil && ok && raw != nil {
+			if sec, valid := parseSec(raw); valid && sec > 0 {
+				return clamp(sec)
 			}
 		}
 	}

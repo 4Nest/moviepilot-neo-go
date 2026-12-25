@@ -125,3 +125,38 @@ func TestIssue316_TMDBLocaleDebounceProbeAndStrmFallback(t *testing.T) {
 		t.Fatalf("U115StrmConfig 无 strm_output_dir 时应回退 StrmPolicyConfig，实际=%+v", mappings)
 	}
 }
+
+// TestEmbyRefreshDebounceResetClearsBareKeyShadow 验证：
+// 1. 历史裸键 EMBY_REFRESH_DEBOUNCE_SEC=45 存在时，经 UpdateEnv 置空后恢复默认 3s 且同步清理裸键阴影；
+// 2. 即使存量库已同时存在 Env:EMBY_REFRESH_DEBOUNCE_SEC="" 与历史残留裸键 45，读取层亦直接恢复默认 3s。
+func TestEmbyRefreshDebounceResetClearsBareKeyShadow(t *testing.T) {
+	ctx := context.Background()
+	database, cfgMgr := openIssue316AppDB(t)
+
+	// 1. 仅存在历史裸键 45 -> 生效 45s
+	if err := database.SetConfig(ctx, "EMBY_REFRESH_DEBOUNCE_SEC", 45); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveMediaServerRefreshDebounce(ctx, cfgMgr, database); got != 45*time.Second {
+		t.Fatalf("期望重置前防抖为 45s，实际=%v", got)
+	}
+
+	// 2. 通过 UpdateEnv 清空恢复默认 -> 同步清裸键阴影并立即恢复默认 3s
+	if _, _, _, err := cfgMgr.UpdateEnv(ctx, map[string]any{"EMBY_REFRESH_DEBOUNCE_SEC": ""}); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveMediaServerRefreshDebounce(ctx, cfgMgr, database); got != mediaserver.DefaultRefreshDebounce {
+		t.Fatalf("清空 EMBY_REFRESH_DEBOUNCE_SEC 后应恢复默认 %v，实际=%v", mediaserver.DefaultRefreshDebounce, got)
+	}
+
+	// 3. 存量脏库场景：Env:EMBY_REFRESH_DEBOUNCE_SEC="" 与历史裸键 45 并存时，显式 Env: 键优先恢复默认 3s
+	if err := database.SetConfig(ctx, "EMBY_REFRESH_DEBOUNCE_SEC", 45); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.SetConfig(ctx, config.EnvConfigKeyPrefix+"EMBY_REFRESH_DEBOUNCE_SEC", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveMediaServerRefreshDebounce(ctx, cfgMgr, database); got != mediaserver.DefaultRefreshDebounce {
+		t.Fatalf("存量脏库 Env:EMBY_REFRESH_DEBOUNCE_SEC=\"\" 与裸键共存时应恢复默认 %v，实际=%v", mediaserver.DefaultRefreshDebounce, got)
+	}
+}

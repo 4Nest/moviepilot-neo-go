@@ -337,6 +337,156 @@ export const DEFAULT_NOTIFICATION_SCENARIOS: NotificationSwitchItem[] = [
   { mtype: '系统', label: '系统与插件', desc: '任务异常、版本更新与定时维护报告', action: 'admin' },
 ]
 
+const DEFAULT_NOTIFICATION_SCOPE_BY_MTYPE: Readonly<Record<string, NotificationSwitchScope>> = Object.freeze(
+  Object.fromEntries(DEFAULT_NOTIFICATION_SCENARIOS.map(sc => [sc.mtype, sc.action])),
+)
+
+/**
+ * 与后端 internal/notify/queue.go::NormalizeNotificationCategory 保持 100% 一致的通知分类别名归一化，
+ * 杜绝 UI 显示 admin 而后端实际按 all/off 生效的安全错位。
+ */
+export function normalizeNotificationMType(raw: string): string {
+  const s = raw.trim()
+  if (!s) return ''
+  switch (s.toLowerCase()) {
+    case '下载':
+    case '资源下载':
+    case 'download':
+    case 'downloadadded':
+      return '资源下载'
+    case '整理':
+    case '整理入库':
+    case '入库':
+    case 'organize':
+    case 'organizesuccess':
+    case 'transfer':
+    case 'strm':
+      return '整理入库'
+    case '订阅':
+    case '订阅动态':
+    case 'subscribe':
+    case 'subscribeadded':
+    case 'subscribecomplete':
+      return '订阅'
+    case '站点':
+    case '站点与签到':
+    case '站点签到':
+    case 'site':
+    case 'sitemessage':
+      return '站点'
+    case '115风控':
+    case '115 风控':
+    case '115':
+    case 'cloudguard':
+    case 'cloud115':
+    case 'u115':
+    case 'cloud139':
+    case 'u139':
+      return '115风控'
+    case '媒体服务器':
+    case '媒体库':
+    case '媒体库通知':
+    case '媒体播放':
+    case '媒体入库':
+    case 'mediaserver':
+    case 'media_server':
+    case 'emby':
+    case 'jellyfin':
+    case 'plex':
+      return '媒体服务器'
+    case '手动处理':
+    case 'manual':
+      return '手动处理'
+    case '插件':
+    case '插件消息':
+    case 'plugin':
+      return '插件'
+    case '系统':
+    case '系统通知':
+    case '系统与插件':
+    case 'system':
+    case '其它':
+    case '其他':
+    case 'other':
+    case '工作流':
+    case 'workflow':
+    case '告警':
+    case 'alert':
+      return '系统'
+    default:
+      return s
+  }
+}
+
+function parseFlexNotificationBool(raw: unknown): boolean | null {
+  if (typeof raw === 'boolean') return raw
+  if (typeof raw === 'number') {
+    if (raw === 0) return false
+    if (raw === 1) return true
+    return null
+  }
+  if (typeof raw === 'string') {
+    const s = raw.trim().toLowerCase()
+    if (s === 'true' || s === '1' || s === 'yes' || s === 'on') return true
+    if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false
+  }
+  return null
+}
+
+/**
+ * 与后端 cmd/mp-neo/app.go::loadGlobalNotificationScopes 保持一致的策略解析：
+ * - enabled=false -> 'off'
+ * - 显式 action/scope 字段优先解析为 'all' | 'admin' | 'off'
+ * - 仅有旧版 enabled=true（无 action/scope）时：默认公开类恢复 'all'，默认仅管理员类严守 'admin' Fail-Closed 基线
+ */
+export function normalizeNotificationSwitchAction(
+  item: Record<string, unknown>,
+  normalizedMType?: string,
+): NotificationSwitchScope | null {
+  let enabledTrue = false
+  if (item.enabled !== undefined) {
+    const b = parseFlexNotificationBool(item.enabled)
+    if (b === false) return 'off'
+    if (b === true) enabledTrue = true
+  }
+  const hasAction = Object.prototype.hasOwnProperty.call(item, 'action')
+  const hasScope = Object.prototype.hasOwnProperty.call(item, 'scope')
+  if (hasAction || hasScope) {
+    const actRaw = hasAction ? item.action : item.scope
+    const act = actRaw === undefined || actRaw === null ? '' : String(actRaw).trim().toLowerCase()
+    if (act === '' || act === 'none' || act === 'off' || act === 'false' || act === 'disabled' || act === '0') {
+      return 'off'
+    }
+    if (act === 'admin' || act === 'admin_only' || act === 'admins') return 'admin'
+    if (act === 'all' || act === 'true' || act === 'enabled' || act === '1') return 'all'
+  }
+  if (enabledTrue) {
+    const mtype = normalizedMType ? normalizeNotificationMType(normalizedMType) : ''
+    return DEFAULT_NOTIFICATION_SCOPE_BY_MTYPE[mtype] === 'all' ? 'all' : 'admin'
+  }
+  return null
+}
+
+/** 将后端返回的 NotificationSwitchs 列表水合为面板 7 项配置（保持与后端 loadGlobalNotificationScopes 100% 对齐）。 */
+export function hydrateNotificationSwitches(rawList: unknown): NotificationSwitchItem[] {
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    return DEFAULT_NOTIFICATION_SCENARIOS.map(sc => ({ ...sc }))
+  }
+  const switchMap = new Map<string, NotificationSwitchScope>()
+  for (const rawItem of rawList) {
+    if (!rawItem || typeof rawItem !== 'object') continue
+    const item = rawItem as Record<string, unknown>
+    const mtype = normalizeNotificationMType(String(item.mtype || item.type || ''))
+    if (!mtype) continue
+    const action = normalizeNotificationSwitchAction(item, mtype)
+    if (action) switchMap.set(mtype, action)
+  }
+  return DEFAULT_NOTIFICATION_SCENARIOS.map(sc => ({
+    ...sc,
+    action: switchMap.get(sc.mtype) || sc.action,
+  }))
+}
+
 export const DOWNLOADER_TYPE_META: Record<string, { label: string; short: string; toneClass: string }> = {
   qbittorrent: { label: 'qBittorrent', short: 'qB', toneClass: 'bg-[var(--tone-sky-soft)] text-[var(--tone-sky)]' },
   transmission: { label: 'Transmission', short: 'TR', toneClass: 'bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]' },
