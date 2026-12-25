@@ -112,6 +112,9 @@ import { copyTextToClipboard } from '@/lib/clipboard'
 import { formatWorkflowScenarioLabel } from '@/lib/displayLabels'
 import type { WorkflowItem, WorkflowSimulationResult } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
+
+const FLOW_DELETE_KEY_CODE = ['Delete', 'Backspace']
+const FLOW_FIT_VIEW_OPTIONS = { padding: 0.22 } as const
 import {
   WORKFLOW_ACTION_CATALOG,
   WORKFLOW_CATEGORY_META,
@@ -1038,9 +1041,9 @@ function WorkflowCanvasWorkspace({
               setSelectedNodeId(null)
               setSelectedEdgeId(null)
             }}
-            deleteKeyCode={['Delete', 'Backspace']}
+            deleteKeyCode={FLOW_DELETE_KEY_CODE}
             fitView
-            fitViewOptions={{ padding: 0.22 }}
+            fitViewOptions={FLOW_FIT_VIEW_OPTIONS}
             minZoom={0.25}
             maxZoom={1.8}
           >

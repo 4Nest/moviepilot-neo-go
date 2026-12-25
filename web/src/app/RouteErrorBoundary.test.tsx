@@ -1,0 +1,80 @@
+import React from 'react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { AppErrorBoundary, sanitizeUrlForReport } from './RouteErrorBoundary'
+import * as clipboardModule from '@/lib/clipboard'
+
+describe('RouteErrorBoundary 诊断信息与 URL 脱敏', () => {
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    window.history.replaceState({}, '', '/')
+  })
+
+  it('sanitizeUrlForReport 剔除 origin、脱敏敏感查询参数并兜底非法输入', () => {
+    expect(
+      sanitizeUrlForReport(
+        'https://demo.example.invalid:3000/settings?tab=directory&token=tok123&api_key=k456&Password=p789&access_token=at0&sig=s1#section',
+      ),
+    ).toBe('/settings?tab=directory&token=[REDACTED]&api_key=[REDACTED]&Password=[REDACTED]&access_token=[REDACTED]&sig=[REDACTED]#section')
+
+    expect(
+      sanitizeUrlForReport('/files?path=%2Fmedia&apikey=abc&secret=xyz&cookie=c1&auth=a1&authorization=b1&code=99&signature=sg&passwd=pw'),
+    ).toBe(
+      '/files?path=%2Fmedia&apikey=[REDACTED]&secret=[REDACTED]&cookie=[REDACTED]&auth=[REDACTED]&authorization=[REDACTED]&code=[REDACTED]&signature=[REDACTED]&passwd=[REDACTED]',
+    )
+
+    // 非法 URL 兜底：不抛错且不含 origin 与敏感明文
+    const malformed = sanitizeUrlForReport('http://[::broken/view?token=leak-me&ok=1#top')
+    expect(malformed).toBe('/view?token=[REDACTED]&ok=1#top')
+    expect(malformed).not.toContain('leak-me')
+    expect(malformed).not.toContain('http://')
+
+    expect(sanitizeUrlForReport('')).toBe('/')
+  })
+
+  it('子组件抛错后技术详情与复制内容均包含 Component Stack、边界名、上下文与脱敏 Route', async () => {
+    window.history.replaceState({}, '', '/settings?tab=directory&token=secret-tok&api_key=secret-key#storage')
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const copySpy = vi.spyOn(clipboardModule, 'copyTextToClipboard').mockResolvedValue(true)
+
+    function BrokenFeaturePanel(): React.ReactNode {
+      throw new Error('Maximum update depth exceeded')
+    }
+
+    try {
+      render(
+        <AppErrorBoundary resetKey="/settings" boundaryName="RouteErrorBoundary">
+          <BrokenFeaturePanel />
+        </AppErrorBoundary>,
+      )
+
+      expect(screen.getByText('页面渲染出现异常')).toBeInTheDocument()
+
+      // 展开「查看技术详情」并核实 <pre> 诊断报告内容
+      fireEvent.click(screen.getByRole('button', { name: '查看技术详情' }))
+      const pre = document.querySelector('pre')
+      expect(pre).toBeTruthy()
+      const detailText = pre?.textContent || ''
+
+      expect(detailText).toContain('[页面渲染出现异常] (RouteErrorBoundary)')
+      expect(detailText).toContain('Route: /settings?tab=directory&token=[REDACTED]&api_key=[REDACTED]#storage')
+      expect(detailText).not.toContain('http://')
+      expect(detailText).not.toContain('secret-tok')
+      expect(detailText).not.toContain('secret-key')
+      expect(detailText).toContain('Error: Error: Maximum update depth exceeded')
+      expect(detailText).toContain('Context: time=')
+      expect(detailText).toContain('Component Stack:')
+      expect(detailText).toContain('BrokenFeaturePanel')
+      expect(detailText).toContain('Stack:')
+
+      // 点击「复制报错信息」确认写入剪贴板的文本与技术详情一致
+      fireEvent.click(screen.getByRole('button', { name: '复制报错信息' }))
+      await waitFor(() => expect(copySpy).toHaveBeenCalledTimes(1))
+      const copiedText = copySpy.mock.calls[0]?.[0] || ''
+      expect(copiedText).toBe(detailText)
+    } finally {
+      consoleSpy.mockRestore()
+    }
+  })
+})

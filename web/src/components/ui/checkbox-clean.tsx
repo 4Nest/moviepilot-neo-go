@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, type ComponentPropsWithRef, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, type ComponentPropsWithRef, type ReactNode } from "react";
 
 /*
  * Checkbox – a single self-contained file, clean style.
@@ -40,6 +40,17 @@ export function Checkbox({
   const descId = `${autoId}-desc`;
   const errorId = `${autoId}-error`;
   const input = useRef<HTMLInputElement | null>(null);
+  const indeterminateRef = useRef(indeterminate);
+  indeterminateRef.current = indeterminate;
+  const setInputRef = useCallback(
+    (el: HTMLInputElement | null) => {
+      input.current = el;
+      if (el) el.indeterminate = indeterminateRef.current;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
   const showsError = error != null && typeof error !== "boolean" && error !== "";
 
   // Indeterminate is a property, not an attribute
@@ -62,12 +73,7 @@ export function Checkbox({
         <span className="ui-chkc__control">
           <input
             {...rest}
-            ref={(el) => {
-              input.current = el;
-              if (el) el.indeterminate = indeterminate;
-              if (typeof ref === "function") ref(el);
-              else if (ref) ref.current = el;
-            }}
+            ref={setInputRef}
             id={inputId}
             type="checkbox"
             className="ui-chkc__input"

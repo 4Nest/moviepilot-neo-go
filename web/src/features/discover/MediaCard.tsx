@@ -505,6 +505,7 @@ function MediaCardInner({
     () => buildMediaResourceSearchHref(item, { fallbackSource, fallbackType }),
     [item, fallbackSource, fallbackType],
   )
+  const seasonDialogMedia = useMemo(() => ({ ...item, type: '电视剧' }), [item])
 
   useEffect(() => {
     setImgFailed(false)
@@ -945,7 +946,7 @@ function MediaCardInner({
         <SubscribeSeasonDialog
           open={seasonDialogOpen}
           onOpenChange={setSeasonDialogOpen}
-          media={{ ...item, type: '电视剧' }}
+          media={seasonDialogMedia}
           onOpenEdit={sub => setEditingSub(sub)}
         />
       )}

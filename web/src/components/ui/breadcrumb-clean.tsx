@@ -2,6 +2,7 @@
 
 import {
   createElement,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -53,13 +54,23 @@ export function Breadcrumb({
   ref,
   ...rest
 }: BreadcrumbProps) {
+  const nav = useRef<HTMLElement | null>(null);
   const list = useRef<HTMLOListElement>(null);
+  const setNavRef = useCallback(
+    (el: HTMLElement | null) => {
+      nav.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
   const n = items.length;
   // Folded by count: everything past maxItems, taken from just after the first crumb
   const byCount = n > Math.max(2, maxItems) ? n - Math.max(2, maxItems) : 0;
-  // Folded by width: one more each time the row doesn't fit, until only the first and the current are left
+  const maxExtra = Math.max(0, n - 2 - byCount);
+  // Folded by width: computed in one pass so deep paths never exceed React's nested update limit
   const [extra, setExtra] = useState(0);
-  const [, setWidth] = useState(0);
+  const [containerWidth, setContainerWidth] = useState(0);
   const sig = items.map((i) => i.label).join("\u0000") + `|${maxItems}`;
   const [seen, setSeen] = useState(sig);
   if (seen !== sig) {
@@ -69,25 +80,52 @@ export function Breadcrumb({
   const hidden = Math.min(Math.max(0, n - 2), byCount + extra);
   const folded = items.slice(1, 1 + hidden);
 
-  // Before paint: still too tight for every crumb at a readable width – fold one more
+  // Before paint: compute the target fold count in one pass so <= availWidth converges without cascading updates
   useLayoutEffect(() => {
     const ol = list.current;
-    if (!ol || hidden >= n - 2) return;
-    if (need(ol) > ol.clientWidth + 1) setExtra((e) => e + 1);
-  });
+    if (!ol || n <= 2 || extra >= maxExtra) return;
+    const navWidth = nav.current?.clientWidth ?? 0;
+    const avail = navWidth > 0 ? navWidth : ol.clientWidth;
+    if (avail <= 0) return;
 
-  // A narrower or wider row starts over from the folding by count
+    const total = need(ol);
+    if (total <= avail + 1) return;
+
+    const children = Array.from(ol.children) as HTMLElement[];
+    const startIdx = hidden > 0 ? 3 : 1;
+    const endIdx = children.length - 2; // 保留最后一对分隔符与当前页
+    let remaining = total;
+    let add = 0;
+    for (let idx = startIdx; idx < endIdx && remaining > avail + 1; idx += 2) {
+      const sepEl = children[idx];
+      const crumbEl = children[idx + 1];
+      if (!sepEl || !crumbEl) break;
+      const sepW = itemNeed(sepEl);
+      const crumbW = itemNeed(crumbEl);
+      // 首次引入折叠按钮时，sep-more 抵消当前分隔符，净减少量为当前项宽度减去折叠按钮宽度
+      const gain = hidden === 0 && add === 0 ? crumbW - MORE_WIDTH : sepW + crumbW;
+      remaining -= gain;
+      add += 1;
+    }
+
+    const nextExtra = Math.min(maxExtra, extra + Math.max(1, add));
+    if (nextExtra !== extra) setExtra(nextExtra);
+  }, [sig, extra, hidden, maxExtra, n, containerWidth]);
+
+  // 监听稳定外层容器 <nav>，仅在宽度增大时重置折叠，变窄只重新评估以免折叠自身引发震荡
   useEffect(() => {
-    const ol = list.current;
-    if (!ol || typeof ResizeObserver === "undefined") return;
-    let width = ol.clientWidth;
+    const host = nav.current ?? list.current?.parentElement ?? null;
+    if (!host || typeof ResizeObserver === "undefined") return;
+    let width = host.clientWidth;
     const ro = new ResizeObserver(() => {
-      if (Math.abs(ol.clientWidth - width) < 1) return;
-      width = ol.clientWidth;
-      setExtra(0);
-      setWidth(width);
+      const nextWidth = host.clientWidth;
+      if (Math.abs(nextWidth - width) < 1) return;
+      const grew = nextWidth > width + 1;
+      width = nextWidth;
+      if (grew) setExtra(0);
+      setContainerWidth(nextWidth);
     });
-    ro.observe(ol);
+    ro.observe(host);
     return () => ro.disconnect();
   }, [n === 0]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -124,7 +162,7 @@ export function Breadcrumb({
   return (
     <nav
       {...rest}
-      ref={ref}
+      ref={setNavRef}
       aria-label={ariaLabel}
       className={["ui-bcrc", className].filter(Boolean).join(" ")}
       data-tight={hidden >= n - 2 && n > 2 ? "" : undefined}
@@ -188,17 +226,22 @@ const fullTitle = (label: string) => (e: MouseEvent<HTMLElement>) => {
   else e.currentTarget.removeAttribute("title");
 };
 
+function itemNeed(li: HTMLElement) {
+  const label = li.querySelector<HTMLElement>("[data-label]");
+  const box = li.getBoundingClientRect().width;
+  return label ? box - label.getBoundingClientRect().width + Math.min(label.scrollWidth, CAP) : box;
+}
+
 /** The width the crumbs want: each at its full name, but no more than the 200px a label may take */
 function need(ol: HTMLElement) {
   let sum = 0;
   for (const li of Array.from(ol.children) as HTMLElement[]) {
-    const label = li.querySelector<HTMLElement>("[data-label]");
-    const box = li.getBoundingClientRect().width;
-    sum += label ? box - label.getBoundingClientRect().width + Math.min(label.scrollWidth, CAP) : box;
+    sum += itemNeed(li);
   }
   return sum;
 }
 const CAP = 200;
+const MORE_WIDTH = 24;
 
 /* ---------- The folded crumbs: … and its menu ---------- */
 

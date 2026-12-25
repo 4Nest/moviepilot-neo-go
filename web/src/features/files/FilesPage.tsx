@@ -1938,7 +1938,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                         aria-label="当前路径面包屑"
                         separator="slash"
                         maxItems={5}
-                        className="text-xs mp-privacy"
+                        className="w-full min-w-0 text-xs mp-privacy"
                         items={breadcrumbs.map(bc => ({
                           label: bc.label,
                           onClick: () => navigateTo(bc.path),

@@ -107,4 +107,68 @@ describe('GlobalTooltipHost', () => {
     const tooltip = screen.getByRole('tooltip')
     expect(tooltip.getAttribute('data-side')).toBe('bottom')
   })
+
+  it('右缘长文案悬停场景下离屏首测、重算次数受限且不触发 React #185', () => {
+    const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect
+    let tipMeasureCount = 0
+    const measuredLefts: string[] = []
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.getAttribute('data-mp-global-tooltip') === 'true') {
+        tipMeasureCount += 1
+        measuredLefts.push(this.style.left)
+        // 模拟若首测落在右缘会产生持续漂移的窄列折行，验证组件在离屏 (0, 0) 完成自然尺寸测量且不陷入循环
+        const parsedLeft = Number.parseFloat(this.style.left || '0')
+        const width = parsedLeft > 500 ? 48 + (tipMeasureCount % 7) * 6 : 280
+        const height = parsedLeft > 500 ? 96 + (tipMeasureCount % 5) * 8 : 36
+        return {
+          x: parsedLeft,
+          y: 0,
+          left: parsedLeft,
+          top: 0,
+          right: parsedLeft + width,
+          bottom: height,
+          width,
+          height,
+          toJSON: () => ({}),
+        }
+      }
+      return originalGetBoundingClientRect.call(this)
+    })
+
+    try {
+      render(
+        <>
+          <GlobalTooltipHost />
+          <button
+            data-testid="right-edge-btn"
+            title="这是一段非常长的右缘悬浮提示文案，用于验证贴近视口右边界时不会因折行导致无限同步更新循环"
+          >
+            右缘操作
+          </button>
+        </>,
+      )
+
+      const btn = screen.getByTestId('right-edge-btn')
+      mockElementRect(btn, { left: window.innerWidth - 20, top: 200, width: 16, height: 24 })
+
+      expect(() => {
+        fireEvent.pointerOver(btn, { bubbles: true, pointerType: 'mouse' })
+        act(() => {
+          vi.advanceTimersByTime(220)
+        })
+      }).not.toThrow()
+
+      const tooltip = screen.getByRole('tooltip')
+      expect(tipMeasureCount).toBeGreaterThanOrEqual(1)
+      expect(tipMeasureCount).toBeLessThanOrEqual(2)
+      expect(measuredLefts[0]).toBe('0px')
+      expect(tooltip.style.visibility).toBe('visible')
+      expect(Number.parseInt(tooltip.style.left, 10)).toBeLessThanOrEqual(window.innerWidth - 280)
+    } finally {
+      rectSpy.mockRestore()
+    }
+  })
 })

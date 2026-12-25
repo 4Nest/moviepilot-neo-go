@@ -336,7 +336,7 @@ export function StoragePathPickerDialog({
                   aria-label="目录路径导航"
                   separator="chevron"
                   maxItems={4}
-                  className={cn('text-xs', breadcrumbs.length > 0 && 'mp-privacy')}
+                  className={cn('w-full min-w-0 text-xs', breadcrumbs.length > 0 && 'mp-privacy')}
                   items={[
                     {
                       label: activeStorageLabel,

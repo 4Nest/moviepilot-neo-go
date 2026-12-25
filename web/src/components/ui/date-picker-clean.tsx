@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 
 /*
  * Date Picker – a single self-contained file, clean style.
@@ -173,6 +173,14 @@ export function DatePicker({
   const [dir, setDir] = useState<1 | -1>(1);
 
   const trigger = useRef<HTMLButtonElement | null>(null);
+  const setTriggerRef = useCallback(
+    (el: HTMLButtonElement | null) => {
+      trigger.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    },
+    [ref],
+  );
   const panel = useRef<HTMLDivElement | null>(null);
   // Only an opening or the keys move the focus onto a day – not a press on the month arrows, not a preview
   const moveFocus = useRef(false);
@@ -315,11 +323,7 @@ export function DatePicker({
         </div>
       )}
       <button
-        ref={(el) => {
-          trigger.current = el;
-          if (typeof ref === "function") ref(el);
-          else if (ref) ref.current = el;
-        }}
+        ref={setTriggerRef}
         id={triggerId}
         type="button"
         className="ui-dpkc__trigger"
