@@ -469,6 +469,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_tvdbid ON mediaserveritem (tvdbid)`,
 		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_imdbid ON mediaserveritem (imdbid)`,
 		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_imdbid_lower_item_type ON mediaserveritem (LOWER(COALESCE(imdbid, '')), item_type)`,
+		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_title_year_item_type ON mediaserveritem (title, year, item_type)`,
 		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_server_library ON mediaserveritem (server, library)`,
 
 		// 18. message
