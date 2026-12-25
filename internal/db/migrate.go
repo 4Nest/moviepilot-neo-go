@@ -627,6 +627,20 @@ func (d *DB) Migrate(ctx context.Context) error {
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`, bigIntType),
 		`CREATE INDEX IF NOT EXISTS idx_cloud115_upload_cache_group_exp ON cloud115_upload_cache (group_name, expires_at_ms)`,
+
+		// 扩展表 7: u115_monitor_state（按文件主记录增量持久化 115 目录监控已处理状态，避免全量重写 systemconfig 大 JSON）
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS u115_monitor_state (
+			record_key TEXT PRIMARY KEY,
+			remote_file_id TEXT NOT NULL DEFAULT '',
+			pick_code TEXT NOT NULL DEFAULT '',
+			sha1 TEXT NOT NULL DEFAULT '',
+			cloud_path TEXT NOT NULL DEFAULT '',
+			dest_path TEXT NOT NULL DEFAULT '',
+			file_size %s NOT NULL DEFAULT 0,
+			processed_at %s NOT NULL DEFAULT 0,
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`, bigIntType, bigIntType),
+		`CREATE INDEX IF NOT EXISTS idx_u115_monitor_state_processed_at ON u115_monitor_state (processed_at, record_key)`,
 	}
 
 	// 拆分表创建与存量表可选索引：

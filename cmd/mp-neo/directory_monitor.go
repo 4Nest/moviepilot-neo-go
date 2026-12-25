@@ -311,32 +311,36 @@ func (f *directoryMonitorStateForgetter) ForgetProcessedPaths(ctx context.Contex
 	for _, p := range paths {
 		addKey(p)
 	}
-	if len(keys) == 0 {
-		return nil
-	}
-	return mutateDirectoryMonitorState(ctx, f.db, func(state map[string]directoryMonitorFileFingerprint) bool {
-		changed := false
-		for _, k := range keys {
-			if _, ok := state[k]; ok {
-				delete(state, k)
-				changed = true
+	var localErr error
+	if len(keys) > 0 {
+		localErr = mutateDirectoryMonitorState(ctx, f.db, func(state map[string]directoryMonitorFileFingerprint) bool {
+			changed := false
+			for _, k := range keys {
+				if _, ok := state[k]; ok {
+					delete(state, k)
+					changed = true
+				}
 			}
-		}
-		return changed
-	})
+			return changed
+		})
+	}
+	u115Err := getU115MonitorStateStore(f.db).forgetProcessedPaths(ctx, f.db, paths)
+	return errors.Join(localErr, u115Err)
 }
 
 func (f *directoryMonitorStateForgetter) ClearProcessedState(ctx context.Context) error {
 	if f == nil || f.db == nil {
 		return nil
 	}
-	return mutateDirectoryMonitorState(ctx, f.db, func(state map[string]directoryMonitorFileFingerprint) bool {
+	localErr := mutateDirectoryMonitorState(ctx, f.db, func(state map[string]directoryMonitorFileFingerprint) bool {
 		if len(state) == 0 {
 			return false
 		}
 		clear(state)
 		return true
 	})
+	u115Err := getU115MonitorStateStore(f.db).clear(ctx, f.db)
+	return errors.Join(localErr, u115Err)
 }
 
 func runDirectoryMonitorJob(ctx context.Context, deps transferJobDeps, report scheduler.ProgressReporter) error {
