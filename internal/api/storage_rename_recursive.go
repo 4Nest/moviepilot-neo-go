@@ -191,6 +191,31 @@ func (c *dirMediaCache) resolveRootMedia(sampleDirChain []string) *domain.MediaI
 	return c.rootMedia
 }
 
+// dirRenameHasSeasonEpisodeEvidence 判断文件级解析结果是否自带季集证据（SxxEyy / 纯季号 / 集号）。
+// 目录递归重命名以该证据裁定媒体类型，避免目录名丢失季线索后整目录被当成电影。
+func dirRenameHasSeasonEpisodeEvidence(parsed *domain.ParsedMedia) bool {
+	if parsed == nil {
+		return false
+	}
+	if parsed.BeginSeason != nil || parsed.BeginEpisode != nil {
+		return true
+	}
+	if len(parsed.EpisodeList) > 0 || strings.TrimSpace(parsed.SeasonEpisode) != "" {
+		return true
+	}
+	return false
+}
+
+// dirRenameMediaTypeConflicts 判断作品级元数据类型是否与文件级季集证据冲突。
+// 文件明确带季集却拿到电影元数据，说明作品级识别（多由已改名的规范目录名触发）命中了同名电影，
+// 该元数据不可用于渲染剧集文件名，调用方应丢弃并回落文件级识别。
+func dirRenameMediaTypeConflicts(parsed *domain.ParsedMedia, media *domain.MediaInfo) bool {
+	if media == nil || media.Type != domain.MediaTypeMovie {
+		return false
+	}
+	return dirRenameHasSeasonEpisodeEvidence(parsed)
+}
+
 // computeRecommendedFileName 为目录内的单个媒体文件渲染推荐纯文件名（仅文件末段，不含路径，保留原扩展名）。
 func (c *dirMediaCache) computeRecommendedFileName(virtualRelPath, fileName string) (string, bool) {
 	ext := filepath.Ext(fileName)
@@ -207,8 +232,15 @@ func (c *dirMediaCache) computeRecommendedFileName(virtualRelPath, fileName stri
 	if parsed == nil {
 		return "", false
 	}
-	// 优先复用目录级识别到的标准作品信息，避免几十集重复查询 TMDB
+	// 优先复用目录级识别到的标准作品信息，避免几十集重复查询 TMDB；
+	// 但目录名被改成规范名后可能丢失 Sxx 季线索，目录级识别会命中同名电影，
+	// 此时以文件自带的季集证据为准丢弃该结果，回落到文件级识别重新定类型（Issue #337）。
 	rootMedia := c.resolveRootMedia(dirChain)
+	if rootMedia != nil && dirRenameMediaTypeConflicts(parsed, rootMedia) {
+		// 目录名丢失季线索后目录级识别命中了同名电影，该结果已被文件季集证据证伪：丢弃缓存并回落文件级识别
+		rootMedia = nil
+		c.rootMedia = nil
+	}
 	if rootMedia != nil {
 		mCopy := *rootMedia
 		media = &mCopy
@@ -221,6 +253,11 @@ func (c *dirMediaCache) computeRecommendedFileName(virtualRelPath, fileName stri
 		}
 		if m2 != nil {
 			media = m2
+			// 未被季集证据证伪的文件级结果回填为目录级基准，供同目录后续文件复用，避免逐集重复查询
+			if !dirRenameMediaTypeConflicts(parsed, m2) {
+				mCopy := *m2
+				c.rootMedia = &mCopy
+			}
 		}
 	}
 
@@ -228,12 +265,19 @@ func (c *dirMediaCache) computeRecommendedFileName(virtualRelPath, fileName stri
 	if media != nil && media.Type != "" && media.Type != domain.MediaTypeUnknown {
 		mType = media.Type
 	}
+	if dirRenameMediaTypeConflicts(parsed, media) {
+		mType = domain.MediaTypeTV
+	}
 	if mType == "" || mType == domain.MediaTypeUnknown {
-		if parsed.BeginSeason != nil || parsed.BeginEpisode != nil {
+		if dirRenameHasSeasonEpisodeEvidence(parsed) {
 			mType = domain.MediaTypeTV
 		} else {
 			mType = domain.MediaTypeMovie
 		}
+	}
+	// 兜底识别仍返回电影元数据时改用文件级解析结果渲染，避免剧集套用电影片名与电影模板
+	if dirRenameMediaTypeConflicts(parsed, media) {
+		media = nil
 	}
 	if media == nil {
 		title := strings.TrimSpace(parsed.Title)
