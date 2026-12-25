@@ -424,3 +424,205 @@ func TestTelegramForcePlainAndSendPhotoWithOverflowAndFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestTelegramIssue332PlainTemplateConsistencyAndRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	type capturedReq struct {
+		path    string
+		payload map[string]any
+	}
+	newMockTG := func(richEnabled bool) (*TelegramClient, *[]capturedReq, *sync.Mutex, func()) {
+		var (
+			mu   sync.Mutex
+			reqs []capturedReq
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			reqs = append(reqs, capturedReq{path: r.URL.Path, payload: body})
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":33201}}`))
+		}))
+		tg := NewTelegramClient(TelegramConfig{
+			BotToken:           "111:ISSUE332_TOK",
+			DefaultChatID:      "222",
+			APIBaseURL:         srv.URL,
+			RichMessageEnabled: richEnabled,
+			HTTPClient:         srv.Client(),
+		})
+		return tg, &reqs, &mu, srv.Close
+	}
+
+	plainKVText := strings.Join([]string{
+		"🎯 *季集：* S01E01",
+		"📊 总集：未知",
+		"🖥️ 分辨率：2160p",
+		"🌈 画质：2160p WEB-DL",
+		"⭐ 评分：8.5",
+		"🎬 片源：WEB-DL",
+		"🔊 音频：未知",
+		"> 这是一段剧情引用",
+	}, "\n")
+
+	// 1. TELEGRAM_RICH_MESSAGE=false + 普通模板（无 parse_mode、无 RichHTML/RichMarkdown）：
+	//    实际事件推送（ForcePlain=false）必须与模板测试（ForcePlain=true）输出逐字节一致，不发生两两拼行或丢行。
+	t.Run("rich_disabled_plain_template_matches_force_plain", func(t *testing.T) {
+		tg, reqs, mu, closeSrv := newMockTG(false)
+		defer closeSrv()
+
+		baseMsg := domain.NotificationMessage{
+			Title: "示例剧集 (2024) S01E01 已入库",
+			Text:  plainKVText,
+		}
+		testMsg := baseMsg
+		testMsg.ForcePlain = true
+
+		if _, err := tg.Send(ctx, testMsg); err != nil {
+			t.Fatalf("ForcePlain 测试发送失败: %v", err)
+		}
+		if _, err := tg.Send(ctx, baseMsg); err != nil {
+			t.Fatalf("实际事件发送失败: %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(*reqs) != 2 {
+			t.Fatalf("期望 2 次 sendMessage，实际=%d", len(*reqs))
+		}
+		for i, r := range *reqs {
+			if !strings.HasSuffix(r.path, "/sendMessage") {
+				t.Fatalf("第 %d 次请求应走 sendMessage，实际=%q", i, r.path)
+			}
+		}
+		testText, _ := (*reqs)[0].payload["text"].(string)
+		prodText, _ := (*reqs)[1].payload["text"].(string)
+		if prodText != testText {
+			t.Fatalf("实际推送与普通模板测试渲染不一致:\n--- test (ForcePlain=true) ---\n%s\n--- prod (ForcePlain=false) ---\n%s", testText, prodText)
+		}
+		if strings.Contains(prodText, " · ") {
+			t.Fatalf("普通模板在 TELEGRAM_RICH_MESSAGE=false 下不应被两两拼行:\n%s", prodText)
+		}
+		if !strings.Contains(prodText, "🎯 *季集：* S01E01") || !strings.Contains(prodText, "&gt; 这是一段剧情引用") {
+			t.Fatalf("普通模板正文行内容被破坏或丢失:\n%s", prodText)
+		}
+		if strings.Contains(prodText, "<code>") {
+			t.Fatalf("普通模板不应被启发式包裹 <code> 标签:\n%s", prodText)
+		}
+	})
+
+	// 2. 显式 parse_mode=html 在 TELEGRAM_RICH_MESSAGE=false 下：保留合法 HTML 标签且一行一条、净化禁止标签。
+	t.Run("explicit_parse_mode_html_preserved", func(t *testing.T) {
+		tg, reqs, mu, closeSrv := newMockTG(false)
+		defer closeSrv()
+
+		if _, err := tg.Send(ctx, domain.NotificationMessage{
+			Title:     "示例电影 (2024) 已入库",
+			Text:      "<b>分辨率：</b><code>2160p</code>\n<b>评分：</b>8.5\n<blockquote>引用内容</blockquote>",
+			ParseMode: "html",
+		}); err != nil {
+			t.Fatalf("显式 parse_mode=html 发送失败: %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		gotText, _ := (*reqs)[0].payload["text"].(string)
+		if !strings.Contains(gotText, "<b>分辨率：</b><code>2160p</code>\n<b>评分：</b>8.5") {
+			t.Fatalf("显式 HTML 标签或逐行排版未保留:\n%s", gotText)
+		}
+		if strings.Contains(strings.ToLower(gotText), "blockquote") {
+			t.Fatalf("显式 HTML 未净化禁止标签 blockquote:\n%s", gotText)
+		}
+	})
+
+	// 3. 显式 parse_mode=markdown / markdownv2 在 TELEGRAM_RICH_MESSAGE=false 下：与 ForcePlain 测试一致，不触发键值拼行。
+	t.Run("explicit_parse_mode_markdown_consistent_with_force_plain", func(t *testing.T) {
+		for _, pm := range []string{"markdown", "MarkdownV2"} {
+			tg, reqs, mu, closeSrv := newMockTG(false)
+			msg := domain.NotificationMessage{
+				Title:     "示例剧集 (2024) 已入库",
+				Text:      plainKVText,
+				ParseMode: pm,
+			}
+			testMsg := msg
+			testMsg.ForcePlain = true
+			if _, err := tg.Send(ctx, testMsg); err != nil {
+				closeSrv()
+				t.Fatalf("parse_mode=%s ForcePlain 发送失败: %v", pm, err)
+			}
+			if _, err := tg.Send(ctx, msg); err != nil {
+				closeSrv()
+				t.Fatalf("parse_mode=%s 实发失败: %v", pm, err)
+			}
+			mu.Lock()
+			tText, _ := (*reqs)[0].payload["text"].(string)
+			pText, _ := (*reqs)[1].payload["text"].(string)
+			mu.Unlock()
+			closeSrv()
+			if pText != tText || strings.Contains(pText, " · ") {
+				t.Fatalf("parse_mode=%s 实发与测试不一致或发生拼行:\ntest=%s\nprod=%s", pm, tText, pText)
+			}
+		}
+	})
+
+	// 4. 显式包含 RichHTML / RichMarkdown 的富文本模板在 TELEGRAM_RICH_MESSAGE=false 下：继续走既有降级渲染。
+	t.Run("explicit_rich_html_and_markdown_still_downgraded", func(t *testing.T) {
+		tg, reqs, mu, closeSrv := newMockTG(false)
+		defer closeSrv()
+
+		if _, err := tg.Send(ctx, domain.NotificationMessage{
+			Title:    "普通备用标题",
+			Text:     "普通备用正文",
+			RichHTML: "<p><b>显式Rich卡片</b></p><table striped compact><tr><td>画质</td><td><code>2160p</code></td></tr></table>",
+		}); err != nil {
+			t.Fatalf("显式 RichHTML 降级发送失败: %v", err)
+		}
+		if _, err := tg.Send(ctx, domain.NotificationMessage{
+			Title:        "普通备用标题",
+			Text:         "普通备用正文",
+			RichMarkdown: "**显式RichMD**\n- 4K REMUX",
+		}); err != nil {
+			t.Fatalf("显式 RichMarkdown 降级发送失败: %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(*reqs) != 2 {
+			t.Fatalf("期望 2 次 sendMessage，实际=%d", len(*reqs))
+		}
+		richHTMLText, _ := (*reqs)[0].payload["text"].(string)
+		if !strings.Contains(richHTMLText, "<b>显式Rich卡片</b>") || !strings.Contains(richHTMLText, "画质：<code>2160p</code>") {
+			t.Fatalf("显式 RichHTML 在 Rich 关闭时应保留既有降级输出:\n%s", richHTMLText)
+		}
+		richMDText, _ := (*reqs)[1].payload["text"].(string)
+		if !strings.Contains(richMDText, "<b>显式RichMD</b>") || !strings.Contains(richMDText, "4K REMUX") {
+			t.Fatalf("显式 RichMarkdown 在 Rich 关闭时应保留既有降级输出:\n%s", richMDText)
+		}
+	})
+
+	// 5. TELEGRAM_RICH_MESSAGE=true 下默认内置通知：继续走 sendRichMessage 自动卡片（BuildRichHTMLCard）。
+	t.Run("rich_enabled_builtin_notification_keeps_rich_card", func(t *testing.T) {
+		tg, reqs, mu, closeSrv := newMockTG(true)
+		defer closeSrv()
+
+		if _, err := tg.Send(ctx, domain.NotificationMessage{
+			Title: "示例剧集 (2024) 开始下载",
+			Text:  "站点：示例站点\n大小：2.45 GB\n质量：2160p\n做种数：42",
+		}); err != nil {
+			t.Fatalf("Rich 模式内置通知发送失败: %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(*reqs) != 1 || !strings.HasSuffix((*reqs)[0].path, "/sendRichMessage") {
+			t.Fatalf("TELEGRAM_RICH_MESSAGE=true 应继续走 sendRichMessage，实际=%+v", *reqs)
+		}
+		rm, _ := (*reqs)[0].payload["rich_message"].(map[string]any)
+		htmlStr, _ := rm["html"].(string)
+		if !strings.Contains(htmlStr, "<table") {
+			t.Fatalf("TELEGRAM_RICH_MESSAGE=true 下自动卡片应保留结构化表格渲染:\n%s", htmlStr)
+		}
+	})
+}
