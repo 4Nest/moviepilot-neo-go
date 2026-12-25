@@ -64,20 +64,10 @@ func ApplyTransferEpisodeRemap(
 	return parsed, false
 }
 
-// hasIdentifierEpisodeOverride 判定识别词（CustomIdentifiers）是否已对季集做了显式干预。
-// 口径与 cmd/mp-neo/transfer_wiring.go 的 hasOffsetApplyWord 保持一致：识别词含 ">>"（集号偏移公式）
-// 即视为用户已亲手决定季集，宿主不应再放行 episode.remap 插件改写。
-// 仅含 "=>"（组名/清晰度替换）的识别词不改季集，不阻断插件分季修正能力。
+// hasIdentifierEpisodeOverride 判定识别词（CustomIdentifiers）或显式季集锚点是否已对季集做了显式干预。
+// 统一委托给 domain.HasIdentifierEpisodeOverride，覆盖 >> 偏移、=> 显式季集改写与显式季集锚点。
 func hasIdentifierEpisodeOverride(parsed *domain.ParsedMedia) bool {
-	if parsed == nil {
-		return false
-	}
-	for _, w := range parsed.ApplyWords {
-		if strings.Contains(w, ">>") {
-			return true
-		}
-	}
-	return false
+	return domain.HasIdentifierEpisodeOverride(parsed)
 }
 
 func subEpisodeGroupString(sub *SubscribeRecord) string {

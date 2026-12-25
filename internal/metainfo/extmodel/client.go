@@ -1563,7 +1563,7 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 
 	applied := false
 	hasExplicitAnchor := pm.ExplicitTMDBID != nil || pm.ExplicitBangumiID != nil || pm.ExplicitAnilistID != nil ||
-		strings.TrimSpace(pm.ExplicitDoubanID) != "" || pm.ExplicitType != ""
+		strings.TrimSpace(pm.ExplicitDoubanID) != "" || pm.ExplicitType != "" || pm.IdentifierSeasonEpOverride
 	hasOverlayRule := len(pm.ApplyWords) > 0
 	lockSeason := (hasExplicitAnchor || hasOverlayRule) && pm.BeginSeason != nil
 	lockEpisode := (hasExplicitAnchor || hasOverlayRule) && pm.BeginEpisode != nil
@@ -1775,7 +1775,7 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 			pm.Year = ""
 			applied = true
 		}
-		if !hasSeason && pm.BeginSeason != nil && hasVariant {
+		if !lockSeason && !hasSeason && pm.BeginSeason != nil && hasVariant {
 			pm.BeginSeason = nil
 			pm.EndSeason = nil
 			pm.TotalSeason = 0

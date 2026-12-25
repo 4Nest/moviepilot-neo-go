@@ -195,3 +195,116 @@ func TestIssue224_SearchEngineEpisodeRemapBeforeSeasonFilter(t *testing.T) {
 		t.Fatalf("留存候选不完整: foundSingle=%v foundPack=%v", foundSingle, foundPack)
 	}
 }
+
+type stubOverrideAwareRecognizer struct{}
+
+func (stubOverrideAwareRecognizer) Parse(_ context.Context, title, subtitle string, _ []string, _ bool) (*domain.ParsedMedia, error) {
+	if strings.Contains(title, "OverrideS02E05") {
+		s2, e5 := 2, 5
+		return &domain.ParsedMedia{
+			OrgString:                  title,
+			Subtitle:                   subtitle,
+			Type:                       domain.MediaTypeTV,
+			Title:                      "StarlightChronicle",
+			ENName:                     "StarlightChronicle",
+			BeginSeason:                &s2,
+			EndSeason:                  &s2,
+			BeginEpisode:               &e5,
+			EndEpisode:                 &e5,
+			EpisodeList:                []int{5},
+			TotalEpisode:               1,
+			SeasonEpisode:              "S02E05",
+			ApplyWords:                 []string{`Override => S02E17 && S02E <> 1080p >> EP-12`},
+			IdentifierSeasonEpOverride: true,
+		}, nil
+	}
+	return (stubSearchRecognizer{}).Parse(context.Background(), title, subtitle, nil, false)
+}
+
+func (r stubOverrideAwareRecognizer) ParseBatch(ctx context.Context, items []domain.RecognizeInput) ([]*domain.ParsedMedia, error) {
+	out := make([]*domain.ParsedMedia, len(items))
+	for i, it := range items {
+		pm, err := r.Parse(ctx, it.Title, it.Subtitle, nil, it.IsFile)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = pm
+	}
+	return out, nil
+}
+
+func TestSearchEngine_IdentifierOverrideSkipsEpisodeRemap(t *testing.T) {
+	spiders := NewSpiderRegistry(nil, nil)
+	spiders.register(&bug226FuncAdapter{
+		name: "override-site",
+		fn: func(_ context.Context, _ *ResolvedSite, _ string, _ domain.MediaType, _ string, _ int) (SpiderResult, error) {
+			return SpiderResult{
+				PageSize: 50,
+				Torrents: []domain.TorrentInfo{
+					{
+						Title:     "StarlightChronicle OverrideS02E05 1080p WEB-DL",
+						PubDate:   "2026-04-06 20:00:00",
+						Enclosure: "https://tracker.example.test/override-s02e05.torrent",
+					},
+					{
+						Title:     "StarlightChronicle S01E13 1080p WEB-DL",
+						PubDate:   "2026-04-06 21:00:00",
+						Enclosure: "https://tracker.example.test/normal-s01e13.torrent",
+					},
+				},
+			}, nil
+		},
+	})
+
+	engine := NewSearchEngine(spiders, nil)
+	site := makeBugTestSite(102, "AnimeExample", "tracker.example.test", "override-site")
+	remap := &stubSearchRemapInvoker{}
+	season2 := 2
+
+	items := engine.Search(context.Background(), SearchRequest{
+		Keywords:        []string{"StarlightChronicle"},
+		MediaType:       domain.MediaTypeTV,
+		Sites:           []*ResolvedSite{site},
+		MaxPagesPerSite: 1,
+		DisableFilter:   true,
+		RequireSeason:   &season2,
+		ExpectedMedia: &domain.MediaInfo{
+			Type:    domain.MediaTypeTV,
+			Title:   "StarlightChronicle",
+			EnTitle: "StarlightChronicle",
+			TMDBID:  90224,
+		},
+		Recognizer:       stubOverrideAwareRecognizer{},
+		EpisodeRemapHook: remap,
+	}, nil)
+
+	if remap.calls.Load() != 1 {
+		t.Fatalf("期望对未干预项发起 1 次批量 IPC，实际=%d", remap.calls.Load())
+	}
+	if len(remap.lastInput.Items) != 1 || !strings.Contains(remap.lastInput.Items[0].Title, "S01E13") || remap.lastInput.Items[0].Index != 1 {
+		t.Fatalf("已命中识别词季集覆盖的条目不得送入 episode.remap，实际入参=%+v", remap.lastInput.Items)
+	}
+	if len(items) != 2 {
+		t.Fatalf("期望两条均留存（识别词 S02E05 + 插件修正 S02E01），实际=%d", len(items))
+	}
+	var gotOverride, gotRemapped bool
+	for _, it := range items {
+		if strings.Contains(it.Torrent.Title, "OverrideS02E05") {
+			gotOverride = true
+			if it.Parsed == nil || it.Parsed.BeginSeason == nil || *it.Parsed.BeginSeason != 2 ||
+				it.Parsed.BeginEpisode == nil || *it.Parsed.BeginEpisode != 5 || it.Parsed.EpisodeRemapped {
+				t.Fatalf("识别词覆盖条目应原样保留 S02E05 且不置位 EpisodeRemapped，实际=%+v", it.Parsed)
+			}
+		}
+		if strings.Contains(it.Torrent.Title, "S01E13") {
+			gotRemapped = true
+			if it.Parsed == nil || it.Parsed.BeginSeason == nil || *it.Parsed.BeginSeason != 2 ||
+				it.Parsed.BeginEpisode == nil || *it.Parsed.BeginEpisode != 1 || !it.Parsed.EpisodeRemapped {
+				t.Fatalf("普通条目应正常经插件修正为 S02E01，实际=%+v", it.Parsed)
+			}
+		}
+	}
+	if !gotOverride || !gotRemapped {
+		t.Fatalf("结果不完整: gotOverride=%v gotRemapped=%v", gotOverride, gotRemapped)
+	}
+}

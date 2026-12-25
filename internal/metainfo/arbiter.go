@@ -844,6 +844,7 @@ func parseWithCompiled(
 	// 当调用方以独立 dirChain（如文件路径拆分后）调用 Parse 时，同步对目录段应用 Stage 0 识别词与显式锚点，
 	// 保持与 ParsePath 整路径解析完全一致（文件锚点优先，内层目录次之）。
 	effectiveDirChain := dirChain
+	dirOverlayApplied := false
 	if isFile && len(dirChain) > 0 {
 		var copiedDirChain []string
 		for i := len(dirChain) - 1; i >= 0; i-- {
@@ -857,6 +858,9 @@ func parseWithCompiled(
 			dirOv := applyOverlayWithBundle(seg, wordBundle)
 			if len(dirOv.AppliedWords) == 0 && !dirOv.Anchor.HasAny() {
 				continue
+			}
+			if len(dirOv.AppliedWords) > 0 {
+				dirOverlayApplied = true
 			}
 			if copiedDirChain == nil {
 				copiedDirChain = append([]string(nil), dirChain...)
@@ -891,9 +895,9 @@ func parseWithCompiled(
 	ev := parseTitleWithDialectCfg(tree, overlayRes.PreparedText, cfg)
 	mergeAnchor(&overlayRes.Anchor, ev.ExplicitAnchor)
 
-	// 仅当自定义词实际修改了标题时，运行轻量仅提取片名+季号的 Stage 1/2 复核（跳过 StaticTokens/TechSpecs/官组/变体重复扫描）
+	// 仅当自定义词实际修改了标题或目录段时，运行轻量仅提取片名+季号的 Stage 1/2 复核（跳过 StaticTokens/TechSpecs/官组/变体重复扫描）
 	seasonStrippedByWords := false
-	if len(overlayRes.AppliedWords) > 0 {
+	if len(overlayRes.AppliedWords) > 0 || dirOverlayApplied {
 		origTree := scanLexTree(rawTitle, dirChain, isFile, false)
 		liteCfg := cfg
 		liteCfg.skipHeavyMeta = true
@@ -901,6 +905,9 @@ func parseWithCompiled(
 		pm.OriginalName = preferredTitle(origEv.CNName, origEv.ENName)
 		if origEv.BeginSeason != nil && ev.BeginSeason == nil {
 			seasonStrippedByWords = true
+		}
+		if hasOverlaySeasonEpisodeOverride(origEv, ev, pm.ApplyWords) {
+			pm.IdentifierSeasonEpOverride = true
 		}
 	}
 
@@ -960,6 +967,15 @@ func parseWithCompiled(
 			subEv.BeginSeason = nil
 			subEv.EndSeason = nil
 			subEv.TotalSeason = 0
+		}
+		if len(subAppliedWords) > 0 && !pm.IdentifierSeasonEpOverride {
+			origSubNeg := AnalyzeNegationAndDescription(overlayRes.PreparedText, rawSub)
+			if !origSubNeg.IsHTMLSubtitle {
+				origSubEv := parseSubtitleEvidence(origSubNeg.CleanSubtitle, origSubNeg.TagSubtitle, &ev)
+				if hasOverlaySeasonEpisodeOverride(origSubEv, subEv, subAppliedWords) {
+					pm.IdentifierSeasonEpOverride = true
+				}
+			}
 		}
 		mergeSubtitleIntoEvidence(&ev, subEv, negRes)
 		// 副标题安全变体兜底（主标题无变体且为剧集/未知类型时触发；传入已剥离否定与简介的 TagSubtitle）
@@ -1209,6 +1225,7 @@ func applyExplicitAnchor(ev *dialectEvidence, pm *domain.ParsedMedia, anc Explic
 	if anc.BeginSeason != nil {
 		b := *anc.BeginSeason
 		ev.BeginSeason = &b
+		pm.IdentifierSeasonEpOverride = true
 		if anc.EndSeason != nil && *anc.EndSeason >= b {
 			e := *anc.EndSeason
 			ev.EndSeason = &e
@@ -1224,6 +1241,7 @@ func applyExplicitAnchor(ev *dialectEvidence, pm *domain.ParsedMedia, anc Explic
 	if anc.BeginEpisode != nil {
 		b := *anc.BeginEpisode
 		ev.BeginEpisode = &b
+		pm.IdentifierSeasonEpOverride = true
 		if anc.EndEpisode != nil && *anc.EndEpisode >= b {
 			e := *anc.EndEpisode
 			ev.EndEpisode = &e
@@ -1236,6 +1254,72 @@ func applyExplicitAnchor(ev *dialectEvidence, pm *domain.ParsedMedia, anc Explic
 			ev.Type = domain.MediaTypeTV
 		}
 	}
+}
+
+func overlayIntPtrEqual(a, b *int) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+// applyWordsUseBackref 检查命中的替换词中是否存在正则反向引用（如 \1 / $1 / ${1}）。
+func applyWordsUseBackref(words []string) bool {
+	for _, w := range words {
+		idx := strings.Index(w, "=>")
+		if idx < 0 {
+			continue
+		}
+		rhs := w[idx+2:]
+		if amp := strings.Index(rhs, "&&"); amp >= 0 {
+			rhs = rhs[:amp]
+		}
+		for i := 0; i+1 < len(rhs); i++ {
+			if (rhs[i] == '\\' || rhs[i] == '$') && rhs[i+1] >= '1' && rhs[i+1] <= '9' {
+				return true
+			}
+			if rhs[i] == '$' && rhs[i+1] == '{' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasOverlaySeasonEpisodeOverride 判断 Stage 0 自定义识别词（=>）是否显式设定或改写了季集：
+//   - 原文已有季号/集号且被识别词改变或剥离：视为显式季集干预；
+//   - 原文无季号，但识别词显式写入非默认第 1 季（如 S00 / S02）或跨季区间：视为显式季集干预；
+//   - 原文无季无集，识别词通过无反向引用的硬编码字面量写入固定季/集：视为显式季集干预；
+//   - 仅通过正则捕获组把未知集号格式归一为常规第 1 季（如 SpecialNo(\d+) => S01E$1）：保留放行给 episode.remap 插件。
+func hasOverlaySeasonEpisodeOverride(origEv, curEv dialectEvidence, appliedWords []string) bool {
+	seasonChanged := !overlayIntPtrEqual(origEv.BeginSeason, curEv.BeginSeason) ||
+		!overlayIntPtrEqual(origEv.EndSeason, curEv.EndSeason)
+	epChanged := !overlayIntPtrEqual(origEv.BeginEpisode, curEv.BeginEpisode) ||
+		!overlayIntPtrEqual(origEv.EndEpisode, curEv.EndEpisode)
+	if !seasonChanged && !epChanged {
+		return false
+	}
+	if origEv.BeginSeason != nil && seasonChanged {
+		return true
+	}
+	if origEv.BeginEpisode != nil && epChanged {
+		return true
+	}
+	if curEv.BeginSeason != nil {
+		if *curEv.BeginSeason != 1 {
+			return true
+		}
+		if curEv.EndSeason != nil && *curEv.EndSeason != *curEv.BeginSeason {
+			return true
+		}
+	}
+	if !applyWordsUseBackref(appliedWords) {
+		return true
+	}
+	return false
 }
 
 func populateParsedMedia(pm *domain.ParsedMedia, ev dialectEvidence) {
