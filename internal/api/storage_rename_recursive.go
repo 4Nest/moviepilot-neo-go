@@ -236,10 +236,12 @@ func (c *dirMediaCache) computeRecommendedFileName(virtualRelPath, fileName stri
 	// 但目录名被改成规范名后可能丢失 Sxx 季线索，目录级识别会命中同名电影，
 	// 此时以文件自带的季集证据为准丢弃该结果，回落到文件级识别重新定类型（Issue #337）。
 	rootMedia := c.resolveRootMedia(dirChain)
+	rootMediaConflicted := false
 	if rootMedia != nil && dirRenameMediaTypeConflicts(parsed, rootMedia) {
 		// 目录名丢失季线索后目录级识别命中了同名电影，该结果已被文件季集证据证伪：丢弃缓存并回落文件级识别
 		rootMedia = nil
 		c.rootMedia = nil
+		rootMediaConflicted = true
 	}
 	if rootMedia != nil {
 		mCopy := *rootMedia
@@ -253,8 +255,9 @@ func (c *dirMediaCache) computeRecommendedFileName(virtualRelPath, fileName stri
 		}
 		if m2 != nil {
 			media = m2
-			// 未被季集证据证伪的文件级结果回填为目录级基准，供同目录后续文件复用，避免逐集重复查询
-			if !dirRenameMediaTypeConflicts(parsed, m2) {
+			// 仅当原目录级结果因季集冲突被清除时，才用有效的文件级结果回填为目录级基准，
+			// 避免多作品聚合目录（resolveRootMedia 本身为 nil）将首个文件的元数据误套用到同目录后续不同作品。
+			if rootMediaConflicted && strings.TrimSpace(m2.Title) != "" && !dirRenameMediaTypeConflicts(parsed, m2) {
 				mCopy := *m2
 				c.rootMedia = &mCopy
 			}
