@@ -69,25 +69,48 @@ func (c *recognizeCache) getWithTTL(key string) (*ScrapeResult, time.Duration, b
 	if c == nil || key == "" {
 		return nil, 0, false
 	}
-	if c.pos != nil {
-		if ent, ok := c.pos.get(key); ok && !ent.negative && ent.res != nil {
-			rem := time.Until(ent.expiresAt)
-			if rem < 0 {
-				rem = 0
-			}
-			return cloneScrapeResult(ent.res), rem, true
-		}
+	if res, rem, ok := c.getPosWithTTL(key); ok {
+		return res, rem, true
 	}
-	if c.neg != nil {
-		if ent, ok := c.neg.get(key); ok {
-			rem := time.Until(ent.expiresAt)
-			if rem < 0 {
-				rem = 0
-			}
-			return nil, rem, true
-		}
+	if rem, ok := c.getNegWithTTL(key); ok {
+		return nil, rem, true
 	}
 	return nil, 0, false
+}
+
+func (c *recognizeCache) getPosWithTTL(key string) (*ScrapeResult, time.Duration, bool) {
+	if c == nil || key == "" || c.pos == nil {
+		return nil, 0, false
+	}
+	if ent, ok := c.pos.get(key); ok && !ent.negative && ent.res != nil {
+		rem := time.Until(ent.expiresAt)
+		if rem < 0 {
+			rem = 0
+		}
+		return cloneScrapeResult(ent.res), rem, true
+	}
+	return nil, 0, false
+}
+
+func (c *recognizeCache) getNegWithTTL(key string) (time.Duration, bool) {
+	if c == nil || key == "" || c.neg == nil {
+		return 0, false
+	}
+	if ent, ok := c.neg.get(key); ok {
+		rem := time.Until(ent.expiresAt)
+		if rem < 0 {
+			rem = 0
+		}
+		return rem, true
+	}
+	return 0, false
+}
+
+func (c *recognizeCache) deleteNeg(key string) {
+	if c == nil || key == "" || c.neg == nil {
+		return
+	}
+	c.neg.delete(key)
 }
 
 // formatCacheRemainingTTL 将负缓存剩余有效期格式化为紧凑中文时长（如 29分58秒 / 30分钟 / 45秒）。
@@ -329,8 +352,26 @@ func normRecognizeTitle(raw string) string {
 	return normTitleKey(s)
 }
 
-// buildRecognizeCacheKey 生成剔除 Episode 与字幕组噪声的识别映射归一化缓存键。
-func buildRecognizeCacheKey(q ScrapeQuery) string {
+// recognizeCacheEpisodeBucket 将集号按识别打分/结构匹配阈值分桶：
+// 常规单季番（1..24 集）共享缓存键保持批量识别命中率，同时与无集号（0）及长番阈值（25+/35+/100+）隔离防止跨集串味。
+func recognizeCacheEpisodeBucket(episode int) string {
+	switch {
+	case episode <= 0:
+		return "e0"
+	case episode <= 24:
+		return "e1"
+	case episode <= 34:
+		return "e25"
+	case episode <= 99:
+		return "e35"
+	default:
+		return "e100"
+	}
+}
+
+// buildRecognizeNegCacheKey 生成剔除 Episode 与字幕组噪声的识别负缓存键，
+// 使未收录片名跨所有集号共享 30m 负缓存，防止冷门多集资源重复穿透外网。
+func buildRecognizeNegCacheKey(q ScrapeQuery) string {
 	season := max(0, q.Season)
 	year := extractYearStr(q.Year)
 	if year == "" {
@@ -360,6 +401,11 @@ func buildRecognizeCacheKey(q ScrapeQuery) string {
 		)
 	}
 	return strings.Join(parts, "|")
+}
+
+// buildRecognizeCacheKey 生成剔除字幕组噪声并保留季号与集数分桶维度的识别映射正缓存键。
+func buildRecognizeCacheKey(q ScrapeQuery) string {
+	return buildRecognizeNegCacheKey(q) + "|eb=" + recognizeCacheEpisodeBucket(q.Episode)
 }
 
 func buildDetailScrapeCacheKey(q ScrapeQuery) string {

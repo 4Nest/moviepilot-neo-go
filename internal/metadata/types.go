@@ -156,6 +156,9 @@ type DiscoverRequest struct {
 	SortBy            string           `json:"sort_by,omitempty"`
 	Language          string           `json:"language,omitempty"`
 	AnimeSeason       string           `json:"anime_season,omitempty"` // WINTER | SPRING | SUMMER | FALL
+	Format            string           `json:"format,omitempty"`       // AniList 作品格式（TV/TV_SHORT/MOVIE/OVA/ONA/SPECIAL/MUSIC）
+	Status            string           `json:"status,omitempty"`       // AniList 播出状态（RELEASING/FINISHED/NOT_YET_RELEASED/HIATUS/CANCELLED）
+	Country           string           `json:"country,omitempty"`      // AniList 国家/地区代码（JP/CN/KR/TW）
 	Channel           string           `json:"channel,omitempty"`      // 流媒体频道标识（mtype）
 	Area              string           `json:"area,omitempty"`
 	Kind              string           `json:"kind,omitempty"`           // 腾讯 itype / 芒果 kind

@@ -315,50 +315,171 @@ func (c *AniListClient) GetMedia(ctx context.Context, aniListID int) (*domain.Me
 	return info, cal, nil
 }
 
-// GetSeasonChart 获取 AniList 季番榜单（season: WINTER/SPRING/SUMMER/FALL；sort 默认 POPULARITY_DESC）。
-func (c *AniListClient) GetSeasonChart(ctx context.Context, season string, seasonYear int, sortBy string, page, perPage int) ([]DiscoverItem, error) {
+// AniListDiscoverOptions 定义 AniList GraphQL 探索与季番榜单的筛选参数。
+type AniListDiscoverOptions struct {
+	Season         string
+	SeasonYear     int
+	SortBy         string
+	Format         string
+	Genres         []string
+	Status         string
+	Country        string
+	DefaultCurrent bool
+	Page           int
+	PerPage        int
+}
+
+func normalizeAniListFormat(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "TV", "TV_SHORT", "MOVIE", "OVA", "ONA", "SPECIAL", "MUSIC":
+		return strings.ToUpper(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
+func normalizeAniListStatus(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "RELEASING", "FINISHED", "NOT_YET_RELEASED", "HIATUS", "CANCELLED":
+		return strings.ToUpper(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
+func normalizeAniListCountry(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if len(s) != 2 {
+		return ""
+	}
+	if s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
+		return ""
+	}
+	return s
+}
+
+func normalizeAniListSeason(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "WINTER", "Q1":
+		return "WINTER"
+	case "SPRING", "Q2":
+		return "SPRING"
+	case "SUMMER", "Q3":
+		return "SUMMER"
+	case "FALL", "Q4":
+		return "FALL"
+	default:
+		return ""
+	}
+}
+
+// DiscoverMedia 按多维筛选条件查询 AniList 动漫发现/季番列表。
+func (c *AniListClient) DiscoverMedia(ctx context.Context, opts AniListDiscoverOptions) ([]DiscoverItem, error) {
+	page := opts.Page
 	if page <= 0 {
 		page = 1
 	}
+	perPage := opts.PerPage
 	if perPage <= 0 {
 		perPage = 20
 	}
-	normSeason := strings.ToUpper(strings.TrimSpace(season))
-	if normSeason == "" {
-		normSeason = currentAnimeSeason(time.Now())
+	normSeason := normalizeAniListSeason(opts.Season)
+	seasonYear := opts.SeasonYear
+	if opts.DefaultCurrent {
+		if normSeason == "" {
+			normSeason = currentAnimeSeason(time.Now())
+		}
+		if seasonYear <= 0 {
+			seasonYear = time.Now().Year()
+		}
 	}
-	if seasonYear <= 0 {
-		seasonYear = time.Now().Year()
-	}
-	normSort := strings.ToUpper(strings.TrimSpace(sortBy))
+	normSort := strings.ToUpper(strings.TrimSpace(opts.SortBy))
 	if normSort == "" {
 		normSort = "POPULARITY_DESC"
 	}
-
-	query := `query ($season: MediaSeason, $seasonYear: Int, $sort: [MediaSort], $page: Int, $perPage: Int) {
-		Page(page: $page, perPage: $perPage) {
-			media(season: $season, seasonYear: $seasonYear, type: ANIME, sort: $sort) {` + aniListMediaFields + `}
+	normFormat := normalizeAniListFormat(opts.Format)
+	normStatus := normalizeAniListStatus(opts.Status)
+	normCountry := normalizeAniListCountry(opts.Country)
+	genres := make([]string, 0, len(opts.Genres))
+	for _, g := range opts.Genres {
+		if trimmed := strings.TrimSpace(g); trimmed != "" {
+			genres = append(genres, trimmed)
 		}
-	}`
+	}
+
+	varDecls := []string{"$sort: [MediaSort]", "$page: Int", "$perPage: Int"}
+	mediaArgs := []string{"type: ANIME", "sort: $sort"}
+	vars := map[string]any{
+		"sort":    []string{normSort},
+		"page":    page,
+		"perPage": perPage,
+	}
+	if normSeason != "" {
+		varDecls = append(varDecls, "$season: MediaSeason")
+		mediaArgs = append(mediaArgs, "season: $season")
+		vars["season"] = normSeason
+	}
+	if seasonYear > 0 {
+		varDecls = append(varDecls, "$seasonYear: Int")
+		mediaArgs = append(mediaArgs, "seasonYear: $seasonYear")
+		vars["seasonYear"] = seasonYear
+	}
+	if normFormat != "" {
+		varDecls = append(varDecls, "$format: MediaFormat")
+		mediaArgs = append(mediaArgs, "format: $format")
+		vars["format"] = normFormat
+	}
+	if len(genres) > 0 {
+		varDecls = append(varDecls, "$genre_in: [String]")
+		mediaArgs = append(mediaArgs, "genre_in: $genre_in")
+		vars["genre_in"] = genres
+	}
+	if normStatus != "" {
+		varDecls = append(varDecls, "$status: MediaStatus")
+		mediaArgs = append(mediaArgs, "status: $status")
+		vars["status"] = normStatus
+	}
+	if normCountry != "" {
+		varDecls = append(varDecls, "$countryOfOrigin: CountryCode")
+		mediaArgs = append(mediaArgs, "countryOfOrigin: $countryOfOrigin")
+		vars["countryOfOrigin"] = normCountry
+	}
+
+	query := fmt.Sprintf(`query (%s) {
+		Page(page: $page, perPage: $perPage) {
+			media(%s) {%s}
+		}
+	}`, strings.Join(varDecls, ", "), strings.Join(mediaArgs, ", "), aniListMediaFields)
+
 	var data struct {
 		Page struct {
 			Media []aniListMedia `json:"media"`
 		} `json:"Page"`
 	}
-	if err := c.queryGraphQL(ctx, query, map[string]any{
-		"season":     normSeason,
-		"seasonYear": seasonYear,
-		"sort":       []string{normSort},
-		"page":       page,
-		"perPage":    perPage,
-	}, &data); err != nil {
+	if err := c.queryGraphQL(ctx, query, vars, &data); err != nil {
 		return nil, err
+	}
+	category := "discover"
+	if opts.DefaultCurrent {
+		category = "season"
 	}
 	out := make([]DiscoverItem, 0, len(data.Page.Media))
 	for i, m := range data.Page.Media {
-		out = append(out, m.toDiscoverItem("season", (page-1)*perPage+i+1))
+		out = append(out, m.toDiscoverItem(category, (page-1)*perPage+i+1))
 	}
 	return out, nil
+}
+
+// GetSeasonChart 获取 AniList 季番榜单（season: WINTER/SPRING/SUMMER/FALL；sort 默认 POPULARITY_DESC）。
+func (c *AniListClient) GetSeasonChart(ctx context.Context, season string, seasonYear int, sortBy string, page, perPage int) ([]DiscoverItem, error) {
+	return c.DiscoverMedia(ctx, AniListDiscoverOptions{
+		Season:         season,
+		SeasonYear:     seasonYear,
+		SortBy:         sortBy,
+		DefaultCurrent: true,
+		Page:           page,
+		PerPage:        perPage,
+	})
 }
 
 func currentAnimeSeason(t time.Time) string {
