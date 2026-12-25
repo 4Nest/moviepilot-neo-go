@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/heap"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,8 +30,9 @@ const (
 	u115MonitorMaxPendingItems         = 4000
 	u115MonitorMaxExpandDirs           = 128
 	u115MonitorMaxExpandDepth          = 12
-	u115MonitorMaxExpandFiles          = 2000
-	u115MonitorMaxStateEntries         = 20000
+	u115MonitorMaxExpandFiles  = 2000
+	u115MonitorMaxStateFiles   = 5000 // 单文件主记录容量上限（等价于旧实现 20,000 个 4 键条目）
+	u115MonitorBackfillBatch   = 200
 )
 
 var errU115MonitorDeferred = errors.New("115 目录监控处于风控冷却期，已暂缓等待恢复")
@@ -346,7 +348,7 @@ func resolveU115MonitorDirectoryPolicy(
 	return pol, true
 }
 
-// ==================== 持久化去重状态存储 ====================
+// ==================== 持久化去重状态存储（主记录 + 多别名索引 + 增量落库） ====================
 
 type u115MonitorProcessedEntry struct {
 	RemoteFileID string `json:"remote_file_id,omitempty"`
@@ -358,20 +360,92 @@ type u115MonitorProcessedEntry struct {
 	ProcessedAt  int64  `json:"processed_at"`
 }
 
+type u115MonitorStateRecord struct {
+	key     string
+	entry   u115MonitorProcessedEntry
+	seq     uint64
+	heapIdx int
+}
+
+type u115MonitorStateHeap []*u115MonitorStateRecord
+
+func (h u115MonitorStateHeap) Len() int { return len(h) }
+
+func (h u115MonitorStateHeap) Less(i, j int) bool {
+	a, b := h[i], h[j]
+	if a.entry.ProcessedAt != b.entry.ProcessedAt {
+		return a.entry.ProcessedAt < b.entry.ProcessedAt
+	}
+	if a.seq != b.seq {
+		return a.seq < b.seq
+	}
+	return a.key < b.key
+}
+
+func (h u115MonitorStateHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIdx = i
+	h[j].heapIdx = j
+}
+
+func (h *u115MonitorStateHeap) Push(x any) {
+	rec := x.(*u115MonitorStateRecord)
+	rec.heapIdx = len(*h)
+	*h = append(*h, rec)
+}
+
+func (h *u115MonitorStateHeap) Pop() any {
+	old := *h
+	n := len(old)
+	rec := old[n-1]
+	old[n-1] = nil
+	rec.heapIdx = -1
+	*h = old[:n-1]
+	return rec
+}
+
+func u115MonitorStateRecordOlder(a, b *u115MonitorStateRecord) bool {
+	if a.entry.ProcessedAt != b.entry.ProcessedAt {
+		return a.entry.ProcessedAt < b.entry.ProcessedAt
+	}
+	if a.seq != b.seq {
+		return a.seq < b.seq
+	}
+	return a.key < b.key
+}
+
+// u115MonitorStateStore 按“文件主记录 + 多别名索引”管理 115 目录监控去重状态：
+//   - 内存中每文件仅存 1 份主记录（records），多别名（fid/pc/sha1|path/path）仅存短字符串引用（aliases）；
+//   - 任意时刻每个别名严格归属唯一主记录，同路径新文件覆盖或更新时自动卸载旧别名，杜绝脏别名残留；
+//   - 单文件整理成功后按增量单事务落库至 u115_monitor_state 表，历史补录按批单事务提交；
+//   - 超限时借助最小堆 O(log N) 精准淘汰最旧主记录并在同事务删除，不再深拷贝或全量重写 systemconfig；
+//   - 冷启动自动幂等迁移旧 systemconfig 大快照至独立表并删除旧键。
 type u115MonitorStateStore struct {
-	loadMu       sync.Mutex
-	memMu        sync.RWMutex
-	loaded       bool
-	gen          uint64
-	entries      map[string]u115MonitorProcessedEntry
-	persistMu    sync.Mutex
-	lastSavedGen uint64
+	writeMu   sync.Mutex // 串行化冷启动加载迁移与全部写库操作，保证 DB 与内存顺序严格一致（锁序永远 writeMu -> memMu）
+	memMu     sync.RWMutex
+	loaded    bool
+	maxFiles  int
+	nextSeq   uint64
+	records   map[string]*u115MonitorStateRecord
+	aliases   map[string]string // aliasKey -> recordKey
+	evictHeap u115MonitorStateHeap
 }
 
 var (
 	u115MonitorStoresMu sync.Mutex
 	u115MonitorStores   = make(map[*db.DB]*u115MonitorStateStore)
 )
+
+func newU115MonitorStateStore(maxFiles int) *u115MonitorStateStore {
+	if maxFiles <= 0 {
+		maxFiles = u115MonitorMaxStateFiles
+	}
+	return &u115MonitorStateStore{
+		maxFiles: maxFiles,
+		records:  make(map[string]*u115MonitorStateRecord),
+		aliases:  make(map[string]string),
+	}
+}
 
 func getU115MonitorStateStore(database *db.DB) *u115MonitorStateStore {
 	if database == nil {
@@ -382,65 +456,54 @@ func getU115MonitorStateStore(database *db.DB) *u115MonitorStateStore {
 	if s, ok := u115MonitorStores[database]; ok {
 		return s
 	}
-	s := &u115MonitorStateStore{
-		entries: make(map[string]u115MonitorProcessedEntry),
-	}
+	s := newU115MonitorStateStore(u115MonitorMaxStateFiles)
 	u115MonitorStores[database] = s
 	return s
 }
 
-func (s *u115MonitorStateStore) ensureLoaded(ctx context.Context, database *db.DB) error {
-	if s == nil || database == nil {
-		return nil
+func (s *u115MonitorStateStore) limit() int {
+	if s == nil || s.maxFiles <= 0 {
+		return u115MonitorMaxStateFiles
 	}
-	s.memMu.RLock()
-	if s.loaded {
-		s.memMu.RUnlock()
-		return nil
-	}
-	s.memMu.RUnlock()
+	return s.maxFiles
+}
 
-	s.loadMu.Lock()
-	defer s.loadMu.Unlock()
+func normalizeU115ProcessedEntry(e u115MonitorProcessedEntry) u115MonitorProcessedEntry {
+	e.RemoteFileID = strings.TrimSpace(e.RemoteFileID)
+	e.PickCode = strings.TrimSpace(e.PickCode)
+	e.SHA1 = strings.ToLower(strings.TrimSpace(e.SHA1))
+	e.Path = normalizeU115CloudMonitorPath(e.Path)
+	e.DestPath = normalizeU115CloudMonitorPath(e.DestPath)
+	return e
+}
 
-	s.memMu.RLock()
-	if s.loaded {
-		s.memMu.RUnlock()
-		return nil
+func u115MonitorRecordKey(e u115MonitorProcessedEntry) string {
+	if e.RemoteFileID != "" {
+		return "fid:" + e.RemoteFileID
 	}
-	s.memMu.RUnlock()
+	if e.PickCode != "" {
+		return "pc:" + e.PickCode
+	}
+	if e.SHA1 != "" && e.Path != "" {
+		return "sha1:" + e.SHA1 + "|" + strings.ToLower(e.Path)
+	}
+	if e.Path != "" {
+		return "path:" + strings.ToLower(e.Path)
+	}
+	return ""
+}
 
-	disk := make(map[string]u115MonitorProcessedEntry)
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+func u115MonitorEntryToDBRow(recKey string, e u115MonitorProcessedEntry) db.U115MonitorStateRow {
+	return db.U115MonitorStateRow{
+		RecordKey:    recKey,
+		RemoteFileID: e.RemoteFileID,
+		PickCode:     e.PickCode,
+		SHA1:         e.SHA1,
+		CloudPath:    e.Path,
+		DestPath:     e.DestPath,
+		FileSize:     e.Size,
+		ProcessedAt:  e.ProcessedAt,
 	}
-	raw, ok, err := database.GetConfigRaw(ctx, u115DirectoryMonitorStateConfigKey)
-	if err != nil {
-		return err
-	}
-	if ok && strings.TrimSpace(raw) != "" {
-		if uerr := json.Unmarshal([]byte(raw), &disk); uerr != nil || disk == nil {
-			disk = make(map[string]u115MonitorProcessedEntry)
-		}
-	}
-
-	s.memMu.Lock()
-	if !s.loaded {
-		if len(s.entries) == 0 {
-			s.entries = disk
-		} else {
-			for k, v := range disk {
-				if _, exists := s.entries[k]; !exists {
-					s.entries[k] = v
-				}
-			}
-		}
-		s.loaded = true
-	}
-	s.memMu.Unlock()
-	return nil
 }
 
 func u115MonitorStateKeys(fid, pickCode, sha1, cloudPath string) []string {
@@ -461,6 +524,319 @@ func u115MonitorStateKeys(fid, pickCode, sha1, cloudPath string) []string {
 	return keys
 }
 
+func (s *u115MonitorStateStore) initMapsLocked() {
+	if s.records == nil {
+		s.records = make(map[string]*u115MonitorStateRecord)
+	}
+	if s.aliases == nil {
+		s.aliases = make(map[string]string)
+	}
+}
+
+func (s *u115MonitorStateStore) removeRecordLocked(rec *u115MonitorStateRecord) {
+	if rec == nil {
+		return
+	}
+	for _, k := range u115MonitorStateKeys(rec.entry.RemoteFileID, rec.entry.PickCode, rec.entry.SHA1, rec.entry.Path) {
+		if owner, ok := s.aliases[k]; ok && owner == rec.key {
+			delete(s.aliases, k)
+		}
+	}
+	delete(s.records, rec.key)
+	if rec.heapIdx >= 0 && rec.heapIdx < len(s.evictHeap) && s.evictHeap[rec.heapIdx] == rec {
+		heap.Remove(&s.evictHeap, rec.heapIdx)
+	}
+}
+
+func (s *u115MonitorStateStore) insertRecordLocked(rec *u115MonitorStateRecord) {
+	s.records[rec.key] = rec
+	for _, k := range u115MonitorStateKeys(rec.entry.RemoteFileID, rec.entry.PickCode, rec.entry.SHA1, rec.entry.Path) {
+		s.aliases[k] = rec.key
+	}
+	heap.Push(&s.evictHeap, rec)
+}
+
+func (s *u115MonitorStateStore) ensureLoaded(ctx context.Context, database *db.DB) error {
+	if s == nil || database == nil {
+		return nil
+	}
+	s.memMu.RLock()
+	if s.loaded {
+		s.memMu.RUnlock()
+		return nil
+	}
+	s.memMu.RUnlock()
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.ensureLoadedLocked(ctx, database)
+}
+
+func (s *u115MonitorStateStore) ensureLoadedLocked(ctx context.Context, database *db.DB) error {
+	if s == nil || database == nil {
+		return nil
+	}
+	s.memMu.RLock()
+	if s.loaded {
+		s.memMu.RUnlock()
+		return nil
+	}
+	s.memMu.RUnlock()
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	// 1. 从独立表加载已持久化的文件主记录（按 processed_at 升序）
+	dbRows, err := database.ListU115MonitorState(ctx)
+	if err != nil {
+		return err
+	}
+
+	maxFiles := s.limit()
+	tmp := newU115MonitorStateStore(maxFiles)
+	var staleDBDeletes []string
+
+	applyInto := func(target *u115MonitorStateStore, recKey string, ent u115MonitorProcessedEntry) []string {
+		keys := u115MonitorStateKeys(ent.RemoteFileID, ent.PickCode, ent.SHA1, ent.Path)
+		var removedKeys []string
+		seenRemoved := make(map[string]struct{}, 4)
+		collectConflict := func(r *u115MonitorStateRecord) {
+			if r == nil {
+				return
+			}
+			if _, dup := seenRemoved[r.key]; dup {
+				return
+			}
+			seenRemoved[r.key] = struct{}{}
+			target.removeRecordLocked(r)
+			if r.key != recKey {
+				removedKeys = append(removedKeys, r.key)
+			}
+		}
+		if prev, ok := target.records[recKey]; ok {
+			collectConflict(prev)
+		}
+		for _, k := range keys {
+			if ownerKey, ok := target.aliases[k]; ok {
+				collectConflict(target.records[ownerKey])
+			}
+		}
+		target.nextSeq++
+		target.insertRecordLocked(&u115MonitorStateRecord{
+			key:     recKey,
+			entry:   ent,
+			seq:     target.nextSeq,
+			heapIdx: -1,
+		})
+		for len(target.records) > target.limit() && len(target.evictHeap) > 0 {
+			oldest := heap.Pop(&target.evictHeap).(*u115MonitorStateRecord)
+			target.removeRecordLocked(oldest)
+			removedKeys = append(removedKeys, oldest.key)
+		}
+		return removedKeys
+	}
+
+	for _, r := range dbRows {
+		ent := normalizeU115ProcessedEntry(u115MonitorProcessedEntry{
+			RemoteFileID: r.RemoteFileID,
+			PickCode:     r.PickCode,
+			SHA1:         r.SHA1,
+			Path:         r.CloudPath,
+			DestPath:     r.DestPath,
+			Size:         r.FileSize,
+			ProcessedAt:  r.ProcessedAt,
+		})
+		recKey := strings.TrimSpace(r.RecordKey)
+		if recKey == "" {
+			recKey = u115MonitorRecordKey(ent)
+		}
+		if recKey == "" {
+			continue
+		}
+		staleDBDeletes = append(staleDBDeletes, applyInto(tmp, recKey, ent)...)
+	}
+
+	// 2. 自动检测并幂等迁移旧版 systemconfig 中的 4 键重复大 JSON 快照
+	rawLegacy, hasLegacy, err := database.GetConfigRaw(ctx, u115DirectoryMonitorStateConfigKey)
+	if err != nil {
+		return err
+	}
+	if hasLegacy {
+		legacyEntries := parseLegacyU115MonitorStateJSON(rawLegacy)
+		migratedKeys := make(map[string]struct{}, len(legacyEntries))
+		for _, item := range legacyEntries {
+			// 若独立表已有同键或同别名且更新（或相等）的记录，保留新表数据，防止旧快照回滚最新状态
+			if existingNewerOrEqual(tmp, item.key, item.entry) {
+				continue
+			}
+			staleDBDeletes = append(staleDBDeletes, applyInto(tmp, item.key, item.entry)...)
+			migratedKeys[item.key] = struct{}{}
+		}
+
+		// 收集在最终容量窗口内存活的待迁移记录，与旧键清理在同一事务原子提交
+		var upserts []db.U115MonitorStateRow
+		for k := range migratedKeys {
+			if rec, alive := tmp.records[k]; alive {
+				upserts = append(upserts, u115MonitorEntryToDBRow(rec.key, rec.entry))
+			}
+		}
+		// 若迁移过程中超限淘汰了原已入库的旧记录，一并在同事务清理
+		var finalDeletes []string
+		for _, dk := range staleDBDeletes {
+			if _, alive := tmp.records[dk]; !alive {
+				finalDeletes = append(finalDeletes, dk)
+			}
+		}
+		if err := database.ApplyU115MonitorStateDelta(ctx, upserts, finalDeletes, u115DirectoryMonitorStateConfigKey); err != nil {
+			return err
+		}
+	} else if len(staleDBDeletes) > 0 {
+		var finalDeletes []string
+		for _, dk := range staleDBDeletes {
+			if _, alive := tmp.records[dk]; !alive {
+				finalDeletes = append(finalDeletes, dk)
+			}
+		}
+		if len(finalDeletes) > 0 {
+			_ = database.DeleteU115MonitorStateKeys(ctx, finalDeletes)
+		}
+	}
+
+	s.memMu.Lock()
+	if !s.loaded {
+		s.records = tmp.records
+		s.aliases = tmp.aliases
+		s.evictHeap = tmp.evictHeap
+		s.nextSeq = tmp.nextSeq
+		s.loaded = true
+	}
+	s.memMu.Unlock()
+	return nil
+}
+
+type legacyMergedU115Record struct {
+	key   string
+	entry u115MonitorProcessedEntry
+}
+
+// parseLegacyU115MonitorStateJSON 解析旧版 systemconfig 中的 4 键重复映射并按文件主记录无损去重合并。
+func parseLegacyU115MonitorStateJSON(raw string) []legacyMergedU115Record {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return nil
+	}
+	var legacy map[string]u115MonitorProcessedEntry
+	if err := json.Unmarshal([]byte(trimmed), &legacy); err != nil || len(legacy) == 0 {
+		return nil
+	}
+
+	// 按 key 排序确保合并过程完全确定性
+	rawKeys := make([]string, 0, len(legacy))
+	for k := range legacy {
+		rawKeys = append(rawKeys, k)
+	}
+	sort.Strings(rawKeys)
+
+	merged := make(map[string]u115MonitorProcessedEntry, len(legacy)/4+1)
+	for _, k := range rawKeys {
+		ent := legacy[k]
+		if strings.TrimSpace(ent.RemoteFileID) == "" && strings.HasPrefix(k, "fid:") {
+			ent.RemoteFileID = strings.TrimPrefix(k, "fid:")
+		}
+		if strings.TrimSpace(ent.PickCode) == "" && strings.HasPrefix(k, "pc:") {
+			ent.PickCode = strings.TrimPrefix(k, "pc:")
+		}
+		if strings.HasPrefix(k, "sha1:") {
+			rest := strings.TrimPrefix(k, "sha1:")
+			if sep := strings.IndexByte(rest, '|'); sep > 0 {
+				if strings.TrimSpace(ent.SHA1) == "" {
+					ent.SHA1 = rest[:sep]
+				}
+				if strings.TrimSpace(ent.Path) == "" {
+					ent.Path = rest[sep+1:]
+				}
+			}
+		}
+		if strings.TrimSpace(ent.Path) == "" && strings.HasPrefix(k, "path:") {
+			ent.Path = strings.TrimPrefix(k, "path:")
+		}
+		ent = normalizeU115ProcessedEntry(ent)
+		recKey := u115MonitorRecordKey(ent)
+		if recKey == "" {
+			continue
+		}
+		if prev, exists := merged[recKey]; exists {
+			merged[recKey] = mergeLegacyU115Entry(prev, ent)
+		} else {
+			merged[recKey] = ent
+		}
+	}
+
+	out := make([]legacyMergedU115Record, 0, len(merged))
+	for k, ent := range merged {
+		out = append(out, legacyMergedU115Record{key: k, entry: ent})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].entry.ProcessedAt != out[j].entry.ProcessedAt {
+			return out[i].entry.ProcessedAt < out[j].entry.ProcessedAt
+		}
+		return out[i].key < out[j].key
+	})
+	return out
+}
+
+func mergeLegacyU115Entry(a, b u115MonitorProcessedEntry) u115MonitorProcessedEntry {
+	newer, older := a, b
+	if b.ProcessedAt >= a.ProcessedAt {
+		newer, older = b, a
+	}
+	if newer.RemoteFileID == "" {
+		newer.RemoteFileID = older.RemoteFileID
+	}
+	if newer.PickCode == "" {
+		newer.PickCode = older.PickCode
+	}
+	if newer.SHA1 == "" {
+		newer.SHA1 = older.SHA1
+	}
+	if newer.Path == "" {
+		newer.Path = older.Path
+	}
+	if newer.DestPath == "" {
+		newer.DestPath = older.DestPath
+	}
+	if newer.Size <= 0 {
+		newer.Size = older.Size
+	}
+	return newer
+}
+
+func existingNewerOrEqual(store *u115MonitorStateStore, recKey string, ent u115MonitorProcessedEntry) bool {
+	if prev, ok := store.records[recKey]; ok && prev.entry.ProcessedAt >= ent.ProcessedAt {
+		return true
+	}
+	for _, k := range u115MonitorStateKeys(ent.RemoteFileID, ent.PickCode, ent.SHA1, ent.Path) {
+		if ownerKey, ok := store.aliases[k]; ok {
+			if prev, exists := store.records[ownerKey]; exists && prev.entry.ProcessedAt >= ent.ProcessedAt {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *u115MonitorStateStore) lookupByAliasLocked(aliasKey string) (*u115MonitorStateRecord, bool) {
+	recKey, ok := s.aliases[aliasKey]
+	if !ok {
+		return nil, false
+	}
+	rec, exists := s.records[recKey]
+	return rec, exists
+}
+
 func (s *u115MonitorStateStore) isProcessed(ctx context.Context, database *db.DB, fid, pickCode, sha1, cloudPath string, size int64) (processed bool, hadPriorState bool, err error) {
 	if s == nil || database == nil {
 		return false, false, nil
@@ -470,32 +846,46 @@ func (s *u115MonitorStateStore) isProcessed(ctx context.Context, database *db.DB
 	}
 	normPath := normalizeU115CloudMonitorPath(cloudPath)
 	cleanFID := strings.TrimSpace(fid)
+	cleanPC := strings.TrimSpace(pickCode)
+	cleanSHA1 := strings.ToLower(strings.TrimSpace(sha1))
+
 	s.memMu.RLock()
 	defer s.memMu.RUnlock()
 
 	if cleanFID != "" {
-		if _, ok := s.entries["fid:"+cleanFID]; ok {
+		if _, ok := s.lookupByAliasLocked("fid:" + cleanFID); ok {
 			return true, true, nil
 		}
 	}
-	if pc := strings.TrimSpace(pickCode); pc != "" {
-		if _, ok := s.entries["pc:"+pc]; ok {
+	if cleanPC != "" {
+		if _, ok := s.lookupByAliasLocked("pc:" + cleanPC); ok {
 			return true, true, nil
 		}
 	}
-	if sh := strings.ToLower(strings.TrimSpace(sha1)); sh != "" && normPath != "" {
-		if ent, ok := s.entries["sha1:"+sh+"|"+strings.ToLower(normPath)]; ok {
-			// 同路径同 SHA1 但 RemoteFileID 明确变化（如删后重新秒传转存同片），视为全新文件对象并放行
+	if cleanSHA1 != "" && normPath != "" {
+		if rec, ok := s.lookupByAliasLocked("sha1:" + cleanSHA1 + "|" + strings.ToLower(normPath)); ok {
+			ent := rec.entry
+			// 同路径同 SHA1 但 RemoteFileID 或 PickCode 明确变化（如删后重新秒传转存同片），视为全新文件对象并放行
 			if cleanFID != "" && ent.RemoteFileID != "" && ent.RemoteFileID != cleanFID {
+				return false, true, nil
+			}
+			if cleanPC != "" && ent.PickCode != "" && ent.PickCode != cleanPC {
 				return false, true, nil
 			}
 			return true, true, nil
 		}
 	}
 	if normPath != "" {
-		if ent, ok := s.entries["path:"+strings.ToLower(normPath)]; ok {
-			// 同路径存在新文件且 RemoteFileID 明确变化时，视为新转存同名文件，放行整理
+		if rec, ok := s.lookupByAliasLocked("path:" + strings.ToLower(normPath)); ok {
+			ent := rec.entry
+			// 同路径存在新文件且 RemoteFileID / PickCode / SHA1 / Size 任一明确变化时，视为新转存同名文件，放行整理
 			if cleanFID != "" && ent.RemoteFileID != "" && ent.RemoteFileID != cleanFID {
+				return false, true, nil
+			}
+			if cleanPC != "" && ent.PickCode != "" && ent.PickCode != cleanPC {
+				return false, true, nil
+			}
+			if cleanSHA1 != "" && ent.SHA1 != "" && !strings.EqualFold(ent.SHA1, cleanSHA1) {
 				return false, true, nil
 			}
 			if size > 0 && ent.Size > 0 && ent.Size != size {
@@ -507,83 +897,417 @@ func (s *u115MonitorStateStore) isProcessed(ctx context.Context, database *db.DB
 	return false, false, nil
 }
 
+type u115HeapPeekItem struct {
+	idx int
+	rec *u115MonitorStateRecord
+}
+
+type u115HeapPeekMinHeap []u115HeapPeekItem
+
+func (h u115HeapPeekMinHeap) Len() int { return len(h) }
+func (h u115HeapPeekMinHeap) Less(i, j int) bool {
+	return u115MonitorStateRecordOlder(h[i].rec, h[j].rec)
+}
+func (h u115HeapPeekMinHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *u115HeapPeekMinHeap) Push(x any)   { *h = append(*h, x.(u115HeapPeekItem)) }
+func (h *u115HeapPeekMinHeap) Pop() any {
+	old := *h
+	n := len(old)
+	it := old[n-1]
+	*h = old[:n-1]
+	return it
+}
+
+// peekOldestExcludingLocked 在不修改 s.evictHeap 的前提下，以 O(k log k) 取出最多 count 条最旧且不在 excluded 中的记录。
+// 单条满载且无冲突的热路径直接 O(1) 返回堆顶，零堆分配。
+func (s *u115MonitorStateStore) peekOldestExcludingLocked(count int, isExcluded func(string) bool) []*u115MonitorStateRecord {
+	if count <= 0 || len(s.evictHeap) == 0 {
+		return nil
+	}
+	if count == 1 && (isExcluded == nil || !isExcluded(s.evictHeap[0].key)) {
+		return []*u115MonitorStateRecord{s.evictHeap[0]}
+	}
+	out := make([]*u115MonitorStateRecord, 0, count)
+	aux := u115HeapPeekMinHeap{{idx: 0, rec: s.evictHeap[0]}}
+	n := len(s.evictHeap)
+	for len(aux) > 0 && len(out) < count {
+		top := heap.Pop(&aux).(u115HeapPeekItem)
+		if isExcluded == nil || !isExcluded(top.rec.key) {
+			out = append(out, top.rec)
+		}
+		left := 2*top.idx + 1
+		if left < n {
+			heap.Push(&aux, u115HeapPeekItem{idx: left, rec: s.evictHeap[left]})
+		}
+		right := left + 1
+		if right < n {
+			heap.Push(&aux, u115HeapPeekItem{idx: right, rec: s.evictHeap[right]})
+		}
+	}
+	return out
+}
+
+// recordProcessed 按单文件增量持久化一条已处理记录（保留实时整理成功后的崩溃恢复能力，不重写全量快照）。
 func (s *u115MonitorStateStore) recordProcessed(ctx context.Context, database *db.DB, entry u115MonitorProcessedEntry) error {
 	if s == nil || database == nil {
 		return nil
 	}
-	if err := s.ensureLoaded(ctx, database); err != nil {
-		return err
-	}
-	keys := u115MonitorStateKeys(entry.RemoteFileID, entry.PickCode, entry.SHA1, entry.Path)
-	if len(keys) == 0 {
+	norm := normalizeU115ProcessedEntry(entry)
+	recKey := u115MonitorRecordKey(norm)
+	if recKey == "" {
 		return nil
 	}
-	s.memMu.Lock()
+	keys := u115MonitorStateKeys(norm.RemoteFileID, norm.PickCode, norm.SHA1, norm.Path)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if err := s.ensureLoadedLocked(ctx, database); err != nil {
+		return err
+	}
+
+	// 收集所有与新记录主键或任一别名冲突的旧主记录（最多 4 条，避免额外 map 分配）
+	var conflictBuf [4]*u115MonitorStateRecord
+	conflicts := conflictBuf[:0]
+	addConflict := func(r *u115MonitorStateRecord) {
+		if r == nil {
+			return
+		}
+		for _, c := range conflicts {
+			if c.key == r.key {
+				return
+			}
+		}
+		conflicts = append(conflicts, r)
+	}
+	if prev, ok := s.records[recKey]; ok {
+		addConflict(prev)
+	}
 	for _, k := range keys {
-		s.entries[k] = entry
+		if ownerKey, ok := s.aliases[k]; ok {
+			addConflict(s.records[ownerKey])
+		}
 	}
-	trimU115MonitorState(s.entries, u115MonitorMaxStateEntries)
-	s.gen++
-	targetGen := s.gen
+
+	newRec := &u115MonitorStateRecord{
+		key:     recKey,
+		entry:   norm,
+		seq:     s.nextSeq + 1,
+		heapIdx: -1,
+	}
+
+	maxFiles := s.limit()
+	projected := len(s.records) - len(conflicts) + 1
+	var evicted []*u115MonitorStateRecord
+	dropNew := false
+
+	if projected > maxFiles {
+		evictNeed := projected - maxFiles
+		var isConflict func(string) bool
+		if len(conflicts) > 0 {
+			isConflict = func(k string) bool {
+				for _, c := range conflicts {
+					if c.key == k {
+						return true
+					}
+				}
+				return false
+			}
+		}
+		candidates := s.peekOldestExcludingLocked(evictNeed, isConflict)
+		if evictNeed == 1 && len(candidates) == 1 {
+			if u115MonitorStateRecordOlder(newRec, candidates[0]) {
+				dropNew = true
+			} else {
+				evicted = candidates
+			}
+		} else {
+			pool := make([]*u115MonitorStateRecord, 0, len(candidates)+1)
+			pool = append(pool, candidates...)
+			pool = append(pool, newRec)
+			sort.Slice(pool, func(i, j int) bool {
+				return u115MonitorStateRecordOlder(pool[i], pool[j])
+			})
+			for i := 0; i < evictNeed && i < len(pool); i++ {
+				if pool[i] == newRec {
+					dropNew = true
+				} else {
+					evicted = append(evicted, pool[i])
+				}
+			}
+		}
+	}
+
+	var deleteKeysBuf [8]string
+	deleteKeys := deleteKeysBuf[:0]
+	for _, c := range conflicts {
+		if dropNew || c.key != recKey {
+			deleteKeys = append(deleteKeys, c.key)
+		}
+	}
+	for _, ev := range evicted {
+		deleteKeys = append(deleteKeys, ev.key)
+	}
+
+	var upsertBuf [1]db.U115MonitorStateRow
+	var upserts []db.U115MonitorStateRow
+	if !dropNew {
+		upsertBuf[0] = u115MonitorEntryToDBRow(recKey, norm)
+		upserts = upsertBuf[:]
+	}
+
+	if len(upserts) == 0 && len(deleteKeys) == 0 {
+		return nil
+	}
+	if err := database.ApplyU115MonitorStateDelta(ctx, upserts, deleteKeys, ""); err != nil {
+		return err
+	}
+
+	s.memMu.Lock()
+	s.initMapsLocked()
+	for _, c := range conflicts {
+		s.removeRecordLocked(c)
+	}
+	for _, ev := range evicted {
+		s.removeRecordLocked(ev)
+	}
+	if !dropNew {
+		s.nextSeq = newRec.seq
+		s.insertRecordLocked(newRec)
+	}
 	s.memMu.Unlock()
-
-	return s.persistLatest(ctx, database, targetGen)
-}
-
-func (s *u115MonitorStateStore) persistLatest(ctx context.Context, database *db.DB, targetGen uint64) error {
-	if s == nil || database == nil {
-		return nil
-	}
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
-
-	if err := s.ensureLoaded(ctx, database); err != nil {
-		return err
-	}
-	if s.lastSavedGen >= targetGen {
-		return nil
-	}
-	s.memMu.RLock()
-	if !s.loaded {
-		s.memMu.RUnlock()
-		return errors.New("115 目录监控状态尚未加载完成，禁止落盘")
-	}
-	snapGen := s.gen
-	snap := make(map[string]u115MonitorProcessedEntry, len(s.entries))
-	for k, v := range s.entries {
-		snap[k] = v
-	}
-	s.memMu.RUnlock()
-
-	if s.lastSavedGen >= snapGen {
-		return nil
-	}
-	if err := database.SetConfig(ctx, u115DirectoryMonitorStateConfigKey, snap); err != nil {
-		return err
-	}
-	s.lastSavedGen = snapGen
 	return nil
 }
 
-func trimU115MonitorState(state map[string]u115MonitorProcessedEntry, maxEntries int) {
-	if maxEntries <= 0 || len(state) <= maxEntries {
-		return
+// recordProcessedBatch 在单个数据库事务内批量提交多条已处理记录（用于历史补录等批处理路径，避免循环内逐条写库）。
+func (s *u115MonitorStateStore) recordProcessedBatch(ctx context.Context, database *db.DB, entries []u115MonitorProcessedEntry) error {
+	if s == nil || database == nil || len(entries) == 0 {
+		return nil
 	}
-	type kv struct {
-		key string
-		ts  int64
+	if len(entries) == 1 {
+		return s.recordProcessed(ctx, database, entries[0])
 	}
-	items := make([]kv, 0, len(state))
-	for k, v := range state {
-		items = append(items, kv{key: k, ts: v.ProcessedAt})
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if err := s.ensureLoadedLocked(ctx, database); err != nil {
+		return err
 	}
-	sort.Slice(items, func(i, j int) bool {
-		return items[i].ts < items[j].ts
-	})
-	removeCount := len(state) - maxEntries
-	for i := 0; i < removeCount; i++ {
-		delete(state, items[i].key)
+
+	stagedRecords := make(map[string]*u115MonitorStateRecord, len(entries))
+	stagedAliases := make(map[string]string, len(entries)*4)
+	replacedExisting := make(map[string]*u115MonitorStateRecord)
+
+	removeStaged := func(r *u115MonitorStateRecord) {
+		if r == nil {
+			return
+		}
+		for _, k := range u115MonitorStateKeys(r.entry.RemoteFileID, r.entry.PickCode, r.entry.SHA1, r.entry.Path) {
+			if owner, ok := stagedAliases[k]; ok && owner == r.key {
+				delete(stagedAliases, k)
+			}
+		}
+		delete(stagedRecords, r.key)
 	}
+
+	seqCursor := s.nextSeq
+	for _, raw := range entries {
+		norm := normalizeU115ProcessedEntry(raw)
+		recKey := u115MonitorRecordKey(norm)
+		if recKey == "" {
+			continue
+		}
+		keys := u115MonitorStateKeys(norm.RemoteFileID, norm.PickCode, norm.SHA1, norm.Path)
+
+		// 1. 先清理批内冲突的暂存记录
+		if prevStaged, ok := stagedRecords[recKey]; ok {
+			removeStaged(prevStaged)
+		}
+		for _, k := range keys {
+			if ownerKey, ok := stagedAliases[k]; ok {
+				removeStaged(stagedRecords[ownerKey])
+			}
+		}
+
+		// 2. 收集与内存中既有主记录的冲突集合
+		if prev, ok := s.records[recKey]; ok {
+			replacedExisting[prev.key] = prev
+		}
+		for _, k := range keys {
+			if ownerKey, ok := s.aliases[k]; ok {
+				if prev, exists := s.records[ownerKey]; exists {
+					replacedExisting[prev.key] = prev
+				}
+			}
+		}
+
+		seqCursor++
+		rec := &u115MonitorStateRecord{
+			key:     recKey,
+			entry:   norm,
+			seq:     seqCursor,
+			heapIdx: -1,
+		}
+		stagedRecords[recKey] = rec
+		for _, k := range keys {
+			stagedAliases[k] = recKey
+		}
+	}
+
+	if len(stagedRecords) == 0 {
+		return nil
+	}
+
+	maxFiles := s.limit()
+	projected := len(s.records) - len(replacedExisting) + len(stagedRecords)
+	var evictedExisting []*u115MonitorStateRecord
+
+	if projected > maxFiles {
+		evictNeed := projected - maxFiles
+		var isReplaced func(string) bool
+		if len(replacedExisting) > 0 {
+			isReplaced = func(k string) bool {
+				_, ok := replacedExisting[k]
+				return ok
+			}
+		}
+		existingCands := s.peekOldestExcludingLocked(evictNeed, isReplaced)
+		pool := make([]*u115MonitorStateRecord, 0, len(existingCands)+len(stagedRecords))
+		pool = append(pool, existingCands...)
+		for _, sr := range stagedRecords {
+			pool = append(pool, sr)
+		}
+		sort.Slice(pool, func(i, j int) bool {
+			return u115MonitorStateRecordOlder(pool[i], pool[j])
+		})
+		for i := 0; i < evictNeed && i < len(pool); i++ {
+			victim := pool[i]
+			if cur, isStaged := stagedRecords[victim.key]; isStaged && cur == victim {
+				removeStaged(victim)
+			} else {
+				evictedExisting = append(evictedExisting, victim)
+			}
+		}
+	}
+
+	deleteKeys := make([]string, 0, len(replacedExisting)+len(evictedExisting))
+	for k := range replacedExisting {
+		if _, willUpsert := stagedRecords[k]; !willUpsert {
+			deleteKeys = append(deleteKeys, k)
+		}
+	}
+	for _, ev := range evictedExisting {
+		deleteKeys = append(deleteKeys, ev.key)
+	}
+
+	upserts := make([]db.U115MonitorStateRow, 0, len(stagedRecords))
+	for _, sr := range stagedRecords {
+		upserts = append(upserts, u115MonitorEntryToDBRow(sr.key, sr.entry))
+	}
+	if len(upserts) == 0 && len(deleteKeys) == 0 {
+		return nil
+	}
+	if err := database.ApplyU115MonitorStateDelta(ctx, upserts, deleteKeys, ""); err != nil {
+		return err
+	}
+
+	s.memMu.Lock()
+	s.initMapsLocked()
+	for _, oldRec := range replacedExisting {
+		s.removeRecordLocked(oldRec)
+	}
+	for _, ev := range evictedExisting {
+		s.removeRecordLocked(ev)
+	}
+	s.nextSeq = seqCursor
+	for _, sr := range stagedRecords {
+		s.insertRecordLocked(sr)
+	}
+	s.memMu.Unlock()
+	return nil
+}
+
+// forgetProcessedPaths 按源云端路径同步清理内存与持久化主记录及其全部别名（供删历史清指纹联动使用）。
+func (s *u115MonitorStateStore) forgetProcessedPaths(ctx context.Context, database *db.DB, paths []string) error {
+	if s == nil || database == nil || len(paths) == 0 {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if err := s.ensureLoadedLocked(ctx, database); err != nil {
+		return err
+	}
+
+	var toRemove []*u115MonitorStateRecord
+	seen := make(map[string]struct{}, len(paths))
+	for _, rawPath := range paths {
+		norm := normalizeU115CloudMonitorPath(rawPath)
+		if norm == "" {
+			continue
+		}
+		aliasKey := "path:" + strings.ToLower(norm)
+		recKey, ok := s.aliases[aliasKey]
+		if !ok {
+			continue
+		}
+		if _, dup := seen[recKey]; dup {
+			continue
+		}
+		if rec, exists := s.records[recKey]; exists {
+			seen[recKey] = struct{}{}
+			toRemove = append(toRemove, rec)
+		}
+	}
+	if len(toRemove) == 0 {
+		return nil
+	}
+
+	deleteKeys := make([]string, len(toRemove))
+	for i, rec := range toRemove {
+		deleteKeys[i] = rec.key
+	}
+	if err := database.DeleteU115MonitorStateKeys(ctx, deleteKeys); err != nil {
+		return err
+	}
+
+	s.memMu.Lock()
+	for _, rec := range toRemove {
+		s.removeRecordLocked(rec)
+	}
+	s.memMu.Unlock()
+	return nil
+}
+
+// clear 清空 115 目录监控的全部去重状态（内存 + 独立表 + 可能残留的旧 systemconfig 键）。
+func (s *u115MonitorStateStore) clear(ctx context.Context, database *db.DB) error {
+	if s == nil || database == nil {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if err := database.ClearU115MonitorState(ctx, u115DirectoryMonitorStateConfigKey); err != nil {
+		return err
+	}
+
+	s.memMu.Lock()
+	s.records = make(map[string]*u115MonitorStateRecord)
+	s.aliases = make(map[string]string)
+	s.evictHeap = nil
+	s.loaded = true
+	s.memMu.Unlock()
+	return nil
+}
+
+func (s *u115MonitorStateStore) stats() (recordCount int, aliasCount int) {
+	if s == nil {
+		return 0, 0
+	}
+	s.memMu.RLock()
+	defer s.memMu.RUnlock()
+	return len(s.records), len(s.aliases)
 }
 
 // ==================== 115 LifeEvent 目录监控协调器 ====================
@@ -1424,6 +2148,17 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 	}()
 
 	// Step 4: 逐文件执行云端整理（完整复用识别、规则匹配、重命名、刮削、移动与 STRM 生成闭环）
+	// 历史补录走批量事务提交避免循环写放大；真实转移成功后立即单文件增量落盘保留崩溃恢复能力。
+	var backfillBatch []u115MonitorProcessedEntry
+	flushBackfill := func() {
+		if len(backfillBatch) == 0 {
+			return
+		}
+		_ = stateStore.recordProcessedBatch(context.WithoutCancel(ctx), m.deps.DB, backfillBatch)
+		backfillBatch = backfillBatch[:0]
+	}
+	defer flushBackfill()
+
 	for idx, cand := range filtered {
 		if ctx.Err() != nil {
 			for _, rem := range filtered[idx:] {
@@ -1466,7 +2201,7 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 		// 仅对首次进入状态表（!hadPriorState）的路径按历史记录补录跳过；若状态表已记录旧 RemoteFileID 且本次为新对象重转存则放行整理。
 		srcKey := db.NormalizeTransferSrcKey(cand.Path)
 		if !hadPriorState && (succeededSrcs[srcKey] || succeededSrcs[cand.Path]) {
-			_ = stateStore.recordProcessed(ctx, m.deps.DB, u115MonitorProcessedEntry{
+			backfillBatch = append(backfillBatch, u115MonitorProcessedEntry{
 				RemoteFileID: cand.FileID,
 				PickCode:     cand.PickCode,
 				SHA1:         cand.SHA1,
@@ -1474,6 +2209,9 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 				Size:         cand.Size,
 				ProcessedAt:  m.now().Unix(),
 			})
+			if len(backfillBatch) >= u115MonitorBackfillBatch {
+				flushBackfill()
+			}
 			stats.Skipped++
 			continue
 		}
@@ -1693,6 +2431,7 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 			})
 		}
 	}
+	flushBackfill()
 
 	if len(deferredItems) > 0 {
 		_, until, _ := checkTransferCloudGuard(m.deps)
