@@ -163,17 +163,21 @@ func (s *Server) resolveTMDBDirectConfig(ctx context.Context) (apiKey, baseURL, 
 	return apiKey, baseURL, imgBaseURL, bgBaseURL
 }
 
+func (s *Server) resolveTMDBLocale(ctx context.Context) string {
+	if s != nil && s.deps.Config != nil {
+		if loc := strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_LOCALE", "zh-CN")); loc != "" {
+			return loc
+		}
+	}
+	return "zh-CN"
+}
+
 func (s *Server) buildTMDBDirectClient(ctx context.Context) (*metadata.TMDBClient, string, string, string) {
 	apiKey, baseURL, imgBaseURL, bgBaseURL := s.resolveTMDBDirectConfig(ctx)
 	if apiKey == "" {
 		return nil, "", "", ""
 	}
-	tmdbLocale := "zh-CN"
-	if s.deps.Config != nil {
-		if loc := strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_LOCALE", "zh-CN")); loc != "" {
-			tmdbLocale = loc
-		}
-	}
+	tmdbLocale := s.resolveTMDBLocale(ctx)
 	httpCli := s.newConfiguredHTTPClient(ctx, 15*time.Second, true)
 	cli := metadata.NewTMDBClient(metadata.TMDBConfig{
 		APIKeyOrToken:   apiKey,
@@ -233,8 +237,9 @@ func (s *Server) handleTMDBSeasonEpisodes(w http.ResponseWriter, r *http.Request
 		return
 	}
 	epGroup := strings.TrimSpace(r.URL.Query().Get("episode_group"))
+	tmdbLocale := s.resolveTMDBLocale(ctx)
 
-	cacheKey := fmt.Sprintf("cal:tmdb_season:%d:%d:%s", tmdbID, seasonNum, epGroup)
+	cacheKey := fmt.Sprintf("cal:tmdb_season:%d:%d:%s:%s", tmdbID, seasonNum, epGroup, tmdbLocale)
 	if s.deps.Cache != nil {
 		if cached, ok := s.deps.Cache.Get(cacheKey); ok {
 			if list, ok := cached.([]tmdbSeasonEpisodeView); ok {
@@ -313,8 +318,9 @@ func (s *Server) handleMediaGroupSeasons(w http.ResponseWriter, r *http.Request)
 	if tmdbID <= 0 {
 		tmdbID = parseIntQuery(r, "tmdb_id", 0)
 	}
+	tmdbLocale := s.resolveTMDBLocale(ctx)
 
-	cacheKey := fmt.Sprintf("cal:ep_group:%s:%d", groupID, tmdbID)
+	cacheKey := fmt.Sprintf("cal:ep_group:%s:%d:%s", groupID, tmdbID, tmdbLocale)
 	if s.deps.Cache != nil {
 		if cached, ok := s.deps.Cache.Get(cacheKey); ok {
 			if list, ok := cached.([]episodeGroupSeasonView); ok {
@@ -432,7 +438,8 @@ func (s *Server) fetchTMDBEpisodeGroupDirect(ctx context.Context, groupID string
 	if apiKey == "" || baseURL == "" {
 		return nil, errors.New("TMDB 未配置")
 	}
-	reqURL := baseURL + "/tv/episode_group/" + url.PathEscape(groupID) + "?language=zh-CN"
+	tmdbLocale := s.resolveTMDBLocale(ctx)
+	reqURL := baseURL + "/tv/episode_group/" + url.PathEscape(groupID) + "?language=" + url.QueryEscape(tmdbLocale)
 	isV3 := metadata.IsTMDBV3APIKey(apiKey)
 	if isV3 {
 		reqURL += "&api_key=" + url.QueryEscape(apiKey)

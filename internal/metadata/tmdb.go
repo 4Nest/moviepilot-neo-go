@@ -1911,7 +1911,7 @@ func (c *TMDBClient) listItemToDiscover(it tmdbListItem, fallbackType domain.Med
 
 // Search 检索 TMDB 电影、剧集或综合结果（使用客户端默认语言）。
 func (c *TMDBClient) Search(ctx context.Context, query string, mediaType domain.MediaType, year string, page int) ([]DiscoverItem, error) {
-	return c.SearchWithLang(ctx, query, mediaType, year, page, c.language)
+	return c.SearchWithLang(ctx, query, mediaType, year, page, c.languageSnapshot())
 }
 
 const tmdbSearchCacheTTL = 10 * time.Minute
@@ -1985,7 +1985,7 @@ func (c *TMDBClient) SearchWithLang(ctx context.Context, query string, mediaType
 // Discover 按筛选参数发现电影或剧集。
 func (c *TMDBClient) Discover(ctx context.Context, mediaType domain.MediaType, params map[string]string) ([]DiscoverItem, error) {
 	kind := tmdbKind(mediaType)
-	q := map[string]string{"language": c.language}
+	q := map[string]string{"language": c.languageSnapshot()}
 	for k, v := range params {
 		if strings.TrimSpace(v) != "" {
 			q[k] = v
@@ -2022,7 +2022,7 @@ func (c *TMDBClient) Trending(ctx context.Context, mediaType domain.MediaType, t
 	}
 	var resp tmdbListResponse
 	if err := c.getJSON(ctx, fmt.Sprintf("/trending/%s/%s", scope, tw), map[string]string{
-		"language": c.language,
+		"language": c.languageSnapshot(),
 		"page":     strconv.Itoa(page),
 	}, &resp); err != nil {
 		return nil, err
@@ -2056,7 +2056,7 @@ func (c *TMDBClient) fetchCategoryList(ctx context.Context, mediaType domain.Med
 	kind := tmdbKind(mediaType)
 	var resp tmdbListResponse
 	if err := c.getJSON(ctx, fmt.Sprintf("/%s/%s", kind, category), map[string]string{
-		"language": c.language,
+		"language": c.languageSnapshot(),
 		"page":     strconv.Itoa(page),
 	}, &resp); err != nil {
 		return nil, err
@@ -2077,7 +2077,7 @@ func (c *TMDBClient) GetCredits(ctx context.Context, mediaType domain.MediaType,
 	}
 	kind := tmdbKind(mediaType)
 	var credits tmdbCreditsPayload
-	if err := c.getJSON(ctx, fmt.Sprintf("/%s/%d/credits", kind, tmdbID), map[string]string{"language": c.language}, &credits); err != nil {
+	if err := c.getJSON(ctx, fmt.Sprintf("/%s/%d/credits", kind, tmdbID), map[string]string{"language": c.languageSnapshot()}, &credits); err != nil {
 		return nil, err
 	}
 	out := make([]TMDBActor, 0, min(24, len(credits.Cast)+4))
@@ -2140,7 +2140,7 @@ func (c *TMDBClient) fetchRelatedList(ctx context.Context, mediaType domain.Medi
 	kind := tmdbKind(mediaType)
 	var resp tmdbListResponse
 	if err := c.getJSON(ctx, fmt.Sprintf("/%s/%d/%s", kind, tmdbID, sub), map[string]string{
-		"language": c.language,
+		"language": c.languageSnapshot(),
 		"page":     strconv.Itoa(page),
 	}, &resp); err != nil {
 		return nil, err
@@ -2174,12 +2174,13 @@ func (c *TMDBClient) GetPersonDetail(ctx context.Context, personID int) (*TMDBPe
 		IMDbID             string   `json:"imdb_id"`
 		Homepage           string   `json:"homepage"`
 	}
+	lang := c.languageSnapshot()
 	reqPath := fmt.Sprintf("/person/%d", personID)
-	if err := c.getJSON(ctx, reqPath, map[string]string{"language": c.language}, &raw); err != nil {
+	if err := c.getJSON(ctx, reqPath, map[string]string{"language": lang}, &raw); err != nil {
 		return nil, err
 	}
 	bio := strings.TrimSpace(raw.Biography)
-	if bio == "" && !strings.HasPrefix(strings.ToLower(c.language), "en") {
+	if bio == "" && !strings.HasPrefix(strings.ToLower(lang), "en") {
 		var enRaw struct {
 			Biography string `json:"biography"`
 		}
@@ -2214,7 +2215,7 @@ func (c *TMDBClient) GetPersonCredits(ctx context.Context, personID int) ([]Disc
 		Cast []tmdbListItem `json:"cast"`
 		Crew []tmdbListItem `json:"crew"`
 	}
-	if err := c.getJSON(ctx, fmt.Sprintf("/person/%d/combined_credits", personID), map[string]string{"language": c.language}, &raw); err != nil {
+	if err := c.getJSON(ctx, fmt.Sprintf("/person/%d/combined_credits", personID), map[string]string{"language": c.languageSnapshot()}, &raw); err != nil {
 		return nil, err
 	}
 	seen := make(map[string]bool)
@@ -2275,7 +2276,7 @@ func (c *TMDBClient) SearchPersons(ctx context.Context, query string, page int) 
 	}
 	if err := c.getJSON(ctx, "/search/person", map[string]string{
 		"query":    kw,
-		"language": c.language,
+		"language": c.languageSnapshot(),
 		"page":     strconv.Itoa(page),
 	}, &raw); err != nil {
 		return nil, err
@@ -2321,7 +2322,7 @@ func (c *TMDBClient) SearchCollections(ctx context.Context, query string, page i
 	}
 	if err := c.getJSON(ctx, "/search/collection", map[string]string{
 		"query":    kw,
-		"language": c.language,
+		"language": c.languageSnapshot(),
 		"page":     strconv.Itoa(page),
 	}, &raw); err != nil {
 		return nil, err
