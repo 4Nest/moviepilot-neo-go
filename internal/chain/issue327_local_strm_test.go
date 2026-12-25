@@ -315,31 +315,34 @@ func TestIssue327_LocalStrmMultiEpisodeCompanionsAndMoveCleanupGuard(t *testing.
 		t.Fatalf("FindSiblingLocalCompanions 应支持 .strm 同 stem 伴生字幕，实际=%+v", siblings)
 	}
 
-	// 移走 S01E01.strm 后，父目录仍存在 S01E02.strm，Subs/SharedPack 里的字幕必须受保护不被提前清理
+	// 移走 S01E01.strm 后，父目录仍存在 S01E02.strm，无论起点是 ShowDir、ShowDir/Subs 还是 ShowDir/Subs/SharedPack，
+	// 均必须保护邻集字幕不被提前清理
 	if err := os.Remove(ep1); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(ep1Sub); err != nil {
 		t.Fatal(err)
 	}
-	removed := CleanupHarmlessSourceDirParents(subDir, []string{srcRoot}, nil)
-	if len(removed) != 0 {
-		t.Fatalf("父目录尚有存活 S01E02.strm 时不应提前删除 Subs 目录，实际 removed=%+v", removed)
+	for _, start := range []string{showDir, filepath.Join(showDir, "Subs"), subDir} {
+		removed := CleanupHarmlessSourceDirParents(start, []string{srcRoot}, nil)
+		if len(removed) != 0 {
+			t.Fatalf("父目录尚有存活 S01E02.strm 时起点 %s 不应提前删除任何目录，实际 removed=%+v", start, removed)
+		}
 	}
 	if _, err := os.Stat(sharedSub); err != nil {
 		t.Fatalf("邻集字幕应保留: %v", err)
 	}
 
-	// 移走最后一集 S01E02.strm 后，残余字幕子目录与源剧集目录应被安全回收
+	// 移走最后一集 S01E02.strm 后，以媒体宿主目录 ShowDir 为起点同样应彻底回收 ShowDir 与残余 Subs/
 	if err := os.Remove(ep2); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(ep2Sub); err != nil {
 		t.Fatal(err)
 	}
-	removed = CleanupHarmlessSourceDirParents(subDir, []string{srcRoot}, nil)
+	removed := CleanupHarmlessSourceDirParents(showDir, []string{srcRoot}, nil)
 	if len(removed) == 0 {
-		t.Fatal("最后一集 .strm 移走后应安全回收空残余子目录")
+		t.Fatal("最后一集 .strm 移走后应安全回收空残余目录")
 	}
 	if _, err := os.Stat(showDir); !os.IsNotExist(err) {
 		t.Fatalf("期望空源目录 %s 被回收，err=%v", showDir, err)
@@ -422,6 +425,135 @@ func TestIssue327_CollectionSiblingMovieDoesNotBlockSourceCleanup(t *testing.T) 
 		}
 		if _, err := os.Stat(movieBStrm); err != nil {
 			t.Fatalf("未移走的同级兄弟作品 MovieB.strm 必须保持完好: %v", err)
+		}
+	})
+
+	t.Run("media_host_dir_start_with_sibling_dir_and_flat_strm", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		srcRoot := filepath.Join(tmpDir, "strm_src")
+		collectionDir := filepath.Join(srcRoot, "Collection")
+		movieADir := filepath.Join(collectionDir, "MovieA (2024)")
+		movieASubs := filepath.Join(movieADir, "Subs")
+		movieANested := filepath.Join(movieASubs, "NestedPack")
+		movieBDir := filepath.Join(collectionDir, "MovieB (2024)")
+		if err := os.MkdirAll(movieANested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(movieBDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		movieASub := filepath.Join(movieASubs, "Chinese.srt")
+		movieANestedSub := filepath.Join(movieANested, "Extra.ass")
+		movieBStrm := filepath.Join(movieBDir, "MovieB (2024).strm")
+		movieCStrm := filepath.Join(collectionDir, "MovieC (2024).strm")
+		for p, body := range map[string]string{
+			movieASub:       "1\n00:00:01,000 --> 00:00:02,000\nmovieA\n",
+			movieANestedSub: "[Script Info]\nTitle: nested\n",
+			movieBStrm:      "https://example.invalid/stream/movie-b",
+			movieCStrm:      "https://example.invalid/stream/movie-c",
+		} {
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// 直接以媒体宿主目录 MovieA (2024) 为起点（与 transfer.go 本地 move 后传入 filepath.Dir(cleanSrc) 一致）
+		removed := CleanupHarmlessSourceDirParents(movieADir, []string{srcRoot}, nil)
+		if len(removed) != 1 || removed[0] != movieADir {
+			t.Fatalf("期望回收媒体宿主目录 MovieA (2024) 且止步于 Collection，实际 removed=%+v", removed)
+		}
+		for _, gone := range []string{movieANested, movieASubs, movieADir} {
+			if _, err := os.Stat(gone); !os.IsNotExist(err) {
+				t.Fatalf("媒体宿主目录 %s 及其残余 Subs 不应被兄弟作品阻塞残留: err=%v", gone, err)
+			}
+		}
+		for _, keep := range []string{collectionDir, movieBStrm, movieCStrm} {
+			if _, err := os.Stat(keep); err != nil {
+				t.Fatalf("合集目录与未移走的兄弟作品 %s 必须保持完好: %v", keep, err)
+			}
+		}
+	})
+
+	t.Run("transfer_chain_local_move_end_to_end_cleans_movie_host_dir", func(t *testing.T) {
+		ctx := context.Background()
+		tmpDir := t.TempDir()
+		database, err := db.Open(ctx, db.Config{SQLitePath: filepath.Join(tmpDir, "move_e2e.db"), WALEnable: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer database.Close()
+
+		srcRoot := filepath.Join(tmpDir, "strm_src")
+		libRoot := filepath.Join(tmpDir, "library")
+		collectionDir := filepath.Join(srcRoot, "Collection")
+		movieADir := filepath.Join(collectionDir, "MovieA (2024)")
+		movieASubs := filepath.Join(movieADir, "Subs")
+		movieANested := filepath.Join(movieASubs, "NestedPack")
+		movieBDir := filepath.Join(collectionDir, "MovieB (2024)")
+		if err := os.MkdirAll(movieANested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(movieBDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		movieAStrm := filepath.Join(movieADir, "MovieA (2024).strm")
+		movieASub := filepath.Join(movieASubs, "Chinese.srt")
+		movieANestedSub := filepath.Join(movieANested, "Extra.ass")
+		movieBStrm := filepath.Join(movieBDir, "MovieB (2024).strm")
+		movieCStrm := filepath.Join(collectionDir, "MovieC (2024).strm")
+		for p, body := range map[string]string{
+			movieAStrm:      "https://example.invalid/stream/movie-a",
+			movieASub:       "1\n00:00:01,000 --> 00:00:02,000\nmovieA\n",
+			movieANestedSub: "[Script Info]\nTitle: nested\n",
+			movieBStrm:      "https://example.invalid/stream/movie-b",
+			movieCStrm:      "https://example.invalid/stream/movie-c",
+		} {
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		tc := NewTransferChain(TransferChainDeps{
+			PathMutex:    keylock.NewPathMutex(),
+			Projector:    domain.PathProjector{LocalRoot: libRoot, CloudRoot: "/media", StrmRoot: filepath.Join(tmpDir, "strm_out")},
+			LocalExec:    issue327LocalExec{},
+			StrmStore:    database,
+			HistoryStore: NewDBTransferHistoryStore(database),
+		})
+		defer tc.Close()
+
+		rel, err := domain.NewMediaRelPath("Movies/MovieA (2024)/MovieA (2024).strm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := tc.Execute(ctx, TransferTask{
+			SrcStorage:   "local",
+			SrcPath:      movieAStrm,
+			DestStorage:  "local",
+			DestRoot:     libRoot,
+			SourceRoot:   srcRoot,
+			MediaRelPath: rel,
+			Mode:         TransferModeLocalMove,
+			Media:        &domain.MediaInfo{Title: "MovieA", Year: "2024", Type: domain.MediaTypeMovie},
+			Parsed:       &domain.ParsedMedia{Title: "MovieA", Year: "2024", Type: domain.MediaTypeMovie},
+		})
+		if err != nil || !out.Status {
+			t.Fatalf("TransferChain 本地 move 整理 MovieA.strm 失败: out=%+v err=%v", out, err)
+		}
+		if _, err := os.Stat(out.DestPath); err != nil {
+			t.Fatalf("目标 MovieA.strm 应已落盘: %v", err)
+		}
+		for _, gone := range []string{movieAStrm, movieANested, movieASubs, movieADir} {
+			if _, err := os.Stat(gone); !os.IsNotExist(err) {
+				t.Fatalf("本地 move 完成后应彻底回收 %s（含未匹配伴生 Subs/），实际 err=%v", gone, err)
+			}
+		}
+		for _, keep := range []string{collectionDir, movieBStrm, movieCStrm} {
+			if _, err := os.Stat(keep); err != nil {
+				t.Fatalf("合集目录与未移走的兄弟作品 %s 必须保持完好: %v", keep, err)
+			}
 		}
 	})
 }

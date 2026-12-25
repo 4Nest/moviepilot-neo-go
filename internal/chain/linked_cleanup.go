@@ -796,14 +796,38 @@ func isSourceSubtitleContainerDirName(name string) bool {
 
 // hasLiveAncestorMediaUnderRoots 检查 cur 所属的直接媒体宿主目录是否仍存在存活正片视频或 .strm，
 // 用于防止多集剧集尚未移完时提前清理 Subs/（含嵌套子目录 Subs/<pack>/）下的邻集字幕。
-// 仅当 parent 为字幕容器目录时才向上跳出字幕容器层到达媒体宿主目录，严禁继续爬升到合集/分类父目录，
-// 避免跨作品阻断空目录回收或在大合集目录下触发全量递归扫描。
+// 仅当 cur 本身是字幕容器目录或位于字幕容器目录树内时，才向上跳出字幕容器层到达直接媒体宿主目录检查存活正片；
+// 若 cur 本身是媒体宿主目录（如 Collection/MovieA (2024)），其子树已由 inspectHarmlessSourceSubtree 验证 0 存活正片，
+// 严禁跨层爬升到合集/分类父目录扫描兄弟作品，直接返回 false。
 func hasLiveAncestorMediaUnderRoots(cur string, cleanRoots []string) bool {
-	mediaHostDir := filepath.Dir(cur)
-	if mediaHostDir == "" || mediaHostDir == cur {
+	subContainerDir := ""
+	walk := cur
+	for depth := 0; depth <= 2; depth++ {
+		if walk == "" {
+			break
+		}
+		if _, underRoot := isStrictlyUnderAnyCleanupRoot(walk, cleanRoots); !underRoot {
+			break
+		}
+		if isSourceSubtitleContainerDirName(filepath.Base(walk)) {
+			subContainerDir = walk
+			break
+		}
+		next := filepath.Dir(walk)
+		if next == "" || next == walk {
+			break
+		}
+		walk = next
+	}
+	if subContainerDir == "" {
 		return false
 	}
+
+	mediaHostDir := filepath.Dir(subContainerDir)
 	for depth := 0; depth < maxCleanupParentDepth; depth++ {
+		if mediaHostDir == "" || mediaHostDir == subContainerDir {
+			return false
+		}
 		if _, underRoot := isStrictlyUnderAnyCleanupRoot(mediaHostDir, cleanRoots); !underRoot {
 			break
 		}
@@ -815,6 +839,9 @@ func hasLiveAncestorMediaUnderRoots(cur string, cleanRoots []string) bool {
 			break
 		}
 		mediaHostDir = next
+	}
+	if mediaHostDir == "" || mediaHostDir == cur {
+		return false
 	}
 	if _, underRoot := isStrictlyUnderAnyCleanupRoot(mediaHostDir, cleanRoots); underRoot {
 		return dirHasLiveFeatureVideo(mediaHostDir)
