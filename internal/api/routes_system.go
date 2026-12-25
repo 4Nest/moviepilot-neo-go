@@ -4723,8 +4723,36 @@ func ValidateWordsSyncSourceURL(ctx context.Context, raw string) error {
 	return nil
 }
 
+// normalizeWordsSyncSourceURL 规范化远程词表同步源 URL（仅规范 scheme/host 大小写、尾随点与默认端口，保留路径和查询参数原样以便精确感知 URL 变更）。
+func normalizeWordsSyncSourceURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil || u.Scheme == "" || u.Host == "" {
+		return trimmed
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	port := strings.TrimSpace(u.Port())
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		u.Host = net.JoinHostPort(host, port)
+	} else {
+		u.Host = host
+	}
+	u.Scheme = scheme
+	u.Fragment = ""
+	return u.String()
+}
+
 // mergePreservedWordsSyncSources 在写入 WordsSyncSources 前从 DB 合并保留已同步的远程 words 与 last_sync_at，
-// 防止仅提交元数据字段（url/enabled/interval_days/tables）的前端保存把远程已同步词库整组清空造成最长 6h 词表真空。
+// 防止仅提交元数据字段（url/enabled/interval_days/tables）的前端保存把远程已同步词库整组清空造成最长 6h 词表真空；
+// 仅在同源（id 匹配且规范化 url 未变化，或无 id 时规范化 url 匹配）时复用旧缓存；若同 id 的 url 发生变更，
+// 清空旧 words 与 last_sync_at，避免旧冷却期跳过拉取新源且残留旧词条。
 func mergePreservedWordsSyncSources(ctx context.Context, database *db.DB, incoming any) any {
 	if database == nil || incoming == nil {
 		return incoming
@@ -4755,7 +4783,7 @@ func mergePreservedWordsSyncSources(ctx context.Context, database *db.DB, incomi
 		if id := strings.TrimSpace(src.ID); id != "" {
 			byID[id] = src
 		}
-		if u := strings.ToLower(strings.TrimSpace(src.URL)); u != "" {
+		if u := normalizeWordsSyncSourceURL(src.URL); u != "" {
 			byURL[u] = src
 		}
 	}
@@ -4763,15 +4791,30 @@ func mergePreservedWordsSyncSources(ctx context.Context, database *db.DB, incomi
 		if item == nil {
 			continue
 		}
+		rawID, _ := item["id"].(string)
+		rawURL, _ := item["url"].(string)
+		normURL := normalizeWordsSyncSourceURL(rawURL)
+
 		var prev metainfo.WordsSyncSource
 		var found bool
-		if id, ok := item["id"].(string); ok && strings.TrimSpace(id) != "" {
-			prev, found = byID[strings.TrimSpace(id)]
-		}
-		if !found {
-			if u, ok := item["url"].(string); ok && strings.TrimSpace(u) != "" {
-				prev, found = byURL[strings.ToLower(strings.TrimSpace(u))]
+		if id := strings.TrimSpace(rawID); id != "" {
+			if p, ok := byID[id]; ok {
+				prevNormURL := normalizeWordsSyncSourceURL(p.URL)
+				if normURL != "" && normURL != prevNormURL {
+					// URL 已变更：严禁复用旧源 words 与 last_sync_at，并清空可能由客户端带回的旧缓存字段以立即触发新源同步
+					item["words"] = []string{}
+					item["last_sync_at"] = ""
+					if _, hasName := item["name"]; !hasName && strings.TrimSpace(p.Name) != "" {
+						item["name"] = p.Name
+					}
+					continue
+				}
+				prev = p
+				found = true
 			}
+		}
+		if !found && normURL != "" {
+			prev, found = byURL[normURL]
 		}
 		if !found {
 			continue

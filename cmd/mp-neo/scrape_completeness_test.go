@@ -85,8 +85,9 @@ func TestTransferScraperAdapterSkippedMissingOnlyAndStatWarn(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	scraper := metadata.NewLocalScraper(metadata.LocalScraperDeps{
-		HTTPClient: imgSrv.Client(),
-		Logger:     logger,
+		HTTPClient:            imgSrv.Client(),
+		Logger:                logger,
+		AllowPrivateImageURLs: true,
 	})
 	adapter := &transferScraperAdapter{
 		scraper:  scraper,

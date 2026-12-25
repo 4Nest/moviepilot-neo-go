@@ -338,6 +338,13 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 
 	subRepo := chain.NewDBSubscribeRepository(database)
 
+	localScraper := metadata.NewLocalScraper(metadata.LocalScraperDeps{
+		Aggregator:            metaAgg,
+		TMDB:                  tmdbCli,
+		HTTPClient:            remoteSrv.Client(),
+		AllowPrivateImageURLs: true,
+	})
+
 	srv := api.NewServer(api.Dependencies{
 		Config:        cfgMgr,
 		DB:            database,
@@ -348,6 +355,7 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 		Auth:          authSvc,
 		Recognizer:    lexEngine,
 		Metadata:      metaAgg,
+		LocalScraper:  localScraper,
 		MediaChain:    mediaChain,
 		Downloader:    dlMgr,
 		MediaServer:   msMgr,
