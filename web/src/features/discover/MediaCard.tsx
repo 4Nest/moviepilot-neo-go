@@ -127,6 +127,7 @@ export function findMatchingSubscribe(
 const EXISTS_CACHE_TTL_MS = 5 * 60_000
 const EXISTS_MAX_CONCURRENCY = 2
 const EXISTS_COALESCE_DELAY_MS = 60
+const EXISTS_BATCH_SIZE = 20
 
 interface PendingExistsEntry {
   key: string
@@ -142,6 +143,7 @@ const existsPendingEntries = new Map<string, PendingExistsEntry>()
 const existsReadyQueue: string[] = []
 let existsCoalesceTimer: ReturnType<typeof setTimeout> | null = null
 let existsActiveCount = 0
+let existsCacheGen = 0
 
 function buildExistsCacheKey(item: MediaItem, typeLabel: string): string | null {
   const ids = resolveMediaExternalIds(item)
@@ -151,49 +153,154 @@ function buildExistsCacheKey(item: MediaItem, typeLabel: string): string | null 
   return `title:${title}:${item.year || ''}:${typeLabel}`
 }
 
+async function fetchSingleMediaExists(entry: PendingExistsEntry, cacheGen: number): Promise<boolean> {
+  const ids = resolveMediaExternalIds(entry.item)
+  try {
+    const res = await api.get<{ item?: { id?: string | number } | null; exists?: boolean }>('mediaserver/exists', {
+      tmdbid: ids.tmdb_id || undefined,
+      imdbid: ids.imdb_id || undefined,
+      title: entry.item.title || undefined,
+      year: entry.item.year || undefined,
+      mtype: entry.typeLabel === '其他' ? undefined : entry.typeLabel,
+    })
+    const found = Boolean(res?.item?.id || res?.exists)
+    if (cacheGen === existsCacheGen) {
+      existsMemoryCache.set(entry.key, { exists: found, ts: Date.now() })
+    }
+    return found
+  } catch {
+    return false
+  }
+}
+
+function notifyExistsListeners(key: string, found: boolean) {
+  const current = existsPendingEntries.get(key)
+  existsPendingEntries.delete(key)
+  if (!current) return
+  for (const listener of current.listeners) {
+    listener(found)
+  }
+  current.listeners.clear()
+}
+
 function drainExistsQueue() {
   while (existsActiveCount < EXISTS_MAX_CONCURRENCY && existsReadyQueue.length > 0) {
-    const key = existsReadyQueue.shift()
-    if (!key) continue
-    const entry = existsPendingEntries.get(key)
-    if (!entry || entry.dispatched || entry.listeners.size === 0) {
-      existsPendingEntries.delete(key)
+    const batch: PendingExistsEntry[] = []
+    while (batch.length < EXISTS_BATCH_SIZE && existsReadyQueue.length > 0) {
+      const key = existsReadyQueue.shift()
+      if (!key) continue
+      const entry = existsPendingEntries.get(key)
+      if (!entry || entry.dispatched || entry.listeners.size === 0) {
+        existsPendingEntries.delete(key)
+        continue
+      }
+      entry.dispatched = true
+      batch.push(entry)
+    }
+    if (batch.length === 0) break
+
+    existsActiveCount += 1
+    const startGen = existsCacheGen
+
+    if (batch.length === 1) {
+      const entry = batch[0]
+      const promise = (async () => {
+        try {
+          return await fetchSingleMediaExists(entry, startGen)
+        } finally {
+          existsInFlight.delete(entry.key)
+          existsActiveCount = Math.max(0, existsActiveCount - 1)
+          drainExistsQueue()
+        }
+      })()
+
+      existsInFlight.set(entry.key, promise)
+      void promise.then(found => notifyExistsListeners(entry.key, found))
       continue
     }
-    entry.dispatched = true
-    existsActiveCount += 1
 
-    const ids = resolveMediaExternalIds(entry.item)
-    const promise = (async () => {
+    // 同一视口聚合窗口内有 2 张及以上不同卡片时，合并为单次批量查重请求（后端先批量查本地快照，再按需合并回源）
+    const resolvers = new Map<string, (found: boolean) => void>()
+    for (const entry of batch) {
+      const p = new Promise<boolean>(resolve => {
+        resolvers.set(entry.key, resolve)
+      })
+      existsInFlight.set(entry.key, p)
+      void p.then(found => notifyExistsListeners(entry.key, found))
+    }
+
+    const payloadItems = batch.map(entry => {
+      const ids = resolveMediaExternalIds(entry.item)
+      return {
+        key: entry.key,
+        tmdbid: ids.tmdb_id || undefined,
+        imdbid: ids.imdb_id || undefined,
+        title: entry.item.title || undefined,
+        year: entry.item.year || undefined,
+        mtype: entry.typeLabel === '其他' ? undefined : entry.typeLabel,
+      }
+    })
+
+    void (async () => {
       try {
-        const res = await api.get<{ item?: { id?: string | number } | null; exists?: boolean }>('mediaserver/exists', {
-          tmdbid: ids.tmdb_id || undefined,
-          title: entry.item.title || undefined,
-          year: entry.item.year || undefined,
-          mtype: entry.typeLabel === '其他' ? undefined : entry.typeLabel,
-        })
-        const found = Boolean(res?.item?.id || res?.exists)
-        existsMemoryCache.set(key, { exists: found, ts: Date.now() })
-        return found
-      } catch {
-        return false
+        let batchResult: { items?: Array<{ key?: string; item?: { id?: string | number } | null; exists?: boolean }> } | undefined
+        let shouldFallbackSingle = false
+        if (typeof api.post === 'function') {
+          try {
+            batchResult = await api.post<{
+              items?: Array<{ key?: string; item?: { id?: string | number } | null; exists?: boolean }>
+            }>('mediaserver/exists_batch', { items: payloadItems })
+            if (!Array.isArray(batchResult?.items)) {
+              shouldFallbackSingle = true
+            }
+          } catch (err) {
+            const status = (err as { status?: number } | null)?.status
+            if (status === 404 || status === 405) {
+              shouldFallbackSingle = true
+            } else {
+              // 服务端临时错误或网络异常时不写入负缓存，直接返回 false
+              for (const entry of batch) {
+                resolvers.get(entry.key)?.(false)
+              }
+              return
+            }
+          }
+        } else {
+          shouldFallbackSingle = true
+        }
+
+        if (shouldFallbackSingle) {
+          for (const entry of batch) {
+            const found = await fetchSingleMediaExists(entry, startGen)
+            resolvers.get(entry.key)?.(found)
+          }
+          return
+        }
+
+        const resultByKey = new Map<string, boolean>()
+        const resItems = batchResult?.items ?? []
+        for (let i = 0; i < resItems.length; i += 1) {
+          const r = resItems[i]
+          const rKey = (typeof r?.key === 'string' && r.key) || batch[i]?.key
+          if (!rKey) continue
+          resultByKey.set(rKey, Boolean(r?.item?.id || r?.exists))
+        }
+        const now = Date.now()
+        for (const entry of batch) {
+          const found = resultByKey.get(entry.key) ?? false
+          if (startGen === existsCacheGen) {
+            existsMemoryCache.set(entry.key, { exists: found, ts: now })
+          }
+          resolvers.get(entry.key)?.(found)
+        }
       } finally {
-        existsInFlight.delete(key)
+        for (const entry of batch) {
+          existsInFlight.delete(entry.key)
+        }
         existsActiveCount = Math.max(0, existsActiveCount - 1)
         drainExistsQueue()
       }
     })()
-
-    existsInFlight.set(key, promise)
-    void promise.then(found => {
-      const current = existsPendingEntries.get(key)
-      existsPendingEntries.delete(key)
-      if (!current) return
-      for (const listener of current.listeners) {
-        listener(found)
-      }
-      current.listeners.clear()
-    })
   }
 }
 
@@ -275,6 +382,7 @@ function scheduleMediaExistsCheck(
 }
 
 export function clearMediaExistsCache() {
+  existsCacheGen += 1
   existsMemoryCache.clear()
   existsPendingEntries.clear()
   existsReadyQueue.length = 0
@@ -342,7 +450,7 @@ export interface MediaCardProps {
  * 常态左上类型微圆点胶囊、右上已入库实绿勾或金星评分胶囊、右下数据源标；
  * 缺图态双主题编目底签；Hover 时上浮+海报微放 1.035× + 全幅深色渐变遮罩 + 固定双行元信息槽位 + 等宽「搜索」「订阅/已订阅」按钮。
  */
-export function MediaCard({
+function MediaCardInner({
   item,
   fallbackSource = 'tmdb',
   fallbackType,
@@ -855,6 +963,9 @@ export function MediaCard({
     </div>
   )
 }
+
+export const MediaCard = React.memo(MediaCardInner)
+MediaCard.displayName = 'MediaCard'
 
 /**
  * 与 `MediaCard` 保持像素级等高的骨架屏占位：

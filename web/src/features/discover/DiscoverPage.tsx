@@ -1537,21 +1537,6 @@ export default function DiscoverPage() {
     }
   }
 
-  const handleCardSubscribe = (media: ExtendedMediaItem) => {
-    const matched = findMatchingSubscribe(media, subscribesQ.data)
-    if (matched) {
-      setSubTarget(null)
-      setEditingSub(matched)
-    } else if (normalizeMediaTypeText(media.type) === '电视剧') {
-      setSeasonSubTarget({ ...media, type: '电视剧' })
-    } else if (openEditAfterAdd) {
-      setEditingSub(null)
-      setSubTarget(media)
-    } else {
-      void quickSubscribeMovie(media)
-    }
-  }
-
   const subscribesQ = useQuery({
     queryKey: ['subscribe', 'list', 'for-cards'],
     queryFn: async () => {
@@ -1563,6 +1548,36 @@ export default function DiscoverPage() {
   })
 
   const subscribedKeys = useMemo(() => buildSubscribedMediaKeySet(subscribesQ.data), [subscribesQ.data])
+
+  // 通过 ref 保持最新订阅列表与偏好配置，配合空依赖 useCallback 使传给 MediaCard 的回调引用恒定，
+  // 避免翻页或单卡订阅变更触发所有已挂载卡片重渲染，同时彻底杜绝 stale closure。
+  const subscribeActionDepsRef = useRef({
+    subscribes: subscribesQ.data,
+    openEditAfterAdd,
+    quickSubscribeMovie,
+  })
+  subscribeActionDepsRef.current = {
+    subscribes: subscribesQ.data,
+    openEditAfterAdd,
+    quickSubscribeMovie,
+  }
+
+  const handleCardSubscribe = useCallback((media: ExtendedMediaItem) => {
+    const { subscribes, openEditAfterAdd: openEdit, quickSubscribeMovie: quickSub } =
+      subscribeActionDepsRef.current
+    const matched = findMatchingSubscribe(media, subscribes)
+    if (matched) {
+      setSubTarget(null)
+      setEditingSub(matched)
+    } else if (normalizeMediaTypeText(media.type) === '电视剧') {
+      setSeasonSubTarget({ ...media, type: '电视剧' })
+    } else if (openEdit) {
+      setEditingSub(null)
+      setSubTarget(media)
+    } else {
+      void quickSub(media)
+    }
+  }, [])
 
   const handleBiliChannelChange = (ch: string) => {
     if (ch === biliChannel) return
@@ -3431,9 +3446,9 @@ export default function DiscoverPage() {
       ) : (
         <>
           <ProgressiveGrid minItemWidth={144} gap={16}>
-            {visibleItems.map((item, idx) => (
+            {visibleItems.map(item => (
               <MediaCard
-                key={`${resolveMediaRouteId(item, source)}-${idx}`}
+                key={resolveMediaRouteId(item, source)}
                 item={item}
                 fallbackSource={source}
                 fallbackType={endpointInfo.fallbackType}

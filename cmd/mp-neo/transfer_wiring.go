@@ -1639,37 +1639,8 @@ func resolveDirectoryRuleForSource(ctx context.Context, database *db.DB, srcPath
 	return resolveDirectoryRuleForMediaSource(ctx, database, srcPath, "", "", fallbackLocalRoot)
 }
 
-func directoryRuleMatchesMedia(m map[string]any, mediaType domain.MediaType, mediaCategory string) (ok bool, specScore int) {
-	ruleType := strings.TrimSpace(firstMapString(m, "media_type"))
-	ruleCat := strings.TrimSpace(firstMapString(m, "media_category"))
-	mt := strings.TrimSpace(string(mediaType))
-	mc := strings.TrimSpace(mediaCategory)
-
-	if ruleType != "" {
-		if mt != "" {
-			normRule := domain.NormalizeMediaType(ruleType)
-			normMT := domain.NormalizeMediaType(mt)
-			matched := false
-			if normRule != domain.MediaTypeUnknown && normMT != domain.MediaTypeUnknown {
-				matched = normRule == normMT
-			} else {
-				matched = strings.EqualFold(ruleType, mt)
-			}
-			if !matched {
-				return false, 0
-			}
-			specScore += 2
-		}
-	}
-	if ruleCat != "" {
-		if mc != "" && !strings.EqualFold(ruleCat, mc) {
-			return false, 0
-		}
-		if mc != "" {
-			specScore += 4
-		}
-	}
-	return true, specScore
+func directoryRuleMatchesMedia(m map[string]any, mediaType domain.MediaType, mediaCategory string) (ok bool, specScore int, unmatched int) {
+	return domain.MatchDirectoryRuleMedia(m, mediaType, mediaCategory)
 }
 
 // resolveDirectoryRuleForMediaSource 综合 download_path 最长前缀与 media_type / media_category 精确匹配 Directories 规则。
@@ -1718,17 +1689,21 @@ func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db
 	}
 
 	var (
-		bestEntry map[string]any
-		bestLen   = -1
-		bestSpec  = -1
-		bestPrio  = 0
+		bestEntry     map[string]any
+		bestLen       = -1
+		bestSpec      = -1
+		bestUnmatched = 0
+		bestPrio      = 0
 
-		mediaFallbackEntry map[string]any
-		mediaFallbackSpec  = -1
-		mediaFallbackPrio  = 0
+		mediaFallbackEntry     map[string]any
+		mediaFallbackSpec      = -1
+		mediaFallbackUnmatched = 0
+		mediaFallbackPrio      = 0
 
-		genericFallbackEntry map[string]any
-		genericFallbackPrio  = 0
+		genericFallbackEntry     map[string]any
+		genericFallbackSpec      = -1
+		genericFallbackUnmatched = 0
+		genericFallbackPrio      = 0
 	)
 	for _, item := range arr {
 		m, ok := item.(map[string]any)
@@ -1753,23 +1728,26 @@ func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db
 				continue
 			}
 		}
-		mediaOK, spec := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
+		mediaOK, spec, unmatched := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
 		if !mediaOK {
 			continue
 		}
 		prio := toIntDirectoryPriority(m["priority"])
 		if spec > 0 {
-			if mediaFallbackEntry == nil || spec > mediaFallbackSpec || (spec == mediaFallbackSpec && prio < mediaFallbackPrio) {
+			if domain.IsBetterDirectoryRuleCandidate(mediaFallbackEntry != nil, spec, unmatched, prio, mediaFallbackSpec, mediaFallbackUnmatched, mediaFallbackPrio) {
 				mediaFallbackEntry = m
 				mediaFallbackSpec = spec
+				mediaFallbackUnmatched = unmatched
 				mediaFallbackPrio = prio
 			}
 		}
 
 		dlRaw := strings.TrimSpace(firstMapString(m, "download_path", "dir_src_path"))
 		if dlRaw == "" {
-			if genericFallbackEntry == nil || prio < genericFallbackPrio {
+			if domain.IsBetterDirectoryRuleCandidate(genericFallbackEntry != nil, spec, unmatched, prio, genericFallbackSpec, genericFallbackUnmatched, genericFallbackPrio) {
 				genericFallbackEntry = m
+				genericFallbackSpec = spec
+				genericFallbackUnmatched = unmatched
 				genericFallbackPrio = prio
 			}
 			continue
@@ -1791,11 +1769,11 @@ func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db
 			continue
 		}
 		if len(cleanDL) > bestLen ||
-			(len(cleanDL) == bestLen && spec > bestSpec) ||
-			(len(cleanDL) == bestLen && spec == bestSpec && prio < bestPrio) {
+			(len(cleanDL) == bestLen && domain.IsBetterDirectoryRuleCandidate(bestEntry != nil, spec, unmatched, prio, bestSpec, bestUnmatched, bestPrio)) {
 			bestEntry = m
 			bestLen = len(cleanDL)
 			bestSpec = spec
+			bestUnmatched = unmatched
 			bestPrio = prio
 		}
 	}
