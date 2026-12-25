@@ -293,17 +293,6 @@ func isNonEmptyConfigValue(raw any) bool {
 	return true
 }
 
-func isLegacySubscribeSearchFalse(allCfg map[string]any) bool {
-	for _, k := range []string{EnvConfigKeyPrefix + "SUBSCRIBE_SEARCH", "SUBSCRIBE_SEARCH"} {
-		if raw, exists := allCfg[k]; exists && raw != nil {
-			if b, ok := parseConfigBoolValue(raw); ok && !b {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func parseConfigBoolValue(raw any) (bool, bool) {
 	switch v := raw.(type) {
 	case bool:
@@ -401,15 +390,64 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 		}
 	}
 
+	var envCfg map[string]any
+	var allCfg map[string]any
 	if m.Store != nil {
-		allCfg, err := m.Store.ListConfigs(ctx)
+		var err error
+		if prefixLister, ok := m.Store.(domain.SystemConfigPrefixLister); ok {
+			envCfg, err = prefixLister.ListConfigsByPrefix(ctx, EnvConfigKeyPrefix)
+		} else {
+			allCfg, err = m.Store.ListConfigs(ctx)
+			envCfg = allCfg
+		}
 		if err != nil {
 			return nil, err
 		}
+
+		getFallbackKey := func(key string) (any, bool) {
+			if allCfg != nil {
+				v, ok := allCfg[key]
+				return v, ok
+			}
+			v, ok, gerr := m.Store.GetConfig(ctx, key)
+			if gerr != nil || !ok {
+				return nil, false
+			}
+			return v, true
+		}
+
+		var (
+			stratLoaded bool
+			stratMap    map[string]any
+		)
+		getFilterSubscribeStrategy := func() (map[string]any, bool) {
+			if !stratLoaded {
+				stratLoaded = true
+				if raw, ok := getFallbackKey("FilterSubscribeStrategy"); ok {
+					stratMap, _ = raw.(map[string]any)
+				}
+			}
+			return stratMap, stratMap != nil
+		}
+
+		isLegacySearchFalse := func() bool {
+			if raw, exists := envCfg[EnvConfigKeyPrefix+"SUBSCRIBE_SEARCH"]; exists && raw != nil {
+				if b, ok := parseConfigBoolValue(raw); ok && !b {
+					return true
+				}
+			}
+			if raw, exists := getFallbackKey("SUBSCRIBE_SEARCH"); exists && raw != nil {
+				if b, ok := parseConfigBoolValue(raw); ok && !b {
+					return true
+				}
+			}
+			return false
+		}
+
 		hasExplicitSubscribeMode := false
 		hasExplicitSearchInterval := false
 		legacySearchDisabled := false
-		for k, v := range allCfg {
+		for k, v := range envCfg {
 			if !strings.HasPrefix(k, EnvConfigKeyPrefix) {
 				continue
 			}
@@ -444,59 +482,63 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 			}
 		}
 		if !hasExplicitSubscribeMode {
-			if mode, valid := parseSubscribeModeValue(allCfg["SUBSCRIBE_MODE"]); valid {
-				out["SUBSCRIBE_MODE"] = mode
-			} else if strat, ok := allCfg["FilterSubscribeStrategy"].(map[string]any); ok {
-				if mode, valid := parseSubscribeModeValue(strat["subscribe_mode"]); valid {
+			if rawMode, ok := getFallbackKey("SUBSCRIBE_MODE"); ok {
+				if mode, valid := parseSubscribeModeValue(rawMode); valid {
 					out["SUBSCRIBE_MODE"] = mode
+					hasExplicitSubscribeMode = true
+				}
+			}
+			if !hasExplicitSubscribeMode {
+				if strat, ok := getFilterSubscribeStrategy(); ok {
+					if mode, valid := parseSubscribeModeValue(strat["subscribe_mode"]); valid {
+						out["SUBSCRIBE_MODE"] = mode
+					}
 				}
 			}
 		}
 		if !hasExplicitSearchInterval {
-			if plainIV, hasPlain := allCfg["SUBSCRIBE_SEARCH_INTERVAL"]; hasPlain && isNonEmptyConfigValue(plainIV) {
+			if plainIV, hasPlain := getFallbackKey("SUBSCRIBE_SEARCH_INTERVAL"); hasPlain && isNonEmptyConfigValue(plainIV) {
 				out["SUBSCRIBE_SEARCH_INTERVAL"] = plainIV
 				hasExplicitSearchInterval = true
 			}
 		}
-		if strat, ok := allCfg["FilterSubscribeStrategy"].(map[string]any); ok {
+		if strat, ok := getFilterSubscribeStrategy(); ok {
 			if b, ok2 := parseConfigBoolValue(strat["subscribe_search_schedule"]); ok2 && !b {
 				out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
 			} else if !hasExplicitSearchInterval {
 				if iv, hasIV := strat["subscribe_search_interval"]; hasIV && isNonEmptyConfigValue(iv) {
 					out["SUBSCRIBE_SEARCH_INTERVAL"] = iv
-				} else if legacySearchDisabled || isLegacySubscribeSearchFalse(allCfg) {
+				} else if legacySearchDisabled || isLegacySearchFalse() {
 					out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
 				}
 			}
-		} else if !hasExplicitSearchInterval && (legacySearchDisabled || isLegacySubscribeSearchFalse(allCfg)) {
+		} else if !hasExplicitSearchInterval && (legacySearchDisabled || isLegacySearchFalse()) {
 			out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
 		}
-	}
-	if _, exists := out["CORS_ALLOW_ORIGINS"]; !exists {
-		hasBareCORS := false
-		if m.Store != nil {
-			if raw, ok, err := m.Store.GetConfig(ctx, "CORS_ALLOW_ORIGINS"); err == nil && ok {
-				hasBareCORS = true
+
+		if _, exists := out["CORS_ALLOW_ORIGINS"]; !exists {
+			if raw, ok := getFallbackKey("CORS_ALLOW_ORIGINS"); ok {
 				out["CORS_ALLOW_ORIGINS"] = raw
-			}
-		}
-		if !hasBareCORS {
-			if envVal := strings.TrimSpace(os.Getenv("CORS_ALLOW_ORIGINS")); envVal != "" {
+			} else if envVal := strings.TrimSpace(os.Getenv("CORS_ALLOW_ORIGINS")); envVal != "" {
 				out["CORS_ALLOW_ORIGINS"] = envVal
 			}
 		}
-	}
-	if m.Store != nil {
-		_, hasEnvGH, _ := m.Store.GetConfig(ctx, EnvConfigKeyPrefix+"GITHUB_PROXY")
-		if !hasEnvGH {
-			if raw, ok, err := m.Store.GetConfig(ctx, "GITHUB_PROXY"); err == nil && ok {
+		if _, hasEnvGH := envCfg[EnvConfigKeyPrefix+"GITHUB_PROXY"]; !hasEnvGH {
+			if raw, ok := getFallbackKey("GITHUB_PROXY"); ok {
 				out["GITHUB_PROXY"] = raw
 			} else if envVal := strings.TrimSpace(os.Getenv("GITHUB_PROXY")); envVal != "" {
 				out["GITHUB_PROXY"] = envVal
 			}
 		}
-	} else if envVal := strings.TrimSpace(os.Getenv("GITHUB_PROXY")); envVal != "" {
-		out["GITHUB_PROXY"] = envVal
+	} else {
+		if _, exists := out["CORS_ALLOW_ORIGINS"]; !exists {
+			if envVal := strings.TrimSpace(os.Getenv("CORS_ALLOW_ORIGINS")); envVal != "" {
+				out["CORS_ALLOW_ORIGINS"] = envVal
+			}
+		}
+		if envVal := strings.TrimSpace(os.Getenv("GITHUB_PROXY")); envVal != "" {
+			out["GITHUB_PROXY"] = envVal
+		}
 	}
 
 	out["VERSION"] = AppVersion
