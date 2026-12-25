@@ -7157,6 +7157,19 @@ type storageListRequest struct {
 	FileID  string `json:"fileid,omitempty"`
 }
 
+type localStorageListItem struct {
+	Storage       string `json:"storage"`
+	Type          string `json:"type"`
+	Name          string `json:"name"`
+	Path          string `json:"path"`
+	Basename      string `json:"basename"`
+	Extension     string `json:"extension"`
+	Size          int64  `json:"size"`
+	ModifyTime    int64  `json:"modify_time"`
+	IsSymlink     bool   `json:"is_symlink,omitempty"`
+	BrokenSymlink bool   `json:"broken_symlink,omitempty"`
+}
+
 func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 	var req storageListRequest
 	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
@@ -7441,7 +7454,9 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, status, msg := s.validateSafeLocalStoragePath(req.Path, true, false)
+	// 单次请求内预编译保护路径与符号链接解析上下文，避免逐项重复解析配置目录与父目录祖先段
+	pathGuard := domain.CompilePathGuard(s.localPathGuardOptions(true, false))
+	target, status, msg := pathGuard.ValidateSafeLocalPath(req.Path)
 	if status != 0 {
 		writeDetailError(w, status, msg)
 		return
@@ -7451,28 +7466,29 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
-	out := make([]map[string]any, 0, len(entries))
+	sep := string(os.PathSeparator)
+	targetPrefix := target
+	if targetPrefix != sep && !strings.HasSuffix(targetPrefix, sep) {
+		targetPrefix += sep
+	}
+	dirGuard := pathGuard.NewLocalDirPathGuard(target)
+	out := make([]localStorageListItem, 0, len(entries))
 	for _, e := range entries {
-		entryPath := filepath.Join(target, e.Name())
+		name := e.Name()
+		entryPath := targetPrefix + name
 		isSymlink := e.Type()&os.ModeSymlink != 0
 		var info os.FileInfo
 		kind := "file"
 		brokenSymlink := false
 		if isSymlink {
-			// BUG-179：对软链接使用受控 os.Stat 读取目标真实大小、类型与修改时间，目标失效或越界时优雅回退
-			if _, stStatus, _ := s.validateSafeLocalStoragePath(entryPath, false, true); stStatus == 0 {
-				if st, serr := os.Stat(entryPath); serr == nil {
-					info = st
-					if st.IsDir() {
-						kind = "dir"
-					}
-				} else {
-					brokenSymlink = true
+			// BUG-179：对软链接使用受控目标解析读取真实大小、类型与修改时间，目标失效或越界时优雅回退
+			if st, ok := dirGuard.InspectSymlinkEntry(entryPath); ok {
+				info = st
+				if st.IsDir() {
+					kind = "dir"
 				}
 			} else {
 				brokenSymlink = true
-			}
-			if info == nil {
 				info, _ = e.Info()
 			}
 		} else {
@@ -7487,23 +7503,18 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 			sz = info.Size()
 			mtime = info.ModTime().Unix()
 		}
-		row := map[string]any{
-			"storage":     "local",
-			"type":        kind,
-			"name":        e.Name(),
-			"path":        entryPath,
-			"basename":    e.Name(),
-			"extension":   strings.TrimPrefix(filepath.Ext(e.Name()), "."),
-			"size":        sz,
-			"modify_time": mtime,
-		}
-		if isSymlink {
-			row["is_symlink"] = true
-			if brokenSymlink {
-				row["broken_symlink"] = true
-			}
-		}
-		out = append(out, row)
+		out = append(out, localStorageListItem{
+			Storage:       "local",
+			Type:          kind,
+			Name:          name,
+			Path:          entryPath,
+			Basename:      name,
+			Extension:     strings.TrimPrefix(filepath.Ext(name), "."),
+			Size:          sz,
+			ModifyTime:    mtime,
+			IsSymlink:     isSymlink,
+			BrokenSymlink: isSymlink && brokenSymlink,
+		})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
