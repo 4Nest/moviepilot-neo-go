@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { QueryClientContext } from '@tanstack/react-query'
 import {
   ArrowLeft,
   Check,
@@ -73,6 +74,7 @@ const FIELD_SHELL_ERROR_CLASS =
  */
 export default function LoginPage() {
   const navigate = useNavigate()
+  const optionalQueryClient = useContext(QueryClientContext)
   const setSession = useAuthStore(s => s.setSession)
   const theme = useUIStore(s => s.theme)
   const toggleTheme = useUIStore(s => s.toggleTheme)
@@ -199,6 +201,7 @@ export default function LoginPage() {
       is_superuser: Boolean(res.super_user),
       avatar: res.avatar,
     }
+    optionalQueryClient?.clear()
     setSession(res.access_token, user, remember)
     try {
       localStorage.setItem(LOGIN_REMEMBER_KEY, remember ? '1' : '0')
