@@ -1370,6 +1370,29 @@ func normalizeMediaTypeLabel(raw string) string {
 	}
 }
 
+// inferKnownMediaTypeFromHint 仅从明确可识别的媒体类型/站点分类提示中推导标准中文媒体类型（电影/电视剧），
+// 无法确定时返回空字符串，避免误判或将未知标签透传给目录解析。
+func inferKnownMediaTypeFromHint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	switch domain.NormalizeMediaType(trimmed) {
+	case domain.MediaTypeMovie:
+		return string(domain.MediaTypeMovie)
+	case domain.MediaTypeTV:
+		return string(domain.MediaTypeTV)
+	}
+	switch strings.ToLower(trimmed) {
+	case "movie", "movies", "film", "films":
+		return string(domain.MediaTypeMovie)
+	case "tv", "tvshow", "tvshows", "series", "anime":
+		return string(domain.MediaTypeTV)
+	default:
+		return ""
+	}
+}
+
 func resolveDownloadPathFromDirectories(ctx context.Context, database *db.DB, mediaType, mediaCategory string) string {
 	if database == nil {
 		return ""
@@ -1777,6 +1800,107 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 3.5 前置提取种子与媒体上下文并在解析保存路径前补全媒体类型与二级分类（避免 mType 为空时跨类型误选下载目录，且与落库复用同一次识别结果）
+	torrentName := strings.TrimSpace(string(req.TName))
+	torrentDesc := ""
+	torrentSite := ""
+	if req.TorrentIn != nil {
+		if torrentName == "" {
+			torrentName = strings.TrimSpace(string(req.TorrentIn.Title))
+		}
+		torrentDesc = strings.TrimSpace(string(req.TorrentIn.Description))
+		torrentSite = strings.TrimSpace(string(req.TorrentIn.SiteName))
+	}
+	if torrentSite == "" && siteRow != nil {
+		torrentSite = siteRow.Name
+	}
+	if torrentName == "" {
+		torrentName = strings.TrimSpace(string(req.Title))
+	}
+	if torrentName == "" {
+		fn := strings.TrimSpace(uploadedFileName)
+		if fn == "" {
+			fn = strings.TrimSpace(string(req.FileName))
+		}
+		if fn != "" {
+			torrentName = strings.TrimSuffix(filepath.Base(fn), filepath.Ext(fn))
+		}
+	}
+
+	mediaTitle := torrentName
+	mediaYear := ""
+	mType := ""
+	mCat := ""
+	tmdbID := 0
+	seasons := ""
+	episodes := ""
+	posterURL := ""
+	backdropURL := ""
+	if req.MediaIn != nil {
+		if strings.TrimSpace(string(req.MediaIn.Title)) != "" {
+			mediaTitle = strings.TrimSpace(string(req.MediaIn.Title))
+		}
+		mediaYear = strings.TrimSpace(string(req.MediaIn.Year))
+		if rawType := strings.TrimSpace(string(req.MediaIn.Type)); rawType != "" {
+			if norm := inferKnownMediaTypeFromHint(rawType); norm != "" {
+				mType = norm
+			} else if lbl := normalizeMediaTypeLabel(rawType); lbl != "" && lbl != string(domain.MediaTypeUnknown) && !strings.EqualFold(lbl, "unknown") {
+				mType = lbl
+			}
+		}
+		mCat = strings.TrimSpace(string(req.MediaIn.Category))
+		tmdbID = int(req.MediaIn.TMDBID)
+		if tmdbID <= 0 {
+			tmdbID = int(req.MediaIn.TMDBIDAlt)
+		}
+		seasons = strings.TrimSpace(string(req.MediaIn.Seasons))
+		if seasons == "" && req.MediaIn.Season != nil && int(*req.MediaIn.Season) > 0 {
+			seasons = fmt.Sprintf("S%02d", int(*req.MediaIn.Season))
+		}
+		episodes = strings.TrimSpace(string(req.MediaIn.Episodes))
+		posterURL = strings.TrimSpace(string(req.MediaIn.PosterPath))
+		if posterURL == "" {
+			posterURL = strings.TrimSpace(string(req.MediaIn.Poster))
+		}
+		backdropURL = strings.TrimSpace(string(req.MediaIn.BackdropPath))
+		if backdropURL == "" {
+			backdropURL = strings.TrimSpace(string(req.MediaIn.Image))
+		}
+		if backdropURL == "" {
+			backdropURL = posterURL
+		}
+	}
+	if mCat == "" && req.TorrentIn != nil && strings.TrimSpace(string(req.TorrentIn.Category)) != "" {
+		mCat = strings.TrimSpace(string(req.TorrentIn.Category))
+	}
+
+	var parsedTorrent *domain.ParsedMedia
+	parsedTorrentAttempted := false
+	if (mType == "" || seasons == "" || episodes == "") && s.deps.Recognizer != nil && torrentName != "" {
+		parsedTorrentAttempted = true
+		if pm, perr := s.deps.Recognizer.Parse(r.Context(), torrentName, torrentDesc, nil, false); perr == nil && pm != nil {
+			parsedTorrent = pm
+			if mType == "" && pm.Type != "" && pm.Type != domain.MediaTypeUnknown {
+				mType = string(pm.Type)
+			}
+			if domain.NormalizeMediaType(mType) == domain.MediaTypeTV || seasons != "" {
+				pS, pE := formatParsedSeasonEpisodes(pm)
+				if seasons == "" && pS != "" {
+					seasons = pS
+				}
+				if episodes == "" && pE != "" {
+					episodes = pE
+				}
+			}
+		}
+	}
+	if mType == "" && seasons != "" {
+		mType = string(domain.MediaTypeTV)
+	}
+	if mType == "" && mCat != "" {
+		mType = inferKnownMediaTypeFromHint(mCat)
+	}
+
 	tags := append([]string(nil), req.Tags...)
 	for _, part := range req.Labels {
 		if p := strings.TrimSpace(part); p != "" {
@@ -1787,21 +1911,10 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	tags = s.deps.Downloader.MergeTorrentTags(tags)
 	savePath := stripLocalStoragePrefix(string(req.SavePath))
 	if savePath == "" && btSavePath != "" {
-		savePath = btSavePath
+		savePath = stripLocalStoragePrefix(btSavePath)
 	}
 	if savePath == "" && s.deps.DB != nil {
-		mType := ""
-		mCat := ""
-		tmdbID := 0
-		if req.MediaIn != nil {
-			mType = normalizeMediaTypeLabel(string(req.MediaIn.Type))
-			mCat = strings.TrimSpace(string(req.MediaIn.Category))
-			tmdbID = int(req.MediaIn.TMDBID)
-			if tmdbID <= 0 {
-				tmdbID = int(req.MediaIn.TMDBIDAlt)
-			}
-		}
-		if mCat == "" && tmdbID > 0 && s.deps.MediaChain != nil {
+		if (mType == "" || mCat == "") && tmdbID > 0 && s.deps.MediaChain != nil {
 			dctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 			detail, derr := s.deps.MediaChain.GetDetail(dctx, "tmdb", strconv.Itoa(tmdbID), domain.NormalizeMediaType(mType))
 			cancel()
@@ -1809,16 +1922,24 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				if mType == "" && detail.Type != "" && detail.Type != domain.MediaTypeUnknown {
 					mType = string(detail.Type)
 				}
-				mCat = strings.TrimSpace(detail.Category)
-				if mCat == "" && s.deps.CategoryMatcher != nil {
-					mCat = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(detail))
+				if mCat == "" {
+					mCat = strings.TrimSpace(detail.Category)
+					if mCat == "" && s.deps.CategoryMatcher != nil {
+						mCat = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(detail))
+					}
+				}
+				if parsedTorrent != nil && domain.NormalizeMediaType(mType) == domain.MediaTypeTV && (seasons == "" || episodes == "") {
+					pS, pE := formatParsedSeasonEpisodes(parsedTorrent)
+					if seasons == "" && pS != "" {
+						seasons = pS
+					}
+					if episodes == "" && pE != "" {
+						episodes = pE
+					}
 				}
 			}
 		}
-		if mCat == "" && req.TorrentIn != nil && strings.TrimSpace(string(req.TorrentIn.Category)) != "" {
-			mCat = strings.TrimSpace(string(req.TorrentIn.Category))
-		}
-		savePath = resolveDownloadPathFromDirectories(r.Context(), s.deps.DB, mType, mCat)
+		savePath = stripLocalStoragePrefix(resolveDownloadPathFromDirectories(r.Context(), s.deps.DB, mType, mCat))
 	}
 	opts := downloader.AddOptions{
 		SavePath: savePath,
@@ -2131,69 +2252,19 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 
 	// 5. 推送成功后写入存量 downloadhistory 表，确保「下载历史」与后续整理联动闭环
 	if s.deps.DB != nil {
-		torrentName := strings.TrimSpace(string(req.TName))
-		torrentDesc := ""
-		torrentSite := ""
-		if req.TorrentIn != nil {
-			if torrentName == "" {
-				torrentName = strings.TrimSpace(string(req.TorrentIn.Title))
-			}
-			torrentDesc = strings.TrimSpace(string(req.TorrentIn.Description))
-			torrentSite = strings.TrimSpace(string(req.TorrentIn.SiteName))
-		}
-		if torrentSite == "" && siteRow != nil {
-			torrentSite = siteRow.Name
-		}
-		if torrentName == "" {
-			torrentName = strings.TrimSpace(string(req.Title))
-		}
 		if torrentName == "" && res != nil {
 			torrentName = strings.TrimSpace(res.Name)
 		}
-		mediaTitle := torrentName
-		mediaYear := ""
-		mediaType := "未知"
-		tmdbID := 0
-		seasons := ""
-		episodes := ""
-		posterURL := ""
-		backdropURL := ""
-		if req.MediaIn != nil {
-			if strings.TrimSpace(string(req.MediaIn.Title)) != "" {
-				mediaTitle = strings.TrimSpace(string(req.MediaIn.Title))
-			}
-			mediaYear = strings.TrimSpace(string(req.MediaIn.Year))
-			if strings.TrimSpace(string(req.MediaIn.Type)) != "" {
-				mediaType = string(domain.NormalizeMediaType(string(req.MediaIn.Type)))
-			}
-			tmdbID = int(req.MediaIn.TMDBID)
-			if tmdbID <= 0 {
-				tmdbID = int(req.MediaIn.TMDBIDAlt)
-			}
-			seasons = strings.TrimSpace(string(req.MediaIn.Seasons))
-			if seasons == "" && req.MediaIn.Season != nil && int(*req.MediaIn.Season) > 0 {
-				seasons = fmt.Sprintf("S%02d", int(*req.MediaIn.Season))
-			}
-			episodes = strings.TrimSpace(string(req.MediaIn.Episodes))
-			posterURL = strings.TrimSpace(string(req.MediaIn.PosterPath))
-			if posterURL == "" {
-				posterURL = strings.TrimSpace(string(req.MediaIn.Poster))
-			}
-			backdropURL = strings.TrimSpace(string(req.MediaIn.BackdropPath))
-			if backdropURL == "" {
-				backdropURL = strings.TrimSpace(string(req.MediaIn.Image))
-			}
-			if backdropURL == "" {
-				backdropURL = posterURL
-			}
+		if mediaTitle == "" {
+			mediaTitle = torrentName
 		}
-		// 若手动下单未提供完整季/集号，自动基于种子标题+副标题词法补齐 seasons 与 episodes
-		if (seasons == "" || episodes == "" || mediaType == "未知") && s.deps.Recognizer != nil && torrentName != "" {
+		// 仅当前置未拿到 torrentName（如裸链接仅在下载器返回后得知 res.Name）时，补充执行一次词法识别
+		if !parsedTorrentAttempted && (seasons == "" || episodes == "" || mType == "") && s.deps.Recognizer != nil && torrentName != "" {
 			if pm, perr := s.deps.Recognizer.Parse(r.Context(), torrentName, torrentDesc, nil, false); perr == nil && pm != nil {
-				if mediaType == "未知" && pm.Type != "" && pm.Type != domain.MediaTypeUnknown {
-					mediaType = string(pm.Type)
+				if mType == "" && pm.Type != "" && pm.Type != domain.MediaTypeUnknown {
+					mType = string(pm.Type)
 				}
-				if domain.NormalizeMediaType(mediaType) == domain.MediaTypeTV || seasons != "" {
+				if domain.NormalizeMediaType(mType) == domain.MediaTypeTV || seasons != "" {
 					pS, pE := formatParsedSeasonEpisodes(pm)
 					if seasons == "" && pS != "" {
 						seasons = pS
@@ -2202,6 +2273,14 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 						episodes = pE
 					}
 				}
+			}
+		}
+		mediaType := string(domain.MediaTypeUnknown)
+		if mType != "" {
+			if norm := domain.NormalizeMediaType(mType); norm != domain.MediaTypeUnknown {
+				mediaType = string(norm)
+			} else {
+				mediaType = mType
 			}
 		}
 		if posterURL == "" && tmdbID > 0 && s.deps.Metadata != nil {
@@ -2240,9 +2319,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				unlockDownloadAdd, lockedDownloadKeys = sharedDownloadAddLocker.LockAll(dlName, hash)
 			}
 		}
-		savePath := stripLocalStoragePrefix(string(req.SavePath))
-		if savePath == "" {
-			savePath = "/"
+		histSavePath := stripLocalStoragePrefix(opts.SavePath)
+		if histSavePath == "" {
+			histSavePath = "/"
 		}
 		histCheckHashes := make([]string, 0, 1+len(preHashCandidates))
 		if hash != "" {
@@ -2252,7 +2331,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		skipHistInsert := hasExistingDownloadHistoryLocked(r.Context(), s.deps.DB, dlName, resAlreadyExists, histCheckHashes...)
 		if !skipHistInsert {
 			_, _ = s.deps.DB.InsertDownloadHistory(r.Context(), &db.DownloadHistoryRow{
-				Path:               savePath,
+				Path:               histSavePath,
 				Type:               mediaType,
 				Title:              mediaTitle,
 				Year:               mediaYear,
@@ -2310,8 +2389,8 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 					webSource = strings.TrimSpace(parsed.WebSource)
 				}
 			}
-			dlCategory := ""
-			if req.MediaIn != nil {
+			dlCategory := mCat
+			if dlCategory == "" && req.MediaIn != nil {
 				dlCategory = strings.TrimSpace(string(req.MediaIn.Category))
 			}
 			if dlCategory == "" && req.TorrentIn != nil {
@@ -2370,7 +2449,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			"site", logSite,
 			"title", logTitle,
 			"hash", res.Hash,
-			"save_path", string(req.SavePath),
+			"save_path", opts.SavePath,
 			"category", opts.Category,
 			"tags", strings.Join(opts.Tags, ","),
 			"span_ms", time.Since(startAt).Milliseconds(),

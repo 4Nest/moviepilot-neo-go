@@ -408,3 +408,89 @@ func TestMatchDirectoryRuleMedia_And_UnmatchedPenalty(t *testing.T) {
 		t.Fatalf("无通配规则且空二级分类应兼容兜底命中 /downloads/anime，实际=%q", got)
 	}
 }
+
+func TestResolveDownloadDirFromRules_UnknownMediaTypeDoesNotMisroute(t *testing.T) {
+	typedOnlyRules := []any{
+		map[string]any{
+			"name":           "动漫",
+			"priority":       0,
+			"monitor_type":   "downloader",
+			"media_type":     "电视剧",
+			"media_category": "动漫",
+			"download_path":  "/media/download/anime",
+		},
+		map[string]any{
+			"name":           "综艺",
+			"priority":       1,
+			"monitor_type":   "downloader",
+			"media_type":     "电视剧",
+			"media_category": "综艺",
+			"download_path":  "/media/download/variety",
+		},
+		map[string]any{
+			"name":           "电影",
+			"priority":       2,
+			"monitor_type":   "downloader",
+			"media_type":     "电影",
+			"media_category": "",
+			"download_path":  "/movies/download/movie",
+		},
+		map[string]any{
+			"name":           "电视剧",
+			"priority":       3,
+			"monitor_type":   "downloader",
+			"media_type":     "电视剧",
+			"media_category": "",
+			"download_path":  "/media/download/tv",
+		},
+		map[string]any{
+			"name":           "电影保种",
+			"priority":       4,
+			"monitor_type":   "downloader",
+			"media_type":     "电影",
+			"media_category": "",
+			"download_path":  "/media4/downloads/seed",
+		},
+		map[string]any{
+			"name":           "电视剧保种",
+			"priority":       5,
+			"monitor_type":   "downloader",
+			"media_type":     "电视剧",
+			"media_category": "",
+			"download_path":  "/media3/downloads/seed",
+		},
+	}
+
+	// 1. mediaType 为空或未知且仅有带 media_type 的规则时，不得按 priority 误选电影目录，应返回空交由下载器默认路径处理
+	for _, mt := range []MediaType{"", "   ", MediaTypeUnknown, "unknown"} {
+		if got := ResolveDownloadDirFromRules(typedOnlyRules, mt, ""); got != "" {
+			t.Fatalf("ResolveDownloadDirFromRules(typedOnlyRules, %q, \"\") = %q, want \"\"", mt, got)
+		}
+	}
+
+	// 2. 存在 media_type 为空的通用规则时，未知媒体类型应命中通用规则
+	withGeneric := append(append([]any(nil), typedOnlyRules...), map[string]any{
+		"name":           "通用默认",
+		"priority":       10,
+		"monitor_type":   "downloader",
+		"media_type":     "",
+		"media_category": "",
+		"download_path":  "/media/download/default",
+	})
+	for _, mt := range []MediaType{"", MediaTypeUnknown} {
+		if got := ResolveDownloadDirFromRules(withGeneric, mt, ""); got != "/media/download/default" {
+			t.Fatalf("ResolveDownloadDirFromRules(withGeneric, %q, \"\") = %q, want /media/download/default", mt, got)
+		}
+	}
+
+	// 3. 明确为电视剧且无二级分类时，正确命中「电视剧」目录而非高优先级「动漫/综艺」或「电影」
+	if got := ResolveDownloadDirFromRules(typedOnlyRules, MediaTypeTV, ""); got != "/media/download/tv" {
+		t.Fatalf("ResolveDownloadDirFromRules(typedOnlyRules, TV, \"\") = %q, want /media/download/tv", got)
+	}
+	if got := ResolveDownloadDirFromRules(typedOnlyRules, MediaTypeTV, "动漫"); got != "/media/download/anime" {
+		t.Fatalf("ResolveDownloadDirFromRules(typedOnlyRules, TV, \"动漫\") = %q, want /media/download/anime", got)
+	}
+	if got := ResolveDownloadDirFromRules(typedOnlyRules, MediaTypeMovie, ""); got != "/movies/download/movie" {
+		t.Fatalf("ResolveDownloadDirFromRules(typedOnlyRules, Movie, \"\") = %q, want /movies/download/movie", got)
+	}
+}
