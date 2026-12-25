@@ -625,3 +625,182 @@ tv:
 	}
 }
 
+// TestIssue332OrganizeSuccessPlainTemplateMatchesTestRender 验证 Issue #332 端到端链路：
+// 1. TELEGRAM_RICH_MESSAGE=false 下，未写 parse_mode 且无 RichHTML/RichMarkdown 的普通通知模板，
+//    实际 EventTransferComplete 事件推送与 POST /api/v1/system/notification/template/test (mode=plain) 渲染一致，
+//    一行一条原样输出，不触发启发式键值表格化两两拼行，也不丢弃引用行；
+// 2. 未配置自定义模板时，开启 TELEGRAM_RICH_MESSAGE=true 仍正常走 sendRichMessage 默认内置卡片。
+func TestIssue332OrganizeSuccessPlainTemplateMatchesTestRender(t *testing.T) {
+	ctx := context.Background()
+	app, _, authReq, cleanup := newTestAppAndAuth(t)
+	defer cleanup()
+
+	type tgReq struct {
+		path string
+		body string
+	}
+	var (
+		mu   sync.Mutex
+		reqs []tgReq
+	)
+	mockTG := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reqs = append(reqs, tgReq{path: r.URL.Path, body: string(raw)})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":33210}}`))
+	}))
+	defer mockTG.Close()
+
+	plainTpl := `{
+    'title': '{{ title_year }}{% if season_episode %} {{ season_episode }}{% endif %} 已入库',
+    'text': '🎯 *季集：* {{ season_episode or "未知" }}\n'
+            '📊 总集：未知\n'
+            '🖥️ 分辨率：{{ videoFormat or "2160p" }}\n'
+            '🌈 画质：{{ resource_term or "2160p WEB-DL" }}\n'
+            '⭐ 评分：{{ vote_average or "8.5" }}\n'
+            '🎬 片源：{{ resourceType or "WEB-DL" }}\n'
+            '🔊 音频：{{ audioCodec or "未知" }}\n'
+            '> {{ overview or "示例剧情简介" }}'
+}`
+
+	tplRes := authReq(http.MethodPost, "/api/v1/system/setting/NotificationTemplates", map[string]any{
+		"organizeSuccess": plainTpl,
+	})
+	if tplRes.StatusCode != http.StatusOK {
+		t.Fatalf("保存 NotificationTemplates 失败: %d", tplRes.StatusCode)
+	}
+	tplRes.Body.Close()
+
+	notifRes := authReq(http.MethodPost, "/api/v1/system/setting/Notifications", []map[string]any{
+		{
+			"name":    "TG-Issue332",
+			"type":    "telegram",
+			"enabled": true,
+			"switchs": []string{"整理入库", "订阅"},
+			"config": map[string]any{
+				"TELEGRAM_TOKEN":        "123:ISSUE332_E2E_TOK",
+				"TELEGRAM_CHAT_ID":      "999332",
+				"TELEGRAM_API_URL":      mockTG.URL,
+				"TELEGRAM_RICH_MESSAGE": false,
+			},
+		},
+	})
+	if notifRes.StatusCode != http.StatusOK {
+		t.Fatalf("保存 Notifications 失败: %d", notifRes.StatusCode)
+	}
+	notifRes.Body.Close()
+
+	// 1. 先通过模板测试接口（mode=plain）发一条
+	testRes := authReq(http.MethodPost, "/api/v1/system/notification/template/test", map[string]any{
+		"template_type":  "organizeSuccess",
+		"plain_template": plainTpl,
+		"media_kind":     "tv",
+		"mode":           "plain",
+	})
+	if testRes.StatusCode != http.StatusOK {
+		t.Fatalf("模板测试请求失败: %d", testRes.StatusCode)
+	}
+	testRes.Body.Close()
+
+	// 2. 再触发真实整理入库事件
+	rel, _ := domain.NewMediaRelPath("电视剧/示例剧集 (2024)/Season 01/示例剧集 - S01E01.mkv")
+	app.Bus.Publish(ctx, domain.EventTransferComplete, chain.TransferCompleteEventPayload{
+		Title:        "示例剧集",
+		Year:         "2024",
+		Season:       1,
+		Episodes:     []int{1},
+		MediaType:    domain.MediaTypeTV,
+		MediaRelPath: rel,
+		VoteAverage:  8.5,
+		VideoFormat:  "2160p",
+		ResourceTerm: "2160p WEB-DL",
+		ResourceType: "WEB-DL",
+		Overview:     "示例剧情简介",
+	})
+
+	waitUntil(t, 3*time.Second, "等待测试推送与实际事件推送全部送达", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(reqs) >= 2
+	})
+
+	mu.Lock()
+	captured := append([]tgReq(nil), reqs...)
+	mu.Unlock()
+
+	if len(captured) != 2 {
+		t.Fatalf("期望收到 2 次 Telegram 请求，实际=%d", len(captured))
+	}
+	for i, req := range captured {
+		if strings.HasSuffix(req.path, "/sendRichMessage") {
+			t.Fatalf("第 %d 次请求在 TELEGRAM_RICH_MESSAGE=false 下不应走 sendRichMessage: %s", i, req.path)
+		}
+		if strings.Contains(req.body, " · ") {
+			t.Fatalf("第 %d 次请求正文出现两两拼行降级:\n%s", i, req.body)
+		}
+	}
+	prodBody := captured[1].body
+	for _, want := range []string{
+		"示例剧集 (2024) S01E01 已入库",
+		"🎯 *季集：* S01E01",
+		"📊 总集：未知",
+		"🖥️ 分辨率：2160p",
+		"🌈 画质：2160p WEB-DL",
+		"⭐ 评分：8.5",
+		"🎬 片源：WEB-DL",
+		"🔊 音频：未知",
+		"示例剧情简介",
+	} {
+		if !strings.Contains(prodBody, want) {
+			t.Fatalf("实际整理入库通知缺少期望内容 %q:\n%s", want, prodBody)
+		}
+	}
+
+	// 3. 回归验证：清空自定义模板并开启 TELEGRAM_RICH_MESSAGE=true，默认内置通知仍走 sendRichMessage
+	resetTpl := authReq(http.MethodPost, "/api/v1/system/setting/NotificationTemplates", map[string]any{})
+	if resetTpl.StatusCode != http.StatusOK {
+		t.Fatalf("重置 NotificationTemplates 失败: %d", resetTpl.StatusCode)
+	}
+	resetTpl.Body.Close()
+
+	enableRich := authReq(http.MethodPost, "/api/v1/system/setting/Notifications", []map[string]any{
+		{
+			"name":    "TG-Issue332",
+			"type":    "telegram",
+			"enabled": true,
+			"switchs": []string{"整理入库", "订阅"},
+			"config": map[string]any{
+				"TELEGRAM_TOKEN":        "123:ISSUE332_E2E_TOK",
+				"TELEGRAM_CHAT_ID":      "999332",
+				"TELEGRAM_API_URL":      mockTG.URL,
+				"TELEGRAM_RICH_MESSAGE": true,
+			},
+		},
+	})
+	if enableRich.StatusCode != http.StatusOK {
+		t.Fatalf("开启 TELEGRAM_RICH_MESSAGE=true 失败: %d", enableRich.StatusCode)
+	}
+	enableRich.Body.Close()
+
+	app.Bus.Publish(ctx, domain.EventSubscribeAdded, &chain.SubscribeRecord{
+		Name: "示例剧集",
+		Year: "2024",
+		Type: domain.MediaTypeTV,
+		Vote: 8.5,
+	})
+
+	waitUntil(t, 3*time.Second, "等待默认内置通知走 sendRichMessage 送达", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(reqs) >= 3
+	})
+	mu.Lock()
+	richReq := reqs[2]
+	mu.Unlock()
+	if !strings.HasSuffix(richReq.path, "/sendRichMessage") {
+		t.Fatalf("开启 TELEGRAM_RICH_MESSAGE=true 后默认内置通知应走 sendRichMessage，实际=%q", richReq.path)
+	}
+}
+

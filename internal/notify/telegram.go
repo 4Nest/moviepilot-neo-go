@@ -918,8 +918,12 @@ func (t *TelegramClient) Send(ctx context.Context, msg domain.NotificationMessag
 	}
 
 	// 2. 传统发送模式（支持 sendPhoto 封面海报 + 续段 sendMessage + 自动纯文本终极兜底）
+	// 当 ForcePlain=true，或渠道关闭 Rich Message（且非 ForceRich）且消息未显式提供 RichHTML/RichMarkdown 时，
+	// 统一走 BuildPlainLegacyHTML，确保实际事件推送与普通模板测试（mode=plain）渲染一致，
+	// 避免普通模板误入 BuildRichHTMLCard 触发启发式键值表格化及两两拼行降级。
 	var legacyHTML string
-	if msg.ForcePlain {
+	hasExplicitRich := strings.TrimSpace(msg.RichHTML) != "" || strings.TrimSpace(msg.RichMarkdown) != ""
+	if msg.ForcePlain || (!t.richEnabled && !msg.ForceRich && !hasExplicitRich) {
 		legacyHTML = BuildPlainLegacyHTML(msg)
 	} else {
 		if fallbackRichHTML == "" {
