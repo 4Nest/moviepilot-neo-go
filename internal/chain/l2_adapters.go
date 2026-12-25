@@ -1684,9 +1684,12 @@ func classifyTVTorrentFilesBatch(
 	if sub != nil {
 		subID = sub.ID
 	}
-	remapInputs := make([]domain.EpisodeRemapItemInput, len(videos))
+	remapInputs := make([]domain.EpisodeRemapItemInput, 0, len(videos))
 	for vi, vc := range videos {
-		remapInputs[vi] = domain.BuildEpisodeRemapItemInput(
+		if domain.HasIdentifierEpisodeOverride(vc.parsed) {
+			continue
+		}
+		remapInputs = append(remapInputs, domain.BuildEpisodeRemapItemInput(
 			vi,
 			vc.baseName,
 			"",
@@ -1697,24 +1700,26 @@ func classifyTVTorrentFilesBatch(
 			targetSeason,
 			epGroup,
 			"",
-		)
+		))
 	}
-	remapOut := remapHook.InvokeEpisodeRemap(ctx, domain.EpisodeRemapHookInput{
-		Scene: "subscribe",
-		Items: remapInputs,
-	})
-	for _, r := range remapOut.Results {
-		if r.Index < 0 || r.Index >= len(videos) || !r.Updated {
-			continue
-		}
-		if r.Skip {
-			videos[r.Index].skipped = true
-			continue
-		}
-		applied := domain.ApplyEpisodeRemap(videos[r.Index].parsed, r, targetSeason)
-		videos[r.Index].parsed = applied
-		if applied != nil && applied.EpisodeRemapped {
-			videos[r.Index].remapped = true
+	if len(remapInputs) > 0 {
+		remapOut := remapHook.InvokeEpisodeRemap(ctx, domain.EpisodeRemapHookInput{
+			Scene: "subscribe",
+			Items: remapInputs,
+		})
+		for _, r := range remapOut.Results {
+			if r.Index < 0 || r.Index >= len(videos) || !r.Updated {
+				continue
+			}
+			if r.Skip {
+				videos[r.Index].skipped = true
+				continue
+			}
+			applied := domain.ApplyEpisodeRemap(videos[r.Index].parsed, r, targetSeason)
+			videos[r.Index].parsed = applied
+			if applied != nil && applied.EpisodeRemapped {
+				videos[r.Index].remapped = true
+			}
 		}
 	}
 

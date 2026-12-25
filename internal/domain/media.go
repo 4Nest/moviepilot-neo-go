@@ -167,7 +167,8 @@ type ParsedMedia struct {
 	TotalEpisode           int           `json:"total_episode,omitempty"`
 	SeasonEpisode          string        `json:"season_episode,omitempty"`
 	RemappedSeasonEpisodes map[int][]int `json:"remapped_season_episodes,omitempty"`
-	EpisodeRemapped        bool          `json:"-"` // 运行期内部标记：已由 episode.remap 插件修正季集，避免下游叠加 EpisodeOffset 二次偏移
+	EpisodeRemapped            bool `json:"-"` // 运行期内部标记：已由 episode.remap 插件修正季集，避免下游叠加 EpisodeOffset 二次偏移
+	IdentifierSeasonEpOverride bool `json:"-"` // 运行期内部标记：自定义识别词（=> / >>）或显式季集锚点已显式设定/改写季集，阻断 episode.remap 插件覆写
 	Part          string `json:"part,omitempty"`
 	Disc          string `json:"disc,omitempty"`
 

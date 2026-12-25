@@ -3891,6 +3891,9 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 			if !needFullBatchRemap && !preCands[i].reparsed {
 				continue
 			}
+			if domain.HasIdentifierEpisodeOverride(preCands[i].parsed) {
+				continue
+			}
 			in := domain.BuildEpisodeRemapItemInput(
 				i,
 				preCands[i].item.Torrent.Title,
@@ -4458,7 +4461,7 @@ versionLoop:
 					rec.Description = fullSub
 					if c.deps.Recognizer != nil {
 						if reparsed := c.parseCandidate(ctx, cand.Torrent, effSub); reparsed != nil {
-							if c.deps.EpisodeRemapHook != nil {
+							if c.deps.EpisodeRemapHook != nil && !domain.HasIdentifierEpisodeOverride(reparsed) {
 								reIn := domain.BuildEpisodeRemapItemInput(
 									0,
 									cand.Torrent.Title,
@@ -6640,9 +6643,12 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 			subMedia := buildSubscribeMediaInfoForRemap(sub, nil)
 			targetSeason := subscribeTargetSeasonPtr(sub)
 			epGroup := subEpisodeGroupString(sub)
-			remapInputs := make([]domain.EpisodeRemapItemInput, len(pendingRemap))
+			remapInputs := make([]domain.EpisodeRemapItemInput, 0, len(pendingRemap))
 			for idx, pc := range pendingRemap {
-				remapInputs[idx] = domain.BuildEpisodeRemapItemInput(
+				if domain.HasIdentifierEpisodeOverride(pc.parsed) {
+					continue
+				}
+				remapInputs = append(remapInputs, domain.BuildEpisodeRemapItemInput(
 					idx,
 					pc.torrent.Title,
 					pc.torrent.Description,
@@ -6653,22 +6659,24 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 					targetSeason,
 					epGroup,
 					pc.torrent.PubDate,
-				)
+				))
 			}
-			remapOut := c.deps.EpisodeRemapHook.InvokeEpisodeRemap(ctx, domain.EpisodeRemapHookInput{
-				Scene: "rss",
-				Items: remapInputs,
-			})
 			skippedMask := make([]bool, len(pendingRemap))
-			for _, r := range remapOut.Results {
-				if r.Index < 0 || r.Index >= len(pendingRemap) || !r.Updated {
-					continue
+			if len(remapInputs) > 0 {
+				remapOut := c.deps.EpisodeRemapHook.InvokeEpisodeRemap(ctx, domain.EpisodeRemapHookInput{
+					Scene: "rss",
+					Items: remapInputs,
+				})
+				for _, r := range remapOut.Results {
+					if r.Index < 0 || r.Index >= len(pendingRemap) || !r.Updated {
+						continue
+					}
+					if r.Skip {
+						skippedMask[r.Index] = true
+						continue
+					}
+					pendingRemap[r.Index].parsed = domain.ApplyEpisodeRemap(pendingRemap[r.Index].parsed, r, targetSeason)
 				}
-				if r.Skip {
-					skippedMask[r.Index] = true
-					continue
-				}
-				pendingRemap[r.Index].parsed = domain.ApplyEpisodeRemap(pendingRemap[r.Index].parsed, r, targetSeason)
 			}
 			for idx, pc := range pendingRemap {
 				if skippedMask[idx] {
