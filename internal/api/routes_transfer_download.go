@@ -214,6 +214,7 @@ func (s *Server) registerTransferAndDownloadRoutes() {
 
 	// /api/v1/mediaserver/*
 	s.mux.HandleFunc("GET /api/v1/mediaserver/exists", s.RequireUser(s.handleMediaServerExists))
+	s.mux.HandleFunc("POST /api/v1/mediaserver/exists_batch", s.RequireUser(s.handleMediaServerExistsBatch))
 	s.mux.HandleFunc("GET /api/v1/mediaserver/play/{itemid}", s.RequireUser(s.handleMediaServerPlayURL))
 	s.mux.HandleFunc("GET /api/v1/mediaserver/latest", s.RequireUser(s.handleMediaServerLatest))
 	s.mux.HandleFunc("GET /api/v1/mediaserver/playing", s.RequireUser(s.handleMediaServerPlaying))
@@ -8152,19 +8153,44 @@ func (s *Server) upsertLiveMediaServerItems(ctx context.Context, items []mediase
 	}
 	if len(rows) > 0 {
 		_ = s.deps.DB.UpsertMediaServerItems(ctx, rows)
+		if s.deps.MediaServer != nil {
+			s.deps.MediaServer.InvalidatePresenceCache()
+		}
 	}
 }
 
 // ==================== /api/v1/mediaserver/* ====================
 
-func (s *Server) handleMediaServerExists(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	tmdbID := parseIntQuery(r, "tmdbid", 0)
-	title := strings.TrimSpace(r.URL.Query().Get("title"))
-	year := strings.TrimSpace(r.URL.Query().Get("year"))
-	mtype := domain.NormalizeMediaType(r.URL.Query().Get("mtype"))
+type mediaExistsQuery struct {
+	TMDBID    int
+	IMDBID    string
+	Title     string
+	Year      string
+	MediaType domain.MediaType
+	ItemTypes []string
+}
+
+type mediaExistsHit struct {
+	Server string
+	ItemID string
+	Path   string
+	Found  bool
+}
+
+type localMediaServerSnapshotRow struct {
+	Server   string
+	ItemID   string
+	ItemType string
+	Title    string
+	Year     string
+	TMDBID   int
+	Path     string
+}
+
+func normalizeMediaExistsQuery(tmdbID int, imdbID, title, year, rawMType, rawType string) mediaExistsQuery {
+	mtype := domain.NormalizeMediaType(rawMType)
 	if mtype == domain.MediaTypeUnknown {
-		mtype = domain.NormalizeMediaType(r.URL.Query().Get("type"))
+		mtype = domain.NormalizeMediaType(rawType)
 	}
 	var itemTypes []string
 	switch mtype {
@@ -8173,96 +8199,412 @@ func (s *Server) handleMediaServerExists(w http.ResponseWriter, r *http.Request)
 	case domain.MediaTypeTV:
 		itemTypes = []string{"Series", "电视剧"}
 	}
+	if tmdbID < 0 {
+		tmdbID = 0
+	}
+	return mediaExistsQuery{
+		TMDBID:    tmdbID,
+		IMDBID:    strings.TrimSpace(imdbID),
+		Title:     strings.TrimSpace(title),
+		Year:      strings.TrimSpace(year),
+		MediaType: mtype,
+		ItemTypes: itemTypes,
+	}
+}
 
+func (q mediaExistsQuery) dedupKey() string {
+	return fmt.Sprintf("%s|%d|%s|%s|%s",
+		q.MediaType,
+		q.TMDBID,
+		strings.ToLower(q.IMDBID),
+		strings.ToLower(q.Title),
+		q.Year,
+	)
+}
+
+func matchesMediaItemType(itemType string, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	t := strings.TrimSpace(itemType)
+	for _, a := range allowed {
+		if t == a {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) lookupLocalMediaServerExists(ctx context.Context, q mediaExistsQuery) mediaExistsHit {
+	if s == nil || s.deps.DB == nil || (q.TMDBID <= 0 && q.Title == "") {
+		return mediaExistsHit{}
+	}
 	var server, itemID, itemPath string
 	var err error
-	if tmdbID > 0 {
-		if len(itemTypes) == 2 {
+	if q.TMDBID > 0 {
+		if len(q.ItemTypes) == 2 {
 			// 调用方显式指定媒体类型时严格隔离 item_type，禁止回退宽泛查询导致同 TMDB ID 电影/剧集串台
-			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE tmdbid = ? AND item_type IN (?, ?) LIMIT 1`, tmdbID, itemTypes[0], itemTypes[1]).Scan(&server, &itemID, &itemPath)
+			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE tmdbid = ? AND item_type IN (?, ?) LIMIT 1`, q.TMDBID, q.ItemTypes[0], q.ItemTypes[1]).Scan(&server, &itemID, &itemPath)
 		} else {
-			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE tmdbid = ? LIMIT 1`, tmdbID).Scan(&server, &itemID, &itemPath)
+			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE tmdbid = ? LIMIT 1`, q.TMDBID).Scan(&server, &itemID, &itemPath)
 		}
-	} else if title != "" {
-		// BUG-146：当调用方显式指定 year 且未命中时，严禁退化为仅按 title 模糊匹配导致同名异年影片误报已入库
-		if len(itemTypes) == 2 {
-			if year != "" {
-				err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? AND year = ? AND item_type IN (?, ?) LIMIT 1`, title, year, itemTypes[0], itemTypes[1]).Scan(&server, &itemID, &itemPath)
+		if err == nil && itemID != "" {
+			return mediaExistsHit{Server: server, ItemID: itemID, Path: itemPath, Found: true}
+		}
+		// 若本地快照存在尚未刮削 TMDBID（tmdbid=0/NULL）的同片名同年份条目，直接命中本地避免无谓回源
+		if q.Title != "" {
+			if len(q.ItemTypes) == 2 {
+				if q.Year != "" {
+					err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE COALESCE(tmdbid,0) = 0 AND title = ? AND year = ? AND item_type IN (?, ?) LIMIT 1`, q.Title, q.Year, q.ItemTypes[0], q.ItemTypes[1]).Scan(&server, &itemID, &itemPath)
+				} else {
+					err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE COALESCE(tmdbid,0) = 0 AND title = ? AND item_type IN (?, ?) LIMIT 1`, q.Title, q.ItemTypes[0], q.ItemTypes[1]).Scan(&server, &itemID, &itemPath)
+				}
 			} else {
-				err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? AND item_type IN (?, ?) LIMIT 1`, title, itemTypes[0], itemTypes[1]).Scan(&server, &itemID, &itemPath)
+				if q.Year != "" {
+					err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE COALESCE(tmdbid,0) = 0 AND title = ? AND year = ? LIMIT 1`, q.Title, q.Year).Scan(&server, &itemID, &itemPath)
+				} else {
+					err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE COALESCE(tmdbid,0) = 0 AND title = ? LIMIT 1`, q.Title).Scan(&server, &itemID, &itemPath)
+				}
 			}
+			if err == nil && itemID != "" {
+				return mediaExistsHit{Server: server, ItemID: itemID, Path: itemPath, Found: true}
+			}
+		}
+		return mediaExistsHit{}
+	}
+	// BUG-146：当调用方显式指定 year 且未命中时，严禁退化为仅按 title 模糊匹配导致同名异年影片误报已入库
+	if len(q.ItemTypes) == 2 {
+		if q.Year != "" {
+			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? AND year = ? AND item_type IN (?, ?) LIMIT 1`, q.Title, q.Year, q.ItemTypes[0], q.ItemTypes[1]).Scan(&server, &itemID, &itemPath)
 		} else {
-			if year != "" {
-				err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? AND year = ? LIMIT 1`, title, year).Scan(&server, &itemID, &itemPath)
-			} else {
-				err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? LIMIT 1`, title).Scan(&server, &itemID, &itemPath)
+			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? AND item_type IN (?, ?) LIMIT 1`, q.Title, q.ItemTypes[0], q.ItemTypes[1]).Scan(&server, &itemID, &itemPath)
+		}
+	} else {
+		if q.Year != "" {
+			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? AND year = ? LIMIT 1`, q.Title, q.Year).Scan(&server, &itemID, &itemPath)
+		} else {
+			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? LIMIT 1`, q.Title).Scan(&server, &itemID, &itemPath)
+		}
+	}
+	if err == nil && itemID != "" {
+		return mediaExistsHit{Server: server, ItemID: itemID, Path: itemPath, Found: true}
+	}
+	return mediaExistsHit{}
+}
+
+func (s *Server) lookupLocalMediaServerExistsBatch(ctx context.Context, queries map[string]mediaExistsQuery) map[string]mediaExistsHit {
+	hits := make(map[string]mediaExistsHit, len(queries))
+	if s == nil || s.deps.DB == nil || len(queries) == 0 {
+		return hits
+	}
+
+	tmdbSeen := make(map[int]struct{})
+	tmdbIDs := make([]int, 0, len(queries))
+	for _, q := range queries {
+		if q.TMDBID > 0 {
+			if _, ok := tmdbSeen[q.TMDBID]; !ok {
+				tmdbSeen[q.TMDBID] = struct{}{}
+				tmdbIDs = append(tmdbIDs, q.TMDBID)
 			}
 		}
 	}
-	if err != nil || itemID == "" {
-		// 本地快照尚未命中时实时回源各在线媒体服务器查重，命中后立即回填 mediaserveritem 快照并返回
-		if s.deps.MediaServer != nil && (tmdbID > 0 || title != "") {
-			var probeTypes []domain.MediaType
-			if mtype == domain.MediaTypeMovie || mtype == domain.MediaTypeTV {
-				probeTypes = []domain.MediaType{mtype}
-			} else {
-				probeTypes = []domain.MediaType{domain.MediaTypeMovie, domain.MediaTypeTV}
-			}
-			for _, pt := range probeTypes {
-				probeTitle := title
-				probeYear := year
-				pres := s.deps.MediaServer.FindMediaPresence(ctx, pt, tmdbID, "", probeTitle, probeYear)
-				if len(pres.MatchedItems) == 0 && tmdbID > 0 && probeTitle == "" && s.deps.Metadata != nil {
-					if res, derr := s.deps.Metadata.Scrape(ctx, metadata.ScrapeQuery{TMDBID: tmdbID, MediaType: pt}); derr == nil && res != nil && res.Media != nil && strings.TrimSpace(res.Media.Title) != "" {
-						probeTitle = strings.TrimSpace(res.Media.Title)
-						if probeYear == "" {
-							probeYear = strings.TrimSpace(res.Media.Year)
-						}
-						pres = s.deps.MediaServer.FindMediaPresence(ctx, pt, tmdbID, strings.TrimSpace(res.Media.IMDBID), probeTitle, probeYear)
-					}
-				}
-				if len(pres.MatchedItems) > 0 {
-					var matched []mediaserver.MediaItem
-					for _, cand := range pres.MatchedItems {
-						if year != "" && strings.TrimSpace(cand.Year) != year {
-							continue
-						}
-						matched = append(matched, cand)
-					}
-					if len(matched) > 0 {
-						s.upsertLiveMediaServerItems(ctx, matched)
-						hit := matched[0]
-						server = hit.Server
-						itemID = hit.ItemID
-						itemPath = hit.Path
-						err = nil
-						break
-					}
-				}
-			}
+
+	byTMDB := make(map[int][]localMediaServerSnapshotRow, len(tmdbIDs))
+	if len(tmdbIDs) > 0 {
+		placeholders := make([]string, len(tmdbIDs))
+		args := make([]any, len(tmdbIDs))
+		for i, id := range tmdbIDs {
+			placeholders[i] = "?"
+			args[i] = id
 		}
-		if err != nil || itemID == "" {
-			writeJSON(w, http.StatusOK, map[string]any{"item": nil})
-			return
+		if rows, err := s.deps.DB.Query(ctx,
+			`SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(item_type,''), COALESCE(title,''), COALESCE(year,''), COALESCE(tmdbid,0), COALESCE(path,'') FROM mediaserveritem WHERE tmdbid IN (`+strings.Join(placeholders, ",")+`)`,
+			args...,
+		); err == nil {
+			for rows.Next() {
+				var row localMediaServerSnapshotRow
+				if rows.Scan(&row.Server, &row.ItemID, &row.ItemType, &row.Title, &row.Year, &row.TMDBID, &row.Path) == nil && row.ItemID != "" {
+					byTMDB[row.TMDBID] = append(byTMDB[row.TMDBID], row)
+				}
+			}
+			_ = rows.Close()
 		}
 	}
-	isAdmin := isSuperuserRequest(r)
-	playURL, serverType := s.resolveMediaServerPlayURL(server, itemID)
-	safePlayURL := sanitizeMediaServerLinkForUser(s.resolveMediaServerClientForPlay(server), playURL, isAdmin)
+
+	// 先匹配 TMDB ID；未命中且携带 title 的条目再收集批量按 title 查询
+	titleSeen := make(map[string]struct{})
+	titles := make([]string, 0)
+	for key, q := range queries {
+		if q.TMDBID > 0 {
+			matched := false
+			for _, row := range byTMDB[q.TMDBID] {
+				if matchesMediaItemType(row.ItemType, q.ItemTypes) {
+					hits[key] = mediaExistsHit{Server: row.Server, ItemID: row.ItemID, Path: row.Path, Found: true}
+					matched = true
+					break
+				}
+			}
+			if matched {
+				continue
+			}
+		}
+		if q.Title != "" {
+			if _, ok := titleSeen[q.Title]; !ok {
+				titleSeen[q.Title] = struct{}{}
+				titles = append(titles, q.Title)
+			}
+		}
+	}
+
+	if len(titles) == 0 {
+		return hits
+	}
+	byTitle := make(map[string][]localMediaServerSnapshotRow, len(titles))
+	placeholders := make([]string, len(titles))
+	args := make([]any, len(titles))
+	for i, t := range titles {
+		placeholders[i] = "?"
+		args[i] = t
+	}
+	if rows, err := s.deps.DB.Query(ctx,
+		`SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(item_type,''), COALESCE(title,''), COALESCE(year,''), COALESCE(tmdbid,0), COALESCE(path,'') FROM mediaserveritem WHERE title IN (`+strings.Join(placeholders, ",")+`)`,
+		args...,
+	); err == nil {
+		for rows.Next() {
+			var row localMediaServerSnapshotRow
+			if rows.Scan(&row.Server, &row.ItemID, &row.ItemType, &row.Title, &row.Year, &row.TMDBID, &row.Path) == nil && row.ItemID != "" {
+				byTitle[row.Title] = append(byTitle[row.Title], row)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	for key, q := range queries {
+		if hits[key].Found || q.Title == "" {
+			continue
+		}
+		for _, row := range byTitle[q.Title] {
+			// 带 TMDBID 的查询仅允许匹配本地无 TMDBID 的未刮削条目，防止同名异片串台
+			if q.TMDBID > 0 && row.TMDBID > 0 {
+				continue
+			}
+			if !matchesMediaItemType(row.ItemType, q.ItemTypes) {
+				continue
+			}
+			if q.Year != "" && strings.TrimSpace(row.Year) != q.Year {
+				continue
+			}
+			hits[key] = mediaExistsHit{Server: row.Server, ItemID: row.ItemID, Path: row.Path, Found: true}
+			break
+		}
+	}
+	return hits
+}
+
+func (s *Server) probeMediaServerExistsLive(ctx context.Context, q mediaExistsQuery) mediaExistsHit {
+	if s == nil || s.deps.MediaServer == nil || (q.TMDBID <= 0 && q.Title == "") {
+		return mediaExistsHit{}
+	}
+	var probeTypes []domain.MediaType
+	if q.MediaType == domain.MediaTypeMovie || q.MediaType == domain.MediaTypeTV {
+		probeTypes = []domain.MediaType{q.MediaType}
+	} else {
+		probeTypes = []domain.MediaType{domain.MediaTypeMovie, domain.MediaTypeTV}
+	}
+	for _, pt := range probeTypes {
+		probeTitle := q.Title
+		probeYear := q.Year
+		probeIMDB := q.IMDBID
+		pres := s.deps.MediaServer.FindMediaPresence(ctx, pt, q.TMDBID, probeIMDB, probeTitle, probeYear)
+		if len(pres.MatchedItems) == 0 && q.TMDBID > 0 && probeTitle == "" && s.deps.Metadata != nil {
+			if res, derr := s.deps.Metadata.Scrape(ctx, metadata.ScrapeQuery{TMDBID: q.TMDBID, MediaType: pt}); derr == nil && res != nil && res.Media != nil && strings.TrimSpace(res.Media.Title) != "" {
+				probeTitle = strings.TrimSpace(res.Media.Title)
+				if probeYear == "" {
+					probeYear = strings.TrimSpace(res.Media.Year)
+				}
+				if probeIMDB == "" {
+					probeIMDB = strings.TrimSpace(res.Media.IMDBID)
+				}
+				pres = s.deps.MediaServer.FindMediaPresence(ctx, pt, q.TMDBID, probeIMDB, probeTitle, probeYear)
+			}
+		}
+		if len(pres.MatchedItems) > 0 {
+			var matched []mediaserver.MediaItem
+			for _, cand := range pres.MatchedItems {
+				if q.Year != "" && strings.TrimSpace(cand.Year) != q.Year {
+					continue
+				}
+				matched = append(matched, cand)
+			}
+			if len(matched) > 0 {
+				s.upsertLiveMediaServerItems(ctx, matched)
+				hit := matched[0]
+				return mediaExistsHit{
+					Server: hit.Server,
+					ItemID: hit.ItemID,
+					Path:   hit.Path,
+					Found:  true,
+				}
+			}
+		}
+	}
+	return mediaExistsHit{}
+}
+
+func (s *Server) formatMediaServerExistsItem(hit mediaExistsHit, isAdmin bool) map[string]any {
+	if !hit.Found || hit.ItemID == "" {
+		return nil
+	}
+	playURL, serverType := s.resolveMediaServerPlayURL(hit.Server, hit.ItemID)
+	safePlayURL := sanitizeMediaServerLinkForUser(s.resolveMediaServerClientForPlay(hit.Server), playURL, isAdmin)
 	itemObj := map[string]any{
-		"id":          itemID,
-		"server":      server,
+		"id":          hit.ItemID,
+		"server":      hit.Server,
 		"server_type": serverType,
 	}
 	if isAdmin {
-		itemObj["path"] = itemPath
+		itemObj["path"] = hit.Path
 	}
 	if safePlayURL != "" {
 		itemObj["play_url"] = safePlayURL
 		itemObj["link"] = safePlayURL
 	}
+	return itemObj
+}
+
+func (s *Server) handleMediaServerExists(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	q := normalizeMediaExistsQuery(
+		parseIntQuery(r, "tmdbid", 0),
+		r.URL.Query().Get("imdbid"),
+		r.URL.Query().Get("title"),
+		r.URL.Query().Get("year"),
+		r.URL.Query().Get("mtype"),
+		r.URL.Query().Get("type"),
+	)
+
+	hit := s.lookupLocalMediaServerExists(ctx, q)
+	if !hit.Found {
+		// 本地快照尚未命中时实时回源各在线媒体服务器查重（底层自动合并跨请求在途查询并短时缓存明确未收录结果），命中后立即回填 mediaserveritem 快照
+		hit = s.probeMediaServerExistsLive(ctx, q)
+		if !hit.Found {
+			writeJSON(w, http.StatusOK, map[string]any{"item": nil})
+			return
+		}
+	}
+	isAdmin := isSuperuserRequest(r)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"item": itemObj,
+		"item": s.formatMediaServerExistsItem(hit, isAdmin),
+	})
+}
+
+const (
+	maxMediaServerExistsBatchItems = 100
+	mediaServerExistsBatchWorkers  = 4
+)
+
+func (s *Server) handleMediaServerExistsBatch(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req struct {
+		Items []struct {
+			Key    string `json:"key"`
+			TMDBID int    `json:"tmdbid"`
+			IMDBID string `json:"imdbid"`
+			Title  string `json:"title"`
+			Year   string `json:"year"`
+			MType  string `json:"mtype"`
+			Type   string `json:"type"`
+		} `json:"items"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "批量查重参数无效")
+		return
+	}
+	if len(req.Items) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+		return
+	}
+	if len(req.Items) > maxMediaServerExistsBatchItems {
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("单次批量查重最多支持 %d 条", maxMediaServerExistsBatchItems))
+		return
+	}
+
+	// 1. 规范化并按媒体身份批内去重
+	itemDedupKeys := make([]string, len(req.Items))
+	uniqueQueries := make(map[string]mediaExistsQuery, len(req.Items))
+	for i, it := range req.Items {
+		q := normalizeMediaExistsQuery(it.TMDBID, it.IMDBID, it.Title, it.Year, it.MType, it.Type)
+		if q.TMDBID <= 0 && q.Title == "" {
+			continue
+		}
+		dk := q.dedupKey()
+		itemDedupKeys[i] = dk
+		if _, exists := uniqueQueries[dk]; !exists {
+			uniqueQueries[dk] = q
+		}
+	}
+
+	// 2. 先批量查询本地 mediaserveritem 快照，命中的直接返回零回源
+	hits := s.lookupLocalMediaServerExistsBatch(ctx, uniqueQueries)
+
+	// 3. 仅对本地未命中的去重条目，按有界并发触发实时回源（底层自动跨请求 Singleflight + 明确未收录负缓存）
+	if s.deps.MediaServer != nil {
+		var missedKeys []string
+		for dk := range uniqueQueries {
+			if !hits[dk].Found {
+				missedKeys = append(missedKeys, dk)
+			}
+		}
+		if len(missedKeys) > 0 {
+			workers := mediaServerExistsBatchWorkers
+			if len(missedKeys) < workers {
+				workers = len(missedKeys)
+			}
+			ch := make(chan string, len(missedKeys))
+			for _, dk := range missedKeys {
+				ch <- dk
+			}
+			close(ch)
+			var (
+				mu sync.Mutex
+				wg sync.WaitGroup
+			)
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for dk := range ch {
+						if ctx.Err() != nil {
+							return
+						}
+						h := s.probeMediaServerExistsLive(ctx, uniqueQueries[dk])
+						if h.Found {
+							mu.Lock()
+							hits[dk] = h
+							mu.Unlock()
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		}
+	}
+
+	// 4. 严格按当前请求用户角色独立渲染并脱敏返回（确保普通用户绝不泄露 path 或内网 play_url/serverId）
+	isAdmin := isSuperuserRequest(r)
+	out := make([]map[string]any, len(req.Items))
+	for i, it := range req.Items {
+		var itemObj map[string]any
+		if dk := itemDedupKeys[i]; dk != "" {
+			itemObj = s.formatMediaServerExistsItem(hits[dk], isAdmin)
+		}
+		out[i] = map[string]any{
+			"key":  strings.TrimSpace(it.Key),
+			"item": itemObj,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": out,
 	})
 }
 
@@ -8822,6 +9164,7 @@ func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request
 				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 				return
 			}
+			s.deps.MediaServer.InvalidatePresenceCache()
 			writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已触发媒体服务器全库刷新"})
 			return
 		}
@@ -8840,6 +9183,7 @@ func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: firstErr.Error()})
 			return
 		}
+		s.deps.MediaServer.InvalidatePresenceCache()
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已触发全部媒体服务器全库刷新"})
 		return
 	}

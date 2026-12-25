@@ -118,6 +118,9 @@ func (c *dbAndMediaServerLibraryChecker) InvalidatePresenceCache() {
 	if c == nil {
 		return
 	}
+	if c.msMgr != nil {
+		c.msMgr.InvalidatePresenceCache()
+	}
 	// 严格按 flightMu -> liveMu 顺序加锁，保证失效操作对在途请求与缓存原子可见
 	c.flightMu.Lock()
 	clear(c.liveFlights)
@@ -236,6 +239,9 @@ func (c *dbAndMediaServerLibraryChecker) queryLiveMediaPresenceCached(ctx contex
 	c.flightMu.Unlock()
 
 	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	if fresh {
+		flightCtx = mediaserver.WithFreshPresenceCheck(flightCtx)
+	}
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -612,6 +618,7 @@ func doSyncAllMediaServersToDB(
 	}
 	// 清理停用服前重新读取当前活跃服务器列表，防止长耗时同步期间新添加的服务器被陈旧快照误删。
 	if syncedServers > 0 {
+		msMgr.InvalidatePresenceCache()
 		latestClients := msMgr.ListClients()
 		activeServers := make([]string, 0, len(latestClients))
 		for _, cli := range latestClients {
