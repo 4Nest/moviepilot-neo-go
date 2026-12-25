@@ -76,8 +76,13 @@ func cloneTorrentFetchResult(src *TorrentFetchResult) *TorrentFetchResult {
 }
 
 func buildTorrentFetchCacheKey(rawURI string, opts TorrentFetchOptions) string {
-	// 仅对相同 URL + 凭据摘要 + ValidateBencode 标志复用缓存，避免跨账号/跨校验级别串扰
-	credSum := sha256.Sum256([]byte(strings.TrimSpace(opts.APIKey) + "|" + strings.TrimSpace(opts.Cookie)))
+	// 仅对相同 URL + 凭据与站点安全边界摘要 + ValidateBencode 标志复用缓存，避免跨账号/跨站点边界串扰
+	credSum := sha256.Sum256([]byte(
+		strings.TrimSpace(opts.APIKey) + "|" +
+			strings.TrimSpace(opts.Cookie) + "|" +
+			strings.ToLower(strings.TrimSpace(opts.AllowedSiteDomain)) + "|" +
+			strings.ToLower(strings.TrimSpace(opts.AllowedSiteURL)),
+	))
 	return fmt.Sprintf("%s|%v|%s", strings.TrimSpace(rawURI), opts.ValidateTorrent != nil, hex.EncodeToString(credSum[:8]))
 }
 

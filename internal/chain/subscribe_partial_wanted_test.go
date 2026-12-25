@@ -178,7 +178,7 @@ func TestDownloaderDispatcherAdapter_PartialCoveredMultiEpisodeSelectsOnlyMissin
 		}
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client()).withTestAllowedSiteURL(torrentSrv.URL)
 
 		var dispatchedEps []int
 		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
@@ -233,7 +233,7 @@ func TestDownloaderDispatcherAdapter_PartialCoveredMultiEpisodeSelectsOnlyMissin
 		drv := &partialWantedStubDriver{returnedHash: "bbbb111122223333444455556666777788889999", filesByAttempt: [][]downloader.TorrentFile{dlFiles}}
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(torrentSrv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(torrentSrv.Client()).withTestAllowedSiteURL(torrentSrv.URL)
 
 		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
 			BestVersion:  true,
@@ -264,7 +264,7 @@ func TestDownloaderDispatcherAdapter_PartialCoveredMultiEpisodeSelectsOnlyMissin
 		drv := &partialWantedStubDriver{returnedHash: "cccc111122223333444455556666777788889999", filesByAttempt: [][]downloader.TorrentFile{dlFiles}}
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client()).withTestAllowedSiteURL(torrentSrv.URL)
 
 		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
 			CompletedSet: map[int]bool{1: true, 2: true},
@@ -287,7 +287,7 @@ func TestDownloaderDispatcherAdapter_PartialCoveredMultiEpisodeSelectsOnlyMissin
 		}
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client()).withTestAllowedSiteURL(torrentSrv.URL)
 
 		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
 			CompletedSet: map[int]bool{1: true, 2: true},
@@ -310,7 +310,7 @@ func TestDownloaderDispatcherAdapter_PartialCoveredMultiEpisodeSelectsOnlyMissin
 		drv := &partialWantedStubDriver{returnedHash: "eeee111122223333444455556666777788889999", filesByAttempt: [][]downloader.TorrentFile{dlFiles}}
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(torrentSrv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(torrentSrv.Client()).withTestAllowedSiteURL(torrentSrv.URL)
 
 		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
 			CompletedSet: map[int]bool{1: true, 2: true},
@@ -333,7 +333,7 @@ func TestDownloaderDispatcherAdapter_PartialCoveredMultiEpisodeSelectsOnlyMissin
 		}
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(torrentSrv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(torrentSrv.Client()).withTestAllowedSiteURL(torrentSrv.URL)
 
 		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
 			CompletedSet: map[int]bool{1: true, 2: true},
@@ -373,7 +373,7 @@ func TestDownloaderDispatcherAdapter_PartialCoveredMultiEpisodeSelectsOnlyMissin
 		drv := &partialWantedStubDriver{returnedHash: "1234111122223333444455556666777788889999", filesByAttempt: [][]downloader.TorrentFile{msFiles}}
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(msSrv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(msSrv.Client()).withTestAllowedSiteURL(msSrv.URL)
 
 		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
 			CompletedSet: map[int]bool{1: true},

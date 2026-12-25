@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
 )
@@ -115,7 +116,7 @@ func TestBatchH06_Loop3_05_L2AdapterValidateTorrentTrimsLeadingSpace(t *testing.
 	raw, mag, err := adapter.fetchTorrentForSubscribe(context.Background(), domain.TorrentInfo{
 		Enclosure: srv.URL + "/dl.torrent",
 		SiteName:  "TestSite",
-	})
+	}, &db.SiteRow{URL: srv.URL})
 	if err != nil {
 		t.Fatalf("带前导空白的合法种子应拉取成功: %v", err)
 	}

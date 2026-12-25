@@ -218,7 +218,7 @@ func TestIssue190_Scene1_EndToEndFakeSeasonPackRejectedWithoutFoldingSingles(t *
 	drv := newIssue190RecordingDriver()
 	mgr := downloader.NewMultiManager(nil)
 	mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-	adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client())
+	adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client()).withTestAllowedSiteURL(srv.URL)
 
 	repo := newMockSubRepo()
 	subID, err := repo.CreateSubscribe(ctx, &SubscribeRecord{
@@ -354,7 +354,7 @@ func TestIssue190_Scene2_HighRiskMagnetFailClosedPreservesSingles(t *testing.T) 
 	drv := newIssue190RecordingDriver()
 	mgr := downloader.NewMultiManager(nil)
 	mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-	adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client())
+	adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client()).withTestAllowedSiteURL(srv.URL)
 
 	repo := newMockSubRepo()
 	subID, err := repo.CreateSubscribe(ctx, &SubscribeRecord{
@@ -463,7 +463,7 @@ func TestIssue190_Scene3_BestVersionWithMissingEpisodes(t *testing.T) {
 		drv := newIssue190RecordingDriver()
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client()).withTestAllowedSiteURL(srv.URL)
 
 		epPrio := make(map[string]int, 108)
 		for ep := 1; ep <= 108; ep++ {
@@ -562,7 +562,7 @@ func TestIssue190_Scene3_BestVersionWithMissingEpisodes(t *testing.T) {
 		drv := newIssue190RecordingDriver()
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client()).withTestAllowedSiteURL(srv.URL)
 
 		epPrio := make(map[string]int, 108)
 		for ep := 1; ep <= 108; ep++ {
@@ -630,7 +630,7 @@ func TestIssue190_Scene3_BestVersionWithMissingEpisodes(t *testing.T) {
 		drv := newIssue190RecordingDriver()
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client()).withTestAllowedSiteURL(srv.URL)
 
 		epPrio := make(map[string]int, 108)
 		for ep := 1; ep <= 108; ep++ {
@@ -697,7 +697,7 @@ func TestIssue190_Scene3_BestVersionWithMissingEpisodes(t *testing.T) {
 		drv := newIssue190RecordingDriver()
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client()).withTestAllowedSiteURL(srv.URL)
 
 		epPrio := make(map[string]int, 108)
 		for ep := 1; ep <= 108; ep++ {
@@ -789,7 +789,7 @@ func TestIssue190_Scene4_Normal12EpCompletePackReusesBytesAndPartialSkips(t *tes
 	drv.filesByHash[strings.ToLower(packHashes.Primary())] = packFiles
 	mgr := downloader.NewMultiManager(nil)
 	mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-	adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client())
+	adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client()).withTestAllowedSiteURL(srv.URL)
 
 	repo := newMockSubRepo()
 	subID, err := repo.CreateSubscribe(ctx, &SubscribeRecord{
@@ -888,7 +888,7 @@ func TestIssue190_Scene5_RSSBatchProtectsSinglesFromFakePackFold(t *testing.T) {
 	drv := newIssue190RecordingDriver()
 	mgr := downloader.NewMultiManager(nil)
 	mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-	adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client())
+	adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client()).withTestAllowedSiteURL(srv.URL)
 
 	repo := newMockSubRepo()
 	sub := &SubscribeRecord{
@@ -1010,7 +1010,7 @@ func TestIssue190_Scene6_L2AdapterDirectGuardAndSizeGuardRegression(t *testing.T
 		drv := newIssue190RecordingDriver()
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithRecognizer(eng).WithHTTPClient(srv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithRecognizer(eng).WithHTTPClient(srv.Client()).withTestAllowedSiteURL(srv.URL)
 
 		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
 			Episodes:     issue190Range(109, 121),
@@ -1038,7 +1038,7 @@ func TestIssue190_Scene6_L2AdapterDirectGuardAndSizeGuardRegression(t *testing.T
 		drv.filesByHash[strings.ToLower(full121Hashes.Primary())] = full121Files
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithRecognizer(eng).WithHTTPClient(srv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithRecognizer(eng).WithHTTPClient(srv.Client()).withTestAllowedSiteURL(srv.URL)
 
 		var dispatchedEps []int
 		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
@@ -1081,7 +1081,7 @@ func TestIssue190_Scene6_L2AdapterDirectGuardAndSizeGuardRegression(t *testing.T
 		drv := newIssue190RecordingDriver()
 		mgr := downloader.NewMultiManager(nil)
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client()).withTestAllowedSiteURL(srv.URL)
 
 		var dispatchedEps []int
 		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{

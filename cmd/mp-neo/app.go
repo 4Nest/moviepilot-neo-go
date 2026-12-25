@@ -9,7 +9,9 @@ import (
 	"io/fs"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -4997,8 +4999,177 @@ func syncNeoWarpFromConfig(ctx context.Context, database *db.DB, ctrl *neoWarpCo
 	}
 }
 
+var (
+	wordsSyncLookupMu     sync.RWMutex
+	wordsSyncLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return net.DefaultResolver.LookupIPAddr(ctx, host)
+	}
+)
+
+func lookupWordsSyncIPAddrs(ctx context.Context, host string) ([]net.IPAddr, error) {
+	wordsSyncLookupMu.RLock()
+	fn := wordsSyncLookupIPAddr
+	wordsSyncLookupMu.RUnlock()
+	return fn(ctx, host)
+}
+
+func validateWordsSyncFetchURL(ctx context.Context, rawURL string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, errors.New("远程词表地址不能为空")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return nil, fmt.Errorf("无效 URL: %w", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("%w: 仅允许 http/https 协议", notify.ErrSSRFBlocked)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("%w: 禁止 URL 内嵌用户名或密码凭据", notify.ErrSSRFBlocked)
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return nil, fmt.Errorf("%w: 缺少主机名", notify.ErrSSRFBlocked)
+	}
+	switch host {
+	case "localhost", "metadata.google.internal", "metadata.goog", "metadata", "instance-data":
+		return nil, fmt.Errorf("%w: 禁止访问本机或云元数据主机名 %q", notify.ErrSSRFBlocked, host)
+	}
+	if strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return nil, fmt.Errorf("%w: 禁止访问本机或内网保留域名 %q", notify.ErrSSRFBlocked, host)
+	}
+	if addr, perr := netip.ParseAddr(host); perr == nil {
+		unmapped := addr.Unmap()
+		if domain.IsRestrictedIP(net.IP(unmapped.AsSlice())) {
+			return nil, fmt.Errorf("%w: 禁止访问受限 IP %s", notify.ErrSSRFBlocked, unmapped.String())
+		}
+		return u, nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if domain.IsRestrictedIP(ip) {
+			return nil, fmt.Errorf("%w: 禁止访问受限 IP %s", notify.ErrSSRFBlocked, ip.String())
+		}
+		return u, nil
+	}
+	if domain.IsNonCanonicalNumericIPv4Host(host) {
+		return nil, fmt.Errorf("%w: 禁止非规范数字 IPv4 主机名 %q", notify.ErrSSRFBlocked, u.Hostname())
+	}
+	addrs, rerr := lookupWordsSyncIPAddrs(ctx, host)
+	if rerr != nil || len(addrs) == 0 {
+		return nil, fmt.Errorf("%w: 域名 %q 解析失败", notify.ErrSSRFBlocked, host)
+	}
+	for _, a := range addrs {
+		if domain.IsRestrictedIP(a.IP) {
+			return nil, fmt.Errorf("%w: 域名 %q 解析包含受限地址", notify.ErrSSRFBlocked, host)
+		}
+	}
+	return u, nil
+}
+
+// newWordsSyncSafeHTTPClient 构造带拨号层 IP 固定与每跳重定向 SSRF 校验的远程词表拉取客户端。
+func newWordsSyncSafeHTTPClient(timeout time.Duration, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) (*http.Client, func()) {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	if baseDial == nil {
+		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		baseDial = d.DialContext
+	}
+	tr := &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			lowHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+			if lowHost == "" || lowHost == "localhost" ||
+				strings.HasSuffix(lowHost, ".localhost") ||
+				strings.HasSuffix(lowHost, ".local") ||
+				strings.HasSuffix(lowHost, ".internal") ||
+				lowHost == "metadata.google.internal" ||
+				lowHost == "metadata.goog" ||
+				lowHost == "metadata" ||
+				lowHost == "instance-data" {
+				return nil, fmt.Errorf("%w: 拨号层拒绝访问保留主机名 %q", notify.ErrSSRFBlocked, lowHost)
+			}
+			if parsedAddr, perr := netip.ParseAddr(lowHost); perr == nil {
+				ip := net.IP(parsedAddr.Unmap().AsSlice())
+				if domain.IsRestrictedIP(ip) {
+					return nil, fmt.Errorf("%w: 拨号层拒绝连接受限 IP %s", notify.ErrSSRFBlocked, ip.String())
+				}
+				return baseDial(dctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			if ip := net.ParseIP(lowHost); ip != nil {
+				if domain.IsRestrictedIP(ip) {
+					return nil, fmt.Errorf("%w: 拨号层拒绝连接受限 IP %s", notify.ErrSSRFBlocked, ip.String())
+				}
+				return baseDial(dctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			if domain.IsNonCanonicalNumericIPv4Host(lowHost) {
+				return nil, fmt.Errorf("%w: 拨号层拒绝非规范数字 IPv4 主机名 %q", notify.ErrSSRFBlocked, host)
+			}
+			ips, lerr := lookupWordsSyncIPAddrs(dctx, lowHost)
+			if lerr != nil {
+				return nil, lerr
+			}
+			var safeIP net.IP
+			for _, item := range ips {
+				if domain.IsRestrictedIP(item.IP) {
+					return nil, fmt.Errorf("%w: 拨号层检测到域名解析包含受限地址", notify.ErrSSRFBlocked)
+				}
+				if safeIP == nil {
+					safeIP = item.IP
+				}
+			}
+			if safeIP == nil {
+				return nil, fmt.Errorf("%w: 无可用安全公网 IP", notify.ErrSSRFBlocked)
+			}
+			return baseDial(dctx, network, net.JoinHostPort(safeIP.String(), port))
+		},
+	}
+	cli := &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("远程词表重定向次数过多")
+			}
+			for _, prev := range via {
+				if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return fmt.Errorf("%w: 禁止从 HTTPS 降级重定向至 HTTP", notify.ErrSSRFBlocked)
+				}
+			}
+			if _, err := validateWordsSyncFetchURL(req.Context(), req.URL.String()); err != nil {
+				return err
+			}
+			if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme)) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+				req.Header.Del("X-API-Key")
+			}
+			return nil
+		},
+	}
+	return cli, tr.CloseIdleConnections
+}
+
 // syncRemoteWordsSources 从 WordsSyncSources 中启用的远程 HTTP 词表拉取词条并持久化回 systemconfig，返回更新源数与词条总数。
 func syncRemoteWordsSources(ctx context.Context, database *db.DB, report scheduler.ProgressReporter) (int, int) {
+	cli, closeIdle := newWordsSyncSafeHTTPClient(15*time.Second, nil)
+	defer closeIdle()
+	return syncRemoteWordsSourcesWithClient(ctx, database, report, cli)
+}
+
+func syncRemoteWordsSourcesWithClient(ctx context.Context, database *db.DB, report scheduler.ProgressReporter, cli *http.Client) (int, int) {
 	if database == nil {
 		return 0, 0
 	}
@@ -5014,7 +5185,11 @@ func syncRemoteWordsSources(ctx context.Context, database *db.DB, report schedul
 	if err := json.Unmarshal(b, &sources); err != nil || len(sources) == 0 {
 		return 0, 0
 	}
-	cli := &http.Client{Timeout: 15 * time.Second}
+	if cli == nil {
+		var closeIdle func()
+		cli, closeIdle = newWordsSyncSafeHTTPClient(15*time.Second, nil)
+		defer closeIdle()
+	}
 	now := time.Now().UTC()
 	updatedSources := 0
 	totalWords := 0
@@ -5032,6 +5207,9 @@ func syncRemoteWordsSources(ctx context.Context, database *db.DB, report schedul
 					continue
 				}
 			}
+		}
+		if _, verr := validateWordsSyncFetchURL(ctx, u); verr != nil {
+			continue
 		}
 		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if rerr != nil {

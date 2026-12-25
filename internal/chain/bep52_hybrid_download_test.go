@@ -96,7 +96,7 @@ func TestDispatchDownload_BEP52Hybrid_QB520_HistoryAndDedup(t *testing.T) {
 	mgr := downloader.NewMultiManager(nil)
 	mgr.RegisterDriver(qbCfg, qbClient)
 
-	adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client())
+	adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client()).withTestAllowedSiteURL(torrentSrv.URL)
 	sub := &SubscribeRecord{
 		ID:       52,
 		Name:     "Hybrid 示例电影",

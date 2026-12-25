@@ -233,7 +233,7 @@ func TestIssue193_SharedQB_EndToEndSubscribeBlocksForeignTorrentWithoutMutationO
 		t.Fatalf("register qb failed: %v", err)
 	}
 
-	adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client())
+	adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client()).withTestAllowedSiteURL(torrentSrv.URL)
 	repo := newMockSubRepo()
 	evBus := &dedupTestEventBus{}
 	sc := NewSubscribeChain(SubscribeChainDeps{
@@ -377,7 +377,7 @@ func TestIssue193_OwnInstanceExistingTorrentsRemainCompatible(t *testing.T) {
 		mgr.SetRequiredTags([]string{"MP-NEO"})
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
 
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client()).withTestAllowedSiteURL(torrentSrv.URL)
 		sub := &SubscribeRecord{ID: 101, Name: "Own Show", Type: domain.MediaTypeTV, Season: 1, TMDBID: 510194, SavePath: "/downloads/neo/tv"}
 		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
 			CompletedSet: map[int]bool{1: true},
@@ -417,7 +417,7 @@ func TestIssue193_OwnInstanceExistingTorrentsRemainCompatible(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(torrentSrv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(torrentSrv.Client()).withTestAllowedSiteURL(torrentSrv.URL)
 		sub := &SubscribeRecord{ID: 102, Name: "Own Show", Type: domain.MediaTypeTV, Season: 1, SavePath: "/downloads/neo/tv"}
 		gotHash, derr := adapter.DispatchDownload(ctx, sub, domain.TorrentInfo{
 			Title:     "Own.Show.S01.1080p.WEB-DL",
@@ -472,7 +472,7 @@ func TestIssue193_OwnInstanceExistingTorrentsRemainCompatible(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client()).withTestAllowedSiteURL(torrentSrv.URL)
 		sub := &SubscribeRecord{ID: 103, Name: "Own Show", Type: domain.MediaTypeTV, Season: 1, TMDBID: 510195, SavePath: "/downloads/neo/tv"}
 		gotHash, derr := adapter.DispatchDownload(ctx, sub, domain.TorrentInfo{
 			Title:     "Own.Show.S01.1080p.WEB-DL",
@@ -567,7 +567,7 @@ func TestIssue193_SharedTransmission_PathMappings_Magnet_And_PostAddFallback(t *
 		}); err != nil {
 			t.Fatal(err)
 		}
-		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(torSrv.Client())
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(torSrv.Client()).withTestAllowedSiteURL(torSrv.URL)
 		sub := &SubscribeRecord{ID: 201, Name: "TR Show", Type: domain.MediaTypeTV, Season: 1, SavePath: "/downloads/neo/tv"}
 		_, derr := adapter.DispatchDownload(ctx, sub, domain.TorrentInfo{
 			Title:     "TR.Show.S01E01.1080p",

@@ -321,6 +321,9 @@ func TestIssue107_MTorrentGenDlToken_NoFallback_AndQBConfirm(t *testing.T) {
 	deadPubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	deadPubURL := deadPubSrv.URL + "/public/10002.torrent"
 	deadPubSrv.Close()
+	if _, err := database.Exec(ctx, `UPDATE site SET url = ? WHERE id = 202`, deadPubSrv.URL); err != nil {
+		t.Fatalf("更新公开测试站点地址失败: %v", err)
+	}
 
 	resp, body = doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/download", adminTok, map[string]any{
 		"torrent_in": map[string]any{

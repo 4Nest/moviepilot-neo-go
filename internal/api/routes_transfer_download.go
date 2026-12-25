@@ -1860,9 +1860,21 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		referer := ""
 		useProxy := false
 		siteName := ""
+		allowedSiteDomain := ""
+		allowedSiteURL := ""
 		hasSiteCtx := siteRow != nil || req.TorrentIn != nil
 		isPublicSite := false
 		if siteRow != nil {
+			// 同站凭据隔离：绑定了数据库站点时，HTTP(S) 链接主机必须归属该站点配置域名/地址，严禁跨站外泄站点 Cookie 或 x-api-key
+			if (strings.HasPrefix(strings.ToLower(uri), "http://") || strings.HasPrefix(strings.ToLower(uri), "https://")) &&
+				!indexer.TorrentURLMatchesSite(r.Context(), uri, siteRow.Domain, siteRow.URL) {
+				if s.deps.Logs != nil {
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载链接与指定站点域名不匹配，已拒绝发送站点凭据",
+						"downloader", dlName, "site", siteRow.Name, "site_id", siteRow.ID, "reason", "site_domain_mismatch")
+				}
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: indexer.ErrTorrentSiteMismatch.Error()})
+				return
+			}
 			cookie = siteRow.Cookie
 			apiKey = strings.TrimSpace(siteRow.APIKey)
 			if apiKey == "" {
@@ -1873,6 +1885,8 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			useProxy = siteRow.Proxy > 0
 			siteName = siteRow.Name
 			isPublicSite = siteRow.Public != 0
+			allowedSiteDomain = strings.TrimSpace(siteRow.Domain)
+			allowedSiteURL = strings.TrimSpace(siteRow.URL)
 		}
 		if req.TorrentIn != nil {
 			if cookie == "" && strings.TrimSpace(string(req.TorrentIn.SiteCookie)) != "" && !isMaskedSecretValue(string(req.TorrentIn.SiteCookie)) {
@@ -1894,7 +1908,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				isPublicSite = true
 			}
 		}
-		torrentBytes, magnetRedirect, fetchErr := s.fetchTorrentBytes(r.Context(), uri, cookie, apiKey, ua, referer, useProxy, siteName)
+		torrentBytes, magnetRedirect, fetchErr := s.fetchTorrentBytes(r.Context(), uri, cookie, apiKey, ua, referer, useProxy, siteName, allowedSiteDomain, allowedSiteURL)
 		if fetchErr != nil {
 			// 仅无认证公开直链允许回退交由下载器直拉；私有站、API Key/Cookie 认证、genDlToken 换票接口或非法种子内容必须直接报错
 			if indexer.ShouldBlockDirectURLFallback(indexer.FallbackBlockCheck{
@@ -2472,18 +2486,20 @@ func matchSiteForDownloadWithDB(ctx context.Context, database *db.DB, uri, pageU
 	return nil
 }
 
-func (s *Server) fetchTorrentBytes(ctx context.Context, uri, cookie, apiKey, ua, referer string, useProxy bool, siteName string) ([]byte, string, error) {
+func (s *Server) fetchTorrentBytes(ctx context.Context, uri, cookie, apiKey, ua, referer string, useProxy bool, siteName, allowedSiteDomain, allowedSiteURL string) ([]byte, string, error) {
 	httpCli := &http.Client{
 		Timeout:   25 * time.Second,
 		Transport: s.sharedHTTPTransport(ctx, useProxy),
 	}
 	res, err := fetchTorrentWithSiteClient(ctx, httpCli, indexer.TorrentFetchOptions{
-		URL:      uri,
-		Cookie:   cookie,
-		APIKey:   apiKey,
-		UA:       ua,
-		Referer:  referer,
-		SiteName: siteName,
+		URL:               uri,
+		Cookie:            cookie,
+		APIKey:            apiKey,
+		UA:                ua,
+		Referer:           referer,
+		SiteName:          siteName,
+		AllowedSiteDomain: allowedSiteDomain,
+		AllowedSiteURL:    allowedSiteURL,
 	})
 	if err != nil {
 		return nil, "", err

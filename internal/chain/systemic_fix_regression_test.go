@@ -141,7 +141,8 @@ func TestDispatcher_TorrentBencodePrecheckBlocksCoveredAndSavesEpisodes(t *testi
 	adapter := NewDownloaderDispatcherAdapter(mgr).
 		WithHistoryDB(database).
 		WithRecognizer(eng).
-		WithHTTPClient(srv.Client())
+		WithHTTPClient(srv.Client()).
+		withTestAllowedSiteURL(srv.URL)
 
 	sub := &SubscribeRecord{
 		ID:     3,

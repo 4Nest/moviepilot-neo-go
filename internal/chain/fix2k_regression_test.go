@@ -600,7 +600,7 @@ func TestFix2K_DispatchDownloadPreFetchHashConflictBlocksAddTorrent(t *testing.T
 	drv := &captureDownloaderDriver{name: "qb-main"}
 	mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb-main", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
 
-	adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database)
+	adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).withTestAllowedSiteURL(srv.URL)
 	sub := &SubscribeRecord{
 		ID:     99,
 		Name:   "乱马½",

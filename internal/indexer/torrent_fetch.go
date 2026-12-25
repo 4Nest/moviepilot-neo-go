@@ -10,10 +10,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -35,19 +37,54 @@ var (
 	ErrMTorrentAuthFailed = errors.New("站点换取种子下载链接鉴权失败，请检查站点 API Key")
 	// ErrTorrentRedirectBlocked 表示种子抓取或换票重定向命中 SSRF 防护或协议降级策略而被阻断。
 	ErrTorrentRedirectBlocked = errors.New("种子重定向目标被安全策略拦截")
+	// ErrTorrentSiteMismatch 表示种子链接与所属站点配置域名不匹配，拒绝发送站点凭据。
+	ErrTorrentSiteMismatch = errors.New("种子下载链接与所属站点域名不匹配，已拒绝发送站点凭据")
 
 	errTorrentMagnetRedirect = errors.New("magnet redirect")
+
+	torrentFetchLookupMu     sync.RWMutex
+	torrentFetchLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return net.DefaultResolver.LookupIPAddr(ctx, host)
+	}
 )
+
+// SetTorrentFetchLookupIPAddrForTest 仅供单元测试注入自定义 DNS 解析器（用于验证 DNS Rebinding 防护），返回恢复函数。
+func SetTorrentFetchLookupIPAddrForTest(fn func(ctx context.Context, host string) ([]net.IPAddr, error)) func() {
+	torrentFetchLookupMu.Lock()
+	prev := torrentFetchLookupIPAddr
+	if fn == nil {
+		torrentFetchLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return net.DefaultResolver.LookupIPAddr(ctx, host)
+		}
+	} else {
+		torrentFetchLookupIPAddr = fn
+	}
+	torrentFetchLookupMu.Unlock()
+	return func() {
+		torrentFetchLookupMu.Lock()
+		torrentFetchLookupIPAddr = prev
+		torrentFetchLookupMu.Unlock()
+	}
+}
+
+func lookupTorrentIPAddrs(ctx context.Context, host string) ([]net.IPAddr, error) {
+	torrentFetchLookupMu.RLock()
+	fn := torrentFetchLookupIPAddr
+	torrentFetchLookupMu.RUnlock()
+	return fn(ctx, host)
+}
 
 // TorrentFetchOptions 定义预拉取 .torrent 文件（含 MTorrent genDlToken 换票）的参数。
 type TorrentFetchOptions struct {
-	URL             string
-	Cookie          string
-	APIKey          string
-	UA              string
-	Referer         string
-	SiteName        string
-	ValidateTorrent func([]byte) error
+	URL               string
+	Cookie            string
+	APIKey            string
+	UA                string
+	Referer           string
+	SiteName          string
+	AllowedSiteDomain string
+	AllowedSiteURL    string
+	ValidateTorrent   func([]byte) error
 }
 
 // TorrentFetchResult 表示预拉取种子的结果（.torrent 字节或 magnet 链接）。
@@ -102,7 +139,9 @@ func ShouldBlockDirectURLFallback(c FallbackBlockCheck) bool {
 	}
 	if errors.Is(c.FetchErr, ErrTorrentNotBencodeHTML) ||
 		errors.Is(c.FetchErr, ErrTorrentInvalidContent) ||
-		errors.Is(c.FetchErr, ErrMTorrentAuthFailed) {
+		errors.Is(c.FetchErr, ErrMTorrentAuthFailed) ||
+		errors.Is(c.FetchErr, ErrTorrentRedirectBlocked) ||
+		errors.Is(c.FetchErr, ErrTorrentSiteMismatch) {
 		return true
 	}
 	return false
@@ -135,31 +174,78 @@ func fetchTorrentUncached(ctx context.Context, baseClient *http.Client, opts Tor
 	apiKey := strings.TrimSpace(opts.APIKey)
 	cookie := strings.TrimSpace(opts.Cookie)
 	referer := strings.TrimSpace(opts.Referer)
+	allowedDom := strings.TrimSpace(opts.AllowedSiteDomain)
+	allowedURL := strings.TrimSpace(opts.AllowedSiteURL)
+
+	initU, perr := url.Parse(rawURI)
+	if perr != nil || initU == nil || strings.TrimSpace(initU.Hostname()) == "" {
+		return nil, fmt.Errorf("种子地址无效: %s", redactSensitiveText(fmt.Sprintf("%v", perr), apiKey, cookie))
+	}
+	initScheme := strings.ToLower(strings.TrimSpace(initU.Scheme))
+	if initScheme != "http" && initScheme != "https" {
+		if isDangerousNonHTTPScheme(initScheme) {
+			return nil, fmt.Errorf("%w: 不支持的种子协议 %q", ErrTorrentRedirectBlocked, initScheme)
+		}
+		return nil, fmt.Errorf("不支持的种子协议: %s", initScheme)
+	}
+	if initU.User != nil {
+		return nil, fmt.Errorf("%w: 禁止种子链接内嵌用户名或密码凭据", ErrTorrentRedirectBlocked)
+	}
+
+	// 同站凭据隔离：若绑定了站点域名/地址且存在凭据或换票请求，目标 URL 必须归属该站点后才允许发送凭据
+	if (allowedDom != "" || allowedURL != "") && (cookie != "" || apiKey != "" || IsMTorrentGenDlTokenURL(rawURI)) {
+		if !TorrentURLMatchesSite(ctx, rawURI, allowedDom, allowedURL) {
+			return nil, fmt.Errorf("%w (%s)", ErrTorrentSiteMismatch, label)
+		}
+	}
+
+	// 初始请求前置 SSRF 校验：永久拦截 IMDS/Link-Local/未指定/非规范数字 IPv4，
+	// 仅对精确匹配管理员已保存站点配置 AllowedSiteURL（同 host:port）的局域网/回环站点放行。
+	cfgHost, cfgHostPort, hasCfgSite := configuredAllowedSiteHostPort(allowedURL)
+	initHostPort := normalizedURLHostPort(initU)
+	allowInitialPrivate := hasCfgSite && strings.EqualFold(initHostPort, cfgHostPort)
+	if serr := validateTorrentTargetHost(ctx, initU.Hostname(), baseClient, allowInitialPrivate); serr != nil {
+		return nil, fmt.Errorf("%s 种子地址被安全策略拦截: %w", label, serr)
+	}
 
 	targetURL := rawURI
 	exchanged := false
+	allowedDialHostPort := ""
+	if allowInitialPrivate {
+		allowedDialHostPort = cfgHostPort
+	}
+
 	if IsMTorrentGenDlTokenURL(rawURI) {
-		dlURL, err := ExchangeMTorrentDlToken(ctx, baseClient, rawURI, apiKey, ua, referer, label)
+		dlURL, err := exchangeMTorrentDlTokenWithGuard(ctx, baseClient, rawURI, apiKey, ua, referer, label, allowedDom, allowedURL)
 		if err != nil {
 			return nil, err
 		}
 		if strings.HasPrefix(strings.ToLower(dlURL), "magnet:") {
 			return &TorrentFetchResult{Magnet: dlURL, Exchanged: true}, nil
 		}
-		// 若原始换票源为外部地址，换票返回的一次性下载链接同样禁止指向回环/内网 SSRF 地址
-		if initU, perr := url.Parse(rawURI); perr == nil && initU != nil && !isLoopbackOrRestrictedLiteralHost(ctx, initU.Hostname()) {
-			if du, derr := url.Parse(dlURL); derr == nil && du != nil {
-				if serr := validateTorrentHostSSRF(ctx, du.Hostname(), baseClient); serr != nil {
-					return nil, fmt.Errorf("%s 换票下载地址被拦截: %w", label, serr)
-				}
-			}
+		du, derr := url.Parse(dlURL)
+		if derr != nil || du == nil || strings.TrimSpace(du.Hostname()) == "" {
+			return nil, fmt.Errorf("%s 换取到的下载链接格式无效", label)
+		}
+		if du.User != nil {
+			return nil, fmt.Errorf("%s 换票下载地址被拦截: %w", label, ErrTorrentRedirectBlocked)
+		}
+		// 仅当初始换票源属于已配置局域网/回环站点且换票目标主机名精确一致时，允许同主机下载节点（如本地仿真换票）
+		allowDlPrivate := allowInitialPrivate && strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(du.Hostname()), "."), cfgHost) && !isAlwaysBlockedHost(du.Hostname())
+		if serr := validateTorrentTargetHost(ctx, du.Hostname(), baseClient, allowDlPrivate); serr != nil {
+			return nil, fmt.Errorf("%s 换票下载地址被拦截: %w", label, serr)
+		}
+		if allowDlPrivate {
+			allowedDialHostPort = normalizedURLHostPort(du)
+		} else {
+			allowedDialHostPort = ""
 		}
 		targetURL = dlURL
 		exchanged = true
 	}
 
 	var capturedMagnet string
-	httpCli := cloneHTTPClientWithRedirect(baseClient, 25*time.Second, func(req *http.Request, via []*http.Request) error {
+	httpCli, closeIdle := cloneHTTPClientWithSSRFGuard(baseClient, 25*time.Second, allowedDialHostPort, func(req *http.Request, via []*http.Request) error {
 		if strings.HasPrefix(strings.ToLower(req.URL.Scheme), "magnet") || strings.HasPrefix(strings.ToLower(req.URL.String()), "magnet:") {
 			capturedMagnet = req.URL.String()
 			return errTorrentMagnetRedirect
@@ -167,11 +253,12 @@ func fetchTorrentUncached(ctx context.Context, baseClient *http.Client, opts Tor
 		if len(via) >= 6 {
 			return errors.New("种子重定向次数过多")
 		}
-		if rerr := validateTorrentRedirectURL(req.Context(), req.URL, via, baseClient); rerr != nil {
+		if rerr := validateTorrentRedirectURLWithAllow(req.Context(), req.URL, via, baseClient, allowedDialHostPort); rerr != nil {
 			return rerr
 		}
-		// 始终剥离 x-api-key，仅在非换票直链且同协议同主机跳转时保留 Cookie
+		// 始终剥离 x-api-key 与 Authorization，仅在非换票直链且同协议同主机跳转时保留 Cookie
 		req.Header.Del("x-api-key")
+		req.Header.Del("Authorization")
 		if !exchanged && cookie != "" && len(via) > 0 &&
 			strings.EqualFold(req.URL.Host, via[0].URL.Host) &&
 			strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme) {
@@ -181,6 +268,7 @@ func fetchTorrentUncached(ctx context.Context, baseClient *http.Client, opts Tor
 		}
 		return nil
 	})
+	defer closeIdle()
 
 	doFetch := func(reqUA string) (*http.Response, error) {
 		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
@@ -277,6 +365,10 @@ func fetchTorrentUncached(ctx context.Context, baseClient *http.Client, opts Tor
 
 // ExchangeMTorrentDlToken 按 MTorrent 协议向 /torrent/genDlToken 发起 POST 换票请求，返回一次性真实下载链接。
 func ExchangeMTorrentDlToken(ctx context.Context, baseClient *http.Client, genURL, apiKey, ua, referer, siteName string) (string, error) {
+	return exchangeMTorrentDlTokenWithGuard(ctx, baseClient, genURL, apiKey, ua, referer, siteName, "", "")
+}
+
+func exchangeMTorrentDlTokenWithGuard(ctx context.Context, baseClient *http.Client, genURL, apiKey, ua, referer, siteName, allowedSiteDomain, allowedSiteURL string) (string, error) {
 	label := strings.TrimSpace(siteName)
 	if label == "" {
 		label = "站点"
@@ -289,6 +381,25 @@ func ExchangeMTorrentDlToken(ctx context.Context, baseClient *http.Client, genUR
 	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("%s 换票链接协议不受支持", label)
 	}
+	if u.User != nil {
+		return "", fmt.Errorf("%w: %s 换票链接禁止内嵌凭据", ErrTorrentRedirectBlocked, label)
+	}
+	if strings.TrimSpace(allowedSiteDomain) != "" || strings.TrimSpace(allowedSiteURL) != "" {
+		if !TorrentURLMatchesSite(ctx, genURL, allowedSiteDomain, allowedSiteURL) {
+			return "", fmt.Errorf("%w (%s)", ErrTorrentSiteMismatch, label)
+		}
+	}
+	_, cfgHostPort, hasCfgSite := configuredAllowedSiteHostPort(allowedSiteURL)
+	genHostPort := normalizedURLHostPort(u)
+	allowPrivate := hasCfgSite && strings.EqualFold(genHostPort, cfgHostPort)
+	if serr := validateTorrentTargetHost(ctx, u.Hostname(), baseClient, allowPrivate); serr != nil {
+		return "", fmt.Errorf("%s 换票地址被安全策略拦截: %w", label, serr)
+	}
+	allowedDialHostPort := ""
+	if allowPrivate {
+		allowedDialHostPort = cfgHostPort
+	}
+
 	torrentID := strings.TrimSpace(u.Query().Get("id"))
 	if torrentID == "" {
 		for k, vals := range u.Query() {
@@ -317,19 +428,21 @@ func ExchangeMTorrentDlToken(ctx context.Context, baseClient *http.Client, genUR
 	}).String()
 	formBody := url.Values{"id": {torrentID}}.Encode()
 
-	httpCli := cloneHTTPClientWithRedirect(baseClient, 20*time.Second, func(req *http.Request, via []*http.Request) error {
+	httpCli, closeIdle := cloneHTTPClientWithSSRFGuard(baseClient, 20*time.Second, allowedDialHostPort, func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 6 {
 			return errors.New("换票请求重定向次数过多")
 		}
-		if rerr := validateTorrentRedirectURL(req.Context(), req.URL, via, baseClient); rerr != nil {
+		if rerr := validateTorrentRedirectURLWithAllow(req.Context(), req.URL, via, baseClient, allowedDialHostPort); rerr != nil {
 			return rerr
 		}
 		if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme)) {
 			req.Header.Del("x-api-key")
 			req.Header.Del("Cookie")
+			req.Header.Del("Authorization")
 		}
 		return nil
 	})
+	defer closeIdle()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(formBody))
 	if err != nil {
@@ -424,11 +537,167 @@ func ExchangeMTorrentDlToken(ctx context.Context, baseClient *http.Client, genUR
 	return dlURL, nil
 }
 
+func isDangerousNonHTTPScheme(scheme string) bool {
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "file", "gopher", "dict", "ldap", "ldaps", "tftp", "jar", "data", "javascript":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAlwaysBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	return addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast()
+}
+
+func isAlwaysBlockedHost(rawHost string) bool {
+	lowHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawHost), "."))
+	if lowHost == "" {
+		return true
+	}
+	switch lowHost {
+	case "metadata.google.internal", "metadata.goog", "metadata", "instance-data":
+		return true
+	}
+	if addr, err := netip.ParseAddr(lowHost); err == nil {
+		return isAlwaysBlockedIP(net.IP(addr.Unmap().AsSlice()))
+	}
+	if ip := net.ParseIP(lowHost); ip != nil {
+		return isAlwaysBlockedIP(ip)
+	}
+	return domain.IsNonCanonicalNumericIPv4Host(lowHost)
+}
+
+func normalizedURLHostPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if h == "" {
+		return ""
+	}
+	p := strings.TrimSpace(u.Port())
+	if p == "" {
+		if strings.EqualFold(u.Scheme, "https") {
+			p = "443"
+		} else {
+			p = "80"
+		}
+	}
+	return net.JoinHostPort(h, p)
+}
+
+func configuredAllowedSiteHostPort(allowedSiteURL string) (host, hostPort string, ok bool) {
+	su, err := url.Parse(strings.TrimSpace(allowedSiteURL))
+	if err != nil || su == nil {
+		return "", "", false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(su.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", "", false
+	}
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(su.Hostname()), "."))
+	if h == "" || isAlwaysBlockedHost(h) {
+		return "", "", false
+	}
+	return h, normalizedURLHostPort(su), true
+}
+
+func isRegistrableSiteDomain(dom string) bool {
+	if !strings.Contains(dom, ".") {
+		return false
+	}
+	switch dom {
+	case "co.uk", "org.uk", "ac.uk", "gov.uk",
+		"com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+		"com.hk", "com.tw", "com.au", "co.jp", "ne.jp", "or.jp":
+		return false
+	}
+	return true
+}
+
+func torrentHostMatchesDomain(rawHost, siteDom string) bool {
+	h := strings.ToLower(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(rawHost), "."), "www."))
+	d := NormalizeDomain(siteDom)
+	if h == "" || d == "" {
+		return false
+	}
+	if net.ParseIP(h) != nil || domain.IsNonCanonicalNumericIPv4Host(h) {
+		return false
+	}
+	if h == d {
+		return true
+	}
+	if isRegistrableSiteDomain(d) && strings.HasSuffix(h, "."+d) {
+		return true
+	}
+	if isRegistrableSiteDomain(h) && strings.HasSuffix(d, "."+h) {
+		return true
+	}
+	if parent, ok := strings.CutPrefix(h, "api."); ok && isRegistrableSiteDomain(parent) {
+		return d == parent || strings.HasSuffix(d, "."+parent)
+	}
+	return false
+}
+
+// TorrentURLMatchesSite 校验目标 HTTP(S) 链接是否归属指定站点的配置域名或地址（用于同站凭据隔离，防跨站外泄 Cookie/x-api-key）。
+func TorrentURLMatchesSite(ctx context.Context, rawURL, allowedDomain, allowedURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if (scheme != "http" && scheme != "https") || u.User != nil {
+		return false
+	}
+	rawHost := strings.TrimSuffix(strings.TrimSpace(u.Hostname()), ".")
+	if rawHost == "" || isAlwaysBlockedHost(rawHost) {
+		return false
+	}
+
+	if su, serr := url.Parse(strings.TrimSpace(allowedURL)); serr == nil && su != nil && strings.TrimSpace(su.Hostname()) != "" {
+		suHost := strings.TrimSuffix(strings.TrimSpace(su.Hostname()), ".")
+		if !isAlwaysBlockedHost(suHost) {
+			if isLoopbackOrRestrictedLiteralHost(ctx, suHost) {
+				if strings.EqualFold(normalizedURLHostPort(u), normalizedURLHostPort(su)) {
+					return true
+				}
+			} else {
+				if strings.EqualFold(rawHost, suHost) || torrentHostMatchesDomain(rawHost, suHost) {
+					return true
+				}
+			}
+		}
+	}
+
+	if dom := strings.TrimSpace(allowedDomain); dom != "" {
+		if !isLoopbackOrRestrictedLiteralHost(ctx, rawHost) && torrentHostMatchesDomain(rawHost, dom) {
+			return true
+		}
+	}
+	return false
+}
+
 func isLoopbackOrRestrictedLiteralHost(ctx context.Context, rawHost string) bool {
 	lowHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawHost), "."))
 	if lowHost == "" || lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") ||
 		strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal") {
 		return true
+	}
+	if addr, err := netip.ParseAddr(lowHost); err == nil {
+		return domain.IsBlockedExternalIP(ctx, net.IP(addr.Unmap().AsSlice()))
 	}
 	if ip := net.ParseIP(lowHost); ip != nil {
 		return domain.IsBlockedExternalIP(ctx, ip)
@@ -447,14 +716,52 @@ func hasExplicitProxyOrCustomTransport(baseClient *http.Client) (usesProxy bool,
 	return tr.Proxy != nil, false
 }
 
-func validateTorrentHostSSRF(ctx context.Context, rawHost string, baseClient *http.Client) error {
+func validateTorrentTargetHost(ctx context.Context, rawHost string, baseClient *http.Client, allowConfiguredPrivate bool) error {
 	lowHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawHost), "."))
 	if lowHost == "" {
-		return fmt.Errorf("%w: 重定向目标缺少有效主机名", ErrTorrentRedirectBlocked)
+		return fmt.Errorf("%w: 目标缺少有效主机名", ErrTorrentRedirectBlocked)
+	}
+	if isAlwaysBlockedHost(lowHost) {
+		return fmt.Errorf("%w: 拒绝访问云元数据、链路本地、未指定或非规范数字 IP 地址", ErrTorrentRedirectBlocked)
+	}
+	if allowConfiguredPrivate {
+		// 已显式匹配管理员保存的站点配置 host:port，仍对域名解析结果检查永远阻断地址（IMDS/Link-Local/未指定）
+		if net.ParseIP(lowHost) == nil {
+			usesProxy, customRT := hasExplicitProxyOrCustomTransport(baseClient)
+			if !customRT {
+				if ips, err := lookupTorrentIPAddrs(ctx, lowHost); err == nil {
+					for _, item := range ips {
+						if isAlwaysBlockedIP(item.IP) {
+							return fmt.Errorf("%w: 目标域名解析包含链路本地或未指定地址", ErrTorrentRedirectBlocked)
+						}
+					}
+				} else if !usesProxy {
+					return fmt.Errorf("目标域名解析失败: %v", err)
+				}
+			}
+		}
+		return nil
+	}
+	return validateTorrentHostSSRF(ctx, lowHost, baseClient, false)
+}
+
+func validateTorrentHostSSRF(ctx context.Context, rawHost string, baseClient *http.Client, strictDNSAsBlock bool) error {
+	lowHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawHost), "."))
+	if lowHost == "" {
+		return fmt.Errorf("%w: 目标缺少有效主机名", ErrTorrentRedirectBlocked)
+	}
+	if isAlwaysBlockedHost(lowHost) {
+		return fmt.Errorf("%w: 拒绝访问云元数据、链路本地、未指定或非规范数字 IP 地址", ErrTorrentRedirectBlocked)
 	}
 	if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") ||
 		strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal") {
 		return fmt.Errorf("%w: 拒绝访问本地或内网保留主机名", ErrTorrentRedirectBlocked)
+	}
+	if addr, err := netip.ParseAddr(lowHost); err == nil {
+		if domain.IsBlockedExternalIP(ctx, net.IP(addr.Unmap().AsSlice())) {
+			return fmt.Errorf("%w: 拒绝访问回环或内网受限地址", ErrTorrentRedirectBlocked)
+		}
+		return nil
 	}
 	if ip := net.ParseIP(lowHost); ip != nil {
 		if domain.IsBlockedExternalIP(ctx, ip) {
@@ -469,22 +776,38 @@ func validateTorrentHostSSRF(ctx context.Context, rawHost string, baseClient *ht
 	if customRT {
 		return nil
 	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, lowHost)
+	ips, err := lookupTorrentIPAddrs(ctx, lowHost)
 	if err != nil {
 		if usesProxy {
 			return nil
 		}
-		return fmt.Errorf("%w: 目标域名解析失败", ErrTorrentRedirectBlocked)
+		if strictDNSAsBlock {
+			return fmt.Errorf("%w: 目标域名解析失败", ErrTorrentRedirectBlocked)
+		}
+		return fmt.Errorf("目标域名解析失败: %v", err)
+	}
+	if len(ips) == 0 {
+		if usesProxy {
+			return nil
+		}
+		if strictDNSAsBlock {
+			return fmt.Errorf("%w: 目标域名无可用解析记录", ErrTorrentRedirectBlocked)
+		}
+		return errors.New("目标域名无可用解析记录")
 	}
 	for _, item := range ips {
-		if domain.IsBlockedExternalIP(ctx, item.IP) {
-			return fmt.Errorf("%w: 重定向目标域名解析包含受限地址", ErrTorrentRedirectBlocked)
+		if isAlwaysBlockedIP(item.IP) || domain.IsBlockedExternalIP(ctx, item.IP) {
+			return fmt.Errorf("%w: 目标域名解析包含受限地址", ErrTorrentRedirectBlocked)
 		}
 	}
 	return nil
 }
 
 func validateTorrentRedirectURL(ctx context.Context, target *url.URL, via []*http.Request, baseClient *http.Client) error {
+	return validateTorrentRedirectURLWithAllow(ctx, target, via, baseClient, "")
+}
+
+func validateTorrentRedirectURLWithAllow(ctx context.Context, target *url.URL, via []*http.Request, baseClient *http.Client, allowSameHostPort string) error {
 	if target == nil {
 		return fmt.Errorf("%w: 重定向目标为空", ErrTorrentRedirectBlocked)
 	}
@@ -492,12 +815,119 @@ func validateTorrentRedirectURL(ctx context.Context, target *url.URL, via []*htt
 	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("%w: 不支持的重定向协议 %q", ErrTorrentRedirectBlocked, scheme)
 	}
+	if target.User != nil {
+		return fmt.Errorf("%w: 禁止重定向目标内嵌凭据", ErrTorrentRedirectBlocked)
+	}
 	for _, prev := range via {
 		if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") && scheme != "https" {
 			return fmt.Errorf("%w: 禁止从 HTTPS 降级重定向至 HTTP", ErrTorrentRedirectBlocked)
 		}
 	}
-	return validateTorrentHostSSRF(ctx, target.Hostname(), baseClient)
+	allowSame := allowSameHostPort != "" && strings.EqualFold(normalizedURLHostPort(target), allowSameHostPort)
+	if allowSame {
+		return validateTorrentTargetHost(ctx, target.Hostname(), baseClient, true)
+	}
+	return validateTorrentHostSSRF(ctx, target.Hostname(), baseClient, true)
+}
+
+func cloneHTTPClientWithSSRFGuard(base *http.Client, fallbackTimeout time.Duration, allowDialHostPort string, checkRedirect func(req *http.Request, via []*http.Request) error) (*http.Client, func()) {
+	cli := &http.Client{
+		Timeout:       fallbackTimeout,
+		CheckRedirect: checkRedirect,
+	}
+	if base != nil && base.Timeout > 0 {
+		cli.Timeout = base.Timeout
+	}
+
+	// 自定义 RoundTripper（如测试 stub）保留原样，依赖前置校验与 CheckRedirect 守卫
+	if base != nil && base.Transport != nil {
+		if _, ok := base.Transport.(*http.Transport); !ok {
+			cli.Transport = base.Transport
+			return cli, func() {}
+		}
+	}
+
+	var srcTr *http.Transport
+	if base != nil && base.Transport != nil {
+		srcTr = base.Transport.(*http.Transport)
+	} else {
+		srcTr = http.DefaultTransport.(*http.Transport)
+	}
+
+	// 显式代理模式下 DialContext 连接的是代理服务器而非目标主机，保留代理 Transport 并由前置 + CheckRedirect 拦截受限目标
+	if srcTr.Proxy != nil {
+		cli.Transport = srcTr
+		return cli, func() {}
+	}
+
+	// 直连模式：克隆 Transport 并注入拨号层 IP 复检与固定（彻底抵御非规范 IP 与 DNS Rebinding TOCTOU）
+	tr := srcTr.Clone()
+	tr.Proxy = nil
+	baseDial := tr.DialContext
+	if baseDial == nil {
+		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		baseDial = d.DialContext
+	}
+	tr.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		lowHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if isAlwaysBlockedHost(lowHost) {
+			return nil, fmt.Errorf("%w: 拨号层拒绝访问云元数据、链路本地、未指定或非规范数字 IP 地址", ErrTorrentRedirectBlocked)
+		}
+		normHostPort := net.JoinHostPort(lowHost, port)
+		hostAllowed := allowDialHostPort != "" && strings.EqualFold(normHostPort, allowDialHostPort)
+
+		if parsedAddr, perr := netip.ParseAddr(lowHost); perr == nil {
+			ip := net.IP(parsedAddr.Unmap().AsSlice())
+			if isAlwaysBlockedIP(ip) {
+				return nil, fmt.Errorf("%w: 拨号层拒绝访问链路本地或未指定地址 %s", ErrTorrentRedirectBlocked, ip.String())
+			}
+			if domain.IsBlockedExternalIP(dctx, ip) && !hostAllowed {
+				return nil, fmt.Errorf("%w: 拨号层拒绝访问回环或内网受限地址 %s", ErrTorrentRedirectBlocked, ip.String())
+			}
+			return baseDial(dctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		if ip := net.ParseIP(lowHost); ip != nil {
+			if isAlwaysBlockedIP(ip) {
+				return nil, fmt.Errorf("%w: 拨号层拒绝访问链路本地或未指定地址 %s", ErrTorrentRedirectBlocked, ip.String())
+			}
+			if domain.IsBlockedExternalIP(dctx, ip) && !hostAllowed {
+				return nil, fmt.Errorf("%w: 拨号层拒绝访问回环或内网受限地址 %s", ErrTorrentRedirectBlocked, ip.String())
+			}
+			return baseDial(dctx, network, net.JoinHostPort(ip.String(), port))
+		}
+
+		if !hostAllowed && (lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") ||
+			strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal")) {
+			return nil, fmt.Errorf("%w: 拨号层拒绝访问本地或内网保留主机名", ErrTorrentRedirectBlocked)
+		}
+
+		ips, lerr := lookupTorrentIPAddrs(dctx, lowHost)
+		if lerr != nil {
+			return nil, fmt.Errorf("%w: 拨号层域名解析失败", ErrTorrentRedirectBlocked)
+		}
+		var safeIP net.IP
+		for _, item := range ips {
+			if isAlwaysBlockedIP(item.IP) {
+				return nil, fmt.Errorf("%w: 拨号层检测到域名解析包含链路本地或未指定地址", ErrTorrentRedirectBlocked)
+			}
+			if domain.IsBlockedExternalIP(dctx, item.IP) && !hostAllowed {
+				return nil, fmt.Errorf("%w: 拨号层检测到域名解析包含受限内网或回环地址", ErrTorrentRedirectBlocked)
+			}
+			if safeIP == nil {
+				safeIP = item.IP
+			}
+		}
+		if safeIP == nil {
+			return nil, fmt.Errorf("%w: 拨号层无可用安全 IP", ErrTorrentRedirectBlocked)
+		}
+		return baseDial(dctx, network, net.JoinHostPort(safeIP.String(), port))
+	}
+	cli.Transport = tr
+	return cli, tr.CloseIdleConnections
 }
 
 func cloneHTTPClientWithRedirect(base *http.Client, fallbackTimeout time.Duration, checkRedirect func(req *http.Request, via []*http.Request) error) *http.Client {
@@ -658,7 +1088,7 @@ func FetchDetailDownloadURL(ctx context.Context, baseClient *http.Client, opts D
 
 	// SSRF 校验：除显式配置为同一回环/内网地址的站点外，一律拒绝访问内网与回环目标
 	if !isConfiguredSiteLoopbackMatch(ctx, pu.Hostname(), allowedURL) {
-		if serr := validateTorrentHostSSRF(ctx, pu.Hostname(), baseClient); serr != nil {
+		if serr := validateTorrentHostSSRF(ctx, pu.Hostname(), baseClient, true); serr != nil {
 			return "", fmt.Errorf("%s 详情页访问被安全策略拦截: %w", label, serr)
 		}
 	}
@@ -764,7 +1194,7 @@ func FetchDetailDownloadURL(ctx context.Context, baseClient *http.Client, opts D
 				return "", fmt.Errorf("%w: 详情页下载链接禁止从 HTTPS 降级为 HTTP", ErrTorrentRedirectBlocked)
 			}
 			if !strings.EqualFold(du.Hostname(), pu.Hostname()) && !isConfiguredSiteLoopbackMatch(ctx, du.Hostname(), allowedURL) {
-				if serr := validateTorrentHostSSRF(ctx, du.Hostname(), baseClient); serr != nil {
+				if serr := validateTorrentHostSSRF(ctx, du.Hostname(), baseClient, true); serr != nil {
 					return "", fmt.Errorf("%s 详情页下载目标被安全策略拦截: %w", label, serr)
 				}
 			}

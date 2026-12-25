@@ -415,13 +415,12 @@ func sanitizePublicStorages(raw any) []map[string]any {
 }
 
 // apiTokenAccessibleSettingKeys 定义允许管理员全局 API_TOKEN 读写的非凭证业务规则与词表配置白名单。
-// 凭证类、存储/下载器/媒体服/用户安全类及未知系统配置键仍严格要求交互式管理员 JWT 会话（Principal.Interactive == true）。
+// 凭证类、远程拉取源（WordsSyncSources）、存储/下载器/媒体服/用户安全类及未知系统配置键仍严格要求交互式管理员 JWT 会话（Principal.Interactive == true）。
 var apiTokenAccessibleSettingKeys = map[string]bool{
 	"CUSTOMIDENTIFIERS":           true, // 自定义识别词
 	"CUSTOMRELEASEGROUPS":         true, // 自定义制作组
 	"CONTENTVARIANTRULES":         true, // 内容变体词表
 	"EPISODEFORMATRULES":          true, // 集数格式词表
-	"WORDSSYNCSOURCES":            true, // 远程词表同步源
 	"CUSTOMIZATION":               true, // 自定义占位符
 	"CUSTOMIZATIONMARKERS":        true, // 自定义标记词
 	"TRANSFEREXCLUDEWORDS":        true, // 整理屏蔽词
@@ -1175,6 +1174,34 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 				if _, err := ValidateOptionalPublicBaseURL(pubStr); err != nil {
 					return http.StatusBadRequest, err.Error()
 				}
+			}
+		}
+	case "WORDSSYNCSOURCES":
+		if !jsonParsed {
+			return http.StatusBadRequest, "WordsSyncSources 必须是合法的 JSON 数组"
+		}
+		arr, ok := val.([]any)
+		if !ok {
+			return http.StatusBadRequest, "WordsSyncSources 必须是 JSON 数组格式"
+		}
+		for idx, item := range arr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return http.StatusBadRequest, fmt.Sprintf("WordsSyncSources 第 %d 项必须是对象", idx+1)
+			}
+			rawURL, hasURL := m["url"]
+			if !hasURL || rawURL == nil {
+				continue
+			}
+			uStr, ok := rawURL.(string)
+			if !ok {
+				return http.StatusBadRequest, fmt.Sprintf("WordsSyncSources 第 %d 项 url 必须是字符串", idx+1)
+			}
+			if strings.TrimSpace(uStr) == "" {
+				continue
+			}
+			if err := ValidateWordsSyncSourceURL(ctx, uStr); err != nil {
+				return http.StatusBadRequest, fmt.Sprintf("WordsSyncSources 第 %d 项 url 不合法: %v", idx+1, err)
 			}
 		}
 	}
@@ -4634,6 +4661,64 @@ func validateStaticGitHubProxyPrefix(ctx context.Context, raw string) error {
 	}
 	if domain.IsNonCanonicalNumericIPv4Host(host) {
 		return fmt.Errorf("GITHUB_PROXY 安全策略拦截：禁止非规范数字 IP 主机名 %q", u.Hostname())
+	}
+	return nil
+}
+
+// ValidateWordsSyncSourceURL 校验 WordsSyncSources 远程词表同步源 URL，拒绝非 http(s)、内嵌凭据、本机/内网保留域名、
+// 非规范数字 IPv4 及任意回环/私网/链路本地(IMDS)/CGNAT/未指定 IP（入库阶段若本机 DNS 解析命中受限 IP 也一并拦截）。
+func ValidateWordsSyncSourceURL(ctx context.Context, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("远程词表地址不能为空")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return fmt.Errorf("无效 URL: %w", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("%w: 仅允许 http/https 协议", notify.ErrSSRFBlocked)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: 禁止 URL 内嵌用户名或密码凭据", notify.ErrSSRFBlocked)
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return fmt.Errorf("%w: 缺少主机名", notify.ErrSSRFBlocked)
+	}
+	switch host {
+	case "localhost", "metadata.google.internal", "metadata.goog", "metadata", "instance-data":
+		return fmt.Errorf("%w: 禁止访问本机或云元数据主机名 %q", notify.ErrSSRFBlocked, host)
+	}
+	if strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return fmt.Errorf("%w: 禁止访问本机或内网保留域名 %q", notify.ErrSSRFBlocked, host)
+	}
+	if addr, perr := netip.ParseAddr(host); perr == nil {
+		unmapped := addr.Unmap()
+		if domain.IsRestrictedIP(net.IP(unmapped.AsSlice())) {
+			return fmt.Errorf("%w: 禁止访问回环、私网或链路本地受限 IP %s", notify.ErrSSRFBlocked, unmapped.String())
+		}
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if domain.IsRestrictedIP(ip) {
+			return fmt.Errorf("%w: 禁止访问回环、私网或链路本地受限 IP %s", notify.ErrSSRFBlocked, ip.String())
+		}
+		return nil
+	}
+	if domain.IsNonCanonicalNumericIPv4Host(host) {
+		return fmt.Errorf("%w: 禁止非规范数字 IPv4 主机名 %q", notify.ErrSSRFBlocked, u.Hostname())
+	}
+	// 入库期若本机 DNS 能解析出 IP，且包含任意受限 IP，直接拦截（离线/代理场景解析失败则放行，由拉取期拨号层强制复检）
+	resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if addrs, rerr := net.DefaultResolver.LookupIPAddr(resolveCtx, host); rerr == nil {
+		for _, a := range addrs {
+			if domain.IsRestrictedIP(a.IP) {
+				return fmt.Errorf("%w: 域名 %q 解析包含受限内网或回环地址", notify.ErrSSRFBlocked, host)
+			}
+		}
 	}
 	return nil
 }
