@@ -784,30 +784,42 @@ func directDirHasLiveFeatureVideo(dir string) bool {
 	return false
 }
 
-// hasLiveAncestorMediaUnderRoots 检查 cur 的祖先目录（严格限制在 cleanRoots 边界内，绝不递归扫描下载根本身）
-// 是否仍存在存活正片视频或 .strm，用于防止多集剧集尚未移完时提前清理 Subs/ 及其嵌套子目录下的邻集字幕。
-func hasLiveAncestorMediaUnderRoots(cur string, cleanRoots []string) bool {
-	parent := filepath.Dir(cur)
-	if parent == "" || parent == cur {
+// isSourceSubtitleContainerDirName 判断目录名是否属于常见的外挂字幕容器目录（仅允许向上跳出此类容器层）。
+func isSourceSubtitleContainerDirName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "subs", "subtitles", "subtitle", "sub", "字幕", "外挂字幕":
+		return true
+	default:
 		return false
 	}
-	topScopedDir := ""
-	walk := parent
+}
+
+// hasLiveAncestorMediaUnderRoots 检查 cur 所属的直接媒体宿主目录是否仍存在存活正片视频或 .strm，
+// 用于防止多集剧集尚未移完时提前清理 Subs/（含嵌套子目录 Subs/<pack>/）下的邻集字幕。
+// 仅当 parent 为字幕容器目录时才向上跳出字幕容器层到达媒体宿主目录，严禁继续爬升到合集/分类父目录，
+// 避免跨作品阻断空目录回收或在大合集目录下触发全量递归扫描。
+func hasLiveAncestorMediaUnderRoots(cur string, cleanRoots []string) bool {
+	mediaHostDir := filepath.Dir(cur)
+	if mediaHostDir == "" || mediaHostDir == cur {
+		return false
+	}
 	for depth := 0; depth < maxCleanupParentDepth; depth++ {
-		if _, underRoot := isStrictlyUnderAnyCleanupRoot(walk, cleanRoots); !underRoot {
+		if _, underRoot := isStrictlyUnderAnyCleanupRoot(mediaHostDir, cleanRoots); !underRoot {
 			break
 		}
-		topScopedDir = walk
-		next := filepath.Dir(walk)
-		if next == "" || next == walk {
+		if !isSourceSubtitleContainerDirName(filepath.Base(mediaHostDir)) {
 			break
 		}
-		walk = next
+		next := filepath.Dir(mediaHostDir)
+		if next == "" || next == mediaHostDir {
+			break
+		}
+		mediaHostDir = next
 	}
-	if topScopedDir != "" {
-		return dirHasLiveFeatureVideo(topScopedDir)
+	if _, underRoot := isStrictlyUnderAnyCleanupRoot(mediaHostDir, cleanRoots); underRoot {
+		return dirHasLiveFeatureVideo(mediaHostDir)
 	}
-	return directDirHasLiveFeatureVideo(parent)
+	return directDirHasLiveFeatureVideo(mediaHostDir)
 }
 
 // CleanupHarmlessSourceDirParents 在源下载侧安全清理仅剩无害 PT 杂项的目录并向上回收空目录。

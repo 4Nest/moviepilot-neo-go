@@ -347,6 +347,85 @@ func TestIssue327_LocalStrmMultiEpisodeCompanionsAndMoveCleanupGuard(t *testing.
 	_ = ctx
 }
 
+func TestIssue327_CollectionSiblingMovieDoesNotBlockSourceCleanup(t *testing.T) {
+	t.Run("direct_subs", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		srcRoot := filepath.Join(tmpDir, "strm_src")
+		collectionDir := filepath.Join(srcRoot, "Collection")
+		movieADir := filepath.Join(collectionDir, "MovieA (2024)")
+		movieASubs := filepath.Join(movieADir, "Subs")
+		movieBDir := filepath.Join(collectionDir, "MovieB (2024)")
+		if err := os.MkdirAll(movieASubs, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(movieBDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		movieASub := filepath.Join(movieASubs, "Chinese.srt")
+		movieBStrm := filepath.Join(movieBDir, "MovieB (2024).strm")
+		if err := os.WriteFile(movieASub, []byte("1\n00:00:01,000 --> 00:00:02,000\nmovieA\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(movieBStrm, []byte("https://example.invalid/stream/movie-b"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		removed := CleanupHarmlessSourceDirParents(movieASubs, []string{srcRoot}, nil)
+		if len(removed) < 2 {
+			t.Fatalf("期望彻底回收 MovieA/Subs 与 MovieA，实际 removed=%+v", removed)
+		}
+		for _, gone := range []string{movieASubs, movieADir} {
+			if _, err := os.Stat(gone); !os.IsNotExist(err) {
+				t.Fatalf("合集内已移空的兄弟作品目录 %s 不应被 MovieB.strm 阻塞残留: err=%v", gone, err)
+			}
+		}
+		if _, err := os.Stat(movieBStrm); err != nil {
+			t.Fatalf("未移走的同级兄弟作品 MovieB.strm 必须保持完好: %v", err)
+		}
+	})
+
+	t.Run("nested_subs_pack", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		srcRoot := filepath.Join(tmpDir, "strm_src")
+		collectionDir := filepath.Join(srcRoot, "Collection")
+		movieADir := filepath.Join(collectionDir, "MovieA (2024)")
+		movieASubs := filepath.Join(movieADir, "Subs")
+		movieAPack := filepath.Join(movieASubs, "ChinesePack")
+		movieBDir := filepath.Join(collectionDir, "MovieB (2024)")
+		if err := os.MkdirAll(movieAPack, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(movieBDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		movieASub := filepath.Join(movieASubs, "Chinese.srt")
+		movieAPackSub := filepath.Join(movieAPack, "Extra.ass")
+		movieBStrm := filepath.Join(movieBDir, "MovieB (2024).strm")
+		for p, body := range map[string]string{
+			movieASub:     "1\n00:00:01,000 --> 00:00:02,000\nmovieA\n",
+			movieAPackSub: "[Script Info]\nTitle: extra\n",
+			movieBStrm:    "https://example.invalid/stream/movie-b",
+		} {
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		removed := CleanupHarmlessSourceDirParents(movieAPack, []string{srcRoot}, nil)
+		if len(removed) < 3 {
+			t.Fatalf("期望彻底回收 MovieA/Subs/ChinesePack、MovieA/Subs 与 MovieA，实际 removed=%+v", removed)
+		}
+		for _, gone := range []string{movieAPack, movieASubs, movieADir} {
+			if _, err := os.Stat(gone); !os.IsNotExist(err) {
+				t.Fatalf("合集内已移空的兄弟作品目录 %s 不应被 MovieB.strm 阻塞残留: err=%v", gone, err)
+			}
+		}
+		if _, err := os.Stat(movieBStrm); err != nil {
+			t.Fatalf("未移走的同级兄弟作品 MovieB.strm 必须保持完好: %v", err)
+		}
+	})
+}
+
 func TestIssue327_LocalStrmLatestOverwriteAndLinkedCleanup(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
