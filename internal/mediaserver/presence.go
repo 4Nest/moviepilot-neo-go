@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -652,7 +653,117 @@ func (c *EmbyJellyfinClient) getLibraryEpisodesBatch(ctx context.Context, parent
 	return out, true, nil
 }
 
-// FindMediaPresence 并发查询所有已启用的媒体服务器实例并合并实时存在结果。
+const (
+	defaultNegativePresenceTTL      = 60 * time.Second
+	maxNegativePresenceCacheEntries = 2048
+	defaultPresenceFlightTimeout    = 15 * time.Second
+)
+
+type freshPresenceCheckCtxKey struct{}
+
+// WithFreshPresenceCheck 标记本次存在性探测绕过 Manager 短时负缓存与既有在途单飞，直接穿透媒体服实时核验。
+func WithFreshPresenceCheck(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, freshPresenceCheckCtxKey{}, true)
+}
+
+func isFreshPresenceCheck(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(freshPresenceCheckCtxKey{}).(bool)
+	return v
+}
+
+type presenceFlight struct {
+	done   chan struct{}
+	result MediaPresence
+}
+
+// ConfigVersion 返回当前媒体服务器实例配置版本号（Register/Unregister 变更时单调递增）。
+func (m *Manager) ConfigVersion() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.configVersion.Load()
+}
+
+// SetNegativePresenceTTL 覆盖明确未收录短时负缓存 TTL（<=0 恢复默认 60s）。
+func (m *Manager) SetNegativePresenceTTL(ttl time.Duration) {
+	if m == nil {
+		return
+	}
+	m.presenceNegMu.Lock()
+	m.presenceNegTTL = ttl
+	m.presenceNegMu.Unlock()
+}
+
+// InvalidatePresenceCache 立即清空在途查询合并表与明确未收录负缓存，并推进代际版本号，
+// 防止失效前发起的旧在途查询完成后回写过期负缓存。
+func (m *Manager) InvalidatePresenceCache() {
+	if m == nil {
+		return
+	}
+	// 严格保持 presenceFlightMu -> presenceNegMu 单向加锁顺序，绝不嵌套 m.mu
+	m.presenceFlightMu.Lock()
+	clear(m.presenceFlights)
+	m.presenceNegMu.Lock()
+	m.presenceNegGen++
+	clear(m.presenceNegCache)
+	clear(m.presenceNegKeyGen)
+	m.presenceNegMu.Unlock()
+	m.presenceFlightMu.Unlock()
+}
+
+func buildPresenceCacheKey(cfgVer uint64, mtype domain.MediaType, tmdbID int, imdbID, title, year string) string {
+	normYear := strings.TrimSpace(year)
+	if len(normYear) > 4 {
+		normYear = normYear[:4]
+	}
+	return fmt.Sprintf("%d|%s|%d|%s|%s|%s",
+		cfgVer,
+		mtype,
+		tmdbID,
+		strings.ToLower(strings.TrimSpace(imdbID)),
+		strings.ToLower(strings.TrimSpace(title)),
+		normYear,
+	)
+}
+
+func cloneMediaPresence(src MediaPresence) MediaPresence {
+	cp := MediaPresence{
+		QueriedAny:     src.QueriedAny,
+		MovieExists:    src.MovieExists,
+		SeasonEpisodes: make(map[int][]int, len(src.SeasonEpisodes)),
+	}
+	for s, eps := range src.SeasonEpisodes {
+		if len(eps) > 0 {
+			cp.SeasonEpisodes[s] = append([]int(nil), eps...)
+		}
+	}
+	if len(src.MatchedItems) > 0 {
+		cp.MatchedItems = make([]MediaItem, len(src.MatchedItems))
+		for i, it := range src.MatchedItems {
+			itCopy := it
+			itCopy.SeasonInfo = cloneSeasonEpisodesMap(it.SeasonInfo)
+			if len(it.BackdropImageTags) > 0 {
+				itCopy.BackdropImageTags = append([]string(nil), it.BackdropImageTags...)
+			}
+			cp.MatchedItems[i] = itCopy
+		}
+	}
+	if len(src.FailedServers) > 0 {
+		cp.FailedServers = append([]string(nil), src.FailedServers...)
+	}
+	return cp
+}
+
+// FindMediaPresence 并发查询所有已启用的媒体服务器实例并合并实时存在结果：
+// 1. 跨请求在途查询合并（Singleflight），按规范化媒体身份与当前配置版本去重，单调用方取消不连坐同批次其他调用方；
+// 2. 仅当全部参与查询的媒体服均成功完成且明确返回未收录（零报错、零超时、零部分失败）时写入短时负缓存；
+// 3. 入库/同步/刷新/配置变更时通过代际号立即精确失效。
 func (m *Manager) FindMediaPresence(
 	ctx context.Context,
 	mtype domain.MediaType,
@@ -667,52 +778,219 @@ func (m *Manager) FindMediaPresence(
 	if m == nil {
 		return out
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return out
+	}
+
+	startCfgVer := m.configVersion.Load()
 	clients := m.ListClients()
 	if len(clients) == 0 {
 		return out
 	}
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	failedSet := make(map[string]struct{})
+	finders := make([]struct {
+		finder MediaPresenceFinder
+		name   string
+	}, 0, len(clients))
 	for _, cli := range clients {
-		finder, ok := cli.(MediaPresenceFinder)
-		if !ok {
+		if cli == nil {
 			continue
 		}
-		srvName := strings.TrimSpace(cli.Config().Name)
-		wg.Add(1)
-		go func(f MediaPresenceFinder, name string) {
-			defer wg.Done()
-			p, err := f.FindMediaPresence(ctx, mtype, tmdbID, imdbID, title, year)
-			if err != nil {
-				if name != "" {
-					mu.Lock()
-					failedSet[name] = struct{}{}
-					mu.Unlock()
-				}
-				return
-			}
-			mu.Lock()
-			if p.QueriedAny {
-				out.QueriedAny = true
-			}
-			if p.MovieExists {
-				out.MovieExists = true
-			}
-			mergeSeasonEpisodesMap(out.SeasonEpisodes, p.SeasonEpisodes)
-			out.MatchedItems = append(out.MatchedItems, p.MatchedItems...)
-			mu.Unlock()
-		}(finder, srvName)
-	}
-	wg.Wait()
-	if len(failedSet) > 0 {
-		out.FailedServers = make([]string, 0, len(failedSet))
-		for name := range failedSet {
-			out.FailedServers = append(out.FailedServers, name)
+		if finder, ok := cli.(MediaPresenceFinder); ok {
+			finders = append(finders, struct {
+				finder MediaPresenceFinder
+				name   string
+			}{
+				finder: finder,
+				name:   strings.TrimSpace(cli.Config().Name),
+			})
 		}
-		sort.Strings(out.FailedServers)
 	}
-	return out
+	if len(finders) == 0 {
+		return out
+	}
+
+	fresh := isFreshPresenceCheck(ctx)
+	key := buildPresenceCacheKey(startCfgVer, mtype, tmdbID, imdbID, title, year)
+	now := time.Now()
+
+	// 1. 非强制新鲜核验时，优先命中明确未收录短时负缓存
+	if !fresh {
+		m.presenceNegMu.RLock()
+		exp, hit := m.presenceNegCache[key]
+		m.presenceNegMu.RUnlock()
+		if hit && now.Before(exp) {
+			out.QueriedAny = true
+			return out
+		}
+	}
+
+	// 2. 跨请求在途查询合并（Singleflight）
+	m.presenceFlightMu.Lock()
+	var (
+		startGen    uint64
+		startKeyGen uint64
+		ttl         time.Duration
+	)
+	if fresh {
+		m.presenceNegMu.Lock()
+		if m.presenceNegKeyGen == nil {
+			m.presenceNegKeyGen = make(map[string]uint64)
+		}
+		if len(m.presenceNegKeyGen) >= maxNegativePresenceCacheEntries*2 {
+			clear(m.presenceNegKeyGen)
+		}
+		m.presenceNegKeyGen[key]++
+		startGen = m.presenceNegGen
+		startKeyGen = m.presenceNegKeyGen[key]
+		ttl = m.presenceNegTTL
+		delete(m.presenceNegCache, key)
+		m.presenceNegMu.Unlock()
+	} else {
+		m.presenceNegMu.RLock()
+		if exp, hit := m.presenceNegCache[key]; hit && time.Now().Before(exp) {
+			m.presenceNegMu.RUnlock()
+			m.presenceFlightMu.Unlock()
+			out.QueriedAny = true
+			return out
+		}
+		startGen = m.presenceNegGen
+		startKeyGen = m.presenceNegKeyGen[key]
+		ttl = m.presenceNegTTL
+		m.presenceNegMu.RUnlock()
+
+		if fl, ok := m.presenceFlights[key]; ok {
+			m.presenceFlightMu.Unlock()
+			select {
+			case <-fl.done:
+				return cloneMediaPresence(fl.result)
+			case <-ctx.Done():
+				return MediaPresence{SeasonEpisodes: make(map[int][]int)}
+			}
+		}
+	}
+	if ttl <= 0 {
+		ttl = defaultNegativePresenceTTL
+	}
+	if m.presenceFlights == nil {
+		m.presenceFlights = make(map[string]*presenceFlight)
+	}
+	fl := &presenceFlight{done: make(chan struct{})}
+	if !fresh {
+		m.presenceFlights[key] = fl
+	}
+	m.presenceFlightMu.Unlock()
+
+	// 解耦调用方取消信号：单个客户端中断绝不连坐同批次其他等待调用方的共享上游查询
+	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultPresenceFlightTimeout)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				fl.result = MediaPresence{SeasonEpisodes: make(map[int][]int)}
+				if l := m.activeLogger(); l != nil {
+					l.WarnContext(flightCtx, "媒体服存在性查询协程发生异常", "key", key, "panic", fmt.Sprint(r))
+				}
+			}
+			m.presenceFlightMu.Lock()
+			if m.presenceFlights[key] == fl {
+				delete(m.presenceFlights, key)
+			}
+			m.presenceFlightMu.Unlock()
+			close(fl.done)
+			cancel()
+		}()
+
+		res := MediaPresence{
+			SeasonEpisodes: make(map[int][]int),
+		}
+		var (
+			mu             sync.Mutex
+			wg             sync.WaitGroup
+			failedSet      = make(map[string]struct{})
+			succeededCount int
+			failedCount    int
+		)
+		for _, target := range finders {
+			wg.Add(1)
+			go func(f MediaPresenceFinder, name string) {
+				defer wg.Done()
+				p, err := f.FindMediaPresence(flightCtx, mtype, tmdbID, imdbID, title, year)
+				if err != nil || !p.QueriedAny {
+					mu.Lock()
+					failedCount++
+					if name != "" {
+						failedSet[name] = struct{}{}
+					}
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				succeededCount++
+				res.QueriedAny = true
+				if p.MovieExists {
+					res.MovieExists = true
+				}
+				mergeSeasonEpisodesMap(res.SeasonEpisodes, p.SeasonEpisodes)
+				res.MatchedItems = append(res.MatchedItems, p.MatchedItems...)
+				mu.Unlock()
+			}(target.finder, target.name)
+		}
+		wg.Wait()
+		if len(failedSet) > 0 {
+			res.FailedServers = make([]string, 0, len(failedSet))
+			for name := range failedSet {
+				res.FailedServers = append(res.FailedServers, name)
+			}
+			sort.Strings(res.FailedServers)
+		}
+		fl.result = res
+
+		hasHit := res.MovieExists || len(res.SeasonEpisodes) > 0 || len(res.MatchedItems) > 0
+		if hasHit {
+			m.presenceNegMu.Lock()
+			delete(m.presenceNegCache, key)
+			m.presenceNegMu.Unlock()
+			return
+		}
+		// 仅当全部参与查询的媒体服均成功完成且明确返回未收录时写入短时负缓存；
+		// 任何超时、报错或部分失败严禁缓存为确定未收录。
+		if !fresh &&
+			flightCtx.Err() == nil &&
+			failedCount == 0 &&
+			len(res.FailedServers) == 0 &&
+			succeededCount == len(finders) {
+			m.presenceNegMu.Lock()
+			if m.presenceNegGen == startGen &&
+				m.configVersion.Load() == startCfgVer &&
+				m.presenceNegKeyGen[key] == startKeyGen {
+				if m.presenceNegCache == nil {
+					m.presenceNegCache = make(map[string]time.Time)
+				}
+				if len(m.presenceNegCache) >= maxNegativePresenceCacheEntries {
+					cutoff := time.Now()
+					for k, exp := range m.presenceNegCache {
+						if !cutoff.Before(exp) {
+							delete(m.presenceNegCache, k)
+						}
+					}
+					if len(m.presenceNegCache) >= maxNegativePresenceCacheEntries {
+						clear(m.presenceNegCache)
+					}
+				}
+				m.presenceNegCache[key] = time.Now().Add(ttl)
+			}
+			m.presenceNegMu.Unlock()
+		}
+	}()
+
+	select {
+	case <-fl.done:
+		return cloneMediaPresence(fl.result)
+	case <-ctx.Done():
+		return MediaPresence{SeasonEpisodes: make(map[int][]int)}
+	}
 }
 
 func normalizeCanonicalMediaItemType(raw string, fallback domain.MediaType) string {
