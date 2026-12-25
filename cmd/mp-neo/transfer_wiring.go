@@ -725,6 +725,10 @@ func (p *localProberAdapter) ProbeLocal(ctx context.Context, localPath string) (
 		return nil, errors.New("LocalProber 未初始化")
 	}
 	target := strings.TrimSpace(localPath)
+	// .strm 为纯文本 URL 索引，优雅跳过本地流探测，绝不拉起 mediainfo/ffprobe 或访问内部链接
+	if chain.IsStrmExt(filepath.Ext(target)) {
+		return nil, nil
+	}
 	if st, err := os.Stat(target); err == nil && st.IsDir() {
 		mainStream := chain.FindBlurayMainStreamFile(target)
 		if mainStream == "" {
@@ -4169,7 +4173,7 @@ func ensureUniqueBatchRelPath(rel domain.MediaRelPath, used map[string]int, vf, 
 	// 先尝试提取相对路径里的特典/碟号标记（如 SP01 / OVA02 / Menu01 / Extra01 / Disc2）插在扩展名前；
 	// 注意 BDMV 原盘目标目录无视频扩展名，避免 path.Ext 误把含点号的目录名（如 S.H.I.E.L.D. / Vol.1）截断。
 	ext := path.Ext(raw)
-	if !chain.IsSupportedLocalVideoExt(ext) {
+	if !chain.IsSupportedLocalOrganizeMediaExt(ext) {
 		ext = ""
 	}
 	stem := strings.TrimSuffix(raw, ext)
@@ -4344,6 +4348,14 @@ func isSupportedVideoFile(p string) bool {
 		return false
 	}
 	return chain.IsSupportedLocalVideoExt(filepath.Ext(base))
+}
+
+func isSupportedLocalMonitorMediaFile(p string) bool {
+	base := filepath.Base(p)
+	if strings.HasPrefix(base, ".") {
+		return false
+	}
+	return chain.IsSupportedLocalOrganizeMediaExt(filepath.Ext(base))
 }
 
 func buildDirChainForFile(filePath, rootPath string) []string {

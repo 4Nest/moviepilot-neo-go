@@ -735,6 +735,17 @@ func dirHasLiveFeatureVideo(dir string) bool {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
+		if ext == ".strm" {
+			rel, err := filepath.Rel(dir, p)
+			if err != nil {
+				rel = d.Name()
+			}
+			if !isLocalNoiseVideoFile(filepath.ToSlash(rel), "") {
+				found = true
+				return filepath.SkipAll
+			}
+			return nil
+		}
 		if !isAnyVideoExt(ext) {
 			return nil
 		}
@@ -763,11 +774,40 @@ func directDirHasLiveFeatureVideo(dir string) bool {
 		}
 		name := ent.Name()
 		ext := strings.ToLower(filepath.Ext(name))
+		if ext == ".strm" && !isLocalNoiseVideoFile(name, "") {
+			return true
+		}
 		if isAnyVideoExt(ext) && !IsIgnorableTorrentRemnantFile(name) {
 			return true
 		}
 	}
 	return false
+}
+
+// hasLiveAncestorMediaUnderRoots 检查 cur 的祖先目录（严格限制在 cleanRoots 边界内，绝不递归扫描下载根本身）
+// 是否仍存在存活正片视频或 .strm，用于防止多集剧集尚未移完时提前清理 Subs/ 及其嵌套子目录下的邻集字幕。
+func hasLiveAncestorMediaUnderRoots(cur string, cleanRoots []string) bool {
+	parent := filepath.Dir(cur)
+	if parent == "" || parent == cur {
+		return false
+	}
+	topScopedDir := ""
+	walk := parent
+	for depth := 0; depth < maxCleanupParentDepth; depth++ {
+		if _, underRoot := isStrictlyUnderAnyCleanupRoot(walk, cleanRoots); !underRoot {
+			break
+		}
+		topScopedDir = walk
+		next := filepath.Dir(walk)
+		if next == "" || next == walk {
+			break
+		}
+		walk = next
+	}
+	if topScopedDir != "" {
+		return dirHasLiveFeatureVideo(topScopedDir)
+	}
+	return directDirHasLiveFeatureVideo(parent)
 }
 
 // CleanupHarmlessSourceDirParents 在源下载侧安全清理仅剩无害 PT 杂项的目录并向上回收空目录。
@@ -827,14 +867,9 @@ func CleanupHarmlessSourceDirParents(
 		if !cleanable {
 			break
 		}
-		// 防护多集文件夹未移完时提前清空 Subs/ 下邻集外挂字幕
+		// 防护多集文件夹未移完时提前清空 Subs/（含嵌套子目录 Subs/<pack>/）下邻集外挂字幕
 		if hasSubtitles {
-			parent := filepath.Dir(validCur)
-			if _, parentUnderRoot := isStrictlyUnderAnyCleanupRoot(parent, cleanRoots); parentUnderRoot {
-				if dirHasLiveFeatureVideo(parent) {
-					break
-				}
-			} else if directDirHasLiveFeatureVideo(parent) {
+			if hasLiveAncestorMediaUnderRoots(validCur, cleanRoots) {
 				break
 			}
 		}
