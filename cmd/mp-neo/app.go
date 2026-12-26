@@ -2594,9 +2594,24 @@ func loadDownloadersFromDB(ctx context.Context, database *db.DB, mgr *downloader
 				if name == "" || tp == "" {
 					continue
 				}
-				host := firstMapString(cfgMap, "host", "base_url")
+				baseURL := firstMapString(cfgMap, "base_url")
+				if baseURL == "" {
+					baseURL = firstMapString(m, "base_url")
+				}
+				host := firstMapString(cfgMap, "host")
 				if host == "" {
+					host = firstMapString(m, "host")
+				}
+				if baseURL == "" && host == "" {
 					continue
+				}
+				port := parseFlexInt(cfgMap["port"], m["port"])
+				if port < 0 {
+					port = 0
+				}
+				rpcPath := firstMapString(cfgMap, "path")
+				if rpcPath == "" {
+					rpcPath = firstMapString(m, "path")
 				}
 				user := firstMapString(cfgMap, "username", "user")
 				pwd := firstMapString(cfgMap, "password")
@@ -2632,7 +2647,10 @@ func loadDownloadersFromDB(ctx context.Context, database *db.DB, mgr *downloader
 				if _, err := mgr.Register(downloader.InstanceConfig{
 					Name:                name,
 					Type:                tp,
+					BaseURL:             baseURL,
 					Host:                host,
+					Port:                port,
+					Path:                rpcPath,
 					Username:            user,
 					Password:            pwd,
 					APIKey:              apiKey,
@@ -4876,12 +4894,64 @@ func parseFlexInt(vals ...any) int {
 	return 0
 }
 
+func parseDownloaderPathMappingLine(line string) (downloader.PathMapping, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return downloader.PathMapping{}, false
+	}
+	for _, sep := range []string{"=>", "->"} {
+		if idx := strings.Index(trimmed, sep); idx >= 0 {
+			left := strings.TrimSpace(trimmed[:idx])
+			right := strings.TrimSpace(trimmed[idx+len(sep):])
+			if left != "" && right != "" {
+				return downloader.PathMapping{RemotePrefix: left, LocalPrefix: right}, true
+			}
+			return downloader.PathMapping{}, false
+		}
+	}
+	// 匹配冒号分隔符时跳过 Windows 盘符前缀（如 C:\downloads:/mnt/media/downloads 或 C:\dl:C:\media）
+	searchStart := 0
+	if len(trimmed) >= 2 && ((trimmed[0] >= 'A' && trimmed[0] <= 'Z') || (trimmed[0] >= 'a' && trimmed[0] <= 'z')) && trimmed[1] == ':' {
+		searchStart = 2
+	}
+	relIdx := strings.IndexByte(trimmed[searchStart:], ':')
+	if relIdx < 0 {
+		return downloader.PathMapping{}, false
+	}
+	idx := searchStart + relIdx
+	if idx <= 0 {
+		return downloader.PathMapping{}, false
+	}
+	left := strings.TrimSpace(trimmed[:idx])
+	right := strings.TrimSpace(trimmed[idx+1:])
+	if left == "" || right == "" {
+		return downloader.PathMapping{}, false
+	}
+	return downloader.PathMapping{RemotePrefix: left, LocalPrefix: right}, true
+}
+
+func appendParsedPathMappingText(out []downloader.PathMapping, text string) []downloader.PathMapping {
+	segments := strings.FieldsFunc(text, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ';'
+	})
+	for _, seg := range segments {
+		if pm, ok := parseDownloaderPathMappingLine(seg); ok {
+			out = append(out, pm)
+		}
+	}
+	return out
+}
+
 func parseDownloaderPathMappings(raw any) []downloader.PathMapping {
 	if raw == nil {
 		return nil
 	}
 	var out []downloader.PathMapping
 	switch v := raw.(type) {
+	case []string:
+		for _, line := range v {
+			out = appendParsedPathMappingText(out, line)
+		}
 	case []any:
 		for _, item := range v {
 			switch it := item.(type) {
@@ -4900,26 +4970,11 @@ func parseDownloaderPathMappings(raw any) []downloader.PathMapping {
 					out = append(out, downloader.PathMapping{RemotePrefix: r, LocalPrefix: l})
 				}
 			case string:
-				if idx := strings.IndexByte(it, ':'); idx > 0 {
-					r := strings.TrimSpace(it[:idx])
-					l := strings.TrimSpace(it[idx+1:])
-					if r != "" && l != "" {
-						out = append(out, downloader.PathMapping{RemotePrefix: r, LocalPrefix: l})
-					}
-				}
+				out = appendParsedPathMappingText(out, it)
 			}
 		}
 	case string:
-		for _, line := range strings.Split(v, "\n") {
-			line = strings.TrimSpace(line)
-			if idx := strings.IndexByte(line, ':'); idx > 0 {
-				r := strings.TrimSpace(line[:idx])
-				l := strings.TrimSpace(line[idx+1:])
-				if r != "" && l != "" {
-					out = append(out, downloader.PathMapping{RemotePrefix: r, LocalPrefix: l})
-				}
-			}
-		}
+		out = appendParsedPathMappingText(out, v)
 	}
 	return out
 }

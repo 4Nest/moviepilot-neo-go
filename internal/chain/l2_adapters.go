@@ -1100,8 +1100,13 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		existingTorrentBeforeAdd = &cp
 		existingOwnedVerified = true
 	}
-	if resAlreadyExists && dlHash != "" && len(opts.Tags) > 0 {
-		_ = drv.SetTorrentTags(ctx, []string{dlHash}, opts.Tags, true)
+	if resAlreadyExists && dlHash != "" {
+		if len(opts.Tags) > 0 {
+			_ = drv.SetTorrentTags(ctx, []string{dlHash}, opts.Tags, true)
+		}
+		if strings.TrimSpace(opts.Category) != "" {
+			_ = drv.SetTorrentCategory(ctx, []string{dlHash}, opts.Category)
+		}
 	}
 
 	var (
@@ -2211,16 +2216,85 @@ func (d *DownloaderDispatcherAdapter) CancelDownload(ctx context.Context, downlo
 	if d.mgr == nil || normHash == "" {
 		return nil
 	}
-	drv, err := d.mgr.Get(downloaderName)
-	if err != nil {
-		return err
-	}
-	targetHash := normHash
-	if _, matchedHash, found, ferr := downloader.FindTorrentInDriver(ctx, drv, normHash); ferr == nil && found && matchedHash != "" {
-		targetHash = matchedHash
+	requestedDL := strings.TrimSpace(downloaderName)
+	var (
+		targetDrv  downloader.Downloader
+		targetHash = normHash
+	)
+	if requestedDL != "" {
+		drv, err := d.mgr.Get(requestedDL)
+		if err != nil {
+			return err
+		}
+		if _, matchedHash, found, ferr := downloader.FindTorrentInDriver(ctx, drv, normHash); ferr == nil && found {
+			targetDrv = drv
+			if matchedHash != "" {
+				targetHash = matchedHash
+			}
+		} else if ferr == nil && !found {
+			// 指定实例未命中时跨其余已注册实例定位真实所在下载器，避免多实例路由变更或旧租约记错导致漏删留孤儿
+			for _, candName := range d.mgr.ListNames() {
+				if strings.EqualFold(candName, drv.Name()) {
+					continue
+				}
+				candDrv, cerr := d.mgr.Get(candName)
+				if cerr != nil || candDrv == nil {
+					continue
+				}
+				if _, matchedHash, ok, lerr := downloader.FindTorrentInDriver(ctx, candDrv, normHash); lerr == nil && ok {
+					targetDrv = candDrv
+					if matchedHash != "" {
+						targetHash = matchedHash
+					}
+					break
+				}
+			}
+			if targetDrv == nil {
+				targetDrv = drv
+			}
+		} else {
+			targetDrv = drv
+		}
+	} else {
+		names := d.mgr.ListNames()
+		if len(names) == 0 {
+			_, err := d.mgr.Get("")
+			return err
+		}
+		var firstFindErr error
+		for _, candName := range names {
+			candDrv, cerr := d.mgr.Get(candName)
+			if cerr != nil || candDrv == nil {
+				continue
+			}
+			_, matchedHash, found, ferr := downloader.FindTorrentInDriver(ctx, candDrv, normHash)
+			if ferr != nil {
+				if firstFindErr == nil {
+					firstFindErr = ferr
+				}
+				continue
+			}
+			if found {
+				targetDrv = candDrv
+				if matchedHash != "" {
+					targetHash = matchedHash
+				}
+				break
+			}
+		}
+		if targetDrv == nil {
+			if firstFindErr != nil {
+				return firstFindErr
+			}
+			// 所有下载器均已明确确认不存在该种子，绝不向默认实例盲发删种请求；直接清理关联后台任务。
+			if d.onDownloadCanceled != nil {
+				d.onDownloadCanceled(normHash)
+			}
+			return nil
+		}
 	}
 	// 先确认下载器旧种成功删除，再触发关联后台上传/延迟秒传静默取消，防止删种失败导致后台状态撕裂或遗留孤儿种子
-	if _, err = drv.RemoveTorrents(ctx, []string{targetHash}, deleteFiles); err != nil {
+	if _, err := targetDrv.RemoveTorrents(ctx, []string{targetHash}, deleteFiles); err != nil {
 		return err
 	}
 	if d.onDownloadCanceled != nil {

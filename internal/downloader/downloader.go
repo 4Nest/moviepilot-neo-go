@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -955,37 +958,46 @@ func containsAllTags(actual []string, required []string) bool {
 }
 
 func resolveBaseURL(cfg InstanceConfig, defaultPath string) (string, error) {
-	if raw := strings.TrimSpace(cfg.BaseURL); raw != "" {
-		return strings.TrimRight(raw, "/"), nil
+	raw := strings.TrimSpace(cfg.BaseURL)
+	if raw == "" {
+		raw = strings.TrimSpace(cfg.Host)
 	}
-	host := strings.TrimSpace(cfg.Host)
-	if host == "" {
+	if raw == "" {
 		return "", fmt.Errorf("%w: 缺少 base_url 或 host", ErrInvalidConfig)
 	}
-	if strings.Contains(host, "://") {
-		base := strings.TrimRight(host, "/")
-		if cfg.Port > 0 && !strings.Contains(strings.SplitN(base, "://", 2)[1], ":") {
-			base = fmt.Sprintf("%s:%d", base, cfg.Port)
+	if !strings.Contains(raw, "://") {
+		if !strings.HasPrefix(raw, "[") && strings.Count(raw, ":") > 1 && !strings.Contains(raw, "/") {
+			raw = "[" + raw + "]"
 		}
-		if p := strings.TrimSpace(cfg.Path); p != "" && !strings.HasSuffix(base, strings.TrimRight(p, "/")) {
-			base += "/" + strings.TrimLeft(p, "/")
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return "", fmt.Errorf("%w: 下载器地址无效", ErrInvalidConfig)
+	}
+	if cfg.Port > 0 && u.Port() == "" {
+		if hostOnly := u.Hostname(); hostOnly != "" {
+			u.Host = net.JoinHostPort(hostOnly, strconv.Itoa(cfg.Port))
 		}
-		return strings.TrimRight(base, "/"), nil
 	}
-	scheme := "http"
-	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") && strings.Count(host, ":") > 1 {
-		host = "[" + host + "]"
-	}
-	base := fmt.Sprintf("%s://%s", scheme, host)
-	if cfg.Port > 0 {
-		base = fmt.Sprintf("%s:%d", base, cfg.Port)
-	}
+	cleanCur := strings.TrimRight(u.Path, "/")
 	if p := strings.TrimSpace(cfg.Path); p != "" {
-		base += "/" + strings.TrimLeft(p, "/")
-	} else if defaultPath != "" {
-		base += "/" + strings.TrimLeft(defaultPath, "/")
+		normPath := "/" + strings.Trim(p, "/")
+		if normPath == "/" {
+			normPath = ""
+		}
+		if normPath != "" && !strings.HasSuffix(cleanCur, normPath) {
+			u.Path = cleanCur + normPath
+		} else {
+			u.Path = cleanCur
+		}
+	} else if (cleanCur == "" || cleanCur == "/") && strings.TrimSpace(defaultPath) != "" {
+		u.Path = "/" + strings.TrimLeft(strings.TrimSpace(defaultPath), "/")
+	} else {
+		u.Path = cleanCur
 	}
-	return strings.TrimRight(base, "/"), nil
+	u.RawPath = ""
+	return strings.TrimRight(u.String(), "/"), nil
 }
 
 // canonicalPath 解析路径上已存在祖先的符号链接，兼容 macOS /var -> /private/var 及已被删掉的子目录。
@@ -1866,6 +1878,17 @@ func (l *loggedDownloader) RecheckTorrents(ctx context.Context, hashes []string)
 		"hash", firstHash,
 		"span_ms", elapsedMs,
 	)
+	return nil
+}
+
+type trackerMessageFetcher interface {
+	FetchTrackerMessages(ctx context.Context, hashes []string) map[string]string
+}
+
+func (l *loggedDownloader) FetchTrackerMessages(ctx context.Context, hashes []string) map[string]string {
+	if f, ok := l.inner.(trackerMessageFetcher); ok {
+		return f.FetchTrackerMessages(ctx, hashes)
+	}
 	return nil
 }
 

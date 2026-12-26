@@ -5501,12 +5501,13 @@ versionLoop:
 							round.SkipReason = "订阅搜索期间已被删除或归档"
 							continue
 						}
+						leaseDownloader := firstNonEmptyStr(strings.TrimSpace(resolvedDownloader), strings.TrimSpace(vp.Downloader))
 						for _, ep := range effectiveEpisodes {
 							c.putLease(InFlightEpisodeLease{
 								Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID, Variant: sel.variant},
 								TMDBID:          sub.TMDBID,
 								DownloadHash:    dlHash,
-								Downloader:      vp.Downloader,
+								Downloader:      leaseDownloader,
 								TorrentTitle:    sel.item.Torrent.Title,
 								Fingerprint:     sel.fingerprint,
 								EncodedPriority: sel.decision.EncodedPriority,
@@ -5524,7 +5525,7 @@ versionLoop:
 								"version_id", vp.VersionID,
 								"variant", sel.variant,
 								"site", sel.item.Torrent.SiteName,
-								"downloader", vp.Downloader,
+								"downloader", leaseDownloader,
 								"title", sel.item.Torrent.Title,
 								"hash", dlHash,
 							)
@@ -5606,6 +5607,7 @@ versionLoop:
 			}
 
 			// 建立在途占坑租约（按版本 + 变体隔离；部分覆盖选文件后仅对实际下载集数建租约，避免已入库集产生孤儿租约）
+			leaseDownloader := firstNonEmptyStr(strings.TrimSpace(resolvedDownloader), strings.TrimSpace(vp.Downloader))
 			for _, ep := range effectiveEpisodes {
 				if failedCancelEps[ep] {
 					continue
@@ -5614,7 +5616,7 @@ versionLoop:
 					Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID, Variant: sel.variant},
 					TMDBID:          sub.TMDBID,
 					DownloadHash:    dlHash,
-					Downloader:      vp.Downloader,
+					Downloader:      leaseDownloader,
 					TorrentTitle:    sel.item.Torrent.Title,
 					Fingerprint:     sel.fingerprint,
 					EncodedPriority: sel.decision.EncodedPriority,
@@ -6141,8 +6143,12 @@ func (c *SubscribeChain) ForceApproveCandidate(ctx context.Context, subID int64,
 		}
 	}
 	dlHash := strings.ToLower(strings.TrimSpace(found.InfoHash))
+	var resolvedDownloader string
 	if c.deps.Dispatcher != nil {
-		h, derr := c.deps.Dispatcher.DispatchDownload(ctx, dispatchSub, tor, versionID)
+		forceCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
+			ResolvedDownloader: &resolvedDownloader,
+		})
+		h, derr := c.deps.Dispatcher.DispatchDownload(forceCtx, dispatchSub, tor, versionID)
 		if derr != nil && !errors.Is(derr, ErrTorrentAlreadyInDownloader) {
 			if c.deps.Logger != nil {
 				c.deps.Logger.WarnContext(ctx, "订阅强制放行推送下载失败",
@@ -6171,12 +6177,13 @@ func (c *SubscribeChain) ForceApproveCandidate(ctx context.Context, subID int64,
 	if forcedVariant == "" {
 		forcedVariant = c.detectVariantFromText(sub, found.Title, found.Description)
 	}
+	leaseDownloader := firstNonEmptyStr(strings.TrimSpace(resolvedDownloader), strings.TrimSpace(dispatchSub.Downloader))
 	for _, ep := range eps {
 		c.putLease(InFlightEpisodeLease{
 			Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: forcedVariant},
 			TMDBID:          sub.TMDBID,
 			DownloadHash:    dlHash,
-			Downloader:      dispatchSub.Downloader,
+			Downloader:      leaseDownloader,
 			TorrentTitle:    found.Title,
 			Fingerprint:     TorrentFingerprint(tor),
 			EncodedPriority: maxInt(found.EncodedPriority, 2500),

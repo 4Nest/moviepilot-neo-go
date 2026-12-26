@@ -882,15 +882,43 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 			if msgFetcher, ok := drv.(interface {
 				FetchTrackerMessages(context.Context, []string) map[string]string
 			}); ok {
-				var missingTrackerHashes []string
+				var priorityHashes, normalHashes []string
 				for _, t := range items {
-					if strings.TrimSpace(t.Tracker) == "" && strings.TrimSpace(t.TrackerMsg) == "" {
-						missingTrackerHashes = append(missingTrackerHashes, t.Hash)
+					if strings.TrimSpace(t.Hash) == "" || strings.TrimSpace(t.TrackerMsg) != "" {
+						continue
+					}
+					if strings.TrimSpace(t.Tracker) == "" || strings.TrimSpace(t.ErrorString) != "" {
+						priorityHashes = append(priorityHashes, t.Hash)
+					} else {
+						normalHashes = append(normalHashes, t.Hash)
 					}
 				}
+				missingTrackerHashes := append(priorityHashes, normalHashes...)
 				if len(missingTrackerHashes) > 0 {
 					tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-					trackerMsgs = msgFetcher.FetchTrackerMessages(tCtx, missingTrackerHashes)
+					const batchSize = 60
+					for start := 0; start < len(missingTrackerHashes); start += batchSize {
+						if tCtx.Err() != nil {
+							break
+						}
+						end := start + batchSize
+						if end > len(missingTrackerHashes) {
+							end = len(missingTrackerHashes)
+						}
+						batchMsgs := msgFetcher.FetchTrackerMessages(tCtx, missingTrackerHashes[start:end])
+						if batchMsgs == nil {
+							// 底层驱动不支持 FetchTrackerMessages（如 loggedDownloader 包装 TR/rTorrent），立即短路避免空转
+							break
+						}
+						if len(batchMsgs) > 0 {
+							if trackerMsgs == nil {
+								trackerMsgs = make(map[string]string, len(batchMsgs))
+							}
+							for h, m := range batchMsgs {
+								trackerMsgs[strings.ToLower(strings.TrimSpace(h))] = m
+							}
+						}
+					}
 					cancel()
 				}
 			}
@@ -898,7 +926,7 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 			for _, t := range items {
 				trackerMsg := strings.TrimSpace(t.TrackerMsg)
 				if trackerMsg == "" && len(trackerMsgs) > 0 {
-					trackerMsg = trackerMsgs[t.Hash]
+					trackerMsg = trackerMsgs[strings.ToLower(strings.TrimSpace(t.Hash))]
 				}
 				state := t.State
 				if strings.EqualFold(strings.TrimSpace(t.RawState), "stalledUP") {
@@ -920,7 +948,7 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 					"seeding_time":  t.SeedingTime,
 					"upspeed":       t.UploadSpeed,
 					"dlspeed":       t.DownloadSpeed,
-					"tracker":       t.Tracker,
+					"tracker":       pluginhost.SanitizePluginTrackerURL(t.Tracker),
 					"tracker_msg":   trackerMsg,
 					"error_string":  t.ErrorString,
 				})
@@ -1177,6 +1205,9 @@ func (a *pluginDownloaderAdapter) AddTorrent(ctx context.Context, req pluginsdk.
 		out.Name = res.Name
 		out.AlreadyExists = res.AlreadyExists
 		out.Unconfirmed = res.Unconfirmed
+		if res.AlreadyExists && strings.TrimSpace(res.Hash) != "" && strings.TrimSpace(opts.Category) != "" {
+			_ = drv.SetTorrentCategory(ctx, []string{strings.TrimSpace(res.Hash)}, opts.Category)
+		}
 		if strings.TrimSpace(res.Warning) != "" {
 			out.Message = res.Warning
 		}
@@ -4151,6 +4182,9 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		if resHash != "" {
 			if len(opts.Tags) > 0 {
 				_ = drv.SetTorrentTags(ctx, []string{resHash}, opts.Tags, true)
+			}
+			if strings.TrimSpace(opts.Category) != "" {
+				_ = drv.SetTorrentCategory(ctx, []string{resHash}, opts.Category)
 			}
 			// 已有种子重新下单时移除旧「已整理」标签，使自动整理巡检可重新接管入库
 			_ = downloader.RemoveTorrentTags(ctx, drv, []string{resHash}, []string{downloader.TransferredTag})

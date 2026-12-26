@@ -392,7 +392,11 @@ func (t *TransmissionClient) AddTorrent(ctx context.Context, opts AddOptions) (*
 	if opts.Paused {
 		args["paused"] = true
 	}
-	tags := NormalizeTags(opts.Tags)
+	rawTags := opts.Tags
+	if cat := firstNonEmpty(opts.Category, t.cfg.Category); cat != "" {
+		rawTags = append(append([]string(nil), rawTags...), cat)
+	}
+	tags := NormalizeTags(rawTags)
 	if len(tags) > 0 {
 		args["labels"] = tags
 	}

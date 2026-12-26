@@ -1926,7 +1926,19 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	// 自动合并系统 TORRENT_TAG（默认 MOVIEPILOT），确保手动添加的任务也能被自动整理与下载管理正确识别
 	tags = s.deps.Downloader.MergeTorrentTags(tags)
-	savePath := stripLocalStoragePrefix(string(req.SavePath))
+	rawSavePath := strings.TrimSpace(string(req.SavePath))
+	savePath := ""
+	if rawSavePath != "" {
+		if _, spErr := validateSafeSavePathForDeps(s.deps, rawSavePath); spErr != nil {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载保存路径未通过安全校验",
+					"downloader", dlName, "save_path", rawSavePath, "error", spErr.Error())
+			}
+			writeDetailError(w, http.StatusBadRequest, spErr.Error())
+			return
+		}
+		savePath = stripLocalStoragePrefix(rawSavePath)
+	}
 	if savePath == "" && btSavePath != "" {
 		savePath = stripLocalStoragePrefix(btSavePath)
 	}
@@ -2281,6 +2293,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		if resHash != "" {
 			if len(opts.Tags) > 0 {
 				_ = drv.SetTorrentTags(r.Context(), []string{resHash}, opts.Tags, true)
+			}
+			if strings.TrimSpace(opts.Category) != "" {
+				_ = drv.SetTorrentCategory(r.Context(), []string{resHash}, opts.Category)
 			}
 			// 已有种子重新下单时移除旧「已整理」标签，使自动整理巡检可重新接管入库
 			_ = downloader.RemoveTorrentTags(r.Context(), drv, []string{resHash}, []string{downloader.TransferredTag})
