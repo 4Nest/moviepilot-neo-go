@@ -75,6 +75,22 @@ export function getConnectionStatusLabel(status: 'connected' | 'slow' | 'failed'
 }
 
 /**
+ * 提取站点地址或域名的规范化主机名（小写、去除前导 www.），
+ * 用于判断隐藏 domain 字段是否仍由站点 URL 自动派生。
+ */
+export function extractNormalizedSiteHost(raw?: string | null): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  if (!trimmed) return ''
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+    const host = new URL(withScheme).hostname.toLowerCase()
+    return host.replace(/^www\./, '')
+  } catch {
+    return trimmed.toLowerCase().replace(/^www\./, '')
+  }
+}
+
+/**
  * 校验并清洗站点外链地址：严格仅允许 http: 与 https: 协议且具备有效主机名的 URL，
  * 拒绝 javascript: / data: / vbscript: / file: 等危险伪协议，防止存储型 XSS。
  */

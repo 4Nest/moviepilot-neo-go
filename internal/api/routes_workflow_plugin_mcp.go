@@ -186,6 +186,69 @@ func sanitizeWorkflowActions(actions []any) []any {
 	return out
 }
 
+func isWorkflowMaskedSecretValue(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	return trimmed == workflowSensitiveMask || strings.Contains(trimmed, workflowSensitiveMask)
+}
+
+func hasWorkflowMaskedURLParam(raw string) bool {
+	if raw == "" || !strings.Contains(raw, workflowSensitiveMask) {
+		return false
+	}
+	if strings.TrimSpace(raw) == workflowSensitiveMask {
+		return true
+	}
+	for _, m := range reWorkflowURLSensitiveParam.FindAllStringSubmatch(raw, -1) {
+		if len(m) >= 3 && strings.Contains(m[2], workflowSensitiveMask) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnresolvedWorkflowMaskedKV(k string, item any) bool {
+	if isWorkflowSensitiveKey(k) {
+		switch v := item.(type) {
+		case string:
+			return isWorkflowMaskedSecretValue(v)
+		case map[string]any, []any, []map[string]any:
+			return hasUnresolvedWorkflowMaskedValue(v)
+		default:
+			return false
+		}
+	}
+	if isWorkflowURLKey(k) {
+		if s, ok := item.(string); ok {
+			return hasWorkflowMaskedURLParam(s)
+		}
+	}
+	return hasUnresolvedWorkflowMaskedValue(item)
+}
+
+func hasUnresolvedWorkflowMaskedValue(val any) bool {
+	switch v := val.(type) {
+	case map[string]any:
+		for k, item := range v {
+			if hasUnresolvedWorkflowMaskedKV(k, item) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if hasUnresolvedWorkflowMaskedValue(item) {
+				return true
+			}
+		}
+	case []map[string]any:
+		for _, item := range v {
+			if hasUnresolvedWorkflowMaskedValue(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func preserveWorkflowActionsSecrets(existing, incoming []any) []any {
 	if incoming == nil || len(existing) == 0 {
 		return incoming
@@ -211,9 +274,7 @@ func preserveWorkflowActionsSecrets(existing, incoming []any) []any {
 				}
 			}
 		}
-		if orig == nil && i < len(existing) {
-			orig = existing[i]
-		}
+		// 严禁按数组下标跨节点回退匹配 existing[i]，避免复制或重排节点串用他节点密钥
 		if orig != nil {
 			out[i] = config.PreserveMaskedSecrets(orig, item)
 		} else {
@@ -1089,6 +1150,13 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	row.TriggerType = tt
 	row.Timer = tm
 	row.EventType = et
+	// 拒绝创建/导入包含未重新填写字面掩码（******）的工作流凭据字段，杜绝静默破坏凭据
+	if hasUnresolvedWorkflowMaskedValue(row.Actions) ||
+		hasUnresolvedWorkflowMaskedValue(row.EventConditions) ||
+		hasUnresolvedWorkflowMaskedValue(row.ExecutionConfig) {
+		writeDetailError(w, http.StatusUnprocessableEntity, "工作流包含未重新填写的脱敏凭据占位符（******），请清空或填入完整凭据后再提交")
+		return
+	}
 	// BUG-060 / 061 / 162 / 163：统一校验 DAG 结构与执行参数边界
 	if derr := validateWorkflowRowDefinition(&row); derr != nil {
 		writeDetailError(w, http.StatusBadRequest, derr.Error())
@@ -1209,6 +1277,13 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 		if merged, ok := config.PreserveMaskedSecrets(cur.ExecutionConfig, incoming.ExecutionConfig).(map[string]any); ok {
 			incoming.ExecutionConfig = merged
 		}
+	}
+	// 拒绝保存仍残留未匹配掩码占位符（******）的新节点或凭据字段，杜绝将字面掩码写入数据库
+	if hasUnresolvedWorkflowMaskedValue(incoming.Actions) ||
+		hasUnresolvedWorkflowMaskedValue(incoming.EventConditions) ||
+		hasUnresolvedWorkflowMaskedValue(incoming.ExecutionConfig) {
+		writeDetailError(w, http.StatusUnprocessableEntity, "工作流包含未匹配的脱敏凭据占位符（******），请保留原节点 ID 或重新填写完整凭据后再保存")
+		return
 	}
 	// BUG-060 / 061 / 162 / 163：更新画布前统一校验 DAG 与执行参数合法性
 	if derr := validateWorkflowRowDefinition(&incoming); derr != nil {

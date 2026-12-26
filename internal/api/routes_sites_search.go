@@ -764,8 +764,12 @@ func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	domainInput := row.Domain
-	if !hasNonNullJSONKey(rawKeys, "domain") && hasNonNullJSONKey(rawKeys, "url") {
-		if strings.TrimSpace(existing.Domain) == "" || indexer.NormalizeDomain(existing.Domain) == indexer.NormalizeDomain(existing.URL) {
+	if hasNonNullJSONKey(rawKeys, "url") {
+		existingAutoDomain := strings.TrimSpace(existing.Domain) == "" ||
+			indexer.NormalizeDomain(existing.Domain) == indexer.NormalizeDomain(existing.URL)
+		if existingAutoDomain && (!hasNonNullJSONKey(rawKeys, "domain") ||
+			strings.TrimSpace(patch.Domain) == "" ||
+			indexer.NormalizeDomain(patch.Domain) == indexer.NormalizeDomain(existing.Domain)) {
 			domainInput = ""
 		}
 	}
