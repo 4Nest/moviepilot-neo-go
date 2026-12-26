@@ -281,6 +281,9 @@ func (g *CompiledPathGuard) ValidateSafeLocalPath(rawPath string) (string, int, 
 		return "", PathStatusForbidden, "禁止访问或操作敏感路径"
 	}
 	realTarget = filepath.Clean(realTarget)
+	if realTarget == "/" && (g == nil || !g.allowRootList) {
+		return "", PathStatusForbidden, "禁止通过符号链接操作根目录"
+	}
 	if g.isBlockedByRules(clean, realTarget) {
 		return "", PathStatusForbidden, "禁止访问或操作敏感路径"
 	}
@@ -628,6 +631,7 @@ func (d *LocalDirPathGuard) InspectSymlinkEntry(entryPath string) (os.FileInfo, 
 			realTargetNorm = strings.ToLower(filepath.ToSlash(realTarget))
 		}
 		targetBlocked := evalErr != nil ||
+			(realTarget == "/" && !d.guard.allowRootList) ||
 			(realTarget != "/" && hasBlockedSegmentOrName(realTarget)) ||
 			(len(d.guard.allowedSubtrees) == 0 && d.guard.isSingleNormBlocked(realTargetNorm))
 		outcome = cachedSymlinkOutcome{

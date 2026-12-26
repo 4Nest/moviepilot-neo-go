@@ -285,6 +285,32 @@ func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+// validateStagingCloudPrefixes 校验并规范化 STRM 中转目录前缀，严格拒绝根目录 "/"、路径穿越及 NUL。
+func validateStagingCloudPrefixes(raw []string) ([]string, error) {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, sp := range raw {
+		trimmed := strings.TrimSpace(sp)
+		if trimmed == "" {
+			continue
+		}
+		if strings.ContainsRune(trimmed, '\x00') || domain.HasDotDotSegment(trimmed) {
+			return nil, fmt.Errorf("非法的 STRM 中转目录前缀(%s)：包含路径穿越或非法字符", trimmed)
+		}
+		norm := normalizeCloudDir(trimmed)
+		if norm == "" || norm == "/" {
+			return nil, fmt.Errorf("非法的 STRM 中转目录前缀(%s)：禁止将根目录 \"/\" 设为中转前缀", trimmed)
+		}
+		key := strings.ToLower(norm)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
 func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Request) {
 	if s.deps.DB == nil {
 		writeDetailError(w, http.StatusInternalServerError, "数据库未初始化")
@@ -337,12 +363,12 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 	effectiveStaging := rtCfg.StagingPrefixes
 	var cleanStaging []string
 	if req.StagingPrefixes != nil {
-		cleanStaging = make([]string, 0, len(*req.StagingPrefixes))
-		for _, sp := range *req.StagingPrefixes {
-			if t := strings.TrimSpace(sp); t != "" {
-				cleanStaging = append(cleanStaging, t)
-			}
+		validated, verr := validateStagingCloudPrefixes(*req.StagingPrefixes)
+		if verr != nil {
+			writeDetailError(w, http.StatusBadRequest, verr.Error())
+			return
 		}
+		cleanStaging = validated
 		effectiveStaging = cleanStaging
 	}
 	if req.CustomMappings != nil {

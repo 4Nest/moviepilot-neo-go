@@ -821,13 +821,19 @@ func (c *Client) Rename(ctx context.Context, fileID, newName string) error {
 
 // Move 批量将 fileIDs 秒移至目标目录 destCID（超过单批上限时自动分块并全程复用 QoS 令牌桶）。
 func (c *Client) Move(ctx context.Context, fileIDs []string, destCID string) error {
+	_, err := c.MoveWithResult(ctx, fileIDs, destCID)
+	return err
+}
+
+// MoveWithResult 批量将 fileIDs 秒移至目标目录 destCID，并返回云端已确认移动成功的 fileID 列表（含分块部分失败场景）。
+func (c *Client) MoveWithResult(ctx context.Context, fileIDs []string, destCID string) ([]string, error) {
 	destCID = strings.TrimSpace(destCID)
 	if destCID == "" {
-		return ErrInvalidPath
+		return nil, ErrInvalidPath
 	}
 	cleanIDs, err := sanitizeBatchFileIDs(fileIDs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var moved []string
 	for start := 0; start < len(cleanIDs); start += cloud115BatchOpChunkSize {
@@ -844,7 +850,7 @@ func (c *Client) Move(ctx context.Context, fileIDs []string, destCID string) err
 			if len(moved) > 0 {
 				c.invalidateFolderCacheByIDs(true, moved...)
 			}
-			return rerr
+			return moved, rerr
 		}
 		var parsed struct {
 			State flexBool `json:"state"`
@@ -853,12 +859,12 @@ func (c *Client) Move(ctx context.Context, fileIDs []string, destCID string) err
 			if len(moved) > 0 {
 				c.invalidateFolderCacheByIDs(true, moved...)
 			}
-			return errors.New("cloud115 移动未确认成功")
+			return moved, errors.New("cloud115 移动未确认成功")
 		}
 		moved = append(moved, chunk...)
 	}
 	c.invalidateFolderCacheByIDs(true, moved...)
-	return nil
+	return moved, nil
 }
 
 // CloudRenameAndMove 执行计划 7.1 规范的「先云端改名 + 同步改名伴生字幕 → 后秒移至目标目录」原子流程。
@@ -950,9 +956,15 @@ func (c *Client) Delete(ctx context.Context, item FileItem) error {
 
 // DeleteIDs 批量将云端 fileIDs 移入回收站（严格拒绝空 ID 与根目录 "0"，超过单批上限自动分块并复用 QoS 令牌桶）。
 func (c *Client) DeleteIDs(ctx context.Context, fileIDs []string) error {
+	_, err := c.DeleteIDsWithResult(ctx, fileIDs)
+	return err
+}
+
+// DeleteIDsWithResult 批量将云端 fileIDs 移入回收站，并返回云端已确认删除成功的 fileID 列表（含分块部分失败场景）。
+func (c *Client) DeleteIDsWithResult(ctx context.Context, fileIDs []string) ([]string, error) {
 	cleanIDs, err := sanitizeBatchFileIDs(fileIDs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var deleted []string
 	for start := 0; start < len(cleanIDs); start += cloud115BatchOpChunkSize {
@@ -968,7 +980,7 @@ func (c *Client) DeleteIDs(ctx context.Context, fileIDs []string) error {
 			if len(deleted) > 0 {
 				c.invalidateFolderCacheByIDs(true, deleted...)
 			}
-			return rerr
+			return deleted, rerr
 		}
 		var parsed struct {
 			State flexBool `json:"state"`
@@ -977,12 +989,12 @@ func (c *Client) DeleteIDs(ctx context.Context, fileIDs []string) error {
 			if len(deleted) > 0 {
 				c.invalidateFolderCacheByIDs(true, deleted...)
 			}
-			return errors.New("cloud115 批量删除未确认成功")
+			return deleted, errors.New("cloud115 批量删除未确认成功")
 		}
 		deleted = append(deleted, chunk...)
 	}
 	c.invalidateFolderCacheByIDs(true, deleted...)
-	return nil
+	return deleted, nil
 }
 
 // isOpenAPINotFoundError 判断 115 OpenAPI 返回的业务错误是否表示远端文件或目录已不存在。

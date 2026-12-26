@@ -1480,25 +1480,31 @@ func (c *Client) Rename(ctx context.Context, fileID, newName string, isDir bool)
 
 // Move 将移动云盘文件或目录移动到目标父目录（仅新版个人云支持，严格拦截根目录并按上限自动分块）。
 func (c *Client) Move(ctx context.Context, fileIDs []string, targetDirID string) error {
+	_, err := c.MoveWithResult(ctx, fileIDs, targetDirID)
+	return err
+}
+
+// MoveWithResult 将移动云盘文件或目录移动到目标父目录，并返回云端已确认移动成功的 fileID 列表（含分块部分失败场景）。
+func (c *Client) MoveWithResult(ctx context.Context, fileIDs []string, targetDirID string) ([]string, error) {
 	destID := strings.TrimSpace(targetDirID)
 	if len(fileIDs) == 0 || destID == "" {
-		return errors.New("cloud139: 移动缺少 fileIDs 或目标目录 ID")
+		return nil, errors.New("cloud139: 移动缺少 fileIDs 或目标目录 ID")
 	}
 	if _, err := sanitizeCloud139BatchIDs(fileIDs, c.SnapshotCredential()); err != nil {
-		return err
+		return nil, err
 	}
 	cred, err := c.ensureReady(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cleanIDs, err := sanitizeCloud139BatchIDs(fileIDs, cred)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if cred.Mode == ModePersonalOld {
-		return ErrUnsupportedMode
+		return nil, ErrUnsupportedMode
 	}
-	anyMoved := false
+	var moved []string
 	for start := 0; start < len(cleanIDs); start += cloud139BatchOpChunkSize {
 		end := start + cloud139BatchOpChunkSize
 		if end > len(cleanIDs) {
@@ -1509,34 +1515,40 @@ func (c *Client) Move(ctx context.Context, fileIDs []string, targetDirID string)
 			"fileIds":        chunk,
 			"toParentFileId": destID,
 		}, false); err != nil {
-			if anyMoved {
+			if len(moved) > 0 {
 				c.InvalidateCache()
 			}
-			return err
+			return moved, err
 		}
-		anyMoved = true
+		moved = append(moved, chunk...)
 	}
 	c.InvalidateCache()
-	return nil
+	return moved, nil
 }
 
 // Trash 将移动云盘文件或目录移入回收站（安全设计：绝不调用永久删除接口，严格拦截根目录并按上限自动分块）。
 func (c *Client) Trash(ctx context.Context, fileIDs []string, isDir bool) error {
+	_, err := c.TrashWithResult(ctx, fileIDs, isDir)
+	return err
+}
+
+// TrashWithResult 将移动云盘文件或目录移入回收站，并返回云端已确认回收成功的 fileID 列表（含分块部分失败场景）。
+func (c *Client) TrashWithResult(ctx context.Context, fileIDs []string, isDir bool) ([]string, error) {
 	if len(fileIDs) == 0 {
-		return errors.New("cloud139: 删除缺少云端文件 ID")
+		return nil, errors.New("cloud139: 删除缺少云端文件 ID")
 	}
 	if _, err := sanitizeCloud139BatchIDs(fileIDs, c.SnapshotCredential()); err != nil {
-		return err
+		return nil, err
 	}
 	cred, err := c.ensureReady(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cleanIDs, err := sanitizeCloud139BatchIDs(fileIDs, cred)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	anyTrashed := false
+	var trashed []string
 	for start := 0; start < len(cleanIDs); start += cloud139BatchOpChunkSize {
 		end := start + cloud139BatchOpChunkSize
 		if end > len(cleanIDs) {
@@ -1572,15 +1584,15 @@ func (c *Client) Trash(ctx context.Context, fileIDs []string, isDir bool) error 
 			}, false)
 		}
 		if err != nil {
-			if anyTrashed {
+			if len(trashed) > 0 {
 				c.InvalidateCache()
 			}
-			return err
+			return trashed, err
 		}
-		anyTrashed = true
+		trashed = append(trashed, chunk...)
 	}
 	c.InvalidateCache()
-	return nil
+	return trashed, nil
 }
 
 // ResolveDirectLink 实现 domain.CloudLinkResolver，签发移动云盘原文件 302 直链。

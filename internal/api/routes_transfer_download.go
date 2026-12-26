@@ -2814,6 +2814,21 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	_, _, _, isAPIToken := storageOpActorInfo(r)
+	if isAPIToken && explicitTargetStorage == "local" {
+		s.logStorageOpAudit(r, storageOpAuditEntry{
+			Action:     "manual_transfer",
+			Storage:    "local",
+			Total:      len(items),
+			Failed:     len(items),
+			TargetPath: firstNonEmptyString(req.DestRoot, req.TargetPath),
+			Warn:       true,
+			Reason:     "api_token_local_forbidden",
+		})
+		writeDetailError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139），禁止通过手动整理对本地存储执行读写或移动操作")
+		return
+	}
+
 	isReorgReqPre := req.Reorganize || req.LogID > 0 || len(req.LogIDs) > 0
 	for i := range items {
 		stName, okSt := s.resolveAllowedStorageSlug(ctx, items[i].Storage, true)
@@ -2823,6 +2838,19 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		}
 		items[i].Storage = stName
 		if stName == "" || stName == "local" {
+			if isAPIToken {
+				s.logStorageOpAudit(r, storageOpAuditEntry{
+					Action:     "manual_transfer",
+					Storage:    "local",
+					Total:      len(items),
+					Failed:     len(items),
+					TargetPath: items[i].Path,
+					Warn:       true,
+					Reason:     "api_token_local_forbidden",
+				})
+				writeDetailError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139），禁止通过手动整理对本地存储执行读写或移动操作")
+				return
+			}
 			// 非 dry_run 且非重新整理（无 2A 旧历史接管）时直接强制源文件真实存在；
 			// dry_run 或重新整理场景同样前置拦截相对路径、.. 路径穿越及 /config、/etc 等全部敏感目录。
 			mustExistNow := !req.DryRun && !isReorgReqPre
@@ -2832,9 +2860,19 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			items[i].Path = cleanSrc
-		} else if domain.HasDotDotSegment(items[i].Path) {
-			writeDetailError(w, http.StatusForbidden, "非法的源文件路径: 禁止路径穿越")
-			return
+		} else {
+			if domain.HasDotDotSegment(items[i].Path) {
+				writeDetailError(w, http.StatusForbidden, "非法的源文件路径: 禁止路径穿越")
+				return
+			}
+			if explicitTargetStorage == "local" {
+				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("云盘存储（%s）暂不支持直接整理到本地存储", stName))
+				return
+			}
+			if IsSupportedCloudStorage(explicitTargetStorage) && NormalizeCloudStorageSlug(explicitTargetStorage) != NormalizeCloudStorageSlug(stName) {
+				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("暂不支持跨云盘整理（%s -> %s）", stName, explicitTargetStorage))
+				return
+			}
 		}
 	}
 
@@ -3546,6 +3584,38 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			rawMode := strings.ToLower(strings.TrimSpace(req.TransferType))
 			if rawMode == "" {
 				rawMode = strings.ToLower(strings.TrimSpace(resolved.transferType))
+			}
+			if isAPIToken && (srcStorage == "local" || itemDestStorage == "" || itemDestStorage == "local") {
+				if qKey != "" && s.deps.TransferChain != nil {
+					s.deps.TransferChain.RemovePendingTask(qKey)
+				}
+				s.logStorageOpAudit(r, storageOpAuditEntry{
+					Action:     "manual_transfer",
+					Storage:    "local",
+					Total:      1,
+					Failed:     1,
+					TargetPath: effectiveSrcPath,
+					Warn:       true,
+					Reason:     "api_token_local_forbidden",
+				})
+				failedMsgs = append(failedMsgs, filepath.Base(effectiveSrcPath)+": 出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139），禁止对本地存储执行整理操作")
+				continue
+			}
+			if IsSupportedCloudStorage(srcStorage) {
+				if !IsSupportedCloudStorage(itemDestStorage) {
+					if qKey != "" && s.deps.TransferChain != nil {
+						s.deps.TransferChain.RemovePendingTask(qKey)
+					}
+					failedMsgs = append(failedMsgs, fmt.Sprintf("%s: 云盘存储（%s）暂不支持直接整理到本地存储", filepath.Base(effectiveSrcPath), srcStorage))
+					continue
+				}
+				if NormalizeCloudStorageSlug(itemDestStorage) != NormalizeCloudStorageSlug(srcStorage) {
+					if qKey != "" && s.deps.TransferChain != nil {
+						s.deps.TransferChain.RemovePendingTask(qKey)
+					}
+					failedMsgs = append(failedMsgs, fmt.Sprintf("%s: 暂不支持跨云盘整理（%s -> %s）", filepath.Base(effectiveSrcPath), srcStorage, itemDestStorage))
+					continue
+				}
 			}
 			mode := resolveManualTransferMode(srcStorage, itemDestStorage, rawMode)
 			deleteSource := rawMode == "move" && srcStorage == "local" && IsSupportedCloudStorage(itemDestStorage)
@@ -5794,28 +5864,41 @@ func (s *Server) cleanupCloudSiblingSubtitles(ctx context.Context, storage, targ
 	for _, m := range matched {
 		ids = append(ids, m.fileID)
 	}
-	var delErr error
+	var (
+		doneIDs []string
+		delErr  error
+	)
 	switch storage {
 	case "u115":
 		if len(ids) == 1 {
 			delErr = s.deps.Cloud115.Delete(ctx, cloud115.FileItem{FileID: matched[0].fileID, Path: matched[0].path})
+			if delErr == nil {
+				doneIDs = []string{matched[0].fileID}
+			}
 		} else {
-			delErr = s.deps.Cloud115.DeleteIDs(ctx, ids)
+			doneIDs, delErr = s.deps.Cloud115.DeleteIDsWithResult(ctx, ids)
 		}
 	case "u139":
-		delErr = s.deps.Cloud139.Trash(ctx, ids, false)
+		doneIDs, delErr = s.deps.Cloud139.TrashWithResult(ctx, ids, false)
+	}
+	doneSet := make(map[string]struct{}, len(doneIDs))
+	for _, id := range doneIDs {
+		doneSet[id] = struct{}{}
+	}
+	deletedCount := 0
+	for _, m := range matched {
+		if _, ok := doneSet[m.fileID]; ok || delErr == nil {
+			s.invalidateCloudCacheForNode(ctx, storage, m.fileID, m.path, "")
+			deletedCount++
+		}
 	}
 	if delErr != nil {
 		if transferLog := s.transferLogger(); transferLog != nil {
 			transferLog.WarnContext(ctx, "清理云端同主干伴生字幕失败",
-				"storage", storage, "cloud_path", cleanCloud, "count", len(ids), "error", delErr.Error())
+				"storage", storage, "cloud_path", cleanCloud, "count", len(ids), "deleted", deletedCount, "error", delErr.Error())
 		}
-		return 0
 	}
-	for _, m := range matched {
-		s.invalidateCloudCacheForNode(ctx, storage, m.fileID, m.path, "")
-	}
-	return len(matched)
+	return deletedCount
 }
 
 func (s *Server) collectAllowedSourceRoots(extraRoots ...string) []string {
@@ -6465,7 +6548,7 @@ func (s *Server) checkHistoryCloudDeleteProtected(
 		}
 	}
 	if len(protectedRoots) > 0 && (trimmedKnown != "" || trimmedActual != "") {
-		protectedIDs := s.collectProtectedCloudRootIDs(ctx, storageSlug, protectedRoots)
+		protectedIDs, unresolvedProtected := s.collectProtectedCloudRootIDs(ctx, storageSlug, protectedRoots)
 		for _, checkID := range []string{trimmedActual, trimmedKnown} {
 			if checkID == "" {
 				continue
@@ -6473,6 +6556,9 @@ func (s *Server) checkHistoryCloudDeleteProtected(
 			if blockedPath, hit := protectedIDs[checkID]; hit {
 				return fmt.Sprintf("禁止删除受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s），已保护跳过云端删除", blockedPath), "protected_configured_root", true
 			}
+		}
+		if len(unresolvedProtected) > 0 && normActual == "" {
+			return fmt.Sprintf("无法核验受保护云盘目录（%s）且缺少服务端权威路径，已保护跳过云端删除", unresolvedProtected[0]), "protected_root_unresolved_fail_closed", true
 		}
 	}
 	return "", "", false
