@@ -398,10 +398,20 @@ func (d *DownloaderDispatcherAdapter) WithHTTPClientFactory(fn func(ctx context.
 	return d
 }
 
-// WithDownloadDirResolver 注入基于 Directories 规则的下载目录解析器（当订阅未显式配置 save_path 且未命中 BT 默认路径时自动匹配 download_path）。
+// WithDownloadDirResolver 注入基于 Directories 规则的下载目录解析器：
+//   - 当未显式配置 save_path 且未命中 BT 默认路径时，匹配 Directories 规则并按开关拼接子目录；
+//   - 当显式指定了 save_path 时，透传该路径供解析器检查是否精确命中已开启子目录开关的目录规则根目录（未命中时原样透传）。
 func (d *DownloaderDispatcherAdapter) WithDownloadDirResolver(fn func(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) string) *DownloaderDispatcherAdapter {
 	d.downloadDirResolver = fn
 	return d
+}
+
+func stripLocalDownloadPrefixForDispatch(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) > 6 && strings.EqualFold(s[:6], "local:") {
+		return strings.TrimSpace(s[6:])
+	}
+	return s
 }
 
 // WithRecognizer 注入词法识别引擎，用于在推送下载前解析 .torrent 真实视频文件集号及补全 downloadhistory.episodes。
@@ -649,15 +659,26 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	savePath := ""
 	if sub != nil {
 		explicitDL = strings.TrimSpace(sub.Downloader)
-		savePath = strings.TrimSpace(sub.SavePath)
+		savePath = stripLocalDownloadPrefixForDispatch(sub.SavePath)
 	}
 	// 严格按优先级路由：显式指定 > 站点绑定下载器 > 公开 BT 站 bt_default (+bt_save_path) > 系统 default=true 默认下载器
 	dlName, btSavePath := d.mgr.ResolveTarget(explicitDL, tor.SiteDownloader, tor.SitePublic)
 	if savePath == "" && btSavePath != "" {
-		savePath = btSavePath
+		savePath = stripLocalDownloadPrefixForDispatch(btSavePath)
 	}
-	if savePath == "" && d.downloadDirResolver != nil {
-		savePath = strings.TrimSpace(d.downloadDirResolver(ctx, sub, tor))
+	if d.downloadDirResolver != nil {
+		resolveSub := sub
+		if savePath != "" && (sub == nil || strings.TrimSpace(sub.SavePath) != savePath) {
+			var cp SubscribeRecord
+			if sub != nil {
+				cp = *sub
+			}
+			cp.SavePath = savePath
+			resolveSub = &cp
+		}
+		if resolved := stripLocalDownloadPrefixForDispatch(d.downloadDirResolver(ctx, resolveSub, tor)); resolved != "" {
+			savePath = resolved
+		}
 	}
 	drv, err := d.mgr.Get(dlName)
 	if err != nil {

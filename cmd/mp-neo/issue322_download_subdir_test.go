@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -93,27 +92,7 @@ func TestIssue322_DownloadDirResolver_CategoryYAML_ExplicitSavePath_And_PathMapp
 	// 复用与 app.go 一致的 WithDownloadDirResolver 接线逻辑
 	dlAdapter := chain.NewDownloaderDispatcherAdapter(dlMgr).
 		WithHistoryDB(database).
-		WithDownloadDirResolver(func(rctx context.Context, sub *chain.SubscribeRecord, _ domain.TorrentInfo) string {
-			if sub == nil {
-				return ""
-			}
-			cat := ""
-			if sub.TMDBID > 0 && mediaChain != nil {
-				detail, derr := mediaChain.GetDetail(rctx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type)
-				if derr == nil && detail != nil {
-					cat = strings.TrimSpace(detail.Category)
-					if cat == "" && catMatcher != nil {
-						cat = strings.TrimSpace(catMatcher.MatchMediaInfo(detail))
-					}
-				}
-			}
-			if cat == "" {
-				if meta := chain.SubscribeDispatchMetaFromContext(rctx); meta != nil {
-					cat = strings.TrimSpace(meta.MediaCategory)
-				}
-			}
-			return resolveDownloadDirForMedia(rctx, database, sub.Type, cat)
-		})
+		WithDownloadDirResolver(buildSubscribeDownloadDirResolver(database, mediaChain, catMatcher))
 
 	dispatch := func(sub *chain.SubscribeRecord, hexDigit string) string {
 		t.Helper()
