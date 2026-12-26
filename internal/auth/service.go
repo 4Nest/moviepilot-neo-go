@@ -359,7 +359,7 @@ func (s *Service) verifyMFAIfRequired(ctx context.Context, user *db.User, mfaCod
 	// 只有密码校验通过后才返回 MFA 需求，防止枚举账号安全配置
 	if user.IsOTP {
 		methods := []string{"otp"}
-		if pks, err := s.db.ListPassKeysByUserID(ctx, user.ID); err == nil && len(pks) > 0 {
+		if pks, err := s.db.ListPassKeysByOwner(ctx, user.ID, db.UserOwnerIdentity(user)); err == nil && len(pks) > 0 {
 			methods = append(methods, "passkey")
 		}
 		if strings.TrimSpace(mfaCode) == "" {

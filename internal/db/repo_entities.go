@@ -3954,10 +3954,92 @@ func (d *DB) SetUserActive(ctx context.Context, username string, active bool) er
 	return err
 }
 
-// DeleteUserByName 删除指定非超管用户。
+// deleteUsersInTx 在单事务内原子删除目标非超管用户及其关联的全部认证凭据与个人配置（passkey/mcpapikey/userconfig），
+// 杜绝删号后遗留孤儿凭据导致跨账号接管或配置污染。
+func deleteUsersInTx(ctx context.Context, tx *Tx, targets []User) error {
+	for _, u := range targets {
+		ownerID := UserOwnerIdentity(&u)
+		if ownerID != "" {
+			if _, err := tx.Exec(ctx, `DELETE FROM passkey WHERE user_id = ? OR owner_identity = ?`, u.ID, ownerID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM mcpapikey WHERE user_id = ? OR owner_identity = ?`, u.ID, ownerID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `DELETE FROM passkey WHERE user_id = ?`, u.ID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM mcpapikey WHERE user_id = ?`, u.ID); err != nil {
+				return err
+			}
+		}
+		if strings.TrimSpace(u.Name) != "" {
+			if _, err := tx.Exec(ctx, `DELETE FROM userconfig WHERE username = ?`, u.Name); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM "user" WHERE id = ? AND is_superuser = ?`, u.ID, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteUserByName 在单事务内删除指定非超管用户，并级联清理其 passkey、mcpapikey 与 userconfig。
 func (d *DB) DeleteUserByName(ctx context.Context, username string) error {
-	_, err := d.Exec(ctx, `DELETE FROM "user" WHERE name = ? AND is_superuser = ?`, username, false)
-	return err
+	targetName := strings.TrimSpace(username)
+	if targetName == "" {
+		return nil
+	}
+	return d.WithTx(ctx, func(tx *Tx) error {
+		rows, err := tx.Query(ctx,
+			`SELECT id, name, COALESCE(notification_identity, '') FROM "user" WHERE name = ? AND is_superuser = ?`,
+			targetName, false,
+		)
+		if err != nil {
+			return err
+		}
+		var targets []User
+		for rows.Next() {
+			var u User
+			if serr := rows.Scan(&u.ID, &u.Name, &u.NotificationIdentity); serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			targets = append(targets, u)
+		}
+		rerr := rows.Err()
+		_ = rows.Close()
+		if rerr != nil {
+			return rerr
+		}
+		if len(targets) == 0 {
+			return nil
+		}
+		return deleteUsersInTx(ctx, tx, targets)
+	})
+}
+
+// DeleteUserByID 在单事务内按主键删除指定非超管用户，并级联清理其 passkey、mcpapikey 与 userconfig。
+func (d *DB) DeleteUserByID(ctx context.Context, userID int64) error {
+	if userID <= 0 {
+		return nil
+	}
+	return d.WithTx(ctx, func(tx *Tx) error {
+		var u User
+		err := tx.QueryRow(ctx,
+			`SELECT id, name, COALESCE(notification_identity, '') FROM "user" WHERE id = ? AND is_superuser = ?`,
+			userID, false,
+		).Scan(&u.ID, &u.Name, &u.NotificationIdentity)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return deleteUsersInTx(ctx, tx, []User{u})
+	})
 }
 
 func asMap(v any) map[string]any {

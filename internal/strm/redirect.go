@@ -183,26 +183,42 @@ func ParseRedirectPathSegments(reqPath string) (storage, pickCode, shareCode, fi
 
 // parsedRedirectFields 保存 Writer 与 RedirectHandler 共享解析契约产出的规范字段。
 type parsedRedirectFields struct {
-	storage        string
-	pickCode       string
-	shareCode      string
-	receiveCode    string
-	fileID         string
-	sig            string
-	tailFilename   string
-	pathCands      []string
-	cloudPathCands []string
+	storage            string
+	pickCode           string
+	shareCode          string
+	receiveCode        string
+	fileID             string
+	sig                string
+	tailFilename       string
+	pathCands          []string
+	cloudPathCands     []string
+	inlineSig          string
+	inlinePathCands    []string
+	inlineTailFilename string
 }
 
 func parseRedirectFieldsFromRawURL(rawURL, defaultSlug string) parsedRedirectFields {
+	var parsed parsedRedirectFields
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		if qIdx := strings.IndexByte(rawURL, '?'); qIdx >= 0 {
-			return parseRedirectRequestFields(rawURL[:qIdx], rawURL[:qIdx], rawURL[qIdx+1:], defaultSlug)
+			parsed = parseRedirectRequestFields(rawURL[:qIdx], rawURL[:qIdx], rawURL[qIdx+1:], defaultSlug)
+		} else {
+			parsed = parseRedirectRequestFields(rawURL, rawURL, "", defaultSlug)
 		}
-		return parseRedirectRequestFields(rawURL, rawURL, "", defaultSlug)
+	} else {
+		parsed = parseRedirectRequestFields(u.Path, u.EscapedPath(), u.RawQuery, defaultSlug)
 	}
-	return parseRedirectRequestFields(u.Path, u.EscapedPath(), u.RawQuery, defaultSlug)
+	// Writer 算签模板阶段：当 {{sig}} 位于非结构化路径段（query 中未携带 sig）时，
+	// 启用剥离了内联签名哨兵后的路径候选，保证与 RedirectHandler 内联路径验签完全对称。
+	if parsed.sig == "" && parsed.inlineSig != "" {
+		parsed.sig = parsed.inlineSig
+		parsed.pathCands = parsed.inlinePathCands
+		if parsed.inlineTailFilename != "" {
+			parsed.tailFilename = parsed.inlineTailFilename
+		}
+	}
+	return parsed
 }
 
 func trimRedirectPathPrefix(p string) string {
@@ -403,23 +419,47 @@ func parseRedirectRequestFields(reqPath, escapedPath, rawQuery, defaultSlug stri
 		storage = defaultSlug
 	}
 
-	// H20-R06-02：非结构化路径（例如自定义模板把 {{sig}} 放在路径段而把 pick_code/file_id 放在 query）
-	// 需提取并剥离路径中的独立 16-hex 签名段，避免签名/哨兵进入 pathCands 且避免服务端漏提 path 中的 sig。
+	// H20-R06-02 & H10-R21-02：
+	// 1. 当 query（或结构化路径段）已携带 sig 时，绝不盲目剥离非结构化路径中看似 16-hex 的普通目录名；
+	// 2. 仅当 sig 为空且属于非结构化路径时，才额外解析一份内联路径签名候选（inlineSig / inlinePathCands），
+	//    同时保留原始未剥离路径于 pathCands（无签名模式与按原始路径回查均不受 16-hex 目录名误伤；
+	//    开启签名校验时仅在按内联路径签名验证通过后才切换采用剥离路径）。
 	trimmedPath := trimRedirectPathPrefix(reqPath)
 	rawTrimmedPath := trimRedirectPathPrefix(escapedPath)
 	noStructuredID := pickCode == "" && shareCode == "" && fileID == ""
+	var (
+		inlineSig          string
+		inlinePathCands    []string
+		inlineTailFilename string
+	)
 	if !matchedStructured && trimmedPath != "" {
-		if pathSig, cleanP, cleanRawP := extractInlinePathSig(trimmedPath, rawTrimmedPath, !noStructuredID); pathSig != "" {
-			if sig == "" {
-				sig = pathSig
-			}
-			trimmedPath = cleanP
-			rawTrimmedPath = cleanRawP
-		}
 		// 兼容旧模板在空 pick_code 下遗留的 /p//<filename> 空段前缀，避免将其视为多级相对路径
 		if !noStructuredID && strings.HasPrefix(trimmedPath, "p//") {
 			trimmedPath = strings.TrimPrefix(trimmedPath, "p//")
 			rawTrimmedPath = strings.TrimPrefix(rawTrimmedPath, "p//")
+		}
+		if sig == "" {
+			if pathSig, cleanP, cleanRawP := extractInlinePathSig(trimmedPath, rawTrimmedPath, !noStructuredID); pathSig != "" {
+				inlineSig = pathSig
+				if !noStructuredID && strings.HasPrefix(cleanP, "p//") {
+					cleanP = strings.TrimPrefix(cleanP, "p//")
+					cleanRawP = strings.TrimPrefix(cleanRawP, "p//")
+				}
+				if len(pathCands) == 0 && cleanP != "" && (noStructuredID || strings.Contains(cleanP, "/")) {
+					if cleanRawP != "" {
+						if p1, err := url.PathUnescape(cleanRawP); err == nil {
+							inlinePathCands = appendUniqueStr(inlinePathCands, p1)
+						}
+					}
+					inlinePathCands = appendUniqueStr(inlinePathCands, cleanP)
+				} else if len(pathCands) > 0 {
+					inlinePathCands = append([]string(nil), pathCands...)
+				}
+				inlineTailFilename = extractPlainTailFilename(cleanRawP)
+				if inlineTailFilename == "" {
+					inlineTailFilename = extractPlainTailFilename(cleanP)
+				}
+			}
 		}
 	}
 
@@ -463,15 +503,18 @@ func parseRedirectRequestFields(reqPath, escapedPath, rawQuery, defaultSlug stri
 	}
 
 	return parsedRedirectFields{
-		storage:        storage,
-		pickCode:       pickCode,
-		shareCode:      shareCode,
-		receiveCode:    receiveCode,
-		fileID:         fileID,
-		sig:            sig,
-		tailFilename:   tailFilename,
-		pathCands:      pathCands,
-		cloudPathCands: cloudPathCands,
+		storage:            storage,
+		pickCode:           pickCode,
+		shareCode:          shareCode,
+		receiveCode:        receiveCode,
+		fileID:             fileID,
+		sig:                sig,
+		tailFilename:       tailFilename,
+		pathCands:          pathCands,
+		cloudPathCands:     cloudPathCands,
+		inlineSig:          inlineSig,
+		inlinePathCands:    inlinePathCands,
+		inlineTailFilename: inlineTailFilename,
 	}
 }
 
@@ -495,23 +538,39 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sig := parsed.sig
 	pathCands := parsed.pathCands
 	cloudPathCands := parsed.cloudPathCands
+	tailFilename := parsed.tailFilename
+
+	verifyWithCandidates := func(candidateSig string, pCands []string) bool {
+		if VerifyRedirectSignature(h.SigningSecret, candidateSig, storage, pickCode, shareCode, fileID, "") {
+			return true
+		}
+		for _, pc := range pCands {
+			if VerifyRedirectSignature(h.SigningSecret, candidateSig, storage, pickCode, shareCode, fileID, pc) {
+				return true
+			}
+		}
+		for _, cc := range cloudPathCands {
+			if VerifyRedirectSignature(h.SigningSecret, candidateSig, storage, pickCode, shareCode, fileID, cc) {
+				return true
+			}
+		}
+		return false
+	}
 
 	// 可选签名校验（按双候选匹配，防 '+' 编码差异误拒；兼容 /redirect/<filename>?pick_code=... 无 path 查询参数，以及 path/cloud_path 模板）
 	if h.SigningSecret != "" {
-		sigOK := VerifyRedirectSignature(h.SigningSecret, sig, storage, pickCode, shareCode, fileID, "")
-		if !sigOK && len(pathCands) > 0 {
-			for _, pc := range pathCands {
-				if VerifyRedirectSignature(h.SigningSecret, sig, storage, pickCode, shareCode, fileID, pc) {
-					sigOK = true
-					break
-				}
-			}
-		}
-		if !sigOK && len(cloudPathCands) > 0 {
-			for _, cc := range cloudPathCands {
-				if VerifyRedirectSignature(h.SigningSecret, sig, storage, pickCode, shareCode, fileID, cc) {
-					sigOK = true
-					break
+		sigOK := false
+		if sig != "" {
+			sigOK = verifyWithCandidates(sig, pathCands)
+		} else if parsed.inlineSig != "" {
+			// 仅当 query / 结构化路径未携带 sig 时，尝试按内联路径签名验签；
+			// 仅在验证通过后才剥离该签名段，避免把普通 16-hex 目录名误当签名剥离。
+			if verifyWithCandidates(parsed.inlineSig, parsed.inlinePathCands) {
+				sigOK = true
+				sig = parsed.inlineSig
+				pathCands = parsed.inlinePathCands
+				if parsed.inlineTailFilename != "" {
+					tailFilename = parsed.inlineTailFilename
 				}
 			}
 		}
@@ -556,15 +615,15 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if matchedRec == nil && parsed.tailFilename != "" {
+		if matchedRec == nil && tailFilename != "" {
 			if h.FallbackByFilename != nil {
-				matchedRec, _ = h.FallbackByFilename(r.Context(), storage, parsed.tailFilename)
+				matchedRec, _ = h.FallbackByFilename(r.Context(), storage, tailFilename)
 			} else if fnStore, ok := h.Store.(strmFilenameFallbackStore); ok {
-				matchedRec, _ = fnStore.GetStrmByFilename(r.Context(), storage, parsed.tailFilename)
+				matchedRec, _ = fnStore.GetStrmByFilename(r.Context(), storage, tailFilename)
 			}
 		}
-	} else if parsed.tailFilename != "" && h.FallbackByFilename != nil {
-		matchedRec, _ = h.FallbackByFilename(r.Context(), storage, parsed.tailFilename)
+	} else if tailFilename != "" && h.FallbackByFilename != nil {
+		matchedRec, _ = h.FallbackByFilename(r.Context(), storage, tailFilename)
 	}
 
 	var fallbackCloudPaths []string
