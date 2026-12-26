@@ -328,6 +328,7 @@ type TorrentInfo struct {
 	PageURL              string   `json:"page_url,omitempty"`
 	Size                 int64    `json:"size,omitempty"`
 	Seeders              int      `json:"seeders,omitempty"`
+	SeedersKnown         bool     `json:"seeders_known,omitempty"`
 	Peers                int      `json:"peers,omitempty"`
 	Grabs                int      `json:"grabs,omitempty"`
 	PubDate              string   `json:"pubdate,omitempty"`
@@ -345,6 +346,23 @@ type TorrentInfo struct {
 	TMDBID               int       `json:"tmdbid,omitempty"`
 	TMDBMediaType        MediaType `json:"tmdb_type,omitempty"`
 	InfoHash             string    `json:"info_hash,omitempty"`
+}
+
+// SeederHealthTier 返回种子的做种健康度分档（数值越大越优先）：
+//   - 2：健康多做种（Seeders >= 2），或来源未上报做种信息（如普通 RSS 源：Seeders==0 && !SeedersKnown && Peers==0 && Grabs==0，避免误降权正常 RSS）；
+//   - 1：1 保种孤种（Seeders == 1），优先级默认排在健康多做种之后；
+//   - 0：确凿断种（Seeders <= 0 且来源已上报做种数或存在 Peers/Grabs 状态），优先级默认排在最后。
+func SeederHealthTier(t TorrentInfo) int {
+	if t.Seeders >= 2 {
+		return 2
+	}
+	if t.Seeders == 1 {
+		return 1
+	}
+	if t.SeedersKnown || t.Peers > 0 || t.Grabs > 0 {
+		return 0
+	}
+	return 2
 }
 
 // MediaStream 表示精简后的单条音/视频/字幕流元数据（兼容 Emby MediaStreams 字段，压缩存于 strm_mediainfo_cache）。

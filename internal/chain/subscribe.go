@@ -4909,8 +4909,11 @@ versionLoop:
 			})
 		}
 
-		// 按 EncodedPriority 降序、全季包优先、做种数降序排序
+		// 按做种健康度分档（多做种 >=2 / 未知做种 RSS > 1 保种 > 确凿断种 0）、EncodedPriority 降序、全季包优先、做种数降序排序
 		sort.SliceStable(qualified, func(i, j int) bool {
+			if hi, hj := domain.SeederHealthTier(qualified[i].item.Torrent), domain.SeederHealthTier(qualified[j].item.Torrent); hi != hj {
+				return hi > hj
+			}
 			if qualified[i].decision.EncodedPriority != qualified[j].decision.EncodedPriority {
 				return qualified[i].decision.EncodedPriority > qualified[j].decision.EncodedPriority
 			}
@@ -5132,6 +5135,9 @@ versionLoop:
 
 			if demotedPack && len(remainingGroup) > 1 {
 				sort.SliceStable(remainingGroup, func(i, j int) bool {
+					if hi, hj := domain.SeederHealthTier(remainingGroup[i].item.Torrent), domain.SeederHealthTier(remainingGroup[j].item.Torrent); hi != hj {
+						return hi > hj
+					}
 					if remainingGroup[i].decision.EncodedPriority != remainingGroup[j].decision.EncodedPriority {
 						return remainingGroup[i].decision.EncodedPriority > remainingGroup[j].decision.EncodedPriority
 					}
@@ -5182,6 +5188,9 @@ versionLoop:
 					lb := len(candActionableEpisodes(groupSelected[order[b]]))
 					if la != lb {
 						return la > lb
+					}
+					if ha, hb := domain.SeederHealthTier(groupSelected[order[a]].item.Torrent), domain.SeederHealthTier(groupSelected[order[b]].item.Torrent); ha != hb {
+						return ha > hb
 					}
 					return groupSelected[order[a]].decision.EncodedPriority > groupSelected[order[b]].decision.EncodedPriority
 				})
@@ -5701,6 +5710,28 @@ versionLoop:
 			}
 
 			recordCandOutcome(sel.candIdx, "selected")
+			// 对最终命中推送的候选（含电影与已具集号剧集），若列表页副标题仍以 `..`/`...`/`…` 截断，
+			// 复用同一单轮预算、1h 缓存与站点流控冷却按需补抓详情页完整副标题，避免通知卡片出现截断残句。
+			if c.deps.DetailSubtitleFetcher != nil &&
+				indexer.LooksTruncatedSubtitle(sel.item.Torrent.Description) &&
+				strings.TrimSpace(sel.item.Torrent.PageURL) != "" {
+				pageKey := strings.TrimSpace(sel.item.Torrent.PageURL)
+				fullSub, cached := detailSubRefetched[pageKey]
+				siteDomKey := indexer.NormalizeDomain(sel.item.Torrent.SiteDomain)
+				if !cached && detailSubFetchCount < 8 && (siteDomKey == "" || !detailSubRateLimitedSites[siteDomKey]) {
+					detailSubFetchCount++
+					fetched, ferr := c.deps.DetailSubtitleFetcher(ctx, sel.item.Torrent)
+					if ferr == nil {
+						fullSub = strings.TrimSpace(fetched)
+					} else if isRL, _ := indexer.IsRateLimitError(ferr); isRL && siteDomKey != "" {
+						detailSubRateLimitedSites[siteDomKey] = true
+					}
+					detailSubRefetched[pageKey] = fullSub
+				}
+				if fullSub != "" && fullSub != sel.item.Torrent.Description {
+					sel.item.Torrent.Description = fullSub
+				}
+			}
 			selRec := CandidateDecisionRecord{
 				CandidateID:     sel.candidateID,
 				ContentVariant:  sel.variant,

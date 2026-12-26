@@ -713,17 +713,20 @@ func simulateCompiledPK(preFilters []*compiledProfile, cp *compiledProfile, cand
 		if out[i].Decision.Passed != out[j].Decision.Passed {
 			return out[i].Decision.Passed
 		}
+		var torI, torJ domain.TorrentInfo
+		if out[i].Torrent != nil {
+			torI = *out[i].Torrent
+		}
+		if out[j].Torrent != nil {
+			torJ = *out[j].Torrent
+		}
+		if hi, hj := domain.SeederHealthTier(torI), domain.SeederHealthTier(torJ); hi != hj {
+			return hi > hj
+		}
 		if out[i].Decision.EncodedPriority != out[j].Decision.EncodedPriority {
 			return out[i].Decision.EncodedPriority > out[j].Decision.EncodedPriority
 		}
-		ti, tj := 0, 0
-		if out[i].Torrent != nil {
-			ti = out[i].Torrent.Seeders
-		}
-		if out[j].Torrent != nil {
-			tj = out[j].Torrent.Seeders
-		}
-		return ti > tj
+		return torI.Seeders > torJ.Seeders
 	})
 	return out
 }

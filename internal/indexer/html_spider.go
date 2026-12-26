@@ -446,19 +446,20 @@ func (s *HTMLSpider) parseHTMLDecoded(htmlBody string, browseMode bool) ([]domai
 			}
 		} else if !cardMatched {
 			// 当规则显式命中了 font.subtitle / div.subtitle 等节点（needSemanticDesc=false）时，
-			// 若命中节点内部嵌套了标签（如彩虹岛 div.tag）或 H&R 徽章（如 div.circle > div.circle-text），
-			// 仍需从原始 DOM 剥离标签/徽章并补充采集语义标签，避免混入副标题或丢失 labels。
+			// 优先从节点或其内嵌非标签元素的 title 属性恢复被站点截断为 `..` 的完整副标题；
+			// 若命中节点内部嵌套了标签（如 div.tag）或 H&R 徽章（如 div.circle > div.circle-text），
+			// 同时从原始 DOM 剥离标签/徽章并补充采集语义标签，避免混入副标题或丢失 labels。
 			var descNode *html.Node
 			if descSelRaw != "" && descCfg.Attribute == "" {
 				descNode = queryFirstCSS(row, descSelRaw)
 			}
-			if descNode != nil && strings.TrimSpace(descCfg.Remove) == "" && hasEmbeddedTagOrHR(descNode) {
-				attrTitle := strings.TrimSpace(getAttr(descNode, "title"))
-				cleaned := extractSubtitleElementText(descNode)
-				if attrTitle != "" && len([]rune(attrTitle)) > len([]rune(cleaned)) && attrTitle != title {
-					cleaned = attrTitle
+			if descNode != nil && strings.TrimSpace(descCfg.Remove) == "" {
+				if hasEmbeddedTagOrHR(descNode) {
+					desc = bestSubtitleTextFromNode(descNode, title)
+				} else if restored := bestSubtitleTextFromNode(descNode, title); restored != "" &&
+					(len([]rune(restored)) > len([]rune(desc)) || (LooksTruncatedSubtitle(desc) && !LooksTruncatedSubtitle(restored))) {
+					desc = restored
 				}
-				desc = cleaned
 			}
 			if len(labels) == 0 {
 				seenLbl := make(map[string]struct{})
@@ -545,14 +546,16 @@ func (s *HTMLSpider) parseHTMLDecoded(htmlBody string, browseMode bool) ([]domai
 
 		sizeBytes := ParseFileSizeBytes(sizeStr)
 		seeders := parseFirstInt(seedersStr)
+		seedersKnown := seedersStr != "" && reFirstInt.FindString(strings.ReplaceAll(seedersStr, ",", "")) != ""
 		peers := parseFirstInt(leechersStr)
 		grabs := parseFirstInt(grabsStr)
-		// 针对 10~11 列现代 NexusPHP 站点（如观众/春天等带进度列、管理列），若默认选择器错位导致 size 不含单位或 <1KB，
+		// 针对 10~11 列现代 NexusPHP 站点（带进度列、管理列），若默认选择器错位导致 size 不含单位或 <1KB，
 		// 自动以语义类或严格体积正则定位真实 size 列作为锚点，精确定位 pubdate / size / seeders / peers / grabs。
 		if !isStrictFileSizeText(sizeStr) || sizeBytes < 1024 {
 			if mSize, mSeed, mPeer, mGrab, mDate, ok := resolveNexusRowMetrics(row); ok {
 				sizeBytes = mSize
 				seeders = mSeed
+				seedersKnown = true
 				peers = mPeer
 				grabs = mGrab
 				if mDate != "" {
@@ -565,6 +568,7 @@ func (s *HTMLSpider) parseHTMLDecoded(htmlBody string, browseMode bool) ([]domai
 		if (seeders == 0 && peers == 0 && grabs == 0) || hasModernCardPeersNode(row) {
 			if mSize, mSeed, mPeer, mGrab, mDate, ok := extractSemanticPeersMetrics(row, nil); ok {
 				seeders = mSeed
+				seedersKnown = true
 				peers = mPeer
 				grabs = mGrab
 				if (!isStrictFileSizeText(sizeStr) || sizeBytes < 1024) && mSize > 0 {
@@ -592,6 +596,7 @@ func (s *HTMLSpider) parseHTMLDecoded(htmlBody string, browseMode bool) ([]domai
 			PageURL:              resolveRelURL(baseURL, details),
 			Size:                 sizeBytes,
 			Seeders:              seeders,
+			SeedersKnown:         seedersKnown,
 			Peers:                peers,
 			Grabs:                grabs,
 			PubDate:              dateAdded,
@@ -1071,19 +1076,14 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 	// 优先取完整 title 属性或跳过内嵌标签/H&R 徽章后的干净文本
 	for _, sel := range []string{`font.subtitle`, `div.torrent-subtitle`, `span.torrent-subtitle`, `div.subtitle`, `span.subtitle`, `p.subtitle`, `div[class*="subtitle"]`, `span[class*="subtitle"]`} {
 		for _, el := range queryAllCSS(titleCell, sel) {
-			attrTitle := strings.TrimSpace(getAttr(el, "title"))
-			visText := extractSubtitleElementText(el)
-			chosen := visText
-			if attrTitle != "" && len([]rune(attrTitle)) > len([]rune(visText)) && attrTitle != title {
-				chosen = attrTitle
-			}
-			if chosen != "" && chosen != title {
+			if chosen := bestSubtitleTextFromNode(el, title); chosen != "" && chosen != title {
 				return chosen, labels
 			}
 		}
 	}
 
-	// 4. DOM 精准剥离：跳过 details.php 主标题锚点、下载/收藏图标链接、促销倒计时节点、H&R 徽章与站点标签节点，保留干净副标题
+	// 4. DOM 精准剥离：跳过 details.php 主标题锚点、下载/收藏图标链接、促销倒计时节点、H&R 徽章与站点标签节点，
+	// 若文本容器节点自带未截断的完整 title 属性（如 <span title="完整副标题">...冒..</span>），优先读取完整 title。
 	var b strings.Builder
 	var walk func(*html.Node)
 	walk = func(cur *html.Node) {
@@ -1128,10 +1128,27 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 					return
 				}
 			}
-			if tag == "span" || tag == "font" || tag == "div" {
+			if tag == "span" || tag == "font" || tag == "div" || tag == "p" {
 				txt := strings.TrimSpace(nodeText(cur))
 				if txt != "" && (strings.Contains(txt, "剩余时间") || strings.Contains(txt, "剩餘時間") || strings.HasPrefix(txt, "(限时") || strings.HasPrefix(txt, "(限時")) && len([]rune(txt)) <= 36 {
 					return
+				}
+				if cur != titleCell && !hasCSS(cur, `a[href*="details.php"], a[href*="/t/"]`) {
+					vis := extractSubtitleElementText(cur)
+					if attrTitle := normalizeInlineWhitespace(stripInvisibleChars(getAttr(cur, "title"))); isBetterSubtitleAttr(attrTitle, vis, title) {
+						if tag == "div" || tag == "p" {
+							b.WriteByte('\n')
+						} else {
+							b.WriteByte(' ')
+						}
+						b.WriteString(attrTitle)
+						if tag == "div" || tag == "p" {
+							b.WriteByte('\n')
+						} else {
+							b.WriteByte(' ')
+						}
+						return
+					}
 				}
 			}
 			if tag == "div" || tag == "p" {
@@ -1437,6 +1454,53 @@ func extractSubtitleElementText(el *html.Node) string {
 	}
 	walk(el)
 	return normalizeInlineWhitespace(b.String())
+}
+
+// isBetterSubtitleAttr 判断元素上的 title 属性是否为可替代截断可见文本的完整副标题，
+// 显式排除主标题、时间戳、促销倒计时及短徽章提示文案。
+func isBetterSubtitleAttr(attrTitle, visText, mainTitle string) bool {
+	if attrTitle == "" || attrTitle == mainTitle {
+		return false
+	}
+	if reStdDatePrefix.MatchString(attrTitle) || strings.Contains(attrTitle, "剩余时间") || strings.Contains(attrTitle, "剩餘時間") {
+		return false
+	}
+	if isShortBadgeText(attrTitle) {
+		return false
+	}
+	attrLen := len([]rune(attrTitle))
+	visLen := len([]rune(visText))
+	if attrLen > visLen {
+		return true
+	}
+	return LooksTruncatedSubtitle(visText) && !LooksTruncatedSubtitle(attrTitle) && attrLen >= visLen
+}
+
+// bestSubtitleTextFromNode 从副标题节点优先提取完整未截断的副标题文本：
+// 1. 若节点自身携带更完整的 title 属性，直接采用；
+// 2. 否则提取清洗后的可见文本，并在其内层存在带更完整 title 属性的文本元素（如 <span title="...">...冒..</span>）时恢复完整副标题。
+func bestSubtitleTextFromNode(el *html.Node, mainTitle string) string {
+	if el == nil {
+		return ""
+	}
+	visText := extractSubtitleElementText(el)
+	if attrTitle := normalizeInlineWhitespace(stripInvisibleChars(getAttr(el, "title"))); isBetterSubtitleAttr(attrTitle, visText, mainTitle) {
+		return attrTitle
+	}
+	best := visText
+	for _, child := range queryAllCSS(el, `span[title], font[title], div[title], p[title]`) {
+		if isHitAndRunBadgeNode(child) || isAtomicTagNode(child) || isOnlyTagOrBadgeContainer(child, 0) {
+			continue
+		}
+		if hasCSS(child, `a[href*="details.php"], a[href*="/t/"]`) {
+			continue
+		}
+		attrTitle := normalizeInlineWhitespace(stripInvisibleChars(getAttr(child, "title")))
+		if isBetterSubtitleAttr(attrTitle, best, mainTitle) {
+			best = attrTitle
+		}
+	}
+	return best
 }
 
 // stripInvisibleChars 清除网页文本中的软连字符（&shy; / \u00ad）、零宽空格（\u200b）与首尾空白。
@@ -2685,17 +2749,20 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 		}
 		var sizeBytes int64
 		var seeders, peers, grabs int
+		var seedersKnown bool
 		var pubDate string
 
 		if strings.EqualFold(row.Data, "tr") {
 			if sz, sd, pr, gr, pd, ok := resolveNexusRowMetrics(row); ok {
 				sizeBytes, seeders, peers, grabs, pubDate = sz, sd, pr, gr, pd
+				seedersKnown = true
 			}
 		}
 		if sizeBytes <= 0 || (seeders == 0 && peers == 0 && grabs == 0) || hasModernCardPeersNode(row) {
 			mSize, mSeed, mPeer, mGrab, mDate, hasSemPeers := extractModernDivMetricsInternal(row, anchor)
 			if hasSemPeers {
 				seeders, peers, grabs = mSeed, mPeer, mGrab
+				seedersKnown = true
 				if sizeBytes <= 0 && mSize > 0 {
 					sizeBytes = mSize
 				}
@@ -2704,6 +2771,9 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 				}
 			} else if sizeBytes <= 0 {
 				sizeBytes, seeders, peers, grabs, pubDate = mSize, mSeed, mPeer, mGrab, mDate
+				if mSize > 0 {
+					seedersKnown = true
+				}
 			}
 		}
 
@@ -2743,6 +2813,7 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 			PageURL:              resolveRelURL(baseURL, href),
 			Size:                 sizeBytes,
 			Seeders:              seeders,
+			SeedersKnown:         seedersKnown,
 			Peers:                peers,
 			Grabs:                grabs,
 			PubDate:              pubDate,
@@ -2856,7 +2927,10 @@ func extractFallbackAnchorTitle(anchor, row *html.Node) string {
 func extractFallbackDescription(row, anchor *html.Node, title string) string {
 	for _, sel := range []string{`[class*="__row-sub"]`, `div[class*="subtitle"]`, `span[class*="subtitle"]`, `p[class*="subtitle"]`, `div.name_left span`, `td.embedded`} {
 		for _, el := range queryAllCSS(row, sel) {
-			txt := strings.TrimSpace(nodeText(el))
+			txt := bestSubtitleTextFromNode(el, title)
+			if txt == "" {
+				txt = strings.TrimSpace(nodeText(el))
+			}
 			if txt != "" && txt != title {
 				return txt
 			}
@@ -2975,7 +3049,7 @@ func resolveModernCardTitleAndDesc(row, anchor *html.Node) (title, desc string, 
 	aText := normalizeInlineWhitespace(stripInvisibleChars(nodeText(anchor)))
 	var subText string
 	if subNode != nil {
-		subText = extractSubtitleElementText(subNode)
+		subText = bestSubtitleTextFromNode(subNode, firstNonEmpty(aAttrTitle, aText))
 		if subText == "" {
 			subText = normalizeInlineWhitespace(stripInvisibleChars(nodeText(subNode)))
 		}

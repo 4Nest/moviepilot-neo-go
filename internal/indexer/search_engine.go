@@ -917,6 +917,15 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 	if !req.PreserveOrder && len(finalItems) > 1 {
 		sort.SliceStable(order, func(i, j int) bool {
 			a, b := finalItems[order[i]], finalItems[order[j]]
+			aPassed := a.Decision == nil || a.Decision.Passed
+			bPassed := b.Decision == nil || b.Decision.Passed
+			if aPassed != bPassed {
+				return aPassed
+			}
+			// 健康多做种 (>=2) 及未上报做种数来源优先于 1 保种 (==1)，1 保种优先于确凿断种 (==0)
+			if ha, hb := domain.SeederHealthTier(a.Torrent), domain.SeederHealthTier(b.Torrent); ha != hb {
+				return ha > hb
+			}
 			pi := priorityOfItem(a)
 			pj := priorityOfItem(b)
 			if pi != pj {
@@ -2916,18 +2925,22 @@ func torrentDedupKeys(t domain.TorrentInfo) (string, string) {
 }
 
 // isBetterDedupCandidate 在跨站聚合去重命中同 InfoHash/备用键时比较新旧副本质量，
-// 防止先返回的被 L1 拒绝或非免费副本抢占槽位、吞掉后续他站合格/免费副本。
+// 防止先返回的被 L1 拒绝、断种/孤种或非免费副本抢占槽位、吞掉后续他站健康/合格/免费副本。
 // 比较优先级：
 //  1. L1 通过（或未启用过滤）严格优于 L1 拒绝；
-//  2. 过滤优先级 EncodedPriority 更高（同优先级时更低 TierIndex 更优）；
-//  3. 更低下载流量系数 DownloadVolumeFactor（免费 0.0x > 半免 0.5x > 非免费 1.0x）；
-//  4. 更高做种数 Seeders。
+//  2. 做种健康度分档更高（健康多做种 >=2 / 未知做种 > 1 保种 > 确凿断种 0）；
+//  3. 过滤优先级 EncodedPriority 更高（同优先级时更低 TierIndex 更优）；
+//  4. 更低下载流量系数 DownloadVolumeFactor（免费 0.0x > 半免 0.5x > 非免费 1.0x）；
+//  5. 更高做种数 Seeders。
 // 完全平局时返回 false，保持先到达者稳定留存。
 func isBetterDedupCandidate(candidate, existing SearchResultItem) bool {
 	candPassed := candidate.Decision == nil || candidate.Decision.Passed
 	existPassed := existing.Decision == nil || existing.Decision.Passed
 	if candPassed != existPassed {
 		return candPassed
+	}
+	if ch, eh := domain.SeederHealthTier(candidate.Torrent), domain.SeederHealthTier(existing.Torrent); ch != eh {
+		return ch > eh
 	}
 	if candidate.Decision != nil && existing.Decision != nil {
 		if candidate.Decision.EncodedPriority != existing.Decision.EncodedPriority {

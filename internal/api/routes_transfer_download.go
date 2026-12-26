@@ -1101,10 +1101,21 @@ func (s *Server) handleDownloadClients(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	names := s.deps.Downloader.ListNames()
+	defaultName := strings.TrimSpace(s.deps.Downloader.DefaultName())
 	out := make([]map[string]any, 0, len(names))
 	for _, n := range names {
 		if drv, err := s.deps.Downloader.Get(n); err == nil && drv != nil {
-			out = append(out, map[string]any{"name": n, "type": drv.Type()})
+			isDefault := defaultName != "" && n == defaultName
+			item := map[string]any{
+				"name":    n,
+				"type":    drv.Type(),
+				"default": isDefault,
+			}
+			if isDefault {
+				out = append([]map[string]any{item}, out...)
+			} else {
+				out = append(out, item)
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, out)

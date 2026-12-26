@@ -2158,4 +2158,89 @@ describe('Issue #274：MediaCard 与 MediaBrowsePage 支持中键 / Ctrl / Cmd �
     expect(titleCallParams).not.toHaveProperty('sites')
     expect(titleCallParams).not.toHaveProperty('rule_groups')
   })
+
+  it('AddDownloadDialog 优先选中标记 default=true 的默认下载器，不误选排在首位的非默认下载器(如 BT)', async () => {
+    const sampleItem = {
+      media_info: { title: '示例电影', year: '2023', type: '电影' },
+      meta_info: { title: '示例电影', resource_pix: '2160p' },
+      torrent_info: {
+        site_name: 'SiteA',
+        title: 'Demo.Movie.2023.2160p.WEB-DL.H265-GroupA',
+        enclosure: 'https://sitea.example.test/download.php?id=1',
+        size: 10_000_000_000,
+        seeders: 24,
+        peers: 2,
+      },
+    }
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'download/clients') {
+        return [
+          { name: 'BT', type: 'qbittorrent', default: false },
+          { name: 'MainQB', type: 'qbittorrent', default: true },
+        ]
+      }
+      if (path === 'system/setting/Directories') return []
+      return []
+    })
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true, message: '已推送下载' })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <AddDownloadDialog open items={[sampleItem]} onOpenChange={vi.fn()} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    // 等待下载器列表加载并自动选中标记 default=true 的 MainQB（而非排首位的 BT）
+    expect(await screen.findByText('MainQB（默认）')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '开始下载' }))
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'download/add',
+        expect.objectContaining({
+          downloader: 'MainQB',
+        }),
+      )
+    })
+
+    // 若接口均未标记 default，则保持「默认下载器」空值交由后端默认路由，绝不盲选首项 BT
+    cleanup()
+    postSpy.mockClear()
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'download/clients') {
+        return [
+          { name: 'BT', type: 'qbittorrent' },
+          { name: 'MainQB', type: 'qbittorrent' },
+        ]
+      }
+      if (path === 'system/setting/Directories') return []
+      return []
+    })
+
+    const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc2}>
+        <MemoryRouter>
+          <AddDownloadDialog open items={[sampleItem]} onOpenChange={vi.fn()} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '开始下载' })).toBeEnabled()
+    })
+    fireEvent.click(screen.getByRole('button', { name: '开始下载' }))
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'download/add',
+        expect.objectContaining({
+          downloader: undefined,
+        }),
+      )
+    })
+  })
 })

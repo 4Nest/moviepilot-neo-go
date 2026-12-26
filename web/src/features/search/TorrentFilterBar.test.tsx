@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { AuiPopover, computePopoverCollisionPadding } from '@/design-system'
 import { EMPTY_TORRENT_FILTER, type TorrentFilterDimension, type TorrentFilterForm } from './torrentFilter'
 import { TorrentFilterBar, computeInlineDimensionCount } from './TorrentFilterBar'
 
@@ -274,6 +275,99 @@ describe('TorrentFilterBar 响应式平铺与窄屏溢出折叠（Issue #238）'
       expect(collapsedMoreBtn).toHaveAttribute('aria-expanded', 'false')
     } finally {
       ro.restore()
+    }
+  })
+
+  it('移动端 390px 视口下筛选 Popover 避让顶栏与左右安全边界，且点选 2160p 后锚点保持稳定不脱锚', () => {
+    // 1. 验证 Popover 默认安全碰撞边距在 390×844 移动端视口下自动避让吸顶导航栏与底部导航栏
+    const mobileInsets = computePopoverCollisionPadding({
+      viewportHeight: 844,
+      headerBottom: 56,
+      bottomNavHeight: 64,
+    })
+    expect(mobileInsets.top).toBeGreaterThanOrEqual(64)
+    expect(mobileInsets.left).toBe(12)
+    expect(mobileInsets.right).toBe(12)
+    expect(mobileInsets.bottom).toBeGreaterThanOrEqual(72)
+
+    // 2. 移动端 390px 场景下，点开「更多筛选」->「分辨率」并点击 2160p 后，面板保持打开并约束在安全宽度内
+    const ro = setupMockResizeObserver(340)
+    try {
+      const onToggleFilterValue = vi.fn()
+      const { rerender } = renderFilterBar({ onToggleFilterValue })
+      ro.emitWidth(340)
+
+      fireEvent.click(screen.getByRole('button', { name: '更多筛选' }))
+      fireEvent.click(screen.getByRole('button', { name: '分辨率' }))
+
+      const dialog = screen.getByRole('dialog')
+      expect(dialog).toBeInTheDocument()
+      expect(dialog.className).toContain('calc(100vw-24px)')
+
+      fireEvent.click(screen.getByRole('button', { name: '2160p' }))
+      expect(onToggleFilterValue).toHaveBeenCalledWith('resolution', '2160p')
+
+      // 模拟父组件更新 filterForm 并触发重渲染，Popover 打开期间不因计数角标增宽而脱锚卸载
+      rerender(
+        <TorrentFilterBar
+          totalCount={12}
+          filterForm={{ ...EMPTY_TORRENT_FILTER, resolution: ['2160p'] }}
+          filterOptions={FULL_OPTIONS}
+          sortField="default"
+          sortOrder="desc"
+          onSortFieldChange={vi.fn()}
+          onSortOrderChange={vi.fn()}
+          onToggleFilterValue={onToggleFilterValue}
+          onSelectAllDimension={vi.fn()}
+          onClearDimension={vi.fn()}
+          onClearAllFilters={vi.fn()}
+        />,
+      )
+      expect(screen.getByRole('dialog')).toBeInTheDocument()
+    } finally {
+      ro.restore()
+    }
+
+    // 3. 验证 AuiPopover（popover-clean）在 390×844 视口且触发器靠近 56px 顶栏时，top 钳位不盖顶栏且左右不溢出
+    const origInnerW = window.innerWidth
+    const origInnerH = window.innerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 })
+    Object.defineProperty(document.documentElement, 'clientWidth', { configurable: true, value: 390 })
+    try {
+      const header = document.createElement('header')
+      header.getBoundingClientRect = () =>
+        ({ top: 0, bottom: 56, left: 0, right: 390, width: 390, height: 56, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect
+      document.body.appendChild(header)
+
+      const anchor = document.createElement('button')
+      anchor.getBoundingClientRect = () =>
+        ({ top: 72, bottom: 100, left: 320, right: 380, width: 60, height: 28, x: 320, y: 72, toJSON: () => ({}) }) as DOMRect
+      document.body.appendChild(anchor)
+
+      const anchorRef = { current: anchor }
+      const { getByTestId, unmount } = render(
+        <AuiPopover open onClose={vi.fn()} anchor={anchorRef} side="top" align="start" data-testid="mobile-aui-pop">
+          <div>筛选内容</div>
+        </AuiPopover>,
+      )
+      const panel = getByTestId('mobile-aui-pop')
+      Object.defineProperty(panel, 'offsetWidth', { configurable: true, value: 300 })
+      Object.defineProperty(panel, 'offsetHeight', { configurable: true, value: 200 })
+      fireEvent(window, new Event('resize'))
+
+      const computedTop = Number.parseInt(panel.style.top, 10)
+      const computedLeft = Number.parseInt(panel.style.left, 10)
+      expect(computedTop).toBeGreaterThanOrEqual(64)
+      expect(computedLeft).toBeGreaterThanOrEqual(8)
+      expect(computedLeft + 300).toBeLessThanOrEqual(390 - 8)
+
+      unmount()
+      anchor.remove()
+      header.remove()
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerW })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerH })
     }
   })
 })
