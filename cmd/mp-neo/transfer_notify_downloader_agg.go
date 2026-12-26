@@ -928,13 +928,14 @@ func buildMergedDownloadAddedPayload(b *aggregatedDownloadAddedBatch) map[string
 
 	eps := b.sortedEpisodes()
 	if len(eps) > 0 {
-		epRange := chain.FormatEpisodesRange(eps)
-		out["download_episodes"] = epRange
+		// 结构化字段必须无损保留全部实际下载集号分段，严禁将稀疏集号折叠为虚假连续区间
+		epExact := chain.FormatEpisodesRange(eps)
+		out["download_episodes"] = epExact
 		if b.Season > 0 {
 			out["season_fmt"] = fmt.Sprintf("S%02d", b.Season)
-			out["season_episode"] = formatCompactSeasonEpisode(b.Season, eps)
+			out["season_episode"] = fmt.Sprintf("S%02d%s", b.Season, epExact)
 		} else {
-			out["season_episode"] = epRange
+			out["season_episode"] = epExact
 		}
 	}
 	if b.HasAllBytes && b.TotalBytes > 0 {

@@ -76,7 +76,8 @@ func SubscribeDispatchMetaFromContext(ctx context.Context) *SubscribeDispatchMet
 	return nil
 }
 
-// FormatEpisodesRange 将有序/无序集号列表格式化为标准紧凑文本（如 E08、E01-E24、E01-E03,E05）。
+// FormatEpisodesRange 将有序/无序集号列表格式化为标准精确分段文本（如 E08、E01-E24、E01-E03,E05、E01,E03,E05,E07）。
+// 连续集号合并为范围，非连续稀疏分段始终逐段保留，严禁折叠成包含未下载/未持有集号的虚假连续区间。
 func FormatEpisodesRange(eps []int) string {
 	if len(eps) == 0 {
 		return ""
@@ -114,10 +115,7 @@ func FormatEpisodesRange(eps []int) string {
 		start, prev = uniq[i], uniq[i]
 	}
 	flush(start, prev)
-	if len(ranges) <= 3 {
-		return strings.Join(ranges, ",")
-	}
-	return fmt.Sprintf("E%02d-E%02d", uniq[0], uniq[len(uniq)-1])
+	return strings.Join(ranges, ",")
 }
 
 // MetadataAggregatorAdapter 将 L2 metadata.Aggregator 适配为 L3 chain.MetadataGateway。

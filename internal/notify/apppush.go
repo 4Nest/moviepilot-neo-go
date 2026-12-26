@@ -9,11 +9,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -369,6 +371,13 @@ func NewAppPushClient(cfg AppPushConfig) *AppPushClient {
 
 func (a *AppPushClient) Name() string { return a.name }
 
+// CloseIdleConnections 释放 AppPush 底层 HTTP 空闲连接池（不影响在途请求）。
+func (a *AppPushClient) CloseIdleConnections() {
+	if a != nil && a.client != nil {
+		a.client.CloseIdleConnections()
+	}
+}
+
 // Send 按配置的 provider 分发到 Bark / Webhook / Gotify / PushPlus，发送前强制通过 SSRF 校验。
 func (a *AppPushClient) Send(ctx context.Context, msg domain.NotificationMessage) (string, error) {
 	provider := strings.ToLower(strings.TrimSpace(a.cfg.Provider))
@@ -632,7 +641,16 @@ func (a *AppPushClient) doRequestRaw(ctx context.Context, method, endpoint strin
 		}
 		bodyReader = bytes.NewReader(rawReq)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+	var wroteRequest atomic.Bool
+	trace := &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wroteRequest.Store(true)
+			}
+		},
+	}
+	tracedCtx := httptrace.WithClientTrace(ctx, trace)
+	req, err := http.NewRequestWithContext(tracedCtx, method, endpoint, bodyReader)
 	if err != nil {
 		return nil, errors.New("构造推送请求失败")
 	}
@@ -656,11 +674,41 @@ func (a *AppPushClient) doRequestRaw(ctx context.Context, method, endpoint strin
 		if errors.Is(err, ErrSSRFBlocked) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("推送通道 %s 网络请求失败", a.name)
+		sanitized := unwrapSanitizedNetErr(err, a.cfg.TokenOrKey)
+		if wroteRequest.Load() {
+			return nil, &AmbiguousDeliveryError{
+				Channel: a.name,
+				Method:  method,
+				Err:     sanitized,
+			}
+		}
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("推送通道 %s 网络请求取消: %w", a.name, ctx.Err())
+		}
+		return nil, fmt.Errorf("推送通道 %s 网络请求失败: %w", a.name, sanitized)
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if rerr != nil {
+		sanitized := unwrapSanitizedNetErr(rerr, a.cfg.TokenOrKey)
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if wroteRequest.Load() {
+				return nil, &AmbiguousDeliveryError{
+					Channel: a.name,
+					Method:  method,
+					Err:     sanitized,
+				}
+			}
+			return nil, fmt.Errorf("推送通道 %s 读取响应失败: %w", a.name, sanitized)
+		}
+		return nil, &HTTPStatusError{
+			Channel:    a.name,
+			StatusCode: resp.StatusCode,
+			Body:       fmt.Sprintf("读取响应失败: %v", sanitized),
+			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+		}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodyStr := strings.TrimSpace(string(body))
 		if tok := strings.TrimSpace(a.cfg.TokenOrKey); tok != "" {

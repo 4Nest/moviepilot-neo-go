@@ -19,9 +19,16 @@ type telegramPollingController struct {
 	disabled bool
 	closed   bool
 
-	curClient *notify.TelegramClient
-	cancel    context.CancelFunc
-	done      chan struct{}
+	// rootCtx / rootCancel 作为控制器级根上下文，Stop() 时统一取消所有由本控制器派生的轮询协程。
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
+
+	// gen 单调递增代际号：确保并发 Sync 在锁外等待旧轮询退出后，陈旧 Sync 绝不覆盖新 Sync 的状态或启动孤儿 poller。
+	gen          uint64
+	curClient    *notify.TelegramClient
+	cancel       context.CancelFunc
+	done         chan struct{}
+	stoppingDone chan struct{}
 }
 
 func newTelegramPollingController(
@@ -29,10 +36,13 @@ func newTelegramPollingController(
 	logger *slog.Logger,
 	disabled bool,
 ) *telegramPollingController {
+	rootCtx, rootCancel := context.WithCancel(context.Background())
 	return &telegramPollingController{
-		handler:  handler,
-		logger:   logger,
-		disabled: disabled,
+		handler:    handler,
+		logger:     logger,
+		disabled:   disabled,
+		rootCtx:    rootCtx,
+		rootCancel: rootCancel,
 	}
 }
 
@@ -46,41 +56,71 @@ func (c *telegramPollingController) Sync(cli *notify.TelegramClient) {
 		c.mu.Unlock()
 		return
 	}
-	if cli == c.curClient && c.cancel != nil {
+	if cli == c.curClient && c.cancel != nil && c.stoppingDone == nil {
 		c.mu.Unlock()
 		return
 	}
+	c.gen++
+	myGen := c.gen
 	oldCancel := c.cancel
 	oldDone := c.done
+	oldClient := c.curClient
+	waitDone := oldDone
+	if waitDone == nil {
+		waitDone = c.stoppingDone
+	} else {
+		c.stoppingDone = oldDone
+	}
 	c.cancel = nil
 	c.done = nil
 	c.curClient = nil
+	rootCtx := c.rootCtx
 	c.mu.Unlock()
 
 	if oldCancel != nil {
 		oldCancel()
-		if oldDone != nil {
+	}
+	if waitDone != nil {
+		if rootCtx != nil {
 			select {
-			case <-oldDone:
+			case <-waitDone:
+			case <-rootCtx.Done():
+			case <-time.After(3 * time.Second):
+			}
+		} else {
+			select {
+			case <-waitDone:
 			case <-time.After(3 * time.Second):
 			}
 		}
 	}
-
-	if cli == nil || !cli.PollingEnabled() || c.handler == nil {
-		return
+	if oldClient != nil && oldClient != cli {
+		oldClient.CloseIdleConnections()
 	}
-
-	pollCtx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
 
 	c.mu.Lock()
-	if c.closed {
+	if waitDone != nil && c.stoppingDone == waitDone {
+		select {
+		case <-waitDone:
+			c.stoppingDone = nil
+		default:
+		}
+	}
+	// 代际校验：若等待旧轮询期间已被更新的 Sync 或 Stop 超越，直接退出，杜绝孤儿 poller 与状态覆盖。
+	if c.closed || c.disabled || c.gen != myGen {
 		c.mu.Unlock()
-		cancel()
-		close(done)
 		return
 	}
+	if cli == nil || !cli.PollingEnabled() || c.handler == nil {
+		c.mu.Unlock()
+		return
+	}
+	parentCtx := c.rootCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	pollCtx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
 	c.curClient = cli
 	c.cancel = cancel
 	c.done = done
@@ -121,20 +161,37 @@ func (c *telegramPollingController) Stop() {
 	}
 	c.mu.Lock()
 	c.closed = true
+	c.gen++
 	cancel := c.cancel
 	done := c.done
+	stoppingDone := c.stoppingDone
+	oldClient := c.curClient
+	rootCancel := c.rootCancel
 	c.cancel = nil
 	c.done = nil
 	c.curClient = nil
+	c.stoppingDone = nil
 	c.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
-		if done != nil {
-			select {
-			case <-done:
-			case <-time.After(3 * time.Second):
-			}
+	}
+	if rootCancel != nil {
+		rootCancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
 		}
+	}
+	if stoppingDone != nil && stoppingDone != done {
+		select {
+		case <-stoppingDone:
+		case <-time.After(3 * time.Second):
+		}
+	}
+	if oldClient != nil {
+		oldClient.CloseIdleConnections()
 	}
 }
