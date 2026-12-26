@@ -526,12 +526,24 @@ func (s *Server) handleDeletePluginRegistry(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+func isCatalogForceRefresh(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handlePluginRegistriesCatalog(w http.ResponseWriter, r *http.Request) {
 	if s.deps.PluginManager == nil {
 		writeDetailError(w, http.StatusServiceUnavailable, "插件宿主未启用")
 		return
 	}
-	cat, err := s.deps.PluginManager.FetchCatalog(r.Context())
+	forceRefresh := isCatalogForceRefresh(r.URL.Query().Get("refresh"))
+	cat, err := s.deps.PluginManager.FetchCatalogWithOptions(r.Context(), pluginhost.FetchCatalogOptions{
+		ForceRefresh: forceRefresh,
+	})
 	if err != nil {
 		writeDetailError(w, http.StatusBadGateway, err.Error())
 		return
@@ -545,6 +557,7 @@ func (s *Server) handlePluginRegistriesCatalog(w http.ResponseWriter, r *http.Re
 		}
 		cat.Plugins = filtered
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
 		Data:    cat,
