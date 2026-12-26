@@ -161,7 +161,7 @@ func (s *Server) registerAllTools() {
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"state":   map[string]any{"type": "string", "enum": []string{"R", "P", "S", "N", "H"}, "description": "状态过滤：R 订阅中 / P 暂停 / S 完成 / N 新建 / H 待定"},
+					"state":   map[string]any{"type": "string", "enum": []string{"R", "P", "S", "N", "H"}, "description": "状态过滤：R 订阅中 / P 待定 / S 暂停 / N 新建 / H 洗版待机"},
 					"type":    map[string]any{"type": "string", "enum": []string{"电影", "电视剧"}, "description": "媒体类型过滤"},
 					"keyword": map[string]any{"type": "string", "description": "按片名关键词过滤"},
 					"compact": map[string]any{"type": "boolean", "default": false, "description": "为 true 时仅返回高信噪比摘要字段，节省上下文"},
@@ -230,7 +230,7 @@ func (s *Server) registerAllTools() {
 				"type": "object",
 				"properties": map[string]any{
 					"id":                    map[string]any{"type": "integer", "description": "订阅 ID，可通过 subscribe_list 获取"},
-					"state":                 map[string]any{"type": "string", "enum": []string{"R", "P", "S", "N", "H"}, "description": "订阅状态：R 运行 / P 暂停 / S 完成 / N 新建 / H 待定"},
+					"state":                 map[string]any{"type": "string", "enum": []string{"R", "P", "S", "N", "H"}, "description": "订阅状态：R 运行 / P 待定 / S 暂停 / N 新建 / H 洗版待机"},
 					"include_variants":      map[string]any{"type": "boolean", "description": "是否包含衍生内容"},
 					"include_variant_types": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "衍生类型白名单"},
 					"best_version":          map[string]any{"type": "boolean", "description": "是否开启洗版"},

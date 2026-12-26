@@ -837,3 +837,35 @@ func TestPersonalKeyScopeIsolation(t *testing.T) {
 		t.Fatalf("无 download scope 的密钥调用 download_control 必须返回 403，实际 %d", rrDlDeny.Code)
 	}
 }
+
+// TestMCPSubscribeStateDescriptionMatchesSemantics 锁定 MCP subscribe_list/subscribe_update 工具 schema 中订阅状态枚举说明不反转（P=待定，S=暂停，H=洗版待机）。
+func TestMCPSubscribeStateDescriptionMatchesSemantics(t *testing.T) {
+	srv := NewServer(nil, nil)
+	wantTools := map[string]string{
+		"subscribe_list":   "状态过滤：R 订阅中 / P 待定 / S 暂停 / N 新建 / H 洗版待机",
+		"subscribe_update": "订阅状态：R 运行 / P 待定 / S 暂停 / N 新建 / H 洗版待机",
+	}
+	found := 0
+	for _, tool := range srv.tools {
+		wantDesc, ok := wantTools[tool.name]
+		if !ok {
+			continue
+		}
+		found++
+		props, _ := tool.inputSchema["properties"].(map[string]any)
+		stateProp, _ := props["state"].(map[string]any)
+		desc, _ := stateProp["description"].(string)
+		if desc != wantDesc {
+			t.Errorf("%s.state.description = %q, want %q", tool.name, desc, wantDesc)
+		}
+		if !strings.Contains(desc, "P 待定") || !strings.Contains(desc, "S 暂停") || !strings.Contains(desc, "H 洗版待机") {
+			t.Errorf("%s.state.description 缺少正确状态语义说明: %q", tool.name, desc)
+		}
+		if strings.Contains(desc, "P 暂停") || strings.Contains(desc, "S 完成") || strings.Contains(desc, "H 待定") {
+			t.Errorf("%s.state.description 存在错误/反转状态语义说明: %q", tool.name, desc)
+		}
+	}
+	if found != len(wantTools) {
+		t.Fatalf("期望校验 %d 个订阅工具 schema，实际命中 %d", len(wantTools), found)
+	}
+}

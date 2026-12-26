@@ -567,7 +567,7 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 		"doubanid":                "豆瓣 ID",
 		"bangumiid":               "Bangumi ID",
 		"season":                  "订阅季号（电视剧适用）",
-		"state":                   "订阅状态：N(新建) | R(订阅中) | P(暂停) | S(待定) | H(洗版待机)",
+		"state":                   "订阅状态：N(新建) | R(订阅中) | P(待定) | S(暂停) | H(洗版待机)",
 		"skip_notify":             "设为 true 时跳过本次新订阅默认的「已添加订阅」通知（仅创建时生效）",
 		"best_version":            "是否开启洗版",
 		"hold_for_best_version":   "完结后转洗版待机开关",
@@ -579,7 +579,7 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 		"target_storage":          "目标存储标识",
 	})
 	subscribeStatusReqRef := sb.RegisterWithRequired(openAPISubscribeStatusRequest{}, []string{"state"}, map[string]string{
-		"state": "目标状态：R(启用) | P(暂停) | S(待定) | H(洗版待机)",
+		"state": "目标状态：R(启用) | P(待定) | S(暂停) | H(洗版待机)",
 	})
 	subscribeBatchSearchReqRef := sb.RegisterWithRequired(openAPISubscribeBatchSearchRequest{}, []string{"ids"}, map[string]string{
 		"ids": "待触发批量搜索的订阅 ID 列表",
