@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,6 +118,69 @@ func parseFlexPositiveInt(v any) (int, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// resolveFlareSolverrClient 按 SiteNetwork 配置与环境变量装配可选外置 FlareSolverr 客户端。
+// 仅当显式配置了非空 endpoint 时返回已启用客户端，供 render=true 站点在遭遇 Cloudflare 质询时调用。
+func resolveFlareSolverrClient(ctx context.Context, database *db.DB, cfgMgr *config.Manager) *indexer.FlareSolverrClient {
+	var endpoint string
+	timeoutMs := 60000
+
+	parseTimeout := func(raw any) {
+		if n, ok := parseFlexPositiveInt(raw); ok {
+			if n <= 300 {
+				timeoutMs = n * 1000
+			} else {
+				timeoutMs = n
+			}
+		}
+	}
+
+	if database != nil {
+		if raw, ok, err := database.GetConfig(ctx, "SiteNetwork"); err == nil && ok && raw != nil {
+			if m, isMap := raw.(map[string]any); isMap {
+				for _, k := range []string{"flaresolverr_url", "flaresolverr_endpoint"} {
+					if v, has := m[k]; has && v != nil {
+						if s := strings.TrimSpace(fmt.Sprint(v)); s != "" && s != "<nil>" {
+							endpoint = s
+							break
+						}
+					}
+				}
+				if v, has := m["flaresolverr_timeout"]; has && v != nil {
+					parseTimeout(v)
+				}
+			}
+		}
+	}
+	if endpoint == "" && cfgMgr != nil {
+		for _, k := range []string{"FLARESOLVERR_URL", "FLARESOLVERR_ENDPOINT"} {
+			if raw, ok := cfgMgr.GetRuntimeEnv(ctx, k); ok && raw != nil {
+				if s := strings.TrimSpace(fmt.Sprint(raw)); s != "" && s != "<nil>" {
+					endpoint = s
+					break
+				}
+			}
+		}
+		if raw, ok := cfgMgr.GetRuntimeEnv(ctx, "FLARESOLVERR_TIMEOUT"); ok && raw != nil {
+			parseTimeout(raw)
+		}
+	}
+	if endpoint == "" {
+		for _, k := range []string{"FLARESOLVERR_URL", "FLARESOLVERR_ENDPOINT"} {
+			if s := strings.TrimSpace(os.Getenv(k)); s != "" {
+				endpoint = s
+				break
+			}
+		}
+		if s := strings.TrimSpace(os.Getenv("FLARESOLVERR_TIMEOUT")); s != "" {
+			parseTimeout(s)
+		}
+	}
+	if endpoint == "" {
+		return nil
+	}
+	return indexer.NewFlareSolverrClient(endpoint, timeoutMs, nil)
 }
 
 // applySiteNetworkConfig 将 SiteNetwork 策略同步至站点健康哨兵与站内信巡检定时任务（启动与热重载共用）。

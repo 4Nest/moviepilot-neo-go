@@ -3267,9 +3267,30 @@ func (s *Server) handleSubscribeDecisionsID(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleListSubscribeHistoryType(w http.ResponseWriter, r *http.Request, mtype string) {
+	p, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeDetailError(w, http.StatusUnauthorized, "未登录或登录凭证无效")
+		return
+	}
 	page := parseIntQuery(r, "page", 1)
 	count := parseIntQuery(r, "count", 100)
-	list, err := s.deps.DB.ListSubscribeHistory(r.Context(), mtype, page, count)
+	var (
+		list []map[string]any
+		err  error
+	)
+	if p.IsAdmin() {
+		list, err = s.deps.DB.ListSubscribeHistory(r.Context(), mtype, page, count)
+	} else {
+		owner := ""
+		if p.User != nil {
+			owner = strings.TrimSpace(p.User.Name)
+		}
+		if owner == "" {
+			writeJSON(w, http.StatusOK, make([]map[string]any, 0))
+			return
+		}
+		list, err = s.deps.DB.ListSubscribeHistoryForUser(r.Context(), mtype, owner, page, count)
+	}
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询订阅历史失败")
 		return

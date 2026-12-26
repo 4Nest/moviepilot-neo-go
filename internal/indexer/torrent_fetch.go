@@ -846,6 +846,65 @@ func validateTorrentRedirectURLWithAllow(ctx context.Context, target *url.URL, v
 	return validateTorrentHostSSRF(ctx, target.Hostname(), baseClient, true)
 }
 
+// ValidateSiteRequestTargetURL 校验站点出站请求目标 URL（如站点 RSS 资源拉取）：
+// 始终拦截危险协议、内嵌凭据、云元数据/链路本地/未指定 IP 与非规范数字 IPv4；
+// 若目标精确匹配管理员已配置的 allowConfiguredHostPort（如本地仿真或自建内网站点），则放行该显式 host:port，否则阻断回环与私网地址。
+func ValidateSiteRequestTargetURL(ctx context.Context, rawURL string, baseClient *http.Client, allowConfiguredHostPort string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: 目标地址不能为空", ErrTorrentRedirectBlocked)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return nil, fmt.Errorf("%w: 目标地址格式无效", ErrTorrentRedirectBlocked)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if isDangerousNonHTTPScheme(scheme) || (scheme != "http" && scheme != "https") {
+		return nil, fmt.Errorf("%w: 不支持的目标协议 %q", ErrTorrentRedirectBlocked, scheme)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("%w: 禁止目标地址内嵌凭据", ErrTorrentRedirectBlocked)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return nil, fmt.Errorf("%w: 目标地址缺少主机名", ErrTorrentRedirectBlocked)
+	}
+	allowSame := allowConfiguredHostPort != "" && strings.EqualFold(normalizedURLHostPort(u), allowConfiguredHostPort)
+	if err := validateTorrentTargetHost(ctx, host, baseClient, allowSame); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+// WrapSiteHTTPClientWithSSRFGuard 为站点出站 HTTP 客户端注入 Batch 0B 拨号级 SSRF 守卫（直连 IP 固定防 DNS Rebinding）
+// 与每跳 CheckRedirect 防护（直连与代理均拦截 302 跳转至回环/内网/IMDS，跨域跳转自动剥离 Cookie 并禁止 HTTPS->HTTP 降级）。
+func WrapSiteHTTPClientWithSSRFGuard(base *http.Client, fallbackTimeout time.Duration, targetURL *url.URL, allowSameHostPort string) (*http.Client, func()) {
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("%w: 重定向次数超过上限", ErrTorrentRedirectBlocked)
+		}
+		if err := validateTorrentRedirectURLWithAllow(req.Context(), req.URL, via, base, allowSameHostPort); err != nil {
+			return err
+		}
+		if len(via) > 0 && via[0] != nil && via[0].URL != nil && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+			req.Header.Del("Cookie")
+			req.Header.Del("Authorization")
+			req.Header.Del("x-api-key")
+		}
+		return nil
+	}
+	return cloneHTTPClientWithSSRFGuard(base, fallbackTimeout, targetURL, allowSameHostPort, checkRedirect)
+}
+
+// ConfiguredSiteHostPort 从已配置的站点 URL 提取归一化 host:port；若目标属于永远禁止主机（IMDS/非规范 IP 等）返回空字符串。
+func ConfiguredSiteHostPort(rawURL string) string {
+	_, hp, ok := configuredAllowedSiteHostPort(rawURL)
+	if !ok {
+		return ""
+	}
+	return hp
+}
+
 func cloneHTTPClientWithSSRFGuard(base *http.Client, fallbackTimeout time.Duration, targetURL *url.URL, allowDialHostPort string, checkRedirect func(req *http.Request, via []*http.Request) error) (*http.Client, func()) {
 	cli := &http.Client{
 		Timeout:       fallbackTimeout,

@@ -1398,10 +1398,17 @@ kwLoop:
 			out.pagesFetched++
 			out.rawCount += len(res.Torrents)
 
+			siteTorrents := res.Torrents
+			if strings.TrimSpace(site.Runtime.Filter) != "" {
+				var siteDropped int
+				siteTorrents, siteDropped = FilterTorrentsBySiteRegex(siteTorrents, site.Runtime.Filter, e.logger, siteName)
+				out.l1Rejected += siteDropped
+			}
+
 			isVideoSearch := req.ExpectedMedia != nil || req.MediaType == domain.MediaTypeMovie || req.MediaType == domain.MediaTypeTV
-			videoTorrents := make([]domain.TorrentInfo, 0, len(res.Torrents))
-			pageSeen := make(map[string]struct{}, len(res.Torrents)*2)
-			for _, tor := range res.Torrents {
+			videoTorrents := make([]domain.TorrentInfo, 0, len(siteTorrents))
+			pageSeen := make(map[string]struct{}, len(siteTorrents)*2)
+			for _, tor := range siteTorrents {
 				// 影视搜索时先过滤纯音频/有声读物/原声大碟/电子书等非视频资源（含视频特征绝不误杀）
 				if isVideoSearch && IsNonVideoTorrent(tor.Title, tor.Description, tor.SiteDomain, tor.Category) {
 					out.mediaFiltered++

@@ -3741,12 +3741,13 @@ func (s *Server) handleSiteResource(w http.ResponseWriter, r *http.Request) {
 	// 2. 若站点未命中内置爬虫或返回为空，但站点配置了 RSS 链接，流式解析 RSS 并严格传播上游故障与超限错误
 	// 若站点已处于健康熔断冷却期，跳过 RSS 兜底避免穿透上游请求并拖慢接口
 	circuitOpen := false
-	sentinelKey := strings.TrimSpace(site.Domain)
-	if sentinelKey == "" {
-		sentinelKey = strings.TrimSpace(site.URL)
-	}
-	if s.deps.SiteSentinel != nil && sentinelKey != "" {
-		circuitOpen, _ = s.deps.SiteSentinel.IsCircuitOpen(sentinelKey, false)
+	if s.deps.SiteSentinel != nil {
+		for _, k := range s.collectSiteDomainKeys(*site) {
+			if open, _ := s.deps.SiteSentinel.IsCircuitOpen(k, false); open {
+				circuitOpen = true
+				break
+			}
+		}
 	}
 	if len(torrents) == 0 && !circuitOpen && strings.TrimSpace(site.RSS) != "" {
 		rssItems, rerr := s.fetchSiteRSSResources(ctx, site, keyword)
@@ -3777,7 +3778,16 @@ func (s *Server) fetchSiteRSSResources(ctx context.Context, site *db.SiteRow, ke
 	reqTimeout := indexer.SiteTimeoutDuration(site.Timeout)
 	fetchCtx, cancel := context.WithTimeout(ctx, reqTimeout)
 	defer cancel()
-	cli := s.newConfiguredHTTPClient(fetchCtx, 0, site.Proxy > 0)
+	baseCli := s.newConfiguredHTTPClient(fetchCtx, 0, site.Proxy > 0)
+	// 允许管理员在 DB 中显式配置的本地/自建 RSS 站点自身 host:port（兼容本地仿真站），
+	// 但始终拦截 IMDS/链路本地/非规范 IPv4，且严禁 302 重定向跳转至任意其他回环/内网/IMDS 目标。
+	allowHostPort := indexer.ConfiguredSiteHostPort(rssURL)
+	parsedRSS, verr := indexer.ValidateSiteRequestTargetURL(fetchCtx, rssURL, baseCli, allowHostPort)
+	if verr != nil {
+		return nil, verr
+	}
+	cli, closeGuard := indexer.WrapSiteHTTPClientWithSSRFGuard(baseCli, reqTimeout, parsedRSS, allowHostPort)
+	defer closeGuard()
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, rssURL, nil)
 	if err != nil {
 		return nil, err
@@ -3818,6 +3828,7 @@ func (s *Server) fetchSiteRSSResources(ctx context.Context, site *db.SiteRow, ke
 			Domain: site.Domain,
 			URL:    site.URL,
 			RSS:    site.RSS,
+			Filter: site.Filter,
 			Pri:    site.Pri,
 			UA:     site.UA,
 			Proxy:  site.Proxy > 0,

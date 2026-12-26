@@ -1367,8 +1367,23 @@ func (ss *flexJSONStringSlice) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// isMaskedSecretValue 仅精确识别系统规范脱敏占位符（纯星号占位符 "******" 或 config.MaskSecretValue 产出的
+// 固定 10 字节 "XX******YY" 形态），避免误将含连续星号的合法新凭据静默当作脱敏值丢弃。
 func isMaskedSecretValue(raw string) bool {
-	return strings.Contains(strings.TrimSpace(raw), "******")
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if s == "******" {
+		return true
+	}
+	if len(s) >= 4 && strings.Trim(s, "*") == "" {
+		return true
+	}
+	if len(s) == 10 && s[2:8] == "******" && s[0] != '*' && s[1] != '*' && s[8] != '*' && s[9] != '*' {
+		return true
+	}
+	return false
 }
 
 func normalizeMediaTypeLabel(raw string) string {
@@ -8221,6 +8236,20 @@ func (s *Server) handleStorageMkdir(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "115 目录创建成功"})
+		return
+	}
+	_, _, _, isAPIToken := storageOpActorInfo(r)
+	if isAPIToken && storage == "local" {
+		s.logStorageOpAudit(r, storageOpAuditEntry{
+			Action:     "mkdir",
+			Storage:    storage,
+			Total:      1,
+			Failed:     1,
+			TargetPath: target,
+			Warn:       true,
+			Reason:     "api_token_local_forbidden",
+		})
+		writeStorageOpError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139），禁止对本地存储执行创建目录操作")
 		return
 	}
 	safeTarget, status, msg := s.validateSafeLocalStoragePath(target, false, false)

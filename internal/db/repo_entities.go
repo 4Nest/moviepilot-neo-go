@@ -632,6 +632,28 @@ func (d *DB) BatchRecordSiteStatistics(ctx context.Context, deltas []SiteStatist
 	})
 }
 
+// DeleteSiteStatisticByDomains 删除指定域名列表对应的 sitestatistic 记录（供站点删除时清理孤儿统计）。
+func (d *DB) DeleteSiteStatisticByDomains(ctx context.Context, domains []string) error {
+	if d == nil || len(domains) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(domains))
+	for _, raw := range domains {
+		dom := strings.ToLower(strings.TrimSpace(raw))
+		if dom == "" {
+			continue
+		}
+		if _, dup := seen[dom]; dup {
+			continue
+		}
+		seen[dom] = struct{}{}
+		if _, err := d.Exec(ctx, `DELETE FROM sitestatistic WHERE LOWER(domain) = ?`, dom); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ResetSiteStatisticState 将指定站点（或全部站点）的 sitestatistic 异常状态归零，供手动解除熔断后即时恢复正常视图。
 func (d *DB) ResetSiteStatisticState(ctx context.Context, domainRaw string) error {
 	if d == nil {
@@ -3942,8 +3964,13 @@ func (d *DB) UpdateSubscribeStateChecked(ctx context.Context, id int64, state st
 	return n > 0, nil
 }
 
-// ListSubscribeHistory 按媒体类型分页查询订阅历史。
+// ListSubscribeHistory 按媒体类型分页查询全站订阅历史。
 func (d *DB) ListSubscribeHistory(ctx context.Context, mtype string, page, count int) ([]map[string]any, error) {
+	return d.ListSubscribeHistoryForUser(ctx, mtype, "", page, count)
+}
+
+// ListSubscribeHistoryForUser 按媒体类型与可选归属用户名分页查询订阅历史；username 非空时仅返回该用户记录。
+func (d *DB) ListSubscribeHistoryForUser(ctx context.Context, mtype, username string, page, count int) ([]map[string]any, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -3958,13 +3985,22 @@ func (d *DB) ListSubscribeHistory(ctx context.Context, mtype string, page, count
 		return make([]map[string]any, 0), nil
 	}
 	normType := string(domain.NormalizeMediaType(mtype))
+	owner := strings.ToLower(strings.TrimSpace(username))
 	q := `SELECT id, name, COALESCE(year,''), COALESCE(type,''), COALESCE(tmdbid,0), COALESCE(season,0),
 		COALESCE(poster,''), COALESCE(date,''), COALESCE(username,''), COALESCE(episode_group,''), COALESCE(total_episode,0)
 		FROM subscribehistory`
-	args := []any{}
+	conds := make([]string, 0, 2)
+	args := make([]any, 0, 4)
 	if normType != "" && normType != string(domain.MediaTypeUnknown) {
-		q += ` WHERE type = ?`
+		conds = append(conds, `type = ?`)
 		args = append(args, normType)
+	}
+	if owner != "" {
+		conds = append(conds, `LOWER(TRIM(COALESCE(username,''))) = ?`)
+		args = append(args, owner)
+	}
+	if len(conds) > 0 {
+		q += ` WHERE ` + strings.Join(conds, ` AND `)
 	}
 	q += ` ORDER BY date DESC, id DESC LIMIT ? OFFSET ?`
 	args = append(args, count, offset)

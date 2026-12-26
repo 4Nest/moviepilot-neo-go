@@ -408,6 +408,17 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 			UpdatedAt:  time.Now(),
 		}, fmt.Errorf("%s", msg)
 	}
+	if IsUnderChallengeHTML(resp.StatusCode, resp.Header, string(body)) {
+		msg := fmt.Sprintf("站点触发人机验证/Cloudflare 质询页（HTTP %d），无法刷新用户数据", resp.StatusCode)
+		logFail(resp.StatusCode, msg, nil)
+		return &SiteUserData{
+			Domain:    site.Def.Domain,
+			SiteName:  siteName,
+			Schema:    schema,
+			ErrMsg:    msg,
+			UpdatedAt: time.Now(),
+		}, fmt.Errorf("%s", msg)
+	}
 	if looksLikeLoginRedirect(string(body)) {
 		msg := "站点返回登录页，Cookie 可能已失效"
 		logFail(resp.StatusCode, msg, nil)
@@ -484,6 +495,19 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 				UpdatedAt: time.Now(),
 			}, fmt.Errorf("%s", msg)
 		}
+	}
+	// 兜底防清零：若经解析与回退后仍未提取到任何有效用户信息（如异常维护页/拦截页返回 HTTP 200），
+	// 严禁按成功返回全零结果以免覆盖历史流量统计或误清零哨兵故障计数。
+	if isEmptyUserData(ud) {
+		msg := "站点返回异常页面，未提取到有效用户信息"
+		logFail(resp.StatusCode, msg, nil)
+		return &SiteUserData{
+			Domain:    site.Def.Domain,
+			SiteName:  siteName,
+			Schema:    schema,
+			ErrMsg:    msg,
+			UpdatedAt: time.Now(),
+		}, fmt.Errorf("%s", msg)
 	}
 	// MTorrent (M-Team) 的 /api/member/profile 仅返回上传/下载/魔力/分享率，不含做种数与保种体积；
 	// 完整刷新模式补调 /api/tracker/myPeerStatus（实时做种/下载数）与 /api/member/getUserTorrentList（保种体积与明细）。
@@ -732,6 +756,11 @@ func (e *UserDataEngine) enrichMTorrentSeedingData(ctx context.Context, cli *htt
 		ud.SeedingSize = totalSize
 		ud.SeedingInfo = seedingInfo
 	}
+}
+
+// IsEmptyUserData 判断解析出的站点用户数据是否完全为空（无用户标识且无任何流量/魔力/做种指标）。
+func IsEmptyUserData(ud *SiteUserData) bool {
+	return isEmptyUserData(ud)
 }
 
 func isEmptyUserData(ud *SiteUserData) bool {
@@ -1272,11 +1301,33 @@ func (p *jsonOrHTMLUserDataParser) Schema() string { return p.schemaName }
 func (p *jsonOrHTMLUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*SiteUserData, error) {
 	trimmed := strings.TrimSpace(string(body))
 	if !strings.HasPrefix(trimmed, "{") {
-		return p.fallback.ParseHTMLOrJSON(body, site)
+		fb, err := p.fallback.ParseHTMLOrJSON(body, site)
+		if err != nil {
+			return fb, err
+		}
+		if isEmptyUserData(fb) {
+			msg := "站点返回非 JSON 页面且未解析到有效用户数据"
+			if fb != nil {
+				fb.ErrMsg = msg
+			}
+			return fb, fmt.Errorf("%s", msg)
+		}
+		return fb, nil
 	}
 	var root map[string]any
 	if err := json.Unmarshal(body, &root); err != nil {
-		return p.fallback.ParseHTMLOrJSON(body, site)
+		fb, fbErr := p.fallback.ParseHTMLOrJSON(body, site)
+		if fbErr != nil {
+			return fb, fbErr
+		}
+		if isEmptyUserData(fb) {
+			msg := fmt.Sprintf("解析站点 JSON 用户数据失败: %v", err)
+			if fb != nil {
+				fb.ErrMsg = msg
+			}
+			return fb, fmt.Errorf("%s", msg)
+		}
+		return fb, nil
 	}
 
 	if apiErr := checkJSONUserDataEnvelope(p.schemaName, root); apiErr != nil {

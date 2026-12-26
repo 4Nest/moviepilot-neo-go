@@ -166,6 +166,23 @@ func (c *SiteChain) HasAuthManager() bool {
 	return c != nil && c.auth != nil
 }
 
+// ResolveCanonicalDomain 将站点别名/子域名归一到站点目录中的 canonical Def.Domain，未命中目录时回退 NormalizeDomain。
+func (c *SiteChain) ResolveCanonicalDomain(domain, rawURL string) string {
+	norm := indexer.NormalizeDomain(firstNonEmptyStr(domain, rawURL))
+	if c == nil || c.registry == nil {
+		return norm
+	}
+	for _, cand := range []string{domain, rawURL, norm} {
+		if strings.TrimSpace(cand) == "" {
+			continue
+		}
+		if def, ok := c.registry.MatchCatalogSite(cand); ok && strings.TrimSpace(def.Domain) != "" {
+			return indexer.NormalizeDomain(def.Domain)
+		}
+	}
+	return norm
+}
+
 // IsSitePublic 判定站点是否为公开站（runtime 显式标记或内置目录标记 public=true）。
 func (c *SiteChain) IsSitePublic(domain, rawURL string, runtimePublic bool) bool {
 	if runtimePublic {
@@ -488,7 +505,11 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 				if c.sentinel != nil {
 					for _, s := range filteredActive {
 						if s.ID == siteID {
-							c.sentinel.RecordSuccess(s.Domain)
+							canon := c.ResolveCanonicalDomain(s.Domain, s.URL)
+							c.sentinel.RecordSuccess(firstNonEmptyStr(canon, s.Domain))
+							if rawNorm := indexer.NormalizeDomain(s.Domain); rawNorm != "" && rawNorm != canon {
+								c.sentinel.ClearState(rawNorm)
+							}
 							break
 						}
 					}
@@ -1011,7 +1032,10 @@ func (c *SiteChain) syncMissingAndInactiveCookieCloudSites(
 				continue
 			}
 			if c.sentinel != nil {
-				c.sentinel.RecordSuccess(firstNonEmptyStr(cand.existing.Domain, canonDomain))
+				c.sentinel.RecordSuccess(firstNonEmptyStr(canonDomain, cand.existing.Domain))
+				if rawNorm := indexer.NormalizeDomain(cand.existing.Domain); rawNorm != "" && rawNorm != canonDomain {
+					c.sentinel.ClearState(rawNorm)
+				}
 			}
 			report.UpdatedDomains = append(report.UpdatedDomains, firstNonEmptyStr(indexer.NormalizeDomain(cand.existing.Domain), canonDomain))
 			cp := *cand.existing
@@ -1888,6 +1912,9 @@ func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) 
 				}
 				uerr = errors.New(msg)
 			}
+			if uerr == nil && indexer.IsEmptyUserData(ud) {
+				uerr = errors.New("站点返回异常页面，未提取到有效用户信息")
+			}
 			if uerr != nil {
 				if c.sentinel != nil {
 					authFailed := (ud != nil && ud.AuthFailed) || indexer.IsAuthFailedError(uerr)
@@ -1990,6 +2017,9 @@ func (c *SiteChain) RefreshSingleUserData(ctx context.Context, domainOrID string
 			msg = "站点鉴权失效"
 		}
 		uerr = errors.New(msg)
+	}
+	if uerr == nil && indexer.IsEmptyUserData(ud) {
+		uerr = errors.New("站点返回异常页面，未提取到有效用户信息")
 	}
 	if uerr != nil {
 		if c.sentinel != nil {
