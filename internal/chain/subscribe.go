@@ -12,12 +12,14 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/url"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
@@ -1086,7 +1088,22 @@ func (c *SubscribeChain) BindEvents(bus domain.EventBus) func() {
 				}
 				return
 			}
+			if payload.SubscribeID == 0 && payload.TMDBID == 0 {
+				if extPath := firstNonEmptyStr(payload.MediaRelPath.String(), payload.CloudPath, payload.StrmPath, anyStrFromMap(p, "path"), anyStrFromMap(p, "name")); extPath != "" {
+					c.handleExternalPathIngest(ctx, ev.Type, extPath, firstNonEmptyStr(payload.CloudPath, anyStrFromMap(p, "path")), payload.StrmPath, payload.FileSize, payload.CloudUploaded || ev.Type != domain.EventTransferComplete)
+					return
+				}
+			}
 			_ = c.HandleIngestEvent(ctx, payload)
+		case *domain.StrmRecord:
+			if p == nil {
+				return
+			}
+			c.handleStrmRecordIngest(ctx, ev.Type, *p)
+		case domain.StrmRecord:
+			c.handleStrmRecordIngest(ctx, ev.Type, p)
+		default:
+			c.handleUnknownExternalIngestPayload(ctx, ev.Type, ev.Payload)
 		}
 	}
 	for _, evType := range []domain.EventType{
@@ -1159,6 +1176,360 @@ func (c *SubscribeChain) BindEvents(bus domain.EventBus) func() {
 			if fn != nil {
 				fn()
 			}
+		}
+	}
+}
+
+type externalCloudIngestEnvelope struct {
+	Kind         string `json:"kind"`
+	StorageSlug  string `json:"storage_slug"`
+	Storage      string `json:"storage"`
+	MediaRelPath string `json:"media_rel_path"`
+	CloudPath    string `json:"cloud_path"`
+	StrmPath     string `json:"strm_path"`
+	Path         string `json:"path"`
+	Name         string `json:"name"`
+	FileSize     int64  `json:"file_size"`
+	Size         int64  `json:"size"`
+	IsDir        bool   `json:"is_dir"`
+}
+
+func anyStrFromMap(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
+}
+
+func (c *SubscribeChain) handleStrmRecordIngest(ctx context.Context, evType domain.EventType, rec domain.StrmRecord) {
+	// 由内部 TransferChain 刚整理落盘生成的 STRM（带 TransferID 且 source=organize），
+	// 同次已有更精确的 EventTransferComplete（携带 SubscribeID/VersionID/ContentVariant）驱动回消，此处跳过防重复解析。
+	if rec.TransferID != nil && *rec.TransferID > 0 && strings.EqualFold(strings.TrimSpace(rec.Source), "organize") {
+		return
+	}
+	extPath := firstNonEmptyStr(rec.MediaRelPath, rec.CloudPath, rec.StrmPath)
+	if extPath == "" {
+		return
+	}
+	c.handleExternalPathIngest(ctx, evType, extPath, rec.CloudPath, rec.StrmPath, rec.FileSize, rec.CloudUploaded || strings.TrimSpace(rec.CloudPath) != "")
+}
+
+func (c *SubscribeChain) handleUnknownExternalIngestPayload(ctx context.Context, evType domain.EventType, rawPayload any) {
+	if rawPayload == nil {
+		return
+	}
+	raw, err := json.Marshal(rawPayload)
+	if err != nil || len(raw) == 0 || raw[0] != '{' {
+		return
+	}
+	var env externalCloudIngestEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return
+	}
+	if env.IsDir {
+		return
+	}
+	if evType == domain.EventCloudLifeEvent {
+		switch strings.ToLower(strings.TrimSpace(env.Kind)) {
+		case "", "add", "move", "rename":
+		default:
+			// delete 等非入库变更严禁触发订阅回消
+			return
+		}
+	}
+	extPath := firstNonEmptyStr(env.MediaRelPath, env.CloudPath, env.Path, env.StrmPath, env.Name)
+	if extPath == "" {
+		return
+	}
+	size := env.FileSize
+	if size <= 0 {
+		size = env.Size
+	}
+	c.handleExternalPathIngest(ctx, evType, extPath, firstNonEmptyStr(env.CloudPath, env.Path), env.StrmPath, size, true)
+}
+
+var externalIngestYearSuffixRe = regexp.MustCompile(`\s*[\(\[（【]((?:19|20)\d{2})[\)\]）】]\s*$`)
+var externalIngestSeasonDirRe = regexp.MustCompile(`(?i)^(?:season\s*\d+|s\d{1,3}|specials?|第\s*\d+\s*季)$`)
+
+func isSupportedExternalIngestVideoExt(ext string) bool {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv", ".webm", ".iso", ".rmvb", ".mpg", ".mpeg", ".m4v", ".strm":
+		return true
+	default:
+		return false
+	}
+}
+
+func isGenericMediaRootSegment(seg string) bool {
+	switch strings.ToLower(strings.TrimSpace(seg)) {
+	case "", ".", "media", "library", "strm", "tv", "tvs", "series", "shows", "movie", "movies", "film", "films", "anime", "video", "videos",
+		"剧集", "电视剧", "电影", "动漫", "动画", "综艺", "纪录片", "华语电影", "外语电影", "华语剧集", "欧美剧", "日韩剧", "国漫", "日漫":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeExternalIngestTitleKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func extractExternalIngestEpisodes(parsed *domain.ParsedMedia) []int {
+	if parsed == nil {
+		return nil
+	}
+	if len(parsed.EpisodeList) > 0 {
+		out := make([]int, 0, len(parsed.EpisodeList))
+		for _, ep := range parsed.EpisodeList {
+			if ep > 0 {
+				out = appendUniqueInt(out, ep)
+			}
+		}
+		if len(out) > 0 {
+			sort.Ints(out)
+			return out
+		}
+	}
+	if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 {
+		start := *parsed.BeginEpisode
+		end := start
+		if parsed.EndEpisode != nil && *parsed.EndEpisode >= start && *parsed.EndEpisode-start <= 100 {
+			end = *parsed.EndEpisode
+		}
+		out := make([]int, 0, end-start+1)
+		for ep := start; ep <= end; ep++ {
+			out = append(out, ep)
+		}
+		return out
+	}
+	return nil
+}
+
+func (c *SubscribeChain) handleExternalPathIngest(
+	ctx context.Context,
+	evType domain.EventType,
+	extPath, cloudPath, strmPath string,
+	fileSize int64,
+	cloudUploaded bool,
+) {
+	if c == nil || c.deps.Repo == nil {
+		return
+	}
+	normPath := strings.TrimSpace(strings.ReplaceAll(extPath, `\`, "/"))
+	if normPath == "" {
+		return
+	}
+	upperPath := strings.ToUpper(normPath)
+	if strings.Contains(upperPath, "/BDMV/") {
+		return
+	}
+	ext := path.Ext(normPath)
+	if !isSupportedExternalIngestVideoExt(ext) {
+		return
+	}
+
+	parsePath := normPath
+	if strings.EqualFold(ext, ".strm") {
+		parsePath = strings.TrimSuffix(normPath, ext) + ".mkv"
+	}
+	base := path.Base(parsePath)
+	dirRaw := strings.Trim(path.Dir(parsePath), "/")
+	var dirChain []string
+	if dirRaw != "" && dirRaw != "." {
+		for _, seg := range strings.Split(dirRaw, "/") {
+			seg = strings.TrimSpace(seg)
+			if seg != "" && seg != "." {
+				dirChain = append(dirChain, seg)
+			}
+		}
+	}
+
+	var parsed *domain.ParsedMedia
+	if c.deps.Recognizer != nil {
+		if p, perr := c.deps.Recognizer.Parse(ctx, base, "", dirChain, true); perr == nil && p != nil {
+			parsed = p
+		}
+	}
+	if parsed == nil {
+		parsed = metainfo.ParsePath(parsePath)
+	}
+	if parsed == nil {
+		return
+	}
+
+	season := 0
+	hasSeason := false
+	if parsed.BeginSeason != nil && *parsed.BeginSeason >= 0 {
+		season = *parsed.BeginSeason
+		hasSeason = true
+	}
+	episodes := extractExternalIngestEpisodes(parsed)
+	hasPositiveEp := len(episodes) > 0
+	year := strings.TrimSpace(parsed.Year)
+	variant := parsed.ContentVariant
+
+	titleKeys := make(map[string]struct{}, 8)
+	addTitleKey := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return
+		}
+		if m := externalIngestYearSuffixRe.FindStringSubmatch(s); len(m) == 2 {
+			if year == "" {
+				year = m[1]
+			}
+			s = strings.TrimSpace(externalIngestYearSuffixRe.ReplaceAllString(s, ""))
+		}
+		if k := normalizeExternalIngestTitleKey(s); k != "" {
+			titleKeys[k] = struct{}{}
+		}
+	}
+	addTitleKey(parsed.Title)
+	addTitleKey(parsed.CNName)
+	addTitleKey(parsed.ENName)
+	addTitleKey(parsed.JPName)
+	for _, seg := range dirChain {
+		if externalIngestSeasonDirRe.MatchString(seg) || isGenericMediaRootSegment(seg) {
+			continue
+		}
+		addTitleKey(seg)
+	}
+
+	allSubs, err := c.listActiveSubscribesLite(ctx)
+	if err != nil || len(allSubs) == 0 {
+		return
+	}
+
+	matchSeason := func(sub *SubscribeRecord) bool {
+		if sub.Type == domain.MediaTypeMovie {
+			return !hasPositiveEp && !hasSeason
+		}
+		if !hasPositiveEp {
+			return false
+		}
+		subSeason := sub.Season
+		if subSeason <= 0 && !isExplicitSpecialSeason(sub) {
+			subSeason = 1
+		}
+		evSeason := season
+		if !hasSeason || (evSeason <= 0 && !isExplicitSpecialSeason(sub)) {
+			evSeason = 1
+		}
+		return subSeason == evSeason
+	}
+
+	var matched []*SubscribeRecord
+	for _, sub := range allSubs {
+		if !matchSeason(sub) {
+			continue
+		}
+		if year != "" && strings.TrimSpace(sub.Year) != "" && strings.TrimSpace(sub.Year) != year {
+			continue
+		}
+		nameKey := normalizeExternalIngestTitleKey(sub.Name)
+		kwKey := normalizeExternalIngestTitleKey(sub.Keyword)
+		hit := false
+		if nameKey != "" {
+			_, hit = titleKeys[nameKey]
+		}
+		if !hit && kwKey != "" {
+			_, hit = titleKeys[kwKey]
+		}
+		if hit {
+			matched = append(matched, sub)
+		}
+	}
+
+	// 若离线标题未命中且注入了 MediaChain，尝试通过外部识别拿到 TMDBID 精确锚定（支持英文路径回消中文订阅名）
+	if len(matched) == 0 && c.deps.MediaChain != nil {
+		if _, info, rerr := c.deps.MediaChain.Recognize(ctx, base, "", dirChain, true); rerr == nil && info != nil && info.TMDBID > 0 {
+			evTypeNorm := domain.NormalizeMediaType(string(info.Type))
+			for _, sub := range allSubs {
+				if sub.TMDBID != info.TMDBID {
+					continue
+				}
+				if evTypeNorm != "" && evTypeNorm != domain.MediaTypeUnknown && domain.NormalizeMediaType(string(sub.Type)) != evTypeNorm {
+					continue
+				}
+				if !matchSeason(sub) {
+					continue
+				}
+				matched = append(matched, sub)
+			}
+		}
+	}
+
+	if len(matched) == 0 {
+		return
+	}
+
+	// 歧义护栏：若同时命中多个不同 TMDBID（或无 TMDBID 时多个不同片名），Fail-Closed 不乱消集
+	if len(matched) > 1 {
+		firstTMDB := matched[0].TMDBID
+		firstName := normalizeExternalIngestTitleKey(matched[0].Name)
+		for _, sub := range matched[1:] {
+			if firstTMDB > 0 && sub.TMDBID > 0 {
+				if sub.TMDBID != firstTMDB {
+					return
+				}
+			} else if normalizeExternalIngestTitleKey(sub.Name) != firstName {
+				return
+			}
+		}
+	}
+
+	var mediaRel domain.MediaRelPath
+	if relCandidate := strings.TrimPrefix(normPath, "/"); relCandidate != "" {
+		if rel, rerr := domain.NewMediaRelPath(relCandidate); rerr == nil {
+			mediaRel = rel
+		}
+	}
+	for _, sub := range matched {
+		evSeason := season
+		if sub.Type == domain.MediaTypeTV && !hasSeason {
+			evSeason = sub.Season
+			if evSeason <= 0 && !isExplicitSpecialSeason(sub) {
+				evSeason = 1
+			}
+		}
+		payload := TransferCompleteEventPayload{
+			SubscribeID:    sub.ID,
+			TMDBID:         sub.TMDBID,
+			Title:          sub.Name,
+			Year:           firstNonEmptyStr(year, sub.Year),
+			MediaType:      sub.Type,
+			Season:         evSeason,
+			Episodes:       append([]int(nil), episodes...),
+			ContentVariant: variant,
+			MediaRelPath:   mediaRel,
+			CloudPath:      strings.TrimSpace(cloudPath),
+			StrmPath:       strings.TrimSpace(strmPath),
+			CloudUploaded:  cloudUploaded,
+			FileSize:       fileSize,
+			TotalSize:      fileSize,
+		}
+		if len(episodes) == 1 && episodes[0] >= 0 {
+			epVal := episodes[0]
+			payload.Episode = &epVal
+		}
+		if err := c.HandleIngestEvent(ctx, payload); err != nil && c.deps.Logger != nil {
+			c.deps.Logger.WarnContext(ctx, "外部云入库事件回消订阅失败",
+				"event_type", string(evType),
+				"sub_id", sub.ID,
+				"path", normPath,
+				"error", err.Error())
 		}
 	}
 }

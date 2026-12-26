@@ -35,6 +35,33 @@ type strmFilenameFallbackStore interface {
 	GetStrmByFilename(ctx context.Context, storageSlug, filename string) (*domain.StrmRecord, error)
 }
 
+type strmStorageRelPathStore interface {
+	GetStrmByStorageAndRelPath(ctx context.Context, storageSlug, mediaRelPath string) (*domain.StrmRecord, error)
+}
+
+func normalizeRedirectStorageSlug(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "u115", "115", "115网盘":
+		return "u115"
+	case "u139", "139", "移动云盘", "cmcc", "caiyun":
+		return "u139"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func strmRecordMatchesStorage(rec *domain.StrmRecord, reqStorage string) bool {
+	if rec == nil {
+		return false
+	}
+	want := normalizeRedirectStorageSlug(reqStorage)
+	if want == "" {
+		return true
+	}
+	got := normalizeRedirectStorageSlug(rec.StorageSlug)
+	return got != "" && got == want
+}
+
 // SetLogger 注入 STRM 重定向处理器结构化日志记录器。
 func (h *RedirectHandler) SetLogger(l *slog.Logger) {
 	if h != nil {
@@ -591,8 +618,8 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	foundByPickCode := false
 	if h.Store != nil {
 		if pickCode != "" {
-			matchedRec, _ = h.Store.GetStrmByPickCode(r.Context(), storage, pickCode)
-			if matchedRec != nil {
+			if rec, _ := h.Store.GetStrmByPickCode(r.Context(), storage, pickCode); strmRecordMatchesStorage(rec, storage) {
+				matchedRec = rec
 				foundByPickCode = true
 			}
 		}
@@ -600,33 +627,51 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if rfStore, ok := h.Store.(interface {
 				GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error)
 			}); ok {
-				matchedRec, _ = rfStore.GetStrmByRemoteFileID(r.Context(), storage, fileID)
+				if rec, _ := rfStore.GetStrmByRemoteFileID(r.Context(), storage, fileID); strmRecordMatchesStorage(rec, storage) {
+					matchedRec = rec
+				}
 			}
 		}
 		if matchedRec == nil {
+			storageRelStore, hasStorageRelStore := h.Store.(strmStorageRelPathStore)
 			for _, pCand := range pathCands {
-				if rec, _ := h.Store.GetStrmByRelPath(r.Context(), pCand); rec != nil {
+				var rec *domain.StrmRecord
+				if storage != "" && hasStorageRelStore {
+					rec, _ = storageRelStore.GetStrmByStorageAndRelPath(r.Context(), storage, pCand)
+				} else {
+					rec, _ = h.Store.GetStrmByRelPath(r.Context(), pCand)
+				}
+				if strmRecordMatchesStorage(rec, storage) {
 					matchedRec = rec
 					break
 				}
-				if rec, _ := h.Store.GetStrmByPath(r.Context(), pCand); rec != nil {
+				if rec, _ := h.Store.GetStrmByPath(r.Context(), pCand); strmRecordMatchesStorage(rec, storage) {
 					matchedRec = rec
 					break
 				}
 			}
 		}
 		if matchedRec == nil && tailFilename != "" {
+			var rec *domain.StrmRecord
 			if h.FallbackByFilename != nil {
-				matchedRec, _ = h.FallbackByFilename(r.Context(), storage, tailFilename)
+				rec, _ = h.FallbackByFilename(r.Context(), storage, tailFilename)
 			} else if fnStore, ok := h.Store.(strmFilenameFallbackStore); ok {
-				matchedRec, _ = fnStore.GetStrmByFilename(r.Context(), storage, tailFilename)
+				rec, _ = fnStore.GetStrmByFilename(r.Context(), storage, tailFilename)
+			}
+			if strmRecordMatchesStorage(rec, storage) {
+				matchedRec = rec
 			}
 		}
 	} else if tailFilename != "" && h.FallbackByFilename != nil {
-		matchedRec, _ = h.FallbackByFilename(r.Context(), storage, tailFilename)
+		if rec, _ := h.FallbackByFilename(r.Context(), storage, tailFilename); strmRecordMatchesStorage(rec, storage) {
+			matchedRec = rec
+		}
 	}
 
 	var fallbackCloudPaths []string
+	if matchedRec != nil && !strmRecordMatchesStorage(matchedRec, storage) {
+		matchedRec = nil
+	}
 	if matchedRec != nil {
 		if storage == "" {
 			storage = matchedRec.StorageSlug
@@ -855,6 +900,25 @@ func (s *MemoryStore) GetStrmByRelPath(_ context.Context, mediaRelPath string) (
 	}
 	cp := *r
 	return &cp, nil
+}
+
+func (s *MemoryStore) GetStrmByStorageAndRelPath(_ context.Context, storageSlug, mediaRelPath string) (*domain.StrmRecord, error) {
+	wantSlug := normalizeRedirectStorageSlug(storageSlug)
+	if wantSlug == "" {
+		return s.GetStrmByRelPath(context.Background(), mediaRelPath)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, r := range s.byStrmPath {
+		if r == nil {
+			continue
+		}
+		if normalizeRedirectStorageSlug(r.StorageSlug) == wantSlug && r.MediaRelPath == mediaRelPath {
+			cp := *r
+			return &cp, nil
+		}
+	}
+	return nil, nil
 }
 
 func (s *MemoryStore) GetStrmByPickCode(_ context.Context, storageSlug, pickCode string) (*domain.StrmRecord, error) {

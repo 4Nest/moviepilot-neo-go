@@ -51,6 +51,7 @@ func isHostReservedEvent(evType string) bool {
 		strings.ToLower(string(domain.EventSystemError)),
 		strings.ToLower(string(domain.EventTransferComplete)),
 		strings.ToLower(string(domain.EventTransferFailed)),
+		strings.ToLower(string(domain.EventMediaScraped)),
 		strings.ToLower(string(domain.EventDownloadAdded)),
 		strings.ToLower(string(domain.EventDownloadFailed)),
 		strings.ToLower(string(domain.EventDownloadFileDeleted)),
@@ -408,10 +409,16 @@ func toPayloadMap(v any) map[string]any {
 func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, string) {
 	switch evType {
 	case pluginsdk.EventTransferComplete:
+		episodes := anyToIntSlice(in["episodes"])
+		episodePtr := anyToIntPtr(in["episode"])
+		if episodePtr == nil && len(episodes) == 1 {
+			epVal := episodes[0]
+			episodePtr = &epVal
+		}
 		dto := pluginsdk.TransferCompleteEventData{
 			TransferID:  anyToInt64(firstAny(in["transfer_id"], in["id"])),
 			SrcPath:     anyToString(in["src_path"]),
-			DestPath:    anyToString(in["dest_path"]),
+			DestPath:    anyToString(firstAny(in["dest_path"], in["cloud_path"], in["media_rel_path"])),
 			DestStorage: anyToString(in["dest_storage"]),
 			CloudPath:   anyToString(in["cloud_path"]),
 			StrmPath:    anyToString(in["strm_path"]),
@@ -420,7 +427,7 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 			MediaType:   anyToString(firstAny(in["media_type"], in["type"])),
 			TMDBID:      int(anyToInt64(firstAny(in["tmdb_id"], in["tmdbid"]))),
 			Season:      anyToIntPtr(in["season"]),
-			Episode:     anyToIntPtr(in["episode"]),
+			Episode:     episodePtr,
 			Success:     anyToBoolDefault(in["success"], anyToBoolDefault(in["status"], true)),
 		}
 		pk := ""
@@ -429,7 +436,14 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 		} else if dto.DestPath != "" {
 			pk = dto.DestPath
 		}
-		return toPayloadMap(dto), pk
+		out := toPayloadMap(dto)
+		if len(episodes) > 0 {
+			out["episodes"] = episodes
+		}
+		if relPath := strings.TrimSpace(anyToString(in["media_rel_path"])); relPath != "" {
+			out["media_rel_path"] = relPath
+		}
+		return out, pk
 
 	case pluginsdk.EventSubscribeMatched:
 		dto := pluginsdk.SubscribeMatchedEventData{
@@ -466,6 +480,12 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 		return toPayloadMap(dto), pk
 
 	case pluginsdk.EventMediaScraped:
+		episodes := anyToIntSlice(in["episodes"])
+		episodePtr := anyToIntPtr(in["episode"])
+		if episodePtr == nil && len(episodes) == 1 {
+			epVal := episodes[0]
+			episodePtr = &epVal
+		}
 		dto := pluginsdk.MediaScrapedEventData{
 			TargetPath: anyToString(firstAny(in["target_path"], in["path"], in["dest_path"])),
 			Title:      anyToString(in["title"]),
@@ -473,7 +493,7 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 			MediaType:  anyToString(firstAny(in["media_type"], in["type"])),
 			TMDBID:     int(anyToInt64(firstAny(in["tmdb_id"], in["tmdbid"]))),
 			Season:     anyToIntPtr(in["season"]),
-			Episode:    anyToIntPtr(in["episode"]),
+			Episode:    episodePtr,
 		}
 		return toPayloadMap(dto), dto.TargetPath
 
@@ -543,6 +563,38 @@ func firstAny(vals ...any) any {
 		return v
 	}
 	return nil
+}
+
+func anyToIntSlice(v any) []int {
+	if v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case []int:
+		if len(x) == 0 {
+			return nil
+		}
+		out := make([]int, 0, len(x))
+		for _, n := range x {
+			if n >= 0 {
+				out = append(out, n)
+			}
+		}
+		return out
+	case []any:
+		if len(x) == 0 {
+			return nil
+		}
+		out := make([]int, 0, len(x))
+		for _, item := range x {
+			if p := anyToIntPtr(item); p != nil && *p >= 0 {
+				out = append(out, *p)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func anyToString(v any) string {

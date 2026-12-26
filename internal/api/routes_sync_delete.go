@@ -47,6 +47,16 @@ func (c SyncDeleteRuntimeConfig) ToPolicy() mediaserver.SyncDeletePolicy {
 	}
 }
 
+// EffectiveSyncDeletePolicy 结合 CloudSuiteEnabled 总开关生成实际生效的同步删除策略；
+// 当云盘与 STRM 总开关关闭时强制令 Enabled=false，同时保留持久化配置供重新开启时恢复。
+func EffectiveSyncDeletePolicy(ctx context.Context, database *db.DB, cfg SyncDeleteRuntimeConfig) mediaserver.SyncDeletePolicy {
+	pol := cfg.ToPolicy()
+	if !IsCloudSuiteEnabled(ctx, database) {
+		pol.Enabled = false
+	}
+	return pol
+}
+
 func deriveWebhookBaseFromRedirect(redirectBase string) string {
 	u := strings.TrimRight(strings.TrimSpace(redirectBase), "/")
 	if u == "" {
@@ -241,7 +251,7 @@ func (s *Server) handleSaveSyncDeleteConfig(w http.ResponseWriter, r *http.Reque
 
 	updated := s.currentSyncDeleteConfig(r)
 	if s.deps.WebhookProc != nil {
-		s.deps.WebhookProc.SetSyncDeletePolicy(updated.ToPolicy())
+		s.deps.WebhookProc.SetSyncDeletePolicy(EffectiveSyncDeletePolicy(ctx, s.deps.DB, updated))
 	}
 	if s.deps.Bus != nil {
 		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": SyncDeleteConfigKey})

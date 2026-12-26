@@ -12,6 +12,7 @@ const (
 	// 整理与云盘事件
 	EventTransferComplete EventType = "transfer.complete"
 	EventTransferFailed   EventType = "transfer.failed"
+	EventMediaScraped     EventType = "media.scraped"
 	EventCloudUploaded    EventType = "cloud.uploaded"
 	EventCloudLifeEvent   EventType = "cloud.life_event"
 	EventCloudGuardTrip    EventType = "cloud.guard_tripped"

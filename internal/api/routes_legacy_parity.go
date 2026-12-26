@@ -2209,6 +2209,34 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 			appendUnique(&writtenFiles, writtenSeen, rep.WrittenFiles)
 			appendUnique(&skippedFiles, skippedSeen, rep.SkippedFiles)
 			allWarnings = append(allWarnings, rep.Warnings...)
+			if s.deps.Bus != nil {
+				evPayload := map[string]any{
+					"target_path": tp,
+				}
+				if media != nil {
+					if t := strings.TrimSpace(media.Title); t != "" {
+						evPayload["title"] = t
+					}
+					if y := strings.TrimSpace(media.Year); y != "" {
+						evPayload["year"] = y
+					}
+					if mt := strings.TrimSpace(string(media.Type)); mt != "" {
+						evPayload["media_type"] = mt
+					}
+					if media.TMDBID > 0 {
+						evPayload["tmdb_id"] = media.TMDBID
+					}
+				}
+				if hasSeason || (media != nil && media.Type == domain.MediaTypeTV && season > 0) {
+					evPayload["season"] = season
+				}
+				if len(episodes) == 1 && episodes[0] >= 0 {
+					evPayload["episode"] = episodes[0]
+				} else if len(episodes) > 1 {
+					evPayload["episodes"] = append([]int(nil), episodes...)
+				}
+				s.deps.Bus.Publish(ctx, domain.EventMediaScraped, evPayload)
+			}
 		}
 	}
 

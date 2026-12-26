@@ -582,6 +582,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	transferScraper := &transferScraperAdapter{
 		scraper:  localScraper,
 		database: database,
+		events:   bus,
 		logger:   logMgr.Logger(domain.ScopeTransfer),
 	}
 	transferChain := chain.NewTransferChain(chain.TransferChainDeps{
@@ -773,6 +774,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			catMatcher:   catMatcher,
 			libChecker:   libraryChecker,
 			localScraper: localScraper,
+			events:       bus,
 			logger:       logMgr.Logger(domain.ScopeWorkflow),
 		},
 		Search: &workflowSearchGateway{
@@ -6430,10 +6432,51 @@ func (g *workflowSubscribeGateway) Add(ctx context.Context, req workflow.Subscri
 type transferScraperAdapter struct {
 	scraper  *metadata.LocalScraper
 	database *db.DB
+	events   domain.EventPublisher
 	logger   *slog.Logger
 }
 
 var _ chain.TransferMetadataScraper = (*transferScraperAdapter)(nil)
+
+func publishMediaScrapedEvent(
+	ctx context.Context,
+	pub domain.EventPublisher,
+	targetPath string,
+	media *domain.MediaInfo,
+	season int,
+	hasSeason bool,
+	episodes []int,
+) {
+	if pub == nil || strings.TrimSpace(targetPath) == "" {
+		return
+	}
+	payload := map[string]any{
+		"target_path": strings.TrimSpace(targetPath),
+	}
+	if media != nil {
+		if t := strings.TrimSpace(media.Title); t != "" {
+			payload["title"] = t
+		}
+		if y := strings.TrimSpace(media.Year); y != "" {
+			payload["year"] = y
+		}
+		if mt := strings.TrimSpace(string(media.Type)); mt != "" {
+			payload["media_type"] = mt
+		}
+		if media.TMDBID > 0 {
+			payload["tmdb_id"] = media.TMDBID
+		}
+	}
+	if hasSeason || (media != nil && media.Type == domain.MediaTypeTV && season > 0) {
+		payload["season"] = season
+	}
+	if len(episodes) == 1 && episodes[0] >= 0 {
+		payload["episode"] = episodes[0]
+	} else if len(episodes) > 1 {
+		payload["episodes"] = append([]int(nil), episodes...)
+	}
+	pub.Publish(ctx, domain.EventMediaScraped, payload)
+}
 
 func loadScrapingSwitchesFromDB(ctx context.Context, database *db.DB) metadata.ScrapingSwitches {
 	if database == nil {
@@ -6475,7 +6518,7 @@ func (a *transferScraperAdapter) ScrapeAfterTransfer(ctx context.Context, task c
 		// 目标已存在跳过整理时，仅以 missingOnly 语义补齐缺失 NFO/图片，严禁覆写既有文件
 		switches = switches.WithoutOverwrite()
 	}
-	_, err := a.scraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
+	report, err := a.scraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
 		DestPath:     targetPath,
 		Media:        task.Media,
 		Parsed:       task.Parsed,
@@ -6486,6 +6529,9 @@ func (a *transferScraperAdapter) ScrapeAfterTransfer(ctx context.Context, task c
 		Switches:     switches,
 		Logger:       a.logger,
 	})
+	if err == nil && report != nil {
+		publishMediaScrapedEvent(ctx, a.events, targetPath, task.Media, task.Season, task.HasSeason, task.Episodes)
+	}
 	return err
 }
 
@@ -6497,6 +6543,7 @@ type workflowMediaGateway struct {
 	catMatcher   *metainfo.CategoryMatcher
 	libChecker   *dbAndMediaServerLibraryChecker
 	localScraper *metadata.LocalScraper
+	events       domain.EventPublisher
 	logger       *slog.Logger
 }
 
@@ -6538,13 +6585,14 @@ func (g *workflowMediaGateway) ScrapeMetadata(ctx context.Context, file workflow
 		epGroup = strings.TrimSpace(meta.EpisodeGroup)
 	}
 	switches := loadScrapingSwitchesFromDB(ctx, g.database)
+	episodes := extractEpisodesFromParsed(meta)
 	report, err := g.localScraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
 		DestPath:     file.Path,
 		Media:        media,
 		Parsed:       meta,
 		Season:       season,
 		HasSeason:    hasSeason,
-		Episodes:     extractEpisodesFromParsed(meta),
+		Episodes:     episodes,
 		EpisodeGroup: epGroup,
 		Switches:     switches,
 		Logger:       g.logger,
@@ -6555,6 +6603,9 @@ func (g *workflowMediaGateway) ScrapeMetadata(ctx context.Context, file workflow
 				"path", file.Path, "error", err.Error())
 		}
 		return err
+	}
+	if report != nil {
+		publishMediaScrapedEvent(ctx, g.events, file.Path, media, season, hasSeason, episodes)
 	}
 	if report != nil && len(report.Warnings) > 0 && g.logger != nil {
 		g.logger.WarnContext(ctx, fmt.Sprintf("工作流刮削存在 %d 条告警：%s", len(report.Warnings), filepath.Base(file.Path)),
@@ -7770,10 +7821,8 @@ func syncStrmPathGuardsAndDeletePolicy(
 		strmWriter.SetProtectedBoundaryDirs(collectStrmCategoryProtectedBoundaryDirs(ctx, database, allowedRoots, catMatcher))
 	}
 	if webhookProc != nil && database != nil {
-		pol := api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL).ToPolicy()
-		if !api.IsCloudSuiteEnabled(ctx, database) {
-			pol.Enabled = false
-		}
+		cfg := api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL)
+		pol := api.EffectiveSyncDeletePolicy(ctx, database, cfg)
 		pol.AllowedStrmRoots = allowedRoots
 		webhookProc.SetSyncDeletePolicy(pol)
 	}

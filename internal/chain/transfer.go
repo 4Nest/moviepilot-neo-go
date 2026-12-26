@@ -212,22 +212,26 @@ func (o *TransferOutcome) MainMediaLanded() bool {
 
 // TransferCompleteEventPayload 广播至 EventBus（供 SubscribeChain 全通道回消缺集）。
 type TransferCompleteEventPayload struct {
-	TransferID    int64               `json:"transfer_id"`
-	SubscribeID   int64               `json:"subscribe_id,omitempty"`
-	TMDBID        int                 `json:"tmdb_id,omitempty"`
-	Title         string              `json:"title,omitempty"`
-	Year          string              `json:"year,omitempty"`
-	VoteAverage   float64             `json:"vote_average,omitempty"`
-	Category      string              `json:"category,omitempty"`
-	MediaType     domain.MediaType    `json:"media_type"`
-	Season        int                 `json:"season"`
-	Episodes      []int               `json:"episodes,omitempty"`
+	TransferID     int64                 `json:"transfer_id"`
+	SubscribeID    int64                 `json:"subscribe_id,omitempty"`
+	TMDBID         int                   `json:"tmdb_id,omitempty"`
+	Title          string                `json:"title,omitempty"`
+	Year           string                `json:"year,omitempty"`
+	VoteAverage    float64               `json:"vote_average,omitempty"`
+	Category       string                `json:"category,omitempty"`
+	MediaType      domain.MediaType      `json:"media_type"`
+	Season         int                   `json:"season"`
+	Episode        *int                  `json:"episode,omitempty"`
+	Episodes       []int                 `json:"episodes,omitempty"`
 	VersionID      string                `json:"version_id,omitempty"`
 	ContentVariant domain.ContentVariant `json:"content_variant,omitempty"`
 	DownloadHash   string                `json:"download_hash,omitempty"`
-	MediaRelPath  domain.MediaRelPath `json:"media_rel_path"`
-	CloudPath     string              `json:"cloud_path,omitempty"`
-	StrmPath      string              `json:"strm_path,omitempty"`
+	SrcPath        string                `json:"src_path,omitempty"`
+	DestPath       string                `json:"dest_path,omitempty"`
+	DestStorage    string                `json:"dest_storage,omitempty"`
+	MediaRelPath   domain.MediaRelPath   `json:"media_rel_path"`
+	CloudPath      string                `json:"cloud_path,omitempty"`
+	StrmPath       string                `json:"strm_path,omitempty"`
 	CloudUploaded bool                `json:"cloud_uploaded"`
 	Skipped       bool                `json:"skipped,omitempty"`
 	FileSize      int64               `json:"file_size,omitempty"`
@@ -2508,17 +2512,32 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 
 func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, rel domain.MediaRelPath) TransferCompleteEventPayload {
 	var (
-		destPath, cloudPath, strmPath string
-		transferID                    int64
-		cloudUploaded, skipped        bool
+		destPath, destStorage, cloudPath, strmPath string
+		transferID                                 int64
+		cloudUploaded, skipped                     bool
 	)
 	if outcome != nil {
 		transferID = outcome.TransferID
 		destPath = outcome.DestPath
+		destStorage = outcome.DestStorage
 		cloudPath = outcome.CloudPath
 		strmPath = outcome.StrmPath
 		cloudUploaded = outcome.CloudUploaded
 		skipped = outcome.Skipped
+	}
+	resolvedDestPath := strings.TrimSpace(firstNonEmptyStr(destPath, cloudPath))
+	resolvedDestStorage := strings.TrimSpace(firstNonEmptyStr(destStorage, task.DestStorage))
+	if resolvedDestStorage == "" {
+		if cloudUploaded || strings.TrimSpace(cloudPath) != "" {
+			resolvedDestStorage = strings.TrimSpace(firstNonEmptyStr(task.StorageSlug, "u115"))
+		} else {
+			resolvedDestStorage = "local"
+		}
+	}
+	var singleEpisode *int
+	if len(task.Episodes) == 1 && task.Episodes[0] >= 0 {
+		epVal := task.Episodes[0]
+		singleEpisode = &epVal
 	}
 	fileSize := task.FileSize
 	if fileSize <= 0 && strings.EqualFold(firstNonEmptyStr(task.DestStorage, "local"), "local") && strings.TrimSpace(destPath) != "" {
@@ -2559,10 +2578,14 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 		TransferID:     transferID,
 		SubscribeID:    task.SubscribeID,
 		Season:         task.Season,
+		Episode:        singleEpisode,
 		Episodes:       append([]int(nil), task.Episodes...),
 		VersionID:      task.VersionID,
 		ContentVariant: variant,
 		DownloadHash:   strings.ToLower(strings.TrimSpace(task.DownloadHash)),
+		SrcPath:        strings.TrimSpace(task.SrcPath),
+		DestPath:       resolvedDestPath,
+		DestStorage:    resolvedDestStorage,
 		MediaRelPath:   rel,
 		CloudPath:      cloudPath,
 		StrmPath:       strmPath,
@@ -4177,6 +4200,27 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 		oldStrm := strings.TrimSpace(old.StrmPath)
 		if oldStrm != "" && !sameLocalPathString(oldStrm, newStrmPath) && !sameLocalPathString(oldStrm, task.SrcPath) {
 			cleanOldStrm := filepath.Clean(oldStrm)
+			// 纵深防御：若旧目标归属云存储且 DB 中该 STRM 记录明确归属另一云存储，绝不跨云误删他云存活 STRM 与记录
+			if oldIsCloud && c.deps.StrmStore != nil {
+				oldStorageForStrm := normalizeCloudStorageName(old.DestStorage)
+				if !isCloudStorageName(oldStorageForStrm) {
+					oldStorageForStrm = "u115"
+				}
+				if existingRec, rerr := c.deps.StrmStore.GetStrmByPath(ctx, cleanOldStrm); rerr == nil && existingRec != nil {
+					recStorage := normalizeCloudStorageName(existingRec.StorageSlug)
+					if isCloudStorageName(recStorage) && recStorage != oldStorageForStrm {
+						if c.deps.Logger != nil {
+							c.deps.Logger.WarnContext(ctx, fmt.Sprintf("%s跳过跨云 STRM 删除保护：%s 归属 %s 而非 %s", actionPrefix, cleanOldStrm, recStorage, oldStorageForStrm),
+								"sub_id", task.SubscribeID,
+								"reason", reasonTag,
+								"old_storage", oldStorageForStrm,
+								"strm_storage", recStorage,
+								"old_strm_path", cleanOldStrm)
+						}
+						continue
+					}
+				}
+			}
 			if !seenStrm[cleanOldStrm] {
 				seenStrm[cleanOldStrm] = true
 				var strmErr error
