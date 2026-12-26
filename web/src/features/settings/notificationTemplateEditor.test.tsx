@@ -528,9 +528,19 @@ describe('NotificationTemplateDialog 双栏富文本模板编辑器', () => {
     })
   })
 
-  it('告警不阻塞保存、校验失败时仍可编辑保存、GET 失败时回退 fallbackTemplates', async () => {
+  it('告警不阻塞保存、校验接口异常时不误锁保存，且 GET 模板详情失败时阻断保存并支持重试恢复', async () => {
     const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    vi.spyOn(api, 'get').mockRejectedValueOnce(new Error('404'))
+    vi.spyOn(api, 'get')
+      .mockRejectedValueOnce(new Error('模板服务超时'))
+      .mockResolvedValueOnce({
+        success: true,
+        data: {
+          template_type: 'subscribeAdded',
+          plain_template: "{'title': '{{ title_year }} 已添加订阅'}",
+          rich_html: '<p><b>已添加订阅</b></p>',
+          rich_is_generated: false,
+        },
+      } as any)
     vi.spyOn(api, 'post')
       .mockResolvedValueOnce({
         success: true,
@@ -554,7 +564,13 @@ describe('NotificationTemplateDialog 双栏富文本模板编辑器', () => {
       />,
     )
 
-    // GET 失败后自动用 fallbackTemplates 构造字典，且展示 warning 但不禁用保存
+    // 1. GET 失败后展示错误告警、禁用保存按钮并提供重试入口，绝不静默回退空 rich_html
+    expect(await screen.findByRole('alert')).toHaveTextContent(/模板服务超时/)
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '测试电影推送' })).toBeDisabled()
+
+    // 2. 点击重试加载成功后恢复编辑器，展示 warning 但不禁用保存
+    fireEvent.click(screen.getByRole('button', { name: '重试加载' }))
     expect(await screen.findByText('语法检测通过')).toBeTruthy()
     expect(screen.getByText(/普通模板 第 1 行：建议检查转义符号/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '保存' })).not.toBeDisabled()
@@ -563,7 +579,7 @@ describe('NotificationTemplateDialog 双栏富文本模板编辑器', () => {
     expect(textarea.value).toContain("'title':")
     expect(textarea.value).toContain('已添加订阅')
 
-    // 校验接口异常时不误锁保存与测试按钮
+    // 3. 校验接口异常时不误锁保存与测试按钮
     fireEvent.change(textarea, { target: { value: "{'title': 'changed'}" } })
     expect(await screen.findByText('语法检测服务暂不可用，仍可继续编辑')).toBeTruthy()
     expect(screen.getByRole('button', { name: '保存' })).not.toBeDisabled()

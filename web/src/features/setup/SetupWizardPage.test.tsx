@@ -22,6 +22,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import SetupWizardPage from './SetupWizardPage'
 import { api } from '@/lib/api/client'
+import { useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
 
 vi.mock('@/lib/api/client', () => ({
@@ -68,6 +69,7 @@ const FRESH_WIZARD_RESPONSE = {
 beforeEach(() => {
   sessionStorage.clear()
   localStorage.clear()
+  useAuthStore.setState({ token: null, user: null, hydrated: false })
   useUIStore.setState({ theme: 'dark', accentColor: '#8B7CF6' })
   vi.mocked(api.get).mockResolvedValue(FRESH_WIZARD_RESPONSE)
   vi.mocked(api.post).mockResolvedValue({ success: true })
@@ -75,6 +77,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  useAuthStore.setState({ token: null, user: null, hydrated: false })
   vi.clearAllMocks()
 })
 
@@ -316,5 +319,77 @@ describe('SetupWizardPage', () => {
     expect(await screen.findByText('TR-B 认证失败')).toBeInTheDocument()
     // 第一个实例的成功结果仍然独立保留
     expect(screen.getByText('qB-A 连接成功 (5ms)')).toBeInTheDocument()
+  })
+
+  it('H20-R20-06: 普通成员访问 /setup 立即重定向至 /recommend，不发起管理员请求也不回填管理员草稿', async () => {
+    sessionStorage.setItem(
+      'mp-neo-setup-wizard-draft',
+      JSON.stringify({ owner: '1:admin', proxyHost: 'http://127.0.0.1:7890', step: 1 }),
+    )
+    useAuthStore.setState({
+      token: 'tok-member',
+      user: { id: 2, name: 'member-demo', is_superuser: false },
+      hydrated: true,
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/setup']}>
+        <Routes>
+          <Route path="/setup" element={<SetupWizardPage />} />
+          <Route path="/recommend" element={<div>成员推荐主页</div>} />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    expect(await screen.findByText('成员推荐主页')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: '初始化设置' })).not.toBeInTheDocument()
+    expect(api.get).not.toHaveBeenCalled()
+  })
+
+  it('H20-R20-06: sessionStorage 草稿按用户严格隔离，切号或退出清理草稿且不跨用户回填', async () => {
+    // 1. 管理员 A 写入草稿，草稿带 owner 标识
+    useAuthStore.setState({
+      token: 'tok-admin-a',
+      user: { id: 1, name: 'admin-a', is_superuser: true },
+      hydrated: true,
+    })
+
+    const rAdminA = render(
+      <MemoryRouter initialEntries={['/setup']}>
+        <SetupWizardPage />
+      </MemoryRouter>,
+    )
+    const proxyInputA = await screen.findByLabelText('HTTP / SOCKS 代理地址')
+    fireEvent.change(proxyInputA, { target: { value: 'http://127.0.0.1:7891' } })
+
+    await waitFor(() => {
+      const saved = JSON.parse(sessionStorage.getItem('mp-neo-setup-wizard-draft') || '{}')
+      expect(saved.owner).toBe('1:admin-a')
+      expect(saved.proxyHost).toBe('http://127.0.0.1:7891')
+    })
+    rAdminA.unmount()
+
+    // 2. 切换账号或退出登录自动清除 sessionStorage 草稿
+    useAuthStore.getState().setSession(
+      'tok-admin-b',
+      { id: 3, name: 'admin-b', is_superuser: true },
+      false,
+    )
+    expect(sessionStorage.getItem('mp-neo-setup-wizard-draft')).toBeNull()
+
+    // 3. 即使外部残留管理员 A 的草稿（或无 owner 的历史遗留草稿），管理员 B 也不得回填并自动清除
+    sessionStorage.setItem(
+      'mp-neo-setup-wizard-draft',
+      JSON.stringify({ owner: '1:admin-a', proxyHost: 'http://127.0.0.1:7891', step: 1 }),
+    )
+    render(
+      <MemoryRouter initialEntries={['/setup']}>
+        <SetupWizardPage />
+      </MemoryRouter>,
+    )
+
+    const proxyInputB = (await screen.findByLabelText('HTTP / SOCKS 代理地址')) as HTMLInputElement
+    expect(proxyInputB.value).toBe('')
+    expect(sessionStorage.getItem('mp-neo-setup-wizard-draft')).toBeNull()
   })
 })

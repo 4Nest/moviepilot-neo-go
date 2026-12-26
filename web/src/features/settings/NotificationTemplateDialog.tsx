@@ -46,6 +46,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
   EmailDraft,
+  InlineNote,
   SegmentedControl,
   Spinner,
   ThinkingLoader,
@@ -174,21 +175,6 @@ const CODE_LINE_HEIGHT_PX = 22
 
 function normalizeLineEndings(text: string): string {
   return text.replace(/\r\n?/g, '\n')
-}
-
-function escapeSingleQuotedPython(str: string): string {
-  return str.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r?\n/g, '\\n')
-}
-
-function buildFallbackPlainTemplate(
-  templateType: NotificationTemplateKey,
-  fallbackTemplates?: NotificationTemplatesMap,
-): string {
-  const meta = NOTIFICATION_TEMPLATE_METAS.find(item => item.key === templateType) ?? NOTIFICATION_TEMPLATE_METAS[0]
-  const entry = fallbackTemplates?.[templateType]
-  const title = entry?.title_template || meta.defaultTitle
-  const text = entry?.text_template || meta.defaultText
-  return `{\n  'title': '${escapeSingleQuotedPython(title)}',\n  'text': '${escapeSingleQuotedPython(text)}'\n}`
 }
 
 function createEmptyPreviewSample(kind: TestMediaKind): TemplatePreviewSample {
@@ -509,12 +495,13 @@ function CodeEditorWithGutter({
 export function NotificationTemplateDialog({
   open,
   templateType,
-  fallbackTemplates,
+  fallbackTemplates: _fallbackTemplates,
   subtitle,
   saving = false,
   onOpenChange,
   onSaved,
 }: NotificationTemplateDialogProps) {
+  void _fallbackTemplates
   const isDesktop = useIsDesktopViewport()
 
   const [activeTab, setActiveTab] = useState<TemplateModeTab>('plain')
@@ -527,6 +514,7 @@ export function NotificationTemplateDialog({
   const [plainChangedSinceTranspile, setPlainChangedSinceTranspile] = useState(false)
 
   const [loadingTemplate, setLoadingTemplate] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [transpilingRich, setTranspilingRich] = useState(false)
   const [shufflingImage, setShufflingImage] = useState(false)
   const [internalSaving, setInternalSaving] = useState(false)
@@ -620,10 +608,11 @@ export function NotificationTemplateDialog({
       : Boolean(activePreviewSample.plain_title.trim() || activePreviewSample.plain_text.trim())
 
   const isBusy = saving || internalSaving || transpilingRich || loadingTemplate
-  // 存在普通模板错误，或自定义/已编辑 Rich 模板存在错误时禁止保存。
-  const isSaveBlocked = hasPlainErrors || (!isGeneratedRich && hasRichErrors)
-  // 普通模式测试受 plain_errors 约束；Rich 模式测试受 plain_errors 与 rich_errors 约束。
-  const isTestBlocked = activeTab === 'plain' ? hasPlainErrors : hasPlainErrors || hasRichErrors
+  const hasLoadError = Boolean(loadError)
+  // 存在远端加载失败、普通模板错误，或自定义/已编辑 Rich 模板存在错误时禁止保存。
+  const isSaveBlocked = hasLoadError || hasPlainErrors || (!isGeneratedRich && hasRichErrors)
+  // 加载失败禁止发送测试；普通模式测试受 plain_errors 约束；Rich 模式测试受 plain_errors 与 rich_errors 约束。
+  const isTestBlocked = hasLoadError || (activeTab === 'plain' ? hasPlainErrors : hasPlainErrors || hasRichErrors)
 
   const allErrors = useMemo<TemplateDiagnosticItem[]>(() => {
     const plainItems: TemplateDiagnosticItem[] = plainErrors.map(item => ({ ...item, target: 'plain' }))
@@ -765,23 +754,13 @@ export function NotificationTemplateDialog({
     [clearValidationTimer, templateType, validateTemplates],
   )
 
-  // 打开弹窗或切换场景时拉取后端双模板（失败回退至父组件普通模板字典兜底）
-  useEffect(() => {
-    if (!open || !templateType) {
-      clearValidationTimer()
-      validationRequestIdRef.current += 1
-      loadRequestIdRef.current += 1
-      pendingCursorTargetRef.current = null
-      setPreviewSelectionText('')
-      return
-    }
-
+  // 拉取后端双模板详情：加载失败时保留错误态、提供重试并阻塞保存，严禁以空 rich_html 覆写服务端模板
+  const loadTemplate = useCallback(async () => {
+    if (!openRef.current || !templateType) return
     const loadId = ++loadRequestIdRef.current
-    setActiveTab('plain')
-    setPreviewMediaKind('movie')
-    setViewMode(isDesktop ? 'split' : 'source')
-    setShowSyntaxHelp(false)
-    setPreviewSelectionText('')
+    clearValidationTimer()
+    validationRequestIdRef.current += 1
+    setLoadError(null)
     setPlainErrors([])
     setRichErrors([])
     setValidationWarnings([])
@@ -792,36 +771,30 @@ export function NotificationTemplateDialog({
     })
     setLoadingTemplate(true)
 
-    void (async () => {
-      let nextPlain = buildFallbackPlainTemplate(templateType, fallbackTemplates)
-      let nextRich = ''
-      let nextIsGenerated = false
-
-      try {
-        const res = (await api.get(`system/notification/template/${templateType}`)) as {
-          success?: boolean
-          data?: {
-            template_type?: string
-            plain_template?: string
-            rich_html?: string
-            rich_is_generated?: boolean
-          }
-        }
-        if (loadId !== loadRequestIdRef.current) return
-        if (res?.success && res.data && typeof res.data.plain_template === 'string') {
-          nextPlain = res.data.plain_template || '{}'
-          nextRich = typeof res.data.rich_html === 'string' ? res.data.rich_html : ''
-          nextIsGenerated = Boolean(res.data.rich_is_generated)
-        }
-      } catch {
-        if (loadId !== loadRequestIdRef.current) return
-      } finally {
-        if (loadId === loadRequestIdRef.current) {
-          setLoadingTemplate(false)
+    try {
+      const res = (await api.get(`system/notification/template/${templateType}`)) as {
+        success?: boolean
+        message?: string
+        data?: {
+          template_type?: string
+          plain_template?: string
+          rich_html?: string
+          rich_is_generated?: boolean
         }
       }
-
       if (loadId !== loadRequestIdRef.current) return
+      if (res?.success === false || !res?.data || typeof res.data.plain_template !== 'string') {
+        const msg =
+          typeof res?.message === 'string' && res.message.trim()
+            ? res.message.trim()
+            : '读取远端通知模板详情失败，请重试'
+        setLoadError(msg)
+        return
+      }
+      const nextPlain = res.data.plain_template || '{}'
+      const nextRich = typeof res.data.rich_html === 'string' ? res.data.rich_html : ''
+      const nextIsGenerated = Boolean(res.data.rich_is_generated)
+
       plainRef.current = nextPlain
       richRef.current = nextRich
       generatedRichBaselineRef.current = nextIsGenerated ? normalizeLineEndings(nextRich) : ''
@@ -831,9 +804,38 @@ export function NotificationTemplateDialog({
       setSavedRichSnapshot(nextRich)
       setIsGeneratedRich(nextIsGenerated)
       setPlainChangedSinceTranspile(false)
+      setLoadError(null)
 
       void validateTemplates({ plain: nextPlain, rich: nextRich })
-    })()
+    } catch (err) {
+      if (loadId !== loadRequestIdRef.current) return
+      const msg = err instanceof Error && err.message ? err.message : '读取远端通知模板详情失败，请检查网络后重试'
+      setLoadError(msg)
+    } finally {
+      if (loadId === loadRequestIdRef.current) {
+        setLoadingTemplate(false)
+      }
+    }
+  }, [clearValidationTimer, templateType, validateTemplates])
+
+  // 打开弹窗或切换场景时拉取后端双模板
+  useEffect(() => {
+    if (!open || !templateType) {
+      clearValidationTimer()
+      validationRequestIdRef.current += 1
+      loadRequestIdRef.current += 1
+      pendingCursorTargetRef.current = null
+      setPreviewSelectionText('')
+      setLoadError(null)
+      return
+    }
+
+    setActiveTab('plain')
+    setPreviewMediaKind('movie')
+    setViewMode(isDesktop ? 'split' : 'source')
+    setShowSyntaxHelp(false)
+    setPreviewSelectionText('')
+    void loadTemplate()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, templateType])
 
@@ -1132,7 +1134,7 @@ export function NotificationTemplateDialog({
 
   // 保存普通模板与 Rich Message 模板（自动转译未改版传 rich_html: "" 按跟随普通模板保存）
   const submitTemplate = async () => {
-    if (isSaveBlocked || isBusy || !templateType) return
+    if (isSaveBlocked || hasLoadError || isBusy || !templateType) return
     setInternalSaving(true)
     try {
       const richPayload = isGeneratedRich ? '' : richRef.current
@@ -1166,7 +1168,11 @@ export function NotificationTemplateDialog({
     setPreviewSelectionText('')
   }, [])
 
-  const isDirty = open && !loadingTemplate && (editablePlain !== savedPlainSnapshot || editableRich !== savedRichSnapshot)
+  const isDirty =
+    open &&
+    !loadingTemplate &&
+    !hasLoadError &&
+    (editablePlain !== savedPlainSnapshot || editableRich !== savedRichSnapshot)
   const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
 
   return (
@@ -1230,7 +1236,7 @@ export function NotificationTemplateDialog({
                 size="xs"
                 variant="ghost"
                 loading={transpilingRich}
-                disabled={saving || internalSaving || loadingTemplate}
+                disabled={saving || internalSaving || loadingTemplate || hasLoadError}
                 onClick={() => void transpileFromPlain(false)}
               >
                 {!transpilingRich && <RefreshCw className="h-3.5 w-3.5" />}
@@ -1428,12 +1434,43 @@ export function NotificationTemplateDialog({
         )}
 
         {/* 中间主工作区：左侧源码编辑 + 右侧可视化 Telegram 预览 */}
+        {hasLoadError && !loadingTemplate && (
+          <div className="px-4 pt-3 shrink-0">
+            <InlineNote tone="err" role="alert">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <span>
+                  通知模板详情加载失败（{loadError}），为防清空服务端自定义富文本模板已禁用保存，请重试加载。
+                </span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="secondary"
+                  loading={loadingTemplate}
+                  onClick={() => void loadTemplate()}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  重试加载
+                </Button>
+              </div>
+            </InlineNote>
+          </div>
+        )}
+
         <div className={cn('template-editor-body', `template-editor-body--${effectiveViewMode}`)}>
           {showSourcePane && (
             <div className="template-source-pane" onMouseDown={handleSourcePaneActivate}>
               {loadingTemplate ? (
                 <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--fg-muted)]">
                   <ThinkingLoader variant="plain" size="sm" phases={['正在加载模板配置…', '同步预览样例…']} />
+                </div>
+              ) : hasLoadError ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-xs text-[var(--fg-muted)]">
+                  <AlertCircle className="h-6 w-6 text-[var(--status-err)]" />
+                  <p>未能读取远端模板内容，已阻止编辑与保存以保护现有富文本模板。</p>
+                  <Button type="button" size="sm" variant="secondary" onClick={() => void loadTemplate()}>
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    重新加载模板
+                  </Button>
                 </div>
               ) : (
                 <CodeEditorWithGutter

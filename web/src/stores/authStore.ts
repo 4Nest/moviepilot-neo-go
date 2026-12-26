@@ -3,6 +3,7 @@ import { createJSONStorage, persist, type StateStorage } from 'zustand/middlewar
 
 export const AUTH_PERSIST_KEY = 'mp-neo-auth'
 export const LOGIN_REMEMBER_KEY = 'mp-neo-login-remember'
+const SETUP_WIZARD_DRAFT_KEY = 'mp-neo-setup-wizard-draft'
 
 type AuthSessionCleanupListener = () => void
 const sessionCleanupListeners = new Set<AuthSessionCleanupListener>()
@@ -192,6 +193,7 @@ export const useAuthStore = create<AuthState>()(
           safeRemove(getLocal(), AUTH_PERSIST_KEY)
         }
         if (identityChanged) {
+          safeRemove(getSession(), SETUP_WIZARD_DRAFT_KEY)
           notifyAuthSessionCleanup()
         }
         set({ token, user, remember: nextRemember })
@@ -199,6 +201,7 @@ export const useAuthStore = create<AuthState>()(
       resetSession: () => {
         safeRemove(getLocal(), AUTH_PERSIST_KEY)
         safeRemove(getSession(), AUTH_PERSIST_KEY)
+        safeRemove(getSession(), SETUP_WIZARD_DRAFT_KEY)
         set({ token: null, user: null })
         notifyAuthSessionCleanup()
       },

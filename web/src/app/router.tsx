@@ -115,6 +115,26 @@ export const LEGACY_REDIRECTS: Array<{ from: string; to: string }> = [
   { from: '/subscribe-tv', to: '/subscribe/tv' },
 ]
 
+export function SetupRouteGuard({ children }: { children: React.ReactNode }) {
+  const location = useLocation()
+  const token = useAuthStore(s => s.token)
+  const user = useAuthStore(s => s.user)
+  const hydrated = useAuthStore(s => s.hydrated)
+  const isAuthenticated = Boolean(token || user)
+
+  if (!isAuthenticated) {
+    if (!hydrated) return null
+    return <Navigate to="/login" replace state={{ from: `${location.pathname}${location.search}` }} />
+  }
+
+  // 已登录普通成员严禁进入管理员初始化向导，直接重定向至推荐页
+  if (user && !user.is_superuser) {
+    return <Navigate to="/recommend" replace />
+  }
+
+  return <>{children}</>
+}
+
 export const routes = [
   {
     path: '/login',
@@ -123,7 +143,9 @@ export const routes = [
   },
   {
     path: '/setup',
-    element: withSuspense(<SetupWizardPage />, true),
+    element: (
+      <SetupRouteGuard>{withSuspense(<SetupWizardPage />, true)}</SetupRouteGuard>
+    ),
     errorElement: <RouteErrorElement fullScreen />,
   },
   {

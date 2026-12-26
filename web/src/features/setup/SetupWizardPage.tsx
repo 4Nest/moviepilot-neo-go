@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Navigate, useNavigate } from 'react-router-dom'
 import {
   Activity,
   AlertCircle,
@@ -55,11 +55,12 @@ import {
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { copyTextToClipboard } from '@/lib/clipboard'
+import { registerAuthSessionCleanup, useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
 import { SiteAuthForm } from '@/features/sites/SiteAuthForm'
 import { normalizeSiteAuthStatus, type NormalizedSiteAuthStatus } from '@/features/sites/siteHelpers'
 
-const SETUP_DRAFT_KEY = 'mp-neo-setup-wizard-draft'
+export const SETUP_DRAFT_KEY = 'mp-neo-setup-wizard-draft'
 const FORM_PROBE_KEY = '__form__'
 
 interface WizardDownloaderSummary {
@@ -136,6 +137,7 @@ interface ProbeState {
 }
 
 interface SetupWizardDraft {
+  owner?: string
   step?: number
   proxyHost?: string
   siteAuthMode?: 'configure' | 'skip'
@@ -250,12 +252,26 @@ const WIZARD_RECIPES = [
   },
 ]
 
-function readDraft(): SetupWizardDraft | null {
+function readDraft(expectedOwner?: string): SetupWizardDraft | null {
   try {
     const raw = sessionStorage.getItem(SETUP_DRAFT_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' ? (parsed as SetupWizardDraft) : null
+    if (!parsed || typeof parsed !== 'object') return null
+    const draft = parsed as SetupWizardDraft
+    const draftOwner = typeof draft.owner === 'string' && draft.owner.trim() ? draft.owner.trim() : undefined
+    if (expectedOwner) {
+      // 已登录态必须严格匹配当前用户标识，拒绝回填无归属或他人的历史草稿并主动清理
+      if (draftOwner !== expectedOwner) {
+        clearDraft()
+        return null
+      }
+      return draft
+    }
+    if (draftOwner) {
+      return null
+    }
+    return draft
   } catch {
     return null
   }
@@ -276,6 +292,11 @@ function clearDraft(): void {
     // ignore
   }
 }
+
+// 退出登录、401 失效或切换账号时主动清理向导草稿，杜绝跨账号回填
+registerAuthSessionCleanup(() => {
+  clearDraft()
+})
 
 function isValidHttpUrl(raw: string): boolean {
   const value = raw.trim()
@@ -372,8 +393,16 @@ function FieldError({ message }: { message?: string }) {
 export default function SetupWizardPage() {
   const uid = useId()
   const navigate = useNavigate()
+  const token = useAuthStore(s => s.token)
+  const user = useAuthStore(s => s.user)
+  const hydrated = useAuthStore(s => s.hydrated)
   const theme = useUIStore(s => s.theme)
   const toggleTheme = useUIStore(s => s.toggleTheme)
+
+  const isMemberBlocked = Boolean(user && !user.is_superuser)
+  const isAnonBlocked = hydrated && !token && !user
+  const accessBlocked = isMemberBlocked || isAnonBlocked
+  const draftOwner = user ? `${user.id}:${user.name}` : undefined
 
   const [step, setStep] = useState(1)
   const [visitedFinalStep, setVisitedFinalStep] = useState(false)
@@ -469,6 +498,7 @@ export default function SetupWizardPage() {
   const [filterPreset, setFilterPreset] = useState('4k_collect')
 
   const loadWizardState = useCallback(async () => {
+    if (accessBlocked) return
     setLoading(true)
     setLoadError('')
     try {
@@ -540,7 +570,7 @@ export default function SetupWizardPage() {
         filterPreset: serverPreset,
       })
 
-      const draft = readDraft()
+      const draft = readDraft(draftOwner)
       setProxyHost(draft?.proxyHost !== undefined ? draft.proxyHost : serverProxy)
       setSiteAuthMode(
         normalizedSiteAuth?.authenticated
@@ -585,10 +615,26 @@ export default function SetupWizardPage() {
       }
       hydratedRef.current = true
     } catch (err) {
+      const status =
+        err && typeof err === 'object' && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : null
+      if (status === 403) {
+        clearDraft()
+        setCompletedExit(true)
+        navigate('/recommend', { replace: true })
+        return
+      }
+      if (status === 401) {
+        clearDraft()
+        setCompletedExit(true)
+        navigate('/login', { replace: true })
+        return
+      }
       const msg = err instanceof Error && err.message ? err.message : '无法读取当前系统配置，已切换为空白配置态'
       setLoadError(msg)
-      // 探测失败时仍允许恢复本地草稿并继续填写
-      const draft = readDraft()
+      // 探测失败时仍允许恢复当前用户本人的本地草稿并继续填写
+      const draft = readDraft(draftOwner)
       if (draft) {
         if (draft.proxyHost !== undefined) setProxyHost(draft.proxyHost)
         if (draft.dlMode && draft.dlMode !== 'keep') setDlMode(draft.dlMode)
@@ -614,11 +660,12 @@ export default function SetupWizardPage() {
     } finally {
       setLoading(false)
     }
-  }, [navigate])
+  }, [accessBlocked, draftOwner, navigate])
 
   useEffect(() => {
+    if (accessBlocked) return
     void loadWizardState()
-  }, [loadWizardState])
+  }, [accessBlocked, loadWizardState])
 
   // 记录是否访问过最终汇总步骤，避免新装初始态在第 1 步就给最后一步画假绿勾
   useEffect(() => {
@@ -694,14 +741,15 @@ export default function SetupWizardPage() {
     filterPreset,
   ])
 
-  // 非敏感草稿自动暂存至 sessionStorage（不包含 API Key 与密码）
+  // 非敏感草稿自动暂存至 sessionStorage（不包含 API Key 与密码，且绑定当前用户防止跨账号回填）
   useEffect(() => {
-    if (!hydratedRef.current || loading || completedExit) return
+    if (accessBlocked || !hydratedRef.current || loading || completedExit) return
     if (!isDirty && step === 1) {
       clearDraft()
       return
     }
     writeDraft({
+      ...(draftOwner ? { owner: draftOwner } : {}),
       step,
       proxyHost,
       siteAuthMode,
@@ -725,6 +773,8 @@ export default function SetupWizardPage() {
       filterPreset,
     })
   }, [
+    accessBlocked,
+    draftOwner,
     loading,
     completedExit,
     isDirty,
@@ -1334,6 +1384,13 @@ export default function SetupWizardPage() {
     { name: activeMediaServerLabel, logo: <Server className="h-5 w-5 text-[var(--tone-emerald)]" /> },
     { name: activeCloudLabel, logo: <Cloud className="h-5 w-5 text-[var(--tone-cyan)]" /> },
   ]
+
+  if (isMemberBlocked) {
+    return <Navigate to="/recommend" replace />
+  }
+  if (isAnonBlocked) {
+    return <Navigate to="/login" replace state={{ from: '/setup' }} />
+  }
 
   return (
     <div className="relative min-h-dvh bg-[var(--bg-canvas)] text-[var(--fg-primary)] overflow-x-clip pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+2rem)] pb-[calc(var(--safe-bottom)+2rem)] pl-[calc(var(--safe-left)+1rem)] pr-[calc(var(--safe-right)+1rem)] sm:py-10">

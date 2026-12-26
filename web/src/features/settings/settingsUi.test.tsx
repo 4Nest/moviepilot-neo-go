@@ -3141,6 +3141,9 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
       </QueryClientProvider>,
     )
     const switchEl = await screen.findByRole('switch', { name: '启用云盘与 STRM 链路' })
+    await waitFor(() => {
+      expect(qc.getQueryState(['system', 'settings-hydration'])?.status).toBe('success')
+    })
     expect(switchEl.getAttribute('aria-checked')).toBe('true')
     fireEvent.click(switchEl)
     await waitFor(() => {

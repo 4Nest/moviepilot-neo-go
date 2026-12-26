@@ -1345,12 +1345,21 @@ export default function SettingsPage() {
   const hasLoadFailure = envQ.isError || settingsBundleQ.isError || failedSettingKeys.length > 0
 
   const guardSettingWrite = (keys: string[] = [], requireEnv = false): boolean => {
-    const blocked =
+    const failedBlocked =
       (requireEnv && envQ.isError) ||
       (keys.length > 0 && (settingsBundleQ.isError || keys.some(k => failedKeySet.has(k))))
-    if (!blocked) return true
-    toast.error('部分配置加载失败，为防误覆盖生产配置已暂停保存，请先重新加载')
-    return false
+    if (failedBlocked) {
+      toast.error('部分配置加载失败，为防误覆盖生产配置已暂停保存，请先重新加载')
+      return false
+    }
+    const pendingBlocked =
+      (requireEnv && (envQ.isPending || !envQ.isSuccess)) ||
+      (keys.length > 0 && (settingsBundleQ.isPending || !settingsBundleQ.isSuccess))
+    if (pendingBlocked) {
+      toast.info('系统配置正在加载中，请等待加载完成后再保存')
+      return false
+    }
+    return true
   }
 
   // 水合表单与全量列表
@@ -2423,21 +2432,29 @@ export default function SettingsPage() {
   }
 
   // 高级设置双栏保存
-  const handleSaveAdvanced = async (envPatch: Record<string, any>, scrapingPolicies: Record<string, ScrapingPolicyValue>) => {
+  const handleSaveAdvanced = async (
+    envPatch: Record<string, any>,
+    scrapingPolicies?: Record<string, ScrapingPolicyValue> | null,
+  ) => {
     if (!guardSettingWrite([], true)) return
     setSavingSection('advanced')
     try {
-      const [envRes, scrapRes]: any[] = await Promise.all([
-        api.post('system/env', envPatch),
-        api.post('system/setting/ScrapingSwitchs', scrapingPolicies),
-      ])
-      if (envRes?.success === false || scrapRes?.success === false) {
-        toast.error(envRes?.message || scrapRes?.message || '保存高级设置失败')
+      const hasScrapingPolicies = Boolean(scrapingPolicies && Object.keys(scrapingPolicies).length > 0)
+      const tasks: Promise<any>[] = [api.post('system/env', envPatch)]
+      if (hasScrapingPolicies) {
+        tasks.push(api.post('system/setting/ScrapingSwitchs', scrapingPolicies))
+      }
+      const results = await Promise.all(tasks)
+      const failedRes = results.find(res => res?.success === false)
+      if (failedRes) {
+        toast.error(failedRes?.message || '保存高级设置失败')
         return
       }
       toast.success('高级设置已保存并热生效')
       void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
-      void queryClient.invalidateQueries({ queryKey: ['system', 'setting', 'ScrapingSwitchs'] })
+      if (hasScrapingPolicies) {
+        void queryClient.invalidateQueries({ queryKey: ['system', 'setting', 'ScrapingSwitchs'] })
+      }
       setAdvancedModal(prev => ({ ...prev, open: false }))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存高级设置失败')
@@ -3696,6 +3713,7 @@ export default function SettingsPage() {
                   size="xs"
                   variant="ghost"
                   onClick={() => {
+                    if (!guardSettingWrite(['IndexerSites'])) return
                     const allIds = (sitesQ.data || []).map(s => s.id)
                     setSelectedSearchSites(allIds)
                     void persistSettingKey('IndexerSites', allIds, '已全选默认搜索站点')
@@ -3707,6 +3725,7 @@ export default function SettingsPage() {
                   size="xs"
                   variant="ghost"
                   onClick={() => {
+                    if (!guardSettingWrite(['IndexerSites'])) return
                     setSelectedSearchSites([])
                     void persistSettingKey('IndexerSites', [], '已清空默认搜索站点')
                   }}
@@ -3727,6 +3746,7 @@ export default function SettingsPage() {
                       key={site.id}
                       type="button"
                       onClick={() => {
+                        if (!guardSettingWrite(['IndexerSites'])) return
                         const next = selected
                           ? selectedSearchSites.filter(id => id !== site.id)
                           : [...selectedSearchSites, site.id]
@@ -3909,6 +3929,7 @@ export default function SettingsPage() {
                   size="xs"
                   variant="ghost"
                   onClick={() => {
+                    if (!guardSettingWrite(['RssSites'])) return
                     const allIds = (sitesQ.data || []).map(s => s.id)
                     setSelectedRssSites(allIds)
                     void persistSettingKey('RssSites', allIds, '已全选 RSS 订阅站点')
@@ -3920,6 +3941,7 @@ export default function SettingsPage() {
                   size="xs"
                   variant="ghost"
                   onClick={() => {
+                    if (!guardSettingWrite(['RssSites'])) return
                     setSelectedRssSites([])
                     void persistSettingKey('RssSites', [], '已清空 RSS 订阅站点')
                   }}
@@ -3940,6 +3962,7 @@ export default function SettingsPage() {
                       key={site.id}
                       type="button"
                       onClick={() => {
+                        if (!guardSettingWrite(['RssSites'])) return
                         const next = selected
                           ? selectedRssSites.filter(id => id !== site.id)
                           : [...selectedRssSites, site.id]
