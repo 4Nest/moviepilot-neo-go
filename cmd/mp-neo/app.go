@@ -5729,12 +5729,16 @@ func (g *workflowDownloadGateway) DownloadSingle(ctx context.Context, req workfl
 	if sub.Season <= 0 && sub.Type == domain.MediaTypeTV {
 		sub.Season = 1
 	}
-	dispatchCtx := ctx
-	var dispatchMeta chain.SubscribeDispatchMeta
-	hasDispatchMeta := false
+	var (
+		resolvedDownloader string
+		resolvedSavePath   string
+	)
+	dispatchMeta := chain.SubscribeDispatchMeta{
+		ResolvedDownloader: &resolvedDownloader,
+		ResolvedSavePath:   &resolvedSavePath,
+	}
 	if req.Torrent.MediaInfo != nil && strings.TrimSpace(req.Torrent.MediaInfo.Category) != "" {
 		dispatchMeta.MediaCategory = strings.TrimSpace(req.Torrent.MediaInfo.Category)
-		hasDispatchMeta = true
 	}
 	if req.OnlyLack && len(req.ExistingEpisodes) > 0 {
 		completedSet := make(map[int]bool, len(req.ExistingEpisodes))
@@ -5745,12 +5749,9 @@ func (g *workflowDownloadGateway) DownloadSingle(ctx context.Context, req workfl
 		}
 		if len(completedSet) > 0 {
 			dispatchMeta.CompletedSet = completedSet
-			hasDispatchMeta = true
 		}
 	}
-	if hasDispatchMeta {
-		dispatchCtx = chain.WithSubscribeDispatchMeta(ctx, dispatchMeta)
-	}
+	dispatchCtx := chain.WithSubscribeDispatchMeta(ctx, dispatchMeta)
 	hash, err := g.dlAdapter.DispatchDownload(dispatchCtx, sub, *req.Torrent.TorrentInfo, "")
 	if hash != "" && strings.TrimSpace(req.Labels) != "" && g.dlMgr != nil && (err == nil || errors.Is(err, chain.ErrTorrentAlreadyInDownloader)) {
 		tags := downloader.NormalizeTags([]string{req.Labels})
@@ -5766,12 +5767,20 @@ func (g *workflowDownloadGateway) DownloadSingle(ctx context.Context, req workfl
 	}
 	// 新推送成功（非下载器已存在/拦截跳过）时广播 EventDownloadAdded，与订阅/Web 手动下载通知链路保持一致
 	if hash != "" && g.bus != nil {
-		g.publishWorkflowDownloadAdded(ctx, req, sub, hash)
+		actualDownloader := strings.TrimSpace(resolvedDownloader)
+		if actualDownloader == "" {
+			actualDownloader = strings.TrimSpace(sub.Downloader)
+		}
+		actualSavePath := strings.TrimSpace(resolvedSavePath)
+		if actualSavePath == "" {
+			actualSavePath = strings.TrimSpace(sub.SavePath)
+		}
+		g.publishWorkflowDownloadAdded(ctx, req, sub, hash, actualDownloader, actualSavePath)
 	}
 	return hash, nil
 }
 
-func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Context, req workflow.DownloadAddRequest, sub *chain.SubscribeRecord, _ string) {
+func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Context, req workflow.DownloadAddRequest, sub *chain.SubscribeRecord, downloadHash, downloaderName, savePath string) {
 	tor := req.Torrent.TorrentInfo
 	if tor == nil {
 		return
@@ -5854,6 +5863,9 @@ func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Conte
 		hrText = "是"
 	}
 	payload := map[string]any{
+		"download_hash":     strings.TrimSpace(downloadHash),
+		"downloader":        strings.TrimSpace(downloaderName),
+		"save_path":         strings.TrimSpace(savePath),
 		"title_year":        titleYear,
 		"type":              mediaType,
 		"category":          categoryText,
@@ -5876,6 +5888,9 @@ func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Conte
 		"freedate":          indexer.NormalizeRSSPubDate(tor.FreeDate),
 		"image":             imgURL,
 		"username":          "工作流",
+	}
+	if tor.Size > 0 {
+		payload["size_bytes"] = tor.Size
 	}
 	if tmdbID > 0 {
 		payload["tmdbid"] = tmdbID

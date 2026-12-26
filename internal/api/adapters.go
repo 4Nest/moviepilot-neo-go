@@ -4107,6 +4107,9 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			titleYear = fmt.Sprintf("%s (%s)", mediaTitle, mediaYear)
 		}
 		dlPayload := map[string]any{
+			"download_hash":     resHash,
+			"downloader":        strings.TrimSpace(dlName),
+			"save_path":         stripLocalStoragePrefix(opts.SavePath),
 			"title_year":        titleYear,
 			"type":              mediaType,
 			"category":          mediaCat,

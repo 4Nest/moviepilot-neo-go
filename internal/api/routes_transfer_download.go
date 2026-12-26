@@ -2385,6 +2385,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			}
 			seasonEp := strings.TrimSpace(seasons + episodes)
 			sizeText := ""
+			var sizeBytes int64
 			pageURL := ""
 			seeders := 0
 			volFactor := ""
@@ -2402,7 +2403,8 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				labelsText = strings.Join(req.TorrentIn.Labels, ", ")
 				pubDate = strings.TrimSpace(string(req.TorrentIn.PubDate))
 				freeDate = strings.TrimSpace(string(req.TorrentIn.FreeDate))
-				sizeText = indexer.FormatTorrentSizeForDisplay(int64(req.TorrentIn.Size))
+				sizeBytes = int64(req.TorrentIn.Size)
+				sizeText = indexer.FormatTorrentSizeForDisplay(sizeBytes)
 			}
 			resTerm := ""
 			webSource := ""
@@ -2426,6 +2428,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				dlCategory = strings.TrimSpace(string(req.TorrentIn.Category))
 			}
 			dlPayload := map[string]any{
+				"download_hash":     hash,
+				"downloader":        strings.TrimSpace(dlName),
+				"save_path":         stripLocalStoragePrefix(opts.SavePath),
 				"title_year":        titleYear,
 				"type":              mediaType,
 				"category":          dlCategory,
@@ -2448,6 +2453,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				"freedate":          indexer.NormalizeRSSPubDate(freeDate),
 				"image":             backdropURL,
 				"username":          username,
+			}
+			if sizeBytes > 0 {
+				dlPayload["size_bytes"] = sizeBytes
 			}
 			if tmdbID > 0 {
 				dlPayload["tmdbid"] = tmdbID

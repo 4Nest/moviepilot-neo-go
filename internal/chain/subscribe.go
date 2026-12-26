@@ -5050,6 +5050,10 @@ versionLoop:
 			}
 
 			effectiveEpisodes := sel.episodes
+			var (
+				resolvedDownloader string
+				resolvedSavePath   string
+			)
 			if c.deps.Dispatcher != nil {
 				// 合并推送前实时复核到的最新已入库集数，确保搜索期间并发入库的集数也能在部分选文件中被排除；
 				// 衍生变体仅传入自身变体已完成集集合，严禁用正片已完成集误拦衍生内容。
@@ -5118,6 +5122,8 @@ versionLoop:
 					PrefetchedTorrentBytes: sel.prefetchedTorrentBytes,
 					PrefetchedMagnet:       sel.prefetchedMagnet,
 					DispatchedEpisodes:     &dispatchedEps,
+					ResolvedDownloader:     &resolvedDownloader,
+					ResolvedSavePath:       &resolvedSavePath,
 				})
 				dispatchedHash, derr := c.deps.Dispatcher.DispatchDownload(dispatchCtx, dispatchSub, sel.item.Torrent, vp.VersionID)
 				if derr != nil {
@@ -5440,7 +5446,28 @@ versionLoop:
 				cleanTitle := strings.TrimSpace(sel.item.Torrent.Title)
 				cleanDesc := indexer.CleanTorrentDescriptionForDisplay(sel.item.Torrent.Description, cleanTitle, sub.Name)
 				categoryText := firstNonEmptyStr(strings.TrimSpace(sub.MediaCategory), strings.TrimSpace(sel.item.Torrent.Category))
+				actualDownloader := firstNonEmptyStr(strings.TrimSpace(resolvedDownloader), strings.TrimSpace(vp.Downloader), strings.TrimSpace(sub.Downloader))
+				actualSavePath := firstNonEmptyStr(strings.TrimSpace(resolvedSavePath), stripLocalDownloadPrefixForDispatch(vp.SavePath), stripLocalDownloadPrefixForDispatch(sub.SavePath))
+
+				// 先广播标准脱敏订阅命中事件（对齐 pluginsdk.SubscribeMatchedEventData 契约）
+				matchedPayload := map[string]any{
+					"subscribe_id":  sub.ID,
+					"title":         strings.TrimSpace(sub.Name),
+					"year":          strings.TrimSpace(sub.Year),
+					"media_type":    string(sub.Type),
+					"tmdb_id":       sub.TMDBID,
+					"torrent_title": cleanTitle,
+					"site":          strings.TrimSpace(sel.item.Torrent.SiteName),
+				}
+				if sub.Type == domain.MediaTypeTV {
+					matchedPayload["season"] = sub.Season
+				}
+				c.deps.Events.Publish(ctx, domain.EventSubscribeMatched, matchedPayload)
+
 				payload := map[string]any{
+					"download_hash":     dlHash,
+					"downloader":        actualDownloader,
+					"save_path":         actualSavePath,
 					"title_year":        titleYear,
 					"type":              string(sub.Type),
 					"category":          categoryText,
@@ -5464,6 +5491,12 @@ versionLoop:
 					"freedate":          indexer.NormalizeRSSPubDate(sel.item.Torrent.FreeDate),
 					"image":             imgURL,
 					"username":          strings.TrimSpace(sub.Username),
+				}
+				if sel.item.Torrent.Size > 0 {
+					payload["size_bytes"] = sel.item.Torrent.Size
+				}
+				if sub.ID > 0 {
+					payload["subscribe_id"] = sub.ID
 				}
 				if sub.TMDBID > 0 {
 					payload["tmdbid"] = sub.TMDBID
