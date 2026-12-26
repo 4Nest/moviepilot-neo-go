@@ -3,6 +3,7 @@ package pluginsdk
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -382,6 +383,9 @@ func (m *Manifest) Normalize() {
 	m.MinCoreVersion = strings.TrimSpace(m.MinCoreVersion)
 	m.MaxCoreVersion = strings.TrimSpace(m.MaxCoreVersion)
 	m.Binary = strings.TrimSpace(m.Binary)
+	if m.Binary != "" && !strings.Contains(m.Binary, "..") && !strings.HasPrefix(m.Binary, "/") && !filepath.IsAbs(m.Binary) && !strings.ContainsAny(m.Binary, "\x00\\") {
+		m.Binary = path.Clean(m.Binary)
+	}
 
 	m.UI.Mode = strings.ToLower(strings.TrimSpace(m.UI.Mode))
 	if m.UI.Mode == "" {
@@ -503,7 +507,7 @@ func (m *Manifest) Validate() error {
 			return fmt.Errorf("插件 %s 的 min_core_version (%s) 大于 max_core_version (%s)", m.ID, m.MinCoreVersion, m.MaxCoreVersion)
 		}
 	}
-	if m.Binary == "" {
+	if m.Binary == "" || m.Binary == "." {
 		return fmt.Errorf("插件 %s 缺少 binary 字段", m.ID)
 	}
 	if strings.Contains(m.Binary, "..") || filepath.IsAbs(m.Binary) || strings.ContainsAny(m.Binary, "\x00\\") {

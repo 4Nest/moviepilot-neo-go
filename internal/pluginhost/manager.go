@@ -179,6 +179,7 @@ type Manager struct {
 	caps            Capabilities
 	memStore        *memoryKVConfigStore
 	registryCacheMu sync.Mutex
+	registryCfgMu   sync.Mutex
 	runDir         string
 	pidDir         string
 	hostSocketPath string
@@ -187,7 +188,7 @@ type Manager struct {
 	proxySignKey   []byte
 
 	mu                sync.RWMutex
-	plugins           map[string]*managedPlugin // key: canonical Manifest.ID
+	plugins           map[string]*managedPlugin // key: normalizePluginIDKey(Manifest.ID)（统一小写规范键）
 	namespaceOwners   map[string]string         // key: lower(storage_namespace) -> canonical plugin ID（BUG-245）
 	tokenIndex        map[string]*managedPlugin // key: active scoped token
 	installLocks      map[string]*sync.Mutex    // key: canonical plugin ID 或 cfg:<ns>
@@ -327,13 +328,14 @@ func (m *Manager) configDir() string {
 }
 
 func (m *Manager) pluginInstallLock(pluginID string) *sync.Mutex {
+	key := normalizePluginIDKey(pluginID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if lk, ok := m.installLocks[pluginID]; ok {
+	if lk, ok := m.installLocks[key]; ok {
 		return lk
 	}
 	lk := &sync.Mutex{}
-	m.installLocks[pluginID] = lk
+	m.installLocks[key] = lk
 	return lk
 }
 
@@ -389,8 +391,33 @@ func (m *Manager) cancelPluginStarting(mp *managedPlugin) {
 	}
 }
 
+func normalizePluginIDKey(pluginID string) string {
+	return strings.ToLower(strings.TrimSpace(pluginID))
+}
+
 func normalizeNamespaceKey(ns string) string {
 	return strings.ToLower(strings.TrimSpace(ns))
+}
+
+// findPluginByLowerKeyLocked 在已持有 m.mu 锁的前提下，按小写规范键查找插件（同时兼容白盒测试直接写入的混合大小写键）。
+func (m *Manager) findPluginByLowerKeyLocked(id string) (string, *managedPlugin) {
+	clean := strings.TrimSpace(id)
+	if clean == "" {
+		return "", nil
+	}
+	lower := normalizePluginIDKey(clean)
+	if mp, ok := m.plugins[lower]; ok {
+		return lower, mp
+	}
+	if mp, ok := m.plugins[clean]; ok {
+		return clean, mp
+	}
+	for k, mp := range m.plugins {
+		if strings.EqualFold(k, clean) {
+			return k, mp
+		}
+	}
+	return "", nil
 }
 
 func (m *Manager) checkNamespaceConflictLocked(pluginID, ns string) error {
@@ -398,15 +425,27 @@ func (m *Manager) checkNamespaceConflictLocked(pluginID, ns string) error {
 	if nsKey == "" {
 		return fmt.Errorf("插件 %s 声明了空的 storage_namespace", pluginID)
 	}
-	if owner, exists := m.namespaceOwners[nsKey]; exists && !strings.EqualFold(owner, pluginID) {
+	if owner, exists := m.namespaceOwners[nsKey]; exists && owner != pluginID {
 		return fmt.Errorf("storage_namespace %q 已被插件 %s 占用，拒绝插件 %s 复用", ns, owner, pluginID)
 	}
-	for id, existing := range m.plugins {
-		if strings.EqualFold(id, pluginID) {
+	for key, existing := range m.plugins {
+		existingID := key
+		var existingNS string
+		if existing != nil {
+			mf := existing.getManifest()
+			if mf.ID != "" {
+				existingID = mf.ID
+			}
+			existingNS = mf.StorageNamespace
+		}
+		if existingID == pluginID {
 			continue
 		}
-		if normalizeNamespaceKey(existing.getManifest().StorageNamespace) == nsKey {
-			return fmt.Errorf("storage_namespace %q 已被插件 %s 占用，拒绝插件 %s 复用", ns, id, pluginID)
+		if strings.EqualFold(existingID, pluginID) {
+			return fmt.Errorf("插件 ID 大小写冲突：已存在插件 %q，拒绝注册变体 %q", existingID, pluginID)
+		}
+		if normalizeNamespaceKey(existingNS) == nsKey {
+			return fmt.Errorf("storage_namespace %q 已被插件 %s 占用，拒绝插件 %s 复用", ns, existingID, pluginID)
 		}
 	}
 	return nil
@@ -427,7 +466,7 @@ func (m *Manager) claimNamespaceLocked(pluginID, ns string) error {
 	}
 	nsKey := normalizeNamespaceKey(ns)
 	for k, owner := range m.namespaceOwners {
-		if strings.EqualFold(owner, pluginID) && k != nsKey {
+		if owner == pluginID && k != nsKey {
 			delete(m.namespaceOwners, k)
 		}
 	}
@@ -437,7 +476,7 @@ func (m *Manager) claimNamespaceLocked(pluginID, ns string) error {
 
 func (m *Manager) releaseNamespaceLocked(pluginID string) {
 	for k, owner := range m.namespaceOwners {
-		if strings.EqualFold(owner, pluginID) {
+		if owner == pluginID {
 			delete(m.namespaceOwners, k)
 		}
 	}
@@ -451,7 +490,7 @@ func (m *Manager) isNamespaceOwnedBy(ns, pluginID string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	owner, ok := m.namespaceOwners[nsKey]
-	return ok && strings.EqualFold(owner, pluginID)
+	return ok && owner == pluginID
 }
 
 func normalizeInstallFlightKey(pluginID string) string {
@@ -552,20 +591,41 @@ func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
 
 		var mp *managedPlugin
 		var nsErr error
+		lowerID := normalizePluginIDKey(manifest.ID)
 		m.mu.Lock()
-		if err := m.claimNamespaceLocked(manifest.ID, manifest.StorageNamespace); err != nil {
-			nsErr = err
-		} else if existing, ok := m.plugins[manifest.ID]; ok {
-			existing.mu.Lock()
-			existing.dir = pluginDir
-			existing.manifest = *manifest
-			existing.uninstalled = false
-			existing.invalidateAssetsCacheLocked()
-			existing.mu.Unlock()
-			mp = existing
-		} else {
-			mp = newManagedPlugin(pluginDir, *manifest)
-			m.plugins[manifest.ID] = mp
+		existingKey, existing := m.findPluginByLowerKeyLocked(manifest.ID)
+		if existing != nil {
+			existing.mu.RLock()
+			existingID := existing.manifest.ID
+			existingDir := existing.dir
+			existing.mu.RUnlock()
+			if existingID != manifest.ID {
+				nsErr = fmt.Errorf("插件 ID 大小写冲突：已加载插件 %q，拒绝加载变体 %q", existingID, manifest.ID)
+			} else if existingDir != "" && filepath.Clean(existingDir) != filepath.Clean(pluginDir) {
+				if _, statErr := os.Stat(existingDir); statErr == nil {
+					nsErr = fmt.Errorf("插件 ID %q 重复：已在目录 %s 加载，拒绝从 %s 重复加载", manifest.ID, existingDir, pluginDir)
+				}
+			}
+		}
+		if nsErr == nil {
+			if err := m.claimNamespaceLocked(manifest.ID, manifest.StorageNamespace); err != nil {
+				nsErr = err
+			} else if existing != nil {
+				if existingKey != lowerID {
+					delete(m.plugins, existingKey)
+					m.plugins[lowerID] = existing
+				}
+				existing.mu.Lock()
+				existing.dir = pluginDir
+				existing.manifest = *manifest
+				existing.uninstalled = false
+				existing.invalidateAssetsCacheLocked()
+				existing.mu.Unlock()
+				mp = existing
+			} else {
+				mp = newManagedPlugin(pluginDir, *manifest)
+				m.plugins[lowerID] = mp
+			}
 		}
 		m.mu.Unlock()
 
@@ -604,15 +664,26 @@ func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
 }
 
 func (m *Manager) registerOrUpdateManagedPlugin(dir string, manifest pluginsdk.Manifest, grantRec *PluginGrantRecord, meta InstalledPluginMeta) (*managedPlugin, error) {
+	lowerID := normalizePluginIDKey(manifest.ID)
 	m.mu.Lock()
+	existingKey, existing := m.findPluginByLowerKeyLocked(manifest.ID)
+	if existing != nil {
+		if existingID := existing.getManifest().ID; existingID != "" && existingID != manifest.ID {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("插件 ID 大小写冲突：已存在插件 %q，拒绝注册变体 %q", existingID, manifest.ID)
+		}
+	}
 	if err := m.claimNamespaceLocked(manifest.ID, manifest.StorageNamespace); err != nil {
 		m.mu.Unlock()
 		return nil, err
 	}
-	mp, ok := m.plugins[manifest.ID]
-	if !ok {
+	mp := existing
+	if mp == nil {
 		mp = newManagedPlugin(dir, manifest)
-		m.plugins[manifest.ID] = mp
+		m.plugins[lowerID] = mp
+	} else if existingKey != lowerID {
+		delete(m.plugins, existingKey)
+		m.plugins[lowerID] = mp
 	}
 	m.mu.Unlock()
 
@@ -641,15 +712,27 @@ func (m *Manager) registerOrUpdateManagedPlugin(dir string, manifest pluginsdk.M
 }
 
 func (m *Manager) removePluginFromMemory(pluginID string) {
+	clean := strings.TrimSpace(pluginID)
+	if clean == "" {
+		return
+	}
 	m.mu.Lock()
-	if mp, ok := m.plugins[pluginID]; ok {
+	key, mp := m.findPluginByLowerKeyLocked(clean)
+	canonicalID := clean
+	if mp != nil {
 		mp.mu.Lock()
+		if mp.manifest.ID != "" {
+			canonicalID = mp.manifest.ID
+		}
 		mp.uninstalled = true
 		mp.wantRunning = false
 		mp.mu.Unlock()
-		delete(m.plugins, pluginID)
+		delete(m.plugins, key)
 	}
-	m.releaseNamespaceLocked(pluginID)
+	m.releaseNamespaceLocked(canonicalID)
+	if canonicalID != clean {
+		m.releaseNamespaceLocked(clean)
+	}
 	m.mu.Unlock()
 }
 
@@ -665,8 +748,14 @@ func (m *Manager) StartAll(ctx context.Context) error {
 	}
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.plugins))
-	for id := range m.plugins {
-		ids = append(ids, id)
+	for key, mp := range m.plugins {
+		if mp != nil {
+			if id := mp.getManifest().ID; id != "" {
+				ids = append(ids, id)
+				continue
+			}
+		}
+		ids = append(ids, key)
 	}
 	m.mu.RUnlock()
 	sort.Strings(ids)
@@ -2651,14 +2740,14 @@ func (m *Manager) ServeAsset(w http.ResponseWriter, r *http.Request, pluginID, r
 	manifest := mp.manifest
 	mp.mu.RUnlock()
 
-	cleanRel := filepath.Clean("/" + relPath)
-	cleanRel = strings.TrimPrefix(cleanRel, "/")
+	cleanRel := strings.TrimPrefix(path.Clean("/"+filepath.ToSlash(strings.TrimSpace(relPath))), "/")
 	if cleanRel == "" || cleanRel == "." || strings.HasPrefix(cleanRel, "..") {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	// 严禁对外暴露插件二进制与 manifest 清单本身
-	if cleanRel == "manifest.yaml" || cleanRel == filepath.ToSlash(manifest.Binary) {
+	// 严禁对外暴露插件二进制与 manifest 清单本身（统一 path.Clean 归一化，拦截 ./ 等前缀变体）
+	cleanBin := strings.TrimPrefix(path.Clean("/"+filepath.ToSlash(strings.TrimSpace(manifest.Binary))), "/")
+	if cleanRel == "manifest.yaml" || (cleanBin != "" && cleanBin != "." && cleanRel == cleanBin) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -2689,6 +2778,17 @@ func (m *Manager) ServeAsset(w http.ResponseWriter, r *http.Request, pluginID, r
 	if err != nil || info.IsDir() {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
+	}
+	// 二次文件实体校验（防止大小写不敏感文件系统或硬/软链接别名绕过 manifest.yaml / binary 拦截）
+	if mInfo, mErr := os.Stat(filepath.Join(baseReal, "manifest.yaml")); mErr == nil && os.SameFile(info, mInfo) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if cleanBin != "" && cleanBin != "." {
+		if bInfo, bErr := os.Stat(filepath.Join(baseReal, filepath.FromSlash(cleanBin))); bErr == nil && os.SameFile(info, bInfo) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 	}
 
 	// 高危权限 ui:esm 强校验（Fail-Closed）：
@@ -3120,15 +3220,8 @@ func (m *Manager) findPlugin(id string) *managedPlugin {
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if mp, ok := m.plugins[clean]; ok {
-		return mp
-	}
-	for k, mp := range m.plugins {
-		if strings.EqualFold(k, clean) {
-			return mp
-		}
-	}
-	return nil
+	_, mp := m.findPluginByLowerKeyLocked(clean)
+	return mp
 }
 
 func (m *Manager) runningHookPlugins(hook string) []*managedPlugin {

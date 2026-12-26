@@ -183,6 +183,9 @@ func (m *Manager) defaultOfficialRegistry() RegistrySource {
 // ListRegistries 返回全部插件源（内置官方源恒排首位）与当前 GitHub 下载加速前缀。
 // BUG-252：严格区分未配置与存储读取失败，读取异常时 fail-closed 返回错误。
 func (m *Manager) ListRegistries(ctx context.Context) ([]RegistrySource, string, error) {
+	m.registryCfgMu.Lock()
+	defer m.registryCfgMu.Unlock()
+
 	var saved []RegistrySource
 	if _, err := m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &saved); err != nil {
 		return nil, "", fmt.Errorf("读取插件源列表失败: %w", err)
@@ -291,6 +294,9 @@ func (m *Manager) AddRegistry(ctx context.Context, src RegistrySource) (*Registr
 	if err != nil {
 		return nil, err
 	}
+	m.registryCfgMu.Lock()
+	defer m.registryCfgMu.Unlock()
+
 	var saved []RegistrySource
 	if _, err := m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &saved); err != nil {
 		return nil, fmt.Errorf("读取现有插件源列表失败，中止写入以防覆盖: %w", err)
@@ -329,6 +335,9 @@ func (m *Manager) SaveRegistryAndProxy(ctx context.Context, src *RegistrySource,
 		}
 		validatedProxy = p
 	}
+	m.registryCfgMu.Lock()
+	defer m.registryCfgMu.Unlock()
+
 	var (
 		prevSaved []RegistrySource
 		mergedSrc *RegistrySource
@@ -459,6 +468,9 @@ func (m *Manager) RemoveRegistry(ctx context.Context, registryID string) error {
 	if strings.EqualFold(id, officialRegistryID) {
 		return errors.New("内置官方插件源不可删除")
 	}
+	m.registryCfgMu.Lock()
+	defer m.registryCfgMu.Unlock()
+
 	var saved []RegistrySource
 	if _, err := m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &saved); err != nil {
 		return fmt.Errorf("读取现有插件源列表失败: %w", err)
@@ -466,7 +478,7 @@ func (m *Manager) RemoveRegistry(ctx context.Context, registryID string) error {
 	kept := make([]RegistrySource, 0, len(saved))
 	found := false
 	for _, s := range saved {
-		if s.ID == id {
+		if strings.EqualFold(strings.TrimSpace(s.ID), id) {
 			found = true
 			continue
 		}
@@ -556,6 +568,8 @@ func (m *Manager) SetDownloadProxy(ctx context.Context, proxyPrefix string) erro
 	if err != nil {
 		return err
 	}
+	m.registryCfgMu.Lock()
+	defer m.registryCfgMu.Unlock()
 	return m.setSystemConfigValue(ctx, sysCfgPluginDownloadProxy, clean)
 }
 
@@ -1342,7 +1356,7 @@ func (m *Manager) InspectInstall(ctx context.Context, req InspectInstallRequest)
 	if err != nil {
 		return nil, err
 	}
-	fetched, rp, err := m.resolveRegistryPlugin(ctx, req.RegistryID, req.PluginID)
+	fetched, rp, err := m.resolveRegistryPlugin(ctx, req.RegistryID, req.PluginID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1458,7 +1472,7 @@ func (m *Manager) buildInspection(
 	}
 }
 
-func (m *Manager) resolveRegistryPlugin(ctx context.Context, registryID, pluginID string) (*fetchedRegistry, pluginsdk.RegistryPlugin, error) {
+func (m *Manager) resolveRegistryPlugin(ctx context.Context, registryID, pluginID string, forceRefresh bool) (*fetchedRegistry, pluginsdk.RegistryPlugin, error) {
 	regID := strings.TrimSpace(registryID)
 	if regID == "" {
 		regID = officialRegistryID
@@ -1467,13 +1481,13 @@ func (m *Manager) resolveRegistryPlugin(ctx context.Context, registryID, pluginI
 	if pid == "" {
 		return nil, pluginsdk.RegistryPlugin{}, errors.New("plugin_id 不能为空")
 	}
-	sources, proxyPrefix, verifiedMap, officialFetched, officialErr, listErr := m.loadAllRegistriesWithVerifiedMap(ctx, false)
+	sources, proxyPrefix, verifiedMap, officialFetched, officialErr, listErr := m.loadAllRegistriesWithVerifiedMap(ctx, forceRefresh)
 	if listErr != nil {
 		return nil, pluginsdk.RegistryPlugin{}, listErr
 	}
 	var targetSrc *RegistrySource
 	for i := range sources {
-		if sources[i].ID == regID {
+		if strings.EqualFold(strings.TrimSpace(sources[i].ID), regID) {
 			targetSrc = &sources[i]
 			break
 		}
@@ -1483,10 +1497,10 @@ func (m *Manager) resolveRegistryPlugin(ctx context.Context, registryID, pluginI
 	}
 	var fetched *fetchedRegistry
 	var err error
-	if targetSrc.ID == officialRegistryID {
+	if strings.EqualFold(strings.TrimSpace(targetSrc.ID), officialRegistryID) {
 		fetched, err = officialFetched, officialErr
 	} else {
-		fetched, err = m.fetchVerifiedRegistry(ctx, *targetSrc, proxyPrefix, verifiedMap, false)
+		fetched, err = m.fetchVerifiedRegistry(ctx, *targetSrc, proxyPrefix, verifiedMap, forceRefresh)
 	}
 	if err != nil {
 		return nil, pluginsdk.RegistryPlugin{}, err
@@ -1496,7 +1510,7 @@ func (m *Manager) resolveRegistryPlugin(ctx context.Context, registryID, pluginI
 			return fetched, rp, nil
 		}
 	}
-	return nil, pluginsdk.RegistryPlugin{}, fmt.Errorf("插件源 %s 中未找到插件 %s", regID, pid)
+	return nil, pluginsdk.RegistryPlugin{}, fmt.Errorf("插件源 %s 中未找到插件 %s", targetSrc.ID, pid)
 }
 
 // Install 从去中心化源下载、校验并原子安装或升级插件：
@@ -1519,7 +1533,7 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*PluginDetai
 	if err != nil {
 		return nil, err
 	}
-	fetched, rp, err := m.resolveRegistryPlugin(ctx, req.RegistryID, req.PluginID)
+	fetched, rp, err := m.resolveRegistryPlugin(ctx, req.RegistryID, req.PluginID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1712,6 +1726,9 @@ func (m *Manager) installExtractedArchive(
 		defer m.releaseInstallFlight(flightKey)
 	}
 	if prev := m.findPlugin(manifest.ID); prev != nil {
+		if prevID := prev.getManifest().ID; prevID != "" && prevID != manifest.ID {
+			return nil, fmt.Errorf("插件 ID 大小写冲突：已安装插件 %q，禁止安装大小写变体 %q", prevID, manifest.ID)
+		}
 		m.cancelPluginStarting(prev)
 	}
 	opLock := m.pluginOpLock(manifest.ID)
@@ -1721,7 +1738,7 @@ func (m *Manager) installExtractedArchive(
 	if m.isClosed() {
 		return nil, ErrManagerClosed
 	}
-	// 拿到锁后再次复核 storage_namespace 冲突
+	// 拿到锁后再次复核 storage_namespace 与插件 ID 大小写冲突
 	if err := m.checkNamespaceConflict(manifest.ID, manifest.StorageNamespace); err != nil {
 		return nil, err
 	}
@@ -1750,6 +1767,9 @@ func (m *Manager) installExtractedArchive(
 	)
 
 	if existing := m.findPlugin(manifest.ID); existing != nil {
+		if existingID := existing.getManifest().ID; existingID != "" && existingID != manifest.ID {
+			return nil, fmt.Errorf("插件 ID 大小写冲突：已安装插件 %q，禁止安装大小写变体 %q", existingID, manifest.ID)
+		}
 		hadExisting = true
 		existing.mu.RLock()
 		oldDir = existing.dir
@@ -1776,13 +1796,16 @@ func (m *Manager) installExtractedArchive(
 		}
 		m.stopPluginLocked(ctx, existing)
 	} else if st, sErr := os.Stat(targetDir); sErr == nil && st.IsDir() {
-		hadExisting = true
-		oldDir = targetDir
 		if oldM, mErr := pluginsdk.LoadManifestFile(filepath.Join(targetDir, "manifest.yaml")); mErr == nil {
+			if oldM.ID != "" && oldM.ID != manifest.ID && strings.EqualFold(oldM.ID, manifest.ID) {
+				return nil, fmt.Errorf("插件 ID 大小写冲突：目录 %s 已存在插件 %q，禁止安装大小写变体 %q", targetDir, oldM.ID, manifest.ID)
+			}
 			oldManifest = *oldM
 			hasOldManifest = true
 			oldVersion = oldM.Version
 		}
+		hadExisting = true
+		oldDir = targetDir
 		var gErr, mErr error
 		oldGrantRec, hadOldGrant, gErr = m.loadGrantRecord(ctx, manifest.ID)
 		if gErr != nil {
