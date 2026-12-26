@@ -447,8 +447,9 @@ type TransferChainDeps struct {
 	PathMutex           *keylock.PathMutex
 	LocalExec           LocalTransferExecutor
 	CloudExec           CloudTransferExecutor
-	StrmWriter          StrmWriter
-	StrmPathResolver        func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string
+	StrmWriter                 StrmWriter
+	StrmPathResolver           func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string
+	StrmPathResolverForStorage func(storageSlug, cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string
 	StrmFollowSubtitles     func() bool
 	StagingPrefixesResolver func() []string
 	SourceDirGuard          func(ctx context.Context) func(dir string) bool
@@ -1384,10 +1385,10 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 						outcome.Status = true
 						if !isStagingPath(cloudPath, c.resolveStagingPrefixes(task.StagingPrefixes)) {
 							if isBlurayDir {
-								if _, localMapped := c.resolveLocalBlurayMappedPath(cloudPath, rel, proj, task.StagingPrefixes); localMapped != "" {
+								if _, localMapped := c.resolveLocalBlurayMappedPath(storageSlug, cloudPath, rel, proj, task.StagingPrefixes); localMapped != "" {
 									outcome.StrmPath = localMapped
 								}
-							} else if strmPath := strings.TrimSpace(c.resolveStrmPath(cloudPath, rel, proj)); strmPath != "" && filepath.IsAbs(strmPath) {
+							} else if strmPath := strings.TrimSpace(c.resolveStrmPathForStorage(storageSlug, cloudPath, rel, proj)); strmPath != "" && filepath.IsAbs(strmPath) {
 								if _, serr := os.Stat(strmPath); serr == nil {
 									outcome.StrmPath = strmPath
 								}
@@ -1551,7 +1552,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 
 				localStrmReady := false
 				if shouldDelay && policy.PreUploadLocalStrm {
-					strmPath := c.resolveStrmPath(cloudPath, rel, proj)
+					strmPath := c.resolveStrmPathForStorage(storageSlug, cloudPath, rel, proj)
 					if err := writeTempLocalStrm(strmPath, task.SrcPath); err == nil {
 						localStrmReady = true
 						if c.deps.Refresher != nil {
@@ -1624,7 +1625,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				outcome.CloudPath = cloudPath
 				outcome.ActualMode = upModeForStorage
 				if localStrmReady {
-					outcome.StrmPath = c.resolveStrmPath(cloudPath, rel, proj)
+					outcome.StrmPath = c.resolveStrmPathForStorage(storageSlug, cloudPath, rel, proj)
 				}
 				return outcome, nil
 			}
@@ -1720,7 +1721,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 							outcome.TransferID = tid
 							outcome.Skipped = true
 							outcome.Status = true
-							if strmPath := strings.TrimSpace(c.resolveStrmPath(normTargetCloud, rel, proj)); strmPath != "" && filepath.IsAbs(strmPath) {
+							if strmPath := strings.TrimSpace(c.resolveStrmPathForStorage(storageSlug, normTargetCloud, rel, proj)); strmPath != "" && filepath.IsAbs(strmPath) {
 								if _, sErr := os.Stat(strmPath); sErr == nil {
 									outcome.StrmPath = strmPath
 								}
@@ -1910,7 +1911,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 
 		// 先完成本地 .strm 落盘与 strm_record 入库，确认成功后再写成功历史、删旧历史与删旧云端备份文件，
 		// 防止 STRM 写入失败导致旧文件丢失或同 hash 出现「先成功又失败」分裂历史。
-		strmPath := c.resolveStrmPath(finalCloudPath, rel, proj)
+		strmPath := c.resolveStrmPathForStorage(storageSlug, finalCloudPath, rel, proj)
 		rec := &domain.StrmRecord{
 			StrmPath:      strmPath,
 			MediaRelPath:  rel.String(),
@@ -2709,7 +2710,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 
 	// Step D: 前置落盘最终云盘 .strm 与 strm_record（覆盖任何临时本地 STRM），
 	// 确认成功后再写成功历史、删旧历史与删旧云端文件，确保 STRM 写入失败时不丢旧文件且不写假成功历史。
-	strmPath := c.resolveStrmPath(finalCloudPath, rel, proj)
+	strmPath := c.resolveStrmPathForStorage(storageSlug, finalCloudPath, rel, proj)
 	rec := &domain.StrmRecord{
 		StrmPath:      strmPath,
 		MediaRelPath:  rel.String(),
@@ -3582,7 +3583,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	c.cleanupMovedLocalSource(ctx, task, proj, outcome.StrmPath, nil)
 
 	// 若云盘 BDMV 原盘在本地存在对应的 STRM 文件或映射目录，回填至 outcome.StrmPath 以便触发本地刮削与媒体服刷新
-	refreshTarget, existingLocalPath := c.resolveLocalBlurayMappedPath(cloudPath, rel, proj, task.StagingPrefixes)
+	refreshTarget, existingLocalPath := c.resolveLocalBlurayMappedPath(storageSlug, cloudPath, rel, proj, task.StagingPrefixes)
 	if strings.TrimSpace(outcome.StrmPath) == "" && existingLocalPath != "" {
 		outcome.StrmPath = existingLocalPath
 	}
@@ -3617,10 +3618,20 @@ func (c *TransferChain) executeCloud115BlurayDir(
 
 // ResolveStrmPath 按已注入的 StrmPathResolver（或默认 Projector）推导云盘文件对应的本地 .strm 路径。
 func (c *TransferChain) ResolveStrmPath(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
-	return c.resolveStrmPath(cloudPath, rel, proj)
+	return c.resolveStrmPathForStorage("", cloudPath, rel, proj)
 }
 
-func (c *TransferChain) resolveStrmPath(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
+// ResolveStrmPathForStorage 按 storageSlug 隔离调用已注入的 StrmPathResolverForStorage 推导本地 .strm 路径。
+func (c *TransferChain) ResolveStrmPathForStorage(storageSlug, cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
+	return c.resolveStrmPathForStorage(storageSlug, cloudPath, rel, proj)
+}
+
+func (c *TransferChain) resolveStrmPathForStorage(storageSlug, cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
+	if c.deps.StrmPathResolverForStorage != nil {
+		if p := strings.TrimSpace(c.deps.StrmPathResolverForStorage(storageSlug, cloudPath, rel, proj)); p != "" {
+			return p
+		}
+	}
 	if c.deps.StrmPathResolver != nil {
 		if p := strings.TrimSpace(c.deps.StrmPathResolver(cloudPath, rel, proj)); p != "" {
 			return p
@@ -4357,6 +4368,7 @@ func (c *TransferChain) scheduleMediaServerRefresh(ctx context.Context, task Tra
 }
 
 func (c *TransferChain) resolveLocalBlurayMappedPath(
+	storageSlug string,
 	cloudPath string,
 	rel domain.MediaRelPath,
 	proj domain.PathProjector,
@@ -4365,7 +4377,11 @@ func (c *TransferChain) resolveLocalBlurayMappedPath(
 	if isStagingPath(cloudPath, c.resolveStagingPrefixes(taskStagingPrefixes)) {
 		return "", ""
 	}
-	if c.deps.StrmPathResolver != nil {
+	if c.deps.StrmPathResolverForStorage != nil {
+		if resolved := strings.TrimSpace(c.deps.StrmPathResolverForStorage(storageSlug, cloudPath, rel, proj)); resolved != "" && resolved != cloudPath {
+			refreshTarget = resolved
+		}
+	} else if c.deps.StrmPathResolver != nil {
 		if resolved := strings.TrimSpace(c.deps.StrmPathResolver(cloudPath, rel, proj)); resolved != "" && resolved != cloudPath {
 			refreshTarget = resolved
 		}

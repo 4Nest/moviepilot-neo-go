@@ -599,6 +599,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			curCfg := api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL)
 			return api.ResolveStrmPathForCloud(cloudPath, rel, curCfg, proj)
 		},
+		StrmPathResolverForStorage: func(storageSlug, cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
+			curCfg := api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL)
+			return api.ResolveStrmPathForCloudForStorage(storageSlug, cloudPath, rel, curCfg, proj)
+		},
 		StrmFollowSubtitles: func() bool {
 			return api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL).StrmFollowSubtitles
 		},

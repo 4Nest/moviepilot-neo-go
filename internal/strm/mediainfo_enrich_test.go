@@ -134,7 +134,7 @@ func TestBackfillCloudMediaInfoHTTP416HeadCheck(t *testing.T) {
 			recFileSize: 595265947,
 			wantContain: "HEAD 校验返回 HTTP 403",
 			notContain:  "云端文件为空",
-			wantStatus:  "failed",
+			wantStatus:  "pending",
 		},
 		{
 			name:        "head_502_with_zero_length_not_empty_file",

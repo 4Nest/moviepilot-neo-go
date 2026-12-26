@@ -130,11 +130,14 @@ func (p *Proxy) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, itemI
 		http.Error(w, "failed reading upstream playbackinfo", http.StatusBadGateway)
 		return
 	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		p.revokeEmbyToken(extractEmbyAuthToken(r))
+	}
 	if resp.StatusCode != http.StatusOK || !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") {
 		writeRawResponse(w, resp, respBody)
 		return
 	}
-	p.recordVerifiedEmbyToken(extractEmbyAuthToken(r))
+	p.recordVerifiedItemAccess(extractEmbyAuthToken(r), itemID)
 
 	rewritten, changed := p.rewritePlaybackInfoJSON(r.Context(), r, itemID, respBody, browserProfile)
 	if !changed {
@@ -434,6 +437,9 @@ func (p *Proxy) rewritePlaybackInfoJSON(ctx context.Context, r *http.Request, it
 		}
 
 		// 更新内存映射（按 itemID + MediaSourceID 精准隔离）
+		if tokenVal != "" && normMSID != "" && normMSID != itemID {
+			p.recordVerifiedItemAccess(tokenVal, normMSID)
+		}
 		p.saveSourceMapping(itemSourceMapping{
 			ItemID:           itemID,
 			MediaSourceID:    normMSID,
@@ -597,6 +603,9 @@ func (p *Proxy) handleItemDetail(w http.ResponseWriter, r *http.Request, itemID 
 		http.Error(w, "read item detail error", http.StatusBadGateway)
 		return
 	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		p.revokeEmbyToken(extractEmbyAuthToken(r))
+	}
 	if resp.StatusCode != http.StatusOK || !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") {
 		writeRawResponse(w, resp, body)
 		return
@@ -607,7 +616,8 @@ func (p *Proxy) handleItemDetail(w http.ResponseWriter, r *http.Request, itemID 
 		writeRawResponse(w, resp, body)
 		return
 	}
-	p.recordVerifiedEmbyToken(extractEmbyAuthToken(r))
+	detailTok := extractEmbyAuthToken(r)
+	p.recordVerifiedItemAccess(detailTok, itemID)
 
 	ua := r.Header.Get("User-Agent")
 	ipBucket := p.linkCache.ResolveIPBucket(r)
@@ -693,6 +703,9 @@ func (p *Proxy) handleItemDetail(w http.ResponseWriter, r *http.Request, itemID 
 					msSize = firstNonZeroInt64(msMI.FileSize, msRec.FileSize)
 					msContainer = msMI.Container
 					msTicks = msMI.RuntimeTicks
+				}
+				if detailTok != "" && normMSID != "" && normMSID != itemID {
+					p.recordVerifiedItemAccess(detailTok, normMSID)
 				}
 				p.saveSourceMapping(itemSourceMapping{
 					ItemID:           itemID,
@@ -834,22 +847,118 @@ func (p *Proxy) resolveStrmAndMediaInfo(ctx context.Context, strmPath string) (*
 	return rec, p.lookupMediaInfoForRecord(ctx, rec)
 }
 
+type strmMediaInfoStorageRelStore interface {
+	GetStrmMediaInfoByStorageAndRelPath(ctx context.Context, storageSlug, mediaRelPath string) (*domain.StrmMediaInfo, error)
+}
+
+func normalizeMediaProxyStorageSlug(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "u115", "115", "cloud115":
+		return "u115"
+	case "u139", "139", "139yun", "cloud139", "mobile139":
+		return "u139"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// mediaInfoMatchesIdentity 校验按 media_rel_path 回退查出的 MediaInfo 是否与目标 STRM 记录同云且同版本，
+// 杜绝多云同路径（u115 vs u139）或同云洗版（旧 pick_code vs 新 pick_code）串轨污染 FileSize / neo_sig。
+func mediaInfoMatchesIdentity(mi *domain.StrmMediaInfo, storageSlug, pickCode, shareCode, remoteFileID string) bool {
+	if mi == nil {
+		return false
+	}
+	wantSlug := normalizeMediaProxyStorageSlug(storageSlug)
+	gotSlug := normalizeMediaProxyStorageSlug(mi.StorageSlug)
+	if wantSlug != "" && wantSlug != gotSlug {
+		return false
+	}
+	wantPC := strings.TrimSpace(pickCode)
+	gotPC := strings.TrimSpace(mi.PickCode)
+	wantSC := strings.TrimSpace(shareCode)
+	wantFID := strings.TrimSpace(remoteFileID)
+	gotMK := strings.TrimSpace(mi.MediaKey)
+
+	if wantPC != "" {
+		if gotPC != "" && !strings.EqualFold(gotPC, wantPC) {
+			return false
+		}
+		if gotMK != "" && !strings.HasPrefix(gotMK, "path_") {
+			if strings.HasPrefix(gotMK, "file:") {
+				if wantFID == "" || gotMK != "file:"+wantFID {
+					return false
+				}
+			} else if strings.HasPrefix(gotMK, "share:") {
+				if wantSC == "" || wantFID == "" || gotMK != "share:"+wantSC+":"+wantFID {
+					return false
+				}
+			} else if !strings.EqualFold(gotMK, wantPC) && !strings.EqualFold(gotMK, "pc:"+wantPC) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// 无 pick_code 记录（如 u139 或分享直挂）：禁止命中携带 pick_code 或归属其他 file_id/share_code 的缓存
+	if gotPC != "" {
+		return false
+	}
+	if wantSC != "" && wantFID != "" {
+		if gotMK != "" && !strings.HasPrefix(gotMK, "path_") && gotMK != "share:"+wantSC+":"+wantFID {
+			return false
+		}
+		return true
+	}
+	if wantFID != "" {
+		if gotMK != "" && !strings.HasPrefix(gotMK, "path_") && gotMK != "file:"+wantFID {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Proxy) lookupMediaInfoByRelPathScoped(ctx context.Context, storageSlug, pickCode, shareCode, remoteFileID, relPath string) *domain.StrmMediaInfo {
+	if p.cfg.StrmStore == nil || strings.TrimSpace(relPath) == "" {
+		return nil
+	}
+	effSlug := normalizeMediaProxyStorageSlug(storageSlug)
+	if effSlug == "" {
+		effSlug = normalizeMediaProxyStorageSlug(p.cfg.DefaultStorage)
+	}
+	var mi *domain.StrmMediaInfo
+	if scoped, ok := p.cfg.StrmStore.(strmMediaInfoStorageRelStore); ok && effSlug != "" {
+		mi, _ = scoped.GetStrmMediaInfoByStorageAndRelPath(ctx, effSlug, relPath)
+	} else {
+		mi, _ = p.cfg.StrmStore.GetStrmMediaInfoByRelPath(ctx, relPath)
+	}
+	if !mediaInfoMatchesIdentity(mi, effSlug, pickCode, shareCode, remoteFileID) {
+		return nil
+	}
+	return mi
+}
+
 func (p *Proxy) lookupMediaInfoForRecord(ctx context.Context, rec *domain.StrmRecord) *domain.StrmMediaInfo {
 	if p.cfg.StrmStore == nil || rec == nil {
 		return nil
 	}
+	slug := strings.TrimSpace(rec.StorageSlug)
+	if slug == "" {
+		slug = p.cfg.DefaultStorage
+	}
 	var mi *domain.StrmMediaInfo
 	if rec.PickCode != "" {
-		mi, _ = p.cfg.StrmStore.GetStrmMediaInfo(ctx, rec.StorageSlug, rec.PickCode)
+		mi, _ = p.cfg.StrmStore.GetStrmMediaInfo(ctx, slug, rec.PickCode)
 	}
 	if mi == nil && rec.ShareCode != "" && rec.RemoteFileID != "" {
-		mi, _ = p.cfg.StrmStore.GetStrmMediaInfo(ctx, rec.StorageSlug, "share:"+rec.ShareCode+":"+rec.RemoteFileID)
+		mi, _ = p.cfg.StrmStore.GetStrmMediaInfo(ctx, slug, "share:"+rec.ShareCode+":"+rec.RemoteFileID)
 	}
 	if mi == nil && rec.RemoteFileID != "" {
-		mi, _ = p.cfg.StrmStore.GetStrmMediaInfo(ctx, rec.StorageSlug, "file:"+rec.RemoteFileID)
+		mi, _ = p.cfg.StrmStore.GetStrmMediaInfo(ctx, slug, "file:"+rec.RemoteFileID)
 	}
 	if mi == nil && rec.MediaRelPath != "" {
-		mi, _ = p.cfg.StrmStore.GetStrmMediaInfoByRelPath(ctx, rec.MediaRelPath)
+		mi = p.lookupMediaInfoByRelPathScoped(ctx, slug, rec.PickCode, rec.ShareCode, rec.RemoteFileID, rec.MediaRelPath)
 	}
 	return mi
 }
@@ -1142,23 +1251,27 @@ func (p *Proxy) hasReadyMediaInfo(ctx context.Context, storage, pickCode, shareC
 	if p.cfg.StrmStore == nil {
 		return false
 	}
+	effSlug := strings.TrimSpace(storage)
+	if effSlug == "" {
+		effSlug = p.cfg.DefaultStorage
+	}
 	if pickCode != "" {
-		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, storage, pickCode); !domain.IsShellMediaInfo(mi) {
+		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, effSlug, pickCode); !domain.IsShellMediaInfo(mi) {
 			return true
 		}
 	}
 	if shareCode != "" && fileID != "" {
-		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, storage, "share:"+shareCode+":"+fileID); !domain.IsShellMediaInfo(mi) {
+		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, effSlug, "share:"+shareCode+":"+fileID); !domain.IsShellMediaInfo(mi) {
 			return true
 		}
 	}
 	if fileID != "" {
-		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, storage, "file:"+fileID); !domain.IsShellMediaInfo(mi) {
+		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, effSlug, "file:"+fileID); !domain.IsShellMediaInfo(mi) {
 			return true
 		}
 	}
 	if relPath != "" {
-		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfoByRelPath(ctx, relPath); !domain.IsShellMediaInfo(mi) {
+		if mi := p.lookupMediaInfoByRelPathScoped(ctx, effSlug, pickCode, shareCode, fileID, relPath); !domain.IsShellMediaInfo(mi) {
 			return true
 		}
 	}

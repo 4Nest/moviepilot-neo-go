@@ -238,6 +238,9 @@ func (p *MediaInfoProber) ProbeLocalAndPersist(ctx context.Context, localVideoPa
 // ProbeFile 探测单个本地媒体文件（支持 mediainfo -> ffprobe -> 内置容器头快速解析三级降级）。
 // 对纯文本 .strm 索引文件直接拒绝探测，严禁对其拉起 mediainfo/ffprobe 子进程或触发内部 URL 请求。
 func (p *MediaInfoProber) ProbeFile(ctx context.Context, filePath string) (*domain.StrmMediaInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.EqualFold(filepath.Ext(strings.TrimSpace(filePath)), ".strm") {
 		return nil, fmt.Errorf("跳过 .strm 索引文件的流媒体探测: %s", filepath.Base(filePath))
 	}
@@ -254,15 +257,35 @@ func (p *MediaInfoProber) ProbeFile(ctx context.Context, filePath string) (*doma
 
 	// 1. 优先尝试 mediainfo --Output=JSON（含非 ASCII 路径零拷贝同盘硬链绕过）
 	if p.MediaInfoBin != "" {
-		if info, err := p.probeWithMediaInfo(probeCtx, filePath, fi.Size()); err == nil && info != nil && len(info.Streams) > 0 {
+		info, perr := p.probeWithMediaInfo(probeCtx, filePath, fi.Size())
+		if perr == nil && info != nil && len(info.Streams) > 0 {
 			return info, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if probeCtx.Err() != nil {
+			return nil, fmt.Errorf("mediainfo 探测超时: %w", probeCtx.Err())
 		}
 	}
 	// 2. 降级 ffprobe
 	if p.FFprobeBin != "" {
-		if info, err := p.probeWithFFprobe(probeCtx, filePath, fi.Size()); err == nil && info != nil && len(info.Streams) > 0 {
+		info, perr := p.probeWithFFprobe(probeCtx, filePath, fi.Size())
+		if perr == nil && info != nil && len(info.Streams) > 0 {
 			return info, nil
 		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if probeCtx.Err() != nil {
+			return nil, fmt.Errorf("ffprobe 探测超时: %w", probeCtx.Err())
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if probeCtx.Err() != nil {
+		return nil, probeCtx.Err()
 	}
 	// 3. 轻量纯 Go 容器头兜底（MKV/EBML、MP4/ISOBMFF、TS），确保测试或最小容器环境也能毫秒级产出结构
 	return probeLightweightHeader(filePath, fi.Size())
@@ -1190,11 +1213,11 @@ func isTransientMediaInfoProbeError(err error) bool {
 		return true
 	}
 
-	// 3. HTTP 瞬时状态码、网络/连接异常、云盘风控/冷却/限流/未登录等特征
+	// 3. HTTP 瞬时状态码（含 CDN 直链签名过期 401/403 与 408）、网络/连接异常、云盘风控/冷却/限流/未登录等特征
 	transientMarkers := []string{
-		"http 429", "http 500", "http 502", "http 503", "http 504",
-		"status 429", "status 500", "status 502", "status 503", "status 504",
-		"too many requests", "internal server error", "bad gateway", "service unavailable", "gateway timeout",
+		"http 401", "http 403", "http 408", "http 429", "http 500", "http 502", "http 503", "http 504",
+		"status 401", "status 403", "status 408", "status 429", "status 500", "status 502", "status 503", "status 504",
+		"forbidden", "too many requests", "internal server error", "bad gateway", "service unavailable", "gateway timeout",
 		"deadline exceeded", "context canceled", "timeout", "timed out",
 		"unexpected eof", "connection reset", "connection refused", "broken pipe",
 		"no such host", "network is unreachable", "tls handshake", "dial tcp", "eof",
@@ -1213,16 +1236,30 @@ func (p *MediaInfoProber) recordProbeFailure(ctx context.Context, rec *domain.St
 	if p.Store == nil || rec == nil {
 		return
 	}
+	mediaKey := MediaKeyForRecord(rec)
+	transient := isTransientMediaInfoProbeError(err)
 	status := "failed"
-	if isTransientMediaInfoProbeError(err) {
+	if transient {
 		status = "pending"
 		p.recordProbeBackoff(rec)
 	} else {
 		p.clearProbeBackoff(rec)
 	}
+	// H20-R06-09：若条目已存在 ready 且流信息完整的 MediaInfo 缓存，瞬时失败（如 502/超时/403）严禁清空已有流或降级状态。
+	if transient {
+		if existing, gerr := p.Store.GetStrmMediaInfo(ctx, rec.StorageSlug, mediaKey); gerr == nil &&
+			existing != nil && existing.ProbeStatus == "ready" && len(existing.Streams) > 0 {
+			preserved := *existing
+			preserved.Streams = append([]domain.MediaStream(nil), existing.Streams...)
+			preserved.LastError = err.Error()
+			preserved.UpdatedAt = time.Now()
+			_ = p.Store.UpsertStrmMediaInfo(ctx, &preserved)
+			return
+		}
+	}
 	_ = p.Store.UpsertStrmMediaInfo(ctx, &domain.StrmMediaInfo{
 		StorageSlug:  rec.StorageSlug,
-		MediaKey:     MediaKeyForRecord(rec),
+		MediaKey:     mediaKey,
 		MediaRelPath: rec.MediaRelPath,
 		PickCode:     rec.PickCode,
 		FileSize:     rec.FileSize,
