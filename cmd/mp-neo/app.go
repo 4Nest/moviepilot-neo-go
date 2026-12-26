@@ -1178,6 +1178,28 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	}, nil
 }
 
+// waitWithContext 等待 WaitGroup 结束或上下文超时/取消，防止任一子任务忽略 ctx 导致停机步骤无限挂起。
+func waitWithContext(ctx context.Context, wg *sync.WaitGroup) error {
+	if wg == nil {
+		return nil
+	}
+	if ctx == nil {
+		wg.Wait()
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // ShutdownStepsFor 构造严格遵循计划第 12 章的 6 步确定性优雅停机计划。
 func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 	return ShutdownSteps{
@@ -1188,44 +1210,60 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 			if a.TGPollCtrl != nil {
 				a.TGPollCtrl.Stop()
 			}
-			var err1, err2 error
+			var errs []error
 			if httpServer != nil {
-				err1 = httpServer.Shutdown(ctx)
+				if err := httpServer.Shutdown(ctx); err != nil {
+					errs = append(errs, err)
+				}
 			}
 			if a.NeoWarpCtrl != nil {
-				err2 = a.NeoWarpCtrl.Stop(ctx)
+				if err := a.NeoWarpCtrl.Stop(ctx); err != nil {
+					errs = append(errs, err)
+				}
 			}
-			if err1 != nil {
-				return err1
+			// 停接 HTTP 后立即取消并排空下载列表后台海报/识别回填协程，避免悬空协程在关库后写库竞态
+			if a.APIServer != nil {
+				bfCtx, bfCancel := splitShutdownBudget(ctx, 0.3, 2*time.Second)
+				if err := a.APIServer.CloseDownloadBackfillContext(bfCtx); err != nil {
+					errs = append(errs, fmt.Errorf("排空下载列表后台回填超时: %w", err))
+				}
+				bfCancel()
 			}
-			return err2
+			return errors.Join(errs...)
 		},
 		StopScheduler: func(ctx context.Context) error {
 			var (
-				wg       sync.WaitGroup
-				schedErr error
-				subErr   error
-				whErr    error
+				wg    sync.WaitGroup
+				errMu sync.Mutex
+				errs  []error
 			)
+			recordErr := func(err error) {
+				if err == nil {
+					return
+				}
+				errMu.Lock()
+				errs = append(errs, err)
+				errMu.Unlock()
+			}
 			if a.Scheduler != nil {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					schedErr = a.Scheduler.Stop(ctx)
+					recordErr(a.Scheduler.Stop(ctx))
 				}()
 			}
 			if a.SubscribeChain != nil {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					subErr = a.SubscribeChain.CloseContext(ctx)
+					recordErr(a.SubscribeChain.CloseContext(ctx))
 				}()
 			}
 			if a.WebhookProc != nil {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					whErr = a.WebhookProc.Shutdown(ctx)
+					recordErr(a.WebhookProc.Shutdown(ctx))
 				}()
 			}
 			if a.U115DirMonitor != nil {
@@ -1235,20 +1273,26 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 					a.U115DirMonitor.Close(ctx)
 				}()
 			}
-			wg.Wait()
-			if schedErr != nil {
-				return schedErr
+			waitErr := waitWithContext(ctx, &wg)
+			errMu.Lock()
+			out := append([]error(nil), errs...)
+			errMu.Unlock()
+			if waitErr != nil {
+				out = append(out, waitErr)
 			}
-			if subErr != nil {
-				return subErr
-			}
-			return whErr
+			return errors.Join(out...)
 		},
 		Save115Resume: func(ctx context.Context) error {
 			var errs []error
 
-			// 3.1 先停止接收并排空 background=true 后台批量整理，避免截断正在写库/落盘的当前项
+			// 3.1 先停止接收并排空 background=true 后台批量整理与在途下载回填（幂等兜底，确保 Step 6 关库前已完全退出）
 			if a.APIServer != nil {
+				bfCtx, bfCancel := splitShutdownBudget(ctx, 0.2, 1500*time.Millisecond)
+				if err := a.APIServer.CloseDownloadBackfillContext(bfCtx); err != nil {
+					errs = append(errs, fmt.Errorf("排空下载列表后台回填超时: %w", err))
+				}
+				bfCancel()
+
 				bgCtx, bgCancel := splitShutdownBudget(ctx, 0.4, 3*time.Second)
 				if err := a.APIServer.CloseBackgroundTransfers(bgCtx); err != nil {
 					errs = append(errs, fmt.Errorf("排空后台批量整理超时: %w", err))

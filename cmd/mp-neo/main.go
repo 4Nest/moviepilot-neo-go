@@ -96,13 +96,18 @@ func run(explicitConfigDir string) error {
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(sigCh)
 
-	shouldRestart := false
+	var (
+		shouldRestart bool
+		serveErr      error
+	)
 	select {
 	case err := <-errCh:
 		if err != nil {
-			return fmt.Errorf("HTTP 服务异常退出: %w", err)
+			serveErr = fmt.Errorf("HTTP 服务异常退出: %w", err)
+			sysLog.Error("HTTP 服务异常退出，开始执行 6 步确定性优雅停机", "error", err)
+		} else {
+			sysLog.Info("HTTP 服务监听结束，开始执行 6 步确定性优雅停机")
 		}
-		return nil
 	case sig := <-sigCh:
 		sysLog.Info("收到系统退出信号，开始执行 6 步确定性优雅停机", "signal", sig.String())
 	case <-restartCh:
@@ -110,7 +115,29 @@ func run(explicitConfigDir string) error {
 		sysLog.Info("收到在线重启指令，开始执行 6 步确定性优雅停机并原地拉起新进程")
 	}
 
-	shutdownErrs := RunDeterministicShutdown(app.ShutdownStepsFor(httpServer))
+	// 停机期间监听二次 SIGTERM/SIGINT，立即取消停机上下文并恢复默认信号处理，避免停机期卡死无法打断。
+	shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+	shutdownDone := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-sigCh:
+			_, _ = fmt.Fprintf(os.Stderr, "[mp-neo] 停机期间收到第二次退出信号 (%s)，中断剩余等待\n", sig.String())
+			cancelShutdown()
+			signal.Stop(sigCh)
+		case <-shutdownDone:
+		}
+	}()
+
+	shutdownErrs := RunDeterministicShutdownContext(shutdownCtx, app.ShutdownStepsFor(httpServer))
+	close(shutdownDone)
+	cancelShutdown()
+
+	if serveErr != nil {
+		if len(shutdownErrs) > 0 {
+			return errors.Join(append([]error{serveErr}, shutdownErrs...)...)
+		}
+		return serveErr
+	}
 	if shouldRestart {
 		if len(shutdownErrs) > 0 {
 			_, _ = fmt.Fprintf(os.Stderr, "[mp-neo] 在线重启前停机存在非致命告警: %v\n", errors.Join(shutdownErrs...))

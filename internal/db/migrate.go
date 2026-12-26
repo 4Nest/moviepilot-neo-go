@@ -1156,15 +1156,545 @@ func quoteSQLiteIdent(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
-// upgradeTransferHistorySQLiteAutoIncrement 幂等升级存量无 AUTOINCREMENT 的 SQLite transferhistory 表，
-// 100% 保留原有列定义、数据、索引与触发器，并推进 sqlite_sequence 至历史最大 ID / strm_record.transfer_id 以上。
-func (d *DB) upgradeTransferHistorySQLiteAutoIncrement(ctx context.Context) error {
+type sqliteDDLTokKind uint8
+
+const (
+	ddlTokWord sqliteDDLTokKind = iota
+	ddlTokIdent
+	ddlTokString
+	ddlTokPunct
+	ddlTokOther
+)
+
+type sqliteDDLToken struct {
+	kind  sqliteDDLTokKind
+	raw   string
+	ident string // 标识符解引号后的文本（word 为原文）
+	upper string
+	start int
+	end   int
+}
+
+func isSQLiteWordStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$' || ch >= 0x80
+}
+
+func isSQLiteWordCont(ch byte) bool {
+	return isSQLiteWordStart(ch) || (ch >= '0' && ch <= '9')
+}
+
+// tokenizeSQLiteDDL 将 SQLite DDL 词法切分为有意义词元（自动跳过空白、-- 单行注释、/* */ 块注释），
+// 保留原字符串精确字节区间 [start, end)，用于安全改写 CREATE TABLE 语句而不破坏任意列级/表级约束。
+func tokenizeSQLiteDDL(s string) []sqliteDDLToken {
+	var toks []sqliteDDLToken
+	n := len(s)
+	for i := 0; i < n; {
+		ch := s[i]
+		// 空白
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v' {
+			i++
+			continue
+		}
+		// 单行注释 --
+		if ch == '-' && i+1 < n && s[i+1] == '-' {
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// 块注释 /* ... */
+		if ch == '/' && i+1 < n && s[i+1] == '*' {
+			i += 2
+			for i < n {
+				if s[i] == '*' && i+1 < n && s[i+1] == '/' {
+					i += 2
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// 单引号字符串 '...'
+		if ch == '\'' {
+			start := i
+			i++
+			for i < n {
+				if s[i] == '\'' {
+					if i+1 < n && s[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			raw := s[start:i]
+			toks = append(toks, sqliteDDLToken{kind: ddlTokString, raw: raw, start: start, end: i})
+			continue
+		}
+		// 双引号标识符 "..."
+		if ch == '"' {
+			start := i
+			i++
+			var sb strings.Builder
+			for i < n {
+				if s[i] == '"' {
+					if i+1 < n && s[i+1] == '"' {
+						sb.WriteByte('"')
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				sb.WriteByte(s[i])
+				i++
+			}
+			ident := sb.String()
+			toks = append(toks, sqliteDDLToken{
+				kind:  ddlTokIdent,
+				raw:   s[start:i],
+				ident: ident,
+				upper: strings.ToUpper(ident),
+				start: start,
+				end:   i,
+			})
+			continue
+		}
+		// 反引号标识符 `...`
+		if ch == '`' {
+			start := i
+			i++
+			var sb strings.Builder
+			for i < n {
+				if s[i] == '`' {
+					if i+1 < n && s[i+1] == '`' {
+						sb.WriteByte('`')
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				sb.WriteByte(s[i])
+				i++
+			}
+			ident := sb.String()
+			toks = append(toks, sqliteDDLToken{
+				kind:  ddlTokIdent,
+				raw:   s[start:i],
+				ident: ident,
+				upper: strings.ToUpper(ident),
+				start: start,
+				end:   i,
+			})
+			continue
+		}
+		// 方括号标识符 [...]
+		if ch == '[' {
+			start := i
+			i++
+			identStart := i
+			for i < n && s[i] != ']' {
+				i++
+			}
+			ident := s[identStart:i]
+			if i < n && s[i] == ']' {
+				i++
+			}
+			toks = append(toks, sqliteDDLToken{
+				kind:  ddlTokIdent,
+				raw:   s[start:i],
+				ident: ident,
+				upper: strings.ToUpper(ident),
+				start: start,
+				end:   i,
+			})
+			continue
+		}
+		// 标点
+		if ch == '(' || ch == ')' || ch == ',' || ch == ';' {
+			raw := s[i : i+1]
+			toks = append(toks, sqliteDDLToken{kind: ddlTokPunct, raw: raw, upper: raw, start: i, end: i + 1})
+			i++
+			continue
+		}
+		// 单词/关键字/无引号标识符
+		if isSQLiteWordStart(ch) {
+			start := i
+			i++
+			for i < n && isSQLiteWordCont(s[i]) {
+				i++
+			}
+			raw := s[start:i]
+			toks = append(toks, sqliteDDLToken{
+				kind:  ddlTokWord,
+				raw:   raw,
+				ident: raw,
+				upper: strings.ToUpper(raw),
+				start: start,
+				end:   i,
+			})
+			continue
+		}
+		// 数字或其他字符
+		start := i
+		i++
+		toks = append(toks, sqliteDDLToken{kind: ddlTokOther, raw: s[start:i], upper: s[start:i], start: start, end: i})
+	}
+	return toks
+}
+
+func isSQLiteColumnConstraintKeyword(upper string) bool {
+	switch upper {
+	case "CONSTRAINT", "PRIMARY", "NOT", "UNIQUE", "CHECK", "DEFAULT", "COLLATE", "REFERENCES", "GENERATED", "AS":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSQLiteTableConstraintStarter(tok sqliteDDLToken) bool {
+	if tok.kind != ddlTokWord {
+		return false
+	}
+	switch tok.upper {
+	case "CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasSQLiteAutoIncrementKeyword(tableSQL string) bool {
+	for _, tok := range tokenizeSQLiteDDL(tableSQL) {
+		if tok.kind == ddlTokWord && tok.upper == "AUTOINCREMENT" {
+			return true
+		}
+	}
+	return false
+}
+
+// rewriteSQLiteCreateTableForAutoIncrement 直接基于 sqlite_master 的原始 CREATE TABLE DDL
+// 重写为临时表 DDL，仅把单列整数主键 `id` 升级为 `INTEGER PRIMARY KEY AUTOINCREMENT`，
+// 100% 原样保留所有列级/表级约束（COLLATE NOCASE、内联 REFERENCES ... ON DELETE CASCADE、CHECK、UNIQUE、表级 FOREIGN KEY 等）。
+func rewriteSQLiteCreateTableForAutoIncrement(tableSQL, tmpTable string) (string, bool) {
+	toks := tokenizeSQLiteDDL(tableSQL)
+	if len(toks) == 0 {
+		return "", false
+	}
+	// 定位最外层 CREATE TABLE (...) 括号
+	openIdx := -1
+	closeIdx := -1
+	depth := 0
+	for i, tok := range toks {
+		if tok.kind == ddlTokPunct && tok.raw == "(" {
+			if depth == 0 {
+				openIdx = i
+			}
+			depth++
+		} else if tok.kind == ddlTokPunct && tok.raw == ")" {
+			depth--
+			if depth == 0 && openIdx >= 0 {
+				closeIdx = i
+				break
+			}
+		}
+	}
+	if openIdx < 0 || closeIdx < 0 || closeIdx <= openIdx+1 {
+		return "", false
+	}
+
+	// 检查表后缀选项：SQLite 禁止 WITHOUT ROWID 与 AUTOINCREMENT 并用
+	for i := closeIdx + 1; i+1 < len(toks); i++ {
+		if toks[i].kind == ddlTokWord && toks[i].upper == "WITHOUT" &&
+			toks[i+1].kind == ddlTokWord && toks[i+1].upper == "ROWID" {
+			return "", false
+		}
+	}
+	tableSuffix := strings.TrimSpace(tableSQL[toks[closeIdx].end:])
+	tableSuffix = strings.TrimRight(tableSuffix, "; \t\r\n")
+	if tableSuffix != "" {
+		tableSuffix = " " + tableSuffix
+	}
+
+	// 按顶层逗号切分括号内各项（列定义与表级约束）
+	type ddlItem struct {
+		raw  string
+		toks []sqliteDDLToken
+	}
+	var items []ddlItem
+	itemStart := toks[openIdx].end
+	depth = 0
+	for i := openIdx + 1; i < closeIdx; i++ {
+		tok := toks[i]
+		if tok.kind == ddlTokPunct && tok.raw == "(" {
+			depth++
+		} else if tok.kind == ddlTokPunct && tok.raw == ")" {
+			depth--
+		} else if depth == 0 && tok.kind == ddlTokPunct && tok.raw == "," {
+			raw := strings.TrimSpace(tableSQL[itemStart:tok.start])
+			if raw != "" {
+				items = append(items, ddlItem{raw: raw, toks: tokenizeSQLiteDDL(raw)})
+			}
+			itemStart = tok.end
+		}
+	}
+	if lastRaw := strings.TrimSpace(tableSQL[itemStart:toks[closeIdx].start]); lastRaw != "" {
+		items = append(items, ddlItem{raw: lastRaw, toks: tokenizeSQLiteDDL(lastRaw)})
+	}
+	if len(items) == 0 {
+		return "", false
+	}
+
+	idColIdx := -1
+	idHasInlinePK := false
+	tablePKIdx := -1
+	tablePKConflict := ""
+
+	for i, it := range items {
+		if len(it.toks) == 0 {
+			continue
+		}
+		if isSQLiteTableConstraintStarter(it.toks[0]) {
+			// 解析表级 [CONSTRAINT name] PRIMARY KEY (...)
+			pos := 0
+			if it.toks[pos].kind == ddlTokWord && it.toks[pos].upper == "CONSTRAINT" {
+				pos += 2
+			}
+			if pos+2 < len(it.toks) &&
+				it.toks[pos].kind == ddlTokWord && it.toks[pos].upper == "PRIMARY" &&
+				it.toks[pos+1].kind == ddlTokWord && it.toks[pos+1].upper == "KEY" &&
+				it.toks[pos+2].kind == ddlTokPunct && it.toks[pos+2].raw == "(" {
+				// 找到匹配的 ')'
+				pkClose := -1
+				d := 0
+				for j := pos + 2; j < len(it.toks); j++ {
+					if it.toks[j].kind == ddlTokPunct && it.toks[j].raw == "(" {
+						d++
+					} else if it.toks[j].kind == ddlTokPunct && it.toks[j].raw == ")" {
+						d--
+						if d == 0 {
+							pkClose = j
+							break
+						}
+					}
+				}
+				if pkClose < 0 {
+					return "", false
+				}
+				innerPK := it.toks[pos+3 : pkClose]
+				if len(innerPK) == 0 {
+					return "", false
+				}
+				// 复合主键不支持 AUTOINCREMENT
+				for _, pt := range innerPK {
+					if pt.kind == ddlTokPunct && pt.raw == "," {
+						return "", false
+					}
+					if pt.kind == ddlTokWord && pt.upper == "DESC" {
+						return "", false
+					}
+				}
+				if innerPK[0].kind != ddlTokWord && innerPK[0].kind != ddlTokIdent {
+					return "", false
+				}
+				if !strings.EqualFold(innerPK[0].ident, "id") {
+					return "", false
+				}
+				if tablePKIdx >= 0 {
+					return "", false
+				}
+				tablePKIdx = i
+				// 保留可选的 ON CONFLICT <action>
+				if pkClose+3 < len(it.toks) &&
+					it.toks[pkClose+1].kind == ddlTokWord && it.toks[pkClose+1].upper == "ON" &&
+					it.toks[pkClose+2].kind == ddlTokWord && it.toks[pkClose+2].upper == "CONFLICT" &&
+					it.toks[pkClose+3].kind == ddlTokWord {
+					tablePKConflict = " ON CONFLICT " + it.toks[pkClose+3].raw
+				}
+			}
+			continue
+		}
+
+		// 列定义
+		colTok := it.toks[0]
+		if colTok.kind != ddlTokWord && colTok.kind != ddlTokIdent {
+			continue
+		}
+		hasInlinePK := false
+		for j := 1; j+1 < len(it.toks); j++ {
+			if it.toks[j].kind == ddlTokWord && it.toks[j].upper == "PRIMARY" &&
+				it.toks[j+1].kind == ddlTokWord && it.toks[j+1].upper == "KEY" {
+				hasInlinePK = true
+				break
+			}
+		}
+		if strings.EqualFold(colTok.ident, "id") {
+			idColIdx = i
+			idHasInlinePK = hasInlinePK
+		} else if hasInlinePK {
+			// 主键在非 id 列上，不可安全升级
+			return "", false
+		}
+	}
+
+	if idColIdx < 0 {
+		return "", false
+	}
+	idItem := items[idColIdx]
+	for _, tk := range idItem.toks {
+		if tk.kind == ddlTokWord && tk.upper == "AUTOINCREMENT" {
+			return "", false
+		}
+		if tk.kind == ddlTokWord && tk.upper == "GENERATED" {
+			return "", false
+		}
+	}
+
+	// 定位 id 列类型声明区间 [typeStartIdx, typeEndIdx)
+	typeStartIdx := 1
+	typeEndIdx := 1
+	d := 0
+	for j := 1; j < len(idItem.toks); j++ {
+		tk := idItem.toks[j]
+		if tk.kind == ddlTokPunct && tk.raw == "(" {
+			d++
+			typeEndIdx = j + 1
+			continue
+		}
+		if tk.kind == ddlTokPunct && tk.raw == ")" {
+			d--
+			typeEndIdx = j + 1
+			continue
+		}
+		if d == 0 && tk.kind == ddlTokWord && isSQLiteColumnConstraintKeyword(tk.upper) {
+			break
+		}
+		typeEndIdx = j + 1
+	}
+	if typeEndIdx <= typeStartIdx {
+		return "", false
+	}
+	typeStr := strings.ToUpper(strings.TrimSpace(idItem.raw[idItem.toks[typeStartIdx].start:idItem.toks[typeEndIdx-1].end]))
+	if !strings.Contains(typeStr, "INT") {
+		return "", false
+	}
+	typeByteStart := idItem.toks[typeStartIdx].start
+	typeByteEnd := idItem.toks[typeEndIdx-1].end
+
+	var rewrittenIDCol string
+	switch {
+	case idHasInlinePK && tablePKIdx < 0:
+		// 找到列内 PRIMARY KEY 位置
+		pkPos := -1
+		for j := 1; j+1 < len(idItem.toks); j++ {
+			if idItem.toks[j].kind == ddlTokWord && idItem.toks[j].upper == "PRIMARY" &&
+				idItem.toks[j+1].kind == ddlTokWord && idItem.toks[j+1].upper == "KEY" {
+				pkPos = j
+				break
+			}
+		}
+		if pkPos < 0 {
+			return "", false
+		}
+		afterPK := pkPos + 2
+		if afterPK < len(idItem.toks) && idItem.toks[afterPK].kind == ddlTokWord {
+			if idItem.toks[afterPK].upper == "DESC" {
+				return "", false
+			}
+			if idItem.toks[afterPK].upper == "ASC" {
+				afterPK++
+			}
+		}
+		if afterPK+2 < len(idItem.toks) &&
+			idItem.toks[afterPK].kind == ddlTokWord && idItem.toks[afterPK].upper == "ON" &&
+			idItem.toks[afterPK+1].kind == ddlTokWord && idItem.toks[afterPK+1].upper == "CONFLICT" &&
+			idItem.toks[afterPK+2].kind == ddlTokWord {
+			afterPK += 3
+		}
+		insertBytePos := idItem.toks[afterPK-1].end
+		// 先在右侧插入 AUTOINCREMENT，再把左侧类型词规范化为 INTEGER（从右到左避免偏移漂移）
+		s := idItem.raw[:insertBytePos] + " AUTOINCREMENT" + idItem.raw[insertBytePos:]
+		if typeStr != "INTEGER" {
+			s = s[:typeByteStart] + "INTEGER" + s[typeByteEnd:]
+		}
+		rewrittenIDCol = s
+
+	case !idHasInlinePK && tablePKIdx >= 0:
+		// 表级 PRIMARY KEY (id) -> 提升为列级 INTEGER PRIMARY KEY [ON CONFLICT ...] AUTOINCREMENT
+		rewrittenIDCol = idItem.raw[:typeByteStart] + "INTEGER PRIMARY KEY" + tablePKConflict + " AUTOINCREMENT" + idItem.raw[typeByteEnd:]
+
+	default:
+		return "", false
+	}
+
+	rebuiltItems := make([]string, 0, len(items))
+	for i, it := range items {
+		if i == tablePKIdx {
+			continue
+		}
+		if i == idColIdx {
+			rebuiltItems = append(rebuiltItems, rewrittenIDCol)
+			continue
+		}
+		rebuiltItems = append(rebuiltItems, it.raw)
+	}
+	return `CREATE TABLE ` + quoteSQLiteIdent(tmpTable) + ` (` + strings.Join(rebuiltItems, ", ") + `)` + tableSuffix, true
+}
+
+// checkSQLiteForeignKeysForTable 检查 PRAGMA foreign_key_check 中是否存在涉及目标表（作为子表或父表）的外键违规。
+func checkSQLiteForeignKeysForTable(ctx context.Context, queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, tableName string) error {
+	rows, err := queryer.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			tbl    string
+			rowid  sql.NullInt64
+			parent string
+			fkid   int
+		)
+		if serr := rows.Scan(&tbl, &rowid, &parent, &fkid); serr != nil {
+			return serr
+		}
+		if strings.EqualFold(tbl, tableName) || strings.EqualFold(parent, tableName) {
+			return fmt.Errorf("表 %s 重建后外键一致性校验失败: table=%s rowid=%v parent=%s fkid=%d", tableName, tbl, rowid.Int64, parent, fkid)
+		}
+	}
+	return rows.Err()
+}
+
+// rebuildSQLiteTableAutoIncrement 按 SQLite 官方 12 步安全表结构变更协议将目标存量表升级为 AUTOINCREMENT：
+// 1. 独占一条 WritePool 物理连接，保证 PRAGMA 与事务在同连接串行执行且不与 MaxOpenConns(1) 死锁；
+// 2. 基于 sqlite_master 原始 DDL 精准改写，100% 保留 COLLATE NOCASE、内联 REFERENCES、CHECK、UNIQUE 等全部约束；
+// 3. 事务外执行 PRAGMA foreign_keys=OFF，defer 必恢复原值（避免 DROP TABLE 触发子表 ON DELETE CASCADE 清数据或 NO ACTION 报错）；
+// 4. 事务内完成建表、数据拷贝、替换、索引/触发器重建、sqlite_sequence 高水位推进与提交前外键校验；
+// 5. 提交后在事务外再次执行 PRAGMA foreign_key_check 并恢复 PRAGMA foreign_keys=ON。
+func (d *DB) rebuildSQLiteTableAutoIncrement(
+	ctx context.Context,
+	tableName string,
+	tmpTable string,
+	highWaterQuery func(tx *sql.Tx) (int64, error),
+) error {
 	if d == nil || d.Dialect != DialectSQLite {
 		return nil
 	}
 
+	conn, err := d.WritePool.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
 	var tableSQL string
-	err := d.QueryRowWrite(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'transferhistory'`).Scan(&tableSQL)
+	err = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = ?`, tableName).Scan(&tableSQL)
 	if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(tableSQL) == "" {
 		return nil
 	}
@@ -1172,31 +1702,21 @@ func (d *DB) upgradeTransferHistorySQLiteAutoIncrement(ctx context.Context) erro
 		return err
 	}
 
-	upperSQL := strings.ToUpper(tableSQL)
-	hasAutoInc := strings.Contains(upperSQL, "AUTOINCREMENT")
+	hasAutoInc := hasSQLiteAutoIncrementKeyword(tableSQL)
 
 	var (
-		cols        []sqliteTableColInfo
-		indexDDLs   []string
-		triggerDDLs []string
-		canRebuild  bool
+		createTmpSQL string
+		quotedCols   []string
+		indexDDLs    []string
+		triggerDDLs  []string
+		canRebuild   bool
 	)
 	if !hasAutoInc {
-		// 仅在表结构不含特殊表级约束时动态按 PRAGMA table_info 安全重建，100% 兼容 Go 建表与 Python SQLAlchemy 存量表
-		hasSpecialConstraint := strings.Contains(upperSQL, "WITHOUT ROWID") ||
-			strings.Contains(upperSQL, "GENERATED ALWAYS") ||
-			strings.Contains(upperSQL, "FOREIGN KEY") ||
-			strings.Contains(upperSQL, "UNIQUE") ||
-			strings.Contains(upperSQL, "CHECK(") ||
-			strings.Contains(upperSQL, "CHECK (")
-
-		if !hasSpecialConstraint {
-			colRows, qerr := d.WritePool.QueryContext(ctx, `PRAGMA table_info(transferhistory)`)
+		if ddl, ok := rewriteSQLiteCreateTableForAutoIncrement(tableSQL, tmpTable); ok {
+			colRows, qerr := conn.QueryContext(ctx, `PRAGMA table_info(`+quoteSQLiteIdent(tableName)+`)`)
 			if qerr != nil {
 				return qerr
 			}
-			var idColIdx = -1
-			var pkCount int
 			for colRows.Next() {
 				var cid int
 				var c sqliteTableColInfo
@@ -1204,13 +1724,7 @@ func (d *DB) upgradeTransferHistorySQLiteAutoIncrement(ctx context.Context) erro
 					_ = colRows.Close()
 					return serr
 				}
-				if c.pk > 0 {
-					pkCount++
-					if strings.EqualFold(c.name, "id") && strings.Contains(strings.ToUpper(c.colType), "INT") {
-						idColIdx = len(cols)
-					}
-				}
-				cols = append(cols, c)
+				quotedCols = append(quotedCols, quoteSQLiteIdent(c.name))
 			}
 			colErr := colRows.Err()
 			_ = colRows.Close()
@@ -1218,27 +1732,28 @@ func (d *DB) upgradeTransferHistorySQLiteAutoIncrement(ctx context.Context) erro
 				return colErr
 			}
 
-			if pkCount == 1 && idColIdx >= 0 && len(cols) > 0 {
+			if len(quotedCols) > 0 {
+				createTmpSQL = ddl
 				canRebuild = true
 				for _, objType := range []string{"index", "trigger"} {
-					objRows, oerr := d.WritePool.QueryContext(ctx,
-						`SELECT sql FROM sqlite_master WHERE type = ? AND tbl_name = 'transferhistory' AND sql IS NOT NULL`,
-						objType,
+					objRows, oerr := conn.QueryContext(ctx,
+						`SELECT sql FROM sqlite_master WHERE type = ? AND tbl_name = ? AND sql IS NOT NULL`,
+						objType, tableName,
 					)
 					if oerr != nil {
 						return oerr
 					}
 					for objRows.Next() {
-						var ddl string
-						if serr := objRows.Scan(&ddl); serr != nil {
+						var objDDL string
+						if serr := objRows.Scan(&objDDL); serr != nil {
 							_ = objRows.Close()
 							return serr
 						}
-						if strings.TrimSpace(ddl) != "" {
+						if strings.TrimSpace(objDDL) != "" {
 							if objType == "index" {
-								indexDDLs = append(indexDDLs, ddl)
+								indexDDLs = append(indexDDLs, objDDL)
 							} else {
-								triggerDDLs = append(triggerDDLs, ddl)
+								triggerDDLs = append(triggerDDLs, objDDL)
 							}
 						}
 					}
@@ -1252,99 +1767,144 @@ func (d *DB) upgradeTransferHistorySQLiteAutoIncrement(ctx context.Context) erro
 		}
 	}
 
-	return d.WithTx(ctx, func(tx *Tx) error {
-		var maxHistID, maxStrmTID int64
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(id), 0) FROM transferhistory`).Scan(&maxHistID); err != nil {
+	needRebuild := !hasAutoInc && canRebuild
+	fkOrig := 1
+	fkDisabled := false
+	if needRebuild {
+		_ = conn.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fkOrig)
+		if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+			return fmt.Errorf("关闭 SQLite foreign_keys 失败: %w", err)
+		}
+		fkDisabled = true
+		defer func() {
+			if fkDisabled {
+				restore := "ON"
+				if fkOrig == 0 {
+					restore = "OFF"
+				}
+				_, _ = conn.ExecContext(context.Background(), `PRAGMA foreign_keys = `+restore)
+			}
+		}()
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	highWater, err := highWaterQuery(tx)
+	if err != nil {
+		return err
+	}
+
+	quotedTable := quoteSQLiteIdent(tableName)
+	quotedTmp := quoteSQLiteIdent(tmpTable)
+
+	if needRebuild {
+		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS `+quotedTmp); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(transfer_id), 0) FROM strm_record WHERE transfer_id IS NOT NULL`).Scan(&maxStrmTID); err != nil {
+		if _, err := tx.ExecContext(ctx, createTmpSQL); err != nil {
+			return fmt.Errorf("创建临时表 %s 失败: %w", tmpTable, err)
+		}
+		colList := strings.Join(quotedCols, ", ")
+		copySQL := `INSERT INTO ` + quotedTmp + ` (` + colList + `) SELECT ` + colList + ` FROM ` + quotedTable
+		if _, err := tx.ExecContext(ctx, copySQL); err != nil {
+			return fmt.Errorf("迁移 %s 数据至 AUTOINCREMENT 表失败: %w", tableName, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE `+quotedTable); err != nil {
 			return err
 		}
-		highWater := maxHistID
-		if maxStrmTID > highWater {
-			highWater = maxStrmTID
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE `+quotedTmp+` RENAME TO `+quotedTable); err != nil {
+			return err
 		}
-
-		if !hasAutoInc && canRebuild {
-			const tmpTable = "__transferhistory_autoinc_tmp"
-			colDefs := make([]string, 0, len(cols))
-			quotedCols := make([]string, 0, len(cols))
-			for _, c := range cols {
-				qName := quoteSQLiteIdent(c.name)
-				quotedCols = append(quotedCols, qName)
-				if c.pk == 1 && strings.EqualFold(c.name, "id") {
-					colDefs = append(colDefs, qName+` INTEGER PRIMARY KEY AUTOINCREMENT`)
-					continue
-				}
-				var b strings.Builder
-				b.WriteString(qName)
-				if t := strings.TrimSpace(c.colType); t != "" {
-					b.WriteByte(' ')
-					b.WriteString(t)
-				}
-				if c.notNull != 0 {
-					b.WriteString(" NOT NULL")
-				}
-				if c.dfltValue.Valid {
-					b.WriteString(" DEFAULT ")
-					b.WriteString(c.dfltValue.String)
-				}
-				colDefs = append(colDefs, b.String())
+		for _, ddl := range indexDDLs {
+			if _, err := tx.ExecContext(ctx, ddl); err != nil {
+				return fmt.Errorf("重建 %s 索引失败: %w\nSQL: %s", tableName, err, ddl)
 			}
-
-			if _, err := tx.Exec(ctx, `DROP TABLE IF EXISTS `+tmpTable); err != nil {
-				return err
-			}
-			createTmpSQL := `CREATE TABLE ` + tmpTable + ` (` + strings.Join(colDefs, ", ") + `)`
-			if _, err := tx.Exec(ctx, createTmpSQL); err != nil {
-				return fmt.Errorf("创建临时表 %s 失败: %w", tmpTable, err)
-			}
-			colList := strings.Join(quotedCols, ", ")
-			copySQL := `INSERT INTO ` + tmpTable + ` (` + colList + `) SELECT ` + colList + ` FROM transferhistory`
-			if _, err := tx.Exec(ctx, copySQL); err != nil {
-				return fmt.Errorf("迁移 transferhistory 数据至 AUTOINCREMENT 表失败: %w", err)
-			}
-			if _, err := tx.Exec(ctx, `DROP TABLE transferhistory`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `ALTER TABLE `+tmpTable+` RENAME TO transferhistory`); err != nil {
-				return err
-			}
-			for _, ddl := range indexDDLs {
-				if _, err := tx.Exec(ctx, ddl); err != nil {
-					return fmt.Errorf("重建 transferhistory 索引失败: %w\nSQL: %s", err, ddl)
-				}
-			}
-			for _, ddl := range triggerDDLs {
-				if _, err := tx.Exec(ctx, ddl); err != nil {
-					return fmt.Errorf("重建 transferhistory 触发器失败: %w\nSQL: %s", err, ddl)
-				}
-			}
-			hasAutoInc = true
 		}
+		for _, ddl := range triggerDDLs {
+			if _, err := tx.ExecContext(ctx, ddl); err != nil {
+				return fmt.Errorf("重建 %s 触发器失败: %w\nSQL: %s", tableName, err, ddl)
+			}
+		}
+		// 提交前在事务内先行校验涉及本表的外键完整性，发现异常可完整回滚
+		if err := checkSQLiteForeignKeysForTable(ctx, tx, tableName); err != nil {
+			return err
+		}
+		hasAutoInc = true
+	}
 
-		if hasAutoInc && highWater > 0 {
-			var seqTableExists int
-			if err := tx.QueryRow(ctx, `SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'`).Scan(&seqTableExists); err == nil && seqTableExists > 0 {
-				var curSeq int64
-				seqErr := tx.QueryRow(ctx, `SELECT seq FROM sqlite_sequence WHERE name = 'transferhistory'`).Scan(&curSeq)
-				switch {
-				case errors.Is(seqErr, sql.ErrNoRows):
-					if _, err := tx.Exec(ctx, `INSERT INTO sqlite_sequence (name, seq) VALUES ('transferhistory', ?)`, highWater); err != nil {
+	if hasAutoInc && highWater > 0 {
+		var seqTableExists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'`).Scan(&seqTableExists); err == nil && seqTableExists > 0 {
+			var curSeq int64
+			seqErr := tx.QueryRowContext(ctx, `SELECT seq FROM sqlite_sequence WHERE name = ?`, tableName).Scan(&curSeq)
+			switch {
+			case errors.Is(seqErr, sql.ErrNoRows):
+				if _, err := tx.ExecContext(ctx, `INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)`, tableName, highWater); err != nil {
+					return err
+				}
+			case seqErr == nil:
+				if curSeq < highWater {
+					if _, err := tx.ExecContext(ctx, `UPDATE sqlite_sequence SET seq = ? WHERE name = ?`, highWater, tableName); err != nil {
 						return err
 					}
-				case seqErr == nil:
-					if curSeq < highWater {
-						if _, err := tx.Exec(ctx, `UPDATE sqlite_sequence SET seq = ? WHERE name = 'transferhistory'`, highWater); err != nil {
-							return err
-						}
-					}
-				default:
-					return seqErr
 				}
+			default:
+				return seqErr
 			}
 		}
-		return nil
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+
+	if needRebuild {
+		// 事务外执行 PRAGMA foreign_key_check 后显式恢复 PRAGMA foreign_keys
+		fkCheckErr := checkSQLiteForeignKeysForTable(ctx, conn, tableName)
+		restore := "ON"
+		if fkOrig == 0 {
+			restore = "OFF"
+		}
+		_, restoreErr := conn.ExecContext(context.Background(), `PRAGMA foreign_keys = `+restore)
+		if restoreErr == nil {
+			fkDisabled = false
+		}
+		if fkCheckErr != nil {
+			return fkCheckErr
+		}
+		if restoreErr != nil {
+			return fmt.Errorf("恢复 SQLite foreign_keys=%s 失败: %w", restore, restoreErr)
+		}
+	}
+	return nil
+}
+
+// upgradeTransferHistorySQLiteAutoIncrement 幂等升级存量无 AUTOINCREMENT 的 SQLite transferhistory 表，
+// 100% 保留原有列定义与约束（含 COLLATE、内联 REFERENCES、CHECK、UNIQUE）、数据、索引与触发器，
+// 并在事务外安全切换 foreign_keys 避免误删引用子表或触发外键报错，同时推进 sqlite_sequence 至历史最大 ID / strm_record.transfer_id 以上。
+func (d *DB) upgradeTransferHistorySQLiteAutoIncrement(ctx context.Context) error {
+	return d.rebuildSQLiteTableAutoIncrement(ctx, "transferhistory", "__transferhistory_autoinc_tmp", func(tx *sql.Tx) (int64, error) {
+		var maxHistID, maxStrmTID int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM transferhistory`).Scan(&maxHistID); err != nil {
+			return 0, err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(transfer_id), 0) FROM strm_record WHERE transfer_id IS NOT NULL`).Scan(&maxStrmTID); err != nil {
+			return 0, err
+		}
+		if maxStrmTID > maxHistID {
+			return maxStrmTID, nil
+		}
+		return maxHistID, nil
 	})
 }
 
@@ -1363,122 +1923,16 @@ func (d *DB) healOrphanStrmTransferLinks(ctx context.Context) error {
 }
 
 // upgradeUserSQLiteAutoIncrement 幂等升级存量无 AUTOINCREMENT 的 SQLite "user" 表，
-// 100% 保留存量列定义、数据、索引与触发器，并按 "user".id / passkey.user_id / mcpapikey.user_id 的最高水位
+// 100% 保留存量列定义与约束、数据、索引与触发器，并按 "user".id / passkey.user_id / mcpapikey.user_id 的最高水位
 // 推进 sqlite_sequence，防止删号后新用户复用历史 UID。
 func (d *DB) upgradeUserSQLiteAutoIncrement(ctx context.Context) error {
-	if d == nil || d.Dialect != DialectSQLite {
-		return nil
-	}
-
-	var tableSQL string
-	err := d.QueryRowWrite(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'user'`).Scan(&tableSQL)
-	if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(tableSQL) == "" {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-
-	upperSQL := strings.ToUpper(tableSQL)
-	hasAutoInc := strings.Contains(upperSQL, "AUTOINCREMENT")
-
-	var (
-		cols        []sqliteTableColInfo
-		indexDDLs   []string
-		triggerDDLs []string
-		canRebuild  bool
-	)
-	if !hasAutoInc {
-		hasSpecialConstraint := strings.Contains(upperSQL, "WITHOUT ROWID") ||
-			strings.Contains(upperSQL, "GENERATED ALWAYS") ||
-			strings.Contains(upperSQL, "FOREIGN KEY") ||
-			strings.Contains(upperSQL, "UNIQUE") ||
-			strings.Contains(upperSQL, "CHECK(") ||
-			strings.Contains(upperSQL, "CHECK (")
-
-		// 若存在外部表显式声明 REFERENCES "user" / REFERENCES user，不贸然 DROP 重建，避免触发外键约束风险
-		if !hasSpecialConstraint {
-			var fkRefCount int
-			_ = d.QueryRowWrite(ctx, `
-				SELECT COUNT(1) FROM sqlite_master
-				WHERE type = 'table' AND name != 'user'
-				  AND sql IS NOT NULL
-				  AND (UPPER(sql) LIKE '%REFERENCES "USER"%' OR UPPER(sql) LIKE '%REFERENCES USER%')
-			`).Scan(&fkRefCount)
-			if fkRefCount > 0 {
-				hasSpecialConstraint = true
-			}
-		}
-
-		if !hasSpecialConstraint {
-			colRows, qerr := d.WritePool.QueryContext(ctx, `PRAGMA table_info("user")`)
-			if qerr != nil {
-				return qerr
-			}
-			idColIdx := -1
-			pkCount := 0
-			for colRows.Next() {
-				var cid int
-				var c sqliteTableColInfo
-				if serr := colRows.Scan(&cid, &c.name, &c.colType, &c.notNull, &c.dfltValue, &c.pk); serr != nil {
-					_ = colRows.Close()
-					return serr
-				}
-				if c.pk > 0 {
-					pkCount++
-					if strings.EqualFold(c.name, "id") && strings.Contains(strings.ToUpper(c.colType), "INT") {
-						idColIdx = len(cols)
-					}
-				}
-				cols = append(cols, c)
-			}
-			colErr := colRows.Err()
-			_ = colRows.Close()
-			if colErr != nil {
-				return colErr
-			}
-
-			if pkCount == 1 && idColIdx >= 0 && len(cols) > 0 {
-				canRebuild = true
-				for _, objType := range []string{"index", "trigger"} {
-					objRows, oerr := d.WritePool.QueryContext(ctx,
-						`SELECT sql FROM sqlite_master WHERE type = ? AND tbl_name = 'user' AND sql IS NOT NULL`,
-						objType,
-					)
-					if oerr != nil {
-						return oerr
-					}
-					for objRows.Next() {
-						var ddl string
-						if serr := objRows.Scan(&ddl); serr != nil {
-							_ = objRows.Close()
-							return serr
-						}
-						if strings.TrimSpace(ddl) != "" {
-							if objType == "index" {
-								indexDDLs = append(indexDDLs, ddl)
-							} else {
-								triggerDDLs = append(triggerDDLs, ddl)
-							}
-						}
-					}
-					oRowsErr := objRows.Err()
-					_ = objRows.Close()
-					if oRowsErr != nil {
-						return oRowsErr
-					}
-				}
-			}
-		}
-	}
-
-	return d.WithTx(ctx, func(tx *Tx) error {
+	err := d.rebuildSQLiteTableAutoIncrement(ctx, "user", "__user_autoinc_tmp", func(tx *sql.Tx) (int64, error) {
 		var maxUserID, maxPasskeyUID, maxMcpUID int64
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(id), 0) FROM "user"`).Scan(&maxUserID); err != nil {
-			return err
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM "user"`).Scan(&maxUserID); err != nil {
+			return 0, err
 		}
-		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(user_id), 0) FROM passkey`).Scan(&maxPasskeyUID)
-		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(user_id), 0) FROM mcpapikey`).Scan(&maxMcpUID)
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(user_id), 0) FROM passkey`).Scan(&maxPasskeyUID)
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(user_id), 0) FROM mcpapikey`).Scan(&maxMcpUID)
 		highWater := maxUserID
 		if maxPasskeyUID > highWater {
 			highWater = maxPasskeyUID
@@ -1486,88 +1940,12 @@ func (d *DB) upgradeUserSQLiteAutoIncrement(ctx context.Context) error {
 		if maxMcpUID > highWater {
 			highWater = maxMcpUID
 		}
-
-		if !hasAutoInc && canRebuild {
-			const tmpTable = "__user_autoinc_tmp"
-			colDefs := make([]string, 0, len(cols))
-			quotedCols := make([]string, 0, len(cols))
-			for _, c := range cols {
-				qName := quoteSQLiteIdent(c.name)
-				quotedCols = append(quotedCols, qName)
-				if c.pk == 1 && strings.EqualFold(c.name, "id") {
-					colDefs = append(colDefs, qName+` INTEGER PRIMARY KEY AUTOINCREMENT`)
-					continue
-				}
-				var b strings.Builder
-				b.WriteString(qName)
-				if t := strings.TrimSpace(c.colType); t != "" {
-					b.WriteByte(' ')
-					b.WriteString(t)
-				}
-				if c.notNull != 0 {
-					b.WriteString(" NOT NULL")
-				}
-				if c.dfltValue.Valid {
-					b.WriteString(" DEFAULT ")
-					b.WriteString(c.dfltValue.String)
-				}
-				colDefs = append(colDefs, b.String())
-			}
-
-			if _, err := tx.Exec(ctx, `DROP TABLE IF EXISTS `+tmpTable); err != nil {
-				return err
-			}
-			createTmpSQL := `CREATE TABLE ` + tmpTable + ` (` + strings.Join(colDefs, ", ") + `)`
-			if _, err := tx.Exec(ctx, createTmpSQL); err != nil {
-				return fmt.Errorf("创建临时表 %s 失败: %w", tmpTable, err)
-			}
-			colList := strings.Join(quotedCols, ", ")
-			copySQL := `INSERT INTO ` + tmpTable + ` (` + colList + `) SELECT ` + colList + ` FROM "user"`
-			if _, err := tx.Exec(ctx, copySQL); err != nil {
-				return fmt.Errorf("迁移 user 数据至 AUTOINCREMENT 表失败: %w", err)
-			}
-			if _, err := tx.Exec(ctx, `DROP TABLE "user"`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `ALTER TABLE `+tmpTable+` RENAME TO "user"`); err != nil {
-				return err
-			}
-			for _, ddl := range indexDDLs {
-				if _, err := tx.Exec(ctx, ddl); err != nil {
-					return fmt.Errorf("重建 user 索引失败: %w\nSQL: %s", err, ddl)
-				}
-			}
-			for _, ddl := range triggerDDLs {
-				if _, err := tx.Exec(ctx, ddl); err != nil {
-					return fmt.Errorf("重建 user 触发器失败: %w\nSQL: %s", err, ddl)
-				}
-			}
-			hasAutoInc = true
-		}
-
-		if hasAutoInc && highWater > 0 {
-			var seqTableExists int
-			if err := tx.QueryRow(ctx, `SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'`).Scan(&seqTableExists); err == nil && seqTableExists > 0 {
-				var curSeq int64
-				seqErr := tx.QueryRow(ctx, `SELECT seq FROM sqlite_sequence WHERE name = 'user'`).Scan(&curSeq)
-				switch {
-				case errors.Is(seqErr, sql.ErrNoRows):
-					if _, err := tx.Exec(ctx, `INSERT INTO sqlite_sequence (name, seq) VALUES ('user', ?)`, highWater); err != nil {
-						return err
-					}
-				case seqErr == nil:
-					if curSeq < highWater {
-						if _, err := tx.Exec(ctx, `UPDATE sqlite_sequence SET seq = ? WHERE name = 'user'`, highWater); err != nil {
-							return err
-						}
-					}
-				default:
-					return seqErr
-				}
-			}
-		}
-		return nil
+		return highWater, nil
 	})
+	if err == nil {
+		d.invalidateUserCache()
+	}
+	return err
 }
 
 // cleanupOrphanPassKeysAndBackfillOwners 幂等清理存量孤儿 passkey（及孤儿 mcpapikey），
