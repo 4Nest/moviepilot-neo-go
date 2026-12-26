@@ -13,51 +13,103 @@ interface ParsedErrorInfo {
 }
 
 const SENSITIVE_QUERY_KEY_RE =
-  /^(token|access_token|api_?key|password|passwd|secret|cookie|auth|authorization|code|sig|signature)$/i
+  /^(token|access[-_]?token|refresh[-_]?token|id[-_]?token|api[-_]?key|x[-_]?api[-_]?key|client[-_]?secret|password|passwd|pwd|secret|cookie|auth|authorization|bearer|jwt|session|session[-_]?id|code|state|sig|signature)$/i
+
+const JWT_LIKE_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/
+const BEARER_LIKE_RE = /\bbearer\s+\S+/i
 
 /**
- * 脱敏用于报错诊断的路由字符串：仅保留 pathname + 脱敏后的 search + hash，剔除 origin 与敏感 query 参数值。
+ * 脱敏用于报错诊断的路由字符串：仅保留 pathname + 脱敏后的 search + 脱敏后的 hash，剔除 origin 与敏感参数值。
  */
 export function sanitizeUrlForReport(rawHref?: string): string {
   const input = (rawHref !== undefined ? rawHref : typeof window !== 'undefined' ? window.location.href : '').trim()
   if (!input) return '/'
 
+  const sanitizeParamSegment = (segment: string): string => {
+    const eqIdx = segment.indexOf('=')
+    const rawKey = eqIdx >= 0 ? segment.slice(0, eqIdx) : segment
+    let decodedKey = rawKey
+    try {
+      decodedKey = decodeURIComponent(rawKey)
+    } catch {
+      // 忽略非法百分号编码
+    }
+    if (SENSITIVE_QUERY_KEY_RE.test(decodedKey.trim())) {
+      return `${rawKey}=[REDACTED]`
+    }
+    if (eqIdx >= 0) {
+      const rawVal = segment.slice(eqIdx + 1)
+      let decodedVal = rawVal
+      try {
+        decodedVal = decodeURIComponent(rawVal)
+      } catch {
+        // 忽略非法百分号编码
+      }
+      if (JWT_LIKE_RE.test(decodedVal) || BEARER_LIKE_RE.test(decodedVal)) {
+        return `${rawKey}=[REDACTED]`
+      }
+    }
+    return segment
+  }
+
+  const formatParamList = (rawParams: string): string => {
+    if (!rawParams) return ''
+    return rawParams
+      .split('&')
+      .filter(Boolean)
+      .map(sanitizeParamSegment)
+      .join('&')
+  }
+
   const formatSearch = (search: string): string => {
     if (!search) return ''
     const rawQuery = search.startsWith('?') ? search.slice(1) : search
-    if (!rawQuery) return ''
-    const pairs = rawQuery
-      .split('&')
-      .filter(Boolean)
-      .map(segment => {
-        const eqIdx = segment.indexOf('=')
-        const rawKey = eqIdx >= 0 ? segment.slice(0, eqIdx) : segment
-        let decodedKey = rawKey
-        try {
-          decodedKey = decodeURIComponent(rawKey)
-        } catch {
-          // 忽略非法百分号编码
-        }
-        if (SENSITIVE_QUERY_KEY_RE.test(decodedKey.trim())) {
-          return `${rawKey}=[REDACTED]`
-        }
-        return segment
-      })
-    return pairs.length > 0 ? `?${pairs.join('&')}` : ''
+    const formatted = formatParamList(rawQuery)
+    return formatted ? `?${formatted}` : ''
+  }
+
+  const formatHash = (hash: string): string => {
+    if (!hash || hash === '#') return ''
+    const rawHash = hash.startsWith('#') ? hash.slice(1) : hash
+    if (!rawHash) return ''
+
+    const qIdx = rawHash.indexOf('?')
+    if (qIdx >= 0) {
+      const hashPath = rawHash.slice(0, qIdx)
+      const hashQuery = formatSearch(rawHash.slice(qIdx))
+      const sanitizedPath = hashPath.includes('=') ? formatParamList(hashPath) : hashPath
+      return `#${sanitizedPath}${hashQuery}`
+    }
+
+    if (rawHash.includes('=')) {
+      const sanitized = formatParamList(rawHash)
+      return sanitized ? `#${sanitized}` : ''
+    }
+
+    let decodedHash = rawHash
+    try {
+      decodedHash = decodeURIComponent(rawHash)
+    } catch {
+      // 忽略非法百分号编码
+    }
+    if (JWT_LIKE_RE.test(decodedHash) || BEARER_LIKE_RE.test(decodedHash)) {
+      return '#[REDACTED]'
+    }
+    return `#${rawHash}`
   }
 
   try {
     const parsed = new URL(input, 'http://local.invalid')
     const pathname = parsed.pathname || '/'
     const search = formatSearch(parsed.search)
-    const hash = parsed.hash || ''
+    const hash = formatHash(parsed.hash || '')
     return `${pathname}${search}${hash}`
   } catch {
-    // 兜底非法 URL 输入：剥离协议与主机段，并脱敏查询参数
+    // 兜底非法 URL 输入：剥离协议与主机段，并脱敏查询参数与 hash 片段
     const withoutOrigin = input.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/i, '')
     const hashIdx = withoutOrigin.indexOf('#')
     const beforeHash = hashIdx >= 0 ? withoutOrigin.slice(0, hashIdx) : withoutOrigin
-    const hash = hashIdx >= 0 ? withoutOrigin.slice(hashIdx) : ''
+    const hash = hashIdx >= 0 ? formatHash(withoutOrigin.slice(hashIdx)) : ''
     const queryIdx = beforeHash.indexOf('?')
     const pathPart = (queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash) || '/'
     const searchPart = queryIdx >= 0 ? formatSearch(beforeHash.slice(queryIdx)) : ''

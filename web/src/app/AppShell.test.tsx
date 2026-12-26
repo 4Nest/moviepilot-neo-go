@@ -611,4 +611,109 @@ describe('AppShell 全局外框整改验证', () => {
     expect(screen.queryByRole('button', { name: '工具菜单' })).toBeNull()
     expect(screen.queryByRole('button', { name: '打开实时日志弹窗' })).toBeNull()
   })
+
+  it('H10-R29-02: Cmd/Ctrl+Shift+K 仅打开命令面板不触发顶栏搜索与焦点抢占，且模态态下 Cmd/Ctrl+K 互斥', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'plugin/nav') return []
+      if (path === 'system/logging/scopes') return { scopes: [] }
+      return []
+    })
+
+    const rafCallbacks: FrameRequestCallback[] = []
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(cb => {
+      rafCallbacks.push(cb)
+      return rafCallbacks.length
+    })
+
+    renderAppShell('/')
+
+    const inlineSearchInput = screen.getByRole('combobox', { name: '搜索媒体或资源' }) as HTMLInputElement
+
+    // 1. 按下 Cmd+Shift+K：仅打开 CommandMenu，顶栏搜索下拉不展开且不抢焦点
+    act(() => {
+      fireEvent.keyDown(window, { key: 'k', metaKey: true, shiftKey: true })
+    })
+    const commandInput = await screen.findByPlaceholderText('输入页面名、工具或命令…')
+    expect(commandInput).toBeVisible()
+    expect(document.getElementById('navbar-search-listbox')).toBeNull()
+    expect(inlineSearchInput).toHaveAttribute('aria-expanded', 'false')
+
+    act(() => {
+      for (const cb of rafCallbacks.splice(0)) cb(16)
+    })
+    expect(document.activeElement).not.toBe(inlineSearchInput)
+
+    // 2. CommandMenu 已打开时按下 Cmd+K 仍被模态状态拦截，不展开顶栏搜索
+    act(() => {
+      fireEvent.keyDown(window, { key: 'k', metaKey: true })
+    })
+    expect(document.getElementById('navbar-search-listbox')).toBeNull()
+
+    // 3. 关闭 CommandMenu 后，单独按下 Cmd+K 正常展开并聚焦顶栏搜索
+    act(() => {
+      fireEvent.keyDown(window, { key: 'k', metaKey: true, shiftKey: true })
+    })
+    await waitFor(() => {
+      expect(screen.queryByPlaceholderText('输入页面名、工具或命令…')).toBeNull()
+    })
+    act(() => {
+      fireEvent.keyDown(window, { key: 'k', metaKey: true })
+    })
+    expect(document.getElementById('navbar-search-listbox')).not.toBeNull()
+
+    // 4. 顶栏搜索打开时按下 Ctrl+Shift+K 打开命令面板，顶栏搜索自动收起且 rAF 不抢焦点
+    act(() => {
+      fireEvent.keyDown(window, { key: 'k', ctrlKey: true, shiftKey: true })
+    })
+    expect(await screen.findByPlaceholderText('输入页面名、工具或命令…')).toBeVisible()
+    await waitFor(() => {
+      expect(document.getElementById('navbar-search-listbox')).toBeNull()
+    })
+    act(() => {
+      for (const cb of rafCallbacks.splice(0)) cb(32)
+    })
+    expect(document.activeElement).not.toBe(inlineSearchInput)
+  })
+
+  it('H10-R29-04: CustomCSS 远端返回合法空串时立即清空旧样式与缓存，登出时移除注入标签防止跨账号残留', async () => {
+    const staleCss = '.legacy-account-rule { opacity: 0.5; }'
+    const remoteCss = '.active-account-rule { opacity: 0.9; }'
+    localStorage.setItem('mp-neo-custom-css', staleCss)
+    document.getElementById('mp-custom-css')?.remove()
+
+    let serverCss = ''
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'user/config/CustomCSS') return { data: { value: serverCss } }
+      if (path === 'system/logging/scopes') return { scopes: [] }
+      return []
+    })
+
+    const { unmount } = renderAppShell('/')
+
+    // 1. 远端明确返回合法空串 ""，必须移除 <style id="mp-custom-css"> 与 localStorage 缓存
+    await waitFor(() => {
+      expect(document.getElementById('mp-custom-css')).toBeNull()
+      expect(localStorage.getItem('mp-neo-custom-css')).toBeNull()
+    })
+    unmount()
+
+    // 2. 已认证账号存在自定义样式后退出登录，立即移除 <style> 与本地缓存，不残留到登出态
+    serverCss = remoteCss
+    useAuthStore.getState().setSession('tok-user-a', { id: 10, name: 'alice', is_superuser: true }, true)
+    renderAppShell('/')
+
+    await waitFor(() => {
+      expect(document.getElementById('mp-custom-css')?.textContent).toBe(remoteCss)
+      expect(localStorage.getItem('mp-neo-custom-css')).toBe(remoteCss)
+    })
+
+    act(() => {
+      useAuthStore.getState().resetSession()
+    })
+
+    await waitFor(() => {
+      expect(document.getElementById('mp-custom-css')).toBeNull()
+      expect(localStorage.getItem('mp-neo-custom-css')).toBeNull()
+    })
+  })
 })

@@ -158,4 +158,98 @@ describe('Group 5 前端回归测试（BUG-263 / BUG-270）', () => {
     // 回退到带时区字符串同样准确
     expect(formatRelativeTime(undefined, '2026-12-16T15:45:00Z')).toBe('5 分钟前')
   })
+
+  it('H10-R29-03: 350ms 防抖窗口内卸载时通过 keepalive 补发最新布局并同步更新 React Query 缓存，重进仪表板不回滚', async () => {
+    let serverLayout = {
+      order: ['opsStatus', 'storage', 'mediaStatistic', 'cloud115', 'neowarp', 'recentImports', 'airingToday'],
+      spans: { opsStatus: 12, storage: 4 },
+      heights: {},
+      hidden: [
+        'scheduler',
+        'speed',
+        'mediaRecommend',
+        'library',
+        'latest',
+        'playing',
+        'weeklyOverview',
+        'cpu',
+        'memory',
+        'network',
+        'quickActions',
+        'systemInfo',
+      ],
+    }
+
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'user/config/DashboardGridLayout') {
+        return { data: { value: serverLayout } }
+      }
+      if (url === 'dashboard/downloader') {
+        return { download_speed: 0, upload_speed: 0, download_size: 0, upload_size: 0, free_space: 0 }
+      }
+      if (url === 'dashboard/storage') return { total_storage: 1000, used_storage: 400 }
+      if (url === 'dashboard/statistic') return { movie_count: 10, tv_count: 5, episode_count: 20, user_count: 1 }
+      if (url === 'storage/usage/u115') return { configured: false }
+      if (url === 'cloud/guard') return { state: 'healthy' }
+      if (url === 'history/transfer') return { list: [] }
+      return []
+    }) as any)
+
+    const postSpy = vi.spyOn(api, 'post').mockImplementation((async (url: string, body?: unknown) => {
+      if (url === 'user/config/DashboardGridLayout' && body && typeof body === 'object') {
+        serverLayout = body as typeof serverLayout
+      }
+      return { success: true }
+    }) as any)
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const firstRender = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <DashboardPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    // 等待初始远端布局同步完成
+    await waitFor(() => {
+      expect(useUIStore.getState().bentoWidgets.find(w => w.id === 'cpu')?.visible).toBe(false)
+    })
+
+    // 进入自定义编辑并切换为「运维监控」预设（启用 cpu 等卡片）
+    fireEvent.click(screen.getByRole('button', { name: '自定义' }))
+    fireEvent.click(await screen.findByRole('button', { name: '运维监控' }))
+    expect(useUIStore.getState().bentoWidgets.find(w => w.id === 'cpu')?.visible).toBe(true)
+
+    // 仍在 350ms 防抖窗口内：卸载前尚未触发常规 POST
+    expect(postSpy.mock.calls.filter(c => c[0] === 'user/config/DashboardGridLayout')).toHaveLength(0)
+
+    // 在防抖到期前路由跳走卸载组件：立即 keepalive 补发并同步更新 React Query 缓存
+    firstRender.unmount()
+
+    const layoutPostCalls = postSpy.mock.calls.filter(c => c[0] === 'user/config/DashboardGridLayout')
+    expect(layoutPostCalls).toHaveLength(1)
+    expect(layoutPostCalls[0][2]).toEqual({ keepalive: true })
+    expect((layoutPostCalls[0][1] as { hidden?: string[] }).hidden).not.toContain('cpu')
+
+    const cachedLayout = qc.getQueryData<{ hidden?: string[] }>(['user', 'config', 'DashboardGridLayout'])
+    expect(cachedLayout).toBeDefined()
+    expect(cachedLayout?.hidden).not.toContain('cpu')
+
+    // 重进仪表板：服务端与本地均保持新布局，不再被旧配置回滚
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <DashboardPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    await screen.findByRole('button', { name: '自定义' })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(useUIStore.getState().bentoWidgets.find(w => w.id === 'cpu')?.visible).toBe(true)
+    const savedAfterRemount = JSON.parse(localStorage.getItem('mp-neo-dashboard-grid-layout') || '{}')
+    expect(savedAfterRemount.hidden).not.toContain('cpu')
+  })
 })

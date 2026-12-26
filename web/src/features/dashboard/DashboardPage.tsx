@@ -453,6 +453,9 @@ function loadLocalGridLayout(): PersistedGridLayout | null {
   }
 }
 
+const DASHBOARD_GRID_LAYOUT_QUERY_KEY = ['user', 'config', 'DashboardGridLayout'] as const
+let pendingLayoutFlushPromise: Promise<unknown> | null = null
+
 function saveLocalGridLayout(layout: PersistedGridLayout) {
   try {
     if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
@@ -590,6 +593,7 @@ export default function DashboardPage() {
   })
 
   const saveTimerRef = useRef<number | null>(null)
+  const pendingLayoutPayloadRef = useRef<PersistedGridLayout | null>(null)
   const resizeCleanupRef = useRef<(() => void) | null>(null)
   const unmountedRef = useRef(false)
   // BUG-263: 追踪本地布局编辑版本号与 dirty 状态，并在用户编辑时取消在途的初始远端 GET，
@@ -598,14 +602,51 @@ export default function DashboardPage() {
   const layoutDirtyRef = useRef(false)
   const remoteLoadAbortRef = useRef<AbortController | null>(null)
 
+  const flushPendingLayout = useCallback(() => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    if (!pendingLayoutPayloadRef.current) return
+    const pendingPayload = pendingLayoutPayloadRef.current
+    pendingLayoutPayloadRef.current = null
+    saveLocalGridLayout(pendingPayload)
+    queryClient.setQueryData(DASHBOARD_GRID_LAYOUT_QUERY_KEY, pendingPayload)
+    const flushPromise = Promise.resolve(
+      api.post('user/config/DashboardGridLayout', pendingPayload, { keepalive: true }),
+    )
+      .catch(() => {
+        // 卸载/切后台补发失败时本地 localStorage 与 React Query 缓存仍保留最新布局
+      })
+      .finally(() => {
+        if (pendingLayoutFlushPromise === flushPromise) {
+          pendingLayoutFlushPromise = null
+        }
+      })
+    pendingLayoutFlushPromise = flushPromise
+  }, [queryClient])
+
   useEffect(() => {
     unmountedRef.current = false
+    const onPageHide = () => {
+      flushPendingLayout()
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingLayout()
+      }
+    }
+    window.addEventListener('pagehide', onPageHide)
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
+      window.removeEventListener('pagehide', onPageHide)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       unmountedRef.current = true
       remoteLoadAbortRef.current?.abort()
       remoteLoadAbortRef.current = null
       recommendRemoteAbortRef.current?.abort()
       recommendRemoteAbortRef.current = null
+      flushPendingLayout()
       if (recommendSaveTimerRef.current) {
         window.clearTimeout(recommendSaveTimerRef.current)
         recommendSaveTimerRef.current = null
@@ -614,11 +655,11 @@ export default function DashboardPage() {
       if (pendingRecommendPayloadRef.current) {
         const pendingPayload = pendingRecommendPayloadRef.current
         pendingRecommendPayloadRef.current = null
-        void api
-          .post(`user/config/${RECOMMEND_SOURCE_REMOTE_CONFIG_KEY}`, pendingPayload, { keepalive: true })
-          .catch(() => {
-            // 卸载补发失败时本地 localStorage 仍已保存
-          })
+        void Promise.resolve(
+          api.post(`user/config/${RECOMMEND_SOURCE_REMOTE_CONFIG_KEY}`, pendingPayload, { keepalive: true }),
+        ).catch(() => {
+          // 卸载补发失败时本地 localStorage 仍已保存
+        })
       }
       resizeCleanupRef.current?.()
       resizeCleanupRef.current = null
@@ -627,7 +668,7 @@ export default function DashboardPage() {
         undoTimerRef.current = null
       }
     }
-  }, [])
+  }, [flushPendingLayout])
 
   // 跨设备/重新登录同步推荐数据源偏好（本地 localStorage 优先初始化，服务端有合法配置时平滑对齐）
   useEffect(() => {
@@ -723,16 +764,20 @@ export default function DashboardPage() {
         hidden,
       }
       saveLocalGridLayout(payload)
+      pendingLayoutPayloadRef.current = payload
+      queryClient.setQueryData(DASHBOARD_GRID_LAYOUT_QUERY_KEY, payload)
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = window.setTimeout(() => {
-        void api
-          .post('user/config/DashboardGridLayout', payload)
+        saveTimerRef.current = null
+        pendingLayoutPayloadRef.current = null
+        void Promise.resolve(api.post('user/config/DashboardGridLayout', payload))
           .then(() => {
             if (unmountedRef.current) return
             // 仅当此 POST 对应当前最新编辑版本时同步本地与远端状态并清除 dirty
             if (saveVersion === layoutVersionRef.current) {
               layoutDirtyRef.current = false
               saveLocalGridLayout(payload)
+              queryClient.setQueryData(DASHBOARD_GRID_LAYOUT_QUERY_KEY, payload)
             }
           })
           .catch(err => {
@@ -744,7 +789,7 @@ export default function DashboardPage() {
           })
       }, 350)
     },
-    [],
+    [queryClient],
   )
 
   useEffect(() => {
@@ -752,79 +797,102 @@ export default function DashboardPage() {
     const controller = new AbortController()
     remoteLoadAbortRef.current = controller
     const loadStartVersion = layoutVersionRef.current
-    void api
-      .get<{ data?: { value?: PersistedGridLayout } }>('user/config/DashboardGridLayout', undefined, {
-        signal: controller.signal,
-      })
-      .then(res => {
-        if (
-          cancelled ||
-          unmountedRef.current ||
-          controller.signal.aborted ||
-          layoutDirtyRef.current ||
-          layoutVersionRef.current !== loadStartVersion
-        ) {
-          return
-        }
-        const remote = res?.data?.value
-        if (!remote || typeof remote !== 'object') return
-        const baseIds = DEFAULT_BENTO_WIDGETS.map(w => w.id)
-        if (Array.isArray(remote.order) && remote.order.length > 0) {
-          const valid = remote.order.filter(id => baseIds.includes(id))
-          for (const id of baseIds) {
-            if (!valid.includes(id)) {
-              if (id === 'opsStatus') {
-                valid.unshift(id)
-              } else {
-                valid.push(id)
-              }
-            }
-          }
-          setLayoutOrder(valid)
-        }
-        if (remote.spans && typeof remote.spans === 'object') {
-          const nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
-          for (const [k, v] of Object.entries(remote.spans)) {
-            if (isValidSpan(v)) nextSpans[k as BentoWidgetId] = v
-          }
-          setLayoutSpans(nextSpans)
-        }
-        if (remote.heights && typeof remote.heights === 'object') {
-          const nextHeights: Partial<Record<BentoWidgetId, number>> = {}
-          for (const [k, v] of Object.entries(remote.heights)) {
-            if (isValidHeight(v)) nextHeights[k as BentoWidgetId] = clampWidgetHeight(v)
-          }
-          setLayoutHeights(nextHeights)
-        }
-        if (Array.isArray(remote.hidden)) {
-          const hiddenSet = new Set(remote.hidden)
-          const current = useUIStore.getState().bentoWidgets
-          for (const w of current) {
-            const shouldVisible = !hiddenSet.has(w.id)
-            if (w.visible !== shouldVisible) {
-              useUIStore.getState().toggleBentoWidget(w.id)
-            }
-          }
-        }
-        saveLocalGridLayout(remote)
-      })
-      .catch(() => {
-        // 远端无配置或请求已中止时保持本地兜底
-      })
-      .finally(() => {
+
+    const fetchRemoteLayout = () => {
+      if (
+        cancelled ||
+        unmountedRef.current ||
+        controller.signal.aborted ||
+        layoutDirtyRef.current ||
+        layoutVersionRef.current !== loadStartVersion
+      ) {
         if (remoteLoadAbortRef.current === controller) {
           remoteLoadAbortRef.current = null
         }
-      })
+        return
+      }
+      void api
+        .get<{ data?: { value?: PersistedGridLayout } }>('user/config/DashboardGridLayout', undefined, {
+          signal: controller.signal,
+        })
+        .then(res => {
+          if (
+            cancelled ||
+            unmountedRef.current ||
+            controller.signal.aborted ||
+            layoutDirtyRef.current ||
+            layoutVersionRef.current !== loadStartVersion
+          ) {
+            return
+          }
+          const remote = res?.data?.value
+          if (!remote || typeof remote !== 'object') return
+          const baseIds = DEFAULT_BENTO_WIDGETS.map(w => w.id)
+          if (Array.isArray(remote.order) && remote.order.length > 0) {
+            const valid = remote.order.filter(id => baseIds.includes(id))
+            for (const id of baseIds) {
+              if (!valid.includes(id)) {
+                if (id === 'opsStatus') {
+                  valid.unshift(id)
+                } else {
+                  valid.push(id)
+                }
+              }
+            }
+            setLayoutOrder(valid)
+          }
+          if (remote.spans && typeof remote.spans === 'object') {
+            const nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
+            for (const [k, v] of Object.entries(remote.spans)) {
+              if (isValidSpan(v)) nextSpans[k as BentoWidgetId] = v
+            }
+            setLayoutSpans(nextSpans)
+          }
+          if (remote.heights && typeof remote.heights === 'object') {
+            const nextHeights: Partial<Record<BentoWidgetId, number>> = {}
+            for (const [k, v] of Object.entries(remote.heights)) {
+              if (isValidHeight(v)) nextHeights[k as BentoWidgetId] = clampWidgetHeight(v)
+            }
+            setLayoutHeights(nextHeights)
+          }
+          if (Array.isArray(remote.hidden)) {
+            const hiddenSet = new Set(remote.hidden)
+            const current = useUIStore.getState().bentoWidgets
+            for (const w of current) {
+              const shouldVisible = !hiddenSet.has(w.id)
+              if (w.visible !== shouldVisible) {
+                useUIStore.getState().toggleBentoWidget(w.id)
+              }
+            }
+          }
+          saveLocalGridLayout(remote)
+          queryClient.setQueryData(DASHBOARD_GRID_LAYOUT_QUERY_KEY, remote)
+        })
+        .catch(() => {
+          // 远端无配置或请求已中止时保持本地兜底
+        })
+        .finally(() => {
+          if (remoteLoadAbortRef.current === controller) {
+            remoteLoadAbortRef.current = null
+          }
+        })
+    }
+
+    if (pendingLayoutFlushPromise) {
+      void pendingLayoutFlushPromise.finally(fetchRemoteLayout)
+    } else {
+      fetchRemoteLayout()
+    }
+
     return () => {
       cancelled = true
       controller.abort()
       if (remoteLoadAbortRef.current === controller) {
         remoteLoadAbortRef.current = null
       }
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
+      flushPendingLayout()
     }
-  }, [])
+  }, [flushPendingLayout, queryClient])
 
   const widgetMap = useMemo(() => new Map(bentoWidgets.map(w => [w.id, w])), [bentoWidgets])
 

@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api/client'
+import { useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
 import BroadcastCalendarPage from './BroadcastCalendarPage'
 
@@ -34,6 +35,7 @@ describe('BroadcastCalendarPage', () => {
   afterEach(() => {
     cleanup()
     useUIStore.setState({ privacyMode: false })
+    useAuthStore.setState({ token: null, user: null })
     vi.restoreAllMocks()
   })
 
@@ -178,5 +180,72 @@ describe('BroadcastCalendarPage', () => {
     renderCalendar()
     const heading = await screen.findByRole('heading', { level: 1, name: '播出日历' })
     expect(heading.previousElementSibling).toBeNull()
+  })
+
+  it('H10-R29-06: 普通成员隐藏菜单内「搜索资源」与 /search 兜底链接，并支持兜底跳转至详情页', async () => {
+    useAuthStore.setState({
+      token: 'member-token',
+      user: { id: 2, name: 'bob', is_superuser: false },
+      hydrated: true,
+    })
+    const todayKey = formatLocalDateKey(new Date())
+
+    vi.spyOn(api, 'get').mockImplementation(async path => {
+      if (path === 'subscribe/') {
+        // 仅返回第 1 条订阅，第 2 条仅靠日历项 tmdbid 兜底跳详情，第 3 条完全无外部 ID
+        return [{ id: 21, name: '成员可见番剧', type: '电视剧', tmdbid: 54321, season: 1, state: 'R' }]
+      }
+      if (path === 'subscribe/calendar') {
+        return [
+          {
+            subscribe_id: 21,
+            name: '成员可见番剧',
+            season: 1,
+            state: 'R',
+            episodes: [{ date: todayKey, season: 1, episode: 2, name: '启程' }],
+          },
+          {
+            subscribe_id: 22,
+            name: '兜底详情番剧',
+            tmdbid: 67890,
+            season: 1,
+            state: 'R',
+            episodes: [{ date: todayKey, season: 1, episode: 4, name: '相遇' }],
+          },
+          {
+            subscribe_id: 23,
+            name: '无ID纯展示番剧',
+            season: 1,
+            state: 'R',
+            episodes: [{ date: todayKey, season: 1, episode: 1, name: '序章' }],
+          },
+        ]
+      }
+      return []
+    })
+
+    renderCalendar()
+
+    // 1. 普通成员更多菜单隐藏「搜索资源」，保留「查看详情」与「编辑订阅」
+    const moreBtn = await screen.findByRole('button', { name: '更多操作：成员可见番剧' })
+    fireEvent.keyDown(moreBtn, { key: 'Enter' })
+    const detailMenuItem = await screen.findByRole('menuitem', { name: '查看详情' })
+    expect(detailMenuItem).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: '编辑订阅' })).toBeInTheDocument()
+    expect(screen.queryByRole('menuitem', { name: '搜索资源' })).toBeNull()
+    fireEvent.keyDown(detailMenuItem, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+
+    // 2. 缺失订阅记录但含外部媒体 ID 的条目兜底链接直达详情页 /media/tmdb:67890，而非 /search
+    const fallbackDetailLink = screen.getByRole('link', { name: '兜底详情番剧' })
+    expect(fallbackDetailLink.getAttribute('href')).toBe('/media/tmdb:67890?type=%E7%94%B5%E8%A7%86%E5%89%A7')
+
+    // 3. 完全无外部 ID 且无订阅对象的条目对普通成员绝不渲染 /search 链接
+    expect(screen.getByText('无ID纯展示番剧')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: '无ID纯展示番剧' })).toBeNull()
+
+    // 点击兜底详情链接正常进入详情页
+    fireEvent.click(fallbackDetailLink)
+    expect(await screen.findByTestId('media-detail-page')).toBeInTheDocument()
   })
 })

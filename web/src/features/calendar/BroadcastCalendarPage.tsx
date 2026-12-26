@@ -41,6 +41,7 @@ import type {
   SubscribeItem,
 } from '@/lib/api/types'
 import { resolveMediaImageUrl } from '@/lib/mediaImage'
+import { useAuthStore } from '@/stores/authStore'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
 import { getSubscribeProgress } from '@/features/subscribe/normalizeSubscribe'
 
@@ -62,6 +63,11 @@ interface DayShowCardItem {
   poster?: string
   episodeBadge: string
   episodeTitle?: string
+  tmdbid?: number
+  doubanid?: string
+  bangumiid?: number
+  mediaId?: string
+  mediaType?: string
   subscribe?: SubscribeItem
 }
 
@@ -155,15 +161,19 @@ function resolveDayEpisodeTitle(eps: SubscribeCalendarEpisode[]): string | undef
 }
 
 /**
- * 解析日历条目对应的站内影视详情路径（仅当关联有效 TMDB / Douban / Bangumi / media_id 时返回）。
+ * 解析日历条目对应的站内影视详情路径（优先使用订阅对象，缺省时兼容日历条目的媒体标识）。
  */
-function resolveCalendarDetailPath(sub?: SubscribeItem): string | null {
-  if (!sub) return null
-  const mediaType = encodeURIComponent(sub.type || '电视剧')
-  if (sub.tmdbid) return `/media/tmdb:${sub.tmdbid}?type=${mediaType}`
-  if (sub.doubanid) return `/media/douban:${sub.doubanid}?type=${mediaType}`
-  if (sub.bangumiid) return `/media/bangumi:${sub.bangumiid}?type=${mediaType}`
-  if (sub.media_id) return `/media/${encodeURIComponent(sub.media_id)}?type=${mediaType}`
+function resolveCalendarDetailPath(item: DayShowCardItem): string | null {
+  const sub = item.subscribe
+  const mediaType = encodeURIComponent(sub?.type || item.mediaType || '电视剧')
+  const tmdbid = sub?.tmdbid ?? item.tmdbid
+  if (tmdbid) return `/media/tmdb:${tmdbid}?type=${mediaType}`
+  const doubanid = sub?.doubanid ?? item.doubanid
+  if (doubanid) return `/media/douban:${doubanid}?type=${mediaType}`
+  const bangumiid = sub?.bangumiid ?? item.bangumiid
+  if (bangumiid) return `/media/bangumi:${bangumiid}?type=${mediaType}`
+  const mediaId = sub?.media_id ?? item.mediaId
+  if (mediaId) return `/media/${encodeURIComponent(mediaId)}?type=${mediaType}`
   return null
 }
 
@@ -289,14 +299,16 @@ function CalendarPoster({
  */
 function SchedulePosterCard({
   item,
+  isSuperuser,
   onEdit,
 }: {
   item: DayShowCardItem
+  isSuperuser: boolean
   onEdit: (sub: SubscribeItem) => void
 }) {
   const navigate = useNavigate()
   const safeTitle = (val?: string | null) => (!val ? undefined : val)
-  const detailPath = resolveCalendarDetailPath(item.subscribe)
+  const detailPath = resolveCalendarDetailPath(item)
   const searchPath = buildCalendarSearchPath(item)
   const trackingStatus = resolveTrackingStatus(item.subscribe)
 
@@ -329,7 +341,7 @@ function SchedulePosterCard({
               >
                 {item.name}
               </button>
-            ) : (
+            ) : isSuperuser ? (
               <Link
                 to={searchPath}
                 title={safeTitle(item.name)}
@@ -337,6 +349,10 @@ function SchedulePosterCard({
               >
                 {item.name}
               </Link>
+            ) : (
+              <span title={safeTitle(item.name)} className="block truncate">
+                {item.name}
+              </span>
             )}
           </h3>
 
@@ -364,10 +380,12 @@ function SchedulePosterCard({
                   <ExternalLink className="h-3.5 w-3.5" />
                   查看详情
                 </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => navigate(searchPath)}>
-                  <Search className="h-3.5 w-3.5" />
-                  搜索资源
-                </DropdownMenuItem>
+                {isSuperuser && (
+                  <DropdownMenuItem onSelect={() => navigate(searchPath)}>
+                    <Search className="h-3.5 w-3.5" />
+                    搜索资源
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem
                   disabled={!item.subscribe}
                   onSelect={() => {
@@ -410,6 +428,9 @@ function SchedulePosterCard({
 
 export function BroadcastCalendarPage() {
   const queryClient = useQueryClient()
+  const authUser = useAuthStore(s => s.user)
+  // 普通成员（is_superuser === false）隐藏 /search 超管入口；未显式注入 user 的单测场景保持兼容
+  const isSuperuser = authUser ? Boolean(authUser.is_superuser) : true
 
   const [todayKey, setTodayKey] = useState<string>(() => formatLocalDateKey(new Date()))
   const [selectedDayKey, setSelectedDayKey] = useState<string | null>(null)
@@ -521,6 +542,13 @@ export function BroadcastCalendarPage() {
       for (const [dateKey, dayEps] of groupedByDate.entries()) {
         const list = byDate.get(dateKey)
         if (!list) continue
+        const calMeta = cal as SubscribeCalendarItem & {
+          tmdbid?: number
+          doubanid?: string
+          bangumiid?: number
+          media_id?: string
+          type?: string
+        }
         list.push({
           subscribeId: cal.subscribe_id,
           name: sub?.name || cal.name,
@@ -528,6 +556,11 @@ export function BroadcastCalendarPage() {
           poster: sub?.poster || cal.poster,
           episodeBadge: formatDayEpisodesBadge(cal.season ?? sub?.season, dayEps),
           episodeTitle: resolveDayEpisodeTitle(dayEps),
+          tmdbid: calMeta.tmdbid,
+          doubanid: calMeta.doubanid,
+          bangumiid: calMeta.bangumiid,
+          mediaId: calMeta.media_id,
+          mediaType: calMeta.type,
           subscribe: sub,
         })
       }
@@ -920,6 +953,7 @@ export function BroadcastCalendarPage() {
                         <SchedulePosterCard
                           key={`${day.dateKey}-${item.subscribeId}`}
                           item={item}
+                          isSuperuser={isSuperuser}
                           onEdit={setEditingSub}
                         />
                       ))}

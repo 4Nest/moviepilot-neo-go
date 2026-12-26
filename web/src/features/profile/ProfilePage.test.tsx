@@ -332,4 +332,102 @@ describe('ProfilePage', () => {
     const dialog = await screen.findByRole('dialog')
     expect(within(dialog).getByRole('button', { name: '退出登录' })).toBeInTheDocument()
   })
+
+  it('H10-R29-07: 空昵称不回退用户名，仅改邮箱不污染空昵称，清空昵称保存后退出 dirty 状态无死循环', async () => {
+    let serverUser: {
+      id: number
+      name: string
+      email: string
+      is_superuser: boolean
+      is_active: boolean
+      is_otp: boolean
+      settings: Record<string, string>
+    } = {
+      id: 12,
+      name: 'bob',
+      email: 'old@example.com',
+      is_superuser: false,
+      is_active: true,
+      is_otp: false,
+      settings: { nickname: '' },
+    }
+    useAuthStore.getState().setSession('tok-bob', { id: 12, name: 'bob', is_superuser: false }, true)
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === 'user/current') return { ...serverUser, settings: { ...serverUser.settings } }
+      if (path === 'mcp/keys' || path === 'mfa/passkey/list') return []
+      return []
+    })
+    vi.mocked(api.put).mockImplementation(async (_path: string, body: unknown) => {
+      const b = body as { email?: string; nickname?: string; settings?: Record<string, string> }
+      const nextNick =
+        typeof b.nickname === 'string'
+          ? b.nickname
+          : typeof b.settings?.nickname === 'string'
+            ? b.settings.nickname
+            : serverUser.settings.nickname
+      serverUser = {
+        ...serverUser,
+        email: typeof b.email === 'string' ? b.email : serverUser.email,
+        settings: {
+          ...serverUser.settings,
+          ...(b.settings || {}),
+          nickname: nextNick,
+        },
+      }
+      return { success: true }
+    })
+
+    const { unmount } = render(
+      <QueryClientProvider client={createQueryClient()}>
+        <MemoryRouter initialEntries={['/profile']}>
+          <ProfilePage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    // 1. 服务端 settings.nickname 为 ""（无顶层 nickname 字段）时，输入框保持 "" 不回退成登录名 bob
+    const nickInput = (await screen.findByLabelText('显示昵称')) as HTMLInputElement
+    const emailInput = screen.getByLabelText('联系邮箱') as HTMLInputElement
+    await waitFor(() => expect(emailInput.value).toBe('old@example.com'))
+    expect(nickInput.value).toBe('')
+    expect(screen.getAllByRole('button', { name: '保存资料' })[0]).toBeDisabled()
+
+    // 仅修改邮箱并保存：绝不把用户名 bob 写入 nickname 或 settings.nickname
+    fireEvent.change(emailInput, { target: { value: 'new@example.com' } })
+    fireEvent.click(screen.getAllByRole('button', { name: '保存资料' })[0])
+
+    await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
+    expect(serverUser.email).toBe('new@example.com')
+    expect(serverUser.settings.nickname).toBe('')
+    await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: '保存资料' })[0]).toBeDisabled()
+    })
+    unmount()
+
+    // 2. 已有昵称「影迷」清空为 "" 并保存后，服务端落盘 "" 且表单立即退出 dirty 状态，不进入脏状态死循环
+    vi.mocked(api.put).mockClear()
+    serverUser = { ...serverUser, settings: { nickname: '影迷' } }
+    useAuthStore.getState().setSession('tok-bob-2', { id: 12, name: 'bob', is_superuser: false }, true)
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <MemoryRouter initialEntries={['/profile']}>
+          <ProfilePage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    const nickInput2 = (await screen.findByLabelText('显示昵称')) as HTMLInputElement
+    await waitFor(() => expect(nickInput2.value).toBe('影迷'))
+    fireEvent.change(nickInput2, { target: { value: '' } })
+    fireEvent.click(screen.getAllByRole('button', { name: '保存资料' })[0])
+
+    await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
+    expect(serverUser.settings.nickname).toBe('')
+    await waitFor(() => {
+      expect(nickInput2.value).toBe('')
+      expect(screen.getAllByRole('button', { name: '保存资料' })[0]).toBeDisabled()
+      expect(screen.queryByText(/有 \d+ 项未保存更改/)).toBeNull()
+    })
+  })
 })
