@@ -850,9 +850,14 @@ func (m *Manager) stopPluginLocked(_ context.Context, mp *managedPlugin) {
 		if done != nil {
 			<-done
 		}
-	} else {
-		m.stopChildProcess(mp, nil)
 	}
+	// 无论 Watchdog 是否此前已因连崩熔断/缺依赖主动退出，均执行幂等回收并将状态复位为 stopped
+	m.stopChildProcess(mp, nil)
+	mp.mu.Lock()
+	mp.state = StateStopped
+	mp.consecutiveCrashes = 0
+	mp.lastError = ""
+	mp.mu.Unlock()
 	m.clearPluginCronInFlight(pid)
 	m.notifyLifecycle(pid, "stopped")
 }
@@ -1726,6 +1731,8 @@ func (m *Manager) InvokeAuthIntercept(ctx context.Context, username string, isSu
 		Extra:       extra,
 	}
 
+	var anyTimedOut bool
+	var firstTimedOutPluginID string
 	for _, mp := range targets {
 		mp.mu.RLock()
 		rt := mp.runtime
@@ -1743,12 +1750,13 @@ func (m *Manager) InvokeAuthIntercept(ctx context.Context, username string, isSu
 
 		if err != nil {
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(hCtx.Err(), context.DeadlineExceeded)
-			m.logHost("WARN", "plugin:"+pid, "AuthIntercept Hook 超时或异常，熔断自动放行", map[string]any{
+			m.logHost("WARN", "plugin:"+pid, "AuthIntercept Hook 超时或异常，跳过当前插件并继续评估后续拦截器", map[string]any{
 				"timed_out": timedOut,
 				"error":     err.Error(),
 			})
-			if timedOut {
-				return domain.HookDecision{Allow: true, TimedOut: true, PluginID: pid}
+			if timedOut && !anyTimedOut {
+				anyTimedOut = true
+				firstTimedOutPluginID = pid
 			}
 			continue
 		}
@@ -1761,7 +1769,11 @@ func (m *Manager) InvokeAuthIntercept(ctx context.Context, username string, isSu
 			}
 		}
 	}
-	return domain.HookDecision{Allow: true}
+	return domain.HookDecision{
+		Allow:    true,
+		TimedOut: anyTimedOut,
+		PluginID: firstTimedOutPluginID,
+	}
 }
 
 // InvokeSubscribeIntercept 实现 domain.PluginHookInvoker：超管无条件跳过，800ms 硬超时自动放行。
@@ -1793,6 +1805,8 @@ func (m *Manager) InvokeSubscribeIntercept(ctx context.Context, username string,
 		}
 	}
 
+	var anyTimedOut bool
+	var firstTimedOutPluginID string
 	for _, mp := range targets {
 		mp.mu.RLock()
 		rt := mp.runtime
@@ -1810,12 +1824,13 @@ func (m *Manager) InvokeSubscribeIntercept(ctx context.Context, username string,
 
 		if err != nil {
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(hCtx.Err(), context.DeadlineExceeded)
-			m.logHost("WARN", "plugin:"+pid, "SubscribeIntercept Hook 超时或异常，熔断自动放行", map[string]any{
+			m.logHost("WARN", "plugin:"+pid, "SubscribeIntercept Hook 超时或异常，跳过当前插件并继续评估后续拦截器", map[string]any{
 				"timed_out": timedOut,
 				"error":     err.Error(),
 			})
-			if timedOut {
-				return domain.HookDecision{Allow: true, TimedOut: true, PluginID: pid}
+			if timedOut && !anyTimedOut {
+				anyTimedOut = true
+				firstTimedOutPluginID = pid
 			}
 			continue
 		}
@@ -1828,7 +1843,11 @@ func (m *Manager) InvokeSubscribeIntercept(ctx context.Context, username string,
 			}
 		}
 	}
-	return domain.HookDecision{Allow: true}
+	return domain.HookDecision{
+		Allow:    true,
+		TimedOut: anyTimedOut,
+		PluginID: firstTimedOutPluginID,
+	}
 }
 
 // InvokeTransferRename 实现 domain.TransferRenameHookInvoker：按 manifest.Order 升序依次调用
@@ -2933,10 +2952,15 @@ func (m *Manager) GetPluginConfig(ctx context.Context, pluginID string) (map[str
 	return m.getConfig(ctx, ns)
 }
 
-// SavePluginConfig 保存配置并实时向运行中插件重发 Init 热生效；若 Init 失败自动回滚至旧配置与旧内存快照。
+// SavePluginConfig 保存配置并实时向运行中插件重发 Init 热生效；若 Init 失败自动回滚至旧配置并恢复健康态。
 // B-12：加持 pluginOpLock 与 Start/Stop/Restart/Uninstall 严格串行，并校验 runtime 实例代际，
 // 杜绝并发重启/卸载导致误回滚或旧 Init 响应污染新实例。
 func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map[string]any) error {
+	if err := m.beginLifecycleOp(); err != nil {
+		return err
+	}
+	defer m.endLifecycleOp()
+
 	canonicalID := strings.TrimSpace(pluginID)
 	if initial := m.findPlugin(pluginID); initial != nil {
 		canonicalID = initial.getManifest().ID
@@ -2944,6 +2968,10 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 	opLock := m.pluginOpLock(canonicalID)
 	opLock.Lock()
 	defer opLock.Unlock()
+
+	if m.isClosed() {
+		return ErrManagerClosed
+	}
 
 	mp := m.findPlugin(canonicalID)
 	ns := canonicalID
@@ -2976,6 +3004,7 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 	state := mp.state
 	manifest := mp.manifest
 	uninstalled := mp.uninstalled
+	mpDir := mp.dir
 	mp.mu.RUnlock()
 	if uninstalled {
 		return nil
@@ -3006,21 +3035,43 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 			initFailErr = fmt.Errorf("插件 %s 配置热更新被拒绝: %s", manifest.ID, msg)
 		}
 
-		// 校验 runtime 实例指针与代际是否仍为同一运行实例，防并发退出/替换/卸载误回滚或污染新实例
+		// 校验 runtime 实例指针与代际；初始化失败时无论插件是否因坏配置崩溃退出，只要未卸载且宿主未关闭，必须回滚旧配置并恢复健康态。
 		mp.mu.Lock()
 		sameRuntime := !mp.uninstalled && mp.runtime == rt && mp.runtimeGen == gen && mp.state == StateRunning
+		shouldRollback := !mp.uninstalled && !m.isClosed() && !mp.launchAborted
 		if initFailErr != nil {
 			mp.mu.Unlock()
-			if !sameRuntime {
+			if !shouldRollback {
 				return initFailErr
 			}
-			// BUG-106 / BUG-252：init 失败立即回滚持久化配置与内存快照；回滚失败合并报错告警，不静默吞错
+			// BUG-106 / BUG-252 / H20-R10-03：init 失败或崩溃退出均立即回滚持久化旧配置；回滚失败合并报错告警，不静默吞错
 			if rbErr := m.saveConfig(context.Background(), ns, oldSnapshot); rbErr != nil {
 				m.logHost("ERROR", "plugin:"+manifest.ID, "热更新配置失败且回滚旧配置失败", map[string]any{
 					"init_error":     initFailErr.Error(),
 					"rollback_error": rbErr.Error(),
 				})
 				return fmt.Errorf("%w（且回滚旧配置失败: %v）", initFailErr, rbErr)
+			}
+			needRestartRecover := !sameRuntime
+			if !needRestartRecover && strings.TrimSpace(mpDir) != "" {
+				// 防止子进程刚 os.Exit 导致连接 EOF 先于 Watchdog cleanupAfterExit 到达：做一次快速健康探测确认进程是否存活
+				hCtx, hCancel := context.WithTimeout(context.Background(), 1*time.Second)
+				var hResp pluginsdk.HealthResponse
+				hErr := callPluginJSON(hCtx, rt.Client(), rt.Token(), http.MethodGet, "/_internal/health", nil, &hResp)
+				hCancel()
+				if hErr != nil || !hResp.OK {
+					needRestartRecover = true
+				}
+			}
+			if needRestartRecover && strings.TrimSpace(mpDir) != "" {
+				m.stopPluginLocked(context.Background(), mp)
+				if recErr := m.startPluginLocked(context.Background(), mp); recErr != nil && !errors.Is(recErr, ErrMissingDependencies) {
+					m.logHost("ERROR", "plugin:"+manifest.ID, "配置回滚后恢复插件健康态失败", map[string]any{
+						"init_error":    initFailErr.Error(),
+						"recover_error": recErr.Error(),
+					})
+					return fmt.Errorf("%w（已回滚旧配置，但恢复插件运行失败: %v）", initFailErr, recErr)
+				}
 			}
 			return initFailErr
 		}

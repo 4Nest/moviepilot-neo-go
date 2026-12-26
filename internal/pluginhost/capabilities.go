@@ -117,6 +117,9 @@ var ErrDownloaderUnsupported = errors.New("当前下载器不支持该操作")
 // ErrDownloaderUnavailable 表示宿主下载器网关未配置或不可用（Host Bridge 映射为 HTTP 503）。
 var ErrDownloaderUnavailable = errors.New("下载器网关未配置或不可用")
 
+// ErrSuperuserProtected 表示插件尝试修改、改名或删除超级管理员账号被宿主拦截（Host Bridge 映射为 HTTP 403）。
+var ErrSuperuserProtected = errors.New("不允许修改超级管理员账号")
+
 // LibraryRequestContext 携带单次媒体库只读能力桥调用的实时插件身份与实时授权目录边界。
 type LibraryRequestContext struct {
 	PluginID    string

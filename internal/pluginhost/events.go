@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -27,20 +28,183 @@ const (
 	maxNoticeURLRunes   = 2048
 	maxNoticeMetaRunes  = 256
 	maxPrimaryKeyRunes  = 128
+
+	maxEmitEventSuffixLen = 64
+	maxEmitPayloadKeys    = 64
+	maxEmitPayloadDepth   = 4
+	maxEmitStringRunes    = 2048
 )
 
-// isHostReservedEvent 禁止插件通过 /host/v1/events/emit 伪造宿主级安全/通知/系统事件。
+// isHostReservedEvent 标记宿主保留的内部安全/通知/业务事件（严禁无特权插件通过 events/emit 伪造）。
 func isHostReservedEvent(evType string) bool {
-	switch strings.ToLower(strings.TrimSpace(evType)) {
+	lower := strings.ToLower(strings.TrimSpace(evType))
+	if lower == "" {
+		return true
+	}
+	switch lower {
 	case strings.ToLower(string(domain.EventNoticeMessage)),
 		strings.ToLower(string(domain.EventAuthIntercept)),
 		strings.ToLower(string(domain.EventSubscribeIntercept)),
+		strings.ToLower(string(domain.EventMessageAction)),
 		strings.ToLower(string(domain.EventPluginReloaded)),
 		strings.ToLower(string(domain.EventConfigUpdated)),
-		strings.ToLower(string(domain.EventSystemError)):
+		strings.ToLower(string(domain.EventSystemError)),
+		strings.ToLower(string(domain.EventTransferComplete)),
+		strings.ToLower(string(domain.EventTransferFailed)),
+		strings.ToLower(string(domain.EventDownloadAdded)),
+		strings.ToLower(string(domain.EventDownloadFailed)),
+		strings.ToLower(string(domain.EventDownloadFileDeleted)),
+		strings.ToLower(string(domain.EventSubscribeAdded)),
+		strings.ToLower(string(domain.EventSubscribeMatched)),
+		strings.ToLower(string(domain.EventSubscribeModified)),
+		strings.ToLower(string(domain.EventSubscribeComplete)),
+		strings.ToLower(string(domain.EventSubscribeDeleted)),
+		strings.ToLower(string(domain.EventWebhookReceived)):
 		return true
-	default:
+	}
+	for _, prefix := range []string{"mediaserver.", "cloud.", "strm.", "site."} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// validatePluginEmitEvent 严格校验插件可发布的事件白名单与命名空间隔离：
+// 1. 允许插件发布自身命名空间下的自定义事件 plugin.<pluginID>.<event>（禁止跨插件冒充或路径段污染）；
+// 2. 仅对同时具备 subscribe:write 权限的插件放行受控非通知事件 subscribe.deleted（用于释放删除订阅的下载租约）；
+// 3. 禁止发布所有宿主核心业务/通知事件及任意未命名空间隔离的自定义事件名。
+func (m *Manager) validatePluginEmitEvent(mp *managedPlugin, evType string) (string, error) {
+	trimmed := strings.TrimSpace(evType)
+	if trimmed == "" {
+		return "", errors.New("事件类型不能为空")
+	}
+	lower := strings.ToLower(trimmed)
+
+	// 受控白名单：仅允许已获授 subscribe:write 的插件发布 subscribe.deleted（无通知扇出，仅用于清理订阅租约）
+	if lower == strings.ToLower(string(domain.EventSubscribeDeleted)) {
+		if m.pluginHasEffectivePermission(mp, pluginsdk.PermSubscribeWrite) {
+			return string(domain.EventSubscribeDeleted), nil
+		}
+		return "", fmt.Errorf("发布事件 %q 需要同时获得 %s 权限", trimmed, pluginsdk.PermSubscribeWrite)
+	}
+
+	// 命名空间隔离：仅允许 plugin.<pluginID>.<suffix>
+	pid := strings.TrimSpace(mp.getManifest().ID)
+	expectedPrefix := "plugin." + strings.ToLower(pid) + "."
+	if pid == "" || !strings.HasPrefix(lower, expectedPrefix) {
+		return "", fmt.Errorf("禁止通过 events/emit 发布非本插件命名空间事件 %q（仅允许 %s<event>）", trimmed, expectedPrefix)
+	}
+	suffix := lower[len(expectedPrefix):]
+	if !isValidPluginEventSuffix(suffix) {
+		return "", fmt.Errorf("插件自定义事件名 %q 格式非法", trimmed)
+	}
+	return expectedPrefix + suffix, nil
+}
+
+func (m *Manager) pluginHasEffectivePermission(mp *managedPlugin, perm string) bool {
+	if mp == nil || strings.TrimSpace(perm) == "" {
 		return false
+	}
+	mp.mu.RLock()
+	manifest := mp.manifest
+	grants := mp.grants
+	mp.mu.RUnlock()
+	return manifest.HasPermission(perm) && isPermissionInRecord(grants, perm)
+}
+
+func isValidPluginEventSuffix(suffix string) bool {
+	if suffix == "" || len(suffix) > maxEmitEventSuffixLen {
+		return false
+	}
+	if strings.HasPrefix(suffix, ".") || strings.HasSuffix(suffix, ".") || strings.Contains(suffix, "..") {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		c := suffix[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '_' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// sanitizePluginEmitPayload 对插件通过 /host/v1/events/emit 提交的载荷进行字段裁剪、脱敏与来源标记。
+func sanitizePluginEmitPayload(evType, pluginID string, in map[string]any) map[string]any {
+	if strings.EqualFold(evType, string(domain.EventSubscribeDeleted)) {
+		out := map[string]any{
+			"_source":    "plugin",
+			"_plugin_id": pluginID,
+		}
+		if in != nil {
+			if sid := anyToInt64(firstAny(in["subscribe_id"], in["id"])); sid > 0 {
+				out["subscribe_id"] = sid
+			}
+			if uname := truncateRunes(strings.TrimSpace(anyToString(in["username"])), maxNoticeMetaRunes); uname != "" {
+				out["username"] = uname
+			}
+			if src := truncateRunes(strings.TrimSpace(anyToString(in["source"])), maxNoticeMetaRunes); src != "" {
+				out["source"] = src
+			}
+		}
+		return out
+	}
+
+	cleaned := sanitizeEmitMap(in, 0)
+	cleaned["_source"] = "plugin"
+	cleaned["_plugin_id"] = pluginID
+	return cleaned
+}
+
+func sanitizeEmitMap(in map[string]any, depth int) map[string]any {
+	out := make(map[string]any)
+	if in == nil || depth >= maxEmitPayloadDepth {
+		return out
+	}
+	count := 0
+	for k, v := range in {
+		if count >= maxEmitPayloadKeys {
+			break
+		}
+		key := strings.TrimSpace(k)
+		if key == "" || strings.HasPrefix(key, "_") {
+			continue
+		}
+		lk := strings.ToLower(key)
+		if strings.Contains(lk, "cookie") || strings.Contains(lk, "password") || strings.Contains(lk, "api_key") || strings.Contains(lk, "apikey") || strings.Contains(lk, "secret") || strings.Contains(lk, "token") {
+			continue
+		}
+		out[key] = sanitizeEmitValue(v, depth+1)
+		count++
+	}
+	return out
+}
+
+func sanitizeEmitValue(v any, depth int) any {
+	switch x := v.(type) {
+	case nil, bool, int, int64, float64, json.Number:
+		return x
+	case string:
+		return truncateRunes(x, maxEmitStringRunes)
+	case map[string]any:
+		return sanitizeEmitMap(x, depth)
+	case []any:
+		if depth >= maxEmitPayloadDepth {
+			return []any{}
+		}
+		limit := len(x)
+		if limit > maxEmitPayloadKeys {
+			limit = maxEmitPayloadKeys
+		}
+		arr := make([]any, 0, limit)
+		for i := 0; i < limit; i++ {
+			arr = append(arr, sanitizeEmitValue(x[i], depth+1))
+		}
+		return arr
+	default:
+		return truncateRunes(fmt.Sprintf("%v", v), maxEmitStringRunes)
 	}
 }
 

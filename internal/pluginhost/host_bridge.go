@@ -1132,6 +1132,29 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 	}))
 
 	// ==================== 6. 本地 MP 用户 ====================
+	isProtectedSuperuser := func(ctx context.Context, username string) (bool, error) {
+		clean := strings.TrimSpace(username)
+		if clean == "" {
+			return false, nil
+		}
+		if su := strings.TrimSpace(m.cfg.Superuser); su != "" && strings.EqualFold(clean, su) {
+			return true, nil
+		}
+		if m.caps.LocalUsers == nil {
+			return false, nil
+		}
+		users, err := m.caps.LocalUsers.ListMPUsers(ctx)
+		if err != nil {
+			return false, err
+		}
+		for _, u := range users {
+			if u.IsSuperuser && strings.EqualFold(strings.TrimSpace(u.Name), clean) {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+
 	mux.HandleFunc("/host/v1/users", withAuth(pluginsdk.PermUserRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
 		if m.caps.LocalUsers == nil {
 			writeBridgeJSON(w, http.StatusOK, map[string]any{"users": []pluginsdk.MPUserSummary{}})
@@ -1155,11 +1178,25 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		if strings.TrimSpace(req.Username) == m.cfg.Superuser {
+		targetUser := strings.TrimSpace(req.Username)
+		if targetUser == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "用户名不能为空"})
+			return
+		}
+		protected, err := isProtectedSuperuser(r.Context(), targetUser)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if protected {
 			writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: "不允许修改超级管理员状态"})
 			return
 		}
-		if err := m.caps.LocalUsers.SetMPUserStatus(r.Context(), req.Username, req.IsActive); err != nil {
+		if err := m.caps.LocalUsers.SetMPUserStatus(r.Context(), targetUser, req.IsActive); err != nil {
+			if errors.Is(err, ErrSuperuserProtected) {
+				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: "不允许修改超级管理员状态"})
+				return
+			}
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
@@ -1176,11 +1213,31 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		if req.OldUsername == m.cfg.Superuser || req.NewUsername == m.cfg.Superuser {
+		oldUser := strings.TrimSpace(req.OldUsername)
+		newUser := strings.TrimSpace(req.NewUsername)
+		if oldUser == "" || newUser == "" || oldUser == newUser {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "用户名变更参数无效"})
+			return
+		}
+		oldProtected, err := isProtectedSuperuser(r.Context(), oldUser)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		newProtected, err := isProtectedSuperuser(r.Context(), newUser)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if oldProtected || newProtected {
 			writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: "不允许对超级管理员执行改名迁移"})
 			return
 		}
-		if err := m.caps.LocalUsers.RenameMPUserCascade(r.Context(), req.OldUsername, req.NewUsername); err != nil {
+		if err := m.caps.LocalUsers.RenameMPUserCascade(r.Context(), oldUser, newUser); err != nil {
+			if errors.Is(err, ErrSuperuserProtected) {
+				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: "不允许对超级管理员执行改名迁移"})
+				return
+			}
 			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
@@ -1197,11 +1254,25 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		if strings.TrimSpace(req.Username) == m.cfg.Superuser {
+		targetUser := strings.TrimSpace(req.Username)
+		if targetUser == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "用户名不能为空"})
+			return
+		}
+		protected, err := isProtectedSuperuser(r.Context(), targetUser)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if protected {
 			writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: "不允许删除超级管理员"})
 			return
 		}
-		if err := m.caps.LocalUsers.DeleteMPUser(r.Context(), req.Username); err != nil {
+		if err := m.caps.LocalUsers.DeleteMPUser(r.Context(), targetUser); err != nil {
+			if errors.Is(err, ErrSuperuserProtected) {
+				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: "不允许删除超级管理员"})
+				return
+			}
 			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
@@ -1482,19 +1553,29 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		evType := strings.TrimSpace(ev.Type)
-		if isHostReservedEvent(evType) {
-			m.logHost("WARN", "plugin:"+mp.getManifest().ID, "拦截插件伪造宿主保留事件", map[string]any{"event_type": evType})
+		rawType := strings.TrimSpace(ev.Type)
+		if rawType == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "事件类型不能为空"})
+			return
+		}
+		pid := mp.getManifest().ID
+		allowedType, err := m.validatePluginEmitEvent(mp, rawType)
+		if err != nil {
+			m.logHost("WARN", "plugin:"+pid, "拦截插件越权或非法事件发布", map[string]any{
+				"event_type": rawType,
+				"reason":     err.Error(),
+			})
 			writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{
 				Success: false,
-				Message: fmt.Sprintf("禁止通过 events/emit 发布宿主保留事件 %q", evType),
+				Message: err.Error(),
 			})
 			return
 		}
-		if m.caps.Events != nil && evType != "" {
-			m.caps.Events.Publish(r.Context(), domain.EventType(evType), ev.Payload)
+		cleanPayload := sanitizePluginEmitPayload(allowedType, pid, ev.Payload)
+		if m.caps.Events != nil {
+			m.caps.Events.Publish(r.Context(), domain.EventType(allowedType), cleanPayload)
 		}
-		m.logHost("DEBUG", "plugin:"+mp.getManifest().ID, "插件发布事件", map[string]any{"event_type": evType})
+		m.logHost("DEBUG", "plugin:"+pid, "插件发布事件", map[string]any{"event_type": allowedType})
 		writeBridgeJSON(w, http.StatusOK, pluginsdk.APIResponse{Success: true})
 	}))
 

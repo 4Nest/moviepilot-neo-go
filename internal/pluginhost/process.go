@@ -481,7 +481,15 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 
 // runWatchdog 监控单个插件的运行态、周期健康检查、进程组内存看门狗（A7）、崩溃指数退避重启与连崩 3 次熔断。
 func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialWait chan error, wdDone chan struct{}) {
-	defer close(wdDone)
+	defer func() {
+		mp.mu.Lock()
+		if mp.watchdogDone == wdDone {
+			mp.watchdogCancel = nil
+			mp.watchdogDone = nil
+		}
+		mp.mu.Unlock()
+		close(wdDone)
+	}()
 	waitCh := initialWait
 
 	for {
