@@ -7804,7 +7804,18 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	now := c.deps.NowFunc().UTC()
 	dlHash := strings.ToLower(strings.TrimSpace(payload.DownloadHash))
 	reason := firstNonEmptyStr(payload.Reason, "整理失败")
-	transientCancel := isTransientCancellationFailure(ctx, reason)
+	// 手动整理 / 历史重试失败绝不将健康种子写入 7 天坏种黑名单，亦不回退自动订阅已完成进度。
+	if payload.Manual {
+		if c.deps.Logger != nil {
+			c.deps.Logger.InfoContext(ctx, "手动整理或历史重试失败（不拉黑坏种且不影响订阅进度）",
+				"title", payload.SrcPath,
+				"hash", dlHash,
+				"reason", reason,
+			)
+		}
+		return nil
+	}
+	transientCancel := payload.SkipBlacklist || isTransientCancellationFailure(ctx, reason)
 	recordFailureFP := func(targetFP string) {
 		if targetFP == "" || transientCancel {
 			return

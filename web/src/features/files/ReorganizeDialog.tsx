@@ -665,16 +665,24 @@ export function ReorganizeDialog({
     let cancelled = false
     const timer = window.setTimeout(() => {
       setLivePreview(prev => ({ ...prev, loading: true, error: undefined }))
+      const trimmedMediaId = mediaId.trim()
       api
         .get<TransferNamePreviewResp>('transfer/name', {
           filename: sampleFileName,
+          src_storage: activeSampleItem?.storage || undefined,
           is_dir: activeSampleItem?.type === 'dir' ? true : undefined,
           dest_root: targetPath.trim() || undefined,
           filetype: mediaType || undefined,
+          media_source: trimmedMediaId ? mediaSource : undefined,
+          media_id: trimmedMediaId || undefined,
           tmdbid: validTmdbIdNum > 0 ? validTmdbIdNum : undefined,
+          episode_group: episodeGroup.trim() || undefined,
           season: season.trim() || undefined,
           episode: previewFirstEpisode || undefined,
+          episode_offset: episodeOffset.trim() || undefined,
+          episode_format: episodeFormat.trim() || undefined,
           part: part.trim() || undefined,
+          from_history: fromHistory ? 'true' : undefined,
           library_type_folder: folderFlagsTouched ? libraryTypeFolder : undefined,
           library_category_folder: folderFlagsTouched ? libraryCategoryFolder : undefined,
         })
@@ -721,13 +729,20 @@ export function ReorganizeDialog({
   }, [
     open,
     sampleFileName,
+    activeSampleItem?.storage,
     activeSampleItem?.type,
     targetPath,
     mediaType,
+    mediaSource,
+    mediaId,
     validTmdbIdNum,
+    episodeGroup,
     season,
     previewFirstEpisode,
+    episodeOffset,
+    episodeFormat,
     part,
+    fromHistory,
     folderFlagsTouched,
     libraryTypeFolder,
     libraryCategoryFolder,
@@ -761,7 +776,13 @@ export function ReorganizeDialog({
       const parsedEpisodes = parseEpisodesInput(episodeDetail)
       const parsedMinSize = Number(minFileSize)
       const parsedSeason = season.trim() !== '' ? Number(season) : undefined
+      const cleanMediaId = mediaId.trim()
       const tmdbVal = mediaSource === 'themoviedb' && validTmdbIdNum > 0 ? validTmdbIdNum : undefined
+      const doubanVal = mediaSource === 'douban' && cleanMediaId ? cleanMediaId : undefined
+      const parsedPositiveMediaNum =
+        cleanMediaId && /^\d+$/.test(cleanMediaId) && Number(cleanMediaId) > 0 ? Number(cleanMediaId) : undefined
+      const bangumiVal = mediaSource === 'bangumi' ? parsedPositiveMediaNum : undefined
+      const anilistVal = mediaSource === 'anilist' ? parsedPositiveMediaNum : undefined
       const normalizedTransferType = normalizeTransferType(transferType) || undefined
 
       // 严格不传 target_path（只传 dest_root），确保后端保留自动模板重命名并兼容全量契约
@@ -774,9 +795,12 @@ export function ReorganizeDialog({
         dest_root: cleanDestRoot || undefined,
         transfer_type: normalizedTransferType,
         type_name: mediaType || undefined,
-        media_source: mediaId.trim() ? mediaSource : undefined,
-        media_id: mediaId.trim() || undefined,
+        media_source: cleanMediaId ? mediaSource : undefined,
+        media_id: cleanMediaId || undefined,
         tmdbid: tmdbVal,
+        doubanid: doubanVal,
+        bangumiid: bangumiVal,
+        anilistid: anilistVal,
         episode_group: episodeGroup || undefined,
         season: parsedSeason !== undefined && Number.isFinite(parsedSeason) ? parsedSeason : undefined,
         episodes: parsedEpisodes.length > 0 ? parsedEpisodes : undefined,

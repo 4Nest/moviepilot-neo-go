@@ -148,6 +148,8 @@ type TransferTask struct {
 	DeleteSource             bool                     `json:"delete_source,omitempty"`      // 跨存储移动模式：云盘上传成功后安全删除本地源文件及伴生文件
 	SourceRoot               string                   `json:"source_root,omitempty"`        // 可选：来源下载根目录（仅用于移动模式安全清理空子目录时的边界保护）
 	Scraping                 bool                     `json:"scraping,omitempty"`           // 是否在整理成功后按目录策略与 ScrapingSwitchs 触发本地元数据/封面刮削落盘
+	Manual                   bool                     `json:"-"`                            // 标记手动整理/历史重试来源，失败时绝不拉黑种子或回退自动订阅已完成集
+	SkipBlacklist            bool                     `json:"-"`                            // 标记非坏种故障/前置策略拦截，失败时跳过 downloadfailure 7 天坏种拉黑
 	SuppressFailureNotify    bool                     `json:"-"`                            // 抑制整理失败时发布 EventTransferFailed 通知（用于目录监控退避重试去重，防止通知风暴）
 	// OnAsyncComplete 在后台延迟秒传/异步上传真正结束（成功、失败或取消）且已移出活跃队列后触发（供调度器延迟打标与释放租约）。
 	OnAsyncComplete func(ctx context.Context, outcome *TransferOutcome, err error) `json:"-"`
@@ -260,8 +262,10 @@ type TransferFailedEventPayload struct {
 	VersionID      string                `json:"version_id,omitempty"`
 	ContentVariant domain.ContentVariant `json:"content_variant,omitempty"`
 	DownloadHash   string                `json:"download_hash,omitempty"`
-	SrcPath      string           `json:"src_path"`
-	Reason       string           `json:"reason"`
+	SrcPath        string                `json:"src_path"`
+	Reason         string                `json:"reason"`
+	Manual         bool                  `json:"manual,omitempty"`
+	SkipBlacklist  bool                  `json:"skip_blacklist,omitempty"`
 }
 
 // TransferHistoryRecord 严格兼容存量 transferhistory 21 表原列（严禁新增/改写原列）。
@@ -2755,10 +2759,12 @@ func (c *TransferChain) failStrmPostCommit(ctx context.Context, task TransferTas
 }
 
 // RecordBlockedFailure 记录前置护栏拦截的整理失败历史（status=0）并广播失败事件，不执行任何文件迁移、上传或 STRM 写入。
+// 前置拦截（元数据未识别、路径护栏拒绝等）与种子内容损坏无关，默认标记 SkipBlacklist=true 以防误将健康种子写入 7 天坏种黑名单。
 func (c *TransferChain) RecordBlockedFailure(ctx context.Context, task TransferTask, reason string) int64 {
 	if c == nil {
 		return 0
 	}
+	task.SkipBlacklist = true
 	msg := strings.TrimSpace(reason)
 	if msg == "" {
 		msg = "元数据识别失败或超时，已阻止未识别文件名入库"
@@ -5291,6 +5297,8 @@ func (c *TransferChain) publishFailure(ctx context.Context, task TransferTask, t
 		DownloadHash:   strings.ToLower(strings.TrimSpace(task.DownloadHash)),
 		SrcPath:        task.SrcPath,
 		Reason:         reason,
+		Manual:         task.Manual,
+		SkipBlacklist:  task.SkipBlacklist,
 	}
 	if task.Media != nil {
 		payload.TMDBID = task.Media.TMDBID
