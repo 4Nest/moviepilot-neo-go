@@ -1606,6 +1606,11 @@ func marshalScrapeNFOXML(v any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// marshalScrapeMultiEpisodeNFOXML 生成遵循 Kodi / Emby / Jellyfin 官方多集 NFO 规范的文档：
+// 单份文件仅输出一个 `<?xml ...?>` 头部声明，随后按集顺序连续写入 `<episodedetails>...</episodedetails>` 节点。
+// 注意：Kodi/Emby/Jellyfin 明确要求多集单文件对应同 stem `<video_stem>.nfo` 且无非标准外层容器（外层包裹如 `<episodes>`
+// 会导致媒体服无法识别多集元数据），因此此处严禁包裹非标准根元素或重复输出 XML 声明；回读须使用流式解析器
+// `parseScrapeMultiEpisodeNFOXML`（而非单对象 `xml.Unmarshal`）。
 func marshalScrapeMultiEpisodeNFOXML(nodes []scrapeNFOEpisode) ([]byte, error) {
 	if len(nodes) == 0 {
 		return nil, errors.New("单集 NFO 列表为空")
@@ -1624,6 +1629,56 @@ func marshalScrapeMultiEpisodeNFOXML(nodes []scrapeNFOEpisode) ([]byte, error) {
 		buf.WriteByte('\n')
 	}
 	return buf.Bytes(), nil
+}
+
+// parseScrapeMultiEpisodeNFOXML 流式解析单集或多集 Kodi/Emby/Jellyfin 兼容 NFO 文档，
+// 完整还原所有连续 `<episodedetails>` 节点，杜绝单对象 `xml.Unmarshal` 静默丢弃第 2..N 集元数据；
+// 同时严格拒绝重复 `<?xml ...?>` 声明、非 `<episodedetails>` 顶层元素及损坏 XML。
+func parseScrapeMultiEpisodeNFOXML(data []byte) ([]scrapeNFOEpisode, error) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	var (
+		out      []scrapeNFOEpisode
+		xmlDecls int
+	)
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("解析单集 NFO XML 失败: %w", err)
+		}
+		switch t := tok.(type) {
+		case xml.ProcInst:
+			if strings.EqualFold(t.Target, "xml") {
+				xmlDecls++
+				if xmlDecls > 1 {
+					return nil, errors.New("单集 NFO 包含重复 XML 声明")
+				}
+			}
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) > 0 {
+				return nil, fmt.Errorf("单集 NFO 顶层包含非法文本内容: %q", string(bytes.TrimSpace(t)))
+			}
+		case xml.Comment:
+			continue
+		case xml.StartElement:
+			if t.Name.Local != "episodedetails" {
+				return nil, fmt.Errorf("单集 NFO 顶层元素必须为 episodedetails，实际为 <%s>", t.Name.Local)
+			}
+			var ep scrapeNFOEpisode
+			if err := dec.DecodeElement(&ep, &t); err != nil {
+				return nil, fmt.Errorf("解码 episodedetails 节点失败: %w", err)
+			}
+			out = append(out, ep)
+		default:
+			return nil, fmt.Errorf("单集 NFO 包含未预期的顶层 XML 标记: %T", tok)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("单集 NFO 未包含任何 episodedetails 节点")
+	}
+	return out, nil
 }
 
 func mediaExtraString(m *domain.MediaInfo, key string) string {

@@ -204,6 +204,9 @@ func (d *bencodeDecoder) parseValue() (any, int, int, error) {
 			if err != nil {
 				return nil, 0, 0, err
 			}
+			if _, exists := dict[key]; exists {
+				return nil, 0, 0, fmt.Errorf("bencode: duplicate dict key %q", key)
+			}
 			val, valStart, valEnd, err := d.parseValue()
 			if err != nil {
 				return nil, 0, 0, err
@@ -392,7 +395,52 @@ type TorrentMetaFile struct {
 	Size int64
 }
 
-// ExtractTorrentFiles 解析 .torrent 原始字节中的 info 字典，返回其中包含的全部文件相对路径与大小（兼容单文件与多文件种子）。
+type bep52FileTreeEntry struct {
+	segs []string
+	size int64
+}
+
+// collectBEP52FileTree 按 BEP-52 规范递归展开 info["file tree"] 目录树：
+// 含空键 "" 且对应字典的节点为文件叶子节点（读取其 length），其余非空键按字典序作为路径组件下钻。
+func collectBEP52FileTree(node map[string]any, prefix []string, depth int, out *[]bep52FileTreeEntry) {
+	if depth > maxBencodeDepth || len(node) == 0 {
+		return
+	}
+	if metaRaw, isLeaf := node[""]; isLeaf {
+		if meta, ok := metaRaw.(map[string]any); ok && len(prefix) > 0 {
+			var sz int64
+			if l, ok := meta["length"].(int64); ok && l >= 0 {
+				sz = l
+			}
+			segsCopy := make([]string, len(prefix))
+			copy(segsCopy, prefix)
+			*out = append(*out, bep52FileTreeEntry{
+				segs: segsCopy,
+				size: sz,
+			})
+			return
+		}
+	}
+	keys := make([]string, 0, len(node))
+	for k := range node {
+		if k == "" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		child, ok := node[k].(map[string]any)
+		if !ok {
+			continue
+		}
+		nextPrefix := append(prefix[:len(prefix):len(prefix)], k)
+		collectBEP52FileTree(child, nextPrefix, depth+1, out)
+	}
+}
+
+// ExtractTorrentFiles 解析 .torrent 原始字节中的 info 字典，返回其中包含的全部文件相对路径与大小
+// （完整兼容 v1 单文件/多文件、BEP-52 纯 v2 file tree 及 Hybrid 种子，且不会重复列出同一文件）。
 func ExtractTorrentFiles(torrentBytes []byte) ([]TorrentMetaFile, error) {
 	decoded, err := BencodeDecode(torrentBytes)
 	if err != nil {
@@ -443,6 +491,28 @@ func ExtractTorrentFiles(torrentBytes []byte) ([]TorrentMetaFile, error) {
 			})
 		}
 		return out, nil
+	}
+	if fileTree, hasFileTree := info["file tree"].(map[string]any); hasFileTree && len(fileTree) > 0 {
+		var entries []bep52FileTreeEntry
+		collectBEP52FileTree(fileTree, nil, 0, &entries)
+		if len(entries) > 0 {
+			out := make([]TorrentMetaFile, 0, len(entries))
+			// BEP-52 单文件种子中 file tree 的唯一顶层键即文件名本身且等于 info["name"]，避免重复拼接为 name/name
+			singleSameAsRoot := len(entries) == 1 && len(entries[0].segs) == 1 && rootName != "" && entries[0].segs[0] == rootName
+			for _, ent := range entries {
+				segs := ent.segs
+				if rootName != "" && !singleSameAsRoot {
+					segs = make([]string, 0, len(ent.segs)+1)
+					segs = append(segs, rootName)
+					segs = append(segs, ent.segs...)
+				}
+				out = append(out, TorrentMetaFile{
+					Path: strings.Join(segs, "/"),
+					Size: ent.size,
+				})
+			}
+			return out, nil
+		}
 	}
 	if rootName != "" {
 		var sz int64
