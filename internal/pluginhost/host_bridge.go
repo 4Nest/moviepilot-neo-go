@@ -399,10 +399,10 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		list, err := m.caps.Downloader.ListDownloaders(r.Context())
 		if err != nil {
-			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeDownloaderBridgeError(err.Error())})
 			return
 		}
-		writeBridgeJSON(w, http.StatusOK, map[string]any{"downloaders": list})
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"downloaders": sanitizePluginDownloaderSnapshots(list)})
 	}))
 
 	mux.HandleFunc("/host/v1/downloaders/delete", withAuth(pluginsdk.PermDownloaderWrite, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
@@ -2853,6 +2853,80 @@ func sanitizeDownloaderBridgeError(raw string) string {
 		return match
 	})
 	return sanitizeBridgeErrorText(s)
+}
+
+// SanitizePluginTrackerURL 对暴露给低风险 downloader:read 插件的 tracker 地址做安全脱敏：
+// 仅保留 scheme://host[:port]（无 scheme 的裸主机则仅保留 host[:port]），彻底剥离 userinfo、path（可能含内嵌 passkey）、query（passkey/authkey/token 等）与 fragment；
+// 解析失败或无有效主机时 Fail-Closed 返回空字符串，严禁外泄 PT announce 凭据。
+func SanitizePluginTrackerURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil || strings.TrimSpace(u.Scheme) == "" || strings.TrimSpace(u.Host) == "" {
+			return ""
+		}
+		host := strings.TrimSpace(u.Host)
+		if strings.ContainsAny(host, " \t\r\n@?/#") {
+			return ""
+		}
+		return strings.ToLower(strings.TrimSpace(u.Scheme)) + "://" + host
+	}
+	// 无 scheme 时按 host[:port][/path][?query] 尝试剥离，仅返回 host[:port]
+	if strings.ContainsAny(s, " \t\r\n") {
+		return ""
+	}
+	u, err := url.Parse("http://" + s)
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return ""
+	}
+	host := strings.TrimSpace(u.Host)
+	if strings.ContainsAny(host, " \t\r\n@?/#") {
+		return ""
+	}
+	return host
+}
+
+// sanitizePluginDownloaderSnapshots 对 /host/v1/downloaders 返回的下载器快照执行出站脱敏，
+// 确保所有路径（含自定义/mock DownloaderGateway）均不会向低风险插件外泄 tracker passkey/authkey/token。
+func sanitizePluginDownloaderSnapshots(list []pluginsdk.DownloaderSnapshot) []pluginsdk.DownloaderSnapshot {
+	if len(list) == 0 {
+		return list
+	}
+	out := make([]pluginsdk.DownloaderSnapshot, len(list))
+	for i, snap := range list {
+		cp := snap
+		if cp.Error != "" {
+			cp.Error = sanitizeDownloaderBridgeError(cp.Error)
+		}
+		if len(snap.Torrents) > 0 {
+			torrents := make([]map[string]any, len(snap.Torrents))
+			for j, row := range snap.Torrents {
+				if row == nil {
+					continue
+				}
+				m := make(map[string]any, len(row))
+				for k, v := range row {
+					m[k] = v
+				}
+				if tr, ok := m["tracker"].(string); ok {
+					m["tracker"] = SanitizePluginTrackerURL(tr)
+				}
+				if msg, ok := m["tracker_msg"].(string); ok && msg != "" {
+					m["tracker_msg"] = sanitizeDownloaderBridgeError(msg)
+				}
+				if errStr, ok := m["error_string"].(string); ok && errStr != "" {
+					m["error_string"] = sanitizeDownloaderBridgeError(errStr)
+				}
+				torrents[j] = m
+			}
+			cp.Torrents = torrents
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 func sanitizeSingleTorrentHash(raw string) (string, error) {

@@ -534,29 +534,48 @@ func (r *RTorrentClient) Ping(ctx context.Context) (string, error) {
 	return strings.TrimSpace(xmlrpcToString(val)), nil
 }
 
+// isRTorrentLoadDateUnsupported 判断 XML-RPC 错误是否为旧版 rTorrent 不支持 d.load_date= 方法。
+func isRTorrentLoadDateUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "load_date") ||
+		strings.Contains(low, "not defined") ||
+		strings.Contains(low, "unknown method") ||
+		strings.Contains(low, "method not found")
+}
+
 // ListTorrents 通过 d.multicall2 批量查询种子属性（含标签 custom1、保存目录与内容路径）。
+// 入队时间严格查询 d.load_date=（旧版不支持时降级为 d.timestamp.started=），避免误用 .torrent 制种时间 d.creation_date= 导致新加老种被死种收割误删。
 func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([]TorrentItem, error) {
-	val, err := r.callXMLRPC(
-		ctx,
-		"d.multicall2",
-		"",
-		"main",
-		"d.hash=",
-		"d.name=",
-		"d.size_bytes=",
-		"d.completed_bytes=",
-		"d.down.rate=",
-		"d.up.rate=",
-		"d.state=",
-		"d.complete=",
-		"d.directory=",
-		"d.custom1=",
-		"d.is_active=",
-		"d.is_open=",
-		"d.ratio=",
-		"d.base_path=",
-		"d.creation_date=",
-	)
+	query := func(addedField string) (any, error) {
+		return r.callXMLRPC(
+			ctx,
+			"d.multicall2",
+			"",
+			"main",
+			"d.hash=",
+			"d.name=",
+			"d.size_bytes=",
+			"d.completed_bytes=",
+			"d.down.rate=",
+			"d.up.rate=",
+			"d.state=",
+			"d.complete=",
+			"d.directory=",
+			"d.custom1=",
+			"d.is_active=",
+			"d.is_open=",
+			"d.ratio=",
+			"d.base_path=",
+			addedField,
+		)
+	}
+	val, err := query("d.load_date=")
+	if err != nil && isRTorrentLoadDateUnsupported(err) {
+		val, err = query("d.timestamp.started=")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -710,7 +729,11 @@ var rtURLConfirmIntervals = []time.Duration{
 // AddTorrent 使用 load.raw_start / load.raw（.torrent 二进制）或 load.start / load.normal（磁力/URL）添加种子。
 func (r *RTorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*AddResult, error) {
 	savePath := firstNonEmpty(opts.SavePath, r.cfg.SavePath)
-	tags := NormalizeTags(opts.Tags)
+	rawTags := opts.Tags
+	if cat := firstNonEmpty(opts.Category, r.cfg.Category); cat != "" {
+		rawTags = append(append([]string(nil), rawTags...), cat)
+	}
+	tags := NormalizeTags(rawTags)
 	var commands []any
 	if savePath != "" {
 		commands = append(commands, fmt.Sprintf(`d.directory.set="%s"`, escapeRTorrentArg(savePath)))
@@ -783,17 +806,23 @@ type rtConfirmCandidate struct {
 }
 
 func (r *RTorrentClient) fetchConfirmCandidates(ctx context.Context) ([]rtConfirmCandidate, bool) {
-	val, err := r.callXMLRPC(
-		ctx,
-		"d.multicall2",
-		"",
-		"main",
-		"d.hash=",
-		"d.name=",
-		"d.directory=",
-		"d.custom1=",
-		"d.creation_date=",
-	)
+	query := func(addedField string) (any, error) {
+		return r.callXMLRPC(
+			ctx,
+			"d.multicall2",
+			"",
+			"main",
+			"d.hash=",
+			"d.name=",
+			"d.directory=",
+			"d.custom1=",
+			addedField,
+		)
+	}
+	val, err := query("d.load_date=")
+	if err != nil && isRTorrentLoadDateUnsupported(err) {
+		val, err = query("d.timestamp.started=")
+	}
 	if err != nil {
 		return nil, false
 	}
