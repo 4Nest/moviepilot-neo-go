@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -532,16 +534,117 @@ func decodeJSONBody(r *http.Request, dst any) error {
 	return nil
 }
 
-func clientIPFromRequest(r *http.Request) string {
+func parseTrustedProxyCIDRs(raw any) (nets []*net.IPNet, disableLoopback bool) {
+	tokens := extractCORSOriginTokens(raw)
+	for _, tok := range tokens {
+		v := strings.TrimSpace(tok)
+		if v == "" {
+			continue
+		}
+		low := strings.ToLower(v)
+		if low == "none" || low == "off" || low == "false" {
+			return nil, true
+		}
+		if strings.Contains(v, "/") {
+			if _, ipnet, err := net.ParseCIDR(v); err == nil {
+				nets = append(nets, ipnet)
+			}
+			continue
+		}
+		if ip := net.ParseIP(v); ip != nil {
+			bits := 32
+			if ip.To4() == nil {
+				bits = 128
+			}
+			nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+		}
+	}
+	return nets, false
+}
+
+func extractClientIPWithTrusted(r *http.Request, extraTrusted []*net.IPNet, trustLoopback bool) string {
 	if r == nil {
 		return "unknown"
 	}
-	host := strings.TrimSpace(r.RemoteAddr)
-	if host == "" {
+	rawRemote := strings.TrimSpace(r.RemoteAddr)
+	if rawRemote == "" {
 		return "unknown"
 	}
-	if idx := strings.LastIndex(host, ":"); idx > 0 {
-		host = host[:idx]
+	remoteHost := rawRemote
+	if h, _, err := net.SplitHostPort(rawRemote); err == nil {
+		remoteHost = h
 	}
-	return strings.Trim(host, "[]")
+	remoteHost = strings.Trim(strings.TrimSpace(remoteHost), "[]")
+	if remoteHost == "" {
+		return "unknown"
+	}
+
+	peerIP := net.ParseIP(remoteHost)
+	isTrusted := func(ip net.IP) bool {
+		if ip == nil {
+			return false
+		}
+		if trustLoopback && ip.IsLoopback() {
+			return true
+		}
+		for _, n := range extraTrusted {
+			if n.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if peerIP != nil && isTrusted(peerIP) {
+		// 合并全部 X-Forwarded-For 请求头并从右向左剥离可信代理跳，取最右首个非可信合法 IP；
+		// 若遇畸形尾段则 fail-closed 中止解析，绝不跳过畸形段轻信左侧伪造值。
+		if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
+			var parts []string
+			for _, hdr := range xffVals {
+				for _, seg := range strings.Split(hdr, ",") {
+					if trimmed := strings.TrimSpace(seg); trimmed != "" {
+						parts = append(parts, trimmed)
+					}
+				}
+			}
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.Trim(parts[i], "[]")
+				ip := net.ParseIP(cand)
+				if ip == nil {
+					break
+				}
+				if !isTrusted(ip) {
+					return ip.String()
+				}
+			}
+		}
+		if xri := strings.Trim(strings.TrimSpace(r.Header.Get("X-Real-IP")), "[]"); xri != "" {
+			if ip := net.ParseIP(xri); ip != nil && !isTrusted(ip) {
+				return ip.String()
+			}
+		}
+	}
+
+	if peerIP != nil {
+		return peerIP.String()
+	}
+	return remoteHost
+}
+
+func (s *Server) clientIPFromRequest(r *http.Request) string {
+	var raw any
+	if s != nil && s.deps.Config != nil && r != nil {
+		if v, ok := s.deps.Config.GetRuntimeEnv(r.Context(), "TRUSTED_PROXIES"); ok && v != nil {
+			raw = v
+		}
+	} else if envRaw := strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")); envRaw != "" {
+		raw = envRaw
+	}
+	extraTrusted, disableLoopback := parseTrustedProxyCIDRs(raw)
+	return extractClientIPWithTrusted(r, extraTrusted, !disableLoopback)
+}
+
+func clientIPFromRequest(r *http.Request) string {
+	extraTrusted, disableLoopback := parseTrustedProxyCIDRs(os.Getenv("TRUSTED_PROXIES"))
+	return extractClientIPWithTrusted(r, extraTrusted, !disableLoopback)
 }

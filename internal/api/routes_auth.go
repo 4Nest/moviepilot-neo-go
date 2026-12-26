@@ -47,7 +47,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(r.Context(), "用户已退出登录并清除会话 Cookie",
-			"client_ip", clientIPFromRequest(r),
+			"client_ip", s.clientIPFromRequest(r),
 			"revoked_tokens", revokedCount,
 		)
 	}
@@ -85,8 +85,9 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 		otpPassword = r.FormValue("otp_password")
 	}
 
-	clientIP := clientIPFromRequest(r)
-	if allowed, retryAfter := s.deps.Auth.RateLimiter.Check("login", clientIP, username); !allowed {
+	clientIP := s.clientIPFromRequest(r)
+	allowed, retryAfter, finishLimit := s.deps.Auth.RateLimiter.Reserve("login", clientIP, username)
+	if !allowed {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "用户登录被防爆破限流拦截",
 				"username", username,
@@ -99,13 +100,14 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 		writeDetailError(w, http.StatusTooManyRequests, "尝试过于频繁，请稍后再试")
 		return
 	}
+	defer finishLimit(auth.RateLimitNeutral)
 
 	user, err := s.deps.Auth.Authenticate(ctx, username, password, otpPassword, clientIP)
 	if err != nil {
 		var mfaErr *auth.MFARequiredError
 		if errors.As(err, &mfaErr) {
 			if strings.TrimSpace(otpPassword) != "" {
-				s.deps.Auth.RateLimiter.RecordFailure("login", clientIP, username)
+				finishLimit(auth.RateLimitFailure)
 				if s.deps.Logs != nil {
 					s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "用户登录二次验证失败",
 						"username", username,
@@ -126,7 +128,7 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 		}
 		var deniedErr *auth.AccessDeniedError
 		if errors.As(err, &deniedErr) {
-			s.deps.Auth.RateLimiter.RecordFailure("login", clientIP, username)
+			finishLimit(auth.RateLimitFailure)
 			if s.deps.Logs != nil {
 				s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "用户登录被准入策略拒绝",
 					"username", username,
@@ -137,7 +139,7 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 			writeDetailError(w, http.StatusForbidden, deniedErr.Error())
 			return
 		}
-		s.deps.Auth.RateLimiter.RecordFailure("login", clientIP, username)
+		finishLimit(auth.RateLimitFailure)
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "用户登录认证失败",
 				"username", username,
@@ -150,7 +152,7 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	s.deps.Auth.RateLimiter.RecordSuccess("login", username)
+	finishLimit(auth.RateLimitSuccess)
 	level := s.deps.Auth.CurrentAuthLevel(ctx)
 
 	showWizard := false

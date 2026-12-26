@@ -61,12 +61,15 @@ type Service struct {
 	revokedMu sync.RWMutex
 	revokedAt map[int64]float64
 
-	tokenRevokeMu        sync.RWMutex
-	tokenRevokePersistMu sync.Mutex
-	revokedTokens        map[string]int64
-	revokedTokensLoaded  bool
-	revokedTokensPruned  int64
-	nowFn                func() time.Time
+	tokenRevokeMu         sync.RWMutex
+	tokenRevokePersistMu  sync.Mutex
+	revokedTokens         map[string]int64
+	revokedTokensLoaded   bool
+	revokedTokensPruned   int64
+	revokedTokensRaw      string
+	revokedTokensRawFound bool
+	userRevokedKeys       map[int64]map[string]struct{}
+	nowFn                 func() time.Time
 
 	totpMu          sync.Mutex
 	lastTOTPCounter map[int64]int64
@@ -83,17 +86,21 @@ func NewService(
 	hooks domain.PluginHookInvoker,
 	siteAuth domain.SiteAuthProvider,
 ) *Service {
+	rl := NewRateLimiter(5*time.Minute, 8, 25)
+	// 匿名 Passkey 挑战签发入口按单 IP 独立限流（12 次/5min），既防刷挑战又不污染目标账号桶。
+	rl.SetScopeIPLimit("mfa_passkey_start", 12)
 	return &Service{
 		cfg:               cfg,
 		db:                database,
 		logMgr:            logMgr,
 		hooks:             hooks,
 		siteAuth:          siteAuth,
-		RateLimiter:       NewRateLimiter(5*time.Minute, 8, 25),
+		RateLimiter:       rl,
 		OTPChallenges:     NewOTPChallengeStore(5 * time.Minute),
 		PasskeyChallenges: NewPasskeyChallengeStore(5 * time.Minute),
 		revokedAt:         make(map[int64]float64),
 		revokedTokens:     make(map[string]int64),
+		userRevokedKeys:   make(map[int64]map[string]struct{}),
 		lastTOTPCounter:   make(map[int64]int64),
 	}
 }
@@ -341,18 +348,31 @@ func (s *Service) Authenticate(ctx context.Context, username, password, mfaCode,
 	}
 
 	// 本地密码认证路径：外挂插件 auth.intercept 拦截（仅规范本地超管免锁死豁免）
-	if !s.IsCanonicalAdmin(user) && s.hooks != nil {
-		dec := s.hooks.InvokeAuthIntercept(ctx, user.Name, false, clientIP, hookExtra)
-		if !dec.Allow && !dec.TimedOut {
-			reason := strings.TrimSpace(dec.Reason)
-			if reason == "" {
-				reason = "登录被插件拦截"
-			}
-			return nil, &AccessDeniedError{Reason: reason}
-		}
+	if err := s.CheckAuthIntercept(ctx, user, clientIP, hookExtra); err != nil {
+		return nil, err
 	}
 
 	return s.verifyMFAIfRequired(ctx, user, mfaCode)
+}
+
+// CheckAuthIntercept 执行外挂插件 auth.intercept 准入拦截校验（保持规范本地超管免锁死豁免第 10 条铁律），
+// 供密码登录与 Passkey 免密登录共用，防止任意登录通道绕过插件准入策略。
+func (s *Service) CheckAuthIntercept(ctx context.Context, user *db.User, clientIP string, extra map[string]any) error {
+	if s == nil || user == nil || s.hooks == nil {
+		return nil
+	}
+	if s.IsCanonicalAdmin(user) {
+		return nil
+	}
+	dec := s.hooks.InvokeAuthIntercept(ctx, user.Name, false, clientIP, extra)
+	if !dec.Allow && !dec.TimedOut {
+		reason := strings.TrimSpace(dec.Reason)
+		if reason == "" {
+			reason = "登录被插件拦截"
+		}
+		return &AccessDeniedError{Reason: reason}
+	}
+	return nil
 }
 
 func (s *Service) verifyMFAIfRequired(ctx context.Context, user *db.User, mfaCode string) (*db.User, error) {
@@ -374,6 +394,7 @@ func (s *Service) verifyMFAIfRequired(ctx context.Context, user *db.User, mfaCod
 }
 
 // VerifyAndConsumeTOTP 校验 TOTP 并按用户原子消费对应 time-step counter，严格拒绝同窗口及更旧 counter 重放。
+// 当配置了共享数据库时以 DB 原子 CAS 更新作为跨实例唯一权威判据，严禁依赖可能陈旧的进程内存缓存放行重放。
 func (s *Service) VerifyAndConsumeTOTP(ctx context.Context, userID int64, username, secret, code string, now time.Time) bool {
 	counter, ok := VerifyTOTPWithCounter(secret, code, now)
 	if !ok {
@@ -385,23 +406,18 @@ func (s *Service) VerifyAndConsumeTOTP(ctx context.Context, userID int64, userna
 	if s.lastTOTPCounter == nil {
 		s.lastTOTPCounter = make(map[int64]int64)
 	}
-	last, hasLast := s.lastTOTPCounter[userID]
-	if !hasLast && s.db != nil && username != "" {
-		if raw, found, err := s.db.GetUserConfig(ctx, username, LastTOTPCounterConfigKey); err == nil && found && raw != nil {
-			if parsed, ok := toInt64(raw); ok && parsed >= 0 {
-				last = parsed
-				hasLast = true
-				s.lastTOTPCounter[userID] = parsed
-			}
+	if s.db != nil && strings.TrimSpace(username) != "" {
+		advanced, err := s.db.AdvanceUserConfigInt64Counter(ctx, username, LastTOTPCounterConfigKey, counter)
+		if err != nil || !advanced {
+			return false
 		}
+		s.lastTOTPCounter[userID] = counter
+		return true
 	}
-	if hasLast && counter <= last {
+	if last, hasLast := s.lastTOTPCounter[userID]; hasLast && counter <= last {
 		return false
 	}
 	s.lastTOTPCounter[userID] = counter
-	if s.db != nil && username != "" {
-		_ = s.db.SetUserConfig(ctx, username, LastTOTPCounterConfigKey, counter)
-	}
 	return true
 }
 
@@ -431,7 +447,7 @@ func (s *Service) ValidateToken(ctx context.Context, tokenStr string, purpose st
 		}
 		return nil, nil, ErrTokenRevoked
 	}
-	user, err := s.db.GetUserByID(ctx, payload.Sub)
+	user, err := s.db.GetUserByIDDirect(ctx, payload.Sub)
 	if err != nil {
 		return nil, nil, ErrInvalidToken
 	}

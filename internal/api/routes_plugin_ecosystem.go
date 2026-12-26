@@ -105,6 +105,13 @@ func (s *Server) handlePluginAssetSign(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "plugin_id 无效")
 		return
 	}
+	// H10-R25-03：仅管理员或面向普通成员开放的插件（GetPluginMemberView 非空）允许预签名静态资产，
+	// 防止普通成员为管理员专属插件签发 12h 资产读取链接。
+	p, _ := PrincipalFromContext(r.Context())
+	if !p.IsAdmin() && s.deps.PluginManager.GetPluginMemberView(pluginID) == nil {
+		writeDetailError(w, http.StatusForbidden, "当前用户无权为管理员专属插件签发资产访问令牌")
+		return
+	}
 	if rawPath == "" {
 		writeDetailError(w, http.StatusBadRequest, "path 不能为空")
 		return
