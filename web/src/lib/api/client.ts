@@ -61,12 +61,55 @@ function isAuthExempt(path: string, skip?: boolean): boolean {
   return AUTH_EXEMPT_PREFIXES.some(p => norm === p || norm.startsWith(p))
 }
 
+/**
+ * 判断请求 URL 是否为同源或站内相对路径：
+ * 仅同源/相对请求允许自动附带 `Authorization: Bearer`，防止不可信绝对 URL 或协议相对 URL 跨域泄露 JWT。
+ */
+export function isSameOriginApiUrl(url: string): boolean {
+  const trimmed = (url || '').trim()
+  if (!trimmed) return false
+  // 拒绝控制字符与反斜杠（防止 `/\evil.example` 等浏览器协议相对解析）
+  if (trimmed.includes('\\')) return false
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return false
+  }
+  // 协议相对 URL 明确视为不可信外域
+  if (trimmed.startsWith('//')) return false
+  // 站内绝对路径（如 `/api/v1/...`）直接视为同源
+  if (trimmed.startsWith('/')) return true
+
+  const hasWindowOrigin =
+    typeof window !== 'undefined' &&
+    Boolean(window.location?.origin) &&
+    window.location.origin !== 'null'
+
+  if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(trimmed)) {
+    if (!hasWindowOrigin) return false
+    try {
+      const parsed = new URL(trimmed)
+      return (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        parsed.origin === window.location.origin
+      )
+    } catch {
+      return false
+    }
+  }
+
+  return true
+}
+
 export function buildApiUrl(path: string, params?: RequestOptions['params']): string {
-  const normalized = path.startsWith('http://') || path.startsWith('https://')
-    ? path
-    : path.startsWith('/api/')
-      ? path
-      : `${API_BASE}/${path.replace(/^\/+/, '')}`
+  const trimmedPath = path.trim()
+  const normalized =
+    trimmedPath.startsWith('http://') ||
+    trimmedPath.startsWith('https://') ||
+    trimmedPath.startsWith('//')
+      ? trimmedPath
+      : trimmedPath.startsWith('/api/')
+        ? trimmedPath
+        : `${API_BASE}/${trimmedPath.replace(/^\/+/, '')}`
 
   if (!params) return normalized
   const qs = new URLSearchParams()
@@ -99,7 +142,7 @@ export async function apiRequest<T = any>(path: string, options: RequestOptions 
   const token = useAuthStore.getState().token
   const headers = new Headers(inputHeaders)
 
-  if (token && !headers.has('Authorization')) {
+  if (token && !headers.has('Authorization') && isSameOriginApiUrl(url)) {
     headers.set('Authorization', `Bearer ${token}`)
   }
 

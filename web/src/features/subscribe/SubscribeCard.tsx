@@ -39,6 +39,7 @@ import {
   formatRelativeTime,
 } from '@/design-system'
 import type { SubscribeCalendarItem, SubscribeItem } from '@/lib/api/types'
+import { useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
 import { formatEpisodeNumbersRange } from '@/lib/formatEpisodes'
 import {
@@ -129,6 +130,7 @@ function SubscribeCardInner({
   onDrop,
   onDragEnd,
 }: SubscribeCardProps) {
+  const isSuperuser = useAuthStore(s => (s.user ? Boolean(s.user.is_superuser) : true))
   const [bgLoaded, setBgLoaded] = useState(false)
   const [bgError, setBgError] = useState(false)
   const [posterError, setPosterError] = useState(false)
@@ -310,7 +312,7 @@ function SubscribeCardInner({
           <ExternalLink className="h-3.5 w-3.5" />
           查看媒体详情
         </DropdownMenuItem>
-        {traceId && onOpenLogs && (
+        {isSuperuser && traceId && onOpenLogs && (
           <DropdownMenuItem onSelect={() => onOpenLogs(traceId)}>
             <ScrollText className="h-3.5 w-3.5" />
             查看追踪日志
@@ -465,7 +467,7 @@ function SubscribeCardInner({
             <ExternalLink className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
             <span className="flex-1">查看媒体详情</span>
           </button>
-          {traceId && onOpenLogs && (
+          {isSuperuser && traceId && onOpenLogs && (
             <button
               type="button"
               onClick={() => runMobileSheetAction(() => onOpenLogs(traceId))}

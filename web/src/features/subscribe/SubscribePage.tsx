@@ -747,25 +747,31 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
   }
 
   const persistCustomOrder = useCallback(async (nextIds: number[], prevIds: number[]) => {
+    const targetOrderKey = latestOrderContextRef.current.orderConfigKey
     setCustomOrderIds(nextIds)
     setSortBy('custom')
     try {
       const res = await api.post<ApiWriteResult>(
-        `user/config/${latestOrderContextRef.current.orderConfigKey}`,
+        `user/config/${targetOrderKey}`,
         nextIds.map(id => ({ id })),
       )
       const errMsg = getApiFailureMessage(res, '保存自定义排序失败')
       if (errMsg) {
-        setCustomOrderIds(prevIds)
+        if (latestOrderContextRef.current.orderConfigKey === targetOrderKey) {
+          setCustomOrderIds(prevIds)
+        }
         toast.error(errMsg)
         return
       }
+      queryClient.setQueryData(['user', 'config', targetOrderKey], nextIds)
       toast.success('已保存订阅排序')
     } catch (err) {
-      setCustomOrderIds(prevIds)
+      if (latestOrderContextRef.current.orderConfigKey === targetOrderKey) {
+        setCustomOrderIds(prevIds)
+      }
       toast.error(err instanceof Error ? err.message : '保存自定义排序失败')
     }
-  }, [])
+  }, [queryClient])
 
   const handleCardDragStart = useCallback((e: React.DragEvent, id: number) => {
     setDraggingSubId(id)
@@ -1095,9 +1101,10 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
 
   const handleOpenSubLogs = useCallback(
     (traceId: string) => {
+      if (!isAdmin) return
       openLogModal({ scope: 'subscribe', traceId })
     },
-    [openLogModal],
+    [isAdmin, openLogModal],
   )
 
   const handleRecomputeProgress = useCallback(
@@ -1962,20 +1969,22 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                 <Search className="h-3 w-3" />
                 站点搜种
               </Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() =>
-                  openLogModal({
-                    scope: 'subscribe',
-                    traceId: pTraceId || undefined,
-                    search: pTraceId ? undefined : pSub.name,
-                  })
-                }
-              >
-                <ScrollText className="h-3 w-3" />
-                订阅日志
-              </Button>
+              {isAdmin && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() =>
+                    openLogModal({
+                      scope: 'subscribe',
+                      traceId: pTraceId || undefined,
+                      search: pTraceId ? undefined : pSub.name,
+                    })
+                  }
+                >
+                  <ScrollText className="h-3 w-3" />
+                  订阅日志
+                </Button>
+              )}
               <button
                 type="button"
                 aria-label="收起排障链路"
@@ -2276,7 +2285,10 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         onEdit={sub => setEditingSub(sub)}
         onToggleState={sub => toggleStateMut.mutate(sub)}
         onForceRelease={(subId, candidate) => forceReleaseMut.mutate({ subId, candidate })}
-        onOpenLogs={traceId => openLogModal({ scope: 'subscribe', traceId })}
+        onOpenLogs={traceId => {
+          if (!isAdmin) return
+          openLogModal({ scope: 'subscribe', traceId })
+        }}
       />
 
       {/* 订阅历史弹窗 */}
