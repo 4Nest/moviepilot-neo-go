@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
@@ -515,19 +516,17 @@ func effectivePort(u *url.URL) string {
 }
 
 func buildSiteFetchHTTPClient(timeout time.Duration, profile *SiteFetchProfile, checkRedirect func(*http.Request, []*http.Request) error) (*http.Client, func()) {
-	if profile.Proxy && strings.TrimSpace(profile.ProxyURL) != "" {
-		rawProxy := strings.TrimSpace(profile.ProxyURL)
-		if !strings.Contains(rawProxy, "://") {
-			rawProxy = "http://" + rawProxy
-		}
-		if pu, err := url.Parse(rawProxy); err == nil && pu.Host != "" {
+	if profile != nil && profile.Proxy && strings.TrimSpace(profile.ProxyURL) != "" {
+		pu, err := domain.ParseStrictProxyURL(profile.ProxyURL)
+		if err != nil || pu == nil {
+			if err == nil {
+				err = domain.ErrInvalidProxyURL
+			}
+			// 非空但非法的代理地址必须 fail-closed 拒绝出站，严禁回退直连泄露真实出口 IP
 			tr := &http.Transport{
-				Proxy:                 http.ProxyURL(pu),
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          10,
-				IdleConnTimeout:       30 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: timeout,
+				Proxy: func(*http.Request) (*url.URL, error) {
+					return nil, err
+				},
 			}
 			return &http.Client{
 				Transport:     tr,
@@ -535,6 +534,19 @@ func buildSiteFetchHTTPClient(timeout time.Duration, profile *SiteFetchProfile, 
 				CheckRedirect: checkRedirect,
 			}, tr.CloseIdleConnections
 		}
+		tr := &http.Transport{
+			Proxy:                 http.ProxyURL(pu),
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          10,
+			IdleConnTimeout:       30 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: timeout,
+		}
+		return &http.Client{
+			Transport:     tr,
+			Timeout:       timeout,
+			CheckRedirect: checkRedirect,
+		}, tr.CloseIdleConnections
 	}
 
 	if siteFetchAllowLoopbackForTest {
