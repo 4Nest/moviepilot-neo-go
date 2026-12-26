@@ -522,9 +522,9 @@ func (s *Server) registerAllTools() {
 				"properties": map[string]any{
 					"url":        map[string]any{"type": "string", "description": "单条 magnet: 或 ed2k:// 离线链接"},
 					"urls":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 20, "description": "批量 magnet:/ed2k:// 离线链接（单次最多 20 条）"},
-					"wp_path_id": map[string]any{"type": "string", "description": "可选 115 离线下载落地目录 CID（可通过 cloud_files_list 获取）"},
-					"save_path":  map[string]any{"type": "string", "description": "可选 115 离线下载落地目录路径（未传 wp_path_id 时自动解析为 CID）"},
-					"target_cid": map[string]any{"type": "string", "description": "可选离线完成后目标整理目录 CID"},
+					"wp_path_id": map[string]any{"type": "string", "description": "可选 115 离线下载落地目录 CID（必须为非根正整数目录 CID，可通过 cloud_files_list 获取）"},
+					"save_path":  map[string]any{"type": "string", "description": "可选 115 离线下载落地目录路径（不能为根目录，未传 wp_path_id 时自动解析为 CID）"},
+					"target_cid": map[string]any{"type": "string", "description": "可选离线完成后目标整理目录 CID（必须为非根正整数目录 CID，且不能为中转目录；下载完成后将解析对应云盘路径优先作为整理目标目录）"},
 				},
 			},
 			annotations:   ToolAnnotations{Title: "提交 115 离线任务", ReadOnlyHint: false, DestructiveHint: false, OpenWorldHint: true},

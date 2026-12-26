@@ -19,7 +19,10 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
-var errTreeStorePersist = errors.New("cloud115: tree store persistence failed")
+var (
+	errTreeStorePersist = errors.New("cloud115: tree store persistence failed")
+	errParentNotFound   = errors.New("cloud115: parent folder not found")
+)
 
 // TreeChangeKind 描述目录树增量事件类型。
 type TreeChangeKind string
@@ -649,18 +652,45 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 	// 游标断层检测：若 cursor 非 0 且已超过断层阈值，只对已知监控根 cid 做局部自愈而非全盘扫描
 	var healed []string
 	if cursor > 0 && now-cursor > s.maxCursorGapSec {
+		roots := s.WatchRoots()
 		var changes []TreeChangeEvent
-		for _, wr := range s.WatchRoots() {
+		var firstRootErr error
+		succeededRoots := 0
+		for _, wr := range roots {
 			cid, normDir, rerr := s.resolveWatchRootCID(ctx, wr)
 			if rerr != nil {
-				return nil, rerr
+				if errorsIsGuard(rerr) || errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
+					return nil, rerr
+				}
+				if firstRootErr == nil {
+					firstRootErr = rerr
+				}
+				if logger := s.activeLogger(); logger != nil {
+					logger.WarnContext(ctx, "115 游标断层自愈跳过异常监控根目录，继续自愈其余目录",
+						"cloud_path", wr.CloudPath, "cid", wr.CID, "error", rerr.Error())
+				}
+				continue
 			}
 			evs, err := s.HealSingleCID(ctx, cid, normDir)
 			if err != nil {
-				return nil, err
+				if errors.Is(err, errTreeStorePersist) || errorsIsGuard(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
+				}
+				if firstRootErr == nil {
+					firstRootErr = err
+				}
+				if logger := s.activeLogger(); logger != nil {
+					logger.WarnContext(ctx, "115 游标断层自愈单目录失败，继续自愈其余目录",
+						"cloud_path", normDir, "cid", cid, "error", err.Error())
+				}
+				continue
 			}
+			succeededRoots++
 			healed = append(healed, cid)
 			changes = append(changes, evs...)
+		}
+		if len(roots) > 0 && succeededRoots == 0 && firstRootErr != nil {
+			return nil, firstRootErr
 		}
 		if err := store.SetCursor(ctx, slug, now); err != nil {
 			return nil, fmt.Errorf("%w: 更新断层自愈游标失败: %w", errTreeStorePersist, err)
@@ -743,6 +773,12 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				reachedCursor = true
 				break
 			}
+			// 续传模式仅补拉首轮截断点之前（<= capturedMaxTS）的历史区间：
+			// 若两轮之间顶部突发插入超过 pendingOffset 条新事件，严禁提前收集并半截乱序回放 > capturedMaxTS 的新事件，
+			// 将其留给下一轮从 offset=0 完整拉取后按因果正序统一消费。
+			if resuming && capturedMaxTS > 0 && item.UpdateTime > capturedMaxTS {
+				continue
+			}
 			eid := item.ID.String()
 			if eid != "" {
 				if _, dup := pageSeenID[eid]; dup {
@@ -788,9 +824,11 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 			return nil, fmt.Errorf("115 LifeEvent 续传暂存事件超过上限(%d)，已中止以防乱序回放", maxPendingLifeEvents)
 		}
 		nextCapturedMaxTS := capturedMaxTS
-		for _, ev := range allReverse {
-			if ev.UpdateTime > nextCapturedMaxTS {
-				nextCapturedMaxTS = ev.UpdateTime
+		if !resuming || nextCapturedMaxTS <= 0 {
+			for _, ev := range allReverse {
+				if ev.UpdateTime > nextCapturedMaxTS {
+					nextCapturedMaxTS = ev.UpdateTime
+				}
 			}
 		}
 		s.seenMu.Lock()
@@ -837,19 +875,30 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		return n
 	}
 	healedSet := make(map[string]bool)
+	// 记录通过单点自愈 HealSingleCID 已发出的新增事件索引（fid -> changes 下标），既保留同目录兄弟文件事件又防批内重复发出
+	healEmittedAddIdx := make(map[string]int)
 	// 记录可能包含未逐条上报子文件的目录候选（转存/复制目录/非监控目录移入），待批末落盘后按 WatchRoots 按需展开子树
 	var expandCandidates []string
 	expandCandidateSeen := make(map[string]bool)
 
-	for _, item := range ordered {
-		if item.UpdateTime > maxTS {
-			maxTS = item.UpdateTime
-		}
+	consumedCount := 0
+	var healFailureErr error
+	var failedEventTS int64
+
+	for idx, item := range ordered {
 		if isIgnoredLifeEventType(item.Type) {
+			if item.UpdateTime > maxTS {
+				maxTS = item.UpdateTime
+			}
+			consumedCount = idx + 1
 			continue
 		}
 		fid := item.FileID.String()
 		if fid == "" {
+			if item.UpdateTime > maxTS {
+				maxTS = item.UpdateTime
+			}
+			consumedCount = idx + 1
 			continue
 		}
 		pid := item.ParentID.String()
@@ -877,7 +926,17 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				if err := deleteTreeSubtree(ctx, store, slug, fid, oldPath); err != nil {
 					return nil, fmt.Errorf("%w: 删除云盘目录子树缓存失败(%s): %w", errTreeStorePersist, fid, err)
 				}
-				markOverlaySubtreeDeleted(batchOverlay, oldPath)
+				// 同批内先移入该目录但尚未落盘的非目录/子目录节点在 store 中仍停留在旧路径，
+				// DeleteSubtree 按新路径删不到它们，必须联动逐一从 store 删除防止幽灵节点残留。
+				deletedOverlayIDs := markOverlaySubtreeDeleted(batchOverlay, oldPath)
+				for _, ovID := range deletedOverlayIDs {
+					if ovID == "" || ovID == fid {
+						continue
+					}
+					if err := store.DeleteNode(ctx, slug, ovID); err != nil {
+						return nil, fmt.Errorf("%w: 删除批内迁入后随目录删除的缓存节点失败(%s): %w", errTreeStorePersist, ovID, err)
+					}
+				}
 				if oldPath != "" {
 					s.client.invalidateFolderCache(oldPath)
 				}
@@ -898,21 +957,57 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				IsDir:        isDir,
 				EventTime:    item.UpdateTime,
 			})
+			if item.UpdateTime > maxTS {
+				maxTS = item.UpdateTime
+			}
+			consumedCount = idx + 1
 		default:
+			// 必须在触发父目录自愈前先读取 fid 变更前的缓存节点，
+			// 避免 HealSingleCID 提前写入当前文件后导致 unchanged 自去重吞掉触发事件或丢失 Move/Rename 的 oldPath。
+			oldNode := lookupNode(fid)
 			var parentPath string
+			var healChanges []TreeChangeEvent
 			var err error
 			if pid == "" || pid == "0" {
 				parentPath = "/"
 			} else if pNode := lookupNode(pid); pNode != nil && pNode.CloudPath != "" {
 				parentPath = pNode.CloudPath
 			} else {
-				parentPath, err = s.resolveParentPathWithHeal(ctx, pid, &healed, healedSet)
+				parentPath, healChanges, err = s.resolveParentPathWithHeal(ctx, pid, &healed, healedSet)
 				if err != nil {
-					continue
+					if errors.Is(err, errTreeStorePersist) {
+						return nil, err
+					}
+					if errors.Is(err, errParentNotFound) {
+						if item.UpdateTime > maxTS {
+							maxTS = item.UpdateTime
+						}
+						consumedCount = idx + 1
+						continue
+					}
+					// 可重试错误（通道不可用/网络/限流等）：严禁吞错并继续推进游标，立即中止本轮回放等待下轮从安全游标重试
+					healFailureErr = err
+					failedEventTS = item.UpdateTime
+					break
+				}
+				if pNode, _ := store.GetByFileID(ctx, slug, pid); pNode != nil {
+					batchOverlay[pid] = pNode
+				}
+				// 收集父目录自愈发现的同目录兄弟文件变更事件（排除当前 fid，当前 fid 由下方主循环以准确 oldNode/EventTime 生成）
+				for _, hc := range healChanges {
+					if hc.RemoteFileID == "" || hc.RemoteFileID == fid {
+						continue
+					}
+					if hc.Kind == TreeChangeAdd {
+						if _, dup := healEmittedAddIdx[hc.RemoteFileID]; dup {
+							continue
+						}
+						healEmittedAddIdx[hc.RemoteFileID] = len(changes)
+					}
+					changes = append(changes, hc)
 				}
 			}
 			newPath := normalizeCloudPath(path.Join(parentPath, item.FileName), isDir)
-			oldNode := lookupNode(fid)
 			oldPath := ""
 			if oldNode != nil {
 				oldPath = oldNode.CloudPath
@@ -943,6 +1038,10 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				oldNode.IsDir == isDir &&
 				kind == TreeChangeAdd
 			if unchanged {
+				if item.UpdateTime > maxTS {
+					maxTS = item.UpdateTime
+				}
+				consumedCount = idx + 1
 				continue
 			}
 
@@ -977,7 +1076,7 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				}
 				s.client.invalidateFolderCacheByIDs(oldPath == "", fid)
 			}
-			changes = append(changes, TreeChangeEvent{
+			ev := TreeChangeEvent{
 				Kind:         kind,
 				StorageSlug:  slug,
 				RemoteFileID: fid,
@@ -989,13 +1088,27 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				SHA1:         item.SHA1,
 				IsDir:        isDir,
 				EventTime:    item.UpdateTime,
-			})
+			}
+			if kind == TreeChangeAdd {
+				if prevIdx, exists := healEmittedAddIdx[fid]; exists && prevIdx >= 0 && prevIdx < len(changes) {
+					changes[prevIdx] = ev
+				} else {
+					healEmittedAddIdx[fid] = len(changes)
+					changes = append(changes, ev)
+				}
+			} else {
+				changes = append(changes, ev)
+			}
 			if isDir && (item.Type == lifeTypeReceiveFiles || item.Type == lifeTypeCopyFolder || item.Type == lifeTypeMoveFile) {
 				if !expandCandidateSeen[fid] {
 					expandCandidateSeen[fid] = true
 					expandCandidates = append(expandCandidates, fid)
 				}
 			}
+			if item.UpdateTime > maxTS {
+				maxTS = item.UpdateTime
+			}
+			consumedCount = idx + 1
 		}
 	}
 	if len(dirtyOrder) > 0 {
@@ -1010,6 +1123,11 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				return nil, fmt.Errorf("%w: 批量写入云盘目录树缓存失败: %w", errTreeStorePersist, err)
 			}
 		}
+	}
+
+	// 若主循环因可重试自愈错误中止且前面未消费任何事件，直接返回错误并保持原游标不动，留待下轮重试
+	if healFailureErr != nil && consumedCount == 0 {
+		return nil, healFailureErr
 	}
 
 	// STRM-04：对转存(14)/复制目录(18)/移入(6)落入 WatchRoots 且本地缓存无子文件的目录，展开子树补全缓存并追加文件级 TreeChangeAdd
@@ -1057,20 +1175,9 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		}
 	}
 
-	// 汇总本轮（含续传合并后的完整批次）最大事件时间戳与同秒边界事件 ID
-	effectiveMaxTS := maxTS
-	var boundaryIDs []string
-	if maxTS > 0 {
-		for _, item := range ordered {
-			if item.UpdateTime == maxTS {
-				if eid := item.ID.String(); eid != "" {
-					boundaryIDs = append(boundaryIDs, eid)
-				}
-			}
-		}
-	}
+	consumedEvents := ordered[:consumedCount]
 
-	// 已完整消费到游标边界，清空续传状态
+	// 已完整消费到游标边界（或部分消费遇自愈失败并回退至安全游标），清空续传状态
 	s.seenMu.Lock()
 	s.pendingTruncated = false
 	s.pendingCursor = 0
@@ -1080,19 +1187,24 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 	s.pendingEvents = nil
 	s.seenMu.Unlock()
 
-	// 记录 effectiveMaxTS 同秒内已消费事件 ID，防止下一轮重复处理同秒事件
-	if effectiveMaxTS > 0 && len(boundaryIDs) > 0 {
-		s.recordSeenAtCursor(effectiveMaxTS, boundaryIDs)
-	}
-
-	// 跨午夜与同日续传安全护栏（B-04 / LOOP8-01）：
-	// 1. 若本次查询携带的 dateFilter 是过去的某一天（如 23:59 截断后在次日 00:02 完成续传），
-	//    本次结果仅覆盖 dateFilter 当天而未包含次日 00:00:00 起的新事件，严禁将游标推进至 now-60 越过午夜丢失当日事件！
-	// 2. 若本轮是分页截断续传追平（resuming == true），本轮仅从 pendingOffset 向旧事件翻页而未重拉 offset=0 顶部区间，
-	//    Round 1 开始到本轮结束之间到达的新事件尚未消费，同样严禁用 now-60 越过已捕获顶部上限 effectiveMaxTS / capturedMaxTS，
-	//    仅推进至实际已消费的 effectiveMaxTS（保留同秒 boundaryIDs 去重），让下一轮从 offset=0 自然补拉截断期间新增事件。
+	// 先计算最终落盘游标（含跨午夜钳位、续传钳位、自愈失败安全上限与非续传推进），
+	// 再基于最终落盘游标记录同秒已消费 boundaryIDs，确保 seenCursorTS 与 store.SetCursor 严格一致！
+	effectiveMaxTS := maxTS
 	crossedMidnightFiltered := dateFilter != "" && dateFilter != nowDay
-	if crossedMidnightFiltered {
+	if healFailureErr != nil {
+		// 仅推进至严格早于失败事件时间戳的最大已消费秒，绝不越过失败事件导致事件永久丢失
+		safeBeforeFail := cursor
+		for _, item := range consumedEvents {
+			if item.UpdateTime < failedEventTS && item.UpdateTime > safeBeforeFail {
+				safeBeforeFail = item.UpdateTime
+			}
+		}
+		effectiveMaxTS = safeBeforeFail
+		if logger := s.activeLogger(); logger != nil {
+			logger.WarnContext(ctx, "115 LifeEvent 同步中单点父目录自愈失败，已停止推进游标越过失败事件，待下轮重试",
+				"cursor", effectiveMaxTS, "failed_ts", failedEventTS, "consumed", consumedCount, "error", healFailureErr.Error())
+		}
+	} else if crossedMidnightFiltered {
 		if dayStart, perr := time.ParseInLocation("2006-01-02", dateFilter, cloud115CST); perr == nil {
 			dayEndInclusive := dayStart.Add(24*time.Hour).Unix() - 1
 			if effectiveMaxTS > dayEndInclusive {
@@ -1117,6 +1229,20 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 			effectiveMaxTS = safeAdvance
 		}
 	}
+
+	if effectiveMaxTS > 0 {
+		var boundaryIDs []string
+		for _, item := range consumedEvents {
+			if item.UpdateTime == effectiveMaxTS {
+				if eid := item.ID.String(); eid != "" {
+					boundaryIDs = append(boundaryIDs, eid)
+				}
+			}
+		}
+		if len(boundaryIDs) > 0 {
+			s.recordSeenAtCursor(effectiveMaxTS, boundaryIDs)
+		}
+	}
 	if err := store.SetCursor(ctx, slug, effectiveMaxTS); err != nil {
 		return nil, fmt.Errorf("%w: 更新云盘同步游标失败: %w", errTreeStorePersist, err)
 	}
@@ -1129,18 +1255,23 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 }
 
 // resolveParentPathWithHeal 当生活事件引用的 parent_cid 不在本地缓存树中时，触发单 cid 局部自愈。
-func (s *TreeSynchronizer) resolveParentPathWithHeal(ctx context.Context, pid string, healed *[]string, healedSet map[string]bool) (string, error) {
+// 返回父目录规范路径、HealSingleCID 发现的同目录变更切片与错误（区分为 errParentNotFound 与可重试错误）。
+func (s *TreeSynchronizer) resolveParentPathWithHeal(ctx context.Context, pid string, healed *[]string, healedSet map[string]bool) (string, []TreeChangeEvent, error) {
 	if pid == "" || pid == "0" {
-		return "/", nil
+		return "/", nil, nil
 	}
 	slug := s.client.cfg.StorageSlug
-	if node, _ := s.client.treeStore.GetByFileID(ctx, slug, pid); node != nil && node.CloudPath != "" {
-		return node.CloudPath, nil
+	existingNode, _ := s.client.treeStore.GetByFileID(ctx, slug, pid)
+	if existingNode != nil && existingNode.CloudPath != "" {
+		return existingNode.CloudPath, nil, nil
 	}
 	// 单点回查该 cid 祖先路径并局部自愈
 	info, err := s.client.GetInfoByID(ctx, domain.QoSP2Backfill, pid)
-	if err != nil || info == nil {
-		return "", fmt.Errorf("单点自愈回查 cid=%s 失败", pid)
+	if err != nil {
+		return "", nil, fmt.Errorf("单点自愈回查 cid=%s 失败: %w", pid, err)
+	}
+	if info == nil {
+		return "", nil, fmt.Errorf("单点自愈回查 cid=%s 不存在: %w", pid, errParentNotFound)
 	}
 	var segs []string
 	for _, p := range info.Paths {
@@ -1152,22 +1283,49 @@ func (s *TreeSynchronizer) resolveParentPathWithHeal(ctx context.Context, pid st
 		segs = append(segs, info.FileName)
 	}
 	fullPath := normalizeCloudPath("/"+strings.Join(segs, "/"), true)
+
+	// 从祖先链倒序提取真实父目录 CID，并保留 PickCode，避免写入孤儿目录或零值覆写已有字段
+	parentCID := ""
+	for i := len(info.Paths) - 1; i >= 0; i-- {
+		ancID := strings.TrimSpace(info.Paths[i].FileID.String())
+		if ancID != "" && ancID != pid {
+			parentCID = ancID
+			break
+		}
+	}
+	pickCode := strings.TrimSpace(info.PickCode)
+	if existingNode != nil {
+		if parentCID == "" {
+			parentCID = existingNode.ParentCID
+		}
+		if pickCode == "" {
+			pickCode = existingNode.PickCode
+		}
+	}
+
 	if err := s.client.treeStore.UpsertNode(ctx, CloudTreeNode{
 		StorageSlug:  slug,
 		RemoteFileID: pid,
+		ParentCID:    parentCID,
+		PickCode:     pickCode,
 		CloudPath:    fullPath,
 		IsDir:        true,
 		UpdatedAt:    time.Now(),
 	}); err != nil {
-		return "", fmt.Errorf("%w: 写入单点自愈父目录缓存失败(%s): %w", errTreeStorePersist, pid, err)
+		return "", nil, fmt.Errorf("%w: 写入单点自愈父目录缓存失败(%s): %w", errTreeStorePersist, pid, err)
 	}
+	var healChanges []TreeChangeEvent
 	if !healedSet[pid] {
+		// 顺带同步该单 cid 直属子项（绝不全盘扫盘），并向上传递变更与错误，严禁丢弃增量事件或吞错
+		evs, healErr := s.HealSingleCID(ctx, pid, fullPath)
+		if healErr != nil {
+			return "", nil, healErr
+		}
 		healedSet[pid] = true
 		*healed = append(*healed, pid)
-		// 顺带同步该单 cid 直属子项（绝不全盘扫盘）
-		_, _ = s.HealSingleCID(ctx, pid, fullPath)
+		healChanges = evs
 	}
-	return fullPath, nil
+	return fullPath, healChanges, nil
 }
 
 const (
@@ -1438,23 +1596,27 @@ func upsertCloudTreeNodesBatch(ctx context.Context, store CloudTreeStore, nodes 
 	return nil
 }
 
-// markOverlaySubtreeDeleted 在批内内存覆盖层中将指定目录下的后代节点一并标记为已删除，避免末尾 flush 复活幽灵记录。
-func markOverlaySubtreeDeleted(overlay map[string]*CloudTreeNode, dirPath string) {
+// markOverlaySubtreeDeleted 在批内内存覆盖层中将指定目录下的后代节点一并标记为已删除，
+// 并返回被删除的后代节点 ID 列表，供调用方联动清理底层 store 中尚停留在旧路径的批内移入节点。
+func markOverlaySubtreeDeleted(overlay map[string]*CloudTreeNode, dirPath string) []string {
 	if dirPath == "" {
-		return
+		return nil
 	}
 	prefix := normalizeCloudPath(dirPath, true)
 	if prefix == "/" {
-		return
+		return nil
 	}
+	var deletedIDs []string
 	for id, n := range overlay {
 		if n == nil {
 			continue
 		}
 		if n.CloudPath == prefix || strings.HasPrefix(n.CloudPath, prefix) {
 			overlay[id] = nil
+			deletedIDs = append(deletedIDs, id)
 		}
 	}
+	return deletedIDs
 }
 
 // renameOverlaySubtree 在批内内存覆盖层中同步重写指定目录下全部后代节点的路径前缀。
@@ -1580,18 +1742,46 @@ func renameTreeSubtree(ctx context.Context, store CloudTreeStore, slug, fid, old
 }
 
 // syncViaOpenAPIPoll 纯 OpenAPI 模式降级：仅对用户指定的监控目录执行低频 P2 巡检 diff。
+// 单根错误隔离：任一监控根已删除或单次失败时跳过该根（保持 Fail-Closed 绝不回退 CID 0），继续巡检其余健康根目录。
 func (s *TreeSynchronizer) syncViaOpenAPIPoll(ctx context.Context) (*SyncResult, error) {
+	roots := s.WatchRoots()
 	var allChanges []TreeChangeEvent
-	for _, root := range s.WatchRoots() {
+	var firstErr error
+	succeededRoots := 0
+	for _, root := range roots {
 		cid, normDir, rerr := s.resolveWatchRootCID(ctx, root)
 		if rerr != nil {
-			return nil, rerr
+			if errorsIsGuard(rerr) || errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
+				return nil, rerr
+			}
+			if firstErr == nil {
+				firstErr = rerr
+			}
+			if logger := s.activeLogger(); logger != nil {
+				logger.WarnContext(ctx, "115 OpenAPI 巡检跳过异常监控根目录，继续巡检其余目录",
+					"cloud_path", root.CloudPath, "cid", root.CID, "error", rerr.Error())
+			}
+			continue
 		}
 		evs, err := s.HealSingleCID(ctx, cid, normDir)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, errTreeStorePersist) || errorsIsGuard(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			if logger := s.activeLogger(); logger != nil {
+				logger.WarnContext(ctx, "115 OpenAPI 巡检单目录失败，继续巡检其余目录",
+					"cloud_path", normDir, "cid", cid, "error", err.Error())
+			}
+			continue
 		}
+		succeededRoots++
 		allChanges = append(allChanges, evs...)
+	}
+	if len(roots) > 0 && succeededRoots == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	now := s.nowTime().Unix()
 	if err := s.client.treeStore.SetCursor(ctx, s.client.cfg.StorageSlug, now); err != nil {

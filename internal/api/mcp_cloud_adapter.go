@@ -51,12 +51,44 @@ func (a *mcpCloudAdapter) SubmitOffline(ctx context.Context, links []string, wpP
 	savePath = strings.TrimSpace(savePath)
 	targetCID = strings.TrimSpace(targetCID)
 
-	if wpPathID == "" && savePath != "" {
-		resolvedCID, err := a.resolveCloud115FolderCID(ctx, savePath)
-		if err != nil {
-			return nil, fmt.Errorf("解析离线保存目录 %q 失败: %w", savePath, err)
+	// 对齐 HTTP /cloud/offline/submit 前置校验契约：严禁透传根目录 "0"/"/" 或非正整数 CID 给 115
+	if wpPathID != "" {
+		normCID, isRoot, valid := parseCloud115TargetCID(wpPathID)
+		if !valid || isRoot {
+			return nil, errors.New("离线保存目录 CID（wp_path_id）无效，必须为非根正整数目录 CID")
 		}
-		wpPathID = resolvedCID
+		wpPathID = normCID
+	} else if savePath != "" {
+		if savePath == "/" || savePath == "0" {
+			return nil, errors.New("离线保存目录路径（save_path）非法，不能为根目录")
+		}
+		if normCID, isRoot, valid := parseCloud115TargetCID(savePath); valid {
+			if isRoot {
+				return nil, errors.New("离线保存目录路径（save_path）非法，不能为根目录")
+			}
+			wpPathID = normCID
+		} else {
+			cleaned, validPath := sanitizeCloudShareTargetPath(savePath)
+			if !validPath || cleaned == "" || cleaned == "/" {
+				return nil, fmt.Errorf("离线保存目录路径（save_path）非法，请填写合法的 115 子目录路径: %q", savePath)
+			}
+			resolvedCID, err := a.resolveCloud115FolderCID(ctx, cleaned)
+			if err != nil {
+				return nil, fmt.Errorf("解析离线保存目录 %q 失败: %w", savePath, err)
+			}
+			normCID, isRoot, valid := parseCloud115TargetCID(resolvedCID)
+			if !valid || isRoot {
+				return nil, fmt.Errorf("解析离线保存目录 %q 得到无效或根目录 CID", savePath)
+			}
+			wpPathID = normCID
+		}
+	}
+	if targetCID != "" {
+		normTargetCID, isRoot, valid := parseCloud115TargetCID(targetCID)
+		if !valid || isRoot {
+			return nil, errors.New("目标整理目录 CID（target_cid）无效，必须为非根正整数目录 CID")
+		}
+		targetCID = normTargetCID
 	}
 
 	res := &mcp.CloudOfflineSubmitResult{
@@ -214,11 +246,12 @@ func matchOfflineTaskStatus(r db.OfflineTaskTrackRecord, statusCode int, want st
 	case "transferred":
 		return ts == "transferred"
 	case "failed":
-		return ts == "failed" || statusCode == -1 || statusCode == 1
+		return ts == "failed" || statusCode == -1
 	case "completed":
 		return statusCode == 2 && ts != "failed"
 	case "pending":
-		return ts == "pending" && statusCode != 2 && statusCode != -1 && statusCode != 1
+		// 115 协议中 status=0(排队/等待) 与 status=1(下载中) 均属于活跃 pending，不得误判为 failed
+		return ts == "pending" && statusCode != 2 && statusCode != -1
 	default:
 		return true
 	}

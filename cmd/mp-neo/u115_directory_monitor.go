@@ -30,10 +30,22 @@ const (
 	u115MonitorMaxPendingItems         = 4000
 	u115MonitorMaxExpandDirs           = 128
 	u115MonitorMaxExpandDepth          = 12
-	u115MonitorMaxExpandFiles  = 2000
-	u115MonitorMaxStateFiles   = 5000 // 单文件主记录容量上限（等价于旧实现 20,000 个 4 键条目）
-	u115MonitorBackfillBatch   = 200
+	u115MonitorMaxExpandFiles      = 2000
+	u115MonitorMaxStateFiles       = 5000 // 单文件主记录容量上限（等价于旧实现 20,000 个 4 键条目）
+	u115MonitorBackfillBatch       = 200
+	u115MonitorMaxTransientRetries = 3
 )
+
+func u115MonitorTransientRetryBackoff(retryCount int) time.Duration {
+	switch {
+	case retryCount <= 1:
+		return 1 * time.Minute
+	case retryCount == 2:
+		return 5 * time.Minute
+	default:
+		return 15 * time.Minute
+	}
+}
 
 var errU115MonitorDeferred = errors.New("115 目录监控处于风控冷却期，已暂缓等待恢复")
 
@@ -1355,6 +1367,7 @@ type u115PendingItem struct {
 	FileSize     int64
 	IsDir        bool
 	MatchedRoot  string
+	RetryCount   int
 	FirstSeenAt  time.Time
 	LastEventAt  time.Time
 	ReadyAt      time.Time
@@ -1370,15 +1383,16 @@ type u115MonitorFlushStats struct {
 }
 
 type u115VideoCandidate struct {
-	FileID    string
-	PickCode  string
-	SHA1      string
-	Path      string
-	Name      string
-	Size      int64
-	ParentCID string
-	ParentDir string
-	ScanRoot  string
+	FileID     string
+	PickCode   string
+	SHA1       string
+	Path       string
+	Name       string
+	Size       int64
+	ParentCID  string
+	ParentDir  string
+	ScanRoot   string
+	RetryCount int
 }
 
 type u115SelfOpRecord struct {
@@ -1801,6 +1815,7 @@ func (m *u115DirectoryMonitor) OnLifeEvent(ctx context.Context, ce cloud115.Tree
 		if len(matchedRoot) > len(existing.MatchedRoot) {
 			existing.MatchedRoot = matchedRoot
 		}
+		existing.RetryCount = 0
 		existing.LastEventAt = now
 		maxReady := existing.FirstSeenAt.Add(m.opts.MaxBatchWait)
 		if readyAt.After(maxReady) {
@@ -1949,6 +1964,36 @@ func (m *u115DirectoryMonitor) deferItemsLocked(items []*u115PendingItem, resume
 	m.armTimerLocked(now)
 }
 
+// requeueRetryItemsLocked 将非风控瞬时失败项按各自退避 ReadyAt 重新放回 pending，保留 RetryCount 以防无限死循环。
+func (m *u115DirectoryMonitor) requeueRetryItemsLocked(items []*u115PendingItem) {
+	now := m.now()
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		readyAt := it.ReadyAt
+		if readyAt.IsZero() || !readyAt.After(now) {
+			readyAt = now.Add(u115MonitorTransientRetryBackoff(it.RetryCount))
+		}
+		if cur, exists := m.pending[it.DedupKey]; exists {
+			if it.RetryCount > cur.RetryCount {
+				cur.RetryCount = it.RetryCount
+			}
+			if cur.ReadyAt.Before(readyAt) {
+				cur.ReadyAt = readyAt
+			}
+			continue
+		}
+		cp := *it
+		cp.ReadyAt = readyAt
+		m.pending[cp.DedupKey] = &cp
+		if cp.CloudPath != "" {
+			m.pathIndex[strings.ToLower(cp.CloudPath)] = cp.DedupKey
+		}
+	}
+	m.armTimerLocked(now)
+}
+
 // FlushNow 忽略剩余稳定窗口，立即处理队列中全部待处理项（供手动触发目录监控及测试使用）。
 func (m *u115DirectoryMonitor) FlushNow(ctx context.Context) (u115MonitorFlushStats, error) {
 	return m.flush(ctx, true)
@@ -2055,6 +2100,7 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 	candidatesByKey := make(map[string]u115VideoCandidate, len(batch))
 	candPathToKey := make(map[string]string, len(batch))
 	var deferredItems []*u115PendingItem
+	var retryItems []*u115PendingItem
 
 	addCandidate := func(c u115VideoCandidate) {
 		normPath := normalizeU115CloudMonitorPath(c.Path)
@@ -2101,6 +2147,9 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 				if len(prev.ScanRoot) > len(c.ScanRoot) {
 					c.ScanRoot = prev.ScanRoot
 				}
+				if prev.RetryCount > c.RetryCount {
+					c.RetryCount = prev.RetryCount
+				}
 				delete(candidatesByKey, prevKey)
 			}
 		}
@@ -2123,6 +2172,9 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 			if len(prev.ScanRoot) > len(c.ScanRoot) {
 				c.ScanRoot = prev.ScanRoot
 			}
+			if prev.RetryCount > c.RetryCount {
+				c.RetryCount = prev.RetryCount
+			}
 		}
 		candidatesByKey[key] = c
 		candPathToKey[lp] = key
@@ -2139,14 +2191,15 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 		}
 		if !it.IsDir {
 			addCandidate(u115VideoCandidate{
-				FileID:    it.RemoteFileID,
-				PickCode:  it.PickCode,
-				SHA1:      it.SHA1,
-				Path:      it.CloudPath,
-				Name:      path.Base(it.CloudPath),
-				Size:      it.FileSize,
-				ParentCID: it.ParentCID,
-				ScanRoot:  it.MatchedRoot,
+				FileID:     it.RemoteFileID,
+				PickCode:   it.PickCode,
+				SHA1:       it.SHA1,
+				Path:       it.CloudPath,
+				Name:       path.Base(it.CloudPath),
+				Size:       it.FileSize,
+				ParentCID:  it.ParentCID,
+				ScanRoot:   it.MatchedRoot,
+				RetryCount: it.RetryCount,
 			})
 			continue
 		}
@@ -2158,8 +2211,14 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 				continue
 			}
 			stats.Failed++
+			if it.RetryCount < u115MonitorMaxTransientRetries {
+				retryCopy := *it
+				retryCopy.RetryCount++
+				retryCopy.ReadyAt = m.now().Add(u115MonitorTransientRetryBackoff(retryCopy.RetryCount))
+				retryItems = append(retryItems, &retryCopy)
+			}
 			if m.deps.Logger != nil {
-				m.deps.Logger.WarnContext(ctx, "115 目录监控展开目录失败", "dir", it.CloudPath, "error", expandErr.Error())
+				m.deps.Logger.WarnContext(ctx, "115 目录监控展开目录失败", "dir", it.CloudPath, "retry_count", it.RetryCount, "error", expandErr.Error())
 			}
 			continue
 		}
@@ -2169,11 +2228,16 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 	}
 
 	if len(candidatesByKey) == 0 {
-		if len(deferredItems) > 0 {
+		if len(deferredItems) > 0 || len(retryItems) > 0 {
 			_, until, _ := checkTransferCloudGuard(m.deps)
 			m.mu.Lock()
-			m.deferItemsLocked(deferredItems, until.Add(3*time.Second))
-			stats.Deferred += len(deferredItems)
+			if len(deferredItems) > 0 {
+				m.deferItemsLocked(deferredItems, until.Add(3*time.Second))
+			}
+			if len(retryItems) > 0 {
+				m.requeueRetryItemsLocked(retryItems)
+			}
+			stats.Deferred += len(deferredItems) + len(retryItems)
 			stats.PendingLeft = len(m.pending)
 			m.mu.Unlock()
 		} else {
@@ -2366,8 +2430,14 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 					break
 				}
 				stats.Failed++
+				if cand.RetryCount < u115MonitorMaxTransientRetries {
+					retryIt := candidateToPendingItem(cand, m.now())
+					retryIt.RetryCount = cand.RetryCount + 1
+					retryIt.ReadyAt = m.now().Add(u115MonitorTransientRetryBackoff(retryIt.RetryCount))
+					retryItems = append(retryItems, retryIt)
+				}
 				if m.deps.Logger != nil {
-					m.deps.Logger.WarnContext(ctx, "115 目录监控查询云端文件元数据失败", "path", cand.Path, "error", serr.Error())
+					m.deps.Logger.WarnContext(ctx, "115 目录监控查询云端文件元数据失败", "path", cand.Path, "retry_count", cand.RetryCount, "error", serr.Error())
 				}
 				continue
 			}
@@ -2503,8 +2573,14 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 			}
 			m.finishSelfOp(inFlightKeys, false, "", "", "", "", "")
 			stats.Failed++
+			if cand.RetryCount < u115MonitorMaxTransientRetries {
+				retryIt := candidateToPendingItem(cand, m.now())
+				retryIt.RetryCount = cand.RetryCount + 1
+				retryIt.ReadyAt = m.now().Add(u115MonitorTransientRetryBackoff(retryIt.RetryCount))
+				retryItems = append(retryItems, retryIt)
+			}
 			if m.deps.Logger != nil {
-				m.deps.Logger.WarnContext(ctx, "115 目录监控整理文件失败", "file", cand.Name, "path", cand.Path, "error", execErr.Error())
+				m.deps.Logger.WarnContext(ctx, "115 目录监控整理文件失败", "file", cand.Name, "path", cand.Path, "retry_count", cand.RetryCount, "error", execErr.Error())
 			}
 			continue
 		}
@@ -2540,15 +2616,20 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 	}
 	flushBackfill()
 
-	if len(deferredItems) > 0 {
+	if len(deferredItems) > 0 || len(retryItems) > 0 {
 		_, until, _ := checkTransferCloudGuard(m.deps)
 		resumeAt := until.Add(3 * time.Second)
 		if until.IsZero() || !resumeAt.After(m.now()) {
 			resumeAt = m.now().Add(60 * time.Second)
 		}
 		m.mu.Lock()
-		m.deferItemsLocked(deferredItems, resumeAt)
-		stats.Deferred += len(deferredItems)
+		if len(deferredItems) > 0 {
+			m.deferItemsLocked(deferredItems, resumeAt)
+		}
+		if len(retryItems) > 0 {
+			m.requeueRetryItemsLocked(retryItems)
+		}
+		stats.Deferred += len(deferredItems) + len(retryItems)
 		stats.PendingLeft = len(m.pending)
 		m.mu.Unlock()
 	} else {
@@ -2587,6 +2668,7 @@ func candidateToPendingItem(c u115VideoCandidate, now time.Time) *u115PendingIte
 		FileSize:     c.Size,
 		IsDir:        false,
 		MatchedRoot:  c.ScanRoot,
+		RetryCount:   c.RetryCount,
 		FirstSeenAt:  now,
 		LastEventAt:  now,
 		ReadyAt:      now,
@@ -2664,13 +2746,15 @@ func (m *u115DirectoryMonitor) expandFromCloudFileCache(
 	queue := []dirNode{{cid: rootCID, path: rootPath, depth: 0}}
 	visited := map[string]bool{rootCID: true}
 	var (
-		out         []u115VideoCandidate
-		hasAnyChild bool
-		scannedDirs int
+		out                []u115VideoCandidate
+		hasBDMV            bool
+		hasUncachedSubdir  bool
+		scannedDirs        int
 	)
 
 	for len(queue) > 0 && scannedDirs < u115MonitorMaxExpandDirs && len(out) < u115MonitorMaxExpandFiles {
 		if ctx.Err() != nil {
+			hasUncachedSubdir = true
 			break
 		}
 		cur := queue[0]
@@ -2679,9 +2763,11 @@ func (m *u115DirectoryMonitor) expandFromCloudFileCache(
 
 		children, err := m.deps.DB.ListCloudFileCacheChildren(ctx, "u115", cur.cid)
 		if err != nil || len(children) == 0 {
+			if cur.depth > 0 {
+				hasUncachedSubdir = true
+			}
 			continue
 		}
-		hasAnyChild = true
 
 		// 检查 BDMV 蓝光原盘结构，严禁拆散内部流文件
 		isBDMV := false
@@ -2689,6 +2775,7 @@ func (m *u115DirectoryMonitor) expandFromCloudFileCache(
 			name := path.Base(strings.TrimSuffix(normalizeU115CloudMonitorPath(ch.CloudPath), "/"))
 			if ch.IsDir && strings.EqualFold(name, "BDMV") {
 				isBDMV = true
+				hasBDMV = true
 				break
 			}
 		}
@@ -2721,9 +2808,18 @@ func (m *u115DirectoryMonitor) expandFromCloudFileCache(
 				if strings.EqualFold(name, "BDMV") || strings.EqualFold(name, "CERTIFICATE") {
 					continue
 				}
-				if cid := strings.TrimSpace(ch.RemoteFileID); cid != "" && !visited[cid] && cur.depth+1 < u115MonitorMaxExpandDepth {
-					visited[cid] = true
-					queue = append(queue, dirNode{cid: cid, path: chPath, depth: cur.depth + 1})
+				cid := strings.TrimSpace(ch.RemoteFileID)
+				if cid == "" {
+					hasUncachedSubdir = true
+					continue
+				}
+				if !visited[cid] {
+					if cur.depth+1 < u115MonitorMaxExpandDepth {
+						visited[cid] = true
+						queue = append(queue, dirNode{cid: cid, path: chPath, depth: cur.depth + 1})
+					} else {
+						hasUncachedSubdir = true
+					}
 				}
 				continue
 			}
@@ -2749,7 +2845,13 @@ func (m *u115DirectoryMonitor) expandFromCloudFileCache(
 			preloadedDirEntries[cur.path] = siblings
 		}
 	}
-	return out, hasAnyChild
+	if len(queue) > 0 {
+		hasUncachedSubdir = true
+	}
+	// 仅当缓存子树完整（无未缓存子项的子目录）且确认命中视频文件或 BDMV 蓝光原盘时才短路跳过 API 列举，
+	// 防止仅缓存了空子目录或封面图导致整目录视频被静默漏整理。
+	cacheComplete := !hasUncachedSubdir && (len(out) > 0 || hasBDMV)
+	return out, cacheComplete
 }
 
 func (m *u115DirectoryMonitor) expandFromCloud115API(

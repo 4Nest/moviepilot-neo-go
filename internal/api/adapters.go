@@ -464,6 +464,24 @@ func (s *dbOfflineTaskStore) DeleteByInfoHash(ctx context.Context, storageSlug, 
 	return s.db.DeleteOfflineTaskTrackByHash(ctx, storageSlug, infoHash)
 }
 
+func (s *dbOfflineTaskStore) UpdatePendingFromPoll(ctx context.Context, upd cloud115.OfflineTaskPollUpdate) (bool, error) {
+	return s.db.UpdatePendingOfflineTaskFromPoll(
+		ctx,
+		upd.StorageSlug,
+		upd.InfoHash,
+		upd.Name,
+		upd.FileID,
+		upd.WPPathID,
+		strconv.Itoa(upd.Status),
+		upd.Percent,
+		upd.TransferState,
+		upd.UpdateLastError,
+		upd.LastError,
+		upd.UpdateUpdatedAt,
+		upd.UpdatedAt,
+	)
+}
+
 // ==================== 5. DashboardProvider 适配器 ====================
 
 type runtimeDashboardProvider struct {

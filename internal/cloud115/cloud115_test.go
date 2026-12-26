@@ -606,8 +606,17 @@ func TestTreeSyncLifeEventOpenAPIFallbackAndCIDHeal(t *testing.T) {
 	if len(inc.HealedCID) != 1 || inc.HealedCID[0] != "99" {
 		t.Fatalf("期望对缺失父 cid=99 触发单点自愈，实际 healed=%v", inc.HealedCID)
 	}
-	if len(inc.Changes) != 1 || inc.Changes[0].RemoteFileID != "992" || inc.Changes[0].Kind != TreeChangeAdd {
-		t.Fatalf("期望仅产生 1 条 992 add 变更（忽略 type=8 浏览与过期删除），实际=%+v", inc.Changes)
+	// H20-R02-01 修复后：父目录单点自愈 HealSingleCID 发现的新增兄弟文件(991)与触发事件(992)均应保留在 Changes 中，
+	// 同时继续忽略 type=8 浏览事件与过期删除事件(11)。
+	gotAddIDs := make(map[string]int, len(inc.Changes))
+	for _, ch := range inc.Changes {
+		if ch.Kind != TreeChangeAdd {
+			t.Fatalf("期望仅产生 TreeChangeAdd（忽略 type=8 浏览与过期删除），实际=%+v", inc.Changes)
+		}
+		gotAddIDs[ch.RemoteFileID]++
+	}
+	if len(inc.Changes) != 2 || gotAddIDs["991"] != 1 || gotAddIDs["992"] != 1 {
+		t.Fatalf("期望产生 991(自愈发现) 与 992(触发上传) 共 2 条 add 变更（忽略 type=8 浏览与过期删除），实际=%+v", inc.Changes)
 	}
 	if node, _ := cli.TreeStore().GetByFileID(context.Background(), "u115", "992"); node == nil || !strings.HasSuffix(node.CloudPath, "/media/Season 01/ep02.mkv") {
 		t.Fatalf("自愈后新节点路径错误: %+v", node)

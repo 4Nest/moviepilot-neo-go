@@ -331,6 +331,29 @@ type OfflineTaskStoreExt interface {
 	DeleteByInfoHash(ctx context.Context, storageSlug, infoHash string) error
 }
 
+// OfflineTaskPollUpdate 描述 PollOfflineTasks 对单条 pending 离线任务的条件写回载荷。
+type OfflineTaskPollUpdate struct {
+	StorageSlug     string
+	InfoHash        string
+	Name            string
+	FileID          string
+	WPPathID        string
+	Status          int
+	Percent         float64
+	TransferState   string // pending | failed | skipped
+	UpdateLastError bool
+	LastError       string
+	UpdateUpdatedAt bool
+	UpdatedAt       time.Time
+}
+
+// OfflineTaskPollUpdater 是 OfflineTaskStore 的可选条件更新接口：
+// 仅当记录仍存在且 transfer_state == "pending" 时原子更新远端进展，
+// 防止 PollOfflineTasks 陈旧快照回退并发终态（transferred/failed/skipped）或复活已删除任务。
+type OfflineTaskPollUpdater interface {
+	UpdatePendingFromPoll(ctx context.Context, upd OfflineTaskPollUpdate) (bool, error)
+}
+
 // UploadCacheStore 窄缓存接口：保存 7 天强身份哈希缓存与 OSS 分片续传断点。
 type UploadCacheStore interface {
 	Get(key string) ([]byte, bool)
@@ -611,6 +634,43 @@ func (s *MemoryOfflineStore) DeleteByInfoHash(_ context.Context, storageSlug, in
 	delete(s.tasks, offlineKey(storageSlug, infoHash))
 	s.mu.Unlock()
 	return nil
+}
+
+// UpdatePendingFromPoll 仅当记录存在且 transfer_state=="pending" 时原地更新远端进展，保留 Retries 与 TargetCID。
+func (s *MemoryOfflineStore) UpdatePendingFromPoll(_ context.Context, upd OfflineTaskPollUpdate) (bool, error) {
+	key := offlineKey(upd.StorageSlug, strings.ToLower(strings.TrimSpace(upd.InfoHash)))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.tasks[key]
+	if !ok || cur.TransferState != "pending" {
+		return false, nil
+	}
+	if rn := strings.TrimSpace(upd.Name); rn != "" {
+		cur.Name = rn
+	}
+	if fid := strings.TrimSpace(upd.FileID); fid != "" {
+		cur.FileID = fid
+	}
+	if wp := strings.TrimSpace(upd.WPPathID); wp != "" {
+		cur.WPPathID = wp
+	}
+	cur.Status = upd.Status
+	cur.Percent = upd.Percent
+	if ts := strings.TrimSpace(upd.TransferState); ts != "" {
+		cur.TransferState = ts
+	}
+	if upd.UpdateLastError {
+		cur.LastError = upd.LastError
+	}
+	if upd.UpdateUpdatedAt {
+		if upd.UpdatedAt.IsZero() {
+			cur.UpdatedAt = time.Now().UTC()
+		} else {
+			cur.UpdatedAt = upd.UpdatedAt.UTC()
+		}
+	}
+	s.tasks[key] = cur
+	return true, nil
 }
 
 var sensitiveParamRe = regexp.MustCompile(`(?i)([?&](?:k|sign|t|key|token|seid|uid|cid|access_token|refresh_token|security-token|x-oss-signature|x-oss-security-token)=)([^&\s]+)`)
