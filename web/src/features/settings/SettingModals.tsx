@@ -2088,7 +2088,7 @@ export function AdvancedSettingsModal({
   envData: Record<string, any>
   saving?: boolean
   onOpenChange: (open: boolean) => void
-  onSave: (envPatch: Record<string, any>, scrapingPolicies: Record<string, ScrapingPolicyValue>) => void
+  onSave: (envPatch: Record<string, any>, scrapingPolicies?: Record<string, ScrapingPolicyValue> | null) => void
 }) {
   const idPrefix = useId()
   const density = useUIStore(s => s.density)
@@ -2100,20 +2100,31 @@ export function AdvancedSettingsModal({
   const [scraping, setScraping] = useState<Record<string, ScrapingPolicyValue>>({})
   const [baselineScrapingJson, setBaselineScrapingJson] = useState('')
 
-  // 拉取已保存的 ScrapingSwitchs 刮削三态策略，防止每次打开重置默认覆盖
+  // 拉取已保存的 ScrapingSwitchs 刮削三态策略，失败必须显式报错并阻断保存，防止以默认值覆盖生产配置
   const scrapingSwitchsQ = useQuery({
     queryKey: ['system', 'setting', 'ScrapingSwitchs'],
     queryFn: async () => {
-      try {
-        const res = await api.get('system/setting/ScrapingSwitchs')
-        const val = unwrapSettingValue(res)
-        return val && typeof val === 'object' ? (val as Record<string, unknown>) : null
-      } catch {
-        return null
+      const res = await api.get('system/setting/ScrapingSwitchs')
+      if (res && typeof res === 'object' && 'success' in res && (res as { success?: unknown }).success === false) {
+        const msg =
+          'message' in res && typeof (res as { message?: unknown }).message === 'string' && (res as { message: string }).message.trim()
+            ? (res as { message: string }).message.trim()
+            : '刮削策略加载失败'
+        throw new Error(msg)
       }
+      const val = unwrapSettingValue(res)
+      return val && typeof val === 'object' ? (val as Record<string, unknown>) : null
     },
     enabled: open,
   })
+
+  const scrapingHydrated = scrapingSwitchsQ.isSuccess && !scrapingSwitchsQ.isError
+  const scrapingBlocked = scrapingSwitchsQ.isPending || scrapingSwitchsQ.isError || !scrapingHydrated
+  const scrapingLoadError = scrapingSwitchsQ.isError
+    ? scrapingSwitchsQ.error instanceof Error && scrapingSwitchsQ.error.message
+      ? scrapingSwitchsQ.error.message
+      : '刮削策略加载失败'
+    : ''
 
   useEffect(() => {
     if (open) {
@@ -2145,7 +2156,16 @@ export function AdvancedSettingsModal({
   }, [open, initialTab, envData])
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setScraping({})
+      setBaselineScrapingJson('')
+      return
+    }
+    if (!scrapingHydrated) {
+      setScraping({})
+      setBaselineScrapingJson('')
+      return
+    }
     const saved = scrapingSwitchsQ.data || {}
     const merged: Record<string, ScrapingPolicyValue> = {}
     for (const sec of SCRAPING_SECTIONS) {
@@ -2157,7 +2177,7 @@ export function AdvancedSettingsModal({
     }
     setScraping(merged)
     setBaselineScrapingJson(JSON.stringify(merged))
-  }, [open, scrapingSwitchsQ.data])
+  }, [open, scrapingHydrated, scrapingSwitchsQ.data])
 
   const isDirty = Boolean(
     open &&
@@ -2211,6 +2231,26 @@ export function AdvancedSettingsModal({
             </div>
 
             <div key={`adv-setting-tab-${tab}`} className="flex-1 overflow-y-auto px-5 py-4 space-y-4 mp-anim-tab-in">
+              {scrapingSwitchsQ.isError && (
+                <InlineNote tone="err" role="alert">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span>
+                      刮削策略加载失败（{scrapingLoadError}），为防以默认值覆盖生产配置已暂停保存，请重试加载。
+                    </span>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="secondary"
+                      loading={scrapingSwitchsQ.isFetching}
+                      onClick={() => void scrapingSwitchsQ.refetch()}
+                    >
+                      {!scrapingSwitchsQ.isFetching && <RefreshCw className="h-3 w-3" />}
+                      重试加载
+                    </Button>
+                  </div>
+                </InlineNote>
+              )}
+
               {tab === 'system' && (
                 <>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2280,7 +2320,10 @@ export function AdvancedSettingsModal({
                   </div>
 
                   {/* 刮削三态策略（跳过 / 仅缺失 / 覆盖） */}
-                  <div className="space-y-3">
+                  {scrapingSwitchsQ.isPending && !scrapingSwitchsQ.isError && (
+                    <div className="text-xs text-[var(--fg-muted)]">正在加载刮削策略配置…</div>
+                  )}
+                  <div className={cn('space-y-3', scrapingBlocked && 'opacity-50 pointer-events-none')}>
                     {SCRAPING_SECTIONS.map(sec => (
                       <div key={sec.section} className="mp-well p-4 space-y-3">
                         <div className="text-xs font-semibold text-[var(--fg-primary)]">{sec.label}策略</div>
@@ -2292,7 +2335,10 @@ export function AdvancedSettingsModal({
                                 size="sm"
                                 ariaLabel={`${it.label}刮削策略`}
                                 value={scraping[it.key] || 'missingOnly'}
-                                onValueChange={v => setScraping(prev => ({ ...prev, [it.key]: v }))}
+                                onValueChange={v => {
+                                  if (scrapingBlocked) return
+                                  setScraping(prev => ({ ...prev, [it.key]: v }))
+                                }}
                                 options={[
                                   { value: 'skip' as const, label: '跳过' },
                                   { value: 'missingOnly' as const, label: '仅缺失' },
@@ -2445,7 +2491,9 @@ export function AdvancedSettingsModal({
                 variant="primary"
                 size="sm"
                 loading={saving}
+                disabled={Boolean(saving) || scrapingBlocked}
                 onClick={() => {
+                  if (scrapingBlocked) return
                   const envPayload = {
                     ...form,
                     SECURITY_IMAGE_DOMAINS: String(form.SECURITY_IMAGE_DOMAINS || '')

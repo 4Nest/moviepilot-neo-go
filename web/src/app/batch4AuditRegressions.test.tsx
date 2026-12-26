@@ -704,13 +704,18 @@ describe('v1.0.9 Batch 4 全链路回归验证（C-01 ~ C-07 + A-10）', () => {
       )
 
       expect(screen.queryByText(/光盘图/)).not.toBeInTheDocument()
-      fireEvent.click(await screen.findByRole('button', { name: /保存并热生效/ }))
+      const saveBtn = await screen.findByRole('button', { name: /保存并热生效/ })
+      await waitFor(() => {
+        expect(saveBtn).not.toBeDisabled()
+      })
+      fireEvent.click(saveBtn)
       await waitFor(() => {
         expect(onSave).toHaveBeenCalledTimes(1)
       })
       const [envPayload, scrapingPayload] = onSave.mock.calls[0]
       expect('FANART_ENABLE' in envPayload).toBe(false)
       expect('movie_disc' in scrapingPayload).toBe(false)
+      expect(scrapingPayload.movie_poster).toBe('skip')
     })
   })
 })
