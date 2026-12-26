@@ -3914,18 +3914,58 @@ func (d *DB) DeleteSubscribeHistoryChecked(ctx context.Context, id int64) (bool,
 	return n > 0, nil
 }
 
-// UpdateUserNameCascade 供 EmbyUserManager 改名级联迁移使用（事务内原子迁移 user/subscribe/subscribehistory/userconfig）。
+// ErrSuperuserProtected 表示禁止通过非超管写路径修改或删除超级管理员账号。
+var ErrSuperuserProtected = errors.New("不允许修改超级管理员账号")
+
+// UpdateUserNameCascade 供 EmbyUserManager 改名级联迁移使用（事务内原子迁移 user/subscribe/subscribehistory/userconfig，禁止改名或覆写超级管理员）。
 func (d *DB) UpdateUserNameCascade(ctx context.Context, oldName, newName string) error {
-	if strings.TrimSpace(oldName) == "" || strings.TrimSpace(newName) == "" || oldName == newName {
+	oldClean := strings.TrimSpace(oldName)
+	newClean := strings.TrimSpace(newName)
+	if oldClean == "" || newClean == "" || oldClean == newClean {
 		return errors.New("用户名变更参数无效")
 	}
 	return d.WithTx(ctx, func(tx *Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE "user" SET name = ? WHERE name = ?`, newName, oldName); err != nil {
+		rows, err := tx.Query(ctx, `SELECT name, is_superuser FROM "user" WHERE name = ? OR name = ?`, oldClean, newClean)
+		if err != nil {
 			return err
 		}
-		_, _ = tx.Exec(ctx, `UPDATE subscribe SET username = ? WHERE username = ?`, newName, oldName)
-		_, _ = tx.Exec(ctx, `UPDATE subscribehistory SET username = ? WHERE username = ?`, newName, oldName)
-		_, _ = tx.Exec(ctx, `UPDATE userconfig SET username = ? WHERE username = ?`, newName, oldName)
+		var foundOld bool
+		var protected bool
+		for rows.Next() {
+			var uName string
+			var isSuper bool
+			if serr := rows.Scan(&uName, &isSuper); serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			if isSuper {
+				protected = true
+			}
+			if uName == oldClean {
+				foundOld = true
+			}
+		}
+		rerr := rows.Err()
+		_ = rows.Close()
+		if rerr != nil {
+			return rerr
+		}
+		if protected {
+			return ErrSuperuserProtected
+		}
+		if !foundOld {
+			return fmt.Errorf("未找到待改名用户: %s", oldClean)
+		}
+		res, err := tx.Exec(ctx, `UPDATE "user" SET name = ? WHERE name = ? AND is_superuser = ?`, newClean, oldClean, false)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrSuperuserProtected
+		}
+		_, _ = tx.Exec(ctx, `UPDATE subscribe SET username = ? WHERE username = ?`, newClean, oldClean)
+		_, _ = tx.Exec(ctx, `UPDATE subscribehistory SET username = ? WHERE username = ?`, newClean, oldClean)
+		_, _ = tx.Exec(ctx, `UPDATE userconfig SET username = ? WHERE username = ?`, newClean, oldClean)
 		return nil
 	})
 }
@@ -3948,10 +3988,39 @@ func (d *DB) ListAllUsers(ctx context.Context) ([]User, error) {
 	return out, rows.Err()
 }
 
-// SetUserActive 更新指定用户的启用状态。
+// SetUserActive 更新指定用户的启用状态（供系统内部管理路径使用）。
 func (d *DB) SetUserActive(ctx context.Context, username string, active bool) error {
 	_, err := d.Exec(ctx, `UPDATE "user" SET is_active = ? WHERE name = ?`, active, username)
 	return err
+}
+
+// SetNonSuperuserActive 更新指定非超级管理员用户的启用状态（供插件等受控通道使用，DB 层强制 is_superuser = false 守卫）。
+func (d *DB) SetNonSuperuserActive(ctx context.Context, username string, active bool) error {
+	target := strings.TrimSpace(username)
+	if target == "" {
+		return errors.New("用户名不能为空")
+	}
+	return d.WithTx(ctx, func(tx *Tx) error {
+		var isSuper bool
+		err := tx.QueryRow(ctx, `SELECT is_superuser FROM "user" WHERE name = ?`, target).Scan(&isSuper)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if isSuper {
+			return ErrSuperuserProtected
+		}
+		res, err := tx.Exec(ctx, `UPDATE "user" SET is_active = ? WHERE name = ? AND is_superuser = ?`, active, target, false)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrSuperuserProtected
+		}
+		return nil
+	})
 }
 
 // deleteUsersInTx 在单事务内原子删除目标非超管用户及其关联的全部认证凭据与个人配置（passkey/mcpapikey/userconfig），

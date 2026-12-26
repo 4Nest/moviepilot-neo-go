@@ -1895,22 +1895,31 @@ func (m *Manager) installExtractedArchive(
 		return cause
 	}
 
-	// 3. 若存在旧版，移入 <CONFIG_DIR>/plugin_backups/<id>/<oldVer>/（保留最近 2 版）
+	// 3. 若存在旧版且旧目录仍在磁盘，移入 <CONFIG_DIR>/plugin_backups/<id>/<oldVer>/（保留最近 2 版）
 	if hadExisting && oldDir != "" {
-		if oldVersion == "" {
-			oldVersion = "prev-" + time.Now().Format("20060102150405")
-		}
-		backupDir, bErr := m.backupPluginDir(manifest.ID, oldVersion, oldDir)
-		if bErr != nil {
+		if _, statErr := os.Stat(oldDir); statErr == nil {
+			if oldVersion == "" {
+				oldVersion = "prev-" + time.Now().Format("20060102150405")
+			}
+			backupDir, bErr := m.backupPluginDir(manifest.ID, oldVersion, oldDir)
+			if bErr != nil {
+				if oldWasRunning {
+					if cur := m.findPlugin(manifest.ID); cur != nil {
+						_ = m.startPluginLocked(context.Background(), cur)
+					}
+				}
+				return nil, fmt.Errorf("备份旧版插件失败: %w", bErr)
+			}
+			oldBackupPath = backupDir
+			backupMovedOldDir = true
+		} else if !errors.Is(statErr, os.ErrNotExist) {
 			if oldWasRunning {
 				if cur := m.findPlugin(manifest.ID); cur != nil {
 					_ = m.startPluginLocked(context.Background(), cur)
 				}
 			}
-			return nil, fmt.Errorf("备份旧版插件失败: %w", bErr)
+			return nil, fmt.Errorf("检查旧版插件目录失败: %w", statErr)
 		}
-		oldBackupPath = backupDir
-		backupMovedOldDir = true
 	}
 
 	// 若旧目录与标准目标目录不同名且 targetDir 仍存在，清理残留
@@ -1943,7 +1952,7 @@ func (m *Manager) installExtractedArchive(
 	}
 	metaWritten = true
 
-	// 6. 注册/更新内存对象并执行真实拉起握手验证
+	// 6. 注册/更新内存对象；全新安装或升级前处于运行态时执行真实拉起握手验证，已手动停止的插件升级后保持停止态
 	mpNew, regErr := m.registerOrUpdateManagedPlugin(targetDir, *manifest, newGrant, meta)
 	if regErr != nil {
 		return nil, compensate(fmt.Errorf("注册插件内存状态失败: %w", regErr))
@@ -1951,13 +1960,21 @@ func (m *Manager) installExtractedArchive(
 	updatedMP = mpNew
 	memUpdated = true
 
-	startErr := m.startPluginLocked(ctx, mpNew)
-	if startErr != nil && !errors.Is(startErr, ErrMissingDependencies) {
-		m.logHost("ERROR", "plugin:"+manifest.ID, "新版插件握手启动失败，触发自动回滚", map[string]any{
-			"version": manifest.Version,
-			"error":   startErr.Error(),
-		})
-		return nil, compensate(fmt.Errorf("插件 %s v%s 启动握手失败，已自动回滚: %w", manifest.ID, manifest.Version, startErr))
+	if !hadExisting || oldWasRunning {
+		startErr := m.startPluginLocked(ctx, mpNew)
+		if startErr != nil && !errors.Is(startErr, ErrMissingDependencies) {
+			m.logHost("ERROR", "plugin:"+manifest.ID, "新版插件握手启动失败，触发自动回滚", map[string]any{
+				"version": manifest.Version,
+				"error":   startErr.Error(),
+			})
+			return nil, compensate(fmt.Errorf("插件 %s v%s 启动握手失败，已自动回滚: %w", manifest.ID, manifest.Version, startErr))
+		}
+	} else {
+		mpNew.mu.Lock()
+		mpNew.wantRunning = false
+		mpNew.state = StateStopped
+		mpNew.lastError = ""
+		mpNew.mu.Unlock()
 	}
 
 	m.pruneBackups(manifest.ID, maxBackupVersions)
@@ -2182,16 +2199,40 @@ func (m *Manager) Rollback(ctx context.Context, pluginID, targetVersion string) 
 	if regErr != nil {
 		return nil, restoreCurrent(fmt.Errorf("更新回滚版本内存状态失败: %w", regErr))
 	}
-	if err := m.startPluginLocked(ctx, mpUpdated); err != nil && !errors.Is(err, ErrMissingDependencies) {
-		m.logHost("ERROR", "plugin:"+canonicalID, "手动回滚版本启动失败，自动恢复原版本", map[string]any{
-			"target_version": chosen,
-			"restore_ver":    oldManifest.Version,
-			"error":          err.Error(),
-		})
-		return nil, restoreCurrent(fmt.Errorf("回滚版本 %s 启动失败: %w", chosen, err))
+	if oldWasRunning {
+		if err := m.startPluginLocked(ctx, mpUpdated); err != nil && !errors.Is(err, ErrMissingDependencies) {
+			m.logHost("ERROR", "plugin:"+canonicalID, "手动回滚版本启动失败，自动恢复原版本", map[string]any{
+				"target_version": chosen,
+				"restore_ver":    oldManifest.Version,
+				"error":          err.Error(),
+			})
+			return nil, restoreCurrent(fmt.Errorf("回滚版本 %s 启动失败: %w", chosen, err))
+		}
+	} else {
+		mpUpdated.mu.Lock()
+		mpUpdated.wantRunning = false
+		mpUpdated.state = StateStopped
+		mpUpdated.lastError = ""
+		mpUpdated.mu.Unlock()
 	}
 
-	// 回滚版本已成功启动，允许 defer 删除临时当前版本备份
+	// 回滚成功：将回滚前的当前版本转存至 plugin_backups/<id>/<oldVer> 以保留正向回退副本，并按上限裁剪旧备份
+	if hadCurrent {
+		saveVer := strings.TrimSpace(oldManifest.Version)
+		if saveVer == "" {
+			saveVer = "prev-" + time.Now().Format("20060102150405")
+		} else if saveVer == chosen {
+			saveVer = saveVer + "-prev-" + time.Now().Format("20060102150405")
+		}
+		if _, bErr := m.backupPluginDir(canonicalID, saveVer, tmpCurrent); bErr != nil {
+			m.logHost("WARN", "plugin:"+canonicalID, "回滚后保存当前版本备份失败", map[string]any{
+				"version": saveVer,
+				"error":   bErr.Error(),
+			})
+		} else {
+			m.pruneBackups(canonicalID, maxBackupVersions)
+		}
+	}
 	keepTmpCurrent = false
 
 	m.logHost("INFO", "plugin:"+canonicalID, "已回滚插件到历史版本", map[string]any{"version": chosen})
@@ -2257,12 +2298,10 @@ func (m *Manager) Uninstall(ctx context.Context, pluginID string, purgeData bool
 	pluginDir := mp.dir
 	mp.mu.RUnlock()
 
+	// H20-R10-06 & BUG-251：按正确顺序清理：先清理易失败的外部存储（Grant/Meta/KV/Config/私有目录/备份），
+	// 全部成功后再删除磁盘插件目录并同步移除内存登记；若前序步骤失败则保留磁盘目录与内存登记一致，
+	// 既允许撤除故障后幂等重试 Uninstall，也允许直接重新安装而绝不出现目录已删但内存幽灵项残留导致 ENOENT。
 	var errs []error
-	if pluginDir != "" {
-		if err := os.RemoveAll(pluginDir); err != nil {
-			errs = append(errs, fmt.Errorf("删除插件目录失败 (%s): %w", pluginDir, err))
-		}
-	}
 	if err := m.deleteGrantRecord(ctx, canonicalID); err != nil {
 		errs = append(errs, fmt.Errorf("删除插件授权记录失败: %w", err))
 	}
@@ -2291,6 +2330,24 @@ func (m *Manager) Uninstall(ctx context.Context, pluginID string, purgeData bool
 		errs = append(errs, purgeErrs...)
 	}
 
+	dirRemoved := false
+	if len(errs) == 0 {
+		if pluginDir == "" {
+			dirRemoved = true
+		} else if err := os.RemoveAll(pluginDir); err != nil {
+			errs = append(errs, fmt.Errorf("删除插件目录失败 (%s): %w", pluginDir, err))
+			if _, statErr := os.Stat(pluginDir); errors.Is(statErr, os.ErrNotExist) {
+				dirRemoved = true
+			}
+		} else {
+			dirRemoved = true
+		}
+	}
+
+	if dirRemoved {
+		m.removePluginFromMemory(canonicalID)
+	}
+
 	purgedOK := purgeData && len(purgeErrs) == 0
 	res := &UninstallResult{
 		PluginID:            canonicalID,
@@ -2300,14 +2357,17 @@ func (m *Manager) Uninstall(ctx context.Context, pluginID string, purgeData bool
 
 	if len(errs) > 0 {
 		m.logHost("ERROR", "plugin:"+canonicalID, "卸载插件过程中出现部分删除失败", map[string]any{
-			"purge_data": purgeData,
-			"purged_ok":  purgedOK,
-			"error":      errors.Join(errs...).Error(),
+			"purge_data":  purgeData,
+			"purged_ok":   purgedOK,
+			"dir_removed": dirRemoved,
+			"error":       errors.Join(errs...).Error(),
 		})
+		if dirRemoved {
+			m.notifyLifecycle(canonicalID, "uninstalled")
+		}
 		return res, fmt.Errorf("卸载插件 %s 未完全完成: %w", canonicalID, errors.Join(errs...))
 	}
 
-	m.removePluginFromMemory(canonicalID)
 	m.logHost("INFO", "plugin:"+canonicalID, "插件已卸载", map[string]any{
 		"purge_data":    purgeData,
 		"workflow_refs": len(refs),

@@ -783,11 +783,39 @@ func parsePluginConfigMap(v any) (map[string]any, bool) {
 	return nil, false
 }
 
+const pluginConfigMigratedPrefix = "PluginConfigMigrated:"
+
+func (a *pluginConfigAdapter) isLegacyMigrated(ctx context.Context, cleanID string) (bool, error) {
+	v, ok, err := a.db.GetConfig(ctx, pluginConfigMigratedPrefix+cleanID)
+	if err != nil || !ok || v == nil {
+		return false, err
+	}
+	switch x := v.(type) {
+	case bool:
+		return x, nil
+	case string:
+		return strings.EqualFold(strings.TrimSpace(x), "true") || strings.TrimSpace(x) == "1", nil
+	case float64:
+		return x != 0, nil
+	case int:
+		return x != 0, nil
+	case int64:
+		return x != 0, nil
+	default:
+		return false, nil
+	}
+}
+
+func (a *pluginConfigAdapter) markLegacyMigrated(ctx context.Context, cleanID string) error {
+	return a.db.SetConfig(ctx, pluginConfigMigratedPrefix+cleanID, true)
+}
+
 func (a *pluginConfigAdapter) GetPluginConfig(ctx context.Context, pluginID string) (map[string]any, error) {
-	if a.db == nil || strings.TrimSpace(pluginID) == "" {
+	cleanID := strings.TrimSpace(pluginID)
+	if a.db == nil || cleanID == "" {
 		return map[string]any{}, nil
 	}
-	newKey := "PluginConfig:" + pluginID
+	newKey := "PluginConfig:" + cleanID
 	v, ok, err := a.db.GetConfig(ctx, newKey)
 	if err != nil {
 		return map[string]any{}, err
@@ -797,16 +825,31 @@ func (a *pluginConfigAdapter) GetPluginConfig(ctx context.Context, pluginID stri
 			return m, nil
 		}
 	}
-	// 回退兼容 Python 老版 MoviePilot 插件配置键（如 plugin.SeedCleaner / plugin.EmbyUserManager）
-	legacyKey := "plugin." + pluginID
+	// 若已执行过迁移、显式保存（含保存空配置 {}）或重置/删除配置，则严禁再回退老键 plugin.<id> 复活旧配置
+	migrated, merr := a.isLegacyMigrated(ctx, cleanID)
+	if merr != nil {
+		return map[string]any{}, merr
+	}
+	if migrated {
+		if ok {
+			if m, isMap := parsePluginConfigMap(v); isMap {
+				return m, nil
+			}
+		}
+		return map[string]any{}, nil
+	}
+	// 首次回退兼容 Python 老版 MoviePilot 插件配置键（如 plugin.SeedCleaner / plugin.EmbyUserManager）
+	legacyKey := "plugin." + cleanID
 	lv, lok, lerr := a.db.GetConfig(ctx, legacyKey)
 	if lerr != nil {
 		return map[string]any{}, lerr
 	}
 	if lok {
 		if m, isMap := parsePluginConfigMap(lv); isMap && len(m) > 0 {
-			// 热迁移同步一份至新键 PluginConfig:<ID>，同时完整保留旧键 plugin.<ID> 不破坏原配置
-			_ = a.db.SetConfig(ctx, newKey, m)
+			// 热迁移同步一份至新键 PluginConfig:<ID> 并记录迁移标记，同时完整保留旧键 plugin.<ID> 不破坏原配置
+			if serr := a.db.SetConfig(ctx, newKey, m); serr == nil {
+				_ = a.markLegacyMigrated(ctx, cleanID)
+			}
 			return m, nil
 		}
 	}
@@ -818,10 +861,28 @@ func (a *pluginConfigAdapter) GetPluginConfig(ctx context.Context, pluginID stri
 	return map[string]any{}, nil
 }
 func (a *pluginConfigAdapter) SavePluginConfig(ctx context.Context, pluginID string, cfg map[string]any) error {
-	return a.db.SetConfig(ctx, "PluginConfig:"+pluginID, cfg)
+	cleanID := strings.TrimSpace(pluginID)
+	if a.db == nil || cleanID == "" {
+		return nil
+	}
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
+	if err := a.db.SetConfig(ctx, "PluginConfig:"+cleanID, cfg); err != nil {
+		return err
+	}
+	// 显式写入配置（含空配置 {}）后标记已迁移，禁止后续回退老键 plugin.<ID>
+	return a.markLegacyMigrated(ctx, cleanID)
 }
 func (a *pluginConfigAdapter) DeletePluginConfig(ctx context.Context, pluginID string) error {
-	return a.db.DeleteConfig(ctx, "PluginConfig:"+pluginID)
+	cleanID := strings.TrimSpace(pluginID)
+	if a.db == nil || cleanID == "" {
+		return nil
+	}
+	errDel := a.db.DeleteConfig(ctx, "PluginConfig:"+cleanID)
+	// 重置或卸载清除配置后标记已迁移，防止下次读取从遗留 plugin.<ID> 复活旧配置
+	errMark := a.markLegacyMigrated(ctx, cleanID)
+	return errors.Join(errDel, errMark)
 }
 
 type pluginDownloaderAdapter struct {
@@ -1276,6 +1337,17 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 		AutoTMM:      req.AutoTMM,
 	})
 	if err != nil {
+		if sourceStopped {
+			resumeCtx := ctx
+			var resumeCancel context.CancelFunc
+			if resumeCtx == nil || resumeCtx.Err() != nil {
+				resumeCtx, resumeCancel = context.WithTimeout(context.Background(), 10*time.Second)
+				defer resumeCancel()
+			}
+			if resumeErr := srcDrv.StartTorrents(resumeCtx, []string{srcActualHash}); resumeErr != nil {
+				return nil, fmt.Errorf("写入目标下载器 %s 失败: %w（且自动恢复源下载器 %s 种子失败: %v）", dstName, err, srcName, resumeErr)
+			}
+		}
 		return nil, fmt.Errorf("写入目标下载器 %s 失败: %w", dstName, err)
 	}
 
@@ -1333,12 +1405,32 @@ func (a *pluginLocalUserAdapter) ListMPUsers(ctx context.Context) ([]pluginsdk.M
 	return out, nil
 }
 func (a *pluginLocalUserAdapter) SetMPUserStatus(ctx context.Context, username string, isActive bool) error {
-	return a.db.SetUserActive(ctx, username, isActive)
+	if err := a.db.SetNonSuperuserActive(ctx, username, isActive); err != nil {
+		if errors.Is(err, db.ErrSuperuserProtected) {
+			return pluginhost.ErrSuperuserProtected
+		}
+		return err
+	}
+	return nil
 }
 func (a *pluginLocalUserAdapter) RenameMPUserCascade(ctx context.Context, oldUsername, newUsername string) error {
-	return a.db.UpdateUserNameCascade(ctx, oldUsername, newUsername)
+	if err := a.db.UpdateUserNameCascade(ctx, oldUsername, newUsername); err != nil {
+		if errors.Is(err, db.ErrSuperuserProtected) {
+			return pluginhost.ErrSuperuserProtected
+		}
+		return err
+	}
+	return nil
 }
 func (a *pluginLocalUserAdapter) DeleteMPUser(ctx context.Context, username string) error {
+	target := strings.TrimSpace(username)
+	if target != "" {
+		if u, err := a.db.GetUserByName(ctx, target); err != nil {
+			return err
+		} else if u != nil && u.IsSuperuser {
+			return pluginhost.ErrSuperuserProtected
+		}
+	}
 	return a.db.DeleteUserByName(ctx, username)
 }
 
