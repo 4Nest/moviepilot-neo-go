@@ -60,8 +60,9 @@ type DownloadAddRequest struct {
 
 // SubscribeAddRequest 表示新增订阅请求参数。
 type SubscribeAddRequest struct {
-	Media    domain.MediaInfo `json:"media"`
-	Username string           `json:"username,omitempty"`
+	Media        domain.MediaInfo `json:"media"`
+	Username     string           `json:"username,omitempty"`
+	FilterGroups []string         `json:"filter_groups,omitempty"`
 }
 
 // MediaGateway 抽象媒体识别、刮削、库存检查与榜单拉取能力。
@@ -325,6 +326,36 @@ func (s *StateAccess) FilterIncremental(actionID, scopeSig string, torrents []To
 		return FilterIncremental(tmp, actionID, scopeSig, torrents, now, MaxSeenFingerprints)
 	}
 	return FilterIncremental(t.incremental, actionID, scopeSig, torrents, now, MaxSeenFingerprints)
+}
+
+// PeekIncremental 无副作用地预检增量追新基线（不修改共享状态），用于耗时识别前过滤旧种。
+func (s *StateAccess) PeekIncremental(actionID, scopeSig string, torrents []TorrentContext) ([]TorrentContext, bool, int) {
+	t := s.target()
+	if t == nil {
+		return nil, true, len(torrents)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	existing := t.incremental[actionID]
+	if existing == nil || existing.ScopeSignature != scopeSig {
+		return nil, true, len(torrents)
+	}
+	fresh, skipped, _ := ReadonlyCheckIncremental(existing, scopeSig, torrents)
+	return fresh, false, skipped
+}
+
+// CommitIncremental 线程安全地原子提交增量追新基线，仅在动作处理成功且上下文未取消时调用。
+func (s *StateAccess) CommitIncremental(actionID, scopeSig string, torrents []TorrentContext, now time.Time) {
+	t := s.target()
+	if t == nil || s.isGateClosed() {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s.isGateClosed() {
+		return
+	}
+	_, _, _ = FilterIncremental(t.incremental, actionID, scopeSig, torrents, now, MaxSeenFingerprints)
 }
 
 // SnapshotIncremental 导出增量状态深拷贝供持久化写入 execution_state。
@@ -1092,7 +1123,11 @@ func (addSubscribeAction) Contract() ActionContract {
 	}
 }
 func (addSubscribeAction) DefaultData() map[string]any {
-	return map[string]any{"loop": false, "loop_interval": 0}
+	return map[string]any{
+		"filter_groups": []string{},
+		"loop":          false,
+		"loop_interval": 0,
+	}
 }
 
 func (addSubscribeAction) Execute(ctx context.Context, req ActionRequest) ActionResult {
@@ -1108,6 +1143,21 @@ func (addSubscribeAction) Execute(ctx context.Context, req ActionRequest) Action
 	}
 	if req.Deps == nil || req.Deps.Subscribe == nil {
 		return ActionResult{Success: false, Done: true, Message: "订阅服务未装配", Context: ac}
+	}
+
+	rawGroups := dataStringSlice(req.Action.Data, "filter_groups")
+	var filterGroups []string
+	seenGroups := make(map[string]struct{}, len(rawGroups))
+	for _, g := range rawGroups {
+		g = strings.TrimSpace(g)
+		if g == "" {
+			continue
+		}
+		if _, dup := seenGroups[g]; dup {
+			continue
+		}
+		seenGroups[g] = struct{}{}
+		filterGroups = append(filterGroups, g)
 	}
 
 	var added []SubscribeItem
@@ -1145,7 +1195,11 @@ func (addSubscribeAction) Execute(ctx context.Context, req ActionRequest) Action
 			continue
 		}
 		started = true
-		sub, err := req.Deps.Subscribe.Add(ctx, SubscribeAddRequest{Media: media, Username: username})
+		sub, err := req.Deps.Subscribe.Add(ctx, SubscribeAddRequest{
+			Media:        media,
+			Username:     username,
+			FilterGroups: append([]string(nil), filterGroups...),
+		})
 		if err != nil || sub == nil {
 			failedAdd++
 			hasError = true
@@ -1204,16 +1258,35 @@ func (fetchDownloadsAction) Contract() ActionContract {
 	}
 }
 func (fetchDownloadsAction) DefaultData() map[string]any {
-	return map[string]any{"loop": false, "loop_interval": 0}
+	return map[string]any{
+		"downloader":    "",
+		"loop":          false,
+		"loop_interval": 0,
+	}
 }
 
 func (fetchDownloadsAction) Execute(ctx context.Context, req ActionRequest) ActionResult {
 	ac := ensureActionCtx(req.Context)
+	downloader := strings.TrimSpace(dataString(req.Action.Data, "downloader"))
 	if len(ac.Downloads) == 0 {
 		if req.Deps != nil && req.Deps.Download != nil {
-			tasks, err := req.Deps.Download.ListTorrents(ctx, nil, "")
+			tasks, err := req.Deps.Download.ListTorrents(ctx, nil, downloader)
 			if err != nil {
 				return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("查询下载任务失败: %v", err), Context: ac}
+			}
+			if downloader != "" {
+				filtered := make([]DownloadTask, 0, len(tasks))
+				for _, t := range tasks {
+					td := strings.TrimSpace(t.Downloader)
+					if td != "" && !strings.EqualFold(td, downloader) {
+						continue
+					}
+					if td == "" {
+						t.Downloader = downloader
+					}
+					filtered = append(filtered, t)
+				}
+				tasks = filtered
 			}
 			ac.Downloads = tasks
 			return ActionResult{
@@ -1236,6 +1309,31 @@ func (fetchDownloadsAction) Execute(ctx context.Context, req ActionRequest) Acti
 		return ActionResult{Success: false, Done: true, Message: "下载客户端未装配", Context: ac}
 	}
 
+	var scoped []DownloadTask
+	if downloader != "" {
+		scoped = make([]DownloadTask, 0, len(ac.Downloads))
+		for _, dl := range ac.Downloads {
+			td := strings.TrimSpace(dl.Downloader)
+			if td != "" && !strings.EqualFold(td, downloader) {
+				continue
+			}
+			if td == "" {
+				dl.Downloader = downloader
+			}
+			scoped = append(scoped, dl)
+		}
+		ac.Downloads = scoped
+		if len(ac.Downloads) == 0 {
+			return ActionResult{
+				Success: true,
+				Done:    true,
+				Message: fmt.Sprintf("下载器 %s 无匹配下载任务", downloader),
+				Context: ac,
+				Outputs: map[string]any{"downloads": []DownloadTask{}},
+			}
+		}
+	}
+
 	allCompleted := true
 	completedCount := 0
 	for i := range ac.Downloads {
@@ -1243,7 +1341,11 @@ func (fetchDownloadsAction) Execute(ctx context.Context, req ActionRequest) Acti
 			return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
 		}
 		dl := &ac.Downloads[i]
-		torrents, err := req.Deps.Download.ListTorrents(ctx, []string{dl.DownloadID}, dl.Downloader)
+		targetDL := strings.TrimSpace(dl.Downloader)
+		if targetDL == "" {
+			targetDL = downloader
+		}
+		torrents, err := req.Deps.Download.ListTorrents(ctx, []string{dl.DownloadID}, targetDL)
 		if err != nil {
 			return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("查询下载任务 %s 失败: %v", dl.DownloadID, err), Context: ac}
 		}
@@ -1485,10 +1587,12 @@ func (fetchRssAction) Execute(ctx context.Context, req ActionRequest) ActionResu
 	baselineInit := false
 	baselineCount := 0
 	skippedOld := 0
+	rawCandidates := candidates
+	var scopeSig string
 	if onlyNew {
-		scopeSig := BuildScopeSignature("rss", rssURL)
+		scopeSig = BuildScopeSignature("rss", rssURL)
 		var countMeta int
-		candidates, baselineInit, countMeta = req.State.FilterIncremental(req.Action.ID, scopeSig, candidates, req.Deps.now())
+		candidates, baselineInit, countMeta = req.State.PeekIncremental(req.Action.ID, scopeSig, rawCandidates)
 		if baselineInit {
 			baselineCount = countMeta
 		} else {
@@ -1505,6 +1609,9 @@ func (fetchRssAction) Execute(ctx context.Context, req ActionRequest) ActionResu
 		}
 		if matchMedia && req.Deps.Media != nil {
 			media, err := req.Deps.Media.RecognizeByMeta(ctx, cand.MetaInfo)
+			if ctx.Err() != nil {
+				return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
+			}
 			if err != nil || media == nil {
 				unmatchedMedia++
 				continue
@@ -1512,6 +1619,12 @@ func (fetchRssAction) Execute(ctx context.Context, req ActionRequest) ActionResu
 			cand.MediaInfo = media
 		}
 		result = append(result, cand)
+	}
+	if ctx.Err() != nil {
+		return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
+	}
+	if onlyNew {
+		req.State.CommitIncremental(req.Action.ID, scopeSig, rawCandidates, req.Deps.now())
 	}
 
 	if len(result) > 0 {
@@ -1622,10 +1735,12 @@ func (fetchTorrentsAction) Execute(ctx context.Context, req ActionRequest) Actio
 			}
 			candidates = append(candidates, tc)
 		}
+		rawCandidates := candidates
+		var scopeSig string
 		if onlyNew {
-			scopeSig := BuildScopeSignature("keyword", name, yearFilter, typeFilter, seasonFilter, sortedSites)
+			scopeSig = BuildScopeSignature("keyword", name, yearFilter, typeFilter, seasonFilter, sortedSites)
 			var countMeta int
-			candidates, baselineInit, countMeta = req.State.FilterIncremental(req.Action.ID, scopeSig, candidates, req.Deps.now())
+			candidates, baselineInit, countMeta = req.State.PeekIncremental(req.Action.ID, scopeSig, rawCandidates)
 			if baselineInit {
 				baselineCount = countMeta
 			} else {
@@ -1639,17 +1754,39 @@ func (fetchTorrentsAction) Execute(ctx context.Context, req ActionRequest) Actio
 			}
 			if matchMedia && tc.MediaInfo == nil && req.Deps.Media != nil {
 				media, err := req.Deps.Media.RecognizeByMeta(ctx, tc.MetaInfo)
+				if ctx.Err() != nil {
+					return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
+				}
 				if err != nil || media == nil {
 					filteredOut++
 					continue
 				}
 				tc.MediaInfo = media
 			}
-			if typeFilter != "" && tc.MediaInfo != nil && tc.MediaInfo.Type != targetType {
-				filteredOut++
-				continue
+			if typeFilter != "" {
+				var candType domain.MediaType
+				if tc.MediaInfo != nil && tc.MediaInfo.Type != "" && tc.MediaInfo.Type != domain.MediaTypeUnknown {
+					candType = domain.NormalizeMediaType(string(tc.MediaInfo.Type))
+				} else if tc.MetaInfo != nil && tc.MetaInfo.Type != "" && tc.MetaInfo.Type != domain.MediaTypeUnknown {
+					candType = domain.NormalizeMediaType(string(tc.MetaInfo.Type))
+				}
+				if targetType != domain.MediaTypeUnknown {
+					if candType != "" && candType != domain.MediaTypeUnknown && candType != targetType {
+						filteredOut++
+						continue
+					}
+				} else if candType != "" && !strings.EqualFold(string(candType), typeFilter) {
+					filteredOut++
+					continue
+				}
 			}
 			result = append(result, tc)
+		}
+		if ctx.Err() != nil {
+			return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
+		}
+		if onlyNew {
+			req.State.CommitIncremental(req.Action.ID, scopeSig, rawCandidates, req.Deps.now())
 		}
 	} else {
 		searchScope = fmt.Sprintf("%d 部媒体", len(ac.Medias))
@@ -1668,6 +1805,9 @@ func (fetchTorrentsAction) Execute(ctx context.Context, req ActionRequest) Actio
 					return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
 				}
 			}
+		}
+		if ctx.Err() != nil {
+			return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
 		}
 		rawCount = len(raw)
 		if onlyNew {
@@ -2384,7 +2524,11 @@ func (sendEventAction) Name() string            { return "发送事件" }
 func (sendEventAction) Description() string     { return "发送任务执行事件" }
 func (sendEventAction) Contract() ActionContract { return ActionContract{} }
 func (sendEventAction) DefaultData() map[string]any {
-	return map[string]any{"loop": false, "loop_interval": 0}
+	return map[string]any{
+		"event_type":    "",
+		"loop":          false,
+		"loop_interval": 0,
+	}
 }
 
 // EventWorkflowExecution 表示工作流 SendEventAction 派发的标准事件类型。
@@ -2400,7 +2544,11 @@ func (sendEventAction) Execute(ctx context.Context, req ActionRequest) ActionRes
 			Context: ac,
 		}
 	}
-	ev, err := req.Deps.EventPublisher.DispatchChain(ctx, EventWorkflowExecution, ac)
+	evType := EventWorkflowExecution
+	if custom := strings.TrimSpace(dataString(req.Action.Data, "event_type")); custom != "" {
+		evType = domain.EventType(custom)
+	}
+	ev, err := req.Deps.EventPublisher.DispatchChain(ctx, evType, ac)
 	if err != nil {
 		return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("派发工作流事件失败: %v", err), Context: ac}
 	}
@@ -2416,7 +2564,7 @@ func (sendEventAction) Execute(ctx context.Context, req ActionRequest) ActionRes
 			ac = updated
 		}
 	}
-	req.Deps.EventPublisher.Publish(ctx, EventWorkflowExecution, map[string]any{
+	req.Deps.EventPublisher.Publish(ctx, evType, map[string]any{
 		"workflow_id": req.WorkflowID,
 		"action_id":   req.Action.ID,
 		"progress":    ac.Progress,
@@ -2424,7 +2572,7 @@ func (sendEventAction) Execute(ctx context.Context, req ActionRequest) ActionRes
 	return ActionResult{
 		Success: true,
 		Done:    true,
-		Message: "工作流事件已发送（workflow.execution）",
+		Message: fmt.Sprintf("工作流事件已发送（%s）", evType),
 		Context: ac,
 	}
 }

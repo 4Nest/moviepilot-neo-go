@@ -33,7 +33,7 @@ func (s *Server) registerWorkflowPluginMCPRoutes() {
 	s.mux.HandleFunc("GET /api/v1/workflow/{$}", s.RequireAdmin(s.handleListWorkflows))
 	s.mux.HandleFunc("POST /api/v1/workflow", s.RequireInteractiveAdmin(s.handleCreateWorkflow))
 	s.mux.HandleFunc("POST /api/v1/workflow/{$}", s.RequireInteractiveAdmin(s.handleCreateWorkflow))
-	s.mux.HandleFunc("POST /api/v1/workflow/simulate", s.RequireAdmin(s.handleSimulateWorkflow))
+	s.mux.HandleFunc("POST /api/v1/workflow/simulate", s.RequireInteractiveAdmin(s.handleSimulateWorkflow))
 	s.mux.HandleFunc("GET /api/v1/workflow/actions", s.RequireAdmin(s.handleWorkflowActions))
 	s.mux.HandleFunc("GET /api/v1/workflow/{id}", s.RequireAdmin(s.handleGetWorkflow))
 	s.mux.HandleFunc("PUT /api/v1/workflow/{id}", s.RequireInteractiveAdmin(s.handleUpdateWorkflow))
@@ -313,37 +313,46 @@ func trimAndSanitizeListWorkflowContext(ctxMap map[string]any) map[string]any {
 	return out
 }
 
-// buildPersistedWorkflowContextMap 构建落盘摘要上下文（剔除大体积中间切片、嵌套 runtime_state 与演员/推荐明细，保留运行历史、进度与计数），将单行 PostgreSQL TOAST 从 21MB 压降至 <30KB。
+const (
+	maxPersistedWorkflowContextBytes = 256 * 1024
+	maxPersistedWorkflowOutputsBytes = 128 * 1024
+)
+
+func enforcePersistedWorkflowContextBudget(m map[string]any, maxBytes int) {
+	if len(m) == 0 || maxBytes <= 0 {
+		return
+	}
+	sliceKeys := []string{"torrents", "medias", "fileitems", "downloads", "subscribes", "sites"}
+	for round := 0; round < 8; round++ {
+		raw, err := json.Marshal(m)
+		if err != nil || len(raw) <= maxBytes {
+			return
+		}
+		trimmedAny := false
+		for _, k := range sliceKeys {
+			if list, ok := m[k].([]any); ok && len(list) > 0 {
+				nextLen := len(list) / 2
+				if nextLen == 0 {
+					delete(m, k)
+				} else {
+					m[k] = list[:nextLen]
+				}
+				trimmedAny = true
+			}
+		}
+		if !trimmedAny {
+			return
+		}
+	}
+}
+
+// buildPersistedWorkflowContextMap 构建安全紧凑的持久化上下文：
+// 1. 保留经 CompactContextForPersistence 裁剪并脱敏后的业务切片（torrents/medias/fileitems/downloads/subscribes/sites），支持 from_begin=false 断点续跑；
+// 2. 剔除 artifacts / node_outputs 冗余镜像（分别由 syncArtifacts 与 execution_state.outputs 恢复）与巨型瞬态 runtime 字段；
+// 3. 施加总字节预算护栏，防止 PG TOAST 膨胀，同时保留 summary_counts 供详情摘要展示。
 func buildPersistedWorkflowContextMap(ac *workflow.ActionContext) map[string]any {
 	if ac == nil {
 		return nil
-	}
-	out := map[string]any{
-		"progress": ac.Progress,
-	}
-	if len(ac.ExecuteHistory) > 0 {
-		hist := ac.ExecuteHistory
-		if len(hist) > 64 {
-			hist = hist[len(hist)-64:]
-		}
-		out["execute_history"] = hist
-	}
-	if len(ac.WorkflowContext) > 0 {
-		out["workflow_context"] = sanitizeWorkflowMap(ac.WorkflowContext)
-	}
-	if len(ac.RuntimeState) > 0 {
-		rt := make(map[string]any, 8)
-		for k, v := range ac.RuntimeState {
-			switch k {
-			case "current_action_runtime", "last_outputs":
-				continue
-			default:
-				rt[k] = sanitizeWorkflowValue(v)
-			}
-		}
-		if len(rt) > 0 {
-			out["runtime_state"] = rt
-		}
 	}
 	summary := map[string]int{
 		"torrents":   len(ac.Torrents),
@@ -353,35 +362,108 @@ func buildPersistedWorkflowContextMap(ac *workflow.ActionContext) map[string]any
 		"subscribes": len(ac.Subscribes),
 		"sites":      len(ac.Sites),
 	}
+
+	var out map[string]any
+	if raw, err := json.Marshal(ac); err == nil {
+		var acCopy workflow.ActionContext
+		if json.Unmarshal(raw, &acCopy) == nil {
+			workflow.CompactContextForPersistence(&acCopy)
+			// node_outputs 统一由 execution_state.outputs 持久化并在断点恢复时自动回填；artifacts 启动恢复时自动同步，避免双份存储
+			acCopy.NodeOutputs = nil
+			acCopy.Artifacts = nil
+			if m, merr := structToMapAny(&acCopy); merr == nil && m != nil {
+				out = sanitizeWorkflowMap(m)
+			}
+		}
+	}
+	if out == nil {
+		out = map[string]any{
+			"progress": ac.Progress,
+		}
+	}
+	delete(out, "node_outputs")
+	delete(out, "artifacts")
+	if rt, ok := out["runtime_state"].(map[string]any); ok {
+		delete(rt, "current_action_runtime")
+		delete(rt, "last_outputs")
+		delete(rt, "last_filter_traces")
+		if len(rt) == 0 {
+			delete(out, "runtime_state")
+		}
+	}
+	out["progress"] = ac.Progress
 	out["summary_counts"] = summary
+	enforcePersistedWorkflowContextBudget(out, maxPersistedWorkflowContextBytes)
 	return out
 }
 
-// buildPersistedWorkflowStateMap 构建落盘摘要执行态（完整保留 Incremental 去重水位线、ActionCache、Nodes 状态与 Errors，剥离巨型 Outputs 与套娃 Runtime 字段）。
+// buildPersistedWorkflowStateMap 构建安全紧凑的持久化执行态：
+// 完整保留 Incremental 去重水位线、ActionCache、Nodes 状态、Errors，以及经 CompactExecutionStateForPersistence 压缩并脱敏的 Outputs（供 from_begin=false 断点恢复回填 NodeOutputs），同时剥离瞬态 Runtime 字段并控制总体积。
 func buildPersistedWorkflowStateMap(st *workflow.ExecutionState) map[string]any {
 	if st == nil {
 		return nil
 	}
+	stCopy := st
+	if raw, err := json.Marshal(st); err == nil {
+		var cloned workflow.ExecutionState
+		if json.Unmarshal(raw, &cloned) == nil {
+			workflow.CompactExecutionStateForPersistence(&cloned)
+			stCopy = &cloned
+		}
+	}
 	compact := map[string]any{
-		"version": st.Version,
+		"version": stCopy.Version,
 	}
-	if len(st.Nodes) > 0 {
-		compact["nodes"] = st.Nodes
+	if len(stCopy.Nodes) > 0 {
+		compact["nodes"] = stCopy.Nodes
 	}
-	if len(st.Errors) > 0 {
-		compact["errors"] = st.Errors
+	if len(stCopy.Errors) > 0 {
+		compact["errors"] = stCopy.Errors
 	}
-	if len(st.Incremental) > 0 {
-		compact["incremental"] = st.Incremental
+	if len(stCopy.Incremental) > 0 {
+		compact["incremental"] = stCopy.Incremental
 	}
-	if len(st.ActionCache) > 0 {
-		compact["action_cache"] = st.ActionCache
+	if len(stCopy.ActionCache) > 0 {
+		compact["action_cache"] = stCopy.ActionCache
 	}
-	if len(st.Runtime) > 0 {
+	if len(stCopy.Outputs) > 0 {
+		sanitizedOutputs := make(map[string]map[string]any, len(stCopy.Outputs))
+		for nid, outMap := range stCopy.Outputs {
+			if len(outMap) == 0 {
+				continue
+			}
+			sanitizedOutputs[nid] = sanitizeWorkflowMap(outMap)
+		}
+		if len(sanitizedOutputs) > 0 {
+			if encoded, err := json.Marshal(sanitizedOutputs); err == nil && len(encoded) > maxPersistedWorkflowOutputsBytes {
+				// 超出体积上限时仅对各节点中体积较大的列表做摘要裁剪，避免整块丢弃节点输出
+				for nid, outMap := range sanitizedOutputs {
+					for k, v := range outMap {
+						if list, ok := v.([]any); ok && len(list) > 8 {
+							outMap[k] = list[:8]
+						}
+					}
+					sanitizedOutputs[nid] = outMap
+				}
+				if encoded2, err2 := json.Marshal(sanitizedOutputs); err2 == nil && len(encoded2) > maxPersistedWorkflowOutputsBytes {
+					for nid, outMap := range sanitizedOutputs {
+						for k, v := range outMap {
+							if b, berr := json.Marshal(v); berr == nil && len(b) > 4096 {
+								outMap[k] = map[string]any{"_truncated": true, "bytes": len(b)}
+							}
+						}
+						sanitizedOutputs[nid] = outMap
+					}
+				}
+			}
+			compact["outputs"] = sanitizedOutputs
+		}
+	}
+	if len(stCopy.Runtime) > 0 {
 		rt := make(map[string]any, 8)
-		for k, v := range st.Runtime {
+		for k, v := range stCopy.Runtime {
 			switch k {
-			case "current_action_runtime", "last_outputs":
+			case "current_action_runtime", "last_outputs", "last_filter_traces":
 				continue
 			default:
 				rt[k] = sanitizeWorkflowValue(v)
@@ -817,6 +899,14 @@ func syncWorkflowEventSubscription(database *db.DB, engine *workflow.Engine, bus
 		prev.unsub()
 	}
 
+	// 注册新订阅前复检代际与关闭标志，避免并发 UnsyncWorkflowTrigger 摘除后仍多余注册 EventBus 订阅
+	hub.mu.Lock()
+	if hub.closed || hub.gen[row.ID] != expectedGen {
+		hub.mu.Unlock()
+		return
+	}
+	hub.mu.Unlock()
+
 	if database == nil || engine == nil {
 		return
 	}
@@ -930,6 +1020,8 @@ func UnsyncWorkflowTrigger(sched *scheduler.Scheduler, bus *eventbus.Bus, workfl
 	if bus != nil {
 		if hub := getOrCreateWorkflowEventHub(bus, false); hub != nil {
 			hub.mu.Lock()
+			// 无条件递增代际，阻断并发 syncWorkflowEventSubscription 在锁外窗口结束后回写过期订阅
+			hub.gen[workflowID]++
 			prev, exists := hub.entries[workflowID]
 			if exists {
 				delete(hub.entries, workflowID)

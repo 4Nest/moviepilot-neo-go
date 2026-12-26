@@ -460,6 +460,8 @@ type dagExecutor struct {
 	stepCallback     StepCallback
 	progressCallback func(action Action, completed bool)
 	cancelToken      *CancelToken
+	abortCtx         context.Context
+	abortCancel      context.CancelFunc
 	stateAccess      *StateAccess
 	logger           *slog.Logger
 	fromBegin        bool
@@ -668,6 +670,7 @@ func newDAGExecutor(wf *Workflow, opts ExecuteOptions) *dagExecutor {
 		}
 	}
 
+	abortCtx, abortCancel := context.WithCancel(opts.CancelToken.Context())
 	ex := &dagExecutor{
 		wf:                    wf,
 		registry:              opts.Registry,
@@ -675,6 +678,8 @@ func newDAGExecutor(wf *Workflow, opts ExecuteOptions) *dagExecutor {
 		stepCallback:          opts.StepCallback,
 		progressCallback:      opts.ProgressCallback,
 		cancelToken:           opts.CancelToken,
+		abortCtx:              abortCtx,
+		abortCancel:           abortCancel,
 		stateAccess:           sa,
 		logger:                opts.Logger,
 		fromBegin:             opts.FromBegin,
@@ -783,7 +788,18 @@ func (e *dagExecutor) emitSkipLogs(runCtx context.Context, entries []nodeSkipLog
 	}
 }
 
+func (e *dagExecutor) isAborted() bool {
+	return e.abortCtx != nil && e.abortCtx.Err() != nil
+}
+
+func (e *dagExecutor) triggerAbort() {
+	if e.abortCancel != nil {
+		e.abortCancel()
+	}
+}
+
 func (e *dagExecutor) run() ExecuteResult {
+	defer e.triggerAbort()
 	startAt := time.Now()
 	runCtx := e.cancelToken.Context()
 	if e.logger != nil {
@@ -848,11 +864,11 @@ func (e *dagExecutor) run() ExecuteResult {
 	e.mu.Unlock()
 	e.emitSkipLogs(runCtx, initSkipLogs)
 
-	// 监听取消令牌以即时唤醒调度等待
+	// 监听外部取消令牌与内部 fail_stop 中止信号，即时唤醒调度等待
 	doneWatch := make(chan struct{})
 	go func() {
 		select {
-		case <-e.cancelToken.Context().Done():
+		case <-e.abortCtx.Done():
 			e.mu.Lock()
 			e.cond.Broadcast()
 			e.mu.Unlock()
@@ -875,9 +891,11 @@ func (e *dagExecutor) run() ExecuteResult {
 				if e.fatalErr == nil {
 					e.fatalErr = ErrWorkflowCancelled
 				}
+				e.triggerAbort()
 				break
 			}
 			if !e.success {
+				e.triggerAbort()
 				break
 			}
 			if len(e.queue) == 0 && e.runningTasks == 0 {
@@ -920,6 +938,7 @@ func (e *dagExecutor) run() ExecuteResult {
 												if e.errMsg == "" {
 													e.errMsg = fmt.Sprintf("节点执行异常 panic: %v", r)
 												}
+												e.triggerAbort()
 												e.cond.Broadcast()
 												e.mu.Unlock()
 											}
@@ -1064,6 +1083,9 @@ func (e *dagExecutor) executeActionWithRetry(action Action, snap *ActionContext,
 		if e.cancelToken.IsCancelled() {
 			return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: curCtx, Attempts: attempt}
 		}
+		if e.isAborted() {
+			return ActionResult{Success: false, Done: true, Message: "并发分支失败，已中止当前节点", Context: curCtx, Attempts: attempt}
+		}
 		// HUNT2-10：每次重试均从进入动作前的干净 snap 深度克隆独立上下文，防止前一次失败污染后续重试
 		attemptCtx := finishDeepCloneActionContext(shallowSnapshotActionContext(snap))
 		attemptInputs := deepCloneMap(inputs)
@@ -1090,11 +1112,14 @@ func (e *dagExecutor) executeActionWithRetry(action Action, snap *ActionContext,
 		if attempt == maxAttempts && lastRes.Context != nil {
 			curCtx = lastRes.Context
 		}
-		if attempt < maxAttempts && !e.cancelToken.IsCancelled() {
+		if attempt < maxAttempts && !e.isAborted() {
 			waitSec := interval * math.Pow(backoff, float64(attempt-1))
 			if waitDur := safeFloatSecondsToDuration(waitSec, MaxRetryIntervalSeconds); waitDur > 0 {
-				if !sleepContext(e.cancelToken.Context(), waitDur) {
-					return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: curCtx, Attempts: attempt}
+				if !sleepContext(e.abortCtx, waitDur) {
+					if e.cancelToken.IsCancelled() {
+						return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: curCtx, Attempts: attempt}
+					}
+					return ActionResult{Success: false, Done: true, Message: "并发分支失败，已中止当前节点", Context: curCtx, Attempts: attempt}
 				}
 			}
 		}
@@ -1112,7 +1137,10 @@ func (e *dagExecutor) runActionWithLoopAndTimeout(
 	loopEnabled := getActionLoop(action)
 	loopInterval := getActionLoopInterval(action)
 
-	baseCtx := e.cancelToken.Context()
+	baseCtx := e.abortCtx
+	if baseCtx == nil {
+		baseCtx = e.cancelToken.Context()
+	}
 	var deadline time.Time
 	timeoutDur := safeSecondsToDuration(timeoutSec, MaxActionTimeoutSeconds)
 	if timeoutDur > 0 {
@@ -1174,6 +1202,9 @@ func (e *dagExecutor) runActionWithLoopAndTimeout(
 				if e.cancelToken.IsCancelled() {
 					return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: cur}
 				}
+				if e.isAborted() {
+					return ActionResult{Success: false, Done: true, Message: "并发分支失败，已中止当前节点", Context: cur}
+				}
 				return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("动作执行超时（%d秒）", timeoutSec), Context: cur}
 			}
 			return res
@@ -1196,6 +1227,9 @@ func (e *dagExecutor) runActionWithLoopAndTimeout(
 			if e.cancelToken.IsCancelled() {
 				return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: cur}
 			}
+			if e.isAborted() {
+				return ActionResult{Success: false, Done: true, Message: "并发分支失败，已中止当前节点", Context: cur}
+			}
 			return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("动作执行超时（%d秒）", timeoutSec), Context: cur}
 		}
 	}
@@ -1208,6 +1242,9 @@ func (e *dagExecutor) runActionWithLoopAndTimeout(
 		if e.cancelToken.IsCancelled() {
 			return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: res.Context}
 		}
+		if e.isAborted() {
+			return ActionResult{Success: false, Done: true, Message: "并发分支失败，已中止当前节点", Context: res.Context}
+		}
 		waitDur := safeSecondsToDuration(loopInterval, MaxLoopIntervalSeconds)
 		if timeoutDur > 0 {
 			rem := time.Until(deadline)
@@ -1219,7 +1256,10 @@ func (e *dagExecutor) runActionWithLoopAndTimeout(
 			}
 		}
 		if !sleepContext(baseCtx, waitDur) {
-			return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: res.Context}
+			if e.cancelToken.IsCancelled() {
+				return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: res.Context}
+			}
+			return ActionResult{Success: false, Done: true, Message: "并发分支失败，已中止当前节点", Context: res.Context}
 		}
 		res = callOnce(res.Context)
 		if res.Context == nil {
@@ -1329,19 +1369,23 @@ func (e *dagExecutor) onNodeComplete(action Action, res ActionResult, nodeElapse
 		logFailPolicy = failPolicy
 		if failPolicy != "ignore" {
 			e.hasFailure = true
-			if strings.TrimSpace(res.Message) != "" {
-				e.errMsg = fmt.Sprintf("%s 失败：%s", action.Name, strings.TrimSpace(res.Message))
-			} else {
-				e.errMsg = fmt.Sprintf("%s 失败", action.Name)
+			if !e.isAborted() || strings.TrimSpace(e.errMsg) == "" {
+				if strings.TrimSpace(res.Message) != "" {
+					e.errMsg = fmt.Sprintf("%s 失败：%s", action.Name, strings.TrimSpace(res.Message))
+				} else {
+					e.errMsg = fmt.Sprintf("%s 失败", action.Name)
+				}
 			}
 		}
 		switch failPolicy {
 		case "stop":
 			e.success = false
+			e.triggerAbort()
 		case "continue", "ignore":
 			e.releaseSuccessorsLocked(action.ID, false)
 		default:
 			e.success = false
+			e.triggerAbort()
 			e.errMsg = fmt.Sprintf("%s 失败：无效失败策略 %s", action.Name, failPolicy)
 		}
 		shouldCallback = true
@@ -1469,6 +1513,7 @@ func (e *dagExecutor) releaseSuccessorsLocked(sourceID string, sourceSuccess boo
 				e.hasFailure = true
 				e.errMsg = fmt.Sprintf("流程条件判断失败：%v", err)
 				e.fatalErr = err
+				e.triggerAbort()
 				return
 			}
 			condMatched = ok
@@ -1604,6 +1649,7 @@ func (e *dagExecutor) evaluateTargetStateLocked(targetID string) {
 		e.success = false
 		e.hasFailure = true
 		e.errMsg = fmt.Sprintf("%s 汇合策略无效：%s", e.actions[targetID].Name, joinPolicy)
+		e.triggerAbort()
 	}
 }
 
