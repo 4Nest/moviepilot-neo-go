@@ -8,10 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -61,6 +65,113 @@ var runtimeStateConfigKeys = []string{
 	"Cloud115UploadHashCache",
 	"NotificationReadState",
 	"SiteMessageSentState",
+	"__revoked_jwt_tokens__",
+}
+
+// directReadConfigKeys 标识仍保留在常规配置快照（供 ListConfigs/ListConfigsByPrefix 使用）、
+// 但单键 GetConfig 时绕过进程缓存直接点查 DB 的安全敏感配置键，确保跨实例实时一致性。
+func isDirectReadConfigKey(key string) bool {
+	return key == "Env:API_TOKEN"
+}
+
+const (
+	defaultConfigCacheTTL = 2 * time.Second
+	defaultUserCacheTTL   = 2 * time.Second
+)
+
+type dbCacheTTLState struct {
+	configLoadedAtNano atomic.Int64
+	configTTLOverride  atomic.Int64 // 0=使用默认 TTL, >0=自定义纳秒, <0=禁用缓存(立即过期)
+	userLoadedAtNano   atomic.Int64
+	userTTLOverride    atomic.Int64 // 0=使用默认 TTL, >0=自定义纳秒, <0=禁用缓存(立即过期)
+}
+
+var (
+	dbCacheTTLStateMu sync.RWMutex
+	dbCacheTTLStates  = make(map[weak.Pointer[DB]]*dbCacheTTLState)
+)
+
+func (d *DB) cacheTTLState() *dbCacheTTLState {
+	wp := weak.Make(d)
+	dbCacheTTLStateMu.RLock()
+	st := dbCacheTTLStates[wp]
+	dbCacheTTLStateMu.RUnlock()
+	if st != nil {
+		return st
+	}
+	dbCacheTTLStateMu.Lock()
+	if st = dbCacheTTLStates[wp]; st == nil {
+		st = &dbCacheTTLState{}
+		dbCacheTTLStates[wp] = st
+		runtime.AddCleanup(d, func(key weak.Pointer[DB]) {
+			dbCacheTTLStateMu.Lock()
+			delete(dbCacheTTLStates, key)
+			dbCacheTTLStateMu.Unlock()
+		}, wp)
+	}
+	dbCacheTTLStateMu.Unlock()
+	return st
+}
+
+func (d *DB) effectiveConfigCacheTTL() time.Duration {
+	if d == nil {
+		return defaultConfigCacheTTL
+	}
+	ov := d.cacheTTLState().configTTLOverride.Load()
+	if ov < 0 {
+		return 0
+	}
+	if ov > 0 {
+		return time.Duration(ov)
+	}
+	return defaultConfigCacheTTL
+}
+
+func (d *DB) effectiveUserCacheTTL() time.Duration {
+	if d == nil {
+		return defaultUserCacheTTL
+	}
+	ov := d.cacheTTLState().userTTLOverride.Load()
+	if ov < 0 {
+		return 0
+	}
+	if ov > 0 {
+		return time.Duration(ov)
+	}
+	return defaultUserCacheTTL
+}
+
+// SetConfigCacheTTL 配置常规配置快照缓存的短 TTL（<=0 表示立即过期，便于单测验证跨实例刷新）。
+func (d *DB) SetConfigCacheTTL(ttl time.Duration) {
+	if d == nil {
+		return
+	}
+	st := d.cacheTTLState()
+	if ttl <= 0 {
+		st.configTTLOverride.Store(-1)
+		return
+	}
+	st.configTTLOverride.Store(int64(ttl))
+}
+
+// SetUserCacheTTL 配置用户快照缓存的短 TTL（<=0 表示立即过期，便于单测验证跨实例刷新）。
+func (d *DB) SetUserCacheTTL(ttl time.Duration) {
+	if d == nil {
+		return
+	}
+	st := d.cacheTTLState()
+	if ttl <= 0 {
+		st.userTTLOverride.Store(-1)
+		return
+	}
+	st.userTTLOverride.Store(int64(ttl))
+}
+
+func isSnapshotFresh(loadedAtNano int64, ttl time.Duration, nowNano int64) bool {
+	if ttl <= 0 || loadedAtNano <= 0 {
+		return false
+	}
+	return nowNano-loadedAtNano < int64(ttl)
 }
 
 func isRuntimeStateConfigKey(key string) bool {
@@ -149,7 +260,10 @@ func (d *DB) queryConfigSnapshot(ctx context.Context) (*configCacheSnapshot, err
 }
 
 func (d *DB) loadConfigSnapshot(ctx context.Context) (*configCacheSnapshot, error) {
-	if snap := d.configCache.Load(); snap != nil {
+	st := d.cacheTTLState()
+	ttl := d.effectiveConfigCacheTTL()
+	nowNano := time.Now().UnixNano()
+	if snap := d.configCache.Load(); snap != nil && isSnapshotFresh(st.configLoadedAtNano.Load(), ttl, nowNano) {
 		return snap, nil
 	}
 	if ctx != nil {
@@ -159,7 +273,8 @@ func (d *DB) loadConfigSnapshot(ctx context.Context) (*configCacheSnapshot, erro
 	}
 
 	d.configCacheMu.Lock()
-	if snap := d.configCache.Load(); snap != nil {
+	nowNano = time.Now().UnixNano()
+	if snap := d.configCache.Load(); snap != nil && isSnapshotFresh(st.configLoadedAtNano.Load(), ttl, nowNano) {
 		d.configCacheMu.Unlock()
 		return snap, nil
 	}
@@ -208,6 +323,7 @@ func (d *DB) loadConfigSnapshot(ctx context.Context) (*configCacheSnapshot, erro
 	flight.snap = snap
 	flight.err = err
 	if err == nil && d.configCacheGen.Load() == gen {
+		st.configLoadedAtNano.Store(time.Now().UnixNano())
 		d.configCache.Store(snap)
 	}
 	if d.configCacheFlight == flight {
@@ -235,9 +351,9 @@ func (d *DB) getConfigDirect(ctx context.Context, key string) (any, bool, error)
 	return decodeJSONValue(raw), true, nil
 }
 
-// GetConfig 读取 systemconfig 中指定键的值（常规配置命中进程内原子快照缓存，运行状态键按单键索引按需直查）。
+// GetConfig 读取 systemconfig 中指定键的值（常规配置命中进程内短 TTL 原子快照缓存，运行状态键与安全敏感键按单键索引直查）。
 func (d *DB) GetConfig(ctx context.Context, key string) (any, bool, error) {
-	if isRuntimeStateConfigKey(key) {
+	if isRuntimeStateConfigKey(key) || isDirectReadConfigKey(key) {
 		return d.getConfigDirect(ctx, key)
 	}
 	snap, err := d.loadConfigSnapshot(ctx)
@@ -292,6 +408,135 @@ func (d *DB) DeleteConfig(ctx context.Context, key string) error {
 	}
 	_, err := d.Exec(ctx, deleteSQL, key)
 	return err
+}
+
+func parseConfigInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int64:
+		return x, true
+	case int:
+		return int64(x), true
+	case float64:
+		return int64(x), true
+	case json.Number:
+		n, err := x.Int64()
+		return n, err == nil
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+// MergeJSONInt64MapConfig 在写事务内原子读取、裁剪过期项、合并新增项并持久化 map[string]int64 配置键。
+// SQLite 依托 WritePool 单写连接 + BEGIN IMMEDIATE，PostgreSQL 17 依托事务级 pg_advisory_xact_lock + FOR UPDATE，
+// 彻底消除跨实例先后写入同一配置键导致的快照覆盖丢更新问题。
+func (d *DB) MergeJSONInt64MapConfig(
+	ctx context.Context,
+	key string,
+	additions map[string]int64,
+	deletions map[string]struct{},
+	minExp int64,
+	deleteIfEmpty bool,
+) (merged map[string]int64, rawJSON string, persisted bool, err error) {
+	if d == nil || d.WritePool == nil {
+		return nil, "", false, errors.New("database write pool is nil")
+	}
+	rawTx, err := d.WritePool.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, "", false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = rawTx.Rollback()
+		}
+	}()
+
+	if d.Dialect == DialectPostgres {
+		var ignored any
+		if lerr := rawTx.QueryRowContext(ctx, d.Rebind(`SELECT pg_advisory_xact_lock(hashtext(?))`), "sysconf:"+key).Scan(&ignored); lerr != nil {
+			return nil, "", false, lerr
+		}
+	}
+
+	selectSQL := `SELECT value FROM systemconfig WHERE key = ? ORDER BY id DESC LIMIT 1`
+	if d.Dialect == DialectPostgres {
+		selectSQL += ` FOR UPDATE`
+	}
+	var curRaw sql.NullString
+	qerr := rawTx.QueryRowContext(ctx, d.Rebind(selectSQL), key).Scan(&curRaw)
+	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return nil, "", false, qerr
+	}
+
+	merged = make(map[string]int64, len(additions))
+	if qerr == nil && curRaw.Valid && strings.TrimSpace(curRaw.String) != "" {
+		if decoded := decodeJSONValue(curRaw); decoded != nil {
+			switch m := decoded.(type) {
+			case map[string]any:
+				for k, v := range m {
+					if strings.TrimSpace(k) == "" {
+						continue
+					}
+					if _, drop := deletions[k]; drop {
+						continue
+					}
+					if exp, ok := parseConfigInt64(v); ok && exp > minExp {
+						merged[k] = exp
+					}
+				}
+			case map[string]int64:
+				for k, exp := range m {
+					if strings.TrimSpace(k) == "" || exp <= minExp {
+						continue
+					}
+					if _, drop := deletions[k]; drop {
+						continue
+					}
+					merged[k] = exp
+				}
+			}
+		}
+	}
+
+	for k, exp := range additions {
+		if strings.TrimSpace(k) == "" || exp <= minExp {
+			continue
+		}
+		if cur, exists := merged[k]; !exists || exp > cur {
+			merged[k] = exp
+		}
+	}
+
+	if len(merged) == 0 && deleteIfEmpty {
+		if _, derr := rawTx.ExecContext(ctx, d.Rebind(`DELETE FROM systemconfig WHERE key = ?`), key); derr != nil {
+			return nil, "", false, derr
+		}
+		rawJSON = ""
+		persisted = false
+	} else {
+		enc, merr := encodeJSONValue(merged)
+		if merr != nil {
+			return nil, "", false, merr
+		}
+		const upsertSQL = `INSERT INTO systemconfig (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`
+		if _, uerr := rawTx.ExecContext(ctx, d.Rebind(upsertSQL), key, enc); uerr != nil {
+			return nil, "", false, uerr
+		}
+		rawJSON = enc.String
+		persisted = true
+	}
+
+	if cerr := rawTx.Commit(); cerr != nil {
+		return nil, "", false, cerr
+	}
+	committed = true
+	if !isRuntimeStateConfigKey(key) {
+		d.invalidateConfigCache()
+	}
+	return merged, rawJSON, persisted, nil
 }
 
 // ListConfigsByPrefix 按键前缀返回匹配的常规 systemconfig 键值对独立副本（命中进程内原子快照缓存，仅深拷贝匹配项）。
@@ -371,7 +616,10 @@ func cloneUser(u *User) *User {
 }
 
 func (d *DB) loadUserSnapshot(ctx context.Context) (*userCacheSnapshot, error) {
-	if snap := d.userCache.Load(); snap != nil {
+	st := d.cacheTTLState()
+	ttl := d.effectiveUserCacheTTL()
+	nowNano := time.Now().UnixNano()
+	if snap := d.userCache.Load(); snap != nil && isSnapshotFresh(st.userLoadedAtNano.Load(), ttl, nowNano) {
 		return snap, nil
 	}
 	genBefore := d.userCacheGen.Load()
@@ -410,13 +658,27 @@ func (d *DB) loadUserSnapshot(ctx context.Context) (*userCacheSnapshot, error) {
 	// 原子校验读取期间未发生写失效，防止并发写期间读到的旧快照永久写回缓存
 	d.userCacheMu.Lock()
 	if d.userCacheGen.Load() == genBefore {
+		st.userLoadedAtNano.Store(time.Now().UnixNano())
 		d.userCache.Store(snap)
 	}
 	d.userCacheMu.Unlock()
 	return snap, nil
 }
 
-// GetUserByID 按主键查询用户（命中进程内原子快照缓存，写操作自动失效）。
+// GetUserByIDDirect 绕过进程内 userCache，直接按主键索引从数据库点查用户记录，
+// 供 JWT 鉴权等安全关键路径实时感知跨实例改密与禁用操作。
+func (d *DB) GetUserByIDDirect(ctx context.Context, id int64) (*User, error) {
+	u, err := scanUser(d.QueryRow(ctx, `SELECT `+userSelectCols+` FROM "user" WHERE id = ? LIMIT 1`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+// GetUserByID 按主键查询用户（命中进程内短 TTL 原子快照缓存，写操作自动失效）。
 func (d *DB) GetUserByID(ctx context.Context, id int64) (*User, error) {
 	snap, err := d.loadUserSnapshot(ctx)
 	if err != nil {
@@ -586,6 +848,70 @@ func (d *DB) SetUserConfig(ctx context.Context, username, key string, value any)
 		username, key, enc,
 	)
 	return err
+}
+
+// AdvanceUserConfigInt64Counter 原子比较并单调推进 userconfig 中的整型计数器（仅当尚无记录或现存值严格小于 counter 时写入并返回 true）。
+// 通过写事务（SQLite BEGIN IMMEDIATE / PostgreSQL 17 事务级 pg_advisory_xact_lock + FOR UPDATE）实现跨实例强一致 CAS，
+// 且使用 Go 侧 JSON 解码兼容 SQLite TEXT 与存量 PostgreSQL JSON/TEXT 列类型差异。
+func (d *DB) AdvanceUserConfigInt64Counter(ctx context.Context, username, key string, counter int64) (bool, error) {
+	if d == nil || d.WritePool == nil {
+		return false, errors.New("database write pool is nil")
+	}
+	if strings.TrimSpace(username) == "" || strings.TrimSpace(key) == "" {
+		return false, errors.New("username and key must be non-empty")
+	}
+	rawTx, err := d.WritePool.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = rawTx.Rollback()
+		}
+	}()
+
+	if d.Dialect == DialectPostgres {
+		var ignored any
+		if lerr := rawTx.QueryRowContext(ctx, d.Rebind(`SELECT pg_advisory_xact_lock(hashtext(?))`), "uconf:"+username+":"+key).Scan(&ignored); lerr != nil {
+			return false, lerr
+		}
+	}
+
+	selectSQL := `SELECT value FROM userconfig WHERE username = ? AND key = ? LIMIT 1`
+	if d.Dialect == DialectPostgres {
+		selectSQL += ` FOR UPDATE`
+	}
+	var raw sql.NullString
+	qerr := rawTx.QueryRowContext(ctx, d.Rebind(selectSQL), username, key).Scan(&raw)
+	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return false, qerr
+	}
+	if qerr == nil {
+		if decoded := decodeJSONValue(raw); decoded != nil {
+			if last, ok := parseConfigInt64(decoded); ok && last >= 0 && counter <= last {
+				return false, nil
+			}
+		}
+	}
+
+	enc, merr := encodeJSONValue(counter)
+	if merr != nil {
+		return false, merr
+	}
+	const upsertSQL = `INSERT INTO userconfig (username, key, value) VALUES (?, ?, ?) ON CONFLICT (username, key) DO UPDATE SET value = excluded.value`
+	res, uerr := rawTx.ExecContext(ctx, d.Rebind(upsertSQL), username, key, enc)
+	if uerr != nil {
+		return false, uerr
+	}
+	if affected, aerr := res.RowsAffected(); aerr == nil && affected == 0 {
+		return false, nil
+	}
+	if cerr := rawTx.Commit(); cerr != nil {
+		return false, cerr
+	}
+	committed = true
+	return true, nil
 }
 
 // ==================== PassKey ====================

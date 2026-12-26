@@ -604,10 +604,15 @@ func TestGroup3_PluginEcosystemAPI_AllBugs(t *testing.T) {
 	if rrAnon.Code != http.StatusUnauthorized {
 		t.Fatalf("BUG-210: 匿名访问插件静态 ESM 资产必须返回 401，实际 %d", rrAnon.Code)
 	}
-	// Bearer JWT -> 200
-	rrJWT := doReqG3(t, env.handler, http.MethodGet, assetURL, env.userJWT, "", "")
+	// 普通成员访问管理员专属（非成员可见）插件资产 -> 403（H10-R25-03）
+	rrMemberForbidden := doReqG3(t, env.handler, http.MethodGet, assetURL, env.userJWT, "", "")
+	if rrMemberForbidden.Code != http.StatusForbidden {
+		t.Fatalf("H10-R25-03: 普通成员访问管理员专属插件资产必须返回 403，实际 %d", rrMemberForbidden.Code)
+	}
+	// 管理员 Bearer JWT -> 200
+	rrJWT := doReqG3(t, env.handler, http.MethodGet, assetURL, env.adminJWT, "", "")
 	if rrJWT.Code != http.StatusOK {
-		t.Fatalf("BUG-210: 登录用户携带 Bearer JWT 访问插件资产应返回 200，实际 %d", rrJWT.Code)
+		t.Fatalf("BUG-210: 管理员携带 Bearer JWT 访问插件资产应返回 200，实际 %d", rrJWT.Code)
 	}
 	// HttpOnly resource Cookie（前端动态 import() 浏览器自动携带） -> 200
 	reqCookie := httptest.NewRequest(http.MethodGet, assetURL, nil)

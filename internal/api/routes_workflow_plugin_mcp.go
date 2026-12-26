@@ -2003,11 +2003,19 @@ func (s *Server) handlePluginDeepRoute(w http.ResponseWriter, r *http.Request) {
 	seg2 := strings.TrimSpace(r.PathValue("seg2"))
 	rest := strings.TrimSpace(r.PathValue("rest"))
 	if seg1 == "assets" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-		// BUG-210：插件静态 ESM 资产必须鉴权（支持 API_TOKEN、Bearer JWT 与前端动态 import() 携带的 HttpOnly resource Cookie），拒绝匿名访问
-		serveAsset := func(rw http.ResponseWriter, req *http.Request) {
+		// BUG-210 & H10-R25-03：插件静态 ESM 资产必须鉴权（支持 API_TOKEN、Bearer JWT 与前端动态 import() 携带的 HttpOnly resource Cookie），
+		// 拒绝匿名访问，并对普通成员强制校验插件成员可见性（GetPluginMemberView），禁止读取管理员专属插件资产。
+		serveAsset := func(rw http.ResponseWriter, req *http.Request, allowAdminBypass bool) {
 			if s.deps.PluginManager == nil {
 				writeDetailError(rw, http.StatusNotFound, "插件资产不可用")
 				return
+			}
+			if !allowAdminBypass {
+				p, _ := PrincipalFromContext(req.Context())
+				if !p.IsAdmin() && s.deps.PluginManager.GetPluginMemberView(seg2) == nil {
+					writeDetailError(rw, http.StatusForbidden, "当前用户无权访问管理员专属插件静态资产")
+					return
+				}
 			}
 			// 对 GET 请求的 HTML 面板入口透明签发插件作用域短时资产令牌并 302 重定向到 /api/v1/plugin/assets-signed/{token}/{id}/{rest}，
 			// 使无 allow-same-origin 沙箱 iframe 内的相对子资源（.mjs/.js/.css/字体/图片）自动继承该令牌前缀而无需依赖 Cookie。
@@ -2038,11 +2046,13 @@ func (s *Server) handlePluginDeepRoute(w http.ResponseWriter, r *http.Request) {
 				apiKey = extractBearerToken(r)
 			}
 			if apiKey != "" && !mcp.IsPersonalMCPKey(apiKey) && s.deps.Auth.VerifyAPIToken(apiKey) {
-				serveAsset(w, r)
+				serveAsset(w, r, true)
 				return
 			}
 		}
-		s.RequireResourceUser(serveAsset)(w, r)
+		s.RequireResourceUser(func(rw http.ResponseWriter, req *http.Request) {
+			serveAsset(rw, req, false)
+		})(w, r)
 		return
 	}
 	if seg2 == "action" {
