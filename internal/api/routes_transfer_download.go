@@ -2833,9 +2833,12 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "季号必须在 0 到 100 之间")
 		return
 	}
-	// BUG-067：严格校验整理模式枚举，禁止非法值静默降级为 copy
+	// BUG-067：严格校验整理模式枚举，禁止非法值静默降级为 copy；
+	// H10-R30-05：历史失败记录曾写入伪模式 "organize"，重整理入口将其规范化为空由目录策略推导真实模式，其余非法值仍严格返回 400。
 	if rawTT := strings.TrimSpace(req.TransferType); rawTT != "" {
-		if _, ok := chain.ParseTransferMode(rawTT); !ok {
+		if strings.EqualFold(rawTT, "organize") {
+			req.TransferType = ""
+		} else if _, ok := chain.ParseTransferMode(rawTT); !ok {
 			writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的整理模式: %s", rawTT))
 			return
 		}
@@ -8347,11 +8350,20 @@ func (s *Server) RetryTransferHistoryByID(ctx context.Context, historyID int64) 
 		return "", fmt.Errorf("整理历史 #%d 缺少源文件路径", historyID)
 	}
 
+	retryMode := strings.TrimSpace(rec.Mode)
+	if strings.EqualFold(retryMode, "organize") {
+		if IsSupportedCloudStorage(rec.SrcStorage) && IsSupportedCloudStorage(rec.DestStorage) {
+			retryMode = string(chain.TransferModeCloud115Move)
+		} else {
+			retryMode = ""
+		}
+	}
+
 	payload := map[string]any{
 		"src":            rec.Src,
 		"src_storage":    rec.SrcStorage,
 		"target_storage": rec.DestStorage,
-		"transfer_type":  rec.Mode,
+		"transfer_type":  retryMode,
 		"type_name":      rec.Type,
 		"tmdbid":         rec.TMDBID,
 		"download_hash":  rec.DownloadHash,

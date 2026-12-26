@@ -2796,11 +2796,15 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				noVideoReason = fmt.Sprintf("整理屏蔽词已过滤全部 %d 个视频文件", len(excludedByWords))
 			}
 			if torHash != "" && deps.DB != nil && ctx.Err() == nil {
+				failMode, _ := resolveDefaultTransferPolicy(ctx, deps.DB)
+				if strings.TrimSpace(string(failMode)) == "" {
+					failMode = chain.TransferModeLocalLink
+				}
 				_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
 					Src:          localTarget,
 					SrcStorage:   "local",
 					DestStorage:  "local",
-					Mode:         "organize",
+					Mode:         string(failMode),
 					DownloadHash: torHash,
 					Status:       false,
 					ErrMsg:       noVideoReason,
@@ -3648,11 +3652,15 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		// 若整个种子未成功、未入队、未因风控暂缓且仅在解析/路径阶段全部跳过（未走 Execute 落失败历史），补充失败历史防下轮巡检重复重试
 		if torrentSucceeded.Load() == 0 && !torrentQueued && torrentGuardDeferred.Load() == 0 && torrentFailedAtomic.Load() == 0 && skippedReason != "" && torHash != "" && deps.DB != nil && ctx.Err() == nil {
 			failedFilesAtomic.Add(1)
+			failMode, _ := resolveDefaultTransferPolicy(ctx, deps.DB)
+			if strings.TrimSpace(string(failMode)) == "" {
+				failMode = chain.TransferModeLocalLink
+			}
 			_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
 				Src:          localTarget,
 				SrcStorage:   "local",
 				DestStorage:  "local",
-				Mode:         "organize",
+				Mode:         string(failMode),
 				DownloadHash: torHash,
 				Status:       false,
 				ErrMsg:       skippedReason,
@@ -3893,6 +3901,10 @@ func collectUpgradeReplaceOldTargets(
 	}
 
 	destIsCloud := isCloudDestPolicy(dirRule)
+	destCloudSlug := normalizeCloudStorageSlug(dirRule.DestStorage)
+	if destIsCloud && !isCloudStorageLabel(destCloudSlug) {
+		destCloudSlug = "u115"
+	}
 	proj := deps.TransferChain.Projector()
 	if dr := strings.TrimSpace(dirRule.DestRoot); dr != "" {
 		if destIsCloud {
@@ -3908,7 +3920,7 @@ func collectUpgradeReplaceOldTargets(
 	if destIsCloud {
 		if cp, err := proj.CloudPath(relPath); err == nil {
 			newCloudPath = normalizeWiringCloudPath(cp)
-			newStrmPath = strings.TrimSpace(deps.TransferChain.ResolveStrmPath(newCloudPath, relPath, proj))
+			newStrmPath = strings.TrimSpace(deps.TransferChain.ResolveStrmPathForStorage(destCloudSlug, newCloudPath, relPath, proj))
 		}
 	} else {
 		newLocalPath = proj.LocalPath(relPath)
@@ -3954,10 +3966,6 @@ func collectUpgradeReplaceOldTargets(
 			return nil
 		}
 		if destIsCloud {
-			destCloudSlug := normalizeCloudStorageSlug(dirRule.DestStorage)
-			if !isCloudStorageLabel(destCloudSlug) {
-				destCloudSlug = "u115"
-			}
 			oldCloud := ""
 			if cp, cerr := proj.CloudPath(oldRel); cerr == nil {
 				oldCloud = normalizeWiringCloudPath(cp)
@@ -3966,40 +3974,30 @@ func collectUpgradeReplaceOldTargets(
 			oldStrm := ""
 			oldDestStorage := ""
 			oldIsDir := false
-			if strmRec, serr := deps.DB.GetStrmByRelPath(ctx, oldRel.String()); serr == nil && strmRec != nil {
-				if cp := normalizeWiringCloudPath(strmRec.CloudPath); cp != "" {
-					oldCloud = cp
-				}
-				oldFID = strings.TrimSpace(strmRec.RemoteFileID)
-				oldStrm = strings.TrimSpace(strmRec.StrmPath)
-				if s := normalizeCloudStorageSlug(strmRec.StorageSlug); isCloudStorageLabel(s) {
-					oldDestStorage = s
-				}
-			}
-			if oldFID == "" || oldStrm == "" || oldDestStorage == "" {
-				lookupSlug := oldDestStorage
-				if lookupSlug == "" {
-					lookupSlug = destCloudSlug
-				}
-				if strmRec, serr := deps.DB.GetStrmByCloudPath(ctx, lookupSlug, oldCloud); serr == nil && strmRec != nil {
-					if oldFID == "" {
-						oldFID = strings.TrimSpace(strmRec.RemoteFileID)
+			// 1. 优先查当前目标云存储的 STRM 记录（同云优先，避免跨云误取他云路径）
+			if strmRec, serr := deps.DB.GetStrmByStorageAndRelPath(ctx, destCloudSlug, oldRel.String()); serr == nil && strmRec != nil {
+				recSlug := normalizeCloudStorageSlug(strmRec.StorageSlug)
+				if !isCloudStorageLabel(recSlug) || recSlug == destCloudSlug {
+					if cp := normalizeWiringCloudPath(strmRec.CloudPath); cp != "" {
+						oldCloud = cp
 					}
-					if oldStrm == "" {
-						oldStrm = strings.TrimSpace(strmRec.StrmPath)
-					}
-					if oldDestStorage == "" {
-						if s := normalizeCloudStorageSlug(strmRec.StorageSlug); isCloudStorageLabel(s) {
-							oldDestStorage = s
-						}
+					oldFID = strings.TrimSpace(strmRec.RemoteFileID)
+					oldStrm = strings.TrimSpace(strmRec.StrmPath)
+					if isCloudStorageLabel(recSlug) {
+						oldDestStorage = recSlug
 					}
 				}
 			}
+			// 2. 查历史记录锁定旧版真实存储域（含跨云旧历史）
 			if oldFID == "" || oldDestStorage == "" {
 				if rows, herr := deps.DB.FindSuccessfulTransferHistoryByMediaEpisode(ctx, tmdbID, string(media.Type), seasonStr, epStr, 20); herr == nil {
 					for _, h := range rows {
 						hCloud := normalizeWiringCloudPath(firstNonEmptyWiring(h.CloudPath, h.Dest))
 						if hCloud == oldCloud {
+							hSlug := normalizeCloudStorageSlug(h.DestStorage)
+							if oldDestStorage != "" && isCloudStorageLabel(hSlug) && hSlug != oldDestStorage {
+								continue
+							}
 							if oldFID == "" {
 								if fid := extractFileIDFromHistoryItem(h.DestFileItem); fid != "" {
 									oldFID = fid
@@ -4008,16 +4006,42 @@ func collectUpgradeReplaceOldTargets(
 							if oldStrm == "" && strings.TrimSpace(h.StrmPath) != "" {
 								oldStrm = strings.TrimSpace(h.StrmPath)
 							}
-							if oldDestStorage == "" {
-								if s := normalizeCloudStorageSlug(h.DestStorage); isCloudStorageLabel(s) {
-									oldDestStorage = s
-								}
+							if oldDestStorage == "" && isCloudStorageLabel(hSlug) {
+								oldDestStorage = hSlug
 							}
 							if isDirHistoryTarget(h.DestFileItem, h.Mode) {
 								oldIsDir = true
 							}
 							break
 						}
+					}
+				}
+			}
+			// 3. 若已确定旧版存储域，仅按该存储域补查 cloud_path；若尚未确定存储域（如跨云迁移且无历史行），
+			//    允许兜底按 oldRel 定位旧版真实所在的云存储，并成套采用其 storage_slug / file_id / strm_path，保证三者同域一致。
+			if oldDestStorage != "" {
+				if oldFID == "" || oldStrm == "" {
+					if strmRec, serr := deps.DB.GetStrmByCloudPath(ctx, oldDestStorage, oldCloud); serr == nil && strmRec != nil {
+						recSlug := normalizeCloudStorageSlug(strmRec.StorageSlug)
+						if !isCloudStorageLabel(recSlug) || recSlug == oldDestStorage {
+							if oldFID == "" {
+								oldFID = strings.TrimSpace(strmRec.RemoteFileID)
+							}
+							if oldStrm == "" {
+								oldStrm = strings.TrimSpace(strmRec.StrmPath)
+							}
+						}
+					}
+				}
+			} else {
+				if strmRec, serr := deps.DB.GetStrmByRelPath(ctx, oldRel.String()); serr == nil && strmRec != nil {
+					if cp := normalizeWiringCloudPath(strmRec.CloudPath); cp != "" {
+						oldCloud = cp
+					}
+					oldFID = strings.TrimSpace(strmRec.RemoteFileID)
+					oldStrm = strings.TrimSpace(strmRec.StrmPath)
+					if s := normalizeCloudStorageSlug(strmRec.StorageSlug); isCloudStorageLabel(s) {
+						oldDestStorage = s
 					}
 				}
 			}
@@ -4029,7 +4053,7 @@ func collectUpgradeReplaceOldTargets(
 				return nil
 			}
 			if oldStrm == "" {
-				oldStrm = strings.TrimSpace(deps.TransferChain.ResolveStrmPath(oldCloud, oldRel, proj))
+				oldStrm = strings.TrimSpace(deps.TransferChain.ResolveStrmPathForStorage(oldDestStorage, oldCloud, oldRel, proj))
 			}
 			if oldStrm != "" && (sameWiringLocalPath(oldStrm, srcPath) || sameWiringLocalPath(oldStrm, newStrmPath)) {
 				oldStrm = ""
@@ -4057,11 +4081,6 @@ func collectUpgradeReplaceOldTargets(
 	histRows, err := deps.DB.FindSuccessfulTransferHistoryByMediaEpisode(ctx, tmdbID, string(media.Type), seasonStr, epStr, 20)
 	if err != nil || len(histRows) == 0 {
 		return nil
-	}
-
-	destCloudSlug := normalizeCloudStorageSlug(dirRule.DestStorage)
-	if destIsCloud && !isCloudStorageLabel(destCloudSlug) {
-		destCloudSlug = "u115"
 	}
 
 	seen := make(map[string]bool, len(histRows))
@@ -4097,30 +4116,36 @@ func collectUpgradeReplaceOldTargets(
 					DestFileItem: h.DestFileItem,
 					Src:          h.Src,
 				}); serr == nil && strmRec != nil {
-					if oldFID == "" {
-						oldFID = strings.TrimSpace(strmRec.RemoteFileID)
-					}
-					if oldStrm == "" {
-						oldStrm = strings.TrimSpace(strmRec.StrmPath)
-					}
-					if snapDestStorage == "" {
-						if s := normalizeCloudStorageSlug(strmRec.StorageSlug); isCloudStorageLabel(s) {
-							snapDestStorage = s
+					recSlug := normalizeCloudStorageSlug(strmRec.StorageSlug)
+					if snapDestStorage == "" || !isCloudStorageLabel(recSlug) || recSlug == snapDestStorage {
+						if oldFID == "" {
+							oldFID = strings.TrimSpace(strmRec.RemoteFileID)
+						}
+						if oldStrm == "" {
+							oldStrm = strings.TrimSpace(strmRec.StrmPath)
+						}
+						if snapDestStorage == "" && isCloudStorageLabel(recSlug) {
+							snapDestStorage = recSlug
 						}
 					}
 				}
 			}
 			if oldFID == "" || oldStrm == "" || snapDestStorage == "" {
-				if strmRec, serr := deps.DB.GetStrmByCloudPath(ctx, snapDestStorage, oldCloud); serr == nil && strmRec != nil {
-					if oldFID == "" {
-						oldFID = strings.TrimSpace(strmRec.RemoteFileID)
-					}
-					if oldStrm == "" {
-						oldStrm = strings.TrimSpace(strmRec.StrmPath)
-					}
-					if snapDestStorage == "" {
-						if s := normalizeCloudStorageSlug(strmRec.StorageSlug); isCloudStorageLabel(s) {
-							snapDestStorage = s
+				lookupSlug := snapDestStorage
+				if lookupSlug == "" {
+					lookupSlug = destCloudSlug
+				}
+				if strmRec, serr := deps.DB.GetStrmByCloudPath(ctx, lookupSlug, oldCloud); serr == nil && strmRec != nil {
+					recSlug := normalizeCloudStorageSlug(strmRec.StorageSlug)
+					if !isCloudStorageLabel(recSlug) || recSlug == lookupSlug {
+						if oldFID == "" {
+							oldFID = strings.TrimSpace(strmRec.RemoteFileID)
+						}
+						if oldStrm == "" {
+							oldStrm = strings.TrimSpace(strmRec.StrmPath)
+						}
+						if snapDestStorage == "" && isCloudStorageLabel(recSlug) {
+							snapDestStorage = recSlug
 						}
 					}
 				}
@@ -4134,7 +4159,7 @@ func collectUpgradeReplaceOldTargets(
 			}
 			if oldStrm == "" {
 				if oldRel, rerr := proj.FromCloud(oldCloud); rerr == nil {
-					oldStrm = strings.TrimSpace(deps.TransferChain.ResolveStrmPath(oldCloud, oldRel, proj))
+					oldStrm = strings.TrimSpace(deps.TransferChain.ResolveStrmPathForStorage(snapDestStorage, oldCloud, oldRel, proj))
 				}
 			}
 			if oldStrm != "" && (sameWiringLocalPath(oldStrm, srcPath) || sameWiringLocalPath(oldStrm, newStrmPath)) {
