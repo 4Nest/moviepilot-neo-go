@@ -37,11 +37,48 @@ type ParsedOfflineLink struct {
 }
 
 var (
-	magnetBTIHRe = regexp.MustCompile(`(?i)xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})(?:&|$)`)
-	ed2kHashRe   = regexp.MustCompile(`(?i)^ed2k://\|file\|([^|]+)\|(\d+)\|([0-9a-f]{32})\|`)
-	shareLinkRe  = regexp.MustCompile(`(?i)(?:115\.com|115cdn\.com|anxia\.com)/s/([a-z0-9]+)`)
-	shareCodeRe  = regexp.MustCompile(`(?i)(?:password|receive_code|pwd|提取码|访问码)[=:：\s]*([a-z0-9]{4})`)
+	ed2kHashRe  = regexp.MustCompile(`(?i)^ed2k://\|file\|([^|]+)\|(\d+)\|([0-9a-f]{32})\|`)
+	shareLinkRe = regexp.MustCompile(`(?i)(?:115\.com|115cdn\.com|anxia\.com)/s/([a-z0-9]+)`)
+	shareCodeRe = regexp.MustCompile(`(?i)(?:password|receive_code|pwd|提取码|访问码)[=:：\s]*([a-z0-9]{4})`)
 )
+
+// extractMagnetBTIH 严格按标准 URL query 参数边界解析 magnet 链接中的 xt=urn:btih:<hex40|base32-32>，
+// 忽略其他非 xt 查询参数（如 foo=xt=... / dn=xt=...）中的伪造诱饵哈希。
+func extractMagnetBTIH(rawQuery string) string {
+	for _, part := range strings.Split(rawQuery, "&") {
+		if part == "" {
+			continue
+		}
+		kRaw, vRaw, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		k, kerr := url.QueryUnescape(kRaw)
+		if kerr != nil || !strings.EqualFold(strings.TrimSpace(k), "xt") {
+			continue
+		}
+		v, verr := url.QueryUnescape(vRaw)
+		if verr != nil {
+			continue
+		}
+		trimmed := strings.TrimSpace(v)
+		if !strings.HasPrefix(strings.ToLower(trimmed), "urn:btih:") {
+			continue
+		}
+		token := strings.TrimSpace(trimmed[len("urn:btih:"):])
+		if len(token) == 40 {
+			if _, derr := hex.DecodeString(token); derr == nil {
+				return strings.ToLower(token)
+			}
+		} else if len(token) == 32 {
+			decoded, derr := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(token))
+			if derr == nil && len(decoded) == 20 {
+				return hex.EncodeToString(decoded)
+			}
+		}
+	}
+	return ""
+}
 
 // ParseOfflineURL 解析磁力链接或 ed2k 链接并生成统一防重指纹（magnet 为小写 40 hex InfoHash，ed2k 为 ed2k:<md4>）。
 func ParseOfflineURL(raw string) (*ParsedOfflineLink, error) {
@@ -51,22 +88,15 @@ func ParseOfflineURL(raw string) (*ParsedOfflineLink, error) {
 	}
 	lower := strings.ToLower(s)
 	if strings.HasPrefix(lower, "magnet:?") {
-		m := magnetBTIHRe.FindStringSubmatch(s)
-		if len(m) < 2 {
-			return nil, errors.New("无法从磁力链接提取 btih InfoHash")
+		u, err := url.Parse(s)
+		if err != nil {
+			return nil, errors.New("非法的磁力链接格式")
 		}
-		hash := strings.ToLower(m[1])
-		if len(hash) == 32 {
-			decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(hash))
-			if err != nil || len(decoded) != 20 {
-				return nil, errors.New("非法的 Base32 磁力 InfoHash")
-			}
-			hash = hex.EncodeToString(decoded)
+		hash := extractMagnetBTIH(u.RawQuery)
+		if hash == "" {
+			return nil, errors.New("无法从磁力链接提取合法的 btih InfoHash")
 		}
-		name := ""
-		if u, err := url.Parse(s); err == nil {
-			name = u.Query().Get("dn")
-		}
+		name := u.Query().Get("dn")
 		return &ParsedOfflineLink{Kind: "magnet", InfoHash: hash, Name: name, RawURL: s}, nil
 	}
 	if strings.HasPrefix(lower, "ed2k://") {
@@ -106,6 +136,7 @@ func ParseTorrentBytes(torrentBytes []byte) (*ParsedOfflineLink, error) {
 }
 
 // extractBencodeInfoBytes 在零第三方库前提下精准定位顶层字典 "info" 值的原始切片与 "name"。
+// 严格校验：顶层与嵌套字典禁止重复键（含重复 info 键）、info 值必须为合法 Bencode 字典、根字典完整闭合且无尾随字节。
 func extractBencodeInfoBytes(data []byte) ([]byte, string, error) {
 	if len(data) < 2 || data[0] != 'd' {
 		return nil, "", errors.New("无效的 torrent Bencode 根节点")
@@ -113,24 +144,38 @@ func extractBencodeInfoBytes(data []byte) ([]byte, string, error) {
 	pos := 1
 	var infoSlice []byte
 	var name string
+	seenKeys := make(map[string]struct{})
 
 	for pos < len(data) && data[pos] != 'e' {
 		k, nextPos, err := readBencodeBytes(data, pos)
 		if err != nil {
 			return nil, "", err
 		}
+		keyStr := string(k)
+		if _, dup := seenKeys[keyStr]; dup {
+			return nil, "", fmt.Errorf("torrent 顶层 Bencode 字典包含重复键 %q", keyStr)
+		}
+		seenKeys[keyStr] = struct{}{}
 		pos = nextPos
 		valStart := pos
-		valEnd, err := skipBencodeValue(data, pos)
+		valEnd, err := skipBencodeValueDepth(data, pos, 1)
 		if err != nil {
 			return nil, "", err
 		}
-		if string(k) == "info" {
+		if keyStr == "info" {
+			if valEnd <= valStart || data[valStart] != 'd' {
+				return nil, "", errors.New("torrent info 字段必须是合法 Bencode 字典")
+			}
 			infoSlice = data[valStart:valEnd]
 			name = extractInfoName(infoSlice)
-			break
 		}
 		pos = valEnd
+	}
+	if pos >= len(data) || data[pos] != 'e' {
+		return nil, "", errors.New("torrent 顶层 Bencode 字典未闭合")
+	}
+	if pos+1 != len(data) {
+		return nil, "", errors.New("torrent Bencode 根节点后存在多余数据")
 	}
 	if len(infoSlice) == 0 {
 		return nil, "", errors.New("torrent 缺少 info 字典")
@@ -174,19 +219,31 @@ func extractInfoName(info []byte) string {
 }
 
 func readBencodeBytes(data []byte, pos int) ([]byte, int, error) {
+	if pos < 0 || pos >= len(data) {
+		return nil, pos, errors.New("Bencode 意外结束")
+	}
 	colon := bytes.IndexByte(data[pos:], ':')
 	if colon <= 0 {
 		return nil, pos, errors.New("无效 Bencode 字符串长度")
 	}
-	n, err := strconv.Atoi(string(data[pos : pos+colon]))
+	lenRaw := data[pos : pos+colon]
+	if len(lenRaw) > 1 && lenRaw[0] == '0' {
+		return nil, pos, errors.New("无效 Bencode 字节长度")
+	}
+	for _, ch := range lenRaw {
+		if ch < '0' || ch > '9' {
+			return nil, pos, errors.New("无效 Bencode 字节长度")
+		}
+	}
+	n, err := strconv.Atoi(string(lenRaw))
 	if err != nil || n < 0 {
 		return nil, pos, errors.New("无效 Bencode 字节长度")
 	}
 	start := pos + colon + 1
-	end := start + n
-	if end > len(data) {
+	if n > len(data)-start {
 		return nil, pos, errors.New("Bencode 字符串越界")
 	}
+	end := start + n
 	return data[start:end], end, nil
 }
 
@@ -198,16 +255,23 @@ func skipBencodeValueDepth(data []byte, pos, depth int) (int, error) {
 	if depth > maxOfflineBencodeDepth {
 		return pos, errors.New("Bencode 嵌套深度超限")
 	}
-	if pos >= len(data) {
+	if pos < 0 || pos >= len(data) {
 		return pos, errors.New("Bencode 意外结束")
 	}
 	switch data[pos] {
 	case 'i':
-		end := bytes.IndexByte(data[pos:], 'e')
-		if end < 0 {
-			return pos, errors.New("Bencode 整数缺少结束符")
+		end := bytes.IndexByte(data[pos+1:], 'e')
+		if end <= 0 {
+			return pos, errors.New("Bencode 整数格式无效")
 		}
-		return pos + end + 1, nil
+		numRaw := string(data[pos+1 : pos+1+end])
+		if numRaw[0] == '+' || numRaw == "-0" || (len(numRaw) > 1 && numRaw[0] == '0') || (len(numRaw) > 2 && numRaw[0] == '-' && numRaw[1] == '0') {
+			return pos, errors.New("Bencode 整数格式无效")
+		}
+		if _, err := strconv.ParseInt(numRaw, 10, 64); err != nil {
+			return pos, errors.New("Bencode 整数格式无效")
+		}
+		return pos + 1 + end + 1, nil
 	case 'l':
 		p := pos + 1
 		for p < len(data) && data[p] != 'e' {
@@ -223,11 +287,17 @@ func skipBencodeValueDepth(data []byte, pos, depth int) (int, error) {
 		return p + 1, nil
 	case 'd':
 		p := pos + 1
+		seen := make(map[string]struct{})
 		for p < len(data) && data[p] != 'e' {
-			_, next, err := readBencodeBytes(data, p)
+			k, next, err := readBencodeBytes(data, p)
 			if err != nil {
 				return p, err
 			}
+			ks := string(k)
+			if _, dup := seen[ks]; dup {
+				return p, fmt.Errorf("Bencode 字典包含重复键 %q", ks)
+			}
+			seen[ks] = struct{}{}
 			p, err = skipBencodeValueDepth(data, next, depth+1)
 			if err != nil {
 				return p, err

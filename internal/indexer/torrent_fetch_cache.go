@@ -20,6 +20,8 @@ const (
 	torrentFetchMaxCacheEntries = 512
 )
 
+var torrentFetchFlightTimeout = 60 * time.Second
+
 type torrentFetchCacheEntry struct {
 	res       *TorrentFetchResult
 	err       error
@@ -27,9 +29,11 @@ type torrentFetchCacheEntry struct {
 }
 
 type torrentFetchFlight struct {
-	done chan struct{}
-	res  *TorrentFetchResult
-	err  error
+	done    chan struct{}
+	res     *TorrentFetchResult
+	err     error
+	waiters int
+	cancel  context.CancelFunc
 }
 
 var (
@@ -98,6 +102,40 @@ func resolveTorrentFetchDomain(rawURI string, opts TorrentFetchOptions) string {
 	return ""
 }
 
+func resolveTorrentFetchFlightTimeout(baseClient *http.Client) time.Duration {
+	timeout := torrentFetchFlightTimeout
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	if baseClient != nil && baseClient.Timeout > timeout {
+		timeout = baseClient.Timeout
+	}
+	return timeout
+}
+
+func releaseTorrentFetchFlightWaiter(cacheKey string, fl *torrentFetchFlight) {
+	var cancelFn context.CancelFunc
+	torrentFetchSFMu.Lock()
+	select {
+	case <-fl.done:
+		// 共享拉取已完成，无需干预
+	default:
+		if fl.waiters > 0 {
+			fl.waiters--
+		}
+		if fl.waiters == 0 {
+			if torrentFetchFlights[cacheKey] == fl {
+				delete(torrentFetchFlights, cacheKey)
+			}
+			cancelFn = fl.cancel
+		}
+	}
+	torrentFetchSFMu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+}
+
 func fetchTorrentWithGuard(
 	ctx context.Context,
 	baseClient *http.Client,
@@ -111,6 +149,12 @@ func fetchTorrentWithGuard(
 	if strings.HasPrefix(strings.ToLower(rawURI), "magnet:") {
 		return &TorrentFetchResult{Magnet: rawURI}, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	cacheKey := buildTorrentFetchCacheKey(rawURI, opts)
 	now := time.Now()
@@ -121,44 +165,83 @@ func fetchTorrentWithGuard(
 	}
 	torrentFetchCacheMu.RUnlock()
 
-	// 同 URL 并发 singleflight 合并（防多订阅/并发 worker 重复换票与重复拉取）
+	// 同 URL 并发 singleflight 合并（防多订阅/并发 worker 重复换票与重复拉取）：
+	// 底层拉取与单个 caller ctx 解耦（context.WithoutCancel + 独立超时上限），
+	// leader 取消或提前超时绝不传染给健康并发 follower；仅当全部等待者退出时才取消底层拉取避免 goroutine 泄漏。
+	var (
+		fl        *torrentFetchFlight
+		isLeader  bool
+		flightCtx context.Context
+	)
 	torrentFetchSFMu.Lock()
-	if fl, inFlight := torrentFetchFlights[cacheKey]; inFlight {
-		torrentFetchSFMu.Unlock()
-		select {
-		case <-fl.done:
-			return cloneTorrentFetchResult(fl.res), fl.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	if existing, inFlight := torrentFetchFlights[cacheKey]; inFlight {
+		existing.waiters++
+		fl = existing
+	} else {
+		var flightCancel context.CancelFunc
+		flightCtx, flightCancel = context.WithTimeout(context.WithoutCancel(ctx), resolveTorrentFetchFlightTimeout(baseClient))
+		fl = &torrentFetchFlight{
+			done:    make(chan struct{}),
+			waiters: 1,
+			cancel:  flightCancel,
 		}
+		torrentFetchFlights[cacheKey] = fl
+		isLeader = true
 	}
-	fl := &torrentFetchFlight{done: make(chan struct{})}
-	torrentFetchFlights[cacheKey] = fl
 	torrentFetchSFMu.Unlock()
 
+	if isLeader {
+		go runTorrentFetchFlight(flightCtx, cacheKey, rawURI, baseClient, opts, fetchFn, fl)
+	}
+
+	select {
+	case <-fl.done:
+		return cloneTorrentFetchResult(fl.res), fl.err
+	case <-ctx.Done():
+		releaseTorrentFetchFlightWaiter(cacheKey, fl)
+		return nil, ctx.Err()
+	}
+}
+
+func runTorrentFetchFlight(
+	flightCtx context.Context,
+	cacheKey string,
+	rawURI string,
+	baseClient *http.Client,
+	opts TorrentFetchOptions,
+	fetchFn func(context.Context, *http.Client, TorrentFetchOptions) (*TorrentFetchResult, error),
+	fl *torrentFetchFlight,
+) {
 	var (
 		res *TorrentFetchResult
 		err error
 	)
 	defer func() {
+		if r := recover(); r != nil {
+			res = nil
+			err = fmt.Errorf("种子预取发生内部异常: %v", r)
+		}
 		fl.res = cloneTorrentFetchResult(res)
 		fl.err = err
-		close(fl.done)
 		torrentFetchSFMu.Lock()
 		if torrentFetchFlights[cacheKey] == fl {
 			delete(torrentFetchFlights, cacheKey)
 		}
 		torrentFetchSFMu.Unlock()
+		close(fl.done)
+		if fl.cancel != nil {
+			fl.cancel()
+		}
 	}()
 
 	// 二次查缓存
-	now = time.Now()
+	now := time.Now()
 	torrentFetchCacheMu.RLock()
 	if ent, ok := torrentFetchCache[cacheKey]; ok && now.Before(ent.expiresAt) {
 		torrentFetchCacheMu.RUnlock()
 		res = cloneTorrentFetchResult(ent.res)
 		err = ent.err
-		return res, err
+		return
 	}
 	torrentFetchCacheMu.RUnlock()
 
@@ -171,11 +254,11 @@ func fetchTorrentWithGuard(
 				StatusCode: http.StatusTooManyRequests,
 				Message:    fmt.Sprintf("站点[%s]处于 HTTP 429 限流冷却中，暂缓种子/换票拉取", dom),
 			}
-			return nil, err
+			return
 		}
 	}
 
-	res, err = fetchFn(ctx, baseClient, opts)
+	res, err = fetchFn(flightCtx, baseClient, opts)
 	now = time.Now()
 	if err == nil && res != nil {
 		// 成功结果由本次 singleflight 共享并由调用方（如预检 prefetchedBytes）就地复用；
@@ -183,7 +266,7 @@ func fetchTorrentWithGuard(
 		torrentFetchCacheMu.Lock()
 		delete(torrentFetchCache, cacheKey)
 		torrentFetchCacheMu.Unlock()
-		return res, nil
+		return
 	}
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		// 仅对 HTTP 429 限流写入底层负缓存并联动哨兵冷却；
@@ -191,7 +274,7 @@ func fetchTorrentWithGuard(
 		if isRL, ra := IsRateLimitError(err); isRL {
 			negTTL := torrentFetchNegRateLimitTTL
 			if sent != nil && dom != "" {
-				if backoff := sent.RecordRateLimit(context.WithoutCancel(ctx), dom, ra, err.Error()); backoff > negTTL {
+				if backoff := sent.RecordRateLimit(context.WithoutCancel(flightCtx), dom, ra, err.Error()); backoff > negTTL {
 					negTTL = backoff
 				}
 			} else if ra > negTTL {
@@ -206,7 +289,6 @@ func fetchTorrentWithGuard(
 			torrentFetchCacheMu.Unlock()
 		}
 	}
-	return res, err
 }
 
 func pruneTorrentFetchCacheLocked(now time.Time) {
