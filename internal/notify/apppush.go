@@ -192,6 +192,7 @@ type AppPushConfig struct {
 	Name                string
 	Provider            string // bark | webhook | gotify | pushplus
 	ServerURL           string
+	Method              string // Webhook HTTP 方法（默认 POST，仅允许 GET / POST / PUT / PATCH）
 	TokenOrKey          string // Bark Key / Gotify App Token / PushPlus Token / Webhook Bearer
 	Headers             map[string]string
 	Group               string
@@ -199,6 +200,145 @@ type AppPushConfig struct {
 	Priority            int    // Gotify priority
 	AllowPrivateNetwork bool   // 默认 false 严防 SSRF；仅内网自建或单元测试显式放行
 	HTTPClient          *http.Client
+}
+
+// NormalizeWebhookMethod 校验并归一化 Webhook HTTP 请求方法（默认 POST，白名单 GET/POST/PUT/PATCH）。
+func NormalizeWebhookMethod(raw string) (string, error) {
+	m := strings.ToUpper(strings.TrimSpace(raw))
+	if m == "" {
+		return http.MethodPost, nil
+	}
+	switch m {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch:
+		return m, nil
+	default:
+		return "", fmt.Errorf("不支持的 Webhook 请求方法: %s（仅支持 GET/POST/PUT/PATCH）", m)
+	}
+}
+
+func isValidHTTPHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if isAlphaNum {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeHTTPHeaderValue(val string) bool {
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if c == '\r' || c == '\n' || c == 0 {
+			return false
+		}
+		if c < 0x20 && c != '\t' {
+			return false
+		}
+		if c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func isBlockedWebhookHeader(canonKey string) bool {
+	switch strings.ToLower(strings.TrimSpace(canonKey)) {
+	case "host", "content-length", "transfer-encoding", "connection",
+		"proxy-authorization", "proxy-connection", "te", "trailer", "upgrade":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeWebhookHeaderEntry(rawKey, rawVal string) (string, string, bool) {
+	k := strings.TrimSpace(rawKey)
+	if !isValidHTTPHeaderName(k) {
+		return "", "", false
+	}
+	canonKey := http.CanonicalHeaderKey(k)
+	if isBlockedWebhookHeader(canonKey) {
+		return "", "", false
+	}
+	v := strings.TrimSpace(rawVal)
+	if !isSafeHTTPHeaderValue(v) {
+		return "", "", false
+	}
+	return canonKey, v, true
+}
+
+// ParseWebhookHeaders 解析配置中的 WEBHOOK_HEADERS（支持多行 "Key: Value" 文本、JSON 对象字符串或 map），
+// 并过滤非法 Header 名、CRLF/控制字符及危险逐跳头（Host/Content-Length/Transfer-Encoding 等）。
+func ParseWebhookHeaders(raw any) map[string]string {
+	if raw == nil {
+		return nil
+	}
+	out := make(map[string]string)
+	addPair := func(k, v string) {
+		if canonKey, cleanVal, ok := sanitizeWebhookHeaderEntry(k, v); ok {
+			out[canonKey] = cleanVal
+		}
+	}
+	switch x := raw.(type) {
+	case map[string]string:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			addPair(k, x[k])
+		}
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if x[k] == nil {
+				continue
+			}
+			addPair(k, fmt.Sprint(x[k]))
+		}
+	case string:
+		trimmed := strings.TrimSpace(x)
+		if trimmed == "" {
+			return nil
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &m); err == nil && len(m) > 0 {
+				return ParseWebhookHeaders(m)
+			}
+		}
+		for _, line := range strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			idx := strings.IndexByte(line, ':')
+			if idx <= 0 {
+				continue
+			}
+			addPair(line[:idx], line[idx+1:])
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // AppPushClient 实现通用多后端 AppPush 通知发送驱动（含 SSRF 校验）。
@@ -283,6 +423,11 @@ func (a *AppPushClient) sendWebhook(ctx context.Context, msg domain.Notification
 	if err := ValidateExternalURL(ctx, endpoint, a.cfg.AllowPrivateNetwork); err != nil {
 		return "", err
 	}
+	method, err := NormalizeWebhookMethod(a.cfg.Method)
+	if err != nil {
+		return "", err
+	}
+	sentAt := time.Now().UTC().Format(time.RFC3339)
 	payload := map[string]any{
 		"channel":  a.name,
 		"mtype":    msg.MType,
@@ -292,7 +437,7 @@ func (a *AppPushClient) sendWebhook(ctx context.Context, msg domain.Notification
 		"link":     msg.Link,
 		"userid":   msg.UserID,
 		"username": msg.Username,
-		"sent_at":  time.Now().UTC().Format(time.RFC3339),
+		"sent_at":  sentAt,
 	}
 	headers := make(map[string]string, len(a.cfg.Headers)+1)
 	hasCustomAuth := false
@@ -302,25 +447,46 @@ func (a *AppPushClient) sendWebhook(ctx context.Context, msg domain.Notification
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		trimmedKey := strings.TrimSpace(k)
-		if trimmedKey == "" {
+		canonKey, cleanVal, ok := sanitizeWebhookHeaderEntry(k, a.cfg.Headers[k])
+		if !ok {
 			continue
 		}
-		canonKey := http.CanonicalHeaderKey(trimmedKey)
-		val := a.cfg.Headers[k]
 		if strings.EqualFold(canonKey, "Authorization") {
-			if strings.TrimSpace(val) != "" {
+			if cleanVal != "" {
 				hasCustomAuth = true
-				headers[canonKey] = val
+				headers[canonKey] = cleanVal
 			}
 			continue
 		}
-		headers[canonKey] = val
+		headers[canonKey] = cleanVal
 	}
 	if tok := strings.TrimSpace(a.cfg.TokenOrKey); tok != "" && !hasCustomAuth {
 		headers["Authorization"] = "Bearer " + tok
 	}
-	return a.doJSONPost(ctx, endpoint, payload, headers)
+	if method == http.MethodGet {
+		u, parseErr := url.Parse(endpoint)
+		if parseErr != nil {
+			return "", fmt.Errorf("无效 URL: %w", parseErr)
+		}
+		q := u.Query()
+		setIfNonEmpty := func(k, v string) {
+			if strings.TrimSpace(v) != "" {
+				q.Set(k, v)
+			}
+		}
+		setIfNonEmpty("channel", a.name)
+		setIfNonEmpty("mtype", msg.MType)
+		setIfNonEmpty("title", msg.Title)
+		setIfNonEmpty("text", msg.Text)
+		setIfNonEmpty("image", msg.Image)
+		setIfNonEmpty("link", msg.Link)
+		setIfNonEmpty("userid", msg.UserID)
+		setIfNonEmpty("username", msg.Username)
+		setIfNonEmpty("sent_at", sentAt)
+		u.RawQuery = q.Encode()
+		return a.doRequestWithID(ctx, http.MethodGet, u.String(), nil, headers)
+	}
+	return a.doRequestWithID(ctx, method, endpoint, payload, headers)
 }
 
 func (a *AppPushClient) sendGotify(ctx context.Context, msg domain.NotificationMessage) (string, error) {
@@ -435,7 +601,11 @@ func classifyPushPlusBizStatus(code int, msg string) int {
 }
 
 func (a *AppPushClient) doJSONPost(ctx context.Context, endpoint string, payload any, extraHeaders map[string]string) (string, error) {
-	body, err := a.doJSONPostRaw(ctx, endpoint, payload, extraHeaders)
+	return a.doRequestWithID(ctx, http.MethodPost, endpoint, payload, extraHeaders)
+}
+
+func (a *AppPushClient) doRequestWithID(ctx context.Context, method, endpoint string, payload any, extraHeaders map[string]string) (string, error) {
+	body, err := a.doRequestRaw(ctx, method, endpoint, payload, extraHeaders)
 	if err != nil {
 		return "", err
 	}
@@ -449,15 +619,26 @@ func (a *AppPushClient) doJSONPost(ctx context.Context, endpoint string, payload
 }
 
 func (a *AppPushClient) doJSONPostRaw(ctx context.Context, endpoint string, payload any, extraHeaders map[string]string) ([]byte, error) {
-	rawReq, err := json.Marshal(payload)
-	if err != nil {
-		return nil, errors.New("推送载荷序列化失败")
+	return a.doRequestRaw(ctx, http.MethodPost, endpoint, payload, extraHeaders)
+}
+
+func (a *AppPushClient) doRequestRaw(ctx context.Context, method, endpoint string, payload any, extraHeaders map[string]string) ([]byte, error) {
+	var bodyReader io.Reader
+	hasJSONBody := payload != nil && method != http.MethodGet
+	if hasJSONBody {
+		rawReq, err := json.Marshal(payload)
+		if err != nil {
+			return nil, errors.New("推送载荷序列化失败")
+		}
+		bodyReader = bytes.NewReader(rawReq)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawReq))
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
 	if err != nil {
 		return nil, errors.New("构造推送请求失败")
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if hasJSONBody {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if len(extraHeaders) > 0 {
 		hdrKeys := make([]string, 0, len(extraHeaders))
 		for k := range extraHeaders {
@@ -465,8 +646,8 @@ func (a *AppPushClient) doJSONPostRaw(ctx context.Context, endpoint string, payl
 		}
 		sort.Strings(hdrKeys)
 		for _, k := range hdrKeys {
-			if trimmed := strings.TrimSpace(k); trimmed != "" {
-				req.Header.Set(http.CanonicalHeaderKey(trimmed), extraHeaders[k])
+			if canonKey, cleanVal, ok := sanitizeWebhookHeaderEntry(k, extraHeaders[k]); ok {
+				req.Header.Set(canonKey, cleanVal)
 			}
 		}
 	}

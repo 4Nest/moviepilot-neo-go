@@ -3678,6 +3678,40 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 		regs    []notify.ChannelRegistration
 		firstTG *notify.TelegramClient
 	)
+	seenChannelKeys := make(map[string]struct{})
+	allocUniqueChannelName := func(rawName, fallback, itemID string) string {
+		baseName := strings.TrimSpace(rawName)
+		if baseName == "" {
+			baseName = fallback
+		}
+		baseKey := strings.ToLower(baseName)
+		if _, exists := seenChannelKeys[baseKey]; !exists {
+			seenChannelKeys[baseKey] = struct{}{}
+			return baseName
+		}
+		if id := strings.TrimSpace(itemID); id != "" {
+			cand := baseName + "#" + id
+			candKey := strings.ToLower(cand)
+			if _, exists := seenChannelKeys[candKey]; !exists {
+				seenChannelKeys[candKey] = struct{}{}
+				if sysLog != nil {
+					sysLog.WarnContext(ctx, "检测到重名通知渠道，已按稳定 ID 隔离注册键", "name", baseName, "isolated_name", cand)
+				}
+				return cand
+			}
+		}
+		for seq := 2; ; seq++ {
+			cand := fmt.Sprintf("%s#%d", baseName, seq)
+			candKey := strings.ToLower(cand)
+			if _, exists := seenChannelKeys[candKey]; !exists {
+				seenChannelKeys[candKey] = struct{}{}
+				if sysLog != nil {
+					sysLog.WarnContext(ctx, "检测到重名通知渠道，已按序号隔离注册键", "name", baseName, "isolated_name", cand)
+				}
+				return cand
+			}
+		}
+	}
 	raw, ok, err := database.GetConfig(ctx, "Notifications")
 	if err == nil && ok && raw != nil {
 		if arr, ok := raw.([]any); ok {
@@ -3692,6 +3726,7 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 					}
 				}
 				name := strings.TrimSpace(firstMapString(m, "name"))
+				itemID := strings.TrimSpace(firstMapString(m, "id"))
 				tp := strings.ToLower(strings.TrimSpace(firstMapString(m, "type")))
 				switches := parseStringListAny(m["switchs"])
 				cfgMap, _ := m["config"].(map[string]any)
@@ -3738,10 +3773,7 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 					if tok == "" {
 						continue
 					}
-					chName := name
-					if chName == "" {
-						chName = "telegram"
-					}
+					chName := allocUniqueChannelName(name, "telegram", itemID)
 					cli := notify.NewTelegramClient(notify.TelegramConfig{
 						Name:               chName,
 						BotToken:           tok,
@@ -3777,10 +3809,7 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 					if corpID == "" || appSecret == "" {
 						continue
 					}
-					chName := name
-					if chName == "" {
-						chName = "wechat"
-					}
+					chName := allocUniqueChannelName(name, "wechat", itemID)
 					regs = append(regs, notify.ChannelRegistration{
 						Driver: notify.NewWeComClient(notify.WeComConfig{
 							Name:          chName,
@@ -3801,7 +3830,7 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 					if provider == "" {
 						if tp == "apppush" {
 							switch {
-							case firstMapString(cfgMap, "WEBHOOK_URL", "webhook_url") != "":
+							case firstMapString(cfgMap, "PUSH_RELAY_URL", "push_relay_url", "WEBHOOK_URL", "webhook_url") != "":
 								provider = notify.AppPushProviderWebhook
 							case firstMapString(cfgMap, "BARK_SERVER", "BARK_KEY", "bark_key") != "":
 								provider = notify.AppPushProviderBark
@@ -3816,11 +3845,20 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 							provider = tp
 						}
 					}
-					serverURL := firstMapString(cfgMap, "server_url", "url", "WEBHOOK_URL", "webhook_url", "BARK_SERVER", "GOTIFY_URL", "PUSHPLUS_URL")
-					tok := firstMapString(cfgMap, "token", "key", "api_key", "PUSH_RELAY_KEY", "BARK_KEY", "bark_key", "GOTIFY_TOKEN", "PUSHPLUS_TOKEN", "bearer_token")
+					serverURL := firstMapString(cfgMap, "server_url", "url", "PUSH_RELAY_URL", "push_relay_url", "WEBHOOK_URL", "webhook_url", "BARK_SERVER", "GOTIFY_URL", "PUSHPLUS_URL")
+					tok := firstMapString(cfgMap, "token", "key", "api_key", "PUSH_RELAY_KEY", "push_relay_key", "BARK_KEY", "bark_key", "GOTIFY_TOKEN", "PUSHPLUS_TOKEN", "bearer_token")
 					if serverURL == "" && tok == "" {
 						continue
 					}
+					webhookMethod := firstMapString(cfgMap, "WEBHOOK_METHOD", "webhook_method", "method")
+					var rawHeaders any
+					for _, hk := range []string{"WEBHOOK_HEADERS", "webhook_headers", "headers"} {
+						if hv, exists := cfgMap[hk]; exists && hv != nil {
+							rawHeaders = hv
+							break
+						}
+					}
+					webhookHeaders := notify.ParseWebhookHeaders(rawHeaders)
 					allowPrivate := false
 					if av, exists := cfgMap["allow_private_network"]; exists {
 						if b, ok := parseFlexBool(av); ok {
@@ -3831,16 +3869,15 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 							allowPrivate = b
 						}
 					}
-					chName := name
-					if chName == "" {
-						chName = tp
-					}
+					chName := allocUniqueChannelName(name, tp, itemID)
 					regs = append(regs, notify.ChannelRegistration{
 						Driver: notify.NewAppPushClient(notify.AppPushConfig{
 							Name:                chName,
 							Provider:            provider,
 							ServerURL:           serverURL,
+							Method:              webhookMethod,
 							TokenOrKey:          tok,
+							Headers:             webhookHeaders,
 							Group:               firstMapString(cfgMap, "group"),
 							Template:            firstMapString(cfgMap, "template"),
 							Priority:            parseFlexInt(cfgMap["priority"]),

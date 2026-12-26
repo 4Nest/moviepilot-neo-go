@@ -331,23 +331,29 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 	}
 
 	var sentChannels []string
+	var skippedChannels []string
 	var errMsgs []string
 	for _, target := range targets {
 		msg := domain.NotificationMessage{
-			Channel:      target.driverName,
-			MType:        notify.NotificationCategoryForTemplate(tplType),
-			Title:        rendered.Title,
-			Text:         rendered.Text,
-			Image:        imgURL,
-			Link:         linkURL,
-			ParseMode:    rendered.ParseMode,
+			Channel:          target.driverName,
+			MType:            notify.NotificationCategoryForTemplate(tplType),
+			Title:            rendered.Title,
+			Text:             rendered.Text,
+			Image:            imgURL,
+			Link:             linkURL,
+			ParseMode:        rendered.ParseMode,
 			RichHTML:         richHTMLToSend,
 			RichMarkdown:     richMDToSend,
 			ForcePlain:       forcePlain,
 			SkipDispatchHook: true,
 		}
-		if _, sendErr := s.deps.Notifier.Send(ctx, msg); sendErr != nil {
+		_, delivered, sendErr := s.deps.Notifier.SendWithStats(ctx, msg)
+		if sendErr != nil {
 			errMsgs = append(errMsgs, fmt.Sprintf("%s：%s", target.displayName, sendErr.Error()))
+			continue
+		}
+		if delivered <= 0 {
+			skippedChannels = append(skippedChannels, target.displayName)
 			continue
 		}
 		sentChannels = append(sentChannels, target.displayName)
@@ -358,18 +364,25 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 		if mode == "plain" {
 			modeLabel = "普通模板"
 		}
+		respData := map[string]any{
+			"sent_channels": sentChannels,
+			"mode":          mode,
+			"sample_label":  sample.SampleLabel,
+		}
+		if len(skippedChannels) > 0 {
+			respData["skipped_channels"] = skippedChannels
+		}
 		writeJSON(w, http.StatusOK, APIResponse{
 			Success: true,
 			Message: fmt.Sprintf("已发送%s测试（%s）至：%s", modeLabel, sample.SampleLabel, strings.Join(sentChannels, "、")),
-			Data: map[string]any{
-				"sent_channels": sentChannels,
-				"mode":          mode,
-				"sample_label":  sample.SampleLabel,
-			},
+			Data:    respData,
 		})
 		return
 	}
 
+	if len(skippedChannels) > 0 {
+		errMsgs = append(errMsgs, fmt.Sprintf("渠道 %s 未实际投递（当前场景通知范围已关闭、仅限管理员且无可用管理员目标，或被分类开关过滤）", strings.Join(skippedChannels, "、")))
+	}
 	errText := strings.Join(errMsgs, "；")
 	if errText == "" {
 		errText = "测试通知发送失败"
@@ -377,6 +390,12 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: false,
 		Message: errText,
+		Data: map[string]any{
+			"sent_channels":    []string{},
+			"skipped_channels": skippedChannels,
+			"mode":             mode,
+			"sample_label":     sample.SampleLabel,
+		},
 	})
 }
 
@@ -396,6 +415,7 @@ func (s *Server) selectEnabledTemplateTestChannels(ctx context.Context, tplType,
 	}
 
 	var enabled []templateTestChannelTarget
+	seenDrivers := make(map[string]bool)
 	if s.deps.DB != nil {
 		if raw, ok, err := s.deps.DB.GetConfig(ctx, "Notifications"); err == nil && ok && raw != nil {
 			if arr, ok := raw.([]any); ok {
@@ -418,9 +438,11 @@ func (s *Server) selectEnabledTemplateTestChannels(ctx context.Context, tplType,
 					if drvName == "" {
 						drvName = tp
 					}
-					if drvName == "" || !registered[strings.ToLower(drvName)] {
+					drvKey := strings.ToLower(drvName)
+					if drvKey == "" || !registered[drvKey] || seenDrivers[drvKey] {
 						continue
 					}
+					seenDrivers[drvKey] = true
 					var sws []string
 					if swArr, ok := m["switchs"].([]any); ok {
 						for _, sw := range swArr {
@@ -434,7 +456,7 @@ func (s *Server) selectEnabledTemplateTestChannels(ctx context.Context, tplType,
 						disp = drvName
 					}
 					enabled = append(enabled, templateTestChannelTarget{
-						driverName:  strings.ToLower(drvName),
+						driverName:  drvKey,
 						displayName: disp,
 						channelType: tp,
 						switches:    sws,
@@ -479,6 +501,7 @@ func (s *Server) selectEnabledTemplateTestChannels(ctx context.Context, tplType,
 
 	wantCat := notify.NotificationCategoryForTemplate(tplType)
 	if wantCat != "" {
+		wantNorm := notify.NormalizeNotificationCategory(wantCat)
 		var matched []templateTestChannelTarget
 		for _, item := range enabled {
 			if len(item.switches) == 0 {
@@ -486,7 +509,7 @@ func (s *Server) selectEnabledTemplateTestChannels(ctx context.Context, tplType,
 				continue
 			}
 			for _, sw := range item.switches {
-				if sw == wantCat {
+				if sw == wantCat || notify.NormalizeNotificationCategory(sw) == wantNorm {
 					matched = append(matched, item)
 					break
 				}

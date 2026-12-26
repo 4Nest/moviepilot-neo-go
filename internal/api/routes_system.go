@@ -1089,6 +1089,11 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 				return status, msg
 			}
 		}
+		if upperKey == "NOTIFICATIONS" {
+			if status, msg := validateNotificationsSetting(arr); msg != "" {
+				return status, msg
+			}
+		}
 	case "STRUCTUREDFILTERPROFILES":
 		if !jsonParsed {
 			return http.StatusBadRequest, "StructuredFilterProfiles 必须是合法的 JSON 数组"
@@ -1213,6 +1218,39 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 				return http.StatusBadRequest, fmt.Sprintf("WordsSyncSources 第 %d 项 url 不合法: %v", idx+1, err)
 			}
 		}
+	}
+	return 0, ""
+}
+
+// validateNotificationsSetting 校验 POST /api/v1/system/setting/Notifications 提交的通知渠道配置：
+// 拒绝不区分大小写的重名渠道，避免 Dispatcher 注册键碰撞与交互 Bot split-brain。
+func validateNotificationsSetting(arr []any) (int, string) {
+	seen := make(map[string]string, len(arr))
+	for idx, rawItem := range arr {
+		m, ok := rawItem.(map[string]any)
+		if !ok {
+			return http.StatusBadRequest, fmt.Sprintf("Notifications 第 %d 项必须是对象", idx+1)
+		}
+		name := strings.TrimSpace(firstNonEmptyMapStr(m, "name"))
+		tp := strings.ToLower(strings.TrimSpace(firstNonEmptyMapStr(m, "type")))
+		switch tp {
+		case "tg":
+			tp = "telegram"
+		case "wecom":
+			tp = "wechat"
+		}
+		effectiveName := name
+		if effectiveName == "" {
+			effectiveName = tp
+		}
+		if effectiveName == "" {
+			continue
+		}
+		normKey := strings.ToLower(effectiveName)
+		if prevName, exists := seen[normKey]; exists {
+			return http.StatusBadRequest, fmt.Sprintf("通知渠道名称重复（不区分大小写）：%q 与 %q 冲突，请为每个渠道设置唯一名称", prevName, effectiveName)
+		}
+		seen[normKey] = effectiveName
 	}
 	return 0, ""
 }
