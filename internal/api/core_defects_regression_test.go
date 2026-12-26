@@ -65,9 +65,10 @@ func TestWorkflowActionsSanitizePreserveAndLexTokens(t *testing.T) {
 				},
 			},
 			map[string]any{
-				"type": "FallbackIndexAction",
+				"id":   "act-2",
+				"type": "SecondSecretAction",
 				"data": map[string]any{
-					"secret": "INDEX_FALLBACK_SECRET_ZZZ",
+					"secret": "SECOND_ACTION_SECRET_ZZZ",
 					"note":   "old-note",
 				},
 			},
@@ -100,7 +101,7 @@ func TestWorkflowActionsSanitizePreserveAndLexTokens(t *testing.T) {
 			"REAL_COOKIE_3322",
 			"REAL_PASSKEY_1100",
 			"NESTED_SECRET_AAA",
-			"INDEX_FALLBACK_SECRET_ZZZ",
+			"SECOND_ACTION_SECRET_ZZZ",
 		} {
 			if strings.Contains(text, leak) {
 				t.Fatalf("GET %s 泄漏明文凭据 %q: %s", endpoint, leak, text)
@@ -139,7 +140,7 @@ func TestWorkflowActionsSanitizePreserveAndLexTokens(t *testing.T) {
 		t.Fatalf("context.meta_info.tokens 被误伤: %#v", ctxMeta["tokens"])
 	}
 
-	// 2. 前端带着掩码占位符提交 PUT 更新（故意修改普通字段，并保持 act-1 按 id 匹配、无 id 项兜底按索引匹配）
+	// 2. 前端带着掩码占位符提交 PUT 更新（按稳定 action.id 匹配保留真实密钥，严禁下标跨节点回退）
 	putPayload := map[string]any{
 		"name":         "cred-and-tokens-wf",
 		"trigger_type": "timer",
@@ -164,7 +165,7 @@ func TestWorkflowActionsSanitizePreserveAndLexTokens(t *testing.T) {
 			},
 			map[string]any{
 				"id":   "act-2",
-				"type": "FallbackIndexAction",
+				"type": "SecondSecretAction",
 				"data": map[string]any{
 					"secret": "******",
 					"note":   "new-note",
@@ -198,8 +199,8 @@ func TestWorkflowActionsSanitizePreserveAndLexTokens(t *testing.T) {
 		t.Fatalf("嵌套切片真实密钥被掩码覆盖: %+v", pAuthToks[0])
 	}
 	pData1 := persisted.Actions[1].(map[string]any)["data"].(map[string]any)
-	if pData1["secret"] != "INDEX_FALLBACK_SECRET_ZZZ" || pData1["note"] != "new-note" {
-		t.Fatalf("兜底按索引匹配的 action 真实密钥未保留或 note 未更新: %+v", pData1)
+	if pData1["secret"] != "SECOND_ACTION_SECRET_ZZZ" || pData1["note"] != "new-note" {
+		t.Fatalf("按稳定 id 匹配的 action 真实密钥未保留或 note 未更新: %+v", pData1)
 	}
 }
 

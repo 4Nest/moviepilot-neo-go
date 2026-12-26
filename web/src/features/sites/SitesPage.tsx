@@ -70,6 +70,7 @@ import { SiteAuthRequiredNotice } from './SiteAuthRequiredNotice'
 import { useSiteAuthStatus } from './useSiteAuthStatus'
 import {
   SITE_STATUS_FILTER_OPTIONS,
+  extractNormalizedSiteHost,
   formatBytesParts,
   getApiFailureMessage,
   getConnectionStatus,
@@ -426,9 +427,27 @@ export default function SitesPage() {
       if (!payload.name || !payload.url) {
         throw new Error('请填写站点名称与地址')
       }
+      const originalSite = draft.id ? sites.find(s => s.id === draft.id) : undefined
+      if (originalSite && typeof payload.url === 'string') {
+        const origUrlHost = extractNormalizedSiteHost(originalSite.url)
+        const origDomainHost = extractNormalizedSiteHost(originalSite.domain)
+        const nextUrlHost = extractNormalizedSiteHost(payload.url)
+        const payloadDomainHost = extractNormalizedSiteHost(
+          typeof payload.domain === 'string' ? payload.domain : '',
+        )
+        const domainWasAutoDerived = !origDomainHost || (Boolean(origUrlHost) && origDomainHost === origUrlHost)
+        const domainNotCustomized = !payloadDomainHost || payloadDomainHost === origDomainHost
+        if (domainWasAutoDerived && domainNotCustomized && nextUrlHost && nextUrlHost !== origUrlHost) {
+          try {
+            payload.domain = new URL(payload.url).hostname.toLowerCase()
+          } catch {
+            delete payload.domain
+          }
+        }
+      }
       if (!payload.domain && typeof payload.url === 'string') {
         try {
-          payload.domain = new URL(payload.url).hostname
+          payload.domain = new URL(payload.url).hostname.toLowerCase()
         } catch {
           // 交由后端解析
         }

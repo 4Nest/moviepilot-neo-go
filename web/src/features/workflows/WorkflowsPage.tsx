@@ -128,10 +128,13 @@ import {
   buildStyledWorkflowEdge,
   findWorkflowActionCatalog,
   getWorkflowActionCategory,
+  normalizeEdgesForPersistence,
   normalizeWorkflowActionType,
   orderWorkflowActionsForPreview,
   reactFlowToBackend,
   readNodeRuntimePolicy,
+  stripMaskedWorkflowSecrets,
+  wouldCreateWorkflowCycle,
   type BackendAction,
   type BackendFlow,
   type WorkflowEdgeData,
@@ -367,10 +370,7 @@ const WORKFLOW_TRIGGER_EVENT_MAP = new Map(WORKFLOW_TRIGGER_EVENTS.map(ev => [ev
 const CUSTOM_EVENT_SENTINEL = '__custom__'
 
 function serializeCanvasSnapshot(nodes: Node<WorkflowNodeData>[], edges: Edge<WorkflowEdgeData>[]): string {
-  const normalizedEdges = edges.map(edge =>
-    edge.data?.simState !== undefined ? { ...edge, animated: Boolean(edge.data?.__meta?.animated) } : edge,
-  )
-  return JSON.stringify(reactFlowToBackend(nodes, normalizedEdges))
+  return JSON.stringify(reactFlowToBackend(nodes, normalizeEdgesForPersistence(edges)))
 }
 
 function formatSimScenarioLabel(scenario?: string): string {
@@ -664,6 +664,10 @@ function WorkflowCanvasWorkspace({
     (sourceId: string, targetId: string) => {
       if (!sourceId || !targetId || sourceId === targetId) return false
       if (edges.some(e => e.source === sourceId && e.target === targetId)) return false
+      if (wouldCreateWorkflowCycle(edges, sourceId, targetId)) {
+        toast.error('禁止形成循环依赖：目标节点已是当前节点的上游，请保持工作流为有向无环图（DAG）')
+        return false
+      }
       onRecordHistory()
       const edgeId = `e-${sourceId}-${targetId}-${Date.now().toString(36)}`
       const styled = buildStyledWorkflowEdge({
@@ -679,6 +683,15 @@ function WorkflowCanvasWorkspace({
       return true
     },
     [edges, onRecordHistory, setEdges],
+  )
+
+  const isValidConnection = useCallback(
+    (conn: Edge<WorkflowEdgeData> | Connection) => {
+      if (!conn.source || !conn.target || conn.source === conn.target) return false
+      if (edges.some(e => e.source === conn.source && e.target === conn.target)) return false
+      return !wouldCreateWorkflowCycle(edges, conn.source, conn.target)
+    },
+    [edges],
   )
 
   const onConnect = useCallback(
@@ -744,13 +757,16 @@ function WorkflowCanvasWorkspace({
     (node: Node<WorkflowNodeData>) => {
       onRecordHistory()
       const id = `action_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`
+      const clonedData = structuredClone(node.data)
+      const { cleaned: cleanedParams, clearedCount } = stripMaskedWorkflowSecrets(clonedData.params || {})
       const cloned: Node<WorkflowNodeData> = {
         ...structuredClone(node),
         id,
         selected: false,
         position: { x: node.position.x + 48, y: node.position.y + 48 },
         data: {
-          ...structuredClone(node.data),
+          ...clonedData,
+          params: cleanedParams,
           label: `${node.data.label} (副本)`,
           simState: undefined,
           simMessage: undefined,
@@ -760,7 +776,11 @@ function WorkflowCanvasWorkspace({
       setNodes(nds => [...nds, cloned])
       setSelectedNodeId(id)
       setSelectedEdgeId(null)
-      toast.success('已复制节点')
+      if (clearedCount > 0) {
+        toast.warning('已复制节点，副本中的脱敏凭据已清空，请重新填写后再保存')
+      } else {
+        toast.success('已复制节点')
+      }
     },
     [onRecordHistory, setNodes, setSelectedEdgeId, setSelectedNodeId],
   )
@@ -1019,6 +1039,7 @@ function WorkflowCanvasWorkspace({
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
+            isValidConnection={isValidConnection}
             onNodeDragStart={handleNodeDragStart}
             onNodeDragStop={handleNodeDragStop}
             onBeforeDelete={async ({ nodes: delNodes, edges: delEdges }) => {
@@ -1226,10 +1247,20 @@ function WorkflowCanvasWorkspace({
             const upstreamSourceIds = new Set(upstreamEdges.map(e => e.source))
             const downstreamTargetIds = new Set(downstreamEdges.map(e => e.target))
             const availableUpstreamOptions = nodes
-              .filter(n => n.id !== selectedNode.id && !upstreamSourceIds.has(n.id))
+              .filter(
+                n =>
+                  n.id !== selectedNode.id &&
+                  !upstreamSourceIds.has(n.id) &&
+                  !wouldCreateWorkflowCycle(edges, n.id, selectedNode.id),
+              )
               .map(n => ({ value: n.id, label: n.data.label || n.id }))
             const availableDownstreamOptions = nodes
-              .filter(n => n.id !== selectedNode.id && !downstreamTargetIds.has(n.id))
+              .filter(
+                n =>
+                  n.id !== selectedNode.id &&
+                  !downstreamTargetIds.has(n.id) &&
+                  !wouldCreateWorkflowCycle(edges, selectedNode.id, n.id),
+              )
               .map(n => ({ value: n.id, label: n.data.label || n.id }))
             const upstreamSelectOptions = [
               {
@@ -2125,14 +2156,15 @@ export default function WorkflowsPage() {
         const names = jsonErrorEntries.map(e => `「${e.label}」`).join('、')
         throw new Error(`节点 ${names} 存在 JSON 语法错误，无法保存`)
       }
-      const { actions, flows } = reactFlowToBackend(nodes, edges)
+      const normalizedEdges = normalizeEdgesForPersistence(edges)
+      const { actions, flows } = reactFlowToBackend(nodes, normalizedEdges)
       const res = await api.put(`workflow/${editorWf.id}`, {
         ...editorWf,
         actions,
         flows,
       })
       assertApiSuccess(res, '保存工作流画布失败，请检查节点配置后重试')
-      return serializeCanvasSnapshot(nodes, edges)
+      return serializeCanvasSnapshot(nodes, normalizedEdges)
     },
     onSuccess: savedSnap => {
       if (savedSnap) setCanvasBaseline(savedSnap)
@@ -2274,28 +2306,52 @@ export default function WorkflowsPage() {
     setImportingJson(true)
     let okCount = 0
     let failCount = 0
+    let totalClearedSecrets = 0
     try {
       for (const item of valid) {
         try {
+          const rawActions = Array.isArray(item.actions) ? item.actions : []
+          const cleanedActionsRes = stripMaskedWorkflowSecrets(rawActions)
+          const cleanedEventCondRes = item.event_conditions
+            ? stripMaskedWorkflowSecrets(item.event_conditions)
+            : { cleaned: undefined, clearedCount: 0 }
+          const cleanedExecCfgRes = item.execution_config
+            ? stripMaskedWorkflowSecrets(item.execution_config)
+            : { cleaned: undefined, clearedCount: 0 }
+          const itemCleared =
+            cleanedActionsRes.clearedCount +
+            cleanedEventCondRes.clearedCount +
+            cleanedExecCfgRes.clearedCount
+
           const res: any = await api.post('workflow/', {
             name: String(item.name).trim(),
             description: String(item.description || ''),
             trigger_type: String(item.trigger_type || 'manual'),
             timer: item.timer || undefined,
             event_type: item.event_type || undefined,
-            event_conditions: item.event_conditions || undefined,
-            execution_config: item.execution_config || undefined,
-            actions: Array.isArray(item.actions) ? item.actions : [],
+            event_conditions: cleanedEventCondRes.cleaned,
+            execution_config: cleanedExecCfgRes.cleaned,
+            actions: cleanedActionsRes.cleaned,
             flows: Array.isArray(item.flows) ? item.flows : [],
           })
-          if (res && res.success === false) failCount++
-          else okCount++
+          if (res && res.success === false) {
+            failCount++
+          } else {
+            okCount++
+            totalClearedSecrets += itemCleared
+          }
         } catch {
           failCount++
         }
       }
       if (okCount > 0) {
-        toast.success(`成功导入 ${okCount} 个工作流${failCount > 0 ? `（失败 ${failCount} 个）` : ''}`)
+        if (totalClearedSecrets > 0) {
+          toast.warning(
+            `成功导入 ${okCount} 个工作流${failCount > 0 ? `（失败 ${failCount} 个）` : ''}，已清空 ${totalClearedSecrets} 处脱敏凭据字段（******），请打开对应节点重新填写`,
+          )
+        } else {
+          toast.success(`成功导入 ${okCount} 个工作流${failCount > 0 ? `（失败 ${failCount} 个）` : ''}`)
+        }
         setImportJsonText('')
         setTransferDialogMode(null)
         void queryClient.invalidateQueries({ queryKey: ['workflow'] })
@@ -2316,6 +2372,7 @@ export default function WorkflowsPage() {
       toast.success('已删除工作流')
       setDeleteTarget(null)
       if (editorWfId && deleteTarget && String(deleteTarget.id) === editorWfId) {
+        setAutoSimulateOnOpen(false)
         setEditorWfId(null)
       }
       void queryClient.invalidateQueries({ queryKey: ['workflow'] })
@@ -2354,7 +2411,7 @@ export default function WorkflowsPage() {
 
   const simulateMut = useMutation({
     mutationFn: async () => {
-      const { actions, flows } = reactFlowToBackend(nodes, edges)
+      const { actions, flows } = reactFlowToBackend(nodes, normalizeEdgesForPersistence(edges))
       return api.post<
         WorkflowSimulationResult | { success?: boolean; message?: string; data?: WorkflowSimulationResult }
       >('workflow/simulate', {
@@ -2436,14 +2493,15 @@ export default function WorkflowsPage() {
     setPendingFocusNodeId(nodeId)
   }, [])
 
-  // 从卡片点「Dry-Run」直接打开画布并自动执行一次推演
+  // 从卡片点「Dry-Run」直接打开画布并自动执行一次推演（在定时器回调内重置标志，避免 cleanup 自杀）
   const triggerSimulate = simulateMut.mutate
   useEffect(() => {
-    if (autoSimulateOnOpen && editorWf && nodes.length >= 0) {
+    if (!autoSimulateOnOpen || !editorWf) return
+    const t = window.setTimeout(() => {
       setAutoSimulateOnOpen(false)
-      const t = window.setTimeout(() => triggerSimulate(), 180)
-      return () => window.clearTimeout(t)
-    }
+      triggerSimulate()
+    }, 180)
+    return () => window.clearTimeout(t)
   }, [autoSimulateOnOpen, editorWf, nodes.length, triggerSimulate])
 
   const openCanvasEditor = (wf: WorkflowItem, runDryRun = false) => {
@@ -2901,7 +2959,10 @@ export default function WorkflowsPage() {
         open={Boolean(editorWf)}
         onOpenChange={open => {
           if (!open) {
-            confirmCanvasLeave(() => setEditorWfId(null))
+            confirmCanvasLeave(() => {
+              setAutoSimulateOnOpen(false)
+              setEditorWfId(null)
+            })
           }
         }}
       >
@@ -3466,8 +3527,8 @@ export default function WorkflowsPage() {
             <DialogTitle>{transferDialogMode === 'import' ? '导入工作流 JSON' : '导出工作流 JSON'}</DialogTitle>
             <DialogDescription>
               {transferDialogMode === 'import'
-                ? '粘贴单个工作流对象或工作流数组 JSON，或从本地 .json 文件导入。'
-                : '复制下方标准 JSON 备份或下载为 .json 文件，可随时在其他实例中无损还原。'}
+                ? '粘贴单个工作流对象或工作流数组 JSON，或从本地 .json 文件导入。含脱敏占位符（******）的凭据字段将在导入时自动清空，导入后需重新填写。'
+                : '复制下方标准 JSON 备份或下载为 .json 文件。敏感字段已脱敏，导入后需重新填写。'}
             </DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-3">
@@ -3510,8 +3571,8 @@ export default function WorkflowsPage() {
               </>
             ) : (
               <>
-                <InlineNote tone="warn">
-                  导出的 JSON 包含节点原始配置（如 RSS 订阅地址中的 passkey / authkey 等敏感凭据），对外分享前请先手动脱敏。
+                <InlineNote tone="info">
+                  敏感字段已脱敏（如 RSS 订阅地址中的 passkey / authkey、token、apikey、cookie、password 等已替换为 ******），导入后需重新填写对应凭据。
                 </InlineNote>
                 <Textarea
                   rows={12}

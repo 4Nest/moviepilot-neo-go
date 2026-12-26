@@ -668,7 +668,7 @@ export function backendToReactFlow(
     const src = String(source ?? '').trim()
     const tgt = String(target ?? '').trim()
     if (!src || !tgt) return
-    if (nodeIds.size > 0 && (!nodeIds.has(src) || !nodeIds.has(tgt))) return
+    if (!nodeIds.has(src) || !nodeIds.has(tgt)) return
 
     const edgeId = id ? String(id) : `e-${src}-${tgt}-${index}`
     const flowCond =
@@ -1022,4 +1022,160 @@ export function orderWorkflowActionsForPreview(
     if (!id || !visited.has(id)) ordered.push(act)
   }
   return ordered
+}
+
+export const WORKFLOW_SENSITIVE_MASK = '******'
+
+const WORKFLOW_SENSITIVE_KEY_MARKERS = [
+  'site_cookie',
+  'cookie',
+  'apikey',
+  'api_key',
+  'token',
+  'password',
+  'passwd',
+  'passkey',
+  'authkey',
+  'secret',
+]
+
+const WORKFLOW_URL_KEYS = new Set(['enclosure', 'page_url', 'url', 'link', 'download_url'])
+
+const RE_WORKFLOW_URL_SENSITIVE_PARAM =
+  /([?&](?:passkey|authkey|apikey|api_key|token|sign|cookie|secret)=)([^&#\s]+)/gi
+
+function isWorkflowSensitiveKey(key: string): boolean {
+  const lk = key.trim().toLowerCase()
+  if (!lk || lk === 'tokens') return false
+  return WORKFLOW_SENSITIVE_KEY_MARKERS.some(marker => lk.includes(marker))
+}
+
+function isWorkflowUrlKey(key: string): boolean {
+  return WORKFLOW_URL_KEYS.has(key.trim().toLowerCase())
+}
+
+function isWorkflowMaskedString(val: string): boolean {
+  const trimmed = val.trim()
+  return trimmed === WORKFLOW_SENSITIVE_MASK || trimmed.includes(WORKFLOW_SENSITIVE_MASK)
+}
+
+function hasMaskedWorkflowUrlParam(raw: string): boolean {
+  if (!raw || !raw.includes(WORKFLOW_SENSITIVE_MASK)) return false
+  if (raw.trim() === WORKFLOW_SENSITIVE_MASK) return true
+  RE_WORKFLOW_URL_SENSITIVE_PARAM.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = RE_WORKFLOW_URL_SENSITIVE_PARAM.exec(raw)) !== null) {
+    if (match[2] && match[2].includes(WORKFLOW_SENSITIVE_MASK)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * 递归清洗工作流节点/配置中来自脱敏响应的字面掩码占位符（******）：
+ * - 对齐后端 sanitizeWorkflowKV 键规则（敏感凭据键与 URL 敏感参数），将含掩码的字段重置为空串；
+ * - 返回清洗后的深拷贝与被清空的字段路径清单，供导入与复制节点防呆提示使用。
+ */
+export function stripMaskedWorkflowSecrets<T>(value: T): {
+  cleaned: T
+  clearedCount: number
+  clearedFields: string[]
+} {
+  const clearedFields: string[] = []
+
+  const walkKV = (key: string, item: unknown, path: string): unknown => {
+    if (isWorkflowSensitiveKey(key)) {
+      if (typeof item === 'string') {
+        if (isWorkflowMaskedString(item)) {
+          clearedFields.push(path)
+          return ''
+        }
+        return item
+      }
+      return walkValue(item, path)
+    }
+    if (isWorkflowUrlKey(key) && typeof item === 'string') {
+      if (hasMaskedWorkflowUrlParam(item)) {
+        clearedFields.push(path)
+        return ''
+      }
+      return item
+    }
+    return walkValue(item, path)
+  }
+
+  const walkValue = (val: unknown, prefix: string): unknown => {
+    if (Array.isArray(val)) {
+      return val.map((item, idx) => walkValue(item, `${prefix}[${idx}]`))
+    }
+    if (val && typeof val === 'object') {
+      const out: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        const nextPath = prefix ? `${prefix}.${k}` : k
+        out[k] = walkKV(k, v, nextPath)
+      }
+      return out
+    }
+    return val
+  }
+
+  const cleaned = walkValue(value, '') as T
+  return { cleaned, clearedCount: clearedFields.length, clearedFields }
+}
+
+/**
+ * 判断在现有有向边集合上新增 sourceId -> targetId 是否会形成自环或多节点有向环（DAG Cycle）。
+ * 通过从 targetId 出发的 BFS 可达性检测：若 targetId 可到达 sourceId，则连线必然闭合为环。
+ */
+export function wouldCreateWorkflowCycle(
+  edges: ReadonlyArray<{ source: string; target: string }>,
+  sourceId: string,
+  targetId: string,
+): boolean {
+  if (!sourceId || !targetId) return false
+  if (sourceId === targetId) return true
+
+  const adj = new Map<string, string[]>()
+  for (const edge of edges) {
+    if (!edge.source || !edge.target) continue
+    let list = adj.get(edge.source)
+    if (!list) {
+      list = []
+      adj.set(edge.source, list)
+    }
+    list.push(edge.target)
+  }
+
+  const visited = new Set<string>([targetId])
+  const queue: string[] = [targetId]
+  let head = 0
+  while (head < queue.length) {
+    const cur = queue[head++]
+    if (cur === sourceId) return true
+    const nexts = adj.get(cur)
+    if (!nexts) continue
+    for (const nxt of nexts) {
+      if (nxt === sourceId) return true
+      if (!visited.has(nxt)) {
+        visited.add(nxt)
+        queue.push(nxt)
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * 持久化或序列化画布边前剥离 Dry-Run 模拟态覆写的 animated 属性，
+ * 还原边原始的 __meta.animated 布尔值，避免模拟高亮污染已保存定义。
+ */
+export function normalizeEdgesForPersistence(
+  edges: Edge<WorkflowEdgeData>[],
+): Edge<WorkflowEdgeData>[] {
+  return edges.map(edge =>
+    edge.data?.simState !== undefined
+      ? { ...edge, animated: Boolean(edge.data?.__meta?.animated) }
+      : edge,
+  )
 }

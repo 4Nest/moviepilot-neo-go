@@ -167,32 +167,99 @@ export function SiteSettingsTab({
     }
   }, [envQ.data, siteNetQ.data])
 
-  useEffect(() => {
-    if (!envQ.data) return
-    setCcEnableLocal(baseline.ccEnableLocal)
-    setCcHost(baseline.ccHost)
-    setCcKey(baseline.ccKey)
-    setCcPassword(baseline.ccPassword)
-    setCcInterval(baseline.ccInterval)
-  }, [envQ.data, baseline.ccEnableLocal, baseline.ccHost, baseline.ccKey, baseline.ccPassword, baseline.ccInterval])
+  const prevBaselineRef = useRef<typeof baseline | null>(null)
+  const ccEnvHydratedRef = useRef(false)
+  const ccNetHydratedRef = useRef(false)
+  const sentinelHydratedRef = useRef(false)
+  const pendingSyncCardsRef = useRef<Set<'cookieCloud' | 'sentinel'>>(new Set())
+  const formStateRef = useRef({
+    ccEnableLocal,
+    ccHost,
+    ccKey,
+    ccPassword,
+    ccInterval,
+    ccOnlyOnInvalid,
+    failThreshold,
+    healthAlertEnabled,
+    siteMessageEnabled,
+    siteMessageInterval,
+  })
+  formStateRef.current = {
+    ccEnableLocal,
+    ccHost,
+    ccKey,
+    ccPassword,
+    ccInterval,
+    ccOnlyOnInvalid,
+    failThreshold,
+    healthAlertEnabled,
+    siteMessageEnabled,
+    siteMessageInterval,
+  }
 
+  // 按卡片独立追踪脏状态：仅在首次水合、本卡刚保存或该卡相对上次基线未修改时同步 refetch 数据，
+  // 防止保存 CookieCloud / 熔断保护任一卡片触发 Query Refetch 覆写兄弟卡片尚未保存的编辑草稿。
   useEffect(() => {
-    if (!siteNetQ.data) return
-    setCcEnableLocal(baseline.ccEnableLocal)
-    setCcOnlyOnInvalid(baseline.ccOnlyOnInvalid)
-    setFailThreshold(baseline.failThreshold)
-    setHealthAlertEnabled(baseline.healthAlertEnabled)
-    setSiteMessageEnabled(baseline.siteMessageEnabled)
-    setSiteMessageInterval(baseline.siteMessageInterval)
-  }, [
-    siteNetQ.data,
-    baseline.ccEnableLocal,
-    baseline.ccOnlyOnInvalid,
-    baseline.failThreshold,
-    baseline.healthAlertEnabled,
-    baseline.siteMessageEnabled,
-    baseline.siteMessageInterval,
-  ])
+    const hasEnv = Boolean(envQ.data)
+    const hasNet = Boolean(siteNetQ.data)
+    if (!hasEnv && !hasNet) return
+
+    const prev = prevBaselineRef.current
+    const cur = formStateRef.current
+
+    const ccIsDirty =
+      prev !== null &&
+      (cur.ccEnableLocal !== prev.ccEnableLocal ||
+        cur.ccHost.trim() !== prev.ccHost.trim() ||
+        cur.ccKey.trim() !== prev.ccKey.trim() ||
+        cur.ccPassword !== prev.ccPassword ||
+        (cur.ccInterval || 1440) !== prev.ccInterval ||
+        cur.ccOnlyOnInvalid !== prev.ccOnlyOnInvalid)
+
+    const sentinelIsDirty =
+      prev !== null &&
+      ((cur.failThreshold || 3) !== prev.failThreshold ||
+        cur.healthAlertEnabled !== prev.healthAlertEnabled ||
+        cur.siteMessageEnabled !== prev.siteMessageEnabled ||
+        (cur.siteMessageInterval || 30) !== prev.siteMessageInterval)
+
+    const forceCc = pendingSyncCardsRef.current.has('cookieCloud')
+    const forceSentinel = pendingSyncCardsRef.current.has('sentinel')
+
+    if (hasEnv && (!ccEnvHydratedRef.current || forceCc || !ccIsDirty)) {
+      if (!ccNetHydratedRef.current || forceCc || !ccIsDirty) {
+        setCcEnableLocal(baseline.ccEnableLocal)
+      }
+      setCcHost(baseline.ccHost)
+      setCcKey(baseline.ccKey)
+      setCcPassword(baseline.ccPassword)
+      setCcInterval(baseline.ccInterval)
+      ccEnvHydratedRef.current = true
+    }
+
+    if (hasNet && (!ccNetHydratedRef.current || forceCc || !ccIsDirty)) {
+      setCcEnableLocal(baseline.ccEnableLocal)
+      setCcOnlyOnInvalid(baseline.ccOnlyOnInvalid)
+      ccNetHydratedRef.current = true
+    }
+
+    if (hasNet && (!sentinelHydratedRef.current || forceSentinel || !sentinelIsDirty)) {
+      setFailThreshold(baseline.failThreshold)
+      setHealthAlertEnabled(baseline.healthAlertEnabled)
+      setSiteMessageEnabled(baseline.siteMessageEnabled)
+      setSiteMessageInterval(baseline.siteMessageInterval)
+      sentinelHydratedRef.current = true
+    }
+
+    if (forceCc && hasEnv && hasNet) {
+      pendingSyncCardsRef.current.delete('cookieCloud')
+    }
+    if (forceSentinel && hasNet) {
+      pendingSyncCardsRef.current.delete('sentinel')
+    }
+
+    prevBaselineRef.current = baseline
+  }, [envQ.data, siteNetQ.data, baseline])
 
   const configLoadError = envQ.isError || siteNetQ.isError
   const dataReady = Boolean(envQ.data && siteNetQ.data) && !configLoadError
@@ -279,6 +346,7 @@ export function SiteSettingsTab({
       if (fail) throw new Error(fail)
     },
     onSuccess: () => {
+      pendingSyncCardsRef.current.add('cookieCloud')
       toast.success('CookieCloud 同步配置已保存')
       void qc.invalidateQueries({ queryKey: ['system', 'env'] })
       void qc.invalidateQueries({ queryKey: ['system', 'setting', 'SiteNetwork'] })
@@ -301,6 +369,7 @@ export function SiteSettingsTab({
       if (fail) throw new Error(fail)
     },
     onSuccess: () => {
+      pendingSyncCardsRef.current.add('sentinel')
       toast.success('站点健康与消息推送配置已保存')
       void qc.invalidateQueries({ queryKey: ['system', 'setting', 'SiteNetwork'] })
     },
@@ -370,6 +439,8 @@ export function SiteSettingsTab({
       }
     },
     onSuccess: () => {
+      pendingSyncCardsRef.current.add('cookieCloud')
+      pendingSyncCardsRef.current.add('sentinel')
       toast.success('站点配置已全部保存')
       void qc.invalidateQueries({ queryKey: ['system', 'env'] })
       void qc.invalidateQueries({ queryKey: ['system', 'setting', 'SiteNetwork'] })

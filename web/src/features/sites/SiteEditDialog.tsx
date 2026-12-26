@@ -37,6 +37,7 @@ import { api } from '@/lib/api/client'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import type { SiteItem, SiteStatisticItem, SiteUserDataItem } from '@/lib/api/types'
 import {
+  extractNormalizedSiteHost,
   formatBytesParts,
   formatRatio,
   formatSiteLatency,
@@ -349,7 +350,26 @@ export function SiteEditDialog({
                     aria-describedby={fieldErrors.url ? `${formId}-url-error` : undefined}
                     onChange={e => {
                       const val = e.target.value
-                      onChange({ ...editing, url: val })
+                      const prevUrlHost = extractNormalizedSiteHost(editing.url)
+                      const curDomainHost = extractNormalizedSiteHost(editing.domain)
+                      const shouldSyncDomain = !curDomainHost || (Boolean(prevUrlHost) && curDomainHost === prevUrlHost)
+                      let nextDomain = editing.domain
+                      if (shouldSyncDomain) {
+                        const trimmedVal = val.trim()
+                        if (!trimmedVal) {
+                          nextDomain = ''
+                        } else {
+                          try {
+                            const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmedVal)
+                              ? trimmedVal
+                              : `https://${trimmedVal}`
+                            nextDomain = new URL(withScheme).hostname.toLowerCase()
+                          } catch {
+                            nextDomain = ''
+                          }
+                        }
+                      }
+                      onChange({ ...editing, url: val, ...(shouldSyncDomain ? { domain: nextDomain } : {}) })
                       if (fieldErrors.url && val.trim()) {
                         setFieldErrors(prev => ({ ...prev, url: undefined }))
                       }

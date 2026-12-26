@@ -692,3 +692,75 @@ describe('SiteEditDialog API 令牌引导提示', () => {
     ).toBeInTheDocument()
   })
 })
+
+describe('H20-R19-07: SitesPage 编辑站点 URL 同步隐藏 domain 字段', () => {
+  it('修改默认派生 domain 站点的 URL 时同步重算提交的 domain', async () => {
+    const oldSite: SiteItem = {
+      id: 201,
+      name: 'AutoPT',
+      domain: 'old-domain.example.com',
+      url: 'https://old-domain.example.com',
+      pri: 1,
+      is_active: true,
+    }
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === 'site/') return [oldSite]
+      return []
+    })
+    vi.mocked(api.put).mockResolvedValue({ success: true, data: { id: 201 } })
+
+    const qc = createQueryClient()
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <SitesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    fireEvent.click(await screen.findByLabelText('编辑 AutoPT'))
+    const urlInput = await screen.findByLabelText('站点地址')
+    fireEvent.change(urlInput, { target: { value: 'https://new-domain.example.net' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith('site/', expect.any(Object)))
+    const payload = vi.mocked(api.put).mock.calls[0][1] as Record<string, any>
+    expect(payload.url).toBe('https://new-domain.example.net')
+    expect(payload.domain).toBe('new-domain.example.net')
+  })
+
+  it('修改带显式自定义 domain 站点的 URL 时保留自定义 domain', async () => {
+    const customSite: SiteItem = {
+      id: 202,
+      name: 'CustomPT',
+      domain: 'canonical.example.org',
+      url: 'https://mirror-a.example.org',
+      pri: 2,
+      is_active: true,
+    }
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === 'site/') return [customSite]
+      return []
+    })
+    vi.mocked(api.put).mockResolvedValue({ success: true, data: { id: 202 } })
+
+    const qc = createQueryClient()
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <SitesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    fireEvent.click(await screen.findByLabelText('编辑 CustomPT'))
+    const urlInput = await screen.findByLabelText('站点地址')
+    fireEvent.change(urlInput, { target: { value: 'https://mirror-b.example.org' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith('site/', expect.any(Object)))
+    const payload = vi.mocked(api.put).mock.calls[0][1] as Record<string, any>
+    expect(payload.url).toBe('https://mirror-b.example.org')
+    expect(payload.domain).toBe('canonical.example.org')
+  })
+})

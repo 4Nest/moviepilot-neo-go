@@ -7,9 +7,12 @@ import {
   autoLayoutWorkflowNodes,
   backendToReactFlow,
   buildStyledWorkflowEdge,
+  normalizeEdgesForPersistence,
   orderWorkflowActionsForPreview,
   reactFlowToBackend,
+  stripMaskedWorkflowSecrets,
   summarizeNodeParams,
+  wouldCreateWorkflowCycle,
   type BackendAction,
   type BackendFlow,
 } from './workflowAdapter'
@@ -126,5 +129,61 @@ describe('workflowAdapter 存量连线修复、无损往返与自动排版', () 
     const scrape139 = summarizeNodeParams('ScrapeFileAction', { storage: 'u139' })
     expect(scrape139.chips.some(c => c.label === '移动云盘')).toBe(true)
     expect(scrape139.chips.some(c => c.label === '本地媒体库')).toBe(false)
+  })
+
+  it('H20-R19-09: backendToReactFlow 在 actions 为空时丢弃所有悬空边', () => {
+    const { nodes, edges } = backendToReactFlow([], [
+      { id: 'e_dangling', source: 'missing_a', target: 'missing_b' },
+    ])
+    expect(nodes).toHaveLength(0)
+    expect(edges).toHaveLength(0)
+  })
+
+  it('H20-R19-06: wouldCreateWorkflowCycle 精确阻断自环与多节点闭环并放行合法菱形 DAG', () => {
+    const edges = [
+      { source: 'n1', target: 'n2' },
+      { source: 'n2', target: 'n3' },
+      { source: 'n1', target: 'n4' },
+    ]
+    expect(wouldCreateWorkflowCycle(edges, 'n1', 'n1')).toBe(true)
+    expect(wouldCreateWorkflowCycle(edges, 'n2', 'n1')).toBe(true)
+    expect(wouldCreateWorkflowCycle(edges, 'n3', 'n1')).toBe(true)
+    expect(wouldCreateWorkflowCycle(edges, 'n3', 'n2')).toBe(true)
+    // 合法菱形汇合边 n4 -> n3 不形成环
+    expect(wouldCreateWorkflowCycle(edges, 'n4', 'n3')).toBe(false)
+    expect(wouldCreateWorkflowCycle(edges, 'n3', 'n5')).toBe(false)
+  })
+
+  it('H20-R19-08: normalizeEdgesForPersistence 剥离 Dry-Run 模拟态 animated 覆写并还原原始值', () => {
+    const { edges } = backendToReactFlow(
+      [
+        { id: 'n1', type: 'FetchRssAction', name: '源' },
+        { id: 'n2', type: 'FilterTorrentsAction', name: '过滤' },
+      ],
+      [{ id: 'e1', source: 'n1', target: 'n2', animated: false }],
+    )
+    const simulated = edges.map(e =>
+      buildStyledWorkflowEdge({ ...e, data: { ...e.data, simState: 'matched', __meta: e.data?.__meta || {} } }),
+    )
+    expect(simulated[0].animated).toBe(true)
+
+    const restored = normalizeEdgesForPersistence(simulated)
+    expect(restored[0].animated).toBe(false)
+  })
+
+  it('H20-R19-02/03: stripMaskedWorkflowSecrets 清空脱敏凭据与 URL 掩码参数且不误伤普通文本', () => {
+    const input = {
+      url: 'https://rss.example.com/feed?passkey=******',
+      apikey: '******',
+      nested: { cookie: '******', safeNote: '******' },
+      plainUrl: 'https://rss.example.com/public.xml',
+    }
+    const { cleaned, clearedCount } = stripMaskedWorkflowSecrets(input)
+    expect(clearedCount).toBe(3)
+    expect(cleaned.url).toBe('')
+    expect(cleaned.apikey).toBe('')
+    expect(cleaned.nested.cookie).toBe('')
+    expect(cleaned.nested.safeNote).toBe('******')
+    expect(cleaned.plainUrl).toBe('https://rss.example.com/public.xml')
   })
 })
