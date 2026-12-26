@@ -543,9 +543,10 @@ export default function DownloadsPage() {
   const clientsQ = useQuery({
     queryKey: ['download', 'clients'],
     queryFn: async () => {
-      const res = await api.get<Array<{ name: string; type?: string }> | { data?: Array<{ name: string; type?: string }> }>(
-        'download/clients',
-      )
+      const res = await api.get<
+        | Array<{ name: string; type?: string; default?: boolean; is_default?: boolean }>
+        | { data?: Array<{ name: string; type?: string; default?: boolean; is_default?: boolean }> }
+      >('download/clients')
       const list = Array.isArray(res) ? res : Array.isArray(res?.data) ? res.data : []
       return list.filter(c => c && typeof c.name === 'string' && c.name.trim())
     },
@@ -1487,7 +1488,7 @@ export default function DownloadsPage() {
         open={addOpen}
         onOpenChange={setAddOpen}
         manualMode
-        defaultDownloader={activeClient || clients[0]?.name || undefined}
+        defaultDownloader={activeClient || clients.find(c => Boolean(c.default || c.is_default))?.name || undefined}
         onSuccess={() => {
           void invalidateDownloadQueries(queryClient)
         }}

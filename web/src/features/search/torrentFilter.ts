@@ -381,6 +381,19 @@ function toSafeTimestamp(value?: string): number {
   return Number.isFinite(normalized) ? normalized : 0
 }
 
+/**
+ * 搜索结果做种健康度分档（数值越大越优先）：
+ * - 2：健康多做种（seeders >= 2）
+ * - 1：1 保种孤种（seeders === 1），默认排在健康多做种之后
+ * - 0：断种（seeders <= 0），默认排在最后
+ */
+export function getSeederHealthTier(info?: TorrentInfo | null): number {
+  const seeders = typeof info?.seeders === 'number' && Number.isFinite(info.seeders) ? info.seeders : 0
+  if (seeders >= 2) return 2
+  if (seeders === 1) return 1
+  return 0
+}
+
 export function compareTorrentContexts(
   a: SearchResultContext,
   b: SearchResultContext,
@@ -406,9 +419,12 @@ export function compareTorrentContexts(
       break
     case 'default':
     default: {
-      const scoreA = a.filter_trace?.encoded_priority ?? infoA?.pri_order ?? 0
-      const scoreB = b.filter_trace?.encoded_priority ?? infoB?.pri_order ?? 0
-      cmp = scoreA - scoreB
+      cmp = getSeederHealthTier(infoA) - getSeederHealthTier(infoB)
+      if (cmp === 0) {
+        const scoreA = a.filter_trace?.encoded_priority ?? infoA?.pri_order ?? 0
+        const scoreB = b.filter_trace?.encoded_priority ?? infoB?.pri_order ?? 0
+        cmp = scoreA - scoreB
+      }
       if (cmp === 0) cmp = (infoA?.seeders || 0) - (infoB?.seeders || 0)
       break
     }

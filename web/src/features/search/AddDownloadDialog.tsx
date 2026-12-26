@@ -55,6 +55,11 @@ interface DownloaderClientOption {
   name: string
   type?: string
   default?: boolean
+  is_default?: boolean
+}
+
+function isDefaultDownloaderClient(client?: DownloaderClientOption | null): boolean {
+  return Boolean(client && (client.default === true || client.is_default === true))
 }
 
 interface DirectoryCandidate {
@@ -312,18 +317,18 @@ export function AddDownloadDialog({
     setConfirmState(null)
   }, [open, defaultDownloader, items])
 
-  // 下载器列表加载后自动选中默认下载器
+  // 下载器列表加载后自动选中默认下载器（显式传入的 defaultDownloader > 标记 default 的默认实例 > 保持空值交由后端默认路由，不盲选非默认首项）
   useEffect(() => {
     if (!open || downloaderTouched || clients.length === 0) return
-    const defaultClient = clients.find(c => c.default)
+    if (defaultDownloader && clients.some(c => c.name === defaultDownloader)) {
+      setSelectedDownloader(defaultDownloader)
+      return
+    }
+    const defaultClient = clients.find(c => isDefaultDownloaderClient(c))
     if (defaultClient?.name) {
       setSelectedDownloader(defaultClient.name)
-    } else if (defaultDownloader && clients.some(c => c.name === defaultDownloader)) {
-      setSelectedDownloader(defaultDownloader)
-    } else if (!selectedDownloader) {
-      setSelectedDownloader(clients[0].name)
     }
-  }, [open, downloaderTouched, clients, defaultDownloader, selectedDownloader])
+  }, [open, downloaderTouched, clients, defaultDownloader])
 
   const downloaderOptions = useMemo(() => {
     const out: Array<{ value: string; label: string }> = [{ value: '', label: '默认下载器' }]
@@ -332,7 +337,7 @@ export function AddDownloadDialog({
       const name = c.name.trim()
       if (!name || seen.has(name)) continue
       seen.add(name)
-      out.push({ value: name, label: c.default ? `${name}（默认）` : name })
+      out.push({ value: name, label: isDefaultDownloaderClient(c) ? `${name}（默认）` : name })
     }
     if (selectedDownloader && !seen.has(selectedDownloader)) {
       out.push({ value: selectedDownloader, label: selectedDownloader })

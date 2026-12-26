@@ -437,6 +437,7 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 					}
 				case "seeders":
 					cur.Seeders = parseFirstInt(val)
+					cur.SeedersKnown = true
 				case "leechers":
 					cur.Peers = parseFirstInt(val)
 				case "downloads":
@@ -582,6 +583,7 @@ func applyTorznabAttr(cur *domain.TorrentInfo, state *rssPromoState, name, val s
 	switch name {
 	case "seeders":
 		cur.Seeders = parseFirstInt(val)
+		cur.SeedersKnown = true
 	case "peers", "leechers":
 		cur.Peers = parseFirstInt(val)
 	case "grabs", "downloads":

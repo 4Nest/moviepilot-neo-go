@@ -207,4 +207,44 @@ describe('torrentFilter 促销分类、8 维级联筛选、排序与卡片聚合
     expect(unmatchedOpts.site).toEqual(['TestSiteC', 'GhostSite'])
     expect(unmatchedOpts.subtitle).toEqual(['特效'])
   })
+
+  it('默认「规则推荐」排序将断种(0做种)与1保种默认排在健康多做种(>=2)之后', () => {
+    const deadHighScore = makeItem({
+      site: 'SiteA',
+      title: 'Demo.2023.2160p.HDR.Dead',
+      seeders: 0,
+      encodedPriority: 5200,
+    })
+    const singleHighScore = makeItem({
+      site: 'SiteA',
+      title: 'Demo.2023.2160p.HDR.Single',
+      seeders: 1,
+      encodedPriority: 5100,
+    })
+    const healthyNormal = makeItem({
+      site: 'SiteB',
+      title: 'Demo.2023.2160p.WEB.Healthy24',
+      seeders: 24,
+      encodedPriority: 3200,
+    })
+    const healthyHigher = makeItem({
+      site: 'SiteC',
+      title: 'Demo.2023.2160p.REMUX.Healthy8',
+      seeders: 8,
+      encodedPriority: 4200,
+    })
+
+    const sortedDesc = filterAndSortTorrents(
+      [deadHighScore, singleHighScore, healthyNormal, healthyHigher],
+      EMPTY_TORRENT_FILTER,
+      'default',
+      'desc',
+    )
+    expect(sortedDesc.map(i => i.torrent_info.title)).toEqual([
+      'Demo.2023.2160p.REMUX.Healthy8',
+      'Demo.2023.2160p.WEB.Healthy24',
+      'Demo.2023.2160p.HDR.Single',
+      'Demo.2023.2160p.HDR.Dead',
+    ])
+  })
 })

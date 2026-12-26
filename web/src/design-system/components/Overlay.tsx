@@ -181,17 +181,71 @@ export function DropdownMenuSeparator({ className }: { className?: string }) {
 export const Popover = PopoverPrimitive.Root
 export const PopoverTrigger = PopoverPrimitive.Trigger
 
+export interface PopoverCollisionInsets {
+  top: number
+  right: number
+  bottom: number
+  left: number
+}
+
+/**
+ * 计算 Popover 的安全视口碰撞内边距：
+ * 自动避让页面顶部吸顶导航栏（防止移动端翻转或位移时遮挡左上角搜索按钮与右上角通知铃铛）及移动端固定底部导航栏。
+ */
+export function computePopoverCollisionPadding(metrics?: {
+  viewportHeight?: number
+  headerBottom?: number
+  bottomNavHeight?: number
+}): PopoverCollisionInsets {
+  const vh =
+    typeof metrics?.viewportHeight === 'number' && metrics.viewportHeight > 0
+      ? metrics.viewportHeight
+      : typeof window !== 'undefined' && window.innerHeight > 0
+        ? window.innerHeight
+        : 844
+
+  let headerBottom = metrics?.headerBottom ?? 0
+  let bottomNavHeight = metrics?.bottomNavHeight ?? 0
+
+  if (metrics === undefined && typeof document !== 'undefined') {
+    const header = document.querySelector<HTMLElement>('header')
+    if (header) {
+      const rect = header.getBoundingClientRect()
+      if (rect.height > 0 && rect.bottom > 0 && rect.top <= 4) {
+        headerBottom = rect.bottom
+      }
+    }
+    const mobileNav = document.querySelector<HTMLElement>('nav[aria-label="移动端主导航"]')
+    if (mobileNav) {
+      const rect = mobileNav.getBoundingClientRect()
+      if (rect.height > 0 && rect.top < vh) {
+        bottomNavHeight = Math.max(0, vh - rect.top)
+      }
+    }
+  }
+
+  const maxTopInset = Math.max(12, Math.floor(vh * 0.35))
+  const maxBottomInset = Math.max(12, Math.floor(vh * 0.25))
+  const top = headerBottom > 0 ? Math.min(maxTopInset, Math.max(12, Math.ceil(headerBottom) + 8)) : 12
+  const bottom = bottomNavHeight > 0 ? Math.min(maxBottomInset, Math.max(12, Math.ceil(bottomNavHeight) + 8)) : 12
+
+  return { top, right: 12, bottom, left: 12 }
+}
+
 export function PopoverContent({
   className,
   sideOffset = 6,
+  collisionPadding,
   ...props
 }: React.ComponentPropsWithoutRef<typeof PopoverPrimitive.Content>) {
+  const resolvedCollisionPadding = collisionPadding ?? computePopoverCollisionPadding()
   return (
     <PopoverPrimitive.Portal>
       <PopoverPrimitive.Content
         sideOffset={sideOffset}
+        collisionPadding={resolvedCollisionPadding}
         className={cn(
-          'z-[var(--z-popover)] rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-3 text-[var(--fg-primary)] outline-none mp-anim-popover-in',
+          'z-[var(--z-popover)] max-w-[calc(100vw-24px)] rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-3 text-[var(--fg-primary)] outline-none mp-anim-popover-in',
           className,
         )}
         {...props}

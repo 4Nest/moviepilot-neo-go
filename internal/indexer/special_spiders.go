@@ -834,6 +834,7 @@ func (a *mtorrentAdapter) Search(ctx context.Context, site *ResolvedSite, keywor
 		t.Enclosure = apiBase + "/torrent/genDlToken?id=" + id
 		if status, ok := row["status"].(map[string]any); ok {
 			t.Seeders = jsonInt(status["seeders"])
+			t.SeedersKnown = true
 			t.Peers = jsonInt(status["leechers"])
 			t.Grabs = jsonInt(status["timesCompleted"])
 			dl, ul := parseDiscountFactors(jsonStr(status, "discount"))
@@ -953,6 +954,9 @@ func (a *hddolbyAdapter) Search(ctx context.Context, site *ResolvedSite, keyword
 		t.Description = jsonStr(row, "small_descr", "subtitle")
 		t.Size = jsonInt64(row["size"])
 		t.Seeders = jsonInt(row["seeders"])
+		if _, hasSeeders := row["seeders"]; hasSeeders {
+			t.SeedersKnown = true
+		}
 		t.Peers = jsonInt(row["leechers"])
 		t.Grabs = jsonInt(row["times_completed"])
 		t.PubDate = jsonStr(row, "added")
@@ -1536,6 +1540,11 @@ func executeGenericJSONList(
 			t.Size = ParseFileSizeBytes(jsonStr(row, "size_text"))
 		}
 		t.Seeders = jsonInt(firstAny(row["seeders"], row["seed_count"]))
+		if _, ok := row["seeders"]; ok {
+			t.SeedersKnown = true
+		} else if _, ok := row["seed_count"]; ok {
+			t.SeedersKnown = true
+		}
 		t.Peers = jsonInt(firstAny(row["leechers"], row["peers"], row["leech_count"]))
 		t.Grabs = jsonInt(firstAny(row["times_completed"], row["grabs"], row["completed"], row["snatched"]))
 		t.PubDate = jsonStr(row, "added", "created_at", "pubdate", "createdDate")

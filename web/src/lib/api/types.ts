@@ -224,6 +224,7 @@ export interface TorrentInfo {
   page_url?: string
   size: number
   seeders: number
+  seeders_known?: boolean
   peers: number
   grabs?: number
   pubdate?: string

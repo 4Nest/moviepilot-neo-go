@@ -187,6 +187,9 @@ export function TorrentFilterBar({
 }: TorrentFilterBarProps) {
   const [moreOpen, setMoreOpen] = useState(false)
   const [allFiltersOpen, setAllFiltersOpen] = useState(false)
+  const [openDimension, setOpenDimension] = useState<TorrentFilterDimension | null>(null)
+  const openDimensionRef = useRef<TorrentFilterDimension | null>(null)
+  openDimensionRef.current = openDimension
   const morePanelId = useId()
 
   const visibleDimensions = useMemo(
@@ -215,6 +218,8 @@ export function TorrentFilterBar({
 
   const recalculateLayout = useCallback(
     (observedWidth?: number) => {
+      // 维度筛选 Popover 打开期间锁定第一行平铺数量，防止点选选项后计数徽标增宽导致锚点按钮跨行迁徙/脱锚
+      if (openDimensionRef.current !== null) return
       const rowEl = rowRef.current
       if (!rowEl) return
 
@@ -274,8 +279,10 @@ export function TorrentFilterBar({
   )
 
   useLayoutEffect(() => {
-    recalculateLayout()
-  }, [recalculateLayout])
+    if (openDimension === null) {
+      recalculateLayout()
+    }
+  }, [recalculateLayout, openDimension])
 
   useEffect(() => {
     const rowEl = rowRef.current
@@ -388,7 +395,11 @@ export function TorrentFilterBar({
     const hasSelection = selected.length > 0
 
     return (
-      <Popover key={dim}>
+      <Popover
+        key={dim}
+        open={openDimension === dim}
+        onOpenChange={next => setOpenDimension(next ? dim : prev => (prev === dim ? null : prev))}
+      >
         <PopoverTrigger asChild>
           <button
             type="button"
@@ -408,7 +419,14 @@ export function TorrentFilterBar({
             )}
           </button>
         </PopoverTrigger>
-        <PopoverContent align="start" className="w-[min(320px,88vw)] p-3 space-y-2">
+        <PopoverContent
+          side="bottom"
+          align="start"
+          sideOffset={6}
+          sticky="partial"
+          hideWhenDetached
+          className="w-[min(320px,calc(100vw-24px))] max-h-[min(320px,calc(var(--radix-popover-content-available-height,65vh)-8px))] overflow-y-auto p-3 space-y-2"
+        >
           <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[var(--border-subtle)]">
             <span className="text-xs font-semibold text-[var(--fg-primary)] inline-flex items-center gap-1.5">
               <Icon className="h-3.5 w-3.5 text-[var(--accent-text)]" />

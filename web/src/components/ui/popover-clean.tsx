@@ -233,10 +233,18 @@ function place(el: HTMLElement, r: DOMRect, side: "top" | "bottom" | "left" | "r
   const pad = 8;
   const vw = document.documentElement.clientWidth || window.innerWidth;
   const vh = window.innerHeight;
+  let topPad = pad;
+  const header = document.querySelector<HTMLElement>("header");
+  if (header && !header.contains(el)) {
+    const hr = header.getBoundingClientRect();
+    if (hr.height > 0 && hr.bottom > 0 && hr.top <= 4) {
+      topPad = Math.min(Math.max(pad, Math.floor(vh * 0.35)), Math.max(pad, Math.ceil(hr.bottom) + pad));
+    }
+  }
   el.style.maxHeight = "";
   const w = el.offsetWidth;
   const h = el.offsetHeight;
-  const room = { bottom: vh - r.bottom - gap - pad, top: r.top - gap - pad, right: vw - r.right - gap - pad, left: r.left - gap - pad };
+  const room = { bottom: vh - r.bottom - gap - pad, top: r.top - gap - topPad, right: vw - r.right - gap - pad, left: r.left - gap - pad };
   const flip = { top: "bottom", bottom: "top", left: "right", right: "left" } as const;
   let s: keyof typeof room = side;
   let a = align;
@@ -245,21 +253,24 @@ function place(el: HTMLElement, r: DOMRect, side: "top" | "bottom" | "left" | "r
   if ((s === "left" || s === "right") && room[s] < w) s = room.bottom >= room.top ? "bottom" : "top";
   let top: number;
   let left: number;
+  const maxSafeHeight = Math.max(120, vh - topPad - pad);
   if (s === "top" || s === "bottom") {
-    const fit = Math.min(h, Math.max(120, room[s]));
+    const fit = Math.min(h, Math.max(120, Math.min(room[s], maxSafeHeight)));
     top = s === "bottom" ? r.bottom + gap : r.top - gap - fit;
+    top = Math.max(topPad, Math.min(top, Math.max(topPad, vh - pad - fit)));
     left = a === "start" ? r.left : a === "end" ? r.right - w : r.left + r.width / 2 - w / 2;
     if (a === "start" && left + w > vw - pad && r.right - w >= pad) (a = "end"), (left = r.right - w);
     else if (a === "end" && left < pad && r.left + w <= vw - pad) (a = "start"), (left = r.left);
-    left = Math.min(Math.max(pad, left), vw - pad - w);
+    left = Math.max(pad, Math.min(left, vw - pad - w));
     if (h > fit) el.style.maxHeight = `${fit}px`;
   } else {
     left = s === "right" ? r.right + gap : r.left - gap - w;
+    left = Math.max(pad, Math.min(left, vw - pad - w));
     top = a === "start" ? r.top : a === "end" ? r.bottom - h : r.top + r.height / 2 - h / 2;
-    if (a === "start" && top + h > vh - pad && r.bottom - h >= pad) (a = "end"), (top = r.bottom - h);
-    else if (a === "end" && top < pad && r.top + h <= vh - pad) (a = "start"), (top = r.top);
-    top = Math.min(Math.max(pad, top), Math.max(pad, vh - pad - h));
-    if (h > vh - 2 * pad) el.style.maxHeight = `${vh - 2 * pad}px`;
+    if (a === "start" && top + h > vh - pad && r.bottom - h >= topPad) (a = "end"), (top = r.bottom - h);
+    else if (a === "end" && top < topPad && r.top + h <= vh - pad) (a = "start"), (top = r.top);
+    top = Math.max(topPad, Math.min(top, Math.max(topPad, vh - pad - h)));
+    if (h > maxSafeHeight) el.style.maxHeight = `${maxSafeHeight}px`;
   }
   el.style.top = `${Math.round(top)}px`;
   el.style.left = `${Math.round(left)}px`;
