@@ -4543,6 +4543,9 @@ func (s *Server) handleTestSetupWizardTarget(w http.ResponseWriter, r *http.Requ
 					if apiKey == "" || isMaskedInputPlaceholder(apiKey) {
 						apiKey = mapNestedString(item, "apikey")
 						if apiKey == "" {
+							apiKey = mapNestedString(item, "api_key")
+						}
+						if apiKey == "" {
 							apiKey = mapNestedString(item, "token")
 						}
 					}

@@ -60,8 +60,9 @@ func newEmbyJellyfinClient(cfg ServerConfig, prefix string) *EmbyJellyfinClient 
 		baseURL:   baseURL,
 		apiPrefix: prefix,
 		httpClient: &http.Client{
-			Timeout:   timeout,
-			Transport: tr,
+			Timeout:       timeout,
+			Transport:     tr,
+			CheckRedirect: mediaServerCheckRedirect,
 		},
 	}
 }

@@ -538,6 +538,33 @@ func saveServerSyncState(database *db.DB, srvName string, items []mediaserver.Me
 	}
 }
 
+func clearServerSyncState(database *db.DB, srvName string) {
+	if database == nil || strings.TrimSpace(srvName) == "" {
+		return
+	}
+	key := msServerSyncStateKey{database: database, server: strings.TrimSpace(srvName)}
+	msSyncStateMu.Lock()
+	delete(msSyncStates, key)
+	msSyncStateMu.Unlock()
+}
+
+func isMediaServerClientActive(msMgr *mediaserver.Manager, cli mediaserver.ServerClient) bool {
+	if msMgr == nil || cli == nil {
+		return false
+	}
+	rawName := cli.Config().Name
+	if rawName != "" {
+		cur, err := msMgr.GetClient(rawName)
+		return err == nil && cur == cli
+	}
+	for _, c := range msMgr.ListClients() {
+		if c == cli {
+			return true
+		}
+	}
+	return false
+}
+
 func doSyncAllMediaServersToDB(
 	ctx context.Context,
 	msMgr *mediaserver.Manager,
@@ -560,6 +587,7 @@ func doSyncAllMediaServersToDB(
 	totalSynced := 0
 	var totalPruned int64
 	syncedServers := 0
+	removedDuringSync := false
 	for _, cli := range clients {
 		syncer, ok := cli.(mediaserver.MediaLibrarySyncer)
 		if !ok {
@@ -581,13 +609,31 @@ func doSyncAllMediaServersToDB(
 			items, err = syncer.ListAllMediaItemsWithSeasons(ctx)
 		}
 		if err != nil {
+			// 上游报错/超时严格 Fail-Closed：保留既有快照不做清空或裁剪
 			if sysLog != nil {
 				sysLog.WarnContext(ctx, "同步媒体服务器条目失败", "server", srvName, "error", err.Error())
 			}
 			continue
 		}
+		// 落库前二次核验实例是否仍注册且未被热更新替换/停用，防止在途同步复活已注销服务器快照
+		if !isMediaServerClientActive(msMgr, cli) {
+			removedDuringSync = true
+			clearServerSyncState(database, srvName)
+			continue
+		}
 		syncedServers++
 		if len(items) == 0 {
+			// 请求 200 成功且明确返回空库：清空该服增量指纹与陈旧快照行
+			if isIncremental {
+				saveServerSyncState(database, srvName, nil, true)
+			}
+			if pruned, perr := database.PruneMediaServerItemsForServer(ctx, srvName, nil); perr != nil {
+				if sysLog != nil {
+					sysLog.WarnContext(ctx, "清理空媒体服务器残留快照失败", "server", srvName, "error", perr.Error())
+				}
+			} else {
+				totalPruned += pruned
+			}
 			continue
 		}
 		rows := convertMediaItemsToDBRows(items)
@@ -616,8 +662,9 @@ func doSyncAllMediaServersToDB(
 			totalPruned += pruned
 		}
 	}
-	// 清理停用服前重新读取当前活跃服务器列表，防止长耗时同步期间新添加的服务器被陈旧快照误删。
-	if syncedServers > 0 {
+	// 清理停用服前重新读取当前活跃服务器列表，防止长耗时同步期间新添加的服务器被陈旧快照误删；
+	// 若全部媒体服务器已在同步期间被删除/停用（activeServers 为空），则执行整表清空防止在途回写残留幽灵快照。
+	if syncedServers > 0 || removedDuringSync {
 		msMgr.InvalidatePresenceCache()
 		latestClients := msMgr.ListClients()
 		activeServers := make([]string, 0, len(latestClients))
@@ -636,6 +683,14 @@ func doSyncAllMediaServersToDB(
 				}
 			} else {
 				totalPruned += prunedSrv
+			}
+		} else {
+			if cleared, cerr := database.ClearMediaServerItems(ctx); cerr != nil {
+				if sysLog != nil {
+					sysLog.WarnContext(ctx, "清空已停用全部媒体服务器残留快照失败", "error", cerr.Error())
+				}
+			} else {
+				totalPruned += cleared
 			}
 		}
 	}

@@ -573,12 +573,13 @@ func isStrictlyUnderAnyCleanupRoot(dir string, allowedRoots []string) (string, b
 
 // CleanupOrphanLibraryParents 在媒体库侧删除正片/原盘后，沿父目录链向上安全回收孤立刮削元数据与空目录。
 // Fail-Closed 安全边界：
-// 1. 严格校验每一层目录位于 allowedRoots 真子目录内，绝不触碰根目录本身、敏感路径或符号链接；
+// 1. 严格校验每一层目录位于 allowedRoots 真子目录内，绝不触碰根目录本身、受保护边界目录、敏感路径或符号链接；
 // 2. 递归扫描整棵子树：只要仍存在任意 1 个正片视频、.strm 或 BDMV/VIDEO_TS 原盘，立即终止并保留共享元数据；
 // 3. 仅当整棵子树零存活正片且全部剩余文件均命中孤立元数据/系统垃圾白名单时，才逐个清理并回收空目录；
 // 4. 遇到任意不在白名单内的未知文件（如 .zip/.pdf/.flac），立即 Fail-Closed 停止不删。
+// 可选参数 protectedBoundaryDirs 用于指定额外的停止边界目录（如共享分类目录），命中即停止向上回收，不会放宽 allowedRoots 范围。
 // 返回从深到浅已成功移除的目录列表。
-func CleanupOrphanLibraryParents(startDir string, allowedRoots []string) []string {
+func CleanupOrphanLibraryParents(startDir string, allowedRoots []string, protectedBoundaryDirs ...[]string) []string {
 	trimmedStart := strings.TrimSpace(startDir)
 	if trimmedStart == "" || domain.HasDotDotSegment(trimmedStart) {
 		return nil
@@ -587,6 +588,12 @@ func CleanupOrphanLibraryParents(startDir string, allowedRoots []string) []strin
 	if len(cleanRoots) == 0 {
 		return nil
 	}
+	var rawBoundaries []string
+	for _, grp := range protectedBoundaryDirs {
+		rawBoundaries = append(rawBoundaries, grp...)
+	}
+	cleanBoundaries := sanitizeAllowedCleanupRoots(rawBoundaries)
+
 	cur := filepath.Clean(trimmedStart)
 	if !filepath.IsAbs(cur) || cur == "/" || cur == "." {
 		return nil
@@ -596,6 +603,9 @@ func CleanupOrphanLibraryParents(startDir string, allowedRoots []string) []strin
 	for depth := 0; depth < maxCleanupParentDepth; depth++ {
 		validCur, ok := isStrictlyUnderAnyCleanupRoot(cur, cleanRoots)
 		if !ok {
+			break
+		}
+		if len(cleanBoundaries) > 0 && matchesAnyCleanupRoot(validCur, cleanBoundaries) {
 			break
 		}
 		fi, lerr := os.Lstat(validCur)

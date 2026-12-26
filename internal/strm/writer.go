@@ -500,6 +500,17 @@ func (w *Writer) SetProtectedBoundaryDirs(dirs []string) {
 	w.mu.Unlock()
 }
 
+// ProtectedBoundaryDirs 返回当前已配置的受保护边界目录快照拷贝（如共享分类目录）。
+func (w *Writer) ProtectedBoundaryDirs() []string {
+	if w == nil {
+		return nil
+	}
+	w.mu.RLock()
+	out := append([]string(nil), w.cfg.ProtectedBoundaryDirs...)
+	w.mu.RUnlock()
+	return out
+}
+
 func (c WriterConfig) effectiveProtectedBoundaryDirs() []string {
 	out := make([]string, 0, len(c.AllowedStrmRoots)+len(c.ProtectedBoundaryDirs)+1)
 	if r := strings.TrimSpace(c.Projector.StrmRoot); r != "" {

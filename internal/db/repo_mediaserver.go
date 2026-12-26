@@ -721,13 +721,15 @@ func normalizeMediaServerNoteJSON(raw string) string {
 }
 
 // PruneMediaServerItemsForServer 在单台媒体服务器完成全量同步后，清理本地 mediaserveritem 中已从该服删除或移出同步库的陈旧条目。
-// 仅在调用方确认本次全量拉取成功且 keepItemIDs 非空时执行，先读差集再分批删除，无变更时零写入。
+// 仅在调用方确认本次全量拉取成功（err == nil）后执行：
+// - keepItemIDs 非空时先读差集再分批删除，无变更时零写入；
+// - keepItemIDs 为空（确认上游返回空库）时若该服存在陈旧行则清空该服快照，无行时零写入。
 func (d *DB) PruneMediaServerItemsForServer(ctx context.Context, serverName string, keepItemIDs []string) (int64, error) {
 	if d == nil {
 		return 0, nil
 	}
 	srv := strings.TrimSpace(serverName)
-	if srv == "" || len(keepItemIDs) == 0 {
+	if srv == "" {
 		return 0, nil
 	}
 	keepSet := make(map[string]struct{}, len(keepItemIDs))
@@ -737,7 +739,19 @@ func (d *DB) PruneMediaServerItemsForServer(ctx context.Context, serverName stri
 		}
 	}
 	if len(keepSet) == 0 {
-		return 0, nil
+		var existing int64
+		if err := d.QueryRow(ctx, `SELECT COUNT(*) FROM mediaserveritem WHERE server = ?`, srv).Scan(&existing); err != nil {
+			return 0, err
+		}
+		if existing == 0 {
+			return 0, nil
+		}
+		res, err := d.Exec(ctx, `DELETE FROM mediaserveritem WHERE server = ?`, srv)
+		if err != nil {
+			return 0, err
+		}
+		n, _ := res.RowsAffected()
+		return n, nil
 	}
 
 	rows, err := d.Query(ctx, `SELECT COALESCE(item_id, '') FROM mediaserveritem WHERE server = ?`, srv)

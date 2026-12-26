@@ -68,7 +68,7 @@ type UgreenClient struct {
 	msUserID     string
 	msServerID   string
 	libCache     []Library
-	libPaths     map[string]string // libID -> path
+	libPaths     map[string][]string // libID -> paths
 	libCachedAt  time.Time
 	imageURLHint map[string]string // itemID -> resolved image URL (internal mode)
 }
@@ -102,14 +102,14 @@ func NewUgreenClient(cfg ServerConfig) *UgreenClient {
 	return &UgreenClient{
 		cfg:          cfg,
 		baseURL:      baseURL,
-		httpClient:   &http.Client{Timeout: timeout, Transport: tr, Jar: jar},
+		httpClient:   &http.Client{Timeout: timeout, Transport: tr, Jar: jar, CheckRedirect: mediaServerCheckRedirect},
 		clientID:     cid,
 		deviceID:     "moviepilot-ugreen-" + devSuffix,
 		explicitMode: explicit,
 		scanType:     resolveUgreenScanType(cfg.ScanMode),
 		verifySSL:    verifySSL,
 		activeMode:   resolvedMode,
-		libPaths:     make(map[string]string),
+		libPaths:     make(map[string][]string),
 		imageURLHint: make(map[string]string),
 	}
 }
@@ -227,11 +227,70 @@ func (c *UgreenClient) ensureAuthenticated(ctx context.Context, forceRelogin boo
 }
 
 func (c *UgreenClient) invalidateSession() {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
 	c.mu.Lock()
 	c.loggedIn = false
 	c.crypto = nil
 	c.msToken = ""
 	c.mu.Unlock()
+}
+
+// reauthenticateInternal 在 authMu 保护下按请求实际使用的加密会话指针执行条件重登：
+// 若其他并发协程已经刷新出新的有效会话（curCrypto != failedCrypto），直接复用新会话避免冗余重登与抹杀有效会话；
+// 重登期间保持旧 c.crypto 不置 nil，避免并发在途请求读到 nil 报「内部加密会话未就绪」。
+func (c *UgreenClient) reauthenticateInternal(ctx context.Context, failedCrypto *UgreenCrypto) error {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+
+	c.mu.RLock()
+	curCrypto := c.crypto
+	loggedIn := c.loggedIn
+	mode := c.activeMode
+	c.mu.RUnlock()
+	if loggedIn && mode == UgreenModeInternal && curCrypto != nil && curCrypto != failedCrypto {
+		return nil
+	}
+	if err := c.loginInternalLocked(ctx); err != nil {
+		c.mu.Lock()
+		if c.crypto == failedCrypto {
+			c.loggedIn = false
+		}
+		c.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// reauthenticateMediaService 在 authMu 保护下按请求实际使用的令牌执行条件重登：
+// 若其他并发协程已经刷新出新的有效令牌（curToken != failedToken），直接复用新会话。
+func (c *UgreenClient) reauthenticateMediaService(ctx context.Context, failedToken string) error {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+
+	c.mu.RLock()
+	curToken := c.msToken
+	loggedIn := c.loggedIn
+	mode := c.activeMode
+	c.mu.RUnlock()
+	if loggedIn && mode == UgreenModeMediaService && curToken != "" && curToken != failedToken {
+		return nil
+	}
+	statusCode, err := c.loginMediaServiceLocked(ctx)
+	if err == nil {
+		return nil
+	}
+	if !c.explicitMode && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden || statusCode == http.StatusNotFound) {
+		if ierr := c.loginInternalLocked(ctx); ierr == nil {
+			return nil
+		}
+	}
+	c.mu.Lock()
+	if c.msToken == failedToken {
+		c.loggedIn = false
+	}
+	c.mu.Unlock()
+	return err
 }
 
 func (c *UgreenClient) loginMediaServiceLocked(ctx context.Context) (int, error) {
@@ -456,28 +515,27 @@ func formatUgreenNetErr(err error, verifySSL bool) error {
 	return err
 }
 
-// doInternalRequest 发送绿联加密内部请求并自动解密响应；遇到未认证/令牌过期自动重登重试一次。
+// doInternalRequest 发送绿联加密内部请求并自动解密响应；遇到未认证/令牌过期自动按代际重登重试一次。
 func (c *UgreenClient) doInternalRequest(ctx context.Context, method, apiPath string, params map[string]any, body any) (ugreenAPIResult, error) {
 	if err := c.ensureAuthenticated(ctx, false); err != nil {
 		return ugreenAPIResult{}, err
 	}
-	res, status, err := c.doInternalRequestOnce(ctx, method, apiPath, params, body)
-	if err == nil && (status == http.StatusUnauthorized || res.Code == 401 || res.Code == 1001 || res.Code == 1002) {
-		c.invalidateSession()
-		if rerr := c.ensureAuthenticated(ctx, true); rerr != nil {
+	res, status, usedCrypto, err := c.doInternalRequestOnce(ctx, method, apiPath, params, body)
+	if usedCrypto == nil || (err == nil && (status == http.StatusUnauthorized || res.Code == 401 || res.Code == 1001 || res.Code == 1002)) {
+		if rerr := c.reauthenticateInternal(ctx, usedCrypto); rerr != nil {
 			return res, rerr
 		}
-		res, _, err = c.doInternalRequestOnce(ctx, method, apiPath, params, body)
+		res, _, _, err = c.doInternalRequestOnce(ctx, method, apiPath, params, body)
 	}
 	return res, err
 }
 
-func (c *UgreenClient) doInternalRequestOnce(ctx context.Context, method, apiPath string, params map[string]any, body any) (ugreenAPIResult, int, error) {
+func (c *UgreenClient) doInternalRequestOnce(ctx context.Context, method, apiPath string, params map[string]any, body any) (ugreenAPIResult, int, *UgreenCrypto, error) {
 	c.mu.RLock()
 	cr := c.crypto
 	c.mu.RUnlock()
 	if cr == nil {
-		return ugreenAPIResult{}, 0, errors.New("ugreen: 内部加密会话未就绪")
+		return ugreenAPIResult{}, 0, nil, errors.New("ugreen: 内部加密会话未就绪")
 	}
 
 	upperMethod := strings.ToUpper(strings.TrimSpace(method))
@@ -488,7 +546,7 @@ func (c *UgreenClient) doInternalRequestOnce(ctx context.Context, method, apiPat
 	targetURL := c.baseURL + "/ugreen/" + strings.TrimLeft(apiPath, "/")
 	encReq, err := cr.BuildEncryptedRequest(targetURL, upperMethod, params, body, encryptBody)
 	if err != nil {
-		return ugreenAPIResult{}, 0, err
+		return ugreenAPIResult{}, 0, cr, err
 	}
 
 	fullURL := encReq.URL
@@ -500,13 +558,13 @@ func (c *UgreenClient) doInternalRequestOnce(ctx context.Context, method, apiPat
 	if encReq.Body != nil {
 		b, merr := json.Marshal(encReq.Body)
 		if merr != nil {
-			return ugreenAPIResult{}, 0, merr
+			return ugreenAPIResult{}, 0, cr, merr
 		}
 		reader = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, upperMethod, fullURL, reader)
 	if err != nil {
-		return ugreenAPIResult{}, 0, err
+		return ugreenAPIResult{}, 0, cr, err
 	}
 	for k, v := range encReq.Headers {
 		req.Header.Set(k, v)
@@ -514,48 +572,48 @@ func (c *UgreenClient) doInternalRequestOnce(ctx context.Context, method, apiPat
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return ugreenAPIResult{}, 0, formatUgreenNetErr(err, c.verifySSL)
+		return ugreenAPIResult{}, 0, cr, formatUgreenNetErr(err, c.verifySSL)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
-		return ugreenAPIResult{}, resp.StatusCode, err
+		return ugreenAPIResult{}, resp.StatusCode, cr, err
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		return ugreenAPIResult{Code: 401, Msg: "HTTP 401"}, resp.StatusCode, nil
+		return ugreenAPIResult{Code: 401, Msg: "HTTP 401"}, resp.StatusCode, cr, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ugreenAPIResult{}, resp.StatusCode, fmt.Errorf("ugreen %s HTTP %d", apiPath, resp.StatusCode)
+		return ugreenAPIResult{}, resp.StatusCode, cr, fmt.Errorf("ugreen %s HTTP %d", apiPath, resp.StatusCode)
 	}
 
 	decrypted, err := cr.DecryptResponse(raw, encReq.AESKey)
 	if err != nil {
-		return ugreenAPIResult{}, resp.StatusCode, fmt.Errorf("ugreen %s 响应解密失败: %w", apiPath, err)
+		return ugreenAPIResult{}, resp.StatusCode, cr, fmt.Errorf("ugreen %s 响应解密失败: %w", apiPath, err)
 	}
 	var out ugreenAPIResult
 	if err := json.Unmarshal(decrypted, &out); err != nil {
-		return ugreenAPIResult{}, resp.StatusCode, fmt.Errorf("ugreen %s 响应解析失败: %w", apiPath, err)
+		return ugreenAPIResult{}, resp.StatusCode, cr, fmt.Errorf("ugreen %s 响应解析失败: %w", apiPath, err)
 	}
-	return out, resp.StatusCode, nil
+	return out, resp.StatusCode, cr, nil
 }
 
-// doMediaServiceJSON 调用绿联 9443 Emby 兼容媒体库服务接口；遇到 401 自动重登重试一次。
+// doMediaServiceJSON 调用绿联 9443 Emby 兼容媒体库服务接口；遇到 401 自动按令牌代际重登重试一次。
 func (c *UgreenClient) doMediaServiceJSON(ctx context.Context, method, relPath string, query url.Values, body any, out any) (int, error) {
 	if err := c.ensureAuthenticated(ctx, false); err != nil {
 		return 0, err
 	}
-	status, err := c.doMediaServiceJSONOnce(ctx, method, relPath, query, body, out)
+	status, usedTok, err := c.doMediaServiceJSONOnce(ctx, method, relPath, query, body, out)
 	if status == http.StatusUnauthorized {
-		c.invalidateSession()
-		if rerr := c.ensureAuthenticated(ctx, true); rerr != nil {
+		if rerr := c.reauthenticateMediaService(ctx, usedTok); rerr != nil {
 			return status, rerr
 		}
-		return c.doMediaServiceJSONOnce(ctx, method, relPath, query, body, out)
+		status, _, err = c.doMediaServiceJSONOnce(ctx, method, relPath, query, body, out)
+		return status, err
 	}
 	return status, err
 }
 
-func (c *UgreenClient) doMediaServiceJSONOnce(ctx context.Context, method, relPath string, query url.Values, body any, out any) (int, error) {
+func (c *UgreenClient) doMediaServiceJSONOnce(ctx context.Context, method, relPath string, query url.Values, body any, out any) (int, string, error) {
 	c.mu.RLock()
 	tok := c.msToken
 	c.mu.RUnlock()
@@ -578,13 +636,13 @@ func (c *UgreenClient) doMediaServiceJSONOnce(ctx context.Context, method, relPa
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return 0, err
+			return 0, tok, err
 		}
 		reader = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, reader)
 	if err != nil {
-		return 0, err
+		return 0, tok, err
 	}
 	req.Header.Set("X-Emby-Authorization", c.mediaServiceAuthHeader(tok))
 	req.Header.Set("Accept", "application/json")
@@ -594,22 +652,22 @@ func (c *UgreenClient) doMediaServiceJSONOnce(ctx context.Context, method, relPa
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, formatUgreenNetErr(err, c.verifySSL)
+		return 0, tok, formatUgreenNetErr(err, c.verifySSL)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
-		return resp.StatusCode, err
+		return resp.StatusCode, tok, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, fmt.Errorf("ugreen media_service %s HTTP %d", relPath, resp.StatusCode)
+		return resp.StatusCode, tok, fmt.Errorf("ugreen media_service %s HTTP %d", relPath, resp.StatusCode)
 	}
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
-			return resp.StatusCode, err
+			return resp.StatusCode, tok, err
 		}
 	}
-	return resp.StatusCode, nil
+	return resp.StatusCode, tok, nil
 }
 
 // TestConnection 检测绿联影视登录认证与当前用户会话可用性。
@@ -684,7 +742,7 @@ func (c *UgreenClient) getMediaServiceLibraries(ctx context.Context) ([]Library,
 	}
 
 	libs := make([]Library, 0, len(resp.Items))
-	pathsMap := make(map[string]string, len(resp.Items))
+	pathsMap := make(map[string][]string, len(resp.Items))
 	rootLink := c.BuildRootURL()
 	for _, it := range resp.Items {
 		if isVirtualLibraryCollectionType(it.CollectionType) {
@@ -704,7 +762,7 @@ func (c *UgreenClient) getMediaServiceLibraries(ctx context.Context) ([]Library,
 			}
 		}
 		if len(paths) > 0 {
-			pathsMap[id] = paths[0]
+			pathsMap[id] = append([]string(nil), paths...)
 		}
 		libType := mapUgreenCollectionType(it.CollectionType, it.Name, strings.Join(paths, " "))
 		sid := strings.TrimSpace(it.ServerID)
@@ -761,11 +819,8 @@ func (c *UgreenClient) getInternalLibraries(ctx context.Context) ([]Library, err
 		if libID == "" || libID == "<nil>" {
 			continue
 		}
-		var paths []string
-		if p := strings.TrimSpace(pathMap[libID]); p != "" {
-			paths = append(paths, p)
-		}
-		libType := inferUgreenLibraryType(raw.MediaName, pathMap[libID])
+		paths := append([]string(nil), pathMap[libID]...)
+		libType := inferUgreenLibraryType(raw.MediaName, strings.Join(paths, " "))
 		for _, cand := range append(raw.PosterPaths, raw.BackdropPaths...) {
 			if u := c.resolveInternalImageURL(cand); u != "" {
 				imgHints[libID] = u
@@ -795,8 +850,8 @@ func (c *UgreenClient) getInternalLibraries(ctx context.Context) ([]Library, err
 	return libs, nil
 }
 
-func (c *UgreenClient) loadInternalLibraryPaths(ctx context.Context) map[string]string {
-	out := make(map[string]string)
+func (c *UgreenClient) loadInternalLibraryPaths(ctx context.Context) map[string][]string {
+	out := make(map[string][]string)
 	for page := 1; page <= ugreenFolderPageLimit; page++ {
 		if ctx.Err() != nil {
 			break
@@ -823,8 +878,8 @@ func (c *UgreenClient) loadInternalLibraryPaths(ctx context.Context) map[string]
 		for _, f := range pageData.FolderArr {
 			lid := strings.TrimSpace(fmt.Sprint(f.MediaLibSetID))
 			p := strings.TrimSpace(f.Path)
-			if lid != "" && lid != "<nil>" && p != "" {
-				out[lid] = p
+			if lid != "" && lid != "<nil>" && p != "" && !containsString(out[lid], p) {
+				out[lid] = append(out[lid], p)
 			}
 		}
 		if pageData.IsLastPage || len(pageData.FolderArr) == 0 {
@@ -1664,38 +1719,45 @@ func (c *UgreenClient) listAllInternalItems(ctx context.Context, libs []Library,
 			}
 			continue
 		}
-		rootPath := strings.TrimSpace(lib.Paths[0])
-		if rootPath == "" {
-			continue
+		validRoots := 0
+		for _, rawRoot := range lib.Paths {
+			rootPath := strings.TrimSpace(rawRoot)
+			if rootPath == "" {
+				continue
+			}
+			validRoots++
+			videos, err := c.walkInternalFolderVideos(ctx, rootPath)
+			if err != nil {
+				return all, err
+			}
+			for _, vi := range videos {
+				if vi.Type != 1 && vi.Type != 2 {
+					continue
+				}
+				fb := domain.MediaTypeMovie
+				if vi.Type == 2 {
+					fb = domain.MediaTypeTV
+				}
+				item := c.buildInternalMediaItem(vi, fb)
+				if item.ItemID == "" {
+					continue
+				}
+				if _, dup := seen[item.ItemID]; dup {
+					continue
+				}
+				seen[item.ItemID] = struct{}{}
+				item.LibraryID = firstNonEmptyString(lib.Name, lib.ID)
+				if vi.Type == 2 {
+					item.ItemType = string(domain.MediaTypeTV)
+					seriesIndices = append(seriesIndices, len(all))
+				} else {
+					item.ItemType = string(domain.MediaTypeMovie)
+				}
+				all = append(all, item)
+			}
 		}
-		videos, err := c.walkInternalFolderVideos(ctx, rootPath)
-		if err != nil {
-			return all, err
-		}
-		for _, vi := range videos {
-			if vi.Type != 1 && vi.Type != 2 {
-				continue
-			}
-			fb := domain.MediaTypeMovie
-			if vi.Type == 2 {
-				fb = domain.MediaTypeTV
-			}
-			item := c.buildInternalMediaItem(vi, fb)
-			if item.ItemID == "" {
-				continue
-			}
-			if _, dup := seen[item.ItemID]; dup {
-				continue
-			}
-			seen[item.ItemID] = struct{}{}
-			item.LibraryID = firstNonEmptyString(lib.Name, lib.ID)
-			if vi.Type == 2 {
-				item.ItemType = string(domain.MediaTypeTV)
-				seriesIndices = append(seriesIndices, len(all))
-			} else {
-				item.ItemType = string(domain.MediaTypeMovie)
-			}
-			all = append(all, item)
+		if validRoots == 0 && lib.ItemCount > 0 {
+			return nil, fmt.Errorf("绿联媒体库 %s 未解析到目录路径，跳过本次全量同步", firstNonEmptyString(lib.Name, lib.ID))
 		}
 	}
 	if err := c.fillSeriesSeasonsConcurrent(ctx, all, seriesIndices, c.getInternalSeriesEpisodes); err != nil {
