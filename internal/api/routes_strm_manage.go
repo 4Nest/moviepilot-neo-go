@@ -1034,19 +1034,23 @@ func (s *Server) lookupStrmMediaInfoStatus(ctx context.Context, rec *domain.Strm
 	if rec.MediaRelPath != "" {
 		detailMap, err := s.deps.DB.ListStrmMediaInfoStatusDetailMap(ctx, []string{rec.MediaRelPath})
 		if err == nil && len(detailMap) > 0 {
+			slug := NormalizeCloudStorageSlug(rec.StorageSlug)
+			if slug == "" {
+				slug = strings.ToLower(strings.TrimSpace(rec.StorageSlug))
+			}
 			pc := strings.TrimSpace(rec.PickCode)
 			if pc != "" {
-				if d, ok := detailMap[rec.StorageSlug+"\x00"+rec.MediaRelPath+"\x00"+pc]; ok {
+				if d, ok := detailMap[slug+"\x00"+rec.MediaRelPath+"\x00"+pc]; ok {
 					return strings.TrimSpace(d.Status), strings.TrimSpace(d.LastError)
 				}
-				if d, ok := detailMap[rec.StorageSlug+"\x00"+rec.MediaRelPath+"\x00"]; ok {
+				if d, ok := detailMap[slug+"\x00"+rec.MediaRelPath+"\x00"]; ok {
 					return strings.TrimSpace(d.Status), strings.TrimSpace(d.LastError)
 				}
 			} else {
-				if d, ok := detailMap[rec.StorageSlug+"\x00"+rec.MediaRelPath]; ok {
+				if d, ok := detailMap[slug+"\x00"+rec.MediaRelPath+"\x00"]; ok {
 					return strings.TrimSpace(d.Status), strings.TrimSpace(d.LastError)
 				}
-				if d, ok := detailMap[rec.MediaRelPath]; ok {
+				if d, ok := detailMap[slug+"\x00"+rec.MediaRelPath]; ok {
 					return strings.TrimSpace(d.Status), strings.TrimSpace(d.LastError)
 				}
 			}

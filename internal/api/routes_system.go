@@ -653,6 +653,131 @@ func normalizeSettingKey(key string) string {
 	return strings.TrimPrefix(upper, "ENV:")
 }
 
+// canonicalSystemSettingKeys 将已知系统配置键的大小写变体统一归一化为唯一规范存储键名，
+// 防止 POST/GET /system/setting/{key} 因大小写不一致写入或读取无效影子键。
+var canonicalSystemSettingKeys = map[string]string{
+	"NOTIFICATIONS":               "Notifications",
+	"NOTIFICATIONTEMPLATES":       "NotificationTemplates",
+	"NOTIFICATIONSWITCHS":         "NotificationSwitchs",
+	"DOWNLOADERS":                 "Downloaders",
+	"MEDIASERVERS":                "MediaServers",
+	"STORAGES":                    "Storages",
+	"DIRECTORIES":                 "Directories",
+	"SCRAPINGSWITCHS":             "ScrapingSwitchs",
+	"U115STRMCONFIG":              "U115StrmConfig",
+	"NEOWARPCONFIG":               "NeoWarpConfig",
+	"EXTMODELCONFIG":              "ExtModelConfig",
+	"SITENETWORK":                 "SiteNetwork",
+	"FILTERSUBSCRIBESTRATEGY":     "FilterSubscribeStrategy",
+	"SCHEDULERDISABLEDJOBS":       SchedulerDisabledJobsConfigKey,
+	"CUSTOMIDENTIFIERS":           "CustomIdentifiers",
+	"CUSTOMRELEASEGROUPS":         "CustomReleaseGroups",
+	"CONTENTVARIANTRULES":         "ContentVariantRules",
+	"EPISODEFORMATRULES":          "EpisodeFormatRules",
+	"WORDSSYNCSOURCES":            "WordsSyncSources",
+	"CUSTOMIZATION":               "Customization",
+	"CUSTOMIZATIONMARKERS":        "CustomizationMarkers",
+	"TRANSFEREXCLUDEWORDS":        "TransferExcludeWords",
+	"TRANSFEREXCLUDETAGS":         "TransferExcludeTags",
+	"TRANSFERMEDIAINFOPROBE":      "TransferMediaInfoProbe",
+	"CUSTOMFILTERRULES":           "CustomFilterRules",
+	"STRUCTUREDFILTERPROFILES":    "StructuredFilterProfiles",
+	"SEARCHFILTERRULEGROUPS":      "SearchFilterRuleGroups",
+	"SUBSCRIBEFILTERRULEGROUPS":   "SubscribeFilterRuleGroups",
+	"BESTVERSIONFILTERRULEGROUPS": "BestVersionFilterRuleGroups",
+	"USERFILTERRULEGROUPS":        "UserFilterRuleGroups",
+	"FILTERRULEGROUPS":            "FilterRuleGroups",
+	"SUBSCRIBECATEGORYRULES":      "SubscribeCategoryRules",
+	"SUBSCRIBEDOWNLOADBACKFILL":   "SubscribeDownloadBackfill",
+	"RSSSITES":                    "RssSites",
+	"INDEXERSITES":                "IndexerSites",
+	"DEFAULTMOVIESUBSCRIBECONFIG": "DefaultMovieSubscribeConfig",
+	"DEFAULTTVSUBSCRIBECONFIG":    "DefaultTvSubscribeConfig",
+	"CATEGORYCONFIG":              "CategoryConfig",
+	"CATEGORYYAML":                "CategoryYAML",
+	"SETUPWIZARD":                 "SetupWizard",
+	"SETUPWIZARDSTATE":            "SetupWizardState",
+	"EMBYDELETECONFIRMENABLED":    "EmbyDeleteConfirmEnabled",
+	"CLOUDSUITEENABLED":           CloudSuiteEnabledKey,
+	"CLOUD115UPLOADPOLICY":        Cloud115UploadPolicyConfigKey,
+	"CLOUD115CONFIG":              "Cloud115Config",
+	"CLOUD115CREDENTIALS":         cloud115CredsConfigKey,
+	"CLOUD139CREDENTIALS":         cloud139CredsConfigKey,
+	"USERSITEAUTHPARAMS":          "UserSiteAuthParams",
+	"SITEAUTHRECEIPT":             "SiteAuthReceipt",
+	"PLUGINREGISTRIES":            "PluginRegistries",
+	"STRMPOLICYCONFIG":            "StrmPolicyConfig",
+	"SEARCHSTRATEGY":              "SearchStrategy",
+	"TORRENTSPRIORITY":            "TorrentsPriority",
+	"PLEXPARTIALREFRESH":          "PlexPartialRefresh",
+}
+
+// canonicalRuntimeEnvKeys 列举已知运行期环境变量键名（全大写规范形式）。
+var canonicalRuntimeEnvKeys = map[string]bool{
+	"API_TOKEN":                        true,
+	"MP_PUBLIC_URL":                    true,
+	"PUBLIC_URL":                       true,
+	"APP_DOMAIN":                       true,
+	"PROXY_HOST":                       true,
+	"GITHUB_PROXY":                     true,
+	"CORS_ALLOW_ORIGINS":               true,
+	"TMDB_API_KEY":                     true,
+	"TMDB_API_DOMAIN":                  true,
+	"TMDB_IMAGE_DOMAIN":                true,
+	"TMDB_LOCALE":                      true,
+	"TVDB_V4_API_KEY":                  true,
+	"EMBY_REFRESH_DEBOUNCE_SEC":        true,
+	"ADVANCED_MODE":                    true,
+	"RECOGNIZE_SOURCE":                 true,
+	"MOVIE_RENAME_FORMAT":              true,
+	"TV_RENAME_FORMAT":                 true,
+	"COOKIECLOUD_HOST":                 true,
+	"COOKIECLOUD_KEY":                  true,
+	"COOKIECLOUD_PASSWORD":             true,
+	"COOKIECLOUD_INTERVAL":             true,
+	"COOKIECLOUD_ENABLE_LOCAL":         true,
+	"COOKIECLOUD_BLACKLIST":            true,
+	"COOKIECLOUD_ONLY_ON_INVALID":      true,
+	"LOG_MAX_FILE_SIZE":                true,
+	"TRANSFER_THREADS":                 true,
+	"SUBSCRIBE_MODE":                   true,
+	"SUBSCRIBE_RSS_INTERVAL":           true,
+	"SUBSCRIBE_SEARCH_INTERVAL":        true,
+	"SUBSCRIBE_SEARCH":                 true,
+	"SUBSCRIBE_SKIP_EXISTING_EPISODES": true,
+	"SITE_MESSAGE_INTERVAL":            true,
+	"U115_QPS_LIMIT":                   true,
+	"U115_DOWNURL_QPS":                 true,
+	"U115_AUTH_MODE":                   true,
+	"U115_APP_ID":                      true,
+	"U115_AUTH_SERVER":                 true,
+	"SEARCH_SOURCE":                    true,
+	"STORAGE_DIRECTORIES":              true,
+	"TRANSFER_EXCLUDE_WORDS":           true,
+}
+
+func canonicalizeSettingKey(key string) string {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return ""
+	}
+	upper := strings.ToUpper(trimmed)
+	if strings.HasPrefix(upper, "ENV:") {
+		rest := strings.TrimSpace(trimmed[4:])
+		if rest == "" {
+			return trimmed
+		}
+		return config.EnvConfigKeyPrefix + strings.ToUpper(rest)
+	}
+	if canon, ok := canonicalSystemSettingKeys[upper]; ok {
+		return canon
+	}
+	if canonicalRuntimeEnvKeys[upper] {
+		return upper
+	}
+	return trimmed
+}
+
 func isAPITokenAllowedSettingKey(key string) bool {
 	return apiTokenAccessibleSettingKeys[normalizeSettingKey(key)]
 }
@@ -660,6 +785,7 @@ func isAPITokenAllowedSettingKey(key string) bool {
 const maxSystemSettingBodyBytes = 4 * 1024 * 1024
 
 func (s *Server) readSettingValueForPrincipal(ctx context.Context, p *Principal, key string, reveal bool) (any, int, string) {
+	key = canonicalizeSettingKey(key)
 	normKey := normalizeSettingKey(key)
 	if p == nil || (!p.Interactive && !isAPITokenAllowedSettingKey(key)) {
 		return nil, http.StatusForbidden, "该系统配置仅允许交互式管理员会话访问，API 令牌仅可读写识别词与过滤/订阅规则配置"
@@ -679,11 +805,23 @@ func (s *Server) readSettingValueForPrincipal(ctx context.Context, p *Principal,
 		if envVal, ok := s.deps.Config.GetRuntimeEnv(ctx, "API_TOKEN"); ok {
 			val = envVal
 		}
-	} else if v, ok, err := s.deps.DB.GetConfig(ctx, key); err == nil && ok {
-		val = v
-		fromDB = true
-	} else if envVal, ok := s.deps.Config.GetRuntimeEnv(ctx, key); ok {
-		val = envVal
+	} else if s.deps.DB != nil {
+		// 统一消除双键阴影读：当 Env:<NORM> 存在时（由 /system/env 或旧 app.env 吸收写入），
+		// 优先读取 Env:<NORM> 与 Config.GetRuntimeEnv / EnvProjection 保持单一真相源一致，避免命中陈旧裸键。
+		if envVal, ok, err := s.deps.DB.GetConfig(ctx, config.EnvConfigKeyPrefix+normKey); err == nil && ok {
+			val = envVal
+		} else if v, ok, err := s.deps.DB.GetConfig(ctx, key); err == nil && ok {
+			val = v
+			fromDB = true
+		} else if s.deps.Config != nil {
+			if envVal, ok := s.deps.Config.GetRuntimeEnv(ctx, normKey); ok {
+				val = envVal
+			}
+		}
+	} else if s.deps.Config != nil {
+		if envVal, ok := s.deps.Config.GetRuntimeEnv(ctx, normKey); ok {
+			val = envVal
+		}
 	}
 	// BUG-264: 为结构化服务数组（Downloaders/MediaServers/Storages/Notifications）存量缺 id 项补齐不可变稳定 id 并回填落库，
 	// 使默认脱敏 GET 回显给客户端/前端的每一项均携带稳定 id，改名回写时可精准还原真实凭据。
@@ -750,7 +888,7 @@ func (s *Server) handleGetSettingsBatch(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	key := strings.TrimSpace(r.PathValue("key"))
+	key := canonicalizeSettingKey(r.PathValue("key"))
 	upper := strings.ToUpper(key)
 	normKey := normalizeSettingKey(key)
 	p, _ := PrincipalFromContext(ctx)
@@ -921,7 +1059,26 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	} else {
 		val = sanitizeStructuredSettingValue(key, val)
 	}
-	if err := s.deps.DB.SetConfig(ctx, key, val); err != nil {
+	if key == SchedulerDisabledJobsConfigKey {
+		schedulerDisabledJobsMu.Lock()
+		prevDisabled := LoadDisabledSchedulerJobs(ctx, s.deps.DB)
+		err := s.deps.DB.SetConfig(ctx, key, val)
+		if err == nil {
+			s.applySchedulerDisabledJobs(ctx, prevDisabled)
+		}
+		schedulerDisabledJobsMu.Unlock()
+		if err != nil {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "保存系统配置失败",
+					"key", key,
+					"actor", actorFromContext(ctx),
+					"error", err.Error(),
+				)
+			}
+			writeDetailError(w, http.StatusInternalServerError, "写入系统配置失败")
+			return
+		}
+	} else if err := s.deps.DB.SetConfig(ctx, key, val); err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "保存系统配置失败",
 				"key", key,
@@ -938,8 +1095,12 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// 若同时存在 Env:<UPPER> 键（由旧 app.env 吸收或 /system/env 写入），同步刷新避免双键阴影
-	if key == upper {
+	// 双向同步 Env:<NORM> 与历史裸键，彻底消除双键阴影
+	if strings.HasPrefix(key, config.EnvConfigKeyPrefix) {
+		if _, bareExists, _ := s.deps.DB.GetConfig(ctx, normKey); bareExists {
+			_ = s.deps.DB.SetConfig(ctx, normKey, val)
+		}
+	} else if key == upper {
 		envKey := config.EnvConfigKeyPrefix + upper
 		if _, envExists, _ := s.deps.DB.GetConfig(ctx, envKey); envExists || upper == MPPublicURLConfigKey {
 			_ = s.deps.DB.SetConfig(ctx, envKey, val)
@@ -959,7 +1120,9 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		s.invalidateLocalStorageUsageCache()
 		s.invalidateLibraryRecommendCache()
 	}
-	s.reloadPhase2OnConfigChange(ctx, key)
+	if key != SchedulerDisabledJobsConfigKey {
+		s.reloadPhase2OnConfigChange(ctx, key)
+	}
 	s.invokeOnConfigSaved(ctx, key)
 	// 兼容旧版前端仍写入 SetupWizard 的场景：同步持久化 SetupWizardState，杜绝新设备反复弹出向导
 	if key == "SetupWizard" && !isExplicitSetupIncomplete(val) {
@@ -1056,6 +1219,8 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 		switch upperKey {
 		case "DIRECTORIES", "DOWNLOADERS", "MEDIASERVERS", "STORAGES", "NOTIFICATIONS":
 			return http.StatusBadRequest, key + " 不能为 null，必须是 JSON 对象数组（清空请显式传入 []）"
+		case "SCHEDULERDISABLEDJOBS":
+			return http.StatusBadRequest, "SchedulerDisabledJobs 不能为 null，必须是 JSON 字符串数组（清空请显式传入 []）"
 		case "CUSTOMFILTERRULES":
 			// 清空 CustomFilterRules（传 null）同样需要校验规则组反向引用，禁止孤儿引用破坏运行态过滤
 			if conflictMsg := s.checkCustomFilterRuleReferences(ctx, nil); conflictMsg != "" {
@@ -1183,6 +1348,20 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 				if _, err := ValidateOptionalPublicBaseURL(pubStr); err != nil {
 					return http.StatusBadRequest, err.Error()
 				}
+			}
+		}
+	case "SCHEDULERDISABLEDJOBS":
+		if !jsonParsed {
+			return http.StatusBadRequest, "SchedulerDisabledJobs 必须是合法的 JSON 字符串数组"
+		}
+		arr, ok := val.([]any)
+		if !ok {
+			return http.StatusBadRequest, "SchedulerDisabledJobs 必须是字符串数组 ([]string)"
+		}
+		for idx, item := range arr {
+			s, ok := item.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				return http.StatusBadRequest, fmt.Sprintf("SchedulerDisabledJobs 第 %d 项必须是非空字符串", idx+1)
 			}
 		}
 	case "WORDSSYNCSOURCES":
@@ -1480,15 +1659,23 @@ func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 			s.deps.TransferChain.SetUploadPolicy(LoadCloud115UploadPolicy(ctx, s.deps.DB))
 		}
 	case SchedulerDisabledJobsConfigKey:
-		if s.deps.Scheduler != nil {
-			disabled := LoadDisabledSchedulerJobs(ctx, s.deps.DB)
-			for _, job := range s.deps.Scheduler.List() {
-				if disabled[job.ID] && job.Enabled {
-					s.deps.Scheduler.SetJobEnabled(job.ID, false)
-				} else if !disabled[job.ID] && !job.Enabled {
-					s.deps.Scheduler.SetJobEnabled(job.ID, true)
-				}
-			}
+		s.applySchedulerDisabledJobs(ctx, nil)
+	}
+}
+
+// applySchedulerDisabledJobs 将持久化 SchedulerDisabledJobs 同步至内存调度器。
+// 仅对存在于禁用列表的任务执行暂停；仅对明确从 prevDisabled 移出的任务恢复启用，
+// 严禁盲目启用因间隔=0、BuiltinOverride 或其他业务开关处于禁用态的任务。
+func (s *Server) applySchedulerDisabledJobs(ctx context.Context, prevDisabled map[string]bool) {
+	if s.deps.Scheduler == nil {
+		return
+	}
+	disabled := LoadDisabledSchedulerJobs(ctx, s.deps.DB)
+	for _, job := range s.deps.Scheduler.List() {
+		if disabled[job.ID] && job.Enabled {
+			s.deps.Scheduler.SetJobEnabled(job.ID, false)
+		} else if prevDisabled != nil && prevDisabled[job.ID] && !disabled[job.ID] && !job.Enabled {
+			s.deps.Scheduler.SetJobEnabled(job.ID, true)
 		}
 	}
 }
@@ -2102,6 +2289,9 @@ func (s *Server) handleRunScheduler(w http.ResponseWriter, r *http.Request) {
 // SchedulerDisabledJobsConfigKey 持久化保存由管理员显式暂停定时调度的任务 ID 集合（零冗余业务开关，直接作用于调度器）。
 const SchedulerDisabledJobsConfigKey = "SchedulerDisabledJobs"
 
+// schedulerDisabledJobsMu 串行化对 SchedulerDisabledJobs 的 Read-Modify-Write 与内存调度器切换，杜绝并发丢写。
+var schedulerDisabledJobsMu sync.Mutex
+
 // LoadDisabledSchedulerJobs 从 systemconfig 读取持久化的已暂停定时任务 ID 集合。
 func LoadDisabledSchedulerJobs(ctx context.Context, database *db.DB) map[string]bool {
 	out := make(map[string]bool)
@@ -2140,13 +2330,22 @@ func LoadDisabledSchedulerJobs(ctx context.Context, database *db.DB) map[string]
 	return out
 }
 
-// SetSchedulerJobDisabled 持久化更新指定任务的暂停状态。
+// SetSchedulerJobDisabled 持久化更新指定任务的暂停状态（受互斥锁保护，防止并发 RMW 丢写）。
 func SetSchedulerJobDisabled(ctx context.Context, database *db.DB, jobID string, disabled bool) error {
 	if database == nil {
 		return nil
 	}
 	jobID = strings.TrimSpace(jobID)
 	if jobID == "" {
+		return nil
+	}
+	schedulerDisabledJobsMu.Lock()
+	defer schedulerDisabledJobsMu.Unlock()
+	return setSchedulerJobDisabledLocked(ctx, database, jobID, disabled)
+}
+
+func setSchedulerJobDisabledLocked(ctx context.Context, database *db.DB, jobID string, disabled bool) error {
+	if database == nil {
 		return nil
 	}
 	set := LoadDisabledSchedulerJobs(ctx, database)
@@ -2181,16 +2380,22 @@ func (s *Server) handleSetSchedulerJobEnabled(w http.ResponseWriter, r *http.Req
 		writeDetailError(w, http.StatusBadRequest, "请求参数无效")
 		return
 	}
+	schedulerDisabledJobsMu.Lock()
+	prevEnabled := s.deps.Scheduler.IsJobEnabled(jobID)
 	if ok := s.deps.Scheduler.SetJobEnabled(jobID, req.Enabled); !ok {
+		schedulerDisabledJobsMu.Unlock()
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "定时任务不存在或不支持自动调度"})
 		return
 	}
 	if s.deps.DB != nil {
-		if err := SetSchedulerJobDisabled(ctx, s.deps.DB, jobID, !req.Enabled); err != nil {
+		if err := setSchedulerJobDisabledLocked(ctx, s.deps.DB, jobID, !req.Enabled); err != nil {
+			_ = s.deps.Scheduler.SetJobEnabled(jobID, prevEnabled)
+			schedulerDisabledJobsMu.Unlock()
 			writeDetailError(w, http.StatusInternalServerError, "持久化定时任务状态失败")
 			return
 		}
 	}
+	schedulerDisabledJobsMu.Unlock()
 	if s.deps.Bus != nil {
 		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": SchedulerDisabledJobsConfigKey})
 	}

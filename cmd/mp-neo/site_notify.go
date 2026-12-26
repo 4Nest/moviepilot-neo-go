@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/api"
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
@@ -137,7 +138,11 @@ func applySiteNetworkConfig(
 				trig = t
 			}
 		}
-		sched.UpdateJobTrigger(scheduler.JobSiteMessageCheck, trig)
+		if trig != nil && api.LoadDisabledSchedulerJobs(ctx, database)[scheduler.JobSiteMessageCheck] {
+			sched.UpdateJobPausedTrigger(scheduler.JobSiteMessageCheck, trig)
+		} else {
+			sched.UpdateJobTrigger(scheduler.JobSiteMessageCheck, trig)
+		}
 	}
 }
 

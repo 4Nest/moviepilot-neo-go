@@ -2362,7 +2362,12 @@ func applyBuiltinIntervalOverrideHot(
 			val = 5
 		}
 		if trig, err := scheduler.NewIntervalTrigger(time.Duration(val)*unit, 0); err == nil {
-			sched.UpdateJobTrigger(jobID, trig)
+			// 若该任务已被管理员通过 SchedulerDisabledJobs 手动暂停，仅刷新默认触发器并保持暂停态，绝不静默误启。
+			if api.LoadDisabledSchedulerJobs(ctx, database)[jobID] {
+				sched.UpdateJobPausedTrigger(jobID, trig)
+			} else {
+				sched.UpdateJobTrigger(jobID, trig)
+			}
 		}
 	}
 }

@@ -231,8 +231,13 @@ func (m *Manager) GetRuntimeEnv(ctx context.Context, key string) (any, bool) {
 		if val, ok, err := m.Store.GetConfig(ctx, EnvConfigKeyPrefix+upper); err == nil && ok {
 			return val, true
 		}
-		if val, ok, err := m.Store.GetConfig(ctx, key); err == nil && ok {
+		if val, ok, err := m.Store.GetConfig(ctx, upper); err == nil && ok {
 			return val, true
+		}
+		if key != upper {
+			if val, ok, err := m.Store.GetConfig(ctx, key); err == nil && ok {
+				return val, true
+			}
 		}
 	}
 	if upper == "CORS_ALLOW_ORIGINS" {
