@@ -243,8 +243,8 @@ func (a *mcpCloudAdapter) ListCloudFiles(ctx context.Context, storage, rawPath, 
 }
 
 func (a *mcpCloudAdapter) listCloud139Files(ctx context.Context, rawPath, rawFileID string, limit int) ([]mcp.CloudFileItem, error) {
-	displayPath := cleanCloudDisplayPath(rawPath)
 	fid := strings.TrimSpace(rawFileID)
+	displayPath, parentPathResolved := resolveCloud139ListParentPath(ctx, a.deps.DB, a.deps.Cloud139, rawPath, fid)
 
 	if a.deps.Cloud139 != nil && a.deps.Cloud139.HasAuth() {
 		listCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -258,16 +258,20 @@ func (a *mcpCloudAdapter) listCloud139Files(ctx context.Context, rawPath, rawFil
 				if it.IsDir {
 					kind = "dir"
 				}
-				itemPath := cleanCloudDisplayPath(it.Path)
 				name := strings.TrimSpace(it.Name)
-				if name == "" {
-					name = filepath.Base(itemPath)
+				itemPath := ""
+				hasValidPath := parentPathResolved || strings.TrimSpace(it.Path) != ""
+				if hasValidPath {
+					itemPath = cleanCloudDisplayPath(it.Path)
+					if name == "" {
+						name = filepath.Base(itemPath)
+					}
 				}
 				ext := strings.TrimPrefix(strings.TrimSpace(it.Extension), ".")
 				if !it.IsDir && ext == "" {
 					ext = strings.TrimPrefix(filepath.Ext(name), ".")
 				}
-				if a.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
+				if hasValidPath && itemPath != "" && itemPath != "/" && a.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
 					_ = a.deps.DB.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
 						StorageSlug:  "u139",
 						RemoteFileID: strings.TrimSpace(it.FileID),

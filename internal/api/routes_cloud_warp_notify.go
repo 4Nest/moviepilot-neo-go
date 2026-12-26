@@ -308,11 +308,19 @@ func (s *Server) handleCloud139Test(w http.ResponseWriter, r *http.Request) {
 	_ = decodeJSONBody(r, &req)
 
 	var override *cloud139.Credential
-	if auth := strings.TrimSpace(req.Authorization); !isMaskedCloudSecret(auth) {
+	auth := strings.TrimSpace(req.Authorization)
+	rawMode := strings.TrimSpace(req.Mode)
+	rawRootID := strings.TrimSpace(req.RootID)
+	hasPlainAuth := !isMaskedCloudSecret(auth)
+	if hasPlainAuth || rawMode != "" || rawRootID != "" {
 		override = &cloud139.Credential{
-			Authorization: auth,
-			Mode:          cloud139.NormalizeMode(req.Mode),
-			RootID:        strings.TrimSpace(req.RootID),
+			RootID: rawRootID,
+		}
+		if hasPlainAuth {
+			override.Authorization = auth
+		}
+		if rawMode != "" {
+			override.Mode = cloud139.NormalizeMode(rawMode)
 		}
 	}
 

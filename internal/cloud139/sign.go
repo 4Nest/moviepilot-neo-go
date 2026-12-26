@@ -1,12 +1,16 @@
 package cloud139
 
 import (
+	"context"
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
@@ -198,4 +202,112 @@ func FormatBytes(b int64) string {
 		return fmt.Sprintf("%d B", b)
 	}
 	return fmt.Sprintf("%.2f %s", f, units[i])
+}
+
+// ErrSSRFBlocked 表示移动云盘出站地址或解析 IP 命中 SSRF 安全拦截策略。
+var ErrSSRFBlocked = errors.New("cloud139: 目标地址被 SSRF 安全策略拦截")
+
+var cloud139RestrictedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmark
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved
+	netip.MustParsePrefix("100::/64"),        // IPv6 Discard
+}
+
+func isRestrictedCloud139IP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
+		return true
+	}
+	for _, pfx := range cloud139RestrictedPrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// newSafeCloud139Transport 构造默认 HTTP Transport：
+// 生产模式（allowAnyHost=false）在拨号层复检解析 IP（防 DNS Rebinding / 私网 / 回环 / 元数据 SSRF）且不继承宿主机代理；
+// 单测模式（allowAnyHost=true）放行本地 httptest 回环地址。
+func newSafeCloud139Transport(allowAnyHost bool) *http.Transport {
+	if allowAnyHost {
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			return base.Clone()
+		}
+		return &http.Transport{}
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if isRestrictedCloud139IP(ip) {
+					return nil, fmt.Errorf("%w: 拒绝连接受限 IP %s", ErrSSRFBlocked, ip.String())
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var safeIP net.IP
+			for _, item := range ips {
+				if isRestrictedCloud139IP(item.IP) {
+					return nil, fmt.Errorf("%w: 域名 %q 解析包含受限 IP", ErrSSRFBlocked, host)
+				}
+				if safeIP == nil {
+					safeIP = item.IP
+				}
+			}
+			if safeIP == nil {
+				return nil, fmt.Errorf("%w: 域名 %q 无可用公网 IP", ErrSSRFBlocked, host)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
+		},
+	}
+}
+
+// NormalizeRootIDForMode 规范化指定模式下的 RootID，自动丢弃跨模式不兼容的默认根常量。
+func NormalizeRootIDForMode(mode AccountMode, rawRootID string) string {
+	normMode := NormalizeMode(string(mode))
+	rid := strings.TrimSpace(rawRootID)
+	if rid == "" {
+		return DefaultRootID(normMode)
+	}
+	if normMode == ModePersonalOld && rid == RootIDPersonalNew {
+		return RootIDPersonalOld
+	}
+	if normMode == ModePersonalNew && rid == RootIDPersonalOld {
+		return RootIDPersonalNew
+	}
+	return rid
 }

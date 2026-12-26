@@ -7341,8 +7341,8 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 
 	if storage == "u139" {
 		ctx := r.Context()
-		displayPath := cleanCloudDisplayPath(req.Path)
 		fid := strings.TrimSpace(req.FileID)
+		displayPath, parentPathResolved := resolveCloud139ListParentPath(ctx, s.deps.DB, s.deps.Cloud139, req.Path, fid)
 		if s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth() {
 			listCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			remoteItems, err := s.deps.Cloud139.ListDir(listCtx, fid, displayPath)
@@ -7355,16 +7355,20 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 					if it.IsDir {
 						kind = "dir"
 					}
-					itemPath := cleanCloudDisplayPath(it.Path)
 					name := strings.TrimSpace(it.Name)
-					if name == "" {
-						name = filepath.Base(itemPath)
+					itemPath := ""
+					hasValidPath := parentPathResolved || strings.TrimSpace(it.Path) != ""
+					if hasValidPath {
+						itemPath = cleanCloudDisplayPath(it.Path)
+						if name == "" {
+							name = filepath.Base(itemPath)
+						}
 					}
 					ext := strings.TrimPrefix(strings.TrimSpace(it.Extension), ".")
 					if !it.IsDir && ext == "" {
 						ext = strings.TrimPrefix(filepath.Ext(name), ".")
 					}
-					if s.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
+					if hasValidPath && itemPath != "" && itemPath != "/" && s.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
 						_ = s.deps.DB.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
 							StorageSlug:  "u139",
 							RemoteFileID: strings.TrimSpace(it.FileID),

@@ -323,6 +323,10 @@ func TestClientPersonalNewFullLifecycle(t *testing.T) {
 	if err != nil || !rapidOnlyRes.NeedUpload {
 		t.Fatalf("rapid-only miss expected NeedUpload=true, got %+v err=%v", rapidOnlyRes, err)
 	}
+	if len(trashedIDs) != 1 || trashedIDs[0] != "file-up-1" {
+		t.Fatalf("rapid-only miss expected orphan session cleanup via batchTrash, got trashedIDs=%v", trashedIDs)
+	}
+	trashedIDs = nil
 	upRes, err := cli.UploadWithOptions(ctx, *moviesDir, samplePath, "normal.mkv", UploadOptions{})
 	if err != nil || upRes.Rapid || upRes.Item == nil || upRes.Item.FileID != "file-up-1" {
 		t.Fatalf("normal upload failed: %+v err=%v", upRes, err)

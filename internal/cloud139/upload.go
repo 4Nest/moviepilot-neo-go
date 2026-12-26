@@ -126,8 +126,24 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 		}, nil
 	}
 
-	// 仅探测秒传模式：不进入实际分片上传
+	// 仅探测秒传模式：未命中秒传时主动回收本次 /file/create 产生的孤儿上传会话，
+	// 防止云端残留未完成条目并导致紧随其后的正式上传命中 fileRenameMode=refuse 冲突。
 	if opts.RapidOnly {
+		if !isProtectedRootID(fileID, cred) {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			_, terr := c.mobileDo(cleanupCtx, cred.Authorization, cred.APIHost+"/recyclebin/batchTrash", object{
+				"fileIds": []string{fileID},
+			}, false)
+			cancel()
+			if terr != nil {
+				if c.logger != nil {
+					c.logger.WarnContext(ctx, "移动云盘秒传探测未命中后清理临时创建会话失败",
+						"file_id", fileID, "name", targetName, "error", terr.Error())
+				}
+			} else {
+				c.invalidatePathPrefix(parentPath)
+			}
+		}
 		return &UploadResult{
 			FileSize:   totalSize,
 			FileSHA256: fileSHA256,
@@ -237,6 +253,9 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 }
 
 func (c *Client) putPartWithRetry(ctx context.Context, uploadURL string, f *os.File, off, size int64, onDelta func(int64)) error {
+	if err := ValidateUploadURL(uploadURL, c.allowAnyHost); err != nil {
+		return err
+	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
