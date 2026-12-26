@@ -3101,9 +3101,6 @@ type cachedImageEntry struct {
 }
 
 var (
-	imgProxyPoolMu         sync.RWMutex
-	imgProxyPoolTransports = make(map[string]*http.Transport)
-
 	imgMemCacheMu    sync.RWMutex
 	imgMemCache      = make(map[string]cachedImageEntry)
 	imgMemCacheBytes int64
@@ -3124,39 +3121,53 @@ func (s *Server) getImageProxyClient(ctx context.Context) *http.Client {
 func (s *Server) getImageProxyClientWithPolicy(ctx context.Context, requireTrustedCDN bool) *http.Client {
 	var tr http.RoundTripper
 	if s != nil {
-		// 优先按当前系统 PROXY_HOST 复用长连接池（仅池化 Transport，CheckRedirect 始终绑定当前 *Server 实例）
-		if proxyStr := strings.TrimSpace(s.resolveProxyURL(ctx)); proxyStr != "" {
-			imgProxyPoolMu.RLock()
-			if existing, ok := imgProxyPoolTransports[proxyStr]; ok && existing != nil {
-				tr = existing
+		// 按当前 Server 实例的 PROXY_HOST 复用单槽位长连接池：
+		// 代理切换或清空时立即淘汰并关闭旧 Transport 空闲连接，杜绝跨实例残留与连接泄漏；
+		// 非空但非法的 PROXY_HOST 严格 fail-closed，严禁静默降级直连。
+		proxyStr := strings.TrimSpace(s.resolveProxyURL(ctx))
+		if proxyStr == "" {
+			if ctx.Err() == nil {
+				s.closeImageProxyPool()
 			}
-			imgProxyPoolMu.RUnlock()
-			if tr == nil {
-				if pu, err := url.Parse(proxyStr); err == nil && pu.Host != "" {
-					candTr := http.DefaultTransport.(*http.Transport).Clone()
-					candTr.MaxIdleConnsPerHost = 16
-					candTr.IdleConnTimeout = 90 * time.Second
+		} else {
+			var oldTr *http.Transport
+			s.imgProxyPoolMu.Lock()
+			if s.imgProxyPoolTr != nil && s.imgProxyPoolURL == proxyStr {
+				tr = s.imgProxyPoolTr
+				s.imgProxyPoolMu.Unlock()
+			} else {
+				s.imgProxyPoolMu.Unlock()
+
+				candTr := http.DefaultTransport.(*http.Transport).Clone()
+				candTr.MaxIdleConnsPerHost = 16
+				candTr.IdleConnTimeout = 90 * time.Second
+				if pu, err := domain.ParseStrictProxyURL(proxyStr); err != nil || pu == nil {
+					if err == nil {
+						err = domain.ErrInvalidProxyURL
+					}
+					candTr.Proxy = func(*http.Request) (*url.URL, error) {
+						return nil, err
+					}
+				} else {
 					// 所有经图片代理的出站目标均已通过 ValidateExternalURL 校验，严禁将回环地址放行直连本机
 					candTr.Proxy = http.ProxyURL(pu)
-					imgProxyPoolMu.Lock()
-					if existing, ok := imgProxyPoolTransports[proxyStr]; ok && existing != nil {
-						imgProxyPoolMu.Unlock()
-						candTr.CloseIdleConnections()
-						tr = existing
-					} else {
-						if len(imgProxyPoolTransports) > 8 {
-							for _, oldTr := range imgProxyPoolTransports {
-								if oldTr != nil {
-									oldTr.CloseIdleConnections()
-								}
-							}
-							clear(imgProxyPoolTransports)
-						}
-						imgProxyPoolTransports[proxyStr] = candTr
-						imgProxyPoolMu.Unlock()
-						tr = candTr
-					}
 				}
+
+				s.imgProxyPoolMu.Lock()
+				if s.imgProxyPoolTr != nil && s.imgProxyPoolURL == proxyStr {
+					tr = s.imgProxyPoolTr
+					s.imgProxyPoolMu.Unlock()
+					candTr.CloseIdleConnections()
+				} else {
+					oldTr = s.imgProxyPoolTr
+					s.imgProxyPoolTr = candTr
+					s.imgProxyPoolURL = proxyStr
+					tr = candTr
+					s.imgProxyPoolMu.Unlock()
+				}
+			}
+			if oldTr != nil {
+				oldTr.CloseIdleConnections()
 			}
 		}
 		if tr == nil && s.imgProxyClient != nil && s.imgProxyClient.Transport != nil {

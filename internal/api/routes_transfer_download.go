@@ -1679,9 +1679,28 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	var uploadedTorrentBytes []byte
 	var uploadedFileName string
 
+	const maxDownloadAddMultipartBytes int64 = 20 << 20 // 略大于 16MB 种子内容上限以容表单元数据，防无上限落盘 DoS
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(32 << 20); err != nil {
+		if r.ContentLength > maxDownloadAddMultipartBytes {
+			writeDetailError(w, http.StatusRequestEntityTooLarge, "上传表单体积超过上限（最大 20MB）")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxDownloadAddMultipartBytes)
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
+		if err := r.ParseMultipartForm(maxDownloadAddMultipartBytes); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				if s.deps.Logs != nil {
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载上传表单体积超限", "limit_bytes", maxDownloadAddMultipartBytes)
+				}
+				writeDetailError(w, http.StatusRequestEntityTooLarge, "上传表单体积超过上限（最大 20MB）")
+				return
+			}
 			if s.deps.Logs != nil {
 				s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载解析上传表单失败", "error", err.Error())
 			}

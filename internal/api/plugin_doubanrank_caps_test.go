@@ -235,14 +235,14 @@ func TestPluginFetchRSS_ProductionSSRFProxyAndTransportReuse(t *testing.T) {
 	// Env:PROXY_HOST 显式置空时，禁止回落旧键 PROXY_HOST
 	_ = database.SetConfig(ctx, "PROXY_HOST", "http://proxyuser:secret123@127.0.0.1:7890")
 	_ = database.SetConfig(ctx, "Env:PROXY_HOST", "")
-	pu, _, explicitEmpty := adapter.resolveProxySettingsFromDB(ctx)
-	if pu != nil || !explicitEmpty {
-		t.Fatalf("Env:PROXY_HOST 为空时应显式禁用代理而非回落旧 PROXY_HOST，实际 pu=%v explicitEmpty=%v", pu, explicitEmpty)
+	pu, _, explicitEmpty, proxyErr := adapter.resolveProxySettingsFromDB(ctx)
+	if pu != nil || !explicitEmpty || proxyErr != nil {
+		t.Fatalf("Env:PROXY_HOST 为空时应显式禁用代理而非回落旧 PROXY_HOST，实际 pu=%v explicitEmpty=%v err=%v", pu, explicitEmpty, proxyErr)
 	}
 
 	// Transport 连接池复用验证
-	tr1 := adapter.getOrCreateRSSTransport(false, nil, "", false)
-	tr2 := adapter.getOrCreateRSSTransport(false, nil, "", false)
+	tr1 := adapter.getOrCreateRSSTransport(false, nil, "", false, nil)
+	tr2 := adapter.getOrCreateRSSTransport(false, nil, "", false, nil)
 	if tr1 != tr2 {
 		t.Fatal("相同代理配置应复用同一 *http.Transport 实例，避免连接与协程泄漏")
 	}

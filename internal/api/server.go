@@ -209,6 +209,9 @@ type Server struct {
 	notifyReadMu      sync.Mutex
 	tplLastImg        map[string]string
 	imgProxyClient    *http.Client
+	imgProxyPoolMu    sync.Mutex
+	imgProxyPoolURL   string
+	imgProxyPoolTr    *http.Transport
 	httpPoolMu        sync.Mutex
 	directTransport   *http.Transport
 	envProxyTransport *http.Transport
@@ -325,7 +328,8 @@ func (s *Server) telegramClient() *notify.TelegramClient {
 }
 
 // sharedHTTPTransport 返回可复用的直连或代理 http.Transport（按代理 URL 缓存并在代理变更时回收旧空闲连接），
-// 消除每次请求 Clone DefaultTransport 造成的连接无法复用与空闲 socket 泄漏。
+// 消除每次请求 Clone DefaultTransport 造成的连接无法复用与空闲 socket 泄漏；
+// 非空但非法的 PROXY_HOST 严格执行 fail-closed，严禁静默降级直连泄露真实出口 IP。
 func (s *Server) sharedHTTPTransport(ctx context.Context, useProxy bool) *http.Transport {
 	s.httpPoolMu.Lock()
 	if !useProxy {
@@ -344,12 +348,19 @@ func (s *Server) sharedHTTPTransport(ctx context.Context, useProxy bool) *http.T
 
 	proxyStr := strings.TrimSpace(s.resolveProxyURL(ctx))
 
+	var oldProxyTr *http.Transport
+	defer func() {
+		if oldProxyTr != nil {
+			oldProxyTr.CloseIdleConnections()
+		}
+	}()
+
 	s.httpPoolMu.Lock()
 	defer s.httpPoolMu.Unlock()
 
 	if proxyStr == "" {
 		if ctx.Err() == nil && s.proxyTransport != nil {
-			s.proxyTransport.CloseIdleConnections()
+			oldProxyTr = s.proxyTransport
 			s.proxyTransport = nil
 			s.proxyTransURL = ""
 		}
@@ -364,25 +375,58 @@ func (s *Server) sharedHTTPTransport(ctx context.Context, useProxy bool) *http.T
 	if s.proxyTransport != nil && s.proxyTransURL == proxyStr {
 		return s.proxyTransport
 	}
-	pu, err := url.Parse(proxyStr)
-	if err != nil || pu.Host == "" {
-		if s.envProxyTransport == nil {
-			tr := http.DefaultTransport.(*http.Transport).Clone()
-			tr.MaxIdleConnsPerHost = 16
-			tr.Proxy = http.ProxyFromEnvironment
-			s.envProxyTransport = tr
+	pu, err := domain.ParseStrictProxyURL(proxyStr)
+	if err != nil || pu == nil {
+		if err == nil {
+			err = domain.ErrInvalidProxyURL
 		}
-		return s.envProxyTransport
+		oldProxyTr = s.proxyTransport
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConnsPerHost = 16
+		tr.Proxy = func(*http.Request) (*url.URL, error) {
+			return nil, err
+		}
+		s.proxyTransport = tr
+		s.proxyTransURL = proxyStr
+		return tr
 	}
-	if s.proxyTransport != nil {
-		s.proxyTransport.CloseIdleConnections()
-	}
+	oldProxyTr = s.proxyTransport
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConnsPerHost = 16
 	tr.Proxy = http.ProxyURL(pu)
 	s.proxyTransport = tr
 	s.proxyTransURL = proxyStr
 	return tr
+}
+
+// closeImageProxyPool 回收当前 Server 实例缓存的图片代理 Transport 空闲连接池并清空槽位。
+func (s *Server) closeImageProxyPool() {
+	if s == nil {
+		return
+	}
+	s.imgProxyPoolMu.Lock()
+	oldTr := s.imgProxyPoolTr
+	s.imgProxyPoolTr = nil
+	s.imgProxyPoolURL = ""
+	s.imgProxyPoolMu.Unlock()
+	if oldTr != nil {
+		oldTr.CloseIdleConnections()
+	}
+}
+
+// closeSharedProxyTransport 回收当前 Server 实例缓存的共享代理 Transport 空闲连接池。
+func (s *Server) closeSharedProxyTransport() {
+	if s == nil {
+		return
+	}
+	s.httpPoolMu.Lock()
+	oldTr := s.proxyTransport
+	s.proxyTransport = nil
+	s.proxyTransURL = ""
+	s.httpPoolMu.Unlock()
+	if oldTr != nil {
+		oldTr.CloseIdleConnections()
+	}
 }
 
 // ClearRuntimeCaches 清理订阅日历、最近一次搜索快照以及全局缓存注册表中的运行时缓存，返回清理条目数。
@@ -445,6 +489,10 @@ func (s *Server) invokeOnConfigSaved(ctx context.Context, key string) {
 	norm := normalizeSettingKey(key)
 	if norm == "IMAGE_PROXY_ALLOWED_PRIVATE_RANGES" || norm == "SECURITY_IMAGE_DOMAINS" || norm == "PROXY_HOST" {
 		clearImageProxyMemCache()
+	}
+	if norm == "PROXY_HOST" {
+		s.closeImageProxyPool()
+		s.closeSharedProxyTransport()
 	}
 	s.tgMu.RLock()
 	fn := s.deps.OnConfigSaved

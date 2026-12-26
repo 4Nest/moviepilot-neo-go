@@ -292,6 +292,18 @@ func (c *TMDBClient) SetAPIKey(apiKeyOrToken string) {
 	c.ClearCache()
 }
 
+// closeReplacedHTTPClientIdle 在锁外安全关闭被热替换掉的旧 HTTP 客户端空闲连接池，
+// 避免误关同指针复用客户端或全局 http.DefaultTransport。
+func closeReplacedHTTPClientIdle(old, next *http.Client) {
+	if old == nil || old == next || old.Transport == nil || old.Transport == http.DefaultTransport {
+		return
+	}
+	if next != nil && old.Transport == next.Transport {
+		return
+	}
+	old.CloseIdleConnections()
+}
+
 // SetHTTPClient 并发安全地热替换 TMDB HTTP 客户端（用于实时应用代理变更）。
 func (c *TMDBClient) SetHTTPClient(hc *http.Client) {
 	if c == nil {
@@ -301,8 +313,10 @@ func (c *TMDBClient) SetHTTPClient(hc *http.Client) {
 		hc = &http.Client{Timeout: 20 * time.Second}
 	}
 	c.mu.Lock()
+	old := c.client
 	c.client = hc
 	c.mu.Unlock()
+	closeReplacedHTTPClientIdle(old, hc)
 }
 
 // SetDomains 并发安全地热更新 TMDB API 域名与图片 CDN 基址（免重启即刻生效）。

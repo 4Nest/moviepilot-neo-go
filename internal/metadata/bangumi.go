@@ -100,8 +100,10 @@ func (c *BangumiClient) SetHTTPClient(hc *http.Client) {
 		hc = &http.Client{Timeout: DefaultBangumiHTTPTimeout}
 	}
 	c.mu.Lock()
+	old := c.client
 	c.client = hc
 	c.mu.Unlock()
+	closeReplacedHTTPClientIdle(old, hc)
 }
 
 // HTTPTimeout 返回当前生效的 Bangumi HTTP 客户端超时时间。

@@ -522,13 +522,15 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 	}
 
 	startAt := time.Now()
+	const maxSearchEmitQueueSize = 256
 	var (
-		mu             sync.Mutex
-		emitMu         sync.Mutex
-		emitQueue      []SearchSSEEvent
-		emitCond       = sync.NewCond(&emitMu)
-		emitDone       bool
-		emitWG              sync.WaitGroup
+		mu                  sync.Mutex
+		emitMu              sync.Mutex
+		emitQueue           []SearchSSEEvent
+		emitCond            = sync.NewCond(&emitMu)
+		emitDone            bool
+		emitDroppedAppend   bool
+		emitExited          = make(chan struct{})
 		dedupIndex          = make(map[string]int)
 		allItems            []SearchResultItem
 		pendingBuf          []SearchResultItem
@@ -550,21 +552,74 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		siteSummary    = make(map[string]string, totalSites)
 	)
 
-	// 专用 FIFO 发射协程：在 mu 临界区内把事件 O(1) 压入内存队列，由单协程锁外顺序写入网络 SSE，
-	// 既彻底消除慢客户端阻塞 worker/mu，又严格保证 append 批次顺序与 allItems / replace Order[] 索引 100% 对齐、progress 单调递增。
+	// 专用 FIFO 发射协程：在 mu 临界区内把事件 O(1) 压入有界内存队列，由单协程锁外顺序写入网络 SSE，
+	// 既彻底消除慢客户端阻塞 worker/mu 与无界 OOM，又在 ctx 取消时快速唤醒退出，绝不永久挂起 finishEmit。
 	enqueueEmit := func(ev SearchSSEEvent) {
+		if ctx.Err() != nil {
+			return
+		}
 		emitMu.Lock()
+		if emitDone {
+			emitMu.Unlock()
+			return
+		}
+		isTerminal := ev.Event == SSEEventReplace || ev.Event == SSEEventDone
+		if len(emitQueue) >= maxSearchEmitQueueSize {
+			if !isTerminal {
+				if ev.Event == SSEEventProgress {
+					// 慢消费者积压时仅覆盖最新进度事件，避免无限追加
+					for i := len(emitQueue) - 1; i >= 0; i-- {
+						if emitQueue[i].Event == SSEEventProgress {
+							emitQueue[i] = ev
+							emitMu.Unlock()
+							emitCond.Signal()
+							return
+						}
+					}
+					emitMu.Unlock()
+					return
+				}
+				if ev.Event == SSEEventAppend {
+					// 有界背压保护：丢弃溢出批次并标记，终态 replace 自动下发完整 finalItems 保证前端一致
+					emitDroppedAppend = true
+					emitMu.Unlock()
+					return
+				}
+			} else {
+				// 终态 replace/done 必须入队：淘汰队列中非终态事件腾出空间
+				pruned := emitQueue[:0]
+				for _, qev := range emitQueue {
+					if qev.Event == SSEEventReplace || qev.Event == SSEEventDone {
+						pruned = append(pruned, qev)
+					} else if qev.Event == SSEEventAppend {
+						emitDroppedAppend = true
+					}
+				}
+				emitQueue = pruned
+			}
+		}
 		emitQueue = append(emitQueue, ev)
 		emitMu.Unlock()
 		emitCond.Signal()
 	}
-	emitWG.Add(1)
+	stopEmitAfter := context.AfterFunc(ctx, func() {
+		emitMu.Lock()
+		emitDone = true
+		emitQueue = nil
+		emitMu.Unlock()
+		emitCond.Broadcast()
+	})
 	go func() {
-		defer emitWG.Done()
+		defer close(emitExited)
 		for {
 			emitMu.Lock()
-			for len(emitQueue) == 0 && !emitDone {
+			for len(emitQueue) == 0 && !emitDone && ctx.Err() == nil {
 				emitCond.Wait()
+			}
+			if ctx.Err() != nil {
+				emitQueue = nil
+				emitMu.Unlock()
+				return
 			}
 			if len(emitQueue) == 0 && emitDone {
 				emitMu.Unlock()
@@ -574,16 +629,23 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 			emitQueue = nil
 			emitMu.Unlock()
 			for _, ev := range batch {
+				if ctx.Err() != nil {
+					return
+				}
 				emit(ev)
 			}
 		}
 	}()
 	finishEmit := func() {
+		defer stopEmitAfter()
 		emitMu.Lock()
 		emitDone = true
 		emitMu.Unlock()
-		emitCond.Signal()
-		emitWG.Wait()
+		emitCond.Broadcast()
+		select {
+		case <-emitExited:
+		case <-ctx.Done():
+		}
 	}
 
 	takeFlushEventLocked := func(force bool) *SearchSSEEvent {
@@ -977,6 +1039,12 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 			}
 		}
 	}
+
+	emitMu.Lock()
+	if emitDroppedAppend || len(emitQueue) >= maxSearchEmitQueueSize-1 {
+		needFullReplace = true
+	}
+	emitMu.Unlock()
 
 	replaceEv := SearchSSEEvent{
 		Event:    SSEEventReplace,
