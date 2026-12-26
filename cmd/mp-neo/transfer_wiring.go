@@ -1862,6 +1862,26 @@ func resolveDirectoryRuleForMediaSource(ctx context.Context, database *db.DB, sr
 // resolveDirectoryRuleForStorageMediaSource 在 resolveDirectoryRuleForMediaSource 基础上支持按来源存储（local / u115 等）隔离匹配，
 // 防止本地存储与 115 云盘存在同名源目录（如 /待整理）时误串库；srcStorage 为空时保持向后兼容不按来源存储硬过滤。
 func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db.DB, srcStorage, srcPath string, mediaType domain.MediaType, mediaCategory, fallbackLocalRoot string) resolvedDirectoryPolicy {
+	return resolveDirectoryRuleForStorageMediaSourceWithFilter(ctx, database, srcStorage, srcPath, mediaType, mediaCategory, fallbackLocalRoot, domain.IsDirectoryRuleEnabledForTransfer)
+}
+
+// resolveDirectoryRuleForLocalMonitor 专为本地目录监控解析目标规则，仅匹配 monitor_type 启用了目录监控扫描（monitor/all）的本地规则，
+// 防止共享 download_path 被优先级更高的 downloader / manual 规则劫持。
+func resolveDirectoryRuleForLocalMonitor(ctx context.Context, database *db.DB, srcPath string, mediaType domain.MediaType, mediaCategory, fallbackLocalRoot string) resolvedDirectoryPolicy {
+	return resolveDirectoryRuleForStorageMediaSourceWithFilter(ctx, database, "local", srcPath, mediaType, mediaCategory, fallbackLocalRoot, domain.IsDirectoryMonitorScanEnabled)
+}
+
+func resolveDirectoryRuleForStorageMediaSourceWithFilter(
+	ctx context.Context,
+	database *db.DB,
+	srcStorage, srcPath string,
+	mediaType domain.MediaType,
+	mediaCategory, fallbackLocalRoot string,
+	allowMonitorType func(string) bool,
+) resolvedDirectoryPolicy {
+	if allowMonitorType == nil {
+		allowMonitorType = domain.IsDirectoryRuleEnabledForTransfer
+	}
 	defaultMode, defaultStorage, defaultOverwrite, defaultDeleteSource := resolveTransferPolicyDetailForDest(ctx, database, fallbackLocalRoot)
 	useType, useCat := resolveDirFolderFlagsFromDB(ctx, database)
 	fallback := resolvedDirectoryPolicy{
@@ -1896,6 +1916,10 @@ func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db
 	if cleanSrc == "" || cleanSrc == "." {
 		return fallback
 	}
+	canonSrc := ""
+	if !isCloudSrc {
+		canonSrc = canonicalMonitorPath(cleanSrc)
+	}
 
 	var (
 		bestEntry     map[string]any
@@ -1924,7 +1948,7 @@ func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db
 				continue
 			}
 		}
-		if !domain.IsDirectoryRuleEnabledForTransfer(firstMapString(m, "monitor_type")) {
+		if !allowMonitorType(firstMapString(m, "monitor_type")) {
 			continue
 		}
 		if wantStorage != "" {
@@ -1972,7 +1996,7 @@ func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db
 		if isCloudSrc {
 			matched = cleanSrc == cleanDL || strings.HasPrefix(cleanSrc, cleanDL+"/")
 		} else {
-			matched = cleanSrc == cleanDL || (cleanDL == "/" && strings.HasPrefix(cleanSrc, "/")) || strings.HasPrefix(cleanSrc, cleanDL+string(filepath.Separator))
+			matched = localPathMatchesDownloadRoot(cleanSrc, canonSrc, cleanDL)
 		}
 		if !matched {
 			continue
@@ -2218,15 +2242,15 @@ type transferCloudGuardChecker interface {
 }
 
 type transferJobDeps struct {
-	DB                *db.DB
-	Config            *config.Manager
-	Downloader        *downloader.MultiManager
-	MediaChain        *chain.MediaChain
-	Recognizer        domain.MediaRecognizer
-	CategoryMatcher   *metainfo.CategoryMatcher
-	TransferChain     *chain.TransferChain
-	SubscribeChain    *chain.SubscribeChain
-	SubscribeRepo     *chain.DBSubscribeRepository
+	DB                     *db.DB
+	Config                 *config.Manager
+	Downloader             *downloader.MultiManager
+	MediaChain             *chain.MediaChain
+	Recognizer             domain.MediaRecognizer
+	CategoryMatcher        *metainfo.CategoryMatcher
+	TransferChain          *chain.TransferChain
+	SubscribeChain         *chain.SubscribeChain
+	SubscribeRepo          *chain.DBSubscribeRepository
 	RenameHooks            domain.TransferRenameHookInvoker
 	EpisodeRemapHooks      domain.EpisodeRemapHookInvoker
 	CloudGuardChecker      transferCloudGuardChecker
@@ -2236,8 +2260,8 @@ type transferJobDeps struct {
 	DefaultStrmRoot        string
 	DefaultRedirectBaseURL string
 	EventBus               interface{ WaitIdle(context.Context) error }
-	DefaultMediaRoot  string
-	Logger            interface {
+	DefaultMediaRoot       string
+	Logger                 interface {
 		DebugContext(context.Context, string, ...any)
 		InfoContext(context.Context, string, ...any)
 		WarnContext(context.Context, string, ...any)
@@ -2895,8 +2919,8 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 
 		discTotal := countDiscVideoEntities(videoFiles)
 		discSeq := 0
-		usedBatchRelPaths := make(map[string]int, len(videoFiles))
-		usedBatchCompanions := make(map[string]bool, len(videoFiles)*2)
+		usedBatchRelPathsByScope := make(map[string]map[string]int, 2)
+		usedBatchCompanionsByScope := make(map[string]map[string]bool, 2)
 		var (
 			torrentSucceeded     atomic.Int64
 			torrentPending       atomic.Int64
@@ -3030,551 +3054,592 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			} else if isSrcHandled(vf) {
 				continue
 			}
-			dirChain := buildDirChainForFile(vf, localTarget)
-			subHint := ""
-			if dlHistRow != nil && strings.TrimSpace(dlHistRow.TorrentDescription) != "" {
-				subHint = strings.TrimSpace(dlHistRow.TorrentDescription)
-			}
-			var (
-				parsed *domain.ParsedMedia
-				media  *domain.MediaInfo
-			)
-			// Step 5: 识别 + 二级分类 + 重命名路径渲染（全路径透传订阅级 leaseCustomWords）
-			if trustBoundTMDB {
-				if deps.Recognizer != nil {
-					parsed = parseWithTransferWords(ctx, filepath.Base(vf), subHint, dirChain, true)
-				}
-				media = fetchBoundMedia()
-				// 严禁在 boundTMDBID 锁定模式下退回裸 MediaChain.Recognize(filepath.Base(vf)) 覆写 TMDBID 与媒体类型
-			} else if len(leaseCustomWords) > 0 && deps.Recognizer != nil {
-				parsed = parseWithTransferWords(ctx, filepath.Base(vf), subHint, dirChain, true)
-				if deps.MediaChain != nil && parsed != nil {
-					media, _ = deps.MediaChain.RecognizeMedia(ctx, parsed)
-				}
-			} else if deps.MediaChain != nil {
-				parsed, media, _ = deps.MediaChain.Recognize(ctx, filepath.Base(vf), subHint, dirChain, true)
-			} else if deps.Recognizer != nil {
-				parsed = parseWithTransferWords(ctx, filepath.Base(vf), subHint, dirChain, true)
-			}
-			if parsed == nil {
-				parsed = metainfo.ParsePath(vf)
-			}
-			if parsed == nil {
-				skippedReason = "无法解析视频文件名"
-				torrentSkippedAtomic.Add(1)
-				continue
-			}
-
-			// OVC-05(A)：多文件种子中，禁止整包副标题（如 "第01-12集"）反向污染单个无集号/裸数字文件（如 62.mp4）。
-			// 若带 subHint 解析出多集区间，核对纯文件名解析是否不含该多集区间；若纯文件名无此区间，则还原纯文件名集号语义。
-			if len(videoFiles) > 1 && subHint != "" &&
-				parsed.BeginEpisode != nil && parsed.EndEpisode != nil && *parsed.EndEpisode > *parsed.BeginEpisode {
-				fileOnlyParsed := parseWithTransferWords(ctx, filepath.Base(vf), "", dirChain, true)
-				if fileOnlyParsed == nil || fileOnlyParsed.EndEpisode == nil ||
-					fileOnlyParsed.BeginEpisode == nil || *fileOnlyParsed.EndEpisode <= *fileOnlyParsed.BeginEpisode {
-					if fileOnlyParsed != nil && fileOnlyParsed.BeginEpisode != nil {
-						b := *fileOnlyParsed.BeginEpisode
-						parsed.BeginEpisode = &b
-						if fileOnlyParsed.EndEpisode != nil {
-							e := *fileOnlyParsed.EndEpisode
-							parsed.EndEpisode = &e
-						} else {
-							parsed.EndEpisode = nil
-						}
-						parsed.EpisodeList = append([]int(nil), fileOnlyParsed.EpisodeList...)
-						parsed.TotalEpisode = fileOnlyParsed.TotalEpisode
-					} else {
-						parsed.BeginEpisode = nil
-						parsed.EndEpisode = nil
-						parsed.EpisodeList = nil
-						parsed.TotalEpisode = 0
-					}
-				}
-			}
-
-			isBlurayDir := chain.IsLocalBlurayDir(vf)
-			isDiscFile := isDiscVideoFilePath(vf)
-			if isDiscFile {
-				discSeq++
-				if strings.TrimSpace(parsed.Part) == "" {
-					if part := extractDiscPartFromRelPath(vf, localTarget); part != "" {
-						parsed.Part = part
-					} else if discTotal > 1 {
-						parsed.Part = fmt.Sprintf("Disc%d", discSeq)
-					}
-				}
-			}
-			isSpecialExtra := !isBlurayDir && isBonusOrSpecialRelFile(vf, localTarget, parsed)
-			if boundType == domain.MediaTypeTV && isSpecialExtra {
-				// 明确位于 SPs/OVA/特典 目录下且无标准正片季集号时，归一到 Season 00 防误顶正片缺集
-				if parsed.BeginSeason == nil || *parsed.BeginSeason == 0 {
-					z := 0
-					parsed.BeginSeason = &z
-				}
-			}
-
-			// 若文件裸解析缺少分辨率/来源/制作组，或文件名像 sim_xxx / BDMV 纯分卷名（Vol1/Disc1）无作品信息，
-			// 或单文件缺少尾标导致未触发种子标题已命中的自定义偏移词，使用 downloadhistory.torrent_name 补充。
-			baseName := filepath.Base(vf)
-			isBareDiscDirName := isBlurayDir && chain.NormalizeBlurayDiscFolder(baseName) != "" && len(baseName) <= 16
-			isSimOrBare := strings.HasPrefix(strings.ToLower(baseName), "sim_") || strings.TrimSpace(parsed.Title) == "" || isBareDiscDirName
-			needTorNameEnrich := isSimOrBare || parsed.ResourcePix == "" || parsed.ResourceType == "" || parsed.ResourceTeam == "" ||
-				(!isSpecialExtra && parsed.BeginEpisode != nil && !hasOffsetApplyWord(parsed.ApplyWords))
-			if dlHistRow != nil && strings.TrimSpace(dlHistRow.TorrentName) != "" && needTorNameEnrich {
-				if torParsed := parseBoundTorrentName(subHint); torParsed != nil {
-					enrichParsedFromTorrentName(parsed, torParsed, isSimOrBare, len(videoFiles) == 1)
-					// OVC-05(B)：当文件名省略了清晰度/尾标（如 Frieren.S01E05-GRP.mkv 缺 1080p）导致未命中偏移词，
-					// 而种子标题/副标题命中了带偏移公式的自定义词（如 Frieren <> 1080p >> EP+12）时，同步应用一致偏移。
-					if !isSpecialExtra && parsed.BeginEpisode != nil && !hasOffsetApplyWord(parsed.ApplyWords) && hasOffsetApplyWord(torParsed.ApplyWords) {
-						if len(videoFiles) == 1 && torParsed.BeginEpisode != nil {
-							b := *torParsed.BeginEpisode
-							parsed.BeginEpisode = &b
-							if torParsed.EndEpisode != nil {
-								e := *torParsed.EndEpisode
-								parsed.EndEpisode = &e
-							} else {
-								parsed.EndEpisode = nil
-							}
-							if len(torParsed.EpisodeList) > 0 {
-								parsed.EpisodeList = append([]int(nil), torParsed.EpisodeList...)
-							} else {
-								parsed.EpisodeList = nil
-							}
-							parsed.TotalEpisode = torParsed.TotalEpisode
-							for _, w := range torParsed.ApplyWords {
-								parsed.ApplyWords = appendUniqueTransferStr(parsed.ApplyWords, w)
-							}
-						} else if len(videoFiles) > 1 && torParsed.ResourcePix != "" {
-							ext := filepath.Ext(baseName)
-							stem := strings.TrimSuffix(baseName, ext)
-							augName := stem + " " + torParsed.ResourcePix + ext
-							if augParsed := parseWithTransferWords(ctx, augName, "", dirChain, true); augParsed != nil &&
-								hasOffsetApplyWord(augParsed.ApplyWords) && augParsed.BeginEpisode != nil {
-								b := *augParsed.BeginEpisode
-								parsed.BeginEpisode = &b
-								if augParsed.EndEpisode != nil {
-									e := *augParsed.EndEpisode
-									parsed.EndEpisode = &e
-								} else {
-									parsed.EndEpisode = nil
-								}
-								if len(augParsed.EpisodeList) > 0 {
-									parsed.EpisodeList = append([]int(nil), augParsed.EpisodeList...)
-								} else {
-									parsed.EpisodeList = nil
-								}
-								parsed.TotalEpisode = augParsed.TotalEpisode
-								for _, w := range augParsed.ApplyWords {
-									parsed.ApplyWords = appendUniqueTransferStr(parsed.ApplyWords, w)
-								}
-							}
-						}
-					}
-				}
-			}
-			if media == nil && boundTMDBID > 0 && (trustBoundTMDB || !isMultiMoviePack) && deps.MediaChain != nil {
-				media = fetchBoundMedia()
-			}
-			if media == nil {
-				media = buildFallbackMediaInfo(parsed, leaseSub, dlHistRow, boundTMDBID, boundType)
-			} else {
-				if trustBoundTMDB && boundTMDBID > 0 {
-					media.TMDBID = boundTMDBID
-					if boundType != "" && boundType != domain.MediaTypeUnknown {
-						media.Type = boundType
-					}
-				}
-				if strings.TrimSpace(media.Title) == "" {
-					media.Title = strings.TrimSpace(parsed.Title)
-				}
-				if media.Type == "" || media.Type == domain.MediaTypeUnknown {
-					media.Type = parsed.Type
-				}
-				if media.Year == "" {
-					media.Year = parsed.Year
-				}
-				if media.Category == "" && leaseSub != nil && strings.TrimSpace(leaseSub.MediaCategory) != "" {
-					media.Category = strings.TrimSpace(leaseSub.MediaCategory)
-				}
-				if leaseSub != nil && media.TMDBID <= 0 && leaseSub.TMDBID > 0 {
-					media.TMDBID = leaseSub.TMDBID
-				}
-			}
-
-			// 绑定剧集模式下，裸数字集文件名（如 62.mp4）若漏提集号且非特典，直接提取纯数字集号
-			if boundType == domain.MediaTypeTV && !isDiscFile && !isSpecialExtra && parsed.BeginEpisode == nil {
-				stemNoExt := strings.TrimSpace(strings.TrimSuffix(baseName, filepath.Ext(baseName)))
-				if len(stemNoExt) >= 1 && len(stemNoExt) <= 4 && isAllDigitsStr(stemNoExt) {
-					if epNum, convErr := strconv.Atoi(stemNoExt); convErr == nil && epNum >= 1 && epNum < 1900 && !isPixInt(epNum) {
-						parsed.BeginEpisode = &epNum
-						parsed.TotalEpisode = 1
-					}
-				}
-			}
-
-			// Step 5.5: 在提取季集、渲染标准入库路径与订阅回消之前统一触发 episode.remap 插件季集修正
-			remapInvoker := deps.EpisodeRemapHooks
-			if remapInvoker == nil && deps.TransferChain != nil {
-				remapInvoker = deps.TransferChain.EpisodeRemapHook()
-			}
-			var remapSubID int64
-			var remapTargetSeason *int
-			var remapEpGroup string
-			if leaseSub != nil {
-				remapSubID = leaseSub.ID
-				if leaseSub.Type == domain.MediaTypeTV && leaseSub.Season > 0 {
-					ts := leaseSub.Season
-					remapTargetSeason = &ts
-				}
-				if leaseSub.EpisodeGroup != nil {
-					remapEpGroup = strings.TrimSpace(*leaseSub.EpisodeGroup)
-				}
-			} else if dlHistRow != nil && dlHistRow.SubscribeID != nil && *dlHistRow.SubscribeID > 0 {
-				remapSubID = *dlHistRow.SubscribeID
-			}
-			if remapEpGroup == "" {
-				remapEpGroup = strings.TrimSpace(parsed.EpisodeGroup)
-			}
-			episodeRemappedByPlugin := false
-			if remapInvoker != nil && !isSpecialExtra {
-				parsed, episodeRemappedByPlugin = chain.ApplyTransferEpisodeRemap(
-					ctx,
-					remapInvoker,
-					vf,
-					subHint,
-					parsed,
-					media,
-					remapSubID,
-					remapTargetSeason,
-					remapEpGroup,
-				)
-			}
-
-			// Step 6: 合并租约或识别结果构造订阅回消上下文
-			var (
-				subID     int64
-				season    int
-				hasSeason bool
-				episodes  []int
-				versionID string
-			)
-			if parsed.BeginSeason != nil {
-				season = *parsed.BeginSeason
-				hasSeason = true
-			} else if boundType == domain.MediaTypeTV && !isSpecialExtra {
-				if leaseSub != nil && leaseSub.Season > 0 {
-					season = leaseSub.Season
-					hasSeason = true
-				} else if dlHistRow != nil {
-					if hs := parseSeasonNumFromHistStr(dlHistRow.Seasons); hs > 0 {
-						season = hs
-						hasSeason = true
-					}
-				}
-			}
-			episodes = extractEpisodesFromParsed(parsed)
-
-			// 若该种子绑定了配置「集数偏移（EpisodeOffset）」的剧集订阅（含 S02+ 负偏移归位与 Part 2 正向/线性偏移），
-			// 在渲染标准入库路径与回消订阅前自动应用偏移，确保整理结果与订阅/选集阶段完全一致。
-			if boundType == domain.MediaTypeTV && !isSpecialExtra && !episodeRemappedByPlugin && leaseSub != nil &&
-				strings.TrimSpace(leaseSub.EpisodeOffset) != "" && len(episodes) > 0 {
-				if mapped := chain.ApplyEpisodeOffset(leaseSub.EpisodeOffset, episodes); len(mapped) > 0 {
-					// 仅当属于负向绝对集号归位（mapped < raw）且跨季（Season >= 2）文件本身已是本季局部集号
-					// （未匹配偏移后租约、且落在 1..TotalEpisode）时才跳过；正向/线性偏移或命中偏移租约时绝不跳过。
-					isNegativeShift := mapped[0] < episodes[0]
-					leaseExpectsMapped := false
-					leaseExpectsRaw := false
-					if len(matchedLeases) > 0 {
-						mappedSet := make(map[int]struct{}, len(mapped))
-						for _, ep := range mapped {
-							mappedSet[ep] = struct{}{}
-						}
-						rawSet := make(map[int]struct{}, len(episodes))
-						for _, ep := range episodes {
-							rawSet[ep] = struct{}{}
-						}
-						for _, ml := range matchedLeases {
-							if _, ok := mappedSet[ml.Key.Episode]; ok {
-								leaseExpectsMapped = true
-							}
-							if _, ok := rawSet[ml.Key.Episode]; ok {
-								leaseExpectsRaw = true
-							}
-						}
-					}
-					alreadySeasonLocal := isNegativeShift &&
-						!leaseExpectsMapped &&
-						(leaseExpectsRaw || (parsed.BeginSeason != nil &&
-							leaseSub.Season >= 2 &&
-							*parsed.BeginSeason == leaseSub.Season &&
-							leaseSub.TotalEpisode > 0 &&
-							episodes[len(episodes)-1] <= leaseSub.TotalEpisode))
-					if !alreadySeasonLocal {
-						episodes = mapped
-						bEp := mapped[0]
-						parsed.BeginEpisode = &bEp
-						if len(mapped) > 1 {
-							eEp := mapped[len(mapped)-1]
-							parsed.EndEpisode = &eEp
-						} else {
-							parsed.EndEpisode = nil
-						}
-						parsed.EpisodeList = append([]int(nil), mapped...)
-						parsed.TotalEpisode = len(mapped)
-						if leaseSub.Season > 0 {
-							season = leaseSub.Season
-							hasSeason = true
-							sn := season
-							parsed.BeginSeason = &sn
-						}
-					}
-				}
-			}
-
-			if len(matchedLeases) > 0 {
-				subID = matchedLeases[0].Key.SubscribeID
-				versionID = matchedLeases[0].Key.VersionID
-				// 若文件解析未识别出衍生变体，但关联租约具有唯一非空 Variant，自动回填防按正片命名/误删
-				if parsed.ContentVariant == "" || parsed.ContentVariant == domain.VariantMain {
-					uniqueLeaseVariant := ""
-					conflict := false
-					for _, ml := range matchedLeases {
-						lv := normalizeTransferVariant(domain.ContentVariant(ml.Key.Variant))
-						if lv == "" {
-							continue
-						}
-						if uniqueLeaseVariant == "" {
-							uniqueLeaseVariant = lv
-						} else if !strings.EqualFold(uniqueLeaseVariant, lv) {
-							conflict = true
-							break
-						}
-					}
-					if !conflict && uniqueLeaseVariant != "" {
-						parsed.ContentVariant = domain.ContentVariant(uniqueLeaseVariant)
-					}
-				}
-				if !hasSeason && season <= 0 && !isSpecialExtra && matchedLeases[0].Key.Season > 0 {
-					season = matchedLeases[0].Key.Season
-					hasSeason = true
-				}
-				if len(episodes) == 0 && !isSpecialExtra {
-					if media.Type == domain.MediaTypeMovie {
-						episodes = []int{0}
-					} else {
-						for _, ml := range matchedLeases {
-							if ml.Key.Episode > 0 {
-								episodes = appendUniqueIntVal(episodes, ml.Key.Episode)
-							}
-						}
-						sort.Ints(episodes)
-					}
-				}
-			} else if media.Type == domain.MediaTypeMovie && len(episodes) == 0 {
-				episodes = []int{0}
-			}
-			// 服务重启后内存租约已释放，从 downloadhistory 恢复 SubscribeID 与 VersionRuleID，保障洗版替旧与多版本隔离不失效
-			if subID == 0 && dlHistRow != nil && dlHistRow.SubscribeID != nil && *dlHistRow.SubscribeID > 0 {
-				subID = *dlHistRow.SubscribeID
-			}
-			if versionID == "" && dlHistRow != nil && strings.TrimSpace(dlHistRow.VersionRuleID) != "" {
-				versionID = strings.TrimSpace(dlHistRow.VersionRuleID)
-			}
-
-			if season > 0 && parsed.BeginSeason == nil {
-				sn := season
-				parsed.BeginSeason = &sn
-			}
-
-			mediaCat := ""
-			if media != nil {
-				mediaCat = strings.TrimSpace(media.Category)
-				if mediaCat == "" && deps.CategoryMatcher != nil {
-					mediaCat = strings.TrimSpace(deps.CategoryMatcher.MatchMediaInfo(media))
-				}
-			}
-			dirRule := resolveDirectoryRuleForMediaSource(ctx, deps.DB, vf, media.Type, mediaCat, localRoot)
-			relPath, rerr := buildMediaRelPathForPolicy(ctx, deps.DB, deps.CategoryMatcher, parsed, media, vf, dirRule, deps.RenameHooks)
-			if rerr != nil {
-				skippedReason = fmt.Sprintf("渲染标准整理路径失败: %v", rerr)
-				torrentSkippedAtomic.Add(1)
-				if deps.Logger != nil {
-					deps.Logger.WarnContext(ctx, "渲染标准整理路径失败，跳过文件", "file", filepath.Base(vf), "error", rerr.Error())
-				}
-				continue
-			}
-			if isBlurayDir && dirRule.Renaming {
-				bdRel, berr := chain.BuildBlurayTargetRelPath(relPath, media.Type, parsed.Part, discTotal, vf)
-				if berr != nil {
-					skippedReason = fmt.Sprintf("构建 BDMV 原盘目标目录失败: %v", berr)
-					torrentSkippedAtomic.Add(1)
-					if deps.Logger != nil {
-						deps.Logger.WarnContext(ctx, "构建 BDMV 原盘目标目录失败，跳过", "dir", filepath.Base(vf), "error", berr.Error())
-					}
-					continue
-				}
-				relPath = bdRel
-			}
-			relPath = ensureUniqueBatchRelPath(relPath, usedBatchRelPaths, vf, localTarget)
-
-			var fileSize int64
-			if isBlurayDir {
-				fileSize = chain.CalcBlurayDirSize(vf)
-			} else if st, serr := os.Stat(vf); serr == nil {
-				fileSize = st.Size()
-			}
-			var companions []chain.CompanionFile
-			if !isBlurayDir {
-				companions = chain.CollectLocalCompanionFiles(vf, localTarget, relPath.Base(), usedBatchCompanions)
-			}
-
 			if deps.TransferChain.HasActiveSrcPath(vf) {
 				torrentSkippedActive.Add(1)
 				torrentQueued = true
 				continue
 			}
-
-			// 115 整理通道当前若处于风控冷却中，温和暂缓而不撞接口写假失败历史/发告警，待冷却结束自动拉起重新整理
-			if strings.EqualFold(strings.TrimSpace(dirRule.DestStorage), "u115") {
-				if cooling, until, reason := checkTransferCloudGuard(deps); cooling {
-					torrentGuardDeferred.Add(1)
-					guardDeferredAtomic.Add(1)
-					// 若该多文件种子前面已有部分文件成功入库，记录一条静默风控暂缓占位，防止下轮巡检或重启后因已存在成功行而误判整包完成漏整剩余集；
-					// 风控解除自动补整成功后，该占位行会通过 ReplaceLogIDs 自动清理。
-					if len(videoFiles) > 1 && torrentSucceeded.Load() > 0 && torHash != "" && deps.DB != nil && ctx.Err() == nil && len(hashState.CloudGuardLogIDsBySrc[srcKey]) == 0 {
-						_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
-							Src:          vf,
-							SrcStorage:   "local",
-							DestStorage:  dirRule.DestStorage,
-							Mode:         string(dirRule.Mode),
-							DownloadHash: torHash,
-							Status:       false,
-							ErrMsg:       "cloud115: CloudGuard 风控冷却中，待冷却结束后自动重新整理",
-							Date:         time.Now().Format("2006-01-02 15:04:05"),
-						})
-					}
-					if deps.Logger != nil {
-						deps.Logger.InfoContext(ctx, fmt.Sprintf("115 风控冷却中（预计 %s 恢复），暂缓整理：%s，冷却结束后将自动重新整理", until.Format("15:04:05"), filepath.Base(vf)),
-							"file", filepath.Base(vf),
-							"src", vf,
-							"hash", torHash,
-							"cooldown_until", until.Format("15:04:05"),
-							"reason", reason,
-						)
-					}
-					continue
-				}
-			}
-
-			// Step 6.5: 若关联订阅启用了「洗版 + 自动替旧」，按严格单集/单电影与多版本隔离护栏收集旧同集目标快照
-			// 注意：严禁将旧历史 ID 写入 ReplaceLogIDs（同源风控失败行在成功写入时已由 InsertTransferHistory 按 src 自动清理，避免并发 ROWID 复用误删）。
-			targetSub := leaseSub
-			if targetSub == nil && subID > 0 && deps.SubscribeRepo != nil {
-				if lr, ok := any(deps.SubscribeRepo).(interface {
-					GetSubscribeLite(context.Context, int64) (*chain.SubscribeRecord, error)
-				}); ok {
-					targetSub, _ = lr.GetSubscribeLite(ctx, subID)
-				} else {
-					targetSub, _ = deps.SubscribeRepo.GetSubscribe(ctx, subID)
-				}
-			}
-			if subID == 0 && targetSub != nil {
-				subID = targetSub.ID
-			}
-			replaceOldTargets := collectUpgradeReplaceOldTargets(
-				ctx, deps, targetSub, media, parsed, dirRule, relPath, vf,
-				season, episodes, versionID, len(videoFiles), isMultiMoviePack, isDiscFile, isBlurayDir, isSpecialExtra,
-			)
-			replaceReason := ""
-			if len(replaceOldTargets) > 0 {
-				replaceReason = "upgrade"
-			}
-
-			// Step 7: 调用 TransferChain.Execute 执行整理 + MediaInfo 落库 + transferhistory + EventTransferComplete
-			// 注意：先预增 torrentPending 以防异步协程在 Execute 返回前瞬间完成导致计数错位；若未走异步或命中去重则立即减回
-			torrentPending.Add(1)
-			targetSlug := normalizeCloudStorageSlug(dirRule.DestStorage)
-			if !isCloudStorageLabel(targetSlug) {
-				targetSlug = "u115"
-			}
-			taskMode := dirRule.Mode
-			taskDeleteSrc := dirRule.DeleteSource
-			taskSourceRoot := dirRule.SourceRoot
-			episodeGroup := ""
-			if targetSub != nil && targetSub.EpisodeGroup != nil && strings.TrimSpace(*targetSub.EpisodeGroup) != "" {
-				episodeGroup = strings.TrimSpace(*targetSub.EpisodeGroup)
-			} else if parsed != nil && strings.TrimSpace(parsed.EpisodeGroup) != "" {
-				episodeGroup = strings.TrimSpace(parsed.EpisodeGroup)
-			}
-			out, terr := deps.TransferChain.Execute(ctx, chain.TransferTask{
-				SrcStorage:               "local",
-				SrcPath:                  vf,
-				DestStorage:              dirRule.DestStorage,
-				DestRoot:                 dirRule.DestRoot,
-				StorageSlug:              targetSlug,
-				MediaRelPath:             relPath,
-				Mode:                     taskMode,
-				DeleteSource:             taskDeleteSrc,
-				SourceRoot:               taskSourceRoot,
-				Scraping:                 dirRule.Scraping,
-				OverwriteMode:            dirRule.OverwriteMode,
-				CompanionFiles:           companions,
-				Media:                    media,
-				Parsed:                   parsed,
-				DownloadHash:             torHash,
-				SubscribeID:              subID,
-				Season:                   season,
-				HasSeason:                hasSeason,
-				Episodes:                 episodes,
-				EpisodeGroup:             episodeGroup,
-				VersionID:                versionID,
-				FileSize:                 fileSize,
-				TransferSource:           "organize",
-				AsyncUpload:              true,
-				ReplaceOldTargets:        replaceOldTargets,
-				ReplaceReason:            replaceReason,
-				SkipLatestSiblingCleanup: isMultiVersionCoexistSubscribe(targetSub),
-				OnAsyncComplete: func(cbCtx context.Context, asyncOut *chain.TransferOutcome, asyncErr error) {
-					if asyncErr == nil && asyncOut != nil && asyncOut.Status {
-						torrentSucceeded.Add(1)
-						recordMoveMeta(taskMode, taskDeleteSrc, taskSourceRoot, asyncOut)
-					} else {
-						torrentFailedAtomic.Add(1)
-						if asyncErr != nil && db.IsCloudGuardTransferError(asyncErr.Error()) {
-							torrentGuardDeferred.Add(1)
-						}
-					}
-					finalizeTorrentIfReady(cbCtx, nil)
-				},
-			})
-			if terr != nil {
-				torrentPending.Add(-1)
-				torrentFailedAtomic.Add(1)
-				failedFilesAtomic.Add(1)
-				if db.IsCloudGuardTransferError(terr.Error()) {
-					torrentGuardDeferred.Add(1)
-				}
-				if deps.Logger != nil {
-					deps.Logger.WarnContext(ctx, "自动整理文件失败", "file", filepath.Base(vf), "hash", torHash, "error", terr.Error())
-				}
-				continue
-			}
-			if out != nil && out.Queued {
-				// 延迟秒传或后台分片上传任务尚未真正入库：严禁提前贴「已整理」标签，交由 OnAsyncComplete 在真实落盘后打标
-				if out.Deduplicated {
-					// 命中去重不会触发本次 OnAsyncComplete，立即回退预增计数并阻止提前打标
-					torrentPending.Add(-1)
-					torrentSkippedActive.Add(1)
-				} else {
-					queuedFilesAtomic.Add(1)
-				}
+			inFlightKey := normalizeLocalTransferInFlightKey(vf)
+			if !acquireDirectoryMonitorInFlight(inFlightKey) {
+				torrentSkippedActive.Add(1)
 				torrentQueued = true
 				continue
 			}
-			torrentPending.Add(-1)
-			transferredFilesAtomic.Add(1)
-			torrentSucceeded.Add(1)
-			recordMoveMeta(taskMode, taskDeleteSrc, taskSourceRoot, out)
+			func() {
+				defer releaseDirectoryMonitorInFlight(inFlightKey)
+				dirChain := buildDirChainForFile(vf, localTarget)
+				subHint := ""
+				if dlHistRow != nil && strings.TrimSpace(dlHistRow.TorrentDescription) != "" {
+					subHint = strings.TrimSpace(dlHistRow.TorrentDescription)
+				}
+				var (
+					parsed *domain.ParsedMedia
+					media  *domain.MediaInfo
+				)
+				// Step 5: 识别 + 二级分类 + 重命名路径渲染（全路径透传订阅级 leaseCustomWords）
+				if trustBoundTMDB {
+					if deps.Recognizer != nil {
+						parsed = parseWithTransferWords(ctx, filepath.Base(vf), subHint, dirChain, true)
+					}
+					media = fetchBoundMedia()
+					// 严禁在 boundTMDBID 锁定模式下退回裸 MediaChain.Recognize(filepath.Base(vf)) 覆写 TMDBID 与媒体类型
+				} else if len(leaseCustomWords) > 0 && deps.Recognizer != nil {
+					parsed = parseWithTransferWords(ctx, filepath.Base(vf), subHint, dirChain, true)
+					if deps.MediaChain != nil && parsed != nil {
+						media, _ = deps.MediaChain.RecognizeMedia(ctx, parsed)
+					}
+				} else if deps.MediaChain != nil {
+					parsed, media, _ = deps.MediaChain.Recognize(ctx, filepath.Base(vf), subHint, dirChain, true)
+				} else if deps.Recognizer != nil {
+					parsed = parseWithTransferWords(ctx, filepath.Base(vf), subHint, dirChain, true)
+				}
+				if parsed == nil {
+					parsed = metainfo.ParsePath(vf)
+				}
+				if parsed == nil {
+					skippedReason = "无法解析视频文件名"
+					torrentSkippedAtomic.Add(1)
+					return
+				}
+
+				// OVC-05(A)：多文件种子中，禁止整包副标题（如 "第01-12集"）反向污染单个无集号/裸数字文件（如 62.mp4）。
+				// 若带 subHint 解析出多集区间，核对纯文件名解析是否不含该多集区间；若纯文件名无此区间，则还原纯文件名集号语义。
+				if len(videoFiles) > 1 && subHint != "" &&
+					parsed.BeginEpisode != nil && parsed.EndEpisode != nil && *parsed.EndEpisode > *parsed.BeginEpisode {
+					fileOnlyParsed := parseWithTransferWords(ctx, filepath.Base(vf), "", dirChain, true)
+					if fileOnlyParsed == nil || fileOnlyParsed.EndEpisode == nil ||
+						fileOnlyParsed.BeginEpisode == nil || *fileOnlyParsed.EndEpisode <= *fileOnlyParsed.BeginEpisode {
+						if fileOnlyParsed != nil && fileOnlyParsed.BeginEpisode != nil {
+							b := *fileOnlyParsed.BeginEpisode
+							parsed.BeginEpisode = &b
+							if fileOnlyParsed.EndEpisode != nil {
+								e := *fileOnlyParsed.EndEpisode
+								parsed.EndEpisode = &e
+							} else {
+								parsed.EndEpisode = nil
+							}
+							parsed.EpisodeList = append([]int(nil), fileOnlyParsed.EpisodeList...)
+							parsed.TotalEpisode = fileOnlyParsed.TotalEpisode
+						} else {
+							parsed.BeginEpisode = nil
+							parsed.EndEpisode = nil
+							parsed.EpisodeList = nil
+							parsed.TotalEpisode = 0
+						}
+					}
+				}
+
+				isBlurayDir := chain.IsLocalBlurayDir(vf)
+				isDiscFile := isDiscVideoFilePath(vf)
+				if isDiscFile {
+					discSeq++
+					if strings.TrimSpace(parsed.Part) == "" {
+						if part := extractDiscPartFromRelPath(vf, localTarget); part != "" {
+							parsed.Part = part
+						} else if discTotal > 1 {
+							parsed.Part = fmt.Sprintf("Disc%d", discSeq)
+						}
+					}
+				}
+				isSpecialExtra := !isBlurayDir && isBonusOrSpecialRelFile(vf, localTarget, parsed)
+				if boundType == domain.MediaTypeTV && isSpecialExtra {
+					// 明确位于 SPs/OVA/特典 目录下且无标准正片季集号时，归一到 Season 00 防误顶正片缺集
+					if parsed.BeginSeason == nil || *parsed.BeginSeason == 0 {
+						z := 0
+						parsed.BeginSeason = &z
+					}
+				}
+
+				// 若文件裸解析缺少分辨率/来源/制作组，或文件名像 sim_xxx / BDMV 纯分卷名（Vol1/Disc1）无作品信息，
+				// 或单文件缺少尾标导致未触发种子标题已命中的自定义偏移词，使用 downloadhistory.torrent_name 补充。
+				baseName := filepath.Base(vf)
+				isBareDiscDirName := isBlurayDir && chain.NormalizeBlurayDiscFolder(baseName) != "" && len(baseName) <= 16
+				isSimOrBare := strings.HasPrefix(strings.ToLower(baseName), "sim_") || strings.TrimSpace(parsed.Title) == "" || isBareDiscDirName
+				needTorNameEnrich := isSimOrBare || parsed.ResourcePix == "" || parsed.ResourceType == "" || parsed.ResourceTeam == "" ||
+					(!isSpecialExtra && parsed.BeginEpisode != nil && !hasOffsetApplyWord(parsed.ApplyWords))
+				if dlHistRow != nil && strings.TrimSpace(dlHistRow.TorrentName) != "" && needTorNameEnrich {
+					if torParsed := parseBoundTorrentName(subHint); torParsed != nil {
+						enrichParsedFromTorrentName(parsed, torParsed, isSimOrBare, len(videoFiles) == 1)
+						// OVC-05(B)：当文件名省略了清晰度/尾标（如 Frieren.S01E05-GRP.mkv 缺 1080p）导致未命中偏移词，
+						// 而种子标题/副标题命中了带偏移公式的自定义词（如 Frieren <> 1080p >> EP+12）时，同步应用一致偏移。
+						if !isSpecialExtra && parsed.BeginEpisode != nil && !hasOffsetApplyWord(parsed.ApplyWords) && hasOffsetApplyWord(torParsed.ApplyWords) {
+							if len(videoFiles) == 1 && torParsed.BeginEpisode != nil {
+								b := *torParsed.BeginEpisode
+								parsed.BeginEpisode = &b
+								if torParsed.EndEpisode != nil {
+									e := *torParsed.EndEpisode
+									parsed.EndEpisode = &e
+								} else {
+									parsed.EndEpisode = nil
+								}
+								if len(torParsed.EpisodeList) > 0 {
+									parsed.EpisodeList = append([]int(nil), torParsed.EpisodeList...)
+								} else {
+									parsed.EpisodeList = nil
+								}
+								parsed.TotalEpisode = torParsed.TotalEpisode
+								for _, w := range torParsed.ApplyWords {
+									parsed.ApplyWords = appendUniqueTransferStr(parsed.ApplyWords, w)
+								}
+							} else if len(videoFiles) > 1 && torParsed.ResourcePix != "" {
+								ext := filepath.Ext(baseName)
+								stem := strings.TrimSuffix(baseName, ext)
+								augName := stem + " " + torParsed.ResourcePix + ext
+								if augParsed := parseWithTransferWords(ctx, augName, "", dirChain, true); augParsed != nil &&
+									hasOffsetApplyWord(augParsed.ApplyWords) && augParsed.BeginEpisode != nil {
+									b := *augParsed.BeginEpisode
+									parsed.BeginEpisode = &b
+									if augParsed.EndEpisode != nil {
+										e := *augParsed.EndEpisode
+										parsed.EndEpisode = &e
+									} else {
+										parsed.EndEpisode = nil
+									}
+									if len(augParsed.EpisodeList) > 0 {
+										parsed.EpisodeList = append([]int(nil), augParsed.EpisodeList...)
+									} else {
+										parsed.EpisodeList = nil
+									}
+									parsed.TotalEpisode = augParsed.TotalEpisode
+									for _, w := range augParsed.ApplyWords {
+										parsed.ApplyWords = appendUniqueTransferStr(parsed.ApplyWords, w)
+									}
+								}
+							}
+						}
+					}
+				}
+				if media == nil && boundTMDBID > 0 && (trustBoundTMDB || !isMultiMoviePack) && deps.MediaChain != nil {
+					media = fetchBoundMedia()
+				}
+				if media == nil {
+					media = buildFallbackMediaInfo(parsed, leaseSub, dlHistRow, boundTMDBID, boundType)
+				} else {
+					if trustBoundTMDB && boundTMDBID > 0 {
+						media.TMDBID = boundTMDBID
+						if boundType != "" && boundType != domain.MediaTypeUnknown {
+							media.Type = boundType
+						}
+					}
+					if strings.TrimSpace(media.Title) == "" {
+						media.Title = strings.TrimSpace(parsed.Title)
+					}
+					if media.Type == "" || media.Type == domain.MediaTypeUnknown {
+						media.Type = parsed.Type
+					}
+					if media.Year == "" {
+						media.Year = parsed.Year
+					}
+					if media.Category == "" && leaseSub != nil && strings.TrimSpace(leaseSub.MediaCategory) != "" {
+						media.Category = strings.TrimSpace(leaseSub.MediaCategory)
+					}
+					if leaseSub != nil && media.TMDBID <= 0 && leaseSub.TMDBID > 0 {
+						media.TMDBID = leaseSub.TMDBID
+					}
+				}
+
+				// 绑定剧集模式下，裸数字集文件名（如 62.mp4）若漏提集号且非特典，直接提取纯数字集号
+				if boundType == domain.MediaTypeTV && !isDiscFile && !isSpecialExtra && parsed.BeginEpisode == nil {
+					stemNoExt := strings.TrimSpace(strings.TrimSuffix(baseName, filepath.Ext(baseName)))
+					if len(stemNoExt) >= 1 && len(stemNoExt) <= 4 && isAllDigitsStr(stemNoExt) {
+						if epNum, convErr := strconv.Atoi(stemNoExt); convErr == nil && epNum >= 1 && epNum < 1900 && !isPixInt(epNum) {
+							parsed.BeginEpisode = &epNum
+							parsed.TotalEpisode = 1
+						}
+					}
+				}
+
+				// Step 5.5: 在提取季集、渲染标准入库路径与订阅回消之前统一触发 episode.remap 插件季集修正
+				remapInvoker := deps.EpisodeRemapHooks
+				if remapInvoker == nil && deps.TransferChain != nil {
+					remapInvoker = deps.TransferChain.EpisodeRemapHook()
+				}
+				var remapSubID int64
+				var remapTargetSeason *int
+				var remapEpGroup string
+				if leaseSub != nil {
+					remapSubID = leaseSub.ID
+					if leaseSub.Type == domain.MediaTypeTV && leaseSub.Season > 0 {
+						ts := leaseSub.Season
+						remapTargetSeason = &ts
+					}
+					if leaseSub.EpisodeGroup != nil {
+						remapEpGroup = strings.TrimSpace(*leaseSub.EpisodeGroup)
+					}
+				} else if dlHistRow != nil && dlHistRow.SubscribeID != nil && *dlHistRow.SubscribeID > 0 {
+					remapSubID = *dlHistRow.SubscribeID
+				}
+				if remapEpGroup == "" {
+					remapEpGroup = strings.TrimSpace(parsed.EpisodeGroup)
+				}
+				episodeRemappedByPlugin := false
+				if remapInvoker != nil && !isSpecialExtra {
+					parsed, episodeRemappedByPlugin = chain.ApplyTransferEpisodeRemap(
+						ctx,
+						remapInvoker,
+						vf,
+						subHint,
+						parsed,
+						media,
+						remapSubID,
+						remapTargetSeason,
+						remapEpGroup,
+					)
+				}
+
+				// Step 6: 合并租约或识别结果构造订阅回消上下文
+				var (
+					subID     int64
+					season    int
+					hasSeason bool
+					episodes  []int
+					versionID string
+				)
+				if parsed.BeginSeason != nil {
+					season = *parsed.BeginSeason
+					hasSeason = true
+				} else if boundType == domain.MediaTypeTV && !isSpecialExtra {
+					if leaseSub != nil && leaseSub.Season > 0 {
+						season = leaseSub.Season
+						hasSeason = true
+					} else if dlHistRow != nil {
+						if hs := parseSeasonNumFromHistStr(dlHistRow.Seasons); hs > 0 {
+							season = hs
+							hasSeason = true
+						}
+					}
+				}
+				episodes = extractEpisodesFromParsed(parsed)
+
+				// 若该种子绑定了配置「集数偏移（EpisodeOffset）」的剧集订阅（含 S02+ 负偏移归位与 Part 2 正向/线性偏移），
+				// 在渲染标准入库路径与回消订阅前自动应用偏移，确保整理结果与订阅/选集阶段完全一致。
+				if boundType == domain.MediaTypeTV && !isSpecialExtra && !episodeRemappedByPlugin && leaseSub != nil &&
+					strings.TrimSpace(leaseSub.EpisodeOffset) != "" && len(episodes) > 0 {
+					if mapped := chain.ApplyEpisodeOffset(leaseSub.EpisodeOffset, episodes); len(mapped) > 0 {
+						// 仅当属于负向绝对集号归位（mapped < raw）且跨季（Season >= 2）文件本身已是本季局部集号
+						// （未匹配偏移后租约、且落在 1..TotalEpisode）时才跳过；正向/线性偏移或命中偏移租约时绝不跳过。
+						isNegativeShift := mapped[0] < episodes[0]
+						leaseExpectsMapped := false
+						leaseExpectsRaw := false
+						if len(matchedLeases) > 0 {
+							mappedSet := make(map[int]struct{}, len(mapped))
+							for _, ep := range mapped {
+								mappedSet[ep] = struct{}{}
+							}
+							rawSet := make(map[int]struct{}, len(episodes))
+							for _, ep := range episodes {
+								rawSet[ep] = struct{}{}
+							}
+							for _, ml := range matchedLeases {
+								if _, ok := mappedSet[ml.Key.Episode]; ok {
+									leaseExpectsMapped = true
+								}
+								if _, ok := rawSet[ml.Key.Episode]; ok {
+									leaseExpectsRaw = true
+								}
+							}
+						}
+						alreadySeasonLocal := isNegativeShift &&
+							!leaseExpectsMapped &&
+							(leaseExpectsRaw || (parsed.BeginSeason != nil &&
+								leaseSub.Season >= 2 &&
+								*parsed.BeginSeason == leaseSub.Season &&
+								leaseSub.TotalEpisode > 0 &&
+								episodes[len(episodes)-1] <= leaseSub.TotalEpisode))
+						if !alreadySeasonLocal {
+							episodes = mapped
+							bEp := mapped[0]
+							parsed.BeginEpisode = &bEp
+							if len(mapped) > 1 {
+								eEp := mapped[len(mapped)-1]
+								parsed.EndEpisode = &eEp
+							} else {
+								parsed.EndEpisode = nil
+							}
+							parsed.EpisodeList = append([]int(nil), mapped...)
+							parsed.TotalEpisode = len(mapped)
+							if leaseSub.Season > 0 {
+								season = leaseSub.Season
+								hasSeason = true
+								sn := season
+								parsed.BeginSeason = &sn
+							}
+						}
+					}
+				}
+
+				if len(matchedLeases) > 0 {
+					subID = matchedLeases[0].Key.SubscribeID
+					versionID = matchedLeases[0].Key.VersionID
+					// 若文件解析未识别出衍生变体，但关联租约具有唯一非空 Variant，自动回填防按正片命名/误删
+					if parsed.ContentVariant == "" || parsed.ContentVariant == domain.VariantMain {
+						uniqueLeaseVariant := ""
+						conflict := false
+						for _, ml := range matchedLeases {
+							lv := normalizeTransferVariant(domain.ContentVariant(ml.Key.Variant))
+							if lv == "" {
+								continue
+							}
+							if uniqueLeaseVariant == "" {
+								uniqueLeaseVariant = lv
+							} else if !strings.EqualFold(uniqueLeaseVariant, lv) {
+								conflict = true
+								break
+							}
+						}
+						if !conflict && uniqueLeaseVariant != "" {
+							parsed.ContentVariant = domain.ContentVariant(uniqueLeaseVariant)
+						}
+					}
+					if !hasSeason && season <= 0 && !isSpecialExtra && matchedLeases[0].Key.Season > 0 {
+						season = matchedLeases[0].Key.Season
+						hasSeason = true
+					}
+					if len(episodes) == 0 && !isSpecialExtra {
+						if media.Type == domain.MediaTypeMovie {
+							episodes = []int{0}
+						} else {
+							for _, ml := range matchedLeases {
+								if ml.Key.Episode > 0 {
+									episodes = appendUniqueIntVal(episodes, ml.Key.Episode)
+								}
+							}
+							sort.Ints(episodes)
+						}
+					}
+				} else if media.Type == domain.MediaTypeMovie && len(episodes) == 0 {
+					episodes = []int{0}
+				}
+				// 服务重启后内存租约已释放，从 downloadhistory 恢复 SubscribeID 与 VersionRuleID，保障洗版替旧与多版本隔离不失效
+				if subID == 0 && dlHistRow != nil && dlHistRow.SubscribeID != nil && *dlHistRow.SubscribeID > 0 {
+					subID = *dlHistRow.SubscribeID
+				}
+				if versionID == "" && dlHistRow != nil && strings.TrimSpace(dlHistRow.VersionRuleID) != "" {
+					versionID = strings.TrimSpace(dlHistRow.VersionRuleID)
+				}
+
+				if season > 0 && parsed.BeginSeason == nil {
+					sn := season
+					parsed.BeginSeason = &sn
+				}
+
+				mediaCat := ""
+				if media != nil {
+					mediaCat = strings.TrimSpace(media.Category)
+					if mediaCat == "" && deps.CategoryMatcher != nil {
+						mediaCat = strings.TrimSpace(deps.CategoryMatcher.MatchMediaInfo(media))
+					}
+				}
+				dirRule := resolveDirectoryRuleForMediaSource(ctx, deps.DB, vf, media.Type, mediaCat, localRoot)
+				relPath, rerr := buildMediaRelPathForPolicy(ctx, deps.DB, deps.CategoryMatcher, parsed, media, vf, dirRule, deps.RenameHooks)
+				if rerr != nil {
+					skippedReason = fmt.Sprintf("渲染标准整理路径失败: %v", rerr)
+					torrentSkippedAtomic.Add(1)
+					if deps.Logger != nil {
+						deps.Logger.WarnContext(ctx, "渲染标准整理路径失败，跳过文件", "file", filepath.Base(vf), "error", rerr.Error())
+					}
+					return
+				}
+				if isBlurayDir && dirRule.Renaming {
+					bdRel, berr := chain.BuildBlurayTargetRelPath(relPath, media.Type, parsed.Part, discTotal, vf)
+					if berr != nil {
+						skippedReason = fmt.Sprintf("构建 BDMV 原盘目标目录失败: %v", berr)
+						torrentSkippedAtomic.Add(1)
+						if deps.Logger != nil {
+							deps.Logger.WarnContext(ctx, "构建 BDMV 原盘目标目录失败，跳过", "dir", filepath.Base(vf), "error", berr.Error())
+						}
+						return
+					}
+					relPath = bdRel
+				}
+				scopeKey := batchTargetScopeKey(dirRule.DestStorage, dirRule.DestRoot)
+				usedBatchRelPaths := usedBatchRelPathsByScope[scopeKey]
+				if usedBatchRelPaths == nil {
+					usedBatchRelPaths = make(map[string]int, len(videoFiles))
+					usedBatchRelPathsByScope[scopeKey] = usedBatchRelPaths
+				}
+				usedBatchCompanions := usedBatchCompanionsByScope[scopeKey]
+				if usedBatchCompanions == nil {
+					usedBatchCompanions = make(map[string]bool, len(videoFiles)*2)
+					usedBatchCompanionsByScope[scopeKey] = usedBatchCompanions
+				}
+				relPath = ensureUniqueBatchRelPath(relPath, usedBatchRelPaths, vf, localTarget)
+
+				var (
+					fileSize      int64
+					fileMtimeNano int64
+				)
+				if isBlurayDir {
+					fileSize = chain.CalcBlurayDirSize(vf)
+					if st, serr := os.Stat(vf); serr == nil {
+						fileMtimeNano = st.ModTime().UnixNano()
+					}
+				} else if st, serr := os.Stat(vf); serr == nil {
+					fileSize = st.Size()
+					fileMtimeNano = st.ModTime().UnixNano()
+				}
+				var companions []chain.CompanionFile
+				if !isBlurayDir {
+					companions = chain.CollectLocalCompanionFiles(vf, localTarget, relPath.Base(), usedBatchCompanions)
+				}
+
+				if deps.TransferChain.HasActiveSrcPath(vf) {
+					torrentSkippedActive.Add(1)
+					torrentQueued = true
+					return
+				}
+
+				// 115 整理通道当前若处于风控冷却中，温和暂缓而不撞接口写假失败历史/发告警，待冷却结束自动拉起重新整理
+				if strings.EqualFold(strings.TrimSpace(dirRule.DestStorage), "u115") {
+					if cooling, until, reason := checkTransferCloudGuard(deps); cooling {
+						torrentGuardDeferred.Add(1)
+						guardDeferredAtomic.Add(1)
+						// 若该多文件种子前面已有部分文件成功入库，记录一条静默风控暂缓占位，防止下轮巡检或重启后因已存在成功行而误判整包完成漏整剩余集；
+						// 风控解除自动补整成功后，该占位行会通过 ReplaceLogIDs 自动清理。
+						if len(videoFiles) > 1 && torrentSucceeded.Load() > 0 && torHash != "" && deps.DB != nil && ctx.Err() == nil && len(hashState.CloudGuardLogIDsBySrc[srcKey]) == 0 {
+							_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
+								Src:          vf,
+								SrcStorage:   "local",
+								DestStorage:  dirRule.DestStorage,
+								Mode:         string(dirRule.Mode),
+								DownloadHash: torHash,
+								Status:       false,
+								ErrMsg:       "cloud115: CloudGuard 风控冷却中，待冷却结束后自动重新整理",
+								Date:         time.Now().Format("2006-01-02 15:04:05"),
+							})
+						}
+						if deps.Logger != nil {
+							deps.Logger.InfoContext(ctx, fmt.Sprintf("115 风控冷却中（预计 %s 恢复），暂缓整理：%s，冷却结束后将自动重新整理", until.Format("15:04:05"), filepath.Base(vf)),
+								"file", filepath.Base(vf),
+								"src", vf,
+								"hash", torHash,
+								"cooldown_until", until.Format("15:04:05"),
+								"reason", reason,
+							)
+						}
+						return
+					}
+				}
+
+				// Step 6.5: 若关联订阅启用了「洗版 + 自动替旧」，按严格单集/单电影与多版本隔离护栏收集旧同集目标快照
+				// 注意：严禁将旧历史 ID 写入 ReplaceLogIDs（同源风控失败行在成功写入时已由 InsertTransferHistory 按 src 自动清理，避免并发 ROWID 复用误删）。
+				targetSub := leaseSub
+				if targetSub == nil && subID > 0 && deps.SubscribeRepo != nil {
+					if lr, ok := any(deps.SubscribeRepo).(interface {
+						GetSubscribeLite(context.Context, int64) (*chain.SubscribeRecord, error)
+					}); ok {
+						targetSub, _ = lr.GetSubscribeLite(ctx, subID)
+					} else {
+						targetSub, _ = deps.SubscribeRepo.GetSubscribe(ctx, subID)
+					}
+				}
+				if subID == 0 && targetSub != nil {
+					subID = targetSub.ID
+				}
+				replaceOldTargets := collectUpgradeReplaceOldTargets(
+					ctx, deps, targetSub, media, parsed, dirRule, relPath, vf,
+					season, episodes, versionID, len(videoFiles), isMultiMoviePack, isDiscFile, isBlurayDir, isSpecialExtra,
+				)
+				replaceReason := ""
+				if len(replaceOldTargets) > 0 {
+					replaceReason = "upgrade"
+				}
+
+				// Step 7: 调用 TransferChain.Execute 执行整理 + MediaInfo 落库 + transferhistory + EventTransferComplete
+				// 注意：先预增 torrentPending 以防异步协程在 Execute 返回前瞬间完成导致计数错位；若未走异步或命中去重则立即减回
+				torrentPending.Add(1)
+				targetSlug := normalizeCloudStorageSlug(dirRule.DestStorage)
+				if !isCloudStorageLabel(targetSlug) {
+					targetSlug = "u115"
+				}
+				taskMode := dirRule.Mode
+				taskDeleteSrc := dirRule.DeleteSource
+				taskSourceRoot := dirRule.SourceRoot
+				episodeGroup := ""
+				if targetSub != nil && targetSub.EpisodeGroup != nil && strings.TrimSpace(*targetSub.EpisodeGroup) != "" {
+					episodeGroup = strings.TrimSpace(*targetSub.EpisodeGroup)
+				} else if parsed != nil && strings.TrimSpace(parsed.EpisodeGroup) != "" {
+					episodeGroup = strings.TrimSpace(parsed.EpisodeGroup)
+				}
+				vfCopy := vf
+				fileSizeCopy := fileSize
+				fileMtimeNanoCopy := fileMtimeNano
+				out, terr := deps.TransferChain.Execute(ctx, chain.TransferTask{
+					SrcStorage:               "local",
+					SrcPath:                  vf,
+					DestStorage:              dirRule.DestStorage,
+					DestRoot:                 dirRule.DestRoot,
+					StorageSlug:              targetSlug,
+					MediaRelPath:             relPath,
+					Mode:                     taskMode,
+					DeleteSource:             taskDeleteSrc,
+					SourceRoot:               taskSourceRoot,
+					Scraping:                 dirRule.Scraping,
+					OverwriteMode:            dirRule.OverwriteMode,
+					CompanionFiles:           companions,
+					Media:                    media,
+					Parsed:                   parsed,
+					DownloadHash:             torHash,
+					SubscribeID:              subID,
+					Season:                   season,
+					HasSeason:                hasSeason,
+					Episodes:                 episodes,
+					EpisodeGroup:             episodeGroup,
+					VersionID:                versionID,
+					FileSize:                 fileSize,
+					TransferSource:           "organize",
+					AsyncUpload:              true,
+					ReplaceOldTargets:        replaceOldTargets,
+					ReplaceReason:            replaceReason,
+					SkipLatestSiblingCleanup: isMultiVersionCoexistSubscribe(targetSub),
+					OnAsyncComplete: func(cbCtx context.Context, asyncOut *chain.TransferOutcome, asyncErr error) {
+						if asyncErr == nil && asyncOut != nil && asyncOut.Status {
+							if !asyncOut.Skipped && deps.DB != nil && fileSizeCopy > 0 && fileMtimeNanoCopy > 0 {
+								recordExternalTransferMonitorFingerprint(cbCtx, deps.DB, vfCopy, fileSizeCopy, fileMtimeNanoCopy, time.Now())
+							}
+							torrentSucceeded.Add(1)
+							recordMoveMeta(taskMode, taskDeleteSrc, taskSourceRoot, asyncOut)
+						} else {
+							torrentFailedAtomic.Add(1)
+							if asyncErr != nil && db.IsCloudGuardTransferError(asyncErr.Error()) {
+								torrentGuardDeferred.Add(1)
+							}
+						}
+						finalizeTorrentIfReady(cbCtx, nil)
+					},
+				})
+				if terr != nil {
+					torrentPending.Add(-1)
+					torrentFailedAtomic.Add(1)
+					failedFilesAtomic.Add(1)
+					if db.IsCloudGuardTransferError(terr.Error()) {
+						torrentGuardDeferred.Add(1)
+					}
+					if deps.Logger != nil {
+						deps.Logger.WarnContext(ctx, "自动整理文件失败", "file", filepath.Base(vf), "hash", torHash, "error", terr.Error())
+					}
+					return
+				}
+				if out != nil && out.Queued {
+					// 延迟秒传或后台分片上传任务尚未真正入库：严禁提前贴「已整理」标签，交由 OnAsyncComplete 在真实落盘后打标
+					if out.Deduplicated {
+						// 命中去重不会触发本次 OnAsyncComplete，立即回退预增计数并阻止提前打标
+						torrentPending.Add(-1)
+						torrentSkippedActive.Add(1)
+					} else {
+						queuedFilesAtomic.Add(1)
+					}
+					torrentQueued = true
+					return
+				}
+				if out != nil && out.Status && !out.Skipped && deps.DB != nil && fileSize > 0 && fileMtimeNano > 0 {
+					recordExternalTransferMonitorFingerprint(context.WithoutCancel(ctx), deps.DB, vf, fileSize, fileMtimeNano, time.Now())
+				}
+				torrentPending.Add(-1)
+				transferredFilesAtomic.Add(1)
+				torrentSucceeded.Add(1)
+				recordMoveMeta(taskMode, taskDeleteSrc, taskSourceRoot, out)
+			}()
 		}
 		if endBatchScope != nil {
 			endBatchScope()
