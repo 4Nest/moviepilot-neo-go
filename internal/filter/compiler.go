@@ -685,14 +685,10 @@ func compileProfile(p domain.StructuredFilterProfile) *compiledProfile {
 
 func compileCustomRule(r domain.CustomFilterRule) *compiledCustomRule {
 	cr := &compiledCustomRule{
-		raw:        r,
-		label:      firstNonEmptyRuleLabel(r.Name, r.ID),
-		includeRe:  compilePattern(r.Include),
-		excludeRe:  compilePattern(r.Exclude),
-		excludeOnly: strings.TrimSpace(r.Include) == "" &&
-			strings.TrimSpace(r.SizeRange) == "" &&
-			strings.TrimSpace(r.Seeders) == "" &&
-			strings.TrimSpace(r.Exclude) != "",
+		raw:       r,
+		label:     firstNonEmptyRuleLabel(r.Name, r.ID),
+		includeRe: compilePattern(r.Include),
+		excludeRe: compilePattern(r.Exclude),
 	}
 	if sr := strings.TrimSpace(r.SizeRange); sr != "" {
 		minGB, maxGB, minExcl, maxExcl, active, err := parseCustomSizeRangeBounds(sr)
@@ -716,6 +712,13 @@ func compileCustomRule(r domain.CustomFilterRule) *compiledCustomRule {
 			cr.minSeeders = minSeed
 		}
 	}
+	// 仅基于有效约束判定 excludeOnly，避免 seeders=">=0" 等惰性配置翻转 ExcludeRuleIDs 极性；
+	// 存在 configErr 时保持 false，由 matchCompiledCustomRule 走 Fail-Closed 报错路径。
+	cr.excludeOnly = cr.configErr == nil &&
+		strings.TrimSpace(r.Include) == "" &&
+		!cr.hasSizeRange &&
+		cr.minSeeders == 0 &&
+		strings.TrimSpace(r.Exclude) != ""
 	return cr
 }
 
@@ -950,7 +953,7 @@ func (e *Engine) rebuildSnapshotLocked() *engineSnapshot {
 		cp := compileProfile(cloneProfile(p))
 		compiledMap[k] = cp
 		rawProfMap[k] = cp.raw
-		if cp.raw.Enabled && cp.raw.IsPreFilter {
+		if cp.raw.Enabled && cp.isPreFilter {
 			hasExplicitPre = true
 		}
 	}
@@ -1089,9 +1092,15 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				continue
 			}
 			if !isBuiltinDefaultProfileAlias(s) {
-				if _, exists := snap.profiles[s]; !exists {
+				cp, exists := snap.profiles[s]
+				if !exists {
 					return nil, nil, fmt.Errorf("未找到过滤规则组: %s", s)
 				}
+				if !cp.raw.Enabled {
+					return nil, nil, fmt.Errorf("过滤规则组 %q 未启用或不可用", s)
+				}
+			} else if cp, exists := snap.profiles[s]; exists && !cp.raw.Enabled && (s == "默认 4K 洗版" || s == "默认4K洗版") {
+				return nil, nil, fmt.Errorf("过滤规则组 %q 未启用或不可用", s)
 			}
 			cloned = append(cloned, s)
 		}
@@ -1136,7 +1145,7 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				orderedPool := snap.orderedEnabledByNames(ordered)
 				hasOrderedPre := false
 				for _, cand := range orderedPool {
-					if cand.name != cp.name && cand.raw.IsPreFilter {
+					if cand.name != cp.name && cand.isPreFilter {
 						hasOrderedPre = true
 						break
 					}
@@ -1158,7 +1167,7 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 			}
 			var explicitPres []*compiledProfile
 			for _, cand := range pool {
-				if cand.name == cp.name || !cand.raw.IsPreFilter {
+				if cand.name == cp.name || !cand.isPreFilter {
 					continue
 				}
 				if targetType != "" && !matchCompiledMediaType(cand.mediaType, targetType) {
@@ -1202,6 +1211,7 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 		}
 	} else {
 		var missingOrdered []string
+		var disabledOrdered []string
 		hasBuiltinOrdered := false
 		for _, rawName := range ordered {
 			n := strings.TrimSpace(rawName)
@@ -1209,15 +1219,27 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				continue
 			}
 			if isBuiltinDefaultProfileAlias(n) {
+				if cp, exists := snap.profiles[n]; exists && !cp.raw.Enabled && (n == "默认 4K 洗版" || n == "默认4K洗版") {
+					disabledOrdered = append(disabledOrdered, n)
+					continue
+				}
 				hasBuiltinOrdered = true
 				continue
 			}
-			if _, exists := snap.profiles[n]; !exists {
+			cp, exists := snap.profiles[n]
+			if !exists {
 				missingOrdered = append(missingOrdered, n)
+				continue
+			}
+			if !cp.raw.Enabled {
+				disabledOrdered = append(disabledOrdered, n)
 			}
 		}
 		if len(missingOrdered) > 0 {
 			return nil, nil, fmt.Errorf("过滤规则组列表引用了不存在的配置: %s", strings.Join(missingOrdered, ", "))
+		}
+		if len(disabledOrdered) > 0 {
+			return nil, nil, fmt.Errorf("过滤规则组未启用或不可用: %s", strings.Join(disabledOrdered, ", "))
 		}
 		pool = snap.orderedEnabledByNames(ordered)
 		if len(pool) == 0 {
@@ -1227,7 +1249,30 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				return nil, nil, fmt.Errorf("指定的过滤规则组均未启用或不可用")
 			}
 		}
-		preFilters = buildScenePrecomputedPool(pool).preFiltersFor(mtype)
+		// 多规则组显式列表与显式单规则组保持完全一致的前置门禁契约：
+		// 若 ordered 已显式包含前置组则优先采用之；否则回退至对应场景池（若未配置场景池则回退全局默认池）收集前置门禁，
+		// 仅主规则组严格限定在 ordered 指定的 pool 内按序串联。
+		hasOrderedPre := false
+		for _, cand := range pool {
+			if cand.isPreFilter {
+				hasOrderedPre = true
+				break
+			}
+		}
+		if hasOrderedPre {
+			preFilters = buildScenePrecomputedPool(pool).preFiltersFor(mtype)
+		} else if snap.hasAnyExplicitPre {
+			var fallbackPool *scenePrecomputedPool
+			if sc := strings.TrimSpace(mediaCtx.Scene); sc != "" {
+				fallbackPool = snap.scenePools[strings.ToLower(sc)]
+			}
+			if fallbackPool == nil {
+				fallbackPool = snap.defaultPool
+			}
+			if fallbackPool != nil {
+				preFilters = fallbackPool.preFiltersFor(mtype)
+			}
+		}
 	}
 
 	cat := strings.TrimSpace(mediaCtx.Category)
@@ -1984,7 +2029,7 @@ func evaluateCompiledProfileChainWithErr(
 				continue
 			}
 			if matched {
-				totalL3Score += w.weight
+				totalL3Score = saturatingAddInt(totalL3Score, w.weight)
 				tr := w.passTrace
 				if customLabel != "" {
 					tr.Label = customLabel
@@ -2176,7 +2221,7 @@ func evaluateCompiledChainWithErr(
 			continue
 		}
 		if matched {
-			l3Score += w.weight
+			l3Score = saturatingAddInt(l3Score, w.weight)
 			tr := w.passTrace
 			if customLabel != "" {
 				tr.Label = customLabel
@@ -2635,7 +2680,7 @@ func matchHDR10PBit(ctx *filterEvalCtx) bool {
 	if !ctx.getHasNegZH() {
 		return true
 	}
-	return hasPositiveMatchWithNegFlag(ctx.scanText, reFilterHDR10Plus, true)
+	return hasPositiveMatchWithNegFlag(ctx.getScanText(), reFilterHDR10Plus, true)
 }
 
 func matchHDRVividBit(ctx *filterEvalCtx) bool {
@@ -2651,7 +2696,7 @@ func matchHDRVividBit(ctx *filterEvalCtx) bool {
 	if !ctx.getHasNegZH() && (ctx.bits&ftHDRVivid) != 0 {
 		return true
 	}
-	return hasPositiveMatchWithNegFlag(ctx.scanText, reFilterHDRVivid, ctx.getHasNegZH())
+	return hasPositiveMatchWithNegFlag(ctx.getScanText(), reFilterHDRVivid, ctx.getHasNegZH())
 }
 
 func matchHDRBit(ctx *filterEvalCtx) bool {
@@ -2664,14 +2709,14 @@ func matchHDRBit(ctx *filterEvalCtx) bool {
 			return true
 		}
 		if (ctx.bits & ftVivid) != 0 {
-			return reFilterHDR.MatchString(ctx.scanText)
+			return reFilterHDR.MatchString(ctx.getScanText())
 		}
 		return false
 	}
 	if (ctx.bits & (hdrDirect | ftVivid)) == 0 {
 		return false
 	}
-	return hasPositiveMatchWithNegFlag(ctx.scanText, reFilterHDR, true)
+	return hasPositiveMatchWithNegFlag(ctx.getScanText(), reFilterHDR, true)
 }
 
 func matchHLGBit(ctx *filterEvalCtx) bool {
@@ -2681,7 +2726,7 @@ func matchHLGBit(ctx *filterEvalCtx) bool {
 	if !ctx.getHasNegZH() {
 		return true
 	}
-	return hasPositiveMatchWithNegFlag(ctx.scanText, reFilterHLG, true)
+	return hasPositiveMatchWithNegFlag(ctx.getScanText(), reFilterHLG, true)
 }
 
 func matchCompiledDynamicToken(ctx *filterEvalCtx, kind dynamicTokenKind) bool {

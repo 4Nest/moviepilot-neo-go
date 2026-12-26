@@ -132,7 +132,21 @@ const (
 	priorityTierStride = 2000
 	priorityScoreBias  = 500
 	priorityScoreMax   = 1999
+	priorityScoreMinL3 = -priorityScoreBias
+	priorityScoreMaxL3 = priorityScoreMax - priorityScoreBias
 )
+
+// clampL3ScoreForPriority 将 L3 得分提前截断到可编码区间 [-500, 1499]，
+// 既避免 EncodePriority 加偏移时发生 int 溢出，也保证 ShouldUpgrade 与编码边界严格对称。
+func clampL3ScoreForPriority(l3Score int) int {
+	if l3Score <= priorityScoreMinL3 {
+		return priorityScoreMinL3
+	}
+	if l3Score >= priorityScoreMaxL3 {
+		return priorityScoreMaxL3
+	}
+	return l3Score
+}
 
 // EncodePriority 将 (tierCount, tierIdx, l3Score) 零改表编码为兼容存量 INTEGER 列的整数优先级。
 // 公式：EncodedPriority = (TierCount - TierIdx) * 2000 + clamp(L3Score + 500, 0, 1999)
@@ -146,12 +160,7 @@ func EncodePriority(tierCount, tierIdx, l3Score int) int {
 	if tierIdx >= tierCount {
 		tierIdx = tierCount - 1
 	}
-	clamped := l3Score + priorityScoreBias
-	if clamped < 0 {
-		clamped = 0
-	} else if clamped > priorityScoreMax {
-		clamped = priorityScoreMax
-	}
+	clamped := clampL3ScoreForPriority(l3Score) + priorityScoreBias
 	return (tierCount-tierIdx)*priorityTierStride + clamped
 }
 
@@ -238,5 +247,8 @@ func ShouldUpgradeWithTierCount(candidate FilterDecision, existingEncoded, exist
 	if upgradeMinDelta < 1 {
 		upgradeMinDelta = 1
 	}
-	return (candidate.L3Score - oldScore) >= upgradeMinDelta
+	// 与 EncodePriority / DecodePriorityChecked 的可编码区间 [-500, 1499] 对齐，
+	// 防止 L3Score > 1499 时与截断后的 oldScore 形成不对称差值导致自洗版或反向洗版死循环，同时杜绝减法溢出。
+	candScore := clampL3ScoreForPriority(candidate.L3Score)
+	return (candScore - oldScore) >= upgradeMinDelta
 }

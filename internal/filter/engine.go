@@ -14,7 +14,21 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
-const bytesPerGiB = 1024.0 * 1024.0 * 1024.0
+const (
+	bytesPerGiB    = 1024.0 * 1024.0 * 1024.0
+	maxL3WeightAbs = 1_000_000
+)
+
+// saturatingAddInt 执行防溢出的饱和整数加法，避免极大正/负 L3 权重累加发生 int 回绕。
+func saturatingAddInt(a, b int) int {
+	if b > 0 && a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	if b < 0 && a < math.MinInt-b {
+		return math.MinInt
+	}
+	return a + b
+}
 
 // Engine 是 MoviePilot-Neo-Go 单一现代三层过滤洗版引擎（L1 硬门槛 + L2 品质分档 + L3 特征权重打分），
 // 完整实现 L0 domain.TorrentFilter 接口，并支持与 CustomFilterRules 原子规则库实时热联动。
@@ -348,6 +362,9 @@ func ValidateStructuredFilterProfile(p domain.StructuredFilterProfile) error {
 		}
 	}
 	for idx, w := range p.L3Weights {
+		if w.Weight > maxL3WeightAbs || w.Weight < -maxL3WeightAbs {
+			return fmt.Errorf("过滤规则组 %q L3 权重[%d] weight=%d 超出允许范围 [%d, %d]", name, idx, w.Weight, -maxL3WeightAbs, maxL3WeightAbs)
+		}
 		if trimmed := strings.TrimSpace(w.Regex); trimmed != "" {
 			if _, err := CompileSafeRegex(trimmed); err != nil {
 				return fmt.Errorf("过滤规则组 %q L3 权重[%d] regex %q 无效: %w", name, idx, w.Regex, err)
@@ -602,7 +619,7 @@ func (e *Engine) ResolveMediaScopeStats(profileName string, mediaCtx domain.Filt
 		}
 		for _, w := range p.l3Weights {
 			if w.weight > 0 {
-				totalMaxL3 += w.weight
+				totalMaxL3 = saturatingAddInt(totalMaxL3, w.weight)
 			}
 		}
 		if resolvedDelta <= 0 && p.raw.UpgradeMinDelta > 0 {
@@ -614,6 +631,11 @@ func (e *Engine) ResolveMediaScopeStats(profileName string, mediaCtx domain.Filt
 
 // EvaluatePK 先校验候选列表、inline 规则组正则/表达式及自定义规则引用合法性，通过后执行多候选 PK 对比评分。
 func (e *Engine) EvaluatePK(profile domain.StructuredFilterProfile, candidates []RankedCandidate) ([]RankedCandidate, error) {
+	return e.EvaluatePKForScene(profile, "", candidates)
+}
+
+// EvaluatePKForScene 按可选业务场景（search / subscribe / best_version）校验并执行多候选 PK 对比评分。
+func (e *Engine) EvaluatePKForScene(profile domain.StructuredFilterProfile, scene string, candidates []RankedCandidate) ([]RankedCandidate, error) {
 	if err := ValidateRankedCandidates(candidates); err != nil {
 		return nil, err
 	}
@@ -624,7 +646,7 @@ func (e *Engine) EvaluatePK(profile domain.StructuredFilterProfile, candidates [
 	if err := validateCompiledCustomRuleRefs(compileProfileCached(profile), snap.customRules); err != nil {
 		return nil, err
 	}
-	return e.SimulatePK(profile, candidates), nil
+	return e.SimulatePKForScene(profile, scene, candidates), nil
 }
 
 // EvaluatePK 先校验候选列表与 inline 规则组全部正则/表达式合法性，通过后对多候选执行三层评分与排序。
@@ -641,25 +663,96 @@ func EvaluatePK(profile domain.StructuredFilterProfile, candidates []RankedCandi
 	return SimulatePK(profile, candidates), nil
 }
 
+// resolvePKPreFilters 按与生产 EvaluateForMedia 一致的场景池与名称/标记前置契约解析 PK 模拟器应叠加的前置门禁组：
+// 1. 指定 scene 时：若该场景已配置 scenePool，严格使用该场景池前置组（即使不含前置也不回退全局）；否则回退 defaultPool；
+// 2. 未指定 scene 时：若 profile.Name 归属某个已配置场景池（按 subscribe > best_version > search > 其余场景字典序），
+//    采用该场景池前置组，避免强行叠加场景外全局前置组导致模拟与生产相反；否则若 subscribe 场景已配置则优先采用，最终回退 defaultPool。
+func (snap *engineSnapshot) resolvePKPreFilters(profile domain.StructuredFilterProfile, scene string) []*compiledProfile {
+	if isPreFilterProfile(profile) || !snap.hasAnyExplicitPre {
+		return nil
+	}
+	var targetPool *scenePrecomputedPool
+	if sc := strings.ToLower(strings.TrimSpace(scene)); sc != "" {
+		if sp, ok := snap.scenePools[sc]; ok && sp != nil {
+			targetPool = sp
+		} else {
+			targetPool = snap.defaultPool
+		}
+	} else if len(snap.scenePools) > 0 {
+		profName := strings.TrimSpace(profile.Name)
+		if profName != "" {
+			poolHasProfile := func(sp *scenePrecomputedPool) bool {
+				if sp == nil {
+					return false
+				}
+				for _, p := range sp.pool {
+					if p.name == profName {
+						return true
+					}
+				}
+				return false
+			}
+			for _, preferred := range []string{"subscribe", "best_version", "search"} {
+				if sp, ok := snap.scenePools[preferred]; ok && poolHasProfile(sp) {
+					targetPool = sp
+					break
+				}
+			}
+			if targetPool == nil {
+				sceneKeys := make([]string, 0, len(snap.scenePools))
+				for k := range snap.scenePools {
+					if k == "subscribe" || k == "best_version" || k == "search" {
+						continue
+					}
+					sceneKeys = append(sceneKeys, k)
+				}
+				sort.Strings(sceneKeys)
+				for _, k := range sceneKeys {
+					if sp := snap.scenePools[k]; poolHasProfile(sp) {
+						targetPool = sp
+						break
+					}
+				}
+			}
+		}
+		if targetPool == nil {
+			if sp, ok := snap.scenePools["subscribe"]; ok && sp != nil {
+				targetPool = sp
+			} else {
+				targetPool = snap.defaultPool
+			}
+		}
+	} else {
+		targetPool = snap.defaultPool
+	}
+	if targetPool == nil {
+		return nil
+	}
+	targetType := normalizeProfileMediaType(profile.MediaType)
+	candidates := targetPool.preFiltersFor(targetType)
+	if len(candidates) == 0 {
+		return nil
+	}
+	profName := strings.TrimSpace(profile.Name)
+	preFilters := make([]*compiledProfile, 0, len(candidates))
+	for _, p := range candidates {
+		if p.name == profName {
+			continue
+		}
+		preFilters = append(preFilters, p)
+	}
+	return preFilters
+}
+
 // SimulatePK 使用引擎内置的最新自定义规则库与适用前置门禁执行多候选对比评分。
 func (e *Engine) SimulatePK(profile domain.StructuredFilterProfile, candidates []RankedCandidate) []RankedCandidate {
+	return e.SimulatePKForScene(profile, "", candidates)
+}
+
+// SimulatePKForScene 在指定业务场景上下文下使用引擎内置最新自定义规则库与适用前置门禁执行多候选对比评分。
+func (e *Engine) SimulatePKForScene(profile domain.StructuredFilterProfile, scene string, candidates []RankedCandidate) []RankedCandidate {
 	snap := e.loadSnapshot()
-	var preFilters []*compiledProfile
-	if !isPreFilterProfile(profile) && snap.hasAnyExplicitPre {
-		targetType := normalizeProfileMediaType(profile.MediaType)
-		for _, p := range snap.orderedEnabled {
-			if p.name == profile.Name || !p.raw.IsPreFilter {
-				continue
-			}
-			if targetType != "" && !matchCompiledMediaType(p.mediaType, targetType) {
-				continue
-			}
-			if targetType == "" && p.mediaType != "" {
-				continue
-			}
-			preFilters = append(preFilters, p)
-		}
-	}
+	preFilters := snap.resolvePKPreFilters(profile, scene)
 	cp := compileProfileCached(profile)
 	return simulateCompiledPK(preFilters, cp, candidates, snap.customRules)
 }

@@ -1612,8 +1612,19 @@ func (s *Server) checkCustomFilterRuleReferences(ctx context.Context, nextRules 
 			}
 		}
 		for _, w := range prof.L3Weights {
-			if id := strings.TrimSpace(w.RuleID); id != "" && !nextIDs[id] {
-				return fmt.Sprintf("自定义规则 %q 仍被过滤规则组 %q (L3 加权项 %q) 引用，请先解除引用后再删除", id, prof.Name, w.Label)
+			id := strings.TrimSpace(w.RuleID)
+			if id == "" {
+				trimmedFeat := strings.TrimSpace(w.Feature)
+				if len(trimmedFeat) >= 5 && strings.EqualFold(trimmedFeat[:5], "rule:") {
+					id = strings.TrimSpace(trimmedFeat[5:])
+				}
+			}
+			if id != "" && !nextIDs[id] {
+				label := strings.TrimSpace(w.Label)
+				if label == "" {
+					label = strings.TrimSpace(w.Feature)
+				}
+				return fmt.Sprintf("自定义规则 %q 仍被过滤规则组 %q (L3 加权项 %q) 引用，请先解除引用后再删除", id, prof.Name, label)
 			}
 		}
 	}
@@ -2576,6 +2587,7 @@ func (s *Server) handleRuleTestPK(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var req struct {
 		ProfileName   string                           `json:"profile_name"`
+		Scene         string                           `json:"scene,omitempty"`
 		Profile       *domain.StructuredFilterProfile  `json:"profile,omitempty"`
 		InlineProfile *domain.StructuredFilterProfile  `json:"inline_profile,omitempty"`
 		Candidates    []struct {
@@ -2603,10 +2615,20 @@ func (s *Server) handleRuleTestPK(w http.ResponseWriter, r *http.Request) {
 		prof = *req.Profile
 	} else {
 		trimmedName := strings.TrimSpace(req.ProfileName)
-		if trimmedName == "" || strings.EqualFold(trimmedName, "default") || trimmedName == "默认" || trimmedName == "默认 4K 洗版" || trimmedName == "默认4K洗版" {
+		isDefaultAlias := trimmedName == "" || strings.EqualFold(trimmedName, "default") || trimmedName == "默认"
+		isBuiltin4KAlias := trimmedName == "默认 4K 洗版" || trimmedName == "默认4K洗版"
+		if isDefaultAlias || isBuiltin4KAlias {
 			if s.deps.FilterEngine != nil && trimmedName != "" {
 				if p, ok := s.deps.FilterEngine.GetProfile(trimmedName); ok {
-					prof = p
+					if !p.Enabled {
+						if isBuiltin4KAlias {
+							writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("过滤规则组 %q 未启用或不可用", trimmedName))
+							return
+						}
+						prof = filter.DefaultStructuredProfile()
+					} else {
+						prof = p
+					}
 				} else {
 					prof = filter.DefaultStructuredProfile()
 				}
@@ -2617,6 +2639,10 @@ func (s *Server) handleRuleTestPK(w http.ResponseWriter, r *http.Request) {
 			p, ok := s.deps.FilterEngine.GetProfile(trimmedName)
 			if !ok {
 				writeDetailError(w, http.StatusBadRequest, "未找到过滤规则组: "+trimmedName)
+				return
+			}
+			if !p.Enabled {
+				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("过滤规则组 %q 未启用或不可用", trimmedName))
 				return
 			}
 			prof = p
@@ -2663,7 +2689,7 @@ func (s *Server) handleRuleTestPK(w http.ResponseWriter, r *http.Request) {
 		pkErr  error
 	)
 	if s.deps.FilterEngine != nil {
-		ranked, pkErr = s.deps.FilterEngine.EvaluatePK(prof, cands)
+		ranked, pkErr = s.deps.FilterEngine.EvaluatePKForScene(prof, req.Scene, cands)
 	} else {
 		ranked, pkErr = filter.EvaluatePK(prof, cands)
 	}
