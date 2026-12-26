@@ -1508,6 +1508,9 @@ func (s *Server) toolWorkflowRun(ctx context.Context, args map[string]any, _ *Pr
 	if wf == nil {
 		return "", invalidArg("工作流不存在：%d", wid)
 	}
+	if strings.EqualFold(strings.TrimSpace(wf.State), "P") {
+		return "", errors.New("工作流已暂停，请先启动后再运行")
+	}
 	success, msg, err := s.backend.Workflow.Run(ctx, int64(wid), fromBegin)
 	if err != nil {
 		return "", err

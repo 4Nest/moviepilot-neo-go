@@ -5673,6 +5673,215 @@ type workflowRSSGateway struct {
 
 var _ workflow.RSSGateway = (*workflowRSSGateway)(nil)
 
+type workflowRSSAllowedHostPortCtxKey struct{}
+
+func normalizeWorkflowRSSHostPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return ""
+	}
+	port := strings.TrimSpace(u.Port())
+	if port == "" {
+		switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
+		case "https":
+			port = "443"
+		default:
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func canonicalWorkflowProxyHostPort(u *url.URL) string {
+	if u == nil || u.Host == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(u.Host); err == nil {
+		return strings.ToLower(u.Host)
+	}
+	port := "80"
+	switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
+	case "https":
+		port = "443"
+	case "socks5", "socks5h", "socks4":
+		port = "1080"
+	}
+	return strings.ToLower(net.JoinHostPort(u.Hostname(), port))
+}
+
+func isAlwaysBlockedWorkflowRSSHost(host string) bool {
+	low := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if low == "" {
+		return true
+	}
+	if low == "169.254.169.254" || low == "metadata.google.internal" || low == "metadata.goog" || strings.HasSuffix(low, ".internal") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(low); err == nil {
+		unmapped := addr.Unmap()
+		return unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() || unmapped.IsUnspecified() || unmapped.IsMulticast()
+	}
+	if ip := net.ParseIP(low); ip != nil {
+		return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	}
+	// 仅在非标准 IP 字面量时拦截八进制/十六进制/十进制整数等非规范数字 IPv4（如 0177.0.0.1、127.1、0x7f000001）
+	return domain.IsNonCanonicalNumericIPv4Host(low)
+}
+
+func isBlockedWorkflowRSSIP(ctx context.Context, ip net.IP, allowConfiguredPrivate bool) bool {
+	if ip == nil {
+		return true
+	}
+	if addr, ok := netip.AddrFromSlice(ip); ok {
+		unmapped := addr.Unmap()
+		if unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() || unmapped.IsUnspecified() || unmapped.IsMulticast() {
+			return true
+		}
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	if allowConfiguredPrivate {
+		return false
+	}
+	if !notify.IsRestrictedIP(ip) {
+		return false
+	}
+	return notify.ValidateExternalURL(ctx, "http://"+net.JoinHostPort(ip.String(), "80"), false) != nil
+}
+
+func validateWorkflowRSSURL(ctx context.Context, rawURL, allowedHostPort string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, errors.New("RSS 地址为空")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return nil, fmt.Errorf("%w: 无效 RSS 地址", notify.ErrSSRFBlocked)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("%w: 仅允许 http/https 协议", notify.ErrSSRFBlocked)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("%w: 禁止 RSS URL 内嵌用户名/密码凭据", notify.ErrSSRFBlocked)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return nil, fmt.Errorf("%w: 缺少主机名", notify.ErrSSRFBlocked)
+	}
+	if isAlwaysBlockedWorkflowRSSHost(host) {
+		return nil, fmt.Errorf("%w: 禁止访问受限或元数据主机 %q", notify.ErrSSRFBlocked, host)
+	}
+	if allowedHostPort != "" && strings.EqualFold(normalizeWorkflowRSSHostPort(u), allowedHostPort) {
+		return u, nil
+	}
+	if err := notify.ValidateExternalURL(ctx, trimmed, false); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+func (g *workflowRSSGateway) matchConfiguredSiteHostPort(ctx context.Context, target *url.URL) string {
+	if g == nil || g.database == nil || target == nil {
+		return ""
+	}
+	if isAlwaysBlockedWorkflowRSSHost(target.Hostname()) {
+		return ""
+	}
+	wantHP := normalizeWorkflowRSSHostPort(target)
+	if wantHP == "" {
+		return ""
+	}
+	sites, err := g.database.ListSites(ctx)
+	if err != nil || len(sites) == 0 {
+		return ""
+	}
+	for _, st := range sites {
+		for _, candidate := range []string{st.RSS, st.URL} {
+			cand := strings.TrimSpace(candidate)
+			if cand == "" {
+				continue
+			}
+			cu, perr := url.Parse(cand)
+			if perr != nil || cu == nil || isAlwaysBlockedWorkflowRSSHost(cu.Hostname()) {
+				continue
+			}
+			if strings.EqualFold(normalizeWorkflowRSSHostPort(cu), wantHP) {
+				return wantHP
+			}
+		}
+	}
+	return ""
+}
+
+func makeWorkflowRSSDialContext(allowedProxyAddrs map[string]struct{}) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if len(allowedProxyAddrs) > 0 {
+			if _, ok := allowedProxyAddrs[strings.ToLower(strings.TrimSpace(addr))]; ok {
+				return dialer.DialContext(ctx, network, addr)
+			}
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if isAlwaysBlockedWorkflowRSSHost(host) {
+			return nil, fmt.Errorf("%w: 拒绝连接受限主机 %q", notify.ErrSSRFBlocked, host)
+		}
+		allowedHP, _ := ctx.Value(workflowRSSAllowedHostPortCtxKey{}).(string)
+		normHP := net.JoinHostPort(strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), ".")), port)
+		allowPrivate := allowedHP != "" && strings.EqualFold(normHP, allowedHP)
+
+		if ip := net.ParseIP(host); ip != nil {
+			if isBlockedWorkflowRSSIP(ctx, ip, allowPrivate) {
+				return nil, fmt.Errorf("%w: 拒绝连接受限 IP %s", notify.ErrSSRFBlocked, ip.String())
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		var safeIP net.IP
+		for _, item := range ips {
+			if isBlockedWorkflowRSSIP(ctx, item.IP, allowPrivate) {
+				return nil, fmt.Errorf("%w: 域名解析包含受限地址", notify.ErrSSRFBlocked)
+			}
+			if safeIP == nil {
+				safeIP = item.IP
+			}
+		}
+		if safeIP == nil {
+			return nil, fmt.Errorf("%w: 无可用安全 IP", notify.ErrSSRFBlocked)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
+	}
+}
+
+func collectEnvProxyHostPorts() map[string]struct{} {
+	out := make(map[string]struct{})
+	for _, envKey := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"} {
+		raw := strings.TrimSpace(os.Getenv(envKey))
+		if raw == "" {
+			continue
+		}
+		if !strings.Contains(raw, "://") {
+			raw = "http://" + raw
+		}
+		if pu, err := url.Parse(raw); err == nil && pu != nil {
+			if hp := canonicalWorkflowProxyHostPort(pu); hp != "" {
+				out[hp] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
 func (g *workflowRSSGateway) transportFor(ctx context.Context, useProxy bool) *http.Transport {
 	proxyStr := ""
 	if useProxy {
@@ -5686,6 +5895,7 @@ func (g *workflowRSSGateway) transportFor(ctx context.Context, useProxy bool) *h
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.Proxy = nil
 			tr.MaxIdleConnsPerHost = 16
+			tr.DialContext = makeWorkflowRSSDialContext(nil)
 			g.directTr = tr
 		}
 		return g.directTr
@@ -5700,6 +5910,7 @@ func (g *workflowRSSGateway) transportFor(ctx context.Context, useProxy bool) *h
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.Proxy = http.ProxyFromEnvironment
 			tr.MaxIdleConnsPerHost = 16
+			tr.DialContext = makeWorkflowRSSDialContext(collectEnvProxyHostPorts())
 			g.envProxyTr = tr
 		}
 		return g.envProxyTr
@@ -5724,6 +5935,7 @@ func (g *workflowRSSGateway) transportFor(ctx context.Context, useProxy bool) *h
 			return nil, err
 		}
 		tr.MaxIdleConnsPerHost = 16
+		tr.DialContext = makeWorkflowRSSDialContext(nil)
 		g.proxyTr = tr
 		g.proxyTrKey = cand
 		return tr
@@ -5731,9 +5943,14 @@ func (g *workflowRSSGateway) transportFor(ctx context.Context, useProxy bool) *h
 	if g.proxyTr != nil {
 		g.proxyTr.CloseIdleConnections()
 	}
+	allowedProxyAddrs := map[string]struct{}{}
+	if hp := canonicalWorkflowProxyHostPort(pu); hp != "" {
+		allowedProxyAddrs[hp] = struct{}{}
+	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = http.ProxyURL(pu)
 	tr.MaxIdleConnsPerHost = 16
+	tr.DialContext = makeWorkflowRSSDialContext(allowedProxyAddrs)
 	g.proxyTr = tr
 	g.proxyTrKey = cand
 	return tr
@@ -5744,12 +5961,43 @@ func (g *workflowRSSGateway) FetchRSS(ctx context.Context, req workflow.RSSReque
 	if rssURL == "" {
 		return nil, errors.New("RSS 地址为空")
 	}
+	parsedInit, perr := url.Parse(rssURL)
+	if perr != nil || parsedInit == nil {
+		return nil, fmt.Errorf("%w: 无效 RSS 地址", notify.ErrSSRFBlocked)
+	}
+	allowedHostPort := g.matchConfiguredSiteHostPort(ctx, parsedInit)
+	if _, err := validateWorkflowRSSURL(ctx, rssURL, allowedHostPort); err != nil {
+		return nil, err
+	}
+
+	reqCtx := ctx
+	if allowedHostPort != "" {
+		reqCtx = context.WithValue(ctx, workflowRSSAllowedHostPortCtxKey{}, allowedHostPort)
+	}
+
 	timeout := time.Duration(req.Timeout) * time.Second
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	cli := &http.Client{Timeout: timeout, Transport: g.transportFor(ctx, req.Proxy)}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rssURL, nil)
+	cli := &http.Client{
+		Timeout:   timeout,
+		Transport: g.transportFor(reqCtx, req.Proxy),
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("RSS 重定向次数过多")
+			}
+			if _, err := validateWorkflowRSSURL(r.Context(), r.URL.String(), allowedHostPort); err != nil {
+				return err
+			}
+			if len(via) > 0 && (!strings.EqualFold(r.URL.Host, via[0].URL.Host) || !strings.EqualFold(r.URL.Scheme, via[0].URL.Scheme)) {
+				r.Header.Del("Authorization")
+				r.Header.Del("Cookie")
+				r.Header.Del("X-API-KEY")
+			}
+			return nil
+		},
+	}
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rssURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -6096,6 +6344,7 @@ func (g *workflowSubscribeGateway) Add(ctx context.Context, req workflow.Subscri
 		Description:   m.Overview,
 		Vote:          m.VoteAverage,
 		MediaCategory: m.Category,
+		FilterGroups:  append([]string(nil), req.FilterGroups...),
 		Username:      req.Username,
 		State:         chain.SubscribeStateNew,
 	}

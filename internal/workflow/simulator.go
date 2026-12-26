@@ -1311,10 +1311,31 @@ func makeSimSamples(kind string, count int) []any {
 	for i := 1; i <= count; i++ {
 		switch kind {
 		case "torrents":
-			out = append(out, map[string]any{
-				"title": fmt.Sprintf("示例番剧 S01E%02d 1080p WEB-DL AAC", i),
-				"site":  "示例站点",
-				"size":  int64((1.1 + float64(i)*0.25) * 1024 * 1024 * 1024),
+			season := 1
+			ep := i
+			title := fmt.Sprintf("示例番剧 S01E%02d 1080p WEB-DL AAC", i)
+			out = append(out, TorrentContext{
+				MetaInfo: &domain.ParsedMedia{
+					Title:        "示例番剧",
+					Type:         domain.MediaTypeTV,
+					Year:         "2026",
+					BeginSeason:  &season,
+					BeginEpisode: &ep,
+					ResourcePix:  "1080p",
+					ResourceType: "WEB-DL",
+				},
+				TorrentInfo: &domain.TorrentInfo{
+					SiteName:             "示例站点",
+					Title:                title,
+					Description:          fmt.Sprintf("示例番剧 第%02d集 简繁字幕", i),
+					Enclosure:            fmt.Sprintf("https://example.invalid/sim/torrent/%d.torrent", i),
+					PageURL:              fmt.Sprintf("https://example.invalid/sim/details/%d", i),
+					Size:                 int64((1.1 + float64(i)*0.25) * 1024 * 1024 * 1024),
+					Seeders:              20 + i*5,
+					PubDate:              "2026-01-01 12:00:00",
+					DownloadVolumeFactor: 1.0,
+					UploadVolumeFactor:   1.0,
+				},
 			})
 		case "medias":
 			out = append(out, map[string]any{
@@ -1385,6 +1406,18 @@ func extractPreviewItems(outputs map[string]any) []PreviewItem {
 				previews = append(previews, PreviewItem{Title: v.Title, Subtitle: strings.Join(parts, " · ")})
 			case map[string]any:
 				title := dataString(v, "title")
+				parts := []string{}
+				if ti, ok := v["torrent_info"].(map[string]any); ok {
+					if title == "" {
+						title = dataString(ti, "title")
+					}
+					if sn := dataString(ti, "site_name"); sn != "" {
+						parts = append(parts, sn)
+					}
+					if pd := dataString(ti, "pubdate"); pd != "" {
+						parts = append(parts, pd)
+					}
+				}
 				if title == "" {
 					title = dataString(v, "name")
 				}
@@ -1397,7 +1430,6 @@ func extractPreviewItems(outputs map[string]any) []PreviewItem {
 				if title == "" {
 					title = "样本条目"
 				}
-				parts := []string{}
 				if st := dataString(v, "site"); st != "" {
 					parts = append(parts, st)
 				}

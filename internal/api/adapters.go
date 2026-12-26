@@ -4792,18 +4792,26 @@ func (a *mcpWorkflowAdapter) Get(ctx context.Context, id int64) (*mcp.WorkflowSu
 
 func (a *mcpWorkflowAdapter) Run(ctx context.Context, id int64, fromBegin bool) (bool, string, error) {
 	if a.deps.WorkflowEngine == nil {
-		return false, "工作流引擎未初始化", nil
+		return false, "工作流引擎未初始化", errors.New("工作流引擎未初始化")
+	}
+	if a.deps.DB == nil {
+		return false, "数据库未初始化", errors.New("数据库未初始化")
 	}
 	row, err := a.deps.DB.GetWorkflowByID(ctx, id)
-	if err != nil || row == nil {
-		return false, "工作流不存在", nil
-	}
-	wf, err := decodeWorkflowFromRow(row)
 	if err != nil {
 		return false, err.Error(), err
 	}
-	res := a.deps.WorkflowEngine.Execute(ctx, wf, fromBegin, nil)
-	return res.Success, res.ErrMsg, res.Err
+	if row == nil {
+		return false, errWorkflowNotFound.Error(), errWorkflowNotFound
+	}
+	if strings.EqualFold(strings.TrimSpace(row.State), "P") {
+		return false, errWorkflowPaused.Error(), errWorkflowPaused
+	}
+	res, execErr := ExecuteAndPersistWorkflow(ctx, a.deps.DB, a.deps.WorkflowEngine, row, fromBegin, "", nil)
+	if execErr != nil {
+		return false, execErr.Error(), execErr
+	}
+	return res.Success, res.ErrMsg, nil
 }
 
 type mcpLogAdapter struct{ logs *logging.Manager }
