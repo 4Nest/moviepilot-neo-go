@@ -148,6 +148,7 @@ type TransferTask struct {
 	DeleteSource             bool                     `json:"delete_source,omitempty"`      // 跨存储移动模式：云盘上传成功后安全删除本地源文件及伴生文件
 	SourceRoot               string                   `json:"source_root,omitempty"`        // 可选：来源下载根目录（仅用于移动模式安全清理空子目录时的边界保护）
 	Scraping                 bool                     `json:"scraping,omitempty"`           // 是否在整理成功后按目录策略与 ScrapingSwitchs 触发本地元数据/封面刮削落盘
+	SuppressFailureNotify    bool                     `json:"-"`                            // 抑制整理失败时发布 EventTransferFailed 通知（用于目录监控退避重试去重，防止通知风暴）
 	// OnAsyncComplete 在后台延迟秒传/异步上传真正结束（成功、失败或取消）且已移出活跃队列后触发（供调度器延迟打标与释放租约）。
 	OnAsyncComplete func(ctx context.Context, outcome *TransferOutcome, err error) `json:"-"`
 }
@@ -4918,7 +4919,7 @@ func writeTempLocalStrm(strmPath, localSrcPath string) error {
 }
 
 func (c *TransferChain) publishFailure(ctx context.Context, task TransferTask, transferID int64, reason string) {
-	if c.deps.Events == nil {
+	if c.deps.Events == nil || task.SuppressFailureNotify {
 		return
 	}
 	var variant domain.ContentVariant

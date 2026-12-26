@@ -27,13 +27,85 @@ const (
 	directoryMonitorBackfillSkewTolerance      = 2 * time.Second
 	directoryMonitorContradictionSkewTolerance = 5 * time.Second
 	maxDirectoryMonitorStateEntries            = 20000
+	directoryMonitorMaxLastErrorRunes          = 200
 )
+
+var directoryMonitorFailureBackoffSteps = [...]time.Duration{
+	2 * time.Minute,
+	8 * time.Minute,
+	30 * time.Minute,
+	2 * time.Hour,
+	12 * time.Hour,
+}
 
 type directoryMonitorFileFingerprint struct {
 	Path          string `json:"path,omitempty"`
 	Size          int64  `json:"size"`
 	MtimeUnixNano int64  `json:"mtime_unix_nano"`
 	ProcessedAt   int64  `json:"processed_at"`
+	FailedCount   int    `json:"failed_count,omitempty"`
+	NextRetryAt   int64  `json:"next_retry_at,omitempty"`
+	LastError     string `json:"last_error,omitempty"`
+}
+
+func (fp directoryMonitorFileFingerprint) isFailureBackoff() bool {
+	return fp.FailedCount > 0 || fp.NextRetryAt > 0
+}
+
+func (fp directoryMonitorFileFingerprint) isSettledSuccess() bool {
+	return !fp.isFailureBackoff()
+}
+
+// directoryMonitorFailureBackoff 返回第 failedCount 次失败对应的指数退避时长（2m -> 8m -> 30m -> 2h -> 12h 封顶）。
+func directoryMonitorFailureBackoff(failedCount int) time.Duration {
+	if failedCount <= 1 {
+		return directoryMonitorFailureBackoffSteps[0]
+	}
+	idx := failedCount - 1
+	if idx >= len(directoryMonitorFailureBackoffSteps) {
+		idx = len(directoryMonitorFailureBackoffSteps) - 1
+	}
+	return directoryMonitorFailureBackoffSteps[idx]
+}
+
+// truncateDirectoryMonitorError 修整错误信息空白并按 rune 安全截断，保证 UTF-8 完整并防止状态 JSON 膨胀。
+func truncateDirectoryMonitorError(raw string, maxRunes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= maxRunes {
+		return trimmed
+	}
+	if maxRunes == 1 {
+		return string(runes[:1])
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
+func buildDirectoryMonitorFailureFingerprint(
+	candPath string,
+	size, mtimeNano int64,
+	priorFP directoryMonitorFileFingerprint,
+	hasPrior bool,
+	now time.Time,
+	errMsg string,
+) directoryMonitorFileFingerprint {
+	nextFailedCount := 1
+	if hasPrior && priorFP.Size == size && priorFP.MtimeUnixNano == mtimeNano && priorFP.FailedCount > 0 {
+		nextFailedCount = priorFP.FailedCount + 1
+	}
+	backoff := directoryMonitorFailureBackoff(nextFailedCount)
+	return directoryMonitorFileFingerprint{
+		Path:          candPath,
+		Size:          size,
+		MtimeUnixNano: mtimeNano,
+		ProcessedAt:   now.Unix(),
+		FailedCount:   nextFailedCount,
+		NextRetryAt:   now.Add(backoff).Unix(),
+		LastError:     truncateDirectoryMonitorError(errMsg, directoryMonitorMaxLastErrorRunes),
+	}
 }
 
 type directoryMonitorOptions struct {
@@ -263,8 +335,11 @@ func mutateDirectoryMonitorState(
 // isContradictoryDirectoryMonitorFingerprint 判断单条目录监控指纹是否自相矛盾：
 // 正常文件只能先写入再被目录监控处理（mtime <= processed_at + 容差）；
 // 若 processed_at > 0 且 mtime 明显晚于 processed_at + 容差，说明该指纹无效，应自愈清理以恢复重整。
-// 对 ProcessedAt <= 0 的旧数据或零值不触发清理，严防误伤存量文件。
+// 对处于失败退避态的指纹以及 ProcessedAt <= 0 的旧数据或零值不触发清理，严防误伤退避状态与存量文件。
 func isContradictoryDirectoryMonitorFingerprint(fp directoryMonitorFileFingerprint) bool {
+	if fp.isFailureBackoff() {
+		return false
+	}
 	if fp.ProcessedAt <= 0 || fp.MtimeUnixNano <= 0 {
 		return false
 	}
@@ -529,8 +604,10 @@ func runDirectoryMonitorWithOptions(
 		candidates         []candidateFile
 		candidateIdxByKey  = make(map[string]int)
 		seenExistingKeys   = make(map[string]struct{}, len(initialState))
+		backoffSkippedKeys = make(map[string]struct{})
 		existingRoots      []string
 		unstableSkipped    int
+		backoffSkipped     int
 		excludedSkipped    int
 		untrackedCandPaths []string
 	)
@@ -540,7 +617,16 @@ func runDirectoryMonitorWithOptions(
 		seenExistingKeys[stateKey] = struct{}{}
 		fp, exists := initialState[stateKey]
 		if exists && fp.Size == size && fp.MtimeUnixNano == mtimeNano {
-			return
+			if fp.isSettledSuccess() {
+				return
+			}
+			if fp.NextRetryAt > nowFn().Unix() {
+				if _, counted := backoffSkippedKeys[stateKey]; !counted {
+					backoffSkippedKeys[stateKey] = struct{}{}
+					backoffSkipped++
+				}
+				return
+			}
 		}
 		if prevIdx, dup := candidateIdxByKey[stateKey]; dup {
 			// 嵌套 download_path 时同轮去重，并优先保留更长前缀（更具体）的 scanRoot
@@ -826,6 +912,9 @@ func runDirectoryMonitorWithOptions(
 			if unstableSkipped > 0 {
 				parts = append(parts, fmt.Sprintf("跳过未稳定 %d 个", unstableSkipped))
 			}
+			if backoffSkipped > 0 {
+				parts = append(parts, fmt.Sprintf("失败退避跳过 %d 个", backoffSkipped))
+			}
 			if totalExcluded > 0 {
 				parts = append(parts, fmt.Sprintf("屏蔽/过滤 %d 个", totalExcluded))
 			}
@@ -836,21 +925,33 @@ func runDirectoryMonitorWithOptions(
 				parts = append(parts, fmt.Sprintf("失败 %d 个", totalFailed))
 			}
 			summary = "目录监控：" + strings.Join(parts, "，")
+		} else if backoffSkipped > 0 && unstableSkipped > 0 {
+			summary = fmt.Sprintf("目录监控：失败退避跳过 %d 个，跳过未稳定 %d 个", backoffSkipped, unstableSkipped)
+		} else if backoffSkipped > 0 {
+			summary = fmt.Sprintf("目录监控暂跳过 %d 个失败退避中文件", backoffSkipped)
 		} else if unstableSkipped > 0 {
 			summary = fmt.Sprintf("目录监控暂跳过 %d 个写入未稳定文件", unstableSkipped)
 		} else if totalExcluded > 0 {
 			summary = fmt.Sprintf("目录监控 0 变更（屏蔽/过滤 %d 个）", totalExcluded)
 		}
+		if backoffSkipped > 0 && deps.Logger != nil {
+			deps.Logger.InfoContext(ctx, summary,
+				"backoff_skipped", backoffSkipped,
+				"unstable", unstableSkipped,
+				"excluded", totalExcluded,
+			)
+		}
 		emitOutcome(scheduler.JobOutcome{
 			Changed: totalTransferred > 0,
 			Summary: summary,
 			Metrics: map[string]any{
-				"count":      totalTransferred,
-				"u115_count": u115Res.Stats.Processed,
-				"unstable":   unstableSkipped,
-				"excluded":   totalExcluded,
-				"deferred":   totalDeferred,
-				"failed":     totalFailed,
+				"count":           totalTransferred,
+				"u115_count":      u115Res.Stats.Processed,
+				"unstable":        unstableSkipped,
+				"backoff_skipped": backoffSkipped,
+				"excluded":        totalExcluded,
+				"deferred":        totalDeferred,
+				"failed":          totalFailed,
 			},
 		})
 		if report != nil {
@@ -905,8 +1006,27 @@ func runDirectoryMonitorWithOptions(
 				}
 				return
 			}
+			priorFailedCount := 0
 			if existsNow && latestFP.Size == cand.size && latestFP.MtimeUnixNano == cand.mtime {
-				return
+				if latestFP.isSettledSuccess() {
+					return
+				}
+				if latestFP.NextRetryAt > nowFn().Unix() {
+					if _, counted := backoffSkippedKeys[cand.stateKey]; !counted {
+						backoffSkippedKeys[cand.stateKey] = struct{}{}
+						backoffSkipped++
+					}
+					return
+				}
+				priorFailedCount = latestFP.FailedCount
+			}
+			recordSyncFailure := func(errMsg string) directoryMonitorFileFingerprint {
+				failedFP := buildDirectoryMonitorFailureFingerprint(
+					cand.path, cand.size, cand.mtime,
+					latestFP, existsNow, nowFn(), errMsg,
+				)
+				newProcessedFPs[cand.stateKey] = failedFP
+				return failedFP
 			}
 
 			dirChain := buildDirChainUnderMonitorRoot(cand.path, cand.scanRoot)
@@ -938,8 +1058,13 @@ func runDirectoryMonitorWithOptions(
 			}
 			if parsed == nil {
 				failedFiles++
+				failedFP := recordSyncFailure("无法解析视频文件名")
 				if deps.Logger != nil {
-					deps.Logger.WarnContext(ctx, "目录监控无法解析视频文件名，跳过", "file", baseName)
+					deps.Logger.WarnContext(ctx, "目录监控无法解析视频文件名，跳过",
+						"file", baseName,
+						"failed_count", failedFP.FailedCount,
+						"next_retry_at", time.Unix(failedFP.NextRetryAt, 0).Format("2006-01-02 15:04:05"),
+					)
 				}
 				return
 			}
@@ -1022,8 +1147,14 @@ func runDirectoryMonitorWithOptions(
 			relPath, rerr := buildStandardMediaRelPathWithFlags(ctx, deps.DB, deps.CategoryMatcher, parsed, media, cand.path, dirRule.HasFolderFlags, dirRule.UseTypeFolder, dirRule.UseCatFolder, deps.RenameHooks)
 			if rerr != nil {
 				failedFiles++
+				failedFP := recordSyncFailure(rerr.Error())
 				if deps.Logger != nil {
-					deps.Logger.WarnContext(ctx, "目录监控渲染标准整理路径失败，跳过文件", "file", baseName, "error", rerr.Error())
+					deps.Logger.WarnContext(ctx, "目录监控渲染标准整理路径失败，跳过文件",
+						"file", baseName,
+						"failed_count", failedFP.FailedCount,
+						"next_retry_at", time.Unix(failedFP.NextRetryAt, 0).Format("2006-01-02 15:04:05"),
+						"error", rerr.Error(),
+					)
 				}
 				return
 			}
@@ -1032,8 +1163,14 @@ func runDirectoryMonitorWithOptions(
 				bdRel, berr := chain.BuildBlurayTargetRelPath(relPath, media.Type, parsed.Part, discTotal, cand.path)
 				if berr != nil {
 					failedFiles++
+					failedFP := recordSyncFailure(berr.Error())
 					if deps.Logger != nil {
-						deps.Logger.WarnContext(ctx, "目录监控构建 BDMV 原盘目标目录失败，跳过", "dir", baseName, "error", berr.Error())
+						deps.Logger.WarnContext(ctx, "目录监控构建 BDMV 原盘目标目录失败，跳过",
+							"dir", baseName,
+							"failed_count", failedFP.FailedCount,
+							"next_retry_at", time.Unix(failedFP.NextRetryAt, 0).Format("2006-01-02 15:04:05"),
+							"error", berr.Error(),
+						)
 					}
 					return
 				}
@@ -1070,27 +1207,28 @@ func runDirectoryMonitorWithOptions(
 				mediaTypeCopy = media.Type
 			}
 			out, terr := deps.TransferChain.Execute(ctx, chain.TransferTask{
-				SrcStorage:     "local",
-				SrcPath:        cand.path,
-				DestStorage:    dirRule.DestStorage,
-				DestRoot:       dirRule.DestRoot,
-				StorageSlug:    targetSlug,
-				MediaRelPath:   relPath,
-				Mode:           dirRule.Mode,
-				DeleteSource:   dirRule.DeleteSource,
-				SourceRoot:     dirRule.SourceRoot,
-				Scraping:       dirRule.Scraping,
-				OverwriteMode:  dirRule.OverwriteMode,
-				CompanionFiles: companions,
-				Media:          media,
-				Parsed:         parsed,
-				Season:         season,
-				HasSeason:      hasSeason,
-				Episodes:       episodes,
-				EpisodeGroup:   strings.TrimSpace(parsed.EpisodeGroup),
-				FileSize:       cand.size,
-				TransferSource: "organize",
-				AsyncUpload:    true,
+				SrcStorage:            "local",
+				SrcPath:               cand.path,
+				DestStorage:           dirRule.DestStorage,
+				DestRoot:              dirRule.DestRoot,
+				StorageSlug:           targetSlug,
+				MediaRelPath:          relPath,
+				Mode:                  dirRule.Mode,
+				DeleteSource:          dirRule.DeleteSource,
+				SourceRoot:            dirRule.SourceRoot,
+				Scraping:              dirRule.Scraping,
+				SuppressFailureNotify: priorFailedCount > 0,
+				OverwriteMode:         dirRule.OverwriteMode,
+				CompanionFiles:        companions,
+				Media:                 media,
+				Parsed:                parsed,
+				Season:                season,
+				HasSeason:             hasSeason,
+				Episodes:              episodes,
+				EpisodeGroup:          strings.TrimSpace(parsed.EpisodeGroup),
+				FileSize:              cand.size,
+				TransferSource:        "organize",
+				AsyncUpload:           true,
 				OnAsyncComplete: func(cbCtx context.Context, asyncOut *chain.TransferOutcome, asyncErr error) {
 					if asyncErr == nil && asyncOut != nil && asyncOut.Status {
 						if deps.DB != nil {
@@ -1118,13 +1256,56 @@ func runDirectoryMonitorWithOptions(
 								},
 							}, localRoot, true)
 						}
+						return
+					}
+					if asyncErr != nil {
+						isShutdownOrCancel := errors.Is(asyncErr, chain.ErrTransferChainClosed) ||
+							errors.Is(asyncErr, context.Canceled) ||
+							(cbCtx != nil && cbCtx.Err() != nil) ||
+							(deps.TransferChain != nil && deps.TransferChain.IsClosing())
+						if !isShutdownOrCancel && deps.DB != nil {
+							now := nowFn()
+							var recordedFP directoryMonitorFileFingerprint
+							_ = mutateDirectoryMonitorState(cbCtx, deps.DB, func(latest map[string]directoryMonitorFileFingerprint) bool {
+								cur, hasCur := latest[candCopy.stateKey]
+								if hasCur && cur.Size == candCopy.size && cur.MtimeUnixNano == candCopy.mtime && cur.isSettledSuccess() {
+									return false
+								}
+								if hasCur && (cur.Size != candCopy.size || cur.MtimeUnixNano != candCopy.mtime) && cur.ProcessedAt > now.Unix() {
+									return false
+								}
+								recordedFP = buildDirectoryMonitorFailureFingerprint(
+									candCopy.path, candCopy.size, candCopy.mtime,
+									cur, hasCur, now, asyncErr.Error(),
+								)
+								latest[candCopy.stateKey] = recordedFP
+								return true
+							})
+							if deps.Logger != nil && recordedFP.FailedCount > 0 {
+								deps.Logger.WarnContext(cbCtx, "目录监控异步整理文件失败",
+									"file", filepath.Base(candCopy.path),
+									"failed_count", recordedFP.FailedCount,
+									"next_retry_at", time.Unix(recordedFP.NextRetryAt, 0).Format("2006-01-02 15:04:05"),
+									"error", asyncErr.Error(),
+								)
+							}
+						}
 					}
 				},
 			})
 			if terr != nil {
+				if ctx.Err() != nil || errors.Is(terr, chain.ErrTransferChainClosed) {
+					return
+				}
 				failedFiles++
+				failedFP := recordSyncFailure(terr.Error())
 				if deps.Logger != nil {
-					deps.Logger.WarnContext(ctx, "目录监控整理文件失败", "file", filepath.Base(cand.path), "error", terr.Error())
+					deps.Logger.WarnContext(ctx, "目录监控整理文件失败",
+						"file", filepath.Base(cand.path),
+						"failed_count", failedFP.FailedCount,
+						"next_retry_at", time.Unix(failedFP.NextRetryAt, 0).Format("2006-01-02 15:04:05"),
+						"error", terr.Error(),
+					)
 				}
 				return
 			}
@@ -1225,6 +1406,9 @@ func runDirectoryMonitorWithOptions(
 	if unstableSkipped > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("跳过未稳定 %d 个", unstableSkipped))
 	}
+	if backoffSkipped > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("失败退避跳过 %d 个", backoffSkipped))
+	}
 	if totalExcluded > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("屏蔽/过滤 %d 个", totalExcluded))
 	}
@@ -1238,18 +1422,27 @@ func runDirectoryMonitorWithOptions(
 	if len(summaryParts) > 0 {
 		summary = "目录监控：" + strings.Join(summaryParts, "，")
 	}
+	if backoffSkipped > 0 && deps.Logger != nil {
+		deps.Logger.InfoContext(ctx, summary,
+			"count", totalTransferred,
+			"queued", queuedFiles,
+			"backoff_skipped", backoffSkipped,
+			"failed", totalFailed,
+		)
+	}
 
 	emitOutcome(scheduler.JobOutcome{
 		Changed: totalTransferred > 0 || queuedFiles > 0,
 		Summary: summary,
 		Metrics: map[string]any{
-			"count":      totalTransferred,
-			"u115_count": u115Res.Stats.Processed,
-			"queued":     queuedFiles,
-			"unstable":   unstableSkipped,
-			"excluded":   totalExcluded,
-			"deferred":   totalDeferred,
-			"failed":     totalFailed,
+			"count":           totalTransferred,
+			"u115_count":      u115Res.Stats.Processed,
+			"queued":          queuedFiles,
+			"unstable":        unstableSkipped,
+			"backoff_skipped": backoffSkipped,
+			"excluded":        totalExcluded,
+			"deferred":        totalDeferred,
+			"failed":          totalFailed,
 		},
 	})
 	if report != nil {
