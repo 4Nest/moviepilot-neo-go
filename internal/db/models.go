@@ -1,6 +1,11 @@
 package db
 
-import "time"
+import (
+	"crypto/subtle"
+	"fmt"
+	"strings"
+	"time"
+)
 
 // User 对应存量 user 表。
 type User struct {
@@ -17,19 +22,45 @@ type User struct {
 	NotificationIdentity string         `json:"notification_identity,omitempty"`
 }
 
+// UserOwnerIdentity 返回用户的不可篡改身份绑定标识（优先采用建号随机生成的 notification_identity，
+// 存量极老账号为空时退化为 uid:<id>:<name>），防止删号重建或 UID 复用继承旧个人凭据。
+func UserOwnerIdentity(u *User) string {
+	if u == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(u.NotificationIdentity); id != "" {
+		return id
+	}
+	return fmt.Sprintf("uid:%d:%s", u.ID, u.Name)
+}
+
 // PassKey 对应存量 passkey 表。
 type PassKey struct {
-	ID           int64      `json:"id"`
-	UserID       int64      `json:"user_id"`
-	CredentialID string     `json:"credential_id"`
-	PublicKey    string     `json:"-"`
-	SignCount    int        `json:"sign_count"`
-	Name         string     `json:"name"`
-	AAGUID       string     `json:"aaguid,omitempty"`
-	CreatedAt    *time.Time `json:"created_at,omitempty"`
-	LastUsedAt   *time.Time `json:"last_used_at,omitempty"`
-	IsActive     bool       `json:"is_active"`
-	Transports   string     `json:"transports,omitempty"`
+	ID            int64      `json:"id"`
+	UserID        int64      `json:"user_id"`
+	OwnerIdentity string     `json:"-"` // 强绑定账号标识，防止孤儿凭据或 UID 复用跨账号接管
+	CredentialID  string     `json:"credential_id"`
+	PublicKey     string     `json:"-"`
+	SignCount     int        `json:"sign_count"`
+	Name          string     `json:"name"`
+	AAGUID        string     `json:"aaguid,omitempty"`
+	CreatedAt     *time.Time `json:"created_at,omitempty"`
+	LastUsedAt    *time.Time `json:"last_used_at,omitempty"`
+	IsActive      bool       `json:"is_active"`
+	Transports    string     `json:"transports,omitempty"`
+}
+
+// MatchesOwner 校验当前 PassKey 是否与目标用户的 user_id 及 owner_identity 强一致（空绑定标识 fail-closed 拒绝）。
+func (pk *PassKey) MatchesOwner(u *User) bool {
+	if pk == nil || u == nil || pk.UserID != u.ID {
+		return false
+	}
+	pkOwner := strings.TrimSpace(pk.OwnerIdentity)
+	userOwner := UserOwnerIdentity(u)
+	if pkOwner == "" || userOwner == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(pkOwner), []byte(userOwner)) == 1
 }
 
 // McpApiKey 对应存量 mcpapikey 表（仅存 SHA-256 摘要，绝不存明文）。

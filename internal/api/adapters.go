@@ -55,13 +55,7 @@ func NewDBMCPKeyStore(database *db.DB, superuser string) mcp.KeyStore {
 }
 
 func userOwnerIdentity(u *db.User) string {
-	if u == nil {
-		return ""
-	}
-	if id := strings.TrimSpace(u.NotificationIdentity); id != "" {
-		return id
-	}
-	return fmt.Sprintf("uid:%d:%s", u.ID, u.Name)
+	return db.UserOwnerIdentity(u)
 }
 
 func (s *dbMCPKeyStore) LookupByHash(ctx context.Context, keyHash string) (*mcp.PersonalKeyAuthRecord, error) {
@@ -2079,7 +2073,11 @@ func (a *pluginSubscribeAdapter) ListSubscribeHistory(ctx context.Context, limit
 }
 
 func (a *pluginSubscribeAdapter) DeleteUserSubscribes(ctx context.Context, username string) (*pluginsdk.DeleteUserSubscribesResponse, error) {
-	items, err := a.ListSubscribes(ctx, username)
+	targetUser := strings.TrimSpace(username)
+	if targetUser == "" {
+		return nil, errors.New("username 不能为空")
+	}
+	items, err := a.ListSubscribes(ctx, targetUser)
 	if err != nil {
 		return nil, err
 	}
@@ -2088,6 +2086,10 @@ func (a *pluginSubscribeAdapter) DeleteUserSubscribes(ctx context.Context, usern
 	a.mu.RUnlock()
 	var ids []int64
 	for _, it := range items {
+		// 纵深防御：二次确认订阅归属目标用户，绝不误删其他用户订阅
+		if strings.TrimSpace(it.Username) != targetUser {
+			continue
+		}
 		unlock := func() {}
 		if sc != nil {
 			u, lerr := sc.AcquireSubscribeLock(ctx, it.ID)

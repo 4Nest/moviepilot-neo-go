@@ -34,7 +34,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 
 	// 注意：仅在空白库或缺失表时创建 21 张存量表，存量库中已存在的表绝不触碰任何列定义。
 	legacyDDLs := []string{
-		// 1. user
+		// 1. user（SQLite 强制 AUTOINCREMENT 防删号后 UID 复用导致跨账号凭据接管）
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS "user" (
 			id %s,
 			name VARCHAR NOT NULL,
@@ -47,7 +47,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 			otp_secret VARCHAR,
 			settings TEXT,
 			notification_identity VARCHAR(32) NOT NULL DEFAULT ''
-		)`, idPK, boolTrue, boolFalse, boolFalse),
+		)`, subIDPK, boolTrue, boolFalse, boolFalse),
 		`CREATE INDEX IF NOT EXISTS ix_user_name ON "user" (name)`,
 
 		// 2. userconfig
@@ -63,6 +63,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS passkey (
 			id %s,
 			user_id INTEGER NOT NULL,
+			owner_identity VARCHAR(64) NOT NULL DEFAULT '',
 			credential_id VARCHAR NOT NULL UNIQUE,
 			public_key TEXT NOT NULL,
 			sign_count INTEGER DEFAULT 0,
@@ -74,6 +75,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 			transports VARCHAR
 		)`, idPK, boolTrue),
 		`CREATE INDEX IF NOT EXISTS ix_passkey_user_id ON passkey (user_id)`,
+		`CREATE INDEX IF NOT EXISTS ix_passkey_owner_identity ON passkey (owner_identity)`,
 		`CREATE INDEX IF NOT EXISTS ix_passkey_credential_id ON passkey (credential_id)`,
 
 		// 4. mcpapikey
@@ -799,6 +801,24 @@ func (d *DB) Migrate(ctx context.Context) error {
 	if err := d.dedupeAndEnsureStrmRemoteFileUniqueIndex(ctx); err != nil {
 		return fmt.Errorf("收敛 strm_record(storage_slug, remote_file_id) 唯一约束失败: %w", err)
 	}
+
+	// H10-R25-01 安全止血迁移（双库兼容 SQLite & PostgreSQL 17）：
+	// 1. 增量维护 passkey.owner_identity 强绑定列与索引；
+	// 2. SQLite 存量无 AUTOINCREMENT 的 "user" 表安全升级为 AUTOINCREMENT，并在清孤儿前按 user/passkey/mcpapikey 高水位推进 sqlite_sequence 防 UID 复用；
+	// 3. 双库幂等清理存量孤儿 passkey，并为存量合法 passkey 回填 owner_identity。
+	if _, err := d.Exec(ctx, `ALTER TABLE passkey ADD COLUMN owner_identity VARCHAR(64) NOT NULL DEFAULT ''`); err != nil {
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") && !strings.Contains(msg, "42701") {
+			return fmt.Errorf("扩展 passkey.owner_identity 失败: %w", err)
+		}
+	}
+	_, _ = d.Exec(ctx, `CREATE INDEX IF NOT EXISTS ix_passkey_owner_identity ON passkey (owner_identity)`)
+	if err := d.upgradeUserSQLiteAutoIncrement(ctx); err != nil {
+		return fmt.Errorf("升级 user 主键防复用失败: %w", err)
+	}
+	if err := d.cleanupOrphanPassKeysAndBackfillOwners(ctx); err != nil {
+		return fmt.Errorf("清理孤儿 passkey 并回填 owner_identity 失败: %w", err)
+	}
 	return nil
 }
 
@@ -1340,6 +1360,282 @@ func (d *DB) healOrphanStrmTransferLinks(ctx context.Context) error {
 		  AND NOT EXISTS (SELECT 1 FROM transferhistory t WHERE t.id = strm_record.transfer_id)
 	`)
 	return err
+}
+
+// upgradeUserSQLiteAutoIncrement 幂等升级存量无 AUTOINCREMENT 的 SQLite "user" 表，
+// 100% 保留存量列定义、数据、索引与触发器，并按 "user".id / passkey.user_id / mcpapikey.user_id 的最高水位
+// 推进 sqlite_sequence，防止删号后新用户复用历史 UID。
+func (d *DB) upgradeUserSQLiteAutoIncrement(ctx context.Context) error {
+	if d == nil || d.Dialect != DialectSQLite {
+		return nil
+	}
+
+	var tableSQL string
+	err := d.QueryRowWrite(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'user'`).Scan(&tableSQL)
+	if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(tableSQL) == "" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	upperSQL := strings.ToUpper(tableSQL)
+	hasAutoInc := strings.Contains(upperSQL, "AUTOINCREMENT")
+
+	var (
+		cols        []sqliteTableColInfo
+		indexDDLs   []string
+		triggerDDLs []string
+		canRebuild  bool
+	)
+	if !hasAutoInc {
+		hasSpecialConstraint := strings.Contains(upperSQL, "WITHOUT ROWID") ||
+			strings.Contains(upperSQL, "GENERATED ALWAYS") ||
+			strings.Contains(upperSQL, "FOREIGN KEY") ||
+			strings.Contains(upperSQL, "UNIQUE") ||
+			strings.Contains(upperSQL, "CHECK(") ||
+			strings.Contains(upperSQL, "CHECK (")
+
+		// 若存在外部表显式声明 REFERENCES "user" / REFERENCES user，不贸然 DROP 重建，避免触发外键约束风险
+		if !hasSpecialConstraint {
+			var fkRefCount int
+			_ = d.QueryRowWrite(ctx, `
+				SELECT COUNT(1) FROM sqlite_master
+				WHERE type = 'table' AND name != 'user'
+				  AND sql IS NOT NULL
+				  AND (UPPER(sql) LIKE '%REFERENCES "USER"%' OR UPPER(sql) LIKE '%REFERENCES USER%')
+			`).Scan(&fkRefCount)
+			if fkRefCount > 0 {
+				hasSpecialConstraint = true
+			}
+		}
+
+		if !hasSpecialConstraint {
+			colRows, qerr := d.WritePool.QueryContext(ctx, `PRAGMA table_info("user")`)
+			if qerr != nil {
+				return qerr
+			}
+			idColIdx := -1
+			pkCount := 0
+			for colRows.Next() {
+				var cid int
+				var c sqliteTableColInfo
+				if serr := colRows.Scan(&cid, &c.name, &c.colType, &c.notNull, &c.dfltValue, &c.pk); serr != nil {
+					_ = colRows.Close()
+					return serr
+				}
+				if c.pk > 0 {
+					pkCount++
+					if strings.EqualFold(c.name, "id") && strings.Contains(strings.ToUpper(c.colType), "INT") {
+						idColIdx = len(cols)
+					}
+				}
+				cols = append(cols, c)
+			}
+			colErr := colRows.Err()
+			_ = colRows.Close()
+			if colErr != nil {
+				return colErr
+			}
+
+			if pkCount == 1 && idColIdx >= 0 && len(cols) > 0 {
+				canRebuild = true
+				for _, objType := range []string{"index", "trigger"} {
+					objRows, oerr := d.WritePool.QueryContext(ctx,
+						`SELECT sql FROM sqlite_master WHERE type = ? AND tbl_name = 'user' AND sql IS NOT NULL`,
+						objType,
+					)
+					if oerr != nil {
+						return oerr
+					}
+					for objRows.Next() {
+						var ddl string
+						if serr := objRows.Scan(&ddl); serr != nil {
+							_ = objRows.Close()
+							return serr
+						}
+						if strings.TrimSpace(ddl) != "" {
+							if objType == "index" {
+								indexDDLs = append(indexDDLs, ddl)
+							} else {
+								triggerDDLs = append(triggerDDLs, ddl)
+							}
+						}
+					}
+					oRowsErr := objRows.Err()
+					_ = objRows.Close()
+					if oRowsErr != nil {
+						return oRowsErr
+					}
+				}
+			}
+		}
+	}
+
+	return d.WithTx(ctx, func(tx *Tx) error {
+		var maxUserID, maxPasskeyUID, maxMcpUID int64
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(id), 0) FROM "user"`).Scan(&maxUserID); err != nil {
+			return err
+		}
+		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(user_id), 0) FROM passkey`).Scan(&maxPasskeyUID)
+		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(user_id), 0) FROM mcpapikey`).Scan(&maxMcpUID)
+		highWater := maxUserID
+		if maxPasskeyUID > highWater {
+			highWater = maxPasskeyUID
+		}
+		if maxMcpUID > highWater {
+			highWater = maxMcpUID
+		}
+
+		if !hasAutoInc && canRebuild {
+			const tmpTable = "__user_autoinc_tmp"
+			colDefs := make([]string, 0, len(cols))
+			quotedCols := make([]string, 0, len(cols))
+			for _, c := range cols {
+				qName := quoteSQLiteIdent(c.name)
+				quotedCols = append(quotedCols, qName)
+				if c.pk == 1 && strings.EqualFold(c.name, "id") {
+					colDefs = append(colDefs, qName+` INTEGER PRIMARY KEY AUTOINCREMENT`)
+					continue
+				}
+				var b strings.Builder
+				b.WriteString(qName)
+				if t := strings.TrimSpace(c.colType); t != "" {
+					b.WriteByte(' ')
+					b.WriteString(t)
+				}
+				if c.notNull != 0 {
+					b.WriteString(" NOT NULL")
+				}
+				if c.dfltValue.Valid {
+					b.WriteString(" DEFAULT ")
+					b.WriteString(c.dfltValue.String)
+				}
+				colDefs = append(colDefs, b.String())
+			}
+
+			if _, err := tx.Exec(ctx, `DROP TABLE IF EXISTS `+tmpTable); err != nil {
+				return err
+			}
+			createTmpSQL := `CREATE TABLE ` + tmpTable + ` (` + strings.Join(colDefs, ", ") + `)`
+			if _, err := tx.Exec(ctx, createTmpSQL); err != nil {
+				return fmt.Errorf("创建临时表 %s 失败: %w", tmpTable, err)
+			}
+			colList := strings.Join(quotedCols, ", ")
+			copySQL := `INSERT INTO ` + tmpTable + ` (` + colList + `) SELECT ` + colList + ` FROM "user"`
+			if _, err := tx.Exec(ctx, copySQL); err != nil {
+				return fmt.Errorf("迁移 user 数据至 AUTOINCREMENT 表失败: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `DROP TABLE "user"`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `ALTER TABLE `+tmpTable+` RENAME TO "user"`); err != nil {
+				return err
+			}
+			for _, ddl := range indexDDLs {
+				if _, err := tx.Exec(ctx, ddl); err != nil {
+					return fmt.Errorf("重建 user 索引失败: %w\nSQL: %s", err, ddl)
+				}
+			}
+			for _, ddl := range triggerDDLs {
+				if _, err := tx.Exec(ctx, ddl); err != nil {
+					return fmt.Errorf("重建 user 触发器失败: %w\nSQL: %s", err, ddl)
+				}
+			}
+			hasAutoInc = true
+		}
+
+		if hasAutoInc && highWater > 0 {
+			var seqTableExists int
+			if err := tx.QueryRow(ctx, `SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'`).Scan(&seqTableExists); err == nil && seqTableExists > 0 {
+				var curSeq int64
+				seqErr := tx.QueryRow(ctx, `SELECT seq FROM sqlite_sequence WHERE name = 'user'`).Scan(&curSeq)
+				switch {
+				case errors.Is(seqErr, sql.ErrNoRows):
+					if _, err := tx.Exec(ctx, `INSERT INTO sqlite_sequence (name, seq) VALUES ('user', ?)`, highWater); err != nil {
+						return err
+					}
+				case seqErr == nil:
+					if curSeq < highWater {
+						if _, err := tx.Exec(ctx, `UPDATE sqlite_sequence SET seq = ? WHERE name = 'user'`, highWater); err != nil {
+							return err
+						}
+					}
+				default:
+					return seqErr
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// cleanupOrphanPassKeysAndBackfillOwners 幂等清理存量孤儿 passkey（及孤儿 mcpapikey），
+// 并为既有合法用户的无 owner_identity 存量 passkey 回填强绑定标识（SQLite & PostgreSQL 17 通用）。
+func (d *DB) cleanupOrphanPassKeysAndBackfillOwners(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+	return d.WithTx(ctx, func(tx *Tx) error {
+		// 1. 清理存量孤儿 passkey（user_id 指向不存在的用户行）
+		if _, err := tx.Exec(ctx, `DELETE FROM passkey WHERE user_id NOT IN (SELECT id FROM "user")`); err != nil {
+			if !isMissingColumnOrTableErr(err) {
+				return err
+			}
+			return nil
+		}
+		// 2. 清理存量孤儿 mcpapikey（user_id 指向不存在的用户行）
+		if _, err := tx.Exec(ctx, `DELETE FROM mcpapikey WHERE user_id NOT IN (SELECT id FROM "user")`); err != nil {
+			if !isMissingColumnOrTableErr(err) {
+				return err
+			}
+		}
+		// 3. 为存量合法 passkey（owner_identity 为空）精确回填与 UserOwnerIdentity 一致的绑定标识
+		rows, err := tx.Query(ctx, `
+			SELECT p.id, u.id, u.name, COALESCE(u.notification_identity, '')
+			FROM passkey p
+			INNER JOIN "user" u ON u.id = p.user_id
+			WHERE COALESCE(p.owner_identity, '') = ''
+		`)
+		if err != nil {
+			if isMissingColumnOrTableErr(err) {
+				return nil
+			}
+			return err
+		}
+		type backfillItem struct {
+			passkeyID int64
+			ownerID   string
+		}
+		var pending []backfillItem
+		for rows.Next() {
+			var pkID, uid int64
+			var uname, notifID string
+			if serr := rows.Scan(&pkID, &uid, &uname, &notifID); serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			ownerID := UserOwnerIdentity(&User{
+				ID:                   uid,
+				Name:                 uname,
+				NotificationIdentity: notifID,
+			})
+			if ownerID != "" {
+				pending = append(pending, backfillItem{passkeyID: pkID, ownerID: ownerID})
+			}
+		}
+		rerr := rows.Err()
+		_ = rows.Close()
+		if rerr != nil {
+			return rerr
+		}
+		for _, item := range pending {
+			if _, uerr := tx.Exec(ctx, `UPDATE passkey SET owner_identity = ? WHERE id = ? AND COALESCE(owner_identity, '') = ''`, item.ownerID, item.passkeyID); uerr != nil {
+				return uerr
+			}
+		}
+		return nil
+	})
 }
 
 func isMissingColumnOrTableErr(err error) bool {

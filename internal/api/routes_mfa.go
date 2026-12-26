@@ -311,7 +311,7 @@ func resolveRPIDAndOrigin(r *http.Request) (rpID, origin string) {
 
 func (s *Server) handlePasskeyList(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
-	list, err := s.deps.DB.ListPassKeysByUserID(r.Context(), p.User.ID)
+	list, err := s.deps.DB.ListPassKeysByOwner(r.Context(), p.User.ID, db.UserOwnerIdentity(p.User))
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询 PassKey 失败")
 		return
@@ -328,7 +328,7 @@ func (s *Server) handlePasskeyRegisterStart(w http.ResponseWriter, r *http.Reque
 	rpID, origin := s.resolveRPIDAndOrigin(r)
 	ch := s.deps.Auth.PasskeyChallenges.Issue("register", p.User.ID, p.User.Name, rpID, origin)
 
-	existing, _ := s.deps.DB.ListPassKeysByUserID(ctx, p.User.ID)
+	existing, _ := s.deps.DB.ListPassKeysByOwner(ctx, p.User.ID, db.UserOwnerIdentity(p.User))
 	excludeCreds := make([]map[string]any, 0, len(existing))
 	for _, pk := range existing {
 		excludeCreds = append(excludeCreds, map[string]any{
@@ -433,11 +433,12 @@ func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Requ
 		name = "通行密钥"
 	}
 	pk, err := s.deps.DB.CreatePassKey(ctx, &db.PassKey{
-		UserID:       p.User.ID,
-		CredentialID: credID,
-		PublicKey:    pubKey,
-		SignCount:    initialSignCount,
-		Name:         name,
+		UserID:        p.User.ID,
+		OwnerIdentity: db.UserOwnerIdentity(p.User),
+		CredentialID:  credID,
+		PublicKey:     pubKey,
+		SignCount:     initialSignCount,
+		Name:          name,
 	})
 	if err != nil {
 		if s.deps.Logs != nil {
@@ -498,7 +499,7 @@ func (s *Server) handlePasskeyAuthStart(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未找到可用通行密钥"})
 		return
 	}
-	pks, _ := s.deps.DB.ListPassKeysByUserID(ctx, user.ID)
+	pks, _ := s.deps.DB.ListPassKeysByOwner(ctx, user.ID, db.UserOwnerIdentity(user))
 	if len(pks) == 0 {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未找到可用通行密钥"})
 		return
@@ -594,6 +595,37 @@ func (s *Server) handlePasskeyAuthFinish(w http.ResponseWriter, r *http.Request)
 		writeDetailError(w, http.StatusUnauthorized, "通行密钥不存在或与账号不匹配")
 		return
 	}
+	user, err := s.deps.DB.GetUserByID(ctx, pk.UserID)
+	if err != nil || user == nil || !user.IsActive {
+		s.deps.Auth.RateLimiter.RecordFailure("mfa_passkey", clientIP, ch.Username)
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "Passkey 登录失败",
+				"username", ch.Username,
+				"client_ip", clientIP,
+				"method", "passkey",
+				"reason", "user_inactive",
+			)
+		}
+		writeDetailError(w, http.StatusUnauthorized, "用户不存在或已禁用")
+		return
+	}
+	// H10-R25-01 纵深防御：强校验 Passkey.OwnerIdentity 与当前用户身份、挑战用户名完全一致，
+	// 即使历史上存在绕过删号流程遗留的孤儿凭据或 UID 复用，也绝不允许跨账号接管。
+	if user.ID != ch.UserID || user.Name != ch.Username || !pk.MatchesOwner(user) {
+		s.deps.Auth.RateLimiter.RecordFailure("mfa_passkey", clientIP, ch.Username)
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "Passkey 登录失败：凭证账号绑定不匹配",
+				"username", ch.Username,
+				"user_id", user.ID,
+				"passkey_id", pk.ID,
+				"client_ip", clientIP,
+				"method", "passkey",
+				"reason", "owner_identity_mismatch",
+			)
+		}
+		writeDetailError(w, http.StatusUnauthorized, "通行密钥不存在或与账号不匹配")
+		return
+	}
 	respMap, _ := req.Credential["response"].(map[string]any)
 	cdB64, _ := respMap["clientDataJSON"].(string)
 	authB64, _ := respMap["authenticatorData"].(string)
@@ -614,32 +646,21 @@ func (s *Server) handlePasskeyAuthFinish(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	user, err := s.deps.DB.GetUserByID(ctx, pk.UserID)
-	if err != nil || user == nil || !user.IsActive {
-		if s.deps.Logs != nil {
-			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "Passkey 登录失败",
-				"username", ch.Username,
-				"client_ip", clientIP,
-				"method", "passkey",
-				"reason", "user_inactive",
-			)
-		}
-		writeDetailError(w, http.StatusUnauthorized, "用户不存在或已禁用")
-		return
-	}
-	// BUG-217: 严格原子更新 Passkey 签名计数器与最后使用时间，失败时 fail-closed 绝不签发 JWT / Cookie；
-	// 对非零计数器使用 WHERE sign_count < ? 防并发重放，对 WebAuthn 合法零值设备使用 WHERE sign_count = 0 兼容并防降级重放。
+	// BUG-217 & H10-R25-01: 严格原子更新 Passkey 签名计数器与最后使用时间，附带 user_id 与 owner_identity 强绑定条件，
+	// 失败时 fail-closed 绝不签发 JWT / Cookie；对非零计数器使用 WHERE sign_count < ? 防并发重放，
+	// 对 WebAuthn 合法零值设备使用 WHERE sign_count = 0 兼容并防降级重放。
 	var (
 		updQuery string
 		updArgs  []any
 	)
 	nowUTC := time.Now().UTC()
+	ownerID := db.UserOwnerIdentity(user)
 	if newCount > 0 || pk.SignCount > 0 {
-		updQuery = `UPDATE passkey SET sign_count = ?, last_used_at = ? WHERE id = ? AND sign_count < ?`
-		updArgs = []any{newCount, nowUTC, pk.ID, newCount}
+		updQuery = `UPDATE passkey SET sign_count = ?, last_used_at = ? WHERE id = ? AND user_id = ? AND owner_identity = ? AND sign_count < ?`
+		updArgs = []any{newCount, nowUTC, pk.ID, user.ID, ownerID, newCount}
 	} else {
-		updQuery = `UPDATE passkey SET sign_count = 0, last_used_at = ? WHERE id = ? AND sign_count = 0`
-		updArgs = []any{nowUTC, pk.ID}
+		updQuery = `UPDATE passkey SET sign_count = 0, last_used_at = ? WHERE id = ? AND user_id = ? AND owner_identity = ? AND sign_count = 0`
+		updArgs = []any{nowUTC, pk.ID, user.ID, ownerID}
 	}
 	updRes, updErr := s.deps.DB.Exec(ctx, updQuery, updArgs...)
 	if updErr != nil {

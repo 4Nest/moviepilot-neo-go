@@ -592,16 +592,17 @@ func (d *DB) SetUserConfig(ctx context.Context, username, key string, value any)
 
 func scanPassKey(row interface{ Scan(...any) error }) (*PassKey, error) {
 	var pk PassKey
-	var name, aaguid, transports sql.NullString
+	var ownerIdentity, name, aaguid, transports sql.NullString
 	var createdAt, lastUsedAt sql.NullTime
 	var isActive sql.NullBool
 	err := row.Scan(
-		&pk.ID, &pk.UserID, &pk.CredentialID, &pk.PublicKey, &pk.SignCount,
+		&pk.ID, &pk.UserID, &ownerIdentity, &pk.CredentialID, &pk.PublicKey, &pk.SignCount,
 		&name, &aaguid, &createdAt, &lastUsedAt, &isActive, &transports,
 	)
 	if err != nil {
 		return nil, err
 	}
+	pk.OwnerIdentity = strings.TrimSpace(ownerIdentity.String)
 	pk.Name = name.String
 	pk.AAGUID = aaguid.String
 	pk.Transports = transports.String
@@ -617,11 +618,36 @@ func scanPassKey(row interface{ Scan(...any) error }) (*PassKey, error) {
 	return &pk, nil
 }
 
-const passkeyCols = `id, user_id, credential_id, public_key, sign_count, name, aaguid, created_at, last_used_at, is_active, transports`
+const passkeyCols = `id, user_id, COALESCE(owner_identity, ''), credential_id, public_key, sign_count, name, aaguid, created_at, last_used_at, is_active, transports`
 
-// ListPassKeysByUserID 列出用户已启用的全部 PassKey。
+// ListPassKeysByUserID 列出指定 user_id 已启用的全部 PassKey（底层查询，用于存储层审计与测试）。
 func (d *DB) ListPassKeysByUserID(ctx context.Context, userID int64) ([]*PassKey, error) {
 	rows, err := d.Query(ctx, `SELECT `+passkeyCols+` FROM passkey WHERE user_id = ? AND is_active = ? ORDER BY id ASC`, userID, true)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []*PassKey
+	for rows.Next() {
+		pk, err := scanPassKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, pk)
+	}
+	return list, rows.Err()
+}
+
+// ListPassKeysByOwner 严格按 user_id 与非空 owner_identity 强绑定列出用户已启用的全部 PassKey。
+func (d *DB) ListPassKeysByOwner(ctx context.Context, userID int64, ownerIdentity string) ([]*PassKey, error) {
+	owner := strings.TrimSpace(ownerIdentity)
+	if userID <= 0 || owner == "" {
+		return nil, nil
+	}
+	rows, err := d.Query(ctx,
+		`SELECT `+passkeyCols+` FROM passkey WHERE user_id = ? AND owner_identity = ? AND is_active = ? ORDER BY id ASC`,
+		userID, owner, true,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -646,7 +672,7 @@ func (d *DB) GetPassKeyByCredentialID(ctx context.Context, credentialID string) 
 	return pk, err
 }
 
-// CreatePassKey 保存新 PassKey 凭证。
+// CreatePassKey 保存新 PassKey 凭证；若未显式传入 OwnerIdentity 则自动按当前 user_id 绑定对应账号标识。
 func (d *DB) CreatePassKey(ctx context.Context, pk *PassKey) (*PassKey, error) {
 	now := time.Now().UTC()
 	if pk.CreatedAt == nil {
@@ -655,18 +681,24 @@ func (d *DB) CreatePassKey(ctx context.Context, pk *PassKey) (*PassKey, error) {
 	if pk.Name == "" {
 		pk.Name = "通行密钥"
 	}
+	pk.OwnerIdentity = strings.TrimSpace(pk.OwnerIdentity)
+	if pk.OwnerIdentity == "" && pk.UserID > 0 {
+		if u, uerr := d.GetUserByID(ctx, pk.UserID); uerr == nil && u != nil {
+			pk.OwnerIdentity = UserOwnerIdentity(u)
+		}
+	}
 	if d.Dialect == DialectPostgres {
 		err := d.QueryRowWrite(ctx,
-			`INSERT INTO passkey (user_id, credential_id, public_key, sign_count, name, aaguid, created_at, is_active, transports)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-			pk.UserID, pk.CredentialID, pk.PublicKey, pk.SignCount, pk.Name, pk.AAGUID, pk.CreatedAt, true, pk.Transports,
+			`INSERT INTO passkey (user_id, owner_identity, credential_id, public_key, sign_count, name, aaguid, created_at, is_active, transports)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+			pk.UserID, pk.OwnerIdentity, pk.CredentialID, pk.PublicKey, pk.SignCount, pk.Name, pk.AAGUID, pk.CreatedAt, true, pk.Transports,
 		).Scan(&pk.ID)
 		return pk, err
 	}
 	res, err := d.Exec(ctx,
-		`INSERT INTO passkey (user_id, credential_id, public_key, sign_count, name, aaguid, created_at, is_active, transports)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		pk.UserID, pk.CredentialID, pk.PublicKey, pk.SignCount, pk.Name, pk.AAGUID, pk.CreatedAt, true, pk.Transports,
+		`INSERT INTO passkey (user_id, owner_identity, credential_id, public_key, sign_count, name, aaguid, created_at, is_active, transports)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		pk.UserID, pk.OwnerIdentity, pk.CredentialID, pk.PublicKey, pk.SignCount, pk.Name, pk.AAGUID, pk.CreatedAt, true, pk.Transports,
 	)
 	if err != nil {
 		return nil, err

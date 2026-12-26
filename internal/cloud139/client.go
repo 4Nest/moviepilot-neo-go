@@ -28,6 +28,7 @@ import (
 type object = map[string]any
 
 type dirCacheEntry struct {
+	rootID    string
 	items     []FileItem
 	expiresAt time.Time
 }
@@ -177,23 +178,25 @@ func (c *Client) SyncCredential(cred Credential) {
 		}
 	}
 	c.mu.Lock()
-	changedAuth := c.cred.Authorization != norm.Authorization || c.cred.Mode != norm.Mode
+	old := c.cred
+	changedAuth := old.Authorization != norm.Authorization || old.Mode != norm.Mode
 	if changedAuth && norm.APIHost == "" {
 		// 切换账号或模式时清除旧路由缓存，重新探测
 		norm.APIHost = ""
 	} else if !changedAuth && norm.APIHost == "" {
-		norm.APIHost = c.cred.APIHost
+		norm.APIHost = old.APIHost
 	}
+	shouldInvalidate := changedAuth || old.APIHost != norm.APIHost || old.RootID != norm.RootID
 	if changedAuth {
 		c.lastRefreshAt = time.Time{}
 		c.refreshFailUntil = time.Time{}
 		c.credGen++
-	} else if c.cred.APIHost != norm.APIHost || c.cred.RootID != norm.RootID {
+	} else if shouldInvalidate {
 		c.credGen++
 	}
 	c.cred = norm
 	c.mu.Unlock()
-	if changedAuth {
+	if shouldInvalidate {
 		c.InvalidateCache()
 	}
 }
@@ -824,7 +827,7 @@ func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]Fi
 		return nil, err
 	}
 	if parentPathKnown && normPath != "" {
-		c.cacheDirListingIfGen(normPath, items, gen)
+		c.cacheDirListingIfGenForRoot(cred.RootID, normPath, items, gen)
 	}
 	return items, nil
 }
@@ -1040,6 +1043,14 @@ func (c *Client) listDirWithCred(ctx context.Context, cred Credential, parentID,
 }
 
 func (c *Client) cacheDirListingIfGen(dirPath string, items []FileItem, expectedGen uint64) {
+	c.cacheDirListingIfGenForRoot(c.SnapshotCredential().RootID, dirPath, items, expectedGen)
+}
+
+func (c *Client) cacheDirListingIfGenForRoot(rootID, dirPath string, items []FileItem, expectedGen uint64) {
+	// 若在途请求持有的旧 rootID 已与当前运行期 RootID 不一致，直接丢弃，防止旧根列表污染新根缓存
+	if curRoot := c.SnapshotCredential().RootID; rootID != "" && curRoot != "" && rootID != curRoot {
+		return
+	}
 	norm := normalizeCloudPath(dirPath)
 	copied := make([]FileItem, len(items))
 	copy(copied, items)
@@ -1049,6 +1060,7 @@ func (c *Client) cacheDirListingIfGen(dirPath string, items []FileItem, expected
 		return
 	}
 	c.dirCache[norm] = dirCacheEntry{
+		rootID:    rootID,
 		items:     copied,
 		expiresAt: time.Now().Add(45 * time.Second),
 	}
@@ -1079,11 +1091,18 @@ func (c *Client) cacheDirListingIfGen(dirPath string, items []FileItem, expected
 }
 
 func (c *Client) cachedDirItems(dirPath string) ([]FileItem, bool) {
+	return c.cachedDirItemsForRoot(c.SnapshotCredential().RootID, dirPath)
+}
+
+func (c *Client) cachedDirItemsForRoot(rootID, dirPath string) ([]FileItem, bool) {
 	norm := normalizeCloudPath(dirPath)
 	c.cacheMu.RLock()
 	entry, ok := c.dirCache[norm]
 	c.cacheMu.RUnlock()
 	if !ok || time.Now().After(entry.expiresAt) {
+		return nil, false
+	}
+	if rootID != "" && entry.rootID != rootID {
 		return nil, false
 	}
 	out := make([]FileItem, len(entry.items))
@@ -1202,13 +1221,13 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 			nextPath = curPath + "/" + seg
 		}
 
-		// 强制旁路 45s 内存目录缓存，实时回源 /file/list 校验并按 cacheGen 安全刷新 dirCache
+		// 强制旁路 45s 内存目录缓存，实时回源 /file/list 校验并按 cacheGen 与 rootID 安全刷新 dirCache
 		gen := c.snapshotCacheGen()
 		items, lerr := c.listDirWithCred(ctx, cred, curID, curPath, 0)
 		if lerr != nil {
 			return nil, lerr
 		}
-		c.cacheDirListingIfGen(curPath, items, gen)
+		c.cacheDirListingIfGenForRoot(cred.RootID, curPath, items, gen)
 
 		var matched *FileItem
 		for i := range items {
@@ -1265,7 +1284,7 @@ func (c *Client) EnsureFolder(ctx context.Context, cloudDir string) (*FileItem, 
 			nextPath = curPath + "/" + seg
 		}
 
-		items, hit := c.cachedDirItems(curPath)
+		items, hit := c.cachedDirItemsForRoot(cred.RootID, curPath)
 		if !hit {
 			gen := c.snapshotCacheGen()
 			var lerr error
@@ -1273,7 +1292,7 @@ func (c *Client) EnsureFolder(ctx context.Context, cloudDir string) (*FileItem, 
 			if lerr != nil {
 				return nil, lerr
 			}
-			c.cacheDirListingIfGen(curPath, items, gen)
+			c.cacheDirListingIfGenForRoot(cred.RootID, curPath, items, gen)
 		}
 
 		var found *FileItem
@@ -1293,7 +1312,7 @@ func (c *Client) EnsureFolder(ctx context.Context, cloudDir string) (*FileItem, 
 			if lerr != nil {
 				return nil, lerr
 			}
-			c.cacheDirListingIfGen(curPath, fresh, gen)
+			c.cacheDirListingIfGenForRoot(cred.RootID, curPath, fresh, gen)
 			for i := range fresh {
 				if fresh[i].Name == seg {
 					if !fresh[i].IsDir {
@@ -1378,7 +1397,7 @@ func (c *Client) createSingleFolder(ctx context.Context, cred Credential, parent
 	if err != nil {
 		return nil, err
 	}
-	c.cacheDirListingIfGen(parentPath, fresh, gen)
+	c.cacheDirListingIfGenForRoot(cred.RootID, parentPath, fresh, gen)
 	for i := range fresh {
 		if fresh[i].Name == name && fresh[i].IsDir {
 			cp := fresh[i]

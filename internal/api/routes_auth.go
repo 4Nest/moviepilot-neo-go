@@ -332,7 +332,7 @@ func (s *Server) handleAuthProviders(w http.ResponseWriter, r *http.Request) {
 	hasPasskey := false
 	if s.deps.DB != nil && s.deps.Config != nil && s.deps.Config.Bootstrap != nil {
 		if admin, err := s.deps.DB.GetUserByName(ctx, s.deps.Config.Bootstrap.Superuser); err == nil && admin != nil {
-			if list, err := s.deps.DB.ListPassKeysByUserID(ctx, admin.ID); err == nil && len(list) > 0 {
+			if list, err := s.deps.DB.ListPassKeysByOwner(ctx, admin.ID, userOwnerIdentity(admin)); err == nil && len(list) > 0 {
 				hasPasskey = true
 			}
 		}

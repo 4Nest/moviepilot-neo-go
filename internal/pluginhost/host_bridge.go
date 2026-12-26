@@ -1315,6 +1315,10 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 	})
 
 	mux.HandleFunc("/host/v1/subscribes/delete", withAuth(pluginsdk.PermSubscribeWrite, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
 		if m.caps.Subscribes == nil {
 			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "订阅网关未配置"})
 			return
@@ -1324,7 +1328,12 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		res, err := m.caps.Subscribes.DeleteUserSubscribes(r.Context(), req.Username)
+		username := strings.TrimSpace(req.Username)
+		if username == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "username 不能为空"})
+			return
+		}
+		res, err := m.caps.Subscribes.DeleteUserSubscribes(r.Context(), username)
 		if err != nil {
 			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
