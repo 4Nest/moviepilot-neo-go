@@ -18,6 +18,7 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
 	"github.com/4Nest/moviepilot-neo-go/internal/cache"
+	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
@@ -837,6 +838,97 @@ func TestOpenAPISpecSanitization(t *testing.T) {
 	for _, secret := range forbidden {
 		if secret != "" && strings.Contains(body, secret) {
 			t.Errorf("OpenAPI 规范输出中泄露了敏感信息或路径: %q", secret)
+		}
+	}
+}
+
+// TestOpenAPISubscribeStateDescriptionMatchesCode 锁定订阅状态常量、校验/归一化函数与 OpenAPI Schema 描述语义一致（回归 Issue #395）。
+func TestOpenAPISubscribeStateDescriptionMatchesCode(t *testing.T) {
+	// 1. 锁定代码常量与枚举映射：N=新建、R=订阅中、P=待定、S=暂停、H=洗版待机
+	if chain.SubscribeStateNew != "N" ||
+		chain.SubscribeStateRunning != "R" ||
+		chain.SubscribeStatePending != "P" ||
+		chain.SubscribeStatePaused != "S" ||
+		chain.SubscribeStateHold != "H" {
+		t.Fatalf("订阅状态常量定义漂移: N=%q R=%q P=%q S=%q H=%q",
+			chain.SubscribeStateNew, chain.SubscribeStateRunning, chain.SubscribeStatePending, chain.SubscribeStatePaused, chain.SubscribeStateHold)
+	}
+
+	// 2. 锁定 IsValidSubscribeState 与 NormalizeSubscribeState 语义（P=pending/待定，S=paused/暂停）
+	stateCases := []struct {
+		raw  string
+		want string
+	}{
+		{"N", chain.SubscribeStateNew},
+		{"new", chain.SubscribeStateNew},
+		{"R", chain.SubscribeStateRunning},
+		{"running", chain.SubscribeStateRunning},
+		{"active", chain.SubscribeStateRunning},
+		{"P", chain.SubscribeStatePending},
+		{"pending", chain.SubscribeStatePending},
+		{"PENDING", chain.SubscribeStatePending},
+		{"S", chain.SubscribeStatePaused},
+		{"paused", chain.SubscribeStatePaused},
+		{"pause", chain.SubscribeStatePaused},
+		{"stop", chain.SubscribeStatePaused},
+		{"stopped", chain.SubscribeStatePaused},
+		{"H", chain.SubscribeStateHold},
+		{"hold", chain.SubscribeStateHold},
+	}
+	for _, tc := range stateCases {
+		if !chain.IsValidSubscribeState(tc.raw) {
+			t.Errorf("IsValidSubscribeState(%q) 期望 true，实际 false", tc.raw)
+		}
+		if got := chain.NormalizeSubscribeState(tc.raw); got != tc.want {
+			t.Errorf("NormalizeSubscribeState(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	for _, invalid := range []string{"", "X", "unknown"} {
+		if chain.IsValidSubscribeState(invalid) {
+			t.Errorf("IsValidSubscribeState(%q) 期望 false，实际 true", invalid)
+		}
+	}
+
+	// 3. 锁定 OpenAPI components.schemas 中两个订阅状态字段 description 与代码语义一致
+	env := newOpenAPITestEnv(t, false)
+	defer env.cleanupFunc()
+
+	_, doc := fetchOpenAPIDoc(t, env.srv, "/api/v1/openapi.json", env.adminJWT, "", "")
+	schemas := doc["components"].(map[string]any)["schemas"].(map[string]any)
+
+	pendingToken := chain.SubscribeStatePending + "(待定)"
+	pausedToken := chain.SubscribeStatePaused + "(暂停)"
+
+	checks := []struct {
+		schemaName string
+		wantDesc   string
+	}{
+		{
+			schemaName: "OpenAPISubscribePayload",
+			wantDesc:   "订阅状态：N(新建) | R(订阅中) | P(待定) | S(暂停) | H(洗版待机)",
+		},
+		{
+			schemaName: "OpenAPISubscribeStatusRequest",
+			wantDesc:   "目标状态：R(启用) | P(待定) | S(暂停) | H(洗版待机)",
+		},
+	}
+
+	for _, tc := range checks {
+		rawSchema, ok := schemas[tc.schemaName].(map[string]any)
+		if !ok {
+			t.Fatalf("OpenAPI components.schemas 缺失 %s", tc.schemaName)
+		}
+		props, _ := rawSchema["properties"].(map[string]any)
+		stateProp, _ := props["state"].(map[string]any)
+		desc, _ := stateProp["description"].(string)
+		if desc != tc.wantDesc {
+			t.Errorf("%s.state.description = %q, want %q", tc.schemaName, desc, tc.wantDesc)
+		}
+		if !strings.Contains(desc, pendingToken) || !strings.Contains(desc, pausedToken) {
+			t.Errorf("%s.state.description 必须包含 %q 与 %q，实际=%q", tc.schemaName, pendingToken, pausedToken, desc)
+		}
+		if strings.Contains(desc, "P(暂停)") || strings.Contains(desc, "S(待定)") {
+			t.Errorf("%s.state.description 不得出现反转说明 P(暂停)/S(待定)，实际=%q", tc.schemaName, desc)
 		}
 	}
 }
