@@ -888,6 +888,15 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	var cleanPublicURL string
 	if key == U115StrmConfigKey {
 		if cfgMap, ok := val.(map[string]any); ok {
+			if rawStaging, hasStaging := cfgMap["staging_prefixes"]; hasStaging && rawStaging != nil {
+				parsedStaging := parseStringSliceAny(rawStaging)
+				validatedStaging, verr := validateStagingCloudPrefixes(parsedStaging)
+				if verr != nil {
+					writeDetailError(w, http.StatusBadRequest, verr.Error())
+					return
+				}
+				cfgMap["staging_prefixes"] = validatedStaging
+			}
 			if rawPub, hasPub := cfgMap["public_url"]; hasPub {
 				syncPublicURL = true
 				if rawPub != nil {

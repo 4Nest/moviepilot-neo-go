@@ -209,3 +209,30 @@ func TestCompiledAndLocalDirPathGuardEquivalenceAndBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestPathGuardBlocksSymlinkToRoot(t *testing.T) {
+	tmp := t.TempDir()
+	symToRoot := filepath.Join(tmp, "sym_to_root")
+	if err := os.Symlink("/", symToRoot); err != nil {
+		t.Fatalf("create symlink to / failed: %v", err)
+	}
+
+	// AllowRootList=false 时必须拦截指向 "/" 的符号链接
+	if _, code, _ := domain.ValidateSafeLocalPath(symToRoot, domain.PathGuardOptions{AllowRootList: false}); code != domain.PathStatusForbidden {
+		t.Fatalf("expected 403 for symlink to / when AllowRootList=false, got %d", code)
+	}
+	if _, code, _ := domain.CompilePathGuard(domain.PathGuardOptions{AllowRootList: false}).ValidateSafeLocalPath(symToRoot); code != domain.PathStatusForbidden {
+		t.Fatalf("expected compiled guard 403 for symlink to / when AllowRootList=false, got %d", code)
+	}
+
+	// AllowRootList=true 时允许列出
+	if _, code, msg := domain.ValidateSafeLocalPath(symToRoot, domain.PathGuardOptions{AllowRootList: true}); code != domain.PathStatusOK {
+		t.Fatalf("expected OK for symlink to / when AllowRootList=true, got %d (%s)", code, msg)
+	}
+
+	// LocalDirPathGuard.InspectSymlinkEntry 默认 AllowRootList=false，必须拦截指向 "/" 的符号链接
+	dirGuard := domain.CompilePathGuard(domain.PathGuardOptions{}).NewLocalDirPathGuard(tmp)
+	if info, ok := dirGuard.InspectSymlinkEntry(symToRoot); ok || info != nil {
+		t.Fatalf("expected InspectSymlinkEntry to block symlink to /, got ok=%v info=%v", ok, info)
+	}
+}

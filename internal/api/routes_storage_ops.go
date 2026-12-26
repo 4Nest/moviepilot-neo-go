@@ -311,25 +311,47 @@ func (s *Server) collectProtectedStorageRoots(ctx context.Context, storage strin
 	return roots
 }
 
-// matchProtectedLocalConfiguredRoot 检查本地路径是否等于某个受保护配置根或其任意祖先目录。
+// matchProtectedLocalConfiguredRoot 检查本地路径是否等于某个受保护配置根或其任意祖先目录（大小写不敏感并解析符号链接）。
 func matchProtectedLocalConfiguredRoot(targetPath string, protectedRoots []string) (string, bool) {
 	cleanTarget := filepath.Clean(strings.TrimSpace(targetPath))
 	if cleanTarget == "" || cleanTarget == "." || cleanTarget == string(filepath.Separator) {
 		return "/", true
 	}
 	candidates := []string{cleanTarget}
-	if eval, err := domain.EvalNearestExistingSymlinks(cleanTarget); err == nil && eval != "" && eval != cleanTarget {
-		candidates = append(candidates, eval)
+	if eval, err := domain.EvalNearestExistingSymlinks(cleanTarget); err == nil && eval != "" {
+		evalClean := filepath.Clean(eval)
+		if evalClean == string(filepath.Separator) || filepath.ToSlash(evalClean) == "/" {
+			return "/", true
+		}
+		if evalClean != cleanTarget {
+			candidates = append(candidates, evalClean)
+		}
 	}
 	for _, cand := range candidates {
-		candSlash := filepath.ToSlash(cand)
+		candLower := strings.ToLower(filepath.ToSlash(cand))
+		if candLower == "/" {
+			return "/", true
+		}
 		for _, root := range protectedRoots {
-			rootSlash := filepath.ToSlash(filepath.Clean(root))
-			if rootSlash == "" || rootSlash == "/" {
+			cleanRoot := filepath.Clean(strings.TrimSpace(root))
+			if cleanRoot == "" || cleanRoot == "." || cleanRoot == string(filepath.Separator) {
 				continue
 			}
-			if candSlash == rootSlash || strings.HasPrefix(rootSlash+"/", candSlash+"/") {
-				return root, true
+			rootVariants := []string{cleanRoot}
+			if evalRoot, err := domain.EvalNearestExistingSymlinks(cleanRoot); err == nil && evalRoot != "" {
+				evalRootClean := filepath.Clean(evalRoot)
+				if evalRootClean != cleanRoot && evalRootClean != string(filepath.Separator) {
+					rootVariants = append(rootVariants, evalRootClean)
+				}
+			}
+			for _, rv := range rootVariants {
+				rootLower := strings.ToLower(filepath.ToSlash(rv))
+				if rootLower == "" || rootLower == "/" {
+					continue
+				}
+				if candLower == rootLower || strings.HasPrefix(rootLower+"/", candLower+"/") {
+					return root, true
+				}
 			}
 		}
 	}
@@ -728,11 +750,13 @@ func (s *Server) syncStrmOnCloudMoveOrRename(ctx context.Context, storage, fileI
 }
 
 // collectProtectedCloudRootIDs 将受保护云盘目录及其全部祖先目录解析为真实 fileid 映射（fileid -> 保护路径），
-// 防止客户端传入无害假 path 搭配受保护目录真实 fileid 绕过路径校验。
-func (s *Server) collectProtectedCloudRootIDs(ctx context.Context, storage string, protectedRoots []string) map[string]string {
+// 同时返回因上游错误、超时或通道未就绪而无法确认 fileid 的受保护目录路径列表，供调用方 Fail-Closed 保护，
+// 防止客户端传入无害假 path 或仅传受保护目录真实 fileid 绕过路径校验。
+func (s *Server) collectProtectedCloudRootIDs(ctx context.Context, storage string, protectedRoots []string) (map[string]string, []string) {
 	out := make(map[string]string)
+	var unresolved []string
 	if len(protectedRoots) == 0 || (storage != "u115" && storage != "u139") {
-		return out
+		return out, nil
 	}
 	seenPaths := make(map[string]struct{})
 	var candidates []string
@@ -765,20 +789,36 @@ func (s *Server) collectProtectedCloudRootIDs(ctx context.Context, storage strin
 				}
 			}
 		}
-		if fid == "" && storage == "u115" && s.deps.Cloud115 != nil && (s.deps.Cloud115.HasOpenAPIChannel() || s.deps.Cloud115.HasCookieChannel()) {
-			gCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			item, gerr := s.deps.Cloud115.GetItem(gCtx, p)
-			cancel()
-			if gerr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
-				fid = strings.TrimSpace(item.FileID)
+		if fid == "" && storage == "u115" {
+			if s.deps.Cloud115 != nil && (s.deps.Cloud115.HasOpenAPIChannel() || s.deps.Cloud115.HasCookieChannel()) {
+				gCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				item, gerr := s.deps.Cloud115.GetItem(gCtx, p)
+				cancel()
+				if gerr != nil {
+					if !errors.Is(gerr, cloud115.ErrNotFound) {
+						unresolved = append(unresolved, p)
+					}
+				} else if item != nil && strings.TrimSpace(item.FileID) != "" {
+					fid = strings.TrimSpace(item.FileID)
+				}
+			} else {
+				unresolved = append(unresolved, p)
 			}
 		}
-		if fid == "" && storage == "u139" && s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth() {
-			gCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			item, gerr := s.deps.Cloud139.GetItemStrict(gCtx, p)
-			cancel()
-			if gerr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
-				fid = strings.TrimSpace(item.FileID)
+		if fid == "" && storage == "u139" {
+			if s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth() {
+				gCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				item, gerr := s.deps.Cloud139.GetItemStrict(gCtx, p)
+				cancel()
+				if gerr != nil {
+					if !errors.Is(gerr, cloud139.ErrNotFound) {
+						unresolved = append(unresolved, p)
+					}
+				} else if item != nil && strings.TrimSpace(item.FileID) != "" {
+					fid = strings.TrimSpace(item.FileID)
+				}
+			} else {
+				unresolved = append(unresolved, p)
 			}
 		}
 		if fid != "" && !s.isCloudRootID(storage, fid) {
@@ -787,15 +827,16 @@ func (s *Server) collectProtectedCloudRootIDs(ctx context.Context, storage strin
 			}
 		}
 	}
-	return out
+	return out, unresolved
 }
 
-// checkCloudProtectedTarget 对客户端声明路径、服务端权威路径、受保护目录真实 fileid 及路径/ID 一致性执行多重校验。
+// checkCloudProtectedTarget 对客户端声明路径、服务端权威路径、受保护目录真实 fileid、未解析保护根 Fail-Closed 及路径/ID 一致性执行多重校验。
 func (s *Server) checkCloudProtectedTarget(
 	storage, actionLabel, rawPath, rawFID string,
 	meta resolvedCloudItem,
 	protectedRoots []string,
 	protectedIDs map[string]string,
+	unresolvedProtected []string,
 ) (reason string, auditReason string, blocked bool) {
 	if s.isCloudRootID(storage, meta.FileID) || (rawFID != "" && s.isCloudRootID(storage, rawFID)) {
 		return fmt.Sprintf("禁止%s云盘根目录", actionLabel), "protected_cloud_root", true
@@ -835,6 +876,10 @@ func (s *Server) checkCloudProtectedTarget(
 	}
 	if meta.PathIDConflict {
 		return "请求中的路径与 fileid 不匹配，出于安全限制拒绝操作", "path_fileid_mismatch", true
+	}
+	// Fail-Closed：当存在无法解析 fileid 的受保护云盘根且目标节点缺少服务端权威路径时，拒绝放行仅凭 fileid 或未核验假路径的写删操作
+	if len(unresolvedProtected) > 0 && meta.AuthoritativePath == "" {
+		return fmt.Sprintf("无法核验受保护云盘目录（%s）且目标缺少服务端权威路径，出于安全限制拒绝%s", unresolvedProtected[0], actionLabel), "protected_root_unresolved_fail_closed", true
 	}
 	return "", "", false
 }
@@ -1705,7 +1750,7 @@ func (s *Server) handleStorageMoveCloud(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	protectedRoots := s.collectProtectedStorageRoots(ctx, storage)
-	protectedIDs := s.collectProtectedCloudRootIDs(ctx, storage, protectedRoots)
+	protectedIDs, unresolvedProtected := s.collectProtectedCloudRootIDs(ctx, storage, protectedRoots)
 
 	type cloudMovePlan struct {
 		meta    resolvedCloudItem
@@ -1740,7 +1785,7 @@ func (s *Server) handleStorageMoveCloud(w http.ResponseWriter, r *http.Request, 
 			writeStorageOpError(w, http.StatusBadRequest, fmt.Sprintf("缺少有效的云端文件 ID，请刷新目录后重试: %s", firstNonEmptyString(it.Name, it.Path)))
 			return
 		}
-		if reason, auditReason, blocked := s.checkCloudProtectedTarget(storage, "移动", rawPath, rawFID, meta, protectedRoots, protectedIDs); blocked {
+		if reason, auditReason, blocked := s.checkCloudProtectedTarget(storage, "移动", rawPath, rawFID, meta, protectedRoots, protectedIDs, unresolvedProtected); blocked {
 			s.logStorageOpAudit(r, storageOpAuditEntry{
 				Action:     "move",
 				Storage:    storage,
@@ -1878,19 +1923,41 @@ func (s *Server) handleStorageMoveCloud(w http.ResponseWriter, r *http.Request, 
 	failed := 0
 
 	if len(moveIDs) > 0 {
-		var moveErr error
+		var (
+			movedIDs []string
+			moveErr  error
+		)
 		if storage == "u115" {
-			moveErr = s.deps.Cloud115.Move(ctx, moveIDs, destID)
+			movedIDs, moveErr = s.deps.Cloud115.MoveWithResult(ctx, moveIDs, destID)
 		} else {
-			moveErr = s.deps.Cloud139.Move(ctx, moveIDs, destID)
+			movedIDs, moveErr = s.deps.Cloud139.MoveWithResult(ctx, moveIDs, destID)
 		}
+		movedSet := make(map[string]struct{}, len(movedIDs))
+		for _, id := range movedIDs {
+			movedSet[id] = struct{}{}
+		}
+		errMsg := ""
 		if moveErr != nil {
-			errMsg := moveErr.Error()
+			errMsg = moveErr.Error()
 			if errors.Is(moveErr, cloud139.ErrUnsupportedMode) {
 				errMsg = cloud139.ErrUnsupportedMode.Error()
 			}
-			for _, idx := range execIndices {
-				p := plans[idx]
+		}
+		for _, idx := range execIndices {
+			p := plans[idx]
+			if _, ok := movedSet[p.meta.FileID]; ok || moveErr == nil {
+				oldCloudPath := s.resolveCloudPathForStrmSync(ctx, storage, p.meta.FileID, p.meta.AuthoritativePath, p.meta.Path)
+				s.invalidateCloudCacheForNode(ctx, storage, p.meta.FileID, oldCloudPath, p.newPath)
+				s.syncStrmOnCloudMoveOrRename(ctx, storage, p.meta.FileID, oldCloudPath, p.newPath, p.meta.IsDir)
+				succeeded++
+				results[idx] = storageOpItemResult{
+					Name:    p.meta.Name,
+					Path:    p.meta.Path,
+					FileID:  p.meta.FileID,
+					Status:  "moved",
+					NewPath: p.newPath,
+				}
+			} else {
 				failed++
 				results[idx] = storageOpItemResult{
 					Name:   p.meta.Name,
@@ -1900,11 +1967,17 @@ func (s *Server) handleStorageMoveCloud(w http.ResponseWriter, r *http.Request, 
 					Reason: errMsg,
 				}
 			}
+		}
+		if moveErr != nil {
+			respMsg := fmt.Sprintf("移动失败: %s", errMsg)
+			if succeeded > 0 {
+				respMsg = fmt.Sprintf("%s（%s）", formatMoveBatchSummary(len(plans), succeeded, skipped, failed), errMsg)
+			}
 			s.logStorageOpAudit(r, storageOpAuditEntry{
 				Action:     "move",
 				Storage:    storage,
 				Total:      len(plans),
-				Succeeded:  0,
+				Succeeded:  succeeded,
 				Skipped:    skipped,
 				Failed:     failed,
 				TargetPath: destPath,
@@ -1913,30 +1986,16 @@ func (s *Server) handleStorageMoveCloud(w http.ResponseWriter, r *http.Request, 
 			})
 			writeJSON(w, http.StatusOK, storageBatchResponse{
 				Success:   false,
-				Message:   fmt.Sprintf("移动失败: %s", errMsg),
+				Message:   respMsg,
 				Storage:   storage,
 				Target:    destPath,
 				Total:     len(plans),
-				Succeeded: 0,
+				Succeeded: succeeded,
 				Skipped:   skipped,
 				Failed:    failed,
 				Results:   results,
 			})
 			return
-		}
-		for _, idx := range execIndices {
-			p := plans[idx]
-			oldCloudPath := s.resolveCloudPathForStrmSync(ctx, storage, p.meta.FileID, p.meta.AuthoritativePath, p.meta.Path)
-			s.invalidateCloudCacheForNode(ctx, storage, p.meta.FileID, oldCloudPath, p.newPath)
-			s.syncStrmOnCloudMoveOrRename(ctx, storage, p.meta.FileID, oldCloudPath, p.newPath, p.meta.IsDir)
-			succeeded++
-			results[idx] = storageOpItemResult{
-				Name:    p.meta.Name,
-				Path:    p.meta.Path,
-				FileID:  p.meta.FileID,
-				Status:  "moved",
-				NewPath: p.newPath,
-			}
 		}
 	}
 
@@ -2223,7 +2282,7 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 	}
 
 	protectedRoots := s.collectProtectedStorageRoots(ctx, storage)
-	protectedIDs := s.collectProtectedCloudRootIDs(ctx, storage, protectedRoots)
+	protectedIDs, unresolvedProtected := s.collectProtectedCloudRootIDs(ctx, storage, protectedRoots)
 	results := make([]storageOpItemResult, len(rawItems))
 
 	type cloudDeleteEntry struct {
@@ -2301,7 +2360,7 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 			}
 			continue
 		}
-		if reason, _, blocked := s.checkCloudProtectedTarget(storage, "删除", rawPath, rawFID, meta, protectedRoots, protectedIDs); blocked {
+		if reason, _, blocked := s.checkCloudProtectedTarget(storage, "删除", rawPath, rawFID, meta, protectedRoots, protectedIDs, unresolvedProtected); blocked {
 			if failItem(http.StatusForbidden, reason, true) {
 				return
 			}
@@ -2331,7 +2390,10 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 
 	succeeded := 0
 	if len(validEntries) > 0 {
-		var execErr error
+		var (
+			execErr    error
+			deletedSet = make(map[string]struct{}, len(validEntries))
+		)
 		if storage == "u115" {
 			ids := make([]string, 0, len(validEntries))
 			for _, e := range validEntries {
@@ -2344,11 +2406,18 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 					Path:   e.meta.Path,
 					IsDir:  e.meta.IsDir,
 				})
+				if execErr == nil {
+					deletedSet[e.meta.FileID] = struct{}{}
+				}
 			} else {
-				execErr = s.deps.Cloud115.DeleteIDs(ctx, ids)
+				var doneIDs []string
+				doneIDs, execErr = s.deps.Cloud115.DeleteIDsWithResult(ctx, ids)
+				for _, id := range doneIDs {
+					deletedSet[id] = struct{}{}
+				}
 			}
 		} else {
-			// u139：按 isDir 分组以同时兼容 personal_new 与 personal_old
+			// u139：按 isDir 分组以同时兼容 personal_new 与 personal_old，并保留已成功分组/分块的真实回收明细
 			var fileIDs, dirIDs []string
 			for _, e := range validEntries {
 				if e.meta.IsDir {
@@ -2358,39 +2427,41 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 				}
 			}
 			if len(fileIDs) > 0 {
-				execErr = s.deps.Cloud139.Trash(ctx, fileIDs, false)
+				var doneFiles []string
+				doneFiles, execErr = s.deps.Cloud139.TrashWithResult(ctx, fileIDs, false)
+				for _, id := range doneFiles {
+					deletedSet[id] = struct{}{}
+				}
 			}
 			if execErr == nil && len(dirIDs) > 0 {
-				execErr = s.deps.Cloud139.Trash(ctx, dirIDs, true)
+				var doneDirs []string
+				doneDirs, execErr = s.deps.Cloud139.TrashWithResult(ctx, dirIDs, true)
+				for _, id := range doneDirs {
+					deletedSet[id] = struct{}{}
+				}
 			}
 		}
 
+		if execErr != nil && !isBatch {
+			s.logStorageOpAudit(r, storageOpAuditEntry{
+				Action:     "delete",
+				Storage:    storage,
+				Total:      1,
+				Failed:     1,
+				TargetPath: firstNonEmptyString(validEntries[0].meta.Path, validEntries[0].meta.FileID),
+				Warn:       true,
+				Reason:     execErr.Error(),
+			})
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: execErr.Error()})
+			return
+		}
+
+		errReason := ""
 		if execErr != nil {
-			if !isBatch {
-				s.logStorageOpAudit(r, storageOpAuditEntry{
-					Action:     "delete",
-					Storage:    storage,
-					Total:      1,
-					Failed:     1,
-					TargetPath: firstNonEmptyString(validEntries[0].meta.Path, validEntries[0].meta.FileID),
-					Warn:       true,
-					Reason:     execErr.Error(),
-				})
-				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: execErr.Error()})
-				return
-			}
-			for _, e := range validEntries {
-				failed++
-				results[e.idx] = storageOpItemResult{
-					Name:   e.meta.Name,
-					Path:   e.meta.Path,
-					FileID: e.meta.FileID,
-					Status: "failed",
-					Reason: execErr.Error(),
-				}
-			}
-		} else {
-			for _, e := range validEntries {
+			errReason = execErr.Error()
+		}
+		for _, e := range validEntries {
+			if _, ok := deletedSet[e.meta.FileID]; ok || execErr == nil {
 				oldCloudPath := s.resolveCloudPathForStrmSync(ctx, storage, e.meta.FileID, e.meta.AuthoritativePath, e.meta.Path)
 				s.invalidateCloudCacheForNode(ctx, storage, e.meta.FileID, oldCloudPath, "")
 				s.syncStrmOnCloudDelete(ctx, storage, e.meta.FileID, oldCloudPath, e.meta.IsDir)
@@ -2400,6 +2471,15 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 					Path:   e.meta.Path,
 					FileID: e.meta.FileID,
 					Status: "deleted",
+				}
+			} else {
+				failed++
+				results[e.idx] = storageOpItemResult{
+					Name:   e.meta.Name,
+					Path:   e.meta.Path,
+					FileID: e.meta.FileID,
+					Status: "failed",
+					Reason: errReason,
 				}
 			}
 		}
@@ -2525,7 +2605,7 @@ func (s *Server) handleStorageRenameCloud(w http.ResponseWriter, r *http.Request
 	}
 
 	protectedRoots := s.collectProtectedStorageRoots(ctx, storage)
-	protectedIDs := s.collectProtectedCloudRootIDs(ctx, storage, protectedRoots)
+	protectedIDs, unresolvedProtected := s.collectProtectedCloudRootIDs(ctx, storage, protectedRoots)
 
 	meta := s.resolveCloudItemForOp(ctx, storage, trimmedFID, trimmedPath, rawType, "")
 	if meta.FileID == "" {
@@ -2551,7 +2631,7 @@ func (s *Server) handleStorageRenameCloud(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: msg})
 		return
 	}
-	if reason, auditReason, blocked := s.checkCloudProtectedTarget(storage, "重命名", trimmedPath, trimmedFID, meta, protectedRoots, protectedIDs); blocked {
+	if reason, auditReason, blocked := s.checkCloudProtectedTarget(storage, "重命名", trimmedPath, trimmedFID, meta, protectedRoots, protectedIDs, unresolvedProtected); blocked {
 		s.logStorageOpAudit(r, storageOpAuditEntry{
 			Action:     "rename",
 			Storage:    storage,

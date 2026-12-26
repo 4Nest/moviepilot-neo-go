@@ -703,6 +703,7 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 		"POST /api/v1/transfer/manual": {
 			Summary:     "执行手动整理或按历史记录重新整理",
 			Description: "支持单路径、fileitems 批量或按 logid/logids 重整理，支持 dry_run 预览、background 异步及多种整理模式（copy/move/link/softlink 等）。",
+			AuthNotes:   "支持管理员 JWT 与全局 X-API-KEY。X-API-KEY 安全护栏：仅允许同云盘整理（u115/u139），禁止涉及 local 本地存储的读写、移动或上传整理（返回 403）；自动触发后台配置规则整理请使用 /api/v1/transfer/now。",
 			RequestBody: manualTransferReqRef,
 			RequestReq:  true,
 			Response200: apiRespRef,

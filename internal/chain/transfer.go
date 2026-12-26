@@ -1340,6 +1340,32 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 	if srcIsStrm && (IsCloudTransferMode(task.Mode) || isCloudStorageName(task.DestStorage)) {
 		return c.failTask(ctx, task, outcome, fmt.Errorf("本地 .strm 索引文件仅支持本地整理，禁止上传云盘或二次生成 .strm: %s", task.SrcPath), startedAt)
 	}
+	// 严格校验「源存储 × 目标存储 × 整理模式」合法矩阵，防止伪造云盘 src_storage 落入本地 LocalExec 或跨云误走本地上传
+	switch task.Mode {
+	case TransferModeLocalCopy, TransferModeLocalMove, TransferModeLocalLink, TransferModeLocalSoftlink:
+		if !srcIsLocal {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("本地整理模式(%s)仅允许 local 源存储，禁止将云盘存储(%s)路径当作本地文件处理", task.Mode, task.SrcStorage), startedAt)
+		}
+		if isCloudStorageName(task.DestStorage) {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("本地整理模式(%s)不支持云盘目标存储(%s)", task.Mode, task.DestStorage), startedAt)
+		}
+	case TransferModeLocalUpload115, TransferModeLocalRapid115, TransferModeLocalUpload139, TransferModeLocalRapid139:
+		if !srcIsLocal {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("云盘上传模式(%s)要求源存储为 local，暂不支持云盘到云盘直传(%s -> %s)", task.Mode, task.SrcStorage, firstNonEmptyStr(task.DestStorage, storageSlug)), startedAt)
+		}
+	case TransferModeCloud115Move:
+		if rawSrc := strings.TrimSpace(task.SrcStorage); rawSrc != "" && !isCloudStorageName(rawSrc) {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名移动模式仅支持云盘源存储，当前源存储为 %s", rawSrc), startedAt)
+		}
+		if rawDest := strings.TrimSpace(task.DestStorage); rawDest != "" && !isCloudStorageName(rawDest) {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名移动模式仅支持云盘目标存储，当前目标存储为 %s", rawDest), startedAt)
+		}
+		if rawSrc, rawDest := strings.TrimSpace(task.SrcStorage), strings.TrimSpace(task.DestStorage); rawSrc != "" && rawDest != "" {
+			if normalizeCloudStorageName(rawSrc) != normalizeCloudStorageName(rawDest) {
+				return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名移动模式不支持跨云盘整理(%s -> %s)", rawSrc, rawDest), startedAt)
+			}
+		}
+	}
 	// 底线护栏：本地普通文件夹（非 BDMV 蓝光原盘）严禁按单文件执行整理/上传，防止目录被当成 .mkv 重命名或移动失败
 	if srcIsLocal && !isBlurayDir && strings.TrimSpace(task.SrcPath) != "" {
 		if st, serr := os.Stat(task.SrcPath); serr == nil && st.IsDir() {
