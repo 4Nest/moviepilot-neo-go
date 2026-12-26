@@ -1179,6 +1179,13 @@ func (r *DBSubscribeRepository) subscribeHistoryBestVersionFullArg(ctx context.C
 	return boolToInt(v)
 }
 
+func (r *DBSubscribeRepository) GetConfig(ctx context.Context, key string) (any, bool, error) {
+	if r == nil || r.db == nil {
+		return nil, false, nil
+	}
+	return r.db.GetConfig(ctx, key)
+}
+
 func (r *DBSubscribeRepository) ArchiveSubscribe(ctx context.Context, sub *SubscribeRecord) error {
 	if r == nil || r.db == nil || sub == nil {
 		return nil
@@ -1186,6 +1193,19 @@ func (r *DBSubscribeRepository) ArchiveSubscribe(ctx context.Context, sub *Subsc
 	NormalizeSubscribeMediaIdentity(sub)
 	bestVerFullArg := r.subscribeHistoryBestVersionFullArg(ctx, sub.BestVersionFull)
 	err := r.db.WithTx(ctx, func(tx *db.Tx) error {
+		if sub.ID > 0 {
+			res, err := tx.Exec(ctx, `DELETE FROM subscribe WHERE id = ?`, sub.ID)
+			if err != nil {
+				return err
+			}
+			affected, aerr := res.RowsAffected()
+			if aerr != nil {
+				return aerr
+			}
+			if affected == 0 {
+				return ErrSubscribeNotFound
+			}
+		}
 		var epGroupArg any
 		if sub.EpisodeGroup != nil {
 			epGroupArg = *sub.EpisodeGroup
@@ -1206,10 +1226,6 @@ func (r *DBSubscribeRepository) ArchiveSubscribe(ctx context.Context, sub *Subsc
 			sub.VersionMode, sub.SavePath, boolToInt(sub.SearchIMDBID), sub.MediaCategory,
 			marshalJSONStr(sub.FilterGroups), epGroupArg,
 		)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `DELETE FROM subscribe WHERE id = ?`, sub.ID)
 		return err
 	})
 	if err == nil {
@@ -1593,7 +1609,7 @@ func marshalJSONStr(v any) sql.NullString {
 		return sql.NullString{Valid: false}
 	}
 	raw, err := json.Marshal(v)
-	if err != nil || len(raw) == 0 {
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
 		return sql.NullString{Valid: false}
 	}
 	return sql.NullString{String: string(raw), Valid: true}
