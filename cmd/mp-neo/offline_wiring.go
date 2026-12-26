@@ -446,6 +446,76 @@ type offlineVideoCandidate struct {
 	ParentDir string
 }
 
+var errOfflineTargetCIDInvalid = errors.New("offline target_cid invalid")
+
+// parsePositiveCloud115CID 校验非根正整数 115 目录 CID（拒绝空值、"0"、负数及非数字）。
+func parsePositiveCloud115CID(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return "", false
+		}
+	}
+	norm := strings.TrimLeft(trimmed, "0")
+	if norm == "" {
+		return "", false
+	}
+	return norm, true
+}
+
+// resolveOfflineTargetCIDRoot 将离线任务记录中显式指定的 target_cid 安全解析为云盘目标整理目录根路径。
+// 严格遵循 Fail-Closed 护栏：必须为非根正整数目录 CID、对应已存在的 115 目录、且绝不能落回根目录 "/" 或中转目录。
+func resolveOfflineTargetCIDRoot(
+	ctx context.Context,
+	deps offlineSyncJobDeps,
+	rec cloud115.OfflineTaskRecord,
+	stagingPrefixes []string,
+) (destRoot string, hasExplicitTarget bool, err error) {
+	rawCID := strings.TrimSpace(rec.TargetCID)
+	if rawCID == "" {
+		return "", false, nil
+	}
+	normCID, valid := parsePositiveCloud115CID(rawCID)
+	if !valid {
+		return "", true, fmt.Errorf("%w: 离线任务目标整理目录 CID(%q) 无效，必须为非根正整数目录 CID", errOfflineTargetCIDInvalid, rawCID)
+	}
+
+	var resolvedPath string
+	if deps.Transfer.DB != nil {
+		if cached, cerr := deps.Transfer.DB.GetCloudFileCacheByID(ctx, offlineTransferStorageSlug, normCID); cerr == nil && cached != nil && cached.IsDir && strings.TrimSpace(cached.CloudPath) != "" {
+			resolvedPath = normalizeWiringCloudPath(cached.CloudPath)
+		}
+	}
+	if resolvedPath == "" && deps.Cloud115 != nil {
+		info, gerr := deps.Cloud115.GetInfoByID(ctx, domain.QoSP1Transfer, normCID)
+		if gerr != nil {
+			return "", true, gerr
+		}
+		if info == nil {
+			return "", true, fmt.Errorf("%w: 目标整理目录 CID(%s) 在 115 网盘中不存在", errOfflineTargetCIDInvalid, normCID)
+		}
+		if fc := strings.TrimSpace(info.FileCategory.String()); fc != "" && fc != "0" {
+			return "", true, fmt.Errorf("%w: 目标整理目录 CID(%s) 不是有效目录", errOfflineTargetCIDInvalid, normCID)
+		}
+		if full := strings.TrimSpace(info.FullCloudPath()); full != "" {
+			resolvedPath = normalizeWiringCloudPath(full)
+		} else if fn := strings.TrimSpace(info.FileName); fn != "" {
+			resolvedPath = normalizeWiringCloudPath("/" + fn)
+		}
+	}
+
+	if resolvedPath == "" || resolvedPath == "/" {
+		return "", true, fmt.Errorf("%w: 目标整理目录 CID(%s) 无法解析为有效非根云盘路径", errOfflineTargetCIDInvalid, normCID)
+	}
+	if strm.IsStagingCloudPath(resolvedPath, stagingPrefixes) {
+		return "", true, fmt.Errorf("%w: 目标整理目录 %s 命中中转目录护栏，禁止作为整理目标", errOfflineTargetCIDInvalid, resolvedPath)
+	}
+	return resolvedPath, true, nil
+}
+
 func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, rec cloud115.OfflineTaskRecord) string {
 	lockKey := rec.StorageSlug + ":" + strings.ToLower(strings.TrimSpace(rec.InfoHash))
 	if !acquireOfflineTransferInFlight(lockKey) {
@@ -454,7 +524,18 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 	defer releaseOfflineTransferInFlight(lockKey)
 
 	stagingPrefixes := deps.stagingPrefixes()
-	if !hasAnyCloud115AutoTransferRule(ctx, deps.Transfer.DB, stagingPrefixes) {
+	explicitTargetRoot, hasExplicitTarget, targetErr := resolveOfflineTargetCIDRoot(ctx, deps, rec, stagingPrefixes)
+	if targetErr != nil {
+		if isCloud115GuardError(targetErr) {
+			return "deferred"
+		}
+		if errors.Is(targetErr, errOfflineTargetCIDInvalid) {
+			_, _ = deps.Cloud115.UpdateOfflineTaskState(ctx, rec.InfoHash, "skipped", targetErr.Error(), false)
+			return "skipped"
+		}
+		return recordOfflineTransferFailure(ctx, deps, rec, "解析目标整理目录 target_cid 失败: "+targetErr.Error())
+	}
+	if !hasExplicitTarget && !hasAnyCloud115AutoTransferRule(ctx, deps.Transfer.DB, stagingPrefixes) {
 		_, _ = deps.Cloud115.UpdateOfflineTaskState(ctx, rec.InfoHash, "skipped", "未配置 115 云盘整理目标目录规则，已跳过自动整理", false)
 		return "skipped"
 	}
@@ -584,6 +665,24 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 		}
 
 		pol, matchedRule := resolveCloud115OfflineDirectoryPolicy(ctx, deps.Transfer.DB, cand.Path, media.Type, media.Category, stagingPrefixes)
+		if hasExplicitTarget {
+			if !matchedRule {
+				useType, useCat := resolveDirFolderFlagsFromDB(ctx, deps.Transfer.DB)
+				pol = resolvedDirectoryPolicy{
+					DestStorage:    offlineTransferStorageSlug,
+					DestRoot:       explicitTargetRoot,
+					Mode:           chain.TransferModeCloud115Move,
+					HasFolderFlags: true,
+					UseTypeFolder:  useType,
+					UseCatFolder:   useCat,
+				}
+			} else {
+				pol.DestStorage = offlineTransferStorageSlug
+				pol.DestRoot = explicitTargetRoot
+				pol.Mode = chain.TransferModeCloud115Move
+			}
+			matchedRule = true
+		}
 		if !matchedRule {
 			skippedCount++
 			continue

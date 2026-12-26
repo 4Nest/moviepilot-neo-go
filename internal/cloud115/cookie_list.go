@@ -554,3 +554,305 @@ func (c *Client) createFolderViaCookie(ctx context.Context, parentCID, parentPat
 	c.putCachedFolder(item)
 	return item, nil
 }
+
+// getInfoByIDCookie 通过 115 Cookie 通道按目录/文件 ID 回查元数据与祖先路径链（供纯 Cookie 模式或 OpenAPI 降级单点自愈使用）。
+// 优先调用 /category/get（单次轻量获取文件名、pick_code 与完整 paths 祖先链），未返回路径链时回退 /files?cid=<id>&limit=1 解析顶层 path 数组。
+func (c *Client) getInfoByIDCookie(ctx context.Context, priority domain.QoSPriority, fileID string) (*folderInfoData, error) {
+	fileID = strings.TrimSpace(fileID)
+	if fileID == "" {
+		return nil, nil
+	}
+	if fileID == "0" {
+		return &folderInfoData{
+			FileID:       "0",
+			FileName:     "/",
+			FileCategory: "0",
+		}, nil
+	}
+	ck, ok := c.pickCookieHealthy()
+	if !ok {
+		return nil, fmt.Errorf("%w: %w", ErrStorageQuery, c.cookieChannelUnavailableErr())
+	}
+	base := strings.TrimRight(strings.TrimSpace(c.cfg.WebAPIBaseURL), "/")
+	if base == "" {
+		base = DefaultWebAPIBaseURL
+	}
+	ua := strings.TrimSpace(ck.UserAgent)
+	if ua == "" {
+		ua = DefaultOpenAPIUA
+	}
+
+	// 1. 优先尝试 /category/get?aid=1&cid=<fileID>
+	if err := c.qos.Acquire(ctx, priority, BucketAPI); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrStorageQuery, err)
+	}
+	q := url.Values{}
+	q.Set("aid", "1")
+	q.Set("cid", fileID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/category/get?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Cookie", ck.Cookie)
+	req.Header.Set("User-Agent", ua)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrStorageQuery, err)
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	resp.Body.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrStorageQuery, readErr)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		c.qos.CoolChannel("cookie:"+ck.ID, c.maxGuardCooldown())
+		return nil, fmt.Errorf("%w: %w", ErrStorageQuery, ErrCloudGuardTripped)
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.RecordCookieAuthExpired(ctx, "401", "HTTP 401")
+		return nil, fmt.Errorf("%w: %w", ErrStorageQuery, ErrCookieAuthExpired)
+	}
+
+	var categoryErr error
+	if resp.StatusCode == http.StatusOK {
+		var cat struct {
+			State        *flexBool  `json:"state"`
+			ErrNo        flexInt64  `json:"errNo"`
+			Errno        flexInt64  `json:"errno"`
+			Code         flexInt64  `json:"code"`
+			Error        string     `json:"error"`
+			Message      string     `json:"message"`
+			FileID       flexString `json:"file_id"`
+			CID          flexString `json:"cid"`
+			FileName     string     `json:"file_name"`
+			FileCategory flexString `json:"file_category"`
+			PickCode     string     `json:"pick_code"`
+			SizeByte     any        `json:"size_byte"`
+			Size         any        `json:"size"`
+			Utime        any        `json:"utime"`
+			SHA1         string     `json:"sha1"`
+			Paths        []struct {
+				FileID flexString `json:"file_id"`
+				CID    flexString `json:"cid"`
+				Name   string     `json:"file_name"`
+				Alt    string     `json:"name"`
+			} `json:"paths"`
+			Path []struct {
+				FileID flexString `json:"file_id"`
+				CID    flexString `json:"cid"`
+				Name   string     `json:"file_name"`
+				Alt    string     `json:"name"`
+			} `json:"path"`
+		}
+		if jerr := json.Unmarshal(raw, &cat); jerr == nil {
+			code := int64(cat.ErrNo)
+			if code == 0 {
+				code = int64(cat.Errno)
+			}
+			if code == 0 {
+				code = int64(cat.Code)
+			}
+			msg := firstNonEmptyTip(cat.Error, cat.Message, "")
+			codeStr := ""
+			if code != 0 {
+				codeStr = strconv.FormatInt(code, 10)
+			}
+			if cat.State != nil && !bool(*cat.State) {
+				if isCookieAuthExpiredCode(codeStr, msg) {
+					c.RecordCookieAuthExpired(ctx, codeStr, msg)
+					return nil, fmt.Errorf("%w: %w (code=%d msg=%s)", ErrStorageQuery, ErrCookieAuthExpired, code, msg)
+				}
+				if isCookieRateLimitCode(codeStr, msg) {
+					c.qos.CoolChannel("cookie:"+ck.ID, c.maxGuardCooldown())
+					return nil, fmt.Errorf("%w: %w (code=%d msg=%s)", ErrStorageQuery, ErrCloudGuardTripped, code, msg)
+				}
+				if code == 50003 || code == 430004 || code == 990009 {
+					return nil, nil
+				}
+				categoryErr = fmt.Errorf("cloud115 cookie /category/get 错误 code=%d msg=%s", code, msg)
+			} else if strings.TrimSpace(cat.FileName) != "" {
+				c.RecordCookieAuthSuccess()
+				info := &folderInfoData{
+					FileID:       flexString(firstNonEmptyTip(strings.TrimSpace(cat.FileID.String()), strings.TrimSpace(cat.CID.String()), fileID)),
+					FileName:     strings.TrimSpace(cat.FileName),
+					FileCategory: flexString(firstNonEmptyTip(strings.TrimSpace(cat.FileCategory.String()), "0")),
+					PickCode:     strings.TrimSpace(cat.PickCode),
+					SizeByte:     cat.SizeByte,
+					Size:         cat.Size,
+					Utime:        cat.Utime,
+					SHA1:         strings.TrimSpace(cat.SHA1),
+				}
+				rawPaths := cat.Paths
+				if len(rawPaths) == 0 {
+					rawPaths = cat.Path
+				}
+				for _, p := range rawPaths {
+					pid := strings.TrimSpace(firstNonEmptyTip(p.FileID.String(), p.CID.String()))
+					pname := strings.TrimSpace(firstNonEmptyTip(p.Name, p.Alt))
+					if pid == fileID {
+						continue
+					}
+					if pid != "" || pname != "" {
+						info.Paths = append(info.Paths, struct {
+							FileID flexString `json:"file_id"`
+							Name   string     `json:"file_name"`
+						}{
+							FileID: flexString(pid),
+							Name:   pname,
+						})
+					}
+				}
+				return info, nil
+			}
+		} else {
+			categoryErr = fmt.Errorf("cloud115 cookie /category/get 响应非 JSON: %w", jerr)
+		}
+	} else if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusMethodNotAllowed {
+		categoryErr = fmt.Errorf("cloud115 cookie /category/get HTTP %d", resp.StatusCode)
+	}
+
+	// 2. 回退通过 /files?aid=1&cid=<fileID>&limit=1 解析顶层 path 祖先链（兼容非 Web Cookie 与 natsort）
+	buildFilesQuery := func(natsort bool) url.Values {
+		fq := url.Values{}
+		fq.Set("aid", "1")
+		fq.Set("cid", fileID)
+		if natsort {
+			fq.Set("o", "file_name")
+			fq.Set("asc", "1")
+		} else {
+			fq.Set("o", "user_ptime")
+			fq.Set("asc", "0")
+		}
+		fq.Set("offset", "0")
+		fq.Set("show_dir", "1")
+		fq.Set("limit", "1")
+		fq.Set("snap", "0")
+		fq.Set("format", "json")
+		fq.Set("fc_mix", "0")
+		return fq
+	}
+
+	fetchPathFromFiles := func(endpoint string, fq url.Values) (*folderInfoData, int64, string, bool, error) {
+		if err := c.qos.Acquire(ctx, priority, BucketAPI); err != nil {
+			return nil, 0, "", false, fmt.Errorf("%w: %w", ErrStorageQuery, err)
+		}
+		fReq, ferr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+fq.Encode(), nil)
+		if ferr != nil {
+			return nil, 0, "", false, ferr
+		}
+		fReq.Header.Set("Cookie", ck.Cookie)
+		fReq.Header.Set("User-Agent", ua)
+		fResp, derr := c.httpClient.Do(fReq)
+		if derr != nil {
+			return nil, 0, "", false, fmt.Errorf("%w: %w", ErrStorageQuery, derr)
+		}
+		fRaw, rerr := io.ReadAll(io.LimitReader(fResp.Body, 4<<20))
+		fResp.Body.Close()
+		if rerr != nil {
+			return nil, 0, "", false, fmt.Errorf("%w: %w", ErrStorageQuery, rerr)
+		}
+		if fResp.StatusCode == http.StatusTooManyRequests {
+			c.qos.CoolChannel("cookie:"+ck.ID, c.maxGuardCooldown())
+			return nil, 429, "HTTP 429", false, fmt.Errorf("%w: %w", ErrStorageQuery, ErrCloudGuardTripped)
+		}
+		if fResp.StatusCode == http.StatusUnauthorized {
+			c.RecordCookieAuthExpired(ctx, "401", "HTTP 401")
+			return nil, 401, "HTTP 401", false, fmt.Errorf("%w: %w", ErrStorageQuery, ErrCookieAuthExpired)
+		}
+		if fResp.StatusCode != http.StatusOK {
+			return nil, int64(fResp.StatusCode), fmt.Sprintf("HTTP %d", fResp.StatusCode), false, fmt.Errorf("%w: cloud115 cookie files HTTP %d", ErrStorageQuery, fResp.StatusCode)
+		}
+		var parsed struct {
+			State   flexBool  `json:"state"`
+			ErrNo   flexInt64 `json:"errNo"`
+			Errno   flexInt64 `json:"errno"`
+			Code    flexInt64 `json:"code"`
+			Error   string    `json:"error"`
+			Message string    `json:"message"`
+			Path    []struct {
+				CID    flexString `json:"cid"`
+				FileID flexString `json:"file_id"`
+				Name   string     `json:"name"`
+				Alt    string     `json:"file_name"`
+			} `json:"path"`
+		}
+		if jerr := json.Unmarshal(fRaw, &parsed); jerr != nil {
+			return nil, 0, "", false, fmt.Errorf("%w: cloud115 cookie files 响应非 JSON: %w", ErrStorageQuery, jerr)
+		}
+		code := int64(parsed.ErrNo)
+		if code == 0 {
+			code = int64(parsed.Errno)
+		}
+		if code == 0 {
+			code = int64(parsed.Code)
+		}
+		msg := firstNonEmptyTip(parsed.Error, parsed.Message, "")
+		if !bool(parsed.State) {
+			return nil, code, msg, false, nil
+		}
+		c.RecordCookieAuthSuccess()
+		if len(parsed.Path) == 0 {
+			return nil, 0, "", true, nil
+		}
+		last := parsed.Path[len(parsed.Path)-1]
+		lastCID := strings.TrimSpace(firstNonEmptyTip(last.CID.String(), last.FileID.String()))
+		lastName := strings.TrimSpace(firstNonEmptyTip(last.Name, last.Alt))
+		if lastCID != fileID || lastName == "" {
+			return nil, 0, "", true, nil
+		}
+		info := &folderInfoData{
+			FileID:       flexString(fileID),
+			FileName:     lastName,
+			FileCategory: "0",
+		}
+		for _, anc := range parsed.Path[:len(parsed.Path)-1] {
+			aid := strings.TrimSpace(firstNonEmptyTip(anc.CID.String(), anc.FileID.String()))
+			aname := strings.TrimSpace(firstNonEmptyTip(anc.Name, anc.Alt))
+			info.Paths = append(info.Paths, struct {
+				FileID flexString `json:"file_id"`
+				Name   string     `json:"file_name"`
+			}{
+				FileID: flexString(aid),
+				Name:   aname,
+			})
+		}
+		return info, 0, "", true, nil
+	}
+
+	info, code, msg, okState, ferr := fetchPathFromFiles(base+"/files", buildFilesQuery(false))
+	if ferr != nil {
+		return nil, ferr
+	}
+	if !okState && (code == 20130827 || code == 99) {
+		info, code, msg, okState, ferr = fetchPathFromFiles(c.cookieNatsortEndpoint(), buildFilesQuery(true))
+		if ferr != nil {
+			return nil, ferr
+		}
+	}
+	if !okState {
+		codeStr := ""
+		if code != 0 {
+			codeStr = strconv.FormatInt(code, 10)
+		}
+		if isCookieAuthExpiredCode(codeStr, msg) {
+			c.RecordCookieAuthExpired(ctx, codeStr, msg)
+			return nil, fmt.Errorf("%w: %w (code=%d msg=%s)", ErrStorageQuery, ErrCookieAuthExpired, code, msg)
+		}
+		if isCookieRateLimitCode(codeStr, msg) {
+			c.qos.CoolChannel("cookie:"+ck.ID, c.maxGuardCooldown())
+			return nil, fmt.Errorf("%w: %w (code=%d msg=%s)", ErrStorageQuery, ErrCloudGuardTripped, code, msg)
+		}
+		if code == 50003 || code == 430004 || code == 990009 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%w: cloud115 cookie files 查目录信息失败 code=%d msg=%s", ErrStorageQuery, code, msg)
+	}
+	if info != nil {
+		return info, nil
+	}
+	if categoryErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStorageQuery, categoryErr)
+	}
+	return nil, nil
+}

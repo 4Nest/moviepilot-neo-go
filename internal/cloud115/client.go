@@ -118,11 +118,15 @@ type Client struct {
 	folderMu            sync.RWMutex
 	folderCache         map[string]cachedFolderItem
 	treeStore           CloudTreeStore
-	offlineStore        OfflineTaskStore
-	offlineQuotaMu      sync.RWMutex
-	offlineQuotaCache   *OfflineQuota
-	offlineQuotaValidTo time.Time
-	offlineMissingGrace time.Duration
+	offlineStore           OfflineTaskStore
+	offlineStateMu         sync.Mutex
+	offlinePollMu          sync.Mutex
+	offlinePollNextPage    int
+	offlineEmptyListStreak int
+	offlineQuotaMu         sync.RWMutex
+	offlineQuotaCache      *OfflineQuota
+	offlineQuotaValidTo    time.Time
+	offlineMissingGrace    time.Duration
 }
 
 const (
@@ -526,8 +530,8 @@ func (c *Client) invalidateAccountCache() {
 	c.usageMu.Unlock()
 }
 
-// invalidateCredentialDependentCaches 在凭据热更新、扫码换号或清除后统一失效账号缓存、直链缓存与目录缓存，
-// 防止旧账号的 linkCache / folderCache 串号污染新账号。
+// invalidateCredentialDependentCaches 在凭据热更新、扫码换号或清除后统一失效账号缓存、直链缓存、目录缓存与离线配额/轮询缓存，
+// 防止旧账号的 linkCache / folderCache / offlineQuotaCache 串号污染新账号。
 func (c *Client) invalidateCredentialDependentCaches() {
 	if c == nil {
 		return
@@ -539,6 +543,14 @@ func (c *Client) invalidateCredentialDependentCaches() {
 	c.folderMu.Lock()
 	clear(c.folderCache)
 	c.folderMu.Unlock()
+	c.offlineQuotaMu.Lock()
+	c.offlineQuotaCache = nil
+	c.offlineQuotaValidTo = time.Time{}
+	c.offlineQuotaMu.Unlock()
+	c.offlinePollMu.Lock()
+	c.offlinePollNextPage = 0
+	c.offlineEmptyListStreak = 0
+	c.offlinePollMu.Unlock()
 }
 
 func openAPICredentialEqual(a, b OpenAPICredential) bool {

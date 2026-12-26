@@ -953,7 +953,8 @@ func (s *Server) handleCloudOfflineSubmit(w http.ResponseWriter, r *http.Request
 	} else if targetCID != "" {
 		if normCID, isRoot, valid := parseCloud115TargetCID(targetCID); valid && !isRoot {
 			wpPathID = normCID
-			targetCID = normCID
+			// 仅作为无 wp_path_id/save_path 时的兼容落地目录别名使用时，不误设为后续整理目标目录 CID
+			targetCID = ""
 		} else {
 			writeDetailError(w, http.StatusBadRequest, "目标目录 CID 无效")
 			return

@@ -3380,6 +3380,60 @@ func (d *DB) UpdateOfflineTaskTrackState(ctx context.Context, storageSlug, infoH
 	return err
 }
 
+// UpdatePendingOfflineTaskFromPoll 仅当记录仍存在且 transfer_state='pending' 时原子更新远端轮询进展，
+// 保留 retries 与 target_cid，严防陈旧轮询快照覆写已终态（transferred/failed/skipped）或复活已删除任务。
+// 使用纯标准 ANSI UPDATE 语句，原生兼容 SQLite 与 PostgreSQL 17。
+func (d *DB) UpdatePendingOfflineTaskFromPoll(
+	ctx context.Context,
+	storageSlug, infoHash, name, fileID, wpPathID, status string,
+	percent float64,
+	transferState string,
+	updateLastError bool,
+	lastError string,
+	updateUpdatedAt bool,
+	updatedAt time.Time,
+) (bool, error) {
+	sets := []string{`status = ?`, `percent = ?`, `transfer_state = ?`}
+	args := []any{strings.TrimSpace(status), percent, strings.TrimSpace(transferState)}
+	if rn := strings.TrimSpace(name); rn != "" {
+		sets = append(sets, `name = ?`)
+		args = append(args, rn)
+	}
+	if fid := strings.TrimSpace(fileID); fid != "" {
+		sets = append(sets, `file_id = ?`)
+		args = append(args, fid)
+	}
+	if wp := strings.TrimSpace(wpPathID); wp != "" {
+		sets = append(sets, `wp_path_id = ?`)
+		args = append(args, wp)
+	}
+	if updateLastError {
+		sets = append(sets, `last_error = ?`)
+		args = append(args, lastError)
+	}
+	if updateUpdatedAt {
+		ts := updatedAt.UTC()
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		sets = append(sets, `updated_at = ?`)
+		args = append(args, ts)
+	}
+	args = append(args, normalizeStorageSlug(storageSlug), strings.ToLower(strings.TrimSpace(infoHash)))
+	res, err := d.Exec(ctx,
+		`UPDATE offline_task_track SET `+strings.Join(sets, ", ")+` WHERE storage_slug = ? AND info_hash = ? AND transfer_state = 'pending'`,
+		args...,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
 // DeleteOfflineTaskTrack 按 ID 删除单条离线任务追踪记录，返回被删记录以便按需联动远端删除。
 func (d *DB) DeleteOfflineTaskTrack(ctx context.Context, id int64) (*OfflineTaskTrackRecord, error) {
 	if id <= 0 {

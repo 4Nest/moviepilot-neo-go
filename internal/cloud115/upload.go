@@ -265,11 +265,37 @@ func (c *Client) GetItem(ctx context.Context, cloudPath string) (*FileItem, erro
 }
 
 // GetInfoByID 按 file_id 查询 115 元数据（优先供秒传确认与断层单点自愈使用）。
+// 遵循通道优先级与只读回退策略：纯 Cookie 模式、无 OpenAPI 凭据、OpenAPI 冷却或可回退认证错误时自动回退至 Cookie 通道。
 func (c *Client) GetInfoByID(ctx context.Context, priority domain.QoSPriority, fileID string) (*folderInfoData, error) {
+	fileID = strings.TrimSpace(fileID)
+	if fileID == "" {
+		return nil, nil
+	}
+	chPriority := c.channelPriority()
+	if chPriority == PriorityCookieOnly {
+		if !c.HasHealthyCookieChannel() {
+			return nil, fmt.Errorf("%w: %w", ErrStorageQuery, c.cookieChannelUnavailableErr())
+		}
+		return c.getInfoByIDCookie(ctx, priority, fileID)
+	}
+	if !c.HasOpenAPIChannel() {
+		if chPriority != PriorityOpenAPIOnly && c.HasHealthyCookieChannel() {
+			return c.getInfoByIDCookie(ctx, priority, fileID)
+		}
+		return nil, fmt.Errorf("%w: %w", ErrStorageQuery, ErrNotAuthenticated)
+	}
+	if chPriority != PriorityOpenAPIOnly && c.qos.IsChannelCooling("openapi") && c.HasHealthyCookieChannel() {
+		return c.getInfoByIDCookie(ctx, priority, fileID)
+	}
 	q := url.Values{}
 	q.Set("file_id", fileID)
 	raw, err := c.doOpenAPIRequest(ctx, priority, BucketAPI, http.MethodGet, "/open/folder/get_info", q, nil, "", getInfoAcceptedCodes)
 	if err != nil {
+		if c.shouldFallbackToCookieRead(err) {
+			if ckInfo, ckErr := c.getInfoByIDCookie(ctx, priority, fileID); ckErr == nil {
+				return ckInfo, nil
+			}
+		}
 		return nil, err
 	}
 	var parsed struct {
