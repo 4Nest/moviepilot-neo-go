@@ -5127,6 +5127,7 @@ func stripServerIDFromURL(raw string) string {
 	if err != nil {
 		return ""
 	}
+	u.User = nil
 	if u.RawQuery != "" {
 		q := u.Query()
 		for k := range q {
@@ -5159,9 +5160,9 @@ func stripServerIDFromURL(raw string) string {
 }
 
 // sanitizeMediaServerLinkForUser 按调用方角色脱敏媒体服务器播放/管理链接（BUG-211）：
-// 管理员保留完整链接；普通用户仅在配置了公网 play_host 且链接非内网地址时保留，并剥离 serverId 参数。
+// 始终剥离 URL Basic Auth userinfo 与凭据查询参数；管理员保留完整地址；普通用户仅在配置了公网 play_host 且链接非内网地址时保留，并剥离 serverId 参数。
 func sanitizeMediaServerLinkForUser(cli mediaserver.ServerClient, rawLink string, isAdmin bool) string {
-	link := strings.TrimSpace(rawLink)
+	link := mediaserver.StripURLCredentials(strings.TrimSpace(rawLink))
 	if link == "" {
 		return ""
 	}

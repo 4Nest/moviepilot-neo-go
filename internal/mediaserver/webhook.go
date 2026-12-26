@@ -83,10 +83,17 @@ const (
 	defaultAsyncAutoDeleteWaitWindow = 1500 * time.Millisecond
 )
 
+type webhookTargetLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // WebhookProcessor 统一解析 Emby / Jellyfin / Plex Webhook（支持 POST JSON、POST Form 与 GET 未编码 +/& 兼容），
 // 并按 SyncDeletePolicy 驱动 Emby 同步删除（待确认审批 / 自动仅删 STRM / 自动同步删云端）。
 type WebhookProcessor struct {
 	mu                      sync.RWMutex
+	targetLocksMu           sync.Mutex
+	targetLocks             map[string]*webhookTargetLock
 	claimMu                 sync.Mutex
 	inFlight                map[int64]string // confirmID -> targetKey
 	inFlightTargets         map[string]int64 // targetKey -> confirmID
@@ -1027,10 +1034,20 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 		CreatedAt:  time.Now(),
 	}
 
-	// 并发与幂等去重（B-13）：
-	// 1) 无论自动模式还是 confirm 模式，若相同删片目标已在活跃执行中，直接复用活跃记录，防止并发冲撞；
-	// 2) confirm 模式下若已存在同 targetKey 的 pending 确认单，直接幂等复用已有待审批记录，不重复建单或重发通知。
+	// 并发与幂等去重（B-13 & H20-R16-04）：
+	// 对非空 targetKey 实施按目标串行互斥，将「查重 -> 建单 -> 自动模式占槽与原子 claim」纳入同一临界段，
+	// 防止并发入站相同删片目标绕过去重产生孤儿 pending、HTTP 400 或重复审批单。
 	targetKey := deleteTargetDedupKey(rec)
+	unlockTarget := p.lockTarget(targetKey)
+	targetUnlocked := false
+	releaseTargetLock := func() {
+		if !targetUnlocked {
+			targetUnlocked = true
+			unlockTarget()
+		}
+	}
+	defer releaseTargetLock()
+
 	if targetKey != "" {
 		if activeID, exists := p.findInFlightByTarget(targetKey); exists {
 			if p.Logger != nil {
@@ -1074,6 +1091,18 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 	// 随后在脱离 HTTP 请求取消的受控 goroutine 中执行删除，并使用独立超时上下文落库/回滚。
 	if pol.Mode == SyncDeleteModeAutoStrm || pol.Mode == SyncDeleteModeAutoBoth {
 		if !p.acquireDeleteSlot(id, targetKey) {
+			// 若在极短竞态窗口内被手动审批抢占同一 targetKey，避免残留孤儿 pending 记录，并复用活跃记录
+			_ = p.ConfirmStore.UpdateStatus(ctx, id, "rejected", "duplicate_in_flight")
+			if targetKey != "" {
+				if activeID, exists := p.findInFlightByTarget(targetKey); exists {
+					if existing, gerr := p.ConfirmStore.GetByID(ctx, activeID); gerr == nil && existing != nil {
+						return existing, nil
+					}
+					rec.ID = activeID
+					rec.Status = "executing"
+					return rec, nil
+				}
+			}
 			return rec, ErrDeleteNotPending
 		}
 		claimed, claimErr := p.claimPendingConfirm(ctx, id, "executing")
@@ -1089,6 +1118,8 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 			return rec, ErrDeleteNotPending
 		}
 		rec.Status = "executing"
+		// 建单 + 占槽 + 原子 claim 已完成，立即释放 targetKey 互斥锁，避免阻塞并发查重或长耗时删除
+		releaseTargetLock()
 
 		deleteCloud := pol.Mode == SyncDeleteModeAutoBoth
 		recSnapshot := *rec
@@ -1144,6 +1175,7 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 		return &out, res.err
 	}
 
+	releaseTargetLock()
 	p.notifyPendingConfirm(ctx, rec, ev, pol)
 	return rec, nil
 }
@@ -1356,6 +1388,34 @@ func (p *WebhookProcessor) notifyPendingConfirm(ctx context.Context, rec *Delete
 
 	if p.Publisher != nil {
 		p.Publisher.Publish(ctx, domain.EventEmbyDeletePending, rec)
+	}
+}
+
+func (p *WebhookProcessor) lockTarget(targetKey string) func() {
+	if p == nil || targetKey == "" {
+		return func() {}
+	}
+	p.targetLocksMu.Lock()
+	if p.targetLocks == nil {
+		p.targetLocks = make(map[string]*webhookTargetLock)
+	}
+	entry := p.targetLocks[targetKey]
+	if entry == nil {
+		entry = &webhookTargetLock{}
+		p.targetLocks[targetKey] = entry
+	}
+	entry.refs++
+	p.targetLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		p.targetLocksMu.Lock()
+		entry.refs--
+		if entry.refs <= 0 {
+			delete(p.targetLocks, targetKey)
+		}
+		p.targetLocksMu.Unlock()
 	}
 }
 

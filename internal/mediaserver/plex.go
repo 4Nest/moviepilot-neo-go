@@ -99,8 +99,9 @@ func NewPlexClient(cfg ServerConfig) *PlexClient {
 		cfg:     cfg,
 		baseURL: standardizeBaseURL(cfg.Host),
 		httpClient: &http.Client{
-			Timeout:   timeout,
-			Transport: tr,
+			Timeout:       timeout,
+			Transport:     tr,
+			CheckRedirect: mediaServerCheckRedirect,
 		},
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"path"
 	"regexp"
@@ -454,20 +455,90 @@ var sensitiveQueryKeys = map[string]bool{
 	"accesstoken": true, "access_token": true, "token": true,
 }
 
-// StripURLCredentials 剥离媒体服务器 URL 中的凭据查询参数，严禁外泄至日志或前端。
+// StripURLCredentials 剥离媒体服务器 URL 中的凭据（含 Basic Auth userinfo 与敏感查询参数），严禁外泄至日志或前端。
 func StripURLCredentials(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u.RawQuery == "" {
+	if err != nil {
 		return raw
 	}
-	q := u.Query()
-	for k := range q {
-		if sensitiveQueryKeys[strings.ToLower(k)] {
-			q.Del(k)
+	userChanged := false
+	if u.User != nil {
+		u.User = nil
+		userChanged = true
+	}
+	queryChanged := false
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			if sensitiveQueryKeys[strings.ToLower(k)] {
+				q.Del(k)
+				queryChanged = true
+			}
+		}
+		if queryChanged {
+			u.RawQuery = q.Encode()
 		}
 	}
-	u.RawQuery = q.Encode()
+	if !userChanged && !queryChanged {
+		return raw
+	}
 	return u.String()
+}
+
+func normalizedMediaServerPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func sameMediaServerOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		normalizedMediaServerPort(a) == normalizedMediaServerPort(b)
+}
+
+// mediaServerCheckRedirect 保护媒体服务器 HTTP 客户端重定向链路：
+// 1. 限制最大跳转次数（最多 5 跳）；
+// 2. 同源重定向（scheme + hostname + 规范化端口完全一致）正常放行；
+// 3. 跨源重定向强制剥离全部自定义与标准认证头（X-Emby-Token / X-Plex-Token / X-Emby-Authorization / X-Ugreen-Token / Authorization / Cookie 等），严禁凭据跨源外泄。
+func mediaServerCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("mediaserver: stopped after 5 redirects")
+	}
+	if len(via) == 0 || req == nil || req.URL == nil {
+		return nil
+	}
+	prev := via[len(via)-1]
+	origin := via[0]
+	if prev == nil || origin == nil || !sameMediaServerOrigin(origin.URL, req.URL) || !sameMediaServerOrigin(prev.URL, req.URL) {
+		for _, hdr := range []string{
+			"Authorization",
+			"Proxy-Authorization",
+			"Cookie",
+			"X-Emby-Token",
+			"X-Emby-Authorization",
+			"X-Plex-Token",
+			"X-Ugreen-Token",
+			"X-Ugreen-Security-Code",
+		} {
+			req.Header.Del(hdr)
+		}
+	}
+	return nil
 }
 
 func standardizeBaseURL(host string) string {

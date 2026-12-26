@@ -7410,6 +7410,51 @@ func cleanupStrmSidecarsInRoots(primaryPath string, allowedRoots []string, inclu
 	return removed
 }
 
+// collectSyncDeleteProtectedBoundaries 汇总同步删除孤立父目录回收时不得跨越/删除的受保护分类边界目录。
+func collectSyncDeleteProtectedBoundaries(
+	ctx context.Context,
+	database *db.DB,
+	allowedRoots []string,
+	strmWriter *strm.Writer,
+) []string {
+	seen := make(map[string]struct{}, 16)
+	var out []string
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || domain.HasDotDotSegment(trimmed) {
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+			return
+		}
+		key := strings.ToLower(filepath.ToSlash(clean))
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, clean)
+	}
+	if strmWriter != nil {
+		for _, p := range strmWriter.ProtectedBoundaryDirs() {
+			add(p)
+		}
+	}
+	for _, p := range collectStrmCategoryProtectedBoundaryDirs(ctx, database, allowedRoots, nil) {
+		add(p)
+	}
+	defaultTypeDirs := []string{"电影", "电视剧", "动漫", "纪录片", "综艺", "儿童", "其他", "Movies", "Movie", "TV", "Shows", "Series", "Anime"}
+	for _, root := range allowedRoots {
+		for _, td := range defaultTypeDirs {
+			add(filepath.Join(root, td))
+		}
+		for _, part := range strm.DefaultLibraryPartitions {
+			add(filepath.Join(root, filepath.FromSlash(part)))
+		}
+	}
+	return out
+}
+
 // buildSyncDeleteExecutor 构建 Emby 同步删除执行回调（支持单条 STRM 与整季目录前缀批量清理，
 // 云端优先删除以保留失败条目的 strm_record 支撑断点续删，对已不存在的云端/本地条目完全幂等，
 // 并在安全清理后联动回收同 stem 伴生资产与孤立父目录）。
@@ -7426,6 +7471,7 @@ func buildSyncDeleteExecutor(
 		if strmWriter != nil {
 			strmWriter.SetPathGuard(latestRoots, nonEmptyStrings(configDir), nonEmptyStrings(dbSQLitePath))
 		}
+		protectedBoundaries := collectSyncDeleteProtectedBoundaries(delCtx, database, latestRoots, strmWriter)
 		// 若历史确认单（如整剧/整季目录或迁移后空壳目录）未写入 StrmPath，按最新路径映射与白名单根目录兜底解析
 		effectiveStrmPath := strings.TrimSpace(rec.StrmPath)
 		if effectiveStrmPath == "" && strings.TrimSpace(rec.ItemPath) != "" && len(latestRoots) > 0 {
@@ -7760,17 +7806,17 @@ func buildSyncDeleteExecutor(
 			}
 			// 仅当整批目标均无失败时才执行目录级残余清理，避免误删因云端失败保留的待重试 .strm / strm_record
 			if firstErr == nil && effectiveStrmPath != "" && !strings.HasSuffix(strings.ToLower(effectiveStrmPath), ".strm") {
-				if dErr := safeRemoveStrmDirectoryInRoots(delCtx, strmWriter, effectiveStrmPath, latestRoots, deleteCloud); dErr != nil {
+				if dErr := safeRemoveStrmDirectoryInRoots(delCtx, strmWriter, effectiveStrmPath, latestRoots, deleteCloud, protectedBoundaries); dErr != nil {
 					firstErr = dErr
 				}
-				chain.CleanupOrphanLibraryParents(filepath.Dir(filepath.Clean(effectiveStrmPath)), latestRoots)
+				chain.CleanupOrphanLibraryParents(filepath.Dir(filepath.Clean(effectiveStrmPath)), latestRoots, protectedBoundaries)
 			}
-			// CleanupOrphanLibraryParents 对含 .strm/视频文件的目录 Fail-Closed 保护，可安全对已删条目父目录执行级联回收
+			// CleanupOrphanLibraryParents 对含 .strm/视频文件的目录与受保护分类边界 Fail-Closed 保护，可安全对已删条目父目录执行级联回收
 			sort.Slice(dirsToCleanup, func(i, j int) bool {
 				return len(dirsToCleanup[i]) > len(dirsToCleanup[j])
 			})
 			for _, d := range dirsToCleanup {
-				chain.CleanupOrphanLibraryParents(d, latestRoots)
+				chain.CleanupOrphanLibraryParents(d, latestRoots, protectedBoundaries)
 			}
 			return firstErr
 		}
@@ -7848,12 +7894,12 @@ func buildSyncDeleteExecutor(
 					return sErr
 				}
 				cleanupStrmSidecarsInRoots(effectiveStrmPath, latestRoots, deleteCloud)
-				chain.CleanupOrphanLibraryParents(filepath.Dir(filepath.Clean(effectiveStrmPath)), latestRoots)
+				chain.CleanupOrphanLibraryParents(filepath.Dir(filepath.Clean(effectiveStrmPath)), latestRoots, protectedBoundaries)
 			} else {
-				if dErr := safeRemoveStrmDirectoryInRoots(delCtx, strmWriter, effectiveStrmPath, latestRoots, deleteCloud); dErr != nil {
+				if dErr := safeRemoveStrmDirectoryInRoots(delCtx, strmWriter, effectiveStrmPath, latestRoots, deleteCloud, protectedBoundaries); dErr != nil {
 					return dErr
 				}
-				chain.CleanupOrphanLibraryParents(filepath.Dir(filepath.Clean(effectiveStrmPath)), latestRoots)
+				chain.CleanupOrphanLibraryParents(filepath.Dir(filepath.Clean(effectiveStrmPath)), latestRoots, protectedBoundaries)
 			}
 		}
 		if effectiveStrmPath == "" && (!deleteCloud || rec.CloudPath == "") {
@@ -7868,7 +7914,7 @@ func buildSyncDeleteExecutor(
 // - 严禁删除 STRM 根目录本身，且若目录内存在真实本地视频文件（.mkv/.mp4/.iso/BDMV 等）则拒绝删除防误伤；
 // - 清理目录内的 .strm（及 removeSubtitles=true 时的外挂字幕/音轨）后，委托 CleanupOrphanLibraryParents
 //   安全清理刮削元数据、系统垃圾并向上级联回收孤立空目录（遇未知文件 Fail-Closed 保护不动）。
-func safeRemoveStrmDirectoryInRoots(ctx context.Context, strmWriter *strm.Writer, dirPath string, allowedRoots []string, removeSubtitles bool) error {
+func safeRemoveStrmDirectoryInRoots(ctx context.Context, strmWriter *strm.Writer, dirPath string, allowedRoots []string, removeSubtitles bool, protectedBoundaryDirs ...[]string) error {
 	validDir, err := domain.ValidatePathStrictlyUnderRoots(dirPath, allowedRoots...)
 	if err != nil {
 		return errors.New("目标路径未映射到允许的本地 STRM 根目录内，请先核对路径映射后再执行删除")
@@ -7898,7 +7944,7 @@ func safeRemoveStrmDirectoryInRoots(ctx context.Context, strmWriter *strm.Writer
 				return err
 			}
 			cleanupStrmSidecarsInRoots(validDir, allowedRoots, removeSubtitles)
-			chain.CleanupOrphanLibraryParents(filepath.Dir(validDir), allowedRoots)
+			chain.CleanupOrphanLibraryParents(filepath.Dir(validDir), allowedRoots, protectedBoundaryDirs...)
 			return nil
 		}
 		return errors.New("目标路径不是允许删除的 STRM 文件或目录")
@@ -7954,8 +8000,8 @@ func safeRemoveStrmDirectoryInRoots(ctx context.Context, strmWriter *strm.Writer
 	for _, sub := range subtitleFiles {
 		_ = os.Remove(sub)
 	}
-	// 委托统一媒体库孤立元数据与空目录级联回收原语（遇未知文件自动 Fail-Closed 停住不删）
-	chain.CleanupOrphanLibraryParents(validDir, allowedRoots)
+	// 委托统一媒体库孤立元数据与空目录级联回收原语（遇未知文件或受保护分类边界自动 Fail-Closed 停住不删）
+	chain.CleanupOrphanLibraryParents(validDir, allowedRoots, protectedBoundaryDirs...)
 	return nil
 }
 
