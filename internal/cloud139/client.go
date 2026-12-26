@@ -57,6 +57,7 @@ type Client struct {
 	readySF        singleflight.Group
 
 	cacheMu   sync.RWMutex
+	cacheGen  uint64
 	pathIndex map[string]FileItem
 	dirCache  map[string]dirCacheEntry
 }
@@ -69,20 +70,29 @@ func NewClient(cfg Config) *Client {
 	if slug == "" {
 		slug = DefaultStorageSlug
 	}
+	noRedirect := func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	httpCli := cfg.HTTPClient
 	if httpCli == nil {
 		httpCli = &http.Client{
-			Timeout: 40 * time.Second,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Timeout:       40 * time.Second,
+			Transport:     newSafeCloud139Transport(cfg.AllowAnyHost),
+			CheckRedirect: noRedirect,
 		}
 	}
 	uploadCli := cfg.UploadHTTPClient
 	if uploadCli == nil {
 		uploadCli = &http.Client{
-			Timeout: 0, // 单片大文件上传由 context 与底层 Dialer 控制
+			Timeout:       0, // 单片大文件上传由 context 与底层 Dialer 控制
+			Transport:     newSafeCloud139Transport(cfg.AllowAnyHost),
+			CheckRedirect: noRedirect,
 		}
+	} else if uploadCli.CheckRedirect == nil {
+		// 浅拷贝外部传入的上传客户端并补齐禁止自动跟随重定向策略，防止跨源/不安全跳转泄凭据或数据。
+		cp := *uploadCli
+		cp.CheckRedirect = noRedirect
+		uploadCli = &cp
 	}
 	interval := cfg.MinRequestInterval
 	if interval == 0 {
@@ -125,21 +135,38 @@ func NewClient(cfg Config) *Client {
 	}
 }
 
+// AllowAnyHost 返回当前客户端是否允许连接非官方域（仅单测 mock 模式为 true）。
+func (c *Client) AllowAnyHost() bool {
+	if c == nil {
+		return false
+	}
+	return c.allowAnyHost
+}
+
 // SyncCredential 线程安全热更新移动云盘凭据与运行配置。
 func (c *Client) SyncCredential(cred Credential) {
 	if c == nil {
 		return
 	}
+	normMode := NormalizeMode(string(cred.Mode))
+	normAPIHost := strings.TrimRight(strings.TrimSpace(cred.APIHost), "/")
+	if normAPIHost != "" {
+		if valid, err := ValidateAPIHost(normAPIHost, c.allowAnyHost); err == nil {
+			normAPIHost = valid
+		} else {
+			if c.logger != nil {
+				c.logger.Warn("移动云盘丢弃不受信任的 api_host，将重新通过官方路由探测", "error", err.Error())
+			}
+			normAPIHost = ""
+		}
+	}
 	norm := Credential{
 		Authorization: NormalizeAuthorization(cred.Authorization),
-		Mode:          NormalizeMode(string(cred.Mode)),
-		RootID:        strings.TrimSpace(cred.RootID),
-		APIHost:       strings.TrimRight(strings.TrimSpace(cred.APIHost), "/"),
+		Mode:          normMode,
+		RootID:        NormalizeRootIDForMode(normMode, cred.RootID),
+		APIHost:       normAPIHost,
 		Phone:         strings.TrimSpace(cred.Phone),
 		ExpiresAt:     cred.ExpiresAt,
-	}
-	if norm.RootID == "" {
-		norm.RootID = DefaultRootID(norm.Mode)
 	}
 	if norm.Authorization != "" {
 		if _, phone, _, expMs, err := ParseAuthorization(norm.Authorization); err == nil {
@@ -191,21 +218,33 @@ func (c *Client) HasAuth() bool {
 	return strings.TrimSpace(c.cred.Authorization) != ""
 }
 
-// InvalidateCache 清空内存目录与路径索引缓存。
+// InvalidateCache 清空内存目录与路径索引缓存，并递增 cacheGen 阻止在途旧快照回填。
 func (c *Client) InvalidateCache() {
 	if c == nil {
 		return
 	}
 	c.cacheMu.Lock()
+	c.cacheGen++
 	c.pathIndex = make(map[string]FileItem)
 	c.dirCache = make(map[string]dirCacheEntry)
 	c.cacheMu.Unlock()
+}
+
+func (c *Client) snapshotCacheGen() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.cacheMu.RLock()
+	gen := c.cacheGen
+	c.cacheMu.RUnlock()
+	return gen
 }
 
 func (c *Client) invalidatePathPrefix(cloudPath string) {
 	norm := normalizeCloudPath(cloudPath)
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
+	c.cacheGen++
 	parent := path.Dir(norm)
 	for k := range c.dirCache {
 		if k == norm || k == parent || strings.HasPrefix(k, norm+"/") {
@@ -223,6 +262,7 @@ func (c *Client) invalidateMissingSubtree(cloudPath string) {
 	norm := normalizeCloudPath(cloudPath)
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
+	c.cacheGen++
 	for k := range c.dirCache {
 		if k == norm || strings.HasPrefix(k, norm+"/") {
 			delete(c.dirCache, k)
@@ -346,9 +386,20 @@ func (c *Client) prepareCredential(ctx context.Context, cred Credential, applyTh
 		cred.Mode = ModePersonalNew
 		changed = true
 	}
-	if cred.RootID == "" {
-		cred.RootID = DefaultRootID(cred.Mode)
+	if compatRoot := NormalizeRootIDForMode(cred.Mode, cred.RootID); cred.RootID != compatRoot {
+		cred.RootID = compatRoot
 		changed = true
+	}
+	if strings.TrimSpace(cred.APIHost) != "" {
+		if valid, verr := ValidateAPIHost(cred.APIHost, c.allowAnyHost); verr == nil {
+			if cred.APIHost != valid {
+				cred.APIHost = valid
+				changed = true
+			}
+		} else {
+			cred.APIHost = ""
+			changed = true
+		}
 	}
 	if cred.Phone != phone {
 		cred.Phone = phone
@@ -419,6 +470,9 @@ func (c *Client) prepareCredential(ctx context.Context, cred Credential, applyTh
 }
 
 func (c *Client) refreshAuthToken(ctx context.Context, prefix, phone, token string) (string, int64, error) {
+	if _, err := ValidateAPIHost(c.authRefreshURL, c.allowAnyHost); err != nil {
+		return "", 0, &CloudError{Kind: "configuration", Code: "untrusted_host", Message: err.Error(), Cause: err}
+	}
 	var escToken, escPhone bytes.Buffer
 	_ = xml.EscapeText(&escToken, []byte(token))
 	_ = xml.EscapeText(&escPhone, []byte(phone))
@@ -531,6 +585,9 @@ func (c *Client) mobileDo(ctx context.Context, authBase64, rawURL string, body a
 }
 
 func (c *Client) mobileDoOnce(ctx context.Context, authBase64, rawURL string, rawBody []byte) (object, error) {
+	if _, err := ValidateAPIHost(rawURL, c.allowAnyHost); err != nil {
+		return nil, &CloudError{Kind: "configuration", Code: "untrusted_host", Message: err.Error(), Cause: err}
+	}
 	if err := c.waitThrottle(ctx); err != nil {
 		return nil, err
 	}
@@ -599,20 +656,48 @@ func mobileResponseError(r object) error {
 }
 
 // TestConnection 测试给定临时凭据（若 nil 则测当前运行期凭据）的连通性、路由与空间配额。
+// 当 override 的 Authorization 为空但指定了草稿 Mode 或 RootID 时，复用运行期 Authorization 并应用草稿配置，且不污染运行期状态。
 func (c *Client) TestConnection(ctx context.Context, override *Credential) (*QuotaInfo, error) {
 	var cred Credential
-	if override != nil && strings.TrimSpace(override.Authorization) != "" {
+	hasAuthOverride := override != nil && strings.TrimSpace(override.Authorization) != ""
+	hasDraftMode := override != nil && strings.TrimSpace(string(override.Mode)) != ""
+	hasDraftRoot := override != nil && strings.TrimSpace(override.RootID) != ""
+
+	switch {
+	case hasAuthOverride:
 		cred = *override
 		cred.Mode = NormalizeMode(string(cred.Mode))
-		if cred.RootID == "" {
-			cred.RootID = DefaultRootID(cred.Mode)
-		}
+		cred.RootID = NormalizeRootIDForMode(cred.Mode, cred.RootID)
+		cred.APIHost = ""
 		var err error
 		cred, _, err = c.prepareCredential(ctx, cred, false)
 		if err != nil {
 			return nil, err
 		}
-	} else {
+	case hasDraftMode || hasDraftRoot:
+		base := c.SnapshotCredential()
+		if strings.TrimSpace(base.Authorization) == "" {
+			return nil, ErrNotConfigured
+		}
+		cred = base
+		if hasDraftMode {
+			nextMode := NormalizeMode(string(override.Mode))
+			if nextMode != cred.Mode {
+				cred.Mode = nextMode
+				cred.APIHost = ""
+				cred.RootID = ""
+			}
+		}
+		if hasDraftRoot {
+			cred.RootID = strings.TrimSpace(override.RootID)
+		}
+		cred.RootID = NormalizeRootIDForMode(cred.Mode, cred.RootID)
+		var err error
+		cred, _, err = c.prepareCredential(ctx, cred, false)
+		if err != nil {
+			return nil, err
+		}
+	default:
 		var err error
 		cred, err = c.ensureReady(ctx)
 		if err != nil {
@@ -678,15 +763,24 @@ func (c *Client) fetchQuotaWithCred(ctx context.Context, cred Credential) (*Quot
 	return info, nil
 }
 
-// ListDir 完整列举指定移动云盘目录的直接子项，并回写内存路径索引。
+// ListDir 完整列举指定移动云盘目录的直接子项，并按 cacheGen 安全回写内存路径索引。
+// 若仅传入非根 parentID 且未提供有效非根 parentPath，会先尝试从内存索引还原真实父路径；
+// 仍无法还原时绝不伪造根路径或污染 dirCache["/"] 与 pathIndex。
 func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]FileItem, error) {
 	cred, err := c.ensureReady(ctx)
 	if err != nil {
 		return nil, err
 	}
-	normPath := normalizeCloudPath(parentPath)
+	rawTrimPath := strings.TrimSpace(parentPath)
 	pid := strings.TrimSpace(parentID)
+
+	var (
+		normPath        string
+		parentPathKnown bool
+	)
 	if pid == "" {
+		normPath = normalizeCloudPath(rawTrimPath)
+		parentPathKnown = true
 		if normPath == "/" {
 			pid = cred.RootID
 		} else {
@@ -699,17 +793,60 @@ func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]Fi
 			}
 			pid = item.FileID
 		}
+	} else if isProtectedRootID(pid, cred) {
+		normPath = "/"
+		parentPathKnown = true
+		if pid == "/" || pid == "0" {
+			pid = cred.RootID
+		}
+	} else {
+		// 非根 parentID：仅当调用方明确给出非根路径，或内存索引可还原该 ID 的真实非根路径时，才拼装路径并写缓存。
+		if rawTrimPath != "" {
+			cand := normalizeCloudPath(rawTrimPath)
+			if cand != "/" && rawTrimPath != pid {
+				normPath = cand
+				parentPathKnown = true
+			}
+		}
+		if !parentPathKnown {
+			if cached, ok := c.LookupCachedItemByID(pid); ok && cached != nil {
+				if cand := normalizeCloudPath(cached.Path); cand != "" && cand != "/" {
+					normPath = cand
+					parentPathKnown = true
+				}
+			}
+		}
 	}
+
+	gen := c.snapshotCacheGen()
 	items, err := c.listDirWithCred(ctx, cred, pid, normPath, 0)
 	if err != nil {
 		return nil, err
 	}
-	c.cacheDirListing(normPath, items)
+	if parentPathKnown && normPath != "" {
+		c.cacheDirListingIfGen(normPath, items, gen)
+	}
 	return items, nil
 }
 
+func optionalJSONAnySlice(m object, key string) ([]any, bool) {
+	raw, exists := m[key]
+	if !exists || raw == nil {
+		return nil, true
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	return arr, true
+}
+
 func (c *Client) listDirWithCred(ctx context.Context, cred Credential, parentID, parentPath string, maxPages int) ([]FileItem, error) {
-	normParent := normalizeCloudPath(parentPath)
+	hasParentPath := strings.TrimSpace(parentPath) != ""
+	normParent := ""
+	if hasParentPath {
+		normParent = normalizeCloudPath(parentPath)
+	}
 	if parentID == "" {
 		parentID = cred.RootID
 	}
@@ -746,9 +883,19 @@ func (c *Client) listDirWithCred(ctx context.Context, cred Credential, parentID,
 			if err != nil {
 				return nil, err
 			}
-			data := objVal(objVal(r["data"])["getDiskResult"])
-			dirs, dirOK := data["catalogList"].([]any)
-			files, fileOK := data["contentList"].([]any)
+			rawDisk, hasDisk := objVal(r["data"])["getDiskResult"]
+			data, diskObjOK := rawDisk.(object)
+			if !hasDisk || !diskObjOK || data == nil {
+				return nil, &CloudError{Kind: "protocol", Code: "missing_disk_list", Message: "移动旧版个人云目录响应缺少有效列表"}
+			}
+			_, hasCatalog := data["catalogList"]
+			_, hasContent := data["contentList"]
+			_, hasNodeCount := data["nodeCount"]
+			if !hasCatalog && !hasContent && !hasNodeCount {
+				return nil, &CloudError{Kind: "protocol", Code: "missing_disk_list", Message: "移动旧版个人云目录响应缺少有效列表"}
+			}
+			dirs, dirOK := optionalJSONAnySlice(data, "catalogList")
+			files, fileOK := optionalJSONAnySlice(data, "contentList")
 			if !dirOK || !fileOK {
 				return nil, &CloudError{Kind: "protocol", Code: "missing_disk_list", Message: "移动旧版个人云目录响应缺少有效列表"}
 			}
@@ -773,17 +920,26 @@ func (c *Client) listDirWithCred(ctx context.Context, cred Credential, parentID,
 			if err != nil {
 				return nil, err
 			}
-			data := objVal(r["data"])
-			var ok bool
-			rows, ok = data["items"].([]any)
-			if !ok {
+			data, dataOK := r["data"].(object)
+			if !dataOK || data == nil {
 				return nil, &CloudError{Kind: "protocol", Code: "missing_items", Message: "移动云盘目录响应缺少有效条目列表"}
 			}
-			rawCursor, present := data["nextPageCursor"]
-			if !present {
-				return nil, &CloudError{Kind: "protocol", Code: "missing_cursor", Message: "移动云盘目录响应缺少分页游标"}
+			rawItems, hasItems := data["items"]
+			if !hasItems {
+				return nil, &CloudError{Kind: "protocol", Code: "missing_items", Message: "移动云盘目录响应缺少有效条目列表"}
 			}
-			if rawCursor == nil {
+			if rawItems == nil {
+				rows = nil
+			} else {
+				var ok bool
+				rows, ok = rawItems.([]any)
+				if !ok {
+					return nil, &CloudError{Kind: "protocol", Code: "missing_items", Message: "移动云盘目录响应缺少有效条目列表"}
+				}
+			}
+			rawCursor, present := data["nextPageCursor"]
+			if !present || rawCursor == nil {
+				// 移动云盘空目录或末页可能省略 nextPageCursor 或返回 null，均视为无下一页。
 				nextCursor = ""
 			} else if cs, isStr := rawCursor.(string); isStr {
 				nextCursor = cs
@@ -844,10 +1000,12 @@ func (c *Client) listDirWithCred(ctx context.Context, cred Credential, parentID,
 				return nil, &CloudError{Kind: "protocol", Code: "duplicate_entry", Message: "移动云盘目录分页包含重复条目，请重试"}
 			}
 			seenIDs[fi.FileID] = true
-			if normParent == "/" {
-				fi.Path = "/" + fi.Name
-			} else {
-				fi.Path = normParent + "/" + fi.Name
+			if hasParentPath {
+				if normParent == "/" {
+					fi.Path = "/" + fi.Name
+				} else {
+					fi.Path = normParent + "/" + fi.Name
+				}
 			}
 			items = append(items, fi)
 		}
@@ -881,11 +1039,15 @@ func (c *Client) listDirWithCred(ctx context.Context, cred Credential, parentID,
 	return nil, &CloudError{Kind: "protocol", Code: "page_limit", Message: "移动云盘目录超过分页上限"}
 }
 
-func (c *Client) cacheDirListing(dirPath string, items []FileItem) {
+func (c *Client) cacheDirListingIfGen(dirPath string, items []FileItem, expectedGen uint64) {
 	norm := normalizeCloudPath(dirPath)
 	copied := make([]FileItem, len(items))
 	copy(copied, items)
 	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if c.cacheGen != expectedGen {
+		return
+	}
 	c.dirCache[norm] = dirCacheEntry{
 		items:     copied,
 		expiresAt: time.Now().Add(45 * time.Second),
@@ -896,6 +1058,9 @@ func (c *Client) cacheDirListing(dirPath string, items []FileItem) {
 	}
 	livePaths := make(map[string]struct{}, len(copied))
 	for _, it := range copied {
+		if strings.TrimSpace(it.Path) == "" {
+			continue
+		}
 		p := normalizeCloudPath(it.Path)
 		livePaths[p] = struct{}{}
 		c.pathIndex[p] = it
@@ -911,7 +1076,6 @@ func (c *Client) cacheDirListing(dirPath string, items []FileItem) {
 			}
 		}
 	}
-	c.cacheMu.Unlock()
 }
 
 func (c *Client) cachedDirItems(dirPath string) ([]FileItem, bool) {
@@ -991,10 +1155,17 @@ func (c *Client) ProbeIsDirByID(ctx context.Context, fileID string) (isDir bool,
 	if err != nil {
 		return false, false
 	}
-	data := objVal(objVal(r["data"])["getDiskResult"])
-	_, dirOK := data["catalogList"].([]any)
-	_, fileOK := data["contentList"].([]any)
-	if dirOK && fileOK {
+	rawDisk, hasDisk := objVal(r["data"])["getDiskResult"]
+	data, diskObjOK := rawDisk.(object)
+	if !hasDisk || !diskObjOK || data == nil {
+		return false, false
+	}
+	_, hasCatalog := data["catalogList"]
+	_, hasContent := data["contentList"]
+	_, hasNodeCount := data["nodeCount"]
+	_, dirOK := optionalJSONAnySlice(data, "catalogList")
+	_, fileOK := optionalJSONAnySlice(data, "contentList")
+	if (hasCatalog || hasContent || hasNodeCount) && dirOK && fileOK {
 		return true, true
 	}
 	return false, false
@@ -1031,12 +1202,13 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 			nextPath = curPath + "/" + seg
 		}
 
-		// 强制旁路 45s 内存目录缓存，实时回源 /file/list 校验并顺手刷新 dirCache
+		// 强制旁路 45s 内存目录缓存，实时回源 /file/list 校验并按 cacheGen 安全刷新 dirCache
+		gen := c.snapshotCacheGen()
 		items, lerr := c.listDirWithCred(ctx, cred, curID, curPath, 0)
 		if lerr != nil {
 			return nil, lerr
 		}
-		c.cacheDirListing(curPath, items)
+		c.cacheDirListingIfGen(curPath, items, gen)
 
 		var matched *FileItem
 		for i := range items {
@@ -1095,12 +1267,13 @@ func (c *Client) EnsureFolder(ctx context.Context, cloudDir string) (*FileItem, 
 
 		items, hit := c.cachedDirItems(curPath)
 		if !hit {
+			gen := c.snapshotCacheGen()
 			var lerr error
 			items, lerr = c.listDirWithCred(ctx, cred, curID, curPath, 0)
 			if lerr != nil {
 				return nil, lerr
 			}
-			c.cacheDirListing(curPath, items)
+			c.cacheDirListingIfGen(curPath, items, gen)
 		}
 
 		var found *FileItem
@@ -1115,11 +1288,12 @@ func (c *Client) EnsureFolder(ctx context.Context, cloudDir string) (*FileItem, 
 			}
 		}
 		if found == nil && hit {
+			gen := c.snapshotCacheGen()
 			fresh, lerr := c.listDirWithCred(ctx, cred, curID, curPath, 0)
 			if lerr != nil {
 				return nil, lerr
 			}
-			c.cacheDirListing(curPath, fresh)
+			c.cacheDirListingIfGen(curPath, fresh, gen)
 			for i := range fresh {
 				if fresh[i].Name == seg {
 					if !fresh[i].IsDir {
@@ -1199,11 +1373,12 @@ func (c *Client) createSingleFolder(ctx context.Context, cred Credential, parent
 	}
 
 	c.invalidatePathPrefix(parentPath)
+	gen := c.snapshotCacheGen()
 	fresh, err := c.listDirWithCred(ctx, cred, parentID, parentPath, 0)
 	if err != nil {
 		return nil, err
 	}
-	c.cacheDirListing(parentPath, fresh)
+	c.cacheDirListingIfGen(parentPath, fresh, gen)
 	for i := range fresh {
 		if fresh[i].Name == name && fresh[i].IsDir {
 			cp := fresh[i]
