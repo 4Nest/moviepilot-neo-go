@@ -98,8 +98,10 @@ func (c *DoubanClient) SetHTTPClient(hc *http.Client) {
 		hc = &http.Client{Timeout: 15 * time.Second}
 	}
 	c.mu.Lock()
+	old := c.client
 	c.client = hc
 	c.mu.Unlock()
+	closeReplacedHTTPClientIdle(old, hc)
 }
 
 func (c *DoubanClient) httpClientSnapshot() *http.Client {

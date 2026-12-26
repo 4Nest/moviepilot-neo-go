@@ -63,29 +63,82 @@ type loginAccessTokenRequest struct {
 	OTPPassword string `json:"otp_password,omitempty"`
 }
 
+const maxLoginBodyBytes int64 = 64 << 10 // 登录接口请求体硬上限 64 KiB，防未认证大包落盘 DoS
+
 func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	var username, password, otpPassword string
+	clientIP := s.clientIPFromRequest(r)
 
-	ct := strings.ToLower(r.Header.Get("Content-Type"))
-	if strings.Contains(ct, "application/json") {
+	// 1. 解析任何请求体前先执行 IP 维度防爆破限流预检，避免被锁定来源继续消耗解析与磁盘资源
+	if s.deps.Auth != nil && s.deps.Auth.RateLimiter != nil {
+		if allowed, retryAfter := s.deps.Auth.RateLimiter.Check("login", clientIP, ""); !allowed {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "用户登录被 IP 限流预检拦截",
+					"client_ip", clientIP,
+					"reason", "ip_rate_limited",
+					"retry_after", retryAfter,
+				)
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			writeDetailError(w, http.StatusTooManyRequests, "尝试过于频繁，请稍后再试")
+			return
+		}
+	}
+
+	// 2. 任何 body 解析前强制套用严格体积上限，超限立即返回 413 且绝不写入临时磁盘文件
+	if r.ContentLength > maxLoginBodyBytes {
+		writeDetailError(w, http.StatusRequestEntityTooLarge, "登录请求体过大")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+
+	var username, password, otpPassword string
+	var maxBytesErr *http.MaxBytesError
+
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	switch {
+	case strings.Contains(ct, "application/json"):
 		var body loginAccessTokenRequest
 		if err := decodeJSONBody(r, &body); err != nil {
+			if errors.As(err, &maxBytesErr) {
+				writeDetailError(w, http.StatusRequestEntityTooLarge, "登录请求体过大")
+				return
+			}
 			writeDetailError(w, http.StatusBadRequest, "无效的登录请求体")
 			return
 		}
 		username = body.Username
 		password = body.Password
 		otpPassword = body.OTPPassword
-	} else {
-		_ = r.ParseMultipartForm(1 << 20)
-		_ = r.ParseForm()
+	case strings.HasPrefix(ct, "multipart/form-data"):
+		if err := r.ParseMultipartForm(maxLoginBodyBytes); err != nil {
+			if errors.As(err, &maxBytesErr) {
+				writeDetailError(w, http.StatusRequestEntityTooLarge, "登录请求体过大")
+				return
+			}
+			writeDetailError(w, http.StatusBadRequest, "无效的登录请求体")
+			return
+		}
+		username = r.FormValue("username")
+		password = r.FormValue("password")
+		otpPassword = r.FormValue("otp_password")
+	default:
+		if err := r.ParseForm(); err != nil {
+			if errors.As(err, &maxBytesErr) {
+				writeDetailError(w, http.StatusRequestEntityTooLarge, "登录请求体过大")
+				return
+			}
+		}
 		username = r.FormValue("username")
 		password = r.FormValue("password")
 		otpPassword = r.FormValue("otp_password")
 	}
 
-	clientIP := s.clientIPFromRequest(r)
 	allowed, retryAfter, finishLimit := s.deps.Auth.RateLimiter.Reserve("login", clientIP, username)
 	if !allowed {
 		if s.deps.Logs != nil {

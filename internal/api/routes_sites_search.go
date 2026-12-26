@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -2540,8 +2542,7 @@ func (s *Server) handleSearchMediaStream(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) executeSSESearch(w http.ResponseWriter, r *http.Request, mediaID string) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		writeDetailError(w, http.StatusInternalServerError, "当前连接不支持 SSE 推流")
 		return
 	}
@@ -2550,13 +2551,48 @@ func (s *Server) executeSSESearch(w http.ResponseWriter, r *http.Request, mediaI
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
+	const sseWriteTimeout = 10 * time.Second
+	sseCtx, sseCancel := context.WithCancel(r.Context())
+	defer sseCancel()
+
+	rc := http.NewResponseController(w)
+	var emitMu sync.Mutex
+	var writerClosed bool
+	var writerFailed bool
+	defer func() {
+		emitMu.Lock()
+		writerClosed = true
+		emitMu.Unlock()
+	}()
+
 	emit := func(evName string, payload any) {
+		if sseCtx.Err() != nil {
+			return
+		}
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			return
 		}
-		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evName, raw)
-		flusher.Flush()
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		if writerClosed || writerFailed || sseCtx.Err() != nil {
+			return
+		}
+		if derr := rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)); derr == nil {
+			defer func() {
+				_ = rc.SetWriteDeadline(time.Time{})
+			}()
+		}
+		if _, werr := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evName, raw); werr != nil {
+			writerFailed = true
+			sseCancel()
+			return
+		}
+		if ferr := rc.Flush(); ferr != nil && !errors.Is(ferr, http.ErrNotSupported) {
+			writerFailed = true
+			sseCancel()
+			return
+		}
 	}
 
 	if s.deps.SearchChain == nil {
@@ -2564,25 +2600,25 @@ func (s *Server) executeSSESearch(w http.ResponseWriter, r *http.Request, mediaI
 		return
 	}
 	params := s.buildSearchParams(r, mediaID)
-	if blocked, skipped, msg := s.isSiteAuthBlockedForSearch(r.Context(), params.SiteIDs); blocked {
+	if blocked, skipped, msg := s.isSiteAuthBlockedForSearch(sseCtx, params.SiteIDs); blocked {
 		errPayload := s.siteAuthRequiredData(skipped)
 		errPayload["message"] = msg
 		emit("error", errPayload)
 		return
 	}
-	doneEmitted := false
-	items, err := s.deps.SearchChain.SearchStream(r.Context(), params, func(ev indexer.SearchSSEEvent) {
+	var doneEmitted atomic.Bool
+	items, err := s.deps.SearchChain.SearchStream(sseCtx, params, func(ev indexer.SearchSSEEvent) {
 		if ev.Event == indexer.SSEEventDone {
-			doneEmitted = true
+			doneEmitted.Store(true)
 		}
-		emit(string(ev.Event), sanitizeSearchSSEEventForViewer(r.Context(), ev))
+		emit(string(ev.Event), sanitizeSearchSSEEventForViewer(sseCtx, ev))
 	})
 	if err != nil {
 		emit("error", map[string]any{"message": err.Error()})
 		return
 	}
-	s.setLastSearch(r.Context(), sanitizeSearchItemsForViewer(r.Context(), items))
-	if !doneEmitted {
+	s.setLastSearch(sseCtx, sanitizeSearchItemsForViewer(sseCtx, items))
+	if !doneEmitted.Load() {
 		emit("done", map[string]any{"total": len(items)})
 	}
 }

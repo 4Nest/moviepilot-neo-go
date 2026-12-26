@@ -97,8 +97,10 @@ func (c *TVDBClient) SetHTTPClient(hc *http.Client) {
 		hc = &http.Client{Timeout: 20 * time.Second}
 	}
 	c.mu.Lock()
+	old := c.client
 	c.client = hc
 	c.mu.Unlock()
+	closeReplacedHTTPClientIdle(old, hc)
 }
 
 func (c *TVDBClient) httpClientSnapshot() *http.Client {

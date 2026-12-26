@@ -1458,10 +1458,12 @@ func (a *pluginMetadataAdapter) GetDouban(ctx context.Context, doubanID string, 
 	}, nil
 }
 
-// resolveProxySettingsFromDB 读取代理与 NO_PROXY 配置；当 Env:PROXY_HOST 存在且为空时显式停用代理，不再回落旧键。
-func (a *pluginMetadataAdapter) resolveProxySettingsFromDB(ctx context.Context) (proxyURL *url.URL, noProxy string, explicitEmpty bool) {
+// resolveProxySettingsFromDB 读取代理与 NO_PROXY 配置；
+//   - 当 Env:PROXY_HOST 存在且为空时显式停用代理（explicitEmpty=true），不再回落旧键；
+//   - 当 PROXY_HOST 非空但格式非法时返回 proxyErr（fail-closed），严禁静默降级直连或环境代理。
+func (a *pluginMetadataAdapter) resolveProxySettingsFromDB(ctx context.Context) (proxyURL *url.URL, noProxy string, explicitEmpty bool, proxyErr error) {
 	if a.db == nil {
-		return nil, strings.TrimSpace(firstNonEmptyStr(os.Getenv("NO_PROXY"), os.Getenv("no_proxy"))), false
+		return nil, strings.TrimSpace(firstNonEmptyStr(os.Getenv("NO_PROXY"), os.Getenv("no_proxy"))), false, nil
 	}
 	readKey := func(primary, fallback string) (val string, present bool) {
 		if raw, ok, err := a.db.GetConfig(ctx, primary); err == nil && ok {
@@ -1502,19 +1504,19 @@ func (a *pluginMetadataAdapter) resolveProxySettingsFromDB(ctx context.Context) 
 
 	rawProxy, present := readKey("Env:PROXY_HOST", "PROXY_HOST")
 	if present && rawProxy == "" {
-		return nil, noProxy, true
+		return nil, noProxy, true, nil
 	}
 	if rawProxy == "" {
-		return nil, noProxy, false
+		return nil, noProxy, false, nil
 	}
-	if !strings.Contains(rawProxy, "://") {
-		rawProxy = "http://" + rawProxy
+	u, err := domain.ParseStrictProxyURL(rawProxy)
+	if err != nil || u == nil {
+		if err == nil {
+			err = domain.ErrInvalidProxyURL
+		}
+		return nil, noProxy, false, err
 	}
-	u, err := url.Parse(rawProxy)
-	if err != nil || u.Host == "" {
-		return nil, noProxy, false
-	}
-	return u, noProxy, false
+	return u, noProxy, false, nil
 }
 
 func firstNonEmptyStr(vals ...string) string {
@@ -1576,7 +1578,33 @@ func canonicalProxyHostPort(u *url.URL) string {
 	return net.JoinHostPort(u.Hostname(), port)
 }
 
-func (a *pluginMetadataAdapter) getOrCreateRSSTransport(useProxy bool, proxyURL *url.URL, noProxy string, explicitEmpty bool) *http.Transport {
+func (a *pluginMetadataAdapter) getOrCreateRSSTransport(useProxy bool, proxyURL *url.URL, noProxy string, explicitEmpty bool, proxyErr error) *http.Transport {
+	var evicted []*http.Transport
+	defer func() {
+		for _, old := range evicted {
+			if old != nil {
+				old.CloseIdleConnections()
+			}
+		}
+	}()
+
+	if useProxy && proxyErr != nil {
+		// 非法 PROXY_HOST 时同步回收历史代理连接池，并返回 fail-closed Transport 拒绝出站
+		a.transportMu.Lock()
+		for k, old := range a.transports {
+			if strings.HasPrefix(k, "proxy:") {
+				evicted = append(evicted, old)
+				delete(a.transports, k)
+			}
+		}
+		a.transportMu.Unlock()
+		return &http.Transport{
+			Proxy: func(*http.Request) (*url.URL, error) {
+				return nil, proxyErr
+			},
+		}
+	}
+
 	key := "direct"
 	if useProxy {
 		if proxyURL != nil {
@@ -1591,12 +1619,21 @@ func (a *pluginMetadataAdapter) getOrCreateRSSTransport(useProxy bool, proxyURL 
 	if a.transports == nil {
 		a.transports = make(map[string]*http.Transport)
 	}
+	// 当启用代理的请求检测到 PROXY_HOST 已切换或清空时，主动淘汰旧 proxy:* 连接池防空闲连接泄漏
+	if useProxy {
+		for k, old := range a.transports {
+			if strings.HasPrefix(k, "proxy:") && k != key {
+				evicted = append(evicted, old)
+				delete(a.transports, k)
+			}
+		}
+	}
 	if tr, ok := a.transports[key]; ok && tr != nil {
 		return tr
 	}
 	if len(a.transports) >= 8 {
 		for k, old := range a.transports {
-			old.CloseIdleConnections()
+			evicted = append(evicted, old)
 			delete(a.transports, k)
 		}
 	}
@@ -1692,6 +1729,9 @@ func sanitizeFetchRSSError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, domain.ErrInvalidProxyURL) {
+		return err
+	}
 	if errors.Is(err, notify.ErrSSRFBlocked) {
 		return err
 	}
@@ -1772,10 +1812,11 @@ func (a *pluginMetadataAdapter) FetchRSS(ctx context.Context, req pluginsdk.RSSF
 		var proxyURL *url.URL
 		var noProxy string
 		var explicitEmpty bool
+		var proxyErr error
 		if req.UseProxy {
-			proxyURL, noProxy, explicitEmpty = a.resolveProxySettingsFromDB(ctx)
+			proxyURL, noProxy, explicitEmpty, proxyErr = a.resolveProxySettingsFromDB(ctx)
 		}
-		tr := a.getOrCreateRSSTransport(req.UseProxy, proxyURL, noProxy, explicitEmpty)
+		tr := a.getOrCreateRSSTransport(req.UseProxy, proxyURL, noProxy, explicitEmpty, proxyErr)
 		cli = &http.Client{
 			Transport: tr,
 			Timeout:   time.Duration(timeoutSec) * time.Second,
@@ -2722,30 +2763,32 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 	var closeIdle func()
 	if req.UseProxy && a.proxyURLProvider != nil {
 		if rawProxy := strings.TrimSpace(a.proxyURLProvider(ctx)); rawProxy != "" {
-			if !strings.Contains(rawProxy, "://") {
-				rawProxy = "http://" + rawProxy
-			}
-			if pu, err := url.Parse(rawProxy); err == nil && pu.Host != "" {
-				tr := &http.Transport{
-					Proxy:                 http.ProxyURL(pu),
-					ForceAttemptHTTP2:     true,
-					MaxIdleConns:          10,
-					IdleConnTimeout:       30 * time.Second,
-					TLSHandshakeTimeout:   10 * time.Second,
-					ResponseHeaderTimeout: timeout,
+			pu, err := domain.ParseStrictProxyURL(rawProxy)
+			if err != nil || pu == nil {
+				if err == nil {
+					err = domain.ErrInvalidProxyURL
 				}
-				cli = &http.Client{
-					Transport: tr,
-					Timeout:   timeout,
-					CheckRedirect: func(r *http.Request, via []*http.Request) error {
-						if len(via) >= 5 {
-							return errors.New("重定向次数过多")
-						}
-						return notify.ValidateExternalURL(r.Context(), r.URL.String(), false)
-					},
-				}
-				closeIdle = tr.CloseIdleConnections
+				return nil, err
 			}
+			tr := &http.Transport{
+				Proxy:                 http.ProxyURL(pu),
+				ForceAttemptHTTP2:     true,
+				MaxIdleConns:          10,
+				IdleConnTimeout:       30 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ResponseHeaderTimeout: timeout,
+			}
+			cli = &http.Client{
+				Transport: tr,
+				Timeout:   timeout,
+				CheckRedirect: func(r *http.Request, via []*http.Request) error {
+					if len(via) >= 5 {
+						return errors.New("重定向次数过多")
+					}
+					return notify.ValidateExternalURL(r.Context(), r.URL.String(), false)
+				},
+			}
+			closeIdle = tr.CloseIdleConnections
 		}
 	}
 	if cli == nil {
