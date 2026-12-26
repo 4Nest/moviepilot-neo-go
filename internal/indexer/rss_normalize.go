@@ -777,9 +777,12 @@ func normalizeRSSItem(cur *domain.TorrentInfo, flags rssURLFlags, promoState *rs
 		if flags.isTTG || strings.HasSuffix(beforeSz, "]") || (strings.Contains(beforeSz, " [") && reCJKChar.MatchString(beforeSz)) {
 			title = beforeSz
 			metaSuffixStripped = true
-			if cur.Size == 0 {
+			if cur.Size == 0 || (promoState != nil && promoState.sizeSource == rssSizeSourceEnclosure && cur.Size < rssEnclosurePlaceholderThresholdBytes) {
 				if sz := ParseFileSizeBytes(sizeText); sz > 0 {
 					cur.Size = sz
+					if promoState != nil {
+						promoState.sizeSource = rssSizeSourceTitle
+					}
 				}
 			}
 		}
@@ -816,9 +819,12 @@ func normalizeRSSItem(cur *domain.TorrentInfo, flags rssURLFlags, promoState *rs
 		if flags.hasSize || tagsStripped || metaSuffixStripped || strings.HasSuffix(strings.TrimRight(rest, " \t"), "]") {
 			title = strings.TrimRight(rest, " \t")
 			metaSuffixStripped = true
-			if cur.Size == 0 {
+			if cur.Size == 0 || (promoState != nil && promoState.sizeSource == rssSizeSourceEnclosure && cur.Size < rssEnclosurePlaceholderThresholdBytes) {
 				if sz := ParseFileSizeBytes(sizeText); sz > 0 {
 					cur.Size = sz
+					if promoState != nil {
+						promoState.sizeSource = rssSizeSourceTitle
+					}
 				}
 			}
 		}

@@ -114,6 +114,27 @@ func NewSpiderRegistry(cli *http.Client, fs *FlareSolverrClient) *SpiderRegistry
 	return r
 }
 
+// SetFlareSolverr 线程安全地注入或热更新可选外置 FlareSolverr 网关客户端。
+func (r *SpiderRegistry) SetFlareSolverr(fs *FlareSolverrClient) {
+	if r == nil {
+		return
+	}
+	r.clientMu.Lock()
+	r.flareSolverr = fs
+	r.clientMu.Unlock()
+}
+
+// GetFlareSolverr 线程安全地获取当前配置的外置 FlareSolverr 网关客户端。
+func (r *SpiderRegistry) GetFlareSolverr() *FlareSolverrClient {
+	if r == nil {
+		return nil
+	}
+	r.clientMu.RLock()
+	fs := r.flareSolverr
+	r.clientMu.RUnlock()
+	return fs
+}
+
 // SetClientSelector 注入单站代理动态 HTTP 客户端选择器（支持运行期 PROXY_HOST 热更新）。
 func (r *SpiderRegistry) SetClientSelector(fn HTTPClientSelector) {
 	if r == nil {
@@ -517,7 +538,7 @@ func (r *SpiderRegistry) SearchSite(ctx context.Context, site *ResolvedSite, key
 		return r.searchPublicRSS(reqCtx, site, keyword)
 	}
 	// 通用声明式 CSS + 模板 HTML 爬虫
-	sp := NewHTMLSpider(site, r.clientForSite(reqCtx, site.Runtime.Proxy), r.flareSolverr)
+	sp := NewHTMLSpider(site, r.clientForSite(reqCtx, site.Runtime.Proxy), r.GetFlareSolverr())
 	torrents, authFailed, err := sp.Search(reqCtx, keyword, mtype, cat, page)
 	return SpiderResult{
 		Torrents:   torrents,
@@ -1204,7 +1225,13 @@ type hdwingAdapter struct {
 func (a *hdwingAdapter) Name() string  { return "HDWing" }
 func (a *hdwingAdapter) PageSize() int { return 100 }
 func (a *hdwingAdapter) Search(ctx context.Context, site *ResolvedSite, keyword string, mtype domain.MediaType, cat string, page int) (SpiderResult, error) {
-	sp := NewHTMLSpider(site, a.reg.resolveAdapterClient(ctx, site, a.cli), a.fs)
+	fs := a.fs
+	if a.reg != nil {
+		if regFS := a.reg.GetFlareSolverr(); regFS != nil {
+			fs = regFS
+		}
+	}
+	sp := NewHTMLSpider(site, a.reg.resolveAdapterClient(ctx, site, a.cli), fs)
 	torrents, authFailed, err := sp.Search(ctx, keyword, mtype, cat, page)
 	return SpiderResult{Torrents: torrents, AuthFailed: authFailed, PageSize: sp.PageSize()}, err
 }

@@ -296,7 +296,7 @@ func (s *HTMLSpider) Search(ctx context.Context, keyword string, mtype domain.Me
 	}
 
 	if IsCloudflareChallenge(resp.StatusCode, resp.Header, htmlBody) {
-		if s.flareSolverr != nil && s.flareSolverr.Enabled() {
+		if s.site != nil && s.site.Runtime.Render && s.flareSolverr != nil && s.flareSolverr.Enabled() {
 			fsRes, fsErr := s.flareSolverr.Fetch(ctx, targetURL, s.site.Runtime.Cookie)
 			if fsErr != nil {
 				return nil, false, fmt.Errorf("Cloudflare 拦截且 FlareSolverr 失败: %w", fsErr)
@@ -2163,7 +2163,11 @@ func parseSimpleSelector(raw string) simpleSelector {
 				s.classes = append(s.classes, raw[start:i])
 			}
 		case '[':
-			end := findClosing(raw, i, '[', ']')
+			end, closed := findClosing(raw, i, '[', ']')
+			if !closed || end <= i {
+				i = n
+				continue
+			}
 			inner := strings.TrimSpace(raw[i+1 : end])
 			s.attrs = append(s.attrs, parseAttrCond(inner))
 			i = end + 1
@@ -2176,7 +2180,11 @@ func parseSimpleSelector(raw string) simpleSelector {
 			pseudo := strings.ToLower(raw[start:i])
 			var arg string
 			if i < n && raw[i] == '(' {
-				end := findClosing(raw, i, '(', ')')
+				end, closed := findClosing(raw, i, '(', ')')
+				if !closed || end <= i {
+					i = n
+					continue
+				}
 				arg = strings.TrimSpace(raw[i+1 : end])
 				arg = strings.Trim(arg, `"'`)
 				i = end + 1
@@ -2227,7 +2235,7 @@ func isSimpleDelim(ch byte) bool {
 	return ch == '#' || ch == '.' || ch == '[' || ch == ':'
 }
 
-func findClosing(s string, start int, openCh, closeCh byte) int {
+func findClosing(s string, start int, openCh, closeCh byte) (int, bool) {
 	depth := 0
 	var quote byte
 	for i := start; i < len(s); i++ {
@@ -2247,11 +2255,11 @@ func findClosing(s string, start int, openCh, closeCh byte) int {
 		} else if ch == closeCh {
 			depth--
 			if depth == 0 {
-				return i
+				return i, true
 			}
 		}
 	}
-	return len(s) - 1
+	return len(s), false
 }
 
 func parseAttrCond(inner string) attrCond {

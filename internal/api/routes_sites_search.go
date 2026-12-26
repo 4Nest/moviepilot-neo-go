@@ -75,14 +75,23 @@ func maskSiteRow(r db.SiteRow) db.SiteRow {
 
 var exactSensitiveURLQueryKeys = map[string]struct{}{
 	"rsskey":       {},
+	"rss_key":      {},
 	"passkey":      {},
+	"pass_key":     {},
+	"torrent_pass": {},
 	"authkey":      {},
+	"userkey":      {},
 	"apikey":       {},
 	"api_key":      {},
 	"token":        {},
 	"access_token": {},
 	"secret":       {},
 	"key":          {},
+	"k":            {},
+	"ak":           {},
+	"sk":           {},
+	"tk":           {},
+	"pk":           {},
 	"pwd":          {},
 	"password":     {},
 	"sign":         {},
@@ -90,6 +99,48 @@ var exactSensitiveURLQueryKeys = map[string]struct{}{
 	"hash":         {},
 	"credential":   {},
 	"sid":          {},
+}
+
+var nonSensitiveURLQueryKeys = map[string]struct{}{
+	"id":             {},
+	"uid":            {},
+	"cat":            {},
+	"cats":           {},
+	"category":       {},
+	"page":           {},
+	"size":           {},
+	"rows":           {},
+	"psize":          {},
+	"limit":          {},
+	"offset":         {},
+	"sort":           {},
+	"order":          {},
+	"type":           {},
+	"format":         {},
+	"lang":           {},
+	"search":         {},
+	"q":              {},
+	"keyword":        {},
+	"name":           {},
+	"title":          {},
+	"linktype":       {},
+	"dl":             {},
+	"inclbookmarked": {},
+	"incldead":       {},
+	"spstate":        {},
+	"isize":          {},
+	"itags":          {},
+	"ifree":          {},
+	"iuploader":      {},
+	"isubtitle":      {},
+	"ispstate":       {},
+	"ismalldescr":    {},
+	"trackerssl":     {},
+	"https":          {},
+	"ssl":            {},
+	"tr":             {},
+	"xt":             {},
+	"dn":             {},
 }
 
 func isSensitiveURLQueryKey(rawKey string) bool {
@@ -112,12 +163,33 @@ func isSafeURLMaskEdgeRune(ch rune) bool {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
 }
 
+// isCanonicalMaskedURLToken 严格判断单个凭据 token 是否已是系统规范脱敏占位符（"******" 或 "XX******YY"）。
+func isCanonicalMaskedURLToken(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if dec, err := url.QueryUnescape(s); err == nil {
+		s = strings.TrimSpace(dec)
+	}
+	if s == "******" {
+		return true
+	}
+	runes := []rune(s)
+	if len(runes) == 10 && string(runes[2:8]) == "******" &&
+		isSafeURLMaskEdgeRune(runes[0]) && isSafeURLMaskEdgeRune(runes[1]) &&
+		isSafeURLMaskEdgeRune(runes[8]) && isSafeURLMaskEdgeRune(runes[9]) {
+		return true
+	}
+	return false
+}
+
 func maskCredentialTokenForURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "******"
 	}
-	if isMaskedRSSURL(s) {
+	if isCanonicalMaskedURLToken(s) {
 		return s
 	}
 	runes := []rune(s)
@@ -152,16 +224,131 @@ func isHexTokenSegment(seg string) bool {
 	return true
 }
 
+// isOpaqueTokenValue 判断字符串是否为高熵不透明凭据（如 base62/base64url/UUID/长随机串），用于路径段与未知短 query 键兜底脱敏。
+func isOpaqueTokenValue(val string, minLen int) bool {
+	s := strings.TrimSpace(val)
+	if len(s) < minLen || strings.Contains(s, ".") {
+		return false
+	}
+	var hasLower, hasUpper, hasDigit bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '-' || c == '_':
+		default:
+			return false
+		}
+	}
+	// 纯数字（如长 ID）不误判为密钥；纯小写英文单词亦不误判，需具备两类字符（字母+数字或大小写混合）或纯 hex
+	classes := 0
+	if hasLower {
+		classes++
+	}
+	if hasUpper {
+		classes++
+	}
+	if hasDigit {
+		classes++
+	}
+	if classes >= 2 {
+		return true
+	}
+	return isHexTokenSegment(s)
+}
+
+func isSensitiveTokenPathPrefix(prevKey string) bool {
+	switch prevKey {
+	case "passkey", "rsskey", "apikey", "api_key", "token", "secret", "authkey":
+		return true
+	default:
+		return false
+	}
+}
+
+func isFeedOrDownloadPathPrefix(prevKey string) bool {
+	switch prevKey {
+	case "rss", "rss.php", "feed", "feeds", "dl", "download", "api", "key", "auth", "getrss", "torrent", "torrents":
+		return true
+	default:
+		return false
+	}
+}
+
+func looksLikeScriptOrStaticSegment(seg string) bool {
+	low := strings.ToLower(strings.TrimSpace(seg))
+	for _, ext := range []string{".php", ".xml", ".rss", ".atom", ".json", ".html", ".htm", ".torrent"} {
+		if strings.HasSuffix(low, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// isMaskedRSSURL 仅精确识别由系统脱敏逻辑生成的占位符 URL（userinfo 密码/用户名、路径段或 query 值中存在规范脱敏 token），
+// 不再使用裸 "****" 子串匹配，避免误吞含星号的合法新 RSS 地址。
 func isMaskedRSSURL(raw string) bool {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return false
 	}
-	low := strings.ToLower(s)
-	return strings.Contains(s, "****") || strings.Contains(low, "%2a%2a%2a%2a")
+	if isCanonicalMaskedURLToken(s) {
+		return true
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		if idx := strings.Index(s, "?"); idx >= 0 {
+			return isCanonicalMaskedURLToken(s[idx+1:])
+		}
+		return false
+	}
+	if u.User != nil {
+		if pwd, hasPwd := u.User.Password(); hasPwd && isCanonicalMaskedURLToken(pwd) {
+			return true
+		}
+		if isCanonicalMaskedURLToken(u.User.Username()) {
+			return true
+		}
+	}
+	if u.Path != "" {
+		for _, seg := range strings.Split(u.Path, "/") {
+			if seg != "" && isCanonicalMaskedURLToken(seg) {
+				return true
+			}
+		}
+	}
+	if u.RawQuery != "" {
+		for _, field := range strings.FieldsFunc(u.RawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+			if field == "" {
+				continue
+			}
+			rawK, rawV, hasEq := strings.Cut(field, "=")
+			if hasEq {
+				if isCanonicalMaskedURLToken(rawV) {
+					return true
+				}
+				if decV, vErr := url.QueryUnescape(rawV); vErr == nil {
+					if isCanonicalMaskedURLToken(decV) {
+						return true
+					}
+					if strings.EqualFold(strings.TrimSpace(rawK), "tr") && strings.Contains(decV, "://") && isMaskedRSSURL(decV) {
+						return true
+					}
+				}
+			} else if isCanonicalMaskedURLToken(rawK) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-// maskSensitiveURLCredentials 对 RSS 等 URL 中的敏感 query 参数（rsskey/passkey/token 等）、userinfo 与内嵌路径密钥统一脱敏。
+// maskSensitiveURLCredentials 对 RSS 等 URL 中的敏感 query 参数（含短键与高熵 token）、userinfo 与内嵌路径密钥统一脱敏。
 func maskSensitiveURLCredentials(rawURL string) string {
 	s := strings.TrimSpace(rawURL)
 	if s == "" {
@@ -202,7 +389,11 @@ func maskSensitiveURLCredentials(rawURL string) string {
 			if i > 0 {
 				prevKey = strings.ToLower(parts[i-1])
 			}
-			if prevKey == "passkey" || prevKey == "rsskey" || prevKey == "apikey" || prevKey == "api_key" || prevKey == "token" || prevKey == "secret" || prevKey == "authkey" || isHexTokenSegment(seg) {
+			shouldMask := isSensitiveTokenPathPrefix(prevKey) ||
+				isHexTokenSegment(seg) ||
+				isOpaqueTokenValue(seg, 20) ||
+				(isFeedOrDownloadPathPrefix(prevKey) && !looksLikeScriptOrStaticSegment(seg) && isOpaqueTokenValue(seg, 16))
+			if shouldMask {
 				parts[i] = maskCredentialTokenForURL(seg)
 				pathChanged = true
 			}
@@ -227,25 +418,28 @@ func maskSensitiveURLCredentials(rawURL string) string {
 			if kErr != nil {
 				decK = rawK
 			}
-			if hasEq && isSensitiveURLQueryKey(decK) {
+			lowKey := strings.ToLower(strings.TrimSpace(decK))
+			if hasEq {
 				decV, vErr := url.QueryUnescape(rawV)
 				if vErr != nil {
 					decV = rawV
 				}
-				maskedFields = append(maskedFields, rawK+"="+maskCredentialTokenForURL(decV))
-				continue
-			}
-			if hasEq && strings.EqualFold(strings.TrimSpace(decK), "tr") {
-				decV, vErr := url.QueryUnescape(rawV)
-				if vErr == nil && strings.Contains(decV, "://") {
+				if isSensitiveURLQueryKey(decK) {
+					maskedFields = append(maskedFields, rawK+"="+maskCredentialTokenForURL(decV))
+					continue
+				}
+				if lowKey == "tr" && strings.Contains(decV, "://") {
 					maskedTracker := maskSensitiveURLCredentials(decV)
 					if maskedTracker != decV {
 						maskedFields = append(maskedFields, rawK+"="+url.QueryEscape(maskedTracker))
 						continue
 					}
 				}
-			}
-			if !hasEq && (isSensitiveURLQueryKey(decK) || isHexTokenSegment(decK) || len(strings.TrimSpace(decK)) >= 24) {
+				if _, nonSensitive := nonSensitiveURLQueryKeys[lowKey]; !nonSensitive && isOpaqueTokenValue(decV, 16) {
+					maskedFields = append(maskedFields, rawK+"="+maskCredentialTokenForURL(decV))
+					continue
+				}
+			} else if isSensitiveURLQueryKey(decK) || isHexTokenSegment(decK) || isOpaqueTokenValue(decK, 20) || len(strings.TrimSpace(decK)) >= 24 {
 				maskedFields = append(maskedFields, maskCredentialTokenForURL(decK))
 				continue
 			}
@@ -262,6 +456,64 @@ func maskSensitiveURLCredentials(rawURL string) string {
 		out = strings.Replace(out, "MP_URL_USER_MASK@", replacement, 1)
 	}
 	return out
+}
+
+func isPreservedMaskedSecret(incoming, existing string) bool {
+	if strings.TrimSpace(existing) == "" {
+		return isMaskedSecretValue(incoming)
+	}
+	inc := strings.TrimSpace(incoming)
+	if inc == "" {
+		return false
+	}
+	if inc == config.MaskSecretValue(existing) {
+		return true
+	}
+	return isMaskedSecretValue(inc)
+}
+
+func isPreservedMaskedRSS(incoming, existing string) bool {
+	if strings.TrimSpace(existing) == "" {
+		return false
+	}
+	inc := strings.TrimSpace(incoming)
+	if inc == "" {
+		return false
+	}
+	if inc == maskSensitiveURLCredentials(existing) && isMaskedRSSURL(inc) {
+		return true
+	}
+	return isMaskedRSSURL(inc)
+}
+
+func (s *Server) resolveCanonicalSiteDomain(domainRaw, urlRaw string) string {
+	if s != nil && s.deps.SiteChain != nil {
+		if canon := s.deps.SiteChain.ResolveCanonicalDomain(domainRaw, urlRaw); canon != "" {
+			return canon
+		}
+	}
+	return indexer.NormalizeDomain(firstNonEmptyStr(domainRaw, urlRaw))
+}
+
+func (s *Server) collectSiteDomainKeys(row db.SiteRow) []string {
+	keys := make([]string, 0, 4)
+	add := func(v string) {
+		k := strings.ToLower(strings.TrimSpace(v))
+		if k == "" {
+			return
+		}
+		for _, exist := range keys {
+			if exist == k {
+				return
+			}
+		}
+		keys = append(keys, k)
+	}
+	add(row.Domain)
+	add(indexer.NormalizeDomain(row.Domain))
+	add(indexer.NormalizeDomain(row.URL))
+	add(s.resolveCanonicalSiteDomain(row.Domain, row.URL))
+	return keys
 }
 
 func formatSiteRowForRequest(r *http.Request, row db.SiteRow) db.SiteRow {
@@ -672,14 +924,14 @@ func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 		row.Pri = patch.Pri
 	}
 	if hasNonNullJSONKey(rawKeys, "rss") {
-		if isMaskedRSSURL(patch.RSS) && existing.RSS != "" {
+		if isPreservedMaskedRSS(patch.RSS, existing.RSS) {
 			row.RSS = existing.RSS
 		} else {
 			row.RSS = patch.RSS
 		}
 	}
 	if hasNonNullJSONKey(rawKeys, "cookie") {
-		if isMaskedSecretValue(patch.Cookie) {
+		if isPreservedMaskedSecret(patch.Cookie, existing.Cookie) {
 			row.Cookie = existing.Cookie
 		} else {
 			row.Cookie = patch.Cookie
@@ -689,14 +941,14 @@ func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 		row.UA = patch.UA
 	}
 	if hasNonNullJSONKey(rawKeys, "apikey") {
-		if isMaskedSecretValue(patch.APIKey) {
+		if isPreservedMaskedSecret(patch.APIKey, existing.APIKey) {
 			row.APIKey = existing.APIKey
 		} else {
 			row.APIKey = patch.APIKey
 		}
 	}
 	if hasNonNullJSONKey(rawKeys, "token") {
-		if isMaskedSecretValue(patch.Token) {
+		if isPreservedMaskedSecret(patch.Token, existing.Token) {
 			row.Token = existing.Token
 		} else {
 			row.Token = patch.Token
@@ -851,6 +1103,32 @@ func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 		}
 		writeDetailError(w, http.StatusInternalServerError, "删除站点失败")
 		return
+	}
+	// 同步清理已删除站点独占的哨兵状态与历史统计行（若仍有同 canonical 域名的其他镜像站则保留共享键）
+	deletedKeys := s.collectSiteDomainKeys(*existing)
+	if len(deletedKeys) > 0 {
+		remainingKeys := make(map[string]struct{})
+		if remainSites, rErr := s.deps.DB.ListSites(ctx); rErr == nil {
+			for _, rs := range remainSites {
+				for _, rk := range s.collectSiteDomainKeys(rs) {
+					remainingKeys[rk] = struct{}{}
+				}
+			}
+		}
+		exclusiveKeys := make([]string, 0, len(deletedKeys))
+		for _, dk := range deletedKeys {
+			if _, stillUsed := remainingKeys[dk]; !stillUsed {
+				exclusiveKeys = append(exclusiveKeys, dk)
+			}
+		}
+		if s.deps.SiteSentinel != nil {
+			for _, ek := range exclusiveKeys {
+				s.deps.SiteSentinel.ClearState(ek)
+			}
+		}
+		if len(exclusiveKeys) > 0 {
+			_ = s.deps.DB.DeleteSiteStatisticByDomains(ctx, exclusiveKeys)
+		}
 	}
 	if s.deps.Cache != nil {
 		s.deps.Cache.Delete(fmt.Sprintf("site_icon:%d", id))
@@ -1078,19 +1356,24 @@ func (s *Server) handleTestSite(w http.ResponseWriter, r *http.Request) {
 	if statDomain == "" {
 		statDomain = normDomain
 	}
+	domainKeys := s.collectSiteDomainKeys(*site)
 	if ok {
-		if s.deps.DB != nil && statDomain != "" {
-			_ = s.deps.DB.RecordSiteStatistic(r.Context(), statDomain, true, elapsedSec, "")
+		if s.deps.DB != nil {
+			if statDomain != "" {
+				_ = s.deps.DB.RecordSiteStatistic(r.Context(), statDomain, true, elapsedSec, "")
+			}
 			if normDomain != "" && normDomain != statDomain {
 				_ = s.deps.DB.RecordSiteStatistic(r.Context(), normDomain, true, elapsedSec, "")
 			}
+			for _, dk := range domainKeys {
+				if dk != statDomain && dk != normDomain {
+					_ = s.deps.DB.ResetSiteStatisticState(r.Context(), dk)
+				}
+			}
 		}
 		if s.deps.SiteSentinel != nil {
-			if statDomain != "" {
-				s.deps.SiteSentinel.ClearState(statDomain)
-			}
-			if normDomain != "" && normDomain != statDomain {
-				s.deps.SiteSentinel.ClearState(normDomain)
+			for _, dk := range domainKeys {
+				s.deps.SiteSentinel.ClearState(dk)
 			}
 		}
 		if s.deps.Logs != nil {
@@ -1141,16 +1424,20 @@ func (s *Server) handleSiteStatistics(w http.ResponseWriter, r *http.Request) {
 	}
 	includeOrphans := parseBoolParam(r.URL.Query().Get("include_orphans"))
 	activeDomains := make(map[string]string)
+	activeDomainsLoaded := false
 	if !includeOrphans {
 		if sites, sErr := s.deps.DB.ListSites(r.Context()); sErr == nil {
+			activeDomainsLoaded = true
 			for _, st := range sites {
 				dom := strings.ToLower(strings.TrimSpace(st.Domain))
-				if dom != "" {
-					activeDomains[dom] = dom
+				norm := indexer.NormalizeDomain(firstNonEmptyStr(st.Domain, st.URL))
+				displayDom := firstNonEmptyStr(dom, norm)
+				if displayDom == "" {
+					continue
 				}
-				if norm := indexer.NormalizeDomain(firstNonEmptyStr(st.Domain, st.URL)); norm != "" {
-					if _, exists := activeDomains[norm]; !exists {
-						activeDomains[norm] = firstNonEmptyStr(dom, norm)
+				for _, key := range s.collectSiteDomainKeys(st) {
+					if _, exists := activeDomains[key]; !exists {
+						activeDomains[key] = displayDom
 					}
 				}
 			}
@@ -1162,7 +1449,27 @@ func (s *Server) handleSiteStatistics(w http.ResponseWriter, r *http.Request) {
 		sentinelSnap = s.deps.SiteSentinel.Snapshot()
 	}
 
-	// 合并数据库统计与内存 Sentinel 熔断状态（同域名取最新记录，防止历史重复行残留红灯）
+	lookupSentinel := func(rawDom string) (indexer.SentinelStatus, bool) {
+		if sentinelSnap == nil {
+			return indexer.SentinelStatus{}, false
+		}
+		if st, ok := sentinelSnap[rawDom]; ok {
+			return st, true
+		}
+		if norm := indexer.NormalizeDomain(rawDom); norm != "" {
+			if st, ok := sentinelSnap[norm]; ok {
+				return st, true
+			}
+		}
+		if canon := s.resolveCanonicalSiteDomain(rawDom, ""); canon != "" {
+			if st, ok := sentinelSnap[canon]; ok {
+				return st, true
+			}
+		}
+		return indexer.SentinelStatus{}, false
+	}
+
+	// 合并数据库统计与内存 Sentinel 熔断状态（同站点别名与 canonical 域归一，防止分裂行或误隐藏）
 	byDomain := make(map[string]siteStatisticAPIItem, len(list))
 	order := make([]string, 0, len(list))
 	for _, row := range list {
@@ -1170,40 +1477,56 @@ func (s *Server) handleSiteStatistics(w http.ResponseWriter, r *http.Request) {
 		if rawDom == "" {
 			continue
 		}
-		if !includeOrphans && len(activeDomains) > 0 {
-			if _, ok := activeDomains[rawDom]; !ok {
+		targetDom := rawDom
+		if !includeOrphans && activeDomainsLoaded {
+			mapped, ok := activeDomains[rawDom]
+			if !ok {
 				continue
 			}
+			targetDom = mapped
 		}
 		item := siteStatisticAPIItem{SiteStatisticRow: row}
+		item.Domain = targetDom
 		if noteMap, ok := row.Note.(map[string]any); ok {
 			if le, ok := noteMap["last_error"].(string); ok && strings.TrimSpace(le) != "" {
 				item.LastError = strings.TrimSpace(le)
 			}
 		}
-		if sentinelSnap != nil {
-			if st, ok := sentinelSnap[rawDom]; ok {
+		if st, ok := lookupSentinel(rawDom); ok {
+			item.ConsecutiveFails = st.ConsecutiveFails
+			item.CircuitOpen = st.CircuitOpen
+			item.CircuitUntil = st.CircuitUntil
+			if st.LastError != "" {
+				item.LastError = st.LastError
+			}
+		} else if targetDom != rawDom {
+			if st, ok := lookupSentinel(targetDom); ok {
 				item.ConsecutiveFails = st.ConsecutiveFails
 				item.CircuitOpen = st.CircuitOpen
 				item.CircuitUntil = st.CircuitUntil
 				if st.LastError != "" {
 					item.LastError = st.LastError
 				}
-			} else if norm := indexer.NormalizeDomain(rawDom); norm != "" {
-				if st, ok := sentinelSnap[norm]; ok {
-					item.ConsecutiveFails = st.ConsecutiveFails
-					item.CircuitOpen = st.CircuitOpen
-					item.CircuitUntil = st.CircuitUntil
-					if st.LastError != "" {
-						item.LastError = st.LastError
-					}
-				}
 			}
 		}
-		if _, exists := byDomain[rawDom]; !exists {
-			order = append(order, rawDom)
+		if existingItem, exists := byDomain[targetDom]; !exists {
+			order = append(order, targetDom)
+			byDomain[targetDom] = item
+		} else {
+			// 同站点合并：保留更高的熔断/错误状态，避免历史重复行覆盖活跃告警
+			if item.CircuitOpen && !existingItem.CircuitOpen {
+				existingItem.CircuitOpen = true
+				existingItem.CircuitUntil = item.CircuitUntil
+				existingItem.LstState = 1
+			}
+			if item.ConsecutiveFails > existingItem.ConsecutiveFails {
+				existingItem.ConsecutiveFails = item.ConsecutiveFails
+			}
+			if existingItem.LastError == "" && item.LastError != "" {
+				existingItem.LastError = item.LastError
+			}
+			byDomain[targetDom] = existingItem
 		}
-		byDomain[rawDom] = item
 	}
 
 	// 补齐仅在运行期 Sentinel 发生异常/熔断、尚无 sitestatistic 行的新站点
@@ -1212,14 +1535,26 @@ func (s *Server) handleSiteStatistics(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		targetDom := norm
-		if !includeOrphans && len(activeDomains) > 0 {
+		if !includeOrphans && activeDomainsLoaded {
 			mapped, ok := activeDomains[norm]
 			if !ok {
 				continue
 			}
 			targetDom = mapped
 		}
-		if _, exists := byDomain[targetDom]; exists {
+		if existingItem, exists := byDomain[targetDom]; exists {
+			if st.CircuitOpen && !existingItem.CircuitOpen {
+				existingItem.CircuitOpen = true
+				existingItem.CircuitUntil = st.CircuitUntil
+				existingItem.LstState = 1
+			}
+			if st.ConsecutiveFails > existingItem.ConsecutiveFails {
+				existingItem.ConsecutiveFails = st.ConsecutiveFails
+			}
+			if st.LastError != "" {
+				existingItem.LastError = st.LastError
+			}
+			byDomain[targetDom] = existingItem
 			continue
 		}
 		lstState := 0
@@ -1708,6 +2043,19 @@ func (s *Server) handleSiteCircuitReset(w http.ResponseWriter, r *http.Request) 
 		writeDetailError(w, http.StatusBadRequest, "站点 ID 无效")
 		return
 	}
+	var resetKeys []string
+	addResetKey := func(v string) {
+		k := strings.ToLower(strings.TrimSpace(v))
+		if k == "" {
+			return
+		}
+		for _, exist := range resetKeys {
+			if exist == k {
+				return
+			}
+		}
+		resetKeys = append(resetKeys, k)
+	}
 	if req.ID > 0 {
 		if s.deps.DB == nil {
 			writeDetailError(w, http.StatusInternalServerError, "数据库未初始化")
@@ -1725,16 +2073,32 @@ func (s *Server) handleSiteCircuitReset(w http.ResponseWriter, r *http.Request) 
 		if targetDomain == "" {
 			targetDomain = normalizeExistingSiteRowDomain(*existing)
 		}
+		for _, k := range s.collectSiteDomainKeys(*existing) {
+			addResetKey(k)
+		}
+	}
+	if targetDomain != "" {
+		addResetKey(targetDomain)
+		addResetKey(indexer.NormalizeDomain(targetDomain))
+		addResetKey(s.resolveCanonicalSiteDomain(targetDomain, ""))
 	}
 	if s.deps.SiteSentinel != nil {
-		if targetDomain != "" {
-			s.deps.SiteSentinel.ClearState(targetDomain)
+		if len(resetKeys) > 0 {
+			for _, k := range resetKeys {
+				s.deps.SiteSentinel.ClearState(k)
+			}
 		} else {
 			s.deps.SiteSentinel.ResetAll()
 		}
 	}
 	if s.deps.DB != nil {
-		_ = s.deps.DB.ResetSiteStatisticState(r.Context(), targetDomain)
+		if len(resetKeys) > 0 {
+			for _, k := range resetKeys {
+				_ = s.deps.DB.ResetSiteStatisticState(r.Context(), k)
+			}
+		} else {
+			_ = s.deps.DB.ResetSiteStatisticState(r.Context(), "")
+		}
 	}
 	if s.deps.Logs != nil {
 		siteLabel := targetDomain

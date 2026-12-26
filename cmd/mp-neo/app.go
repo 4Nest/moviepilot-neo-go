@@ -249,7 +249,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	siteSentinel.SetResetHook(siteStatFlush.Discard)
 	applySiteNetworkConfig(ctx, database, cfgMgr, siteSentinel, nil)
 	dlProxyPool := newDownloadProxyClientPool(cfgMgr, database)
-	spiderReg := indexer.NewSpiderRegistry(nil, nil)
+	flareSolverrClient := resolveFlareSolverrClient(ctx, database, cfgMgr)
+	spiderReg := indexer.NewSpiderRegistry(nil, flareSolverrClient)
 	spiderReg.SetClientSelector(func(rctx context.Context, useProxy bool) *http.Client {
 		return dlProxyPool.newClientWithTimeout(rctx, useProxy, 0)
 	})
@@ -1046,8 +1047,13 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		case api.CloudSuiteEnabledKey:
 			syncNeoWarpFromConfig(c, database, neoWarpCtrl, sysLog)
 			syncStrmPathGuardsAndDeletePolicy(c, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc, catMatcher)
-		case "SiteNetwork", "SITE_MESSAGE_INTERVAL", "Env:SITE_MESSAGE_INTERVAL":
+		case "SiteNetwork", "SITE_MESSAGE_INTERVAL", "Env:SITE_MESSAGE_INTERVAL",
+			"FLARESOLVERR_URL", "Env:FLARESOLVERR_URL", "FLARESOLVERR_ENDPOINT", "Env:FLARESOLVERR_ENDPOINT",
+			"FLARESOLVERR_TIMEOUT", "Env:FLARESOLVERR_TIMEOUT":
 			applySiteNetworkConfig(c, database, cfgMgr, siteSentinel, sched)
+			if spiderReg != nil {
+				spiderReg.SetFlareSolverr(resolveFlareSolverrClient(c, database, cfgMgr))
+			}
 		case "ExtModelConfig":
 			if extClient != nil {
 				extClient.UpdateConfig(api.LoadExtModelConfig(c, database))

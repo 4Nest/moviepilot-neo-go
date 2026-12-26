@@ -163,8 +163,10 @@ type SiteAuthManager struct {
 	nowFunc          func() time.Time
 	logger           *slog.Logger
 
+	persistMu           sync.Mutex
 	mu                  sync.RWMutex
 	bgWG                sync.WaitGroup
+	authEpoch           uint64
 	authLevel           int
 	receipt             *SiteAuthReceipt
 	primarySite         string
@@ -494,7 +496,9 @@ func (m *SiteAuthManager) Authenticate(ctx context.Context, req UserSiteAuthPara
 		UsedBackup: usedBackup,
 	})
 
+	m.persistMu.Lock()
 	if err := m.saveStoredParams(ctx, req); err != nil {
+		m.persistMu.Unlock()
 		if l := m.getLogger(); l != nil {
 			l.WarnContext(ctx, fmt.Sprintf("保存站点认证参数失败[%s]：%s", siteKey, err.Error()),
 				"site", siteKey, "diag_code", string(DiagInvalidCredentials), "span_ms", elapsed)
@@ -512,6 +516,7 @@ func (m *SiteAuthManager) Authenticate(ctx context.Context, req UserSiteAuthPara
 
 	m.mu.Lock()
 	prevLevel := m.authLevel
+	m.authEpoch++
 	m.authLevel = 2
 	m.receipt = &rec
 	m.primarySite = siteKey
@@ -521,6 +526,7 @@ func (m *SiteAuthManager) Authenticate(ctx context.Context, req UserSiteAuthPara
 	m.lastMessage = firstNonEmpty(msg, "站点用户认证成功")
 	m.lastElapsed = elapsed
 	m.mu.Unlock()
+	m.persistMu.Unlock()
 
 	if prevLevel != 2 && m.events != nil {
 		m.events.Publish(ctx, domain.EventSiteAuthChanged, map[string]any{
@@ -640,6 +646,10 @@ func (m *SiteAuthManager) ReverifyWithOptions(ctx context.Context, opts Reverify
 		}
 	}
 
+	m.mu.RLock()
+	startEpoch := m.authEpoch
+	m.mu.RUnlock()
+
 	saved, needsEncrypt, err := m.loadStoredParamsWithMeta(ctx)
 	if err != nil || saved == nil || strings.TrimSpace(saved.Site) == "" {
 		return AuthResult{
@@ -700,6 +710,33 @@ func (m *SiteAuthManager) ReverifyWithOptions(ctx context.Context, opts Reverify
 			ExpiresAt:  now.Add(m.graceDuration),
 			UsedBackup: usedBackup,
 		})
+
+		m.persistMu.Lock()
+		m.mu.Lock()
+		if m.authEpoch != startEpoch {
+			curLevel := m.authLevel
+			curPrimary := m.primarySite
+			curDiag := m.lastDiagCode
+			curMsg := m.lastMessage
+			var curExp *time.Time
+			if m.receipt != nil {
+				exp := m.receipt.ExpiresAt
+				curExp = &exp
+			}
+			m.mu.Unlock()
+			m.persistMu.Unlock()
+			return AuthResult{
+				Success:    curLevel >= 2,
+				AuthLevel:  curLevel,
+				Site:       firstNonEmpty(curPrimary, activeSite),
+				DiagCode:   curDiag,
+				Message:    firstNonEmpty(curMsg, "复验期间已发生新认证提交，忽略过期复验写回"),
+				ElapsedMs:  elapsed,
+				GraceUntil: curExp,
+			}, nil
+		}
+		m.mu.Unlock()
+
 		// 仅当存量参数包含未加密明文时透明升级为 AES-GCM 加密写回，避免每次复验都随机 nonce 重复覆写配置
 		if needsEncrypt {
 			_ = m.saveStoredParams(ctx, *saved)
@@ -719,6 +756,7 @@ func (m *SiteAuthManager) ReverifyWithOptions(ctx context.Context, opts Reverify
 		m.lastMessage = firstNonEmpty(msg, "复验通过")
 		m.lastElapsed = elapsed
 		m.mu.Unlock()
+		m.persistMu.Unlock()
 
 		if prev != 2 && m.events != nil {
 			m.events.Publish(ctx, domain.EventSiteAuthChanged, map[string]any{
@@ -757,6 +795,27 @@ func (m *SiteAuthManager) ReverifyWithOptions(ctx context.Context, opts Reverify
 	// 关键容错防伪掉认证：网络异常或站点 5xx 维护期间，只要本地签名票据仍在 30 天宽限期内，绝不降级！
 	if diag == DiagNetworkError || diag == DiagSiteMaintenance {
 		m.mu.Lock()
+		if m.authEpoch != startEpoch {
+			curLevel := m.authLevel
+			curPrimary := m.primarySite
+			curDiag := m.lastDiagCode
+			curMsg := m.lastMessage
+			var curExp *time.Time
+			if m.receipt != nil {
+				exp := m.receipt.ExpiresAt
+				curExp = &exp
+			}
+			m.mu.Unlock()
+			return AuthResult{
+				Success:    curLevel >= 2,
+				AuthLevel:  curLevel,
+				Site:       firstNonEmpty(curPrimary, primaryKey),
+				DiagCode:   curDiag,
+				Message:    firstNonEmpty(curMsg, "复验期间已发生新认证提交，忽略过期复验结果"),
+				ElapsedMs:  elapsed,
+				GraceUntil: curExp,
+			}, nil
+		}
 		m.lastReverifyAttempt = now
 		hasValidGrace := m.receipt != nil && m.verifyReceiptSignature(*m.receipt) && now.Before(m.receipt.ExpiresAt)
 		if hasValidGrace {
@@ -803,8 +862,29 @@ func (m *SiteAuthManager) ReverifyWithOptions(ctx context.Context, opts Reverify
 		}, nil
 	}
 
-	// 明确凭据吊销 (401/403) 或不再满足条件：降级并触发告警事件
+	// 明确凭据吊销 (401/403) 或不再满足条件：降级并触发告警事件（CAS 校验 authEpoch 防止过期复验覆写新认证态）
 	m.mu.Lock()
+	if m.authEpoch != startEpoch {
+		curLevel := m.authLevel
+		curPrimary := m.primarySite
+		curDiag := m.lastDiagCode
+		curMsg := m.lastMessage
+		var curExp *time.Time
+		if m.receipt != nil {
+			exp := m.receipt.ExpiresAt
+			curExp = &exp
+		}
+		m.mu.Unlock()
+		return AuthResult{
+			Success:    curLevel >= 2,
+			AuthLevel:  curLevel,
+			Site:       firstNonEmpty(curPrimary, primaryKey),
+			DiagCode:   curDiag,
+			Message:    firstNonEmpty(curMsg, "复验期间已发生新认证提交，忽略过期降级"),
+			ElapsedMs:  elapsed,
+			GraceUntil: curExp,
+		}, nil
+	}
 	prev := m.authLevel
 	m.authLevel = 1
 	m.inGraceMode = false

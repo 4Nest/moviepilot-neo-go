@@ -39,13 +39,14 @@ var (
 
 func rssConditionalCacheKey(site *ResolvedSite, rssURL, ua string) string {
 	cookieSum := sha256.Sum256([]byte(strings.TrimSpace(site.Runtime.Cookie)))
-	raw := fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
+	raw := fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
 		site.Runtime.ID,
 		strings.TrimSpace(site.Runtime.Name),
 		strings.ToLower(strings.TrimSpace(site.Runtime.Domain)),
 		strings.TrimSpace(site.Runtime.URL),
 		rssURL,
 		ua,
+		strings.TrimSpace(site.Runtime.Filter),
 		hex.EncodeToString(cookieSum[:]),
 	)
 	sum := sha256.Sum256([]byte(raw))
@@ -342,8 +343,9 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 								cur.Enclosure = strings.TrimSpace(attr.Value)
 							}
 						case "length":
-							if sz := jsonInt64(attr.Value); sz > 0 && cur.Size == 0 {
+							if sz := jsonInt64(attr.Value); sz > 0 && promoState.sizeSource == rssSizeSourceNone {
 								cur.Size = sz
+								promoState.sizeSource = rssSizeSourceEnclosure
 							}
 						}
 					}
@@ -443,8 +445,14 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 				case "downloads":
 					cur.Grabs = parseFirstInt(val)
 				case "size":
-					if cur.Size == 0 {
-						cur.Size = ParseFileSizeBytes(val)
+					if promoState.sizeSource < rssSizeSourceAuthoritative {
+						if sz := jsonInt64(val); sz > 0 {
+							cur.Size = sz
+							promoState.sizeSource = rssSizeSourceAuthoritative
+						} else if sz := ParseFileSizeBytes(val); sz > 0 {
+							cur.Size = sz
+							promoState.sizeSource = rssSizeSourceAuthoritative
+						}
 					}
 				case "infohash":
 					if cur.InfoHash == "" && val != "" {
@@ -490,11 +498,13 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 						cur.PageURL = val
 					}
 				case "filesize":
-					if cur.Size == 0 {
+					if promoState.sizeSource < rssSizeSourceAuthoritative {
 						if sz := jsonInt64(val); sz > 0 {
 							cur.Size = sz
-						} else {
-							cur.Size = ParseFileSizeBytes(val)
+							promoState.sizeSource = rssSizeSourceAuthoritative
+						} else if sz := ParseFileSizeBytes(val); sz > 0 {
+							cur.Size = sz
+							promoState.sizeSource = rssSizeSourceAuthoritative
 						}
 					}
 				case "animetitle":
@@ -510,8 +520,9 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 				// Mikan / 常见 RSS 扩展 <torrent><contentLength> / <pubDate>
 				switch local {
 				case "contentlength":
-					if sz := jsonInt64(val); sz > 0 && cur.Size == 0 {
+					if sz := jsonInt64(val); sz > 0 && promoState.sizeSource < rssSizeSourceAuthoritative {
 						cur.Size = sz
+						promoState.sizeSource = rssSizeSourceAuthoritative
 					}
 				case "pubdate":
 					if cur.PubDate == "" && val != "" {
@@ -548,6 +559,9 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 			}
 		}
 	}
+	if site != nil && strings.TrimSpace(site.Runtime.Filter) != "" {
+		items, _ = FilterTorrentsBySiteRegex(items, site.Runtime.Filter, nil, firstNonEmpty(site.Runtime.Name, site.Def.Name, site.Def.Domain))
+	}
 	return items, nil
 }
 
@@ -570,10 +584,22 @@ func appendUniqueLabel(xs []string, val string) []string {
 	return append(xs, val)
 }
 
+type rssSizeSource uint8
+
+const (
+	rssSizeSourceNone rssSizeSource = iota
+	rssSizeSourceEnclosure
+	rssSizeSourceTitle
+	rssSizeSourceAuthoritative
+)
+
+const rssEnclosurePlaceholderThresholdBytes int64 = 100 * 1024
+
 type rssPromoState struct {
 	hasTorznabDL  bool
 	hasTorznabUL  bool
 	hasTitlePromo bool
+	sizeSource    rssSizeSource
 }
 
 func applyTorznabAttr(cur *domain.TorrentInfo, state *rssPromoState, name, val string) {
@@ -589,10 +615,22 @@ func applyTorznabAttr(cur *domain.TorrentInfo, state *rssPromoState, name, val s
 	case "grabs", "downloads":
 		cur.Grabs = parseFirstInt(val)
 	case "size":
-		if sz := jsonInt64(val); sz > 0 && cur.Size == 0 {
-			cur.Size = sz
-		} else if cur.Size == 0 {
-			cur.Size = ParseFileSizeBytes(val)
+		canAssign := cur.Size == 0
+		if state != nil && state.sizeSource < rssSizeSourceAuthoritative {
+			canAssign = true
+		}
+		if canAssign {
+			if sz := jsonInt64(val); sz > 0 {
+				cur.Size = sz
+				if state != nil {
+					state.sizeSource = rssSizeSourceAuthoritative
+				}
+			} else if sz := ParseFileSizeBytes(val); sz > 0 {
+				cur.Size = sz
+				if state != nil {
+					state.sizeSource = rssSizeSourceAuthoritative
+				}
+			}
 		}
 	case "infohash":
 		if cur.InfoHash == "" {
