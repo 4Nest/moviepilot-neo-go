@@ -1159,6 +1159,86 @@ func (d *DB) GetTransferHistoryByID(ctx context.Context, id int64) (*TransferHis
 	return &r, nil
 }
 
+// FindLatestTransferHistoryBySrc 按源路径查询最近一条整理历史（优先成功记录与带外部媒体标识记录），
+// 供手动整理「从历史记录读取 (from_history)」补全媒体标识、类型与季集；无匹配时返回 nil, nil。
+func (d *DB) FindLatestTransferHistoryBySrc(ctx context.Context, src, srcStorage string) (*TransferHistoryView, error) {
+	if d == nil {
+		return nil, nil
+	}
+	rawSrc := strings.TrimSpace(src)
+	if rawSrc == "" {
+		return nil, nil
+	}
+	cleanSrc := strings.TrimRight(rawSrc, "/")
+	if cleanSrc == "" {
+		cleanSrc = rawSrc
+	}
+	candidates := []string{rawSrc}
+	if cleanSrc != rawSrc {
+		candidates = append(candidates, cleanSrc)
+	}
+	placeholders := make([]string, len(candidates))
+	args := make([]any, 0, len(candidates)+3)
+	for i, c := range candidates {
+		placeholders[i] = "?"
+		args = append(args, c)
+	}
+	whereSQL := "t.src IN (" + strings.Join(placeholders, ",") + ")"
+	normStorage := strings.ToLower(strings.TrimSpace(srcStorage))
+	if normStorage != "" {
+		whereSQL += " AND (LOWER(COALESCE(t.src_storage,'')) = ? OR COALESCE(t.src_storage,'') = '')"
+		args = append(args, normStorage)
+	}
+	args = append(args, true)
+	q := `SELECT t.id, COALESCE(t.src,''), COALESCE(t.src_storage,''), t.src_fileitem,
+		COALESCE(t.dest,''), COALESCE(t.dest_storage,''), t.dest_fileitem,
+		COALESCE(t.mode,''), COALESCE(t.type,''), COALESCE(t.category,''), COALESCE(t.title,''), COALESCE(t.year,''),
+		COALESCE(t.tmdbid,0), COALESCE(t.imdbid,''), COALESCE(t.seasons,''), COALESCE(t.episodes,''), COALESCE(t.image,''),
+		COALESCE(t.downloader,''), COALESCE(t.download_hash,''), t.status, COALESCE(t.errmsg,''), COALESCE(t.date,''),
+		t.files, COALESCE(t.episode_group,'')
+		FROM transferhistory t
+		WHERE ` + whereSQL + `
+		ORDER BY CASE WHEN t.status = ? THEN 0 ELSE 1 END,
+		         CASE WHEN COALESCE(t.tmdbid,0) > 0 OR COALESCE(t.imdbid,'') <> '' THEN 0 ELSE 1 END,
+		         t.id DESC
+		LIMIT 1`
+	rows, err := d.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, rows.Err()
+	}
+	var r TransferHistoryView
+	var statusBool sql.NullBool
+	var srcItemRaw, destItemRaw, filesRaw sql.NullString
+	if err := rows.Scan(
+		&r.ID, &r.Src, &r.SrcStorage, &srcItemRaw,
+		&r.Dest, &r.DestStorage, &destItemRaw,
+		&r.Mode, &r.Type, &r.Category, &r.Title, &r.Year,
+		&r.TMDBID, &r.IMDBID, &r.Seasons, &r.Episodes, &r.Image,
+		&r.Downloader, &r.DownloadHash, &statusBool, &r.ErrMsg, &r.Date,
+		&filesRaw, &r.EpisodeGroup,
+	); err != nil {
+		return nil, err
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return nil, rowsErr
+	}
+	r.Status = statusBool.Valid && statusBool.Bool
+	r.SrcFileItem = decodeJSONValue(srcItemRaw)
+	r.DestFileItem = decodeJSONValue(destItemRaw)
+	r.Files = decodeJSONValue(filesRaw)
+	r.Size = extractSizeFromFileItem(r.SrcFileItem)
+	if r.Size <= 0 {
+		r.Size = extractSizeFromFileItem(r.DestFileItem)
+	}
+	return &r, nil
+}
+
 // ClearTransferHistory 在单个事务内解绑所有 strm_record.transfer_id 并清空全部整理历史记录（保留 strm_record 本体，不删任何物理或云端文件）。
 func (d *DB) ClearTransferHistory(ctx context.Context) (int64, error) {
 	var deleted int64

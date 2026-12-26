@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -190,7 +191,7 @@ func (s *Server) registerTransferAndDownloadRoutes() {
 	// 同时兼容老 MP 下载完成回调 GET /api/v1/transfer/now?token=<API_TOKEN> 与现代前端 POST 触发
 	s.mux.HandleFunc("GET /api/v1/transfer/now", s.RequireAdmin(s.handleTransferNow))
 	s.mux.HandleFunc("POST /api/v1/transfer/now", s.RequireAdmin(s.handleTransferNow))
-	s.mux.HandleFunc("GET /api/v1/transfer/name", s.RequireUser(s.handleTransferNamePreview))
+	s.mux.HandleFunc("GET /api/v1/transfer/name", s.RequireAdmin(s.handleTransferNamePreview))
 
 	// /api/v1/cloud115/upload-policy（115 秒传与上传策略配置）
 	s.mux.HandleFunc("GET /api/v1/cloud115/upload-policy", s.RequireAdmin(s.handleGetCloud115UploadPolicy))
@@ -2744,18 +2745,25 @@ type manualTransferRequest struct {
 	DestRoot              string                   `json:"dest_root"`
 	TransferType          string                   `json:"transfer_type"`
 	EpisodeOffset         string                   `json:"episode_offset"`
+	EpisodeFormat         string                   `json:"episode_format,omitempty"`
 	EpisodeGroup          string                   `json:"episode_group"`
 	EpisodePart           string                   `json:"episode_part"`
 	CustomWords           string                   `json:"custom_words"`
 	Subtitle              string                   `json:"subtitle"`
 	MediaType             string                   `json:"type_name"`
+	MediaSource           string                   `json:"media_source,omitempty"`
+	MediaID               string                   `json:"media_id,omitempty"`
 	TMDBID                int                      `json:"tmdbid"`
 	DoubanID              string                   `json:"doubanid"`
 	BangumiID             int                      `json:"bangumiid"`
+	AniListID             int                      `json:"anilistid,omitempty"`
 	SubscribeID           int64                    `json:"subscribe_id"`
 	Season                *int                     `json:"season"`
 	Episodes              []int                    `json:"episodes"`
 	Part                  string                   `json:"part"`
+	MinFileSize           flexJSONFloat64          `json:"min_filesize,omitempty"`
+	Scrape                *bool                    `json:"scrape,omitempty"`
+	FromHistory           bool                     `json:"from_history,omitempty"`
 	DownloadHash          string                   `json:"download_hash"`
 	LibraryTypeFolder     *bool                    `json:"library_type_folder"`
 	LibraryCategoryFolder *bool                    `json:"library_category_folder"`
@@ -2800,6 +2808,26 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if rawOV := strings.ToLower(strings.TrimSpace(req.OverwriteMode)); rawOV != "" {
+		switch rawOV {
+		case "never", "size", "latest", "always":
+		default:
+			writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的覆盖模式: %s", strings.TrimSpace(req.OverwriteMode)))
+			return
+		}
+	}
+	// 对齐非 TMDB 媒体源绑定契约（media_source / media_id -> tmdbid / doubanid / bangumiid / anilistid）
+	resolvedTMDB, resolvedDouban, resolvedBangumi, resolvedAniList, extIDErr := resolveManualExternalMediaIDs(
+		req.MediaSource, req.MediaID, req.TMDBID, req.DoubanID, req.BangumiID, req.AniListID,
+	)
+	if extIDErr != nil {
+		writeDetailError(w, http.StatusBadRequest, extIDErr.Error())
+		return
+	}
+	req.TMDBID = resolvedTMDB
+	req.DoubanID = resolvedDouban
+	req.BangumiID = resolvedBangumi
+	req.AniListID = resolvedAniList
 	// BUG-066：严格校验目标存储白名单，未知存储一律返回 400，禁止回退本地写入并污染历史
 	explicitTargetStorage, okTargetStorage := s.resolveAllowedStorageSlug(ctx, req.TargetStorage, true)
 	if !okTargetStorage {
@@ -2995,6 +3023,45 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 按最小文件体积阈值（MB）统一过滤，保证 dry_run 预览与实盘执行一致。
+	minFileSizeMB := float64(req.MinFileSize)
+	filteredByMinSize := 0
+	if minFileSizeMB > 0 {
+		minBytes := int64(minFileSizeMB * 1024 * 1024)
+		kept := make([]manualFileItem, 0, len(items))
+		for _, it := range items {
+			sz, known := s.resolveManualItemFileSize(ctx, it, preloadedU115Dirs, preloadedU139Dirs)
+			if known && sz < minBytes {
+				filteredByMinSize++
+				continue
+			}
+			kept = append(kept, it)
+		}
+		items = kept
+		if len(items) == 0 && filteredByMinSize > 0 {
+			msg := fmt.Sprintf("全部 %d 个文件小于最小文件体积阈值（%g MB），已跳过", filteredByMinSize, minFileSizeMB)
+			if req.DryRun {
+				writeJSON(w, http.StatusOK, APIResponse{
+					Success: true,
+					Message: msg,
+					Data: map[string]any{
+						"items":                    []map[string]any{},
+						"filtered_by_min_filesize": filteredByMinSize,
+					},
+				})
+				return
+			}
+			writeJSON(w, http.StatusOK, APIResponse{
+				Success: false,
+				Message: msg,
+				Data: map[string]any{
+					"filtered_by_min_filesize": filteredByMinSize,
+				},
+			})
+			return
+		}
+	}
+
 	blurayTotal := 0
 	for _, it := range items {
 		stName := strings.ToLower(strings.TrimSpace(it.Storage))
@@ -3091,25 +3158,29 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		return ids, snaps
 	}
 
-	explicitExternalID := req.TMDBID > 0 || strings.TrimSpace(req.DoubanID) != "" || req.BangumiID > 0
+	explicitExternalID := req.TMDBID > 0 || strings.TrimSpace(req.DoubanID) != "" || req.BangumiID > 0 || req.AniListID > 0
 	episodeGroup := strings.TrimSpace(req.EpisodeGroup)
+	episodeFormat := strings.TrimSpace(req.EpisodeFormat)
 	partHintReq := strings.TrimSpace(req.Part)
 	if partHintReq == "" {
 		partHintReq = strings.TrimSpace(req.EpisodePart)
 	}
 
 	type manualResolveResult struct {
-		rawTarget    string
-		destStorage  string
-		destRoot     string
-		sourceRoot   string
-		transferType string
-		scraping     bool
-		parsed       *domain.ParsedMedia
-		media        *domain.MediaInfo
-		isBlurayDir  bool
-		recognized   bool
-		metaErr      error
+		rawTarget         string
+		destStorage       string
+		destRoot          string
+		sourceRoot        string
+		transferType      string
+		scraping          bool
+		episodeGroup      string
+		effectiveSeason   *int
+		effectiveEpisodes []int
+		parsed            *domain.ParsedMedia
+		media             *domain.MediaInfo
+		isBlurayDir       bool
+		recognized        bool
+		metaErr           error
 	}
 
 	reqSubtitle := strings.TrimSpace(req.Subtitle)
@@ -3121,7 +3192,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	resolveRelPath := func(runCtx context.Context, srcPath string, primarySnap *transferHistoryDestSnapshot) manualResolveResult {
+	resolveRelPath := func(runCtx context.Context, srcPath string, srcStorage string, primarySnap *transferHistoryDestSnapshot) manualResolveResult {
 		isBlurayDir := chain.IsLocalBlurayDir(srcPath)
 		dirChain := extractDirChain(srcPath)
 		baseName := filepath.Base(srcPath)
@@ -3146,28 +3217,74 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 
+		// 若开启「从历史记录读取 (from_history)」且未显式指定外部 ID，先按源路径查最近整理历史补全媒体标识/类型/季集；
+		// 无历史记录时平滑回退常规识别流程。
+		var histRec *db.TransferHistoryView
+		if req.FromHistory && !explicitExternalID && s.deps.DB != nil {
+			if rec, herr := s.deps.DB.FindLatestTransferHistoryBySrc(runCtx, srcPath, srcStorage); herr == nil && rec != nil {
+				histRec = rec
+			}
+		}
+
+		itemSeason := req.Season
+		var itemEpisodes []int
+		if len(req.Episodes) > 0 {
+			itemEpisodes = append([]int(nil), req.Episodes...)
+		}
+		itemEpisodeGroup := episodeGroup
+		itemMediaTypeHint := req.MediaType
+		if histRec != nil {
+			if itemSeason == nil {
+				if sn, ok := parseSingleSeasonNumber(histRec.Seasons); ok {
+					sVal := sn
+					itemSeason = &sVal
+				}
+			}
+			if len(itemEpisodes) == 0 {
+				if eps := parseEpisodeListFromText(histRec.Episodes); len(eps) > 0 {
+					itemEpisodes = eps
+				}
+			}
+			if itemEpisodeGroup == "" && strings.TrimSpace(histRec.EpisodeGroup) != "" {
+				itemEpisodeGroup = strings.TrimSpace(histRec.EpisodeGroup)
+			}
+			if strings.TrimSpace(itemMediaTypeHint) == "" && strings.TrimSpace(histRec.Type) != "" {
+				itemMediaTypeHint = strings.TrimSpace(histRec.Type)
+			}
+		}
+		// 显式「集数格式」(如 [{ep}]) 在未显式指定 episodes 时从源文件名定位提取集号
+		formatMatchedEps := false
+		if len(req.Episodes) == 0 && episodeFormat != "" {
+			if fmtEps, ok := extractEpisodesByManualFormat(baseName, episodeFormat); ok && len(fmtEps) > 0 {
+				itemEpisodes = fmtEps
+				formatMatchedEps = true
+			}
+		}
+
 		// 1. 优先通过 MediaChain 完整识别（L1 词法 + L2 TMDB 中文元数据 + 二级分类）；
-		//    若调用方显式指定了 tmdbid/doubanid/bangumiid，则精准刮削对应词条；
+		//    若调用方显式指定了 tmdbid/doubanid/bangumiid/anilistid，则精准刮削对应词条；
+		//    若开启 from_history 且命中历史媒体标识，则按历史标识补全元数据；
 		//    若携带 custom_words / subscribe_id 词表或 subtitle，确保与 /transfer/name 预览语义完全一致。
 		if explicitExternalID {
 			parsed = parseManual(runCtx)
 			if s.deps.Metadata != nil {
-				hintType := domain.NormalizeMediaType(req.MediaType)
+				hintType := domain.NormalizeMediaType(itemMediaTypeHint)
 				if hintType == domain.MediaTypeUnknown && parsed != nil {
 					hintType = parsed.Type
 				}
 				scrapeSeason := 0
-				if req.Season != nil && *req.Season > 0 {
-					scrapeSeason = *req.Season
+				if itemSeason != nil && *itemSeason > 0 {
+					scrapeSeason = *itemSeason
 				}
 				qCtx, cancel := context.WithTimeout(runCtx, 20*time.Second)
 				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
 					TMDBID:        req.TMDBID,
 					DoubanID:      strings.TrimSpace(req.DoubanID),
 					BangumiID:     req.BangumiID,
+					AniListID:     req.AniListID,
 					MediaType:     hintType,
 					Season:        scrapeSeason,
-					EpisodeGroup:  episodeGroup,
+					EpisodeGroup:  itemEpisodeGroup,
 					RecognizeMode: true,
 				})
 				cancel()
@@ -3178,6 +3295,42 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					if media.Category == "" && s.deps.CategoryMatcher != nil {
 						media.Category = s.deps.CategoryMatcher.MatchMediaInfo(media)
 					}
+				}
+			}
+		} else if histRec != nil && (histRec.TMDBID > 0 || strings.TrimSpace(histRec.IMDBID) != "") {
+			parsed = parseManual(runCtx)
+			hintType := domain.NormalizeMediaType(itemMediaTypeHint)
+			if hintType == domain.MediaTypeUnknown && parsed != nil {
+				hintType = parsed.Type
+			}
+			if s.deps.Metadata != nil {
+				scrapeSeason := 0
+				if itemSeason != nil && *itemSeason > 0 {
+					scrapeSeason = *itemSeason
+				}
+				qCtx, cancel := context.WithTimeout(runCtx, 20*time.Second)
+				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
+					TMDBID:        histRec.TMDBID,
+					IMDBID:        strings.TrimSpace(histRec.IMDBID),
+					MediaType:     hintType,
+					Season:        scrapeSeason,
+					EpisodeGroup:  itemEpisodeGroup,
+					RecognizeMode: true,
+				})
+				cancel()
+				if err != nil {
+					metaErr = err
+				} else if res != nil && res.Media != nil {
+					media = res.Media
+					if media.Category == "" && s.deps.CategoryMatcher != nil {
+						media.Category = s.deps.CategoryMatcher.MatchMediaInfo(media)
+					}
+				}
+			}
+			if media == nil {
+				media = buildMediaInfoFromTransferHistory(histRec, hintType)
+				if media != nil && media.Category == "" && s.deps.CategoryMatcher != nil {
+					media.Category = s.deps.CategoryMatcher.MatchMediaInfo(media)
 				}
 			}
 		} else if len(reqCustomWords) > 0 || len(subExtraCustomWords) > 0 {
@@ -3198,10 +3351,13 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		// 在合成兜底 MediaInfo 前检查是否真正命中有效外部元数据 ID
 		recognized := hasValidManualMetadata(media)
 
-		explicitMediaType := domain.NormalizeMediaType(req.MediaType)
+		explicitMediaType := domain.NormalizeMediaType(itemMediaTypeHint)
 		mType := explicitMediaType
 		if mType == domain.MediaTypeUnknown && media != nil && media.Type != domain.MediaTypeUnknown {
 			mType = media.Type
+		}
+		if mType == domain.MediaTypeUnknown && formatMatchedEps {
+			mType = domain.MediaTypeTV
 		}
 		if mType == domain.MediaTypeUnknown && parsed != nil {
 			mType = parsed.Type
@@ -3212,6 +3368,10 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		if explicitMediaType != domain.MediaTypeUnknown && parsed != nil {
 			pCopy := *parsed
 			pCopy.Type = explicitMediaType
+			parsed = &pCopy
+		} else if formatMatchedEps && parsed != nil && parsed.Type != domain.MediaTypeTV && explicitMediaType == domain.MediaTypeUnknown {
+			pCopy := *parsed
+			pCopy.Type = domain.MediaTypeTV
 			parsed = &pCopy
 		}
 		if media == nil {
@@ -3227,11 +3387,18 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					tmdbID = *parsed.ExplicitTMDBID
 				}
 			}
+			var extra map[string]any
+			if req.AniListID > 0 {
+				extra = map[string]any{"anilist_id": req.AniListID}
+			}
 			media = &domain.MediaInfo{
-				Title:  title,
-				Year:   year,
-				Type:   mType,
-				TMDBID: tmdbID,
+				Title:     title,
+				Year:      year,
+				Type:      mType,
+				TMDBID:    tmdbID,
+				DoubanID:  strings.TrimSpace(req.DoubanID),
+				BangumiID: req.BangumiID,
+				Extra:     extra,
 			}
 		} else {
 			// BUG-154：显式强制类型覆写时同步更新 media.Type 并清空旧分类以便按新类型重算二级分类
@@ -3252,8 +3419,8 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				media.Year = strings.TrimSpace(parsed.Year)
 			}
 		}
-		if req.Season != nil && *req.Season >= 0 {
-			sn := *req.Season
+		if itemSeason != nil && *itemSeason >= 0 {
+			sn := *itemSeason
 			media.Season = &sn
 		}
 		if media.Category == "" && s.deps.CategoryMatcher != nil {
@@ -3270,17 +3437,20 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				parsed,
 				media,
 				req.SubscribeID,
-				req.Season,
-				episodeGroup,
+				itemSeason,
+				itemEpisodeGroup,
 			)
 		}
-		parsed = applyManualOverridesToParsed(parsed, req.Season, req.Episodes, req.EpisodeOffset, partHintReq, episodeGroup)
+		parsed = applyManualOverridesToParsed(parsed, itemSeason, itemEpisodes, req.EpisodeOffset, partHintReq, itemEpisodeGroup)
 
 		// 逐项解析目标存储、根目录与目录默认整理方式：显式 target_storage → Directories 目录规则 → 旧历史 dest_storage → local
 		itemDestStorage, itemDestRoot, itemDirTransferType := s.resolveManualItemTransferPolicy(
 			runCtx, srcPath, mType, media.Category, explicitTargetStorage, explicitDestRoot, primarySnap,
 		)
 		itemSourceRoot, itemScraping := s.resolveManualItemDirectoryExtras(runCtx, srcPath, mType, media.Category, itemDestRoot)
+		if req.Scrape != nil {
+			itemScraping = *req.Scrape
+		}
 
 		rawTarget := ""
 		if len(items) == 1 && explicitRelTarget != "" {
@@ -3335,17 +3505,20 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return manualResolveResult{
-			rawTarget:    rawTarget,
-			destStorage:  itemDestStorage,
-			destRoot:     itemDestRoot,
-			sourceRoot:   itemSourceRoot,
-			transferType: itemDirTransferType,
-			scraping:     itemScraping,
-			parsed:       parsed,
-			media:        media,
-			isBlurayDir:  isBlurayDir,
-			recognized:   recognized,
-			metaErr:      metaErr,
+			rawTarget:         rawTarget,
+			destStorage:       itemDestStorage,
+			destRoot:          itemDestRoot,
+			sourceRoot:        itemSourceRoot,
+			transferType:      itemDirTransferType,
+			scraping:          itemScraping,
+			episodeGroup:      itemEpisodeGroup,
+			effectiveSeason:   itemSeason,
+			effectiveEpisodes: itemEpisodes,
+			parsed:            parsed,
+			media:             media,
+			isBlurayDir:       isBlurayDir,
+			recognized:        recognized,
+			metaErr:           metaErr,
 		}
 	}
 
@@ -3358,7 +3531,11 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			if len(itemSnaps) > 0 {
 				primarySnap = itemSnaps[0]
 			}
-			resolved := resolveRelPath(ctx, it.Path, primarySnap)
+			srcStorage := normalizeManualStorageSlug(it.Storage)
+			if srcStorage == "" {
+				srcStorage = "local"
+			}
+			resolved := resolveRelPath(ctx, it.Path, srcStorage, primarySnap)
 			if (resolved.destStorage == "" || resolved.destStorage == "local") && strings.TrimSpace(resolved.destRoot) != "" {
 				cleanDR, drStatus, drMsg := s.validateManualLocalPath(resolved.destRoot, false, true)
 				if drStatus != 0 {
@@ -3584,7 +3761,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			if srcStorage == "" {
 				srcStorage = "local"
 			}
-			resolved := resolveRelPath(itemCtx, it.Path, primarySnap)
+			resolved := resolveRelPath(itemCtx, it.Path, srcStorage, primarySnap)
 			if itemCtx.Err() != nil {
 				cancelledCount++
 				if qKey != "" && s.deps.TransferChain != nil {
@@ -3748,8 +3925,8 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 
 			season := 0
 			hasSeason := false
-			if req.Season != nil && *req.Season >= 0 {
-				season = *req.Season
+			if resolved.effectiveSeason != nil && *resolved.effectiveSeason >= 0 {
+				season = *resolved.effectiveSeason
 				hasSeason = true
 			} else if parsed != nil && parsed.BeginSeason != nil && *parsed.BeginSeason >= 0 {
 				season = *parsed.BeginSeason
@@ -3773,9 +3950,10 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 						episodes = append(episodes, ep)
 					}
 				}
-			} else if len(req.Episodes) > 0 {
-				episodes = append([]int(nil), req.Episodes...)
+			} else if len(resolved.effectiveEpisodes) > 0 {
+				episodes = append([]int(nil), resolved.effectiveEpisodes...)
 			}
+			itemEpisodeGroup := resolved.episodeGroup
 			var cloudDirItems []cloud115.FileItem
 			var cloud139DirItems []cloud139.FileItem
 			cloudSrcIsDir := false
@@ -3884,9 +4062,11 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					Season:          season,
 					HasSeason:       hasSeason,
 					Episodes:        episodes,
-					EpisodeGroup:    episodeGroup,
+					EpisodeGroup:    itemEpisodeGroup,
 					FileSize:        fileSize,
 					DownloadHash:    strings.ToLower(strings.TrimSpace(req.DownloadHash)),
+					Manual:          true,
+					SkipBlacklist:   true,
 					// 拦截失败绝不替换/删除原成功历史记录，保留旧目标快照供后续重新整理
 					ReplaceLogIDs: nil,
 				}
@@ -3937,9 +4117,11 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 						Season:          season,
 						HasSeason:       hasSeason,
 						Episodes:        episodes,
-						EpisodeGroup:    episodeGroup,
+						EpisodeGroup:    itemEpisodeGroup,
 						FileSize:        fileSize,
 						DownloadHash:    strings.ToLower(strings.TrimSpace(req.DownloadHash)),
+						Manual:          true,
+						SkipBlacklist:   true,
 					}, "目标路径校验失败："+err.Error())
 				}
 				failedMsgs = append(failedMsgs, filepath.Base(effectiveSrcPath)+": "+err.Error())
@@ -4086,6 +4268,8 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				DeleteSource:             execDeleteSource,
 				SourceRoot:               execSourceRoot,
 				Scraping:                 resolved.scraping,
+				Manual:                   true,
+				SkipBlacklist:            true,
 				OverwriteMode:            itemOverwriteMode,
 				CompanionFiles:           companions,
 				StagingPrefixes:          manualStagingPrefixes,
@@ -4102,7 +4286,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				Season:                   season,
 				HasSeason:                hasSeason,
 				Episodes:                 episodes,
-				EpisodeGroup:             episodeGroup,
+				EpisodeGroup:             itemEpisodeGroup,
 				FileSize:                 fileSize,
 				DownloadHash:             manualDownloadHash,
 				NonRapidStrategyOverride: strategyOverride,
@@ -4618,6 +4802,10 @@ func (s *Server) resolveDirectoryOverwriteMode(ctx context.Context, destRoot str
 	if s.deps.DB == nil {
 		return ""
 	}
+	normDest := strings.TrimRight(strings.TrimSpace(destRoot), "/")
+	if normDest == "" {
+		return ""
+	}
 	raw, ok, err := s.deps.DB.GetConfig(ctx, "Directories")
 	if err != nil || !ok || raw == nil {
 		return ""
@@ -4626,26 +4814,29 @@ func (s *Server) resolveDirectoryOverwriteMode(ctx context.Context, destRoot str
 	if !ok {
 		return ""
 	}
-	normDest := strings.TrimRight(strings.TrimSpace(destRoot), "/")
-	firstMode := ""
 	for _, item := range arr {
 		m, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
+		if en, exists := m["enabled"]; exists {
+			if b, isB := en.(bool); isB && !b {
+				continue
+			}
+		}
 		ov := strings.ToLower(strings.TrimSpace(fmt.Sprint(m["overwrite_mode"])))
-		if ov == "<nil>" {
-			ov = ""
+		if ov == "<nil>" || ov == "" {
+			continue
 		}
-		if firstMode == "" && ov != "" {
-			firstMode = ov
-		}
-		lp := strings.TrimRight(strings.TrimSpace(fmt.Sprint(m["library_path"])), "/")
-		if normDest != "" && lp != "" && lp == normDest && ov != "" {
-			return ov
+		for _, k := range []string{"library_path", "dir_dest_path"} {
+			lp := strings.TrimRight(strings.TrimSpace(fmt.Sprint(m[k])), "/")
+			if lp != "" && lp != "<nil>" && lp == normDest {
+				return ov
+			}
 		}
 	}
-	return firstMode
+	// 自定义 dest_root 未命中任何目录规则 library_path 时返回空，交由整理链默认策略处理，严禁借用全表无关首条规则的 overwrite_mode。
+	return ""
 }
 
 func applyFolderPrefixes(rendered string, mType domain.MediaType, category string, useTypeFolder, useCategoryFolder bool) string {
@@ -4737,12 +4928,26 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	episodeOffset := strings.TrimSpace(r.URL.Query().Get("episode_offset"))
+	episodeFormat := strings.TrimSpace(r.URL.Query().Get("episode_format"))
 	episodeGroup := strings.TrimSpace(r.URL.Query().Get("episode_group"))
 	partHint := strings.TrimSpace(r.URL.Query().Get("part"))
 	if partHint == "" {
 		partHint = strings.TrimSpace(r.URL.Query().Get("episode_part"))
 	}
-	tmdbID := parseIntQuery(r, "tmdbid", 0)
+	tmdbID, doubanID, bangumiID, aniListID, extIDErr := resolveManualExternalMediaIDs(
+		r.URL.Query().Get("media_source"),
+		r.URL.Query().Get("media_id"),
+		parseIntQuery(r, "tmdbid", 0),
+		r.URL.Query().Get("doubanid"),
+		parseIntQuery(r, "bangumiid", 0),
+		parseIntQuery(r, "anilistid", 0),
+	)
+	if extIDErr != nil {
+		writeDetailError(w, http.StatusBadRequest, extIDErr.Error())
+		return
+	}
+	explicitExternalID := tmdbID > 0 || doubanID != "" || bangumiID > 0 || aniListID > 0
+	fromHistory := parseBoolParam(r.URL.Query().Get("from_history"))
 	var reqTypeDir, reqCatDir *bool
 	if raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("library_type_folder"))); raw == "true" || raw == "1" {
 		b := true
@@ -4802,10 +5007,28 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				baseInput = filepath.Base(normTarget)
 			}
 		}
+		var histRec *db.TransferHistoryView
+		if fromHistory && !explicitExternalID && s.deps.DB != nil {
+			if rec, herr := s.deps.DB.FindLatestTransferHistoryBySrc(ctx, filename, srcStorQuery); herr == nil && rec != nil {
+				histRec = rec
+				if reqSeason == nil {
+					if sn, ok := parseSingleSeasonNumber(histRec.Seasons); ok {
+						sVal := sn
+						reqSeason = &sVal
+					}
+				}
+				if episodeGroup == "" && strings.TrimSpace(histRec.EpisodeGroup) != "" {
+					episodeGroup = strings.TrimSpace(histRec.EpisodeGroup)
+				}
+				if fileType == "" && strings.TrimSpace(histRec.Type) != "" {
+					fileType = strings.TrimSpace(histRec.Type)
+				}
+			}
+		}
 		customWords := parseTemporaryCustomWords(r.URL.Query().Get("custom_words"))
 		if len(customWords) > 0 {
 			parsed = s.parseWithTemporaryCustomWords(ctx, baseInput, subtitle, dirChain, isFile, customWords)
-			if tmdbID > 0 && s.deps.Metadata != nil {
+			if explicitExternalID && s.deps.Metadata != nil {
 				hintType := domain.NormalizeMediaType(fileType)
 				if hintType == domain.MediaTypeUnknown && parsed != nil {
 					hintType = parsed.Type
@@ -4813,6 +5036,9 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
 					TMDBID:        tmdbID,
+					DoubanID:      doubanID,
+					BangumiID:     bangumiID,
+					AniListID:     aniListID,
 					MediaType:     hintType,
 					EpisodeGroup:  episodeGroup,
 					RecognizeMode: true,
@@ -4824,12 +5050,37 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 						media.Category = s.deps.CategoryMatcher.MatchMediaInfo(media)
 					}
 				}
+			} else if histRec != nil && (histRec.TMDBID > 0 || strings.TrimSpace(histRec.IMDBID) != "") {
+				hintType := domain.NormalizeMediaType(fileType)
+				if hintType == domain.MediaTypeUnknown && parsed != nil {
+					hintType = parsed.Type
+				}
+				if s.deps.Metadata != nil {
+					qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+					res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
+						TMDBID:        histRec.TMDBID,
+						IMDBID:        strings.TrimSpace(histRec.IMDBID),
+						MediaType:     hintType,
+						EpisodeGroup:  episodeGroup,
+						RecognizeMode: true,
+					})
+					cancel()
+					if err == nil && res != nil && res.Media != nil {
+						media = res.Media
+						if media.Category == "" && s.deps.CategoryMatcher != nil {
+							media.Category = s.deps.CategoryMatcher.MatchMediaInfo(media)
+						}
+					}
+				}
+				if media == nil {
+					media = buildMediaInfoFromTransferHistory(histRec, hintType)
+				}
 			} else if s.deps.MediaChain != nil && parsed != nil {
 				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 				media, _ = s.deps.MediaChain.RecognizeMedia(qCtx, parsed)
 				cancel()
 			}
-		} else if tmdbID > 0 {
+		} else if explicitExternalID {
 			if s.deps.Recognizer != nil {
 				parsed, _ = s.deps.Recognizer.Parse(ctx, baseInput, subtitle, dirChain, isFile)
 			}
@@ -4841,6 +5092,9 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
 					TMDBID:        tmdbID,
+					DoubanID:      doubanID,
+					BangumiID:     bangumiID,
+					AniListID:     aniListID,
 					MediaType:     hintType,
 					EpisodeGroup:  episodeGroup,
 					RecognizeMode: true,
@@ -4853,12 +5107,56 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 					}
 				}
 			}
+		} else if histRec != nil && (histRec.TMDBID > 0 || strings.TrimSpace(histRec.IMDBID) != "") {
+			if s.deps.Recognizer != nil {
+				parsed, _ = s.deps.Recognizer.Parse(ctx, baseInput, subtitle, dirChain, isFile)
+			}
+			hintType := domain.NormalizeMediaType(fileType)
+			if hintType == domain.MediaTypeUnknown && parsed != nil {
+				hintType = parsed.Type
+			}
+			if s.deps.Metadata != nil {
+				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
+					TMDBID:        histRec.TMDBID,
+					IMDBID:        strings.TrimSpace(histRec.IMDBID),
+					MediaType:     hintType,
+					EpisodeGroup:  episodeGroup,
+					RecognizeMode: true,
+				})
+				cancel()
+				if err == nil && res != nil && res.Media != nil {
+					media = res.Media
+					if media.Category == "" && s.deps.CategoryMatcher != nil {
+						media.Category = s.deps.CategoryMatcher.MatchMediaInfo(media)
+					}
+				}
+			}
+			if media == nil {
+				media = buildMediaInfoFromTransferHistory(histRec, hintType)
+			}
 		} else if s.deps.MediaChain != nil {
 			qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			parsed, media, _ = s.deps.MediaChain.Recognize(qCtx, baseInput, subtitle, dirChain, isFile)
 			cancel()
 		} else if s.deps.Recognizer != nil {
 			parsed, _ = s.deps.Recognizer.Parse(ctx, baseInput, subtitle, dirChain, isFile)
+		}
+		if histRec != nil && parsed != nil && len(strings.TrimSpace(r.URL.Query().Get("episodes"))) == 0 && len(strings.TrimSpace(r.URL.Query().Get("episode"))) == 0 && episodeFormat == "" {
+			if eps := parseEpisodeListFromText(histRec.Episodes); len(eps) > 0 {
+				pCopy := *parsed
+				pCopy.EpisodeList = eps
+				firstEp := eps[0]
+				pCopy.BeginEpisode = &firstEp
+				if len(eps) > 1 {
+					lastEp := eps[len(eps)-1]
+					pCopy.EndEpisode = &lastEp
+				} else {
+					pCopy.EndEpisode = nil
+				}
+				pCopy.TotalEpisode = len(eps)
+				parsed = &pCopy
+			}
 		}
 	}
 
@@ -4885,6 +5183,13 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				reqEpisodes = append(reqEpisodes, ep)
 			}
 		}
+		previewFormatMatched := false
+		if len(reqEpisodes) == 0 && episodeFormat != "" {
+			if fmtEps, ok := extractEpisodesByManualFormat(filepath.Base(filename), episodeFormat); ok && len(fmtEps) > 0 {
+				reqEpisodes = fmtEps
+				previewFormatMatched = true
+			}
+		}
 
 		ext := ""
 		if !isDir {
@@ -4902,6 +5207,11 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 			mType = explicitPreviewType
 			pCopy := *parsed
 			pCopy.Type = explicitPreviewType
+			parsed = &pCopy
+		} else if previewFormatMatched && mType != domain.MediaTypeTV {
+			mType = domain.MediaTypeTV
+			pCopy := *parsed
+			pCopy.Type = domain.MediaTypeTV
 			parsed = &pCopy
 		}
 		if mType == "" || mType == domain.MediaTypeUnknown {
@@ -9479,10 +9789,241 @@ func hasValidManualMetadata(media *domain.MediaInfo) bool {
 	if media == nil {
 		return false
 	}
-	return media.TMDBID > 0 ||
+	if media.TMDBID > 0 ||
 		strings.TrimSpace(media.DoubanID) != "" ||
 		media.BangumiID > 0 ||
-		strings.TrimSpace(media.IMDBID) != ""
+		strings.TrimSpace(media.IMDBID) != "" ||
+		strings.TrimSpace(media.TVDBID) != "" {
+		return true
+	}
+	if media.Extra != nil {
+		if raw, ok := media.Extra["anilist_id"]; ok && raw != nil {
+			switch v := raw.(type) {
+			case int:
+				return v > 0
+			case int64:
+				return v > 0
+			case float64:
+				return v > 0
+			case string:
+				if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// resolveManualExternalMediaIDs 统一将前端传入的 media_source / media_id 映射到 tmdbid / doubanid / bangumiid / anilistid，
+// 兼容显式分字段传参与统一 media_source+media_id 传参，并对非法数值 ID 或未知数据源返回明确错误。
+func resolveManualExternalMediaIDs(
+	rawSource, rawMediaID string,
+	tmdbID int,
+	doubanID string,
+	bangumiID int,
+	aniListID int,
+) (int, string, int, int, error) {
+	doubanID = strings.TrimSpace(doubanID)
+	mediaSource := strings.ToLower(strings.TrimSpace(rawSource))
+	mediaID := strings.TrimSpace(rawMediaID)
+	if mediaID == "" {
+		return tmdbID, doubanID, bangumiID, aniListID, nil
+	}
+	switch mediaSource {
+	case "douban":
+		if doubanID == "" {
+			doubanID = mediaID
+		}
+	case "bangumi":
+		bid, err := strconv.Atoi(mediaID)
+		if err != nil || bid <= 0 {
+			return 0, "", 0, 0, fmt.Errorf("指定的 Bangumi ID %q 无效", mediaID)
+		}
+		if bangumiID <= 0 {
+			bangumiID = bid
+		}
+	case "anilist":
+		aid, err := strconv.Atoi(mediaID)
+		if err != nil || aid <= 0 {
+			return 0, "", 0, 0, fmt.Errorf("指定的 AniList ID %q 无效", mediaID)
+		}
+		if aniListID <= 0 {
+			aniListID = aid
+		}
+	case "", "tmdb", "themoviedb":
+		tid, err := strconv.Atoi(mediaID)
+		if err != nil || tid <= 0 {
+			return 0, "", 0, 0, fmt.Errorf("指定的 TMDB ID %q 无效", mediaID)
+		}
+		if tmdbID <= 0 {
+			tmdbID = tid
+		}
+	default:
+		return 0, "", 0, 0, fmt.Errorf("不支持的识别数据源: %s", strings.TrimSpace(rawSource))
+	}
+	return tmdbID, doubanID, bangumiID, aniListID, nil
+}
+
+var reManualEpisodeFormatToken = regexp.MustCompile(`(?i)\{(ep|t\d*)\}`)
+
+// extractEpisodesByManualFormat 使用 MoviePilot 标准集数定位模板（如 "[{ep}]"、"EP{ep}"、"第{ep}集"、"{t1}[{ep}]"）
+// 从源文件名安全提取集号（支持单集与连集范围如 [07-08]）。所有非占位字符均转义为字面量，经 RE2 线性匹配零 ReDoS 风险。
+func extractEpisodesByManualFormat(filename, rawFormat string) ([]int, bool) {
+	fmtStr := strings.TrimSpace(rawFormat)
+	if fmtStr == "" || len(fmtStr) > 256 || !strings.Contains(strings.ToLower(fmtStr), "{ep}") {
+		return nil, false
+	}
+	locs := reManualEpisodeFormatToken.FindAllStringSubmatchIndex(fmtStr, -1)
+	if len(locs) == 0 {
+		return nil, false
+	}
+	var pattern strings.Builder
+	pattern.WriteString("(?i)")
+	last := 0
+	hasEpGroup := false
+	for _, loc := range locs {
+		if loc[0] > last {
+			pattern.WriteString(regexp.QuoteMeta(fmtStr[last:loc[0]]))
+		}
+		tok := strings.ToLower(fmtStr[loc[2]:loc[3]])
+		if tok == "ep" {
+			if !hasEpGroup {
+				pattern.WriteString(`(?P<ep>\d{1,4})(?:\s*[-~～]\s*(?P<ep_end>\d{1,4}))?`)
+				hasEpGroup = true
+			} else {
+				pattern.WriteString(`\d{1,4}`)
+			}
+		} else {
+			pattern.WriteString(`.*?`)
+		}
+		last = loc[1]
+	}
+	if last < len(fmtStr) {
+		pattern.WriteString(regexp.QuoteMeta(fmtStr[last:]))
+	}
+	if !hasEpGroup {
+		return nil, false
+	}
+	re, err := regexp.Compile(pattern.String())
+	if err != nil {
+		return nil, false
+	}
+	base := strings.TrimSpace(filepath.Base(strings.ReplaceAll(filename, `\`, "/")))
+	if base == "" {
+		return nil, false
+	}
+	candidates := []string{base}
+	if ext := metainfo.ExtractSafeMediaExt(base); ext != "" && len(base) > len(ext) {
+		candidates = []string{base[:len(base)-len(ext)], base}
+	}
+	epIdx := re.SubexpIndex("ep")
+	epEndIdx := re.SubexpIndex("ep_end")
+	if epIdx < 0 {
+		return nil, false
+	}
+	for _, cand := range candidates {
+		m := re.FindStringSubmatch(cand)
+		if len(m) <= epIdx || m[epIdx] == "" {
+			continue
+		}
+		startEp, err := strconv.Atoi(m[epIdx])
+		if err != nil || startEp < 0 || startEp > 99999 {
+			continue
+		}
+		endEp := startEp
+		if epEndIdx >= 0 && len(m) > epEndIdx && m[epEndIdx] != "" {
+			if parsedEnd, err2 := strconv.Atoi(m[epEndIdx]); err2 == nil && parsedEnd >= startEp && parsedEnd-startEp <= 200 {
+				endEp = parsedEnd
+			}
+		}
+		eps := make([]int, 0, endEp-startEp+1)
+		for ep := startEp; ep <= endEp; ep++ {
+			eps = append(eps, ep)
+		}
+		return eps, true
+	}
+	return nil, false
+}
+
+func buildMediaInfoFromTransferHistory(rec *db.TransferHistoryView, hintType domain.MediaType) *domain.MediaInfo {
+	if rec == nil {
+		return nil
+	}
+	mType := domain.NormalizeMediaType(rec.Type)
+	if mType == domain.MediaTypeUnknown {
+		mType = hintType
+	}
+	if mType == domain.MediaTypeUnknown {
+		mType = domain.MediaTypeMovie
+	}
+	return &domain.MediaInfo{
+		Type:         mType,
+		Title:        strings.TrimSpace(rec.Title),
+		Year:         strings.TrimSpace(rec.Year),
+		TMDBID:       rec.TMDBID,
+		IMDBID:       strings.TrimSpace(rec.IMDBID),
+		Category:     strings.TrimSpace(rec.Category),
+		PosterPath:   strings.TrimSpace(rec.Image),
+		EpisodeGroup: strings.TrimSpace(rec.EpisodeGroup),
+	}
+}
+
+func (s *Server) resolveManualItemFileSize(
+	ctx context.Context,
+	it manualTransferFileItem,
+	preloadedU115 map[string][]cloud115.FileItem,
+	preloadedU139 map[string][]cloud139.FileItem,
+) (int64, bool) {
+	stName := normalizeManualStorageSlug(it.Storage)
+	if stName == "" || stName == "local" {
+		if chain.IsLocalBlurayDir(it.Path) {
+			return chain.CalcBlurayDirSize(it.Path), true
+		}
+		if fi, err := os.Stat(it.Path); err == nil && !fi.IsDir() {
+			return fi.Size(), true
+		}
+		if it.Size > 0 {
+			return it.Size, true
+		}
+		return 0, false
+	}
+	if it.Size > 0 {
+		return it.Size, true
+	}
+	normPath := cleanCloudDisplayPath(it.Path)
+	normDir := path.Dir(normPath)
+	base := path.Base(normPath)
+	if stName == "u115" {
+		for _, ci := range preloadedU115[normDir] {
+			if !ci.IsDir && (strings.EqualFold(ci.Name, base) || (it.FileID != "" && ci.FileID == it.FileID)) {
+				return ci.Size, true
+			}
+		}
+		if s.deps.Cloud115 != nil {
+			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			ci, err := s.deps.Cloud115.GetItemStrict(qCtx, normPath)
+			cancel()
+			if err == nil && ci != nil && !ci.IsDir {
+				return ci.Size, true
+			}
+		}
+	} else if stName == "u139" {
+		for _, ci := range preloadedU139[normDir] {
+			if !ci.IsDir && (strings.EqualFold(ci.Name, base) || (it.FileID != "" && ci.FileID == it.FileID)) {
+				return ci.Size, true
+			}
+		}
+		if s.deps.Cloud139 != nil {
+			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			ci, err := s.deps.Cloud139.GetItemStrict(qCtx, normPath)
+			cancel()
+			if err == nil && ci != nil && !ci.IsDir {
+				return ci.Size, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func applyManualOverridesToParsed(parsed *domain.ParsedMedia, reqSeason *int, reqEpisodes []int, episodeOffset, partHint, episodeGroup string) *domain.ParsedMedia {
