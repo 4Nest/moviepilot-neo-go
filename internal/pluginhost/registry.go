@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -25,13 +28,21 @@ const (
 	sysCfgPluginRegistries    = "PluginRegistries"
 	sysCfgPluginDownloadProxy = "PluginDownloadProxy"
 
-	officialRegistryID   = "official"
-	maxBackupVersions    = 2
-	registryCacheDirName = "plugin_registry_cache"
+	officialRegistryID      = "official"
+	maxBackupVersions       = 2
+	registryCacheDirName    = "plugin_registry_cache"
+	maxRegistryIDLen        = 64
+	autoRegistryIDHashBytes = 6 // 12 位小写 hex（48-bit SHA-256 前缀），防止不同仓库同名索引文件碰撞
 )
 
 // ErrPluginInstallInProgress 标识目标插件已有正在进行的安装或升级操作（对应 HTTP 409）。
 var ErrPluginInstallInProgress = errors.New("该插件正在安装或升级中，请勿重复提交")
+
+// ErrRegistryConflict 标识自定义插件源存在 ID 或规范化 URL 冲突（对应 HTTP 409）。
+var ErrRegistryConflict = errors.New("插件源冲突")
+
+// validRegistryIDRe 允许 1~64 位路由安全字符（首字符为字母或数字），拒绝路径分隔符与点号。
+var validRegistryIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 // RegistrySource 表示用户在 PluginRegistries 中配置的单个去中心化插件源。
 type RegistrySource struct {
@@ -179,13 +190,14 @@ func (m *Manager) ListRegistries(ctx context.Context) ([]RegistrySource, string,
 	seen := map[string]struct{}{official.ID: {}}
 	for _, s := range saved {
 		id := strings.TrimSpace(s.ID)
-		if id == "" || id == officialRegistryID {
+		lowerID := strings.ToLower(id)
+		if id == "" || lowerID == officialRegistryID {
 			continue
 		}
-		if _, dup := seen[id]; dup {
+		if _, dup := seen[lowerID]; dup {
 			continue
 		}
-		seen[id] = struct{}{}
+		seen[lowerID] = struct{}{}
 		s.Builtin = false
 		out = append(out, s)
 	}
@@ -201,28 +213,32 @@ func (m *Manager) ValidateRegistrySource(ctx context.Context, src RegistrySource
 		return RegistrySource{}, errors.New("插件源 URL 不能为空")
 	}
 	parsed, err := url.Parse(src.URL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.Hostname() == "" {
 		return RegistrySource{}, fmt.Errorf("无效的插件源 URL: %q", src.URL)
 	}
+	normURL := NormalizeRegistryURL(src.URL)
 	if m.shouldEnforceExternalSSRF() {
-		if err := validateExternalFetchURL(ctx, src.URL); err != nil {
+		if err := validateExternalFetchURL(ctx, normURL); err != nil {
 			return RegistrySource{}, fmt.Errorf("插件源 URL 未通过安全校验: %w", err)
 		}
 	}
 	if src.ID == "" {
-		// 按 host + path 末段生成简洁 ID
-		base := strings.TrimSuffix(filepath.Base(parsed.Path), ".json")
-		if base == "" || base == "." || base == "/" || base == "registry" {
-			base = parsed.Hostname()
+		src.ID = generateRegistryID(parsed, normURL)
+	} else {
+		if strings.EqualFold(src.ID, officialRegistryID) {
+			return RegistrySource{}, fmt.Errorf("%w: 不允许覆盖内置官方插件源 ID 'official'", ErrRegistryConflict)
 		}
-		src.ID = sanitizeRegistryID(base)
+		if !validRegistryIDRe.MatchString(src.ID) {
+			return RegistrySource{}, fmt.Errorf("无效的插件源 ID %q：仅允许 1~64 位字母、数字、'-' 或 '_' 且须以字母或数字开头", src.ID)
+		}
 	}
-	if src.ID == officialRegistryID {
-		return RegistrySource{}, errors.New("不允许覆盖内置官方插件源 ID 'official'")
+	if officialURL := NormalizeRegistryURL(m.cfg.OfficialRegistryURL); officialURL != "" && normURL == officialURL {
+		return RegistrySource{}, fmt.Errorf("%w: 该插件源 URL 已由内置官方插件源使用", ErrRegistryConflict)
 	}
 	if src.Name == "" {
 		src.Name = src.ID
 	}
+	src.URL = normURL
 	src.Builtin = false
 	if src.EnabledOverride != nil {
 		src.Enabled = *src.EnabledOverride
@@ -262,6 +278,8 @@ func (m *Manager) ValidateDownloadProxy(ctx context.Context, proxyPrefix string)
 
 // AddRegistry 添加或更新一个自定义插件源（读取现有源列表失败时 fail-closed，严禁以空列表覆盖持久化源）。
 func (m *Manager) AddRegistry(ctx context.Context, src RegistrySource) (*RegistrySource, error) {
+	explicitID := strings.TrimSpace(src.ID) != ""
+	explicitName := strings.TrimSpace(src.Name) != ""
 	validated, err := m.ValidateRegistrySource(ctx, src)
 	if err != nil {
 		return nil, err
@@ -270,30 +288,27 @@ func (m *Manager) AddRegistry(ctx context.Context, src RegistrySource) (*Registr
 	if _, err := m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &saved); err != nil {
 		return nil, fmt.Errorf("读取现有插件源列表失败，中止写入以防覆盖: %w", err)
 	}
-	updated := false
-	for i := range saved {
-		if saved[i].ID == validated.ID {
-			saved[i] = validated
-			updated = true
-			break
-		}
-	}
-	if !updated {
-		saved = append(saved, validated)
-	}
-	if err := m.setSystemConfigValue(ctx, sysCfgPluginRegistries, saved); err != nil {
+	nextSaved, merged, err := mergeRegistrySource(saved, validated, explicitID, explicitName)
+	if err != nil {
 		return nil, err
 	}
-	return &validated, nil
+	if err := m.setSystemConfigValue(ctx, sysCfgPluginRegistries, nextSaved); err != nil {
+		return nil, err
+	}
+	return &merged, nil
 }
 
-// SaveRegistryAndProxy 原子校验插件源与下载加速代理后统一持久化，任一校验或读取失败均不产生部分落库或覆盖。
+// SaveRegistryAndProxy 原子校验插件源与下载加速代理后统一持久化，任一校验、冲突或读取失败均不产生部分落库或覆盖。
 func (m *Manager) SaveRegistryAndProxy(ctx context.Context, src *RegistrySource, downloadProxy *string) (*RegistrySource, error) {
 	var (
 		validatedSrc   *RegistrySource
+		explicitID     bool
+		explicitName   bool
 		validatedProxy string
 	)
 	if src != nil {
+		explicitID = strings.TrimSpace(src.ID) != ""
+		explicitName = strings.TrimSpace(src.Name) != ""
 		v, err := m.ValidateRegistrySource(ctx, *src)
 		if err != nil {
 			return nil, err
@@ -307,31 +322,26 @@ func (m *Manager) SaveRegistryAndProxy(ctx context.Context, src *RegistrySource,
 		}
 		validatedProxy = p
 	}
-	var prevSaved []RegistrySource
+	var (
+		prevSaved []RegistrySource
+		mergedSrc *RegistrySource
+	)
 	if validatedSrc != nil {
 		if _, err := m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &prevSaved); err != nil {
 			return nil, fmt.Errorf("读取现有插件源列表失败，中止写入以防覆盖: %w", err)
 		}
-		nextSaved := make([]RegistrySource, len(prevSaved))
-		copy(nextSaved, prevSaved)
-		updated := false
-		for i := range nextSaved {
-			if nextSaved[i].ID == validatedSrc.ID {
-				nextSaved[i] = *validatedSrc
-				updated = true
-				break
-			}
-		}
-		if !updated {
-			nextSaved = append(nextSaved, *validatedSrc)
+		nextSaved, merged, err := mergeRegistrySource(prevSaved, *validatedSrc, explicitID, explicitName)
+		if err != nil {
+			return nil, err
 		}
 		if err := m.setSystemConfigValue(ctx, sysCfgPluginRegistries, nextSaved); err != nil {
 			return nil, err
 		}
+		mergedSrc = &merged
 	}
 	if downloadProxy != nil {
 		if err := m.setSystemConfigValue(ctx, sysCfgPluginDownloadProxy, validatedProxy); err != nil {
-			if validatedSrc != nil {
+			if mergedSrc != nil {
 				if rbErr := m.setSystemConfigValue(ctx, sysCfgPluginRegistries, prevSaved); rbErr != nil {
 					return nil, fmt.Errorf("保存下载加速代理失败: %w（且回滚插件源列表失败: %v）", err, rbErr)
 				}
@@ -339,7 +349,98 @@ func (m *Manager) SaveRegistryAndProxy(ctx context.Context, src *RegistrySource,
 			return nil, err
 		}
 	}
-	return validatedSrc, nil
+	return mergedSrc, nil
+}
+
+// mergeRegistrySource 将已校验的插件源合并到持久化列表：
+// 1. 按完整规范化 URL 判重：
+//   - 未显式传 ID 且命中同规范化 URL：幂等原地更新并保留既有 ID（兼容存量旧 ID），不产生重复条目；
+//   - 显式传 ID 且命中同规范化 URL：仅当 ID 与既有条目一致时原地更新，否则返回 ErrRegistryConflict。
+// 2. 防同 ID 静默覆盖：
+//   - 显式传 ID 已被其他不同 URL 的源占用：返回 ErrRegistryConflict，不覆盖既有源；
+//   - 自动生成 ID 在极端碰撞场景下追加数字后缀避让，绝不覆写既有源。
+func mergeRegistrySource(saved []RegistrySource, incoming RegistrySource, explicitID, explicitName bool) ([]RegistrySource, RegistrySource, error) {
+	next := make([]RegistrySource, len(saved))
+	copy(next, saved)
+
+	incomingNormURL := NormalizeRegistryURL(incoming.URL)
+
+	urlIdx := -1
+	for i := range next {
+		if NormalizeRegistryURL(next[i].URL) == incomingNormURL {
+			urlIdx = i
+			break
+		}
+	}
+
+	idIdx := -1
+	for i := range next {
+		if strings.EqualFold(strings.TrimSpace(next[i].ID), incoming.ID) {
+			idIdx = i
+			break
+		}
+	}
+
+	if explicitID {
+		if idIdx >= 0 && idIdx != urlIdx {
+			return nil, RegistrySource{}, fmt.Errorf("%w: 插件源 ID %q 已被其他插件源占用", ErrRegistryConflict, incoming.ID)
+		}
+		if urlIdx >= 0 && idIdx != urlIdx {
+			return nil, RegistrySource{}, fmt.Errorf("%w: 该插件源 URL 已存在（ID: %s）", ErrRegistryConflict, next[urlIdx].ID)
+		}
+		if urlIdx >= 0 {
+			merged := incoming
+			merged.ID = next[urlIdx].ID
+			if !explicitName && strings.TrimSpace(next[urlIdx].Name) != "" {
+				merged.Name = next[urlIdx].Name
+			}
+			next[urlIdx] = merged
+			return next, merged, nil
+		}
+		next = append(next, incoming)
+		return next, incoming, nil
+	}
+
+	if urlIdx >= 0 {
+		merged := incoming
+		merged.ID = next[urlIdx].ID
+		if !explicitName && strings.TrimSpace(next[urlIdx].Name) != "" {
+			merged.Name = next[urlIdx].Name
+		}
+		next[urlIdx] = merged
+		return next, merged, nil
+	}
+
+	if idIdx >= 0 {
+		used := make(map[string]struct{}, len(next))
+		for _, item := range next {
+			used[strings.ToLower(strings.TrimSpace(item.ID))] = struct{}{}
+		}
+		baseID := incoming.ID
+		assigned := ""
+		for seq := 2; seq <= 1000; seq++ {
+			suffix := fmt.Sprintf("-%d", seq)
+			prefix := baseID
+			if len(prefix)+len(suffix) > maxRegistryIDLen {
+				prefix = strings.TrimRight(prefix[:maxRegistryIDLen-len(suffix)], "-_")
+			}
+			cand := prefix + suffix
+			if _, exists := used[strings.ToLower(cand)]; !exists {
+				assigned = cand
+				break
+			}
+		}
+		if assigned == "" {
+			return nil, RegistrySource{}, fmt.Errorf("%w: 自动生成的插件源 ID %q 已被占用", ErrRegistryConflict, incoming.ID)
+		}
+		if !explicitName {
+			incoming.Name = assigned
+		}
+		incoming.ID = assigned
+	}
+
+	next = append(next, incoming)
+	return next, incoming, nil
 }
 
 // RemoveRegistry 删除一个自定义插件源（内置官方源不可删除；读取持久化列表失败时 fail-closed）。
@@ -348,7 +449,7 @@ func (m *Manager) RemoveRegistry(ctx context.Context, registryID string) error {
 	if id == "" {
 		return errors.New("插件源 ID 不能为空")
 	}
-	if id == officialRegistryID {
+	if strings.EqualFold(id, officialRegistryID) {
 		return errors.New("内置官方插件源不可删除")
 	}
 	var saved []RegistrySource
@@ -453,18 +554,65 @@ func (m *Manager) SetDownloadProxy(ctx context.Context, proxyPrefix string) erro
 
 func sanitizeRegistryID(raw string) string {
 	var b strings.Builder
+	prevDash := false
 	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
 			b.WriteRune(r)
-		} else {
+			prevDash = false
+		} else if !prevDash {
 			b.WriteByte('-')
+			prevDash = true
 		}
 	}
-	s := strings.Trim(b.String(), "-")
+	s := strings.Trim(b.String(), "-_")
 	if s == "" || s == officialRegistryID {
 		return "custom-registry"
 	}
 	return s
+}
+
+// generateRegistryID 基于完整规范化 URL 生成确定性、可读且路由安全的唯一 ID：
+// 格式为 <readable-prefix>-<12位sha256 hex>，总长不超过 maxRegistryIDLen(64)。
+func generateRegistryID(parsed *url.URL, normURL string) string {
+	sum := sha256.Sum256([]byte(normURL))
+	hashSuffix := hex.EncodeToString(sum[:autoRegistryIDHashBytes])
+
+	rawPrefix := ""
+	if parsed != nil {
+		fileBase := strings.TrimSuffix(path.Base(parsed.Path), ".json")
+		lowerBase := strings.ToLower(strings.TrimSpace(fileBase))
+		if lowerBase != "" && lowerBase != "." && lowerBase != "/" && lowerBase != "registry" && lowerBase != "index" {
+			rawPrefix = fileBase
+		} else {
+			// 对常见的 registry.json / index.json 仓库地址，优先取目录前两段（如 owner-repo）作为可读前缀
+			dirPath := path.Dir(strings.TrimRight(parsed.Path, "/"))
+			var segs []string
+			for _, seg := range strings.Split(dirPath, "/") {
+				seg = strings.TrimSpace(seg)
+				if seg != "" && seg != "." && seg != ".." {
+					segs = append(segs, seg)
+				}
+			}
+			switch {
+			case len(segs) >= 2:
+				rawPrefix = segs[0] + "-" + segs[1]
+			case len(segs) == 1:
+				rawPrefix = segs[0]
+			default:
+				rawPrefix = parsed.Hostname()
+			}
+		}
+	}
+
+	prefix := sanitizeRegistryID(rawPrefix)
+	maxPrefixLen := maxRegistryIDLen - 1 - len(hashSuffix)
+	if len(prefix) > maxPrefixLen {
+		prefix = strings.TrimRight(prefix[:maxPrefixLen], "-_")
+	}
+	if prefix == "" {
+		prefix = "custom"
+	}
+	return prefix + "-" + hashSuffix
 }
 
 // ---------------- 索引拉取（直连优先，失败才回退代理并标注）与 ed25519 验签 ----------------
@@ -972,8 +1120,52 @@ func (m *Manager) fetchVerifiedRegistry(ctx context.Context, src RegistrySource,
 	return res, nil
 }
 
+// NormalizeRegistryURL 规范化插件源 URL，用于判重、自动 ID 哈希与官方/认证源匹配：
+// 统一小写 scheme 与 host、去除默认端口（http:80 / https:443）、去除 fragment 与尾随斜杠；
+// path 与 query 保留原样大小写与顺序，非标准 URL 回退为 trim + 去尾斜杠。
+func NormalizeRegistryURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return strings.TrimRight(trimmed, "/")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	hostname := strings.ToLower(u.Hostname())
+	if hostname == "" {
+		return strings.TrimRight(trimmed, "/")
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	host := hostname
+	if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	cleanPath := strings.TrimRight(u.Path, "/")
+	cleanRawPath := ""
+	if u.RawPath != "" {
+		cleanRawPath = strings.TrimRight(u.RawPath, "/")
+	}
+	norm := url.URL{
+		Scheme:   scheme,
+		User:     u.User,
+		Host:     host,
+		Path:     cleanPath,
+		RawPath:  cleanRawPath,
+		RawQuery: u.RawQuery,
+	}
+	return strings.TrimRight(norm.String(), "/")
+}
+
 func normalizeRegistryURL(raw string) string {
-	return strings.TrimRight(strings.TrimSpace(raw), "/")
+	return NormalizeRegistryURL(raw)
 }
 
 func (m *Manager) loadAllRegistriesWithVerifiedMap(ctx context.Context) (sources []RegistrySource, proxyPrefix string, verifiedMap map[string]pluginsdk.VerifiedPublisher, officialFetched *fetchedRegistry, officialErr error, listErr error) {

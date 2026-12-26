@@ -433,7 +433,11 @@ func (s *Server) handleAddOrUpdatePluginRegistry(w http.ResponseWriter, r *http.
 	// BUG-077 & BUG-168：先全量校验插件源与下载代理再原子持久化，并精确尊重显式 enabled=false
 	added, err := s.deps.PluginManager.SaveRegistryAndProxy(ctx, regSrc, req.DownloadProxy)
 	if err != nil {
-		writeDetailError(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, pluginhost.ErrRegistryConflict) {
+			status = http.StatusConflict
+		}
+		writeDetailError(w, status, err.Error())
 		return
 	}
 
@@ -480,9 +484,9 @@ func (s *Server) handleDeletePluginRegistry(w http.ResponseWriter, r *http.Reque
 	if !removed && rawURL != "" {
 		regs, _, _ := s.deps.PluginManager.ListRegistries(ctx)
 		targetID := ""
-		normWant := strings.TrimRight(rawURL, "/")
+		normWant := pluginhost.NormalizeRegistryURL(rawURL)
 		for _, reg := range regs {
-			if strings.TrimRight(strings.TrimSpace(reg.URL), "/") == normWant {
+			if pluginhost.NormalizeRegistryURL(reg.URL) == normWant {
 				targetID = reg.ID
 				break
 			}
