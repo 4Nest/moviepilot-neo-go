@@ -1042,6 +1042,23 @@ func matchOfflineCloudCompanions(cand offlineVideoCandidate, targetMainBase stri
 		return nil
 	}
 	lowVideoStem := strings.ToLower(videoStem)
+	// 先收集同目录其他更长主视频主干，防止短主干视频抢走长主干视频（如 Director.Cut）的伴生字幕
+	var longerLowVideoStems []string
+	for _, ent := range siblings {
+		if ent.IsDir || ent.FileID == "" || ent.FileID == cand.FileID {
+			continue
+		}
+		name := strings.TrimSpace(ent.Name)
+		ext := path.Ext(name)
+		if name == "" || !chain.IsSupportedLocalOrganizeMediaExt(ext) {
+			continue
+		}
+		otherStem := strings.TrimSuffix(name, ext)
+		lowOther := strings.ToLower(otherStem)
+		if len(lowOther) > len(lowVideoStem) && strings.HasPrefix(lowOther, lowVideoStem) {
+			longerLowVideoStems = append(longerLowVideoStems, lowOther)
+		}
+	}
 	var comps []chain.CompanionFile
 	for _, ent := range siblings {
 		if ent.IsDir || ent.FileID == "" || ent.FileID == cand.FileID {
@@ -1057,6 +1074,19 @@ func matchOfflineCloudCompanions(cand offlineVideoCandidate, targetMainBase stri
 		}
 		suffix := name[len(videoStem):]
 		if suffix == "" || (suffix[0] != '.' && suffix[0] != '_' && suffix[0] != '-') {
+			continue
+		}
+		ownedByLonger := false
+		for _, longer := range longerLowVideoStems {
+			if len(lowName) > len(longer) && strings.HasPrefix(lowName, longer) {
+				ch := lowName[len(longer)]
+				if ch == '.' || ch == '_' || ch == '-' {
+					ownedByLonger = true
+					break
+				}
+			}
+		}
+		if ownedByLonger {
 			continue
 		}
 		comps = append(comps, chain.CompanionFile{

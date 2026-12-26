@@ -322,6 +322,12 @@ type LocalTransferProgressExecutor interface {
 	) (actualMode TransferMode, fallbackWarning string, err error)
 }
 
+// LocalAtomicDirOverwriteExecutor 标记本地目录执行器已内置 staging + 备份回滚原子覆盖能力，
+// TransferChain 无需在调用 LocalExec 前预先移动/清理旧 BDMV 结构目录。
+type LocalAtomicDirOverwriteExecutor interface {
+	SupportsAtomicDirOverwrite() bool
+}
+
 // CloudUploadResult 描述本地文件上传/秒传 115 后的远端身份。
 type CloudUploadResult struct {
 	RemoteFileID string
@@ -531,6 +537,7 @@ type TransferChain struct {
 	activeTokens  map[string]uint64 // 每个活跃 key 的所有权代际令牌，杜绝前序任务延迟清理误删同路径后继任务
 	trackSeq      atomic.Uint64
 	batchDepth    int
+	srcMutex      *keylock.KeyedMutex // 源路径与待删本地目标细粒度互斥锁（固定锁序：uploadSlot -> PathMutex -> srcMutex(字典序)）
 	uploadSem     *keylock.DynamicSemaphore
 	bgCtx         context.Context
 	bgCancel      context.CancelFunc
@@ -559,6 +566,7 @@ func NewTransferChain(deps TransferChainDeps) *TransferChain {
 		controls:     make(map[string]*activeTaskControl),
 		asyncPaths:   make(map[string]string),
 		activeTokens: make(map[string]uint64),
+		srcMutex:     keylock.NewKeyedMutex(),
 		uploadSem:    keylock.NewDynamicSemaphore(pol.MaxUploadTasks),
 		bgCtx:        bgCtx,
 		bgCancel:     bgCancel,
@@ -820,6 +828,145 @@ func (c *TransferChain) acquireUploadSlot(ctx context.Context) (func(), error) {
 	return func() {
 		once.Do(c.uploadSem.Release)
 	}, nil
+}
+
+// buildTransferSrcLockKeys 收集任务涉及的源路径及待清理本地旧目标路径键并去重按字典序排序，
+// 用于配合固定锁序（uploadSlot -> PathMutex -> srcMutex(字典序)）消除同源并发读删竞态与死锁风险。
+func buildTransferSrcLockKeys(task TransferTask) []string {
+	seen := make(map[string]struct{}, 1+len(task.ReplaceOldTargets))
+	addKey := func(k string) {
+		if k == "" {
+			return
+		}
+		seen[k] = struct{}{}
+	}
+	if rawSrc := strings.TrimSpace(task.SrcPath); rawSrc != "" {
+		srcStorage := firstNonEmptyStr(task.SrcStorage, "local")
+		if strings.EqualFold(srcStorage, "local") {
+			if k := normalizeLocalPathKey(rawSrc); k != "" {
+				addKey("local:" + k)
+			}
+		} else if isCloudStorageName(srcStorage) {
+			if k := normalizeCloudPathStr(rawSrc); k != "" {
+				addKey(normalizeCloudStorageName(srcStorage) + ":" + k)
+			}
+		}
+	}
+	for _, old := range task.ReplaceOldTargets {
+		if isCloudStorageName(old.DestStorage) || strings.TrimSpace(old.CloudPath) != "" {
+			continue
+		}
+		if rawOld := strings.TrimSpace(old.Dest); rawOld != "" {
+			if k := normalizeLocalPathKey(rawOld); k != "" {
+				addKey("local:" + k)
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// acquireTransferLocks 严格按「PathMutex -> srcMutex（多键字典序升序）」顺序加锁，
+// 返回的 unlock 按严格逆序释放，既保证同 MediaRelPath 任务优先在 PathMutex 排队观测一致，
+// 又在数学上杜绝跨任务交叉加锁导致的 AB-BA 死锁。
+func (c *TransferChain) acquireTransferLocks(ctx context.Context, srcKeys []string, rel domain.MediaRelPath) (func(), error) {
+	unlocks := make([]func(), 0, len(srcKeys)+1)
+	rollback := func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}
+	if c.deps.PathMutex != nil {
+		pu, err := c.deps.PathMutex.Acquire(ctx, rel)
+		if err != nil {
+			rollback()
+			return nil, err
+		}
+		unlocks = append(unlocks, pu)
+	}
+	if c.srcMutex != nil {
+		for _, k := range srcKeys {
+			u, err := c.srcMutex.Acquire(ctx, k)
+			if err != nil {
+				rollback()
+				return nil, err
+			}
+			unlocks = append(unlocks, u)
+		}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(rollback)
+	}, nil
+}
+
+// cloudUploadBackupState 记录云端覆盖上传前改名备份的旧文件元信息，
+// 用于上传失败/取消/秒传未命中时原名回滚，以及成功落盘后按备份路径通过 Fail-Closed 校验安全删旧。
+type cloudUploadBackupState struct {
+	fileID       string
+	origBaseName string
+	backupPath   string
+}
+
+func (c *TransferChain) prepareCloudUploadBackup(
+	ctx context.Context,
+	storageSlug, cloudPath string,
+	knownOld *CloudFileStat,
+) *cloudUploadBackupState {
+	if c == nil || c.deps.CloudExec == nil {
+		return nil
+	}
+	normCloud := normalizeCloudPathStr(cloudPath)
+	origName := cloudBaseNameSafe(normCloud)
+	if normCloud == "" || origName == "" {
+		return nil
+	}
+	oldStat := knownOld
+	if oldStat == nil {
+		if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
+			if st, serr := ovHelper.StatCloudPath(ctx, storageSlug, normCloud); serr == nil && st != nil {
+				oldStat = st
+			}
+		}
+	}
+	if oldStat == nil || oldStat.IsDir || strings.TrimSpace(oldStat.RemoteFileID) == "" {
+		return nil
+	}
+	backupName := fmt.Sprintf(".mp_bak_%d_%s", time.Now().UnixNano(), origName)
+	if berr := c.deps.CloudExec.RenameCloudFile(ctx, storageSlug, strings.TrimSpace(oldStat.RemoteFileID), backupName); berr != nil {
+		if c.deps.Logger != nil {
+			c.deps.Logger.WarnContext(ctx, "云端覆盖上传前临时改名备份旧目标失败，将回退按旧 ID 清理",
+				"storage", storageSlug, "remote_file_id", oldStat.RemoteFileID, "cloud_path", normCloud, "error", berr.Error())
+		}
+		return nil
+	}
+	return &cloudUploadBackupState{
+		fileID:       strings.TrimSpace(oldStat.RemoteFileID),
+		origBaseName: origName,
+		backupPath:   path.Join(path.Dir(normCloud), backupName),
+	}
+}
+
+func (c *TransferChain) restoreCloudUploadBackup(
+	ctx context.Context,
+	storageSlug, cloudPath string,
+	backup *cloudUploadBackupState,
+) {
+	if c == nil || c.deps.CloudExec == nil || backup == nil || backup.fileID == "" || backup.origBaseName == "" {
+		return
+	}
+	rbCtx := context.WithoutCancel(ctx)
+	if rerr := c.deps.CloudExec.RenameCloudFile(rbCtx, storageSlug, backup.fileID, backup.origBaseName); rerr != nil && c.deps.Logger != nil {
+		c.deps.Logger.WarnContext(rbCtx, "云端覆盖上传未完成，回滚恢复旧目标原名失败",
+			"storage", storageSlug, "remote_file_id", backup.fileID, "cloud_path", cloudPath, "orig_name", backup.origBaseName, "error", rerr.Error())
+	}
 }
 
 // BackgroundContext 返回整理链长生命周期后台上下文（仅在服务优雅停机时取消，不受 HTTP 请求断开影响）。
@@ -1244,8 +1391,9 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		return nil, err
 	}
 
-	// 严格按 MediaRelPath 互斥防并发冲突与重复写 STRM
-	unlock, err := c.deps.PathMutex.Acquire(ctx, rel)
+	// 严格按固定锁序（PathMutex -> srcMutex 字典序）互斥，防同源并发读删击穿（如 2A 接管）与重复写 STRM
+	srcLockKeys := buildTransferSrcLockKeys(task)
+	unlock, err := c.acquireTransferLocks(ctx, srcLockKeys, rel)
 	if err != nil {
 		if c.deps.Logger != nil {
 			c.deps.Logger.ErrorContext(ctx, fmt.Sprintf("整理失败：获取路径锁失败 (%s): %v", srcBase, err),
@@ -1290,12 +1438,20 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 
 	trackToken := c.trackStart(trackKey, task)
 	handedOff := false
+	activeUnlock := unlock
+	releaseActiveLocks := func() {
+		if activeUnlock != nil {
+			fn := activeUnlock
+			activeUnlock = nil
+			fn()
+		}
+	}
 	defer func() {
-		// 严格先清理追踪状态再释放 PathMutex，杜绝阻塞在 PathMutex 的同路径后继任务醒来后被本 defer 误删
+		// 严格先清理追踪状态再释放 PathMutex/srcMutex，杜绝阻塞在锁上的同路径后继任务醒来后被本 defer 误删
 		if !handedOff {
 			c.trackEndToken(trackKey, trackToken)
 		}
-		unlock()
+		releaseActiveLocks()
 	}()
 
 	outcome := &TransferOutcome{MediaRelPath: rel, DestStorage: firstNonEmptyStr(task.DestStorage, "local")}
@@ -1534,26 +1690,35 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		progressCb := c.makeUploadProgressCallback(trackKey, trackToken, storageSlug)
 
 		// 支持秒传独立探测时：若配置了延迟上传、仅秒传或前端异步上传，则先同步极速检测秒传！
+		var syncUploadBackup *cloudUploadBackupState
 		if supportsOpts && (policy.CheckInstantUpload || rapidOnly || shouldDelay || task.AsyncUpload) {
 			rapidStart := time.Now()
 			if c.deps.Logger != nil {
 				c.deps.Logger.InfoContext(ctx, fmt.Sprintf("开始校验%s秒传：%s → %s", cloudPrefix, srcBase, cloudPath),
 					"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "strategy", string(policy.NonRapidStrategy), "size", fileSize)
 			}
+			// 覆盖已有云端文件时先将旧文件改名为 .mp_bak_*：
+			// 1) 避免 139 fileRenameMode=refuse 同名冲突；
+			// 2) 避免 115 秒传落盘后同路径指向新 fid 触发 DeleteCloudFile Fail-Closed 自锁。
+			if pendingCloudDelete != nil && !pendingCloudDelete.IsDir && pendingCloudDelete.RemoteFileID != "" {
+				syncUploadBackup = c.prepareCloudUploadBackup(ctx, storageSlug, cloudPath, pendingCloudDelete)
+			}
 			probeRes, perr := progressExec.UploadToCloudWithOptions(ctx, storageSlug, task.SrcPath, cloudPath, CloudUploadOptions{
 				RapidOnly:  true,
 				OnProgress: progressCb,
 			})
 			if perr != nil {
+				c.restoreCloudUploadBackup(ctx, storageSlug, cloudPath, syncUploadBackup)
 				return c.failTask(ctx, task, outcome, perr, startedAt)
 			}
-			// 秒传命中：直接同步落盘完成（mode = rapid_115，旧 fileid 在 finalizeCloud115Upload 中安全删除）
+			// 秒传命中：直接同步落盘完成（mode = rapid_115，旧备份在 finalizeCloud115Upload 中按备份路径安全删除）
 			if probeRes != nil && probeRes.Rapid && !probeRes.NeedUpload {
-				return c.finalizeCloud115Upload(ctx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, probeRes, outcome, startedAt, rapidStart)
+				return c.finalizeCloud115Upload(ctx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, probeRes, syncUploadBackup, outcome, startedAt, rapidStart)
 			}
 
 			// 未命中秒传！按三档方案分流处理
 			if rapidOnly {
+				c.restoreCloudUploadBackup(ctx, storageSlug, cloudPath, syncUploadBackup)
 				if c.deps.Logger != nil {
 					c.deps.Logger.WarnContext(ctx, fmt.Sprintf("未命中%s秒传（当前策略：仅允许秒传），已跳过上传：%s", cloudPrefix, srcBase),
 						"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "size", fileSize, "span_ms", time.Since(rapidStart).Milliseconds())
@@ -1562,6 +1727,9 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			}
 
 			if shouldDelay || task.AsyncUpload {
+				// 移交后台前先还原旧目标原名，确保延迟/排队期间云端现有媒体保持正常可读，待真正上传前再改名备份
+				c.restoreCloudUploadBackup(ctx, storageSlug, cloudPath, syncUploadBackup)
+				syncUploadBackup = nil
 				if !c.tryBeginTrackedTask() {
 					return nil, ErrTransferChainClosed
 				}
@@ -1659,8 +1827,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			}
 		}
 
-		// 同步直传路径（兼容自动整理直接模式或未实现扩展接口的 Mock Executor，旧 fileid 在 finalizeCloud115Upload 原子删除）
-		_ = pendingCloudDelete
+		// 同步直传路径（兼容自动整理直接模式或未实现扩展接口的 Mock Executor，旧备份在 finalizeCloud115Upload 原子删除）
 		uploadStart := time.Now()
 		if c.deps.Logger != nil {
 			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("开始上传%s：%s → %s", cloudStorageTailLabel(storageSlug), srcBase, cloudPath),
@@ -1671,9 +1838,45 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			uerr  error
 		)
 		if supportsOpts {
+			// 若需要等待上传槽位，先还原临时备份并严格按「uploadSlot -> PathMutex -> srcMutex」统一锁序获取，杜绝同步/异步交叉死锁
+			if syncUploadBackup != nil {
+				c.restoreCloudUploadBackup(ctx, storageSlug, cloudPath, syncUploadBackup)
+				syncUploadBackup = nil
+			}
+			c.mu.Lock()
+			if c.asyncPaths == nil {
+				c.asyncPaths = make(map[string]string)
+			}
+			c.asyncPaths[trackKey] = task.SrcPath
+			c.mu.Unlock()
+			releaseActiveLocks()
 			releaseSlot, serr := c.acquireUploadSlot(ctx)
 			if serr != nil {
+				c.mu.Lock()
+				if c.activeTokens[trackKey] == trackToken {
+					delete(c.asyncPaths, trackKey)
+				}
+				c.mu.Unlock()
 				return c.failTask(ctx, task, outcome, serr, startedAt)
+			}
+			reUnlock, lerr := c.acquireTransferLocks(ctx, srcLockKeys, rel)
+			if lerr != nil {
+				releaseSlot()
+				c.mu.Lock()
+				if c.activeTokens[trackKey] == trackToken {
+					delete(c.asyncPaths, trackKey)
+				}
+				c.mu.Unlock()
+				return c.failTask(ctx, task, outcome, lerr, startedAt)
+			}
+			activeUnlock = reUnlock
+			c.mu.Lock()
+			if c.activeTokens[trackKey] == trackToken {
+				delete(c.asyncPaths, trackKey)
+			}
+			c.mu.Unlock()
+			if pendingCloudDelete != nil && !pendingCloudDelete.IsDir && pendingCloudDelete.RemoteFileID != "" {
+				syncUploadBackup = c.prepareCloudUploadBackup(ctx, storageSlug, cloudPath, pendingCloudDelete)
 			}
 			upRes, uerr = progressExec.UploadToCloudWithOptions(ctx, storageSlug, task.SrcPath, cloudPath, CloudUploadOptions{
 				RapidOnly:  false,
@@ -1681,12 +1884,16 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			})
 			releaseSlot()
 		} else {
+			if syncUploadBackup == nil && pendingCloudDelete != nil && !pendingCloudDelete.IsDir && pendingCloudDelete.RemoteFileID != "" {
+				syncUploadBackup = c.prepareCloudUploadBackup(ctx, storageSlug, cloudPath, pendingCloudDelete)
+			}
 			upRes, uerr = c.deps.CloudExec.UploadToCloud(ctx, storageSlug, task.SrcPath, cloudPath)
 		}
 		if uerr != nil {
+			c.restoreCloudUploadBackup(ctx, storageSlug, cloudPath, syncUploadBackup)
 			return c.failTask(ctx, task, outcome, uerr, startedAt)
 		}
-		return c.finalizeCloud115Upload(ctx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, upRes, outcome, startedAt, uploadStart)
+		return c.finalizeCloud115Upload(ctx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, upRes, syncUploadBackup, outcome, startedAt, uploadStart)
 
 	case TransferModeCloud115Move:
 		// 115 离线/分享中转目录统一状态机：严禁先对中转源生成 STRM！
@@ -1771,6 +1978,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			compFailures       []string
 			backedUpTarget     *CloudFileStat
 			backedUpTargetName string
+			rollbackCloudMove  func(reason string)
 			mvRes              = &CloudUploadResult{
 				RemoteFileID: task.SrcRemoteFileID,
 				PickCode:     task.SrcPickCode,
@@ -1796,10 +2004,12 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			}
 			var (
 				origMainName = cloudBaseNameSafe(normSrcCloud)
+				origMainDir  = cloudDirNameSafe(normSrcCloud)
 				mainRenamed  bool
+				mainMoved    bool
 				movedComps   []movedCloudCompanion
 			)
-			// 覆盖已有同名目标时先将旧目标改名为临时备份，确保主文件秒移失败可原子还原旧目标
+			// 覆盖已有同名目标时先将旧目标改名为临时备份，确保主文件秒移或后续 STRM 写入失败均可原子还原旧目标
 			if existingTargetStat != nil && strings.TrimSpace(existingTargetStat.RemoteFileID) != "" && !existingTargetStat.IsDir {
 				candBackup := fmt.Sprintf(".mp_bak_%d_%s", time.Now().UnixNano(), targetBaseName)
 				if berr := c.deps.CloudExec.RenameCloudFile(ctx, storageSlug, existingTargetStat.RemoteFileID, candBackup); berr == nil {
@@ -1817,35 +2027,63 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				}
 			}
 
-			rollbackCloudMove := func(reason string) {
-				rbCtx := context.WithoutCancel(ctx)
-				for i := len(movedComps) - 1; i >= 0; i-- {
-					mc := movedComps[i]
-					if mc.moved && mc.origDir != "" && mc.origDir != normalizeCloudPathStr(targetCloudDir) {
-						if _, rerr := c.deps.CloudExec.MoveCloudFile(rbCtx, storageSlug, mc.remoteFileID, mc.origDir); rerr != nil && c.deps.Logger != nil {
-							c.deps.Logger.WarnContext(rbCtx, "云端秒移失败回滚伴生文件目录失败",
-								"reason", reason, "storage", storageSlug, "remote_file_id", mc.remoteFileID, "orig_dir", mc.origDir, "error", rerr.Error())
+			var rollbackOnce sync.Once
+			rollbackCloudMove = func(reason string) {
+				rollbackOnce.Do(func() {
+					rbCtx := context.WithoutCancel(ctx)
+					normTargetDir := normalizeCloudPathStr(targetCloudDir)
+					mainVacatedTarget := !mainMoved
+					// 1. 若主文件已移至目标目录，先移回原目录腾出目标路径，避免恢复旧备份名时撞同名冲突
+					if mainMoved && origMainDir != "" && origMainDir != normTargetDir {
+						if _, rerr := c.deps.CloudExec.MoveCloudFile(rbCtx, storageSlug, task.SrcRemoteFileID, origMainDir); rerr != nil {
+							if c.deps.Logger != nil {
+								c.deps.Logger.WarnContext(rbCtx, "云端整理失败回滚主文件原目录失败",
+									"reason", reason, "storage", storageSlug, "remote_file_id", task.SrcRemoteFileID, "orig_dir", origMainDir, "error", rerr.Error())
+							}
+						} else {
+							mainVacatedTarget = true
 						}
 					}
-					if mc.renamed && mc.origName != "" && mc.origName != mc.targetName {
-						if rerr := c.deps.CloudExec.RenameCloudFile(rbCtx, storageSlug, mc.remoteFileID, mc.origName); rerr != nil && c.deps.Logger != nil {
-							c.deps.Logger.WarnContext(rbCtx, "云端秒移失败回滚伴生文件名失败",
-								"reason", reason, "storage", storageSlug, "remote_file_id", mc.remoteFileID, "orig_name", mc.origName, "error", rerr.Error())
+					// 2. 恢复主文件原名
+					if mainRenamed && origMainName != "" && origMainName != targetBaseName {
+						if rerr := c.deps.CloudExec.RenameCloudFile(rbCtx, storageSlug, task.SrcRemoteFileID, origMainName); rerr != nil {
+							if c.deps.Logger != nil {
+								c.deps.Logger.WarnContext(rbCtx, "云端整理失败回滚主文件名失败",
+									"reason", reason, "storage", storageSlug, "remote_file_id", task.SrcRemoteFileID, "orig_name", origMainName, "error", rerr.Error())
+							}
+						} else if mainMoved && origMainDir == normTargetDir {
+							mainVacatedTarget = true
 						}
 					}
-				}
-				if mainRenamed && origMainName != "" && origMainName != targetBaseName {
-					if rerr := c.deps.CloudExec.RenameCloudFile(rbCtx, storageSlug, task.SrcRemoteFileID, origMainName); rerr != nil && c.deps.Logger != nil {
-						c.deps.Logger.WarnContext(rbCtx, "云端秒移失败回滚主文件名失败",
-							"reason", reason, "storage", storageSlug, "remote_file_id", task.SrcRemoteFileID, "orig_name", origMainName, "error", rerr.Error())
+					// 3. 逆序回滚已移伴生文件目录与原名
+					for i := len(movedComps) - 1; i >= 0; i-- {
+						mc := movedComps[i]
+						if mc.moved && mc.origDir != "" && mc.origDir != normTargetDir {
+							if _, rerr := c.deps.CloudExec.MoveCloudFile(rbCtx, storageSlug, mc.remoteFileID, mc.origDir); rerr != nil && c.deps.Logger != nil {
+								c.deps.Logger.WarnContext(rbCtx, "云端整理失败回滚伴生文件目录失败",
+									"reason", reason, "storage", storageSlug, "remote_file_id", mc.remoteFileID, "orig_dir", mc.origDir, "error", rerr.Error())
+							}
+						}
+						if mc.renamed && mc.origName != "" && mc.origName != mc.targetName {
+							if rerr := c.deps.CloudExec.RenameCloudFile(rbCtx, storageSlug, mc.remoteFileID, mc.origName); rerr != nil && c.deps.Logger != nil {
+								c.deps.Logger.WarnContext(rbCtx, "云端整理失败回滚伴生文件名失败",
+									"reason", reason, "storage", storageSlug, "remote_file_id", mc.remoteFileID, "orig_name", mc.origName, "error", rerr.Error())
+							}
+						}
 					}
-				}
-				if backedUpTarget != nil {
-					if rerr := c.deps.CloudExec.RenameCloudFile(rbCtx, storageSlug, backedUpTarget.RemoteFileID, targetBaseName); rerr != nil && c.deps.Logger != nil {
-						c.deps.Logger.WarnContext(rbCtx, "云端秒移失败恢复旧目标备份名失败",
-							"reason", reason, "storage", storageSlug, "remote_file_id", backedUpTarget.RemoteFileID, "target_name", targetBaseName, "error", rerr.Error())
+					// 4. 目标路径已腾空后再恢复旧目标原名
+					if backedUpTarget != nil {
+						if !mainVacatedTarget {
+							if c.deps.Logger != nil {
+								c.deps.Logger.WarnContext(rbCtx, "云端整理失败回滚时主文件未能腾出目标路径，暂保留旧目标备份名防同名冲突",
+									"reason", reason, "storage", storageSlug, "remote_file_id", backedUpTarget.RemoteFileID, "backup_name", backedUpTargetName)
+							}
+						} else if rerr := c.deps.CloudExec.RenameCloudFile(rbCtx, storageSlug, backedUpTarget.RemoteFileID, targetBaseName); rerr != nil && c.deps.Logger != nil {
+							c.deps.Logger.WarnContext(rbCtx, "云端整理失败恢复旧目标备份名失败",
+								"reason", reason, "storage", storageSlug, "remote_file_id", backedUpTarget.RemoteFileID, "target_name", targetBaseName, "error", rerr.Error())
+						}
 					}
-				}
+				})
 			}
 
 			// Step 1: 先云端改名主视频文件
@@ -1900,12 +2138,16 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				rollbackCloudMove("main_move_failed")
 				return c.failTask(ctx, task, outcome, fmt.Errorf("云端秒移主文件失败: %w", merr), startedAt)
 			}
+			mainMoved = true
 			if moved != nil {
 				mvRes = moved
 			}
 			finalCloudPath = firstNonEmptyStr(mvRes.CloudPath, cloudPath)
 		}
 		if err := domain.AssertNotHTTPURL(finalCloudPath); err != nil {
+			if rollbackCloudMove != nil {
+				rollbackCloudMove("invalid_final_cloud_path")
+			}
 			return c.failTask(ctx, task, outcome, err, startedAt)
 		}
 		resolvedSize := maxInt64(mvRes.FileSize, task.FileSize)
@@ -1937,8 +2179,8 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		outcome.CloudUploaded = true
 		outcome.CompanionErrors = compFailures
 
-		// 先完成本地 .strm 落盘与 strm_record 入库，确认成功后再写成功历史、删旧历史与删旧云端备份文件，
-		// 防止 STRM 写入失败导致旧文件丢失或同 hash 出现「先成功又失败」分裂历史。
+		// 先完成本地 .strm 落盘与 strm_record 入库，确认成功后再写成功历史、删旧历史与删旧云端备份文件；
+		// 若任一步骤失败则先原子回滚云端主文件/伴生文件移动与旧目标备份名，防止源消失且旧目标卡死 .mp_bak_*。
 		strmPath := c.resolveStrmPathForStorage(storageSlug, finalCloudPath, rel, proj)
 		rec := &domain.StrmRecord{
 			StrmPath:      strmPath,
@@ -1955,11 +2197,17 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		}
 		if c.deps.StrmWriter != nil {
 			if err := c.writeAtomicStrm(ctx, strmPath, rec, task.ForceStrmOverwrite); err != nil {
+				if rollbackCloudMove != nil {
+					rollbackCloudMove("strm_write_failed")
+				}
 				return c.failStrmPostCommit(ctx, task, outcome, storageSlug, err, startedAt)
 			}
 		}
 		if c.deps.StrmStore != nil {
 			if err := c.deps.StrmStore.UpsertStrmRecord(ctx, rec); err != nil {
+				if rollbackCloudMove != nil {
+					rollbackCloudMove("strm_store_failed")
+				}
 				return c.failStrmPostCommit(ctx, task, outcome, storageSlug, err, startedAt)
 			}
 		}
@@ -1970,6 +2218,9 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		}
 		tid, herr := c.recordHistory(ctx, task, finalCloudPath, storageSlug, len(compFailures) == 0, compErrMsg)
 		if herr != nil {
+			if rollbackCloudMove != nil {
+				rollbackCloudMove("record_history_failed")
+			}
 			return c.failTask(ctx, task, outcome, herr, startedAt)
 		}
 		outcome.TransferID = tid
@@ -2036,17 +2287,29 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			preservedComps   []string
 		)
 		if c.deps.LocalExec != nil && !sameLocalDest {
-			// BDMV 原盘整目录覆盖前精确锚定清理旧 BDMV / CERTIFICATE 子目录，
-			// 防止新旧版本 m2ts/mpls 混杂，同时绝不误删单碟电影同目录下的其他 mkv/字幕/刮削文件。
-			if isBlurayDir && !sameLocalPath(task.SrcPath, destPath) {
+			// BDMV 原盘整目录覆盖：若执行器内置原子 staging+备份回滚覆盖（如 localTransferExecutor），
+			// 由执行器在全盘暂存成功后原子替换旧 BDMV/CERTIFICATE；否则先将旧 BDMV/CERTIFICATE 改名备份至临时目录，
+			// 失败时自动清理半成品并无损还原，成功后再删除旧备份，杜绝“先删后拷失败即丢片”。
+			atomicDirExec, hasAtomicDir := c.deps.LocalExec.(LocalAtomicDirOverwriteExecutor)
+			executorHandlesAtomicBluray := hasAtomicDir && atomicDirExec.SupportsAtomicDirOverwrite()
+			var localBlurayBackup *localBlurayStructureBackup
+			if isBlurayDir && !executorHandlesAtomicBluray && !sameLocalPath(task.SrcPath, destPath) {
 				if dstSt, serr := os.Stat(destPath); serr == nil && dstSt.IsDir() {
 					baseProj := c.Projector()
 					localRoots := collectEffectiveLocalCleanupRoots(baseProj.LocalRoot, proj.LocalRoot, task.DestStorage, task.DestRoot)
 					if isSafeToCleanBlurayDestUnderRoots(destPath, localRoots) {
-						if rerr := cleanBlurayStructureDirsUnderRoots(destPath, localRoots); rerr != nil {
-							return c.failTask(ctx, task, outcome, fmt.Errorf("覆盖前清理旧 BDMV 目录失败: %w", rerr), startedAt)
+						bak, berr := backupBlurayStructureDirsUnderRoots(destPath, localRoots)
+						if berr != nil {
+							return c.failTask(ctx, task, outcome, fmt.Errorf("覆盖前备份旧 BDMV 目录失败: %w", berr), startedAt)
 						}
+						localBlurayBackup = bak
 					}
+				}
+			}
+			restoreLocalBlurayOnErr := func() {
+				if localBlurayBackup != nil {
+					_ = localBlurayBackup.restore()
+					localBlurayBackup = nil
 				}
 			}
 			requestedMode := task.Mode
@@ -2100,17 +2363,20 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			if progExec, ok := c.deps.LocalExec.(LocalTransferProgressExecutor); ok {
 				actualMode, fallbackWarn, err := progExec.TransferLocalWithProgress(ctx, task.SrcPath, destPath, task.Mode, localProgressCb)
 				if err != nil {
+					restoreLocalBlurayOnErr()
 					return c.failTask(ctx, task, outcome, err, startedAt)
 				}
 				applyLocalOutcome(actualMode, fallbackWarn)
 			} else if awareExec, ok := c.deps.LocalExec.(LocalTransferModeAwareExecutor); ok {
 				actualMode, fallbackWarn, err := awareExec.TransferLocalWithOutcome(ctx, task.SrcPath, destPath, task.Mode)
 				if err != nil {
+					restoreLocalBlurayOnErr()
 					return c.failTask(ctx, task, outcome, err, startedAt)
 				}
 				applyLocalOutcome(actualMode, fallbackWarn)
 			} else {
 				if err := c.deps.LocalExec.TransferLocal(ctx, task.SrcPath, destPath, task.Mode); err != nil {
+					restoreLocalBlurayOnErr()
 					return c.failTask(ctx, task, outcome, err, startedAt)
 				}
 			}
@@ -2118,8 +2384,13 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				// 整理落盘后强制补齐全部 15 个 Blu-ray 标准目录，防止蓝光播放器因缺失空目录无法起播
 				if dstSt, serr := os.Stat(destPath); serr == nil && dstSt.IsDir() {
 					if eerr := EnsureBlurayStandardDirs(destPath); eerr != nil {
+						restoreLocalBlurayOnErr()
 						return c.failTask(ctx, task, outcome, fmt.Errorf("补齐 BDMV 标准目录失败: %w", eerr), startedAt)
 					}
+				}
+				if localBlurayBackup != nil {
+					localBlurayBackup.commit()
+					localBlurayBackup = nil
 				}
 			} else {
 				// 同步搬运同目录或 Subs/Subtitles/Audio 子目录下的伴生字幕与音轨（BUG-214：与云端 BUG-137 对齐，收集失败并在主片完成后上抛部分失败）
@@ -2649,6 +2920,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 	storageSlug, transferSource, cloudPath string,
 	probedInfo *domain.StrmMediaInfo,
 	upRes *CloudUploadResult,
+	uploadBackup *cloudUploadBackupState,
 	outcome *TransferOutcome,
 	startedAt, uploadStart time.Time,
 ) (*TransferOutcome, error) {
@@ -2776,8 +3048,17 @@ func (c *TransferChain) finalizeCloud115Upload(
 	}
 	c.deleteReplacedHistoryIDs(ctx, task.ReplaceLogIDs, tid)
 
-	// 新版本与 STRM/历史均确认落盘后，安全删除被覆盖的云端同名旧 fileid（避免云端同目录残留同名双文件）
-	if task.ReplaceCloudFileID != "" && upRes.RemoteFileID != "" && upRes.RemoteFileID != task.ReplaceCloudFileID {
+	// 新版本与 STRM/历史均确认落盘后，安全删除被覆盖的云端同名旧文件（优先按 .mp_bak_* 备份路径通过 Fail-Closed 校验删除）
+	if uploadBackup != nil && uploadBackup.fileID != "" && upRes.RemoteFileID != uploadBackup.fileID {
+		if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
+			if derr := ovHelper.DeleteCloudFile(ctx, storageSlug, uploadBackup.fileID, uploadBackup.backupPath, false); derr != nil && c.deps.Logger != nil {
+				c.deps.Logger.WarnContext(ctx, fmt.Sprintf("清理%s被覆盖旧目标备份文件失败", cloudMid),
+					"old_file_id", uploadBackup.fileID, "new_file_id", upRes.RemoteFileID, "backup_path", uploadBackup.backupPath, "error", derr.Error())
+			} else if cacheDel, ok := c.deps.StrmStore.(CloudFileCacheDeleter); ok {
+				_ = cacheDel.DeleteCloudFileCache(ctx, storageSlug, uploadBackup.fileID)
+			}
+		}
+	} else if task.ReplaceCloudFileID != "" && upRes.RemoteFileID != "" && upRes.RemoteFileID != task.ReplaceCloudFileID {
 		if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
 			if derr := ovHelper.DeleteCloudFile(ctx, storageSlug, task.ReplaceCloudFileID, finalCloudPath, false); derr != nil && c.deps.Logger != nil {
 				c.deps.Logger.WarnContext(ctx, fmt.Sprintf("清理%s被覆盖同名旧文件失败", cloudMid),
@@ -3049,20 +3330,26 @@ func (c *TransferChain) runAsyncCloud115Upload(
 					at.RetryCount = checksDone
 				})
 				probeStart := time.Now()
-				pathUnlock, lerr := c.deps.PathMutex.Acquire(bgCtx, rel)
+				srcLockKeys := buildTransferSrcLockKeys(task)
+				pathUnlock, lerr := c.acquireTransferLocks(bgCtx, srcLockKeys, rel)
 				if lerr != nil {
 					recordUserCanceled("用户已取消延迟秒传等待任务")
 					return
 				}
 				activePathUnlock = pathUnlock
+				var probeBackup *cloudUploadBackupState
+				if !strings.EqualFold(strings.TrimSpace(task.OverwriteMode), "never") {
+					probeBackup = c.prepareCloudUploadBackup(bgCtx, storageSlug, cloudPath, nil)
+				}
 				res, perr := progressExec.UploadToCloudWithOptions(bgCtx, storageSlug, task.SrcPath, cloudPath, CloudUploadOptions{
 					RapidOnly:  true,
 					OnProgress: progressCb,
 				})
 				if perr == nil && res != nil && res.Rapid && !res.NeedUpload {
-					finalOutcome, finalErr = c.finalizeCloud115Upload(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, res, outcome, startedAt, probeStart)
+					finalOutcome, finalErr = c.finalizeCloud115Upload(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, res, probeBackup, outcome, startedAt, probeStart)
 					return
 				}
+				c.restoreCloudUploadBackup(bgCtx, storageSlug, cloudPath, probeBackup)
 				releasePath()
 				if c.deps.Logger != nil {
 					c.deps.Logger.InfoContext(bgCtx, fmt.Sprintf("第 %d/%d 次重试%s秒传仍未命中：%s", checksDone, maxChecks, cloudPrefix, srcBase),
@@ -3129,7 +3416,8 @@ func (c *TransferChain) runAsyncCloud115Upload(
 			recordUserCanceled(fmt.Sprintf("用户已取消%s排队上传任务", cloudName))
 			return
 		}
-		pathUnlock, lerr := c.deps.PathMutex.Acquire(bgCtx, rel)
+		srcLockKeys := buildTransferSrcLockKeys(task)
+		pathUnlock, lerr := c.acquireTransferLocks(bgCtx, srcLockKeys, rel)
 		if lerr != nil {
 			releaseSlot()
 			recordUserCanceled(fmt.Sprintf("用户已取消%s排队上传任务", cloudName))
@@ -3155,6 +3443,10 @@ func (c *TransferChain) runAsyncCloud115Upload(
 			at.CanCancel = true
 		})
 
+		var upBackup *cloudUploadBackupState
+		if !strings.EqualFold(strings.TrimSpace(task.OverwriteMode), "never") {
+			upBackup = c.prepareCloudUploadBackup(bgCtx, storageSlug, cloudPath, nil)
+		}
 		upRes, uerr := progressExec.UploadToCloudWithOptions(bgCtx, storageSlug, task.SrcPath, cloudPath, CloudUploadOptions{
 			RapidOnly:  false,
 			OnProgress: progressCb,
@@ -3162,9 +3454,10 @@ func (c *TransferChain) runAsyncCloud115Upload(
 		// 单次上传结束立即归还上传并发槽位，确保后续落盘或重试退避休眠绝不霸占槽位
 		releaseSlot()
 		if uerr == nil && upRes != nil {
-			finalOutcome, finalErr = c.finalizeCloud115Upload(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, upRes, outcome, startedAt, uploadStart)
+			finalOutcome, finalErr = c.finalizeCloud115Upload(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, upRes, upBackup, outcome, startedAt, uploadStart)
 			return
 		}
+		c.restoreCloudUploadBackup(bgCtx, storageSlug, cloudPath, upBackup)
 
 		if errors.Is(uerr, context.Canceled) || bgCtx.Err() != nil {
 			if c.deps.Logger != nil {
@@ -3294,18 +3587,17 @@ func (c *TransferChain) runAsyncCloud115BlurayDir(
 	}
 	defer releaseSlot()
 
-	if c.deps.PathMutex != nil {
-		pathUnlock, lerr := c.deps.PathMutex.Acquire(bgCtx, rel)
-		if lerr != nil {
-			if errors.Is(lerr, context.Canceled) || bgCtx.Err() != nil {
-				recordUserCanceled("用户已取消 115 原盘上传任务")
-				return
-			}
-			finalOutcome, finalErr = c.failTask(bgCtx, task, outcome, lerr, startedAt)
+	srcLockKeys := buildTransferSrcLockKeys(task)
+	pathUnlock, lerr := c.acquireTransferLocks(bgCtx, srcLockKeys, rel)
+	if lerr != nil {
+		if errors.Is(lerr, context.Canceled) || bgCtx.Err() != nil {
+			recordUserCanceled("用户已取消 115 原盘上传任务")
 			return
 		}
-		activePathUnlock = pathUnlock
+		finalOutcome, finalErr = c.failTask(bgCtx, task, outcome, lerr, startedAt)
+		return
 	}
+	activePathUnlock = pathUnlock
 
 	if bgCtx.Err() != nil {
 		recordUserCanceled("用户已取消 115 原盘上传任务")
@@ -3441,18 +3733,41 @@ func (c *TransferChain) executeCloud115BlurayDir(
 				return
 			}
 			rbCtx := context.WithoutCancel(ctx)
+			targetPathClear := true
 			if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
 				if partialStat, serr := ovHelper.StatCloudPath(rbCtx, storageSlug, cloudPath); serr == nil && partialStat != nil &&
 					strings.TrimSpace(partialStat.RemoteFileID) != "" && partialStat.RemoteFileID != backedUpCloudDir.RemoteFileID {
-					if derr := ovHelper.DeleteCloudFile(rbCtx, storageSlug, partialStat.RemoteFileID, cloudPath, partialStat.IsDir); derr != nil && c.deps.Logger != nil {
-						c.deps.Logger.WarnContext(rbCtx, "云端 BDMV 覆盖失败清理半成品新目录失败",
-							"storage", storageSlug, "cloud_path", cloudPath, "remote_file_id", partialStat.RemoteFileID, "error", derr.Error())
+					if derr := ovHelper.DeleteCloudFile(rbCtx, storageSlug, partialStat.RemoteFileID, cloudPath, partialStat.IsDir); derr != nil {
+						if c.deps.Logger != nil {
+							c.deps.Logger.WarnContext(rbCtx, "云端 BDMV 覆盖失败清理半成品新目录失败，尝试改名让位以恢复旧原盘",
+								"storage", storageSlug, "cloud_path", cloudPath, "remote_file_id", partialStat.RemoteFileID, "error", derr.Error())
+						}
+						// 删除半成品失败时先改名隔离让出正式路径，避免后续恢复旧原盘撞 20004 同名冲突
+						quarantineName := fmt.Sprintf(".mp_failed_%d_%s", time.Now().UnixNano(), origCloudDirName)
+						if qerr := c.deps.CloudExec.RenameCloudFile(rbCtx, storageSlug, partialStat.RemoteFileID, quarantineName); qerr != nil {
+							targetPathClear = false
+							if c.deps.Logger != nil {
+								c.deps.Logger.ErrorContext(rbCtx, "云端 BDMV 覆盖失败隔离半成品新目录亦失败，跳过同名冲突恢复并保留旧原盘备份",
+									"storage", storageSlug, "cloud_path", cloudPath, "partial_file_id", partialStat.RemoteFileID,
+									"backup_path", backedUpCloudPath, "error", qerr.Error())
+							}
+						} else {
+							quarantinePath := path.Join(cloudDirParentPath, quarantineName)
+							if derr2 := ovHelper.DeleteCloudFile(rbCtx, storageSlug, partialStat.RemoteFileID, quarantinePath, partialStat.IsDir); derr2 != nil && c.deps.Logger != nil {
+								c.deps.Logger.WarnContext(rbCtx, "云端 BDMV 半成品已改名让位，二次清理隔离目录失败（不影响旧原盘恢复）",
+									"storage", storageSlug, "quarantine_path", quarantinePath, "remote_file_id", partialStat.RemoteFileID, "error", derr2.Error())
+							}
+						}
 					}
 				}
 			}
+			if !targetPathClear {
+				return
+			}
 			if rerr := c.deps.CloudExec.RenameCloudFile(rbCtx, storageSlug, backedUpCloudDir.RemoteFileID, origCloudDirName); rerr != nil && c.deps.Logger != nil {
-				c.deps.Logger.WarnContext(rbCtx, "云端 BDMV 覆盖失败回滚恢复旧原盘目录名失败",
-					"storage", storageSlug, "remote_file_id", backedUpCloudDir.RemoteFileID, "orig_name", origCloudDirName, "error", rerr.Error())
+				c.deps.Logger.ErrorContext(rbCtx, "云端 BDMV 覆盖失败回滚恢复旧原盘目录名失败",
+					"storage", storageSlug, "remote_file_id", backedUpCloudDir.RemoteFileID, "orig_name", origCloudDirName,
+					"backup_path", backedUpCloudPath, "error", rerr.Error())
 			}
 		}()
 	}
@@ -4040,7 +4355,7 @@ func cleanupOldMediaSidecars(oldTargetPath, newTargetPath, srcPath string, prote
 
 var (
 	reLatestStrictSingleTV   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])S(\d{1,2})E(\d{1,4})(?:$|[^A-Za-z0-9])`)
-	reLatestMultiTVRange     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])S\d{1,2}E\d{1,4}\s*(?:[-~]E?\d{1,4}|E\d{1,4})(?:$|[^A-Za-z0-9])`)
+	reLatestMultiTVRange     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])S\d{1,2}E\d{1,4}\s*(?:[-\x{2010}\x{2011}\x{2013}\x{2014}\x{2212}\x{FF0D}~\x{301C}\x{FF5E}](?:\s*(?:S\d{1,2})?E\d{1,4}|\d{1,4})|E\d{1,4})(?:$|[^A-Za-z0-9])`)
 	reLatestPartToken        = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(CD|Part|Disc|Disk)[\s._-]*(\d{1,2})(?:$|[^A-Za-z0-9])`)
 	reLatestYearParen        = regexp.MustCompile(`\((\d{4})\)`)
 	reLatestDirMovieAnchor   = regexp.MustCompile(`(?i)(?:\((?:19|20)\d{2}\)|[\{\[]tmdb[-=]?\d+[\}\]])`)
@@ -5196,6 +5511,96 @@ func isSafeToCleanBlurayDest(destPath, localRoot string) bool {
 	return isSafeToCleanBlurayDestUnderRoots(destPath, sanitizeAllowedCleanupRoots([]string{localRoot}))
 }
 
+type localBlurayStructureBackup struct {
+	destPath   string
+	backupRoot string
+	movedNames []string
+}
+
+func (b *localBlurayStructureBackup) restore() error {
+	if b == nil || b.backupRoot == "" {
+		return nil
+	}
+	var errs []error
+	for _, name := range b.movedNames {
+		dstSub := filepath.Join(b.destPath, name)
+		bakSub := filepath.Join(b.backupRoot, name)
+		if _, err := os.Lstat(dstSub); err == nil {
+			if rerr := os.RemoveAll(dstSub); rerr != nil {
+				errs = append(errs, rerr)
+				continue
+			}
+		}
+		if rerr := os.Rename(bakSub, dstSub); rerr != nil && !os.IsNotExist(rerr) {
+			errs = append(errs, rerr)
+		}
+	}
+	if len(errs) == 0 {
+		_ = os.RemoveAll(b.backupRoot)
+	}
+	return errors.Join(errs...)
+}
+
+func (b *localBlurayStructureBackup) commit() {
+	if b == nil || b.backupRoot == "" {
+		return
+	}
+	_ = os.RemoveAll(b.backupRoot)
+}
+
+func backupBlurayStructureDirsUnderRoots(destPath string, allowedRoots []string) (*localBlurayStructureBackup, error) {
+	if !isSafeToCleanBlurayDestUnderRoots(destPath, allowedRoots) {
+		return nil, fmt.Errorf("拒绝备份受控根目录之外的 BDMV 目标目录: %s", destPath)
+	}
+	entries, err := os.ReadDir(destPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var targets []string
+	for _, ent := range entries {
+		name := ent.Name()
+		if !strings.EqualFold(name, "BDMV") && !strings.EqualFold(name, "CERTIFICATE") {
+			continue
+		}
+		subPath := filepath.Join(destPath, name)
+		fi, lerr := os.Lstat(subPath)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				continue
+			}
+			return nil, lerr
+		}
+		if fi.Mode()&os.ModeSymlink == 0 && !fi.IsDir() {
+			continue
+		}
+		if !isSafeToCleanBlurayDestUnderRoots(subPath, allowedRoots) {
+			return nil, fmt.Errorf("拒绝备份受控根目录之外的蓝光结构目录: %s", subPath)
+		}
+		targets = append(targets, name)
+	}
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	bakRoot := filepath.Join(filepath.Dir(destPath), fmt.Sprintf(".mp-bdmv-bak-%d", time.Now().UnixNano()))
+	if err := os.Mkdir(bakRoot, 0o755); err != nil {
+		return nil, err
+	}
+	bak := &localBlurayStructureBackup{destPath: destPath, backupRoot: bakRoot}
+	for _, name := range targets {
+		srcSub := filepath.Join(destPath, name)
+		dstSub := filepath.Join(bakRoot, name)
+		if err := os.Rename(srcSub, dstSub); err != nil {
+			_ = bak.restore()
+			return nil, err
+		}
+		bak.movedNames = append(bak.movedNames, name)
+	}
+	return bak, nil
+}
+
 // cleanBlurayStructureDirsUnderRoots 精确锚定清理目标目录下的 BDMV 与 CERTIFICATE 子目录（大小写不敏感），
 // 绝不对目标根目录本身调用 os.RemoveAll，防止单碟电影 BDMV 覆盖时误删同目录下的其他 mkv/字幕/刮削文件。
 func cleanBlurayStructureDirsUnderRoots(destPath string, allowedRoots []string) error {
@@ -5921,7 +6326,9 @@ func CollectLocalCompanionFiles(videoSrcPath, searchRoot, destFileName string, u
 	}
 
 	// 检查同目录及根目录含多少个视频文件（仅单视频目录允许回落匹配不含主视频前缀的专属子目录字幕）
+	// 同时收集同目录中所有更长主视频主干（如 Show.S01E01.Director.Cut），防短主干视频抢走长主干视频的伴生字幕/音轨
 	singleVideoInDir := countVideosInSingleDir(videoDir) <= 1
+	longerVideoStems := collectLongerLocalVideoStems(videoDir, videoStem)
 
 	scanCompanionFlatDir := func(dir string, allowTailOnly bool) {
 		entries, err := os.ReadDir(dir)
@@ -5937,6 +6344,9 @@ func CollectLocalCompanionFiles(videoSrcPath, searchRoot, destFileName string, u
 				continue
 			}
 			if sfx, ok := matchCompanionStemPrefix(fname, videoStem); ok {
+				if hasLongerCompanionStemMatch(fname, longerVideoStems) {
+					continue
+				}
 				addMatch(filepath.Join(dir, fname), sfx)
 			} else if allowTailOnly {
 				addMatch(filepath.Join(dir, fname), extractCompanionTailSuffix(fname))
@@ -6048,6 +6458,20 @@ func CollectCloudCompanionFiles(videoCloudPath, destFileName string, dirItems []
 	if destStem == "" {
 		return nil
 	}
+	var longerVideoStems []string
+	for _, ent := range dirItems {
+		if ent.IsDir || strings.HasPrefix(ent.Name, ".") {
+			continue
+		}
+		ext := path.Ext(ent.Name)
+		if !IsSupportedLocalOrganizeMediaExt(ext) {
+			continue
+		}
+		otherStem := strings.TrimSuffix(ent.Name, ext)
+		if len(otherStem) > len(videoStem) && strings.EqualFold(otherStem[:len(videoStem)], videoStem) {
+			longerVideoStems = append(longerVideoStems, otherStem)
+		}
+	}
 	type rawComp struct {
 		entry  CloudCompanionEntry
 		suffix string
@@ -6065,6 +6489,9 @@ func CollectCloudCompanionFiles(videoCloudPath, destFileName string, dirItems []
 			continue
 		}
 		if sfx, ok := matchCompanionStemPrefix(ent.Name, videoStem); ok {
+			if hasLongerCompanionStemMatch(ent.Name, longerVideoStems) {
+				continue
+			}
 			seenID[ent.RemoteFileID] = true
 			collected = append(collected, rawComp{entry: ent, suffix: sfx})
 		}
@@ -6094,6 +6521,37 @@ func CollectCloudCompanionFiles(videoCloudPath, destFileName string, dirItems []
 		}
 	}
 	return out
+}
+
+func collectLongerLocalVideoStems(dir, videoStem string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, ent := range entries {
+		if ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		ext := filepath.Ext(ent.Name())
+		if !IsSupportedLocalOrganizeMediaExt(ext) {
+			continue
+		}
+		otherStem := strings.TrimSuffix(ent.Name(), ext)
+		if len(otherStem) > len(videoStem) && strings.EqualFold(otherStem[:len(videoStem)], videoStem) {
+			out = append(out, otherStem)
+		}
+	}
+	return out
+}
+
+func hasLongerCompanionStemMatch(fileName string, longerStems []string) bool {
+	for _, stem := range longerStems {
+		if _, ok := matchCompanionStemPrefix(fileName, stem); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func matchCompanionStemPrefix(fileName, videoStem string) (string, bool) {

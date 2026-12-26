@@ -1144,7 +1144,7 @@ func runDirectoryMonitorWithOptions(
 				}
 				return
 			}
-			relPath, rerr := buildStandardMediaRelPathWithFlags(ctx, deps.DB, deps.CategoryMatcher, parsed, media, cand.path, dirRule.HasFolderFlags, dirRule.UseTypeFolder, dirRule.UseCatFolder, deps.RenameHooks)
+			relPath, rerr := buildMediaRelPathForPolicy(ctx, deps.DB, deps.CategoryMatcher, parsed, media, cand.path, dirRule, deps.RenameHooks)
 			if rerr != nil {
 				failedFiles++
 				failedFP := recordSyncFailure(rerr.Error())
@@ -1158,7 +1158,7 @@ func runDirectoryMonitorWithOptions(
 				}
 				return
 			}
-			if cand.isBlurayDir {
+			if cand.isBlurayDir && dirRule.Renaming {
 				discTotal := countSiblingBlurayDirsForMonitor(cand.path, cand.scanRoot)
 				bdRel, berr := chain.BuildBlurayTargetRelPath(relPath, media.Type, parsed.Part, discTotal, cand.path)
 				if berr != nil {
