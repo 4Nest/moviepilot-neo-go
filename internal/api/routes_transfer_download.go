@@ -268,6 +268,18 @@ func (s *Server) initDownloadBackfill() {
 
 // CloseDownloadBackfill 停止并等待下载列表后台海报/识别回填协程退出，防止测试或关闭阶段竞态。
 func (s *Server) CloseDownloadBackfill() {
+	_ = s.CloseDownloadBackfillContext(context.Background())
+}
+
+// CloseDownloadBackfillContext 停止接收新的下载列表后台回填任务，立即取消在途回填并等待其退出，
+// 同时尊重调用方停机超时上下文 ctx（幂等，可安全重复调用）。
+func (s *Server) CloseDownloadBackfillContext(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.initDownloadBackfill()
 	s.dlBackfillMu.Lock()
 	s.dlBackfillClosed.Store(true)
@@ -275,7 +287,19 @@ func (s *Server) CloseDownloadBackfill() {
 	s.dlBackfillCloseOnce.Do(func() {
 		close(s.dlBackfillDone)
 	})
-	s.dlBackfillWG.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		s.dlBackfillWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Server) initBackgroundTransfers() {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"sort"
@@ -160,7 +162,7 @@ func (m *Manager) AbsorbLegacyEnv(ctx context.Context) (AbsorbReport, error) {
 			continue
 		}
 		rawVal := m.Bootstrap.RawLegacyEnv[k]
-		typedVal := parseTypedEnvValue(rawVal)
+		typedVal := parseTypedEnvValueForKey(upper, rawVal)
 		if upper == "SUBSCRIBE_SEARCH" {
 			if b, ok := parseConfigBoolValue(typedVal); ok && !b {
 				hasLegacySearchFalse = true
@@ -198,6 +200,68 @@ func (m *Manager) AbsorbLegacyEnv(ctx context.Context) (AbsorbReport, error) {
 	return report, nil
 }
 
+// isStringSemanticEnvKey 判断运行期配置键是否属于强字符串语义（含敏感凭据、ID、路径、域名、模板、代理、名单等），
+// 吸收旧版 app.env 时必须原样保留为 string，严禁强转为 int64/float64。
+func isStringSemanticEnvKey(upperKey string) bool {
+	if upperKey == "" {
+		return false
+	}
+	if IsSensitiveBusinessKey(upperKey) {
+		return true
+	}
+	if def, exists := defaultRuntimeEnv[upperKey]; exists {
+		if _, isStr := def.(string); isStr {
+			return true
+		}
+	}
+	for _, sfx := range []string{
+		"_CHAT_ID", "_USER_ID", "_CORPID", "_APPID", "_AGENT_ID", "_CHANNEL_ID", "_GROUP_ID",
+		"_HOST", "_URL", "_DOMAIN", "_PATH", "_DIR", "_FORMAT", "_LOCALE", "_PROXY",
+		"_NAME", "_USER", "_USERNAME", "_EMAIL", "_PREFIX", "_SUFFIX",
+		"_ORIGINS", "_BLACKLIST", "_WHITELIST", "_SOURCE",
+	} {
+		if strings.HasSuffix(upperKey, sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBoolSemanticEnvKey 判断运行期配置键是否属于明确布尔开关（兼容旧 app.env 的 1/0/yes/no/on/off 写法）。
+func isBoolSemanticEnvKey(upperKey string) bool {
+	if upperKey == "" {
+		return false
+	}
+	if def, exists := defaultRuntimeEnv[upperKey]; exists {
+		if _, isBool := def.(bool); isBool {
+			return true
+		}
+	}
+	switch upperKey {
+	case "DATA_CLEANUP_ENABLE", "SUBSCRIBE_SEARCH", "COOKIECLOUD_ONLY_ON_INVALID":
+		return true
+	}
+	return strings.HasSuffix(upperKey, "_ENABLE") || strings.HasSuffix(upperKey, "_ENABLED")
+}
+
+func parseTypedEnvValueForKey(upperKey, raw string) any {
+	if isStringSemanticEnvKey(upperKey) {
+		return raw
+	}
+	s := strings.TrimSpace(raw)
+	if isBoolSemanticEnvKey(upperKey) {
+		switch strings.ToLower(s) {
+		case "true", "1", "yes", "on":
+			return true
+		case "false", "0", "no", "off":
+			return false
+		default:
+			return raw
+		}
+	}
+	return parseTypedEnvValue(raw)
+}
+
 func parseTypedEnvValue(raw string) any {
 	s := strings.TrimSpace(raw)
 	switch strings.ToLower(s) {
@@ -206,7 +270,7 @@ func parseTypedEnvValue(raw string) any {
 	case "false":
 		return false
 	}
-	if n, err := strconv.ParseInt(s, 10, 64); err == nil && !strings.HasPrefix(s, "0") || s == "0" {
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil && (!strings.HasPrefix(s, "0") || s == "0") {
 		return n
 	}
 	return raw
@@ -256,34 +320,56 @@ func (m *Manager) GetRuntimeEnv(ctx context.Context, key string) (any, bool) {
 	return nil, false
 }
 
-// GetString 读取运行期字符串配置，缺失返回默认值。
+// formatScalarConfigString 将标量配置值无损转为十进制字符串（兼容历史 DB 中已被 JSON 反序列化为 float64/int64 的纯数字字符串键）。
+func formatScalarConfigString(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case json.Number:
+		return x.String(), true
+	case int:
+		return strconv.Itoa(x), true
+	case int32:
+		return strconv.FormatInt(int64(x), 10), true
+	case int64:
+		return strconv.FormatInt(x, 10), true
+	case uint:
+		return strconv.FormatUint(uint64(x), 10), true
+	case uint32:
+		return strconv.FormatUint(uint64(x), 10), true
+	case uint64:
+		return strconv.FormatUint(x, 10), true
+	case float32:
+		return strconv.FormatFloat(float64(x), 'f', -1, 32), true
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64), true
+	case bool:
+		return strconv.FormatBool(x), true
+	default:
+		return "", false
+	}
+}
+
+// GetString 读取运行期字符串配置，缺失返回默认值；同时兼容历史库中落盘为标量数值的纯数字密钥或配置。
 func (m *Manager) GetString(ctx context.Context, key, def string) string {
 	v, ok := m.GetRuntimeEnv(ctx, key)
 	if !ok || v == nil {
 		return def
 	}
-	if s, ok := v.(string); ok {
+	if s, ok := formatScalarConfigString(v); ok {
 		return s
 	}
 	return def
 }
 
-// GetBool 读取运行期布尔配置，缺失返回默认值。
+// GetBool 读取运行期布尔配置，兼容 bool、字符串("true"/"1"/"yes"/"on"/"false"/"0"/"no"/"off")及数值型布尔(1/0)，缺失返回默认值。
 func (m *Manager) GetBool(ctx context.Context, key string, def bool) bool {
 	v, ok := m.GetRuntimeEnv(ctx, key)
 	if !ok || v == nil {
 		return def
 	}
-	if b, ok := v.(bool); ok {
+	if b, valid := parseConfigBoolValue(v); valid {
 		return b
-	}
-	if s, ok := v.(string); ok {
-		if strings.EqualFold(s, "true") || s == "1" {
-			return true
-		}
-		if strings.EqualFold(s, "false") || s == "0" {
-			return false
-		}
 	}
 	return def
 }
@@ -304,10 +390,27 @@ func parseConfigBoolValue(raw any) (bool, bool) {
 		return v, true
 	case int:
 		return v != 0, true
+	case int32:
+		return v != 0, true
 	case int64:
+		return v != 0, true
+	case uint:
+		return v != 0, true
+	case uint32:
+		return v != 0, true
+	case uint64:
+		return v != 0, true
+	case float32:
 		return v != 0, true
 	case float64:
 		return v != 0, true
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n != 0, true
+		}
+		if f, err := v.Float64(); err == nil {
+			return f != 0, true
+		}
 	case string:
 		switch strings.ToLower(strings.TrimSpace(v)) {
 		case "true", "1", "yes", "on":
@@ -716,6 +819,15 @@ func maskRecursive(key string, val any) any {
 		}
 		return out
 	default:
+		if IsSensitiveBusinessKey(key) {
+			if s, ok := formatScalarConfigString(val); ok {
+				if strings.Contains(strings.ToUpper(key), "PROXY") {
+					return MaskProxyURL(s)
+				}
+				return MaskSecretValue(s)
+			}
+			return MaskSecretValue(fmt.Sprint(val))
+		}
 		return val
 	}
 }
@@ -732,6 +844,9 @@ func PreserveMaskedSecrets(existing, incoming any) any {
 		if isMaskedPlaceholder(inc) {
 			if origStr, ok := existing.(string); ok && strings.TrimSpace(origStr) != "" {
 				return origStr
+			}
+			if _, ok := formatScalarConfigString(existing); ok {
+				return existing
 			}
 		}
 		return inc

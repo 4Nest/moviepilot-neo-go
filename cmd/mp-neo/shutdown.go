@@ -23,8 +23,18 @@ type ShutdownSteps struct {
 	OnStep           func(step int, name string, err error)
 }
 
-// RunDeterministicShutdown 严格按 1 -> 6 步顺序执行优雅停机，每步自带确定性超时保护，单步报错不中断后续清理（特别是第 6 步 WAL 落盘）。
+// RunDeterministicShutdown 严格按 1 -> 6 步顺序执行优雅停机，每步自带确定性超时保护，单步报错或超时不中断后续清理（特别是第 6 步 WAL 落盘）。
 func RunDeterministicShutdown(steps ShutdownSteps) []error {
+	return RunDeterministicShutdownContext(context.Background(), steps)
+}
+
+// RunDeterministicShutdownContext 在给定父上下文控制下严格按 1 -> 6 步顺序执行优雅停机：
+// - 每步在独立协程中执行并强制受本步超时预算约束，即使步骤内部忽略 ctx 也不会无限阻塞后续步骤；
+// - 若父上下文被取消（例如停机期间收到第二次 SIGTERM/SIGINT），立即中断当前等待并快速结束停机流程。
+func RunDeterministicShutdownContext(parentCtx context.Context, steps ShutdownSteps) []error {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	type stage struct {
 		num     int
 		name    string
@@ -42,21 +52,60 @@ func RunDeterministicShutdown(steps ShutdownSteps) []error {
 
 	var errs []error
 	for _, st := range plan {
+		if parentCtx.Err() != nil {
+			err := parentCtx.Err()
+			if steps.OnStep != nil {
+				steps.OnStep(st.num, st.name, err)
+			}
+			errs = append(errs, fmt.Errorf("停机步骤 %d (%s) 已中止: %w", st.num, st.name, err))
+			break
+		}
 		if st.fn == nil {
 			if steps.OnStep != nil {
 				steps.OnStep(st.num, st.name, nil)
 			}
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), st.timeout)
-		err := st.fn(ctx)
-		cancel()
+		err := runShutdownStepWithTimeout(parentCtx, st.timeout, st.fn)
 		if steps.OnStep != nil {
 			steps.OnStep(st.num, st.name, err)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("停机步骤 %d (%s) 失败: %w", st.num, st.name, err))
 		}
+		if parentCtx.Err() != nil {
+			break
+		}
 	}
 	return errs
+}
+
+// runShutdownStepWithTimeout 在派生协程中执行单步停机闭包并严格施加超时与父取消边界。
+// 使用容量为 1 的缓冲通道接收结果，确保慢步骤在超时后返回时不会发生发送端永久阻塞泄漏。
+func runShutdownStepWithTimeout(parentCtx context.Context, timeout time.Duration, fn func(context.Context) error) error {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		return parentCtx.Err()
+	}
+	stepCtx, cancel := context.WithTimeout(parentCtx, timeout)
+	defer cancel()
+
+	resCh := make(chan error, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				resCh <- fmt.Errorf("panic: %v", r)
+			}
+		}()
+		resCh <- fn(stepCtx)
+	}()
+
+	select {
+	case err := <-resCh:
+		return err
+	case <-stepCtx.Done():
+		return stepCtx.Err()
+	}
 }
