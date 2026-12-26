@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -67,6 +68,7 @@ const (
 	maxPrewarmSeen                = 4096
 	maxCachedImageBytes           = 16 << 20
 	maxVerifiedAuthTokens         = 4096
+	maxVerifiedItemsPerToken      = 2048
 	verifiedAuthTokenTTL          = 30 * time.Minute
 	defaultPlaybackBlockedTimeout = 30 * time.Second
 	defaultPlaybackProbeTimeout   = 90 * time.Second
@@ -95,10 +97,12 @@ type Proxy struct {
 	prewarmSeen  map[string]time.Time
 	prewarmTimes []time.Time
 
-	authTokenMu    sync.RWMutex
-	verifiedTokens map[[32]byte]time.Time
+	authTokenMu        sync.RWMutex
+	verifiedTokens     map[[32]byte]time.Time
+	verifiedItemAccess map[[32]byte]map[string]time.Time
 
-	playHealSF singleflight.Group // 按 strmPath 折叠播放期 STRM 死链自愈调用
+	itemAccessSF singleflight.Group // 按 (tokenHash, itemID) 折叠无 neo_sig 通道 2/3 上游 ACL 核验
+	playHealSF   singleflight.Group // 按 strmPath 折叠播放期 STRM 死链自愈调用
 }
 
 // NewProxy 构建 Neo-Warp Emby/Jellyfin 302 反代引擎；若 ServerType=="plex" 立即拒绝。
@@ -153,6 +157,7 @@ func NewProxy(cfg Config) (*Proxy, error) {
 		byItemFirst:            make(map[string]itemSourceMapping),
 		prewarmSeen:            make(map[string]time.Time),
 		verifiedTokens:         make(map[[32]byte]time.Time),
+		verifiedItemAccess:     make(map[[32]byte]map[string]time.Time),
 	}, nil
 }
 
@@ -207,13 +212,18 @@ func (p *Proxy) Close() {
 // InvalidateStrmCache 按 strmPath / cloudPath / pickCode 精准清理内存 MediaSource 映射与直链缓存，
 // 供 L4 监听 EventStrmUpdated / EventStrmDeleted 事件或播放自愈后驱逐旧直链调用。
 func (p *Proxy) InvalidateStrmCache(strmPath, cloudPath, pickCode string) {
+	p.invalidateStrmCacheWithRemoteFileID(strmPath, cloudPath, pickCode, "")
+}
+
+func (p *Proxy) invalidateStrmCacheWithRemoteFileID(strmPath, cloudPath, pickCode, remoteFileID string) {
 	if p == nil {
 		return
 	}
 	normStrm := normalizeSlashPath(strmPath)
 	normCloud := normalizeSlashPath(cloudPath)
 	pc := strings.TrimSpace(pickCode)
-	if normStrm == "" && normCloud == "" && pc == "" {
+	rf := strings.TrimSpace(remoteFileID)
+	if normStrm == "" && normCloud == "" && pc == "" && rf == "" {
 		return
 	}
 
@@ -227,11 +237,15 @@ func (p *Proxy) InvalidateStrmCache(strmPath, cloudPath, pickCode string) {
 		if pc != "" && strings.TrimSpace(m.PickCode) == pc {
 			return true
 		}
+		if rf != "" && strings.TrimSpace(m.RemoteFileID) == rf {
+			return true
+		}
 		return false
 	}
 
 	extraPickCodes := make(map[string]struct{})
 	extraCloudPaths := make(map[string]struct{})
+	extraRemoteFileIDs := make(map[string]struct{})
 	p.sourceMu.Lock()
 	for k, m := range p.byItemMS {
 		if matchMapping(m) {
@@ -240,6 +254,9 @@ func (p *Proxy) InvalidateStrmCache(strmPath, cloudPath, pickCode string) {
 			}
 			if mcp := normalizeSlashPath(m.CloudPath); mcp != "" && mcp != normCloud {
 				extraCloudPaths[mcp] = struct{}{}
+			}
+			if mrf := strings.TrimSpace(m.RemoteFileID); mrf != "" && mrf != rf {
+				extraRemoteFileIDs[mrf] = struct{}{}
 			}
 			delete(p.byItemMS, k)
 		}
@@ -252,18 +269,24 @@ func (p *Proxy) InvalidateStrmCache(strmPath, cloudPath, pickCode string) {
 			if mcp := normalizeSlashPath(m.CloudPath); mcp != "" && mcp != normCloud {
 				extraCloudPaths[mcp] = struct{}{}
 			}
+			if mrf := strings.TrimSpace(m.RemoteFileID); mrf != "" && mrf != rf {
+				extraRemoteFileIDs[mrf] = struct{}{}
+			}
 			delete(p.byItemFirst, k)
 		}
 	}
 	p.sourceMu.Unlock()
 
 	if p.linkCache != nil {
-		p.linkCache.Invalidate(pc, normCloud)
+		p.linkCache.InvalidateWithRemoteFileID(pc, normCloud, rf)
 		for epc := range extraPickCodes {
-			p.linkCache.Invalidate(epc, "")
+			p.linkCache.InvalidateWithRemoteFileID(epc, "", "")
 		}
 		for ecp := range extraCloudPaths {
-			p.linkCache.Invalidate("", ecp)
+			p.linkCache.InvalidateWithRemoteFileID("", ecp, "")
+		}
+		for erf := range extraRemoteFileIDs {
+			p.linkCache.InvalidateWithRemoteFileID("", "", erf)
 		}
 	}
 }
@@ -344,8 +367,8 @@ func (p *Proxy) lookupSourceMapping(itemID, mediaSourceID string) (itemSourceMap
 	return itemSourceMapping{}, false
 }
 
-// recordVerifiedEmbyToken 记录已通过上游 Emby 鉴权接口（200 OK）的 Token 单向哈希（绝不明文驻留内存），
-// 供无 neo_sig 的通道 2/3 直链加速核验调用方授权上下文。
+// recordVerifiedEmbyToken 记录已通过上游 Emby 鉴权接口（200 OK）的 Token 单向哈希（绝不明文驻留内存）。
+// 仅作为会话级观测记录；通道 2/3 条目访问权限必须通过 recordVerifiedItemAccess / hasVerifiedItemAccess 按 (token, itemID) 维度核验。
 func (p *Proxy) recordVerifiedEmbyToken(tok string) {
 	tok = strings.TrimSpace(tok)
 	if p == nil || tok == "" {
@@ -363,6 +386,7 @@ func (p *Proxy) recordVerifiedEmbyToken(tok string) {
 		for k, ts := range p.verifiedTokens {
 			if ts.Before(cutoff) {
 				delete(p.verifiedTokens, k)
+				delete(p.verifiedItemAccess, k)
 			}
 		}
 		if len(p.verifiedTokens) >= maxVerifiedAuthTokens {
@@ -378,10 +402,113 @@ func (p *Proxy) recordVerifiedEmbyToken(tok string) {
 			drop := len(p.verifiedTokens) - maxVerifiedAuthTokens*3/4
 			for i := 0; i < drop; i++ {
 				delete(p.verifiedTokens, list[i].k)
+				delete(p.verifiedItemAccess, list[i].k)
 			}
 		}
 	}
 	p.verifiedTokens[sum] = now
+}
+
+// recordVerifiedItemAccess 记录该 Emby Token 已经上游 Emby 鉴权允许访问指定 itemID（按 (tokenHash, itemID) 严格隔离）。
+func (p *Proxy) recordVerifiedItemAccess(tok, itemID string) {
+	tok = strings.TrimSpace(tok)
+	itemID = strings.TrimSpace(itemID)
+	if p == nil || tok == "" || itemID == "" {
+		return
+	}
+	sum := sha256.Sum256([]byte(tok))
+	now := time.Now()
+	p.authTokenMu.Lock()
+	defer p.authTokenMu.Unlock()
+	if p.verifiedTokens == nil {
+		p.verifiedTokens = make(map[[32]byte]time.Time)
+	}
+	if p.verifiedItemAccess == nil {
+		p.verifiedItemAccess = make(map[[32]byte]map[string]time.Time)
+	}
+	if len(p.verifiedItemAccess) >= maxVerifiedAuthTokens {
+		cutoff := now.Add(-verifiedAuthTokenTTL)
+		for k, ts := range p.verifiedTokens {
+			if ts.Before(cutoff) {
+				delete(p.verifiedTokens, k)
+				delete(p.verifiedItemAccess, k)
+			}
+		}
+		if len(p.verifiedItemAccess) >= maxVerifiedAuthTokens {
+			type tk struct {
+				k  [32]byte
+				ts time.Time
+			}
+			list := make([]tk, 0, len(p.verifiedItemAccess))
+			for k := range p.verifiedItemAccess {
+				list = append(list, tk{k: k, ts: p.verifiedTokens[k]})
+			}
+			sort.Slice(list, func(i, j int) bool { return list[i].ts.Before(list[j].ts) })
+			drop := len(p.verifiedItemAccess) - maxVerifiedAuthTokens*3/4
+			for i := 0; i < drop; i++ {
+				delete(p.verifiedTokens, list[i].k)
+				delete(p.verifiedItemAccess, list[i].k)
+			}
+		}
+	}
+	p.verifiedTokens[sum] = now
+	items := p.verifiedItemAccess[sum]
+	if items == nil {
+		items = make(map[string]time.Time)
+		p.verifiedItemAccess[sum] = items
+	}
+	if len(items) >= maxVerifiedItemsPerToken {
+		cutoff := now.Add(-verifiedAuthTokenTTL)
+		for id, ts := range items {
+			if ts.Before(cutoff) {
+				delete(items, id)
+			}
+		}
+		if len(items) >= maxVerifiedItemsPerToken {
+			type it struct {
+				id string
+				ts time.Time
+			}
+			list := make([]it, 0, len(items))
+			for id, ts := range items {
+				list = append(list, it{id: id, ts: ts})
+			}
+			sort.Slice(list, func(i, j int) bool { return list[i].ts.Before(list[j].ts) })
+			drop := len(items) - maxVerifiedItemsPerToken*3/4
+			for i := 0; i < drop; i++ {
+				delete(items, list[i].id)
+			}
+		}
+	}
+	items[itemID] = now
+}
+
+// hasVerifiedItemAccess 检查该 Emby Token 在有效期内是否已经上游 Emby 鉴权确认有权访问指定 itemID。
+func (p *Proxy) hasVerifiedItemAccess(tok, itemID string) bool {
+	tok = strings.TrimSpace(tok)
+	itemID = strings.TrimSpace(itemID)
+	if p == nil || tok == "" || itemID == "" {
+		return false
+	}
+	sum := sha256.Sum256([]byte(tok))
+	p.authTokenMu.RLock()
+	items := p.verifiedItemAccess[sum]
+	ts, ok := items[itemID]
+	p.authTokenMu.RUnlock()
+	return ok && time.Since(ts) <= verifiedAuthTokenTTL
+}
+
+// revokeEmbyToken 在上游返回 401 时吊销该 Token 关联的全部会话与条目 ACL 缓存。
+func (p *Proxy) revokeEmbyToken(tok string) {
+	tok = strings.TrimSpace(tok)
+	if p == nil || tok == "" {
+		return
+	}
+	sum := sha256.Sum256([]byte(tok))
+	p.authTokenMu.Lock()
+	delete(p.verifiedTokens, sum)
+	delete(p.verifiedItemAccess, sum)
+	p.authTokenMu.Unlock()
 }
 
 // isVerifiedEmbyToken 检查请求携带的 Emby Token 是否在有效期内已通过上游鉴权。
@@ -805,8 +932,29 @@ func isEdgeCORSCompatible(reqOrigin, cachedAllowOrigin string) bool {
 	return strings.EqualFold(reqOrigin, cachedAllowOrigin)
 }
 
+// edgeAuthScopeKey 为边缘缓存构造按认证主体隔离的命名空间前缀：
+// - 匿名请求使用 "anon" 分区，仅能命中上游明确允许匿名 200 返回的公开条目，绝不读取他人已鉴权缓存；
+// - 带 Emby Token 的请求使用 "tok:<sha256_prefix>" 分区，同一用户/播放器跨大小写路径、tag、PlaySessionId 或 header/query 方式 100% 命中缓存，
+//   不同用户不同 Token 天然隔离，首次访问必须由上游 Emby 鉴权校验（200 才写入各自缓存分区，401/403 不缓存）。
+func edgeAuthScopeKey(r *http.Request) string {
+	tok := extractEmbyAuthToken(r)
+	if tok == "" {
+		return "anon"
+	}
+	sum := sha256.Sum256([]byte(tok))
+	return "tok:" + hex.EncodeToString(sum[:16])
+}
+
+func responseForbidsEdgeStore(resp *http.Response) bool {
+	if resp == nil {
+		return true
+	}
+	cc := strings.ToLower(resp.Header.Get("Cache-Control"))
+	return strings.Contains(cc, "no-store")
+}
+
 func (p *Proxy) handleCachedImage(w http.ResponseWriter, r *http.Request) {
-	key := NormalizedCacheKey(r.URL)
+	key := edgeAuthScopeKey(r) + "|" + NormalizedCacheKey(r.URL)
 	if body, ct, etag, allowOrigin, vary, ok := p.imageCache.GetWithCORS(key); ok && isEdgeCORSCompatible(r.Header.Get("Origin"), allowOrigin) {
 		p.metrics.imageCacheHits.Add(1)
 		if ct != "" {
@@ -843,6 +991,10 @@ func (p *Proxy) handleCachedImage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		p.revokeEmbyToken(extractEmbyAuthToken(r))
+	}
+
 	if resp.ContentLength > maxCachedImageBytes {
 		http.Error(w, "upstream image exceeds maximum allowed size", http.StatusBadGateway)
 		return
@@ -862,7 +1014,7 @@ func (p *Proxy) handleCachedImage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upstream image truncated", http.StatusBadGateway)
 		return
 	}
-	if resp.StatusCode == http.StatusOK && len(body) > 0 {
+	if resp.StatusCode == http.StatusOK && len(body) > 0 && !responseForbidsEdgeStore(resp) {
 		p.imageCache.SetWithCORS(
 			key,
 			body,
@@ -883,7 +1035,7 @@ func (p *Proxy) handleCachedSubtitle(w http.ResponseWriter, r *http.Request, for
 	ua := r.Header.Get("User-Agent")
 	// 当客户端/格式允许安全 SRT->ASS 时纳入缓存键区分，避免污染不兼容客户端
 	allowASS := p.cfg.EnableEmbySRTToASS && shouldConsiderSRTToASS(format, ua)
-	key := NormalizedCacheKey(r.URL)
+	key := edgeAuthScopeKey(r) + "|" + NormalizedCacheKey(r.URL)
 	if allowASS {
 		key += "|ass=1"
 	}
@@ -929,6 +1081,10 @@ func (p *Proxy) handleCachedSubtitle(w http.ResponseWriter, r *http.Request, for
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		p.revokeEmbyToken(extractEmbyAuthToken(r))
+	}
+
 	body, err := readMaybeGzipped(resp)
 	if err != nil {
 		http.Error(w, "subtitle read error", http.StatusBadGateway)
@@ -950,7 +1106,7 @@ func (p *Proxy) handleCachedSubtitle(w http.ResponseWriter, r *http.Request, for
 		}
 	}
 
-	if resp.StatusCode == http.StatusOK && len(outBody) > 0 {
+	if resp.StatusCode == http.StatusOK && len(outBody) > 0 && !responseForbidsEdgeStore(resp) {
 		p.subtitleCache.SetWithCORS(
 			key,
 			outBody,

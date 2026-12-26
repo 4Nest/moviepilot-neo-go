@@ -140,7 +140,7 @@ func TestBug135_UnknownMediaSourceIDDoesNotFallbackToOtherVersion(t *testing.T) 
 		UpdatedAt:     time.Now(),
 	})
 
-	proxy.recordVerifiedEmbyToken("tok-bug135-verified")
+	proxy.recordVerifiedItemAccess("tok-bug135-verified", "item-1")
 
 	// 1. 携带不存在的非空 MediaSourceId -> 不得命中 byItemFirst 串播 pick-B，必须回源上游
 	reqStale := httptest.NewRequest(http.MethodGet, "/emby/Videos/item-1/stream.mkv?MediaSourceId=stale-source-id&api_key=tok-bug135-verified", nil)

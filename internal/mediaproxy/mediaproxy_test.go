@@ -515,13 +515,18 @@ func TestProgressPrewarmWebPatchEdgeCacheSubtitleGuardFilterAndWS(t *testing.T) 
 		t.Fatalf("ExternalPlayerUrl 脚本未注入: %s", idxW.Body.String())
 	}
 
-	// 4. 归一化 CacheKey 的 ImageCache（不同 api_key / tag / PlaySessionId 均命中同一缓存）
+	// 4. 归一化 CacheKey 的 ImageCache（同一 token 换 ApiKey 大小写 / tag / PlaySessionId 命中同一缓存；不同 token 按认证主体隔离防越权）
 	imgW1 := httptest.NewRecorder()
 	proxy.ServeHTTP(imgW1, httptest.NewRequest(http.MethodGet, "/Items/200/Images/Primary?maxWidth=400&api_key=k1&tag=t1", nil))
 	imgW2 := httptest.NewRecorder()
-	proxy.ServeHTTP(imgW2, httptest.NewRequest(http.MethodGet, "/emby/Items/200/Images/Primary?maxWidth=400&ApiKey=k2&PlaySessionId=ps99", nil))
+	proxy.ServeHTTP(imgW2, httptest.NewRequest(http.MethodGet, "/emby/Items/200/Images/Primary?maxWidth=400&ApiKey=k1&PlaySessionId=ps99", nil))
 	if imgUpstreamHits.Load() != 1 || imgW2.Header().Get("X-Neo-Warp-Edge-Cache") != "HIT" {
-		t.Fatalf("图片缓存归一化未命中: hits=%d header=%s", imgUpstreamHits.Load(), imgW2.Header().Get("X-Neo-Warp-Edge-Cache"))
+		t.Fatalf("同用户图片缓存归一化未命中: hits=%d header=%s", imgUpstreamHits.Load(), imgW2.Header().Get("X-Neo-Warp-Edge-Cache"))
+	}
+	imgWOther := httptest.NewRecorder()
+	proxy.ServeHTTP(imgWOther, httptest.NewRequest(http.MethodGet, "/Items/200/Images/Primary?maxWidth=400&ApiKey=k2&PlaySessionId=ps99", nil))
+	if imgUpstreamHits.Load() != 2 || imgWOther.Header().Get("X-Neo-Warp-Edge-Cache") != "MISS" {
+		t.Fatalf("不同用户 token 不得共享图片边缘缓存: hits=%d header=%s", imgUpstreamHits.Load(), imgWOther.Header().Get("X-Neo-Warp-Edge-Cache"))
 	}
 
 	// 5. SubtitleCache 与安全 SRT -> ASS 护栏：标准 SRT 转换，WebVTT / 伪装 .srt 的 WebVTT 绝不误伤
@@ -748,11 +753,11 @@ func TestCaseInsensitiveClientRoutesAndWebSocketHalfCloseNoLeak(t *testing.T) {
 		}
 	}
 
-	// 5. 大小写混合图片与字幕路径归一化命中缓存
+	// 5. 大小写混合图片与字幕路径归一化命中缓存（同 token 跨路径大小写/参数大小写命中 HIT）
 	iw1 := httptest.NewRecorder()
-	proxy.ServeHTTP(iw1, httptest.NewRequest(http.MethodGet, "/EMBY/items/5001/images/primary?api_key=1", nil))
+	proxy.ServeHTTP(iw1, httptest.NewRequest(http.MethodGet, "/EMBY/items/5001/images/primary?api_key=tok-user1", nil))
 	iw2 := httptest.NewRecorder()
-	proxy.ServeHTTP(iw2, httptest.NewRequest(http.MethodGet, "/emby/Items/5001/Images/Primary?ApiKey=2", nil))
+	proxy.ServeHTTP(iw2, httptest.NewRequest(http.MethodGet, "/emby/Items/5001/Images/Primary?ApiKey=tok-user1", nil))
 	if imgHits.Load() != 1 || iw2.Header().Get("X-Neo-Warp-Edge-Cache") != "HIT" {
 		t.Fatalf("图片大小写归一化缓存未命中: hits=%d", imgHits.Load())
 	}

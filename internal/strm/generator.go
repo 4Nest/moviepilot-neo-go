@@ -1,6 +1,7 @@
 package strm
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -129,6 +130,45 @@ func IsStagingCloudPath(cloudPath string, customPrefixes []string) bool {
 		}
 	}
 	return false
+}
+
+func canonicalSyncStorageSlug(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "u115", "115", "cloud115":
+		return "u115"
+	case "u139", "139", "139yun", "cloud139", "mobile139":
+		return "u139"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// FilterSyncMappingsByStorage 按云盘存储标识过滤 STRM 同步映射，防止多云共用相同 cloud_dir 时串盘落错本地目录。
+// storageSlug 为空时原样返回（保持兼容）；映射的 StorageSlug 为空时默认视为 u115。
+func FilterSyncMappingsByStorage(mappings []SyncMapping, storageSlug string) []SyncMapping {
+	want := canonicalSyncStorageSlug(storageSlug)
+	if want == "" {
+		return mappings
+	}
+	out := make([]SyncMapping, 0, len(mappings))
+	for _, m := range mappings {
+		ms := canonicalSyncStorageSlug(m.StorageSlug)
+		if ms == "" && want == "u115" {
+			ms = "u115"
+		}
+		if ms == want {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// MatchMappingForCloudPathForStorage 先按 storageSlug 过滤启用映射，再按最长 CloudDir 前缀推导本地 .strm 路径。
+func MatchMappingForCloudPathForStorage(storageSlug, cloudPath string, mappings []SyncMapping, fallbackProjector domain.PathProjector) (strmPath string, rel domain.MediaRelPath, mapping *SyncMapping, ok bool) {
+	filtered := FilterSyncMappingsByStorage(mappings, storageSlug)
+	return MatchMappingForCloudPath(cloudPath, filtered, fallbackProjector)
 }
 
 // MatchMappingForCloudPath 在启用映射中按最长 CloudDir 前缀匹配，推导对应的本地 .strm 绝对路径与 MediaRelPath。
@@ -709,6 +749,10 @@ type strmRecordBatchUpserter interface {
 	UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmRecord) error
 }
 
+type strmRecordBatchUpserterWithEvicted interface {
+	UpsertStrmRecordsBatchReturningEvicted(ctx context.Context, recs []*domain.StrmRecord) ([]string, error)
+}
+
 type strmScopedRecordLoader interface {
 	LoadStrmRecordsByPathPrefixes(ctx context.Context, pathPrefixes []string) (map[string]*domain.StrmRecord, error)
 }
@@ -871,11 +915,16 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 	}
 
 	strmBatcher, canBatchStrm := any(g.store).(strmRecordBatchUpserter)
+	strmBatcherEvicted, canBatchStrmEvicted := any(g.store).(strmRecordBatchUpserterWithEvicted)
 	miBatcher, canBatchMI := any(g.store).(strmMediaInfoPendingBatcher)
 	const dbFlushBatch = 500
-	pendingStrms := make([]*domain.StrmRecord, 0, dbFlushBatch)
+	type pendingStrmItem struct {
+		rec     *domain.StrmRecord
+		content string
+		notify  bool
+	}
+	pendingStrms := make([]pendingStrmItem, 0, dbFlushBatch)
 	pendingCommitPaths := make([]string, 0, dbFlushBatch)
-	pendingNotifies := make([]*domain.StrmRecord, 0, dbFlushBatch)
 	pendingMIs := make([]*domain.StrmMediaInfo, 0, dbFlushBatch)
 	defer func() {
 		for _, p := range pendingCommitPaths {
@@ -883,36 +932,106 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 		}
 	}()
 	flushDBBatches := func() {
-		if len(pendingStrms) == 0 && len(pendingMIs) == 0 && len(pendingNotifies) == 0 && len(pendingCommitPaths) == 0 {
+		if len(pendingStrms) == 0 && len(pendingMIs) == 0 && len(pendingCommitPaths) == 0 {
 			return
 		}
 		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		dbOK := true
-		if len(pendingStrms) > 0 && canBatchStrm {
-			if err := strmBatcher.UpsertStrmRecordsBatch(flushCtx, pendingStrms); err != nil {
-				recordMappingErr(fmt.Errorf("批量写入 STRM 索引失败: %w", err))
-				dbOK = false
+
+		var (
+			liveNotifies    []*domain.StrmRecord
+			evictedOldPaths []string
+			dbOK            = true
+		)
+		// H20-R06-03：在 Writer.WithCommitLock 保护下原子校验待提交 .strm 在磁盘上仍然存活且内容未被并发 LifeEvent 替换，
+		// 过滤已失效的旧批次条目防止复活已删行或覆盖并发迁移新行；同时收集事务内按 remote_file_id 淘汰的旧路径供锁外安全清理磁盘孤儿。
+		g.writer.WithCommitLock(func() {
+			if len(pendingStrms) > 0 && (canBatchStrm || canBatchStrmEvicted) {
+				liveRecs := make([]*domain.StrmRecord, 0, len(pendingStrms))
+				liveByPath := make(map[string]struct{}, len(pendingStrms))
+				for _, item := range pendingStrms {
+					if item.rec == nil || strings.TrimSpace(item.rec.StrmPath) == "" {
+						continue
+					}
+					cleanP := filepath.Clean(item.rec.StrmPath)
+					diskBytes, rerr := os.ReadFile(cleanP)
+					if rerr != nil {
+						// 磁盘文件已被并发删除/移动，跳过旧扫描快照，严禁复活已删行或覆盖新迁移行
+						continue
+					}
+					if item.content != "" && !bytes.Equal(diskBytes, []byte(item.content)) {
+						// 磁盘文件已被并发写入新内容，跳过旧扫描快照
+						continue
+					}
+					liveRecs = append(liveRecs, item.rec)
+					liveByPath[cleanP] = struct{}{}
+					if item.notify {
+						liveNotifies = append(liveNotifies, item.rec)
+					}
+				}
+				pendingStrms = pendingStrms[:0]
+
+				if len(liveRecs) > 0 {
+					var err error
+					if canBatchStrmEvicted {
+						evictedOldPaths, err = strmBatcherEvicted.UpsertStrmRecordsBatchReturningEvicted(flushCtx, liveRecs)
+					} else {
+						err = strmBatcher.UpsertStrmRecordsBatch(flushCtx, liveRecs)
+					}
+					if err != nil {
+						recordMappingErr(fmt.Errorf("批量写入 STRM 索引失败: %w", err))
+						dbOK = false
+					} else if existingByPath != nil {
+						for _, evPath := range evictedOldPaths {
+							delete(existingByPath, filepath.Clean(evPath))
+						}
+						for _, rec := range liveRecs {
+							cp := *rec
+							existingByPath[filepath.Clean(rec.StrmPath)] = &cp
+						}
+					}
+					if len(evictedOldPaths) > 0 {
+						filtered := evictedOldPaths[:0]
+						for _, evPath := range evictedOldPaths {
+							cleanEv := filepath.Clean(strings.TrimSpace(evPath))
+							if cleanEv == "" || cleanEv == "." {
+								continue
+							}
+							if _, isLive := liveByPath[cleanEv]; isLive {
+								continue
+							}
+							filtered = append(filtered, cleanEv)
+						}
+						evictedOldPaths = filtered
+					}
+				}
 			}
-			pendingStrms = pendingStrms[:0]
+			for _, p := range pendingCommitPaths {
+				g.writer.UnmarkPendingCommit(p)
+			}
+			pendingCommitPaths = pendingCommitPaths[:0]
+		})
+
+		// 锁外清理因云端重命名/移动在批量事务中被淘汰 DB 行的旧磁盘 .strm（通过 SafeDeleteOrphanStrm 实时复核无 DB 记录，绝不误删并发新写）
+		if dbOK && len(evictedOldPaths) > 0 {
+			for _, oldPath := range evictedOldPaths {
+				if _, derr := g.writer.SafeDeleteOrphanStrm(flushCtx, oldPath, nil); derr != nil && !os.IsNotExist(derr) && g.logger != nil {
+					g.logger.WarnContext(flushCtx, "批量 STRM 扫描收敛旧路径磁盘 .strm 失败",
+						"old_strm_path", oldPath, "error", derr.Error())
+				}
+			}
 		}
-		for _, p := range pendingCommitPaths {
-			g.writer.UnmarkPendingCommit(p)
-		}
-		pendingCommitPaths = pendingCommitPaths[:0]
+
 		if len(pendingMIs) > 0 && canBatchMI {
 			if err := miBatcher.EnsurePendingStrmMediaInfoBatch(flushCtx, pendingMIs); err != nil {
 				recordMappingErr(fmt.Errorf("批量写入待探测媒体信息失败: %w", err))
 			}
 			pendingMIs = pendingMIs[:0]
 		}
-		if len(pendingNotifies) > 0 {
-			if dbOK {
-				for _, rec := range pendingNotifies {
-					g.writer.NotifyWritten(flushCtx, rec, "")
-				}
+		if len(liveNotifies) > 0 && dbOK {
+			for _, rec := range liveNotifies {
+				g.writer.NotifyWritten(flushCtx, rec, "")
 			}
-			pendingNotifies = pendingNotifies[:0]
 		}
 	}
 
@@ -990,20 +1109,21 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 			if strings.HasPrefix(ch.Name, ".") || !IsSupportedStrmVideoExt(ch.Name) {
 				continue
 			}
-			strmOut, strmRec, notifyRec, miPending, werr := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, "", canBatchStrm, canBatchMI, existingByPath)
+			strmOut, strmContent, strmRec, notifyRec, miPending, werr := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, "", canBatchStrm || canBatchStrmEvicted, canBatchMI, existingByPath)
 			if werr != nil {
 				recordMappingErr(werr)
 				continue
 			}
 			generatedStrms[filepath.Clean(strmOut)] = true
 			if strmRec != nil {
-				pendingStrms = append(pendingStrms, strmRec)
+				pendingStrms = append(pendingStrms, pendingStrmItem{
+					rec:     strmRec,
+					content: strmContent,
+					notify:  notifyRec != nil,
+				})
 				pendingCommitPaths = append(pendingCommitPaths, strmOut)
-			} else if canBatchStrm {
+			} else if canBatchStrm || canBatchStrmEvicted {
 				g.writer.UnmarkPendingCommit(strmOut)
-			}
-			if notifyRec != nil {
-				pendingNotifies = append(pendingNotifies, notifyRec)
 			}
 			if miPending != nil {
 				pendingMIs = append(pendingMIs, miPending)
@@ -1027,7 +1147,7 @@ func (g *Generator) writeEntryStrm(
 	mode GenerateMode,
 	overrideSubRel string,
 ) (string, error) {
-	out, _, _, _, err := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, overrideSubRel, false, false, nil)
+	out, _, _, _, _, err := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, overrideSubRel, false, false, nil)
 	return out, err
 }
 
@@ -1042,7 +1162,7 @@ func (g *Generator) writeEntryStrmBatched(
 	batchStrm bool,
 	batchMI bool,
 	existingByPath map[string]*domain.StrmRecord,
-) (string, *domain.StrmRecord, *domain.StrmRecord, *domain.StrmMediaInfo, error) {
+) (string, string, *domain.StrmRecord, *domain.StrmRecord, *domain.StrmMediaInfo, error) {
 	subRel := overrideSubRel
 	if subRel == "" {
 		if cloudRoot == "/" {
@@ -1053,7 +1173,7 @@ func (g *Generator) writeEntryStrmBatched(
 	}
 	subMediaRel, err := domain.NewMediaRelPath(subRel)
 	if err != nil {
-		return "", nil, nil, nil, err
+		return "", "", nil, nil, nil, err
 	}
 	mediaRelStr := subMediaRel.String()
 	if overrideSubRel == "" {
@@ -1063,20 +1183,20 @@ func (g *Generator) writeEntryStrmBatched(
 	}
 	mediaRel, err := domain.NewMediaRelPath(mediaRelStr)
 	if err != nil {
-		return "", nil, nil, nil, err
+		return "", "", nil, nil, nil, err
 	}
 	cleanRoot, rootErr := g.writer.ValidateTargetDir(strmRoot)
 	if rootErr != nil {
-		return "", nil, nil, nil, rootErr
+		return "", "", nil, nil, nil, rootErr
 	}
 	strmRoot = cleanRoot
 	targetStrm := filepath.Join(strmRoot, filepath.FromSlash(subMediaRel.WithStrmExt().String()))
 	validTarget, tErr := domain.ValidatePathStrictlyUnderRoots(targetStrm, strmRoot)
 	if tErr != nil {
-		return "", nil, nil, nil, fmt.Errorf("strm: 生成目标路径越界 %q: %w", targetStrm, tErr)
+		return "", "", nil, nil, nil, fmt.Errorf("strm: 生成目标路径越界 %q: %w", targetStrm, tErr)
 	}
 	if _, verr := g.writer.ValidateTargetPath(validTarget); verr != nil {
-		return "", nil, nil, nil, verr
+		return "", "", nil, nil, nil, verr
 	}
 	targetStrm = validTarget
 	_, existedBefore := os.Stat(targetStrm)
@@ -1103,7 +1223,7 @@ func (g *Generator) writeEntryStrmBatched(
 		if batchStrm {
 			g.writer.UnmarkPendingCommit(targetStrm)
 		}
-		return "", nil, nil, nil, err
+		return "", "", nil, nil, nil, err
 	}
 
 	g.mu.Lock()
@@ -1127,7 +1247,8 @@ func (g *Generator) writeEntryStrmBatched(
 		}
 	}
 
-	// 若尚未存在 ready MediaInfo 缓存，标记 pending 待 P2 后台探测队列补全
+	// 若尚未存在 ready MediaInfo 缓存，标记 pending 待 P2 后台探测队列补全；
+	// H20-R06-07：同 media_key 且 file_size/pick_code 未变更的确定性 failed 记录严禁重置回 pending，避免持续浪费云盘 QPS。
 	var pendingMI *domain.StrmMediaInfo
 	if g.store != nil {
 		mediaKey := MediaKeyForRecord(&domain.StrmRecord{
@@ -1151,15 +1272,21 @@ func (g *Generator) writeEntryStrmBatched(
 			pendingMI = mi
 		} else {
 			existingMI, _ := g.store.GetStrmMediaInfo(ctx, slug, mediaKey)
-			if existingMI == nil || (existingMI.ProbeStatus != "ready" &&
+			if existingMI == nil {
+				_ = g.store.UpsertStrmMediaInfo(ctx, mi)
+			} else if existingMI.ProbeStatus == "failed" {
+				if existingMI.FileSize != mi.FileSize || existingMI.PickCode != mi.PickCode {
+					_ = g.store.UpsertStrmMediaInfo(ctx, mi)
+				}
+			} else if existingMI.ProbeStatus != "ready" &&
 				(existingMI.ProbeStatus != "pending" ||
 					existingMI.MediaRelPath != mi.MediaRelPath ||
 					existingMI.PickCode != mi.PickCode ||
 					existingMI.FileSize != mi.FileSize ||
-					existingMI.ProbedSource != mi.ProbedSource)) {
+					existingMI.ProbedSource != mi.ProbedSource) {
 				_ = g.store.UpsertStrmMediaInfo(ctx, mi)
 			}
 		}
 	}
-	return res.StrmPath, pendingRec, notifyRec, pendingMI, nil
+	return res.StrmPath, res.Content, pendingRec, notifyRec, pendingMI, nil
 }

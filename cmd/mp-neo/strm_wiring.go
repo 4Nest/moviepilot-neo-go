@@ -790,6 +790,10 @@ func bindCloudLifeEventToStrm(
 			return strings.Contains(up, "/BDMV/")
 		}
 
+		// H20-R03-04：文件级 LifeEvent 严格按事件所属云盘 StorageSlug 过滤映射表，防止多云共用相同 cloud_dir 时跨盘误删/错写。
+		eventSlug := normalizeCloudStorageSlug(firstNonEmptyStrLocal(ce.StorageSlug, "u115"))
+		slugMappings := strm.FilterSyncMappingsByStorage(rtCfg.EffectiveMappings, eventSlug)
+
 		switch ce.Kind {
 		case cloud115.TreeChangeAdd:
 			if ce.CloudPath == "" || isInsideBDMV(ce.CloudPath) || !strm.IsSupportedStrmVideoExt(path.Base(ce.CloudPath)) {
@@ -798,11 +802,11 @@ func bindCloudLifeEventToStrm(
 			if strm.IsStagingCloudPath(ce.CloudPath, rtCfg.StagingPrefixes) {
 				return
 			}
-			targetStrm, mediaRel, mapping, ok := strm.MatchMappingForCloudPath(ce.CloudPath, rtCfg.EffectiveMappings, proj)
+			targetStrm, mediaRel, mapping, ok := strm.MatchMappingForCloudPath(ce.CloudPath, slugMappings, proj)
 			if !ok || mapping == nil || !mapping.AutoSync {
 				return
 			}
-			slug := firstNonEmptyStrLocal(ce.StorageSlug, mapping.StorageSlug, "u115")
+			slug := firstNonEmptyStrLocal(eventSlug, mapping.StorageSlug, "u115")
 			writeSource := "life_event"
 			if database != nil {
 				if existingRec, _ := database.GetStrmByPath(ctx, targetStrm); existingRec != nil && existingRec.Source == "organize" {
@@ -832,7 +836,7 @@ func bindCloudLifeEventToStrm(
 				existingByKey, _ := database.GetStrmMediaInfo(ctx, slug, mk)
 				existingByRel, _ := database.GetStrmMediaInfoByStorageAndRelPath(ctx, slug, mediaRel.String())
 				alreadyReady := (existingByKey != nil && existingByKey.ProbeStatus == "ready") ||
-					(existingByRel != nil && existingByRel.ProbeStatus == "ready")
+					(existingByRel != nil && existingByRel.ProbeStatus == "ready" && (ce.PickCode == "" || existingByRel.PickCode == "" || existingByRel.PickCode == ce.PickCode))
 				if !alreadyReady {
 					_ = database.UpsertStrmMediaInfo(ctx, &domain.StrmMediaInfo{
 						StorageSlug:  slug,
@@ -848,11 +852,11 @@ func bindCloudLifeEventToStrm(
 			}
 
 		case cloud115.TreeChangeRename, cloud115.TreeChangeMove:
-			slug := firstNonEmptyStrLocal(ce.StorageSlug, "u115")
+			slug := eventSlug
 			oldStrmPath := ""
 			var extraOldPaths []string
 			if ce.OldCloudPath != "" {
-				if p, _, _, ok := strm.MatchMappingForCloudPath(ce.OldCloudPath, rtCfg.EffectiveMappings, proj); ok {
+				if p, _, _, ok := strm.MatchMappingForCloudPath(ce.OldCloudPath, slugMappings, proj); ok {
 					oldStrmPath = p
 				}
 			}
@@ -879,11 +883,11 @@ func bindCloudLifeEventToStrm(
 				strm.IsSupportedStrmVideoExt(path.Base(ce.CloudPath)) &&
 				!strm.IsStagingCloudPath(ce.CloudPath, rtCfg.StagingPrefixes)
 			if newValid {
-				if targetStrm, mediaRel, mapping, ok := strm.MatchMappingForCloudPath(ce.CloudPath, rtCfg.EffectiveMappings, proj); ok && mapping != nil && mapping.AutoSync {
+				if targetStrm, mediaRel, mapping, ok := strm.MatchMappingForCloudPath(ce.CloudPath, slugMappings, proj); ok && mapping != nil && mapping.AutoSync {
 					in := strm.WriteInput{
 						MediaRelPath:   mediaRel,
 						TargetStrmPath: targetStrm,
-						StorageSlug:    firstNonEmptyStrLocal(ce.StorageSlug, mapping.StorageSlug, "u115"),
+						StorageSlug:    firstNonEmptyStrLocal(eventSlug, mapping.StorageSlug, "u115"),
 						RemoteFileID:   ce.RemoteFileID,
 						PickCode:       ce.PickCode,
 						CloudPath:      ce.CloudPath,
@@ -914,16 +918,24 @@ func bindCloudLifeEventToStrm(
 			}
 
 		case cloud115.TreeChangeDelete:
-			slug := firstNonEmptyStrLocal(ce.StorageSlug, "u115")
+			slug := eventSlug
 			delPath := ""
 			if ce.CloudPath != "" {
-				if p, _, _, ok := strm.MatchMappingForCloudPath(ce.CloudPath, rtCfg.EffectiveMappings, proj); ok {
+				if p, _, _, ok := strm.MatchMappingForCloudPath(ce.CloudPath, slugMappings, proj); ok {
 					delPath = p
 				}
 			}
 			if delPath == "" && ce.OldCloudPath != "" {
-				if p, _, _, ok := strm.MatchMappingForCloudPath(ce.OldCloudPath, rtCfg.EffectiveMappings, proj); ok {
+				if p, _, _, ok := strm.MatchMappingForCloudPath(ce.OldCloudPath, slugMappings, proj); ok {
 					delPath = p
+				}
+			}
+			// 防御性校验：若映射出的 delPath 在 DB 中归属另一云盘存储，严禁跨盘误删
+			if delPath != "" && database != nil {
+				if existingRec, _ := database.GetStrmByPath(ctx, delPath); existingRec != nil {
+					if recSlug := normalizeCloudStorageSlug(existingRec.StorageSlug); recSlug != "" && recSlug != slug {
+						delPath = ""
+					}
 				}
 			}
 			if delPath != "" {

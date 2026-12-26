@@ -272,11 +272,26 @@ type Writer struct {
 	mu  sync.RWMutex
 	cfg WriterConfig
 
+	// commitMu 协调单文件实时写入/删除/迁移（RLock）与 Generator 批量刷库（Lock），
+	// 锁序恒为 commitMu -> pathLocks，防止并发 LifeEvent 与批量刷库交错复活已删记录或覆盖迁移新行。
+	commitMu sync.RWMutex
+
 	pathLocksMu sync.Mutex
 	pathLocks   map[string]*pathLockEntry
 
 	pendingMu    sync.Mutex
 	pendingPaths map[string]int
+}
+
+// WithCommitLock 在独占提交锁下执行回调，供 Generator 批量刷库前原子核验磁盘状态并提交 DB 事务。
+func (w *Writer) WithCommitLock(fn func()) {
+	if w == nil {
+		fn()
+		return
+	}
+	w.commitMu.Lock()
+	defer w.commitMu.Unlock()
+	fn()
 }
 
 func (w *Writer) lockPath(strmPath string) func() {
@@ -783,6 +798,19 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 				queryTpl = tpl[qIdx+1:]
 				hasQuery = true
 			}
+			// H20-R06-02：对 u139 等无 pick_code 但有 RemoteFileID 的云盘，若路径模板使用 /p/{{pick_code}} 且未显式含 {{file_id}}，
+			// 将其规范替换为 /f/{{file_id}}，既消除畸形 /p// 双斜杠，又与 RedirectHandler 路径段结构化验签完全对齐。
+			rewrotePickPathToFileID := false
+			if in.PickCode == "" && in.RemoteFileID != "" && !strings.Contains(tpl, "{{file_id}}") {
+				if strings.Contains(pathTpl, "/p/{{pick_code}}") {
+					pathTpl = strings.ReplaceAll(pathTpl, "/p/{{pick_code}}", "/f/{{file_id}}")
+					rewrotePickPathToFileID = true
+				}
+				if strings.Contains(pathTpl, "/p/{{pickcode}}") {
+					pathTpl = strings.ReplaceAll(pathTpl, "/p/{{pickcode}}", "/f/{{file_id}}")
+					rewrotePickPathToFileID = true
+				}
+			}
 			pathRepls := map[string]string{
 				"{{redirect_base}}":    base,
 				"{{filename}}":         escapeStrmPathSegment(fileName),
@@ -834,7 +862,7 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 			// BUG-086：兼容 explicit_minimal / full_compat 等仅含 {{pick_code}} 的预设在 u139 等无 pick_code 云盘下的播放与验签：
 			// 当 pick_code 为空且存在 RemoteFileID，而模板未显式输出 {{file_id}}（或非 u115 未输出 {{storage}}）时自动补全必要标识。
 			if in.PickCode == "" && in.RemoteFileID != "" && (strings.Contains(tpl, "{{pick_code}}") || strings.Contains(tpl, "{{pickcode}}")) {
-				if !strings.Contains(tpl, "{{file_id}}") {
+				if !rewrotePickPathToFileID && !strings.Contains(tpl, "{{file_id}}") {
 					out = appendQueryParam(out, "file_id", escapeQueryPercent20(in.RemoteFileID))
 				}
 				if slug != "u115" && !strings.Contains(tpl, "{{storage}}") {
@@ -842,9 +870,9 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 				}
 			}
 
-			// BUG-086 & BUG-180 & STRM-05：复用 RedirectHandler 同一套 URL 参数提取逻辑计算签名；
-			// 对 query 中的 path/cloud_path 使用规范 QueryUnescape 还原后的真实路径作为签名基准，
-			// 与 /redirect 解析双候选严格对称（同时兼容客户端将空格编为 %20 或 '+'）。
+			// BUG-086 & BUG-180 & STRM-05 & H20-R06-02：复用 RedirectHandler 同一套 URL 参数提取逻辑计算签名；
+			// 仅当模板显式包含 {{path}}/{{cloud_path}} 或缺少任何结构化 ID 时才将路径纳入签名，
+			// 严禁把路径段中的 {{sig}} 哨兵或自定义静态路径段误当 relPath 签入 HMAC 导致 403。
 			sig := ""
 			if secret != "" {
 				parsed := parseRedirectFieldsFromRawURL(out, "u115")
@@ -855,24 +883,28 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 					rawQueryStr = out[qIdx+1:]
 				}
 				rawQueryParams, _ := ParseRawQueryPreservingPlusAndAmp(rawQueryStr)
+				hasStructuredID := parsed.pickCode != "" || parsed.shareCode != "" || parsed.fileID != ""
+				hasExplicitPath := strings.Contains(tpl, "{{path}}") || strings.Contains(tpl, "{{cloud_path}}")
 				sigRelPath := ""
-				if rawP, ok := rawQueryParams["path"]; ok && rawP != "" {
-					if qUnesc, uerr := url.QueryUnescape(rawP); uerr == nil {
-						sigRelPath = qUnesc
+				if !hasStructuredID || hasExplicitPath {
+					if rawP, ok := rawQueryParams["path"]; ok && rawP != "" {
+						if qUnesc, uerr := url.QueryUnescape(rawP); uerr == nil {
+							sigRelPath = qUnesc
+						} else if len(parsed.pathCands) > 0 {
+							sigRelPath = parsed.pathCands[0]
+						}
 					} else if len(parsed.pathCands) > 0 {
 						sigRelPath = parsed.pathCands[0]
-					}
-				} else if len(parsed.pathCands) > 0 {
-					sigRelPath = parsed.pathCands[0]
-				} else if parsed.pickCode == "" && parsed.shareCode == "" && parsed.fileID == "" {
-					if rawCP, ok := rawQueryParams["cloud_path"]; ok && rawCP != "" {
-						if qUnesc, uerr := url.QueryUnescape(rawCP); uerr == nil {
-							sigRelPath = qUnesc
+					} else if !hasStructuredID {
+						if rawCP, ok := rawQueryParams["cloud_path"]; ok && rawCP != "" {
+							if qUnesc, uerr := url.QueryUnescape(rawCP); uerr == nil {
+								sigRelPath = qUnesc
+							} else if len(parsed.cloudPathCands) > 0 {
+								sigRelPath = parsed.cloudPathCands[0]
+							}
 						} else if len(parsed.cloudPathCands) > 0 {
 							sigRelPath = parsed.cloudPathCands[0]
 						}
-					} else if len(parsed.cloudPathCands) > 0 {
-						sigRelPath = parsed.cloudPathCands[0]
 					}
 				}
 				sig = SignRedirectParams(secret, parsed.storage, parsed.pickCode, parsed.shareCode, parsed.fileID, sigRelPath)
@@ -1002,6 +1034,10 @@ func extractOriginPrefix(rawURL string) string {
 // - 严格断言 cloud_path 绝非 HTTP URL；
 // - 同步更新 strm_record 并自动收敛同 (storage_slug, remote_file_id) 的过期旧路径 .strm，再可选触发媒体服局部刷新与事件广播。
 func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, error) {
+	if !in.SkipDBWrite {
+		w.commitMu.RLock()
+		defer w.commitMu.RUnlock()
+	}
 	return w.writeAtomicInternal(ctx, in, "")
 }
 
@@ -1187,7 +1223,7 @@ func (w *Writer) writeAtomicInternal(ctx context.Context, in WriteInput, skipCon
 
 	// 新路径已成功写盘并落库，安全收敛同 (storage_slug, remote_file_id) 的旧路径 .strm（先登记自删抑制再删盘，不删伴生）
 	for _, oldPath := range staleOldStrmPaths {
-		if cerr := w.SafeDeleteStrm(ctx, oldPath); cerr != nil && !os.IsNotExist(cerr) && cfg.Logger != nil {
+		if cerr := w.safeDeleteStrmCore(ctx, oldPath); cerr != nil && !os.IsNotExist(cerr) && cfg.Logger != nil {
 			cfg.Logger.WarnContext(ctx, "收敛同 remote_file_id 旧 STRM 路径失败（旧 DB 行已淘汰）",
 				"old_strm_path", oldPath, "new_strm_path", strmPath, "remote_file_id", in.RemoteFileID, "error", cerr.Error())
 		}
@@ -1237,6 +1273,9 @@ func (w *Writer) NotifyWritten(ctx context.Context, rec *domain.StrmRecord, medi
 
 // MoveOrRenameStrm 在云盘文件重命名或移动后原子生成新 .strm，按需同步迁移同主干本地伴生字幕/NFO，再安全清理旧 .strm。
 func (w *Writer) MoveOrRenameStrm(ctx context.Context, oldStrmPath string, newIn WriteInput, followCompanions bool) (*WriteResult, error) {
+	w.commitMu.RLock()
+	defer w.commitMu.RUnlock()
+
 	cleanOld := filepath.Clean(strings.TrimSpace(oldStrmPath))
 	res, err := w.writeAtomicInternal(ctx, newIn, cleanOld)
 	if err != nil {
@@ -1252,7 +1291,7 @@ func (w *Writer) MoveOrRenameStrm(ctx context.Context, oldStrmPath string, newIn
 			errs = append(errs, cerr)
 		}
 	}
-	if derr := w.SafeDeleteStrm(ctx, cleanOld); derr != nil {
+	if derr := w.safeDeleteStrmCore(ctx, cleanOld); derr != nil {
 		errs = append(errs, derr)
 	}
 	if len(errs) > 0 {
@@ -1423,6 +1462,12 @@ func (w *Writer) validateDeleteTarget(ctx context.Context, cfg WriterConfig, str
 
 // SafeDeleteStrm 仅安全删除指定的 .strm 文件，严格保护同级 .ass/.srt/.nfo/-mediainfo.json 等伴生文件，并向上清理空目录。
 func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
+	w.commitMu.RLock()
+	defer w.commitMu.RUnlock()
+	return w.safeDeleteStrmCore(ctx, strmPath)
+}
+
+func (w *Writer) safeDeleteStrmCore(ctx context.Context, strmPath string) error {
 	w.mu.RLock()
 	cfg := w.cfg
 	w.mu.RUnlock()
@@ -1517,6 +1562,9 @@ func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
 // 3. 实时复核数据库：若读库报错或已存在有效 strm_record，直接中止不删；
 // 4. 仅删除确认无记录的孤儿 .strm 文件本身，绝不顺带删除任何有效 strm_record 或伴生文件。
 func (w *Writer) SafeDeleteOrphanStrm(ctx context.Context, strmPath string, expectedInfo os.FileInfo) (bool, error) {
+	w.commitMu.RLock()
+	defer w.commitMu.RUnlock()
+
 	w.mu.RLock()
 	cfg := w.cfg
 	w.mu.RUnlock()

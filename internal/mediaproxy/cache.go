@@ -19,29 +19,31 @@ import (
 )
 
 type linkCacheEntry struct {
-	link        domain.CloudDirectLink
-	refreshAt   time.Time
-	fromPrewarm bool   // 仅由 req.IsPrewarm==true 写入时为 true；正式播放写入后为 false
-	pickCode    string // 关联的云盘 PickCode，供精准缓存失效
-	cloudPath   string // 关联的云盘路径，供精准缓存失效
+	link         domain.CloudDirectLink
+	refreshAt    time.Time
+	fromPrewarm  bool   // 仅由 req.IsPrewarm==true 写入时为 true；正式播放写入后为 false
+	pickCode     string // 关联的云盘 PickCode，供精准缓存失效
+	cloudPath    string // 关联的云盘路径，供精准缓存失效
+	remoteFileID string // 关联的云盘 RemoteFileID（如 u139 无 pick_code），供精准缓存失效
 }
 
 const defaultSingleflightTimeout = 30 * time.Second
 
 type resolveFlight struct {
-	key         string // entries 缓存键
-	flightKey   string // flights 映射键（MultiPlayback 开启时预热与正式播放隔离）
-	clearGen    uint64
-	pickCode    string
-	cloudPath   string
-	invalidated atomic.Bool
-	done        chan struct{}
-	cancel      context.CancelFunc
-	waiters     int
-	coalesced   bool
-	finished    bool
-	link        *domain.CloudDirectLink
-	err         error
+	key          string // entries 缓存键
+	flightKey    string // flights 映射键（MultiPlayback 开启时预热与正式播放隔离）
+	clearGen     uint64
+	pickCode     string
+	cloudPath    string
+	remoteFileID string
+	invalidated  atomic.Bool
+	done         chan struct{}
+	cancel       context.CancelFunc
+	waiters      int
+	coalesced    bool
+	finished     bool
+	link         *domain.CloudDirectLink
+	err          error
 }
 
 // LinkCache 实现 UA/IP 亲和直链缓存、按 URL t=/x-oss-expires 提前 120s 续期与 singleflight 并发 Range 折叠。
@@ -57,6 +59,7 @@ type LinkCache struct {
 	entries     map[string]linkCacheEntry
 	flightMu    sync.Mutex
 	flights     map[string]*resolveFlight
+	bgFlights   map[string]*resolveFlight
 	bgRefreshSF singleflight.Group
 
 	clearGen  atomic.Uint64
@@ -90,6 +93,7 @@ func NewLinkCache(
 		metrics:        metrics,
 		entries:        make(map[string]linkCacheEntry),
 		flights:        make(map[string]*resolveFlight),
+		bgFlights:      make(map[string]*resolveFlight),
 	}
 }
 
@@ -290,17 +294,63 @@ func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkReques
 					gen := c.clearGen.Load()
 					go func(rCopy domain.CloudLinkRequest, expectedGen uint64) {
 						_, _, _ = c.bgRefreshSF.Do(key, func() (any, error) {
-							if c.clearGen.Load() != expectedGen {
-								return nil, nil
-							}
-							if _, stillNeed, _, ok := c.lookup(key, time.Now()); !ok || !stillNeed {
-								return nil, nil
-							}
-							rCopy.ForceRefresh = true
-							rCopy.Priority = domain.QoSP0Realtime
 							bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 							defer cancel()
-							return c.fetchAndStore(bgCtx, key, rCopy, expectedGen, true, nil)
+							bgFl := &resolveFlight{
+								key:          key,
+								flightKey:    key,
+								clearGen:     expectedGen,
+								pickCode:     strings.TrimSpace(rCopy.PickCode),
+								cloudPath:    normalizeSlashPath(rCopy.CloudPath),
+								remoteFileID: strings.TrimSpace(rCopy.RemoteFileID),
+								cancel:       cancel,
+							}
+							// 在固定锁序 flightMu -> mu 下原子核验缓存仍存在且需要续期，并登记在途 bgFlight，
+							// 确保并发 Invalidate/Clear 必然能感知并阻止旧直链复活写回。
+							c.flightMu.Lock()
+							c.mu.RLock()
+							if c.clearGen.Load() != expectedGen {
+								c.mu.RUnlock()
+								c.flightMu.Unlock()
+								return nil, nil
+							}
+							nowCheck := time.Now()
+							ent, exists := c.entries[key]
+							stillNeed := exists &&
+								(ent.link.ExpiresAt.IsZero() || !nowCheck.After(ent.link.ExpiresAt)) &&
+								!ent.refreshAt.IsZero() && nowCheck.After(ent.refreshAt)
+							if !stillNeed {
+								c.mu.RUnlock()
+								c.flightMu.Unlock()
+								return nil, nil
+							}
+							if bgFl.pickCode == "" {
+								bgFl.pickCode = ent.pickCode
+							}
+							if bgFl.cloudPath == "" {
+								bgFl.cloudPath = ent.cloudPath
+							}
+							if bgFl.remoteFileID == "" {
+								bgFl.remoteFileID = ent.remoteFileID
+							}
+							c.mu.RUnlock()
+							if c.bgFlights == nil {
+								c.bgFlights = make(map[string]*resolveFlight)
+							}
+							c.bgFlights[key] = bgFl
+							c.flightMu.Unlock()
+
+							defer func() {
+								c.flightMu.Lock()
+								if c.bgFlights[key] == bgFl {
+									delete(c.bgFlights, key)
+								}
+								c.flightMu.Unlock()
+							}()
+
+							rCopy.ForceRefresh = true
+							rCopy.Priority = domain.QoSP0Realtime
+							return c.fetchAndStore(bgCtx, key, rCopy, expectedGen, true, bgFl)
 						})
 					}(req, gen)
 				}
@@ -341,14 +391,15 @@ func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkReques
 		}
 		flightCtx, flightCancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		fl = &resolveFlight{
-			key:       key,
-			flightKey: flightKey,
-			clearGen:  curGen,
-			pickCode:  strings.TrimSpace(req.PickCode),
-			cloudPath: normalizeSlashPath(req.CloudPath),
-			done:      make(chan struct{}),
-			cancel:    flightCancel,
-			waiters:   1,
+			key:          key,
+			flightKey:    flightKey,
+			clearGen:     curGen,
+			pickCode:     strings.TrimSpace(req.PickCode),
+			cloudPath:    normalizeSlashPath(req.CloudPath),
+			remoteFileID: strings.TrimSpace(req.RemoteFileID),
+			done:         make(chan struct{}),
+			cancel:       flightCancel,
+			waiters:      1,
 		}
 		c.flights[flightKey] = fl
 		c.flightMu.Unlock()
@@ -469,6 +520,7 @@ func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.Cl
 		pc = strings.TrimSpace(link.PickCode)
 	}
 	cp := normalizeSlashPath(req.CloudPath)
+	rf := strings.TrimSpace(req.RemoteFileID)
 
 	c.mu.Lock()
 	if (checkGen && c.clearGen.Load() != expectedGen) || (fl != nil && fl.invalidated.Load()) {
@@ -508,24 +560,31 @@ func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.Cl
 		}
 	}
 	c.entries[key] = linkCacheEntry{
-		link:        *link,
-		refreshAt:   refreshAt,
-		fromPrewarm: req.IsPrewarm,
-		pickCode:    pc,
-		cloudPath:   cp,
+		link:         *link,
+		refreshAt:    refreshAt,
+		fromPrewarm:  req.IsPrewarm,
+		pickCode:     pc,
+		cloudPath:    cp,
+		remoteFileID: rf,
 	}
 	c.mu.Unlock()
 	return link, nil
 }
 
-// Invalidate 按 pickCode 或 cloudPath 精准失效对应的直链缓存条目与在途 flight，返回清除条目数。
+// Invalidate 按 pickCode 或 cloudPath 精准失效对应的直链缓存条目与在途 flight（含后台 bgRefreshSF），返回清除条目数。
 func (c *LinkCache) Invalidate(pickCode, cloudPath string) int {
+	return c.InvalidateWithRemoteFileID(pickCode, cloudPath, "")
+}
+
+// InvalidateWithRemoteFileID 按 pickCode / cloudPath / remoteFileID 精准失效对应的直链缓存条目与前后台在途刷新，返回清除条目数。
+func (c *LinkCache) InvalidateWithRemoteFileID(pickCode, cloudPath, remoteFileID string) int {
 	if c == nil {
 		return 0
 	}
 	pc := strings.TrimSpace(pickCode)
 	cp := normalizeSlashPath(cloudPath)
-	if pc == "" && cp == "" {
+	rf := strings.TrimSpace(remoteFileID)
+	if pc == "" && cp == "" && rf == "" {
 		return 0
 	}
 
@@ -534,6 +593,19 @@ func (c *LinkCache) Invalidate(pickCode, cloudPath string) int {
 		parts := strings.SplitN(cacheKey, "|", 3)
 		return len(parts) >= 2 && parts[1] == target
 	}
+	matchRemoteFileKey := func(cacheKey, fid string) bool {
+		if fid == "" {
+			return false
+		}
+		parts := strings.SplitN(cacheKey, "|", 3)
+		if len(parts) < 2 {
+			return false
+		}
+		return parts[1] == "file:"+fid || strings.HasSuffix(parts[1], ":"+fid)
+	}
+
+	var cancelBg []context.CancelFunc
+	var forgetBgKeys []string
 
 	c.flightMu.Lock()
 	c.mu.Lock()
@@ -541,7 +613,8 @@ func (c *LinkCache) Invalidate(pickCode, cloudPath string) int {
 	for k, ent := range c.entries {
 		hitPC := pc != "" && (ent.pickCode == pc || ent.link.PickCode == pc || matchKeyTarget(k, pc))
 		hitCP := cp != "" && (ent.cloudPath == cp || matchKeyTarget(k, "path:"+cp))
-		if hitPC || hitCP {
+		hitRF := rf != "" && (ent.remoteFileID == rf || matchRemoteFileKey(k, rf))
+		if hitPC || hitCP || hitRF {
 			delete(c.entries, k)
 			c.evictions.Add(1)
 			removed++
@@ -553,13 +626,37 @@ func (c *LinkCache) Invalidate(pickCode, cloudPath string) int {
 		}
 		hitPC := pc != "" && (fl.pickCode == pc || matchKeyTarget(fl.key, pc))
 		hitCP := cp != "" && (fl.cloudPath == cp || matchKeyTarget(fl.key, "path:"+cp))
-		if hitPC || hitCP {
+		hitRF := rf != "" && (fl.remoteFileID == rf || matchRemoteFileKey(fl.key, rf))
+		if hitPC || hitCP || hitRF {
 			fl.invalidated.Store(true)
 			delete(c.flights, fk)
 		}
 	}
+	for bk, bfl := range c.bgFlights {
+		if bfl == nil {
+			continue
+		}
+		hitPC := pc != "" && (bfl.pickCode == pc || matchKeyTarget(bfl.key, pc))
+		hitCP := cp != "" && (bfl.cloudPath == cp || matchKeyTarget(bfl.key, "path:"+cp))
+		hitRF := rf != "" && (bfl.remoteFileID == rf || matchRemoteFileKey(bfl.key, rf))
+		if hitPC || hitCP || hitRF {
+			bfl.invalidated.Store(true)
+			if bfl.cancel != nil {
+				cancelBg = append(cancelBg, bfl.cancel)
+			}
+			forgetBgKeys = append(forgetBgKeys, bk)
+			delete(c.bgFlights, bk)
+		}
+	}
 	c.mu.Unlock()
 	c.flightMu.Unlock()
+
+	for _, fn := range cancelBg {
+		fn()
+	}
+	for _, bk := range forgetBgKeys {
+		c.bgRefreshSF.Forget(bk)
+	}
 	return removed
 }
 
@@ -596,14 +693,37 @@ func (c *LinkCache) Clear() int {
 	if c == nil {
 		return 0
 	}
+	var cancelBg []context.CancelFunc
+	var forgetBgKeys []string
 	c.flightMu.Lock()
 	c.mu.Lock()
 	c.clearGen.Add(1)
 	n := len(c.entries)
 	clear(c.entries)
+	for _, fl := range c.flights {
+		if fl != nil {
+			fl.invalidated.Store(true)
+		}
+	}
 	clear(c.flights)
+	for bk, bfl := range c.bgFlights {
+		if bfl != nil {
+			bfl.invalidated.Store(true)
+			if bfl.cancel != nil {
+				cancelBg = append(cancelBg, bfl.cancel)
+			}
+		}
+		forgetBgKeys = append(forgetBgKeys, bk)
+	}
+	clear(c.bgFlights)
 	c.mu.Unlock()
 	c.flightMu.Unlock()
+	for _, fn := range cancelBg {
+		fn()
+	}
+	for _, bk := range forgetBgKeys {
+		c.bgRefreshSF.Forget(bk)
+	}
 	return n
 }
 

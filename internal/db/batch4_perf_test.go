@@ -135,8 +135,22 @@ func TestBatch4SQLitePragmasIndexesAndCacheInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ready2 != 1 || pending2 != 2 || failed2 != 0 {
-		t.Fatalf("重试标记后期望 ready=1 pending=2 failed=0，实际 ready=%d pending=%d failed=%d", ready2, pending2, failed2)
+	// H20-R06-07：文件未变时确定性 failed 记录保持 failed 不被扫描重置回 pending
+	if ready2 != 1 || pending2 != 1 || failed2 != 1 {
+		t.Fatalf("未变文件扫描后期望 ready=1 pending=1 failed=1，实际 ready=%d pending=%d failed=%d", ready2, pending2, failed2)
+	}
+	// 文件大小变化后再次 EnsurePendingStrmMediaInfoBatch 才重置 failed 为 pending
+	if err := database.EnsurePendingStrmMediaInfoBatch(ctx, []*domain.StrmMediaInfo{
+		{StorageSlug: "u115", MediaKey: "k-fail", MediaRelPath: "TV/Show/S01E02.mkv", FileSize: 2048},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ready3, pending3, failed3, err := database.CountStrmRecordMediaInfoStats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ready3 != 1 || pending3 != 2 || failed3 != 0 {
+		t.Fatalf("文件变更后期望 ready=1 pending=2 failed=0，实际 ready=%d pending=%d failed=%d", ready3, pending3, failed3)
 	}
 
 	// 5. 验证 SummarizeStrmPartitions 不在游标内 os.Stat 本地缺失路径，仅按 play_fail_count 计 Dead

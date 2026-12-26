@@ -313,6 +313,45 @@ func extractPlainTailFilename(reqPath string) string {
 	return last
 }
 
+// extractInlinePathSig 从非结构化路径（如 /redirect/<sig16>/<filename>?pick_code=... 或 /redirect/<sig16>/<dir>/<file>?pick_code=...）
+// 中识别并剥离独立的 16 位十六进制签名段，避免哨兵或真实签名混入 pathCands 导致验签恒定 403。
+func extractInlinePathSig(trimmedPath, rawTrimmedPath string, hasQueryLocator bool) (sig, cleanPath, cleanRawPath string) {
+	if trimmedPath == "" {
+		return "", "", ""
+	}
+	segs := strings.Split(trimmedPath, "/")
+	rawSegs := strings.Split(rawTrimmedPath, "/")
+	sigIdx := -1
+	for i, seg := range segs {
+		// 末段仅在已有 query 定位符时才视为签名段，避免误判纯路径末段文件名
+		if i == len(segs)-1 && !hasQueryLocator {
+			continue
+		}
+		if isHexSig16(seg) {
+			sig = seg
+			sigIdx = i
+			break
+		}
+	}
+	if sigIdx < 0 {
+		return "", trimmedPath, rawTrimmedPath
+	}
+	kept := make([]string, 0, len(segs)-1)
+	kept = append(kept, segs[:sigIdx]...)
+	kept = append(kept, segs[sigIdx+1:]...)
+	cleanPath = strings.Join(kept, "/")
+
+	if len(rawSegs) == len(segs) {
+		keptRaw := make([]string, 0, len(rawSegs)-1)
+		keptRaw = append(keptRaw, rawSegs[:sigIdx]...)
+		keptRaw = append(keptRaw, rawSegs[sigIdx+1:]...)
+		cleanRawPath = strings.Join(keptRaw, "/")
+	} else {
+		cleanRawPath = cleanPath
+	}
+	return sig, cleanPath, cleanRawPath
+}
+
 func parseRedirectRequestFields(reqPath, escapedPath, rawQuery, defaultSlug string) parsedRedirectFields {
 	_, cands := ParseRawQueryPreservingPlusAndAmp(rawQuery)
 	firstOrEmpty := func(key string) string {
@@ -364,6 +403,26 @@ func parseRedirectRequestFields(reqPath, escapedPath, rawQuery, defaultSlug stri
 		storage = defaultSlug
 	}
 
+	// H20-R06-02：非结构化路径（例如自定义模板把 {{sig}} 放在路径段而把 pick_code/file_id 放在 query）
+	// 需提取并剥离路径中的独立 16-hex 签名段，避免签名/哨兵进入 pathCands 且避免服务端漏提 path 中的 sig。
+	trimmedPath := trimRedirectPathPrefix(reqPath)
+	rawTrimmedPath := trimRedirectPathPrefix(escapedPath)
+	noStructuredID := pickCode == "" && shareCode == "" && fileID == ""
+	if !matchedStructured && trimmedPath != "" {
+		if pathSig, cleanP, cleanRawP := extractInlinePathSig(trimmedPath, rawTrimmedPath, !noStructuredID); pathSig != "" {
+			if sig == "" {
+				sig = pathSig
+			}
+			trimmedPath = cleanP
+			rawTrimmedPath = cleanRawP
+		}
+		// 兼容旧模板在空 pick_code 下遗留的 /p//<filename> 空段前缀，避免将其视为多级相对路径
+		if !noStructuredID && strings.HasPrefix(trimmedPath, "p//") {
+			trimmedPath = strings.TrimPrefix(trimmedPath, "p//")
+			rawTrimmedPath = strings.TrimPrefix(rawTrimmedPath, "p//")
+		}
+	}
+
 	// 路径段提取：
 	// 1. 无任何结构化标识时，整个 /redirect/<relpath> 作为 pathCands 兜底；
 	// 2. 结构化路径后若带有多级相对路径（如 /redirect/p/<pick>/<dir>/<file>），提取尾部相对路径；
@@ -379,16 +438,13 @@ func parseRedirectRequestFields(reqPath, escapedPath, rawQuery, defaultSlug stri
 				pathCands = appendUniqueStr(pathCands, tail)
 			}
 		} else {
-			trimmed := trimRedirectPathPrefix(reqPath)
-			rawTrimmed := trimRedirectPathPrefix(escapedPath)
-			noStructuredID := pickCode == "" && shareCode == "" && fileID == ""
-			if trimmed != "" && (noStructuredID || strings.Contains(trimmed, "/")) {
-				if rawTrimmed != "" {
-					if p1, err := url.PathUnescape(rawTrimmed); err == nil {
+			if trimmedPath != "" && (noStructuredID || strings.Contains(trimmedPath, "/")) {
+				if rawTrimmedPath != "" {
+					if p1, err := url.PathUnescape(rawTrimmedPath); err == nil {
 						pathCands = appendUniqueStr(pathCands, p1)
 					}
 				}
-				pathCands = appendUniqueStr(pathCands, trimmed)
+				pathCands = appendUniqueStr(pathCands, trimmedPath)
 			}
 		}
 	}
@@ -902,6 +958,38 @@ func (s *MemoryStore) GetStrmMediaInfoByRelPath(_ context.Context, mediaRelPath 
 	return &cp, nil
 }
 
+func (s *MemoryStore) GetStrmMediaInfoByStorageAndRelPath(_ context.Context, storageSlug, mediaRelPath string) (*domain.StrmMediaInfo, error) {
+	slug := strings.ToLower(strings.TrimSpace(storageSlug))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if slug == "" {
+		if mi := s.miByRelPath[mediaRelPath]; mi != nil {
+			cp := *mi
+			cp.Streams = append([]domain.MediaStream(nil), mi.Streams...)
+			return &cp, nil
+		}
+		return nil, nil
+	}
+	var best *domain.StrmMediaInfo
+	for _, mi := range s.mediaInfo {
+		if mi == nil || mi.MediaRelPath != mediaRelPath {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(mi.StorageSlug)) != slug {
+			continue
+		}
+		if best == nil || mi.UpdatedAt.After(best.UpdatedAt) {
+			best = mi
+		}
+	}
+	if best == nil {
+		return nil, nil
+	}
+	cp := *best
+	cp.Streams = append([]domain.MediaStream(nil), best.Streams...)
+	return &cp, nil
+}
+
 func (s *MemoryStore) UpsertStrmMediaInfo(_ context.Context, info *domain.StrmMediaInfo) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -910,7 +998,22 @@ func (s *MemoryStore) UpsertStrmMediaInfo(_ context.Context, info *domain.StrmMe
 	if cp.UpdatedAt.IsZero() {
 		cp.UpdatedAt = time.Now()
 	}
-	s.mediaInfo[cp.StorageSlug+":"+cp.MediaKey] = &cp
+	key := cp.StorageSlug + ":" + cp.MediaKey
+	if existing := s.mediaInfo[key]; existing != nil &&
+		existing.ProbeStatus == "ready" && len(existing.Streams) > 0 &&
+		cp.ProbeStatus == "pending" && len(cp.Streams) == 0 {
+		// 保护已有 ready 流信息不被瞬时探测失败清空降级
+		preserved := *existing
+		preserved.Streams = append([]domain.MediaStream(nil), existing.Streams...)
+		preserved.LastError = cp.LastError
+		preserved.UpdatedAt = cp.UpdatedAt
+		s.mediaInfo[key] = &preserved
+		if preserved.MediaRelPath != "" {
+			s.miByRelPath[preserved.MediaRelPath] = &preserved
+		}
+		return nil
+	}
+	s.mediaInfo[key] = &cp
 	if cp.MediaRelPath != "" {
 		s.miByRelPath[cp.MediaRelPath] = &cp
 	}

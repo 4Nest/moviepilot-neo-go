@@ -2,8 +2,12 @@ package mediaproxy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -68,12 +72,38 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 		}
 	}
 
-	// 无 neo_sig 时仅允许已通过上游 Emby 鉴权的授权上下文使用通道 2（内存映射）与通道 3（服务端 MediaReader 代查）；
-	// 未携带 Emby token 或 token 未经上游验证的请求直接回源上游 Emby 鉴权，杜绝匿名/伪造凭据绕过权限直取 302 或 HEAD 文件大小。
+	// 无 neo_sig 时仅允许经上游 Emby 确认对目标 itemID 拥有访问权限的调用方使用通道 2（内存映射）与通道 3（服务端 MediaReader 代查）；
+	// 严禁凭“该 token 访问过其他公开条目”的全局缓存绕过 Emby 媒体库条目级 ACL：
+	// 1) 未在任何上游接口验证过的陌生/伪造 token 直接回源透传（不合成额外探针请求，防止放大攻击）；
+	// 2) 若 (token, itemID) 已在有效期内通过上游 PlaybackInfo/ItemDetail 校验，0 次上游回源直接放行；
+	// 3) 若该 token 为已验证会话但尚未校验目标 itemID，以请求者自身凭据向上游做一次轻量只读条目 ACL 探测（singleflight 折叠并发 Range）：
+	//    - 上游明确拒绝（401/403）时立即拒绝并按需吊销 token，绝不放行通道 2/3；
+	//    - 上游返回 200 且含有效 MediaSources 时写入 (token, itemID) 缓存并放行；
+	//    - 其他非预期状态保持 Fail-Closed，透传上游 Emby 自行鉴权。
 	authOK := false
 	if !resolved && !neoSigInvalid {
-		if reqTok := extractEmbyAuthToken(r); reqTok != "" && p.isVerifiedEmbyToken(reqTok) {
-			authOK = true
+		if reqTok := extractEmbyAuthToken(r); reqTok != "" {
+			if p.hasVerifiedItemAccess(reqTok, itemID) {
+				authOK = true
+			} else if p.isVerifiedEmbyToken(reqTok) {
+				aclStatus, aclBody, aclCT, aclAllowed := p.verifyItemAccessWithUpstream(r.Context(), r, reqTok, itemID)
+				if aclAllowed {
+					authOK = true
+				} else if aclStatus == http.StatusUnauthorized || aclStatus == http.StatusForbidden {
+					if aclStatus == http.StatusUnauthorized {
+						p.revokeEmbyToken(reqTok)
+					}
+					if aclCT != "" {
+						w.Header().Set("Content-Type", aclCT)
+					}
+					w.Header().Set("Cache-Control", "no-store")
+					w.WriteHeader(aclStatus)
+					if len(aclBody) > 0 {
+						_, _ = w.Write(aclBody)
+					}
+					return
+				}
+			}
 		}
 	}
 
@@ -183,10 +213,11 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 	link, fromCache, err := p.linkCache.GetOrResolve(r.Context(), resolveReq, ipBucket)
 
 	// STRM-01：携带旧 neo_sig 或旧映射解析云盘直链失败时，打破 502 死循环：
-	// 1) 回查 StrmStore 最新记录，若查到新 PickCode 立即驱逐旧缓存并透明重试一次 GetOrResolve；
+	// 1) 回查 StrmStore 最新记录，若查到新 PickCode 或新 RemoteFileID（兼容无 pick_code 的 u139）立即驱逐旧缓存并透明重试一次 GetOrResolve；
 	// 2) 若 StrmStore 仍为旧值或重试仍失败且注入了 PlayHealHook，通过 singleflight 按 strmPath 折叠自愈并重试一次。
 	if err != nil && r.Context().Err() == nil && (p.cfg.StrmStore != nil || p.cfg.PlayHealHook != nil) {
 		oldPickCode := strings.TrimSpace(pickCode)
+		oldRemoteFileID := strings.TrimSpace(remoteFileID)
 		oldCloudPath := cloudPath
 		oldStrmPath := strmPath
 		if oldStrmPath == "" || oldCloudPath == "" {
@@ -208,23 +239,30 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 			}
 			newPC := strings.TrimSpace(newRec.PickCode)
 			curPC := strings.TrimSpace(pickCode)
-			if newPC == "" || newPC == curPC {
+			newFID := strings.TrimSpace(newRec.RemoteFileID)
+			curFID := strings.TrimSpace(remoteFileID)
+			pcChanged := newPC != "" && newPC != curPC
+			fidChanged := newFID != "" && newFID != curFID
+			if !pcChanged && !fidChanged {
 				return false
 			}
-			p.InvalidateStrmCache(
+			p.invalidateStrmCacheWithRemoteFileID(
 				firstNonEmptyMP(newRec.StrmPath, strmPath),
 				firstNonEmptyMP(newRec.CloudPath, cloudPath),
 				curPC,
+				curFID,
 			)
-			if oldPickCode != "" && oldPickCode != curPC {
-				p.InvalidateStrmCache(oldStrmPath, oldCloudPath, oldPickCode)
+			if (oldPickCode != "" && oldPickCode != curPC) || (oldRemoteFileID != "" && oldRemoteFileID != curFID) {
+				p.invalidateStrmCacheWithRemoteFileID(oldStrmPath, oldCloudPath, oldPickCode, oldRemoteFileID)
 			}
 			if strings.TrimSpace(newRec.StorageSlug) != "" {
 				storageSlug = newRec.StorageSlug
 			}
-			pickCode = newPC
-			if strings.TrimSpace(newRec.RemoteFileID) != "" {
-				remoteFileID = newRec.RemoteFileID
+			if newPC != "" {
+				pickCode = newPC
+			}
+			if newFID != "" {
+				remoteFileID = newFID
 			}
 			if strings.TrimSpace(newRec.CloudPath) != "" {
 				cloudPath = newRec.CloudPath
@@ -268,8 +306,10 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 			retryLink, retryCache, retryErr := p.linkCache.GetOrResolve(r.Context(), retryReq, ipBucket)
 			link, fromCache, err = retryLink, retryCache, retryErr
 			if retryErr == nil && p.cfg.Logger != nil {
-				p.cfg.Logger.InfoContext(r.Context(), "Neo-Warp 302 播放期自动修复旧 PickCode 重试成功",
-					"item_id", itemID, "stage", stage, "old_pick_code", oldPickCode, "new_pick_code", pickCode)
+				p.cfg.Logger.InfoContext(r.Context(), "Neo-Warp 302 播放期自动修复云端文件标识重试成功",
+					"item_id", itemID, "stage", stage,
+					"old_pick_code", oldPickCode, "new_pick_code", pickCode,
+					"old_remote_file_id", oldRemoteFileID, "new_remote_file_id", remoteFileID)
 			}
 			return true
 		}
@@ -317,7 +357,9 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 				healKey = normalizeSlashPath(currentRec.CloudPath)
 			}
 			if healKey == "" {
-				healKey = currentRec.StorageSlug + "|" + currentRec.PickCode
+				if idPart := firstNonEmptyMP(currentRec.PickCode, currentRec.RemoteFileID); idPart != "" {
+					healKey = currentRec.StorageSlug + "|" + idPart
+				}
 			}
 			if healKey != "" {
 				resAny, healErr, _ := p.playHealSF.Do(healKey, func() (any, error) {
@@ -373,6 +415,95 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Location", link.URL)
 	w.WriteHeader(http.StatusFound)
+}
+
+type upstreamItemACLResult struct {
+	status      int
+	body        []byte
+	contentType string
+	allowed     bool
+}
+
+// verifyItemAccessWithUpstream 以请求者自身 Emby Token 向上游媒体服执行一次轻量只读 PlaybackInfo ACL 核验
+// （AutoOpenLiveStream=false 不触发 ffprobe，且按 (tokenHash, itemID) singleflight 折叠并发 Range 风暴）：
+// - 仅在上游返回 200 且响应包含有效 MediaSources 时确认放行并缓存 (token, itemID) 权限；
+// - 401/403 直接返回拒绝状态；其余状态保持 Fail-Closed 交由上游透传处理。
+func (p *Proxy) verifyItemAccessWithUpstream(ctx context.Context, origReq *http.Request, reqTok, itemID string) (status int, body []byte, contentType string, allowed bool) {
+	if p == nil || p.httpClient == nil || reqTok == "" || itemID == "" {
+		return 0, nil, "", false
+	}
+	tokSum := sha256.Sum256([]byte(reqTok))
+	sfKey := hex.EncodeToString(tokSum[:16]) + "|" + itemID
+
+	resAny, _, _ := p.itemAccessSF.Do(sfKey, func() (any, error) {
+		if p.hasVerifiedItemAccess(reqTok, itemID) {
+			return upstreamItemACLResult{status: http.StatusOK, allowed: true}, nil
+		}
+		prefix := ""
+		if origReq != nil && strings.HasPrefix(strings.ToLower(origReq.URL.Path), "/emby/") {
+			prefix = "/emby"
+		}
+		q := url.Values{}
+		q.Set("IsPlayback", "false")
+		q.Set("AutoOpenLiveStream", "false")
+		if origReq != nil {
+			origQ := origReq.URL.Query()
+			for _, k := range []string{"api_key", "apikey", "X-Emby-Token", "UserId"} {
+				if v := strings.TrimSpace(queryGetFold(origQ, k)); v != "" {
+					q.Set(k, v)
+				}
+			}
+		}
+		checkPath := fmt.Sprintf("%s/Items/%s/PlaybackInfo", prefix, url.PathEscape(itemID))
+		upURL := p.buildUpstreamURL(checkPath, q.Encode())
+
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+		defer cancel()
+		upReq, err := http.NewRequestWithContext(checkCtx, http.MethodGet, upURL, nil)
+		if err != nil {
+			return upstreamItemACLResult{}, nil
+		}
+		if origReq != nil {
+			for _, h := range []string{"X-Emby-Token", "X-MediaBrowser-Token", "Authorization", "X-Emby-Authorization", "User-Agent"} {
+				if v := origReq.Header.Get(h); v != "" {
+					upReq.Header.Set(h, v)
+				}
+			}
+		}
+		if upReq.Header.Get("X-Emby-Token") == "" && queryGetFold(q, "api_key") == "" && queryGetFold(q, "apikey") == "" {
+			upReq.Header.Set("X-Emby-Token", reqTok)
+		}
+
+		resp, err := p.httpClient.Do(upReq)
+		if err != nil {
+			return upstreamItemACLResult{}, nil
+		}
+		defer resp.Body.Close()
+
+		respBody, rerr := readMaybeGzipped(resp)
+		if rerr != nil {
+			return upstreamItemACLResult{status: resp.StatusCode}, nil
+		}
+		ct := resp.Header.Get("Content-Type")
+		if resp.StatusCode != http.StatusOK {
+			return upstreamItemACLResult{
+				status:      resp.StatusCode,
+				body:        respBody,
+				contentType: ct,
+				allowed:     false,
+			}, nil
+		}
+		var doc struct {
+			MediaSources []any `json:"MediaSources"`
+		}
+		if json.Unmarshal(respBody, &doc) != nil || len(doc.MediaSources) == 0 {
+			return upstreamItemACLResult{status: http.StatusOK, allowed: false}, nil
+		}
+		p.recordVerifiedItemAccess(reqTok, itemID)
+		return upstreamItemACLResult{status: http.StatusOK, allowed: true}, nil
+	})
+	res, _ := resAny.(upstreamItemACLResult)
+	return res.status, res.body, res.contentType, res.allowed
 }
 
 func mimeForContainer(container string) string {

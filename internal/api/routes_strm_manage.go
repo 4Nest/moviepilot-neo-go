@@ -456,18 +456,6 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "拒绝为中转目录生成 STRM：" + cDir})
 			return
 		}
-		strmDir := strings.TrimSpace(req.StrmDir)
-		if strmDir == "" {
-			for _, m := range rtCfg.EffectiveMappings {
-				if strings.EqualFold(normalizeCloudDir(m.CloudDir), cDir) && strings.TrimSpace(m.StrmDir) != "" {
-					strmDir = m.StrmDir
-					break
-				}
-			}
-		}
-		if strmDir == "" {
-			strmDir = DeriveMirrorStrmDir(rtCfg.StrmOutputDir, "/media", cDir)
-		}
 		rawSlug := strings.TrimSpace(req.StorageSlug)
 		slug := "u115"
 		if rawSlug != "" {
@@ -476,6 +464,18 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的云盘存储标识: %s（仅支持 u115 / u139）", rawSlug))
 				return
 			}
+		}
+		strmDir := strings.TrimSpace(req.StrmDir)
+		if strmDir == "" {
+			for _, m := range strm.FilterSyncMappingsByStorage(rtCfg.EffectiveMappings, slug) {
+				if strings.EqualFold(normalizeCloudDir(m.CloudDir), cDir) && strings.TrimSpace(m.StrmDir) != "" {
+					strmDir = m.StrmDir
+					break
+				}
+			}
+		}
+		if strmDir == "" {
+			strmDir = DeriveMirrorStrmDir(rtCfg.StrmOutputDir, "/media", cDir)
 		}
 		targets = []strm.SyncMapping{{
 			ID:          "adhoc",
@@ -854,10 +854,7 @@ func (s *Server) handleCloudStrmRecordAction(w http.ResponseWriter, r *http.Requ
 			exists = true
 		}
 		companions := listSiblingLocalCompanions(rec.StrmPath)
-		var mi *domain.StrmMediaInfo
-		if rec.MediaRelPath != "" {
-			mi, _ = s.deps.DB.GetStrmMediaInfoByRelPath(ctx, rec.MediaRelPath)
-		}
+		mi := s.lookupStrmMediaInfoForPreview(ctx, rec)
 		writeJSON(w, http.StatusOK, APIResponse{
 			Success: true,
 			Data: map[string]any{
@@ -943,6 +940,60 @@ func listSiblingLocalCompanions(strmPath string) []string {
 		}
 	}
 	return out
+}
+
+// lookupStrmMediaInfoForPreview 按 (storage_slug, media_key) 精确检索单条 STRM 关联的 MediaInfo 缓存，
+// 仅在同云且版本标识（pick_code / remote_file_id / share_code）不冲突时才按 (storage_slug, media_rel_path) 回退，
+// 杜绝多云同相对路径或洗版场景下 preview 展示异云/旧版媒体信息。
+func (s *Server) lookupStrmMediaInfoForPreview(ctx context.Context, rec *domain.StrmRecord) *domain.StrmMediaInfo {
+	if s.deps.DB == nil || rec == nil {
+		return nil
+	}
+	slug := NormalizeCloudStorageSlug(rec.StorageSlug)
+	if slug == "" {
+		slug = strings.ToLower(strings.TrimSpace(rec.StorageSlug))
+	}
+	if mk := strm.MediaKeyForRecord(rec); mk != "" {
+		if mi, err := s.deps.DB.GetStrmMediaInfo(ctx, slug, mk); err == nil && mi != nil {
+			return mi
+		}
+	}
+	if rec.ShareCode != "" && rec.RemoteFileID != "" {
+		if mi, err := s.deps.DB.GetStrmMediaInfo(ctx, slug, "share:"+rec.ShareCode+":"+rec.RemoteFileID); err == nil && mi != nil {
+			return mi
+		}
+	}
+	if rec.RemoteFileID != "" {
+		if mi, err := s.deps.DB.GetStrmMediaInfo(ctx, slug, "file:"+rec.RemoteFileID); err == nil && mi != nil {
+			return mi
+		}
+	}
+	if rec.MediaRelPath == "" {
+		return nil
+	}
+	cand, err := s.deps.DB.GetStrmMediaInfoByStorageAndRelPath(ctx, slug, rec.MediaRelPath)
+	if err != nil || cand == nil {
+		return nil
+	}
+	if slug != "" && NormalizeCloudStorageSlug(cand.StorageSlug) != slug {
+		return nil
+	}
+	recPC := strings.TrimSpace(rec.PickCode)
+	candPC := strings.TrimSpace(cand.PickCode)
+	if recPC != "" {
+		if candPC != "" && !strings.EqualFold(candPC, recPC) {
+			return nil
+		}
+	} else if candPC != "" {
+		return nil
+	}
+	if rec.RemoteFileID != "" && strings.HasPrefix(cand.MediaKey, "file:") && cand.MediaKey != "file:"+rec.RemoteFileID {
+		return nil
+	}
+	if rec.ShareCode != "" && rec.RemoteFileID != "" && strings.HasPrefix(cand.MediaKey, "share:") && cand.MediaKey != "share:"+rec.ShareCode+":"+rec.RemoteFileID {
+		return nil
+	}
+	return cand
 }
 
 func (s *Server) lookupStrmMediaInfoStatus(ctx context.Context, rec *domain.StrmRecord) (status, lastErr string) {

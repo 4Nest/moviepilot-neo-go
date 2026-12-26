@@ -451,6 +451,14 @@ const upsertStrmRecordSQL = `
 	   OR strm_record.mediainfo_status IS DISTINCT FROM excluded.mediainfo_status
 `
 
+const selectStaleSameRemoteFilePathsSQL = `
+	SELECT strm_path FROM strm_record
+	WHERE storage_slug = ?
+	  AND remote_file_id = ?
+	  AND strm_path <> ?
+	  AND (share_code IS NULL OR share_code = '')
+`
+
 const deleteStaleSameRemoteFileSQL = `
 	DELETE FROM strm_record
 	WHERE storage_slug = ?
@@ -609,11 +617,27 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 
 // UpsertStrmRecordsBatch 分批（每批最多 500 行单事务）批量写入 strm_record，用于全量 STRM 扫描避免数万次单行事务。
 func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmRecord) error {
+	_, err := d.UpsertStrmRecordsBatchReturningEvicted(ctx, recs)
+	return err
+}
+
+// UpsertStrmRecordsBatchReturningEvicted 分批（每批最多 500 行单事务）批量写入 strm_record，
+// 并返回因同 (storage_slug, remote_file_id) 收敛而被淘汰 DB 行的旧 strm_path 列表，供上层同步清理磁盘旧 .strm（SQLite/PG17 通用）。
+func (d *DB) UpsertStrmRecordsBatchReturningEvicted(ctx context.Context, recs []*domain.StrmRecord) ([]string, error) {
 	if len(recs) == 0 {
-		return nil
+		return nil, nil
 	}
 	const chunkSize = 500
 	now := time.Now().UTC()
+	var evictedAll []string
+	evictedSeen := make(map[string]struct{})
+	writtenPaths := make(map[string]struct{}, len(recs))
+	for _, rec := range recs {
+		if rec != nil && strings.TrimSpace(rec.StrmPath) != "" {
+			writtenPaths[filepath.Clean(rec.StrmPath)] = struct{}{}
+		}
+	}
+
 	for start := 0; start < len(recs); start += chunkSize {
 		end := start + chunkSize
 		if end > len(recs) {
@@ -626,7 +650,7 @@ func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmReco
 				continue
 			}
 			if err := domain.AssertNotHTTPURL(rec.CloudPath); err != nil {
-				return err
+				return nil, err
 			}
 			rec.StorageSlug = normalizeStorageSlug(rec.StorageSlug)
 			if rec.StorageSlug == "" {
@@ -640,11 +664,18 @@ func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmReco
 				lockKeys = append(lockKeys, strmRemoteFileLockKey(rec.StorageSlug, rec.RemoteFileID))
 			}
 		}
+		var chunkEvicted []string
 		if err := withStrmUpsertRetry(ctx, func() error {
+			chunkEvicted = chunkEvicted[:0]
 			return d.WithTx(ctx, func(tx *Tx) error {
 				if err := lockStrmRemoteFileKeysPG(ctx, tx, lockKeys); err != nil {
 					return err
 				}
+				selectStaleStmt, err := tx.raw.PrepareContext(ctx, d.Rebind(selectStaleSameRemoteFilePathsSQL))
+				if err != nil {
+					return err
+				}
+				defer selectStaleStmt.Close()
 				dedupeStmt, err := tx.raw.PrepareContext(ctx, d.Rebind(deleteStaleSameRemoteFileSQL))
 				if err != nil {
 					return err
@@ -669,6 +700,25 @@ func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmReco
 						tid = sql.NullInt64{Int64: *rec.TransferID, Valid: true}
 					}
 					if strings.TrimSpace(rec.RemoteFileID) != "" && strings.TrimSpace(rec.ShareCode) == "" {
+						rows, qerr := selectStaleStmt.QueryContext(ctx, rec.StorageSlug, rec.RemoteFileID, rec.StrmPath)
+						if qerr != nil {
+							return qerr
+						}
+						for rows.Next() {
+							var oldPath string
+							if serr := rows.Scan(&oldPath); serr != nil {
+								_ = rows.Close()
+								return serr
+							}
+							if trimmed := strings.TrimSpace(oldPath); trimmed != "" {
+								chunkEvicted = append(chunkEvicted, trimmed)
+							}
+						}
+						if rerr := rows.Err(); rerr != nil {
+							_ = rows.Close()
+							return rerr
+						}
+						_ = rows.Close()
 						if _, err := dedupeStmt.ExecContext(ctx, rec.StorageSlug, rec.RemoteFileID, rec.StrmPath); err != nil {
 							return err
 						}
@@ -695,10 +745,21 @@ func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmReco
 				return nil
 			})
 		}); err != nil {
-			return err
+			return nil, err
+		}
+		for _, p := range chunkEvicted {
+			cleanP := filepath.Clean(p)
+			if _, isWritten := writtenPaths[cleanP]; isWritten {
+				continue
+			}
+			if _, dup := evictedSeen[cleanP]; dup {
+				continue
+			}
+			evictedSeen[cleanP] = struct{}{}
+			evictedAll = append(evictedAll, cleanP)
 		}
 	}
-	return nil
+	return evictedAll, nil
 }
 
 // DeleteStrmByPath 删除指定 strm_path 记录。
@@ -845,6 +906,8 @@ func (d *DB) UpsertStrmMediaInfo(ctx context.Context, info *domain.StrmMediaInfo
 	now := time.Now().UTC()
 	info.UpdatedAt = now
 
+	// H20-R06-09：当已有行处于 probe_status='ready' 且保存了有效 media_streams_zst 时，
+	// 瞬时探测失败写入（excluded.probe_status='pending' 且 excluded.media_streams_zst IS NULL）严禁清空已有流或将状态降级。
 	const q = `
 		INSERT INTO strm_mediainfo_cache (
 			storage_slug, media_key, media_rel_path, pick_code, file_size,
@@ -852,16 +915,48 @@ func (d *DB) UpsertStrmMediaInfo(ctx context.Context, info *domain.StrmMediaInfo
 			probed_source, probe_status, last_error, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(storage_slug, media_key) DO UPDATE SET
-			media_rel_path = excluded.media_rel_path,
-			pick_code = excluded.pick_code,
-			file_size = excluded.file_size,
-			container = excluded.container,
-			runtime_ticks = excluded.runtime_ticks,
-			video_range = excluded.video_range,
-			dv_profile = excluded.dv_profile,
-			media_streams_zst = excluded.media_streams_zst,
-			probed_source = excluded.probed_source,
-			probe_status = excluded.probe_status,
+			media_rel_path = CASE WHEN excluded.media_rel_path != '' THEN excluded.media_rel_path ELSE strm_mediainfo_cache.media_rel_path END,
+			pick_code = CASE WHEN excluded.pick_code != '' THEN excluded.pick_code ELSE strm_mediainfo_cache.pick_code END,
+			file_size = CASE
+				WHEN strm_mediainfo_cache.probe_status = 'ready' AND strm_mediainfo_cache.media_streams_zst IS NOT NULL AND excluded.probe_status = 'pending' AND excluded.media_streams_zst IS NULL
+				THEN strm_mediainfo_cache.file_size
+				ELSE excluded.file_size
+			END,
+			container = CASE
+				WHEN strm_mediainfo_cache.probe_status = 'ready' AND strm_mediainfo_cache.media_streams_zst IS NOT NULL AND excluded.probe_status = 'pending' AND excluded.media_streams_zst IS NULL
+				THEN strm_mediainfo_cache.container
+				ELSE excluded.container
+			END,
+			runtime_ticks = CASE
+				WHEN strm_mediainfo_cache.probe_status = 'ready' AND strm_mediainfo_cache.media_streams_zst IS NOT NULL AND excluded.probe_status = 'pending' AND excluded.media_streams_zst IS NULL
+				THEN strm_mediainfo_cache.runtime_ticks
+				ELSE excluded.runtime_ticks
+			END,
+			video_range = CASE
+				WHEN strm_mediainfo_cache.probe_status = 'ready' AND strm_mediainfo_cache.media_streams_zst IS NOT NULL AND excluded.probe_status = 'pending' AND excluded.media_streams_zst IS NULL
+				THEN strm_mediainfo_cache.video_range
+				ELSE excluded.video_range
+			END,
+			dv_profile = CASE
+				WHEN strm_mediainfo_cache.probe_status = 'ready' AND strm_mediainfo_cache.media_streams_zst IS NOT NULL AND excluded.probe_status = 'pending' AND excluded.media_streams_zst IS NULL
+				THEN strm_mediainfo_cache.dv_profile
+				ELSE excluded.dv_profile
+			END,
+			media_streams_zst = CASE
+				WHEN strm_mediainfo_cache.probe_status = 'ready' AND strm_mediainfo_cache.media_streams_zst IS NOT NULL AND excluded.probe_status = 'pending' AND excluded.media_streams_zst IS NULL
+				THEN strm_mediainfo_cache.media_streams_zst
+				ELSE excluded.media_streams_zst
+			END,
+			probed_source = CASE
+				WHEN strm_mediainfo_cache.probe_status = 'ready' AND strm_mediainfo_cache.media_streams_zst IS NOT NULL AND excluded.probe_status = 'pending' AND excluded.media_streams_zst IS NULL
+				THEN strm_mediainfo_cache.probed_source
+				ELSE excluded.probed_source
+			END,
+			probe_status = CASE
+				WHEN strm_mediainfo_cache.probe_status = 'ready' AND strm_mediainfo_cache.media_streams_zst IS NOT NULL AND excluded.probe_status = 'pending' AND excluded.media_streams_zst IS NULL
+				THEN 'ready'
+				ELSE excluded.probe_status
+			END,
 			last_error = excluded.last_error,
 			updated_at = excluded.updated_at
 		WHERE strm_mediainfo_cache.media_rel_path IS DISTINCT FROM excluded.media_rel_path
@@ -882,17 +977,22 @@ func (d *DB) UpsertStrmMediaInfo(ctx context.Context, info *domain.StrmMediaInfo
 		info.ProbedSource, info.ProbeStatus, info.LastError, now,
 	)
 	if err == nil && strings.TrimSpace(info.MediaRelPath) != "" {
-		// 按 storage_slug 多云隔离并按 pick_code 精确对齐同步更新 strm_record.mediainfo_status（防止旧版本探测覆盖洗版新文件）
+		// 按 storage_slug 多云隔离并按 pick_code 精确对齐同步更新 strm_record.mediainfo_status（防止旧版本探测覆盖洗版新文件，且禁止把 ready 降级回 pending）
+		statusGuard := ""
+		if info.ProbeStatus == "pending" {
+			statusGuard = ` AND mediainfo_status != 'ready'`
+		}
 		if strings.TrimSpace(info.PickCode) != "" {
-			_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE storage_slug = ? AND media_rel_path = ? AND (pick_code = '' OR pick_code = ?)`, info.ProbeStatus, info.StorageSlug, info.MediaRelPath, info.PickCode)
+			_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE storage_slug = ? AND media_rel_path = ? AND (pick_code = '' OR pick_code = ?)`+statusGuard, info.ProbeStatus, info.StorageSlug, info.MediaRelPath, info.PickCode)
 		} else {
-			_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE storage_slug = ? AND media_rel_path = ?`, info.ProbeStatus, info.StorageSlug, info.MediaRelPath)
+			_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE storage_slug = ? AND media_rel_path = ?`+statusGuard, info.ProbeStatus, info.StorageSlug, info.MediaRelPath)
 		}
 	}
 	return err
 }
 
-// EnsurePendingStrmMediaInfoBatch 在单事务内批量标记未就绪条目为 pending（绝不覆盖已 ready 缓存，按 storage_slug 多云隔离），消除全量 STRM 扫描的 N+1 查写风暴。
+// EnsurePendingStrmMediaInfoBatch 在单事务内批量标记未就绪条目为 pending（绝不覆盖已 ready 缓存，按 storage_slug 多云隔离；
+// H20-R06-07：同 media_key 且 file_size/pick_code 未变更的确定性 failed 记录保持 failed 不重置），消除全量 STRM 扫描的 N+1 查写风暴。
 func (d *DB) EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domain.StrmMediaInfo) error {
 	if len(items) == 0 {
 		return nil
@@ -909,18 +1009,47 @@ func (d *DB) EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domai
 			pick_code = excluded.pick_code,
 			file_size = excluded.file_size,
 			probed_source = excluded.probed_source,
-			probe_status = 'pending',
+			probe_status = CASE
+				WHEN strm_mediainfo_cache.probe_status = 'failed'
+				 AND strm_mediainfo_cache.file_size = excluded.file_size
+				 AND COALESCE(strm_mediainfo_cache.pick_code, '') = COALESCE(excluded.pick_code, '')
+				THEN 'failed'
+				ELSE 'pending'
+			END,
+			last_error = CASE
+				WHEN strm_mediainfo_cache.probe_status = 'failed'
+				 AND strm_mediainfo_cache.file_size = excluded.file_size
+				 AND COALESCE(strm_mediainfo_cache.pick_code, '') = COALESCE(excluded.pick_code, '')
+				THEN strm_mediainfo_cache.last_error
+				ELSE ''
+			END,
 			updated_at = excluded.updated_at
 		WHERE strm_mediainfo_cache.probe_status != 'ready'
 		  AND (
-		      strm_mediainfo_cache.probe_status IS DISTINCT FROM 'pending'
+		      (strm_mediainfo_cache.probe_status != 'failed' AND strm_mediainfo_cache.probe_status IS DISTINCT FROM 'pending')
 		      OR strm_mediainfo_cache.media_rel_path IS DISTINCT FROM excluded.media_rel_path
 		      OR strm_mediainfo_cache.pick_code IS DISTINCT FROM excluded.pick_code
 		      OR strm_mediainfo_cache.file_size IS DISTINCT FROM excluded.file_size
-		      OR strm_mediainfo_cache.probed_source IS DISTINCT FROM excluded.probed_source
+		      OR (strm_mediainfo_cache.probe_status != 'failed' AND strm_mediainfo_cache.probed_source IS DISTINCT FROM excluded.probed_source)
 		  )
 	`
-	const qSyncStatus = `UPDATE strm_record SET mediainfo_status = 'pending' WHERE storage_slug = ? AND media_rel_path = ? AND (? = '' OR pick_code = '' OR pick_code = ?) AND mediainfo_status != 'ready' AND mediainfo_status != 'pending'`
+	const qSyncStatus = `
+		UPDATE strm_record
+		SET mediainfo_status = COALESCE((
+			SELECT c.probe_status FROM strm_mediainfo_cache c
+			WHERE c.storage_slug = ? AND c.media_key = ?
+			LIMIT 1
+		), 'pending')
+		WHERE storage_slug = ?
+		  AND media_rel_path = ?
+		  AND (? = '' OR pick_code = '' OR pick_code = ?)
+		  AND mediainfo_status != 'ready'
+		  AND mediainfo_status IS DISTINCT FROM COALESCE((
+			SELECT c.probe_status FROM strm_mediainfo_cache c
+			WHERE c.storage_slug = ? AND c.media_key = ?
+			LIMIT 1
+		), 'pending')
+	`
 	now := time.Now().UTC()
 	for start := 0; start < len(items); start += chunkSize {
 		end := start + chunkSize
@@ -958,7 +1087,11 @@ func (d *DB) EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domai
 					return err
 				}
 				if strings.TrimSpace(info.MediaRelPath) != "" {
-					_, _ = syncStmt.ExecContext(ctx, info.StorageSlug, info.MediaRelPath, info.PickCode, info.PickCode)
+					_, _ = syncStmt.ExecContext(ctx,
+						info.StorageSlug, info.MediaKey,
+						info.StorageSlug, info.MediaRelPath, info.PickCode, info.PickCode,
+						info.StorageSlug, info.MediaKey,
+					)
 				}
 			}
 			return nil

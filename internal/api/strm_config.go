@@ -504,7 +504,13 @@ func extractCloudMappingsFromDirectories(ctx context.Context, database *db.DB, g
 
 // ResolveStrmPathForCloud 根据统一映射表推导云盘文件路径对应的本地 .strm 物理路径，无命中时回退至默认 PathProjector。
 func ResolveStrmPathForCloud(cloudPath string, rel domain.MediaRelPath, cfg StrmRuntimeConfig, fallbackProj domain.PathProjector) string {
-	if p, _, _, ok := strm.MatchMappingForCloudPath(cloudPath, cfg.EffectiveMappings, fallbackProj); ok && p != "" {
+	return ResolveStrmPathForCloudForStorage("", cloudPath, rel, cfg, fallbackProj)
+}
+
+// ResolveStrmPathForCloudForStorage 按 storageSlug 隔离过滤统一映射表后推导云盘文件对应的本地 .strm 物理路径，
+// 杜绝多云（如 u115 与 u139）配置相同 cloud_dir 时跨盘串写本地 STRM 目录；storageSlug 为空时退化为全局匹配。
+func ResolveStrmPathForCloudForStorage(storageSlug, cloudPath string, rel domain.MediaRelPath, cfg StrmRuntimeConfig, fallbackProj domain.PathProjector) string {
+	if p, _, _, ok := strm.MatchMappingForCloudPathForStorage(storageSlug, cloudPath, cfg.EffectiveMappings, fallbackProj); ok && p != "" {
 		return p
 	}
 	return fallbackProj.StrmPath(rel)
