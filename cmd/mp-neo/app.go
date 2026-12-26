@@ -566,29 +566,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		WithRecognizer(recognizer).
 		WithHTTPClientFactory(dlProxyPool.newClient).
 		WithLogger(logMgr.Logger(domain.ScopeDownload)).
-		WithDownloadDirResolver(func(rctx context.Context, sub *chain.SubscribeRecord, _ domain.TorrentInfo) string {
-			if sub == nil {
-				return ""
-			}
-			cat := ""
-			if sub.TMDBID > 0 && mediaChain != nil {
-				dctx, cancel := context.WithTimeout(rctx, 3*time.Second)
-				detail, err := mediaChain.GetDetail(dctx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type)
-				cancel()
-				if err == nil && detail != nil {
-					cat = strings.TrimSpace(detail.Category)
-					if cat == "" && catMatcher != nil {
-						cat = strings.TrimSpace(catMatcher.MatchMediaInfo(detail))
-					}
-				}
-			}
-			if cat == "" {
-				if meta := chain.SubscribeDispatchMetaFromContext(rctx); meta != nil {
-					cat = strings.TrimSpace(meta.MediaCategory)
-				}
-			}
-			return resolveDownloadDirForMedia(rctx, database, sub.Type, cat)
-		})
+		WithDownloadDirResolver(buildSubscribeDownloadDirResolver(database, mediaChain, catMatcher))
 	searchChain := chain.NewSearchChain(siteChain, searchEng, recognizer, torrentFilter)
 	searchChain.SetLogger(logMgr.Logger(domain.ScopeSearch))
 	uploadPol := api.LoadCloud115UploadPolicy(ctx, database)

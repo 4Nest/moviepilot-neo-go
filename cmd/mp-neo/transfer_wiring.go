@@ -1795,21 +1795,107 @@ func resolveDirectoryRuleForStorageMediaSource(ctx context.Context, database *db
 	return pol
 }
 
-// resolveDownloadDirForMedia 按媒体类型与二级分类从 Directories 中解析最匹配的 download_path（供订阅/搜索未指定 save_path 时回填），
-// 并按命中规则的 download_type_folder / download_category_folder 开关（默认均为 false）安全拼接子目录。
-func resolveDownloadDirForMedia(ctx context.Context, database *db.DB, mediaType domain.MediaType, mediaCategory string) string {
+func loadDirectoriesRules(ctx context.Context, database *db.DB) []any {
 	if database == nil {
-		return ""
+		return nil
 	}
 	raw, ok, err := database.GetConfig(ctx, "Directories")
 	if err != nil || !ok || raw == nil {
-		return ""
+		return nil
 	}
 	arr, ok := raw.([]any)
 	if !ok {
+		return nil
+	}
+	return arr
+}
+
+// resolveDownloadDirForMedia 按媒体类型与二级分类从 Directories 中解析最匹配的 download_path（供订阅/搜索未指定 save_path 时回填），
+// 并按命中规则的 download_type_folder / download_category_folder 开关（默认均为 false）安全拼接子目录。
+func resolveDownloadDirForMedia(ctx context.Context, database *db.DB, mediaType domain.MediaType, mediaCategory string) string {
+	arr := loadDirectoriesRules(ctx, database)
+	if len(arr) == 0 {
 		return ""
 	}
 	return domain.ResolveDownloadDirFromRules(arr, mediaType, mediaCategory)
+}
+
+// resolveExplicitDownloadDirForMedia 当显式指定 save_path 精确匹配 Directories 中已开启子目录开关的规则根目录时，
+// 按该规则自动拼接类型/二级分类子目录；非根目录自定义路径或关闭开关的目录原样返回。
+func resolveExplicitDownloadDirForMedia(ctx context.Context, database *db.DB, explicitSavePath string, mediaType domain.MediaType, mediaCategory string) string {
+	arr := loadDirectoriesRules(ctx, database)
+	if len(arr) == 0 {
+		return strings.TrimSpace(explicitSavePath)
+	}
+	return domain.ResolveExplicitDownloadDirFromRules(arr, explicitSavePath, mediaType, mediaCategory)
+}
+
+func resolveSubscribeMediaForDownloadDir(
+	rctx context.Context,
+	sub *chain.SubscribeRecord,
+	mediaChain *chain.MediaChain,
+	catMatcher *metainfo.CategoryMatcher,
+	needType, needCat bool,
+) (domain.MediaType, string) {
+	effectiveType := sub.Type
+	if effectiveType == domain.MediaTypeUnknown {
+		effectiveType = ""
+	}
+	cat := ""
+	needTMDB := (needType && effectiveType == "") || needCat
+	if needTMDB && sub.TMDBID > 0 && mediaChain != nil {
+		dctx, cancel := context.WithTimeout(rctx, 3*time.Second)
+		detail, err := mediaChain.GetDetail(dctx, "tmdb", strconv.Itoa(sub.TMDBID), effectiveType)
+		cancel()
+		if err == nil && detail != nil {
+			if effectiveType == "" && detail.Type != "" && detail.Type != domain.MediaTypeUnknown {
+				effectiveType = detail.Type
+			}
+			if needCat {
+				cat = strings.TrimSpace(detail.Category)
+				if cat == "" && catMatcher != nil {
+					cat = strings.TrimSpace(catMatcher.MatchMediaInfo(detail))
+				}
+			}
+		}
+	}
+	if needCat && cat == "" {
+		if meta := chain.SubscribeDispatchMetaFromContext(rctx); meta != nil {
+			cat = strings.TrimSpace(meta.MediaCategory)
+		}
+	}
+	return effectiveType, cat
+}
+
+// buildSubscribeDownloadDirResolver 构建供订阅/RSS/工作流下载共用的下载目录解析器：
+//   - 未指定 save_path 时走 Directories 规则分配并按开关拼接子目录；
+//   - 显式指定 save_path 时，先预检是否精确匹配已开启子目录开关的规则根目录，仅命中时按需补全分类并拼接子目录，
+//     普通自定义路径零额外 TMDB 请求、严格原样透传。
+func buildSubscribeDownloadDirResolver(
+	database *db.DB,
+	mediaChain *chain.MediaChain,
+	catMatcher *metainfo.CategoryMatcher,
+) func(ctx context.Context, sub *chain.SubscribeRecord, tor domain.TorrentInfo) string {
+	return func(rctx context.Context, sub *chain.SubscribeRecord, _ domain.TorrentInfo) string {
+		if sub == nil || database == nil {
+			return ""
+		}
+		explicitSavePath := strings.TrimSpace(sub.SavePath)
+		if explicitSavePath != "" {
+			rules := loadDirectoriesRules(rctx, database)
+			if len(rules) == 0 {
+				return explicitSavePath
+			}
+			needType, needCat := domain.InspectExplicitDownloadRootSubdirNeeds(rules, explicitSavePath, sub.Type)
+			if !needType && !needCat {
+				return explicitSavePath
+			}
+			effectiveType, cat := resolveSubscribeMediaForDownloadDir(rctx, sub, mediaChain, catMatcher, needType, needCat)
+			return domain.ResolveExplicitDownloadDirFromRules(rules, explicitSavePath, effectiveType, cat)
+		}
+		effectiveType, cat := resolveSubscribeMediaForDownloadDir(rctx, sub, mediaChain, catMatcher, true, true)
+		return resolveDownloadDirForMedia(rctx, database, effectiveType, cat)
+	}
 }
 
 // resolveLocalLibraryRoot 动态读取 systemconfig("Directories") 解析默认本地媒体库 LocalRoot，

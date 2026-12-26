@@ -294,6 +294,212 @@ func ResolveDownloadDirFromRules(rules []any, mediaType MediaType, mediaCategory
 	return AppendDownloadSubdirs(bestPath, MediaType(mt), mc, useType, useCat)
 }
 
+// ExplicitDownloadRootRuleMatch 描述显式保存路径精确匹配到 Directories 规则根目录时的命中结果。
+type ExplicitDownloadRootRuleMatch struct {
+	Matched           bool
+	UseTypeFolder     bool
+	UseCategoryFolder bool
+}
+
+// InspectExplicitDownloadRootSubdirNeeds 预检 explicitSavePath 是否精确匹配某条已启用下载目录规则的根目录，
+// 并返回在当前已知 mediaType（可为空）下，候选规则是否需要媒体类型或二级分类以拼接子目录。
+// 当未匹配任何规则根或所有候选规则均未开启子目录开关时返回 (false, false)，供调用方跳过不必要的 TMDB 请求。
+func InspectExplicitDownloadRootSubdirNeeds(rules []any, explicitSavePath string, mediaType MediaType) (needType bool, needCategory bool) {
+	if len(rules) == 0 {
+		return false, false
+	}
+	targetKey := normalizeDownloadRootKey(explicitSavePath)
+	if targetKey == "" {
+		return false, false
+	}
+	mt := strings.TrimSpace(string(mediaType))
+	if mt == string(MediaTypeUnknown) || strings.EqualFold(mt, "unknown") {
+		mt = ""
+	}
+	normMT := MediaTypeUnknown
+	if mt != "" {
+		normMT = NormalizeMediaType(mt)
+	}
+
+	for _, item := range rules {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if en, exists := m["enabled"]; exists {
+			if b, isB := en.(bool); isB && !b {
+				continue
+			}
+		}
+		if !IsDownloaderMonitorType(directoryRuleMapString(m, "monitor_type")) {
+			continue
+		}
+		dlPath := directoryRuleMapString(m, "download_path", "dir_src_path")
+		if dlPath == "" || normalizeDownloadRootKey(dlPath) != targetKey {
+			continue
+		}
+		ruleType := directoryRuleMapString(m, "media_type")
+		if mt != "" && ruleType != "" {
+			normRule := NormalizeMediaType(ruleType)
+			var matched bool
+			if normRule != MediaTypeUnknown && normMT != MediaTypeUnknown {
+				matched = normRule == normMT
+			} else {
+				matched = strings.EqualFold(ruleType, mt)
+			}
+			if !matched {
+				continue
+			}
+		}
+		useType := directoryRuleBoolDefaultFalse(m, "download_type_folder")
+		useCat := directoryRuleBoolDefaultFalse(m, "download_category_folder")
+		if !useType && !useCat {
+			continue
+		}
+		if useType || ruleType != "" {
+			needType = true
+		}
+		if useCat || directoryRuleMapString(m, "media_category") != "" {
+			needCategory = true
+		}
+	}
+	return needType, needCategory
+}
+
+// MatchExplicitDownloadRootRule 在 Directories 规则中精确匹配 download_path 根目录等于 explicitSavePath 的最佳规则。
+// 同根路径存在多条规则时，沿用与 ResolveDownloadDirFromRules 一致的匹配策略：
+//   - 未知/空 mediaType 时跳过声明了具体 media_type 的规则，防止跨类型误选；
+//   - 按 (特异度 spec 降序, 未满足项 unmatched 升序, priority 升序) 选优。
+func MatchExplicitDownloadRootRule(rules []any, explicitSavePath string, mediaType MediaType, mediaCategory string) ExplicitDownloadRootRuleMatch {
+	if len(rules) == 0 {
+		return ExplicitDownloadRootRuleMatch{}
+	}
+	targetKey := normalizeDownloadRootKey(explicitSavePath)
+	if targetKey == "" {
+		return ExplicitDownloadRootRuleMatch{}
+	}
+	mt := strings.TrimSpace(string(mediaType))
+	if mt == string(MediaTypeUnknown) || strings.EqualFold(mt, "unknown") {
+		mt = ""
+	}
+	mc := strings.TrimSpace(mediaCategory)
+
+	var (
+		bestEntry     map[string]any
+		bestSpec      = -1
+		bestUnmatched = 0
+		bestPrio      = 0
+	)
+	for _, item := range rules {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if en, exists := m["enabled"]; exists {
+			if b, isB := en.(bool); isB && !b {
+				continue
+			}
+		}
+		if !IsDownloaderMonitorType(directoryRuleMapString(m, "monitor_type")) {
+			continue
+		}
+		dlPath := directoryRuleMapString(m, "download_path", "dir_src_path")
+		if dlPath == "" || normalizeDownloadRootKey(dlPath) != targetKey {
+			continue
+		}
+		// 未知媒体类型时不得按 priority 跨类型匹配限定了 media_type 的规则，仅允许匹配通用规则
+		if mt == "" && directoryRuleMapString(m, "media_type") != "" {
+			continue
+		}
+		mediaOK, spec, unmatched := MatchDirectoryRuleMedia(m, MediaType(mt), mc)
+		if !mediaOK {
+			continue
+		}
+		prio := directoryRulePriority(m["priority"])
+		if IsBetterDirectoryRuleCandidate(bestEntry != nil, spec, unmatched, prio, bestSpec, bestUnmatched, bestPrio) {
+			bestEntry = m
+			bestSpec = spec
+			bestUnmatched = unmatched
+			bestPrio = prio
+		}
+	}
+	if bestEntry == nil {
+		return ExplicitDownloadRootRuleMatch{}
+	}
+	return ExplicitDownloadRootRuleMatch{
+		Matched:           true,
+		UseTypeFolder:     directoryRuleBoolDefaultFalse(bestEntry, "download_type_folder"),
+		UseCategoryFolder: directoryRuleBoolDefaultFalse(bestEntry, "download_category_folder"),
+	}
+}
+
+// ResolveExplicitDownloadDirFromRules 当显式传入的 explicitSavePath 精确匹配某条启用目录规则的 download_path 根目录，
+// 且命中规则显式开启了 download_type_folder 或 download_category_folder 时，按该规则自动拼接安全子目录；
+// 非根目录自定义路径、已含子目录的路径或未开启子目录开关的根目录一律原样返回，并保持原有的 local: 前缀策略不变。
+func ResolveExplicitDownloadDirFromRules(rules []any, explicitSavePath string, mediaType MediaType, mediaCategory string) string {
+	trimmed := strings.TrimSpace(explicitSavePath)
+	if trimmed == "" || len(rules) == 0 {
+		return trimmed
+	}
+	match := MatchExplicitDownloadRootRule(rules, trimmed, mediaType, mediaCategory)
+	if !match.Matched || (!match.UseTypeFolder && !match.UseCategoryFolder) {
+		return trimmed
+	}
+	prefix, body := splitLocalStoragePrefix(trimmed)
+	if body == "" {
+		return trimmed
+	}
+	appended := AppendDownloadSubdirs(body, mediaType, mediaCategory, match.UseTypeFolder, match.UseCategoryFolder)
+	if prefix != "" {
+		return prefix + appended
+	}
+	return appended
+}
+
+func splitLocalStoragePrefix(raw string) (string, string) {
+	s := strings.TrimSpace(raw)
+	if len(s) > 6 && strings.EqualFold(s[:6], "local:") {
+		return s[:6], strings.TrimSpace(s[6:])
+	}
+	return "", s
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// normalizeDownloadRootKey 将路径规范化为用于根路径精确相等比对的键：
+// 去首尾空白、统一剥离 local: 存储前缀、统一分隔符并去除尾随 / 或 \，
+// 同时完整保留 POSIX 根 /、Windows 盘符根（如 D:/）与 UNC 根前缀 //，绝不折叠 ".." 防止路径穿越绕过。
+func normalizeDownloadRootKey(raw string) string {
+	_, body := splitLocalStoragePrefix(raw)
+	if body == "" {
+		return ""
+	}
+	if strings.HasPrefix(body, `\\`) {
+		rest := strings.TrimRight(strings.ReplaceAll(body[2:], `\`, "/"), "/")
+		return "//" + rest
+	}
+	if len(body) >= 2 && isASCIIAlpha(body[0]) && body[1] == ':' {
+		norm := strings.ReplaceAll(body, `\`, "/")
+		drive := strings.ToUpper(norm[:1]) + ":"
+		tail := norm[2:]
+		trimmedTail := strings.TrimRight(tail, "/")
+		if trimmedTail == "" {
+			if len(tail) > 0 {
+				return drive + "/"
+			}
+			return drive
+		}
+		return drive + trimmedTail
+	}
+	norm := strings.ReplaceAll(body, `\`, "/")
+	if strings.Trim(norm, "/") == "" {
+		return "/"
+	}
+	return strings.TrimRight(norm, "/")
+}
+
 func directoryRuleMatchesMediaTypeAndCategory(m map[string]any, mt, mc string) (ok bool, spec int, unmatched int) {
 	ruleType := directoryRuleMapString(m, "media_type")
 	ruleCat := directoryRuleMapString(m, "media_category")

@@ -3768,24 +3768,27 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		}
 	}
 
-	// 4. save_path 安全守卫（拦截敏感目录与 ..），为空时回退 btSavePath -> Directories 自动目录分配
+	// 4. save_path 安全守卫（拦截敏感目录与 ..），为空时回退 btSavePath -> Directories 自动目录分配；
+	//    非空且精确匹配 Directories 中已开启子目录开关的根目录时，同样按该规则拼接子目录。
 	savePath := ""
+	mType := ""
+	if mediaType != "" && mediaType != "未知" {
+		mType = normalizeMediaTypeLabel(mediaType)
+	}
 	if strings.TrimSpace(rawSavePath) != "" {
 		cleanSP, spErr := validateSafeSavePathForDeps(a.deps, rawSavePath)
 		if spErr != nil {
 			return false, spErr.Error(), nil, spErr
 		}
 		savePath = cleanSP
-	} else {
-		if btSavePath != "" {
-			savePath = btSavePath
-		}
-		if savePath == "" && a.deps.DB != nil {
-			mType := ""
-			if mediaType != "" && mediaType != "未知" {
-				mType = normalizeMediaTypeLabel(mediaType)
-			}
-			savePath = resolveDownloadPathFromDirectories(ctx, a.deps.DB, mType, mediaCat)
+	} else if btSavePath != "" {
+		savePath = stripLocalStoragePrefix(btSavePath)
+	}
+	if a.deps.DB != nil {
+		if savePath == "" {
+			savePath = stripLocalStoragePrefix(resolveDownloadPathFromDirectories(ctx, a.deps.DB, mType, mediaCat))
+		} else if dirRules := loadDirectoriesConfig(ctx, a.deps.DB); len(dirRules) > 0 {
+			savePath = stripLocalStoragePrefix(domain.ResolveExplicitDownloadDirFromRules(dirRules, savePath, domain.MediaType(mType), mediaCat))
 		}
 	}
 

@@ -1393,16 +1393,24 @@ func inferKnownMediaTypeFromHint(raw string) string {
 	}
 }
 
-func resolveDownloadPathFromDirectories(ctx context.Context, database *db.DB, mediaType, mediaCategory string) string {
+func loadDirectoriesConfig(ctx context.Context, database *db.DB) []any {
 	if database == nil {
-		return ""
+		return nil
 	}
 	raw, ok, err := database.GetConfig(ctx, "Directories")
 	if err != nil || !ok || raw == nil {
-		return ""
+		return nil
 	}
 	arr, ok := raw.([]any)
 	if !ok {
+		return nil
+	}
+	return arr
+}
+
+func resolveDownloadPathFromDirectories(ctx context.Context, database *db.DB, mediaType, mediaCategory string) string {
+	arr := loadDirectoriesConfig(ctx, database)
+	if len(arr) == 0 {
 		return ""
 	}
 	return domain.ResolveDownloadDirFromRules(arr, domain.MediaType(strings.TrimSpace(mediaType)), mediaCategory)
@@ -1911,39 +1919,53 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	if savePath == "" && btSavePath != "" {
 		savePath = stripLocalStoragePrefix(btSavePath)
 	}
-	if savePath == "" && s.deps.DB != nil {
-		if (mType == "" || mCat == "") && tmdbID > 0 && s.deps.MediaChain != nil {
-			dctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-			detail, derr := s.deps.MediaChain.GetDetail(dctx, "tmdb", strconv.Itoa(tmdbID), domain.NormalizeMediaType(mType))
-			cancel()
-			if derr == nil && detail != nil {
-				if mType == "" && detail.Type != "" && detail.Type != domain.MediaTypeUnknown {
-					mType = string(detail.Type)
-				}
-				if mCat == "" {
-					mCat = strings.TrimSpace(detail.Category)
-					if mCat == "" && s.deps.CategoryMatcher != nil {
-						mCat = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(detail))
+	if s.deps.DB != nil {
+		enrichMediaForDownloadDir := func(needType, needCat bool) {
+			if ((needType && mType == "") || (needCat && mCat == "")) && tmdbID > 0 && s.deps.MediaChain != nil {
+				dctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+				detail, derr := s.deps.MediaChain.GetDetail(dctx, "tmdb", strconv.Itoa(tmdbID), domain.NormalizeMediaType(mType))
+				cancel()
+				if derr == nil && detail != nil {
+					if mType == "" && detail.Type != "" && detail.Type != domain.MediaTypeUnknown {
+						mType = string(detail.Type)
 					}
-				}
-				if parsedTorrent != nil && domain.NormalizeMediaType(mType) == domain.MediaTypeTV && (seasons == "" || episodes == "") {
-					pS, pE := formatParsedSeasonEpisodes(parsedTorrent)
-					if seasons == "" && pS != "" {
-						seasons = pS
+					if mCat == "" {
+						mCat = strings.TrimSpace(detail.Category)
+						if mCat == "" && s.deps.CategoryMatcher != nil {
+							mCat = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(detail))
+						}
 					}
-					if episodes == "" && pE != "" {
-						episodes = pE
+					if parsedTorrent != nil && domain.NormalizeMediaType(mType) == domain.MediaTypeTV && (seasons == "" || episodes == "") {
+						pS, pE := formatParsedSeasonEpisodes(parsedTorrent)
+						if seasons == "" && pS != "" {
+							seasons = pS
+						}
+						if episodes == "" && pE != "" {
+							episodes = pE
+						}
 					}
 				}
 			}
+			if mCat == "" && torrentCat != "" {
+				mCat = torrentCat
+			}
+			if mType == "" && mCat != "" {
+				mType = inferKnownMediaTypeFromHint(mCat)
+			}
 		}
-		if mCat == "" && torrentCat != "" {
-			mCat = torrentCat
+
+		if savePath == "" {
+			enrichMediaForDownloadDir(true, true)
+			savePath = stripLocalStoragePrefix(resolveDownloadPathFromDirectories(r.Context(), s.deps.DB, mType, mCat))
+		} else if dirRules := loadDirectoriesConfig(r.Context(), s.deps.DB); len(dirRules) > 0 {
+			// 显式指定 save_path 时，仅当精确匹配开启了子目录开关的目录规则根目录时，才按需补全分类并拼接子目录；
+			// 普通自定义路径或已含子目录的路径零额外 TMDB 请求、原样透传。
+			needType, needCat := domain.InspectExplicitDownloadRootSubdirNeeds(dirRules, savePath, domain.MediaType(strings.TrimSpace(mType)))
+			if needType || needCat {
+				enrichMediaForDownloadDir(needType, needCat)
+				savePath = stripLocalStoragePrefix(domain.ResolveExplicitDownloadDirFromRules(dirRules, savePath, domain.MediaType(strings.TrimSpace(mType)), mCat))
+			}
 		}
-		if mType == "" && mCat != "" {
-			mType = inferKnownMediaTypeFromHint(mCat)
-		}
-		savePath = stripLocalStoragePrefix(resolveDownloadPathFromDirectories(r.Context(), s.deps.DB, mType, mCat))
 	}
 	opts := downloader.AddOptions{
 		SavePath: savePath,

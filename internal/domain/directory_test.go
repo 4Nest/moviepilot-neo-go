@@ -494,3 +494,348 @@ func TestResolveDownloadDirFromRules_UnknownMediaTypeDoesNotMisroute(t *testing.
 		t.Fatalf("ResolveDownloadDirFromRules(typedOnlyRules, Movie, \"\") = %q, want /movies/download/movie", got)
 	}
 }
+
+func TestResolveExplicitDownloadDirFromRules_ExactRootAndDisambiguation(t *testing.T) {
+	multiDiskRules := []any{
+		map[string]any{
+			"name":                     "媒体库1",
+			"priority":                 0,
+			"monitor_type":             "downloader",
+			"download_path":            "/Media1/Downloads",
+			"download_type_folder":     true,
+			"download_category_folder": true,
+		},
+		map[string]any{
+			"name":                     "媒体库2",
+			"priority":                 1,
+			"monitor_type":             "downloader",
+			"download_path":            "/Media2/Downloads/",
+			"download_type_folder":     true,
+			"download_category_folder": true,
+		},
+		map[string]any{
+			"name":          "媒体库3平铺",
+			"priority":      2,
+			"monitor_type":  "downloader",
+			"download_path": "/Media3/Flat",
+		},
+		map[string]any{
+			"name":                     "已禁用盘",
+			"enabled":                  false,
+			"priority":                 0,
+			"monitor_type":             "downloader",
+			"download_path":            "/MediaDisabled/Downloads",
+			"download_type_folder":     true,
+			"download_category_folder": true,
+		},
+		map[string]any{
+			"name":                     "手动整理盘",
+			"priority":                 0,
+			"monitor_type":             "manual",
+			"download_path":            "/MediaManual/Downloads",
+			"download_type_folder":     true,
+			"download_category_folder": true,
+		},
+		map[string]any{
+			"name":                     "POSIX根目录规则",
+			"priority":                 3,
+			"monitor_type":             "downloader",
+			"download_path":            "/",
+			"download_type_folder":     true,
+			"download_category_folder": true,
+		},
+		map[string]any{
+			"name":                     "Windows目录规则",
+			"priority":                 4,
+			"monitor_type":             "downloader",
+			"download_path":            `D:\Downloads\`,
+			"download_type_folder":     true,
+			"download_category_folder": true,
+		},
+		map[string]any{
+			"name":                     "Windows盘符根规则",
+			"priority":                 5,
+			"monitor_type":             "downloader",
+			"download_path":            `E:\`,
+			"download_type_folder":     true,
+			"download_category_folder": false,
+		},
+		map[string]any{
+			"name":                     "Windows UNC规则",
+			"priority":                 6,
+			"monitor_type":             "downloader",
+			"download_path":            `\\NAS\Downloads`,
+			"download_type_folder":     true,
+			"download_category_folder": true,
+		},
+		map[string]any{
+			"name":                     "带local前缀规则",
+			"priority":                 7,
+			"monitor_type":             "downloader",
+			"download_path":            "local:/MediaLocal/Downloads",
+			"download_type_folder":     true,
+			"download_category_folder": true,
+		},
+	}
+
+	cases := []struct {
+		name     string
+		savePath string
+		mType    MediaType
+		cat      string
+		want     string
+	}{
+		{
+			name:     "second_disk_with_trailing_slash",
+			savePath: "/Media2/Downloads/",
+			mType:    MediaTypeTV,
+			cat:      "欧美剧",
+			want:     "/Media2/Downloads/电视剧/欧美剧",
+		},
+		{
+			name:     "second_disk_without_trailing_slash",
+			savePath: "/Media2/Downloads",
+			mType:    MediaTypeMovie,
+			cat:      "华语电影",
+			want:     "/Media2/Downloads/电影/华语电影",
+		},
+		{
+			name:     "second_disk_with_local_prefix_preserves_prefix",
+			savePath: "local:/Media2/Downloads/",
+			mType:    MediaTypeTV,
+			cat:      "国漫",
+			want:     "local:/Media2/Downloads/电视剧/国漫",
+		},
+		{
+			name:     "rule_has_local_prefix_input_plain_keeps_plain",
+			savePath: "/MediaLocal/Downloads/",
+			mType:    MediaTypeTV,
+			cat:      "日番",
+			want:     "/MediaLocal/Downloads/电视剧/日番",
+		},
+		{
+			name:     "flat_root_switches_disabled_unchanged",
+			savePath: "/Media3/Flat/",
+			mType:    MediaTypeTV,
+			cat:      "欧美剧",
+			want:     "/Media3/Flat/",
+		},
+		{
+			name:     "disabled_rule_unchanged",
+			savePath: "/MediaDisabled/Downloads",
+			mType:    MediaTypeTV,
+			cat:      "欧美剧",
+			want:     "/MediaDisabled/Downloads",
+		},
+		{
+			name:     "manual_monitor_type_rule_unchanged",
+			savePath: "/MediaManual/Downloads",
+			mType:    MediaTypeTV,
+			cat:      "欧美剧",
+			want:     "/MediaManual/Downloads",
+		},
+		{
+			name:     "custom_non_root_path_passthrough",
+			savePath: "/Custom/Manual/Save",
+			mType:    MediaTypeTV,
+			cat:      "欧美剧",
+			want:     "/Custom/Manual/Save",
+		},
+		{
+			name:     "already_has_subdirs_passthrough_no_duplicate",
+			savePath: "/Media2/Downloads/电视剧/欧美剧",
+			mType:    MediaTypeTV,
+			cat:      "欧美剧",
+			want:     "/Media2/Downloads/电视剧/欧美剧",
+		},
+		{
+			name:     "dotdot_not_folded_to_root",
+			savePath: "/Media2/Downloads/sub/..",
+			mType:    MediaTypeTV,
+			cat:      "欧美剧",
+			want:     "/Media2/Downloads/sub/..",
+		},
+		{
+			name:     "non_local_storage_prefix_not_matched_to_local_root",
+			savePath: "u115:/Media2/Downloads",
+			mType:    MediaTypeTV,
+			cat:      "欧美剧",
+			want:     "u115:/Media2/Downloads",
+		},
+		{
+			name:     "posix_root_matched_without_emptying",
+			savePath: "/",
+			mType:    MediaTypeMovie,
+			cat:      "外语电影",
+			want:     "/电影/外语电影",
+		},
+		{
+			name:     "windows_drive_dir_matched_and_keeps_backslash_style",
+			savePath: `D:\Downloads`,
+			mType:    MediaTypeTV,
+			cat:      "国漫",
+			want:     `D:\Downloads\电视剧\国漫`,
+		},
+		{
+			name:     "windows_drive_dir_forward_slash_matches_backslash_rule",
+			savePath: "d:/Downloads/",
+			mType:    MediaTypeTV,
+			cat:      "国漫",
+			want:     "d:/Downloads/电视剧/国漫",
+		},
+		{
+			name:     "windows_drive_root_matched",
+			savePath: `E:\`,
+			mType:    MediaTypeMovie,
+			cat:      "华语电影",
+			want:     `E:\电影`,
+		},
+		{
+			name:     "windows_unc_root_matched",
+			savePath: `\\NAS\Downloads\`,
+			mType:    MediaTypeTV,
+			cat:      "日番",
+			want:     `\\NAS\Downloads\电视剧\日番`,
+		},
+		{
+			name:     "malicious_category_traversal_blocked",
+			savePath: "/Media2/Downloads/",
+			mType:    MediaTypeTV,
+			cat:      "../../etc/passwd",
+			want:     "/Media2/Downloads/电视剧",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ResolveExplicitDownloadDirFromRules(multiDiskRules, tc.savePath, tc.mType, tc.cat)
+			if got != tc.want {
+				t.Fatalf("ResolveExplicitDownloadDirFromRules(%q, %q, %q) = %q, want %q",
+					tc.savePath, tc.mType, tc.cat, got, tc.want)
+			}
+		})
+	}
+
+	// 同根路径多规则消歧：按 media_type / media_category 特异度 + unmatched 惩罚 + priority 选优，且未知类型不跨类型误选
+	sameRootRules := []any{
+		map[string]any{
+			"name":                     "同根电影仅类型",
+			"priority":                 0,
+			"monitor_type":             "downloader",
+			"media_type":               "电影",
+			"download_path":            "/Media2/Shared",
+			"download_type_folder":     true,
+			"download_category_folder": false,
+		},
+		map[string]any{
+			"name":                     "同根日番仅分类",
+			"priority":                 1,
+			"monitor_type":             "downloader",
+			"media_type":               "电视剧",
+			"media_category":           "日番",
+			"download_path":            "/Media2/Shared",
+			"download_type_folder":     false,
+			"download_category_folder": true,
+		},
+		map[string]any{
+			"name":                     "同根剧集双开",
+			"priority":                 2,
+			"monitor_type":             "downloader",
+			"media_type":               "电视剧",
+			"download_path":            "/Media2/Shared",
+			"download_type_folder":     true,
+			"download_category_folder": true,
+		},
+	}
+
+	if got := ResolveExplicitDownloadDirFromRules(sameRootRules, "/Media2/Shared/", MediaTypeMovie, "华语电影"); got != "/Media2/Shared/电影" {
+		t.Fatalf("同根电影规则应仅拼类型 /Media2/Shared/电影，实际=%q", got)
+	}
+	if got := ResolveExplicitDownloadDirFromRules(sameRootRules, "/Media2/Shared/", MediaTypeTV, "日番"); got != "/Media2/Shared/日番" {
+		t.Fatalf("同根日番特异规则应仅拼分类 /Media2/Shared/日番，实际=%q", got)
+	}
+	if got := ResolveExplicitDownloadDirFromRules(sameRootRules, "/Media2/Shared/", MediaTypeTV, "欧美剧"); got != "/Media2/Shared/电视剧/欧美剧" {
+		t.Fatalf("同根剧集通配规则应双开拼接 /Media2/Shared/电视剧/欧美剧，实际=%q", got)
+	}
+	if got := ResolveExplicitDownloadDirFromRules(sameRootRules, "/Media2/Shared/", MediaTypeTV, ""); got != "/Media2/Shared/电视剧" {
+		t.Fatalf("同根空分类剧集应跳过高优限定日番规则命中通配剧集规则 /Media2/Shared/电视剧，实际=%q", got)
+	}
+	// 未知媒体类型不得误选限定了 media_type 的规则，保持原样
+	if got := ResolveExplicitDownloadDirFromRules(sameRootRules, "/Media2/Shared/", MediaTypeUnknown, "日番"); got != "/Media2/Shared/" {
+		t.Fatalf("同根未知媒体类型不得跨类型误选限定规则，实际=%q", got)
+	}
+	// 增加通用规则后，未知媒体类型应命中通用规则
+	sameRootWithGeneric := append(append([]any(nil), sameRootRules...), map[string]any{
+		"name":                     "同根通用",
+		"priority":                 10,
+		"monitor_type":             "downloader",
+		"download_path":            "/Media2/Shared",
+		"download_type_folder":     true,
+		"download_category_folder": true,
+	})
+	if got := ResolveExplicitDownloadDirFromRules(sameRootWithGeneric, "/Media2/Shared/", MediaTypeUnknown, "纪录片"); got != "/Media2/Shared/纪录片" {
+		t.Fatalf("同根存在通用规则时未知类型应命中通用规则拼分类 /Media2/Shared/纪录片，实际=%q", got)
+	}
+}
+
+func TestInspectExplicitDownloadRootSubdirNeeds(t *testing.T) {
+	rules := []any{
+		map[string]any{
+			"name":                     "双开根",
+			"monitor_type":             "downloader",
+			"download_path":            "/Media2/Both",
+			"download_type_folder":     true,
+			"download_category_folder": true,
+		},
+		map[string]any{
+			"name":                     "仅类型根",
+			"monitor_type":             "downloader",
+			"download_path":            "/Media2/TypeOnly",
+			"download_type_folder":     true,
+			"download_category_folder": false,
+		},
+		map[string]any{
+			"name":          "平铺根",
+			"monitor_type":  "downloader",
+			"download_path": "/Media3/Flat",
+		},
+		map[string]any{
+			"name":                     "同根电影仅类型",
+			"monitor_type":             "downloader",
+			"media_type":               "电影",
+			"download_path":            "/Media4/Mixed",
+			"download_type_folder":     true,
+			"download_category_folder": false,
+		},
+		map[string]any{
+			"name":                     "同根剧集开分类",
+			"monitor_type":             "downloader",
+			"media_type":               "电视剧",
+			"download_path":            "/Media4/Mixed",
+			"download_type_folder":     true,
+			"download_category_folder": true,
+		},
+	}
+
+	if nt, nc := InspectExplicitDownloadRootSubdirNeeds(rules, "/Custom/Manual/Save", MediaTypeTV); nt || nc {
+		t.Fatalf("非规则根应返回 (false, false)，实际=(%v, %v)", nt, nc)
+	}
+	if nt, nc := InspectExplicitDownloadRootSubdirNeeds(rules, "/Media2/Both/电视剧/欧美剧", MediaTypeTV); nt || nc {
+		t.Fatalf("已带子目录路径应返回 (false, false)，实际=(%v, %v)", nt, nc)
+	}
+	if nt, nc := InspectExplicitDownloadRootSubdirNeeds(rules, "/Media3/Flat/", MediaTypeTV); nt || nc {
+		t.Fatalf("双关规则根应返回 (false, false)，实际=(%v, %v)", nt, nc)
+	}
+	if nt, nc := InspectExplicitDownloadRootSubdirNeeds(rules, "/Media2/TypeOnly/", MediaTypeTV); !nt || nc {
+		t.Fatalf("仅类型规则根应返回 (true, false)，实际=(%v, %v)", nt, nc)
+	}
+	if nt, nc := InspectExplicitDownloadRootSubdirNeeds(rules, "local:/Media2/Both/", ""); !nt || !nc {
+		t.Fatalf("双开规则根应返回 (true, true)，实际=(%v, %v)", nt, nc)
+	}
+	if nt, nc := InspectExplicitDownloadRootSubdirNeeds(rules, "/Media4/Mixed", MediaTypeMovie); !nt || nc {
+		t.Fatalf("同根已知电影应过滤剧集规则返回 (true, false)，实际=(%v, %v)", nt, nc)
+	}
+	if nt, nc := InspectExplicitDownloadRootSubdirNeeds(rules, "/Media4/Mixed", MediaTypeTV); !nt || !nc {
+		t.Fatalf("同根已知剧集应返回 (true, true)，实际=(%v, %v)", nt, nc)
+	}
+}
