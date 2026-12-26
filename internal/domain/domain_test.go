@@ -76,3 +76,65 @@ func TestPriorityEncodingAndUpgrade(t *testing.T) {
 		t.Fatalf("跨高档必触发洗版")
 	}
 }
+
+func TestFormatResourceTerm(t *testing.T) {
+	cases := []struct {
+		name string
+		pm   *domain.ParsedMedia
+		want string
+	}{
+		{
+			name: "nil_parsed",
+			pm:   nil,
+			want: "",
+		},
+		{
+			name: "without_effect_unchanged",
+			pm: &domain.ParsedMedia{
+				ResourcePix:  "2160p",
+				ResourceType: "WEB-DL",
+				VideoEncode:  "H265",
+				AudioEncode:  "DDP 5.1",
+			},
+			want: "2160p WEB-DL H265 DDP 5.1",
+		},
+		{
+			name: "with_dv_effect",
+			pm: &domain.ParsedMedia{
+				ResourcePix:    "2160p",
+				ResourceType:   "WEB-DL",
+				VideoEncode:    "H265",
+				ResourceEffect: "DV",
+				AudioEncode:    "DDP 5.1",
+			},
+			want: "2160p WEB-DL H265 DV DDP 5.1",
+		},
+		{
+			name: "with_multi_effects_and_dedup",
+			pm: &domain.ParsedMedia{
+				ResourcePix:    "2160p",
+				ResourceType:   "BluRay 3D",
+				VideoEncode:    "HEVC",
+				ResourceEffect: "3D DV HDR10+ dv",
+				AudioEncode:    "TrueHD 7.1",
+			},
+			want: "2160p BluRay 3D HEVC DV HDR10+ TrueHD 7.1",
+		},
+		{
+			name: "effect_only_no_audio",
+			pm: &domain.ParsedMedia{
+				ResourcePix:    "1080p",
+				ResourceType:   "WEB-DL",
+				ResourceEffect: "HLG",
+			},
+			want: "1080p WEB-DL HLG",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := domain.FormatResourceTerm(tc.pm); got != tc.want {
+				t.Fatalf("FormatResourceTerm() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

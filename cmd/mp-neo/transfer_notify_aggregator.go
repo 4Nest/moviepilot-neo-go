@@ -40,6 +40,7 @@ type aggregatedTransferBatch struct {
 	Season         int
 	VoteAverage    float64
 	ResourceTerm   string
+	ResourceEffect string
 	WebSource      string
 	Variant        string
 	ReleaseGroup   string
@@ -206,6 +207,7 @@ func (a *transferNotifyAggregator) Add(p chain.TransferCompleteEventPayload) {
 			Season:         p.Season,
 			VoteAverage:    p.VoteAverage,
 			ResourceTerm:   strings.TrimSpace(p.ResourceTerm),
+			ResourceEffect: strings.TrimSpace(p.ResourceEffect),
 			WebSource:      strings.TrimSpace(p.WebSource),
 			Variant:        variantText,
 			ReleaseGroup:   strings.TrimSpace(p.ReleaseGroup),
@@ -251,6 +253,9 @@ func (a *transferNotifyAggregator) Add(p chain.TransferCompleteEventPayload) {
 	}
 	if b.ResourceTerm == "" && strings.TrimSpace(p.ResourceTerm) != "" {
 		b.ResourceTerm = strings.TrimSpace(p.ResourceTerm)
+	}
+	if b.ResourceEffect == "" && strings.TrimSpace(p.ResourceEffect) != "" {
+		b.ResourceEffect = strings.TrimSpace(p.ResourceEffect)
 	}
 	if b.WebSource == "" && strings.TrimSpace(p.WebSource) != "" {
 		b.WebSource = strings.TrimSpace(p.WebSource)

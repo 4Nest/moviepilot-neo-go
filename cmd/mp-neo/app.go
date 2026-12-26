@@ -4276,8 +4276,9 @@ func bindNotificationEvents(
 				"category":       category,
 				"vote_average":   voteArg,
 				"overview":       batch.Overview,
-				"resource_term":  resTerm,
-				"webSource":      batch.WebSource,
+				"resource_term":   resTerm,
+				"resource_effect": batch.ResourceEffect,
+				"webSource":       batch.WebSource,
 				"variant":        batch.Variant,
 				"releaseGroup":   releaseGroup,
 				"resource_team":  releaseGroup,
@@ -5851,15 +5852,11 @@ func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Conte
 	}
 	seasonEp := strings.TrimSpace(seasonFmt + dlEps)
 	resTerm := ""
+	resEffect := ""
 	webSource := ""
 	if meta != nil {
-		var parts []string
-		for _, p := range []string{meta.ResourcePix, meta.ResourceType, meta.VideoEncode, meta.AudioEncode} {
-			if t := strings.TrimSpace(p); t != "" {
-				parts = append(parts, t)
-			}
-		}
-		resTerm = strings.Join(parts, " ")
+		resTerm = domain.FormatResourceTerm(meta)
+		resEffect = strings.TrimSpace(meta.ResourceEffect)
 		webSource = strings.TrimSpace(meta.WebSource)
 	}
 	hrText := ""
@@ -5879,6 +5876,7 @@ func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Conte
 		"site_name":         strings.TrimSpace(tor.SiteName),
 		"webSource":         webSource,
 		"resource_term":     resTerm,
+		"resource_effect":   resEffect,
 		"size":              indexer.FormatTorrentSizeForDisplay(tor.Size),
 		"original_name":     cleanTitle,
 		"torrent_title":     cleanTitle,

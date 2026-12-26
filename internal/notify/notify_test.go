@@ -544,3 +544,32 @@ func TestTemplateSandboxSecurityAndPreview(t *testing.T) {
 		t.Fatalf("沙箱未能阻止函数/方法逃逸调用: called=%v rendered=%q", called, rendered)
 	}
 }
+
+func TestFormatKVValueHTML_PreservesMultiWordTagsAndLongQuality(t *testing.T) {
+	// 1. 标签仅按标点分隔，绝不按空格拆词（Dolby Vision / Blu-Ray 保持完整胶囊）
+	tagHTML := formatKVValueHTML("标签", "国语, 中字, Dolby Vision, HDR10+, Blu-Ray, 官方")
+	wantTags := "<code>国语</code> <code>中字</code> <code>Dolby Vision</code> <code>HDR10+</code> <code>Blu-Ray</code> <code>官方</code>"
+	if tagHTML != wantTags {
+		t.Fatalf("多词标签被错误拆词:\ngot:  %s\nwant: %s", tagHTML, wantTags)
+	}
+
+	// 支持中文顿号/逗号/分号/竖线/斜杠分隔并 TrimSpace
+	mixedTagHTML := formatKVValueHTML("标签", "Dolby Vision、HDR10+；Blu-Ray | 国语 / 中字")
+	wantMixed := "<code>Dolby Vision</code> <code>HDR10+</code> <code>Blu-Ray</code> <code>国语</code> <code>中字</code>"
+	if mixedTagHTML != wantMixed {
+		t.Fatalf("混合标点分隔标签渲染错误:\ngot:  %s\nwant: %s", mixedTagHTML, wantMixed)
+	}
+
+	// 2. 质量 <code> 长度阈值放宽至 80 rune：55 rune 长质量串保持等宽胶囊，超过 80 rune 退化为普通文本
+	longQuality := "TX 2160p WEB-DL H265 DV HDR10+ TrueHD Atmos 7.1 10bit" // 53 runes (>44, <=80)
+	qHTML := formatKVValueHTML("质量", longQuality)
+	wantQ := "<code>" + EscapeRichHTML(longQuality) + "</code>"
+	if qHTML != wantQ {
+		t.Fatalf("45~80 rune 的质量串应保留 <code> 样式:\ngot:  %s\nwant: %s", qHTML, wantQ)
+	}
+
+	tooLongQuality := strings.Repeat("A", 81)
+	if got := formatKVValueHTML("质量", tooLongQuality); strings.Contains(got, "<code>") {
+		t.Fatalf("超过 80 rune 的质量串不应包裹 <code>: got=%s", got)
+	}
+}

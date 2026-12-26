@@ -2823,6 +2823,25 @@ func mcpArgInt(v any) (int, bool) {
 	}
 }
 
+func mcpArgInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int64:
+		return x, true
+	case json.Number:
+		n, err := x.Int64()
+		return n, err == nil
+	case float64:
+		if x == math.Trunc(x) && !math.IsInf(x, 0) && !math.IsNaN(x) {
+			return int64(x), true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
 func mcpArgBool(v any) (bool, bool) {
 	switch x := v.(type) {
 	case bool:
@@ -3735,6 +3754,9 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		episodes    string
 		posterURL   string
 		backdropURL string
+		resTerm     string
+		resEffect   string
+		webSource   string
 	)
 	if a.deps.Recognizer != nil && mediaTitle != "" {
 		if pm, perr := a.deps.Recognizer.Parse(ctx, mediaTitle, description, nil, false); perr == nil && pm != nil {
@@ -3744,6 +3766,9 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			if pm.Year != "" {
 				mediaYear = pm.Year
 			}
+			resTerm = domain.FormatResourceTerm(pm)
+			resEffect = strings.TrimSpace(pm.ResourceEffect)
+			webSource = strings.TrimSpace(pm.WebSource)
 			if domain.NormalizeMediaType(mediaType) == domain.MediaTypeTV {
 				pS, pE := formatParsedSeasonEpisodes(pm)
 				seasons = pS
@@ -4120,6 +4145,24 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		}
 	}
 	if a.deps.Bus != nil && !resAlreadyExists && !skipHistInsert {
+		if resTerm == "" && a.deps.Recognizer != nil && torrentName != "" {
+			if pm, perr := a.deps.Recognizer.Parse(ctx, torrentName, description, nil, false); perr == nil && pm != nil {
+				resTerm = domain.FormatResourceTerm(pm)
+				if resEffect == "" {
+					resEffect = strings.TrimSpace(pm.ResourceEffect)
+				}
+				if webSource == "" {
+					webSource = strings.TrimSpace(pm.WebSource)
+				}
+			}
+		}
+		var sizeBytes int64
+		if rawSize, ok := mcpArgInt64(args["size_bytes"]); ok && rawSize > 0 {
+			sizeBytes = rawSize
+		} else if rawSize, ok := mcpArgInt64(args["size"]); ok && rawSize > 0 {
+			sizeBytes = rawSize
+		}
+		sizeText := indexer.FormatTorrentSizeForDisplay(sizeBytes)
 		titleYear := mediaTitle
 		if mediaYear != "" && !strings.Contains(titleYear, mediaYear) {
 			titleYear = fmt.Sprintf("%s (%s)", mediaTitle, mediaYear)
@@ -4135,6 +4178,10 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			"season_episode":    strings.TrimSpace(seasons + episodes),
 			"download_episodes": episodes,
 			"site_name":         torrentSite,
+			"webSource":         webSource,
+			"resource_term":     resTerm,
+			"resource_effect":   resEffect,
+			"size":              sizeText,
 			"original_name":     torrentName,
 			"torrent_title":     torrentName,
 			"page_url":          strings.TrimSpace(pageURL),
@@ -4142,6 +4189,9 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			"image":             backdropURL,
 			"username":          strings.TrimSpace(username),
 			"channel":           "MCP",
+		}
+		if sizeBytes > 0 {
+			dlPayload["size_bytes"] = sizeBytes
 		}
 		if tmdbID > 0 {
 			dlPayload["tmdbid"] = tmdbID
