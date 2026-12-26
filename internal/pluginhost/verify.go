@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"compress/gzip"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"debug/elf"
 	"debug/macho"
@@ -340,18 +341,32 @@ func SafeExtractArchive(archivePath, origName, destDir string, maxBytes int64, m
 	}
 
 	// 若 manifest.yaml 位于唯一的单层子目录下，自动展平提升至 destDir
+	// 先将外层包裹目录重命名为随机安全临时名，消除内部子项与包裹目录同名时的 os.Rename 碰撞。
 	if _, err := os.Stat(filepath.Join(cleanDest, "manifest.yaml")); errors.Is(err, os.ErrNotExist) {
 		entries, rErr := os.ReadDir(cleanDest)
 		if rErr == nil && len(entries) == 1 && entries[0].IsDir() {
 			nestedDir := filepath.Join(cleanDest, entries[0].Name())
 			if _, mErr := os.Stat(filepath.Join(nestedDir, "manifest.yaml")); mErr == nil {
-				subEntries, _ := os.ReadDir(nestedDir)
+				var randBuf [8]byte
+				if _, rErr := rand.Read(randBuf[:]); rErr != nil {
+					return fmt.Errorf("生成展平临时目录名失败: %w", rErr)
+				}
+				stagingNested := filepath.Join(cleanDest, ".mp-flatten-"+hex.EncodeToString(randBuf[:]))
+				if err := os.Rename(nestedDir, stagingNested); err != nil {
+					return err
+				}
+				subEntries, sErr := os.ReadDir(stagingNested)
+				if sErr != nil {
+					return sErr
+				}
 				for _, sub := range subEntries {
-					if err := os.Rename(filepath.Join(nestedDir, sub.Name()), filepath.Join(cleanDest, sub.Name())); err != nil {
+					if err := os.Rename(filepath.Join(stagingNested, sub.Name()), filepath.Join(cleanDest, sub.Name())); err != nil {
 						return err
 					}
 				}
-				_ = os.Remove(nestedDir)
+				if err := os.Remove(stagingNested); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -442,15 +457,19 @@ func extractTarGzSafe(archivePath, cleanDest string, maxBytes int64, maxFiles in
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
+			fileCount++
+			if fileCount > maxFiles {
+				return fmt.Errorf("归档条目数超过安全上限 (%d)", maxFiles)
+			}
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA:
 			fileCount++
 			if fileCount > maxFiles {
-				return fmt.Errorf("归档文件数超过安全上限 (%d)", maxFiles)
+				return fmt.Errorf("归档条目数超过安全上限 (%d)", maxFiles)
 			}
-			if hdr.Size < 0 || totalBytes+hdr.Size > maxBytes {
+			if hdr.Size < 0 || hdr.Size > maxBytes-totalBytes {
 				return fmt.Errorf("归档解压体积超过安全上限 (%d MB)", maxBytes/(1024*1024))
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -505,6 +524,10 @@ func extractZipSafe(archivePath, cleanDest string, maxBytes int64, maxFiles int)
 			return err
 		}
 		if zf.FileInfo().IsDir() {
+			fileCount++
+			if fileCount > maxFiles {
+				return fmt.Errorf("归档条目数超过安全上限 (%d)", maxFiles)
+			}
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
@@ -512,9 +535,10 @@ func extractZipSafe(archivePath, cleanDest string, maxBytes int64, maxFiles int)
 		}
 		fileCount++
 		if fileCount > maxFiles {
-			return fmt.Errorf("归档文件数超过安全上限 (%d)", maxFiles)
+			return fmt.Errorf("归档条目数超过安全上限 (%d)", maxFiles)
 		}
-		if zf.UncompressedSize64 > uint64(maxBytes) || totalBytes+int64(zf.UncompressedSize64) > maxBytes {
+		remaining := maxBytes - totalBytes
+		if zf.UncompressedSize64 > uint64(remaining) {
 			return fmt.Errorf("归档解压体积超过安全上限 (%d MB)", maxBytes/(1024*1024))
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -533,7 +557,6 @@ func extractZipSafe(archivePath, cleanDest string, maxBytes int64, maxFiles int)
 			_ = rc.Close()
 			return err
 		}
-		remaining := maxBytes - totalBytes
 		n, copyErr := io.Copy(outF, io.LimitReader(rc, remaining+1))
 		closeErr := outF.Close()
 		_ = rc.Close()

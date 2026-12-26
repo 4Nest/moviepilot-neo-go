@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -1633,7 +1634,17 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "存储网关未配置"})
 			return
 		}
-		entries, err := m.caps.Storage.ListFiles(r.Context(), storage, reqPath)
+		cloudRoots, err := m.collectAllowedCloudRoots(r.Context(), storage, "")
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		cleanCloudPath, err := validateCloudPathInAllowedRoots(reqPath, cloudRoots)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		entries, err := m.caps.Storage.ListFiles(r.Context(), storage, cleanCloudPath)
 		if err != nil {
 			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
@@ -1686,6 +1697,22 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				return
 			}
 			reqPath = realPath
+		} else {
+			cloudRoots, err := m.collectAllowedCloudRoots(r.Context(), storage, "")
+			if err != nil {
+				writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+				return
+			}
+			if reqPath == "" {
+				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: "安全拦截：读取云盘文件必须提供已授权媒体库根目录内的路径"})
+				return
+			}
+			cleanCloudPath, err := validateCloudPathInAllowedRoots(reqPath, cloudRoots)
+			if err != nil {
+				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+				return
+			}
+			reqPath = cleanCloudPath
 		}
 
 		if m.caps.Storage == nil {
@@ -1796,7 +1823,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			return
 		}
 
-		// 安全约束 4：本地与 STRM 目录必须在已配置媒体库根目录之内（防符号链接逃逸）
+		// 安全约束 4：本地、STRM 与云盘目录均必须在已配置媒体库根目录之内（防符号链接逃逸与非授权云盘目录覆盖）
 		cleanTargetPath := destPath
 		if target == pluginsdk.StorageWriteTargetLibraryLocal || target == pluginsdk.StorageWriteTargetStrmDir {
 			roots, rErr := m.collectAllowedRoots(r.Context(), target)
@@ -1805,6 +1832,21 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				return
 			}
 			validated, vErr := validatePathInAllowedRoots(destPath, roots, false)
+			if vErr != nil {
+				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: vErr.Error()})
+				return
+			}
+			cleanTargetPath = validated
+		} else if target == pluginsdk.StorageWriteTargetCloud {
+			if strings.TrimSpace(storage) == "" {
+				storage = "u115"
+			}
+			cloudRoots, rErr := m.collectAllowedCloudRoots(r.Context(), storage, target)
+			if rErr != nil {
+				writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: rErr.Error()})
+				return
+			}
+			validated, vErr := validateCloudPathInAllowedRoots(destPath, cloudRoots)
 			if vErr != nil {
 				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: vErr.Error()})
 				return
@@ -2666,6 +2708,98 @@ func (m *Manager) collectAllowedRoots(ctx context.Context, target string) ([]str
 		}
 	}
 	return roots, nil
+}
+
+// normalizeStorageSlug 归一化存储类型标识，消除 u115/115/cloud115 与 u139/139/cloud139 等别名差异。
+func normalizeStorageSlug(storage string) string {
+	s := strings.ToLower(strings.TrimSpace(storage))
+	switch s {
+	case "", "local":
+		return "local"
+	case "u115", "115", "cloud115":
+		return "u115"
+	case "u139", "139", "cloud139":
+		return "u139"
+	default:
+		return s
+	}
+}
+
+// collectAllowedCloudRoots 按存储类型与用途收集宿主已配置的云盘根目录白名单：
+// - target=""（list/read）：收集对应云盘存储的 DownloadPath 与 LibraryPath；
+// - target="cloud"（write）：仅收集对应云盘存储的 LibraryPath，防止写入或覆盖非授权云盘目录。
+func (m *Manager) collectAllowedCloudRoots(ctx context.Context, storage, target string) ([]string, error) {
+	wantStorage := normalizeStorageSlug(storage)
+	if wantStorage == "" || wantStorage == "local" {
+		return nil, nil
+	}
+	dirs, err := m.listConfiguredDirectories(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{})
+	var roots []string
+	addRoot := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" || strings.ContainsRune(p, 0) || strings.Contains(p, "\\") || !strings.HasPrefix(p, "/") {
+			return
+		}
+		if err := rejectUnsafePath(p); err != nil {
+			return
+		}
+		clean := path.Clean(p)
+		if !strings.HasPrefix(clean, "/") {
+			return
+		}
+		if _, dup := seen[clean]; !dup {
+			seen[clean] = struct{}{}
+			roots = append(roots, clean)
+		}
+	}
+
+	for _, d := range dirs {
+		switch target {
+		case pluginsdk.StorageWriteTargetCloud:
+			if normalizeStorageSlug(d.LibraryStorage) == wantStorage {
+				addRoot(d.LibraryPath)
+			}
+		default:
+			if normalizeStorageSlug(d.Storage) == wantStorage {
+				addRoot(d.DownloadPath)
+			}
+			if normalizeStorageSlug(d.LibraryStorage) == wantStorage {
+				addRoot(d.LibraryPath)
+			}
+		}
+	}
+	return roots, nil
+}
+
+// validateCloudPathInAllowedRoots 校验云盘目标路径必须为规范 POSIX 绝对路径且落在已授权云盘根目录之内。
+func validateCloudPathInAllowedRoots(targetPath string, allowedRoots []string) (string, error) {
+	if err := rejectUnsafePath(targetPath); err != nil {
+		return "", err
+	}
+	if len(allowedRoots) == 0 {
+		return "", errors.New("安全拦截：宿主未配置允许访问的云盘媒体库根目录")
+	}
+	trimmed := strings.TrimSpace(targetPath)
+	if strings.Contains(trimmed, "\\") || !strings.HasPrefix(trimmed, "/") {
+		return "", errors.New("安全拦截：云盘路径必须为以 '/' 开头的规范绝对路径")
+	}
+	cleanTarget := path.Clean(trimmed)
+	if !strings.HasPrefix(cleanTarget, "/") {
+		return "", errors.New("安全拦截：云盘路径非法")
+	}
+	for _, root := range allowedRoots {
+		if root == "/" {
+			return cleanTarget, nil
+		}
+		if cleanTarget == root || strings.HasPrefix(cleanTarget, root+"/") {
+			return cleanTarget, nil
+		}
+	}
+	return "", fmt.Errorf("安全拦截：云盘路径 %q 不在已配置的媒体库根目录范围之内", targetPath)
 }
 
 func rejectUnsafePath(p string) error {

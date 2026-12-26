@@ -474,7 +474,10 @@ requires:
 	}, pluginhost.Capabilities{
 		EventBus:           bus,
 		Events:             bus,
-		Directories:        &mockDirectories{dirs: []pluginsdk.DirectoryMapping{{Name: "主库", Storage: "local", LibraryStorage: "local", LibraryPath: libRoot, StrmPath: strmRoot}}},
+		Directories: &mockDirectories{dirs: []pluginsdk.DirectoryMapping{
+			{Name: "主库", Storage: "local", LibraryStorage: "local", LibraryPath: libRoot, StrmPath: strmRoot},
+			{Name: "115云库", Storage: "u115", DownloadPath: "/movies", LibraryStorage: "u115", LibraryPath: "/Media/Movies"},
+		}},
 		Storage:            storageMock,
 		MediaRecognize:     mockRecognize{},
 		Metadata:           mockMetadata{},
