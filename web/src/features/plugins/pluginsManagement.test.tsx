@@ -1397,5 +1397,96 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
       expect(screen.getByRole('button', { name: '立即授权 ui:esm' })).toBeInTheDocument()
       expect(container.querySelector('iframe')).toBeNull()
     })
+
+    it('Issue #364：PluginRegistryDrawer 在全局 staleTime 窗口内点击刷新目录应立即发起 refresh=true 请求并更新升级状态', async () => {
+      let refreshCalled = false
+      const getSpy = vi.spyOn(api, 'get').mockImplementation(async (path: string, params?: Record<string, unknown>) => {
+        if (path === 'plugin/registries') {
+          return { registries: [], download_proxy: '' }
+        }
+        if (path === 'plugin/registries/catalog') {
+          const isRefresh = params?.refresh === 'true'
+          if (isRefresh) refreshCalled = true
+          const ver = isRefresh ? '1.0.3' : '1.0.2'
+          return {
+            items: [
+              {
+                id: 'NotifyDemo',
+                name: '通知演示插件',
+                version: ver,
+                author: 'DemoAuthor',
+                registry_id: 'custom-demo',
+                registry_name: '自定义演示源',
+                trust_level: 'community',
+                compatible: true,
+                platform_supported: true,
+                installed: true,
+                installed_version: '1.0.2',
+                upgradable: isRefresh,
+                permissions: [],
+              },
+            ],
+            fetched_via_proxy: false,
+          }
+        }
+        return []
+      })
+
+      const { PluginRegistryDrawer } = await import('@/features/plugins/PluginRegistryDrawer')
+      const qc = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, staleTime: 15_000 },
+          mutations: { retry: false },
+        },
+      })
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter>
+            <PluginRegistryDrawer
+              open
+              onOpenChange={() => {}}
+              installedPlugins={[
+                {
+                  id: 'NotifyDemo',
+                  name: '通知演示插件',
+                  description: '',
+                  version: '1.0.2',
+                  author: 'DemoAuthor',
+                  enabled: true,
+                  running: true,
+                  health: 'healthy',
+                  state_raw: 'running',
+                  render_mode: 'declarative',
+                  trust_level: 'community',
+                  grant_status: 'granted',
+                  permissions: [],
+                  granted_permissions: [],
+                  pending_permissions: [],
+                  missing_binaries: [],
+                  can_rollback: false,
+                  backup_versions: [],
+                  hooks: [],
+                },
+              ]}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+
+      expect(await screen.findByText('通知演示插件')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '升级' })).toBeNull()
+
+      // 在 15s staleTime 内立即点击刷新目录，必须绕过 Query 缓存发起 refresh=true 请求
+      fireEvent.click(screen.getByRole('button', { name: '刷新插件目录' }))
+
+      expect(await screen.findByText(/可升级 v1\.0\.2 → v1\.0\.3/)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '升级' })).toBeInTheDocument()
+      expect(refreshCalled).toBe(true)
+      expect(getSpy).toHaveBeenCalledWith(
+        'plugin/registries/catalog',
+        { refresh: 'true', registry_id: undefined },
+        { cache: 'no-store' },
+      )
+    })
   })
 })

@@ -93,6 +93,13 @@ type CatalogResponse struct {
 	Plugins       []CatalogPluginItem   `json:"plugins"`
 }
 
+// FetchCatalogOptions 控制插件目录拉取行为。
+type FetchCatalogOptions struct {
+	// ForceRefresh 为 true 时，向远端拉取 registry.json 及签名时附加标准防缓存请求头，
+	// 绕过上游 CDN/代理缓存并在验签通过后更新本地缓存。
+	ForceRefresh bool
+}
+
 // InspectInstallRequest 是 POST /api/v1/plugin/install/inspect 的请求入参。
 type InspectInstallRequest struct {
 	RegistryID string `json:"registry_id"`
@@ -780,7 +787,7 @@ func applyDownloadProxy(proxyPrefix, rawURL string) string {
 	return strings.TrimRight(proxyPrefix, "/") + "/" + strings.TrimLeft(rawURL, "/")
 }
 
-func (m *Manager) fetchBytesDirect(ctx context.Context, targetURL string, maxSize int64) ([]byte, error) {
+func (m *Manager) fetchBytesDirect(ctx context.Context, targetURL string, maxSize int64, forceRefresh bool) ([]byte, error) {
 	if m.shouldEnforceExternalSSRF() {
 		if err := validateExternalFetchURL(ctx, targetURL); err != nil {
 			return nil, fmt.Errorf("安全拦截: %w", err)
@@ -791,6 +798,10 @@ func (m *Manager) fetchBytesDirect(ctx context.Context, targetURL string, maxSiz
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "MoviePilot-Neo-Go/"+m.cfg.CoreVersion)
+	if forceRefresh {
+		req.Header.Set("Cache-Control", "no-cache")
+		req.Header.Set("Pragma", "no-cache")
+	}
 	resp, err := m.httpClient(ctx).Do(req)
 	if err != nil {
 		return nil, err
@@ -811,8 +822,8 @@ func (m *Manager) fetchBytesDirect(ctx context.Context, targetURL string, maxSiz
 
 // fetchRegistryBytes 实现 C1 核心安全原则：registry.json 默认只直连拉取；
 // 仅在直连失败且配置了 PluginDownloadProxy 时才回退代理拉取，并返回 viaProxy=true 供 UI 明确标注。
-func (m *Manager) fetchRegistryBytes(ctx context.Context, targetURL, proxyPrefix string) (data []byte, viaProxy bool, err error) {
-	data, directErr := m.fetchBytesDirect(ctx, targetURL, 8<<20)
+func (m *Manager) fetchRegistryBytes(ctx context.Context, targetURL, proxyPrefix string, forceRefresh bool) (data []byte, viaProxy bool, err error) {
+	data, directErr := m.fetchBytesDirect(ctx, targetURL, 8<<20, forceRefresh)
 	if directErr == nil {
 		return data, false, nil
 	}
@@ -820,7 +831,7 @@ func (m *Manager) fetchRegistryBytes(ctx context.Context, targetURL, proxyPrefix
 		return nil, false, directErr
 	}
 	proxiedURL := applyDownloadProxy(proxyPrefix, targetURL)
-	data, proxyErr := m.fetchBytesDirect(ctx, proxiedURL, 8<<20)
+	data, proxyErr := m.fetchBytesDirect(ctx, proxiedURL, 8<<20, forceRefresh)
 	if proxyErr != nil {
 		return nil, false, fmt.Errorf("直连失败 (%v)，回退代理亦失败 (%v)", directErr, proxyErr)
 	}
@@ -1001,7 +1012,7 @@ func (m *Manager) loadBestOfficialFallback(src RegistrySource, pubKey string, is
 	return nil, "", false
 }
 
-func (m *Manager) fetchVerifiedRegistry(ctx context.Context, src RegistrySource, proxyPrefix string, verifiedMap map[string]pluginsdk.VerifiedPublisher) (*fetchedRegistry, error) {
+func (m *Manager) fetchVerifiedRegistry(ctx context.Context, src RegistrySource, proxyPrefix string, verifiedMap map[string]pluginsdk.VerifiedPublisher, forceRefresh bool) (*fetchedRegistry, error) {
 	isOfficial := src.ID == officialRegistryID || src.Builtin
 	isDefaultOfficial := isOfficial &&
 		normalizeRegistryURL(src.URL) == normalizeRegistryURL(DefaultOfficialRegistryURL)
@@ -1011,7 +1022,7 @@ func (m *Manager) fetchVerifiedRegistry(ctx context.Context, src RegistrySource,
 		pubKey = strings.TrimSpace(m.cfg.OfficialPublicKey)
 	}
 
-	rawIndex, viaProxy, err := m.fetchRegistryBytes(ctx, src.URL, proxyPrefix)
+	rawIndex, viaProxy, err := m.fetchRegistryBytes(ctx, src.URL, proxyPrefix, forceRefresh)
 	if err != nil {
 		if isOfficial {
 			if fallbackIdx, fallbackSrc, ok := m.loadBestOfficialFallback(src, pubKey, isDefaultOfficial); ok {
@@ -1065,7 +1076,7 @@ func (m *Manager) fetchVerifiedRegistry(ctx context.Context, src RegistrySource,
 	// 判断是否需要 ed25519 验签（official 强制使用内置公钥，命中 verified_publishers 强制使用对应作者公钥）
 	if isOfficial {
 		sigURL := src.URL + ".sig"
-		sigRaw, sigViaProxy, sigErr := m.fetchRegistryBytes(ctx, sigURL, proxyPrefix)
+		sigRaw, sigViaProxy, sigErr := m.fetchRegistryBytes(ctx, sigURL, proxyPrefix, forceRefresh)
 		if sigErr != nil {
 			if fallbackIdx, fallbackSrc, ok := m.loadBestOfficialFallback(src, pubKey, isDefaultOfficial); ok {
 				m.logHost("WARN", "plugin", "远端拉取官方插件索引签名失败，已回退本地验签快照", map[string]any{
@@ -1101,7 +1112,7 @@ func (m *Manager) fetchVerifiedRegistry(ctx context.Context, src RegistrySource,
 	normURL := normalizeRegistryURL(src.URL)
 	if pub, ok := verifiedMap[normURL]; ok {
 		sigURL := src.URL + ".sig"
-		sigRaw, sigViaProxy, sigErr := m.fetchRegistryBytes(ctx, sigURL, proxyPrefix)
+		sigRaw, sigViaProxy, sigErr := m.fetchRegistryBytes(ctx, sigURL, proxyPrefix, forceRefresh)
 		if sigErr != nil {
 			return nil, fmt.Errorf("认证作者源 %s 缺少签名文件 registry.json.sig: %w", pub.Name, sigErr)
 		}
@@ -1168,7 +1179,7 @@ func normalizeRegistryURL(raw string) string {
 	return NormalizeRegistryURL(raw)
 }
 
-func (m *Manager) loadAllRegistriesWithVerifiedMap(ctx context.Context) (sources []RegistrySource, proxyPrefix string, verifiedMap map[string]pluginsdk.VerifiedPublisher, officialFetched *fetchedRegistry, officialErr error, listErr error) {
+func (m *Manager) loadAllRegistriesWithVerifiedMap(ctx context.Context, forceRefresh bool) (sources []RegistrySource, proxyPrefix string, verifiedMap map[string]pluginsdk.VerifiedPublisher, officialFetched *fetchedRegistry, officialErr error, listErr error) {
 	var explicitProxy string
 	sources, explicitProxy, listErr = m.ListRegistries(ctx)
 	if listErr != nil {
@@ -1178,7 +1189,7 @@ func (m *Manager) loadAllRegistriesWithVerifiedMap(ctx context.Context) (sources
 	verifiedMap = make(map[string]pluginsdk.VerifiedPublisher)
 	for _, src := range sources {
 		if src.ID == officialRegistryID && src.Enabled {
-			officialFetched, officialErr = m.fetchVerifiedRegistry(ctx, src, proxyPrefix, nil)
+			officialFetched, officialErr = m.fetchVerifiedRegistry(ctx, src, proxyPrefix, nil, forceRefresh)
 			if officialErr == nil && officialFetched != nil && officialFetched.index != nil {
 				for _, vp := range officialFetched.index.VerifiedPublishers {
 					if vp.RegistryURL != "" && vp.PublicKey != "" {
@@ -1194,12 +1205,17 @@ func (m *Manager) loadAllRegistriesWithVerifiedMap(ctx context.Context) (sources
 
 // FetchCatalog 聚合拉取全部已启用插件源目录，判定信任等级、核心版本兼容性与可升级标记。
 func (m *Manager) FetchCatalog(ctx context.Context) (*CatalogResponse, error) {
+	return m.FetchCatalogWithOptions(ctx, FetchCatalogOptions{})
+}
+
+// FetchCatalogWithOptions 聚合拉取全部已启用插件源目录，支持通过 ForceRefresh 强制穿透上游缓存拉取最新索引。
+func (m *Manager) FetchCatalogWithOptions(ctx context.Context, opts FetchCatalogOptions) (*CatalogResponse, error) {
 	platformKey, platErr := CurrentPlatformKey()
 	if platErr != nil {
 		platformKey = runtime.GOOS + "/" + runtime.GOARCH
 	}
 
-	sources, proxyPrefix, verifiedMap, officialFetched, officialErr, listErr := m.loadAllRegistriesWithVerifiedMap(ctx)
+	sources, proxyPrefix, verifiedMap, officialFetched, officialErr, listErr := m.loadAllRegistriesWithVerifiedMap(ctx, opts.ForceRefresh)
 	if listErr != nil {
 		return nil, listErr
 	}
@@ -1226,7 +1242,7 @@ func (m *Manager) FetchCatalog(ctx context.Context) (*CatalogResponse, error) {
 		if src.ID == officialRegistryID {
 			fetched, err = officialFetched, officialErr
 		} else {
-			fetched, err = m.fetchVerifiedRegistry(ctx, src, proxyPrefix, verifiedMap)
+			fetched, err = m.fetchVerifiedRegistry(ctx, src, proxyPrefix, verifiedMap, opts.ForceRefresh)
 		}
 		if err != nil {
 			trust := pluginsdk.TrustLevelCommunity
@@ -1451,7 +1467,7 @@ func (m *Manager) resolveRegistryPlugin(ctx context.Context, registryID, pluginI
 	if pid == "" {
 		return nil, pluginsdk.RegistryPlugin{}, errors.New("plugin_id 不能为空")
 	}
-	sources, proxyPrefix, verifiedMap, officialFetched, officialErr, listErr := m.loadAllRegistriesWithVerifiedMap(ctx)
+	sources, proxyPrefix, verifiedMap, officialFetched, officialErr, listErr := m.loadAllRegistriesWithVerifiedMap(ctx, false)
 	if listErr != nil {
 		return nil, pluginsdk.RegistryPlugin{}, listErr
 	}
@@ -1470,7 +1486,7 @@ func (m *Manager) resolveRegistryPlugin(ctx context.Context, registryID, pluginI
 	if targetSrc.ID == officialRegistryID {
 		fetched, err = officialFetched, officialErr
 	} else {
-		fetched, err = m.fetchVerifiedRegistry(ctx, *targetSrc, proxyPrefix, verifiedMap)
+		fetched, err = m.fetchVerifiedRegistry(ctx, *targetSrc, proxyPrefix, verifiedMap, false)
 	}
 	if err != nil {
 		return nil, pluginsdk.RegistryPlugin{}, err

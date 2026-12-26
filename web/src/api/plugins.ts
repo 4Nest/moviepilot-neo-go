@@ -674,10 +674,14 @@ export async function deletePluginRegistry(idOrUrl: string): Promise<unknown> {
 }
 
 export async function fetchPluginCatalog(opts?: { refresh?: boolean; registryId?: string }): Promise<PluginCatalogResponse> {
-  const res = await api.get<unknown>('plugin/registries/catalog', {
-    refresh: opts?.refresh ? 'true' : undefined,
-    registry_id: opts?.registryId || undefined,
-  })
+  const res = await api.get<unknown>(
+    'plugin/registries/catalog',
+    {
+      refresh: opts?.refresh ? 'true' : undefined,
+      registry_id: opts?.registryId || undefined,
+    },
+    opts?.refresh ? { cache: 'no-store' } : undefined,
+  )
   const unwrapped = unwrapData<unknown>(res)
   if (Array.isArray(unwrapped)) {
     const items = unwrapped.map(normalizeCatalogEntry)

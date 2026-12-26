@@ -274,6 +274,7 @@ export function PluginRegistryDrawer({
       await queryClient.fetchQuery({
         queryKey: ['plugin', 'registries', 'catalog'],
         queryFn: () => fetchPluginCatalog({ refresh: true }),
+        staleTime: 0,
       })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '刷新插件目录失败，请稍后重试')
