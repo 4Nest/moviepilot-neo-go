@@ -121,7 +121,7 @@ func TestFindSuccessfulTransferHistoryByMediaEpisode_ExcludesMultiEpisodeAndFail
 	}
 
 	// 验证 GetStrmByCloudPath
-	byCloud, err := database.GetStrmByCloudPath(ctx, crCloudPath)
+	byCloud, err := database.GetStrmByCloudPath(ctx, "u115", crCloudPath)
 	if err != nil || byCloud == nil || byCloud.RemoteFileID != "fid_cr_011" || byCloud.StrmPath != crStrmPath {
 		t.Fatalf("GetStrmByCloudPath 异常: rec=%+v err=%v", byCloud, err)
 	}

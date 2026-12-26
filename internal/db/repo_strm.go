@@ -1679,70 +1679,121 @@ func mediaInfoStatusPriority(status string) int {
 	}
 }
 
-// ListStrmMediaInfoStatusDetailMap 批量查询一组 media_rel_path 的 MediaInfo 合并状态与错误详情（按 ready > pending > failed 优先级收敛，避免旧 key 覆写新 ready 状态）。
+func (d *DB) scanStrmMediaInfoStatusRows(ctx context.Context, relPaths []string, visit func(slug, rp, pickCode, st, lastErr string)) error {
+	if len(relPaths) == 0 {
+		return nil
+	}
+	unique := make([]string, 0, len(relPaths))
+	seen := make(map[string]struct{}, len(relPaths))
+	for _, rp := range relPaths {
+		if rp == "" {
+			continue
+		}
+		if _, ok := seen[rp]; ok {
+			continue
+		}
+		seen[rp] = struct{}{}
+		unique = append(unique, rp)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, rp := range chunk {
+			placeholders[i] = "?"
+			args[i] = rp
+		}
+		q := `SELECT storage_slug, media_rel_path, pick_code, probe_status, last_error FROM strm_mediainfo_cache WHERE media_rel_path IN (` + strings.Join(placeholders, ",") + `)`
+		rows, err := d.Query(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var rawSlug, rawRP, rawPickCode, rawStatus, rawLastErr sql.NullString
+			if serr := rows.Scan(&rawSlug, &rawRP, &rawPickCode, &rawStatus, &rawLastErr); serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			rp := rawRP.String
+			if rp == "" {
+				continue
+			}
+			visit(
+				normalizeStorageSlug(rawSlug.String),
+				rp,
+				strings.TrimSpace(rawPickCode.String),
+				strings.TrimSpace(rawStatus.String),
+				strings.TrimSpace(rawLastErr.String),
+			)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return rerr
+		}
+		_ = rows.Close()
+	}
+	return nil
+}
+
+// ListStrmMediaInfoStatusDetailMap 批量查询一组 media_rel_path 的 MediaInfo 合并状态与错误详情（按 ready > pending > failed 优先级收敛）。
+// 键空间严格按 storage_slug 隔离：
+//   - 所有行写入精确版本键 `slug\x00rp\x00pickCode`（无 pick_code 行即为 `slug\x00rp\x00`）；
+//   - 仅当行 pick_code 为空时额外写入同云无 pick 兜底键 `slug\x00rp`；
+//   - 严禁写入跨云裸 `rp` 键，防止多云同相对路径串用他云 MediaInfo 状态。
 func (d *DB) ListStrmMediaInfoStatusDetailMap(ctx context.Context, relPaths []string) (map[string]StrmMediaInfoStatusDetail, error) {
 	out := make(map[string]StrmMediaInfoStatusDetail, len(relPaths))
 	if len(relPaths) == 0 {
 		return out, nil
 	}
-	unique := make([]any, 0, len(relPaths))
-	placeholders := make([]string, 0, len(relPaths))
-	seen := make(map[string]bool, len(relPaths))
-	for _, rp := range relPaths {
-		if rp == "" || seen[rp] {
-			continue
+	err := d.scanStrmMediaInfoStatusRows(ctx, relPaths, func(slug, rp, pickCode, st, lastErr string) {
+		keys := []string{slug + "\x00" + rp + "\x00" + pickCode}
+		if pickCode == "" {
+			keys = append(keys, slug+"\x00"+rp)
 		}
-		seen[rp] = true
-		unique = append(unique, rp)
-		placeholders = append(placeholders, "?")
-	}
-	if len(unique) == 0 {
-		return out, nil
-	}
-	q := `SELECT storage_slug, media_rel_path, pick_code, probe_status, last_error FROM strm_mediainfo_cache WHERE media_rel_path IN (` + strings.Join(placeholders, ",") + `)`
-	rows, err := d.Query(ctx, q, unique...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var slug, rp, pickCode, st string
-		var lastErr sql.NullString
-		if err := rows.Scan(&slug, &rp, &pickCode, &st, &lastErr); err != nil || rp == "" {
-			continue
-		}
-		// 同时写入带 pick_code 的精确键，供 STRM 列表按版本精确匹配，防止洗版后旧缓存状态串轨。
-		keys := []string{slug + "\x00" + rp + "\x00" + strings.TrimSpace(pickCode), slug + "\x00" + rp, rp}
 		for _, key := range keys {
 			cur, exists := out[key]
 			newPrio := mediaInfoStatusPriority(st)
 			curPrio := mediaInfoStatusPriority(cur.Status)
-			if !exists || newPrio > curPrio || (newPrio == curPrio && cur.LastError == "" && strings.TrimSpace(lastErr.String) != "") {
-				errText := strings.TrimSpace(lastErr.String)
+			if !exists || newPrio > curPrio || (newPrio == curPrio && cur.LastError == "" && lastErr != "") {
+				errText := lastErr
 				if st == "ready" {
 					errText = ""
 				}
 				out[key] = StrmMediaInfoStatusDetail{Status: st, LastError: errText}
 			}
 		}
-	}
-	return out, rows.Err()
-}
-
-// ListStrmMediaInfoStatusMap 批量查询一组 media_rel_path 对应的 MediaInfo 探测状态（ready|pending|failed）。
-func (d *DB) ListStrmMediaInfoStatusMap(ctx context.Context, relPaths []string) (map[string]string, error) {
-	details, err := d.ListStrmMediaInfoStatusDetailMap(ctx, relPaths)
+	})
 	if err != nil {
 		return nil, err
 	}
+	return out, nil
+}
+
+// ListStrmMediaInfoStatusMap 批量查询一组 media_rel_path 对应的 MediaInfo 聚合探测状态（ready|pending|failed）。
+func (d *DB) ListStrmMediaInfoStatusMap(ctx context.Context, relPaths []string) (map[string]string, error) {
 	out := make(map[string]string, len(relPaths))
-	for _, rp := range relPaths {
-		if rp == "" {
-			continue
+	if len(relPaths) == 0 {
+		return out, nil
+	}
+	err := d.scanStrmMediaInfoStatusRows(ctx, relPaths, func(_, rp, _, st, _ string) {
+		if st == "" {
+			return
 		}
-		if d, ok := details[rp]; ok && d.Status != "" {
-			out[rp] = d.Status
+		cur, exists := out[rp]
+		if !exists || mediaInfoStatusPriority(st) > mediaInfoStatusPriority(cur) {
+			out[rp] = st
 		}
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

@@ -23,26 +23,30 @@ import (
 
 var DefaultMcpScopes = []string{"read", "subscribe", "download", "admin"}
 
+// encodeMcpScopes 以 Fail-Closed 语义序列化 MCP 令牌权限列表：
+// 空切片或序列化异常均严格落盘为 "[]"，严禁静默提权展开为含 admin 的默认全量权限。
 func encodeMcpScopes(scopes []string) string {
 	if len(scopes) == 0 {
-		b, _ := json.Marshal(DefaultMcpScopes)
-		return string(b)
+		return "[]"
 	}
 	b, err := json.Marshal(scopes)
 	if err != nil {
-		b, _ = json.Marshal(DefaultMcpScopes)
+		return "[]"
 	}
 	return string(b)
 }
 
+// decodeMcpScopes 以 Fail-Closed 语义反序列化 MCP 令牌权限列表：
+// 空串、null、显式 "[]" 或损坏 JSON 均返回非 nil 空切片 []string{}（零权限），
+// 确保鉴权层保持最小权限 fail-closed，严禁回退到含 admin 的默认权限。
 func decodeMcpScopes(raw string) []string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return append([]string(nil), DefaultMcpScopes...)
+		return []string{}
 	}
 	var out []string
 	if err := json.Unmarshal([]byte(trimmed), &out); err != nil || len(out) == 0 {
-		return append([]string(nil), DefaultMcpScopes...)
+		return []string{}
 	}
 	return out
 }
@@ -1385,8 +1389,8 @@ func (d *DB) FindSuccessfulTransferHistoryByMediaEpisode(ctx context.Context, tm
 	return out, nil
 }
 
-// GetStrmByCloudPath 按云盘路径 cloud_path 查询最新一条 STRM 记录（供洗版自动替旧补全旧 fileid 与 strm_path）。
-func (d *DB) GetStrmByCloudPath(ctx context.Context, cloudPath string) (*domain.StrmRecord, error) {
+// GetStrmByCloudPath 按 (storage_slug, cloud_path) 查询最新一条 STRM 记录（严格按云盘隔离；storageSlug 为空时退化为按 cloud_path 兜底）。
+func (d *DB) GetStrmByCloudPath(ctx context.Context, storageSlug, cloudPath string) (*domain.StrmRecord, error) {
 	if d == nil {
 		return nil, nil
 	}
@@ -1394,7 +1398,13 @@ func (d *DB) GetStrmByCloudPath(ctx context.Context, cloudPath string) (*domain.
 	if trimmed == "" {
 		return nil, nil
 	}
-	r, err := scanStrmRecord(d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE cloud_path = ? ORDER BY id DESC LIMIT 1`, trimmed))
+	var row *sql.Row
+	if slug := normalizeStorageSlug(storageSlug); slug != "" {
+		row = d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND cloud_path = ? ORDER BY id DESC LIMIT 1`, slug, trimmed)
+	} else {
+		row = d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE cloud_path = ? ORDER BY id DESC LIMIT 1`, trimmed)
+	}
+	r, err := scanStrmRecord(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1701,7 +1711,7 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 			placeholders[i] = "?"
 			args[i] = h
 		}
-		q := `SELECT id, download_hash, COALESCE(src, ''), status, COALESCE(errmsg, ''), COALESCE(mode, ''), COALESCE(dest, ''), COALESCE(dest_storage, ''), COALESCE(episodes, '') FROM transferhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `)`
+		q := `SELECT id, COALESCE(download_hash, ''), COALESCE(src, ''), status, COALESCE(errmsg, ''), COALESCE(mode, ''), COALESCE(dest, ''), COALESCE(dest_storage, ''), COALESCE(episodes, '') FROM transferhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `)`
 		rows, err := d.Query(ctx, q, args...)
 		if err != nil {
 			return out, err
@@ -1709,7 +1719,7 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 		for rows.Next() {
 			var id int64
 			var dh, src, errMsg, mode, dest, destStorage, episodes string
-			var status bool
+			var status sql.NullBool
 			if err := rows.Scan(&id, &dh, &src, &status, &errMsg, &mode, &dest, &destStorage, &episodes); err != nil {
 				_ = rows.Close()
 				return out, err
@@ -1729,7 +1739,7 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 
 			st := out[key]
 			rowHandled := false
-			if status {
+			if status.Valid && status.Bool {
 				st.Succeeded = true
 				st.Handled = true
 				agg.succeeded = true
@@ -3533,7 +3543,7 @@ func (d *DB) DeleteOfflineTaskTrack(ctx context.Context, id int64) (*OfflineTask
 func (d *DB) DeleteOfflineTaskTrackByHash(ctx context.Context, storageSlug, infoHash string) error {
 	_, err := d.Exec(ctx,
 		`DELETE FROM offline_task_track WHERE storage_slug = ? AND info_hash = ?`,
-		storageSlug, strings.ToLower(strings.TrimSpace(infoHash)),
+		normalizeStorageSlug(storageSlug), strings.ToLower(strings.TrimSpace(infoHash)),
 	)
 	return err
 }

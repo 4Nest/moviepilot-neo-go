@@ -362,6 +362,25 @@ func (s *Scheduler) UpdateJobTrigger(jobID string, trig Trigger) bool {
 	return ok
 }
 
+// UpdateJobPausedTrigger 仅更新已暂停任务的默认触发器并保持暂停态（entry.trigger == nil），
+// 供配置热重载在任务位于 SchedulerDisabledJobs 时刷新下次启用使用的触发器，而不误启已禁用任务。
+func (s *Scheduler) UpdateJobPausedTrigger(jobID string, trig Trigger) bool {
+	s.mu.Lock()
+	entry, ok := s.jobs[jobID]
+	if ok {
+		if trig != nil {
+			entry.defaultTrigger = trig
+		}
+		entry.trigger = nil
+		entry.nextRun = time.Time{}
+	}
+	s.mu.Unlock()
+	if ok {
+		s.signalWakeup()
+	}
+	return ok
+}
+
 // SetJobEnabled 启用或暂停指定任务的自动定时调度（暂停后仍允许手动触发）。
 // 返回 false 表示任务未注册或启用时缺少可恢复的触发器。
 func (s *Scheduler) SetJobEnabled(jobID string, enabled bool) bool {

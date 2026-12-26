@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -424,9 +425,13 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 	}
 }
 
+var sqliteMemDBSeq atomic.Uint64
+
 func buildSQLiteDSN(path string, readOnly bool, walEnable bool) string {
 	if path == ":memory:" {
-		return "file::memory:?cache=shared&_pragma=foreign_keys(1)&_pragma=busy_timeout(30000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)"
+		// 为每个 :memory: DB 实例分配进程内唯一命名内存库：单实例内保持 cache=shared，跨 Open 实例彻底物理隔离，杜绝共享内存库与实例级缓存交叉脏读。
+		seq := sqliteMemDBSeq.Add(1)
+		return fmt.Sprintf("file:mp_mem_%d?mode=memory&cache=shared&_pragma=foreign_keys(1)&_pragma=busy_timeout(30000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)", seq)
 	}
 	pragmas := []string{
 		"_pragma=busy_timeout(30000)",
@@ -441,13 +446,19 @@ func buildSQLiteDSN(path string, readOnly bool, walEnable bool) string {
 			pragmas = append([]string{"_pragma=journal_mode(WAL)"}, pragmas...)
 		}
 	}
-	return "file:" + filepath.ToSlash(path) + "?" + strings.Join(pragmas, "&")
+	// 对 SQLite URI 路径段做百分号编码，防止路径中含 ? / # / % 被 SQLite URI 解析器截断或误解码而打开错误文件。
+	escapedPath := (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath()
+	return "file:" + escapedPath + "?" + strings.Join(pragmas, "&")
 }
 
 func buildPostgresDSN(cfg Config) string {
 	host := strings.TrimSpace(cfg.PGHost)
 	if host == "" {
 		host = "localhost"
+	}
+	// 兼容已带方括号的 IPv6 字面量输入，交由 net.JoinHostPort 统一安全包裹。
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
 	}
 	port := cfg.PGPort
 	if port <= 0 {
@@ -468,7 +479,7 @@ func buildPostgresDSN(cfg Config) string {
 	u := &url.URL{
 		Scheme:   "postgresql",
 		User:     url.UserPassword(user, cfg.PGPassword),
-		Host:     fmt.Sprintf("%s:%d", host, port),
+		Host:     net.JoinHostPort(host, strconv.Itoa(port)),
 		Path:     "/" + database,
 		RawQuery: "sslmode=" + url.QueryEscape(sslMode),
 	}

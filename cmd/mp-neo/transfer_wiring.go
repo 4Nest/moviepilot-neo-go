@@ -3977,7 +3977,11 @@ func collectUpgradeReplaceOldTargets(
 				}
 			}
 			if oldFID == "" || oldStrm == "" || oldDestStorage == "" {
-				if strmRec, serr := deps.DB.GetStrmByCloudPath(ctx, oldCloud); serr == nil && strmRec != nil {
+				lookupSlug := oldDestStorage
+				if lookupSlug == "" {
+					lookupSlug = destCloudSlug
+				}
+				if strmRec, serr := deps.DB.GetStrmByCloudPath(ctx, lookupSlug, oldCloud); serr == nil && strmRec != nil {
 					if oldFID == "" {
 						oldFID = strings.TrimSpace(strmRec.RemoteFileID)
 					}
@@ -4107,7 +4111,7 @@ func collectUpgradeReplaceOldTargets(
 				}
 			}
 			if oldFID == "" || oldStrm == "" || snapDestStorage == "" {
-				if strmRec, serr := deps.DB.GetStrmByCloudPath(ctx, oldCloud); serr == nil && strmRec != nil {
+				if strmRec, serr := deps.DB.GetStrmByCloudPath(ctx, snapDestStorage, oldCloud); serr == nil && strmRec != nil {
 					if oldFID == "" {
 						oldFID = strings.TrimSpace(strmRec.RemoteFileID)
 					}

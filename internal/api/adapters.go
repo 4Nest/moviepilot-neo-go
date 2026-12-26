@@ -72,12 +72,15 @@ func (s *dbMCPKeyStore) LookupByHash(ctx context.Context, keyHash string) (*mcp.
 	if k.OwnerIdentity != "" && curOwnerID != "" && k.OwnerIdentity != curOwnerID {
 		return nil, nil
 	}
+	// 保持非 nil 空切片语义，防止 append([]string(nil), []string{}...) 退化为 nil 导致鉴权层误走默认全量 scopes 分支。
+	scopesCopy := make([]string, len(k.Scopes))
+	copy(scopesCopy, k.Scopes)
 	return &mcp.PersonalKeyAuthRecord{
 		KeyID:             k.KeyID,
 		KeyHash:           k.KeyHash,
 		KeyPrefix:         k.KeyPrefix,
 		Name:              k.Name,
-		Scopes:            append([]string(nil), k.Scopes...),
+		Scopes:            scopesCopy,
 		OwnerIdentity:     k.OwnerIdentity,
 		CreatedAt:         k.CreatedAt,
 		ExpiresAt:         k.ExpiresAt,
