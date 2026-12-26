@@ -938,8 +938,20 @@ export function SubscribeFormDialog({
     })
   }
 
+  // 非超管普通成员仅保留个人可编辑的订阅字段，避免并发请求管理员专属配置接口触发 403 提示
+  const isSuperuser = useAuthStore(s => (s.user ? Boolean(s.user.is_superuser) : true))
+  const hydratedCreateTemplateKeyRef = useRef<string | null>(null)
+
+  const effectiveDefaultMediaType: '电影' | '电视剧' = defaultConfigMode
+    ? defaultConfigType
+    : subscribe
+      ? normalizeMediaTypeValue(subscribe.type)
+      : media
+        ? normalizeMediaTypeValue(media.type)
+        : manualType
+
   const defaultConfigKey =
-    defaultConfigType === '电影' ? 'DefaultMovieSubscribeConfig' : 'DefaultTvSubscribeConfig'
+    effectiveDefaultMediaType === '电影' ? 'DefaultMovieSubscribeConfig' : 'DefaultTvSubscribeConfig'
 
   const defaultConfigQuery = useQuery({
     queryKey: ['system', 'setting', defaultConfigKey],
@@ -954,7 +966,7 @@ export function SubscribeFormDialog({
         return {}
       }
     },
-    enabled: open && defaultConfigMode,
+    enabled: open && (defaultConfigMode || (!isEdit && isSuperuser)),
     staleTime: 0,
   })
 
@@ -962,6 +974,131 @@ export function SubscribeFormDialog({
     if (!open || !defaultConfigMode) return
     setDefaultConfigType(defaultMediaType === 'movie' ? '电影' : '电视剧')
   }, [open, defaultConfigMode, defaultMediaType])
+
+  // 正常新建模式：按当前媒体类型（电影/电视剧）自动回填 DefaultMovie/TvSubscribeConfig 默认模板字段
+  useEffect(() => {
+    if (!open || defaultConfigMode || isEdit || !isSuperuser) return
+    if (!defaultConfigQuery.isFetched || !defaultConfigQuery.data) return
+    if (hydratedCreateTemplateKeyRef.current === defaultConfigKey) return
+    hydratedCreateTemplateKeyRef.current = defaultConfigKey
+
+    const cfg = defaultConfigQuery.data
+    if (Object.keys(cfg).length === 0) return
+
+    const mType = effectiveDefaultMediaType
+    const initQuality = typeof cfg.quality === 'string' ? cfg.quality : ''
+    const initResolution = typeof cfg.resolution === 'string' ? cfg.resolution : ''
+    const initEffect = typeof cfg.effect === 'string' ? cfg.effect : ''
+    const initSites = Array.isArray(cfg.sites)
+      ? cfg.sites.map(n => Number(n)).filter(n => Number.isInteger(n) && n > 0)
+      : []
+    const initDownloader = typeof cfg.downloader === 'string' ? cfg.downloader : ''
+    const initTargetStorage = typeof cfg.target_storage === 'string' ? cfg.target_storage : ''
+    const initSavePath = typeof cfg.save_path === 'string' ? cfg.save_path : ''
+    const initBestVersion =
+      preset?.best_version !== undefined
+        ? Boolean(preset.best_version)
+        : cfg.best_version !== undefined
+          ? Boolean(cfg.best_version)
+          : mType === '电影'
+    const initBestVersionFull =
+      initBestVersion && mType !== '电影'
+        ? preset?.best_version_full !== undefined
+          ? Boolean(preset.best_version_full)
+          : Boolean(cfg.best_version_full)
+        : false
+    const initReplaceOldOnUpgrade = initBestVersion
+      ? preset?.replace_old_on_upgrade !== undefined
+        ? extractReplaceOldOnUpgrade(preset)
+        : extractReplaceOldOnUpgrade(cfg)
+      : false
+    const initHoldForBestVersion =
+      preset?.hold_for_best_version !== undefined
+        ? Boolean(preset.hold_for_best_version)
+        : Boolean(cfg.hold_for_best_version)
+    const initSearchImdbId = Boolean(cfg.search_imdbid)
+    const initSkipLibraryCheck = Boolean(cfg.skip_library_check)
+    const initFilterGroups = Array.isArray(cfg.filter_groups) ? cfg.filter_groups.map(String).filter(Boolean) : []
+    const initReleaseGroup = typeof cfg.release_group === 'string' ? cfg.release_group : ''
+    const initIncludeRegex = typeof cfg.include === 'string' ? cfg.include : ''
+    const initExcludeRegex = typeof cfg.exclude === 'string' ? cfg.exclude : ''
+    const initIncludeVariants = Boolean(cfg.include_variants)
+    const initVariantTypes =
+      Array.isArray(cfg.include_variant_types) && cfg.include_variant_types.length > 0
+        ? cfg.include_variant_types.map(String)
+        : ['Plus', 'Pure', 'Special']
+    const initCustomWords = typeof cfg.custom_words === 'string' ? cfg.custom_words : ''
+
+    setQuality(initQuality)
+    setResolution(initResolution)
+    setEffect(initEffect)
+    setSelectedSites(initSites)
+    setDownloader(initDownloader)
+    setTargetStorage(initTargetStorage)
+    setSavePath(initSavePath)
+    setBestVersion(initBestVersion)
+    setBestVersionFull(initBestVersionFull)
+    setReplaceOldOnUpgrade(initReplaceOldOnUpgrade)
+    setHoldForBestVersion(initHoldForBestVersion)
+    setSearchImdbId(initSearchImdbId)
+    setSkipLibraryCheck(initSkipLibraryCheck)
+    setFilterGroups(initFilterGroups)
+    setReleaseGroup(initReleaseGroup)
+    setIncludeRegex(initIncludeRegex)
+    setExcludeRegex(initExcludeRegex)
+    setIncludeVariants(initIncludeVariants)
+    setVariantTypes(initVariantTypes)
+    setCustomWords(initCustomWords)
+    setInitialSnapshot(
+      buildSnapshot({
+        defaultConfigMode: false,
+        defaultConfigType,
+        manualName: media ? media.title || '' : manualName,
+        manualType: mType,
+        manualYear: media ? media.year || '' : manualYear,
+        pickedTmdbId: pickedMedia?.tmdb_id ?? null,
+        keyword,
+        season,
+        totalEpisode,
+        totalEpisodeLocked,
+        startEpisode,
+        quality: initQuality,
+        resolution: initResolution,
+        effect: initEffect,
+        selectedSites: initSites,
+        downloader: initDownloader,
+        targetStorage: initTargetStorage,
+        savePath: initSavePath,
+        note,
+        bestVersion: initBestVersion,
+        bestVersionFull: initBestVersionFull,
+        replaceOldOnUpgrade: initReplaceOldOnUpgrade,
+        holdForBestVersion: initHoldForBestVersion,
+        searchImdbId: initSearchImdbId,
+        skipLibraryCheck: initSkipLibraryCheck,
+        filterGroups: initFilterGroups,
+        releaseGroup: initReleaseGroup,
+        includeRegex: initIncludeRegex,
+        excludeRegex: initExcludeRegex,
+        episodeGroup,
+        episodeOffset,
+        includeVariants: initIncludeVariants,
+        variantTypes: initVariantTypes,
+        customWords: initCustomWords,
+        versionRules,
+      }),
+    )
+  }, [
+    open,
+    defaultConfigMode,
+    isEdit,
+    isSuperuser,
+    defaultConfigKey,
+    defaultConfigQuery.isFetched,
+    defaultConfigQuery.data,
+    effectiveDefaultMediaType,
+    preset,
+  ])
 
   // 默认规则模板数据水合
   useEffect(() => {
@@ -1056,10 +1193,12 @@ export function SubscribeFormDialog({
 
   useEffect(() => {
     if (!open) {
+      hydratedCreateTemplateKeyRef.current = null
       setDiscardConfirmOpen(false)
       setPendingRemoveVersionIndex(null)
       return
     }
+    hydratedCreateTemplateKeyRef.current = null
     setActiveTab(!defaultConfigMode && (addVersionOnOpen || highlightVersionId) ? 'versions' : 'basic')
     setSearchInput('')
     setDebouncedSearch('')
@@ -1397,9 +1536,6 @@ export function SubscribeFormDialog({
     }, 300)
     return () => window.clearTimeout(timer)
   }, [searchInput, isStandaloneCreate])
-
-  // 非超管普通成员仅保留个人可编辑的订阅字段，避免并发请求管理员专属配置接口触发 403 提示
-  const isSuperuser = useAuthStore(s => (s.user ? Boolean(s.user.is_superuser) : true))
 
   // 动态加载已配置 L1-L3 过滤规则组（使用 names 后缀隔离缓存，避免与搜索页对象数组结构冲突）
   const profilesQuery = useQuery({
@@ -1939,13 +2075,19 @@ export function SubscribeFormDialog({
         effect: optionalString(effect),
         sites: isEdit ? selectedSites : selectedSites.length > 0 ? selectedSites : undefined,
         downloader: optionalString(downloader),
-        filter_groups: filterGroups.filter(Boolean),
-        best_version: bestVersion,
-        best_version_full: bestVersion && mediaType !== '电影' ? bestVersionFull : false,
-        replace_old_on_upgrade: bestVersion ? replaceOldOnUpgrade : false,
-        hold_for_best_version: holdForBestVersion,
-        search_imdbid: searchImdbId,
-        skip_library_check: skipLibraryCheck,
+        ...(isEdit || isSuperuser
+          ? {
+              filter_groups: filterGroups.filter(Boolean),
+              best_version: bestVersion,
+              best_version_full: bestVersion && mediaType !== '电影' ? bestVersionFull : false,
+              replace_old_on_upgrade: bestVersion ? replaceOldOnUpgrade : false,
+              hold_for_best_version: holdForBestVersion,
+              search_imdbid: searchImdbId,
+              skip_library_check: skipLibraryCheck,
+              include_variants: includeVariants,
+              include_variant_types: includeVariants ? variantTypes : [],
+            }
+          : {}),
         target_storage: optionalString(targetStorage),
         save_path: optionalString(savePath),
         user_note: note.trim(),
@@ -1953,8 +2095,6 @@ export function SubscribeFormDialog({
         release_group: optionalString(releaseGroup),
         include: optionalString(includeRegex),
         exclude: optionalString(excludeRegex),
-        include_variants: includeVariants,
-        include_variant_types: includeVariants ? variantTypes : [],
         custom_words: optionalString(customWords),
         episode_offset: optionalString(episodeOffset),
         version_rules: parsedVersionRules,

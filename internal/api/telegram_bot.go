@@ -1228,8 +1228,17 @@ func (rt *tgBotRuntime) handleSubscribeCallback(ctx context.Context, data string
 		if err != nil || id <= 0 {
 			return &notify.CallbackResponse{ToastText: "无效的订阅 ID"}, nil
 		}
+		unlock := func() {}
+		if rt.deps.SubscribeChain != nil {
+			u, lerr := rt.deps.SubscribeChain.AcquireSubscribeLock(ctx, id)
+			if lerr != nil {
+				return &notify.CallbackResponse{ToastText: "获取订阅锁失败", ShowAlert: true}, nil
+			}
+			unlock = u
+		}
 		sub, err := rt.deps.SubscribeRepo.GetSubscribe(ctx, id)
 		if err != nil || sub == nil {
+			unlock()
 			return &notify.CallbackResponse{ToastText: "订阅不存在"}, nil
 		}
 		toast := "已暂停订阅"
@@ -1241,8 +1250,13 @@ func (rt *tgBotRuntime) handleSubscribeCallback(ctx context.Context, data string
 			toast = "已暂停订阅：" + truncateRunes(sub.Name, 14)
 		}
 		if err := rt.deps.SubscribeRepo.SaveSubscribe(ctx, sub); err != nil {
+			unlock()
 			return &notify.CallbackResponse{ToastText: "状态更新失败: " + err.Error(), ShowAlert: true}, nil
 		}
+		if rt.deps.SubscribeChain != nil {
+			rt.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
+		}
+		unlock()
 		if len(parts) >= 5 && parts[4] == "d" {
 			kw := ""
 			if len(parts) >= 6 {
@@ -1292,16 +1306,31 @@ func (rt *tgBotRuntime) handleSubscribeCallback(ctx context.Context, data string
 		if err != nil || id <= 0 {
 			return &notify.CallbackResponse{ToastText: "无效的订阅 ID"}, nil
 		}
+		unlock := func() {}
+		if rt.deps.SubscribeChain != nil {
+			u, lerr := rt.deps.SubscribeChain.AcquireSubscribeLock(ctx, id)
+			if lerr != nil {
+				return &notify.CallbackResponse{ToastText: "获取订阅锁失败", ShowAlert: true}, nil
+			}
+			unlock = u
+		}
 		sub, err := rt.deps.SubscribeRepo.GetSubscribe(ctx, id)
 		if err != nil || sub == nil {
+			unlock()
 			return &notify.CallbackResponse{ToastText: "订阅不存在"}, nil
+		}
+		if err := rt.deps.SubscribeRepo.ArchiveSubscribe(ctx, sub); err != nil {
+			unlock()
+			if errors.Is(err, chain.ErrSubscribeNotFound) {
+				return rt.buildSubscribesView(ctx, page, kw, isAdmin).toCallbackResponse("订阅不存在或已归档"), nil
+			}
+			return &notify.CallbackResponse{ToastText: "删除订阅失败: " + err.Error(), ShowAlert: true}, nil
 		}
 		if rt.deps.SubscribeChain != nil {
 			rt.deps.SubscribeChain.ReleaseLeasesBySubscribeID(id)
+			rt.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 		}
-		if err := rt.deps.SubscribeRepo.ArchiveSubscribe(ctx, sub); err != nil {
-			return &notify.CallbackResponse{ToastText: "删除订阅失败: " + err.Error(), ShowAlert: true}, nil
-		}
+		unlock()
 		return rt.buildSubscribesView(ctx, page, kw, isAdmin).toCallbackResponse("已删除订阅：" + truncateRunes(sub.Name, 14)), nil
 	default:
 		return &notify.CallbackResponse{ToastText: "未知订阅操作"}, nil

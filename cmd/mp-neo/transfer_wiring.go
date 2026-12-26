@@ -41,10 +41,13 @@ type localTransferExecutor struct {
 }
 
 var (
-	_ chain.LocalTransferExecutor          = (*localTransferExecutor)(nil)
-	_ chain.LocalTransferModeAwareExecutor = (*localTransferExecutor)(nil)
-	_ chain.LocalTransferProgressExecutor  = (*localTransferExecutor)(nil)
+	_ chain.LocalTransferExecutor           = (*localTransferExecutor)(nil)
+	_ chain.LocalTransferModeAwareExecutor  = (*localTransferExecutor)(nil)
+	_ chain.LocalTransferProgressExecutor   = (*localTransferExecutor)(nil)
+	_ chain.LocalAtomicDirOverwriteExecutor = (*localTransferExecutor)(nil)
 )
+
+func (e *localTransferExecutor) SupportsAtomicDirOverwrite() bool { return true }
 
 const hardlinkFallbackCopyWarn = "跨挂载点或文件系统不支持硬链接，已自动降级为复制"
 
@@ -139,9 +142,10 @@ func (e *localTransferExecutor) TransferLocalWithProgress(
 		return mode, "", nil
 	}
 	normMode := strings.ToLower(strings.TrimSpace(string(mode)))
-	// 若目标路径是指向源文件的符号链接（例如旧软链模式切为移动模式），
-	// 移动时必须进入 case "move" 原子替换目标符号链接，绝不能在 sameLocalFile 处误删源文件。
-	skipSameFileForSymlinkTarget := normMode == "move" && isSymlinkTargetFromRegularSource(src, dst)
+	// 若目标路径是指向常规源文件的符号链接（例如旧软链模式切为硬链/复制/移动模式），
+	// 除 softlink 自身外均必须跳过 sameLocalFile 短路，进入对应分支原子替换目标符号链接，
+	// 防止硬链/复制静默跳过导致删源后媒体库成悬空死链，亦防止移动模式误删源文件。
+	skipSameFileForSymlinkTarget := normMode != "softlink" && normMode != "symlink" && isSymlinkTargetFromRegularSource(src, dst)
 	if !skipSameFileForSymlinkTarget && sameLocalFile(src, dst, srcInfo) {
 		if normMode == "move" {
 			distinctHardlink, needsCaseRename := inspectSameFileEntryRelation(src, dst)
@@ -268,26 +272,28 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 		}
 	}
 
-	// 新建目标目录采用同父目录临时 staging + 原子 os.Rename 切换，确保中途取消/IO 失败零半成品目录残留；
-	// 若目标目录已存在（例如允许覆盖/合并既有目录），原地写入避免误删已入库媒体。
-	writeRoot := dst
-	useStaging := dstNotExist
-	cleanupStage := false
-	if useStaging {
-		stageDir := tempSiblingDirPath(dst)
-		if err := os.Mkdir(stageDir, 0o755); err != nil {
-			return false, fmt.Errorf("创建目标临时暂存目录失败: %w", err)
+	// 无论目标目录是否已存在，均先在同父目录临时 staging 中完整构建新目录树；
+	// 1) 目标不存在时直接原子 os.Rename 切换；
+	// 2) 目标已存在时先做文件/目录类型冲突预检，再以同父目录备份 + 事务性原子替换合并（BDMV 覆盖整体替换旧 BDMV/CERTIFICATE，
+	//    同时完整保留同目录共存海报/刮削文件），任意一步失败均自动回滚恢复旧目标，且 move 模式仅在切换成功后删源，杜绝双端撕裂。
+	stageDir := tempSiblingDirPath(dst)
+	if err := os.Mkdir(stageDir, 0o755); err != nil {
+		return false, fmt.Errorf("创建目标临时暂存目录失败: %w", err)
+	}
+	writeRoot := stageDir
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(stageDir)
 		}
-		writeRoot = stageDir
-		cleanupStage = true
-		defer func() {
-			if cleanupStage {
-				_ = os.RemoveAll(stageDir)
-			}
-		}()
-	} else {
-		if err := os.MkdirAll(dst, 0o755); err != nil {
-			return false, fmt.Errorf("创建目标目录失败: %w", err)
+	}()
+	if !dstNotExist {
+		dstInfo, serr := os.Stat(dst)
+		if serr != nil {
+			return false, fmt.Errorf("检查已存在目标路径失败(%s): %w", dst, serr)
+		}
+		if !dstInfo.IsDir() {
+			return false, fmt.Errorf("目标路径已存在且非目录，拒绝目录覆盖(%s)", dst)
 		}
 	}
 
@@ -305,9 +311,14 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 	}
 	var dirCopiedBase int64
 
+	type movedSrcFile struct {
+		srcPath string
+		relPath string
+		isLink  bool
+	}
 	var (
 		srcSubDirs       []string
-		srcMovedFiles    []string
+		srcMovedFiles    []movedSrcFile
 		skippedJunkPaths []string
 	)
 	fellBack := false
@@ -352,29 +363,15 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 			if lerr != nil {
 				return fmt.Errorf("读取源符号链接失败(%s): %w", rel, lerr)
 			}
-			_, prevTargetErr := os.Lstat(targetPath)
-			targetExisted := prevTargetErr == nil
 			if rerr := os.Remove(targetPath); rerr != nil && !os.IsNotExist(rerr) {
-				return fmt.Errorf("清理目标旧文件以重建符号链接失败(%s): %w", rel, rerr)
+				return fmt.Errorf("清理暂存目标旧链接失败(%s): %w", rel, rerr)
 			}
 			if serr := os.Symlink(linkDest, targetPath); serr != nil {
 				return fmt.Errorf("重建符号链接失败(%s): %w", rel, serr)
 			}
 			if normMode == "move" {
-				if useStaging {
-					// staging 模式下延后到原子切换成功后再删源文件，防中途取消导致源文件丢失
-					srcMovedFiles = append(srcMovedFiles, p)
-				} else {
-					// BUG-244：严格检查源符号链接删除结果，失败时回滚清理新建目标链接并报错，杜绝源/目标并存残留
-					if rerr := os.Remove(p); rerr != nil && !os.IsNotExist(rerr) {
-						if !targetExisted {
-							if rbErr := os.Remove(targetPath); rbErr != nil && !os.IsNotExist(rbErr) {
-								return fmt.Errorf("移动符号链接后删除源链接失败(%s): %w（回滚目标链接失败: %v）", rel, rerr, rbErr)
-							}
-						}
-						return fmt.Errorf("移动符号链接后删除源链接失败(%s): %w", rel, rerr)
-					}
-				}
+				// 统一延后到原子切换成功后再删源符号链接，防中途失败导致源目录撕裂
+				srcMovedFiles = append(srcMovedFiles, movedSrcFile{srcPath: p, relPath: rel, isLink: true})
 			}
 			return nil
 		}
@@ -393,16 +390,10 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 			dirCopiedBase += itemSize
 			return lerr
 		case "move":
-			if useStaging {
-				// 跨盘 move 走 staging 原子构建：先安全拷贝至暂存目录，待原子切换成功后再删源，避免失败丢数据
-				if cerr := copyFileAtomicWithProgress(ctx, p, targetPath, "moving", dirTotalBytes, dirCopiedBase, onProgress); cerr != nil {
-					return cerr
-				}
-				srcMovedFiles = append(srcMovedFiles, p)
-				dirCopiedBase += itemSize
-				return nil
-			}
-			if rerr := os.Rename(p, targetPath); rerr == nil {
+			// 始终先安全落盘至 staging（同分区优先硬链零复制，跨分区自动降级流式拷贝），
+			// 待目标原子替换彻底成功后再删除源文件，确保中途任何失败都不撕裂源目录
+			if lerr := os.Link(p, targetPath); lerr == nil {
+				srcMovedFiles = append(srcMovedFiles, movedSrcFile{srcPath: p, relPath: rel})
 				dirCopiedBase += itemSize
 				if onProgress != nil && dirTotalBytes > 0 {
 					pct := float64(dirCopiedBase) * 100 / float64(dirTotalBytes)
@@ -421,9 +412,7 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 			if cerr := copyFileAtomicWithProgress(ctx, p, targetPath, "moving", dirTotalBytes, dirCopiedBase, onProgress); cerr != nil {
 				return cerr
 			}
-			if rerr := os.Remove(p); rerr != nil && !os.IsNotExist(rerr) {
-				return fmt.Errorf("跨盘移动后删除源文件失败(%s): %w", rel, rerr)
-			}
+			srcMovedFiles = append(srcMovedFiles, movedSrcFile{srcPath: p, relPath: rel})
 			dirCopiedBase += itemSize
 			return nil
 		case "softlink", "symlink":
@@ -446,19 +435,64 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 		}
 	}
 
-	if useStaging {
+	var (
+		commitSwap   func()
+		rollbackSwap func()
+		newDstPaths  map[string]bool
+	)
+	if dstNotExist {
 		if err := os.Rename(writeRoot, dst); err != nil {
 			return false, fmt.Errorf("原子切换目标目录失败: %w", err)
 		}
 		cleanupStage = false
+		rollbackSwap = func() { _ = os.RemoveAll(dst) }
+	} else {
+		var merr error
+		commitSwap, rollbackSwap, newDstPaths, merr = mergeStageDirIntoExistingDest(writeRoot, dst, isBluray || chain.IsLocalBlurayDir(writeRoot))
+		if merr != nil {
+			return false, merr
+		}
 	}
+	swapSettled := false
+	defer func() {
+		if !swapSettled && commitSwap != nil {
+			commitSwap()
+		}
+	}()
 
 	if normMode == "move" {
 		var cleanErrs []error
-		for _, sp := range srcMovedFiles {
-			if rerr := os.Remove(sp); rerr != nil && !os.IsNotExist(rerr) {
-				cleanErrs = append(cleanErrs, fmt.Errorf("跨盘移动后删除源文件失败(%s): %w", sp, rerr))
+		removedSrcCount := 0
+		var failedNewLinks []string
+		for _, mf := range srcMovedFiles {
+			if rerr := os.Remove(mf.srcPath); rerr != nil && !os.IsNotExist(rerr) {
+				if mf.isLink {
+					cleanErrs = append(cleanErrs, fmt.Errorf("移动符号链接后删除源链接失败(%s): %w", mf.relPath, rerr))
+					failedNewLinks = append(failedNewLinks, filepath.Join(dst, mf.relPath))
+				} else {
+					cleanErrs = append(cleanErrs, fmt.Errorf("跨盘移动后删除源文件失败(%s): %w", mf.srcPath, rerr))
+				}
+				continue
 			}
+			removedSrcCount++
+		}
+		if len(cleanErrs) > 0 && removedSrcCount == 0 && rollbackSwap != nil {
+			// 尚无任何源文件被删除且删源失败（如源目录只读）：整批无损回滚目标目录，杜绝源/目标并存残留
+			rollbackSwap()
+			swapSettled = true
+			return fellBack, errors.Join(cleanErrs...)
+		}
+		if len(failedNewLinks) > 0 {
+			// 部分已删源但某条符号链接删源失败（BUG-244）：回滚清理刚新建的目标链接
+			for _, dstLink := range failedNewLinks {
+				if newDstPaths == nil || newDstPaths[dstLink] {
+					_ = os.Remove(dstLink)
+				}
+			}
+		}
+		if commitSwap != nil {
+			commitSwap()
+			swapSettled = true
 		}
 		for _, jp := range skippedJunkPaths {
 			if rerr := os.RemoveAll(jp); rerr != nil && !os.IsNotExist(rerr) {
@@ -478,6 +512,9 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 		if len(cleanErrs) > 0 {
 			return fellBack, errors.Join(cleanErrs...)
 		}
+	} else if commitSwap != nil {
+		commitSwap()
+		swapSettled = true
 	}
 
 	return fellBack, nil
@@ -497,6 +534,178 @@ func cleanLocalBlurayJunkFiles(root string) {
 		}
 		return nil
 	})
+}
+
+func isBlurayTopStructureName(name string) bool {
+	return strings.EqualFold(name, "BDMV") || strings.EqualFold(name, "CERTIFICATE")
+}
+
+// validateStageMergeConflicts 在修改目标目录前预检 staging 与既有 dst 的所有文件/目录类型冲突，
+// 提前拦截同名目录与普通文件互撞（例如 dst/ZZ_EXTRA 目录 vs src/ZZ_EXTRA 文件），确保零副作用失败。
+func validateStageMergeConflicts(stageDir, dstDir string, isBluray bool) error {
+	return filepath.WalkDir(stageDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, rerr := filepath.Rel(stageDir, p)
+		if rerr != nil {
+			return rerr
+		}
+		if rel == "." {
+			return nil
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if isBluray && len(parts) > 0 && isBlurayTopStructureName(parts[0]) {
+			// BDMV / CERTIFICATE 顶层结构目录将被整体替换，无需与旧子树内部逐项比对
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		dstPath := filepath.Join(dstDir, rel)
+		dstInfo, lerr := os.Lstat(dstPath)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				return nil
+			}
+			return lerr
+		}
+		srcIsDir := d.IsDir() && d.Type()&os.ModeSymlink == 0
+		dstIsDir := dstInfo.IsDir() && dstInfo.Mode()&os.ModeSymlink == 0
+		if srcIsDir != dstIsDir {
+			return fmt.Errorf("目标路径存在文件/目录类型冲突，拒绝覆盖(%s)", rel)
+		}
+		return nil
+	})
+}
+
+// mergeStageDirIntoExistingDest 将已完整构建的 stageDir 事务性地合并替换至已存在的 dstDir：
+// - 覆盖 BDMV 时先将旧 BDMV / CERTIFICATE 整体移入同父目录临时备份目录，防止新旧流混杂且保留同目录共存海报/刮削文件；
+// - 任意 os.Rename 失败时严格逆序回滚已移入项并还原所有备份旧项，确保旧原盘完整无损且零半成品残留；
+// - 成功时返回 commit/rollback 句柄与本次新建的目标路径集合，允许调用方在 move 删源失败时继续原子回滚。
+func mergeStageDirIntoExistingDest(stageDir, dstDir string, isBluray bool) (commit func(), rollback func(), newlyCreated map[string]bool, err error) {
+	if err := validateStageMergeConflicts(stageDir, dstDir, isBluray); err != nil {
+		return nil, nil, nil, err
+	}
+	backupDir := tempSiblingDirPath(dstDir)
+	if err := os.Mkdir(backupDir, 0o755); err != nil {
+		return nil, nil, nil, fmt.Errorf("创建目标原子覆盖备份目录失败: %w", err)
+	}
+
+	type swapRecord struct {
+		dstPath   string
+		stagePath string
+		backup    string
+		created   bool
+	}
+	var ops []swapRecord
+	newlyCreated = make(map[string]bool)
+	backupSeq := 0
+	nextBackupPath := func(name string) string {
+		backupSeq++
+		return filepath.Join(backupDir, fmt.Sprintf("%06d_%s", backupSeq, name))
+	}
+
+	var settleOnce sync.Once
+	rollback = func() {
+		settleOnce.Do(func() {
+			for i := len(ops) - 1; i >= 0; i-- {
+				op := ops[i]
+				if op.stagePath != "" {
+					_ = os.Rename(op.dstPath, op.stagePath)
+				} else if op.created {
+					_ = os.Remove(op.dstPath)
+				}
+				if op.backup != "" {
+					_ = os.Rename(op.backup, op.dstPath)
+				}
+			}
+			_ = os.RemoveAll(backupDir)
+		})
+	}
+	commit = func() {
+		settleOnce.Do(func() {
+			_ = os.RemoveAll(backupDir)
+		})
+	}
+
+	// 1. BDMV 覆盖先将既有旧 BDMV / CERTIFICATE 整体原子移入 backupDir（不删除，失败可无损还原）
+	if isBluray {
+		dstEntries, err := os.ReadDir(dstDir)
+		if err != nil {
+			rollback()
+			return nil, nil, nil, fmt.Errorf("读取已存在目标目录失败(%s): %w", dstDir, err)
+		}
+		for _, ent := range dstEntries {
+			if !isBlurayTopStructureName(ent.Name()) {
+				continue
+			}
+			oldPath := filepath.Join(dstDir, ent.Name())
+			bakPath := nextBackupPath(ent.Name())
+			if err := os.Rename(oldPath, bakPath); err != nil {
+				rollback()
+				return nil, nil, nil, fmt.Errorf("备份旧蓝光目录失败(%s): %w", ent.Name(), err)
+			}
+			ops = append(ops, swapRecord{dstPath: oldPath, backup: bakPath})
+		}
+	}
+
+	// 2. 递归将 stageDir 内容原子移入 dstDir
+	var mergeDir func(curStage, curDst string) error
+	mergeDir = func(curStage, curDst string) error {
+		entries, err := os.ReadDir(curStage)
+		if err != nil {
+			return err
+		}
+		for _, ent := range entries {
+			name := ent.Name()
+			sPath := filepath.Join(curStage, name)
+			dPath := filepath.Join(curDst, name)
+			sInfo, serr := os.Lstat(sPath)
+			if serr != nil {
+				return serr
+			}
+			sIsRealDir := sInfo.IsDir() && sInfo.Mode()&os.ModeSymlink == 0
+			dInfo, derr := os.Lstat(dPath)
+			if derr != nil && !os.IsNotExist(derr) {
+				return derr
+			}
+			if os.IsNotExist(derr) {
+				if rerr := os.Rename(sPath, dPath); rerr != nil {
+					return rerr
+				}
+				ops = append(ops, swapRecord{dstPath: dPath, stagePath: sPath})
+				newlyCreated[dPath] = true
+				continue
+			}
+			dIsRealDir := dInfo.IsDir() && dInfo.Mode()&os.ModeSymlink == 0
+			if sIsRealDir && dIsRealDir {
+				if merr := mergeDir(sPath, dPath); merr != nil {
+					return merr
+				}
+				continue
+			}
+			if sIsRealDir != dIsRealDir {
+				return fmt.Errorf("目标路径存在文件/目录类型冲突(%s)", dPath)
+			}
+			bakPath := nextBackupPath(name)
+			if rerr := os.Rename(dPath, bakPath); rerr != nil {
+				return rerr
+			}
+			if rerr := os.Rename(sPath, dPath); rerr != nil {
+				_ = os.Rename(bakPath, dPath)
+				return rerr
+			}
+			ops = append(ops, swapRecord{dstPath: dPath, stagePath: sPath, backup: bakPath})
+		}
+		return nil
+	}
+
+	if err := mergeDir(stageDir, dstDir); err != nil {
+		rollback()
+		return nil, nil, nil, fmt.Errorf("原子替换目标目录失败: %w", err)
+	}
+	return commit, rollback, newlyCreated, nil
 }
 
 func sameLocalFile(src, dst string, srcInfo os.FileInfo) bool {
@@ -3185,7 +3394,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				}
 			}
 			dirRule := resolveDirectoryRuleForMediaSource(ctx, deps.DB, vf, media.Type, mediaCat, localRoot)
-			relPath, rerr := buildStandardMediaRelPathWithFlags(ctx, deps.DB, deps.CategoryMatcher, parsed, media, vf, dirRule.HasFolderFlags, dirRule.UseTypeFolder, dirRule.UseCatFolder, deps.RenameHooks)
+			relPath, rerr := buildMediaRelPathForPolicy(ctx, deps.DB, deps.CategoryMatcher, parsed, media, vf, dirRule, deps.RenameHooks)
 			if rerr != nil {
 				skippedReason = fmt.Sprintf("渲染标准整理路径失败: %v", rerr)
 				torrentSkippedAtomic.Add(1)
@@ -3194,7 +3403,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				}
 				continue
 			}
-			if isBlurayDir {
+			if isBlurayDir && dirRule.Renaming {
 				bdRel, berr := chain.BuildBlurayTargetRelPath(relPath, media.Type, parsed.Part, discTotal, vf)
 				if berr != nil {
 					skippedReason = fmt.Sprintf("构建 BDMV 原盘目标目录失败: %v", berr)
@@ -4723,6 +4932,69 @@ func extractEpisodesFromParsed(parsed *domain.ParsedMedia) []int {
 		return out
 	}
 	return nil
+}
+
+// buildMediaRelPathForPolicy 按目录规则的 renaming 开关生成目标相对路径：
+// - pol.Renaming == true：走标准 Jinja 模板渲染并应用分类/类型前缀；
+// - pol.Renaming == false：保留原文件/原目录名，仅按规则配置附加可选的媒体类型与二级分类前缀目录。
+func buildMediaRelPathForPolicy(
+	ctx context.Context,
+	database *db.DB,
+	catMatcher *metainfo.CategoryMatcher,
+	parsed *domain.ParsedMedia,
+	media *domain.MediaInfo,
+	filePath string,
+	pol resolvedDirectoryPolicy,
+	renameHooks ...domain.TransferRenameHookInvoker,
+) (domain.MediaRelPath, error) {
+	if pol.Renaming {
+		return buildStandardMediaRelPathWithFlags(ctx, database, catMatcher, parsed, media, filePath, pol.HasFolderFlags, pol.UseTypeFolder, pol.UseCatFolder, renameHooks...)
+	}
+	baseName := filepath.Base(strings.TrimSpace(filePath))
+	if baseName == "" || baseName == "." || baseName == "/" {
+		return "", fmt.Errorf("源文件名无效: %q", filePath)
+	}
+	mType := domain.MediaTypeMovie
+	if media != nil && media.Type != "" && media.Type != domain.MediaTypeUnknown {
+		mType = media.Type
+	} else if parsed != nil && parsed.Type != "" && parsed.Type != domain.MediaTypeUnknown {
+		mType = parsed.Type
+	}
+	cat := ""
+	if catMatcher != nil && media != nil {
+		cat = strings.TrimSpace(media.Category)
+		if cat == "" {
+			cat = strings.TrimSpace(catMatcher.MatchMediaInfo(media))
+			if cat != "" {
+				media.Category = cat
+			}
+		}
+	} else if media != nil {
+		cat = strings.TrimSpace(media.Category)
+	}
+	useTypeFolder, useCatFolder := pol.UseTypeFolder, pol.UseCatFolder
+	if !pol.HasFolderFlags {
+		useTypeFolder, useCatFolder = resolveDirFolderFlagsFromDB(ctx, database)
+	}
+	var prefixes []string
+	if useTypeFolder {
+		if mType == domain.MediaTypeTV {
+			prefixes = append(prefixes, "电视剧")
+		} else {
+			prefixes = append(prefixes, "电影")
+		}
+	}
+	if useCatFolder && cat != "" {
+		_, catSegs, cerr := domain.ValidateCategoryPath(cat)
+		if cerr != nil {
+			return "", cerr
+		}
+		prefixes = append(prefixes, catSegs...)
+	}
+	if len(prefixes) > 0 {
+		return domain.NewMediaRelPath(strings.Join(prefixes, "/") + "/" + baseName)
+	}
+	return domain.NewMediaRelPath(baseName)
 }
 
 func buildStandardMediaRelPath(
