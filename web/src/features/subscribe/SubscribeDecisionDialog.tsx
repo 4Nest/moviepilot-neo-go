@@ -40,6 +40,8 @@ import {
 
 type DecisionThreadMessage = ComponentProps<typeof CommentThread>['messages'][number]
 import type { SubscribeItem } from '@/lib/api/types'
+import { getSafeHttpUrl } from '@/lib/safeUrl'
+import { useAuthStore } from '@/stores/authStore'
 import {
   type NormalizedDecisionCandidate,
   type NormalizedDecisionHistory,
@@ -236,6 +238,7 @@ function buildPlainRoundVerdict(
   round: NormalizedDecisionRound | null,
   _history: NormalizedDecisionHistory,
   inFlightLabel: string,
+  isSuperuser = true,
 ): { tone: 'ok' | 'info' | 'warn' | 'neutral'; title: string; detail: string } {
   if (!round) {
     return {
@@ -274,7 +277,9 @@ function buildPlainRoundVerdict(
     return {
       tone: 'warn',
       title: `搜到 ${stats.totalFound} 个资源，但都未满足过滤条件`,
-      detail: '可在下方查看每个资源被拦下的具体原因；如果觉得某个资源符合预期，直接点右侧「强制下载」即可放行。',
+      detail: isSuperuser
+        ? '可在下方查看每个资源被拦下的具体原因；如果觉得某个资源符合预期，直接点右侧「强制下载」即可放行。'
+        : '可在下方查看每个资源被拦下的具体原因；如需放行特定资源，请联系管理员处理。',
     }
   }
   if (stats.skippedCount > 0 && stats.rejectedCount === 0) {
@@ -289,7 +294,9 @@ function buildPlainRoundVerdict(
   return {
     tone: 'warn',
     title: `本轮搜到 ${stats.totalFound} 个资源，暂未推送下载`,
-    detail: `其中 ${stats.rejectedCount} 个不符合过滤条件，${stats.skippedCount} 个因下载中/已入库/分数未超旧版自动跳过。可展开下方查看详情或手动强制下载。`,
+    detail: isSuperuser
+      ? `其中 ${stats.rejectedCount} 个不符合过滤条件，${stats.skippedCount} 个因下载中/已入库/分数未超旧版自动跳过。可展开下方查看详情或手动强制下载。`
+      : `其中 ${stats.rejectedCount} 个不符合过滤条件，${stats.skippedCount} 个因下载中/已入库/分数未超旧版自动跳过。可展开下方查看详情。`,
   }
 }
 
@@ -336,6 +343,7 @@ export function SubscribeDecisionDialog({
   onForceRelease,
   onOpenLogs,
 }: SubscribeDecisionDialogProps) {
+  const isSuperuser = useAuthStore(s => (s.user ? Boolean(s.user.is_superuser) : true))
   const [selectedRoundIdx, setSelectedRoundIdx] = useState(0)
   const [filterTab, setFilterTab] = useState<CandidateFilterTab>('all')
   const [expandedTraceKeys, setExpandedTraceKeys] = useState<Record<string, boolean>>({})
@@ -435,8 +443,8 @@ export function SubscribeDecisionDialog({
   }, [sortedCandidates, filterTab])
 
   const verdict = useMemo(
-    () => buildPlainRoundVerdict(currentRound, history, inFlightLabel),
-    [currentRound, history, inFlightLabel],
+    () => buildPlainRoundVerdict(currentRound, history, inFlightLabel, isSuperuser),
+    [currentRound, history, inFlightLabel, isSuperuser],
   )
 
   const traceThreadMessages = useMemo<DecisionThreadMessage[]>(() => {
@@ -558,7 +566,7 @@ export function SubscribeDecisionDialog({
                 </Button>
               </div>
 
-              {traceId && (
+              {isSuperuser && traceId && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -778,6 +786,7 @@ export function SubscribeDecisionDialog({
                 {currentRound && traceThreadMessages.length > 0 && (
                   <div ref={bindThreadHostRef} className="space-y-2">
                     <CommentThread
+                      key={`${subscribe?.id ?? 0}:${currentRound.round_id}`}
                       title="四层防误下与洗版溯源"
                       messages={traceThreadMessages}
                       currentUser={{ name: '管理员' }}
@@ -911,6 +920,7 @@ export function SubscribeDecisionDialog({
                         const traceKey = `${currentRound.round_id}-${cand.candidate_id}-${idx}`
                         const tracesExpanded = Boolean(expandedTraceKeys[traceKey])
                         const isSelected = cand.outcome === 'selected'
+                        const safeCandPageUrl = getSafeHttpUrl(cand.page_url)
 
                         return (
                           <div
@@ -974,9 +984,9 @@ export function SubscribeDecisionDialog({
                                 {cand.reason || meta.defaultExplanation}
                               </span>
                               <div className="flex items-center gap-1.5 shrink-0">
-                                {cand.page_url && (
+                                {safeCandPageUrl && (
                                   <a
-                                    href={cand.page_url}
+                                    href={safeCandPageUrl}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     title="打开原站种子页"
@@ -987,7 +997,7 @@ export function SubscribeDecisionDialog({
                                     <span>原站</span>
                                   </a>
                                 )}
-                                {meta.canForceRelease && (
+                                {isSuperuser && meta.canForceRelease && (
                                   <Button
                                     size="xs"
                                     variant="tonal"

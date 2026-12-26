@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ExternalLink, FileText, X } from 'lucide-react'
 import {
@@ -11,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/design-system'
+import { useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
 import { LogConsolePanel, STANDARD_LOG_SCOPES } from './LogConsolePanel'
 
@@ -25,8 +27,20 @@ function resolveModalScopeLabel(scope?: string): string {
 
 export function LogModal() {
   const navigate = useNavigate()
+  const isSuperuser = useAuthStore(s => (s.user ? Boolean(s.user.is_superuser) : true))
   const logModal = useUIStore(s => s.logModal)
   const closeLogModal = useUIStore(s => s.closeLogModal)
+
+  // 非超管禁止打开日志弹窗并避免挂载 LogConsolePanel 触发 RequireResourceAdmin 403
+  useEffect(() => {
+    if (!isSuperuser && logModal.open) {
+      closeLogModal()
+    }
+  }, [isSuperuser, logModal.open, closeLogModal])
+
+  if (!isSuperuser) {
+    return null
+  }
 
   const isSinglePlugin = Boolean(logModal.scope && logModal.scope.startsWith('plugin:'))
 

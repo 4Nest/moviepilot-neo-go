@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useQueries, useQuery } from '@tanstack/react-query'
+import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, CheckCheck, RefreshCw, SlidersHorizontal, Sparkles, XCircle } from 'lucide-react'
 import {
   Badge,
@@ -297,6 +297,7 @@ function isTvMedia(media: ExtendedMediaItem, fallbackType?: string): boolean {
  * 自定义推荐弹窗支持全选 / 全不选，持久化至 `/user/config/Recommend`（本地兜底）。
  */
 export default function RecommendPage() {
+  const queryClient = useQueryClient()
   const [activeTab, setActiveTab] = useState<RecommendTabKey>('all')
   const [configOpen, setConfigOpen] = useState(false)
   const [enableConfig, setEnableConfig] = useState<Record<string, boolean>>(() =>
@@ -494,12 +495,14 @@ export default function RecommendPage() {
       assertApiSuccess(res, '保存推荐榜单配置失败')
       setEnableConfig(nextConfig)
       writeLocalEnableConfig(nextConfig)
+      queryClient.setQueryData(['user', 'config', 'Recommend'], nextConfig)
       toast.success('推荐榜单配置已保存')
       if (closeAfter) setConfigOpen(false)
     } catch (err) {
-      // 网络或后端异常时同步写入本地兜底并提示
+      // 网络或后端异常时同步写入本地兜底与客户端查询缓存，防止 5 分钟内切页被旧缓存倒灌覆盖
       setEnableConfig(nextConfig)
       writeLocalEnableConfig(nextConfig)
+      queryClient.setQueryData(['user', 'config', 'Recommend'], nextConfig)
       const detail = err instanceof Error && err.message.trim() ? err.message.trim() : '云端保存失败'
       toast.error(`${detail}，已暂存至本地`)
       if (closeAfter) setConfigOpen(false)

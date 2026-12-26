@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api } from '@/lib/api/client'
+import { getSafeHttpUrl } from '@/lib/safeUrl'
 import type { SearchResultContext, SiteItem, SiteStatisticItem } from '@/lib/api/types'
 import { normalizeSearchContext } from '@/features/search/normalizeSearch'
 import { Avatar, cn } from '@/design-system'
@@ -79,23 +80,7 @@ export function getConnectionStatusLabel(status: 'connected' | 'slow' | 'failed'
  * 拒绝 javascript: / data: / vbscript: / file: 等危险伪协议，防止存储型 XSS。
  */
 export function getSafeSiteHttpUrl(raw?: string | null): string | null {
-  const trimmed = typeof raw === 'string' ? raw.trim() : ''
-  if (!trimmed) return null
-  if (/\s/.test(trimmed)) return null
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i)
-    if (code <= 0x1f || code === 0x7f) return null
-  }
-  if (!/^https?:\/\//i.test(trimmed)) return null
-  try {
-    const parsed = new URL(trimmed)
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
-      return null
-    }
-    return parsed.toString()
-  } catch {
-    return null
-  }
+  return getSafeHttpUrl(raw)
 }
 
 /**

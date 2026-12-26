@@ -1350,7 +1350,8 @@ export function SubscribeFormDialog({
       )
     } else if (media) {
       const mType = normalizeMediaTypeValue(media.type)
-      const initSeasonNum = media.season !== undefined && media.season > 0 ? media.season : 1
+      const rawMediaSeason = media.season !== undefined && media.season !== null ? Number(media.season) : Number.NaN
+      const initSeasonNum = Number.isFinite(rawMediaSeason) && rawMediaSeason >= 0 ? Math.trunc(rawMediaSeason) : 1
       const initName = media.title || ''
       const initYear = media.year || ''
       const initSeason = String(initSeasonNum)
@@ -1928,7 +1929,8 @@ export function SubscribeFormDialog({
 
   const handleSelectSearchMedia = (item: MediaItem) => {
     const mType = normalizeMediaTypeValue(item.type)
-    const initSeason = item.season && item.season > 0 ? item.season : 1
+    const rawItemSeason = item.season !== undefined && item.season !== null ? Number(item.season) : Number.NaN
+    const initSeason = Number.isFinite(rawItemSeason) && rawItemSeason >= 0 ? Math.trunc(rawItemSeason) : 1
     setPickedMedia(item)
     setManualName(item.title || '')
     setManualYear(item.year || '')
@@ -2052,6 +2054,16 @@ export function SubscribeFormDialog({
       // 确保 Go 后端 `if present[...]` 增量更新掩码能真正把数据库旧值清空。
       const optionalString = (raw: string) => (isEdit ? raw.trim() : raw.trim() || undefined)
 
+      // 显式判空/NaN 保留合法第 0 季（特别篇），避免 `Number('0') || 1` 静默覆盖为第 1 季
+      const trimmedSeason = season.trim()
+      const parsedSeasonNum = trimmedSeason !== '' ? Number(trimmedSeason) : Number.NaN
+      const resolvedSeason =
+        mediaType === '电影'
+          ? undefined
+          : Number.isFinite(parsedSeasonNum) && parsedSeasonNum >= 0
+            ? Math.trunc(parsedSeasonNum)
+            : 1
+
       const payload: Record<string, unknown> = {
         id: subscribe?.id,
         name: trimmedTitle,
@@ -2066,7 +2078,8 @@ export function SubscribeFormDialog({
         backdrop: subscribe?.backdrop || activeMedia?.backdrop_path || undefined,
         vote: subscribe?.vote ?? activeMedia?.vote_average,
         description: subscribe?.description || activeMedia?.overview || undefined,
-        season: mediaType === '电影' ? undefined : Number(season) || 1,
+        season: resolvedSeason,
+        ...(resolvedSeason === 0 ? { explicit_season_zero: true } : {}),
         total_episode: submitTotalEp,
         ...(submitManualTotalEp !== undefined ? { manual_total_episode: submitManualTotalEp } : {}),
         start_episode: submitStartEp,
@@ -2111,11 +2124,16 @@ export function SubscribeFormDialog({
     },
     onSuccess: res => {
       if (!defaultConfigMode && !isEdit) {
+        const trimmedSeason = season.trim()
+        const parsedApprovalSeason = trimmedSeason !== '' ? Number(trimmedSeason) : Number.NaN
         const pendingApproval = extractSubscribeApprovalPending(res, {
           title: effectiveTitle.trim() || undefined,
           year: effectiveYear.trim() || undefined,
           mediaType: mediaType === '电视剧' ? '电视剧' : '电影',
-          season: mediaType === '电视剧' && season ? Number(season) : undefined,
+          season:
+            mediaType === '电视剧' && Number.isFinite(parsedApprovalSeason) && parsedApprovalSeason >= 0
+              ? Math.trunc(parsedApprovalSeason)
+              : undefined,
         })
         if (pendingApproval) {
           onOpenChange(false)

@@ -32,6 +32,7 @@ import {
 type ContextMenuItem = Extract<ComponentProps<typeof ContextMenu>['items'], readonly unknown[]>[number]
 import type { FilterTrace, SearchResultContext } from '@/lib/api/types'
 import { copyTextToClipboard } from '@/lib/clipboard'
+import { getSafeHttpUrl } from '@/lib/safeUrl'
 import { useUIStore } from '@/stores/uiStore'
 import {
   getEditionLabel,
@@ -457,6 +458,7 @@ function TorrentCardInner({
   const techChips = collectTechChips(ctx)
   const pubDateText = formatPubDate(ctx)
   const description = cleanTorrentDescription(m?.subtitle) || cleanTorrentDescription(t?.description)
+  const safePageUrl = getSafeHttpUrl(t.page_url)
 
   const handlePrimaryAction = () => {
     if (batchMode) {
@@ -472,13 +474,13 @@ function TorrentCardInner({
       icon: <Download className="h-3.5 w-3.5" />,
       onSelect: handlePrimaryAction,
     },
-    ...(t.page_url
+    ...(safePageUrl
       ? [
           {
             label: '打开站点详情页',
             icon: <ExternalLink className="h-3.5 w-3.5" />,
             onSelect: () => {
-              if (t.page_url) window.open(t.page_url, '_blank', 'noopener,noreferrer')
+              window.open(safePageUrl, '_blank', 'noopener,noreferrer')
             },
           },
         ]
@@ -754,11 +756,11 @@ function TorrentCardInner({
             </div>
 
             <div className="flex items-center gap-1 shrink-0 ml-auto">
-              {t.page_url && (
+              {safePageUrl && (
                 <a
-                  href={t.page_url}
+                  href={safePageUrl}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   title="打开站点详情"
                   aria-label="打开站点详情"
                   className="mp-touch-target h-[26px] w-[26px] rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors"
@@ -804,6 +806,7 @@ function TorrentCardInner({
                 const altInfo = alt.torrent_info
                 const altPromo = getPromotionInfo(altInfo)
                 const altKey = altInfo.enclosure || altInfo.page_url || `${altInfo.site_name}-${idx}`
+                const safeAltPageUrl = getSafeHttpUrl(altInfo.page_url)
                 return (
                   <div
                     key={altKey}
@@ -834,11 +837,11 @@ function TorrentCardInner({
                         {altInfo.seeders ?? 0}
                       </span>
                       <span className="text-[var(--fg-muted)] tabular-nums">{formatTorrentSize(altInfo.size)}</span>
-                      {altInfo.page_url && (
+                      {safeAltPageUrl && (
                         <a
-                          href={altInfo.page_url}
+                          href={safeAltPageUrl}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           title="打开站点详情"
                           aria-label="打开站点详情"
                           className="mp-touch-target h-5 w-5 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
@@ -935,6 +938,7 @@ function TorrentRowItemInner({
   const techChips = collectTechChips(ctx)
   const pubDateText = formatPubDate(ctx)
   const description = cleanTorrentDescription(m?.subtitle) || cleanTorrentDescription(t?.description)
+  const safePageUrl = getSafeHttpUrl(t.page_url)
 
   const handlePrimaryAction = () => {
     if (batchMode) {
@@ -1115,11 +1119,11 @@ function TorrentRowItemInner({
                 </button>
               )}
 
-              {t.page_url && (
+              {safePageUrl && (
                 <a
-                  href={t.page_url}
+                  href={safePageUrl}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   title="打开站点详情"
                   aria-label="打开站点详情"
                   className="mp-touch-target h-[26px] w-[26px] rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors"
@@ -1192,6 +1196,7 @@ export function MoreSourcesDialog({
             const promo = getPromotionInfo(t)
             const key = t.enclosure || t.page_url || `${t.site_name}-${idx}`
             const downloaded = Boolean(t.enclosure && downloadedSet.has(t.enclosure))
+            const safePageUrl = getSafeHttpUrl(t.page_url)
             return (
               <div
                 key={key}
@@ -1233,11 +1238,11 @@ export function MoreSourcesDialog({
                   <span className="inline-flex items-center gap-1 h-[21px] px-1.5 rounded-[6px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] mp-text-ui font-semibold tabular-nums">
                     {formatTorrentSize(t.size)}
                   </span>
-                  {t.page_url && (
+                  {safePageUrl && (
                     <a
-                      href={t.page_url}
+                      href={safePageUrl}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       title="打开站点详情"
                       aria-label="打开站点详情"
                       className="mp-touch-target h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]"

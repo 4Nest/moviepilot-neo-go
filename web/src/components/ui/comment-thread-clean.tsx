@@ -73,13 +73,28 @@ export function CommentThread({
 }: CommentThreadProps) {
   const [messages, setMessages] = useState(initial);
   // Assistant replies that are there from the start come in a beat after the comment above them
-  const [firstIds] = useState(() => new Set(initial.filter((m) => m.author.assistant).map((m) => m.id)));
+  const [firstIds, setFirstIds] = useState(
+    () => new Set(initial.filter((m) => m.author.assistant).map((m) => m.id)),
+  );
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [draft, setDraft] = useState("");
   const [thinking, setThinking] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const listRef = useRef<HTMLDivElement>(null);
   const morphRef = useSmoothHeight(listRef);
+  const initialSyncKey = initial
+    .map((m) => `${m.id}\u0000${m.text}\u0000${m.status ?? ""}\u0000${(m.details ?? []).join("\u001f")}`)
+    .join("\u001e");
+  const prevInitialSyncKeyRef = useRef(initialSyncKey);
+
+  // 外部切换对话/轮次时同步刷新内部消息与首屏动画标记，避免残留上一轮旧文本
+  useEffect(() => {
+    if (prevInitialSyncKeyRef.current === initialSyncKey) return;
+    prevInitialSyncKeyRef.current = initialSyncKey;
+    setMessages(initial);
+    setFirstIds(new Set(initial.filter((m) => m.author.assistant).map((m) => m.id)));
+    setOpen(new Set());
+  }, [initial, initialSyncKey]);
 
   useEffect(() => {
     const t = window.setInterval(() => setNow(Date.now()), 30_000);
@@ -88,7 +103,7 @@ export function CommentThread({
 
   // Follow the conversation as it grows
   useEffect(() => {
-    listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
+    listRef.current?.scrollTo?.({ top: listRef.current.scrollHeight, behavior: "smooth" });
   }, [messages.length, thinking]);
 
   const send = async () => {

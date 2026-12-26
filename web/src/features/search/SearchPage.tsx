@@ -653,8 +653,6 @@ export default function SearchPage() {
     }
   }, [diagExpanded, results, rejectedResults, progress.sites])
 
-  const selectedKeySet = useMemo(() => new Set(selectedKeys), [selectedKeys])
-
   const visibleSelectableContexts = useMemo(() => {
     if (!batchMode) return [] as Array<{ key: string; ctx: SearchResultContext }>
     if (viewType === 'card') {
@@ -668,6 +666,27 @@ export default function SearchPage() {
       ctx,
     }))
   }, [batchMode, viewType, groupedCards, filteredSorted])
+
+  const visibleSelectableKeySet = useMemo(
+    () => new Set(visibleSelectableContexts.map(entry => entry.key)),
+    [visibleSelectableContexts],
+  )
+
+  useEffect(() => {
+    if (!batchMode) return
+    setSelectedKeys(prev => {
+      const next = prev.filter(key => visibleSelectableKeySet.has(key))
+      return next.length === prev.length ? prev : next
+    })
+  }, [batchMode, visibleSelectableKeySet])
+
+  const visibleSelectedKeys = useMemo(
+    () => selectedKeys.filter(key => visibleSelectableKeySet.has(key)),
+    [selectedKeys, visibleSelectableKeySet],
+  )
+  const selectedKeySet = useMemo(() => new Set(visibleSelectedKeys), [visibleSelectedKeys])
+  const allVisibleSelected =
+    visibleSelectableContexts.length > 0 && visibleSelectedKeys.length === visibleSelectableContexts.length
 
   const toggleSelectKey = useCallback((key?: string) => {
     if (!key) return
@@ -687,8 +706,8 @@ export default function SearchPage() {
   }, [])
 
   const handleBatchDownload = () => {
-    if (selectedKeys.length === 0) return
-    const keySet = new Set(selectedKeys)
+    if (visibleSelectedKeys.length === 0) return
+    const keySet = new Set(visibleSelectedKeys)
     const targets = visibleSelectableContexts.filter(entry => keySet.has(entry.key))
     if (targets.length === 0) return
     setDownloadDialogFromBatch(true)
@@ -800,26 +819,25 @@ export default function SearchPage() {
             <Button
               size="xs"
               variant="ghost"
+              disabled={visibleSelectableContexts.length === 0}
               onClick={() => {
-                if (selectedKeys.length === visibleSelectableContexts.length && visibleSelectableContexts.length > 0) {
+                if (allVisibleSelected) {
                   setSelectedKeys([])
                 } else {
                   setSelectedKeys(visibleSelectableContexts.map(e => e.key))
                 }
               }}
             >
-              {selectedKeys.length === visibleSelectableContexts.length && visibleSelectableContexts.length > 0
-                ? '清空'
-                : '全选'}
+              {allVisibleSelected ? '清空' : '全选'}
             </Button>
             <Button
               size="xs"
               variant="primary"
-              disabled={selectedKeys.length === 0}
+              disabled={visibleSelectedKeys.length === 0}
               onClick={handleBatchDownload}
             >
               <Download className="h-3 w-3" />
-              批量下载 ({selectedKeys.length})
+              批量下载 ({visibleSelectedKeys.length})
             </Button>
             <Button
               size="xs"

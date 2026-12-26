@@ -44,6 +44,51 @@ const BROWSE_SOURCE_TABS: Array<{ value: MediaBrowseSource; label: string }> = [
   { value: 'anilist', label: 'AniList' },
 ]
 
+const ALLOWED_BROWSE_API_PREFIXES = new Set([
+  'media',
+  'recommend',
+  'discover',
+  'tmdb',
+  'douban',
+  'bangumi',
+  'anilist',
+])
+
+/**
+ * 严格校验 `/browse/*` 路由通配段，仅允许站内相对影视浏览 API 路径，
+ * 拒绝含协议头（`http:`/`https:`）、协议相对（`//`）、反斜杠、路径穿越或未知前缀的不可信输入。
+ */
+export function sanitizeBrowseApiPath(raw?: string | null): string | null {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return 'media/search'
+  if (
+    trimmed.startsWith('/') ||
+    trimmed.includes('://') ||
+    trimmed.includes('//') ||
+    trimmed.includes(':') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#')
+  ) {
+    return null
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return null
+  }
+  const segments = trimmed.split('/')
+  if (segments.length === 0) return null
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || !/^[A-Za-z0-9._-]+$/.test(seg)) {
+      return null
+    }
+  }
+  if (!ALLOWED_BROWSE_API_PREFIXES.has(segments[0].toLowerCase())) {
+    return null
+  }
+  return segments.join('/')
+}
+
 function normalizeBrowseSource(raw?: string | null): MediaBrowseSource {
   const v = (raw || '').trim().toLowerCase()
   if (v === 'douban') return 'douban'
@@ -140,7 +185,9 @@ export default function MediaBrowsePage() {
   const title = (searchParams.get('title') || searchParams.get('keyword') || searchParams.get('q') || '').trim()
   const searchType = normalizeBrowseType(searchParams.get('type'))
   const source = normalizeBrowseSource(searchParams.get('source'))
-  const apiPath = splat.trim() || 'media/search'
+  const safeApiPath = sanitizeBrowseApiPath(splat)
+  const isInvalidBrowsePath = safeApiPath === null
+  const apiPath = safeApiPath ?? ''
   const isMediaSearchRoute = apiPath === 'media/search'
   const isPersonMode = searchType === 'person'
 
@@ -194,7 +241,7 @@ export default function MediaBrowsePage() {
     }
   }, [])
 
-  const canQuery = isMediaSearchRoute ? Boolean(title) : Boolean(apiPath)
+  const canQuery = !isInvalidBrowsePath && (isMediaSearchRoute ? Boolean(title) : Boolean(apiPath))
   const isBangumiCalendarRoute = apiPath.includes('bangumi_calendar') || apiPath.includes('bangumi/calendar')
 
   const listQuery = useInfiniteQuery({
@@ -371,7 +418,18 @@ export default function MediaBrowsePage() {
       </div>
 
       {/* 主体网格区域 */}
-      {!canQuery ? (
+      {isInvalidBrowsePath ? (
+        <EmptyState
+          icon={<AlertTriangle className="h-8 w-8" />}
+          title="无效的浏览路径"
+          description="该浏览地址不受支持或包含非法路径段，请返回推荐页重新进入。"
+          action={
+            <Button variant="secondary" size="sm" onClick={() => navigate('/recommend')}>
+              返回推荐
+            </Button>
+          }
+        />
+      ) : !canQuery ? (
         <EmptyState
           icon={<Film className="h-8 w-8" />}
           title="请输入搜索关键词"

@@ -477,7 +477,12 @@ export default function MediaDetailPage() {
 
   const [subTarget, setSubTarget] = useState<MediaItem | null>(null)
   const [editingSub, setEditingSub] = useState<SubscribeItem | null>(null)
-  const [seasonDialogTarget, setSeasonDialogTarget] = useState<{ media: MediaItem; season?: number } | null>(null)
+  const [seasonDialogTarget, setSeasonDialogTarget] = useState<{
+    media: MediaItem
+    season?: number
+    episodeGroup?: string
+    isMainMedia?: boolean
+  } | null>(null)
   const { openEditAfterAdd } = useOpenEditAfterAddSubscribe()
   const { quickSubscribeMovie, quickSubscribing } = useQuickMovieSubscribe()
   const [searchSiteDialogOpen, setSearchSiteDialogOpen] = useState(false)
@@ -516,6 +521,9 @@ export default function MediaDetailPage() {
     setOverviewExpanded(false)
     setFailedCastAvatars({})
     setPendingSearchSeason(undefined)
+    setSubTarget(null)
+    setEditingSub(null)
+    setSeasonDialogTarget(null)
     setSelectedEpisodeGroup('')
     setGroupSeasons(null)
     setGroupSeasonsLoading(false)
@@ -1074,6 +1082,8 @@ export default function MediaDetailPage() {
           episode_groups: episodeGroups,
         },
         season: undefined,
+        episodeGroup: selectedEpisodeGroup,
+        isMainMedia: true,
       })
       return
     }
@@ -1102,6 +1112,8 @@ export default function MediaDetailPage() {
           episode_groups: episodeGroups,
         },
         season: seasonNum,
+        episodeGroup: selectedEpisodeGroup,
+        isMainMedia: true,
       })
       return
     }
@@ -1123,7 +1135,11 @@ export default function MediaDetailPage() {
       setSubTarget(null)
       setEditingSub(matched)
     } else if (normalizeMediaTypeText(item.type) === '电视剧') {
-      setSeasonDialogTarget({ media: { ...item, type: '电视剧' } })
+      setSeasonDialogTarget({
+        media: { ...item, type: '电视剧' },
+        episodeGroup: '',
+        isMainMedia: false,
+      })
     } else if (openEditAfterAdd) {
       setEditingSub(null)
       setSubTarget(item)
@@ -2070,23 +2086,33 @@ export default function MediaDetailPage() {
         />
       )}
 
-      {/* 电视剧分季多选订阅弹窗 */}
-      {seasonDialogTarget && (
-        <SubscribeSeasonDialog
-          open={Boolean(seasonDialogTarget)}
-          onOpenChange={open => {
-            if (!open) setSeasonDialogTarget(null)
-          }}
-          media={seasonDialogTarget.media}
-          initialSeason={seasonDialogTarget.season}
-          initialEpisodeGroup={selectedEpisodeGroup}
-          subscribes={subscribesQ.data}
-          onOpenEdit={sub => {
-            setSubTarget(null)
-            setEditingSub(sub)
-          }}
-        />
-      )}
+      {/* 电视剧分季多选订阅弹窗（仅当目标与主详情页一致时透传 selectedEpisodeGroup，相关推荐卡片强制置空） */}
+      {seasonDialogTarget && (() => {
+        const isSameMainMedia =
+          Boolean(seasonDialogTarget.isMainMedia) &&
+          (media.tmdb_id === undefined ||
+            seasonDialogTarget.media.tmdb_id === undefined ||
+            Number(media.tmdb_id) === Number(seasonDialogTarget.media.tmdb_id))
+        const targetInitialEpisodeGroup = isSameMainMedia
+          ? (seasonDialogTarget.episodeGroup ?? selectedEpisodeGroup)
+          : ''
+        return (
+          <SubscribeSeasonDialog
+            open={Boolean(seasonDialogTarget)}
+            onOpenChange={open => {
+              if (!open) setSeasonDialogTarget(null)
+            }}
+            media={seasonDialogTarget.media}
+            initialSeason={seasonDialogTarget.season}
+            initialEpisodeGroup={targetInitialEpisodeGroup}
+            subscribes={subscribesQ.data}
+            onOpenEdit={sub => {
+              setSubTarget(null)
+              setEditingSub(sub)
+            }}
+          />
+        )
+      })()}
 
       {/* 订阅 / 编辑已有订阅弹窗 */}
       <SubscribeFormDialog
