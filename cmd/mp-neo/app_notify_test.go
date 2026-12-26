@@ -526,12 +526,15 @@ func TestWorkflowDownloadPublishesDownloadAddedEventOnce(t *testing.T) {
 				Freeleech: "免费",
 			},
 			MetaInfo: &domain.ParsedMedia{
-				Title:        "Aoashi",
-				BeginSeason:  &s2,
-				BeginEpisode: &e11,
-				ResourcePix:  "1080p",
-				ResourceType: "WEB-DL",
-				WebSource:    "CR",
+				Title:          "Aoashi",
+				BeginSeason:    &s2,
+				BeginEpisode:   &e11,
+				ResourcePix:    "1080p",
+				ResourceType:   "WEB-DL",
+				VideoEncode:    "H265",
+				ResourceEffect: "DV",
+				AudioEncode:    "DDP 5.1",
+				WebSource:      "CR",
 			},
 			MediaInfo: &domain.MediaInfo{
 				Title:      "青之芦苇",
@@ -558,6 +561,10 @@ func TestWorkflowDownloadPublishesDownloadAddedEventOnce(t *testing.T) {
 	mu.Unlock()
 	if got["title_year"] != "青之芦苇 (2022)" || got["season_episode"] != "S02E11" || got["category"] != "日番" || got["username"] != "工作流" {
 		t.Fatalf("工作流下载通知载荷字段不完整: %+v", got)
+	}
+	if got["resource_term"] != "1080p WEB-DL H265 DV DDP 5.1" || got["resource_effect"] != "DV" || got["size_bytes"] != int64(1234567890) {
+		t.Fatalf("工作流下载通知未正确携带 resource_term/resource_effect/size_bytes: term=%v effect=%v size_bytes=%v",
+			got["resource_term"], got["resource_effect"], got["size_bytes"])
 	}
 
 	// 2. 种子已存在于下载器时：不得重复发布 EventDownloadAdded 通知

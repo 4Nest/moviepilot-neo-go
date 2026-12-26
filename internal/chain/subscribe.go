@@ -1227,7 +1227,7 @@ func decodeIngestMapPayload(m map[string]any) (TransferCompleteEventPayload, err
 			if ok && strings.TrimSpace(s) != "" {
 				normalized[k] = string(domain.NormalizeMediaType(s))
 			}
-		case "title", "category", "version_id", "content_variant", "download_hash", "media_rel_path", "cloud_path", "strm_path", "resource_term", "image":
+		case "title", "category", "version_id", "content_variant", "download_hash", "media_rel_path", "cloud_path", "strm_path", "resource_term", "resource_effect", "image":
 			s, ok, err := coerceIngestString(k, v)
 			if err != nil {
 				return TransferCompleteEventPayload{}, err
@@ -5419,16 +5419,12 @@ versionLoop:
 					}
 				}
 				resTerm := ""
+				resEffect := ""
 				variant := ""
 				webSource := ""
 				if sel.parsed != nil {
-					var parts []string
-					for _, p := range []string{sel.parsed.ResourcePix, sel.parsed.ResourceType, sel.parsed.VideoEncode, sel.parsed.AudioEncode} {
-						if t := strings.TrimSpace(p); t != "" {
-							parts = append(parts, t)
-						}
-					}
-					resTerm = strings.Join(parts, " ")
+					resTerm = domain.FormatResourceTerm(sel.parsed)
+					resEffect = strings.TrimSpace(sel.parsed.ResourceEffect)
 					webSource = strings.TrimSpace(sel.parsed.WebSource)
 					if sel.parsed.ContentVariant != "" && sel.parsed.ContentVariant != domain.VariantMain {
 						variant = string(sel.parsed.ContentVariant)
@@ -5478,6 +5474,7 @@ versionLoop:
 					"site_name":         strings.TrimSpace(sel.item.Torrent.SiteName),
 					"webSource":         webSource,
 					"resource_term":     resTerm,
+					"resource_effect":   resEffect,
 					"size":              sizeText,
 					"original_name":     cleanTitle,
 					"torrent_title":     cleanTitle,

@@ -219,6 +219,50 @@ type ParsedMedia struct {
 	ExtModelHash      string          `json:"ext_model_hash,omitempty"`     // 外置模型权重标识
 }
 
+// FormatResourceTerm 将解析结果拼装为统一的通知质量规格串（典型顺序：分辨率、来源、视频编码、动态范围/特效、音轨）。
+// 若无 ResourceEffect，输出与仅拼装 ResourcePix/ResourceType/VideoEncode/AudioEncode 完全一致；
+// 若存在 ResourceEffect，则做大小写不敏感词元去重，避免与 ResourceType/VideoEncode 重复。
+func FormatResourceTerm(pm *ParsedMedia) string {
+	if pm == nil {
+		return ""
+	}
+	parts := make([]string, 0, 5)
+	seen := make(map[string]struct{}, 8)
+	addField := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		parts = append(parts, trimmed)
+		for _, tok := range strings.Fields(trimmed) {
+			seen[strings.ToLower(tok)] = struct{}{}
+		}
+	}
+	addField(pm.ResourcePix)
+	addField(pm.ResourceType)
+	addField(pm.VideoEncode)
+
+	if eff := strings.TrimSpace(pm.ResourceEffect); eff != "" {
+		effTokens := make([]string, 0, 2)
+		for _, tok := range strings.Fields(eff) {
+			low := strings.ToLower(tok)
+			if _, dup := seen[low]; dup {
+				continue
+			}
+			seen[low] = struct{}{}
+			effTokens = append(effTokens, tok)
+		}
+		if len(effTokens) > 0 {
+			parts = append(parts, strings.Join(effTokens, " "))
+		}
+	}
+
+	if audio := strings.TrimSpace(pm.AudioEncode); audio != "" {
+		parts = append(parts, audio)
+	}
+	return strings.Join(parts, " ")
+}
+
 // EffectiveEpisodeCount 计算用于单集等效体积（GB/集）的有效集数（至少返回 1）。
 func (p ParsedMedia) EffectiveEpisodeCount() int {
 	if len(p.EpisodeList) > 0 {

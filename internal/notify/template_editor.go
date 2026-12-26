@@ -74,7 +74,7 @@ func DefaultNotificationTemplate(templateType string) string {
 	case TemplateTypeDownloadAdded:
 		return "{\n" +
 			"    'title': '{{ title_year }}'\n" +
-			"            '{% if download_episodes %}{% if season_fmt %} {{ season_fmt }}{% endif %} {{ download_episodes }}{% elif season_episode %} {{ season_episode }}{% endif %} 开始下载',\n" +
+			"            '{% if download_episodes %} {% if season_fmt %}{{ season_fmt }}{% endif %}{{ download_episodes }}{% elif season_episode %} {{ season_episode }}{% endif %} 开始下载',\n" +
 			"    'text': '{% if site_name %}站点：{{ site_name }}{% endif %}'\n" +
 			"            '{% if site_name and resource_term %}\\n{% endif %}'\n" +
 			"            '{% if resource_term %}质量：{{ resource_term }}{% endif %}'\n" +
@@ -1541,10 +1541,11 @@ func BuildTemplateTestSample(templateType, mediaKind, backdropURL, posterURL str
 			"seeders":           96,
 			"volume_factor":     "FREE",
 			"hit_and_run":       "否",
-			"labels":            "示例 中字 完结",
+			"labels":            "示例, 中字, 完结",
 			"pubdate":           nowStr,
 			"freedate":          freeStr,
 			"resource_term":     "1080p BluRay HEVC FLAC 2.0",
+			"resource_effect":   "",
 			"webSource":         "",
 			"variant":           "",
 			"resourceType":      "BluRay",
@@ -1605,10 +1606,11 @@ func BuildTemplateTestSample(templateType, mediaKind, backdropURL, posterURL str
 		"seeders":           128,
 		"volume_factor":     "50%",
 		"hit_and_run":       "否",
-		"labels":            "示例 中字 HDR10",
+		"labels":            "示例, 中字, HDR10",
 		"pubdate":           nowStr,
 		"freedate":          freeStr,
 		"resource_term":     "2160p BluRay REMUX HEVC DTS-HD MA 5.1",
+		"resource_effect":   "HDR10",
 		"webSource":         "",
 		"variant":           "",
 		"resourceType":      "BluRay REMUX",

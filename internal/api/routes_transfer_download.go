@@ -2407,16 +2407,12 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				sizeText = indexer.FormatTorrentSizeForDisplay(sizeBytes)
 			}
 			resTerm := ""
+			resEffect := ""
 			webSource := ""
 			if s.deps.Recognizer != nil && torrentName != "" {
 				if parsed, perr := s.deps.Recognizer.Parse(r.Context(), torrentName, "", nil, true); perr == nil && parsed != nil {
-					var parts []string
-					for _, p := range []string{parsed.ResourcePix, parsed.ResourceType, parsed.VideoEncode, parsed.AudioEncode} {
-						if t := strings.TrimSpace(p); t != "" {
-							parts = append(parts, t)
-						}
-					}
-					resTerm = strings.Join(parts, " ")
+					resTerm = domain.FormatResourceTerm(parsed)
+					resEffect = strings.TrimSpace(parsed.ResourceEffect)
 					webSource = strings.TrimSpace(parsed.WebSource)
 				}
 			}
@@ -2440,6 +2436,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				"site_name":         torrentSite,
 				"webSource":         webSource,
 				"resource_term":     resTerm,
+				"resource_effect":   resEffect,
 				"size":              sizeText,
 				"original_name":     torrentName,
 				"torrent_title":     torrentName,

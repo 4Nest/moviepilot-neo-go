@@ -543,9 +543,15 @@ func formatKVValueHTML(key, val string) string {
 	}
 	hint := normalizeKeyHint(key)
 	if strings.Contains(hint, "标签") || hint == "tag" || hint == "tags" {
-		tokens := strings.FieldsFunc(clean, func(r rune) bool {
-			return r == ' ' || r == ',' || r == '，' || r == '、' || r == '|' || r == '/'
+		rawTokens := strings.FieldsFunc(clean, func(r rune) bool {
+			return r == ',' || r == '，' || r == '、' || r == ';' || r == '；' || r == '|' || r == '/'
 		})
+		tokens := make([]string, 0, len(rawTokens))
+		for _, rawTok := range rawTokens {
+			if tok := strings.TrimSpace(rawTok); tok != "" {
+				tokens = append(tokens, tok)
+			}
+		}
 		if len(tokens) >= 1 && len(tokens) <= 12 {
 			pills := make([]string, 0, len(tokens))
 			for _, tok := range tokens {
@@ -555,7 +561,11 @@ func formatKVValueHTML(key, val string) string {
 		}
 	}
 	for _, h := range []string{"集数", "季集", "质量", "分辨率", "编码", "规格", "hash"} {
-		if strings.Contains(hint, h) && len([]rune(clean)) <= 44 {
+		maxLen := 44
+		if h == "质量" {
+			maxLen = 80
+		}
+		if strings.Contains(hint, h) && len([]rune(clean)) <= maxLen {
 			return "<code>" + EscapeRichHTML(clean) + "</code>"
 		}
 	}

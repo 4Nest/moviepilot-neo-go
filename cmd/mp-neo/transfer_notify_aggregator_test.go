@@ -995,3 +995,224 @@ func TestIsSchedulerDisabledByEnv(t *testing.T) {
 		t.Fatal("MP_DISABLE_SCHEDULER=false 时不应禁用调度器")
 	}
 }
+
+func TestDownloadAddedNotifyAggregator_BatchMergeContract(t *testing.T) {
+	t.Run("exact_size_bytes_description_no_wrapper_hr_labels_and_backfill", func(t *testing.T) {
+		var (
+			mu      sync.Mutex
+			emitted []map[string]any
+		)
+		agg := newDownloadAddedNotifyAggregator(
+			30*time.Millisecond,
+			2*time.Second,
+			func(_ context.Context, merged map[string]any, _ int) {
+				mu.Lock()
+				emitted = append(emitted, merged)
+				mu.Unlock()
+			},
+		)
+		defer agg.CloseAndFlush()
+
+		// 首颗：缺 webSource / resource_term / resource_effect / volume_factor / variant / description / H&R，带 page_url / link
+		agg.Add(map[string]any{
+			"tmdbid":            300101,
+			"title_year":        "示例剧集 (2026)",
+			"type":              "电视剧",
+			"season_fmt":        "S01",
+			"season_episode":    "S01E27",
+			"download_episodes": "",
+			"site_name":         "SiteA",
+			"size":              "1.46 GB",
+			"size_bytes":        int64(1567663063), // 约 1.4600 GB
+			"torrent_title":     "Sample.Show.S01E27.2026.2160p.WEB-DL.H265.DV.DDP5.1-GroupA",
+			"page_url":          "https://example.test/details?id=1",
+			"link":              "https://example.test/details?id=1",
+			"seeders":           50,
+			"pubdate":           "2026-12-27 00:00:00",
+			"freedate":          "2026-12-28 00:00:00",
+			"description":       "",
+			"webSource":         "",
+			"resource_term":     "",
+			"resource_effect":   "",
+			"volume_factor":     "",
+			"variant":           "",
+			"hit_and_run":       "",
+			"labels":            "国语, 中字, Dolby Vision",
+			"username":          "tester",
+		})
+		// 次颗：带有效 description、webSource、resource_term、resource_effect、volume_factor、variant、H&R、重叠+新增 labels
+		agg.Add(map[string]any{
+			"tmdbid":            300101,
+			"title_year":        "示例剧集 (2026)",
+			"type":              "电视剧",
+			"season_fmt":        "S01",
+			"season_episode":    "S01E28",
+			"download_episodes": "",
+			"site_name":         "SiteB",
+			"size":              "1.46 GB",
+			"size_bytes":        int64(1567663063),
+			"torrent_title":     "Sample.Show.S01E28.2026.2160p.WEB-DL.H265.DV.DDP5.1-GroupA",
+			"page_url":          "https://example.test/details?id=2",
+			"link":              "https://example.test/details?id=2",
+			"description":       "示例剧集 第28集 | 类型: 剧情 奇幻",
+			"webSource":         "TX",
+			"resource_term":     "2160p WEB-DL H265 DV DDP 5.1",
+			"resource_effect":   "DV",
+			"volume_factor":     "免费",
+			"variant":           "Pure",
+			"hit_and_run":       "是",
+			"labels":            "中字, dolby vision, 官方, HDR10+",
+			"username":          "tester",
+		})
+
+		agg.CloseAndFlush()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(emitted) != 1 {
+			t.Fatalf("期望合并为 1 条通知，实际 %d 条", len(emitted))
+		}
+		m := emitted[0]
+
+		// 1. 描述不得带「已批量推送」外壳，首颗空时回退次颗原样文本
+		if gotDesc, _ := m["description"].(string); gotDesc != "示例剧集 第28集 | 类型: 剧情 奇幻" {
+			t.Fatalf("description 未按新契约原样保留/回退: got=%q", gotDesc)
+		}
+		// 2. 精确 size_bytes 累加
+		wantTotal := int64(1567663063) * 2
+		if gotBytes, _ := m["size_bytes"].(int64); gotBytes != wantTotal {
+			t.Fatalf("size_bytes 累加不精确: got=%v want=%d", m["size_bytes"], wantTotal)
+		}
+		if m["size"] != formatHumanBytes(wantTotal) || m["total_size"] != formatHumanBytes(wantTotal) {
+			t.Fatalf("size/total_size 渲染不一致: size=%v total_size=%v want=%s", m["size"], m["total_size"], formatHumanBytes(wantTotal))
+		}
+		// 3. 补删 page_url / link 及原有单条字段
+		for _, deletedKey := range []string{"seeders", "pubdate", "freedate", "page_url", "link"} {
+			if _, exists := m[deletedKey]; exists {
+				t.Fatalf("批量合并后必须删除单条字段 %q，实际残留=%v", deletedKey, m[deletedKey])
+			}
+		}
+		// 4. H&R 合并不得因首颗为空而被吞掉
+		if m["hit_and_run"] != "是" {
+			t.Fatalf("hit_and_run 合并失败: got=%v", m["hit_and_run"])
+		}
+		// 5. labels 保序去重（大小写不敏感）且含空格标签不拆词
+		if m["labels"] != "国语, 中字, Dolby Vision, 官方, HDR10+" {
+			t.Fatalf("labels 合并去重错误: got=%v", m["labels"])
+		}
+		// 6. 空字段回填
+		if m["webSource"] != "TX" || m["resource_term"] != "2160p WEB-DL H265 DV DDP 5.1" ||
+			m["resource_effect"] != "DV" || m["volume_factor"] != "免费" || m["variant"] != "Pure" {
+			t.Fatalf("缺失字段未自动回填: webSource=%v resource_term=%v resource_effect=%v volume_factor=%v variant=%v",
+				m["webSource"], m["resource_term"], m["resource_effect"], m["volume_factor"], m["variant"])
+		}
+		// 7. 站点与季集汇总
+		if m["site_name"] != "SiteA / SiteB" || m["season_episode"] != "S01E27-E28" || m["download_episodes"] != "E27-E28" {
+			t.Fatalf("站点或季集汇总错误: site=%v se=%v dl=%v", m["site_name"], m["season_episode"], m["download_episodes"])
+		}
+	})
+
+	t.Run("missing_size_drops_size_fields_and_empty_description_stays_empty_and_bool_hr", func(t *testing.T) {
+		var (
+			mu      sync.Mutex
+			emitted []map[string]any
+		)
+		agg := newDownloadAddedNotifyAggregator(
+			30*time.Millisecond,
+			2*time.Second,
+			func(_ context.Context, merged map[string]any, _ int) {
+				mu.Lock()
+				emitted = append(emitted, merged)
+				mu.Unlock()
+			},
+		)
+		defer agg.CloseAndFlush()
+
+		agg.Add(map[string]any{
+			"tmdbid":         300102,
+			"title_year":     "缺体积剧集 (2026)",
+			"type":           "电视剧",
+			"season_fmt":     "S01",
+			"season_episode": "S01E01",
+			"site_name":      "SiteA",
+			"size":           "1.50 GB",
+			"size_bytes":     int64(1610612736),
+			"torrent_title":  "MissingSize.S01E01.2160p",
+			"description":    "",
+			"hit_and_run":    false,
+			"username":       "tester",
+		})
+		// 第二颗缺少有效体积，但携带布尔 H&R=true
+		agg.Add(map[string]any{
+			"tmdbid":         300102,
+			"title_year":     "缺体积剧集 (2026)",
+			"type":           "电视剧",
+			"season_fmt":     "S01",
+			"season_episode": "S01E02",
+			"site_name":      "SiteA",
+			"size":           "",
+			"torrent_title":  "MissingSize.S01E02.2160p",
+			"description":    "",
+			"hit_and_run":    true,
+			"username":       "tester",
+		})
+
+		agg.CloseAndFlush()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(emitted) != 1 {
+			t.Fatalf("期望 1 条通知，实际 %d 条", len(emitted))
+		}
+		m := emitted[0]
+		for _, k := range []string{"size", "total_size", "size_bytes"} {
+			if _, exists := m[k]; exists {
+				t.Fatalf("存在缺体积种子时（HasAllBytes=false）不得输出不完整的 %q 字段，实际=%v", k, m[k])
+			}
+		}
+		if desc, _ := m["description"].(string); desc != "" {
+			t.Fatalf("全批次描述为空时应保持空串而非套壳，实际=%q", desc)
+		}
+		if m["hit_and_run"] != true {
+			t.Fatalf("布尔 H&R 合并后应保留 true，实际=%v", m["hit_and_run"])
+		}
+	})
+}
+
+func TestTransferNotifyAggregator_PreservesResourceEffect(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		emitted []*aggregatedTransferBatch
+	)
+	agg := newTransferNotifyAggregator(20*time.Millisecond, 20*time.Millisecond, time.Second, nil, func(_ context.Context, b *aggregatedTransferBatch) {
+		mu.Lock()
+		emitted = append(emitted, b)
+		mu.Unlock()
+	})
+	agg.Add(chain.TransferCompleteEventPayload{
+		TMDBID:    400101,
+		Title:     "特效剧集",
+		MediaType: domain.MediaTypeTV,
+		Season:    1,
+		Episodes:  []int{1},
+	})
+	agg.Add(chain.TransferCompleteEventPayload{
+		TMDBID:         400101,
+		Title:          "特效剧集",
+		MediaType:      domain.MediaTypeTV,
+		Season:         1,
+		Episodes:       []int{2},
+		ResourceTerm:   "2160p WEB-DL H265 DV DDP 5.1",
+		ResourceEffect: "DV",
+	})
+	agg.CloseAndFlush()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(emitted) != 1 {
+		t.Fatalf("期望 1 个汇总批次，实际 %d", len(emitted))
+	}
+	if emitted[0].ResourceEffect != "DV" || emitted[0].ResourceTerm != "2160p WEB-DL H265 DV DDP 5.1" {
+		t.Fatalf("入库聚合未回填 ResourceEffect/ResourceTerm: eff=%q term=%q", emitted[0].ResourceEffect, emitted[0].ResourceTerm)
+	}
+}

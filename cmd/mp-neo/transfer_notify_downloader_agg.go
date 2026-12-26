@@ -641,18 +641,28 @@ func normalizeNotifyMatchTitle(raw string) string {
 
 // aggregatedDownloadAddedBatch 表示同一作品同季、同用户在短窗口内连续推送的「开始下载」通知批次。
 type aggregatedDownloadAddedBatch struct {
-	Key         string
-	FirstAt     time.Time
-	Count       int
-	FirstMap    map[string]any
-	Season      int
-	EpisodeSet  map[int]struct{}
-	TotalBytes  int64
-	HasAllBytes bool
-	SiteOrder   []string
-	SiteSeen    map[string]struct{}
-	Timer       *time.Timer
-	TimerGen    uint64
+	Key            string
+	FirstAt        time.Time
+	Count          int
+	FirstMap       map[string]any
+	Season         int
+	EpisodeSet     map[int]struct{}
+	TotalBytes     int64
+	HasAllBytes    bool
+	SiteOrder      []string
+	SiteSeen       map[string]struct{}
+	Description    string
+	WebSource      string
+	ResourceTerm   string
+	ResourceEffect string
+	VolumeFactor   string
+	Variant        string
+	HasHitAndRun   bool
+	HitAndRunVal   any
+	LabelOrder     []string
+	LabelSeen      map[string]struct{}
+	Timer          *time.Timer
+	TimerGen       uint64
 }
 
 func (b *aggregatedDownloadAddedBatch) sortedEpisodes() []int {
@@ -741,6 +751,14 @@ func (a *downloadAddedNotifyAggregator) Add(payload map[string]any) {
 	eps := parseEpisodesFromDownloadPayload(copied)
 	sizeBytes, okBytes := parseHumanOrRawSizeBytes(copied["size_bytes"], copied["size"])
 	siteName := strings.TrimSpace(firstMapString(copied, "site_name"))
+	descText := strings.TrimSpace(firstMapString(copied, "description"))
+	webSource := strings.TrimSpace(firstMapString(copied, "webSource"))
+	resTerm := strings.TrimSpace(firstMapString(copied, "resource_term"))
+	resEffect := strings.TrimSpace(firstMapString(copied, "resource_effect"))
+	volFactor := strings.TrimSpace(firstMapString(copied, "volume_factor"))
+	variant := strings.TrimSpace(firstMapString(copied, "variant"))
+	hrTruthy := isDownloadHitAndRunTruthy(copied["hit_and_run"])
+	labels := parseDownloadLabels(copied["labels"])
 	now := time.Now()
 
 	var flushBatch *aggregatedDownloadAddedBatch
@@ -760,6 +778,7 @@ func (a *downloadAddedNotifyAggregator) Add(payload map[string]any) {
 			EpisodeSet:  make(map[int]struct{}),
 			HasAllBytes: true,
 			SiteSeen:    make(map[string]struct{}),
+			LabelSeen:   make(map[string]struct{}),
 		}
 		a.batches[key] = b
 	}
@@ -780,6 +799,44 @@ func (a *downloadAddedNotifyAggregator) Add(payload map[string]any) {
 		if _, dup := b.SiteSeen[siteName]; !dup {
 			b.SiteSeen[siteName] = struct{}{}
 			b.SiteOrder = append(b.SiteOrder, siteName)
+		}
+	}
+	if b.Description == "" && descText != "" {
+		b.Description = descText
+	}
+	if b.WebSource == "" && webSource != "" {
+		b.WebSource = webSource
+	}
+	if b.ResourceTerm == "" && resTerm != "" {
+		b.ResourceTerm = resTerm
+	}
+	if b.ResourceEffect == "" && resEffect != "" {
+		b.ResourceEffect = resEffect
+	}
+	if b.VolumeFactor == "" && volFactor != "" {
+		b.VolumeFactor = volFactor
+	}
+	if b.Variant == "" && variant != "" {
+		b.Variant = variant
+	}
+	if hrTruthy {
+		b.HasHitAndRun = true
+		rawHR := copied["hit_and_run"]
+		if s, ok := rawHR.(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				if _, alreadyStr := b.HitAndRunVal.(string); !alreadyStr {
+					b.HitAndRunVal = trimmed
+				}
+			}
+		} else if b.HitAndRunVal == nil {
+			b.HitAndRunVal = true
+		}
+	}
+	for _, lbl := range labels {
+		low := strings.ToLower(lbl)
+		if _, dup := b.LabelSeen[low]; !dup {
+			b.LabelSeen[low] = struct{}{}
+			b.LabelOrder = append(b.LabelOrder, lbl)
 		}
 	}
 	b.Count++
@@ -880,15 +937,45 @@ func buildMergedDownloadAddedPayload(b *aggregatedDownloadAddedBatch) map[string
 			out["season_episode"] = epRange
 		}
 	}
-	if b.TotalBytes > 0 {
+	if b.HasAllBytes && b.TotalBytes > 0 {
 		sz := formatHumanBytes(b.TotalBytes)
 		if sz != "-" {
 			out["size"] = sz
 			out["total_size"] = sz
 		}
+		out["size_bytes"] = b.TotalBytes
+	} else {
+		delete(out, "size")
+		delete(out, "total_size")
+		delete(out, "size_bytes")
 	}
 	if len(b.SiteOrder) > 0 {
 		out["site_name"] = strings.Join(b.SiteOrder, " / ")
+	}
+	if b.WebSource != "" {
+		out["webSource"] = b.WebSource
+	}
+	if b.ResourceTerm != "" {
+		out["resource_term"] = b.ResourceTerm
+	}
+	if b.ResourceEffect != "" {
+		out["resource_effect"] = b.ResourceEffect
+	}
+	if b.VolumeFactor != "" {
+		out["volume_factor"] = b.VolumeFactor
+	}
+	if b.Variant != "" {
+		out["variant"] = b.Variant
+	}
+	if b.HasHitAndRun {
+		if b.HitAndRunVal != nil {
+			out["hit_and_run"] = b.HitAndRunVal
+		} else {
+			out["hit_and_run"] = true
+		}
+	}
+	if len(b.LabelOrder) > 0 {
+		out["labels"] = strings.Join(b.LabelOrder, ", ")
 	}
 	firstTor := strings.TrimSpace(firstMapString(b.FirstMap, "torrent_title", "original_name"))
 	if firstTor != "" {
@@ -905,13 +992,10 @@ func buildMergedDownloadAddedPayload(b *aggregatedDownloadAddedBatch) map[string
 	delete(out, "seeders")
 	delete(out, "pubdate")
 	delete(out, "freedate")
-	if b.Count > 1 {
-		if firstDesc := strings.TrimSpace(firstMapString(b.FirstMap, "description")); firstDesc != "" {
-			out["description"] = fmt.Sprintf("已批量推送 %d 个下载任务（首个：%s）", b.Count, firstDesc)
-		} else {
-			out["description"] = fmt.Sprintf("已批量推送 %d 个下载任务", b.Count)
-		}
-	}
+	delete(out, "page_url")
+	delete(out, "link")
+	// 原样保留批次中首个非空净化副标题文本，不套外层描述壳子；全部为空时保持为空
+	out["description"] = b.Description
 	return out
 }
 
@@ -983,6 +1067,66 @@ func parseEpisodesFromDownloadPayload(m map[string]any) []int {
 
 var humanSizeRe = regexp.MustCompile(`(?i)^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?i?B)\s*$`)
 
+func isDownloadHitAndRunTruthy(v any) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return false
+		}
+		switch strings.ToLower(s) {
+		case "false", "0", "no", "off", "否", "-":
+			return false
+		default:
+			return true
+		}
+	case int:
+		return x > 0
+	case int64:
+		return x > 0
+	case float64:
+		return x > 0
+	default:
+		return false
+	}
+}
+
+func parseDownloadLabels(v any) []string {
+	if v == nil {
+		return nil
+	}
+	var rawParts []string
+	switch x := v.(type) {
+	case string:
+		rawParts = strings.FieldsFunc(x, func(r rune) bool {
+			return r == ',' || r == '，' || r == '、' || r == ';' || r == '；'
+		})
+	case []string:
+		rawParts = x
+	case []any:
+		rawParts = make([]string, 0, len(x))
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				rawParts = append(rawParts, s)
+			}
+		}
+	default:
+		return nil
+	}
+	out := make([]string, 0, len(rawParts))
+	for _, p := range rawParts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
 func parseHumanOrRawSizeBytes(rawBytes any, sizeText any) (int64, bool) {
 	switch v := rawBytes.(type) {
 	case int64:
@@ -990,6 +1134,18 @@ func parseHumanOrRawSizeBytes(rawBytes any, sizeText any) (int64, bool) {
 			return v, true
 		}
 	case int:
+		if v > 0 {
+			return int64(v), true
+		}
+	case int32:
+		if v > 0 {
+			return int64(v), true
+		}
+	case uint64:
+		if v > 0 && v <= math.MaxInt64 {
+			return int64(v), true
+		}
+	case uint:
 		if v > 0 {
 			return int64(v), true
 		}

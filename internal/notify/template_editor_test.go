@@ -211,3 +211,64 @@ func TestTranspileAndValidateAllDefaultTemplates(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultDownloadAddedTemplate_UniformSeasonEpisodeFormat(t *testing.T) {
+	raw := DefaultNotificationTemplate(TemplateTypeDownloadAdded)
+	cases := []struct {
+		name      string
+		vars      map[string]any
+		wantTitle string
+	}{
+		{
+			name: "single_episode",
+			vars: map[string]any{
+				"title_year":        "示例剧集 (2026)",
+				"season_fmt":        "S01",
+				"season_episode":    "S01E27",
+				"download_episodes": "",
+			},
+			wantTitle: "示例剧集 (2026) S01E27 开始下载",
+		},
+		{
+			name: "batch_episodes_with_season",
+			vars: map[string]any{
+				"title_year":        "示例剧集 (2026)",
+				"season_fmt":        "S01",
+				"season_episode":    "S01E27-E28",
+				"download_episodes": "E27-E28",
+			},
+			wantTitle: "示例剧集 (2026) S01E27-E28 开始下载",
+		},
+		{
+			name: "batch_episodes_without_season",
+			vars: map[string]any{
+				"title_year":        "示例剧集 (2026)",
+				"season_fmt":        "",
+				"season_episode":    "E27-E28",
+				"download_episodes": "E27-E28",
+			},
+			wantTitle: "示例剧集 (2026) E27-E28 开始下载",
+		},
+		{
+			name: "movie_without_season_episode",
+			vars: map[string]any{
+				"title_year":        "示例电影 (2026)",
+				"season_fmt":        "",
+				"season_episode":    "",
+				"download_episodes": "",
+			},
+			wantTitle: "示例电影 (2026) 开始下载",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := RenderNotificationTemplate(raw, tc.vars)
+			if err != nil {
+				t.Fatalf("RenderNotificationTemplate 失败: %v", err)
+			}
+			if res.Title != tc.wantTitle {
+				t.Fatalf("标题季集格式不一致: got=%q want=%q", res.Title, tc.wantTitle)
+			}
+		})
+	}
+}

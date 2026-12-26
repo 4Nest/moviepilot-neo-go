@@ -230,8 +230,9 @@ type TransferCompleteEventPayload struct {
 	Skipped       bool                `json:"skipped,omitempty"`
 	FileSize      int64               `json:"file_size,omitempty"`
 	TotalSize     int64               `json:"total_size,omitempty"`
-	ResourceTerm  string              `json:"resource_term,omitempty"`
-	WebSource     string              `json:"web_source,omitempty"`
+	ResourceTerm   string              `json:"resource_term,omitempty"`
+	ResourceEffect string              `json:"resource_effect,omitempty"`
+	WebSource      string              `json:"web_source,omitempty"`
 	ReleaseGroup  string              `json:"release_group,omitempty"`
 	ResourceType  string              `json:"resource_type,omitempty"`
 	VideoFormat   string              `json:"video_format,omitempty"`
@@ -2252,25 +2253,21 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 		fileSize = calcLocalPathSize(task.SrcPath)
 	}
 	var (
-		resTerm      string
-		webSource    string
-		releaseGroup string
-		resourceType string
-		videoFormat  string
-		videoCodec   string
-		videoBit     string
-		audioCodec   string
-		torrentTitle string
-		variant      domain.ContentVariant
+		resTerm        string
+		resEffect      string
+		webSource      string
+		releaseGroup   string
+		resourceType   string
+		videoFormat    string
+		videoCodec     string
+		videoBit       string
+		audioCodec     string
+		torrentTitle   string
+		variant        domain.ContentVariant
 	)
 	if task.Parsed != nil {
-		var parts []string
-		for _, p := range []string{task.Parsed.ResourcePix, task.Parsed.ResourceType, task.Parsed.VideoEncode, task.Parsed.AudioEncode} {
-			if t := strings.TrimSpace(p); t != "" {
-				parts = append(parts, t)
-			}
-		}
-		resTerm = strings.Join(parts, " ")
+		resTerm = domain.FormatResourceTerm(task.Parsed)
+		resEffect = strings.TrimSpace(task.Parsed.ResourceEffect)
 		webSource = strings.TrimSpace(task.Parsed.WebSource)
 		releaseGroup = firstNonEmptyStr(strings.TrimSpace(task.Parsed.ResourceTeam), strings.TrimSpace(task.Parsed.ReleaseGroupSource))
 		resourceType = strings.TrimSpace(task.Parsed.ResourceType)
@@ -2299,6 +2296,7 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 		FileSize:       fileSize,
 		TotalSize:      fileSize,
 		ResourceTerm:   resTerm,
+		ResourceEffect: resEffect,
 		WebSource:      webSource,
 		ReleaseGroup:   releaseGroup,
 		ResourceType:  resourceType,
