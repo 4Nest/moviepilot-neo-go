@@ -103,7 +103,7 @@ import {
 import { api } from '@/lib/api/client'
 import { assertApiSuccess, getApiFailureReason } from '@/lib/api/assertSuccess'
 import type { SubscribeItem } from '@/lib/api/types'
-import { useAuthStore } from '@/stores/authStore'
+import { registerAuthSessionCleanup, useAuthStore } from '@/stores/authStore'
 import {
   DEFAULT_SIDEBAR_WIDTH,
   MAX_SIDEBAR_WIDTH,
@@ -292,6 +292,29 @@ function loadLocalCustomCss(): string {
   } catch {
     return ''
   }
+}
+
+function clearCustomCssFromDomAndStorage() {
+  applyCustomCssToHead('')
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.removeItem === 'function') {
+      window.localStorage.removeItem(CUSTOM_CSS_KEY)
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// 退出登录或切换账号时立即移除已注入的自定义 CSS 与本地缓存，防止样式残留到登录页或其他账号
+registerAuthSessionCleanup(clearCustomCssFromDomAndStorage)
+
+function hasOpenModalDialog(): boolean {
+  if (typeof document === 'undefined') return false
+  return Boolean(
+    document.querySelector(
+      'dialog[open], [role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [aria-modal="true"]',
+    ),
+  )
 }
 
 type UIModeOption = 'auto' | 'desktop' | 'mobile'
@@ -670,15 +693,18 @@ function NavbarInlineSearch({
   onRunTool,
   cloudSuiteEnabled = true,
   isSuperuser = true,
+  commandMenuOpen = false,
 }: {
   onNavigate?: () => void
   onRunTool: (tool: ShortcutTool) => void
   cloudSuiteEnabled?: boolean
   isSuperuser?: boolean
+  commandMenuOpen?: boolean
 }) {
   const navigate = useNavigate()
   const wrapperRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const focusRafRef = useRef<number | null>(null)
   const lastEscapeAtRef = useRef(0)
   const lastDialogCloseAtRef = useRef(0)
 
@@ -696,7 +722,21 @@ function NavbarInlineSearch({
 
   const trimmedQuery = query.trim()
 
-  // ⌘K / Ctrl+K 直接聚焦行内搜索框，展开原地行内下拉卡；捕获全局 Escape 防止其它弹窗关闭回焦时误弹下拉
+  // 命令面板打开时立即收起行内搜索浮层并取消未执行的聚焦帧，避免与 CommandMenu 争抢焦点
+  useEffect(() => {
+    if (!commandMenuOpen) return
+    if (focusRafRef.current !== null) {
+      window.cancelAnimationFrame(focusRafRef.current)
+      focusRafRef.current = null
+    }
+    setDropdownOpen(false)
+    if (!query.trim()) setMobileExpanded(false)
+    if (document.activeElement === inputRef.current) {
+      inputRef.current?.blur()
+    }
+  }, [commandMenuOpen, query])
+
+  // ⌘K / Ctrl+K 直接聚焦行内搜索框，展开原地行内下拉卡；严格排除 Shift/Alt 与已打开模态框，避免与 ⌘⇧K 命令面板冲突
   useEffect(() => {
     const onKeyDownCapture = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -704,13 +744,21 @@ function NavbarInlineSearch({
       }
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+        if (commandMenuOpen || siteDialogOpen || hasOpenModalDialog()) return
         e.preventDefault()
         lastEscapeAtRef.current = 0
         lastDialogCloseAtRef.current = 0
         setMobileExpanded(true)
         setDropdownOpen(true)
-        requestAnimationFrame(() => inputRef.current?.focus())
+        if (focusRafRef.current !== null) {
+          window.cancelAnimationFrame(focusRafRef.current)
+        }
+        focusRafRef.current = requestAnimationFrame(() => {
+          focusRafRef.current = null
+          if (hasOpenModalDialog()) return
+          inputRef.current?.focus()
+        })
       } else if (e.key === 'Escape' && dropdownOpen) {
         setDropdownOpen(false)
         setMobileExpanded(false)
@@ -730,11 +778,15 @@ function NavbarInlineSearch({
     window.addEventListener('keydown', onKeyDown)
     document.addEventListener('pointerdown', onPointerDown, true)
     return () => {
+      if (focusRafRef.current !== null) {
+        window.cancelAnimationFrame(focusRafRef.current)
+        focusRafRef.current = null
+      }
       window.removeEventListener('keydown', onKeyDownCapture, true)
       window.removeEventListener('keydown', onKeyDown)
       document.removeEventListener('pointerdown', onPointerDown, true)
     }
-  }, [dropdownOpen, query])
+  }, [commandMenuOpen, dropdownOpen, query, siteDialogOpen])
 
   // 懒加载订阅列表用于关键词即时匹配（归口 ['subscribe', ...] 命名空间，订阅增删改后跨页立即同步）
   const subscribesQ = useQuery({
@@ -2815,7 +2867,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
       if (detail) setActiveShortcutModal(detail)
     }
     const onCommandKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'k') {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setCommandMenuOpen(prev => !prev)
       }
@@ -2828,22 +2880,40 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     }
   }, [])
 
-  // 首次挂载时注入本地自定义 CSS；仅已认证状态才后台同步远端配置
+  const wasAuthenticatedRef = useRef(isAuthenticated)
+
+  // 同步自定义 CSS：远端返回合法空字符串 "" 时立即清空样式与本地缓存；登出/未认证受保护壳层清除注入样式
   useEffect(() => {
+    if (!isAuthenticated) {
+      if (isAuthRoute || requireAuth || wasAuthenticatedRef.current) {
+        wasAuthenticatedRef.current = false
+        setCustomCss('')
+        clearCustomCssFromDomAndStorage()
+        return
+      }
+      const localCss = loadLocalCustomCss()
+      if (localCss) applyCustomCssToHead(localCss)
+      return
+    }
+    wasAuthenticatedRef.current = true
     const localCss = loadLocalCustomCss()
-    if (localCss) applyCustomCssToHead(localCss)
-    if (!isAuthenticated) return
+    setCustomCss(localCss)
+    applyCustomCssToHead(localCss)
     let cancelled = false
     void api
       .get<{ data?: { value?: unknown } }>('user/config/CustomCSS')
       .then(res => {
         if (cancelled) return
-        const remote = typeof res?.data?.value === 'string' ? res.data.value : ''
-        if (remote && remote !== localCss) {
+        const remote = res?.data?.value
+        if (remote !== undefined && remote !== null && typeof remote === 'string') {
           setCustomCss(remote)
           applyCustomCssToHead(remote)
           try {
-            window.localStorage.setItem(CUSTOM_CSS_KEY, remote)
+            if (remote.trim()) {
+              window.localStorage.setItem(CUSTOM_CSS_KEY, remote)
+            } else {
+              window.localStorage.removeItem(CUSTOM_CSS_KEY)
+            }
           } catch {
             // ignore
           }
@@ -2855,7 +2925,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     return () => {
       cancelled = true
     }
-  }, [isAuthenticated])
+  }, [isAuthenticated, isAuthRoute, requireAuth, userKey])
 
   // 响应式视口探测：桌面端（>= 768px）隐藏移动端底栏，不为空队列移动端徽点无条件轮询
   const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() => {
@@ -3100,6 +3170,8 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     } catch {
       // ignore
     }
+    setCustomCss('')
+    clearCustomCssFromDomAndStorage()
     setExtraNotifications([])
     setNotifyPage(1)
     setNotifyHasMore(false)
@@ -3494,6 +3566,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                 onRunTool={runShortcutTool}
                 cloudSuiteEnabled={cloudSuiteEnabled}
                 isSuperuser={isSuperuser}
+                commandMenuOpen={commandMenuOpen}
               />
             </div>
 

@@ -94,12 +94,14 @@ function getApiFailureMessage(res: unknown, fallback: string): string | null {
 }
 
 function readProfileBaseline(u: CurrentUser | null | undefined) {
+  const nickname =
+    typeof u?.nickname === 'string'
+      ? u.nickname
+      : typeof u?.settings?.nickname === 'string'
+        ? u.settings.nickname
+        : ''
   return {
-    nickname:
-      u?.nickname ||
-      (typeof u?.settings?.nickname === 'string' ? u.settings.nickname : '') ||
-      u?.name ||
-      '',
+    nickname,
     email: u?.email || '',
     wechatUserId: typeof u?.settings?.wechat_userid === 'string' ? u.settings.wechat_userid : '',
     telegramUserId: typeof u?.settings?.telegram_userid === 'string' ? u.settings.telegram_userid : '',
@@ -346,26 +348,57 @@ export default function ProfilePage() {
       if (emailInvalid) {
         throw new Error('请输入有效的联系邮箱地址')
       }
+      const trimmedNickname = nickname.trim()
+      const trimmedEmail = email.trim()
+      const trimmedWechat = wechatUserId.trim()
+      const trimmedTelegram = telegramUserId.trim()
       const existingSettings =
         activeUser?.settings && typeof activeUser.settings === 'object' ? { ...activeUser.settings } : {}
+      const nextSettings: Record<string, string | null> = {
+        ...existingSettings,
+        nickname: trimmedNickname,
+        wechat_userid: trimmedWechat,
+        telegram_userid: trimmedTelegram,
+      }
       const payload: Record<string, unknown> = {
-        nickname: nickname.trim() || undefined,
-        email: email.trim(),
-        settings: {
-          ...existingSettings,
-          nickname: nickname.trim(),
-          wechat_userid: wechatUserId.trim(),
-          telegram_userid: telegramUserId.trim(),
+        nickname: trimmedNickname,
+        email: trimmedEmail,
+        settings: nextSettings,
+      }
+      const res = await api.put<{ success?: boolean; message?: string }>('user/current', payload)
+      return {
+        res,
+        saved: {
+          nickname: trimmedNickname,
+          email: trimmedEmail,
+          wechatUserId: trimmedWechat,
+          telegramUserId: trimmedTelegram,
+          settings: nextSettings,
         },
       }
-      return api.put<{ success?: boolean; message?: string }>('user/current', payload)
     },
-    onSuccess: res => {
+    onSuccess: ({ res, saved }) => {
       const errMsg = getApiFailureMessage(res, '更新个人资料失败')
       if (errMsg) {
         toast.error(errMsg)
         return
       }
+      // 先以已保存快照同步当前基准与表单，确保保存后立即退出 dirty 状态，随后再以服务端最新数据校验对齐
+      if (activeUser) {
+        const nextUser: CurrentUser = {
+          ...activeUser,
+          ...(typeof activeUser.nickname === 'string' ? { nickname: saved.nickname } : {}),
+          email: saved.email,
+          settings: saved.settings,
+        }
+        lastSyncedUserRef.current = nextUser
+        setUser(nextUser)
+        queryClient.setQueryData(['user', 'current', userKey], nextUser)
+      }
+      setNickname(saved.nickname)
+      setEmail(saved.email)
+      setWechatUserId(saved.wechatUserId)
+      setTelegramUserId(saved.telegramUserId)
       toast.success('个人资料已更新')
       void queryClient.invalidateQueries({ queryKey: ['user', 'current'] })
     },
@@ -671,8 +704,8 @@ export default function ProfilePage() {
   }
 
   const displayName =
-    activeUser?.nickname ||
-    (typeof activeUser?.settings?.nickname === 'string' ? activeUser.settings.nickname : '') ||
+    (typeof activeUser?.nickname === 'string' && activeUser.nickname.trim()) ||
+    (typeof activeUser?.settings?.nickname === 'string' && activeUser.settings.nickname.trim()) ||
     activeUser?.name ||
     'admin'
 
@@ -922,7 +955,7 @@ export default function ProfilePage() {
                           autoComplete="nickname"
                           value={nickname}
                           onChange={e => setNickname(e.target.value)}
-                          placeholder="展示昵称"
+                          placeholder={activeUser?.name || '展示昵称'}
                           className="mp-privacy"
                         />
                       </div>
