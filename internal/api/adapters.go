@@ -601,10 +601,9 @@ func makeTGApproverChecker(database *db.DB) func(ctx context.Context, req plugin
 			}
 			return false
 		}
-		// 1. 若插件显式配置了专属审批 chat/admin ID，直接匹配
-		if matchList(req.PluginChatID) {
-			return true, nil
-		}
+		// 严禁将请求中的 req.PluginChatID（会话 chat_id）直接当作审批人用户 ID/用户名放行，
+		// 避免 Telegram 私聊 chat_id == user_id 导致任意非管理员通过审批校验；
+		// 审批人身份必须且只能依据已启用 Telegram 渠道的管理员配置核验。
 		if database == nil {
 			return false, nil
 		}
@@ -697,13 +696,18 @@ func makeTGApproverChecker(database *db.DB) func(ctx context.Context, req plugin
 			if cfgMap == nil {
 				return false
 			}
-			admins := extractConfigVals(cfgMap, "TELEGRAM_ADMINS", "TG_ADMINS", "admins", "admin_users", "admin")
+			admins := extractConfigVals(cfgMap, "TELEGRAM_ADMINS", "TG_ADMINS", "admin_user_ids", "admins", "admin_users", "admin")
 			if strings.TrimSpace(admins) != "" {
 				return matchList(admins)
 			}
 			// 未单独配置 admins 时，仅允许回退匹配非负单聊主 chat_id / userid；严禁回退 TELEGRAM_USERS 或群聊负 ID
 			chats := extractPrivateChatVals(cfgMap, "TELEGRAM_CHAT_ID", "TG_CHAT_ID", "chat_id", "userid")
 			return matchList(chats)
+		}
+
+		isTelegramType := func(rawType string) bool {
+			t := strings.ToLower(strings.TrimSpace(rawType))
+			return t == "telegram" || t == "tg"
 		}
 
 		sourceFilter := strings.TrimSpace(req.Source)
@@ -713,7 +717,7 @@ func makeTGApproverChecker(database *db.DB) func(ctx context.Context, req plugin
 				continue
 			}
 			tp, _ := item["type"].(string)
-			if !strings.EqualFold(strings.TrimSpace(tp), "telegram") {
+			if !isTelegramType(tp) {
 				continue
 			}
 			chName, _ := item["name"].(string)
@@ -733,7 +737,7 @@ func makeTGApproverChecker(database *db.DB) func(ctx context.Context, req plugin
 					continue
 				}
 				tp, _ := item["type"].(string)
-				if !strings.EqualFold(strings.TrimSpace(tp), "telegram") {
+				if !isTelegramType(tp) {
 					continue
 				}
 				cfgMap, _ := item["config"].(map[string]any)

@@ -544,9 +544,27 @@ func (d *Dispatcher) ReplaceAllWithScopes(regs []ChannelRegistration, globalScop
 		if reg.Driver == nil {
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(reg.Driver.Name()))
-		if key == "" {
+		baseKey := strings.ToLower(strings.TrimSpace(reg.Driver.Name()))
+		if baseKey == "" {
 			continue
+		}
+		key := baseKey
+		if _, exists := next[key]; exists {
+			// 禁止静默覆盖已注册渠道：为后续重名驱动分配稳定隔离键（如 name#2），避免先注册渠道被吞及交互 Bot split-brain
+			for seq := 2; ; seq++ {
+				cand := fmt.Sprintf("%s#%d", baseKey, seq)
+				if _, taken := next[cand]; !taken {
+					key = cand
+					break
+				}
+			}
+			if d.opts.Logger != nil {
+				d.opts.Logger.Warn("检测到重名通知渠道，已隔离注册键避免覆盖",
+					"channel", baseKey,
+					"isolated_key", key,
+					"type", reg.Type,
+				)
+			}
 		}
 		next[key] = reg.Driver
 		if tp := strings.ToLower(strings.TrimSpace(reg.Type)); tp != "" {

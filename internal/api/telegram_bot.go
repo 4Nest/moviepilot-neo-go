@@ -405,6 +405,20 @@ func (rt *tgBotRuntime) replyView(ctx context.Context, chatID string, view tgBot
 }
 
 func (rt *tgBotRuntime) handleIngestLink(ctx context.Context, ev notify.IngestEvent) error {
+	if !rt.isAdminUserID(ev.UserID, ev.Username) {
+		if rt.deps.Logs != nil {
+			rt.deps.Logs.Logger(domain.ScopeNotification).WarnContext(ctx, "拒绝非管理员提交 Telegram 入库链接",
+				"chat_id", ev.ChatID,
+				"user_id", ev.UserID,
+				"username", ev.Username,
+				"link_count", len(ev.Links),
+			)
+		}
+		if ev.ChatID != "" && rt.client() != nil {
+			_ = rt.reply(ctx, ev.ChatID, "🔒 权限不足", "仅管理员可提交磁力/ed2k/网盘入库链接。", nil)
+		}
+		return nil
+	}
 	if rt.deps.Logs != nil {
 		rt.deps.Logs.Logger(domain.ScopeNotification).InfoContext(ctx, "收到 Telegram 入库链接指令", "link_count", len(ev.Links))
 	}
@@ -479,9 +493,9 @@ func (rt *tgBotRuntime) handleRequestApproval(ctx context.Context, ev notify.Req
 		"username":      ev.Username,
 	}
 	if rt.deps.Bus != nil {
+		// PluginMgr.BindEventBus 已订阅 L1 EventBus 并异步扇出至目标插件，避免 Bus + DispatchEvent 双重投递
 		rt.deps.Bus.Publish(ctx, domain.EventMessageAction, payload)
-	}
-	if rt.deps.PluginMgr != nil {
+	} else if rt.deps.PluginMgr != nil {
 		rt.deps.PluginMgr.DispatchEvent(ctx, pluginsdk.PluginEvent{
 			Type:    string(domain.EventMessageAction),
 			Source:  "telegram",
@@ -785,7 +799,7 @@ func (rt *tgBotRuntime) buildHelpView() tgBotView {
 		"",
 		"快捷交互：",
 		"• 直接发送片名，或发送 订阅/洗版 片名 [年份/第N季] 一键搜片订阅",
-		"• 直接发送磁力 / ed2k / 115 分享链接将自动提交入库",
+		"• 直接发送磁力 / ed2k / 115 分享链接将自动提交入库（管理员）",
 	}
 	var rich strings.Builder
 	rich.WriteString("<p><b>MoviePilot-Neo-Go</b> · 交互指南</p>\n")
