@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -389,23 +390,47 @@ type notificationStatsSender interface {
 	SendWithStats(ctx context.Context, msg domain.NotificationMessage) (string, int, error)
 }
 
+const maxPluginNotifyCallbackDataBytes = 64
+
+func sanitizePluginNotifyButtons(rows [][]pluginsdk.NotifyButton) ([][]domain.ActionButton, int) {
+	if len(rows) == 0 {
+		return nil, 0
+	}
+	buttons := make([][]domain.ActionButton, 0, len(rows))
+	droppedCallbacks := 0
+	for _, row := range rows {
+		drow := make([]domain.ActionButton, 0, len(row))
+		for _, b := range row {
+			cb := strings.TrimSpace(b.CallbackData)
+			if len(cb) > maxPluginNotifyCallbackDataBytes {
+				droppedCallbacks++
+				if strings.TrimSpace(b.URL) == "" {
+					continue
+				}
+				cb = ""
+			}
+			drow = append(drow, domain.ActionButton{
+				Text:         b.Text,
+				CallbackData: cb,
+				URL:          b.URL,
+			})
+		}
+		if len(drow) > 0 {
+			buttons = append(buttons, drow)
+		}
+	}
+	if len(buttons) == 0 {
+		return nil, droppedCallbacks
+	}
+	return buttons, droppedCallbacks
+}
+
 // SendMessage 转换并发信。
 func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.NotifyMessageRequest) (*pluginsdk.NotifySendResponse, error) {
 	if a.Sender == nil {
 		return &pluginsdk.NotifySendResponse{Success: false, Message: "通知网关未配置"}, nil
 	}
-	buttons := make([][]domain.ActionButton, 0, len(req.Buttons))
-	for _, row := range req.Buttons {
-		drow := make([]domain.ActionButton, 0, len(row))
-		for _, b := range row {
-			drow = append(drow, domain.ActionButton{
-				Text:         b.Text,
-				CallbackData: b.CallbackData,
-				URL:          b.URL,
-			})
-		}
-		buttons = append(buttons, drow)
-	}
+	buttons, droppedCallbacks := sanitizePluginNotifyButtons(req.Buttons)
 	targetUser := strings.TrimSpace(req.UserID)
 	if targetUser == "" {
 		targetUser = strings.TrimSpace(req.ChatID)
@@ -455,13 +480,17 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 		}
 		delivered = 1
 	}
-	return &pluginsdk.NotifySendResponse{
+	resp := &pluginsdk.NotifySendResponse{
 		Success:   true,
 		Source:    req.Source,
 		ChatID:    targetUser,
 		MessageID: msgID,
 		Delivered: delivered,
-	}, nil
+	}
+	if droppedCallbacks > 0 {
+		resp.Message = fmt.Sprintf("已拦截 %d 个超过 %d 字节上限的 callback_data 按钮", droppedCallbacks, maxPluginNotifyCallbackDataBytes)
+	}
+	return resp, nil
 }
 
 // EditMessage 原地编辑消息。
@@ -473,21 +502,7 @@ func (a DomainNotifyAdapter) EditMessage(ctx context.Context, req pluginsdk.Noti
 	if targetUser == "" {
 		targetUser = strings.TrimSpace(req.ChatID)
 	}
-	var buttons [][]domain.ActionButton
-	if len(req.Buttons) > 0 {
-		buttons = make([][]domain.ActionButton, 0, len(req.Buttons))
-		for _, row := range req.Buttons {
-			drow := make([]domain.ActionButton, 0, len(row))
-			for _, b := range row {
-				drow = append(drow, domain.ActionButton{
-					Text:         b.Text,
-					CallbackData: b.CallbackData,
-					URL:          b.URL,
-				})
-			}
-			buttons = append(buttons, drow)
-		}
-	}
+	buttons, _ := sanitizePluginNotifyButtons(req.Buttons)
 	return a.Sender.Edit(ctx, domain.NotificationMessage{
 		Channel:   req.Channel,
 		MType:     strings.TrimSpace(req.MType),

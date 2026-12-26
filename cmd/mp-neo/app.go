@@ -3859,7 +3859,7 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 					appSecret := firstMapString(cfgMap, "WECHAT_APP_SECRET", "app_secret", "secret")
 					agentID := parseFlexInt(cfgMap["WECHAT_APP_ID"], cfgMap["agent_id"], cfgMap["agentid"])
 					proxyURL := firstMapString(cfgMap, "WECHAT_PROXY", "proxy_url", "proxy")
-					toUser := firstMapString(cfgMap, "WECHAT_ADMINS", "default_to_user", "to_user")
+					toUser := notify.NormalizeWeComToUser(firstMapString(cfgMap, "WECHAT_ADMINS", "default_to_user", "to_user"))
 					wechatAdmins := append([]string{}, parseStringListAny(cfgMap["WECHAT_ADMINS"])...)
 					wechatAdmins = append(wechatAdmins, parseStringListAny(cfgMap["admin_user_ids"])...)
 					msgType := firstMapString(cfgMap, "WECHAT_MSG_TYPE", "msg_type")

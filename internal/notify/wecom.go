@@ -17,11 +17,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -31,6 +33,7 @@ import (
 const (
 	defaultWeComBaseURL    = "https://qyapi.weixin.qq.com"
 	weComTextMaxBytes      = 2048
+	weComMarkdownMaxBytes  = 4096
 	weComTokenRefreshAhead = 120 * time.Second
 )
 
@@ -77,7 +80,7 @@ func NewWeComClient(cfg WeComConfig) *WeComClient {
 	if name == "" {
 		name = "wechat"
 	}
-	toUser := strings.TrimSpace(cfg.DefaultToUser)
+	toUser := NormalizeWeComToUser(cfg.DefaultToUser)
 	if toUser == "" {
 		toUser = "@all"
 	}
@@ -163,13 +166,57 @@ func shouldWeComFallbackToText(err error) bool {
 
 func (w *WeComClient) Name() string { return w.name }
 
+// CloseIdleConnections 释放企业微信客户端底层 HTTP 空闲连接池（不影响在途请求）。
+func (w *WeComClient) CloseIdleConnections() {
+	if w != nil && w.client != nil {
+		w.client.CloseIdleConnections()
+	}
+}
+
+// NormalizeWeComToUser 将逗号/中文逗号/顿号/分号/空白分隔的企微成员 ID 规范化并去重为企微协议要求的 '|' 分隔格式。
+func NormalizeWeComToUser(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == '，' || r == '、' || r == ';' || r == '；' || r == '|' ||
+			r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		uid := strings.TrimSpace(p)
+		if uid == "" {
+			continue
+		}
+		if strings.EqualFold(uid, "@all") {
+			return "@all"
+		}
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
+		out = append(out, uid)
+	}
+	return strings.Join(out, "|")
+}
+
+func (w *WeComClient) resolveToUser(raw string) string {
+	if norm := NormalizeWeComToUser(raw); norm != "" {
+		return norm
+	}
+	return w.defaultToUser
+}
+
 func collectWeComAdminUserIDs(sources ...[]string) []string {
 	seen := make(map[string]struct{})
 	var out []string
 	for _, list := range sources {
 		for _, raw := range list {
 			parts := strings.FieldsFunc(raw, func(r rune) bool {
-				return r == ',' || r == ';' || r == '|' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+				return r == ',' || r == '，' || r == '、' || r == ';' || r == '；' || r == '|' ||
+					r == ' ' || r == '\t' || r == '\n' || r == '\r'
 			})
 			for _, p := range parts {
 				uid := strings.TrimSpace(p)
@@ -289,7 +336,16 @@ func (w *WeComClient) postMessage(ctx context.Context, payload map[string]any) (
 			return "", err
 		}
 		endpoint := fmt.Sprintf("%s/cgi-bin/message/send?access_token=%s", w.baseURL, url.QueryEscape(tok))
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
+		var wroteRequest atomic.Bool
+		trace := &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					wroteRequest.Store(true)
+				}
+			},
+		}
+		tracedCtx := httptrace.WithClientTrace(ctx, trace)
+		req, err := http.NewRequestWithContext(tracedCtx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 		if err != nil {
 			return "", errors.New("企业微信构造发送请求失败")
 		}
@@ -297,12 +353,39 @@ func (w *WeComClient) postMessage(ctx context.Context, payload map[string]any) (
 
 		resp, err := w.client.Do(req)
 		if err != nil {
-			return "", errors.New("企业微信发送消息网络失败")
+			sanitized := unwrapSanitizedNetErr(err, tok)
+			if wroteRequest.Load() {
+				return "", &AmbiguousDeliveryError{
+					Channel: w.name,
+					Method:  "message/send",
+					Err:     sanitized,
+				}
+			}
+			if ctx.Err() != nil {
+				return "", fmt.Errorf("企业微信发送消息取消: %w", ctx.Err())
+			}
+			return "", fmt.Errorf("企业微信发送消息网络失败: %w", sanitized)
 		}
 		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		_ = resp.Body.Close()
 		if rerr != nil {
-			return "", errors.New("企业微信读取发送响应失败")
+			sanitized := unwrapSanitizedNetErr(rerr, tok)
+			if wroteRequest.Load() && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return "", &AmbiguousDeliveryError{
+					Channel: w.name,
+					Method:  "message/send",
+					Err:     sanitized,
+				}
+			}
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return "", &HTTPStatusError{
+					Channel:    w.name,
+					StatusCode: resp.StatusCode,
+					Body:       fmt.Sprintf("读取响应失败: %v", sanitized),
+					RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), w.nowFn()),
+				}
+			}
+			return "", fmt.Errorf("企业微信读取发送响应失败: %w", sanitized)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return "", &HTTPStatusError{
@@ -318,6 +401,13 @@ func (w *WeComClient) postMessage(ctx context.Context, payload map[string]any) (
 			MsgID   string `json:"msgid"`
 		}
 		if err := json.Unmarshal(raw, &res); err != nil {
+			if wroteRequest.Load() {
+				return "", &AmbiguousDeliveryError{
+					Channel: w.name,
+					Method:  "message/send",
+					Err:     fmt.Errorf("响应解析失败: %w", err),
+				}
+			}
 			return "", errors.New("企业微信解析发送响应失败")
 		}
 		// 40014 (不合法 access_token) 或 42001 (access_token 过期) 自动刷新并重试一次
@@ -325,23 +415,24 @@ func (w *WeComClient) postMessage(ctx context.Context, payload map[string]any) (
 			continue
 		}
 		if res.ErrCode != 0 {
-			return "", newWeComAPIError(w.name, res.ErrCode, res.ErrMsg, payload["msgtype"] == "news")
+			msgType, _ := payload["msgtype"].(string)
+			return "", newWeComAPIError(w.name, res.ErrCode, res.ErrMsg, msgType == "news" || msgType == "markdown")
 		}
 		return res.MsgID, nil
 	}
 	return "", errors.New("企业微信发送消息失败")
 }
 
-// Send 发送企业微信应用消息（自动路由文本/图文/Markdown，图文失败自动降级纯文本）。
+// Send 发送企业微信应用消息（自动路由文本/图文/Markdown，图文或 Markdown 格式受限时自动降级纯文本）。
 func (w *WeComClient) Send(ctx context.Context, msg domain.NotificationMessage) (string, error) {
 	if strings.TrimSpace(msg.Title) == "" && strings.TrimSpace(msg.Text) == "" {
 		return "", errors.New("企业微信消息标题与正文不能同时为空")
 	}
-	toUser := firstNonEmpty(msg.UserID, w.defaultToUser)
+	toUser := w.resolveToUser(msg.UserID)
 
 	switch w.msgType {
 	case "markdown":
-		return w.SendMarkdown(ctx, msg.Title, msg.Text, toUser)
+		return w.sendMarkdownWithLink(ctx, msg.Title, msg.Text, msg.Link, toUser)
 	case "text":
 		return w.SendText(ctx, msg.Title, msg.Text, msg.Link, toUser)
 	default:
@@ -385,7 +476,7 @@ func (w *WeComClient) SendText(ctx context.Context, title, text, link, toUser st
 			chunks = append(chunks, chunk)
 		}
 	}
-	return w.sendTextChunks(ctx, chunks, 0, firstNonEmpty(toUser, w.defaultToUser), "")
+	return w.sendTextChunks(ctx, chunks, 0, w.resolveToUser(toUser), "")
 }
 
 func (w *WeComClient) sendTextChunks(ctx context.Context, chunks []string, startIdx int, toUser, lastID string) (string, error) {
@@ -428,7 +519,7 @@ func (w *WeComClient) SendNews(ctx context.Context, title, text, imageURL, link,
 		cleanTitle = "MoviePilot"
 	}
 	return w.postMessage(ctx, map[string]any{
-		"touser":  firstNonEmpty(toUser, w.defaultToUser),
+		"touser":  w.resolveToUser(toUser),
 		"msgtype": "news",
 		"agentid": w.agentID,
 		"news": map[string]any{
@@ -444,8 +535,12 @@ func (w *WeComClient) SendNews(ctx context.Context, title, text, imageURL, link,
 	})
 }
 
-// SendMarkdown 发送企业微信 Markdown 消息。
+// SendMarkdown 发送企业微信 Markdown 消息（按 4096 字节 UTF-8 字符边界自动分段，首段因格式/长度被拒时降级纯文本分段）。
 func (w *WeComClient) SendMarkdown(ctx context.Context, title, text, toUser string) (string, error) {
+	return w.sendMarkdownWithLink(ctx, title, text, "", toUser)
+}
+
+func (w *WeComClient) sendMarkdownWithLink(ctx context.Context, title, text, link, toUser string) (string, error) {
 	content := strings.TrimSpace(text)
 	if strings.TrimSpace(title) != "" {
 		if content != "" {
@@ -454,12 +549,63 @@ func (w *WeComClient) SendMarkdown(ctx context.Context, title, text, toUser stri
 			content = "**" + strings.TrimSpace(title) + "**"
 		}
 	}
-	return w.postMessage(ctx, map[string]any{
-		"touser":   firstNonEmpty(toUser, w.defaultToUser),
-		"msgtype":  "markdown",
-		"agentid":  w.agentID,
-		"markdown": map[string]string{"content": content},
-	})
+	if cleanLink := strings.TrimSpace(link); cleanLink != "" {
+		if content != "" {
+			content += "\n点击查看：" + cleanLink
+		} else {
+			content = "点击查看：" + cleanLink
+		}
+	}
+	rawChunks := splitUTF8ByBytes(content, weComMarkdownMaxBytes)
+	chunks := make([]string, 0, len(rawChunks))
+	for _, chunk := range rawChunks {
+		if strings.TrimSpace(chunk) != "" {
+			chunks = append(chunks, chunk)
+		}
+	}
+	resolvedToUser := w.resolveToUser(toUser)
+	id, err := w.sendMarkdownChunks(ctx, chunks, 0, resolvedToUser, "")
+	if err != nil {
+		var partialErr *PartialSendError
+		// 仅首段未送达且属于格式/内容长度受限类错误时降级为纯文本分段，严禁双投
+		if !errors.As(err, &partialErr) && shouldWeComFallbackToText(err) {
+			return w.SendText(ctx, title, text, link, resolvedToUser)
+		}
+		return id, err
+	}
+	return id, nil
+}
+
+func (w *WeComClient) sendMarkdownChunks(ctx context.Context, chunks []string, startIdx int, toUser, lastID string) (string, error) {
+	for idx := startIdx; idx < len(chunks); idx++ {
+		id, err := w.postMessage(ctx, map[string]any{
+			"touser":   toUser,
+			"msgtype":  "markdown",
+			"agentid":  w.agentID,
+			"markdown": map[string]string{"content": chunks[idx]},
+		})
+		if err != nil {
+			if idx > 0 {
+				nextIdx := idx
+				prevID := lastID
+				return prevID, &PartialSendError{
+					Channel:       w.name,
+					SentSegments:  nextIdx,
+					TotalSegments: len(chunks),
+					LastMessageID: prevID,
+					Err:           err,
+					Resume: func(rctx context.Context) (string, error) {
+						return w.sendMarkdownChunks(rctx, chunks, nextIdx, toUser, prevID)
+					},
+				}
+			}
+			return "", err
+		}
+		if id != "" {
+			lastID = id
+		}
+	}
+	return lastID, nil
 }
 
 func splitUTF8ByBytes(s string, maxBytes int) []string {

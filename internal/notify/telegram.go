@@ -25,10 +25,13 @@ import (
 )
 
 const (
-	defaultTelegramAPIBase = "https://api.telegram.org"
-	defaultRichCooldown    = 10 * time.Minute
-	coverFetchTimeout      = 8 * time.Second
-	coverMaxBytes          = 10 << 20 // 10MB 封面拉取上限
+	defaultTelegramAPIBase       = "https://api.telegram.org"
+	defaultRichCooldown          = 10 * time.Minute
+	coverFetchTimeout            = 8 * time.Second
+	coverMaxBytes                = 10 << 20 // 10MB 封面拉取上限
+	telegramCallbackDataMaxBytes = 64       // Telegram Bot API inline_keyboard callback_data 硬上限（字节）
+	telegramEditMaxUTF16         = 4096     // Telegram editMessageText 正文 UTF-16 码元硬上限
+	telegramTruncatedSuffix      = "\n…（内容过长已截断）"
 )
 
 // ErrUnauthorizedTelegramSender 表示收到来自白名单之外的 Telegram 会话或用户的交互请求。
@@ -365,6 +368,57 @@ func NewTelegramClient(cfg TelegramConfig) *TelegramClient {
 }
 
 func (t *TelegramClient) Name() string { return t.name }
+
+// CloseIdleConnections 释放 Telegram 发送与长轮询客户端的底层 HTTP 空闲连接池（不影响在途请求）。
+func (t *TelegramClient) CloseIdleConnections() {
+	if t == nil {
+		return
+	}
+	if t.client != nil {
+		t.client.CloseIdleConnections()
+	}
+	if t.pollClient != nil && t.pollClient != t.client {
+		if t.client == nil || t.pollClient.Transport != t.client.Transport {
+			t.pollClient.CloseIdleConnections()
+		}
+	}
+}
+
+// sanitizeRichButtons 在发送/编辑前过滤超过 Telegram 64 字节上限的 callback_data，
+// 防止非法回调按钮触发 BUTTON_DATA_INVALID 导致整条通知丢失。
+func (t *TelegramClient) sanitizeRichButtons(buttons [][]RichButton) [][]RichButton {
+	if len(buttons) == 0 {
+		return nil
+	}
+	out := make([][]RichButton, 0, len(buttons))
+	for _, row := range buttons {
+		outRow := make([]RichButton, 0, len(row))
+		for _, btn := range row {
+			cb := strings.TrimSpace(btn.CallbackData)
+			if len(cb) > telegramCallbackDataMaxBytes {
+				if t != nil && t.logger != nil {
+					t.logger.Warn("Telegram 按钮 callback_data 超过 64 字节上限，已自动拦截以保障正文必达",
+						"channel", t.name,
+						"button_text", strings.TrimSpace(btn.Text),
+						"callback_bytes", len(cb),
+					)
+				}
+				btn.CallbackData = ""
+				if strings.TrimSpace(btn.URL) == "" && strings.TrimSpace(btn.CopyText) == "" && !btn.Disabled {
+					continue
+				}
+			}
+			outRow = append(outRow, btn)
+		}
+		if len(outRow) > 0 {
+			out = append(out, outRow)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
 
 // ParsePositiveTelegramUserID 严格校验并归一化 Telegram 个人私聊正整数 ID，
 // 拒绝 <=0 的群组/频道负数 ID、@username、正负号前缀及任意非法字符。
@@ -777,6 +831,17 @@ func isExplicitTelegramClientRejection(err error) bool {
 		se.StatusCode != http.StatusNotFound
 }
 
+func isMessageTooLongErr(err error) bool {
+	var se *HTTPStatusError
+	if errors.As(err, &se) && se.StatusCode == http.StatusBadRequest {
+		low := strings.ToLower(se.Body)
+		return strings.Contains(low, "message is too long") ||
+			strings.Contains(low, "message_too_long") ||
+			strings.Contains(low, "caption is too long")
+	}
+	return false
+}
+
 func isExtendedButtonRejectedErr(err error) bool {
 	var se *HTTPStatusError
 	if errors.As(err, &se) && se.StatusCode == http.StatusBadRequest {
@@ -789,7 +854,11 @@ func isExtendedButtonRejectedErr(err error) bool {
 			strings.Contains(low, "icon_custom_emoji_id") ||
 			strings.Contains(low, "disabledbutton") ||
 			strings.Contains(low, "disabled") && strings.Contains(low, "button") ||
-			strings.Contains(low, "inline keyboard")
+			strings.Contains(low, "inline keyboard") ||
+			strings.Contains(low, "button_data_invalid") ||
+			strings.Contains(low, "button_type_invalid") ||
+			strings.Contains(low, "button_url_invalid") ||
+			strings.Contains(low, "reply_markup")
 	}
 	return false
 }
@@ -814,7 +883,7 @@ func (t *TelegramClient) Send(ctx context.Context, msg domain.NotificationMessag
 	if err != nil {
 		return "", err
 	}
-	richButtons := ActionButtonsToRich(msg.Buttons)
+	richButtons := t.sanitizeRichButtons(ActionButtonsToRich(msg.Buttons))
 
 	var (
 		imgBytes []byte
@@ -963,6 +1032,7 @@ func (t *TelegramClient) sendRichSegments(
 	}
 
 	allowExtended := true
+	strippedButtons := false
 	var (
 		lastMsgID string
 		sentCount int
@@ -995,7 +1065,7 @@ func (t *TelegramClient) sendRichSegments(
 			}
 
 			var kb map[string]any
-			if idx == len(segments)-1 && len(buttons) > 0 && (prepared.IsMarkdown || !strings.Contains(strings.ToLower(segContent), "<tg-button-row")) {
+			if !strippedButtons && idx == len(segments)-1 && len(buttons) > 0 && (prepared.IsMarkdown || !strings.Contains(strings.ToLower(segContent), "<tg-button-row")) {
 				kb = BuildInlineKeyboard(buttons, allowExtended)
 			}
 
@@ -1053,6 +1123,12 @@ func (t *TelegramClient) sendRichSegments(
 						segments[rem] = DowngradeRichButtonsInHTML(segments[rem], buttons)
 					}
 				}
+				continue
+			}
+
+			// 降级层 (a2)：降级标准按钮后仍报按钮非法（如 BUTTON_DATA_INVALID）-> 去按钮重试保障正文必达
+			if !strippedButtons && kb != nil && isExtendedButtonRejectedErr(err) {
+				strippedButtons = true
 				continue
 			}
 
@@ -1196,6 +1272,10 @@ func (t *TelegramClient) sendLegacyPhoto(
 		pm = ""
 	}
 	res, err := sendAttempt(caption, pm)
+	if err != nil && kb != nil && isExtendedButtonRejectedErr(err) {
+		kb = nil
+		res, err = sendAttempt(caption, pm)
+	}
 	if err != nil && pm != "" && isLegacyHTMLRejectedErr(err) {
 		res, err = sendAttempt(StripHTMLToPlainText(caption), "")
 	}
@@ -1226,6 +1306,25 @@ func (t *TelegramClient) sendLegacyTextChunks(
 			}
 		}
 		res, err := t.callAPI(ctx, "sendMessage", payload)
+		if err != nil && isExtendedButtonRejectedErr(err) {
+			if _, hasKB := payload["reply_markup"]; hasKB {
+				if allowExtended {
+					allowExtended = false
+					if plainKB := BuildInlineKeyboard(buttons, false); plainKB != nil {
+						payload["reply_markup"] = plainKB
+					} else {
+						delete(payload, "reply_markup")
+					}
+					res, err = t.callAPI(ctx, "sendMessage", payload)
+				}
+				if err != nil && isExtendedButtonRejectedErr(err) {
+					if _, stillHasKB := payload["reply_markup"]; stillHasKB {
+						delete(payload, "reply_markup")
+						res, err = t.callAPI(ctx, "sendMessage", payload)
+					}
+				}
+			}
+		}
 		if err != nil && isLegacyHTMLRejectedErr(err) {
 			// HTML 解析失败终极降级为纯文本
 			plainPayload := map[string]any{
@@ -1269,7 +1368,7 @@ func (t *TelegramClient) Edit(ctx context.Context, msg domain.NotificationMessag
 		return errors.New("Edit 缺少有效的 message_id")
 	}
 
-	richButtons := ActionButtonsToRich(msg.Buttons)
+	richButtons := t.sanitizeRichButtons(ActionButtonsToRich(msg.Buttons))
 	kb := BuildInlineKeyboard(richButtons, !t.IsRichCircuitOpen())
 
 	// 若未提供正文、标题与 RichHTML，仅原地更新按钮状态
@@ -1284,6 +1383,12 @@ func (t *TelegramClient) Edit(ctx context.Context, msg domain.NotificationMessag
 			payload["reply_markup"] = map[string]any{"inline_keyboard": [][]any{}}
 		}
 		_, err := t.callAPI(ctx, "editMessageReplyMarkup", payload)
+		if err != nil && isExtendedButtonRejectedErr(err) {
+			if plainKB := BuildInlineKeyboard(richButtons, false); plainKB != nil {
+				payload["reply_markup"] = plainKB
+				_, err = t.callAPI(ctx, "editMessageReplyMarkup", payload)
+			}
+		}
 		return ignoreNotModifiedError(err)
 	}
 
@@ -1333,10 +1438,11 @@ func (t *TelegramClient) Edit(ctx context.Context, msg domain.NotificationMessag
 	if legacyHTML == "" {
 		legacyHTML = "-"
 	}
+	safeLegacyHTML := formatSafeTelegramTextHTML(legacyHTML)
 	payload := map[string]any{
 		"chat_id":                  chatID,
 		"message_id":               msgID,
-		"text":                     legacyHTML,
+		"text":                     safeLegacyHTML,
 		"parse_mode":               "HTML",
 		"disable_web_page_preview": true,
 	}
@@ -1365,8 +1471,12 @@ func (t *TelegramClient) Edit(ctx context.Context, msg domain.NotificationMessag
 				captionPayload["reply_markup"] = map[string]any{"inline_keyboard": [][]any{}}
 			}
 			_, err = t.callAPI(ctx, "editMessageCaption", captionPayload)
+			if err != nil && isExtendedButtonRejectedErr(err) {
+				captionPayload["reply_markup"] = map[string]any{"inline_keyboard": [][]any{}}
+				_, err = t.callAPI(ctx, "editMessageCaption", captionPayload)
+			}
 		}
-		if err != nil && isLegacyHTMLRejectedErr(err) {
+		if err != nil && (isLegacyHTMLRejectedErr(err) || isMessageTooLongErr(err)) {
 			delete(captionPayload, "parse_mode")
 			captionPayload["caption"] = truncateUTF16Safe(StripHTMLToPlainText(legacyHTML), 1020)
 			_, err = t.callAPI(ctx, "editMessageCaption", captionPayload)
@@ -1380,13 +1490,51 @@ func (t *TelegramClient) Edit(ctx context.Context, msg domain.NotificationMessag
 			payload["reply_markup"] = map[string]any{"inline_keyboard": [][]any{}}
 		}
 		_, err = t.callAPI(ctx, "editMessageText", payload)
+		if err != nil && isExtendedButtonRejectedErr(err) {
+			payload["reply_markup"] = map[string]any{"inline_keyboard": [][]any{}}
+			_, err = t.callAPI(ctx, "editMessageText", payload)
+		}
 	}
-	if err != nil && isLegacyHTMLRejectedErr(err) {
+	if err != nil && (isLegacyHTMLRejectedErr(err) || isMessageTooLongErr(err)) {
 		delete(payload, "parse_mode")
-		payload["text"] = StripHTMLToPlainText(legacyHTML)
+		payload["text"] = formatSafeTelegramPlainText(legacyHTML)
 		_, err = t.callAPI(ctx, "editMessageText", payload)
 	}
 	return ignoreNotModifiedError(err)
+}
+
+func formatSafeTelegramTextHTML(legacyHTML string) string {
+	if telegramUTF16Len(legacyHTML) <= telegramEditMaxUTF16 {
+		return legacyHTML
+	}
+	suffixUnits := telegramUTF16Len(telegramTruncatedSuffix)
+	segs := SplitRichHTMLBalancedWithFirstLimit(legacyHTML, TelegramLegacyMaxChars, TelegramLegacyMaxChars)
+	if len(segs) > 0 && strings.TrimSpace(segs[0]) != "" {
+		firstLen := telegramUTF16Len(segs[0])
+		if firstLen+suffixUnits <= telegramEditMaxUTF16 {
+			return segs[0] + telegramTruncatedSuffix
+		}
+		if firstLen <= telegramEditMaxUTF16 {
+			return segs[0]
+		}
+	}
+	return formatSafeTelegramPlainText(legacyHTML)
+}
+
+func formatSafeTelegramPlainText(legacyHTML string) string {
+	plain := StripHTMLToPlainText(legacyHTML)
+	if plain == "" {
+		return "-"
+	}
+	if telegramUTF16Len(plain) <= telegramEditMaxUTF16 {
+		return plain
+	}
+	suffixUnits := telegramUTF16Len(telegramTruncatedSuffix)
+	limit := TelegramLegacyMaxChars
+	if limit+suffixUnits > telegramEditMaxUTF16 {
+		limit = telegramEditMaxUTF16 - suffixUnits
+	}
+	return truncateUTF16Safe(plain, limit) + telegramTruncatedSuffix
 }
 
 func formatSafeTelegramCaptionHTML(legacyHTML string) string {

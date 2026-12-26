@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -157,6 +159,72 @@ type ChannelDriver interface {
 	Name() string
 	Send(ctx context.Context, msg domain.NotificationMessage) (string, error)
 	Edit(ctx context.Context, msg domain.NotificationMessage) error
+}
+
+// IdleConnectionCloser 定义可选的通知驱动空闲连接池清理接口，
+// 用于在热重载替换、渠道注销或分发器关闭时安全释放旧驱动的空闲 HTTP 连接池。
+type IdleConnectionCloser interface {
+	CloseIdleConnections()
+}
+
+func sameChannelDriver(a, b ChannelDriver) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb {
+		return false
+	}
+	if ta.Kind() == reflect.Pointer {
+		return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+	}
+	if ta.Comparable() {
+		return a == b
+	}
+	return false
+}
+
+func driverReferencedInMap(target ChannelDriver, m map[string]ChannelDriver) bool {
+	for _, cand := range m {
+		if sameChannelDriver(target, cand) {
+			return true
+		}
+	}
+	return false
+}
+
+func closeDriverIdleConnections(drv ChannelDriver) {
+	if drv == nil {
+		return
+	}
+	if closer, ok := drv.(IdleConnectionCloser); ok {
+		closer.CloseIdleConnections()
+		return
+	}
+	if closer, ok := drv.(io.Closer); ok {
+		_ = closer.Close()
+	}
+}
+
+func closeUnusedDrivers(candidates []ChannelDriver, active map[string]ChannelDriver) {
+	var closed []ChannelDriver
+	for _, drv := range candidates {
+		if drv == nil || driverReferencedInMap(drv, active) {
+			continue
+		}
+		dup := false
+		for _, prev := range closed {
+			if sameChannelDriver(drv, prev) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		closed = append(closed, drv)
+		closeDriverIdleConnections(drv)
+	}
 }
 
 // NotificationScope 定义全局场景通知开关的投递范围。
@@ -411,9 +479,14 @@ func (d *Dispatcher) Register(driver ChannelDriver) {
 		return
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	old := d.channels[key]
 	d.channels[key] = driver
 	d.ensureWorkerLocked(key)
+	shouldCloseOld := old != nil && !driverReferencedInMap(old, d.channels)
+	d.mu.Unlock()
+	if shouldCloseOld {
+		closeDriverIdleConnections(old)
+	}
 }
 
 func (d *Dispatcher) detachWorkerLocked(cw *channelWorker) (workerHandle, bool) {
@@ -456,13 +529,19 @@ func stopDetachedHandle(h workerHandle) {
 func (d *Dispatcher) Unregister(name string) {
 	key := strings.ToLower(strings.TrimSpace(name))
 	var (
-		detached workerHandle
-		hasDet   bool
+		detached       workerHandle
+		hasDet         bool
+		removedDriver  ChannelDriver
+		shouldCloseOld bool
 	)
 	d.mu.Lock()
+	removedDriver = d.channels[key]
 	delete(d.channels, key)
 	delete(d.channelTypes, key)
 	delete(d.channelSwitchs, key)
+	if removedDriver != nil && !driverReferencedInMap(removedDriver, d.channels) {
+		shouldCloseOld = true
+	}
 	if cw, ok := d.workers[key]; ok {
 		delete(d.workers, key)
 		detached, hasDet = d.detachWorkerLocked(cw)
@@ -470,6 +549,9 @@ func (d *Dispatcher) Unregister(name string) {
 	d.mu.Unlock()
 	if hasDet {
 		stopDetachedHandle(detached)
+	}
+	if shouldCloseOld {
+		closeDriverIdleConnections(removedDriver)
 	}
 }
 
@@ -583,8 +665,19 @@ func (d *Dispatcher) ReplaceAllWithScopes(regs []ChannelRegistration, globalScop
 		}
 	}
 	nextDisabled, nextAdminOnly, nextAllExplicit := buildGlobalScopeMaps(globalScopes)
-	var removed []workerHandle
+	var (
+		removed    []workerHandle
+		oldDrivers []ChannelDriver
+	)
 	d.mu.Lock()
+	if len(d.channels) > 0 {
+		oldDrivers = make([]ChannelDriver, 0, len(d.channels))
+		for _, drv := range d.channels {
+			if drv != nil {
+				oldDrivers = append(oldDrivers, drv)
+			}
+		}
+	}
 	d.channels = next
 	d.channelTypes = nextTypes
 	d.channelSwitchs = nextSwitches
@@ -605,6 +698,9 @@ func (d *Dispatcher) ReplaceAllWithScopes(regs []ChannelRegistration, globalScop
 	d.mu.Unlock()
 	for _, h := range removed {
 		stopDetachedHandle(h)
+	}
+	if len(oldDrivers) > 0 {
+		closeUnusedDrivers(oldDrivers, next)
 	}
 }
 
@@ -784,7 +880,22 @@ func (d *Dispatcher) Close(ctx context.Context) error {
 		snapshot = append(snapshot, d.detached...)
 		d.detached = nil
 	}
+	var allDrivers []ChannelDriver
+	if len(d.channels) > 0 {
+		allDrivers = make([]ChannelDriver, 0, len(d.channels))
+		for _, drv := range d.channels {
+			if drv != nil {
+				allDrivers = append(allDrivers, drv)
+			}
+		}
+	}
 	d.mu.Unlock()
+
+	defer func() {
+		if len(allDrivers) > 0 {
+			closeUnusedDrivers(allDrivers, nil)
+		}
+	}()
 
 	if len(snapshot) == 0 {
 		return nil
