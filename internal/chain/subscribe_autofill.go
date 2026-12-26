@@ -1,12 +1,311 @@
 package chain
 
 import (
+	"context"
+	"encoding/json"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
+
+const (
+	DefaultMovieSubscribeConfigKey = "DefaultMovieSubscribeConfig"
+	DefaultTvSubscribeConfigKey    = "DefaultTvSubscribeConfig"
+)
+
+type explicitSubscribeFieldsCtxKey struct{}
+
+// WithExplicitSubscribeFields 将 HTTP/API 请求中显式传入的字段掩码附着到上下文，
+// 使后端在合并默认订阅模板时严格遵守「用户显式传参（含显式 false/空值）优先覆盖默认模板」。
+func WithExplicitSubscribeFields(ctx context.Context, present map[string]bool) context.Context {
+	if ctx == nil || len(present) == 0 {
+		return ctx
+	}
+	cp := make(map[string]bool, len(present))
+	for k, v := range present {
+		if v {
+			cp[k] = true
+		}
+	}
+	return context.WithValue(ctx, explicitSubscribeFieldsCtxKey{}, cp)
+}
+
+func explicitSubscribeFieldsFromContext(ctx context.Context) map[string]bool {
+	if ctx == nil {
+		return nil
+	}
+	m, _ := ctx.Value(explicitSubscribeFieldsCtxKey{}).(map[string]bool)
+	return m
+}
+
+func defaultConfigString(cfg map[string]any, key string) string {
+	if cfg == nil {
+		return ""
+	}
+	v, ok := cfg[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func defaultConfigBool(cfg map[string]any, key string) (bool, bool) {
+	if cfg == nil {
+		return false, false
+	}
+	v, ok := cfg[key]
+	if !ok || v == nil {
+		return false, false
+	}
+	switch x := v.(type) {
+	case bool:
+		return x, true
+	case float64:
+		return x != 0, true
+	case int:
+		return x != 0, true
+	case int64:
+		return x != 0, true
+	case string:
+		s := strings.ToLower(strings.TrimSpace(x))
+		if s == "true" || s == "1" || s == "yes" || s == "on" {
+			return true, true
+		}
+		if s == "false" || s == "0" || s == "no" || s == "off" {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func defaultConfigStringSlice(cfg map[string]any, key string) []string {
+	if cfg == nil {
+		return nil
+	}
+	v, ok := cfg[key]
+	if !ok || v == nil {
+		return nil
+	}
+	var out []string
+	switch arr := v.(type) {
+	case []string:
+		for _, s := range arr {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+	case []any:
+		for _, it := range arr {
+			if s, ok := it.(string); ok {
+				if t := strings.TrimSpace(s); t != "" {
+					out = append(out, t)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func defaultConfigInt64Slice(cfg map[string]any, key string) []int64 {
+	if cfg == nil {
+		return nil
+	}
+	v, ok := cfg[key]
+	if !ok || v == nil {
+		return nil
+	}
+	var out []int64
+	seen := make(map[int64]struct{})
+	add := func(n int64) {
+		if n <= 0 {
+			return
+		}
+		if _, dup := seen[n]; dup {
+			return
+		}
+		seen[n] = struct{}{}
+		out = append(out, n)
+	}
+	switch arr := v.(type) {
+	case []int64:
+		for _, n := range arr {
+			add(n)
+		}
+	case []int:
+		for _, n := range arr {
+			add(int64(n))
+		}
+	case []any:
+		for _, it := range arr {
+			switch x := it.(type) {
+			case float64:
+				add(int64(x))
+			case int:
+				add(int64(x))
+			case int64:
+				add(x)
+			case json.Number:
+				if n, err := x.Int64(); err == nil {
+					add(n)
+				}
+			case string:
+				if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil {
+					add(n)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ApplyDefaultSubscribeConfig 将 DefaultMovieSubscribeConfig / DefaultTvSubscribeConfig 按空字段兜底语义合并进新建订阅：
+// - 凡 explicit[field] == true（调用方显式传入该字段，含显式 false 或空值）一律不覆盖；
+// - 凡订阅中已有非空值（如用户传入或二级分类规则已填充）一律不覆盖。
+func ApplyDefaultSubscribeConfig(sub *SubscribeRecord, cfg map[string]any, explicit map[string]bool) bool {
+	if sub == nil || len(cfg) == 0 {
+		return false
+	}
+	isExplicit := func(field string) bool {
+		return explicit != nil && explicit[field]
+	}
+	applied := false
+
+	if !isExplicit("quality") && strings.TrimSpace(sub.Quality) == "" {
+		if v := defaultConfigString(cfg, "quality"); v != "" {
+			sub.Quality = v
+			applied = true
+		}
+	}
+	if !isExplicit("resolution") && strings.TrimSpace(sub.Resolution) == "" {
+		if v := defaultConfigString(cfg, "resolution"); v != "" {
+			sub.Resolution = v
+			applied = true
+		}
+	}
+	if !isExplicit("effect") && strings.TrimSpace(sub.Effect) == "" {
+		if v := defaultConfigString(cfg, "effect"); v != "" {
+			sub.Effect = v
+			applied = true
+		}
+	}
+	if !isExplicit("include") && strings.TrimSpace(sub.Include) == "" {
+		if v := defaultConfigString(cfg, "include"); v != "" {
+			sub.Include = v
+			applied = true
+		}
+	}
+	if !isExplicit("exclude") && strings.TrimSpace(sub.Exclude) == "" {
+		if v := defaultConfigString(cfg, "exclude"); v != "" {
+			sub.Exclude = v
+			applied = true
+		}
+	}
+	if !isExplicit("sites") && len(sub.Sites) == 0 {
+		if v := defaultConfigInt64Slice(cfg, "sites"); len(v) > 0 {
+			sub.Sites = v
+			applied = true
+		}
+	}
+	if !isExplicit("downloader") && strings.TrimSpace(sub.Downloader) == "" {
+		if v := defaultConfigString(cfg, "downloader"); v != "" {
+			sub.Downloader = v
+			applied = true
+		}
+	}
+	if !isExplicit("target_storage") && strings.TrimSpace(sub.TargetStorage) == "" {
+		if v := defaultConfigString(cfg, "target_storage"); v != "" {
+			sub.TargetStorage = v
+			applied = true
+		}
+	}
+	if !isExplicit("save_path") && strings.TrimSpace(sub.SavePath) == "" {
+		if v := defaultConfigString(cfg, "save_path"); v != "" {
+			expanded := ExpandSubscribeSavePath(v, sub.Name, sub.Year)
+			if strings.HasPrefix(strings.ToLower(expanded), "local:") {
+				expanded = strings.TrimSpace(expanded[len("local:"):])
+			}
+			if expanded != "" {
+				sub.SavePath = expanded
+				applied = true
+			}
+		}
+	}
+	if !isExplicit("filter_groups") && len(sub.FilterGroups) == 0 {
+		if v := defaultConfigStringSlice(cfg, "filter_groups"); len(v) > 0 {
+			sub.FilterGroups = v
+			applied = true
+		}
+	}
+	if !isExplicit("release_group") && strings.TrimSpace(sub.ReleaseGroup) == "" {
+		if v := defaultConfigString(cfg, "release_group"); v != "" {
+			sub.ReleaseGroup = v
+			applied = true
+		}
+	}
+	if !isExplicit("custom_words") && strings.TrimSpace(sub.CustomWords) == "" {
+		if v := defaultConfigString(cfg, "custom_words"); v != "" {
+			sub.CustomWords = v
+			applied = true
+		}
+	}
+	if !isExplicit("best_version") && !sub.BestVersion {
+		if b, ok := defaultConfigBool(cfg, "best_version"); ok && b {
+			sub.BestVersion = true
+			applied = true
+		}
+	}
+	if !isExplicit("best_version_full") && !sub.BestVersionFull && sub.Type != domain.MediaTypeMovie && sub.BestVersion {
+		if b, ok := defaultConfigBool(cfg, "best_version_full"); ok && b {
+			sub.BestVersionFull = true
+			applied = true
+		}
+	}
+	if !isExplicit("replace_old_on_upgrade") && !sub.ReplaceOldOnUpgrade && sub.BestVersion {
+		if b, ok := defaultConfigBool(cfg, "replace_old_on_upgrade"); ok && b {
+			sub.ReplaceOldOnUpgrade = true
+			applied = true
+		}
+	}
+	if !isExplicit("hold_for_best_version") && !sub.HoldForBestVersion {
+		if b, ok := defaultConfigBool(cfg, "hold_for_best_version"); ok && b {
+			sub.HoldForBestVersion = true
+			applied = true
+		}
+	}
+	if !isExplicit("search_imdbid") && !sub.SearchIMDBID {
+		if b, ok := defaultConfigBool(cfg, "search_imdbid"); ok && b {
+			sub.SearchIMDBID = true
+			applied = true
+		}
+	}
+	if !isExplicit("skip_library_check") && !sub.SkipLibraryCheck {
+		if b, ok := defaultConfigBool(cfg, "skip_library_check"); ok && b {
+			sub.SkipLibraryCheck = true
+			applied = true
+		}
+	}
+	if !isExplicit("include_variants") && !sub.IncludeVariants {
+		if b, ok := defaultConfigBool(cfg, "include_variants"); ok && b {
+			sub.IncludeVariants = true
+			applied = true
+		}
+	}
+	if !isExplicit("include_variant_types") && len(sub.IncludeVariantTypes) == 0 && sub.IncludeVariants {
+		if v := defaultConfigStringSlice(cfg, "include_variant_types"); len(v) > 0 {
+			if norm, err := ValidateIncludeVariantTypes(v); err == nil && len(norm) > 0 {
+				sub.IncludeVariantTypes = norm
+				applied = true
+			}
+		}
+	}
+	return applied
+}
 
 // SubscribeBackfillFields 定义下载后自动回填支持的 6 个标准字段（与原版 SubscribeDownloadBackfill 100% 对齐）。
 var SubscribeBackfillFields = []string{

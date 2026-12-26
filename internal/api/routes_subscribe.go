@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -1472,7 +1473,8 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isSuper := p.IsAdmin()
-	id, err := s.deps.SubscribeChain.AddSubscribe(ctx, &rec, isSuper, false)
+	addCtx := chain.WithExplicitSubscribeFields(ctx, present)
+	id, err := s.deps.SubscribeChain.AddSubscribe(addCtx, &rec, isSuper, false)
 	if err != nil {
 		var pendingErr *chain.SubscribeApprovalPendingError
 		if errors.As(err, &pendingErr) {
@@ -1898,21 +1900,26 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	episodeGroupChanged := present["episode_group"] && !sameEpisodeGroupPtr(merged.EpisodeGroup, existing.EpisodeGroup)
 	mediaIdentityChanged := (present["type"] && merged.Type != existing.Type) ||
 		tmdbChanged ||
 		(present["doubanid"] && !strings.EqualFold(strings.TrimSpace(merged.DoubanID), strings.TrimSpace(existing.DoubanID))) ||
 		(present["bangumiid"] && merged.BangumiID != existing.BangumiID) ||
 		(present["season"] && merged.Season != existing.Season) ||
-		(present["episode_group"] && !sameEpisodeGroupPtr(merged.EpisodeGroup, existing.EpisodeGroup))
+		episodeGroupChanged
 
 	mediaSwitched := (present["type"] && merged.Type != existing.Type) ||
 		tmdbChanged ||
 		(present["doubanid"] && !strings.EqualFold(strings.TrimSpace(merged.DoubanID), strings.TrimSpace(existing.DoubanID))) ||
 		(present["bangumiid"] && merged.BangumiID != existing.BangumiID) ||
-		(present["season"] && merged.Season != existing.Season)
+		(present["season"] && merged.Season != existing.Season) ||
+		episodeGroupChanged
 
 	episodeBoundsChanged := (present["total_episode"] && merged.TotalEpisode != existing.TotalEpisode) ||
 		(present["start_episode"] && merged.StartEpisode != existing.StartEpisode)
+
+	versionConfigChanged := (present["version_mode"] && !strings.EqualFold(strings.TrimSpace(merged.VersionMode), strings.TrimSpace(existing.VersionMode))) ||
+		(present["version_rules"] && !reflect.DeepEqual(merged.VersionRules, existing.VersionRules))
 
 	// 避免旧剧/旧总集数残留的派生字段误触发新边界校验；但若本次显式传入矛盾值则保留以便校验拒绝
 	if mediaSwitched {
@@ -1925,7 +1932,7 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		if !present["lack_episode"] {
 			merged.LackEpisode = 0
 		}
-	} else if episodeBoundsChanged && !present["lack_episode"] {
+	} else if (episodeBoundsChanged || versionConfigChanged) && !present["lack_episode"] {
 		merged.LackEpisode = 0
 	}
 
@@ -1992,8 +1999,9 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.deps.SubscribeChain != nil {
 			s.deps.SubscribeChain.RebuildSubscribeProgress(r.Context(), &merged, true)
+			s.deps.SubscribeChain.ReleaseLeasesBySubscribeID(merged.ID)
 		}
-	} else if episodeBoundsChanged && s.deps.SubscribeChain != nil {
+	} else if (episodeBoundsChanged || versionConfigChanged) && s.deps.SubscribeChain != nil {
 		s.deps.SubscribeChain.RebuildSubscribeProgress(r.Context(), &merged, false)
 	}
 	// 当用户将总集数从锁定切换为解锁（或保持未锁定且未清空总集数）时，立即核验 TMDB 最新季集数以便马上追平新集
@@ -2004,7 +2012,7 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 
 	exitedHold := existing.State == chain.SubscribeStateHold && merged.State != chain.SubscribeStateHold
 	var saveErr error
-	if exitedHold && s.deps.SubscribeRepo != nil {
+	if (mediaSwitched || exitedHold) && s.deps.SubscribeRepo != nil {
 		if !mediaSwitched {
 			if full, gerr := s.deps.SubscribeRepo.GetSubscribe(r.Context(), merged.ID); gerr == nil && full != nil && full.DecisionSummary != nil {
 				ds := *full.DecisionSummary
@@ -2060,6 +2068,35 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "订阅 ID 无效")
 		return
 	}
+	// 先做无锁 RBAC 预检，避免未授权请求竞争 SubLock
+	if s.deps.SubscribeRepo != nil {
+		preSub, gerr := s.getSubscribeLite(ctx, id)
+		if gerr != nil {
+			writeDetailError(w, http.StatusInternalServerError, "查询订阅失败")
+			return
+		}
+		if preSub == nil {
+			writeDetailError(w, http.StatusNotFound, "订阅不存在")
+			return
+		}
+		if !s.canManageSubscribe(r, preSub) {
+			writeDetailError(w, http.StatusForbidden, "无权删除他人订阅")
+			return
+		}
+	} else if p, ok := PrincipalFromContext(ctx); !ok || !p.IsAdmin() {
+		writeDetailError(w, http.StatusForbidden, "无权删除他人订阅")
+		return
+	}
+
+	if s.deps.SubscribeChain != nil {
+		unlock, lerr := s.deps.SubscribeChain.AcquireSubscribeLock(ctx, id)
+		if lerr != nil {
+			writeDetailError(w, http.StatusInternalServerError, "获取订阅锁失败")
+			return
+		}
+		defer unlock()
+	}
+
 	var subName string
 	var subSeason int
 	if s.deps.SubscribeRepo != nil {
@@ -2078,9 +2115,6 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 		}
 		subName = sub.Name
 		subSeason = sub.Season
-	} else if p, ok := PrincipalFromContext(ctx); !ok || !p.IsAdmin() {
-		writeDetailError(w, http.StatusForbidden, "无权删除他人订阅")
-		return
 	}
 	deleted, err := s.deps.DB.DeleteSubscribeByIDChecked(ctx, id)
 	if err != nil {
@@ -2213,7 +2247,10 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
-// handleSubscribeByMediaValue 支持 season 与 episode_group 三态精确匹配（空串/NULL 同默认分组）。
+// handleSubscribeByMediaValue 支持 season、type/mtype 与 episode_group 三态精确匹配：
+// - 省略 episode_group：不限制剧集组；
+// - 显式传空串（?episode_group=）：仅匹配默认空分组；
+// - 显式传非空串：精确匹配该剧集组。
 func (s *Server) handleSubscribeByMediaValue(w http.ResponseWriter, r *http.Request, rawMediaID string) {
 	if s.deps.SubscribeRepo == nil {
 		writeJSON(w, http.StatusOK, nil)
@@ -2221,7 +2258,20 @@ func (s *Server) handleSubscribeByMediaValue(w http.ResponseWriter, r *http.Requ
 	}
 	mediaID := strings.TrimSpace(rawMediaID)
 	season := parseIntQuery(r, "season", -1)
-	epGroup := strings.TrimSpace(r.URL.Query().Get("episode_group"))
+	query := r.URL.Query()
+	epGroupVals, hasEpGroup := query["episode_group"]
+	epGroup := ""
+	if hasEpGroup && len(epGroupVals) > 0 {
+		epGroup = strings.TrimSpace(epGroupVals[0])
+	}
+	rawType := strings.TrimSpace(query.Get("type"))
+	if rawType == "" {
+		rawType = strings.TrimSpace(query.Get("mtype"))
+	}
+	reqType := domain.MediaTypeUnknown
+	if rawType != "" {
+		reqType = domain.NormalizeMediaType(rawType)
+	}
 
 	list, err := s.listAllUnarchivedSubscribesLite(r.Context())
 	if err != nil {
@@ -2251,6 +2301,9 @@ func (s *Server) handleSubscribeByMediaValue(w http.ResponseWriter, r *http.Requ
 		if !s.canManageSubscribe(r, sub) {
 			continue
 		}
+		if reqType != domain.MediaTypeUnknown && domain.NormalizeMediaType(string(sub.Type)) != reqType {
+			continue
+		}
 		matchedID := (tmdbID > 0 && sub.TMDBID == tmdbID) ||
 			(doubanID != "" && sub.DoubanID == doubanID) ||
 			(sub.IMDBID != "" && strings.EqualFold(sub.IMDBID, mediaID)) ||
@@ -2261,12 +2314,14 @@ func (s *Server) handleSubscribeByMediaValue(w http.ResponseWriter, r *http.Requ
 		if season >= 0 && sub.Season != season {
 			continue
 		}
-		subEG := ""
-		if sub.EpisodeGroup != nil {
-			subEG = strings.TrimSpace(*sub.EpisodeGroup)
-		}
-		if subEG != epGroup {
-			continue
+		if hasEpGroup {
+			subEG := ""
+			if sub.EpisodeGroup != nil {
+				subEG = strings.TrimSpace(*sub.EpisodeGroup)
+			}
+			if subEG != epGroup {
+				continue
+			}
 		}
 		if full, ferr := s.deps.SubscribeRepo.GetSubscribe(r.Context(), sub.ID); ferr == nil && full != nil {
 			sub = full
@@ -2752,7 +2807,8 @@ func (s *Server) handleSubscribeBatchSearch(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-// handleSubscribeClearProgress 真实清空订阅的已完成集与进度计数，保留原有暂停/待机状态（S/H）。
+// handleSubscribeClearProgress 真实清空订阅的已完成集、旧决策摘要与手动总集数锁：
+// 仅保留暂停（S）与待定（P）状态，其余状态（含洗版待机态 H）恢复为运行态（R）。
 func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 || s.deps.SubscribeRepo == nil {
@@ -2813,6 +2869,10 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 	sub.EpisodePriority = nil
 	sub.VersionProgress = nil
 	sub.CurrentPriority = 0
+	sub.ManualTotalEpisode = false
+	if sub.State != chain.SubscribeStatePaused && sub.State != chain.SubscribeStatePending {
+		sub.State = chain.SubscribeStateRunning
+	}
 	if sub.Note != nil {
 		delete(sub.Note, "completed_episodes")
 		delete(sub.Note, "completed_variants")
@@ -2820,6 +2880,7 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 		delete(sub.Note, "missing_episodes")
 		delete(sub.Note, "rss_unlocked_episodes")
 		delete(sub.Note, "main_completed_at")
+		delete(sub.Note, "manual_total_episode")
 	}
 	sub.MissingEpisodes = rebuildSubscribeMissingMap(sub, nil)
 	if sub.Type == domain.MediaTypeMovie {
@@ -2838,7 +2899,22 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 		sub.LackEpisode = 0
 	}
 	sub.LastUpdate = time.Now().Format("2006-01-02 15:04:05")
-	if err := s.saveSubscribeWithoutDecision(r.Context(), sub); err != nil {
+
+	// 清除旧 DecisionSummary 中的 HoldMode 标志并保留历史决策 Rounds（与 recompute-progress / PUT 退 H 态契约一致）
+	needFullSave := false
+	if full, ferr := s.deps.SubscribeRepo.GetSubscribe(r.Context(), id); ferr == nil && full != nil && full.DecisionSummary != nil && full.DecisionSummary.HoldMode {
+		ds := *full.DecisionSummary
+		ds.HoldMode = false
+		sub.DecisionSummary = &ds
+		needFullSave = true
+	}
+	var saveErr error
+	if needFullSave {
+		saveErr = s.deps.SubscribeRepo.SaveSubscribe(r.Context(), sub)
+	} else {
+		saveErr = s.saveSubscribeWithoutDecision(r.Context(), sub)
+	}
+	if saveErr != nil {
 		unlock()
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "清空订阅已完成进度失败",
@@ -2846,7 +2922,7 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 				"name", sub.Name,
 				"season", sub.Season,
 				"actor", actorFromContext(r.Context()),
-				"error", err.Error(),
+				"error", saveErr.Error(),
 			)
 		}
 		writeDetailError(w, http.StatusInternalServerError, "清空订阅进度失败")

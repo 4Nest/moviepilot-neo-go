@@ -1930,13 +1930,29 @@ func (a *pluginSubscribeAdapter) SetSubscribeState(ctx context.Context, req plug
 	if targetState != chain.SubscribeStateRunning && targetState != chain.SubscribeStatePaused {
 		return nil, fmt.Errorf("不支持的订阅状态: %s", req.State)
 	}
+	a.mu.RLock()
+	sc := a.chain
+	a.mu.RUnlock()
 	res := &pluginsdk.SetSubscribeStateResponse{}
 	for _, id := range req.IDs {
 		if id <= 0 {
 			continue
 		}
+		unlock := func() {}
+		if sc != nil {
+			u, lerr := sc.AcquireSubscribeLock(ctx, id)
+			if lerr != nil {
+				if res.FailedIDs == nil {
+					res.FailedIDs = make(map[int64]string)
+				}
+				res.FailedIDs[id] = lerr.Error()
+				continue
+			}
+			unlock = u
+		}
 		sub, err := a.repo.GetSubscribe(ctx, id)
 		if err != nil || sub == nil {
+			unlock()
 			if res.FailedIDs == nil {
 				res.FailedIDs = make(map[int64]string)
 			}
@@ -1945,12 +1961,17 @@ func (a *pluginSubscribeAdapter) SetSubscribeState(ctx context.Context, req plug
 		}
 		sub.State = targetState
 		if err := a.repo.SaveSubscribe(ctx, sub); err != nil {
+			unlock()
 			if res.FailedIDs == nil {
 				res.FailedIDs = make(map[int64]string)
 			}
 			res.FailedIDs[id] = err.Error()
 			continue
 		}
+		if sc != nil {
+			sc.InvalidateRSSSeenForSubscribe(id)
+		}
+		unlock()
 		res.UpdatedIDs = append(res.UpdatedIDs, id)
 	}
 	return res, nil
@@ -1965,10 +1986,20 @@ func (a *pluginSubscribeAdapter) RemoveSubscribes(ctx context.Context, ids []int
 		if id <= 0 {
 			continue
 		}
+		unlock := func() {}
 		if sc != nil {
-			sc.ReleaseLeasesBySubscribeID(id)
+			u, lerr := sc.AcquireSubscribeLock(ctx, id)
+			if lerr != nil {
+				if res.FailedIDs == nil {
+					res.FailedIDs = make(map[int64]string)
+				}
+				res.FailedIDs[id] = lerr.Error()
+				continue
+			}
+			unlock = u
 		}
 		if err := a.db.DeleteSubscribeByID(ctx, id); err != nil {
+			unlock()
 			if res.FailedIDs == nil {
 				res.FailedIDs = make(map[int64]string)
 			}
@@ -1978,6 +2009,11 @@ func (a *pluginSubscribeAdapter) RemoveSubscribes(ctx context.Context, ids []int
 		if a.repo != nil {
 			a.repo.InvalidateCompactDecisionCache(id)
 		}
+		if sc != nil {
+			sc.ReleaseLeasesBySubscribeID(id)
+			sc.InvalidateRSSSeenForSubscribe(id)
+		}
+		unlock()
 		res.DeletedIDs = append(res.DeletedIDs, id)
 	}
 	return res, nil
@@ -2047,14 +2083,30 @@ func (a *pluginSubscribeAdapter) DeleteUserSubscribes(ctx context.Context, usern
 	if err != nil {
 		return nil, err
 	}
+	a.mu.RLock()
+	sc := a.chain
+	a.mu.RUnlock()
 	var ids []int64
 	for _, it := range items {
+		unlock := func() {}
+		if sc != nil {
+			u, lerr := sc.AcquireSubscribeLock(ctx, it.ID)
+			if lerr != nil {
+				continue
+			}
+			unlock = u
+		}
 		if err := a.db.DeleteSubscribeByID(ctx, it.ID); err == nil {
 			if a.repo != nil {
 				a.repo.InvalidateCompactDecisionCache(it.ID)
 			}
+			if sc != nil {
+				sc.ReleaseLeasesBySubscribeID(it.ID)
+				sc.InvalidateRSSSeenForSubscribe(it.ID)
+			}
 			ids = append(ids, it.ID)
 		}
+		unlock()
 	}
 	return &pluginsdk.DeleteUserSubscribesResponse{DeletedCount: len(ids), DeletedIDs: ids}, nil
 }
@@ -3390,9 +3442,22 @@ func (a *mcpSubscribeAdapter) Update(ctx context.Context, id int64, safePatch ma
 }
 
 func (a *mcpSubscribeAdapter) Delete(ctx context.Context, id int64) error {
+	if a.deps.SubscribeChain != nil {
+		unlock, lerr := a.deps.SubscribeChain.AcquireSubscribeLock(ctx, id)
+		if lerr != nil {
+			return fmt.Errorf("获取订阅锁失败: %w", lerr)
+		}
+		defer unlock()
+	}
 	err := a.deps.DB.DeleteSubscribeByID(ctx, id)
-	if err == nil && a.deps.SubscribeRepo != nil {
-		a.deps.SubscribeRepo.InvalidateCompactDecisionCache(id)
+	if err == nil {
+		if a.deps.SubscribeRepo != nil {
+			a.deps.SubscribeRepo.InvalidateCompactDecisionCache(id)
+		}
+		if a.deps.SubscribeChain != nil {
+			a.deps.SubscribeChain.ReleaseLeasesBySubscribeID(id)
+			a.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
+		}
 	}
 	return err
 }
