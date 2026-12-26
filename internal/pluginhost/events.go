@@ -87,7 +87,7 @@ func (m *Manager) BindEventBus(bus domain.EventBus) func() {
 // convertDomainEvent 将宿主 L1 domain.Event 转换为脱敏、稳定的 pluginsdk.PluginEvent DTO，不直接暴露内部结构体。
 func (m *Manager) convertDomainEvent(ev domain.Event) (pluginsdk.PluginEvent, bool) {
 	evType := strings.TrimSpace(string(ev.Type))
-	// 仅转换 Plugin API v1 白名单事件（兼容 domain 中可能使用的 subscribe.complete/added 与自定义 media.scraped）
+	// 仅转换 Plugin API v1 白名单事件（transfer.complete / subscribe.matched / download.added / media.scraped / message.action / notice.message）
 	if !pluginsdk.IsKnownPluginEvent(evType) {
 		return pluginsdk.PluginEvent{}, false
 	}
@@ -269,31 +269,37 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 
 	case pluginsdk.EventSubscribeMatched:
 		dto := pluginsdk.SubscribeMatchedEventData{
-			SubscribeID:  anyToInt64(firstAny(in["subscribe_id"], in["id"])),
-			Title:        anyToString(firstAny(in["title"], in["name"])),
-			Year:         anyToString(in["year"]),
-			MediaType:    anyToString(firstAny(in["media_type"], in["type"])),
+			SubscribeID:  anyToInt64(firstAny(in["subscribe_id"], in["sub_id"], in["id"])),
+			Title:        strings.TrimSpace(anyToString(firstAny(in["title"], in["name"], in["title_year"]))),
+			Year:         strings.TrimSpace(anyToString(in["year"])),
+			MediaType:    strings.TrimSpace(anyToString(firstAny(in["media_type"], in["type"]))),
 			TMDBID:       int(anyToInt64(firstAny(in["tmdb_id"], in["tmdbid"]))),
 			Season:       anyToIntPtr(in["season"]),
-			TorrentTitle: anyToString(in["torrent_title"]),
-			Site:         anyToString(in["site"]),
+			TorrentTitle: strings.TrimSpace(anyToString(firstAny(in["torrent_title"], in["original_name"]))),
+			Site:         strings.TrimSpace(anyToString(firstAny(in["site"], in["site_name"]))),
 		}
 		pk := ""
 		if dto.SubscribeID > 0 {
 			pk = fmt.Sprintf("%d", dto.SubscribeID)
+		} else if dto.TorrentTitle != "" {
+			pk = dto.TorrentTitle
 		}
 		return toPayloadMap(dto), pk
 
 	case pluginsdk.EventDownloadAdded:
 		dto := pluginsdk.DownloadAddedEventData{
-			DownloadHash: anyToString(firstAny(in["download_hash"], in["hash"])),
-			Downloader:   anyToString(in["downloader"]),
-			Title:        anyToString(firstAny(in["title"], in["name"])),
-			SavePath:     anyToString(in["save_path"]),
-			Size:         anyToInt64(in["size"]),
-			SubscribeID:  anyToInt64(in["subscribe_id"]),
+			DownloadHash: strings.TrimSpace(anyToString(firstAny(in["download_hash"], in["hash"], in["info_hash"]))),
+			Downloader:   strings.TrimSpace(anyToString(firstAny(in["downloader"], in["downloader_name"]))),
+			Title:        strings.TrimSpace(anyToString(firstAny(in["title"], in["name"], in["title_year"], in["torrent_title"], in["original_name"]))),
+			SavePath:     sanitizePluginSavePath(anyToString(in["save_path"])),
+			Size:         anyToByteSize(in["size_bytes"], in["size"]),
+			SubscribeID:  anyToInt64(firstAny(in["subscribe_id"], in["sub_id"])),
 		}
-		return toPayloadMap(dto), dto.DownloadHash
+		pk := dto.DownloadHash
+		if pk == "" {
+			pk = dto.Title
+		}
+		return toPayloadMap(dto), pk
 
 	case pluginsdk.EventMediaScraped:
 		dto := pluginsdk.MediaScrapedEventData{
@@ -398,6 +404,111 @@ func anyToString(v any) string {
 	default:
 		return fmt.Sprintf("%v", v)
 	}
+}
+
+// sanitizePluginSavePath 对发往插件的下载保存路径做基础脱敏：剥离存储前缀并阻断凭据 URL、UNC 内网路径与敏感宿主系统路径。
+func sanitizePluginSavePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) >= 6 && strings.EqualFold(s[:6], "local:") {
+		s = strings.TrimSpace(s[6:])
+		if s == "" {
+			return ""
+		}
+	}
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "://") || strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, "//") {
+		return ""
+	}
+	for _, secretKey := range []string{"passkey=", "token=", "cookie=", "apikey=", "api_key=", "secret=", "password="} {
+		if strings.Contains(lower, secretKey) {
+			return ""
+		}
+	}
+	norm := strings.ReplaceAll(lower, `\`, "/")
+	for _, sensitivePrefix := range []string{"/etc/", "/root/", "/proc/", "/sys/", "/var/run/", "/private/etc/"} {
+		if strings.HasPrefix(norm, sensitivePrefix) || norm == strings.TrimSuffix(sensitivePrefix, "/") {
+			return ""
+		}
+	}
+	for _, sensitiveFrag := range []string{"/.ssh/", "/.ssh", "/id_rsa", "/id_ed25519", "/.env", "/app.env"} {
+		if strings.Contains(norm, sensitiveFrag) {
+			return ""
+		}
+	}
+	return s
+}
+
+// anyToByteSize 优先提取原始字节整数，兼容纯数字字符串与带单位的展示文本（如 "4.20 GB" / "512 MB"）。
+func anyToByteSize(vals ...any) int64 {
+	for _, v := range vals {
+		if v == nil {
+			continue
+		}
+		if n := anyToInt64(v); n > 0 {
+			return n
+		}
+		s, ok := v.(string)
+		if !ok {
+			continue
+		}
+		s = strings.TrimSpace(s)
+		if s == "" || s == "-" {
+			continue
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+			return n
+		}
+		if n, ok := parseHumanByteSize(s); ok && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func parseHumanByteSize(s string) (int64, bool) {
+	i := 0
+	for i < len(s) {
+		ch := s[i]
+		if (ch >= '0' && ch <= '9') || ch == '.' {
+			i++
+			continue
+		}
+		break
+	}
+	if i == 0 || i >= len(s) {
+		return 0, false
+	}
+	numStr := s[:i]
+	unit := strings.ToUpper(strings.TrimSpace(s[i:]))
+	val, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+		return 0, false
+	}
+	var mul float64
+	switch unit {
+	case "B":
+		mul = 1
+	case "K", "KB", "KIB":
+		mul = 1024
+	case "M", "MB", "MIB":
+		mul = 1024 * 1024
+	case "G", "GB", "GIB":
+		mul = 1024 * 1024 * 1024
+	case "T", "TB", "TIB":
+		mul = 1024 * 1024 * 1024 * 1024
+	case "P", "PB", "PIB":
+		mul = 1024 * 1024 * 1024 * 1024 * 1024
+	default:
+		return 0, false
+	}
+	product := val * mul
+	if math.IsNaN(product) || math.IsInf(product, 0) || product > float64(math.MaxInt64) {
+		return 0, false
+	}
+	return int64(math.Round(product)), true
 }
 
 func anyToInt64(v any) int64 {

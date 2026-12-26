@@ -53,6 +53,8 @@ type SubscribeDispatchMeta struct {
 	PrefetchedTorrentBytes []byte
 	PrefetchedMagnet       string
 	DispatchedEpisodes     *[]int
+	ResolvedDownloader     *string
+	ResolvedSavePath       *string
 	MediaCategory          string
 }
 
@@ -692,6 +694,14 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	}
 	// 预拉失败遇 Cookie/APIKey 已阻断回退，下载器无需接触站点登录 Cookie（与 Web/MCP 入口保持一致）。
 	dispatchMeta := SubscribeDispatchMetaFromContext(ctx)
+	if dispatchMeta != nil {
+		if dispatchMeta.ResolvedDownloader != nil {
+			*dispatchMeta.ResolvedDownloader = dlName
+		}
+		if dispatchMeta.ResolvedSavePath != nil {
+			*dispatchMeta.ResolvedSavePath = savePath
+		}
+	}
 	opts := downloader.AddOptions{
 		SavePath: savePath,
 		Tags:     mergedTags,

@@ -192,8 +192,17 @@ func TestMCPDownloadAddSiteParamProxySavePathAndHistory(t *testing.T) {
 	_, _ = dlMgr.Register(downloader.InstanceConfig{Name: "qb_default", Type: "qbittorrent", BaseURL: qbDefaultSrv.URL, Enabled: true, Default: true})
 	_, _ = dlMgr.Register(downloader.InstanceConfig{Name: "qb_site", Type: "qbittorrent", BaseURL: qbSiteSrv.URL, Enabled: true})
 
-	var eventCount atomic.Int32
-	unsub := bus.Subscribe(domain.EventDownloadAdded, func(_ context.Context, _ domain.Event) {
+	var (
+		eventCount atomic.Int32
+		eventMu    sync.Mutex
+		lastEvent  map[string]any
+	)
+	unsub := bus.Subscribe(domain.EventDownloadAdded, func(_ context.Context, ev domain.Event) {
+		eventMu.Lock()
+		if m, ok := ev.Payload.(map[string]any); ok {
+			lastEvent = m
+		}
+		eventMu.Unlock()
 		eventCount.Add(1)
 	})
 	defer unsub()
@@ -280,6 +289,12 @@ func TestMCPDownloadAddSiteParamProxySavePathAndHistory(t *testing.T) {
 	}
 	if eventCount.Load() == 0 {
 		t.Fatalf("MCP download_add 推送成功后应广播 EventDownloadAdded 事件")
+	}
+	eventMu.Lock()
+	gotEv := lastEvent
+	eventMu.Unlock()
+	if gotEv["download_hash"] != wantHash || gotEv["downloader"] != "qb_site" || gotEv["save_path"] != autoDir {
+		t.Fatalf("MCP EventDownloadAdded 载荷缺失 download_hash/downloader/save_path: %+v", gotEv)
 	}
 }
 

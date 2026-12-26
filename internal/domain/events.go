@@ -21,6 +21,7 @@ const (
 
 	// 订阅与下载事件
 	EventSubscribeAdded    EventType = "subscribe.added"
+	EventSubscribeMatched  EventType = "subscribe.matched"
 	EventSubscribeModified EventType = "subscribe.modified"
 	EventSubscribeComplete EventType = "subscribe.complete"
 	EventSubscribeDeleted  EventType = "subscribe.deleted"
