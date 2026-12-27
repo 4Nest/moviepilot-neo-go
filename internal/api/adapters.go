@@ -1478,15 +1478,26 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 		alreadyExists = addRes.AlreadyExists
 	}
 
+	message := "ok"
+	var warnings []string
+	if addRes != nil && strings.TrimSpace(addRes.Warning) != "" {
+		warnings = append(warnings, strings.TrimSpace(addRes.Warning))
+	}
+
 	rechecked := false
 	if req.Recheck && targetHash != "" {
 		if err := downloader.RecheckTorrents(ctx, dstDrv, []string{targetHash}); err != nil {
 			if errors.Is(err, downloader.ErrActionUnsupported) {
-				return nil, fmt.Errorf("%w: 种子已添加至目标下载器 %s，但目标驱动不支持 recheck", pluginhost.ErrDownloaderUnsupported, dstName)
+				warnings = append(warnings, fmt.Sprintf("种子已添加至目标下载器 %s，但目标驱动不支持显式 recheck", dstName))
+			} else {
+				return nil, fmt.Errorf("种子已添加至目标下载器 %s，但触发 recheck 失败: %w", dstName, err)
 			}
-			return nil, fmt.Errorf("种子已添加至目标下载器 %s，但触发 recheck 失败: %w", dstName, err)
+		} else {
+			rechecked = true
 		}
-		rechecked = true
+	}
+	if len(warnings) > 0 {
+		message = strings.Join(warnings, "；")
 	}
 
 	return &pluginsdk.TransferTorrentResponse{
@@ -1499,7 +1510,7 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 		AlreadyExists:    alreadyExists,
 		SourceStopped:    sourceStopped,
 		Rechecked:        rechecked,
-		Message:          "ok",
+		Message:          message,
 	}, nil
 }
 
