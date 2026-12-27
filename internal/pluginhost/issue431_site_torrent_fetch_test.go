@@ -574,16 +574,16 @@ func TestIssue431_FetchSiteTorrent_AllSiteStrategies(t *testing.T) {
 		siteFetchAllowLoopbackForTest = false
 		defer func() { siteFetchAllowLoopbackForTest = true }()
 
-		if _, useAPI, err := buildTorrentDownloadURLBySchema(httpsWeb, httpsDiffAPI, "gazelle", "10", prof, siteDerivedSecrets{}); err != nil || useAPI {
+		if _, useAPI, err := buildTorrentDownloadURLBySchema(context.Background(), httpsWeb, httpsDiffAPI, "gazelle", "10", prof, siteDerivedSecrets{}); err != nil || useAPI {
 			t.Fatalf("webBase 与 apiBase 不同 host 时 useAPI 必须为 false，got useAPI=%v err=%v", useAPI, err)
 		}
-		if _, useAPI, err := buildTorrentDownloadURLBySchema(httpWeb, httpsSameAPI, "gazelle", "10", prof, siteDerivedSecrets{}); err != nil || useAPI {
+		if _, useAPI, err := buildTorrentDownloadURLBySchema(context.Background(), httpWeb, httpsSameAPI, "gazelle", "10", prof, siteDerivedSecrets{}); err != nil || useAPI {
 			t.Fatalf("webBase 为明文 HTTP 而 apiBase 为 HTTPS 时 useAPI 必须为 false，got useAPI=%v err=%v", useAPI, err)
 		}
-		if _, useAPI, err := buildTorrentDownloadURLBySchema(httpWeb, httpSameAPI, "gazelle", "10", prof, siteDerivedSecrets{}); err != nil || useAPI {
+		if _, useAPI, err := buildTorrentDownloadURLBySchema(context.Background(), httpWeb, httpSameAPI, "gazelle", "10", prof, siteDerivedSecrets{}); err != nil || useAPI {
 			t.Fatalf("非测试模式下明文 HTTP 目标 useAPI 必须为 false，got useAPI=%v err=%v", useAPI, err)
 		}
-		if _, useAPI, err := buildTorrentDownloadURLBySchema(httpsWeb, httpsSameAPI, "gazelle", "10", prof, siteDerivedSecrets{}); err != nil || !useAPI {
+		if _, useAPI, err := buildTorrentDownloadURLBySchema(context.Background(), httpsWeb, httpsSameAPI, "gazelle", "10", prof, siteDerivedSecrets{}); err != nil || !useAPI {
 			t.Fatalf("同源 HTTPS 且无 Cookie/torrent_pass 时 useAPI 应为 true，got useAPI=%v err=%v", useAPI, err)
 		}
 	})
@@ -959,6 +959,187 @@ func TestIssue431_FetchSiteTorrent_SecurityGuards_SSRF_CrossSite_RedirectStrip_A
 			if strings.Contains(cleaned, leak) {
 				t.Fatalf("sanitizeSiteFetchErrMsg 未脱敏 %q: %q", leak, cleaned)
 			}
+		}
+	})
+}
+
+func TestIssue431_PrivateAPIHTTP_AllowedOnlyWhenExplicitlyWhitelisted(t *testing.T) {
+	oldHook := siteFetchAllowLoopbackForTest
+	siteFetchAllowLoopbackForTest = false
+	defer func() { siteFetchAllowLoopbackForTest = oldHook }()
+
+	validTorrent := buildValidMockTorrentBytes()
+	const (
+		secretAPIKey = "private-sim-api-key-999"
+		oneTimeToken = "private-sim-onetime-tok-888"
+	)
+
+	var dlGotAPIKey, dlGotCookie string
+	var apiSrv *httptest.Server
+	apiSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/torrent/genDlToken":
+			if r.Method != http.MethodPost || r.Header.Get("x-api-key") != secretAPIKey {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = r.ParseForm()
+			if r.FormValue("id") != "43501" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    "0",
+				"message": "SUCCESS",
+				"data":    apiSrv.URL + "/dl/sim-43501.torrent?token=" + oneTimeToken,
+			})
+		case "/api/ping":
+			if r.Header.Get("x-api-key") != secretAPIKey {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/dl/sim-43501.torrent":
+			dlGotAPIKey = r.Header.Get("x-api-key")
+			dlGotCookie = r.Header.Get("Cookie")
+			if r.URL.Query().Get("token") != oneTimeToken {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-bittorrent")
+			w.Header().Set("Content-Disposition", `attachment; filename="sim-43501.torrent"`)
+			_, _ = w.Write(validTorrent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer apiSrv.Close()
+
+	provider := &mockSiteFetchProvider{
+		profiles: map[int64]*SiteFetchProfile{
+			1: {
+				ID:      1,
+				Name:    "SimMTeamLoopback",
+				Domain:  "mock-mteam.example.com",
+				URL:     apiSrv.URL,
+				APIURL:  apiSrv.URL + "/api",
+				Schema:  "MTorrent",
+				APIKey:  secretAPIKey,
+				Cookie:  "sim-cookie-must-not-leak",
+				Enabled: true,
+			},
+			2: {
+				ID:      2,
+				Name:    "PublicHTTPMTeam",
+				Domain:  "mock-mteam.example.com",
+				URL:     "http://mock-mteam.example.com",
+				APIURL:  "http://mock-mteam.example.com/api",
+				Schema:  "MTorrent",
+				APIKey:  secretAPIKey,
+				Enabled: true,
+			},
+			3: {
+				ID:      3,
+				Name:    "UnlistedPrivateMTeam",
+				Domain:  "10.0.0.5",
+				URL:     "http://10.0.0.5",
+				APIURL:  "http://10.0.0.5/api",
+				Schema:  "MTorrent",
+				APIKey:  secretAPIKey,
+				Enabled: true,
+			},
+			4: {
+				ID:      4,
+				Name:    "IMDSHTTPMTeam",
+				Domain:  "169.254.169.254",
+				URL:     "http://169.254.169.254",
+				APIURL:  "http://169.254.169.254/api",
+				Schema:  "MTorrent",
+				APIKey:  secretAPIKey,
+				Enabled: true,
+			},
+		},
+	}
+	client, cleanup := startTestBridge(t, []string{pluginsdk.PermSiteFetch}, provider)
+	defer cleanup()
+
+	// 1. 默认（未设置 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES）：所有 HTTP api_url（含回环与公网）均被 403 拒绝
+	t.Run("default without whitelist blocks loopback and public HTTP api_url", func(t *testing.T) {
+		t.Setenv("IMAGE_PROXY_ALLOWED_PRIVATE_RANGES", "")
+		for _, siteID := range []int64{1, 2, 3} {
+			_, err := client.FetchSiteTorrent(context.Background(), pluginsdk.SiteFetchTorrentRequest{
+				SiteID:    siteID,
+				TorrentID: "43501",
+			})
+			if !errors.Is(err, pluginsdk.ErrPolicyBlocked) {
+				t.Fatalf("未配置白名单时 siteID=%d HTTP api_url 应返回 ErrPolicyBlocked (403)，实际: %v", siteID, err)
+			}
+		}
+		_, err := client.SiteFetch(context.Background(), pluginsdk.SiteFetchRequest{
+			SiteID: 1,
+			Target: pluginsdk.SiteFetchTargetAPI,
+			URL:    "/ping",
+		})
+		if !errors.Is(err, pluginsdk.ErrPolicyBlocked) {
+			t.Fatalf("未配置白名单时 SiteFetch(TargetAPI) HTTP api_url 应返回 ErrPolicyBlocked (403)，实际: %v", err)
+		}
+	})
+
+	// 2. 显式设置 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES=127.0.0.0/8：
+	//    - 命中白名单的 127.0.0.1 HTTP MTorrent 站完成完整两步换票与 .torrent 抓取，且 SiteFetch(TargetAPI) 亦正常放行；
+	//    - 公网 HTTP api_url、未命中白名单的 10.0.0.5 以及 IMDS 169.254.169.254 依然被 403 严格拒绝。
+	t.Run("explicit whitelist allows matched private HTTP api_url while keeping public and unlisted blocked", func(t *testing.T) {
+		t.Setenv("IMAGE_PROXY_ALLOWED_PRIVATE_RANGES", "127.0.0.0/8")
+
+		resp, err := client.FetchSiteTorrent(context.Background(), pluginsdk.SiteFetchTorrentRequest{
+			SiteID:    1,
+			TorrentID: "43501",
+		})
+		if err != nil {
+			t.Fatalf("白名单放行 127.0.0.0/8 后 MTorrent 两步换票应成功，实际 err=%v", err)
+		}
+		if !bytes.Equal(resp.Data, validTorrent) {
+			t.Fatalf("换票下载得到的 .torrent 字节不一致")
+		}
+		if resp.Filename != "sim-43501.torrent" {
+			t.Fatalf("unexpected filename: %q", resp.Filename)
+		}
+		if dlGotAPIKey != "" || dlGotCookie != "" {
+			t.Fatalf("换票下载节点严禁携带凭据头: apiKey=%q cookie=%q", dlGotAPIKey, dlGotCookie)
+		}
+
+		apiResp, err := client.SiteFetch(context.Background(), pluginsdk.SiteFetchRequest{
+			SiteID: 1,
+			Target: pluginsdk.SiteFetchTargetAPI,
+			URL:    "/ping",
+		})
+		if err != nil || apiResp.StatusCode != http.StatusOK || !strings.Contains(apiResp.Body, `"ok":true`) {
+			t.Fatalf("白名单放行 127.0.0.0/8 后 SiteFetch(TargetAPI) 应成功，resp=%+v err=%v", apiResp, err)
+		}
+
+		// 公网 HTTP api_url 绝不放宽，依然 403 拒绝
+		if _, err := client.FetchSiteTorrent(context.Background(), pluginsdk.SiteFetchTorrentRequest{
+			SiteID:    2,
+			TorrentID: "43501",
+		}); !errors.Is(err, pluginsdk.ErrPolicyBlocked) {
+			t.Fatalf("公网 HTTP api_url 必须依然被 403 拒绝，实际: %v", err)
+		}
+		// 未命中白名单的私网段 10.0.0.5 依然 403 拒绝
+		if _, err := client.FetchSiteTorrent(context.Background(), pluginsdk.SiteFetchTorrentRequest{
+			SiteID:    3,
+			TorrentID: "43501",
+		}); !errors.Is(err, pluginsdk.ErrPolicyBlocked) {
+			t.Fatalf("未命中白名单的私网段 10.0.0.5 必须依然被 403 拒绝，实际: %v", err)
+		}
+		// IMDS 链路本地地址即使误配白名单也绝不放行
+		t.Setenv("IMAGE_PROXY_ALLOWED_PRIVATE_RANGES", "127.0.0.0/8,169.254.0.0/16")
+		if _, err := client.FetchSiteTorrent(context.Background(), pluginsdk.SiteFetchTorrentRequest{
+			SiteID:    4,
+			TorrentID: "43501",
+		}); !errors.Is(err, pluginsdk.ErrPolicyBlocked) {
+			t.Fatalf("IMDS 169.254.169.254 必须始终被 403 拒绝，实际: %v", err)
 		}
 	})
 }

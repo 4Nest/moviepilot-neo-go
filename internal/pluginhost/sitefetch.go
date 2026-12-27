@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"regexp"
@@ -503,7 +505,7 @@ func resolveAndValidateSiteURL(ctx context.Context, profile *SiteFetchProfile, t
 	if baseScheme != "http" && baseScheme != "https" {
 		return nil, nil, "", &siteFetchError{status: http.StatusForbidden, msg: fmt.Sprintf("站点主地址协议不受支持: %q", baseParsed.Scheme)}
 	}
-	if targetMode == pluginsdk.SiteFetchTargetAPI && !siteFetchAllowLoopbackForTest && baseScheme != "https" {
+	if targetMode == pluginsdk.SiteFetchTargetAPI && !siteFetchAllowLoopbackForTest && baseScheme != "https" && !isExplicitlyAllowedPrivateAPIHTTP(ctx, baseParsed) {
 		return nil, nil, "", &siteFetchError{status: http.StatusForbidden, msg: "同域校验拦截：API 通道仅允许使用 HTTPS 协议"}
 	}
 	if baseParsed.User != nil {
@@ -676,6 +678,65 @@ func validateSameSiteTarget(baseParsed, targetParsed *url.URL) error {
 
 func normalizeSiteHost(host string) string {
 	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+}
+
+func isAllowedPrivateAPIHTTPTargetIP(ctx context.Context, ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	// 始终拒绝云元数据/链路本地/组播/未指定地址，绝不放行其明文 HTTP API 访问
+	if addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast() {
+		return false
+	}
+	return domain.IsRestrictedIP(ip) && domain.IsAllowedPrivateIP(ctx, ip)
+}
+
+// isExplicitlyAllowedPrivateAPIHTTP 判断目标 HTTP API 地址是否属于管理员通过
+// IMAGE_PROXY_ALLOWED_PRIVATE_RANGES（含运行期配置与环境变量）显式放行的纯私网/回环目标。
+// 保持 Fail-Closed：未配置白名单、解析失败、无记录或任意解析 IP 为公网/链路本地 IP 时一律返回 false，
+// 绝不放宽公网 API 强制 HTTPS 要求。
+func isExplicitlyAllowedPrivateAPIHTTP(ctx context.Context, u *url.URL) bool {
+	if u == nil || !strings.EqualFold(strings.TrimSpace(u.Scheme), "http") {
+		return false
+	}
+	// 未配置任何有效私网白名单时零 DNS IO 立即 Fail-Closed 返回 false
+	if !domain.HasAllowedPrivateRanges(ctx) {
+		return false
+	}
+	host := normalizeSiteHost(u.Hostname())
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return isAllowedPrivateAPIHTTPTargetIP(ctx, net.IP(addr.Unmap().AsSlice()))
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return isAllowedPrivateAPIHTTPTargetIP(ctx, ip)
+	}
+	if domain.IsNonCanonicalNumericIPv4Host(host) {
+		return false
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+	if err != nil || len(ips) == 0 {
+		return false
+	}
+	for _, ipAddr := range ips {
+		if !isAllowedPrivateAPIHTTPTargetIP(ctx, ipAddr.IP) {
+			return false
+		}
+	}
+	return true
 }
 
 func effectivePort(u *url.URL) string {

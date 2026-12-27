@@ -161,13 +161,13 @@ func executeSiteFetchTorrent(ctx context.Context, provider SiteProfileProvider, 
 	}
 
 	// 解析站点 Web 主基址（以及可选的可信 API 基址）
-	webBase, err := parseValidatedSiteBaseURL(profile, false)
+	webBase, err := parseValidatedSiteBaseURL(ctx, profile, false)
 	if err != nil {
 		return nil, err
 	}
 	var apiBase *url.URL
 	if SchemaSupportsAPI(profile.Schema) && strings.TrimSpace(profile.APIURL) != "" {
-		if parsedAPI, apiErr := parseValidatedSiteBaseURL(profile, true); apiErr == nil {
+		if parsedAPI, apiErr := parseValidatedSiteBaseURL(ctx, profile, true); apiErr == nil {
 			apiBase = parsedAPI
 		}
 	}
@@ -195,7 +195,7 @@ func executeSiteFetchTorrent(ctx context.Context, provider SiteProfileProvider, 
 		targetURL = resolved
 	} else {
 		// 分支 3：仅提供 torrent_id，按通用站点 Schema + 宿主站点配置构造下载 URL（零单站硬编码）
-		built, bUseAPI, bErr := buildTorrentDownloadURLBySchema(webBase, apiBase, schemaLower, torrentID, profile, secrets)
+		built, bUseAPI, bErr := buildTorrentDownloadURLBySchema(ctx, webBase, apiBase, schemaLower, torrentID, profile, secrets)
 		if bErr != nil {
 			return nil, bErr
 		}
@@ -241,7 +241,7 @@ func isMTorrentGenDlTokenPath(raw string) bool {
 	return strings.HasSuffix(cleanPath, "/torrent/gendltoken")
 }
 
-func parseValidatedSiteBaseURL(profile *SiteFetchProfile, isAPI bool) (*url.URL, error) {
+func parseValidatedSiteBaseURL(ctx context.Context, profile *SiteFetchProfile, isAPI bool) (*url.URL, error) {
 	baseRaw := ""
 	if isAPI {
 		baseRaw = strings.TrimSpace(profile.APIURL)
@@ -270,7 +270,7 @@ func parseValidatedSiteBaseURL(profile *SiteFetchProfile, isAPI bool) (*url.URL,
 	if scheme != "http" && scheme != "https" {
 		return nil, &siteFetchError{status: http.StatusForbidden, msg: fmt.Sprintf("站点主地址协议不受支持: %q", u.Scheme)}
 	}
-	if isAPI && !siteFetchAllowLoopbackForTest && scheme != "https" {
+	if isAPI && !siteFetchAllowLoopbackForTest && scheme != "https" && !isExplicitlyAllowedPrivateAPIHTTP(ctx, u) {
 		return nil, &siteFetchError{status: http.StatusForbidden, msg: "同域校验拦截：API 通道仅允许使用 HTTPS 协议"}
 	}
 	if u.User != nil {
@@ -372,6 +372,7 @@ func enrichTorrentDownloadURL(u *url.URL, schemaLower string, secrets siteDerive
 }
 
 func buildTorrentDownloadURLBySchema(
+	ctx context.Context,
 	webBase *url.URL,
 	apiBase *url.URL,
 	schemaLower string,
@@ -416,13 +417,13 @@ func buildTorrentDownloadURLBySchema(
 			q.Set("torrent_pass", tp)
 		}
 		baseCopy.RawQuery = q.Encode()
-		// 若无 Cookie/torrent_pass 但配置了 API Key，仅当目标与可信 API 基址严格同源（且非测试模式下必须为 HTTPS）时才允许通过 API Authorization 头下载，
-		// 严禁在 webBase 与 apiBase 不同源或明文 HTTP 时将 API Key 发送给非预期目标。
+		// 若无 Cookie/torrent_pass 但配置了 API Key，仅当目标与可信 API 基址严格同源（且非测试模式下必须为 HTTPS 或显式白名单私网 HTTP）时才允许通过 API Authorization 头下载，
+		// 严禁在 webBase 与 apiBase 不同源或未授权明文 HTTP 时将 API Key 发送给非预期目标。
 		useAPI := strings.TrimSpace(profile.Cookie) == "" && tp == "" &&
 			(strings.TrimSpace(profile.APIKey) != "" || strings.TrimSpace(profile.Token) != "") &&
 			apiBase != nil &&
 			validateSameSiteTarget(apiBase, &baseCopy) == nil &&
-			(siteFetchAllowLoopbackForTest || strings.EqualFold(baseCopy.Scheme, "https"))
+			(siteFetchAllowLoopbackForTest || strings.EqualFold(baseCopy.Scheme, "https") || isExplicitlyAllowedPrivateAPIHTTP(ctx, &baseCopy))
 		return &baseCopy, useAPI, nil
 
 	case "torrentleech":
@@ -460,7 +461,7 @@ func executeMTorrentSiteFetchTorrent(
 	if authErr != nil {
 		return nil, authErr
 	}
-	apiBase, err := parseValidatedSiteBaseURL(profile, true)
+	apiBase, err := parseValidatedSiteBaseURL(ctx, profile, true)
 	if err != nil {
 		return nil, err
 	}
