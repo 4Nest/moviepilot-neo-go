@@ -173,6 +173,7 @@ ui:
 | `storage:delete` | 删除已授权存储文件与目录 | **high** | **独立高危权限**：可在宿主已授权下载/媒体/转移根目录内执行受控文件/目录删除，或随整理记录联动删除源/目标文件；绝不默认授予，也不由 `storage:write` 隐式包含 |
 | `media:recognize` | 媒体识别 | low | 调用宿主 NeoLex v2 词法与识别引擎 |
 | `metadata:read` | 读取元数据 | low | 复用宿主 TMDB 缓存与代理查询影视详情 |
+| `net:fetch` | 外发公网 HTTP 请求 | medium | 通过宿主受 SSRF 保护的外网代发网关向公网地址发起 HTTP 请求（支持自定义方法、请求头与请求体，不携带站点 Cookie） |
 | `transfer:read` | 读取整理历史 | low | 按游标或过滤条件查询整理历史与上云安全锁 |
 | `transfer:write` | 删除整理历史记录 | **high** | 删除整理历史记录；当 `delete_src=true` 或 `delete_dest=true` 时，必须**同时**具备 `storage:delete` 权限 |
 | `site:read` | 读取站点摘要 | low | 读取脱敏站点 ID/名称/域名/启用态（严禁含 Cookie/UA/Token） |
@@ -484,6 +485,7 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 | `POST /host/v1/media/recognize` | `media:recognize` | 调用宿主 NeoLex v2 识别文件名/路径/标题，返回结构化解析结果与匹配媒体信息 |
 | `GET /host/v1/metadata/tmdb/{type}/{id}` | `metadata:read` | `type` 取 `movie` 或 `tv`，复用宿主 TMDB 缓存与代理，不返回 TMDB API Key |
 | `GET /host/v1/metadata/tmdb/tv/{id}/episodes` | `metadata:read` | 逐集 TMDB TV 只读查询（能力标识 `metadata.tmdb_episodes.v1`）。支持可选 `?season=<n>`（非负整数，支持 `season=0` 特别篇；省略时返回全剧各季，最多 50 季、并发上限 4 且单季错误隔离记入 `partial_errors`）与可选 `?language=<lang>`。复用宿主 TMDB 缓存与代理，返回脱敏公开元数据（`tmdb_id`、`name`、`original_name`、`season`、`total_seasons`、`truncated`、`seasons[]`、`episodes[]` 含 `id`/`season_number`/`episode_number`/`name`/`air_date`/`overview`/`runtime`/`still_path`/`vote_average`），严禁暴露 TMDB API Key 或上游代理凭据。错误码：`400`（非法 `id`/`season`）、`403`（未授权 `metadata:read`）、`404`（查无剧集或指定季）、`503`（未配置 TMDB 提供者或凭证） |
+| `POST /host/v1/net/fetch` | `net:fetch` | 通过宿主受 SSRF 保护的外网代发网关发起公网 HTTP `GET`/`POST` 请求（能力标识 `net.fetch.v1`，`HostClient.NetFetch`；支持自定义请求头、请求体与可选复用宿主全局代理，代理凭据永不出宿主，不携带站点 Cookie）。严格校验独立中危权限 `net:fetch`（不再接受 `metadata:read`）；所有目标地址与每跳重定向均受宿主 SSRF 守卫校验，私网/回环/云元数据地址返回策略拦截 `403` |
 | `GET /host/v1/transfer/history` | `transfer:read` | 支持两种模式（能力标识 `history.read.v1`）：① 默认增量游标模式（`?since_id=0&limit=50`，`HostClient.ListTransferHistorySince`）；② 过滤分页模式（`?subscribe_id=&download_hash=&status=true\|false&title=&page=1&count=50`，`HostClient.ListTransferHistory`），兼容 SQLite 与 PostgreSQL 17 |
 | `POST /host/v1/transfer/history/delete` | `transfer:write`（联动删文件额外要求 `storage:delete`） | 受控删除整理历史记录（能力标识 `transfer.history_delete.v1`，`HostClient.DeleteTransferHistory`）。入参 `{"id":123,"delete_src":false,"delete_dest":false}`；当 `delete_src=true` 或 `delete_dest=true` 时，必须**同时**声明并获授权 `transfer:write` 与 `storage:delete`（缺任一返回 `403`）。复用宿主真实本地/115/139/STRM 安全删除守卫与目录监控指纹清理，成功删除后按宿主一致语义广播 `download.file_deleted` 并记录审计日志 |
 | `GET /host/v1/transfer/safety-index` | `transfer:read` | 单次 SQL 获取已整理且已上 115 云端的安全记录 |

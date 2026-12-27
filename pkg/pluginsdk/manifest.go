@@ -63,6 +63,7 @@ const (
 	PermStorageDelete  = "storage:delete"
 	PermMediaRecognize = "media:recognize"
 	PermMetadataRead   = "metadata:read"
+	PermNetFetch       = "net:fetch"
 	PermSiteRead       = "site:read"
 	PermSiteFetch      = "site:fetch"
 	PermUIESM          = "ui:esm"
@@ -145,6 +146,7 @@ var (
 		{Permission: PermStorageDelete, Label: "删除已授权存储文件与目录", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：可在宿主已授权下载/媒体/转移根目录内执行受控文件或目录删除，或随整理记录联动删除源/目标文件（独立高危权限，绝不默认授予也不由 storage:write 隐式包含）。"},
 		{Permission: PermMediaRecognize, Label: "调用媒体名称识别", RiskLevel: RiskLevelLow, Description: "调用宿主 NeoLex v2 媒体解析引擎识别文件名与路径。"},
 		{Permission: PermMetadataRead, Label: "查询元数据缓存", RiskLevel: RiskLevelLow, Description: "复用宿主 TMDB 缓存与代理查询影视元数据（不暴露 API Key）。"},
+		{Permission: PermNetFetch, Label: "外发公网 HTTP 请求", RiskLevel: RiskLevelMedium, Description: "通过宿主受 SSRF 保护的外网代发网关向公网地址发起 HTTP 请求（支持自定义方法、请求头与请求体，不携带站点 Cookie）。"},
 		{Permission: PermSiteRead, Label: "读取站点脱敏列表", RiskLevel: RiskLevelLow, Description: "读取站点 ID、名称、域名、协议架构、启用态与凭据配置布尔状态（严禁包含 Cookie、UA、API Key、Token 或代理凭据明文）。"},
 		{Permission: PermSiteFetch, Label: "代表站点发起受控请求", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：允许宿主代为向已配置站点域名或可信站点 API 发起 HTTP 请求并自动注入站点 Cookie/API Key 与代理（凭据永不出宿主，严格限制同源与 SSRF 防护）。"},
 		{Permission: PermUIESM, Label: "加载自定义前端界面", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：在插件页加载自定义前端代码（official/verified 走 Shadow DOM，community 走无同源权限 sandbox iframe）。"},

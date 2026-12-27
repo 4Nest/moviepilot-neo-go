@@ -2400,7 +2400,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		writeBridgeJSON(w, http.StatusOK, res)
 	}))
 
-	mux.HandleFunc("/host/v1/net/fetch", withAuth(pluginsdk.PermMetadataRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+	mux.HandleFunc("/host/v1/net/fetch", withAuth(pluginsdk.PermNetFetch, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
 		if r.Method != http.MethodPost {
 			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
 			return

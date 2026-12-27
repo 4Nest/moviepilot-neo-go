@@ -870,7 +870,7 @@ type MediaSearchResponse struct {
 	Items []MediaCandidate `json:"items"`
 }
 
-// NetFetchRequest 请求宿主代发受控外网 HTTP 请求（SSRF 护栏，可选复用宿主全局代理，凭据不出宿主）。
+// NetFetchRequest 请求宿主代发受控外网 HTTP 请求（SSRF 护栏，可选复用宿主全局代理，不携带站点 Cookie，需 net:fetch 权限）。
 type NetFetchRequest struct {
 	Method         string            `json:"method,omitempty"` // GET | POST
 	URL            string            `json:"url"`

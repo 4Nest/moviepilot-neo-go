@@ -89,6 +89,7 @@ permissions:
   - storage:write
   - media:recognize
   - metadata:read
+  - net:fetch
   - site:read
   - site:fetch
   - transfer:read

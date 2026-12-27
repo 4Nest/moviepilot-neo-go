@@ -1263,7 +1263,7 @@ func (c *HostClient) SearchMedia(ctx context.Context, req MediaSearchRequest) (*
 	return &out, nil
 }
 
-// NetFetch 委托宿主代发受 SSRF 防护保护的外网 HTTP GET/POST 请求（可选走宿主全局代理，代理凭据永不出宿主）。
+// NetFetch 委托宿主代发受 SSRF 防护保护的外网 HTTP GET/POST 请求（可选走宿主全局代理，代理凭据永不出宿主，不携带站点 Cookie；需要 net:fetch 权限）。
 func (c *HostClient) NetFetch(ctx context.Context, req NetFetchRequest) (*NetFetchResponse, error) {
 	var out NetFetchResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/net/fetch", req, &out); err != nil {
