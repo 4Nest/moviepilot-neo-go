@@ -2056,6 +2056,12 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	if persisted, gerr := s.getSubscribeLite(r.Context(), merged.ID); gerr == nil && persisted != nil {
 		outRec = persisted
 	}
+	if s.deps.Bus != nil {
+		s.deps.Bus.Publish(r.Context(), domain.EventSubscribeModified, map[string]any{
+			"subscribe_id":   outRec.ID,
+			"subscribe_info": outRec,
+		})
+	}
 	s.attachCompactDecision(r.Context(), outRec)
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{outRec})
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: outRec})
@@ -2097,8 +2103,11 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 		defer unlock()
 	}
 
-	var subName string
-	var subSeason int
+	var (
+		subName    string
+		subSeason  int
+		deletedSub *chain.SubscribeRecord
+	)
 	if s.deps.SubscribeRepo != nil {
 		sub, gerr := s.getSubscribeLite(ctx, id)
 		if gerr != nil {
@@ -2115,6 +2124,7 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 		}
 		subName = sub.Name
 		subSeason = sub.Season
+		deletedSub = sub
 	}
 	deleted, err := s.deps.DB.DeleteSubscribeByIDChecked(ctx, id)
 	if err != nil {
@@ -2143,7 +2153,11 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	s.invalidateSubscribeCalendarCache()
 	if s.deps.Bus != nil {
-		s.deps.Bus.Publish(ctx, domain.EventSubscribeDeleted, map[string]any{"subscribe_id": id})
+		payload := map[string]any{"subscribe_id": id}
+		if deletedSub != nil {
+			payload["subscribe_info"] = deletedSub
+		}
+		s.deps.Bus.Publish(ctx, domain.EventSubscribeDeleted, payload)
 	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(ctx, "已删除订阅",
@@ -2188,8 +2202,12 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 		}
 		defer unlock()
 	}
-	var subName, prevState string
-	var subSeason int
+	var (
+		subName    string
+		prevState  string
+		subSeason  int
+		updatedSub *chain.SubscribeRecord
+	)
 	if s.deps.SubscribeRepo != nil {
 		sub, gerr := s.getSubscribeLite(ctx, id)
 		if gerr != nil {
@@ -2207,6 +2225,7 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 		subName = sub.Name
 		subSeason = sub.Season
 		prevState = sub.State
+		updatedSub = sub
 	} else if p, ok := PrincipalFromContext(ctx); !ok || !p.IsAdmin() {
 		writeDetailError(w, http.StatusForbidden, "无权修改他人订阅状态")
 		return
@@ -2244,6 +2263,18 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	}
 	s.invalidateSubscribeCalendarCache()
+	if s.deps.Bus != nil {
+		payload := map[string]any{
+			"subscribe_id": id,
+			"state":        state,
+		}
+		if updatedSub != nil {
+			subCopy := *updatedSub
+			subCopy.State = state
+			payload["subscribe_info"] = &subCopy
+		}
+		s.deps.Bus.Publish(ctx, domain.EventSubscribeModified, payload)
+	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
@@ -2944,6 +2975,12 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 		)
 	}
 	s.invalidateSubscribeCalendarCache()
+	if s.deps.Bus != nil {
+		s.deps.Bus.Publish(r.Context(), domain.EventSubscribeModified, map[string]any{
+			"subscribe_id":   sub.ID,
+			"subscribe_info": sub,
+		})
+	}
 	s.attachCompactDecision(r.Context(), sub)
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{sub})
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已清空订阅进度", Data: sub})

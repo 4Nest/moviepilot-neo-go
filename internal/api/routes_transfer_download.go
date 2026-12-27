@@ -7327,15 +7327,21 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 						}
 					}
 					if s.deps.Bus != nil {
-						s.deps.Bus.Publish(ctx, domain.EventDownloadFileDeleted, map[string]any{
+						evPayload := map[string]any{
 							"src":              strings.TrimSpace(src),
+							"file_path":        strings.TrimSpace(src),
 							"storage":          srcStor,
 							"hash":             strings.TrimSpace(snap.DownloadHash),
 							"download_hash":    strings.TrimSpace(snap.DownloadHash),
 							"transfer_id":      id,
 							"torrents_deleted": torrentsDeleted,
 							"removed_files":    removedDLFiles,
-						})
+							"reason":           "transfer_history_delete",
+						}
+						if trimmedDest := strings.TrimSpace(dest); trimmedDest != "" {
+							evPayload["dest"] = trimmedDest
+						}
+						s.deps.Bus.Publish(ctx, domain.EventDownloadFileDeleted, evPayload)
 					}
 				}
 			}
@@ -7746,8 +7752,10 @@ func (s *Server) handleHistoryDownloadDelete(w http.ResponseWriter, r *http.Requ
 			"download_hash":       outcome.DownloadHash,
 			"downloader":          outcome.Downloader,
 			"path":                outcome.Path,
+			"file_path":           outcome.Path,
 			"src":                 outcome.Path,
 			"removed_files":       outcome.RemovedOrphanFiles,
+			"reason":              "download_history_delete",
 		})
 	}
 	writeJSON(w, http.StatusOK, APIResponse{

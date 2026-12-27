@@ -570,7 +570,7 @@ func NewPluginCapabilities(
 		TransferSafety: pluginhost.DomainTransferSafetyAdapter{Checker: database},
 		EmbyUsers:      &pluginEmbyUserAdapter{ms: ms, db: database},
 		LocalUsers:     &pluginLocalUserAdapter{db: database},
-		Subscribes:     &pluginSubscribeAdapter{db: database, chain: subChain, repo: subRepo},
+		Subscribes:     &pluginSubscribeAdapter{db: database, chain: subChain, repo: subRepo, bus: bus},
 		Notify: pluginhost.DomainNotifyAdapter{
 			Sender:       notifier,
 			ApproverFunc: makeTGApproverChecker(database),
@@ -1749,6 +1749,7 @@ type pluginSubscribeAdapter struct {
 	db         *db.DB
 	chain      *chain.SubscribeChain
 	repo       *chain.DBSubscribeRepository
+	bus        domain.EventPublisher
 	libChecker chain.LibraryChecker
 }
 
@@ -2096,6 +2097,13 @@ func (a *pluginSubscribeAdapter) SetSubscribeState(ctx context.Context, req plug
 			sc.InvalidateRSSSeenForSubscribe(id)
 		}
 		unlock()
+		if a.bus != nil {
+			a.bus.Publish(ctx, domain.EventSubscribeModified, map[string]any{
+				"subscribe_id":   sub.ID,
+				"subscribe_info": sub,
+				"source":         "plugin",
+			})
+		}
 		res.UpdatedIDs = append(res.UpdatedIDs, id)
 	}
 	return res, nil
@@ -2122,6 +2130,10 @@ func (a *pluginSubscribeAdapter) RemoveSubscribes(ctx context.Context, ids []int
 			}
 			unlock = u
 		}
+		var deletedSub *chain.SubscribeRecord
+		if a.repo != nil {
+			deletedSub, _ = a.repo.GetSubscribe(ctx, id)
+		}
 		if err := a.db.DeleteSubscribeByID(ctx, id); err != nil {
 			unlock()
 			if res.FailedIDs == nil {
@@ -2138,6 +2150,16 @@ func (a *pluginSubscribeAdapter) RemoveSubscribes(ctx context.Context, ids []int
 			sc.InvalidateRSSSeenForSubscribe(id)
 		}
 		unlock()
+		if a.bus != nil {
+			payload := map[string]any{
+				"subscribe_id": id,
+				"source":       "plugin",
+			}
+			if deletedSub != nil {
+				payload["subscribe_info"] = deletedSub
+			}
+			a.bus.Publish(ctx, domain.EventSubscribeDeleted, payload)
+		}
 		res.DeletedIDs = append(res.DeletedIDs, id)
 	}
 	return res, nil
@@ -2228,7 +2250,9 @@ func (a *pluginSubscribeAdapter) DeleteUserSubscribes(ctx context.Context, usern
 			}
 			unlock = u
 		}
+		deletedOK := false
 		if err := a.db.DeleteSubscribeByID(ctx, it.ID); err == nil {
+			deletedOK = true
 			if a.repo != nil {
 				a.repo.InvalidateCompactDecisionCache(it.ID)
 			}
@@ -2239,6 +2263,13 @@ func (a *pluginSubscribeAdapter) DeleteUserSubscribes(ctx context.Context, usern
 			ids = append(ids, it.ID)
 		}
 		unlock()
+		if deletedOK && a.bus != nil {
+			a.bus.Publish(ctx, domain.EventSubscribeDeleted, map[string]any{
+				"subscribe_id":   it.ID,
+				"subscribe_info": it,
+				"source":         "plugin",
+			})
+		}
 	}
 	return &pluginsdk.DeleteUserSubscribesResponse{DeletedCount: len(ids), DeletedIDs: ids}, nil
 }

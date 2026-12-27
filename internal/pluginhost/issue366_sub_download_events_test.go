@@ -271,10 +271,9 @@ func TestIssue366_EventConversionAndSanitization(t *testing.T) {
 
 	t.Run("non_whitelist_events_stay_blocked", func(t *testing.T) {
 		blocked := []domain.EventType{
-			domain.EventSubscribeAdded,
-			domain.EventSubscribeModified,
-			domain.EventSubscribeComplete,
-			domain.EventSubscribeDeleted,
+			domain.EventTransferFailed,
+			domain.EventDownloadFailed,
+			domain.EventPluginReloaded,
 			domain.EventSystemError,
 			domain.EventConfigUpdated,
 		}
@@ -355,7 +354,7 @@ func TestIssue366_EndToEndEventDeliveryToPlugin(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. 发布白名单外的 subscribe.added，插件不应收到
+	// 1. 发布未在该插件 manifest.events 中声明的 subscribe.added，插件不应收到
 	bus.Publish(ctx, domain.EventSubscribeAdded, map[string]any{
 		"id":   int64(77),
 		"name": "西虹市首富",
