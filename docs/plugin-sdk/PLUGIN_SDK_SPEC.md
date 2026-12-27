@@ -712,6 +712,8 @@ rolledBack, err := host.RollbackSubscribeEpisodes(ctx, pluginsdk.RollbackSubscri
 - **结构化通知内容（`NotifyMessageRequest.content` / `NotificationContent`）**：
   - 支持 `title`、`subtitle`、`summary`、`fields`（`label`/`value`/`short`/`inline`）、`blocks`（`title`/`text`/`lines`/`collapsed`/`max_lines`/`max_chars`）、`links`（`label`/`url`，严格仅允许 `http://` 与 `https://`，拒绝 `javascript:`/`data:`/`file:`）、`footer`、`image_policy`（`auto` | `omit` | `prefer`）。
   - 宿主强制截断硬上限并按目标渠道渲染：Telegram Rich HTML 自动排版双栏表格与 `<details>` 折叠诊断块（降级时安全转纯文本/经典 HTML），Markdown 渠道安全转义并缩进分段，Webhook 附加结构化 `content` JSON 对象，纯文本渠道无损回退。保留现有 `title`/`text`/`image`/`link`/`buttons` 100% 向后兼容。
+- **通知事件广播（`notice.message` / `pluginsdk.NoticeMessageEventData`，需 `notify:read` 权限）**：
+  - 保留原有 8 个平铺兼容字段（`channel`、`mtype`、`title`、`text`、`image`、`link`、`userid`、`username`），同时按白名单可选透传 `notice_type`、`content`（`*NotificationContent`，经受控长度/数量截断与 `http(s)` URL 白名单清洗）与安全只读 `buttons`（`[][]NoticeMessageButton`，仅含 `text`、合法 `http(s)` `url` 与白名单 `style`，绝不透传 `callback_data` 等内部交互凭据）；上述新增字段均在清洗后为空时省略，保持 100% 向后兼容。
 - **插件自定义通知类型与模板变量（`manifest.notice_types` + `notice_type` + `template_vars`）**：
   - `manifest.notice_types` 声明 `type`、`name`、`description`、`variables`（`name`/`description`/`example`）、`sample`（`title`/`text`/`content`）。宿主统一使用唯一命名空间键 `plugin:<plugin_id>:<type>`，兼容调用方传短名 `<type>` 自动补全当前插件归属，绝不允许跨插件冒充或覆盖内置系统通知类型。
   - `template_vars` 由宿主经 `SanitizeTemplateVars` 严格白名单清洗：过滤 `__proto__`/`constructor`/`prototype`/`__class__`/`__globals__`/`__builtins__`/`_...`/`config`/`secret`/`token`/`cookie`/`passkey`/`password` 等保留字与凭据键；最大嵌套深度 `4`、单层最多 `64` 键；仅允许基础 JSON 类型，明确拒绝 `NaN`/`±Inf` 与非法类型。

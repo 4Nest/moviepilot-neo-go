@@ -32,9 +32,30 @@ const (
 	maxNoticeTextRunes    = 8192
 	maxNoticeURLRunes     = 2048
 	maxNoticeMetaRunes    = 256
+	maxNoticeTypeRunes    = 128
 	maxPrimaryKeyRunes    = 128
 	maxDownloadTitleRunes = 512
 	maxDownloadMetaRunes  = 256
+
+	// 结构化通知事件清洗硬上限（与宿主 notify.SanitizeNotificationContent 对齐）
+	noticeContentMaxFields          = 32
+	noticeContentMaxBlocks          = 12
+	noticeContentMaxLinks           = 10
+	noticeContentMaxBlockLines      = 30
+	noticeContentMaxBlockChars      = 1500
+	noticeContentMaxTitleRunes      = 256
+	noticeContentMaxSubtitleRunes   = 512
+	noticeContentMaxFieldLabelRunes = 64
+	noticeContentMaxFieldValueRunes = 512
+	noticeContentMaxLinkLabelRunes  = 128
+	noticeContentMaxLinkURLRunes    = 2048
+	noticeContentMaxFooterRunes     = 256
+
+	// 通知按钮摘要清洗硬上限
+	maxNoticeButtonRows      = 8
+	maxNoticeButtonsPerRow   = 6
+	maxNoticeButtonsTotal    = 24
+	maxNoticeButtonTextRunes = 64
 
 	maxEmitEventSuffixLen = 64
 	maxEmitPayloadKeys    = 64
@@ -269,7 +290,9 @@ func (m *Manager) convertDomainEvent(ev domain.Event) (pluginsdk.PluginEvent, bo
 	payloadMap := toPayloadMap(ev.Payload)
 	cleanPayload, primaryKey := sanitizeEventPayload(evType, payloadMap)
 	if evType == pluginsdk.EventNoticeMessage {
-		if strings.TrimSpace(anyToString(cleanPayload["title"])) == "" && strings.TrimSpace(anyToString(cleanPayload["text"])) == "" {
+		if strings.TrimSpace(anyToString(cleanPayload["title"])) == "" &&
+			strings.TrimSpace(anyToString(cleanPayload["text"])) == "" &&
+			cleanPayload["content"] == nil {
 			return pluginsdk.PluginEvent{}, false
 		}
 	}
@@ -631,43 +654,40 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 	case pluginsdk.EventNoticeMessage:
 		channel := truncateRunes(strings.TrimSpace(anyToString(in["channel"])), maxNoticeMetaRunes)
 		mtype := truncateRunes(strings.TrimSpace(anyToString(in["mtype"])), maxNoticeMetaRunes)
+		noticeType := sanitizeNoticeType(anyToString(in["notice_type"]))
 		title := truncateRunes(anyToString(in["title"]), maxNoticeTitleRunes)
 		text := truncateRunes(anyToString(in["text"]), maxNoticeTextRunes)
+		content := sanitizeNoticeContent(in["content"])
 		image := truncateRunes(strings.TrimSpace(anyToString(in["image"])), maxNoticeURLRunes)
 		link := truncateRunes(strings.TrimSpace(anyToString(in["link"])), maxNoticeURLRunes)
 		userid := truncateRunes(strings.TrimSpace(anyToString(in["userid"])), maxNoticeMetaRunes)
 		username := truncateRunes(strings.TrimSpace(anyToString(firstAny(in["username"], in["user"]))), maxNoticeMetaRunes)
+		buttons := sanitizeNoticeButtons(in["buttons"])
 
-		out := make(map[string]any, 8)
-		if channel != "" {
-			out["channel"] = channel
-		}
-		if mtype != "" {
-			out["mtype"] = mtype
-		}
-		if title != "" {
-			out["title"] = title
-		}
-		if text != "" {
-			out["text"] = text
-		}
-		if image != "" {
-			out["image"] = image
-		}
-		if link != "" {
-			out["link"] = link
-		}
-		if userid != "" {
-			out["userid"] = userid
-		}
-		if username != "" {
-			out["username"] = username
+		dto := pluginsdk.NoticeMessageEventData{
+			Channel:    channel,
+			MType:      mtype,
+			NoticeType: noticeType,
+			Title:      title,
+			Text:       text,
+			Content:    content,
+			Image:      image,
+			Link:       link,
+			UserID:     userid,
+			Username:   username,
+			Buttons:    buttons,
 		}
 		pk := title
+		if pk == "" && content != nil && content.Title != "" {
+			pk = content.Title
+		}
+		if pk == "" {
+			pk = noticeType
+		}
 		if pk == "" {
 			pk = mtype
 		}
-		return out, truncateRunes(pk, maxPrimaryKeyRunes)
+		return toPayloadMap(dto), truncateRunes(pk, maxPrimaryKeyRunes)
 
 	default:
 		// message.action 等默认分支：有界深度递归剥离敏感凭据键并脱敏字符串值中的凭据参数
