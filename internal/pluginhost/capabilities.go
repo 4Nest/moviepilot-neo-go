@@ -83,6 +83,11 @@ type SubscribeGateway interface {
 	DeleteUserSubscribes(ctx context.Context, username string) (*pluginsdk.DeleteUserSubscribesResponse, error)
 }
 
+// SubscribeAllLister 为 SubscribeGateway 的可选扩展子接口，支持查询包含暂停(S)/待定(P)在内的全部未归档订阅。
+type SubscribeAllLister interface {
+	ListAllSubscribes(ctx context.Context, username string) ([]pluginsdk.SubscribeItem, error)
+}
+
 // SubscribeControlGateway 为 SubscribeGateway 的可选扩展子接口，提供按 ID 暂停/恢复与按 ID 批量取消订阅。
 type SubscribeControlGateway interface {
 	SetSubscribeState(ctx context.Context, req pluginsdk.SetSubscribeStateRequest) (*pluginsdk.SetSubscribeStateResponse, error)

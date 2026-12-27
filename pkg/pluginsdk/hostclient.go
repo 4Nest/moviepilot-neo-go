@@ -675,11 +675,29 @@ func (c *HostClient) DeleteMPUser(ctx context.Context, username string) error {
 
 // ---------------- 订阅受权能力 ----------------
 
-// ListSubscribes 查询全部或指定用户的订阅列表。
+// ListSubscribes 查询全部或指定用户的活跃订阅列表（默认仅返回 N/R/H 状态，不含暂停 S 与待定 P）。
+// 如需同时包含暂停（S）和待定（P）状态的全部未归档订阅，请使用 ListAllSubscribes。
 func (c *HostClient) ListSubscribes(ctx context.Context, username string) ([]SubscribeItem, error) {
-	path := "/host/v1/subscribes"
+	return c.listSubscribes(ctx, username, false)
+}
+
+// ListAllSubscribes 查询全部或指定用户的全部未归档订阅列表（包含 N/R/H/S/P，含暂停与待定状态；需 subscribe:read 权限）。
+// 向宿主发送 GET /host/v1/subscribes?include_inactive=true（若指定 username 则同时携带 username 查询参数）。
+func (c *HostClient) ListAllSubscribes(ctx context.Context, username string) ([]SubscribeItem, error) {
+	return c.listSubscribes(ctx, username, true)
+}
+
+func (c *HostClient) listSubscribes(ctx context.Context, username string, includeInactive bool) ([]SubscribeItem, error) {
+	q := url.Values{}
 	if username != "" {
-		path += "?username=" + url.QueryEscape(username)
+		q.Set("username", username)
+	}
+	if includeInactive {
+		q.Set("include_inactive", "true")
+	}
+	path := "/host/v1/subscribes"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
 	}
 	var out struct {
 		Items []SubscribeItem `json:"items"`
