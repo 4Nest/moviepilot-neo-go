@@ -226,6 +226,7 @@ type TransferCompleteEventPayload struct {
 	VersionID      string                `json:"version_id,omitempty"`
 	ContentVariant domain.ContentVariant `json:"content_variant,omitempty"`
 	DownloadHash   string                `json:"download_hash,omitempty"`
+	Mode           string                `json:"mode,omitempty"`
 	SrcPath        string                `json:"src_path,omitempty"`
 	DestPath       string                `json:"dest_path,omitempty"`
 	DestStorage    string                `json:"dest_storage,omitempty"`
@@ -2513,6 +2514,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, rel domain.MediaRelPath) TransferCompleteEventPayload {
 	var (
 		destPath, destStorage, cloudPath, strmPath string
+		actualMode                                 string
 		transferID                                 int64
 		cloudUploaded, skipped                     bool
 	)
@@ -2522,9 +2524,11 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 		destStorage = outcome.DestStorage
 		cloudPath = outcome.CloudPath
 		strmPath = outcome.StrmPath
+		actualMode = string(outcome.ActualMode)
 		cloudUploaded = outcome.CloudUploaded
 		skipped = outcome.Skipped
 	}
+	resolvedMode := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(actualMode, string(task.Mode))))
 	resolvedDestPath := strings.TrimSpace(firstNonEmptyStr(destPath, cloudPath))
 	resolvedDestStorage := strings.TrimSpace(firstNonEmptyStr(destStorage, task.DestStorage))
 	if resolvedDestStorage == "" {
@@ -2583,6 +2587,7 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 		VersionID:      task.VersionID,
 		ContentVariant: variant,
 		DownloadHash:   strings.ToLower(strings.TrimSpace(task.DownloadHash)),
+		Mode:           resolvedMode,
 		SrcPath:        strings.TrimSpace(task.SrcPath),
 		DestPath:       resolvedDestPath,
 		DestStorage:    resolvedDestStorage,
