@@ -3197,7 +3197,7 @@ var (
 	// validTorrentHashRe 严格校验 BitTorrent v1 (40-hex) 与 v2 (64-hex) InfoHash，杜绝 qB "all" 或 "|" 注入。
 	validTorrentHashRe = regexp.MustCompile(`^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
 	// reSensitiveKVInText 匹配文本或 URL Query 中夹带的常见敏感凭据参数，强制脱敏为 <key><sep>******。
-	reSensitiveKVInText = regexp.MustCompile(`(?i)\b(passkey|authkey|rsskey|api_?key|access_?token|token|sign|signature|secret|cookie|password|pwd|credential|auth_?token)\s*([=:])\s*([^\s&;,"'<>()\[\]{}]+)`)
+	reSensitiveKVInText = regexp.MustCompile(`(?i)\b(passkey|authkey|rsskey|api_?key|access_?key|secret_?key|private_?key|access_?token|refresh_?token|auth_?token|csrf_?token|api_?token|token|sign|signature|secret|cookie|password|passwd|pwd|credential|authorization)\s*([=:])\s*([^\s&;,"'<>()\[\]{}]+)`)
 	// reURLUserInfoInText 匹配任意 URL 中内嵌的 user:pass@ 凭据并掩码。
 	reURLUserInfoInText = regexp.MustCompile(`(?i)(https?|socks5h?)://[^/\s@]+@`)
 	// reInlineDownloadURLInText 匹配可能夹带站点私有下载链接（download.php / .torrent / 含敏感查询参数）的 URL。

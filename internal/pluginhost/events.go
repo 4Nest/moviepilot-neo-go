@@ -37,6 +37,8 @@ const (
 	maxEmitPayloadKeys    = 64
 	maxEmitPayloadDepth   = 4
 	maxEmitStringRunes    = 2048
+
+	maxDefaultEventPayloadDepth = 8
 )
 
 // isHostReservedEvent 标记宿主保留的内部安全/通知/业务事件（严禁无特权插件通过 events/emit 伪造）。
@@ -177,8 +179,7 @@ func sanitizeEmitMap(in map[string]any, depth int) map[string]any {
 		if key == "" || strings.HasPrefix(key, "_") {
 			continue
 		}
-		lk := strings.ToLower(key)
-		if strings.Contains(lk, "cookie") || strings.Contains(lk, "password") || strings.Contains(lk, "api_key") || strings.Contains(lk, "apikey") || strings.Contains(lk, "secret") || strings.Contains(lk, "token") {
+		if isSensitiveEventPayloadKey(key) {
 			continue
 		}
 		out[key] = sanitizeEmitValue(v, depth+1)
@@ -601,16 +602,178 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 		return out, truncateRunes(pk, maxPrimaryKeyRunes)
 
 	default:
-		// message.action 等：清理潜在敏感凭据键后透传
-		clean := make(map[string]any, len(in))
-		for k, v := range in {
-			lk := strings.ToLower(k)
-			if strings.Contains(lk, "cookie") || strings.Contains(lk, "password") || strings.Contains(lk, "api_key") || strings.Contains(lk, "apikey") || strings.Contains(lk, "secret") {
+		// message.action 等默认分支：有界深度递归剥离敏感凭据键并脱敏字符串值中的凭据参数
+		clean := sanitizeDefaultEventMap(in, 0)
+		return clean, anyToString(firstAny(clean["original_message_id"], clean["id"]))
+	}
+}
+
+// splitKeyTokens 将字段名按分隔符及驼峰边界拆分为小写词元，用于精确识别敏感键。
+func splitKeyTokens(key string) []string {
+	var tokens []string
+	var cur []rune
+	runes := []rune(key)
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if unicode.IsUpper(r) && len(cur) > 0 {
+			prev := runes[i-1]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextIsLower) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return tokens
+}
+
+// isSensitiveEventPayloadKey 判断事件载荷键名是否属于敏感凭据键（覆盖 snake_case/kebab-case/camelCase 变体）。
+func isSensitiveEventPayloadKey(key string) bool {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	if lk == "" {
+		return false
+	}
+	compact := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(lk)
+	for _, frag := range []string{
+		"cookie",
+		"password",
+		"passwd",
+		"passkey",
+		"authkey",
+		"rsskey",
+		"apikey",
+		"secret",
+		"credential",
+		"authorization",
+		"privatekey",
+		"accesskey",
+		"accesstoken",
+		"refreshtoken",
+		"authtoken",
+		"csrftoken",
+		"apitoken",
+		"bearertoken",
+		"sessiontoken",
+		"bottoken",
+	} {
+		if strings.Contains(compact, frag) {
+			return true
+		}
+	}
+	for _, tok := range splitKeyTokens(key) {
+		switch tok {
+		case "token", "tokens", "pwd":
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeDefaultEventMap 对走 default 分支的事件载荷执行有界深度递归清洗：
+// 1. 剥离任意层级的敏感凭据键；
+// 2. 递归清洗嵌套 map / slice 及非基础结构；
+// 3. 脱敏字符串值中夹带的凭据查询参数与私有下载链接；
+// 4. 超过 maxDefaultEventPayloadDepth 层时直接截断丢弃，防止深嵌套导致栈溢出。
+func sanitizeDefaultEventMap(in map[string]any, depth int) map[string]any {
+	if in == nil || depth >= maxDefaultEventPayloadDepth {
+		return map[string]any{}
+	}
+	clean := make(map[string]any, len(in))
+	for k, v := range in {
+		if isSensitiveEventPayloadKey(k) {
+			continue
+		}
+		sv, keep := sanitizeDefaultEventValue(v, depth+1)
+		if !keep {
+			continue
+		}
+		clean[k] = sv
+	}
+	return clean
+}
+
+func sanitizeDefaultEventValue(v any, depth int) (any, bool) {
+	switch x := v.(type) {
+	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, json.Number:
+		return x, true
+	case string:
+		return SanitizeDownloadContextText(x), true
+	case map[string]any:
+		if depth >= maxDefaultEventPayloadDepth {
+			return nil, false
+		}
+		return sanitizeDefaultEventMap(x, depth), true
+	case map[string]string:
+		if depth >= maxDefaultEventPayloadDepth {
+			return nil, false
+		}
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if isSensitiveEventPayloadKey(k) {
 				continue
 			}
-			clean[k] = v
+			out[k] = SanitizeDownloadContextText(val)
 		}
-		return clean, anyToString(firstAny(in["original_message_id"], in["id"]))
+		return out, true
+	case []any:
+		if depth >= maxDefaultEventPayloadDepth {
+			return nil, false
+		}
+		out := make([]any, 0, len(x))
+		for _, item := range x {
+			sv, keep := sanitizeDefaultEventValue(item, depth+1)
+			if !keep {
+				continue
+			}
+			out = append(out, sv)
+		}
+		return out, true
+	case []map[string]any:
+		if depth >= maxDefaultEventPayloadDepth {
+			return nil, false
+		}
+		out := make([]any, 0, len(x))
+		for _, item := range x {
+			if depth+1 >= maxDefaultEventPayloadDepth {
+				continue
+			}
+			out = append(out, sanitizeDefaultEventMap(item, depth+1))
+		}
+		return out, true
+	case []string:
+		if depth >= maxDefaultEventPayloadDepth {
+			return nil, false
+		}
+		out := make([]string, len(x))
+		for i, item := range x {
+			out[i] = SanitizeDownloadContextText(item)
+		}
+		return out, true
+	default:
+		if depth >= maxDefaultEventPayloadDepth {
+			return nil, false
+		}
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return SanitizeDownloadContextText(fmt.Sprintf("%v", v)), true
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var decoded any
+		if err := dec.Decode(&decoded); err != nil {
+			return SanitizeDownloadContextText(fmt.Sprintf("%v", v)), true
+		}
+		return sanitizeDefaultEventValue(decoded, depth)
 	}
 }
 
