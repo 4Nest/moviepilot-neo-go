@@ -480,6 +480,7 @@ type TransferChainDeps struct {
 	Scraper                 TransferMetadataScraper
 	Events                  domain.EventPublisher
 	EpisodeRemapHook        domain.EpisodeRemapHookInvoker
+	TransferInterceptHook   domain.TransferInterceptHookInvoker
 	OnBeforeSelfDelete      func(paths ...string)
 	Logger                  *slog.Logger
 	UploadPolicy         *domain.Cloud115UploadPolicy
@@ -1339,6 +1340,23 @@ func (c *TransferChain) EpisodeRemapHook() domain.EpisodeRemapHookInvoker {
 	return c.deps.EpisodeRemapHook
 }
 
+// SetTransferInterceptHook 注入或热更新 transfer.intercept 同步整理拦截插件执行器。
+func (c *TransferChain) SetTransferInterceptHook(h domain.TransferInterceptHookInvoker) {
+	c.mu.Lock()
+	c.deps.TransferInterceptHook = h
+	c.mu.Unlock()
+}
+
+// TransferInterceptHook 返回当前装配的 transfer.intercept 同步整理拦截执行器（未配置时返回 nil）。
+func (c *TransferChain) TransferInterceptHook() domain.TransferInterceptHookInvoker {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.deps.TransferInterceptHook
+}
+
 func (c *TransferChain) resolveStagingPrefixes(taskPrefixes []string) []string {
 	if taskPrefixes != nil {
 		return taskPrefixes
@@ -1398,6 +1416,75 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		}
 		c.publishFailure(ctx, task, 0, err.Error())
 		return nil, err
+	}
+
+	// Phase 3 #4：在获取 PathMutex/srcMutex 之前（完全无锁态）触发 transfer.intercept 同步钩子，
+	// 既可由插件拦截本次整理，也允许插件放行前经 HostClient 安全清理旧目标文件而绝不触发自死锁。
+	if interceptHook := c.TransferInterceptHook(); interceptHook != nil {
+		preStorageSlug := normalizeCloudStorageName(firstNonEmptyStr(task.StorageSlug, task.DestStorage, "u115"))
+		preMode := normalizeCloudTransferMode(task.Mode, preStorageSlug)
+		preProj := c.Projector()
+		isCloudDest := isCloudStorageName(task.DestStorage) || isCloudUploadOrRapidMode(preMode) || preMode == TransferModeCloud115Move
+		if destRoot := strings.TrimSpace(task.DestRoot); destRoot != "" {
+			if isCloudDest {
+				preProj.CloudRoot = destRoot
+			} else {
+				preProj.LocalRoot = destRoot
+			}
+		}
+		preDest := preProj.LocalPath(rel)
+		if isCloudDest {
+			if cp, cerr := preProj.CloudPath(rel); cerr == nil && strings.TrimSpace(cp) != "" {
+				preDest = cp
+			}
+		}
+		in := domain.TransferInterceptHookInput{
+			Src:           strings.TrimSpace(task.SrcPath),
+			Dest:          strings.TrimSpace(preDest),
+			SrcStorage:    firstNonEmptyStr(task.SrcStorage, "local"),
+			DestStorage:   firstNonEmptyStr(task.DestStorage, "local"),
+			Mode:          string(preMode),
+			Episodes:      append([]int(nil), task.Episodes...),
+			DownloadHash:  strings.TrimSpace(task.DownloadHash),
+			SubscribeID:   task.SubscribeID,
+			FileSize:      task.FileSize,
+			VersionID:     strings.TrimSpace(task.VersionID),
+			OverwriteMode: strings.TrimSpace(task.OverwriteMode),
+		}
+		if task.Media != nil {
+			in.MediaType = string(task.Media.Type)
+			in.TMDBID = task.Media.TMDBID
+			in.Title = strings.TrimSpace(task.Media.Title)
+			in.Year = strings.TrimSpace(task.Media.Year)
+		}
+		if task.HasSeason || task.Season > 0 || (task.Media != nil && task.Media.Type == domain.MediaTypeTV) {
+			s := task.Season
+			in.Season = &s
+		}
+		interceptRes := interceptHook.InvokeTransferIntercept(ctx, in)
+		if interceptRes.Cancel {
+			cancelErr := newPluginHookCancelError(ErrTransferIntercepted, interceptRes.Source, interceptRes.Reason)
+			if c.deps.Logger != nil {
+				c.deps.Logger.InfoContext(ctx, "transfer.intercept 同步钩子拦截本次媒体整理",
+					"src", task.SrcPath,
+					"dest", preDest,
+					"mode", string(preMode),
+					"subscribe_id", task.SubscribeID,
+					"download_hash", task.DownloadHash,
+					"source", interceptRes.Source,
+					"reason", interceptRes.Reason,
+				)
+			}
+			return &TransferOutcome{
+				MediaRelPath: rel,
+				DestPath:     preDest,
+				DestStorage:  firstNonEmptyStr(task.DestStorage, "local"),
+				ActualMode:   preMode,
+				Skipped:      true,
+				Status:       false,
+				Error:        cancelErr.Error(),
+			}, cancelErr
+		}
 	}
 
 	// 严格按固定锁序（PathMutex -> srcMutex 字典序）互斥，防同源并发读删击穿（如 2A 接管）与重复写 STRM

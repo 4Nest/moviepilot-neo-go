@@ -16,6 +16,12 @@ import (
 // DefaultHookTimeout 是同步拦截 Hook（AuthIntercept / SubscribeIntercept）的硬超时熔断上限。
 const DefaultHookTimeout = 800 * time.Millisecond
 
+// DefaultSyncHookTimeout 是 Phase 3 同步链式业务 Hook（completion_check / episodes_refresh / resource.* / transfer.intercept）的默认单插件超时上限。
+const DefaultSyncHookTimeout = 3 * time.Second
+
+// DefaultPluginDataResetHookTimeout 是 plugin.data.reset 前置同步 Hook 的默认严格短超时上限。
+const DefaultPluginDataResetHookTimeout = 5 * time.Second
+
 // KVStore 封装 plugindata 表的按 plugin_id 隔离读写（由 L4 装配 internal/db 实现）。
 type KVStore interface {
 	GetPluginData(ctx context.Context, pluginID, key string) (any, bool, error)
@@ -661,7 +667,9 @@ type Config struct {
 	RunDir                string        // Unix Socket 与 pids 存放目录（Socket 路径过长自动回退到 /tmp 短路径）
 	CoreVersion           string        // 当前核心版本号（注入 MP_CORE_VERSION，默认 "v2.0.0-go"）
 	Superuser             string        // 本地超级管理员用户名（默认 "admin"）
-	HookTimeout           time.Duration // 同步拦截 Hook 硬超时上限（默认 800ms）
+	HookTimeout                time.Duration // 同步拦截 Hook 硬超时上限（默认 800ms）
+	SyncHookTimeout            time.Duration // 同步链式业务 Hook 单插件硬超时上限（默认 3s）
+	PluginDataResetHookTimeout time.Duration // plugin.data.reset 前置同步 Hook 单插件硬超时上限（默认 5s）
 	HealthInterval        time.Duration // Watchdog 心跳间隔（默认 10s）
 	ResourceCheckInterval time.Duration // 进程组 RSS 资源看门狗采样间隔（默认 15s）
 	HealthFailThreshold   int           // 连续健康检查失败触发重启次数（默认 3）
@@ -690,6 +698,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.HookTimeout <= 0 {
 		c.HookTimeout = DefaultHookTimeout
+	}
+	if c.SyncHookTimeout <= 0 {
+		c.SyncHookTimeout = DefaultSyncHookTimeout
+	}
+	if c.PluginDataResetHookTimeout <= 0 {
+		c.PluginDataResetHookTimeout = DefaultPluginDataResetHookTimeout
 	}
 	if c.HealthInterval <= 0 {
 		c.HealthInterval = 10 * time.Second

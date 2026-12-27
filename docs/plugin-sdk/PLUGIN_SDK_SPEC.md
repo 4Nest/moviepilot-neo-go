@@ -80,7 +80,9 @@ events:
 
 # 同步拦截与修正 Hook（超管认证无条件豁免；单插件超时自动熔断跳过）
 hooks: []
-  # 可选：auth.intercept | subscribe.intercept | message.action | transfer.rename | episode.remap
+  # 可选：auth.intercept | subscribe.intercept | message.action | transfer.rename | episode.remap |
+  #       subscribe.completion_check | subscribe.episodes_refresh | resource.selection |
+  #       resource.submit | resource.download | transfer.intercept | plugin.data.reset
 
 # 外部二进制依赖探测（先查 <pluginDir>/bin，再查 PATH；结果经 MP_PLUGIN_BIN_<UPPER_NAME> 注入）
 requires:
@@ -238,6 +240,13 @@ ui:
 | `POST /_internal/hook/subscribe` | 可选。同步订阅拦截（800ms 硬超时熔断放行） |
 | `POST /_internal/hook/transfer-rename` | 可选。同步链式整理重命名 Hook（800ms 硬超时熔断跳过，对应 `hooks: [transfer.rename]` 与能力标识 `hook.transfer_rename.v1`） |
 | `POST /_internal/hook/episode-remap` | 可选。同步批量季集映射修正 Hook（单批 `max(HookTimeout, 2s)` 超时熔断跳过，详见 4.1 节） |
+| `POST /_internal/hook/subscribe-completion-check` | 可选。同步链式订阅完成否决 Hook（默认 `3s` 超时 fail-open，对应 `hooks: [subscribe.completion_check]` 与 `hook.subscribe_completion_check.v1`，详见 4.2 节） |
+| `POST /_internal/hook/subscribe-episodes-refresh` | 可选。同步链式订阅总集数刷新 Hook（默认 `3s` 超时 fail-open，对应 `hooks: [subscribe.episodes_refresh]` 与 `hook.subscribe_episodes_refresh.v1`，详见 4.2 节） |
+| `POST /_internal/hook/resource-selection` | 可选。同步链式候选资源准入过滤/重排 Hook（默认 `3s` 超时 fail-open，对应 `hooks: [resource.selection]` 与 `hook.resource_pipeline.v1`，详见 4.2 节） |
+| `POST /_internal/hook/resource-submit` | 可选。同步链式下载提交前拦截 Hook（默认 `3s` 超时 fail-open，对应 `hooks: [resource.submit]` 与 `hook.resource_pipeline.v1`，详见 4.2 节） |
+| `POST /_internal/hook/resource-download` | 可选。同步链式下载触发前回调 Hook（默认 `3s` 超时 fail-open，对应 `hooks: [resource.download]` 与 `hook.resource_pipeline.v1`，详见 4.2 节） |
+| `POST /_internal/hook/transfer-intercept` | 可选。同步链式整理前拦截/旧目标清理 Hook（默认 `3s` 超时 fail-open，对应 `hooks: [transfer.intercept]` 与 `hook.transfer_intercept.v1`，详见 4.2 节） |
+| `POST /_internal/hook/plugin-data-reset` | 可选。插件数据重置/清除卸载前发往目标插件自身的同步前置 Hook（默认 `5s` 超时 fail-open，对应 `hooks: [plugin.data.reset]` 与 `hook.plugin_data_reset.v1`，详见 4.2 节） |
 | `POST /action/workflow/{action_id}` | 声明 `workflow_actions` 时必需（可通过 `workflow_actions[].action` 覆盖路径）。在插件 `HandleAction` 中处理，接收 `{"action_id":"...","params":{...},"context":{...}}`，返回 JSON 对象 |
 | `POST /action/mcp/{tool_name}` | 声明 `mcp_tools` 时必需（可通过 `mcp_tools[].action` 覆盖路径）。在插件 `HandleAction` 中处理，接收 MCP 工具 `arguments` JSON 并透传 `X-MP-Actor`/`X-MP-Role`，返回结构化 JSON 结果 |
 | `POST /action/{export_action}` | 声明 `exports` 时必需。跨插件 RPC 入口（经 `HandleAction` 路由），请求头含 `X-MP-Caller-Plugin` 与 `X-MP-Call-Depth` |
@@ -378,6 +387,61 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 }
 ```
 
+### 4.2 核心同步链式钩子契约（Phase 3：订阅、资源管道、整理拦截与数据重置）
+
+以下 7 个同步钩子 100% 沿用 `manifest.hooks` 声明机制，按 `manifest.order` 升序、同序按 `manifest.id` 字典序确定性串行执行（`plugin.data.reset` 仅面向被重置目标插件自身调用），通过 `InitRequest.host_features` 与 `GET /host/v1/capabilities` 宣告能力标识：
+
+| Hook 名称 | 端点 | 宿主特性标识 | Go SDK 可选接口 | 默认单插件超时 |
+|---|---|---|---|---|
+| `subscribe.completion_check` | `POST /_internal/hook/subscribe-completion-check` | `hook.subscribe_completion_check.v1` | `SubscribeCompletionCheckPlugin` | `3s` |
+| `subscribe.episodes_refresh` | `POST /_internal/hook/subscribe-episodes-refresh` | `hook.subscribe_episodes_refresh.v1` | `SubscribeEpisodesRefreshPlugin` | `3s` |
+| `resource.selection` | `POST /_internal/hook/resource-selection` | `hook.resource_pipeline.v1` | `ResourceSelectionPlugin` | `3s` |
+| `resource.submit` | `POST /_internal/hook/resource-submit` | `hook.resource_pipeline.v1` | `ResourceSubmitPlugin` | `3s` |
+| `resource.download` | `POST /_internal/hook/resource-download` | `hook.resource_pipeline.v1` | `ResourceDownloadPlugin` | `3s` |
+| `transfer.intercept` | `POST /_internal/hook/transfer-intercept` | `hook.transfer_intercept.v1` | `TransferInterceptPlugin` | `3s` |
+| `plugin.data.reset` | `POST /_internal/hook/plugin-data-reset` | `hook.plugin_data_reset.v1` | `PluginDataResetPlugin` | `5s` |
+
+#### 通用执行、超时 fail-open 与防死锁约定
+
+1. **零开销快路径**：无运行中声明对应 Hook 的插件时，宿主 O(1) 返回默认放行结果，零 UDS I/O。
+2. **严格锁外调用（防自死锁）**：
+   - 宿主绝不在持有 `SubLock`、`PathMutex`/`srcMutex` 或长数据库事务期间发起跨进程插件 HTTP RPC；
+   - 订阅归档与总集数刷新均遵循「读取脱敏快照 → 释放锁并锁外调用同步钩子 → 重新持锁二次核验后落盘」两阶段协议，插件可在钩子回调中安全反向调用 `/host/v1/subscribes/*`、`PUT /host/v1/subscribes/{id}` 或 `/host/v1/storage/delete-file` 而绝不发生自死锁；
+   - `transfer.intercept` 在获取整理路径互斥锁之前触发，允许插件在返回放行前先经 `HostClient` 清理旧目标文件。
+3. **超时与异常 fail-open**：单插件超时、网络错误、`404`/`405`、非 `2xx` 或返回非法 JSON 时，宿主记录 `WARN` 日志并跳过当前插件继续执行后续链条，绝不阻断或拖垮主业务链路。
+4. **严格脱敏与防篡改红线**：所有钩子入参均自动剥离 `Enclosure`、`PageURL`、原始 `.torrent` 字节、Cookie、Passkey、站点私有域名与内网 IP；`resource.selection` 宿主**仅接受原候选 `candidate_id` 的过滤与重排**，任何伪造或未知 ID 一律丢弃并记告警。
+
+#### 各钩子协议与业务语义
+
+1. **`subscribe.completion_check`（订阅完成否决）**：
+   - **触发点**：订阅在入库回消、媒体库对齐或搜索前库查重中即将标记完成并归档至 `subscribehistory` 之前（锁外调用）。
+   - **请求 (`SubscribeCompletionCheckRequest`)**：`subscribe`（`SubscribeLifecycleEventData`）、`mediainfo`（脱敏媒体与连载状态摘要）、`trigger`、`total_episode`/`start_episode`/`lack_episode`/`completed_episodes`/`missing_episodes`/`best_version`/`best_version_satisfied`/`top_tier_reached`/`all_collected`。
+   - **响应 (`SubscribeCompletionCheckResponse`)**：`cancel`（bool）、`source`、`reason`、`next_state`（仅白名单允许 `""` / `"P"` / `"S"`，非法值记告警并忽略）。首个返回 `cancel=true` 的插件即短路否决本次归档；若指定了合法且与当前不同的 `next_state`，宿主持锁安全落库并发布 `subscribe.modified`。
+2. **`subscribe.episodes_refresh`（总集数刷新）**：
+   - **触发点**：订阅总集数定时刷新、进重算、搜索前刷新与完成前刷新路径（锁外调用）。
+   - **请求 (`SubscribeEpisodesRefreshRequest`)**：`subscribe`、`trigger`、`total_episode`（多插件串行时可见前序已接受值）、`resolved_total_episode`、`manual_total_episode`、`series_status`、`source`/`reason`。
+   - **响应 (`SubscribeEpisodesRefreshResponse`)**：`override`（bool）、`total_episode`（`*int`）、`source`、`reason`、`lease_hours`（可选 `1–168` 小时）。宿主强制校验 `1 <= total_episode <= 5000` 并遵循 `manual_total_episode` 边界；合法覆写统一由宿主落库 `total_episode`、重算缺集并在非受保护 `note` 元数据中记录来源/租约提示。
+3. **`resource.selection`（候选资源准入与重排）**：
+   - **触发点**：订阅筛选与折叠完成后、最终提交下载前。
+   - **请求 (`ResourceSelectionRequest`)**：`subscribe`、`trigger`、`version_id`、`target_episodes`、`candidates[]`（仅含稳定 `candidate_id`、脱敏标题/描述/站点名、纯 `info_hash`、季集、标注总集数、体积、做种数、合集与优先级/版本摘要）。
+   - **响应 (`ResourceSelectionResponse`)**：支持 `reject_ids`（`map[string]string`）、`reject_list`（`[{candidate_id, reason}]`）与 `selected_ids`（保留并重排的合法 ID 子集）。多插件串行执行时，后一插件只看到前序过滤重排后的存活候选。
+4. **`resource.submit`（下载器提交前拦截）**：
+   - **触发点**：下载分发器拿到真实预解析 `info_hash` 之后、向下载器调用 `AddTorrent` 之前。
+   - **请求 (`ResourceSubmitRequest`)**：`subscribe_id`、`downloader`、`info_hash`、`title`、`description`、`site_name`、`media_type`、`tmdb_id`、`year`、`season`、`episodes`、`save_path`、`size`、`version_id`、`content_variant`、`best_version`、`is_season_pack`、`encoded_priority`。
+   - **响应 (`ResourceSubmitResponse`)**：`cancel`、`source`、`reason`。首个 `cancel=true` 即短路跳过下单，不建在途租约也不计入坏种黑名单。
+5. **`resource.download`（下载触发前回调）**：
+   - **触发点**：通过 `resource.submit` 之后、正式触发下载提交之前。
+   - **请求 (`ResourceDownloadRequest`)**：`has_hash`、`info_hash`、`subscribe_id`、`downloader`、`save_path`、`best_version`、`encoded_priority`、`is_upgrade`、`is_season_pack` 及脱敏媒体摘要。
+   - **响应 (`ResourceDownloadResponse`)**：`cancel`、`source`、`reason`、`mark_pending`（bool；`cancel=false` 且关联有效订阅时，宿主在安全锁内将订阅置为 `P` 待定态并广播 `subscribe.modified`）。
+6. **`transfer.intercept`（媒体整理转移前拦截）**：
+   - **触发点**：本地硬链/复制/移动、云盘上传/秒传/改名移动或 STRM 整理执行实际转移前（锁外调用）。
+   - **请求 (`TransferInterceptRequest`)**：`src`、`dest`、`src_storage`、`dest_storage`、`mode`、`media_type`、`tmdb_id`、`title`、`year`、`season`、`episodes`、`download_hash`、`subscribe_id`、`file_size`、`version_id`、`overwrite_mode`。
+   - **响应 (`TransferInterceptResponse`)**：`cancel`、`source`、`reason`。返回 `cancel=true` 时中止本次整理且不拉黑种子；返回 `cancel=false` 时继续后续转移。
+7. **`plugin.data.reset`（插件数据重置前置回调）**：
+   - **触发点**：管理员调用 `POST /api/v1/plugin/{id}/reset` 或执行带数据清理的卸载（`purge_data=true`）清空插件配置与 KV 数据之前。
+   - **请求 (`PluginDataResetRequest`)**：`plugin_id`、`storage_namespace`、`reset_scope`（`reset` \| `uninstall_purge`）、`reason`。仅向声明该 Hook 且处于运行态的**目标插件自身**发送，默认严格 `5s` 超时。
+   - **响应 (`PluginDataResetResponse`)**：`ok`、`message`、`restored_count`。无论插件返回成功、错误还是超时，宿主均记录日志并继续完成数据清空与后续步骤，绝不阻断管理员操作。
+
 ---
 
 ## 5. 宿主侧能力桥端点总表（`/host/v1/*`）
@@ -388,7 +452,7 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 
 | 端点 | Go SDK 方法 | 所需权限 | 说明 |
 |---|---|---|---|
-| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`transfer.history_delete.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
+| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`hook.subscribe_completion_check.v1`、`hook.subscribe_episodes_refresh.v1`、`hook.resource_pipeline.v1`、`hook.transfer_intercept.v1`、`hook.plugin_data_reset.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`transfer.history_delete.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
 
 ### 5.1 存储、KV 与配置
 

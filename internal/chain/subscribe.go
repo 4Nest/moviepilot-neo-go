@@ -520,6 +520,11 @@ type SubscribeChainDeps struct {
 	StrmStore             domain.StrmMetaStore
 	PluginHooks           domain.PluginHookInvoker
 	EpisodeRemapHook      domain.EpisodeRemapHookInvoker
+	CompletionCheckHook   domain.SubscribeCompletionCheckHookInvoker
+	EpisodesRefreshHook   domain.SubscribeEpisodesRefreshHookInvoker
+	ResourceSelectionHook domain.ResourceSelectionHookInvoker
+	ResourceSubmitHook    domain.ResourceSubmitHookInvoker
+	ResourceDownloadHook  domain.ResourceDownloadHookInvoker
 	Events                domain.EventPublisher
 	SubLock                *keylock.SubscribeLock
 	SubChecker             ExternalSubtitleChecker
@@ -4210,6 +4215,7 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 			}
 			if alreadyComplete {
 				blockCompletion := false
+				refreshSeriesStatus := ""
 				if c.shouldRefreshBeforeCompletion(latest) {
 					if changed {
 						_ = c.rebaseAndSaveStateOnlyLocked(ctx, latest, libSnap)
@@ -4217,6 +4223,7 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 					unlockLib()
 					refreshRes := c.fetchTVSeasonRefresh(ctx, latest)
 					seasonRefreshed = true
+					refreshSeriesStatus = refreshRes.SeriesStatus
 					unlockReacq, rerr := c.deps.SubLock.Acquire(ctx, subID)
 					if rerr != nil {
 						return nil, rerr
@@ -4263,16 +4270,13 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 							changed = true
 						}
 						if !deferArchive {
-							if aerr := c.deps.Repo.ArchiveSubscribe(ctx, latest); aerr != nil {
-								if errors.Is(aerr, ErrSubscribeNotFound) {
+							archOut, aerr := c.archiveSubscribeWithCompletionCheckLocked(
+								ctx, subID, latest, libSnap, changed, "search", refreshSeriesStatus, topTierReached, &unlockLib,
+							)
+							if aerr != nil {
+								if unlockLib != nil {
 									unlockLib()
-									round.SkipReason = "订阅已归档或被删除"
-									return round, nil
 								}
-								if changed {
-									_ = c.rebaseAndSaveStateOnlyLocked(ctx, latest, libSnap)
-								}
-								unlockLib()
 								if c.deps.Logger != nil {
 									c.deps.Logger.WarnContext(ctx, "媒体库已存在完整资源，但订阅归档写库失败",
 										"sub_id", latest.ID,
@@ -4285,21 +4289,37 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 								}
 								return nil, fmt.Errorf("归档订阅[%d/%s]失败: %w", latest.ID, latest.Name, aerr)
 							}
-							unlockLib()
-							if c.deps.Events != nil {
-								c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, latest)
+							if archOut.SubMissing {
+								if unlockLib != nil {
+									unlockLib()
+								}
+								round.SkipReason = "订阅已归档或被删除"
+								return round, nil
 							}
-							if c.deps.Logger != nil {
-								c.deps.Logger.InfoContext(ctx, "媒体库已存在完整资源，订阅自动归档并跳过重复下载",
-									"sub_id", latest.ID,
-									"name", latest.Name,
-									"type", string(latest.Type),
-									"season", latest.Season,
-									"trigger", trigger,
-								)
+							if archOut.Archived {
+								if c.deps.Logger != nil {
+									c.deps.Logger.InfoContext(ctx, "媒体库已存在完整资源，订阅自动归档并跳过重复下载",
+										"sub_id", archOut.ArchivedSub.ID,
+										"name", archOut.ArchivedSub.Name,
+										"type", string(archOut.ArchivedSub.Type),
+										"season", archOut.ArchivedSub.Season,
+										"trigger", trigger,
+									)
+								}
+								round.SkipReason = "媒体库中已存在完整电影或全季剧集，已自动完成归档"
+								return round, nil
 							}
-							round.SkipReason = "媒体库中已存在完整电影或全季剧集，已自动完成归档"
-							return round, nil
+							if archOut.Vetoed {
+								if unlockLib != nil {
+									unlockLib()
+								}
+								reasonText := "插件否决订阅完成归档，已暂缓完成"
+								if archOut.VetoReason != "" {
+									reasonText = fmt.Sprintf("插件否决订阅完成归档 (%s): %s", archOut.VetoSource, archOut.VetoReason)
+								}
+								round.SkipReason = reasonText
+								return round, nil
+							}
 						}
 						if c.deps.Logger != nil {
 							c.deps.Logger.InfoContext(ctx, "正片已完整在库，但因开启衍生变体暂缓自动归档",
@@ -4377,10 +4397,10 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 		}
 	}
 
-	// 若跳过媒体库查重或库查重不可用，但订阅已无缺集（连载中待更），在搜种前先刷新 TMDB 最新季集数以便及时发现新集
+	// 若跳过媒体库查重或库查重不可用，但订阅已无缺集（连载中待更），在搜种前先刷新 TMDB / 插件最新季集数以便及时发现新集
 	if !seasonRefreshed && sub.LackEpisode == 0 && c.shouldRefreshBeforeCompletion(sub) {
 		refreshRes := c.fetchTVSeasonRefresh(ctx, sub)
-		if refreshRes.RemoteTotal > sub.TotalEpisode {
+		if hasEffectiveTVRefreshResult(sub, refreshRes) {
 			if unlockRef, lerr := c.deps.SubLock.Acquire(ctx, subID); lerr == nil {
 				if latest, gerr := c.getSubscribeLite(ctx, subID); gerr == nil && latest != nil {
 					refSnap := cloneSubscribeUserSnapshot(latest)
@@ -5662,6 +5682,11 @@ versionLoop:
 			selected = append(selected, groupSelected...)
 		}
 
+		// Phase 3 #4：最终候选挑选提交前触发 resource.selection 同步钩子（仅允许过滤与重排原候选 ID，绝不允许伪造或改链接）
+		if len(selected) > 0 && c.deps.ResourceSelectionHook != nil {
+			selected = c.applyResourceSelectionHook(ctx, sub, trigger, vp, targetEpisodes, selected, round, recordCandOutcome)
+		}
+
 		// 推送前实时复核订阅最新状态：无锁网络检索期间若订阅已被删除/归档/暂停/待定，严禁推送下载或写入孤儿租约；
 		// 若某集已在搜索期间并发入库，非洗版候选直接跳过防重复下载（正片与衍生变体分别复核各自已完成集合）。
 		var (
@@ -5839,8 +5864,17 @@ versionLoop:
 				if !selIsDerivative && effSub.Type == domain.MediaTypeTV && upgradeActive && vp.BestVersionFull && !sel.isSeasonPack && !sel.isUpgrade {
 					dispatchBestVersion = false
 				}
-				var dispatchedEps []int
-				dispatchCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
+				var (
+					dispatchedEps       []int
+					hookMarkPending     bool
+					hookMarkPendingSrc  string
+					hookMarkPendingText string
+				)
+				encodedPrio := 0
+				if sel.decision != nil {
+					encodedPrio = sel.decision.EncodedPriority
+				}
+				dispatchMeta := SubscribeDispatchMeta{
 					Episodes:               sel.episodes,
 					IsSeasonPack:           sel.isSeasonPack,
 					ContentVariant:         domain.ContentVariant(sel.variant),
@@ -5848,14 +5882,62 @@ versionLoop:
 					CompletedSet:           mergedCompleted,
 					BestVersion:            dispatchBestVersion,
 					StartEpisode:           effSub.StartEpisode,
+					VersionID:              vp.VersionID,
+					EncodedPriority:        encodedPrio,
+					IsUpgrade:              sel.isUpgrade,
 					PrefetchedTorrentBytes: sel.prefetchedTorrentBytes,
 					PrefetchedMagnet:       sel.prefetchedMagnet,
 					DispatchedEpisodes:     &dispatchedEps,
 					ResolvedDownloader:     &resolvedDownloader,
 					ResolvedSavePath:       &resolvedSavePath,
-				})
-				dispatchedHash, derr := c.deps.Dispatcher.DispatchDownload(dispatchCtx, dispatchSub, sel.item.Torrent, vp.VersionID)
+					MarkPending:            &hookMarkPending,
+					MarkPendingSource:      &hookMarkPendingSrc,
+					MarkPendingReason:      &hookMarkPendingText,
+				}
+				// 若底层 Dispatcher 未自持 resource.submit / resource.download 钩子（如自定义/测试 Dispatcher），由 SubscribeChain 在下单前统一触发（绝不重复触发）
+				dispatcherHandlesHooks := false
+				if aware, ok := any(c.deps.Dispatcher).(dispatcherResourceHooksAware); ok && aware.handlesResourceSubmitHooks() {
+					dispatcherHandlesHooks = true
+				}
+				var derr error
+				var dispatchedHash string
+				if !dispatcherHandlesHooks {
+					if c.deps.ResourceSubmitHook != nil {
+						submitRes := c.deps.ResourceSubmitHook.InvokeResourceSubmit(ctx, buildResourceSubmitInput(
+							dispatchSub, sel.item.Torrent, vp.Downloader, vp.SavePath, dlHash, vp.VersionID, &dispatchMeta,
+						))
+						if submitRes.Cancel {
+							derr = newPluginHookCancelError(ErrResourceSubmitCancelled, submitRes.Source, submitRes.Reason)
+						}
+					}
+					if derr == nil && c.deps.ResourceDownloadHook != nil {
+						dlHookRes := c.deps.ResourceDownloadHook.InvokeResourceDownload(ctx, buildResourceDownloadInput(
+							dispatchSub, sel.item.Torrent, vp.Downloader, vp.SavePath, dlHash, vp.VersionID, &dispatchMeta,
+						))
+						if dlHookRes.Cancel {
+							derr = newPluginHookCancelError(ErrResourceDownloadCancelled, dlHookRes.Source, dlHookRes.Reason)
+						} else if dlHookRes.MarkPending {
+							hookMarkPending = true
+							hookMarkPendingSrc = dlHookRes.Source
+							hookMarkPendingText = dlHookRes.Reason
+						}
+					}
+				}
+				if derr == nil {
+					dispatchCtx := WithSubscribeDispatchMeta(ctx, dispatchMeta)
+					dispatchedHash, derr = c.deps.Dispatcher.DispatchDownload(dispatchCtx, dispatchSub, sel.item.Torrent, vp.VersionID)
+				}
 				if derr != nil {
+					if errors.Is(derr, ErrResourceSubmitCancelled) || errors.Is(derr, ErrResourceDownloadCancelled) {
+						pluginRec := buildCandidateDecisionRecord(
+							sel.candidateID, vp, sel.item.Torrent, sel.episodes, sel.isSeasonPack,
+							"rejected_plugin", derr.Error(), sel.decision, sel.existingEncoded,
+						)
+						pluginRec.ContentVariant = sel.variant
+						recordCandOutcome(sel.candIdx, pluginRec.Outcome)
+						round.Candidates = append(round.Candidates, pluginRec)
+						continue
+					}
 					if errors.Is(derr, ErrTorrentEpisodesAlreadyCovered) {
 						existRec := buildCandidateDecisionRecord(
 							sel.candidateID, vp, sel.item.Torrent, sel.episodes, sel.isSeasonPack,
@@ -5986,6 +6068,9 @@ versionLoop:
 					effectiveEpisodes = filterEffectiveLeaseEpisodes(
 						effectiveEpisodes, selIsDerivative, dispatchBestVersion, effSub.Type, effSub.StartEpisode, mergedMissing, mergedCompleted,
 					)
+				}
+				if hookMarkPending {
+					c.markSubscribePendingFromDownloadHook(ctx, sub.ID, hookMarkPendingSrc, hookMarkPendingText)
 				}
 			}
 			dispatchedDest[destKey] = true
@@ -7858,11 +7943,13 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 		// 判断是否全部集齐、是否需要转入洗版待机或达到顶档自动归档
 		allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
 		blockCompletion := false
+		refreshSeriesStatus := ""
 		if (allCollected || sub.LackEpisode == 0) && c.shouldRefreshBeforeCompletion(sub) {
-			// 完成/归档判定前先落盘当前回消进度并释放锁，在无锁态向 TMDB 核验最新季集数与连载状态
+			// 完成/归档判定前先落盘当前回消进度并释放锁，在无锁态向 TMDB / 插件核验最新季集数与连载状态
 			_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
 			unlock()
 			refreshRes := c.fetchTVSeasonRefresh(ctx, sub)
+			refreshSeriesStatus = refreshRes.SeriesStatus
 			unlockReacq, rerr := c.deps.SubLock.Acquire(ctx, ref.ID)
 			if rerr != nil {
 				continue
@@ -7908,17 +7995,11 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 							"episodes", eps,
 						)
 					}
-				} else if aerr := c.deps.Repo.ArchiveSubscribe(ctx, sub); aerr != nil {
-					if errors.Is(aerr, ErrSubscribeNotFound) {
-						if c.deps.Logger != nil {
-							c.deps.Logger.InfoContext(ctx, "订阅归档前已被并发删除或归档，跳过重复归档",
-								"sub_id", sub.ID,
-								"name", sub.Name,
-								"season", sub.Season,
-							)
-						}
-					} else {
-						_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
+				} else {
+					archOut, aerr := c.archiveSubscribeWithCompletionCheckLocked(
+						ctx, ref.ID, sub, initSnap, true, "ingest", refreshSeriesStatus, topTierReached, &unlock,
+					)
+					if aerr != nil {
 						if c.deps.Logger != nil {
 							c.deps.Logger.WarnContext(ctx, "订阅归档写库失败，保留活跃状态待重试",
 								"sub_id", sub.ID,
@@ -7929,23 +8010,28 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 							)
 						}
 						archiveErr = errors.Join(archiveErr, fmt.Errorf("归档订阅[%d/%s]失败: %w", sub.ID, sub.Name, aerr))
-					}
-				} else {
-					if c.deps.Events != nil {
-						c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, sub)
-					}
-					if c.deps.Logger != nil {
-						reason := "全部集齐完成归档"
-						if topTierReached && (sub.BestVersion || sub.HoldForBestVersion || hasEnabledBestVersionRule(sub)) {
-							reason = "已达规则顶档自动归档完成"
+					} else if archOut.SubMissing {
+						if c.deps.Logger != nil {
+							c.deps.Logger.InfoContext(ctx, "订阅归档前已被并发删除或归档，跳过重复归档",
+								"sub_id", sub.ID,
+								"name", sub.Name,
+								"season", sub.Season,
+							)
 						}
-						c.deps.Logger.InfoContext(ctx, "订阅已归档完成",
-							"sub_id", sub.ID,
-							"name", sub.Name,
-							"season", sub.Season,
-							"reason", reason,
-							"episodes", eps,
-						)
+					} else if archOut.Archived {
+						if c.deps.Logger != nil {
+							reason := "全部集齐完成归档"
+							if topTierReached && (archOut.ArchivedSub.BestVersion || archOut.ArchivedSub.HoldForBestVersion || hasEnabledBestVersionRule(archOut.ArchivedSub)) {
+								reason = "已达规则顶档自动归档完成"
+							}
+							c.deps.Logger.InfoContext(ctx, "订阅已归档完成",
+								"sub_id", archOut.ArchivedSub.ID,
+								"name", archOut.ArchivedSub.Name,
+								"season", archOut.ArchivedSub.Season,
+								"reason", reason,
+								"episodes", eps,
+							)
+						}
 					}
 				}
 			} else {
@@ -7982,7 +8068,9 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 				)
 			}
 		}
-		unlock()
+		if unlock != nil {
+			unlock()
+		}
 	}
 	return archiveErr
 }
@@ -13795,6 +13883,7 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 		}
 		if alreadyComplete {
 			blockCompletion := false
+			refreshSeriesStatus := ""
 			if c.shouldRefreshBeforeCompletion(sub) {
 				if changed {
 					if serr := c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap); serr == nil {
@@ -13803,6 +13892,7 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 				}
 				unlock()
 				refreshRes := c.fetchTVSeasonRefresh(ctx, sub)
+				refreshSeriesStatus = refreshRes.SeriesStatus
 				unlockReacq, rerr := c.deps.SubLock.Acquire(ctx, ref.ID)
 				if rerr != nil {
 					continue
@@ -13836,23 +13926,33 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 						changed = true
 					}
 					if !deferArchive {
-						if aerr := c.deps.Repo.ArchiveSubscribe(ctx, sub); aerr == nil {
-							archived++
-							if c.deps.Events != nil {
-								c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, sub)
+						archOut, aerr := c.archiveSubscribeWithCompletionCheckLocked(
+							ctx, ref.ID, sub, initSnap, changed, "library_sync", refreshSeriesStatus, topTierReached, &unlock,
+						)
+						if archOut.StateSaved {
+							updated++
+							changed = false
+						}
+						if aerr != nil {
+							if c.deps.Logger != nil {
+								c.deps.Logger.WarnContext(ctx, "媒体库对齐自动归档写库失败，保留活跃状态待重试",
+									"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season, "error", aerr.Error())
 							}
+						} else if archOut.Archived {
+							archived++
 							if c.deps.Logger != nil {
 								c.deps.Logger.InfoContext(ctx, "媒体库对齐发现已完整入库，订阅自动归档",
-									"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season)
+									"sub_id", archOut.ArchivedSub.ID, "name", archOut.ArchivedSub.Name, "type", string(archOut.ArchivedSub.Type), "season", archOut.ArchivedSub.Season)
 							}
-							unlock()
+							if unlock != nil {
+								unlock()
+							}
 							continue
-						} else if errors.Is(aerr, ErrSubscribeNotFound) {
-							unlock()
+						} else if archOut.SubMissing || archOut.Vetoed {
+							if unlock != nil {
+								unlock()
+							}
 							continue
-						} else if c.deps.Logger != nil {
-							c.deps.Logger.WarnContext(ctx, "媒体库对齐自动归档写库失败，保留活跃状态待重试",
-								"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season, "error", aerr.Error())
 						}
 					} else if c.deps.Logger != nil {
 						c.deps.Logger.InfoContext(ctx, "媒体库对齐发现正片已完整入库，因开启衍生变体暂缓自动归档",
@@ -13861,7 +13961,7 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 				}
 			}
 		}
-		if changed {
+		if changed && unlock != nil {
 			var serr error
 			if needFullSave {
 				serr = c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
@@ -13872,7 +13972,9 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 				updated++
 			}
 		}
-		unlock()
+		if unlock != nil {
+			unlock()
+		}
 	}
 	return updated, archived
 }
@@ -13890,10 +13992,15 @@ func intSliceEqual(a, b []int) bool {
 }
 
 type tvSeasonRefreshResult struct {
-	RemoteTotal     int
-	BlockCompletion bool
-	FetchFailed     bool
-	SeriesStatus    string
+	RemoteTotal        int
+	BlockCompletion    bool
+	FetchFailed        bool
+	SeriesStatus       string
+	PluginOverride     bool
+	PluginTotalEpisode int
+	PluginSource       string
+	PluginReason       string
+	PluginLeaseHours   int
 }
 
 func isManualTotalEpisode(sub *SubscribeRecord) bool {
@@ -13937,12 +14044,13 @@ func extractSeasonTotalFromDetail(detail *domain.MediaInfo, targetSeason int) in
 }
 
 func (c *SubscribeChain) shouldRefreshBeforeCompletion(sub *SubscribeRecord) bool {
-	return c != nil &&
-		c.deps.MediaChain != nil &&
-		sub != nil &&
-		sub.Type == domain.MediaTypeTV &&
-		sub.TMDBID > 0 &&
-		!isManualTotalEpisode(sub)
+	if c == nil || sub == nil || sub.Type != domain.MediaTypeTV || isManualTotalEpisode(sub) {
+		return false
+	}
+	if c.deps.MediaChain != nil && sub.TMDBID > 0 {
+		return true
+	}
+	return c.deps.EpisodesRefreshHook != nil
 }
 
 type tvRefreshScopeKey struct{}
@@ -13967,123 +14075,188 @@ func (c *SubscribeChain) fetchTVSeasonRefresh(ctx context.Context, sub *Subscrib
 	if !c.shouldRefreshBeforeCompletion(sub) {
 		return tvSeasonRefreshResult{}
 	}
-	roundCache, _ := ctx.Value(tvRefreshScopeKey{}).(*tvRefreshRoundCache)
-	var detail *domain.MediaInfo
-	if roundCache != nil {
-		roundCache.mu.Lock()
-		detail = roundCache.items[sub.TMDBID]
-		roundCache.mu.Unlock()
-	}
-
-	if detail == nil {
-		detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		fetched, err := c.deps.MediaChain.RefreshDetail(detailCtx, "tmdb", strconv.Itoa(sub.TMDBID), domain.MediaTypeTV)
-		cancel()
-		if err != nil {
-			if c.deps.Logger != nil {
-				c.deps.Logger.WarnContext(ctx, "刷新 TMDB 季集数与连载状态失败，安全降级暂不归档",
-					"sub_id", sub.ID,
-					"name", sub.Name,
-					"tmdbid", sub.TMDBID,
-					"season", sub.Season,
-					"error", err.Error(),
-				)
-			}
-			return tvSeasonRefreshResult{
-				BlockCompletion: true,
-				FetchFailed:     true,
-			}
-		}
-		detail = fetched
-		if detail != nil && roundCache != nil {
+	var res tvSeasonRefreshResult
+	if c.deps.MediaChain != nil && sub.TMDBID > 0 {
+		roundCache, _ := ctx.Value(tvRefreshScopeKey{}).(*tvRefreshRoundCache)
+		var detail *domain.MediaInfo
+		if roundCache != nil {
 			roundCache.mu.Lock()
-			roundCache.items[sub.TMDBID] = detail
+			detail = roundCache.items[sub.TMDBID]
 			roundCache.mu.Unlock()
 		}
-	}
-	if detail == nil {
-		return tvSeasonRefreshResult{}
-	}
 
-	targetSeason := sub.Season
-	if targetSeason < 0 || (targetSeason == 0 && !isExplicitSpecialSeason(sub)) {
-		targetSeason = 1
-	}
-
-	remoteTotal := 0
-	isPastSeason := false
-	if epGroup := normalizeSubscribeEpisodeGroup(sub.EpisodeGroup); epGroup != "" {
-		// 锁定剧集组时不得使用标准季集数跨坐标系扩容；仅从对应剧集组日历估算本组集数与过往组判定
-		epCtx, epCancel := context.WithTimeout(ctx, 5*time.Second)
-		airDates, airErr := c.deps.MediaChain.GetEpisodeAirDates(epCtx, sub.TMDBID, sub.BangumiID, targetSeason, epGroup)
-		epCancel()
-		if airErr == nil && len(airDates) > 0 {
-			hasSubSeason := targetSeason > 0 && airDatesHasSeason(airDates, targetSeason)
-			maxEp := 0
-			for _, ad := range airDates {
-				if targetSeason > 0 && ad.SeasonNumber > targetSeason {
-					isPastSeason = true
+		if detail == nil {
+			detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			fetched, err := c.deps.MediaChain.RefreshDetail(detailCtx, "tmdb", strconv.Itoa(sub.TMDBID), domain.MediaTypeTV)
+			cancel()
+			if err != nil {
+				if c.deps.Logger != nil {
+					c.deps.Logger.WarnContext(ctx, "刷新 TMDB 季集数与连载状态失败，安全降级暂不归档",
+						"sub_id", sub.ID,
+						"name", sub.Name,
+						"tmdbid", sub.TMDBID,
+						"season", sub.Season,
+						"error", err.Error(),
+					)
 				}
-				if targetSeason > 0 && ad.SeasonNumber >= 0 && ad.SeasonNumber != targetSeason && !(ad.SeasonNumber == 0 && !hasSubSeason) {
-					continue
+				res = tvSeasonRefreshResult{
+					BlockCompletion: true,
+					FetchFailed:     true,
 				}
-				if targetSeason == 0 && isExplicitSpecialSeason(sub) && ad.SeasonNumber > 0 {
-					continue
-				}
-				if ad.EpisodeNumber > maxEp {
-					maxEp = ad.EpisodeNumber
+			} else {
+				detail = fetched
+				if detail != nil && roundCache != nil {
+					roundCache.mu.Lock()
+					roundCache.items[sub.TMDBID] = detail
+					roundCache.mu.Unlock()
 				}
 			}
-			remoteTotal = maxEp
 		}
-	} else {
-		remoteTotal = extractSeasonTotalFromDetail(detail, targetSeason)
-		if targetSeason > 0 {
-			if detail.NumberOfSeasons > targetSeason {
-				isPastSeason = true
+
+		if detail != nil {
+			targetSeason := sub.Season
+			if targetSeason < 0 || (targetSeason == 0 && !isExplicitSpecialSeason(sub)) {
+				targetSeason = 1
+			}
+
+			remoteTotal := 0
+			isPastSeason := false
+			if epGroup := normalizeSubscribeEpisodeGroup(sub.EpisodeGroup); epGroup != "" {
+				// 锁定剧集组时不得使用标准季集数跨坐标系扩容；仅从对应剧集组日历估算本组集数与过往组判定
+				epCtx, epCancel := context.WithTimeout(ctx, 5*time.Second)
+				airDates, airErr := c.deps.MediaChain.GetEpisodeAirDates(epCtx, sub.TMDBID, sub.BangumiID, targetSeason, epGroup)
+				epCancel()
+				if airErr == nil && len(airDates) > 0 {
+					hasSubSeason := targetSeason > 0 && airDatesHasSeason(airDates, targetSeason)
+					maxEp := 0
+					for _, ad := range airDates {
+						if targetSeason > 0 && ad.SeasonNumber > targetSeason {
+							isPastSeason = true
+						}
+						if targetSeason > 0 && ad.SeasonNumber >= 0 && ad.SeasonNumber != targetSeason && !(ad.SeasonNumber == 0 && !hasSubSeason) {
+							continue
+						}
+						if targetSeason == 0 && isExplicitSpecialSeason(sub) && ad.SeasonNumber > 0 {
+							continue
+						}
+						if ad.EpisodeNumber > maxEp {
+							maxEp = ad.EpisodeNumber
+						}
+					}
+					remoteTotal = maxEp
+				}
 			} else {
-				for sn, eps := range detail.Seasons {
-					if sn > targetSeason && len(eps) > 0 {
+				remoteTotal = extractSeasonTotalFromDetail(detail, targetSeason)
+				if targetSeason > 0 {
+					if detail.NumberOfSeasons > targetSeason {
 						isPastSeason = true
-						break
+					} else {
+						for sn, eps := range detail.Seasons {
+							if sn > targetSeason && len(eps) > 0 {
+								isPastSeason = true
+								break
+							}
+						}
 					}
 				}
 			}
-		}
-	}
 
-	statusStr := ""
-	inProduction := false
-	hasStatusSignal := false
-	if detail.Extra != nil {
-		if rawStatus, ok := detail.Extra["status"].(string); ok {
-			statusStr = strings.ToLower(strings.TrimSpace(rawStatus))
-			if statusStr != "" {
-				hasStatusSignal = true
+			statusStr := ""
+			inProduction := false
+			hasStatusSignal := false
+			if detail.Extra != nil {
+				if rawStatus, ok := detail.Extra["status"].(string); ok {
+					statusStr = strings.ToLower(strings.TrimSpace(rawStatus))
+					if statusStr != "" {
+						hasStatusSignal = true
+					}
+				}
+				if rawInProd, ok := detail.Extra["in_production"].(bool); ok {
+					inProduction = rawInProd
+					hasStatusSignal = true
+				}
+			}
+
+			isEndedStatus := statusStr == "ended" || statusStr == "canceled" || statusStr == "cancelled"
+			isOngoingStatus := statusStr == "returning series" ||
+				statusStr == "in production" ||
+				statusStr == "planned" ||
+				statusStr == "pilot" ||
+				(inProduction && !isEndedStatus)
+
+			res = tvSeasonRefreshResult{
+				RemoteTotal:     remoteTotal,
+				BlockCompletion: hasStatusSignal && isOngoingStatus && !isPastSeason,
+				SeriesStatus:    statusStr,
 			}
 		}
-		if rawInProd, ok := detail.Extra["in_production"].(bool); ok {
-			inProduction = rawInProd
-			hasStatusSignal = true
+	}
+
+	// Phase 3 #3：锁外调用 subscribe.episodes_refresh 同步链式钩子，严格校验 1..MaxBackfillEpisodeNumber 范围
+	if c.deps.EpisodesRefreshHook != nil && sub.Type == domain.MediaTypeTV && !isManualTotalEpisode(sub) {
+		hookIn := domain.SubscribeEpisodesRefreshInput{
+			Subscribe:            buildSubscribeHookSnapshot(sub),
+			Trigger:              "episodes_refresh",
+			TotalEpisode:         sub.TotalEpisode,
+			ResolvedTotalEpisode: res.RemoteTotal,
+			ManualTotalEpisode:   isManualTotalEpisode(sub),
+			SeriesStatus:         res.SeriesStatus,
+		}
+		hookRes := c.deps.EpisodesRefreshHook.InvokeSubscribeEpisodesRefresh(ctx, hookIn)
+		if hookRes.Override {
+			if hookRes.TotalEpisode >= 1 && hookRes.TotalEpisode <= MaxBackfillEpisodeNumber {
+				res.PluginOverride = true
+				res.PluginTotalEpisode = hookRes.TotalEpisode
+				res.PluginSource = hookRes.Source
+				res.PluginReason = hookRes.Reason
+				res.PluginLeaseHours = domain.NormalizeEpisodesRefreshLeaseHours(hookRes.LeaseHours)
+				if hookRes.TotalEpisode > res.RemoteTotal {
+					res.RemoteTotal = hookRes.TotalEpisode
+				}
+			} else if c.deps.Logger != nil {
+				c.deps.Logger.WarnContext(ctx, "subscribe.episodes_refresh 钩子返回越界总集数，已拦截忽略",
+					"sub_id", sub.ID,
+					"name", sub.Name,
+					"total_episode", hookRes.TotalEpisode,
+					"source", hookRes.Source,
+				)
+			}
 		}
 	}
 
-	isEndedStatus := statusStr == "ended" || statusStr == "canceled" || statusStr == "cancelled"
-	isOngoingStatus := statusStr == "returning series" ||
-		statusStr == "in production" ||
-		statusStr == "planned" ||
-		statusStr == "pilot" ||
-		(inProduction && !isEndedStatus)
-
-	return tvSeasonRefreshResult{
-		RemoteTotal:     remoteTotal,
-		BlockCompletion: hasStatusSignal && isOngoingStatus && !isPastSeason,
-		SeriesStatus:    statusStr,
-	}
+	return res
 }
 
 func (c *SubscribeChain) applyTVSeasonRefreshLocked(ctx context.Context, sub *SubscribeRecord, res tvSeasonRefreshResult) bool {
 	if sub == nil || sub.Type != domain.MediaTypeTV || isManualTotalEpisode(sub) {
+		return false
+	}
+	if res.PluginOverride && res.PluginTotalEpisode >= 1 && res.PluginTotalEpisode <= MaxBackfillEpisodeNumber {
+		if res.PluginTotalEpisode != sub.TotalEpisode {
+			origTotal := sub.TotalEpisode
+			sub.TotalEpisode = res.PluginTotalEpisode
+			if sub.Note == nil {
+				sub.Note = make(map[string]any)
+			}
+			for k, v := range formatEpisodesRefreshLeaseMeta(c.deps.NowFunc(), res) {
+				sub.Note[k] = v
+			}
+			c.reconcileTVProgressLocked(sub)
+			if c != nil && c.deps.Logger != nil {
+				c.deps.Logger.InfoContext(ctx, "subscribe.episodes_refresh 同步钩子覆写订阅总集数",
+					"sub_id", sub.ID,
+					"name", sub.Name,
+					"season", sub.Season,
+					"original_total_episode", origTotal,
+					"new_total_episode", sub.TotalEpisode,
+					"lack_episode", sub.LackEpisode,
+					"source", res.PluginSource,
+					"reason", res.PluginReason,
+					"lease_hours", res.PluginLeaseHours,
+				)
+			}
+			return true
+		}
 		return false
 	}
 	// 连载中剧集总集数只增不减，不因数据源临时减少或请求失败而回退
@@ -14141,10 +14314,10 @@ func (c *SubscribeChain) applyTVSeasonRefreshLocked(ctx context.Context, sub *Su
 	return true
 }
 
-// RefreshActiveTVSeasonTotals 周期性向 TMDB 强制刷新全部未锁定活跃剧集订阅的季总集数：
+// RefreshActiveTVSeasonTotals 周期性向 TMDB 及 subscribe.episodes_refresh 插件强制刷新全部未锁定活跃剧集订阅的季总集数：
 // 解决订阅创建时 TMDB 尚未编辑完（例如仅收录前 6 集）导致未集齐期间总集数长期滞后的问题。
 func (c *SubscribeChain) RefreshActiveTVSeasonTotals(ctx context.Context) int {
-	if c == nil || c.deps.Repo == nil || c.deps.MediaChain == nil {
+	if c == nil || c.deps.Repo == nil || (c.deps.MediaChain == nil && c.deps.EpisodesRefreshHook == nil) {
 		return 0
 	}
 	if _, hasScope := ctx.Value(tvRefreshScopeKey{}).(*tvRefreshRoundCache); !hasScope {
@@ -14163,7 +14336,7 @@ func (c *SubscribeChain) RefreshActiveTVSeasonTotals(ctx context.Context) int {
 			continue
 		}
 		refreshRes := c.fetchTVSeasonRefresh(ctx, ref)
-		if refreshRes.FetchFailed || refreshRes.RemoteTotal <= ref.TotalEpisode || refreshRes.RemoteTotal > 2000 {
+		if !hasEffectiveTVRefreshResult(ref, refreshRes) {
 			continue
 		}
 		unlock, lerr := c.deps.SubLock.Acquire(ctx, ref.ID)
@@ -14187,13 +14360,13 @@ func (c *SubscribeChain) RefreshActiveTVSeasonTotals(ctx context.Context) int {
 	return expandedCount
 }
 
-// ApplyLiveTVSeasonTotalRefresh 在内存对象上强制拉取 TMDB 最新季集数并扩容（供编辑页解锁总集数保存时即时追更）。
+// ApplyLiveTVSeasonTotalRefresh 在内存对象上强制拉取 TMDB 及插件最新季集数并扩容（供编辑页解锁总集数保存时即时追更）。
 func (c *SubscribeChain) ApplyLiveTVSeasonTotalRefresh(ctx context.Context, sub *SubscribeRecord) bool {
 	if !c.shouldRefreshBeforeCompletion(sub) {
 		return false
 	}
 	refreshRes := c.fetchTVSeasonRefresh(ctx, sub)
-	if refreshRes.FetchFailed || refreshRes.RemoteTotal <= sub.TotalEpisode || refreshRes.RemoteTotal > 2000 {
+	if !hasEffectiveTVRefreshResult(sub, refreshRes) {
 		return false
 	}
 	return c.applyTVSeasonRefreshLocked(ctx, sub, refreshRes)

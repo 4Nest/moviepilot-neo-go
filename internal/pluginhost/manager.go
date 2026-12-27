@@ -1057,6 +1057,8 @@ func (m *Manager) ResetPlugin(ctx context.Context, pluginID string) error {
 		return fmt.Errorf("未找到插件: %s", pluginID)
 	}
 	manifest := mp.getManifest()
+	// #6：清空插件数据前先向目标运行中插件发送 plugin.data.reset 前置同步回调（短超时 fail-open，绝不阻断重置）
+	m.invokePluginDataResetLocked(ctx, mp, "reset", "plugin_reset")
 	m.stopPluginLocked(ctx, mp)
 
 	// BUG-251：收集 Config 与 KV 清理错误，任一失败立即返回错误而不假装重启成功

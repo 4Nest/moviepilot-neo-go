@@ -684,7 +684,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			authSvc.SetPluginHooks(pluginMgr)
 			searchChain.SetEpisodeRemapHook(pluginMgr)
 			transferChain.SetEpisodeRemapHook(pluginMgr)
-			dlAdapter.WithEpisodeRemapHook(pluginMgr)
+			transferChain.SetTransferInterceptHook(pluginMgr)
+			dlAdapter.WithEpisodeRemapHook(pluginMgr).
+				WithResourceSubmitHook(pluginMgr).
+				WithResourceDownloadHook(pluginMgr)
 			if err := pluginMgr.StartAll(ctx); err != nil {
 				sysLog.WarnContext(ctx, "启动外挂插件子进程存在警告", "error", err.Error())
 			}
@@ -695,10 +698,20 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	var pluginHooks domain.PluginHookInvoker
 	var episodeRemapHooks domain.EpisodeRemapHookInvoker
 	var transferRenameHooks domain.TransferRenameHookInvoker
+	var completionCheckHooks domain.SubscribeCompletionCheckHookInvoker
+	var episodesRefreshHooks domain.SubscribeEpisodesRefreshHookInvoker
+	var resourceSelectionHooks domain.ResourceSelectionHookInvoker
+	var resourceSubmitHooks domain.ResourceSubmitHookInvoker
+	var resourceDownloadHooks domain.ResourceDownloadHookInvoker
 	if pluginMgr != nil {
 		pluginHooks = pluginMgr
 		episodeRemapHooks = pluginMgr
 		transferRenameHooks = pluginMgr
+		completionCheckHooks = pluginMgr
+		episodesRefreshHooks = pluginMgr
+		resourceSelectionHooks = pluginMgr
+		resourceSubmitHooks = pluginMgr
+		resourceDownloadHooks = pluginMgr
 	}
 	subNowFunc := opts.NowFunc
 	if subNowFunc == nil {
@@ -726,9 +739,14 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Recognizer:     recognizer,
 		Filter:      torrentFilter,
 		StrmStore:        database,
-		PluginHooks:      pluginHooks,
-		EpisodeRemapHook: episodeRemapHooks,
-		Events:           bus,
+		PluginHooks:           pluginHooks,
+		EpisodeRemapHook:      episodeRemapHooks,
+		CompletionCheckHook:   completionCheckHooks,
+		EpisodesRefreshHook:   episodesRefreshHooks,
+		ResourceSelectionHook: resourceSelectionHooks,
+		ResourceSubmitHook:    resourceSubmitHooks,
+		ResourceDownloadHook:  resourceDownloadHooks,
+		Events:                bus,
 		SubLock:               subLock,
 		DetailSubtitleFetcher: spiderReg.FetchDetailSubtitle,
 		NowFunc:               subNowFunc,
