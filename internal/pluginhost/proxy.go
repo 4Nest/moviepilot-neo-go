@@ -511,6 +511,7 @@ func (m *Manager) ServeProxy(w http.ResponseWriter, r *http.Request, pluginID, r
 
 	token := rt.Token()
 	targetPath := "/_proxy" + normPath
+	shouldSyncRuntimeStatus := isProxyRuntimeSyncMethod(r.Method)
 
 	proxy := &httputil.ReverseProxy{
 		Transport: rt.Transport(),
@@ -547,6 +548,9 @@ func (m *Manager) ServeProxy(w http.ResponseWriter, r *http.Request, pluginID, r
 				return &http.MaxBytesError{Limit: maxBytes}
 			}
 			hardenProxyResponseHeaders(resp.Header)
+			if shouldSyncRuntimeStatus {
+				m.syncPluginRuntimeStatusIfDirty(mp, rt, resp.StatusCode)
+			}
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
@@ -566,6 +570,15 @@ func (m *Manager) ServeProxy(w http.ResponseWriter, r *http.Request, pluginID, r
 	}
 
 	proxy.ServeHTTP(w, r)
+}
+
+func isProxyRuntimeSyncMethod(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
 }
 
 func scrubInboundProxyHeaders(h http.Header) {
