@@ -281,6 +281,7 @@ type SubscribeRecord struct {
 	Sites               []int64                   `json:"sites,omitempty"`
 	Downloader          string                    `json:"downloader,omitempty"`
 	SavePath            string                    `json:"save_path,omitempty"`
+	Filter              string                    `json:"filter,omitempty"`
 	FilterGroups        []string                  `json:"filter_groups,omitempty"`
 	Include             string                    `json:"include,omitempty"`
 	Exclude             string                    `json:"exclude,omitempty"`

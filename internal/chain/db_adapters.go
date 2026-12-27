@@ -483,7 +483,7 @@ const subscribeSelectCols = `
 	username, sites, downloader, best_version, best_version_full, current_priority,
 	episode_priority, version_rules, version_progress, decision_summary, version_mode,
 	save_path, search_imdbid, skip_library_check, include_variants, include_variant_types,
-	include, exclude, quality, resolution, effect, media_category, filter_groups, episode_group`
+	filter, include, exclude, quality, resolution, effect, media_category, filter_groups, episode_group`
 
 // subscribeLiteSelectCols 省略巨型 decision_summary JSON 列，供定时任务、RSS 匹配、日历、入库回消等无需决策明细的路径零开销读取。
 const subscribeLiteSelectCols = `
@@ -493,7 +493,7 @@ const subscribeLiteSelectCols = `
 	username, sites, downloader, best_version, best_version_full, current_priority,
 	episode_priority, version_rules, version_progress, version_mode,
 	save_path, search_imdbid, skip_library_check, include_variants, include_variant_types,
-	include, exclude, quality, resolution, effect, media_category, filter_groups, episode_group`
+	filter, include, exclude, quality, resolution, effect, media_category, filter_groups, episode_group`
 
 type subscribeScanMode int
 
@@ -583,7 +583,7 @@ func scanSubscribeRowWithMode(row interface{ Scan(...any) error }, mode subscrib
 		year, mtype, keyword, imdb, douban, mediaSource, mediaID, poster, backdrop, desc, customWords              sql.NullString
 		noteRaw, lastUpdate, createdDate, username, sitesRaw, downloader                                     sql.NullString
 		epPriRaw, verRulesRaw, verProgRaw, decSumRaw, verMode, savePath, incVarTypesRaw                      sql.NullString
-		inc, exc, qual, res, eff, mediaCat, filterGroupsRaw, epGroup                                         sql.NullString
+		filterCol, inc, exc, qual, res, eff, mediaCat, filterGroupsRaw, epGroup                              sql.NullString
 		tmdbID, bangumiID, season, totalEp, startEp, lackEp, bestVer, bestVerFull, curPri, searchIMDB, skipL sql.NullInt64
 		incVar                                                                                               sql.NullInt64
 		vote                                                                                                 sql.NullFloat64
@@ -597,7 +597,7 @@ func scanSubscribeRowWithMode(row interface{ Scan(...any) error }, mode subscrib
 			&username, &sitesRaw, &downloader, &bestVer, &bestVerFull, &curPri,
 			&epPriRaw, &verRulesRaw, &verProgRaw, &verMode,
 			&savePath, &searchIMDB, &skipL, &incVar, &incVarTypesRaw,
-			&inc, &exc, &qual, &res, &eff, &mediaCat, &filterGroupsRaw, &epGroup,
+			&filterCol, &inc, &exc, &qual, &res, &eff, &mediaCat, &filterGroupsRaw, &epGroup,
 		)
 	} else {
 		err = row.Scan(
@@ -607,7 +607,7 @@ func scanSubscribeRowWithMode(row interface{ Scan(...any) error }, mode subscrib
 			&username, &sitesRaw, &downloader, &bestVer, &bestVerFull, &curPri,
 			&epPriRaw, &verRulesRaw, &verProgRaw, &decSumRaw, &verMode,
 			&savePath, &searchIMDB, &skipL, &incVar, &incVarTypesRaw,
-			&inc, &exc, &qual, &res, &eff, &mediaCat, &filterGroupsRaw, &epGroup,
+			&filterCol, &inc, &exc, &qual, &res, &eff, &mediaCat, &filterGroupsRaw, &epGroup,
 		)
 	}
 	if err != nil {
@@ -644,6 +644,7 @@ func scanSubscribeRowWithMode(row interface{ Scan(...any) error }, mode subscrib
 	rec.SearchIMDBID = searchIMDB.Int64 != 0
 	rec.SkipLibraryCheck = skipL.Int64 != 0
 	rec.IncludeVariants = incVar.Int64 != 0
+	rec.Filter = filterCol.String
 	rec.Include = inc.String
 	rec.Exclude = exc.String
 	rec.Quality = qual.String
@@ -1021,7 +1022,7 @@ func (r *DBSubscribeRepository) CreateSubscribe(ctx context.Context, sub *Subscr
 		sub.Username, sitesStr, sub.Downloader, boolToInt(sub.BestVersion), boolToInt(sub.BestVersionFull), sub.CurrentPriority,
 		epPriStr, verRulesStr, verProgStr, decSumStr, sub.VersionMode,
 		sub.SavePath, boolToInt(sub.SearchIMDBID), boolToInt(sub.SkipLibraryCheck), boolToInt(sub.IncludeVariants), incVarTypesStr,
-		sub.Include, sub.Exclude, sub.Quality, sub.Resolution, sub.Effect, sub.MediaCategory, filterGroupsStr, epGroupArg,
+		sub.Filter, sub.Include, sub.Exclude, sub.Quality, sub.Resolution, sub.Effect, sub.MediaCategory, filterGroupsStr, epGroupArg,
 	}
 	q := `INSERT INTO subscribe (
 		name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, media_source, media_id, season,
@@ -1030,8 +1031,8 @@ func (r *DBSubscribeRepository) CreateSubscribe(ctx context.Context, sub *Subscr
 		username, sites, downloader, best_version, best_version_full, current_priority,
 		episode_priority, version_rules, version_progress, decision_summary, version_mode,
 		save_path, search_imdbid, skip_library_check, include_variants, include_variant_types,
-		include, exclude, quality, resolution, effect, media_category, filter_groups, episode_group
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+		filter, include, exclude, quality, resolution, effect, media_category, filter_groups, episode_group
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 
 	if r.db.Dialect == db.DialectPostgres {
 		var id int64
@@ -1068,7 +1069,7 @@ func (r *DBSubscribeRepository) SaveSubscribe(ctx context.Context, sub *Subscrib
 			best_version = ?, best_version_full = ?, current_priority = ?, episode_priority = ?,
 			version_rules = ?, version_progress = ?, decision_summary = ?, version_mode = ?,
 			save_path = ?, search_imdbid = ?, skip_library_check = ?, include_variants = ?,
-			include_variant_types = ?, include = ?, exclude = ?, quality = ?, resolution = ?,
+			include_variant_types = ?, filter = ?, include = ?, exclude = ?, quality = ?, resolution = ?,
 			effect = ?, media_category = ?, filter_groups = ?, episode_group = ?
 		WHERE id = ?`,
 		sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.MediaSource, sub.MediaID, sub.Season,
@@ -1078,7 +1079,7 @@ func (r *DBSubscribeRepository) SaveSubscribe(ctx context.Context, sub *Subscrib
 		boolToInt(sub.BestVersion), boolToInt(sub.BestVersionFull), sub.CurrentPriority, marshalJSONStr(sub.EpisodePriority),
 		marshalJSONStr(sub.VersionRules), marshalJSONStr(sub.VersionProgress), marshalJSONStr(sub.DecisionSummary), sub.VersionMode,
 		sub.SavePath, boolToInt(sub.SearchIMDBID), boolToInt(sub.SkipLibraryCheck), boolToInt(sub.IncludeVariants),
-		marshalJSONStr(sub.IncludeVariantTypes), sub.Include, sub.Exclude, sub.Quality, sub.Resolution,
+		marshalJSONStr(sub.IncludeVariantTypes), sub.Filter, sub.Include, sub.Exclude, sub.Quality, sub.Resolution,
 		sub.Effect, sub.MediaCategory, marshalJSONStr(sub.FilterGroups), epGroupArg,
 		sub.ID,
 	)
@@ -1105,7 +1106,7 @@ func (r *DBSubscribeRepository) SaveSubscribeWithoutDecision(ctx context.Context
 			best_version = ?, best_version_full = ?, current_priority = ?, episode_priority = ?,
 			version_rules = ?, version_progress = ?, version_mode = ?,
 			save_path = ?, search_imdbid = ?, skip_library_check = ?, include_variants = ?,
-			include_variant_types = ?, include = ?, exclude = ?, quality = ?, resolution = ?,
+			include_variant_types = ?, filter = ?, include = ?, exclude = ?, quality = ?, resolution = ?,
 			effect = ?, media_category = ?, filter_groups = ?, episode_group = ?
 		WHERE id = ?`,
 		sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.MediaSource, sub.MediaID, sub.Season,
@@ -1115,7 +1116,7 @@ func (r *DBSubscribeRepository) SaveSubscribeWithoutDecision(ctx context.Context
 		boolToInt(sub.BestVersion), boolToInt(sub.BestVersionFull), sub.CurrentPriority, marshalJSONStr(sub.EpisodePriority),
 		marshalJSONStr(sub.VersionRules), marshalJSONStr(sub.VersionProgress), sub.VersionMode,
 		sub.SavePath, boolToInt(sub.SearchIMDBID), boolToInt(sub.SkipLibraryCheck), boolToInt(sub.IncludeVariants),
-		marshalJSONStr(sub.IncludeVariantTypes), sub.Include, sub.Exclude, sub.Quality, sub.Resolution,
+		marshalJSONStr(sub.IncludeVariantTypes), sub.Filter, sub.Include, sub.Exclude, sub.Quality, sub.Resolution,
 		sub.Effect, sub.MediaCategory, marshalJSONStr(sub.FilterGroups), epGroupArg,
 		sub.ID,
 	)
@@ -1214,14 +1215,14 @@ func (r *DBSubscribeRepository) ArchiveSubscribe(ctx context.Context, sub *Subsc
 			INSERT INTO subscribehistory (
 				name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, media_source, media_id, season,
 				poster, backdrop, description, vote, custom_words,
-				include, exclude, quality, resolution, effect,
+				filter, include, exclude, quality, resolution, effect,
 				total_episode, start_episode, date, username, sites, best_version, best_version_full,
 				episode_priority, version_rules, version_progress, version_mode, save_path,
 				search_imdbid, media_category, filter_groups, episode_group
-			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.MediaSource, sub.MediaID, sub.Season,
 			sub.Poster, sub.Backdrop, sub.Description, sub.Vote, sub.CustomWords,
-			sub.Include, sub.Exclude, sub.Quality, sub.Resolution, sub.Effect,
+			sub.Filter, sub.Include, sub.Exclude, sub.Quality, sub.Resolution, sub.Effect,
 			sub.TotalEpisode, sub.StartEpisode, time.Now().Format("2006-01-02 15:04:05"), sub.Username,
 			marshalJSONStr(sub.Sites), boolToInt(sub.BestVersion), bestVerFullArg,
 			marshalJSONStr(sub.EpisodePriority), marshalJSONStr(sub.VersionRules), marshalJSONStr(sub.VersionProgress),

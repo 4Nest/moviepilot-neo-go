@@ -1917,6 +1917,11 @@ func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *c
 	if len(s.IncludeVariantTypes) > 0 {
 		varTypesCopy = append([]string(nil), s.IncludeVariantTypes...)
 	}
+	mediaSource, mediaID := resolveSubscribeMediaIdentity(s)
+	filterVal := strings.TrimSpace(s.Filter)
+	if filterVal == "" && len(fgCopy) == 1 {
+		filterVal = strings.TrimSpace(fgCopy[0])
+	}
 	return pluginsdk.SubscribeItem{
 		ID:                           s.ID,
 		Name:                         s.Name,
@@ -1927,6 +1932,8 @@ func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *c
 		IMDBID:                       s.IMDBID,
 		DoubanID:                     s.DoubanID,
 		BangumiID:                    s.BangumiID,
+		MediaSource:                  mediaSource,
+		MediaID:                      mediaID,
 		Season:                       &se,
 		EpisodeGroup:                 epGroup,
 		Poster:                       s.Poster,
@@ -1941,6 +1948,7 @@ func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *c
 		Downloader:                   s.Downloader,
 		SavePath:                     s.SavePath,
 		TargetStorage:                s.TargetStorage,
+		Filter:                       filterVal,
 		FilterGroups:                 fgCopy,
 		Include:                      s.Include,
 		Exclude:                      s.Exclude,
@@ -2169,6 +2177,7 @@ func buildSubscribeRecordFromPluginRequest(req pluginsdk.AddSubscribeRequest, sa
 		Description:         strings.TrimSpace(req.Description),
 		Username:            req.Username,
 		Sites:               append([]int64(nil), req.Sites...),
+		Filter:              strings.TrimSpace(req.Filter),
 		FilterGroups:        append([]string(nil), req.FilterGroups...),
 		Downloader:          strings.TrimSpace(req.Downloader),
 		SavePath:            savePath,
@@ -4119,20 +4128,10 @@ func toMCPSubscribe(s *chain.SubscribeRecord) mcp.SubscribeRecord {
 	if s.EpisodeGroup != nil {
 		eg = *s.EpisodeGroup
 	}
-	var mediaSource, mediaID string
-	switch {
-	case s.TMDBID > 0:
-		mediaSource = "themoviedb"
-		mediaID = strconv.Itoa(s.TMDBID)
-	case s.DoubanID != "":
-		mediaSource = "douban"
-		mediaID = s.DoubanID
-	case s.BangumiID > 0:
-		mediaSource = "bangumi"
-		mediaID = strconv.Itoa(s.BangumiID)
-	default:
-		mediaSource = strings.TrimSpace(s.MediaSource)
-		mediaID = strings.TrimSpace(s.MediaID)
+	mediaSource, mediaID := resolveSubscribeMediaIdentity(s)
+	filterVal := strings.TrimSpace(s.Filter)
+	if filterVal == "" && len(s.FilterGroups) == 1 {
+		filterVal = strings.TrimSpace(s.FilterGroups[0])
 	}
 	return mcp.SubscribeRecord{
 		ID:                  s.ID,
@@ -4161,15 +4160,36 @@ func toMCPSubscribe(s *chain.SubscribeRecord) mcp.SubscribeRecord {
 		Effect:              s.Effect,
 		Include:             s.Include,
 		Exclude:             s.Exclude,
+		Filter:              filterVal,
 		FilterGroups:        s.FilterGroups,
 		Sites:               s.Sites,
 		SavePath:            s.SavePath,
+		TargetStorage:       s.TargetStorage,
 		Downloader:          s.Downloader,
+		ReleaseGroup:        s.ReleaseGroup,
+		EpisodeOffset:       s.EpisodeOffset,
+		Poster:              s.Poster,
 		CustomWords:         s.CustomWords,
 		Keyword:             s.Keyword,
 		EpisodeGroup:        eg,
 		MediaCategory:       s.MediaCategory,
 		LastUpdate:          s.LastUpdate,
+	}
+}
+
+func resolveSubscribeMediaIdentity(s *chain.SubscribeRecord) (string, string) {
+	if s == nil {
+		return "", ""
+	}
+	switch {
+	case s.TMDBID > 0:
+		return "themoviedb", strconv.Itoa(s.TMDBID)
+	case strings.TrimSpace(s.DoubanID) != "":
+		return "douban", strings.TrimSpace(s.DoubanID)
+	case s.BangumiID > 0:
+		return "bangumi", strconv.Itoa(s.BangumiID)
+	default:
+		return strings.TrimSpace(s.MediaSource), strings.TrimSpace(s.MediaID)
 	}
 }
 

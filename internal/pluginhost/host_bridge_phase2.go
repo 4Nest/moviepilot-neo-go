@@ -274,7 +274,8 @@ func (m *Manager) registerPhase2HostRoutes(
 						writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: ErrSubscribeNotFound.Error()})
 						return
 					}
-					writeBridgeJSON(w, http.StatusOK, item)
+					cleanItem := sanitizePluginSubscribeItem(*item)
+					writeBridgeJSON(w, http.StatusOK, &cleanItem)
 				})(w, r)
 				return
 			case http.MethodPut:
@@ -671,6 +672,11 @@ func (m *Manager) handleHostCreateSubscribe(w http.ResponseWriter, r *http.Reque
 		}
 		if res == nil {
 			res = &pluginsdk.CreateSubscribeResponse{Success: true}
+		} else if res.Subscribe != nil {
+			clean := sanitizePluginSubscribeItem(*res.Subscribe)
+			cp := *res
+			cp.Subscribe = &clean
+			res = &cp
 		}
 		m.logHost("INFO", "plugin:"+pluginID, "插件受控创建订阅完成", map[string]any{
 			"plugin_id":    pluginID,
@@ -780,6 +786,11 @@ func (m *Manager) handleHostUpdateSubscribe(w http.ResponseWriter, r *http.Reque
 	}
 	if res == nil {
 		res = &pluginsdk.UpdateSubscribeResponse{Success: true}
+	} else if res.Subscribe != nil {
+		clean := sanitizePluginSubscribeItem(*res.Subscribe)
+		cp := *res
+		cp.Subscribe = &clean
+		res = &cp
 	}
 	m.logHost("INFO", "plugin:"+pluginID, "插件受控更新订阅完成", map[string]any{
 		"plugin_id":    pluginID,

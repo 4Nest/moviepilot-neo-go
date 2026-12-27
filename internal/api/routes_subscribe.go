@@ -1801,6 +1801,9 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	if present["save_path"] {
 		merged.SavePath = stripLocalStoragePrefix(rec.SavePath)
 	}
+	if present["filter"] {
+		merged.Filter = strings.TrimSpace(rec.Filter)
+	}
 	if present["filter_groups"] {
 		merged.FilterGroups = rec.FilterGroups
 	}

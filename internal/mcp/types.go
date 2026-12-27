@@ -319,10 +319,15 @@ type SubscribeRecord struct {
 	Effect              string   `json:"effect"`
 	Include             string   `json:"include"`
 	Exclude             string   `json:"exclude"`
+	Filter              string   `json:"filter,omitempty"`
 	FilterGroups        []string `json:"filter_groups"`
 	Sites               []int64  `json:"sites"`
 	SavePath            string   `json:"save_path"`
+	TargetStorage       string   `json:"target_storage,omitempty"`
 	Downloader          string   `json:"downloader"`
+	ReleaseGroup        string   `json:"release_group,omitempty"`
+	EpisodeOffset       string   `json:"episode_offset,omitempty"`
+	Poster              string   `json:"poster,omitempty"`
 	CustomWords         string   `json:"custom_words"`
 	Keyword             string   `json:"keyword"`
 	EpisodeGroup        string   `json:"episode_group,omitempty"`

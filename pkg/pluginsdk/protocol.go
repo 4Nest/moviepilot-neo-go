@@ -537,6 +537,8 @@ type SubscribeItem struct {
 	IMDBID                       string   `json:"imdbid,omitempty"`
 	DoubanID                     string   `json:"doubanid,omitempty"`
 	BangumiID                    int      `json:"bangumiid,omitempty"`
+	MediaSource                  string   `json:"media_source,omitempty"`
+	MediaID                      string   `json:"media_id,omitempty"`
 	Season                       *int     `json:"season,omitempty"`
 	EpisodeGroup                 string   `json:"episode_group,omitempty"`
 	Poster                       string   `json:"poster,omitempty"`
@@ -551,6 +553,7 @@ type SubscribeItem struct {
 	Downloader                   string   `json:"downloader,omitempty"`
 	SavePath                     string   `json:"save_path,omitempty"`
 	TargetStorage                string   `json:"target_storage,omitempty"`
+	Filter                       string   `json:"filter,omitempty"`
 	FilterGroups                 []string `json:"filter_groups,omitempty"`
 	Include                      string   `json:"include,omitempty"`
 	Exclude                      string   `json:"exclude,omitempty"`
