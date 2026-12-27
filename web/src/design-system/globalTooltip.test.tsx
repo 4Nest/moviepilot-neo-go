@@ -171,4 +171,40 @@ describe('GlobalTooltipHost', () => {
       rectSpy.mockRestore()
     }
   })
+
+  it('未截断且与可见文本重复的非交互纯文本不弹出冗余 Tooltip，但交互按钮始终保留提示', () => {
+    render(
+      <>
+        <GlobalTooltipHost />
+        <p data-testid="full-text" title="公共 L1 硬门槛：拦截低质与黑名单">
+          公共 L1 硬门槛：拦截低质与黑名单
+        </p>
+        <button type="button" data-testid="action-btn" title="删除规则组">
+          删除规则组
+        </button>
+      </>,
+    )
+
+    const fullText = screen.getByTestId('full-text')
+    mockElementRect(fullText, { left: 100, top: 200, width: 240, height: 24 })
+    Object.defineProperty(fullText, 'clientWidth', { configurable: true, value: 240 })
+    Object.defineProperty(fullText, 'scrollWidth', { configurable: true, value: 240 })
+    Object.defineProperty(fullText, 'clientHeight', { configurable: true, value: 24 })
+    Object.defineProperty(fullText, 'scrollHeight', { configurable: true, value: 24 })
+
+    fireEvent.pointerOver(fullText, { bubbles: true, pointerType: 'mouse' })
+    expect(fullText.getAttribute('title')).toBeNull()
+    act(() => {
+      vi.advanceTimersByTime(300)
+    })
+    expect(screen.queryByRole('tooltip')).toBeNull()
+
+    const btn = screen.getByTestId('action-btn')
+    mockElementRect(btn, { left: 100, top: 240, width: 80, height: 28 })
+    fireEvent.pointerOver(btn, { bubbles: true, pointerType: 'mouse' })
+    act(() => {
+      vi.advanceTimersByTime(300)
+    })
+    expect(screen.getByRole('tooltip')).toHaveTextContent('删除规则组')
+  })
 })

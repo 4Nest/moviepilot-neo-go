@@ -40,6 +40,7 @@ import {
   DYNAMIC_OPTION_ITEMS,
   FILTER_PROFILE_TEMPLATES,
   L2_TIER_QUICK_PRESETS,
+  L2_TIER_SOURCE_OPTION_ITEMS,
   L3_FEATURE_CATALOG,
   MEDIA_CATEGORY_PRESETS,
   RESOLUTION_OPTIONS,
@@ -949,7 +950,8 @@ export function FilterRuleGroupModal({
                           </div>
 
                           {isExpanded && (
-                            <div className="px-3.5 pb-3.5 pt-2.5 border-t border-[var(--mp-hairline)] space-y-3">
+                            <div className="px-3.5 pb-4 pt-3 border-t border-[var(--mp-hairline)] space-y-3">
+                              {/* 1. 基础标识与制作组限定 */}
                               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                                 <div>
                                   <Label htmlFor={`filter-tier-${idx}-name`} className="mp-text-ui">档位名称</Label>
@@ -973,7 +975,8 @@ export function FilterRuleGroupModal({
                                 </div>
                               </div>
 
-                              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                              {/* 2. 分辨率与视频编码对称两列（各 1 行，避免左右高度失衡） */}
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
                                 <div>
                                   <div className="block mp-text-ui font-medium text-[var(--fg-secondary)] mb-1.5">分辨率</div>
                                   <MultiChipToggle
@@ -981,15 +984,6 @@ export function FilterRuleGroupModal({
                                     selected={tier.resolutions || []}
                                     onChange={v => updateTier(idx, { resolutions: v })}
                                     normalize={normalizeResolutionValue}
-                                  />
-                                </div>
-                                <div>
-                                  <div className="block mp-text-ui font-medium text-[var(--fg-secondary)] mb-1.5">来源</div>
-                                  <MultiChipToggle
-                                    options={SOURCE_OPTION_ITEMS}
-                                    selected={tier.sources || []}
-                                    onChange={v => updateTier(idx, { sources: v })}
-                                    normalize={normalizeSourceValue}
                                   />
                                 </div>
                                 <div>
@@ -1001,14 +995,34 @@ export function FilterRuleGroupModal({
                                     normalize={normalizeCodecValue}
                                   />
                                 </div>
-                                <div>
-                                  <div className="block mp-text-ui font-medium text-[var(--fg-secondary)] mb-1.5">动态范围</div>
-                                  <MultiChipToggle
-                                    options={DYNAMIC_OPTION_ITEMS}
-                                    selected={(tier.dynamic_ranges || []).map(normalizeDynamicRangeValue)}
-                                    onChange={v => updateTier(idx, { dynamic_ranges: v })}
-                                  />
+                              </div>
+
+                              {/* 3. 来源全宽流式排布（不含枪版；枪版统一在前置/L1 排除；仅旧配置已选时允许取消） */}
+                              <div className="pt-2.5 border-t border-[var(--mp-hairline)]/60">
+                                <div className="flex items-center justify-between gap-2 mb-1.5">
+                                  <div className="block mp-text-ui font-medium text-[var(--fg-secondary)]">来源</div>
+                                  <span className="mp-text-ui text-[var(--fg-muted)]">枪版请在前置 / L1 硬门槛排除</span>
                                 </div>
+                                <MultiChipToggle
+                                  options={
+                                    (tier.sources || []).some(s => normalizeSourceValue(s) === 'CAM')
+                                      ? [...L2_TIER_SOURCE_OPTION_ITEMS, { value: 'CAM', label: 'CAM / TS / SCR 枪版' }]
+                                      : L2_TIER_SOURCE_OPTION_ITEMS
+                                  }
+                                  selected={tier.sources || []}
+                                  onChange={v => updateTier(idx, { sources: v })}
+                                  normalize={normalizeSourceValue}
+                                />
+                              </div>
+
+                              {/* 4. 动态范围全宽单行排布 */}
+                              <div className="pt-2.5 border-t border-[var(--mp-hairline)]/60">
+                                <div className="block mp-text-ui font-medium text-[var(--fg-secondary)] mb-1.5">动态范围</div>
+                                <MultiChipToggle
+                                  options={DYNAMIC_OPTION_ITEMS}
+                                  selected={(tier.dynamic_ranges || []).map(normalizeDynamicRangeValue)}
+                                  onChange={v => updateTier(idx, { dynamic_ranges: v })}
+                                />
                               </div>
                             </div>
                           )}

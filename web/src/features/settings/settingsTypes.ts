@@ -729,6 +729,23 @@ export const SOURCE_OPTION_ITEMS: Array<{ value: string; label: string }> = [
   { value: 'CAM', label: 'CAM / TS / SCR 枪版' },
 ]
 
+// L2 品质分档来源列表：排除 CAM/TS/SCR 枪版（枪版统一在 L1 硬门槛排除），按蓝光 → 流媒体 → 广播与光盘排列
+export const L2_TIER_SOURCE_OPTION_ITEMS: Array<{ value: string; label: string }> = [
+  { value: 'BLU', label: '蓝光原盘 (BLU)' },
+  { value: 'Remux', label: 'REMUX' },
+  { value: 'BluRay', label: 'BluRay 蓝光' },
+  { value: 'BDRIP', label: 'BDRip 蓝光压制' },
+  { value: 'ENCODE', label: '蓝光压制 (ENCODE)' },
+  { value: 'PUREWEBDL', label: '纯正 WEB-DL' },
+  { value: 'WEB-DL', label: 'WEB-DL / Rip' },
+  { value: 'HDTV', label: 'HDTV' },
+  { value: 'HDDVD', label: 'HD DVD' },
+  { value: 'DVD', label: 'DVD 原盘' },
+  { value: 'DVDRip', label: 'DVDRip 压制' },
+  { value: 'TVRip', label: 'TVRip' },
+  { value: 'HDRip', label: 'HDRip' },
+]
+
 export function normalizeSourceValue(raw: string): string {
   const trimmed = String(raw || '').trim()
   if (!trimmed) return ''

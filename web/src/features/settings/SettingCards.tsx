@@ -925,32 +925,43 @@ export function FilterRuleGroupCard({
   const isPreFilter = Boolean(profile.is_pre_filter)
   const tiers = profile.l2_tiers || []
   const tierCount = tiers.length
-  const weightCount = profile.l3_weights?.length || 0
+  const categoryList = String(profile.category || '')
+    .split(/[,，|｜;；]/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  const compactCategories =
+    categoryList.length > 2
+      ? `${categoryList.slice(0, 2).join('、')} +${categoryList.length - 2}`
+      : categoryList.join('、')
   const scopeLabel = isPreFilter
     ? profile.media_type
       ? `${profile.media_type}前置门禁`
       : '全局前置门禁'
     : profile.media_type
-      ? `${profile.media_type}${profile.category ? ` · ${profile.category}` : ''}`
-      : profile.category
-        ? `全部媒体 · ${profile.category}`
+      ? `${profile.media_type}${compactCategories ? ` · ${compactCategories}` : ''}`
+      : compactCategories
+        ? `全部媒体 · ${compactCategories}`
         : '全部媒体'
-  const tierChain = isPreFilter
-    ? profile.description || '自动串联叠加 L1 硬门槛（防枪版 / 黑名单 / 动态范围红线）'
+  const fullCategoryLabel =
+    categoryList.length > 2
+      ? `${profile.media_type || '全部媒体'} · ${categoryList.join('、')}`
+      : undefined
+  const tierPreview = isPreFilter
+    ? '自动串联所有分类 · 统一拦截低质与黑名单'
     : tiers
-        .slice(0, 3)
+        .slice(0, 2)
         .map(t => t.name || t.resolutions?.join('/') || '通用档')
         .join(' → ')
 
   const gateBadges: Array<{ label: string; tone?: 'warn' | 'accent' | 'neutral' }> = []
   if (profile.l1?.require_chinese_sub) gateBadges.push({ label: '必含中字', tone: 'accent' })
-  if (profile.l1?.block_dvp5) gateBadges.push({ label: '排除 P5', tone: 'warn' })
   if ((profile.l1?.blocked_sources || []).some(s => s.toUpperCase() === 'REMUX')) {
     gateBadges.push({ label: '禁 REMUX', tone: 'warn' })
   }
   if ((profile.l1?.blocked_sources || []).some(s => s.toUpperCase() === 'BLU')) {
     gateBadges.push({ label: '禁原盘', tone: 'warn' })
   }
+  if (profile.l1?.block_dvp5) gateBadges.push({ label: '禁 P5', tone: 'warn' })
   if (profile.l1?.require_freeleech) gateBadges.push({ label: '仅 Free', tone: 'neutral' })
   if (profile.l1?.max_size_gb_per_episode) {
     gateBadges.push({ label: `≤${profile.l1.max_size_gb_per_episode}G`, tone: 'neutral' })
@@ -965,86 +976,84 @@ export function FilterRuleGroupCard({
     (profile.l1?.require_chinese_sub ? 1 : 0)
 
   return (
-    <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps} className="justify-between h-full py-3.5">
+    <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps} className="justify-between h-full py-3">
       <div className="flex items-start gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
         <div
           className={cn(
-            'h-[36px] w-[36px] rounded-[9px] shrink-0 flex items-center justify-center',
+            'h-8 w-8 rounded-[8px] shrink-0 flex items-center justify-center',
             isPreFilter
               ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
               : 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
           )}
         >
-          <SlidersHorizontal className="h-4 w-4" />
+          <SlidersHorizontal className="h-3.5 w-3.5" />
         </div>
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2 min-w-0">
-            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
               <span
                 className={cn(
-                  'h-[7px] w-[7px] rounded-full shrink-0',
+                  'h-[6px] w-[6px] rounded-full shrink-0',
                   enabled ? 'bg-[var(--status-ok)]' : 'bg-[var(--fg-muted)]',
                 )}
               />
-              <span className="text-sm font-semibold text-[var(--fg-primary)] leading-5 break-words" title={profile.name}>
+              <span className="text-sm font-semibold text-[var(--fg-primary)] leading-5 truncate">
                 {profile.name}
-              </span>
-              <span className="mp-text-ui tabular-nums text-[var(--fg-muted)] shrink-0">
-                {isPreFilter ? `${l1Count} 项 L1 红线` : `${tierCount} 档 · ${weightCount} 加权`}
               </span>
             </div>
 
-            <CardHoverActions>
-              <CardMoveActions label={`规则组 ${profile.name}`} dragProps={dragProps} inOverlay />
-              <CardIconAction title="删除规则组" danger inOverlay onClick={onDelete}>
-                <Trash2 className="h-3.5 w-3.5" />
-              </CardIconAction>
-            </CardHoverActions>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="mp-text-ui tabular-nums text-[var(--fg-muted)] group-hover:opacity-0 group-focus-within:opacity-0 transition-opacity duration-150">
+                {isPreFilter ? `${l1Count} 项红线` : `${tierCount} 档`}
+              </span>
+              <CardHoverActions>
+                <CardMoveActions label={`规则组 ${profile.name}`} dragProps={dragProps} inOverlay />
+                <CardIconAction title="删除规则组" danger inOverlay onClick={onDelete}>
+                  <Trash2 className="h-3.5 w-3.5" />
+                </CardIconAction>
+              </CardHoverActions>
+            </div>
           </div>
 
-          {tierChain && (
-            <p
-              className="mt-1.5 text-[12px] leading-[1.45] text-[var(--fg-secondary)] line-clamp-2 break-words"
-              title={`${tierChain}${!isPreFilter && tierCount > 3 ? ` 等 ${tierCount} 档` : ''}`}
-            >
-              {tierChain}
-              {!isPreFilter && tierCount > 3 ? (
-                <span className="text-[var(--fg-muted)]"> 等 {tierCount} 档</span>
-              ) : null}
+          {tierPreview && (
+            <p className="mt-1 text-xs leading-[1.45] text-[var(--fg-secondary)] truncate">
+              {tierPreview}
             </p>
           )}
         </div>
       </div>
 
-      <div className="mt-2.5 pt-2 border-t border-[var(--border-hairline)]/60 flex items-center gap-1.5 mp-text-ui text-[var(--fg-muted)] flex-wrap">
+      <div className="mt-2.5 pt-2 border-t border-[var(--border-hairline)]/60 flex items-center justify-between gap-2 min-w-0">
         <span
           className={cn(
-            'px-2 py-0.5 rounded-[5px] mp-text-ui leading-4 break-words',
-            isPreFilter
-              ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)] font-medium'
-              : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
+            'mp-text-ui truncate min-w-0',
+            isPreFilter ? 'text-[var(--status-warn)] font-medium' : 'text-[var(--fg-muted)]',
           )}
-          title={scopeLabel}
+          title={fullCategoryLabel}
         >
           {scopeLabel}
         </span>
-        {gateBadges.slice(0, 3).map(b => (
-          <span
-            key={b.label}
-            className={cn(
-              'px-2 py-0.5 rounded-[5px] mp-text-ui leading-4 shrink-0',
-              b.tone === 'warn'
-                ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
-                : b.tone === 'accent'
-                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                  : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
-            )}
-          >
-            {b.label}
-          </span>
-        ))}
+        {gateBadges.length > 0 && (
+          <div className="flex items-center gap-1 shrink-0">
+            {gateBadges.slice(0, 2).map(b => (
+              <span
+                key={b.label}
+                className={cn(
+                  'px-1.5 py-0.5 rounded-[5px] mp-text-ui leading-4 shrink-0',
+                  b.tone === 'warn'
+                    ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
+                    : b.tone === 'accent'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                      : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
+                )}
+              >
+                {b.label}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
     </InstanceCardShell>
   )

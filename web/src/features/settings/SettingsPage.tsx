@@ -3569,7 +3569,7 @@ export default function SettingsPage() {
             icon={<SlidersHorizontal />}
             tone="accent"
             title="过滤规则组"
-            subtitle="三层过滤（L1-L3）：硬门槛淘汰 · 品质分档洗版 · 特征加权择优"
+            subtitle="按优先级依次匹配 · 拖拽调整顺序"
             instant
             count={filterProfiles.length}
             highlighted={pulseSectionId === 'sec-rule-groups'}

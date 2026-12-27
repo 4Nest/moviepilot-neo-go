@@ -207,6 +207,8 @@ describe('FilterRuleGroupModal Batch 2 alignment (Issue #245)', () => {
     expect(screen.getByRole('button', { name: 'TVRip' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'HDRip' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'VP9' })).toHaveAttribute('aria-pressed', 'true')
+    // L2 品质分档来源不再展示「CAM / TS / SCR 枪版」（枪版仅在 L1 硬门槛排除）
+    expect(screen.queryByRole('button', { name: 'CAM / TS / SCR 枪版' })).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: /保存/ }))
     expect(onSave).toHaveBeenCalledTimes(1)

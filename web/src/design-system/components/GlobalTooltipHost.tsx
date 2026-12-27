@@ -53,6 +53,48 @@ function isManagedByRadixTooltip(el: Element): boolean {
   return false
 }
 
+function isInteractiveTooltipElement(el: Element): boolean {
+  const tag = el.tagName
+  if (
+    tag === 'BUTTON' ||
+    tag === 'A' ||
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    tag === 'SUMMARY'
+  ) {
+    return true
+  }
+  const role = (el.getAttribute('role') || '').toLowerCase()
+  return (
+    role === 'button' ||
+    role === 'link' ||
+    role === 'tab' ||
+    role === 'menuitem' ||
+    role === 'switch' ||
+    role === 'checkbox' ||
+    role === 'radio'
+  )
+}
+
+/**
+ * 判断非交互纯文本元素上的提示是否属于“原地复读”噪音：
+ * 若元素未发生溢出截断（横向/纵向均完整可见），且可见文本已完整呈现提示内容，则静默抑制，
+ * 避免鼠标划过完整卡片标题/正文时弹出遮挡内容的冗余黑框。
+ */
+function isRedundantTextTooltip(el: Element, tipText: string): boolean {
+  if (isInteractiveTooltipElement(el)) return false
+  if (!(el instanceof HTMLElement)) return false
+  const visible = (el.textContent || '').replace(/\s+/g, ' ').trim()
+  const normalizedTip = tipText.replace(/\s+/g, ' ').trim()
+  if (!visible || !normalizedTip) return false
+  const isOverflowed =
+    el.scrollWidth > el.clientWidth + 1 ||
+    el.scrollHeight > el.clientHeight + 1
+  if (isOverflowed) return false
+  return visible === normalizedTip || visible.includes(normalizedTip)
+}
+
 /**
  * 沿 composedPath（原生穿透任意深度 Shadow DOM，覆盖所有官方/ESM 插件）查找首个带提示的元素。
  */
@@ -69,6 +111,7 @@ function findTooltipCandidate(path: EventTarget[]): { el: Element; text: string 
     if (!text) continue
     // 若该元素已由 Radix <Tooltip> 接管，则不弹出重复浮层（但已清理原生 title 避免双框）
     if (isManagedByRadixTooltip(node)) return null
+    if (isRedundantTextTooltip(node, text)) continue
     return { el: node, text }
   }
   return null
