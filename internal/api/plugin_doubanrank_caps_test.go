@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -364,5 +365,102 @@ func TestPluginSubscribeAdapter_SavePathExistOKAndPausedDedup(t *testing.T) {
 	})
 	if err != nil || !hasDB {
 		t.Fatalf("带空白的 DoubanID 查重失败: has=%v err=%v", hasDB, err)
+	}
+}
+
+func TestPluginDoubanGetDouban_ReleaseDatePassThrough(t *testing.T) {
+	ctx := context.Background()
+
+	mockDoubanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rexxar/subject/40901":
+			// Rexxar 主通道：pubdate 含首尾空白与地区后缀
+			_, _ = w.Write([]byte(`{"id":"40901","title":"星际试播剧","year":"2025","type":"tv","pubdate":["  2025-06-15  (中国大陆)"]}`))
+		case "/rexxar/subject/40902":
+			// Rexxar 返回 404，回落 Web JSON-LD 通道
+			w.WriteHeader(http.StatusNotFound)
+		case "/web/subject/40902/":
+			_, _ = w.Write([]byte(`<html><head><script type="application/ld+json">{"@type":"TVSeries","name":"兜底首播剧","datePublished":"  2025-07-01  "}</script></head></html>`))
+		case "/rexxar/subject/40903":
+			// 仅有 year，无 pubdate（ReleaseDate 为空）
+			_, _ = w.Write([]byte(`{"id":"40903","title":"仅年份剧集","year":"2025","type":"tv"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockDoubanSrv.Close()
+
+	doubanCli := metadata.NewDoubanClient(metadata.DoubanConfig{
+		RexxarBaseURL: mockDoubanSrv.URL + "/rexxar",
+		WebBaseURL:    mockDoubanSrv.URL + "/web",
+		HTTPClient:    mockDoubanSrv.Client(),
+	})
+	caps := NewFullPluginCapabilities(PluginCapabilitiesDeps{
+		Douban:     doubanCli,
+		HTTPClient: mockDoubanSrv.Client(),
+	})
+	dg, ok := caps.Metadata.(pluginhost.DoubanMetadataGateway)
+	if !ok {
+		t.Fatal("Metadata 应实现 DoubanMetadataGateway")
+	}
+
+	// 1. Rexxar 含 ReleaseDate（含空白）：透传清洗后的 release_date，且 JSON 序列化包含该字段
+	resRexxar, err := dg.GetDouban(ctx, "40901", "tv")
+	if err != nil || resRexxar == nil {
+		t.Fatalf("GetDouban(40901) 失败: res=%+v err=%v", resRexxar, err)
+	}
+	if resRexxar.ReleaseDate != "2025-06-15" || resRexxar.Year != "2025" {
+		t.Fatalf("Rexxar ReleaseDate 透传异常: got release_date=%q year=%q", resRexxar.ReleaseDate, resRexxar.Year)
+	}
+	rawRexxar, err := json.Marshal(resRexxar)
+	if err != nil {
+		t.Fatalf("json.Marshal(resRexxar) 失败: %v", err)
+	}
+	var payloadRexxar map[string]any
+	if err := json.Unmarshal(rawRexxar, &payloadRexxar); err != nil {
+		t.Fatalf("json.Unmarshal(rawRexxar) 失败: %v", err)
+	}
+	if got, _ := payloadRexxar["release_date"].(string); got != "2025-06-15" {
+		t.Fatalf("Rexxar JSON release_date 断言失败: got=%v raw=%s", payloadRexxar["release_date"], string(rawRexxar))
+	}
+
+	// 2. Web JSON-LD 兜底通道：同样透传清洗后的 release_date
+	resWeb, err := dg.GetDouban(ctx, "40902", "tv")
+	if err != nil || resWeb == nil {
+		t.Fatalf("GetDouban(40902) 失败: res=%+v err=%v", resWeb, err)
+	}
+	if resWeb.ReleaseDate != "2025-07-01" || resWeb.Year != "2025" {
+		t.Fatalf("Web JSON-LD ReleaseDate 透传异常: got release_date=%q year=%q", resWeb.ReleaseDate, resWeb.Year)
+	}
+	rawWeb, err := json.Marshal(resWeb)
+	if err != nil {
+		t.Fatalf("json.Marshal(resWeb) 失败: %v", err)
+	}
+	var payloadWeb map[string]any
+	if err := json.Unmarshal(rawWeb, &payloadWeb); err != nil {
+		t.Fatalf("json.Unmarshal(rawWeb) 失败: %v", err)
+	}
+	if got, _ := payloadWeb["release_date"].(string); got != "2025-07-01" {
+		t.Fatalf("Web JSON-LD JSON release_date 断言失败: got=%v raw=%s", payloadWeb["release_date"], string(rawWeb))
+	}
+
+	// 3. 底层 ReleaseDate 为空但 Year 非空：保持为空且 JSON 编码省略 release_date（严禁回退写入 Year）
+	resYearOnly, err := dg.GetDouban(ctx, "40903", "tv")
+	if err != nil || resYearOnly == nil {
+		t.Fatalf("GetDouban(40903) 失败: res=%+v err=%v", resYearOnly, err)
+	}
+	if resYearOnly.Year != "2025" || resYearOnly.ReleaseDate != "" {
+		t.Fatalf("仅年份条目不应将 Year 回退写入 ReleaseDate: got year=%q release_date=%q", resYearOnly.Year, resYearOnly.ReleaseDate)
+	}
+	rawYearOnly, err := json.Marshal(resYearOnly)
+	if err != nil {
+		t.Fatalf("json.Marshal(resYearOnly) 失败: %v", err)
+	}
+	var payloadYearOnly map[string]any
+	if err := json.Unmarshal(rawYearOnly, &payloadYearOnly); err != nil {
+		t.Fatalf("json.Unmarshal(rawYearOnly) 失败: %v", err)
+	}
+	if _, exists := payloadYearOnly["release_date"]; exists {
+		t.Fatalf("空 ReleaseDate 在 JSON 编码中应省略 release_date 字段，实际 raw=%s", string(rawYearOnly))
 	}
 }

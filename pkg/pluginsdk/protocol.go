@@ -989,6 +989,7 @@ type DoubanMetadataResponse struct {
 	Title         string   `json:"title,omitempty"`
 	OriginalTitle string   `json:"original_title,omitempty"`
 	Year          string   `json:"year,omitempty"`
+	ReleaseDate   string   `json:"release_date,omitempty"`
 	MediaType     string   `json:"media_type,omitempty"` // movie | tv
 	PosterPath    string   `json:"poster_path,omitempty"`
 	Overview      string   `json:"overview,omitempty"`
