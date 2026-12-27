@@ -142,10 +142,15 @@ import type { MediaServerSaveExtra } from './SettingModals'
 import {
   NOTIFICATION_TEMPLATE_METAS,
   getDefaultNotificationTemplates,
+  isPluginNotificationTemplateKey,
   normalizeNotificationTemplates,
-  type NotificationTemplateKey,
+  type NotificationTemplateTypeKey,
   type NotificationTemplatesMap,
 } from './notificationTemplateMeta'
+import type {
+  NotificationTemplateCatalogResponse,
+  PluginNotificationTemplateMeta,
+} from '@/lib/api/types'
 
 // 重型编辑器与二级配置弹窗全部按需懒加载，收瘦设置页首屏 Chunk
 const LazyRenameFormatEditor = lazy(() =>
@@ -741,7 +746,7 @@ export default function SettingsPage() {
     open: false,
     mode: 'export',
   })
-  const [notifTemplateModal, setNotifTemplateModal] = useState<{ open: boolean; type: NotificationTemplateKey }>({
+  const [notifTemplateModal, setNotifTemplateModal] = useState<{ open: boolean; type: NotificationTemplateTypeKey }>({
     open: false,
     type: 'organizeSuccess',
   })
@@ -1281,6 +1286,27 @@ export default function SettingsPage() {
       for (const id of Object.values(timers)) window.clearTimeout(id)
     }
   }, [])
+  const notifTemplateCatalogQ = useQuery({
+    queryKey: ['system', 'notification-template-catalog'],
+    enabled: activeTab === 'notification',
+    staleTime: 30_000,
+    queryFn: async () => {
+      try {
+        const res = (await api.get('system/notification/templates')) as {
+          success?: boolean
+          data?: NotificationTemplateCatalogResponse
+        }
+        if (res?.success && res.data && Array.isArray(res.data.plugin_types)) {
+          return res.data.plugin_types
+        }
+        return [] as PluginNotificationTemplateMeta[]
+      } catch {
+        return [] as PluginNotificationTemplateMeta[]
+      }
+    },
+  })
+  const pluginNoticeTypes = notifTemplateCatalogQ.data ?? []
+
   const [searchFilterRuleGroups, setSearchFilterRuleGroups] = useState<string[]>([])
   const [subscribeFilterRuleGroups, setSubscribeFilterRuleGroups] = useState<string[]>([])
   const [bestVersionFilterRuleGroups, setBestVersionFilterRuleGroups] = useState<string[]>([])
@@ -4240,7 +4266,7 @@ export default function SettingsPage() {
               tone="ok"
               title="通知消息模板"
               instant
-              count={NOTIFICATION_TEMPLATE_METAS.length}
+              count={NOTIFICATION_TEMPLATE_METAS.length + pluginNoticeTypes.length}
               highlighted={pulseSectionId === 'sec-notif-templates'}
               actions={
                 <Button
@@ -4273,6 +4299,36 @@ export default function SettingsPage() {
                   )
                 })}
               </div>
+
+              {pluginNoticeTypes.length > 0 && (
+                <div className="mt-4 pt-4 border-t border-[var(--mp-hairline)] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-[var(--fg-secondary)]">插件通知模板</span>
+                    <Badge tone="accent">{pluginNoticeTypes.length} 类插件通知</Badge>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {pluginNoticeTypes.map(item => (
+                      <button
+                        key={item.type}
+                        type="button"
+                        onClick={() => setNotifTemplateModal({ open: true, type: item.type })}
+                        className="group mp-tile text-left min-h-[70px] px-4 py-3 cursor-pointer flex flex-col justify-between gap-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-[var(--fg-primary)] truncate">{item.name}</span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <Badge tone="accent">{item.plugin_name}</Badge>
+                            <Badge tone="neutral">{item.variables?.length ?? 0} 变量</Badge>
+                          </div>
+                        </div>
+                        <div className="font-mono mp-text-ui text-[var(--fg-secondary)] truncate bg-[var(--bg-surface)]/70 px-2 py-1 rounded-md">
+                          {item.sample_plain_title || item.description || item.type}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </SettingSectionCard>
           </div>
 
@@ -4779,15 +4835,19 @@ export default function SettingsPage() {
             open={notifTemplateModal.open}
             templateType={notifTemplateModal.type}
             fallbackTemplates={notificationTemplates}
+            pluginNoticeTypes={pluginNoticeTypes}
             onOpenChange={open => setNotifTemplateModal(prev => ({ ...prev, open }))}
             onSaved={payload => {
-              setNotificationTemplates(prev =>
-                normalizeNotificationTemplates({
-                  ...prev,
-                  [payload.templateType]: payload.rawTemplate || payload.plainTemplate,
-                }),
-              )
+              if (!isPluginNotificationTemplateKey(payload.templateType)) {
+                setNotificationTemplates(prev =>
+                  normalizeNotificationTemplates({
+                    ...prev,
+                    [payload.templateType]: payload.rawTemplate || payload.plainTemplate,
+                  }),
+                )
+              }
               void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+              void queryClient.invalidateQueries({ queryKey: ['system', 'notification-template-catalog'] })
             }}
           />
         </Suspense>

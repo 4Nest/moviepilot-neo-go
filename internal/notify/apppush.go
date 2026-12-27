@@ -380,6 +380,9 @@ func (a *AppPushClient) CloseIdleConnections() {
 
 // Send 按配置的 provider 分发到 Bark / Webhook / Gotify / PushPlus，发送前强制通过 SSRF 校验。
 func (a *AppPushClient) Send(ctx context.Context, msg domain.NotificationMessage) (string, error) {
+	if msg.Content != nil {
+		msg, _ = applyStructuredContentToMessage(msg)
+	}
 	provider := strings.ToLower(strings.TrimSpace(a.cfg.Provider))
 	switch provider {
 	case AppPushProviderBark:
@@ -447,6 +450,14 @@ func (a *AppPushClient) sendWebhook(ctx context.Context, msg domain.Notification
 		"userid":   msg.UserID,
 		"username": msg.Username,
 		"sent_at":  sentAt,
+	}
+	if strings.TrimSpace(msg.NoticeType) != "" {
+		payload["notice_type"] = strings.TrimSpace(msg.NoticeType)
+	}
+	if msg.Content != nil {
+		if structured := RenderNotificationWebhookJSON(msg.Content); len(structured) > 0 {
+			payload["content"] = structured
+		}
 	}
 	headers := make(map[string]string, len(a.cfg.Headers)+1)
 	hasCustomAuth := false
@@ -535,10 +546,16 @@ func (a *AppPushClient) sendPushPlus(ctx context.Context, msg domain.Notificatio
 		return "", err
 	}
 	tpl := firstNonEmpty(a.cfg.Template, "txt")
+	bodyText := firstNonEmpty(msg.Text, msg.Title)
+	if strings.EqualFold(tpl, "markdown") && msg.Content != nil {
+		if md := RenderNotificationMarkdown(msg.Content); md != "" {
+			bodyText = md
+		}
+	}
 	payload := map[string]any{
 		"token":    tok,
 		"title":    firstNonEmpty(msg.Title, "MoviePilot"),
-		"content":  firstNonEmpty(msg.Text, msg.Title),
+		"content":  bodyText,
 		"template": tpl,
 	}
 	body, err := a.doJSONPostRaw(ctx, endpoint, payload, nil)

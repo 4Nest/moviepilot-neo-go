@@ -25,6 +25,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaproxy"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 	"github.com/4Nest/moviepilot-neo-go/internal/notify"
+	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
 	"github.com/4Nest/moviepilot-neo-go/internal/strm"
 )
@@ -2652,6 +2653,19 @@ func (s *Server) handlePostWebMessage(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if s.deps.PluginManager != nil {
+		if cmd, args, isCmd := parseTelegramCommand(content); isCmd {
+			_, _, _ = s.deps.PluginManager.DispatchPluginCommand(r.Context(), pluginhost.PluginCommandDispatchInput{
+				Command:  "/" + cmd,
+				Args:     args,
+				RawText:  content,
+				Channel:  "web",
+				UserID:   uname,
+				Username: uname,
+				ChatID:   uname,
+			})
+		}
+	}
 	if s.deps.Bus != nil {
 		s.deps.Bus.Publish(r.Context(), domain.EventMessageAction, map[string]any{"channel": "web", "user": uname, "title": title, "text": content})
 	}
@@ -2664,6 +2678,7 @@ func (s *Server) handleListNotificationTemplates(w http.ResponseWriter, _ *http.
 
 func (s *Server) handlePreviewNotificationTemplate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		NoticeType    string         `json:"notice_type,omitempty"`
 		TitleTemplate string         `json:"title_template"`
 		TextTemplate  string         `json:"text_template"`
 		Variables     map[string]any `json:"variables,omitempty"`
@@ -2672,9 +2687,62 @@ func (s *Server) handlePreviewNotificationTemplate(w http.ResponseWriter, r *htt
 		writeDetailError(w, http.StatusBadRequest, "模板预览参数无效")
 		return
 	}
+	if nt := strings.TrimSpace(req.NoticeType); nt != "" && notify.IsPluginNoticeTypeKey(nt) {
+		meta, ok := s.resolvePluginNoticeTypeMeta(nt)
+		if !ok {
+			writeDetailError(w, http.StatusNotFound, "未找到已启用的插件通知类型："+nt)
+			return
+		}
+		vars := notify.BuildPluginTemplateSampleContext(meta)
+		for k, v := range notify.SanitizeTemplateVars(req.Variables) {
+			vars[k] = v
+		}
+		sampleTitle, samplePlain, sampleRich := notify.RenderPluginNoticeTypeSample(meta)
+		titleTpl := strings.TrimSpace(req.TitleTemplate)
+		textTpl := strings.TrimSpace(req.TextTemplate)
+		if titleTpl == "" && textTpl == "" {
+			data := map[string]any{
+				"notice_type": meta.FullType,
+				"title":       sampleTitle,
+				"body":        samplePlain,
+				"plain_text":  samplePlain,
+				"rich_html":   sampleRich,
+			}
+			if meta.SampleContent != nil {
+				data["structured"] = notify.RenderNotificationWebhookJSON(meta.SampleContent)
+			}
+			writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: data})
+			return
+		}
+		titleOut, err := notify.RenderJinjaTemplate(titleTpl, vars)
+		if err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		bodyOut, err := notify.RenderJinjaTemplate(textTpl, vars)
+		if err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		richOut := notify.BuildRichHTMLCard(titleOut, bodyOut, notify.RichRenderOptions{})
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Data: map[string]any{
+				"notice_type": meta.FullType,
+				"title":       strings.TrimSpace(titleOut),
+				"body":        strings.TrimSpace(bodyOut),
+				"plain_text":  strings.TrimSpace(bodyOut),
+				"rich_html":   richOut,
+			},
+		})
+		return
+	}
+
 	vars := req.Variables
 	if len(vars) == 0 {
 		vars = notify.DefaultPreviewSampleVars()
+	} else {
+		vars = notify.SanitizeTemplateVars(vars)
 	}
 	preview, err := s.deps.TemplateSandbox.Preview(req.TitleTemplate, req.TextTemplate, vars)
 	if err != nil {

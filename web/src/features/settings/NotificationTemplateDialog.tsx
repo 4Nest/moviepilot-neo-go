@@ -80,27 +80,33 @@ import {
 import {
   NOTIFICATION_TEMPLATE_METAS,
   getDefaultNotificationTemplates,
+  isPluginNotificationTemplateKey,
   normalizeNotificationTemplates,
   type NotificationTemplateEntry,
   type NotificationTemplateMeta,
+  type NotificationTemplateTypeKey,
   type NotificationTemplatesMap,
 } from './notificationTemplateMeta'
+import type { PluginNotificationTemplateMeta } from '@/lib/api/types'
 import './NotificationTemplateDialog.css'
 
 export {
   NOTIFICATION_TEMPLATE_METAS,
   getDefaultNotificationTemplates,
+  isPluginNotificationTemplateKey,
   normalizeNotificationTemplates,
   type NotificationTemplateEntry,
   type NotificationTemplateKey,
   type NotificationTemplateMeta,
+  type NotificationTemplateTypeKey,
   type NotificationTemplatesMap,
 }
 
 // ==================== 编辑器内部类型与常量 ====================
 
 type TemplateModeTab = 'plain' | 'rich'
-type TestMediaKind = 'movie' | 'tv'
+type TestMediaKind = 'movie' | 'tv' | 'plugin'
+type BuiltinTestMediaKind = 'movie' | 'tv'
 type EditorViewMode = 'source' | 'split' | 'preview'
 type ValidationState = 'idle' | 'validating' | 'valid' | 'invalid' | 'unavailable'
 
@@ -150,7 +156,7 @@ interface PendingCursorTarget {
 }
 
 export interface NotificationTemplateSavePayload {
-  templateType: NotificationTemplateKey
+  templateType: NotificationTemplateTypeKey
   plainTemplate: string
   richHtml: string
   rawTemplate?: string
@@ -158,9 +164,11 @@ export interface NotificationTemplateSavePayload {
 
 export interface NotificationTemplateDialogProps {
   open: boolean
-  templateType: NotificationTemplateKey
+  templateType: NotificationTemplateTypeKey
   /** 当后端 GET system/notification/template/${type} 不可用时的兜底模板映射 */
   fallbackTemplates?: NotificationTemplatesMap
+  /** 可选已注册的插件自定义通知类型清单（用于在弹窗内无缝切换内置与插件通知模板） */
+  pluginNoticeTypes?: PluginNotificationTemplateMeta[]
   /** 可选直接覆盖副标题（默认显示当前场景中文名称） */
   subtitle?: string
   /** 外部保存态锁（可选） */
@@ -179,7 +187,7 @@ function normalizeLineEndings(text: string): string {
 
 function createEmptyPreviewSample(kind: TestMediaKind): TemplatePreviewSample {
   return {
-    sample_label: kind === 'tv' ? '示例剧集 (2024)' : '示例电影 (2024)',
+    sample_label: kind === 'tv' ? '示例剧集 (2024)' : kind === 'plugin' ? '插件通知示例' : '示例电影 (2024)',
     image: '',
     plain_title: '',
     plain_text: '',
@@ -496,6 +504,7 @@ export function NotificationTemplateDialog({
   open,
   templateType,
   fallbackTemplates: _fallbackTemplates,
+  pluginNoticeTypes = [],
   subtitle,
   saving = false,
   onOpenChange,
@@ -504,9 +513,21 @@ export function NotificationTemplateDialog({
   void _fallbackTemplates
   const isDesktop = useIsDesktopViewport()
 
+  const [selectedTemplateType, setSelectedTemplateType] = useState<string>(templateType)
+  const [loadedPluginMeta, setLoadedPluginMeta] = useState<PluginNotificationTemplateMeta | null>(null)
+  const [defaultPluginPlainTemplate, setDefaultPluginPlainTemplate] = useState('')
+  const [samplePluginRichHtml, setSamplePluginRichHtml] = useState('')
+
+  useEffect(() => {
+    setSelectedTemplateType(templateType)
+  }, [templateType, open])
+
+  const activeTemplateType = selectedTemplateType || templateType
+  const isPluginTemplate = isPluginNotificationTemplateKey(activeTemplateType)
+
   const [activeTab, setActiveTab] = useState<TemplateModeTab>('plain')
   const [viewMode, setViewMode] = useState<EditorViewMode>(() => (isDesktop ? 'split' : 'source'))
-  const [previewMediaKind, setPreviewMediaKind] = useState<TestMediaKind>('movie')
+  const [previewMediaKind, setPreviewMediaKind] = useState<BuiltinTestMediaKind>('movie')
 
   const [editablePlain, setEditablePlain] = useState('')
   const [editableRich, setEditableRich] = useState('')
@@ -530,6 +551,7 @@ export function NotificationTemplateDialog({
   const [previewSamples, setPreviewSamples] = useState<Record<TestMediaKind, TemplatePreviewSample>>(() => ({
     movie: createEmptyPreviewSample('movie'),
     tv: createEmptyPreviewSample('tv'),
+    plugin: createEmptyPreviewSample('plugin'),
   }))
   const [previewImageFailed, setPreviewImageFailed] = useState(false)
   const [previewSelectionText, setPreviewSelectionText] = useState('')
@@ -555,26 +577,53 @@ export function NotificationTemplateDialog({
   const validationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const copiedResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
+  const activePluginMeta = useMemo<PluginNotificationTemplateMeta | null>(() => {
+    if (!isPluginTemplate) return null
+    if (loadedPluginMeta && loadedPluginMeta.type === activeTemplateType) {
+      return loadedPluginMeta
+    }
+    return pluginNoticeTypes.find(item => item.type === activeTemplateType) ?? null
+  }, [isPluginTemplate, loadedPluginMeta, pluginNoticeTypes, activeTemplateType])
+
   const sceneMeta = useMemo(
-    () => NOTIFICATION_TEMPLATE_METAS.find(item => item.key === templateType) ?? NOTIFICATION_TEMPLATE_METAS[0],
-    [templateType],
+    () => NOTIFICATION_TEMPLATE_METAS.find(item => item.key === activeTemplateType) ?? NOTIFICATION_TEMPLATE_METAS[0],
+    [activeTemplateType],
   )
-  const resolvedSubtitle = subtitle || sceneMeta.label
+  const resolvedSubtitle = useMemo(() => {
+    if (subtitle && activeTemplateType === templateType) return subtitle
+    if (isPluginTemplate) {
+      const pluginLabel = activePluginMeta?.plugin_name || activePluginMeta?.plugin_id || '插件'
+      const noticeLabel = activePluginMeta?.name || activePluginMeta?.short_type || activeTemplateType
+      return `插件通知 · ${pluginLabel} · ${noticeLabel}`
+    }
+    return sceneMeta.label
+  }, [subtitle, activeTemplateType, templateType, isPluginTemplate, activePluginMeta, sceneMeta])
+  const resolvedDescription = isPluginTemplate ? activePluginMeta?.description || '' : sceneMeta.desc
 
   const effectiveViewMode: EditorViewMode = !isDesktop && viewMode === 'split' ? 'source' : viewMode
   const showSourcePane = effectiveViewMode !== 'preview'
   const showPreviewPane = effectiveViewMode !== 'source'
 
-  const templateVariables = useMemo(() => getNotificationTemplateVariables(templateType), [templateType])
-  const variableMenuItems = useMemo(
-    () =>
-      templateVariables.map(variable => ({
-        name: variable,
-        label: getNotificationTemplateVariableLabel(variable),
-        snippet: activeTab === 'plain' ? `{{ ${variable} }}` : `{{ ${variable} | e }}`,
-      })),
-    [templateVariables, activeTab],
-  )
+  const templateVariables = useMemo(() => getNotificationTemplateVariables(activeTemplateType), [activeTemplateType])
+  const variableMenuItems = useMemo(() => {
+    if (isPluginTemplate) {
+      const declared = activePluginMeta?.variables ?? []
+      return declared
+        .filter(v => Boolean(v.name?.trim()))
+        .map(v => ({
+          name: v.name.trim(),
+          label: v.description?.trim() || v.name.trim(),
+          example: v.example !== undefined && v.example !== null ? String(v.example) : undefined,
+          snippet: activeTab === 'plain' ? `{{ ${v.name.trim()} }}` : `{{ ${v.name.trim()} | e }}`,
+        }))
+    }
+    return templateVariables.map(variable => ({
+      name: variable,
+      label: getNotificationTemplateVariableLabel(variable),
+      example: undefined as string | undefined,
+      snippet: activeTab === 'plain' ? `{{ ${variable} }}` : `{{ ${variable} | e }}`,
+    }))
+  }, [isPluginTemplate, activePluginMeta, templateVariables, activeTab])
 
   const richInlineActions = useMemo(() => RICH_TOOLBAR_ACTIONS.filter(item => item.group === 'inline'), [])
   const richBlockActions = useMemo(() => RICH_TOOLBAR_ACTIONS.filter(item => item.group === 'block'), [])
@@ -592,7 +641,8 @@ export function NotificationTemplateDialog({
   const hasRichErrors = richErrors.length > 0
   const currentTabHasErrors = activeTab === 'plain' ? hasPlainErrors : hasRichErrors
 
-  const activePreviewSample = previewSamples[previewMediaKind]
+  const activePreviewKind: TestMediaKind = isPluginTemplate ? 'plugin' : previewMediaKind
+  const activePreviewSample = previewSamples[activePreviewKind]
   const previewImageUrl = useMemo(
     () => resolvePreviewCoverUrl(activePreviewSample.image),
     [activePreviewSample.image],
@@ -657,8 +707,9 @@ export function NotificationTemplateDialog({
       const next: Record<TestMediaKind, TemplatePreviewSample> = {
         movie: { ...prev.movie },
         tv: { ...prev.tv },
+        plugin: { ...prev.plugin },
       }
-      for (const kind of ['movie', 'tv'] as const) {
+      for (const kind of ['movie', 'tv', 'plugin'] as const) {
         const incoming = rawPreviews[kind]
         if (!incoming || typeof incoming !== 'object') continue
         if (typeof incoming.sample_label === 'string' && incoming.sample_label.trim()) {
@@ -686,7 +737,7 @@ export function NotificationTemplateDialog({
   const validateTemplates = useCallback(
     async (options: { plain?: string; rich?: string; randomizeImage?: boolean } = {}) => {
       clearValidationTimer()
-      if (!openRef.current || !templateType) return
+      if (!openRef.current || !activeTemplateType) return
 
       const requestId = ++validationRequestIdRef.current
       setValidationState('validating')
@@ -696,7 +747,7 @@ export function NotificationTemplateDialog({
 
       try {
         const payload: Record<string, unknown> = {
-          template_type: templateType,
+          template_type: activeTemplateType,
           plain_template: options.plain ?? plainRef.current,
           rich_html: options.rich ?? richRef.current,
         }
@@ -739,24 +790,24 @@ export function NotificationTemplateDialog({
         }
       }
     },
-    [clearValidationTimer, mergePreviewData, templateType],
+    [clearValidationTimer, mergePreviewData, activeTemplateType],
   )
 
   const scheduleValidation = useCallback(
     (nextPlain?: string, nextRich?: string) => {
-      if (!openRef.current || !templateType) return
+      if (!openRef.current || !activeTemplateType) return
       clearValidationTimer()
       validationTimerRef.current = setTimeout(() => {
         validationTimerRef.current = null
         void validateTemplates({ plain: nextPlain, rich: nextRich })
       }, VALIDATION_DEBOUNCE_MS)
     },
-    [clearValidationTimer, templateType, validateTemplates],
+    [clearValidationTimer, activeTemplateType, validateTemplates],
   )
 
   // 拉取后端双模板详情：加载失败时保留错误态、提供重试并阻塞保存，严禁以空 rich_html 覆写服务端模板
   const loadTemplate = useCallback(async () => {
-    if (!openRef.current || !templateType) return
+    if (!openRef.current || !activeTemplateType) return
     const loadId = ++loadRequestIdRef.current
     clearValidationTimer()
     validationRequestIdRef.current += 1
@@ -765,14 +816,18 @@ export function NotificationTemplateDialog({
     setRichErrors([])
     setValidationWarnings([])
     setValidationState('idle')
+    setLoadedPluginMeta(null)
+    setDefaultPluginPlainTemplate('')
+    setSamplePluginRichHtml('')
     setPreviewSamples({
       movie: createEmptyPreviewSample('movie'),
       tv: createEmptyPreviewSample('tv'),
+      plugin: createEmptyPreviewSample('plugin'),
     })
     setLoadingTemplate(true)
 
     try {
-      const res = (await api.get(`system/notification/template/${templateType}`)) as {
+      const res = (await api.get(`system/notification/template/${activeTemplateType}`)) as {
         success?: boolean
         message?: string
         data?: {
@@ -780,6 +835,11 @@ export function NotificationTemplateDialog({
           plain_template?: string
           rich_html?: string
           rich_is_generated?: boolean
+          default_plain_template?: string
+          sample_plain_title?: string
+          sample_plain_text?: string
+          sample_rich_html?: string
+          plugin_meta?: PluginNotificationTemplateMeta
         }
       }
       if (loadId !== loadRequestIdRef.current) return
@@ -794,6 +854,16 @@ export function NotificationTemplateDialog({
       const nextPlain = res.data.plain_template || '{}'
       const nextRich = typeof res.data.rich_html === 'string' ? res.data.rich_html : ''
       const nextIsGenerated = Boolean(res.data.rich_is_generated)
+
+      if (res.data.plugin_meta) {
+        setLoadedPluginMeta(res.data.plugin_meta)
+      }
+      if (typeof res.data.default_plain_template === 'string') {
+        setDefaultPluginPlainTemplate(res.data.default_plain_template)
+      }
+      if (typeof res.data.sample_rich_html === 'string') {
+        setSamplePluginRichHtml(res.data.sample_rich_html)
+      }
 
       plainRef.current = nextPlain
       richRef.current = nextRich
@@ -816,11 +886,11 @@ export function NotificationTemplateDialog({
         setLoadingTemplate(false)
       }
     }
-  }, [clearValidationTimer, templateType, validateTemplates])
+  }, [clearValidationTimer, activeTemplateType, validateTemplates])
 
   // 打开弹窗或切换场景时拉取后端双模板
   useEffect(() => {
-    if (!open || !templateType) {
+    if (!open || !activeTemplateType) {
       clearValidationTimer()
       validationRequestIdRef.current += 1
       loadRequestIdRef.current += 1
@@ -837,7 +907,7 @@ export function NotificationTemplateDialog({
     setPreviewSelectionText('')
     void loadTemplate()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, templateType])
+  }, [open, activeTemplateType])
 
   useEffect(() => {
     setPreviewImageFailed(false)
@@ -911,11 +981,11 @@ export function NotificationTemplateDialog({
   // 按当前普通模板实时转译 Rich Message HTML 模板
   const transpileFromPlain = useCallback(
     async (silent = false) => {
-      if (transpilingRich || !templateType) return
+      if (transpilingRich || !activeTemplateType) return
       setTranspilingRich(true)
       try {
         const result = (await api.post('system/notification/template/transpile', {
-          template_type: templateType,
+          template_type: activeTemplateType,
           plain_template: plainRef.current,
         })) as { success?: boolean; message?: string; data?: { rich_html?: string } }
         if (result?.success && typeof result.data?.rich_html === 'string') {
@@ -937,8 +1007,22 @@ export function NotificationTemplateDialog({
         setTranspilingRich(false)
       }
     },
-    [templateType, transpilingRich, validateTemplates],
+    [activeTemplateType, transpilingRich, validateTemplates],
   )
+
+  const handleLoadPluginSample = useCallback(() => {
+    if (!isPluginTemplate || !defaultPluginPlainTemplate) return
+    plainRef.current = defaultPluginPlainTemplate
+    setEditablePlain(defaultPluginPlainTemplate)
+    const nextRich = samplePluginRichHtml || ''
+    richRef.current = nextRich
+    generatedRichBaselineRef.current = normalizeLineEndings(nextRich)
+    setEditableRich(nextRich)
+    setIsGeneratedRich(true)
+    setPlainChangedSinceTranspile(false)
+    void validateTemplates({ plain: defaultPluginPlainTemplate, rich: nextRich })
+    toast.success('已加载插件通知示例模板')
+  }, [isPluginTemplate, defaultPluginPlainTemplate, samplePluginRichHtml, validateTemplates])
 
   const switchTab = async (tab: TemplateModeTab) => {
     setActiveTab(tab)
@@ -1110,11 +1194,11 @@ export function NotificationTemplateDialog({
 
   // 使用未保存草稿实时发送脱敏测试推送
   const sendTemplateTest = async (mediaKind: TestMediaKind) => {
-    if (testingMediaKind || !templateType || isTestBlocked || isBusy) return
+    if (testingMediaKind || !activeTemplateType || isTestBlocked || isBusy) return
     setTestingMediaKind(mediaKind)
     try {
       const result = (await api.post('system/notification/template/test', {
-        template_type: templateType,
+        template_type: activeTemplateType,
         plain_template: plainRef.current,
         rich_html: richRef.current,
         media_kind: mediaKind,
@@ -1134,11 +1218,11 @@ export function NotificationTemplateDialog({
 
   // 保存普通模板与 Rich Message 模板（自动转译未改版传 rich_html: "" 按跟随普通模板保存）
   const submitTemplate = async () => {
-    if (isSaveBlocked || hasLoadError || isBusy || !templateType) return
+    if (isSaveBlocked || hasLoadError || isBusy || !activeTemplateType) return
     setInternalSaving(true)
     try {
       const richPayload = isGeneratedRich ? '' : richRef.current
-      const result = (await api.post(`system/notification/template/${templateType}`, {
+      const result = (await api.post(`system/notification/template/${activeTemplateType}`, {
         plain_template: plainRef.current,
         rich_html: richPayload,
       })) as { success?: boolean; message?: string; data?: { raw_template?: string } }
@@ -1150,7 +1234,7 @@ export function NotificationTemplateDialog({
       setSavedPlainSnapshot(plainRef.current)
       setSavedRichSnapshot(richPayload)
       onSaved?.({
-        templateType,
+        templateType: activeTemplateType,
         plainTemplate: plainRef.current,
         richHtml: richPayload,
         rawTemplate: result?.data?.raw_template,
@@ -1193,9 +1277,36 @@ export function NotificationTemplateDialog({
             <DialogTitle>通知消息模板配置</DialogTitle>
             <DialogDescription className="truncate">
               {resolvedSubtitle}
-              {sceneMeta.desc ? ` · ${sceneMeta.desc}` : ''}
+              {resolvedDescription ? ` · ${resolvedDescription}` : ''}
             </DialogDescription>
           </div>
+          {pluginNoticeTypes.length > 0 && (
+            <div className="ml-auto shrink-0">
+              <select
+                aria-label="选择通知模板类型"
+                data-testid="template-type-select"
+                value={activeTemplateType}
+                disabled={isBusy}
+                onChange={e => setSelectedTemplateType(e.target.value)}
+                className="h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-field)] px-3 text-xs text-[var(--fg-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+              >
+                <optgroup label="系统内置模板">
+                  {NOTIFICATION_TEMPLATE_METAS.map(item => (
+                    <option key={item.key} value={item.key}>
+                      {item.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="插件通知">
+                  {pluginNoticeTypes.map(item => (
+                    <option key={item.type} value={item.type}>
+                      [{item.plugin_name}] {item.name}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+            </div>
+          )}
         </div>
 
         {/* 第一工具栏：普通模板 / Rich Message 切换 + 重新转译 + 语法与变量说明 */}
@@ -1231,6 +1342,17 @@ export function NotificationTemplateDialog({
           />
 
           <div className="template-toolbar-actions">
+            {isPluginTemplate && defaultPluginPlainTemplate && (
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={saving || internalSaving || loadingTemplate || hasLoadError}
+                onClick={handleLoadPluginSample}
+              >
+                <FileText className="h-3.5 w-3.5" />
+                加载插件示例
+              </Button>
+            )}
             {activeTab === 'rich' && (
               <Button
                 size="xs"
@@ -1343,8 +1465,13 @@ export function NotificationTemplateDialog({
                         className="justify-between gap-3"
                         onSelect={() => handleInsertVariable(item.snippet)}
                       >
-                        <span className="text-[13px] text-[var(--fg-primary)]">{item.label}</span>
-                        <code className="rounded-md bg-[var(--tile-bg)] px-1.5 py-0.5 font-mono mp-text-ui text-[var(--fg-secondary)]">
+                        <div className="min-w-0">
+                          <div className="text-[13px] text-[var(--fg-primary)] truncate">{item.label}</div>
+                          {item.example && (
+                            <div className="mp-text-ui text-[var(--fg-muted)] truncate">示例：{item.example}</div>
+                          )}
+                        </div>
+                        <code className="rounded-md bg-[var(--tile-bg)] px-1.5 py-0.5 font-mono mp-text-ui text-[var(--fg-secondary)] shrink-0">
                           {item.snippet}
                         </code>
                       </DropdownMenuItem>
@@ -1474,7 +1601,7 @@ export function NotificationTemplateDialog({
                 </div>
               ) : (
                 <CodeEditorWithGutter
-                  key={`${templateType}-${activeTab}`}
+                  key={`${activeTemplateType}-${activeTab}`}
                   value={activeTab === 'plain' ? editablePlain : editableRich}
                   mode={activeTab}
                   textareaRef={textareaRef}
@@ -1492,39 +1619,47 @@ export function NotificationTemplateDialog({
             <div className="template-preview-pane" data-testid="template-preview-pane">
               <div className="template-preview-bar">
                 <div className="template-preview-bar-left">
-                  <SegmentedControl
-                    size="sm"
-                    ariaLabel="预览样例切换"
-                    value={previewMediaKind}
-                    onValueChange={setPreviewMediaKind}
-                    options={[
-                      { value: 'movie' as const, label: '电影' },
-                      { value: 'tv' as const, label: '剧集' },
-                    ]}
-                  />
+                  {isPluginTemplate ? (
+                    <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--accent-text)]">
+                      插件示例预览
+                    </span>
+                  ) : (
+                    <SegmentedControl
+                      size="sm"
+                      ariaLabel="预览样例切换"
+                      value={previewMediaKind}
+                      onValueChange={setPreviewMediaKind}
+                      options={[
+                        { value: 'movie' as const, label: '电影' },
+                        { value: 'tv' as const, label: '剧集' },
+                      ]}
+                    />
+                  )}
                   <span className="template-preview-mode-label">
                     {activeTab === 'rich' ? 'Telegram Rich Message 预览' : '普通通知预览'}
                   </span>
                 </div>
 
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      className="mp-touch-target template-format-btn"
-                      aria-label="随机换图"
-                      disabled={shufflingImage}
-                      onClick={() => void validateTemplates({ randomizeImage: true })}
-                    >
-                      {shufflingImage ? (
-                        <Spinner size={14} className="text-[var(--accent-text)]" />
-                      ) : (
-                        <ImageIcon className="h-4 w-4" />
-                      )}
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top">从 TMDB 缓存随机换一张海报</TooltipContent>
-                </Tooltip>
+                {!isPluginTemplate && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        className="mp-touch-target template-format-btn"
+                        aria-label="随机换图"
+                        disabled={shufflingImage}
+                        onClick={() => void validateTemplates({ randomizeImage: true })}
+                      >
+                        {shufflingImage ? (
+                          <Spinner size={14} className="text-[var(--accent-text)]" />
+                        ) : (
+                          <ImageIcon className="h-4 w-4" />
+                        )}
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent side="top">从 TMDB 缓存随机换一张海报</TooltipContent>
+                  </Tooltip>
+                )}
               </div>
 
               {currentTabHasErrors && hasPreviewContent && (
@@ -1587,14 +1722,14 @@ export function NotificationTemplateDialog({
                 <div className="px-3.5 pb-3 shrink-0">
                   <EmailDraft
                     className="max-w-none"
-                    reference={templateType}
+                    reference={activeTemplateType}
                     account={activePreviewSample.sample_label || '通知测试样例'}
-                    amount={previewMediaKind === 'movie' ? '电影演练' : '剧集演练'}
+                    amount={isPluginTemplate ? '插件示例' : previewMediaKind === 'movie' ? '电影演练' : '剧集演练'}
                     status={activeTab === 'rich' ? 'Rich Message' : '普通消息'}
                     agent="MoviePilot NEO GO 通知引擎"
                     attachment={null}
                     contacts={[
-                      { name: '已启用通知渠道', email: `${previewMediaKind}@notify.local` },
+                      { name: '已启用通知渠道', email: `${activePreviewKind}@notify.local` },
                       { name: '仅管理员通道', email: 'admin@notify.local' },
                     ]}
                     tones={[
@@ -1610,7 +1745,7 @@ export function NotificationTemplateDialog({
                     link={{ label: '测试推送', href: '#template-test' }}
                     onSend={() => {
                       if (!isTestBlocked && !isBusy) {
-                        void sendTemplateTest(previewMediaKind)
+                        void sendTemplateTest(activePreviewKind)
                       }
                     }}
                   />
@@ -1680,29 +1815,44 @@ export function NotificationTemplateDialog({
           </div>
         )}
 
-        {/* 底部操作栏：测试电影/剧集推送 + 取消/保存 */}
+        {/* 底部操作栏：测试电影/剧集推送（插件模板为发送示例测试） + 取消/保存 */}
         <div className="template-editor-actions">
           <div className="template-test-actions">
-            <Button
-              size="sm"
-              variant="secondary"
-              loading={testingMediaKind === 'movie'}
-              disabled={isTestBlocked || isBusy || (testingMediaKind !== null && testingMediaKind !== 'movie')}
-              onClick={() => void sendTemplateTest('movie')}
-            >
-              {testingMediaKind !== 'movie' && <Film className="h-3.5 w-3.5" />}
-              测试电影推送
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              loading={testingMediaKind === 'tv'}
-              disabled={isTestBlocked || isBusy || (testingMediaKind !== null && testingMediaKind !== 'tv')}
-              onClick={() => void sendTemplateTest('tv')}
-            >
-              {testingMediaKind !== 'tv' && <Tv className="h-3.5 w-3.5" />}
-              测试剧集推送
-            </Button>
+            {isPluginTemplate ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={testingMediaKind === 'plugin'}
+                disabled={isTestBlocked || isBusy || (testingMediaKind !== null && testingMediaKind !== 'plugin')}
+                onClick={() => void sendTemplateTest('plugin')}
+              >
+                {testingMediaKind !== 'plugin' && <MessageSquareText className="h-3.5 w-3.5" />}
+                发送示例测试
+              </Button>
+            ) : (
+              <>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={testingMediaKind === 'movie'}
+                  disabled={isTestBlocked || isBusy || (testingMediaKind !== null && testingMediaKind !== 'movie')}
+                  onClick={() => void sendTemplateTest('movie')}
+                >
+                  {testingMediaKind !== 'movie' && <Film className="h-3.5 w-3.5" />}
+                  测试电影推送
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={testingMediaKind === 'tv'}
+                  disabled={isTestBlocked || isBusy || (testingMediaKind !== null && testingMediaKind !== 'tv')}
+                  onClick={() => void sendTemplateTest('tv')}
+                >
+                  {testingMediaKind !== 'tv' && <Tv className="h-3.5 w-3.5" />}
+                  测试剧集推送
+                </Button>
+              </>
+            )}
           </div>
 
           <div className="template-submit-actions">

@@ -572,11 +572,46 @@ func NewPluginCapabilities(
 		LocalUsers:     &pluginLocalUserAdapter{db: database},
 		Subscribes:     &pluginSubscribeAdapter{db: database, chain: subChain, repo: subRepo, bus: bus, logs: logs},
 		Notify: pluginhost.DomainNotifyAdapter{
-			Sender:       notifier,
-			ApproverFunc: makeTGApproverChecker(database),
+			Sender:           notifier,
+			ApproverFunc:     makeTGApproverChecker(database),
+			TemplateRenderer: makePluginNoticeTemplateRenderer(database),
 		},
 		Events:         bus,
 		LogSink:        &pluginLogSinkAdapter{logs: logs},
+	}
+}
+
+func makePluginNoticeTemplateRenderer(database *db.DB) pluginhost.PluginNoticeTemplateRenderer {
+	return func(ctx context.Context, noticeType string, vars map[string]any) (*pluginhost.RenderedPluginTemplate, bool, error) {
+		if database == nil || !notify.IsPluginNoticeTypeKey(noticeType) {
+			return nil, false, nil
+		}
+		raw, ok, err := database.GetConfig(ctx, "NotificationTemplates")
+		if err != nil || !ok || raw == nil {
+			return nil, false, nil
+		}
+		tplMap, ok := raw.(map[string]any)
+		if !ok {
+			return nil, false, nil
+		}
+		tplRaw, exists := tplMap[noticeType]
+		if !exists || tplRaw == nil || strings.TrimSpace(fmt.Sprint(tplRaw)) == "" {
+			return nil, false, nil
+		}
+		safeVars := notify.SanitizeTemplateVars(vars)
+		rendered, rerr := notify.RenderNotificationTemplate(tplRaw, safeVars)
+		if rerr != nil {
+			return nil, false, rerr
+		}
+		return &pluginhost.RenderedPluginTemplate{
+			Title:        rendered.Title,
+			Text:         rendered.Text,
+			Image:        rendered.Image,
+			Link:         rendered.Link,
+			ParseMode:    rendered.ParseMode,
+			RichHTML:     rendered.RichHTML,
+			RichMarkdown: rendered.RichMarkdown,
+		}, true, nil
 	}
 }
 

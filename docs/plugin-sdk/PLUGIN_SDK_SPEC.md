@@ -452,7 +452,7 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 
 | 端点 | Go SDK 方法 | 所需权限 | 说明 |
 |---|---|---|---|
-| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`hook.subscribe_completion_check.v1`、`hook.subscribe_episodes_refresh.v1`、`hook.resource_pipeline.v1`、`hook.transfer_intercept.v1`、`hook.plugin_data_reset.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`transfer.history_delete.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
+| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`hook.subscribe_completion_check.v1`、`hook.subscribe_episodes_refresh.v1`、`hook.resource_pipeline.v1`、`hook.transfer_intercept.v1`、`hook.plugin_data_reset.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`transfer.history_delete.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`、`plugin.commands.v1`、`notify.structured.v1`、`notify.plugin_types.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
 
 ### 5.1 存储、KV 与配置
 
@@ -675,7 +675,26 @@ rolled, err := host.MutateSubscribeBestVersion(ctx, pluginsdk.MutateSubscribeBes
 }
 ```
 
-支持的公共事件类型：`transfer.complete`、`subscribe.added`、`subscribe.matched`、`subscribe.modified`、`subscribe.complete`、`subscribe.deleted`、`download.added`、`download.file_deleted`、`media.scraped`、`message.action`、`notice.message`。
+支持的公共事件类型：`transfer.complete`、`subscribe.added`、`subscribe.matched`、`subscribe.modified`、`subscribe.complete`、`subscribe.deleted`、`download.added`、`download.file_deleted`、`media.scraped`、`message.action`、`plugin.action`、`notice.message`。
+
+其中 `plugin.action`（`pluginsdk.PluginActionEventData`）由宿主在完成聊天入口鉴权后，仅**精准单播投递**给在 `manifest.commands` 中注册了对应斜杠命令的目标运行中插件（绝不广播给无关插件，绝不泄露 Bot Token / Secret）。载荷字段包括：`plugin_id`、`command`、`action`、`args`、`raw_text`、`channel`、`userid`、`username`、`chat_id`、`data`。
+
+### 6.1.1 Phase 4：插件命令注册、结构化通知内容与自定义通知类型契约
+
+- **宿主运行时特性标识**：
+  - `plugin.commands.v1`（`pluginsdk.HostFeaturePluginCommands`）：支持 `manifest.commands` 注册、Telegram `setMyCommands` 融合同步与 `plugin.action` 精准路由；
+  - `notify.structured.v1`（`pluginsdk.HostFeatureStructuredNotify`）：支持 `NotifyMessageRequest.content`（`NotificationContent`）多渠道富渲染与无损纯文本回退；
+  - `notify.plugin_types.v1`（`pluginsdk.HostFeaturePluginNoticeTypes`）：支持 `manifest.notice_types` 声明、`NotifyMessageRequest.notice_type` + `template_vars` 白名单清洗、用户自定义通知模板渲染及宿主模板编辑器预览集成。
+- **插件远程命令声明（`manifest.commands`）**：
+  - 字段：`cmd`（规范化为 `/<lowercase>`，仅允许 `^/[a-z0-9][a-z0-9_:-]{0,47}$`）、`action`、`title`、`desc`、`data`、`category`。
+  - 冲突与安全红线：禁止覆盖宿主核心保留命令（`/start`、`/help`、`/subscribe`、`/subscribes`、`/search`、`/transfer`、`/downloading`、`/sites`、`/cookiecloud`、`/mediaserver_sync`、`/clear_cache`、`/version` 等）；跨插件重名按 `manifest.order` 升序与 `manifest.id` 字典序确定性优先并记告警；命令触发严格遵循入站聊天鉴权边界。
+- **结构化通知内容（`NotifyMessageRequest.content` / `NotificationContent`）**：
+  - 支持 `title`、`subtitle`、`summary`、`fields`（`label`/`value`/`short`/`inline`）、`blocks`（`title`/`text`/`lines`/`collapsed`/`max_lines`/`max_chars`）、`links`（`label`/`url`，严格仅允许 `http://` 与 `https://`，拒绝 `javascript:`/`data:`/`file:`）、`footer`、`image_policy`（`auto` | `omit` | `prefer`）。
+  - 宿主强制截断硬上限并按目标渠道渲染：Telegram Rich HTML 自动排版双栏表格与 `<details>` 折叠诊断块（降级时安全转纯文本/经典 HTML），Markdown 渠道安全转义并缩进分段，Webhook 附加结构化 `content` JSON 对象，纯文本渠道无损回退。保留现有 `title`/`text`/`image`/`link`/`buttons` 100% 向后兼容。
+- **插件自定义通知类型与模板变量（`manifest.notice_types` + `notice_type` + `template_vars`）**：
+  - `manifest.notice_types` 声明 `type`、`name`、`description`、`variables`（`name`/`description`/`example`）、`sample`（`title`/`text`/`content`）。宿主统一使用唯一命名空间键 `plugin:<plugin_id>:<type>`，兼容调用方传短名 `<type>` 自动补全当前插件归属，绝不允许跨插件冒充或覆盖内置系统通知类型。
+  - `template_vars` 由宿主经 `SanitizeTemplateVars` 严格白名单清洗：过滤 `__proto__`/`constructor`/`prototype`/`__class__`/`__globals__`/`__builtins__`/`_...`/`config`/`secret`/`token`/`cookie`/`passkey`/`password` 等保留字与凭据键；最大嵌套深度 `4`、单层最多 `64` 键；仅允许基础 JSON 类型，明确拒绝 `NaN`/`±Inf` 与非法类型。
+  - 命中用户在宿主配置表 `NotificationTemplates` 中配置的自定义模板时自动在安全 Jinja2 沙箱渲染；未配置时优雅回退到 `content` 或 `title`/`text`。宿主 `GET /api/v1/system/notification/templates` 与模板编辑/预览页自动聚合已启用插件通知类型并支持变量速查与示例实时预览。
 
 其中 `download.added`（`pluginsdk.DownloadAddedEventData`）按白名单透传脱敏任务与媒体字段：`download_hash`、`downloader`、`title`、`title_year`、`torrent_title`、`season_episode`、`download_episodes`、`tmdbid`、`save_path`、`size`、`subscribe_id`（除 `download_hash` 外均按 `omitempty` 省略空值）；严格过滤并**禁止暴露**私有站点名称（`site_name`/`torrent_site`）、页面链接（`page_url`）、种子描述（`description`）、用户名（`username`）、封面图（`image`）及任何凭据（`cookie`/`passkey`/`enclosure`）。
 

@@ -13,11 +13,12 @@ import (
 // telegramPollingController 并发安全地托管 Telegram Bot 长轮询与斜杠命令菜单注册生命周期，
 // 支持配置热更新时原子停止旧轮询、启动新轮询（避免 409 Conflict）以及进程退出时优雅收尾。
 type telegramPollingController struct {
-	mu       sync.Mutex
-	handler  *notify.TelegramInteractionHandler
-	logger   *slog.Logger
-	disabled bool
-	closed   bool
+	mu               sync.Mutex
+	handler          *notify.TelegramInteractionHandler
+	commandsProvider func() []notify.TelegramBotCommand
+	logger           *slog.Logger
+	disabled         bool
+	closed           bool
 
 	// rootCtx / rootCancel 作为控制器级根上下文，Stop() 时统一取消所有由本控制器派生的轮询协程。
 	rootCtx    context.Context
@@ -43,6 +44,55 @@ func newTelegramPollingController(
 		disabled:   disabled,
 		rootCtx:    rootCtx,
 		rootCancel: rootCancel,
+	}
+}
+
+// SetCommandsProvider 注入动态命令汇总提供器（融合宿主内置命令与已启用插件命令）。
+func (c *telegramPollingController) SetCommandsProvider(fn func() []notify.TelegramBotCommand) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.commandsProvider = fn
+	c.mu.Unlock()
+}
+
+func (c *telegramPollingController) buildCommands() []notify.TelegramBotCommand {
+	c.mu.Lock()
+	fn := c.commandsProvider
+	c.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return api.DefaultTelegramCommands()
+}
+
+// RefreshCommands 在插件启停或重载后异步同步最新内置+插件斜杠命令菜单至 Telegram Bot API。
+func (c *telegramPollingController) RefreshCommands(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.closed || c.disabled || c.curClient == nil {
+		c.mu.Unlock()
+		return
+	}
+	cli := c.curClient
+	logger := c.logger
+	c.mu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmds := c.buildCommands()
+	if err := cli.SetMyCommands(syncCtx, cmds); err != nil && logger != nil {
+		logger.WarnContext(syncCtx, "同步更新 Telegram 插件命令菜单失败",
+			"channel", cli.Name(), "error", err.Error())
+	} else if logger != nil {
+		logger.InfoContext(syncCtx, "已同步更新 Telegram 斜杠命令菜单",
+			"channel", cli.Name(), "command_count", len(cmds))
 	}
 }
 
@@ -137,7 +187,7 @@ func (c *telegramPollingController) Sync(cli *notify.TelegramClient) {
 					"channel", cli.Name(), "error", err.Error())
 			}
 		}
-		cmds := api.DefaultTelegramCommands()
+		cmds := c.buildCommands()
 		if err := cli.SetMyCommands(setupCtx, cmds); err != nil && logger != nil {
 			logger.WarnContext(setupCtx, "Telegram 注册斜杠命令菜单失败",
 				"channel", cli.Name(), "error", err.Error())

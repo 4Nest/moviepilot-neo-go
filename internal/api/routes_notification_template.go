@@ -12,14 +12,117 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/notify"
+	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 )
 
 func (s *Server) registerNotificationTemplateRoutes() {
+	s.mux.HandleFunc("GET /api/v1/system/notification/templates", s.RequireAdmin(s.handleListNotificationTemplateCatalog))
 	s.mux.HandleFunc("GET /api/v1/system/notification/template/{template_type}", s.RequireAdmin(s.handleGetNotificationTemplate))
 	s.mux.HandleFunc("POST /api/v1/system/notification/template/validate", s.RequireAdmin(s.handleValidateNotificationTemplate))
 	s.mux.HandleFunc("POST /api/v1/system/notification/template/transpile", s.RequireAdmin(s.handleTranspileNotificationTemplate))
 	s.mux.HandleFunc("POST /api/v1/system/notification/template/test", s.RequireInteractiveAdmin(s.handleTestNotificationTemplate))
 	s.mux.HandleFunc("POST /api/v1/system/notification/template/{template_type}", s.RequireInteractiveAdmin(s.handleSaveNotificationTemplate))
+}
+
+func convertRegisteredPluginNoticeType(reg pluginhost.RegisteredPluginNoticeType) notify.PluginNoticeTypeMeta {
+	meta := notify.PluginNoticeTypeMeta{
+		FullType:    reg.FullType,
+		ShortType:   reg.ShortType,
+		PluginID:    reg.PluginID,
+		PluginName:  reg.PluginName,
+		Name:        reg.Name,
+		Description: reg.Description,
+	}
+	if len(reg.Variables) > 0 {
+		meta.Variables = make([]notify.PluginNoticeVarMeta, 0, len(reg.Variables))
+		for _, v := range reg.Variables {
+			meta.Variables = append(meta.Variables, notify.PluginNoticeVarMeta{
+				Name:        v.Name,
+				Description: v.Description,
+				Example:     v.Example,
+			})
+		}
+	}
+	if reg.Sample != nil {
+		meta.SampleTitle = reg.Sample.Title
+		meta.SampleText = reg.Sample.Text
+		if reg.Sample.Content != nil {
+			meta.SampleContent = pluginhost.ConvertPluginNotificationContent(reg.Sample.Content)
+		}
+	}
+	return meta
+}
+
+func (s *Server) resolvePluginNoticeTypeMeta(tplType string) (notify.PluginNoticeTypeMeta, bool) {
+	if s.deps.PluginManager == nil || !notify.IsPluginNoticeTypeKey(tplType) {
+		return notify.PluginNoticeTypeMeta{}, false
+	}
+	reg, ok := s.deps.PluginManager.ResolvePluginNoticeType(tplType)
+	if !ok || reg == nil {
+		return notify.PluginNoticeTypeMeta{}, false
+	}
+	return convertRegisteredPluginNoticeType(*reg), true
+}
+
+func (s *Server) isSupportedTemplateType(tplType string) (isPlugin bool, meta notify.PluginNoticeTypeMeta, ok bool) {
+	if notify.IsValidTemplateType(tplType) {
+		return false, notify.PluginNoticeTypeMeta{}, true
+	}
+	if notify.IsPluginNoticeTypeKey(tplType) {
+		if m, found := s.resolvePluginNoticeTypeMeta(tplType); found {
+			return true, m, true
+		}
+	}
+	return false, notify.PluginNoticeTypeMeta{}, false
+}
+
+// handleListNotificationTemplateCatalog 实现 GET /api/v1/system/notification/templates，
+// 聚合返回 4 套内置通知模板与所有已启用插件注册的自定义通知类型（含变量清单与示例纯文本/结构化预览）。
+func (s *Server) handleListNotificationTemplateCatalog(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	templates, _ := s.loadNotificationTemplatesMap(ctx)
+
+	builtins := []map[string]any{
+		{"type": notify.TemplateTypeOrganizeSuccess, "name": "整理成功", "category": "整理入库"},
+		{"type": notify.TemplateTypeDownloadAdded, "name": "添加下载", "category": "资源下载"},
+		{"type": notify.TemplateTypeSubscribeAdded, "name": "添加订阅", "category": "订阅"},
+		{"type": notify.TemplateTypeSubscribeComplete, "name": "订阅完成", "category": "订阅"},
+	}
+
+	pluginTypes := make([]map[string]any, 0)
+	if s.deps.PluginManager != nil {
+		for _, reg := range s.deps.PluginManager.ListPluginNoticeTypes() {
+			meta := convertRegisteredPluginNoticeType(reg)
+			sampleTitle, samplePlainText, sampleRichHTML := notify.RenderPluginNoticeTypeSample(meta)
+			customized := false
+			if rawVal, exists := templates[reg.FullType]; exists && rawVal != nil && strings.TrimSpace(fmt.Sprint(rawVal)) != "" {
+				customized = true
+			}
+			item := map[string]any{
+				"type":               reg.FullType,
+				"short_type":         reg.ShortType,
+				"plugin_id":          reg.PluginID,
+				"plugin_name":        reg.PluginName,
+				"name":               reg.Name,
+				"description":        reg.Description,
+				"variables":          meta.Variables,
+				"sample":             reg.Sample,
+				"sample_plain_title": sampleTitle,
+				"sample_plain_text":  samplePlainText,
+				"sample_rich_html":   sampleRichHTML,
+				"customized":         customized,
+			}
+			pluginTypes = append(pluginTypes, item)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data: map[string]any{
+			"builtins":     builtins,
+			"plugin_types": pluginTypes,
+		},
+	})
 }
 
 func (s *Server) loadNotificationTemplatesMap(ctx context.Context) (map[string]any, bool) {
@@ -41,7 +144,8 @@ func (s *Server) loadNotificationTemplatesMap(ctx context.Context) (map[string]a
 func (s *Server) handleGetNotificationTemplate(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tplType := strings.TrimSpace(r.PathValue("template_type"))
-	if !notify.IsValidTemplateType(tplType) {
+	isPlugin, pluginMeta, ok := s.isSupportedTemplateType(tplType)
+	if !ok {
 		writeDetailError(w, http.StatusUnprocessableEntity, "未知通知模板："+tplType)
 		return
 	}
@@ -52,14 +156,25 @@ func (s *Server) handleGetNotificationTemplate(w http.ResponseWriter, r *http.Re
 	}
 
 	rawTemplate, exists := templates[tplType]
-	if !exists || rawTemplate == nil || strings.TrimSpace(fmt.Sprint(rawTemplate)) == "" {
-		rawTemplate = notify.DefaultNotificationTemplate(tplType)
+	customized := exists && rawTemplate != nil && strings.TrimSpace(fmt.Sprint(rawTemplate)) != ""
+	defaultTpl := ""
+	if isPlugin {
+		defaultTpl = notify.BuildPluginDefaultTemplate(pluginMeta)
+	} else {
+		defaultTpl = notify.DefaultNotificationTemplate(tplType)
+	}
+	if !customized {
+		rawTemplate = defaultTpl
 	}
 
 	plainTemplate, richHTML := notify.SplitNotificationTemplateParts(rawTemplate)
 	richIsGenerated := false
 	if strings.TrimSpace(richHTML) == "" {
-		richHTML = notify.TranspilePlainTemplateToRichHTML(tplType, plainTemplate)
+		if isPlugin && !customized && pluginMeta.SampleContent != nil {
+			_, _, richHTML = notify.RenderPluginNoticeTypeSample(pluginMeta)
+		} else {
+			richHTML = notify.TranspilePlainTemplateToRichHTML(tplType, plainTemplate)
+		}
 		richIsGenerated = strings.TrimSpace(richHTML) != ""
 	}
 
@@ -70,15 +185,27 @@ func (s *Server) handleGetNotificationTemplate(w http.ResponseWriter, r *http.Re
 		rawStr = plainTemplate
 	}
 
+	respData := map[string]any{
+		"template_type":          tplType,
+		"plain_template":         plainTemplate,
+		"rich_html":              richHTML,
+		"rich_is_generated":      richIsGenerated,
+		"raw_template":           rawStr,
+		"is_plugin":              isPlugin,
+		"customized":             customized,
+		"default_plain_template": defaultTpl,
+	}
+	if isPlugin {
+		sampleTitle, samplePlainText, sampleRichHTML := notify.RenderPluginNoticeTypeSample(pluginMeta)
+		respData["plugin_meta"] = pluginMeta
+		respData["sample_plain_title"] = sampleTitle
+		respData["sample_plain_text"] = samplePlainText
+		respData["sample_rich_html"] = sampleRichHTML
+	}
+
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
-		Data: map[string]any{
-			"template_type":     tplType,
-			"plain_template":    plainTemplate,
-			"rich_html":         richHTML,
-			"rich_is_generated": richIsGenerated,
-			"raw_template":      rawStr,
-		},
+		Data:    respData,
 	})
 }
 
@@ -96,8 +223,18 @@ func (s *Server) handleValidateNotificationTemplate(w http.ResponseWriter, r *ht
 		return
 	}
 	tplType := strings.TrimSpace(req.TemplateType)
-	if !notify.IsValidTemplateType(tplType) {
+	isPlugin, pluginMeta, ok := s.isSupportedTemplateType(tplType)
+	if !ok {
 		writeDetailError(w, http.StatusUnprocessableEntity, "未知通知模板："+tplType)
+		return
+	}
+
+	if isPlugin {
+		result := notify.ValidatePluginNotificationTemplateDraft(pluginMeta, req.PlainTemplate, req.RichHTML)
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Data:    result,
+		})
 		return
 	}
 
@@ -124,7 +261,7 @@ func (s *Server) handleTranspileNotificationTemplate(w http.ResponseWriter, r *h
 		return
 	}
 	tplType := strings.TrimSpace(req.TemplateType)
-	if !notify.IsValidTemplateType(tplType) {
+	if _, _, ok := s.isSupportedTemplateType(tplType); !ok {
 		writeDetailError(w, http.StatusUnprocessableEntity, "未知通知模板："+tplType)
 		return
 	}
@@ -158,7 +295,8 @@ func (s *Server) handleTranspileNotificationTemplate(w http.ResponseWriter, r *h
 func (s *Server) handleSaveNotificationTemplate(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tplType := strings.TrimSpace(r.PathValue("template_type"))
-	if !notify.IsValidTemplateType(tplType) {
+	isPlugin, pluginMeta, ok := s.isSupportedTemplateType(tplType)
+	if !ok {
 		writeDetailError(w, http.StatusUnprocessableEntity, "未知通知模板："+tplType)
 		return
 	}
@@ -172,7 +310,12 @@ func (s *Server) handleSaveNotificationTemplate(w http.ResponseWriter, r *http.R
 	}
 
 	// 与 validate 走完全一致的权威门禁（零缓存图检查）
-	validation := notify.ValidateNotificationTemplateDraft(tplType, req.PlainTemplate, req.RichHTML, nil)
+	var validation notify.TemplateValidationResult
+	if isPlugin {
+		validation = notify.ValidatePluginNotificationTemplateDraft(pluginMeta, req.PlainTemplate, req.RichHTML)
+	} else {
+		validation = notify.ValidateNotificationTemplateDraft(tplType, req.PlainTemplate, req.RichHTML, nil)
+	}
 	if errDetail := notify.FormatValidationErrorSummary(validation, true); errDetail != "" {
 		writeDetailError(w, http.StatusUnprocessableEntity, errDetail)
 		return
@@ -229,15 +372,25 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 		return
 	}
 	tplType := strings.TrimSpace(req.TemplateType)
-	if !notify.IsValidTemplateType(tplType) {
+	isPlugin, pluginMeta, ok := s.isSupportedTemplateType(tplType)
+	if !ok {
 		writeDetailError(w, http.StatusUnprocessableEntity, "未知通知模板："+tplType)
 		return
 	}
 	mediaKind := strings.ToLower(strings.TrimSpace(req.MediaKind))
 	if mediaKind == "" {
-		mediaKind = "movie"
+		if isPlugin {
+			mediaKind = "plugin"
+		} else {
+			mediaKind = "movie"
+		}
 	}
-	if mediaKind != "movie" && mediaKind != "tv" {
+	if isPlugin {
+		if mediaKind != "plugin" && mediaKind != "movie" && mediaKind != "tv" {
+			writeDetailError(w, http.StatusUnprocessableEntity, "media_kind 仅支持 plugin、movie 或 tv")
+			return
+		}
+	} else if mediaKind != "movie" && mediaKind != "tv" {
 		writeDetailError(w, http.StatusUnprocessableEntity, "media_kind 仅支持 movie 或 tv")
 		return
 	}
@@ -256,7 +409,12 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 	if checkRich {
 		richForCheck = req.RichHTML
 	}
-	validation := notify.ValidateNotificationTemplateDraft(tplType, req.PlainTemplate, richForCheck, nil)
+	var validation notify.TemplateValidationResult
+	if isPlugin {
+		validation = notify.ValidatePluginNotificationTemplateDraft(pluginMeta, req.PlainTemplate, richForCheck)
+	} else {
+		validation = notify.ValidateNotificationTemplateDraft(tplType, req.PlainTemplate, richForCheck, nil)
+	}
 	if errDetail := notify.FormatValidationErrorSummary(validation, checkRich); errDetail != "" {
 		writeDetailError(w, http.StatusUnprocessableEntity, errDetail)
 		return
@@ -273,10 +431,19 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	// 脱敏样例 + 本地缓存随机海报
-	pool := s.loadCachedMediaImagePool(ctx)
-	bd, ps := s.pickCachedMediaImages(pool, mediaKind, true)
-	sample := notify.BuildTemplateTestSample(tplType, mediaKind, bd, ps)
+	var sample notify.TemplateTestSample
+	if isPlugin {
+		sample = notify.TemplateTestSample{
+			MediaKind:   "plugin",
+			SampleLabel: pluginMeta.PluginName + " · " + pluginMeta.Name,
+			Context:     notify.BuildPluginTemplateSampleContext(pluginMeta),
+		}
+	} else {
+		// 脱敏样例 + 本地缓存随机海报
+		pool := s.loadCachedMediaImagePool(ctx)
+		bd, ps := s.pickCachedMediaImages(pool, mediaKind, true)
+		sample = notify.BuildTemplateTestSample(tplType, mediaKind, bd, ps)
+	}
 
 	rendered, err := notify.RenderNotificationTemplate(merged, sample.Context)
 	if err != nil {
@@ -290,8 +457,11 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 	}
 
 	targets := s.selectEnabledTemplateTestChannels(ctx, tplType, mode)
+	wantCat := notify.NotificationCategoryForTemplate(tplType)
+	if isPlugin && wantCat == "" {
+		wantCat = "插件"
+	}
 	if len(targets) == 0 {
-		wantCat := notify.NotificationCategoryForTemplate(tplType)
 		if mode == "rich" {
 			msg := "未找到已启用的 Telegram 通知渠道，无法发送 Rich Message 测试"
 			if wantCat != "" {
@@ -336,7 +506,8 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 	for _, target := range targets {
 		msg := domain.NotificationMessage{
 			Channel:          target.driverName,
-			MType:            notify.NotificationCategoryForTemplate(tplType),
+			MType:            wantCat,
+			NoticeType:       tplType,
 			Title:            rendered.Title,
 			Text:             rendered.Text,
 			Image:            imgURL,
@@ -500,6 +671,9 @@ func (s *Server) selectEnabledTemplateTestChannels(ctx context.Context, tplType,
 	}
 
 	wantCat := notify.NotificationCategoryForTemplate(tplType)
+	if wantCat == "" && notify.IsPluginNoticeTypeKey(tplType) {
+		wantCat = "插件"
+	}
 	if wantCat != "" {
 		wantNorm := notify.NormalizeNotificationCategory(wantCat)
 		var matched []templateTestChannelTarget

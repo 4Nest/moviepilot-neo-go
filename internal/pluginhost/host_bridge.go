@@ -170,8 +170,11 @@ func (m *Manager) HostFeatures() []string {
 		pluginsdk.HostFeatureCapabilitiesEndpoint,
 		pluginsdk.HostFeatureCrossPluginRPC,
 		pluginsdk.HostFeatureEpisodeRemapHook,
+		pluginsdk.HostFeaturePluginCommands,
 		pluginsdk.HostFeaturePluginDataResetHook,
+		pluginsdk.HostFeaturePluginNoticeTypes,
 		pluginsdk.HostFeatureResourcePipelineHooks,
+		pluginsdk.HostFeatureStructuredNotify,
 		pluginsdk.HostFeatureSubscribeCompletionCheckHook,
 		pluginsdk.HostFeatureSubscribeEpisodesRefreshHook,
 		pluginsdk.HostFeatureTransferInterceptHook,
@@ -1648,10 +1651,14 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		// 若调用插件自身订阅了 notice.message，跳过 OnDispatch 防止 notice.message <-> notify/send 级联自激循环
 		if mp != nil {
 			mf := mp.getManifest()
+			sendCtx = withNotifyCallerPluginID(sendCtx, mf.ID)
 			if mf.SubscribesEvent(pluginsdk.EventNoticeMessage) {
 				skipDispatch = true
 				sendCtx = withSkipNotifyDispatch(sendCtx)
 			}
+		}
+		if len(req.TemplateVars) > 0 {
+			req.TemplateVars = SanitizeTemplateVars(req.TemplateVars)
 		}
 		if !skipDispatch && len(m.runningEventPlugins(pluginsdk.EventNoticeMessage)) > 0 {
 			sendCtx = withExternalNoticeForwarder(sendCtx)

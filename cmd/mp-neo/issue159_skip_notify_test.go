@@ -82,12 +82,13 @@ func TestIssue159_SubscribeAddedSkipNotifyEndToEnd(t *testing.T) {
 
 	// 1. SkipNotify=true 新建订阅：落库成功 + 监听者收到事件 + 零核心通知
 	silentSub := &chain.SubscribeRecord{
-		Name:       "静默插件订阅样本",
-		Year:       "2025",
-		Type:       domain.MediaTypeMovie,
-		TMDBID:     935901,
-		Username:   "DemoPlugin",
-		SkipNotify: true,
+		Name:          "静默插件订阅样本",
+		Year:          "2025",
+		Type:          domain.MediaTypeMovie,
+		TMDBID:        935901,
+		MediaCategory: "电影",
+		Username:      "DemoPlugin",
+		SkipNotify:    true,
 	}
 	silentID, err := app.SubscribeChain.AddSubscribe(ctx, silentSub, true, false)
 	if err != nil || silentID <= 0 {
@@ -105,11 +106,12 @@ func TestIssue159_SubscribeAddedSkipNotifyEndToEnd(t *testing.T) {
 
 	// 2. SkipNotify=false（默认）新建订阅：正常推送 subscribeAdded 通知
 	normalSub := &chain.SubscribeRecord{
-		Name:     "正常默认订阅样本",
-		Year:     "2025",
-		Type:     domain.MediaTypeMovie,
-		TMDBID:   935902,
-		Username: "admin",
+		Name:          "正常默认订阅样本",
+		Year:          "2025",
+		Type:          domain.MediaTypeMovie,
+		TMDBID:        935902,
+		MediaCategory: "电影",
+		Username:      "admin",
 	}
 	normalID, err := app.SubscribeChain.AddSubscribe(ctx, normalSub, true, false)
 	if err != nil || normalID <= 0 {
@@ -124,13 +126,14 @@ func TestIssue159_SubscribeAddedSkipNotifyEndToEnd(t *testing.T) {
 
 	// 3. 对静默建订的记录触发 EventSubscribeComplete：后续订阅完成通知不受 SkipNotify 影响
 	app.Bus.Publish(ctx, domain.EventSubscribeComplete, &chain.SubscribeRecord{
-		ID:         silentID,
-		Name:       silentSub.Name,
-		Year:       silentSub.Year,
-		Type:       silentSub.Type,
-		TMDBID:     silentSub.TMDBID,
-		Username:   silentSub.Username,
-		SkipNotify: true,
+		ID:            silentID,
+		Name:          silentSub.Name,
+		Year:          silentSub.Year,
+		Type:          silentSub.Type,
+		TMDBID:        silentSub.TMDBID,
+		MediaCategory: silentSub.MediaCategory,
+		Username:      silentSub.Username,
+		SkipNotify:    true,
 	})
 
 	waitUntil(t, 3*time.Second, "等待 subscribeComplete 通知送达", func() bool {
