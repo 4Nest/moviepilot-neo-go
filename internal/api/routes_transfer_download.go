@@ -7066,41 +7066,20 @@ func (s *Server) checkHistoryCloudSharedFileIDProtected(
 	return "", "", "", false
 }
 
-func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	id := parseInt64Query(r, "id", 0)
-	q := r.URL.Query()
-	deleteSrc := parseBoolParam(q.Get("deletesrc")) || parseBoolParam(q.Get("delete_src")) || parseBoolParam(q.Get("deleteSrc"))
-	deleteDest := parseBoolParam(q.Get("deletedest")) || parseBoolParam(q.Get("delete_dest")) || parseBoolParam(q.Get("deleteDest"))
+type transferHistoryDeleteOutcome struct {
+	ID              int64
+	RecordDeleted   bool
+	SrcDeleted      bool
+	DestDeleted     bool
+	TorrentsDeleted int
+	EventEmitted    bool
+	Warnings        []string
+	FileErrs        []string
+}
 
-	if r.Body != nil {
-		var body historyTransferDeleteRequest
-		if decodeJSONBody(r, &body) == nil {
-			if id <= 0 && body.ID > 0 {
-				id = body.ID
-			}
-			if id <= 0 && body.LogID > 0 {
-				id = body.LogID
-			}
-			for _, v := range []any{body.DeleteSrc, body.DeleteSrcAlt} {
-				if !deleteSrc && v != nil {
-					if b, ok := coerceFlexBool(v); ok && b {
-						deleteSrc = true
-					}
-				}
-			}
-			for _, v := range []any{body.DeleteDest, body.DeleteDestAlt} {
-				if !deleteDest && v != nil {
-					if b, ok := coerceFlexBool(v); ok && b {
-						deleteDest = true
-					}
-				}
-			}
-		}
-	}
+func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, deleteSrc, deleteDest bool) (*transferHistoryDeleteOutcome, int, error) {
 	if id <= 0 {
-		writeDetailError(w, http.StatusBadRequest, "缺少整理历史 ID")
-		return
+		return nil, http.StatusBadRequest, errors.New("缺少整理历史 ID")
 	}
 
 	transferLog := s.transferLogger()
@@ -7108,10 +7087,14 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 		srcDeleted         bool
 		destDeleted        bool
 		torrentsDeleted    int
+		eventEmitted       bool
 		warnings           []string
 		fileErrs           []string
 		deletedSrcPath     string
 		deletedSrcFileItem string
+		deletedDestPath    string
+		deletedDestStor    string
+		deletedHash        string
 	)
 	recordFileWarn := func(msg string, attrs ...any) {
 		if msg == "" {
@@ -7134,11 +7117,12 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 					"error", rowErr.Error(),
 				)
 			}
-			writeDetailError(w, http.StatusInternalServerError, "查询整理记录文件路径失败: "+rowErr.Error())
-			return
+			return nil, http.StatusInternalServerError, fmt.Errorf("查询整理记录文件路径失败: %w", rowErr)
 		} else if rowErr == nil && snap != nil {
 			deletedSrcPath = strings.TrimSpace(snap.Src)
 			deletedSrcFileItem = snap.SrcFileItem
+			deletedDestPath = strings.TrimSpace(snap.Dest)
+			deletedHash = strings.TrimSpace(snap.DownloadHash)
 			src := snap.Src
 			srcFileItem := snap.SrcFileItem
 			dest := snap.Dest
@@ -7147,6 +7131,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 			strmPath := snap.StrmPath
 			srcStor := normalizeManualStorageSlug(snap.SrcStorage)
 			destStor := normalizeManualStorageSlug(snap.DestStorage)
+			deletedDestStor = destStor
 			cleanCurStrm := ""
 			if strings.TrimSpace(strmPath) != "" {
 				cleanCurStrm = filepath.Clean(strings.TrimSpace(strmPath))
@@ -7406,6 +7391,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 							evPayload["dest"] = trimmedDest
 						}
 						s.deps.Bus.Publish(ctx, domain.EventDownloadFileDeleted, evPayload)
+						eventEmitted = true
 					}
 				}
 			}
@@ -7648,17 +7634,16 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 	}
 
 	if len(fileErrs) > 0 {
-		writeJSON(w, http.StatusOK, APIResponse{
-			Success: false,
-			Message: strings.Join(fileErrs, "；"),
-			Data: map[string]any{
-				"id":           id,
-				"src_deleted":  srcDeleted,
-				"dest_deleted": destDeleted,
-				"warnings":     warnings,
-			},
-		})
-		return
+		return &transferHistoryDeleteOutcome{
+			ID:              id,
+			RecordDeleted:   false,
+			SrcDeleted:      srcDeleted,
+			DestDeleted:     destDeleted,
+			TorrentsDeleted: torrentsDeleted,
+			EventEmitted:    eventEmitted,
+			Warnings:        warnings,
+			FileErrs:        fileErrs,
+		}, http.StatusOK, nil
 	}
 
 	// 仅删历史记录时（未触发 snap 查询），删除前轻量补查 src 与 src_fileitem 以便删库成功后联动清理本地/115 目录监控已处理指纹
@@ -7672,12 +7657,25 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 
 	deleted, err := s.deps.DB.DeleteTransferHistoryChecked(ctx, id)
 	if err != nil {
-		writeDetailError(w, http.StatusInternalServerError, "删除整理历史失败")
-		return
+		return nil, http.StatusInternalServerError, errors.New("删除整理历史失败")
 	}
 	if !deleted {
-		writeDetailError(w, http.StatusNotFound, "整理历史记录不存在")
-		return
+		return nil, http.StatusNotFound, errors.New("整理历史记录不存在")
+	}
+	if destDeleted && !eventEmitted && s.deps.Bus != nil {
+		evPayload := map[string]any{
+			"src":              deletedSrcPath,
+			"dest":             deletedDestPath,
+			"file_path":        firstNonEmptyStr(deletedDestPath, deletedSrcPath),
+			"storage":          firstNonEmptyStr(deletedDestStor, "local"),
+			"hash":             deletedHash,
+			"download_hash":    deletedHash,
+			"transfer_id":      id,
+			"torrents_deleted": torrentsDeleted,
+			"reason":           "transfer_history_delete",
+		}
+		s.deps.Bus.Publish(ctx, domain.EventDownloadFileDeleted, evPayload)
+		eventEmitted = true
 	}
 	if s.deps.DirectoryMonitorState != nil {
 		srcFID := extractFileIDFromJSON(deletedSrcFileItem)
@@ -7719,15 +7717,76 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 			"warnings", warnings,
 		)
 	}
+	return &transferHistoryDeleteOutcome{
+		ID:              id,
+		RecordDeleted:   true,
+		SrcDeleted:      srcDeleted,
+		DestDeleted:     destDeleted,
+		TorrentsDeleted: torrentsDeleted,
+		EventEmitted:    eventEmitted,
+		Warnings:        warnings,
+	}, http.StatusOK, nil
+}
+
+func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := parseInt64Query(r, "id", 0)
+	q := r.URL.Query()
+	deleteSrc := parseBoolParam(q.Get("deletesrc")) || parseBoolParam(q.Get("delete_src")) || parseBoolParam(q.Get("deleteSrc"))
+	deleteDest := parseBoolParam(q.Get("deletedest")) || parseBoolParam(q.Get("delete_dest")) || parseBoolParam(q.Get("deleteDest"))
+
+	if r.Body != nil {
+		var body historyTransferDeleteRequest
+		if decodeJSONBody(r, &body) == nil {
+			if id <= 0 && body.ID > 0 {
+				id = body.ID
+			}
+			if id <= 0 && body.LogID > 0 {
+				id = body.LogID
+			}
+			for _, v := range []any{body.DeleteSrc, body.DeleteSrcAlt} {
+				if !deleteSrc && v != nil {
+					if b, ok := coerceFlexBool(v); ok && b {
+						deleteSrc = true
+					}
+				}
+			}
+			for _, v := range []any{body.DeleteDest, body.DeleteDestAlt} {
+				if !deleteDest && v != nil {
+					if b, ok := coerceFlexBool(v); ok && b {
+						deleteDest = true
+					}
+				}
+			}
+		}
+	}
+	outcome, status, err := s.deleteTransferHistoryCore(ctx, id, deleteSrc, deleteDest)
+	if err != nil {
+		writeDetailError(w, status, err.Error())
+		return
+	}
+	if len(outcome.FileErrs) > 0 {
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: false,
+			Message: strings.Join(outcome.FileErrs, "；"),
+			Data: map[string]any{
+				"id":           outcome.ID,
+				"src_deleted":  outcome.SrcDeleted,
+				"dest_deleted": outcome.DestDeleted,
+				"warnings":     outcome.Warnings,
+			},
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
 		Message: "整理历史已删除",
 		Data: map[string]any{
-			"id":               id,
-			"src_deleted":      srcDeleted,
-			"dest_deleted":     destDeleted,
-			"torrents_deleted": torrentsDeleted,
-			"warnings":         warnings,
+			"id":               outcome.ID,
+			"src_deleted":      outcome.SrcDeleted,
+			"dest_deleted":     outcome.DestDeleted,
+			"torrents_deleted": outcome.TorrentsDeleted,
+			"warnings":         outcome.Warnings,
 		},
 	})
 }

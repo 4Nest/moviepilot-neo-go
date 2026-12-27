@@ -139,6 +139,85 @@ var ErrSubscribeNotFound = errors.New("订阅不存在")
 // ErrSubscribeUnavailable 表示宿主订阅变更网关未配置或不可用（Host Bridge 映射为 HTTP 503）。
 var ErrSubscribeUnavailable = errors.New("宿主订阅变更网关未配置或不可用")
 
+// ErrLibraryQueryFailed 表示媒体库实时/快照查询发生故障，与「未找到/缺集」严格区分（Host Bridge 映射为 HTTP 502）。
+var ErrLibraryQueryFailed = errors.New("媒体库查询失败")
+
+// ErrSubscribeProtectedFields 表示订阅更新请求尝试修改受保护运行态或归属字段（Host Bridge 映射为 HTTP 422）。
+var ErrSubscribeProtectedFields = errors.New("不允许修改受保护的订阅运行态或归属字段")
+
+// SubscribeProtectedFieldsError 携带触发 422 拦截的受保护字段名列表。
+type SubscribeProtectedFieldsError struct {
+	Fields []string
+}
+
+func (e *SubscribeProtectedFieldsError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrSubscribeProtectedFields.Error(), strings.Join(e.Fields, ", "))
+}
+
+func (e *SubscribeProtectedFieldsError) Unwrap() error {
+	return ErrSubscribeProtectedFields
+}
+
+// ErrStoragePolicyDenied 表示受控存储删除触发路径越界、符号链接逃逸或系统敏感目录保护拦截（Host Bridge 映射为 HTTP 403 policy）。
+var ErrStoragePolicyDenied = errors.New("存储安全策略拒绝访问")
+
+// ErrStorageNotFound 表示目标存储文件或目录不存在（Host Bridge 映射为 HTTP 404）。
+var ErrStorageNotFound = errors.New("目标存储文件或目录不存在")
+
+// ErrTransferNotFound 表示目标整理历史记录不存在（Host Bridge 映射为 HTTP 404）。
+var ErrTransferNotFound = errors.New("整理历史记录不存在")
+
+// SubscribeMissingResolver 为 SubscribeGateway 的可选扩展子接口，提供主程序同源缺集口径只读计算。
+type SubscribeMissingResolver interface {
+	ResolveSubscribeMissing(ctx context.Context, req pluginsdk.ResolveSubscribeMissingRequest) (*pluginsdk.ResolveSubscribeMissingResponse, error)
+}
+
+// SubscribeCRUDGateway 为 SubscribeGateway 的可选扩展子接口，提供单订阅查询、受控创建/更新、强制搜索、决策摘要与默认 TV 配置只读能力。
+type SubscribeCRUDGateway interface {
+	GetSubscribe(ctx context.Context, id int64) (*pluginsdk.SubscribeItem, error)
+	CreateSubscribe(ctx context.Context, pluginID string, req pluginsdk.CreateSubscribeRequest) (*pluginsdk.CreateSubscribeResponse, error)
+	UpdateSubscribe(ctx context.Context, pluginID string, id int64, req pluginsdk.UpdateSubscribeRequest) (*pluginsdk.UpdateSubscribeResponse, error)
+	ForceSearchSubscribe(ctx context.Context, pluginID string, id int64) (*pluginsdk.ForceSearchSubscribeResponse, error)
+	GetSubscribeDecisions(ctx context.Context, id int64) (*pluginsdk.SubscribeDecisionsResponse, error)
+	GetDefaultTVSubscribeConfig(ctx context.Context) (*pluginsdk.DefaultTVSubscribeConfigResponse, error)
+}
+
+// SubscribeHistoryPageReader 为 SubscribeGateway 的可选扩展子接口，支持按媒体类型与分页查询订阅完成历史。
+type SubscribeHistoryPageReader interface {
+	ListSubscribeHistoryPage(ctx context.Context, req pluginsdk.ListSubscribeHistoryRequest) (*pluginsdk.SubscribeHistoryPage, error)
+}
+
+// SubscribeCandidateEvidenceGateway 为 SubscribeGateway 的可选扩展子接口，提供订阅相关站点候选证据脱敏只读查询。
+type SubscribeCandidateEvidenceGateway interface {
+	ListSubscribeCandidateEvidence(ctx context.Context, subscribeID int64) (*pluginsdk.SubscribeCandidateEvidenceResponse, error)
+}
+
+// DownloadHistoryGateway 提供严格脱敏的下载历史分页过滤只读能力（不含站点凭据或 passkey URL）。
+type DownloadHistoryGateway interface {
+	ListDownloadHistory(ctx context.Context, req pluginsdk.ListDownloadHistoryRequest) (*pluginsdk.DownloadHistoryPage, error)
+}
+
+// TransferHistoryFilterGateway 为 TransferHistoryGateway 的可选扩展子接口，支持按 subscribe_id/download_hash/status 等过滤分页查询。
+type TransferHistoryFilterGateway interface {
+	ListTransferHistoryFiltered(ctx context.Context, req pluginsdk.ListTransferHistoryRequest) (*pluginsdk.TransferHistoryPage, error)
+}
+
+// TransferHistoryDeleter 为 TransferHistoryGateway 的可选扩展子接口，提供受控整理记录与源/目标文件联动删除能力。
+type TransferHistoryDeleter interface {
+	DeleteTransferHistory(ctx context.Context, pluginID string, req pluginsdk.DeleteTransferHistoryRequest) (*pluginsdk.DeleteTransferHistoryResponse, error)
+}
+
+// StorageDeleteGateway 为 StorageGateway 的可选扩展子接口，提供经宿主路径守卫校验后的文件/目录受控删除能力。
+type StorageDeleteGateway interface {
+	DeleteFile(ctx context.Context, storage, cleanPath string) (*pluginsdk.StorageDeleteResponse, error)
+	DeleteDirectory(ctx context.Context, storage, cleanPath string, recursive bool) (*pluginsdk.StorageDeleteResponse, error)
+}
+
+// LastSearchGateway 提供严格脱敏的最近搜索结果摘要只读能力（严禁包含 passkey/cookie/私有下载链）。
+type LastSearchGateway interface {
+	GetLastSearchResults(ctx context.Context) (*pluginsdk.LastSearchResultsResponse, error)
+}
+
 // LibraryRequestContext 携带单次媒体库只读能力桥调用的实时插件身份与实时授权目录边界。
 type LibraryRequestContext struct {
 	PluginID    string
@@ -548,12 +627,14 @@ type Capabilities struct {
 	SystemConfig       domain.SystemConfigStore // 存取 PluginGrants:<id>、PluginRegistries、PluginDownloadProxy、PluginMeta:<id>
 	Downloader         DownloaderGateway
 	DownloadContext    DownloadContextGateway
+	DownloadHistory    DownloadHistoryGateway
 	TransferSafety     TransferSafetyProvider
 	TransferHistory    TransferHistoryGateway
 	EmbyUsers          EmbyUserGateway
 	MediaServerRefresh MediaServerRefreshGateway
 	LocalUsers         LocalUserGateway
 	Subscribes         SubscribeGateway
+	LastSearch         LastSearchGateway
 	Notify             NotifyGateway
 	Directories        DirectoryGateway
 	Storage            StorageGateway

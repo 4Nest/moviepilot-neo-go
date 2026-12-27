@@ -168,9 +168,11 @@ ui:
 | `config:write` | 修改插件配置 | medium | 修改 `PluginConfig:<ns>` 配置字典 |
 | `storage:read` | 读取媒体库文件 | medium | 查看目录映射、列出媒体库文件、流式 Range 读取本地/115 文件 |
 | `storage:write` | 写入媒体库文件 | **high** | 向本地媒体库、STRM 目录或 115 云盘写入白名单伴生文件（字幕/封面/NFO） |
+| `storage:delete` | 删除已授权存储文件与目录 | **high** | **独立高危权限**：可在宿主已授权下载/媒体/转移根目录内执行受控文件/目录删除，或随整理记录联动删除源/目标文件；绝不默认授予，也不由 `storage:write` 隐式包含 |
 | `media:recognize` | 媒体识别 | low | 调用宿主 NeoLex v2 词法与识别引擎 |
 | `metadata:read` | 读取元数据 | low | 复用宿主 TMDB 缓存与代理查询影视详情 |
-| `transfer:read` | 读取整理历史 | low | 查询整理历史与上云安全锁游标 |
+| `transfer:read` | 读取整理历史 | low | 按游标或过滤条件查询整理历史与上云安全锁 |
+| `transfer:write` | 删除整理历史记录 | **high** | 删除整理历史记录；当 `delete_src=true` 或 `delete_dest=true` 时，必须**同时**具备 `storage:delete` 权限 |
 | `site:read` | 读取站点摘要 | low | 读取脱敏站点 ID/名称/域名/启用态（严禁含 Cookie/UA/Token） |
 | `downloader:read` | 读取下载器状态 | medium | 获取下载器任务快照与磁盘空间 |
 | `downloader:write` | 操作下载器任务 | **high** | 删除下载器种子及可选本地文件 |
@@ -386,7 +388,7 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 
 | 端点 | Go SDK 方法 | 所需权限 | 说明 |
 |---|---|---|---|
-| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`library.lite.v1`、`ui.esm_css.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
+| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`transfer.history_delete.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
 
 ### 5.1 存储、KV 与配置
 
@@ -406,6 +408,8 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 | `GET /host/v1/storage/list?storage=local&path=...` | `storage:read` | 列出目录条目（`storage` 取 `local`/`strm`/`u115`）；**硬约束**：路径必须位于已配置的媒体库/STRM 根之内，拒绝 `..` 与越界访问 |
 | `GET /host/v1/storage/read?storage=local&path=...` | `storage:read` | 流式读取文件内容，**完整支持 `Range` 请求头**（如音频抽轨调轴）。当 `storage=u115` 时，宿主返回/转发 5 分钟短时签名 Range 流（经 Neo-Warp / 宿主代理），**永不暴露 115 Cookie 或长期直链** |
 | `POST /host/v1/storage/write` | `storage:write` | 写入字幕、封面、NFO 等伴生文件。支持 `multipart/form-data` 或 JSON（含 base64 `content`）指定 `target`（`library_local` \| `strm_dir` \| `cloud`）与 `path`。**安全护栏**：仅允许白名单扩展名（`.srt .ass .ssa .vtt .sup .sub .idx .jpg .png .webp .nfo`）、单文件 ≤ `20 MB`、拒绝 `..`、必须在已配置媒体库/STRM 根内；`target=cloud` 自动走宿主 115 限速上传队列 |
+| `POST /host/v1/storage/delete-file` | `storage:delete` | 受控删除已授权根目录内的单个文件（能力标识 `storage.delete.v1`，`HostClient.DeleteStorageFile`）。**安全护栏**：严格独立校验 `storage:delete`（`storage:write` 不隐式包含）；拒绝空路径、NUL、`..`、根路径 `/`、系统敏感目录（`/etc`、`/proc`、`/sys`、`/usr` 等）及宿主配置目录；本地存储强制校验目标为已授权下载/媒体/转移根目录的**严格子路径**（禁止删根），并通过 `Lstat` + `EvalSymlinks` 拦截符号链接逃逸；云端存储（`u115`/`u139`）校验已授权云盘严格子路径；全链路记录 `plugin_id`/`storage`/`path`/`result` 审计日志 |
+| `POST /host/v1/storage/delete-dir` | `storage:delete` | 受控删除已授权根目录内的目录（能力标识 `storage.delete.v1`，`HostClient.DeleteStorageDirectory`）。除执行与 `delete-file` 相同的路径与符号链接逃逸防线外，**删除非空目录必须显式传 `recursive: true` 且提供匹配的 `confirm_token`**（由 `pluginsdk.BuildStorageDeleteConfirmToken(storage, path)` 生成），未传或令牌不匹配一律返回 `400` 并记审计日志 |
 
 ### 5.3 媒体识别、元数据、整理历史、站点与媒体服务器
 
@@ -414,8 +418,10 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 | `POST /host/v1/media/recognize` | `media:recognize` | 调用宿主 NeoLex v2 识别文件名/路径/标题，返回结构化解析结果与匹配媒体信息 |
 | `GET /host/v1/metadata/tmdb/{type}/{id}` | `metadata:read` | `type` 取 `movie` 或 `tv`，复用宿主 TMDB 缓存与代理，不返回 TMDB API Key |
 | `GET /host/v1/metadata/tmdb/tv/{id}/episodes` | `metadata:read` | 逐集 TMDB TV 只读查询（能力标识 `metadata.tmdb_episodes.v1`）。支持可选 `?season=<n>`（非负整数，支持 `season=0` 特别篇；省略时返回全剧各季，最多 50 季、并发上限 4 且单季错误隔离记入 `partial_errors`）与可选 `?language=<lang>`。复用宿主 TMDB 缓存与代理，返回脱敏公开元数据（`tmdb_id`、`name`、`original_name`、`season`、`total_seasons`、`truncated`、`seasons[]`、`episodes[]` 含 `id`/`season_number`/`episode_number`/`name`/`air_date`/`overview`/`runtime`/`still_path`/`vote_average`），严禁暴露 TMDB API Key 或上游代理凭据。错误码：`400`（非法 `id`/`season`）、`403`（未授权 `metadata:read`）、`404`（查无剧集或指定季）、`503`（未配置 TMDB 提供者或凭证） |
-| `GET /host/v1/transfer/history?since_id=0&limit=50` | `transfer:read` | 按单调递增 `id > since_id` 游标分页查询整理历史（含 `id`、`src`、`dest`、`dest_storage`、`cloud_path`、`strm_path`、`tmdbid`、`title`、`seasons`、`episodes`、`status`），供事件漏收补偿 |
+| `GET /host/v1/transfer/history` | `transfer:read` | 支持两种模式（能力标识 `history.read.v1`）：① 默认增量游标模式（`?since_id=0&limit=50`，`HostClient.ListTransferHistorySince`）；② 过滤分页模式（`?subscribe_id=&download_hash=&status=true\|false&title=&page=1&count=50`，`HostClient.ListTransferHistory`），兼容 SQLite 与 PostgreSQL 17 |
+| `POST /host/v1/transfer/history/delete` | `transfer:write`（联动删文件额外要求 `storage:delete`） | 受控删除整理历史记录（能力标识 `transfer.history_delete.v1`，`HostClient.DeleteTransferHistory`）。入参 `{"id":123,"delete_src":false,"delete_dest":false}`；当 `delete_src=true` 或 `delete_dest=true` 时，必须**同时**声明并获授权 `transfer:write` 与 `storage:delete`（缺任一返回 `403`）。复用宿主真实本地/115/139/STRM 安全删除守卫与目录监控指纹清理，成功删除后按宿主一致语义广播 `download.file_deleted` 并记录审计日志 |
 | `GET /host/v1/transfer/safety-index` | `transfer:read` | 单次 SQL 获取已整理且已上 115 云端的安全记录 |
+| `POST /host/v1/media/exists` | `mediaserver:read` | 查询媒体库（Emby/Jellyfin/Plex 实时 + 本地快照 + 近期整理）存在状态。支持可选 `raise_on_query_failure` 并返回 `query_failed`/`query_error` 以严格区分「媒体库查询失败」与「未找到」；当 `raise_on_query_failure=true` 且查询失败时返回 HTTP `502` |
 | `GET /host/v1/sites` | `site:read` | 返回脱敏站点列表（`id`、`name`、`domain`、`is_active`），**严禁包含 Cookie、UA、Token、代理** |
 | `POST /host/v1/mediaserver/refresh` | `mediaserver:write` | 请求体 `{"server":"","mode":"by_path\|item\|library\|scheduled_task","path":"...","item_id":"...","library_id":"...","task_name":"ScanExternalTrackTask"}`；API Key 留在宿主 |
 | `GET /host/v1/mediaserver/emby/servers` | `mediaserver:read` | 查询 Emby 服务器、用户与媒体库目录 |
@@ -428,12 +434,21 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 |---|---|---|
 | `GET /host/v1/downloaders` | `downloader:read` | 下载器任务与空间快照；每条 torrent 除原有归一化 `state`（保留向后兼容，qB `stalledUP` 仍折叠为 `stalled`）与脱敏 `tracker` 外，还提供非敏感运行态字段 `raw_state`（下载器原始状态，如 `queuedDL`/`stalledUP`/`stalledDL`/`download_pending`/`seeding`/`stopped`）、`completed`（下载完成/做种布尔值，部分下载中即使已下部分字节仍为 `false`，`stalledUP` 稳定为 `true`）与 `queue_waiting`（下载排队等待布尔值，覆盖 `queuedDL`/`download_pending`/`download pending` 及未完成 `queued`，做种排队 `queuedUP`/`seed_pending` 恒为 `false`）；兼容旧宿主时插件可在缺少这 3 个字段时退化至 `state`/`progress`/`completion_on` 兜底 |
 | `GET /host/v1/download/context?hash=<download_hash>` | `downloader:read` | 按 `hash` 精确查询单条脱敏下载上下文（能力标识 `download.context.v1`，禁止无 `hash` 全表导出）。`hash` 必填且限 `1~128` 位 `[A-Za-z0-9_-]`，复用宿主 `downloadhistory`（兼容 SQLite 与 PostgreSQL 17）。仅白名单返回 `download_hash`、`title`、`year`、`type`、`tmdbid`、`seasons`、`episodes`、`torrent_name`、`torrent_description`、`date`、`created_at`、`media_category`；自动对标题/描述中夹带的 `passkey=`/`authkey=`/`token=`/`sign=`/`cookie=` 等凭据与私有下载链接做掩码脱敏；**严禁返回**宿主机本地路径（`path`/`src`/`dest`）、下载器名称/地址/密码、私有站点域名/URL、种子下载链接及任何凭据明文。错误码：`400`（缺失或非法 `hash`）、`403`（未授权 `downloader:read`）、`404`（查无记录）、`503`（下载上下文网关未配置） |
+| `GET /host/v1/download/history` | `downloader:read` | 分页/条件过滤查询脱敏下载历史列表（能力标识 `history.read.v1`，`HostClient.ListDownloadHistory`）：支持 `page`、`count`（≤200）、`subscribe_id`、`download_hash`、`type`；严格脱敏，剔除任何站点凭据、cookie、passkey URL 或内网地址 |
 | `POST /host/v1/downloaders/delete` | `downloader:write` | 删除指定种子 |
 | `POST /host/v1/downloaders/control` | `downloader:write` | 批量控制种子状态（能力标识 `downloader.control.v1`）：请求含 `downloader`、`hashes`（非空、40/64 位 hex 去重、上限 200）、`action`（白名单 `start` / `stop` / `recheck` / `reannounce`）；对不支持对应操作的驱动返回结构化 `501` 错误 |
 | `POST /host/v1/downloaders/tags` | `downloader:write` | 批量维护种子标签与分类（能力标识 `downloader.control.v1`）：请求含 `downloader`、`hashes`（≤200）、可选 `tags`+`mode`（`set` / `append` / `remove`）及指针语义 `category`（`null` 表示不修改，空串/非空串表示清空/修改分类），需至少提供标签或分类之一 |
 | `POST /host/v1/downloaders/add` | `downloader:write` | 安全添加种子（能力标识 `downloader.control.v1`）：`torrent_base64`（解码上限 10 MB）/ `magnet`（校验 `magnet:?` 前缀）/ `url`（经宿主 SSRF 护栏校验与受控 HTTP Client 限体 10 MB 代拉，严禁回环/私网/云元数据与 `file://`）三者互斥必填其一；`save_path` 强制拒绝 NUL、`..` 路径穿越及系统/配置敏感路径 |
 | `POST /host/v1/downloaders/transfer` | `downloader:write` | 宿主内部跨下载器安全转种（能力标识 `downloader.control.v1`）：传入 `source_downloader`、`target_downloader`、`hash` 及可选 `save_path`、`paused`、`skip_checking`、`tags`、`category`、`auto_tmm`、`recheck`、`stop_source`。**安全红线**：宿主严禁暴露 `/host/v1/downloaders/export` 返回原始 `.torrent` 字节；转种过程原始 `.torrent` 仅在宿主内存中流转且绝不写入日志或响应体（不泄露私有站 `passkey`/`announce`），若源下载器（如 Transmission/rTorrent）不支持远端导出则返回结构化 `501` 错误 |
-| `GET /host/v1/subscribes` | `subscribe:read` | 查询活跃订阅（含 `completed_episodes` 与只读洗版达标契约 `best_version_satisfied` / `best_version_satisfied_episodes`） |
+| `GET /host/v1/subscribes` / `POST /host/v1/subscribes` | `subscribe:read` / `subscribe:write` | `GET` 查询活跃订阅（含 `completed_episodes` 与 `best_version_satisfied*`）；`POST` 受控创建/克隆订阅（能力标识 `subscribe.crud.v1`，`HostClient.CreateSubscribe`），持 `SubLock` 落盘并发布 `subscribe.added` |
+| `GET /host/v1/subscribes/{id}` / `PUT /host/v1/subscribes/{id}` | `subscribe:read` / `subscribe:write` | `GET` 返回单条订阅完整只读摘要（`HostClient.GetSubscribe`）；`PUT` 受控更新白名单配置字段（`HostClient.UpdateSubscribe`），持 `SubLock` 落盘并发布 `subscribe.modified`，**携带 `username` 或运行态受保护字段直接返回 `422` + `rejected_fields`** |
+| `POST /host/v1/subscribes/{id}/force-search` | `subscribe:write` | 触发单条订阅强制搜索（能力标识 `subscribe.crud.v1`，`HostClient.ForceSearchSubscribe`），优先入队后台搜索池并返回执行状态与审计日志 |
+| `GET /host/v1/subscribes/{id}/decisions` | `subscribe:read` | 返回该订阅同源脱敏决策追踪摘要（`HostClient.GetSubscribeDecisions`，复用 `/api/v1/subscribe/{id}/decisions` 同源清洗并剔除下载链/站点私密域名） |
+| `GET /host/v1/subscribes/{id}/candidate-evidence` | `subscribe:read` | 查询与该订阅相关的站点候选证据只读摘要（能力标识 `subscribe.candidate_evidence.v1`，`HostClient.ListSubscribeCandidateEvidence`）：聚合内存 RSS/搜索匹配上下文与决策缓存，返回资源标题、描述、站点名、集数列表、季范围、标注总集数、合集/完结提示、`match_source`、`resource_source`、体积与发布时间；**严禁暴露内部 Context、cookie、passkey、enclosure/download 鉴权链或内网地址** |
+| `POST /host/v1/subscribes/resolve-missing` | `subscribe:read` | 主程序同源缺集口径只读查询（能力标识 `subscribe.resolve_missing.v1`，`HostClient.ResolveSubscribeMissing`）：支持 `subscribe_id` 或显式媒体/季参数，支持 `best_version_accept_downloaded`、`manual_total_episode`、`totals_are_episode_numbers`、`raise_on_query_failure`，复用 `EvaluateBestVersionStatus` 与媒体库/下载历史合并口径；**严格区分「媒体库查询失败」与「未找到/缺集」**（返回 `query_failed`/`query_error`，`raise_on_query_failure=true` 时返回 HTTP `502`） |
+| `GET /host/v1/subscribes/default-tv-config` | `subscribe:read` | 读取宿主 `DefaultTvSubscribeConfig` 只读脱敏配置（`HostClient.GetDefaultTVSubscribeConfig`） |
+| `GET /host/v1/search/last` | `subscribe:read` | 读取严格脱敏的最近搜索结果摘要（`HostClient.GetLastSearchResults`），剔除任何 passkey/cookie/私有站点下载链与内网地址 |
+| `GET /host/v1/subscribes/history` | `subscribe:read` | 查询订阅完成历史脱敏列表：兼容旧 `?limit=`（`HostClient.ListSubscribeHistory`）与按媒体类型/分页查询 `?type=&page=&count=`（`HostClient.ListSubscribeHistoryPage`） |
 | `POST /host/v1/subscribes/{exists\|add\|history\|delete\|state\|remove}` | `subscribe:read` / `subscribe:write` | 订阅查重、提交、归档、按用户删除、启停与按 ID 取消 |
 | `POST /host/v1/subscribes/refresh-progress` | `subscribe:write` | 高层受控订阅进度重算（能力标识 `subscribe.mutation.v1`）：传入 `{"subscribe_id": 123}`，由宿主复用媒体库核验、元数据季集数与整理历史重算 `completed_episodes` / `missing_episodes` / `lack_episode` 并记录 `plugin_id` 审计日志 |
 | `POST /host/v1/subscribes/backfill-episodes` | `subscribe:write` | 高层受控已入库集数回填（能力标识 `subscribe.mutation.v1`）：传入 `subscribe_id`、`episodes`（电视剧正整数集号，电影留空或 `[0]`）、可选 `version_id` 与 `mark_best_satisfied`；宿主校验集数边界并统一重算进度与可选顶档优先级 |

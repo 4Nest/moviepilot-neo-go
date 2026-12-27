@@ -25,6 +25,7 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -56,6 +57,7 @@ type PluginCapabilitiesDeps struct {
 	SubscribeRepo          *chain.DBSubscribeRepository
 	Notifier               domain.NotificationSender
 	Cloud115               *cloud115.Client
+	Cloud139               *cloud139.Client
 	StrmWriter             *strm.Writer
 	Recognizer             domain.MediaRecognizer
 	MediaChain             *chain.MediaChain
@@ -97,6 +99,7 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 	caps.Storage = &pluginStorageAdapter{
 		db:                     deps.DB,
 		cloud115:               deps.Cloud115,
+		cloud139:               deps.Cloud139,
 		strmWriter:             deps.StrmWriter,
 		defaultStrmRoot:        deps.DefaultStrmRoot,
 		defaultRedirectBaseURL: deps.DefaultRedirectBaseURL,
@@ -142,12 +145,15 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 		proxyURLProvider: deps.ProxyURLProvider,
 		directClient:     deps.HTTPClient,
 	}
+	dlCtxAdapter := &pluginDownloadContextAdapter{
+		db: deps.DB,
+	}
 	caps.TransferHistory = &pluginTransferHistoryAdapter{
 		db: deps.DB,
 	}
-	caps.DownloadContext = &pluginDownloadContextAdapter{
-		db: deps.DB,
-	}
+	caps.DownloadContext = dlCtxAdapter
+	caps.DownloadHistory = dlCtxAdapter
+	caps.LastSearch = &pluginLastSearchAdapter{}
 	caps.Sites = &pluginSiteAdapter{
 		db:               deps.DB,
 		siteRegistry:     deps.SiteRegistry,
@@ -336,6 +342,7 @@ func computeStorageStreamHMAC(secret, payload string) string {
 type pluginStorageAdapter struct {
 	db                     *db.DB
 	cloud115               *cloud115.Client
+	cloud139               *cloud139.Client
 	strmWriter             *strm.Writer
 	defaultStrmRoot        string
 	defaultRedirectBaseURL string
@@ -950,8 +957,12 @@ func (a *pluginMediaPresenceAdapter) CheckMediaExists(ctx context.Context, req p
 	imdbID := strings.TrimSpace(req.IMDBID)
 
 	liveQueried := false
+	hasConfiguredLiveMS := false
+	var failedServers []string
 	if a.ms != nil {
+		hasConfiguredLiveMS = len(a.ms.ListClients()) > 0
 		live := a.ms.FindMediaPresence(ctx, mtype, req.TMDBID, imdbID, title, year)
+		failedServers = live.FailedServers
 		if live.QueriedAny {
 			liveQueried = true
 			out.QueriedLive = true
@@ -959,6 +970,17 @@ func (a *pluginMediaPresenceAdapter) CheckMediaExists(ctx context.Context, req p
 				out.MovieExists = true
 			}
 			mergePluginSeasonEpisodes(out.SeasonEpisodes, live.SeasonEpisodes)
+			if len(failedServers) > 0 && !out.MovieExists && len(out.SeasonEpisodes) == 0 {
+				out.QueryFailed = true
+				out.QueryError = "部分媒体服务器查询失败: " + strings.Join(failedServers, ", ")
+			}
+		} else if hasConfiguredLiveMS {
+			out.QueryFailed = true
+			if len(failedServers) > 0 {
+				out.QueryError = "实时媒体服务器查询失败: " + strings.Join(failedServers, ", ")
+			} else {
+				out.QueryError = "实时媒体服务器查询失败或不可达"
+			}
 		}
 	}
 
@@ -968,6 +990,11 @@ func (a *pluginMediaPresenceAdapter) CheckMediaExists(ctx context.Context, req p
 				out.MovieExists = true
 			}
 			mergePluginSeasonEpisodes(out.SeasonEpisodes, dbPres.SeasonEpisodes)
+		} else {
+			out.QueryFailed = true
+			if out.QueryError == "" {
+				out.QueryError = "本地媒体库快照查询失败: " + err.Error()
+			}
 		}
 	}
 
@@ -982,6 +1009,9 @@ func (a *pluginMediaPresenceAdapter) CheckMediaExists(ctx context.Context, req p
 			}
 			mergePluginSeasonEpisodes(out.SeasonEpisodes, tfPres.SeasonEpisodes)
 		}
+	}
+	if req.RaiseOnQueryFailure && out.QueryFailed {
+		return nil, fmt.Errorf("%w: %s", pluginhost.ErrLibraryQueryFailed, out.QueryError)
 	}
 	return out, nil
 }
@@ -1893,7 +1923,9 @@ func (a *pluginDownloadContextAdapter) GetDownloadContext(ctx context.Context, h
 }
 
 type pluginTransferHistoryAdapter struct {
-	db *db.DB
+	mu  sync.RWMutex
+	db  *db.DB
+	srv *Server
 }
 
 func (a *pluginTransferHistoryAdapter) ListTransferHistorySince(ctx context.Context, sinceID int64, limit int) ([]pluginsdk.TransferHistoryEntry, bool, error) {

@@ -335,18 +335,29 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 	//    若调用方显式要求新鲜核验（如手动重算进度），强制绕过短缓存穿透查询实时媒体服务器。
 	fresh := chain.IsFreshLibraryCheck(ctx)
 	liveQueried := false
+	hasConfiguredLiveMS := false
 	var failedServers []string
 	localOnly := !fresh && isLocalLibrarySnapshotOnly(ctx) && c.database != nil
 	if !localOnly && c.msMgr != nil {
+		hasConfiguredLiveMS = len(c.msMgr.ListClients()) > 0
 		live := c.queryLiveMediaPresenceCached(ctx, sub)
 		failedServers = live.FailedServers
 		if live.QueriedAny {
 			liveQueried = true
 			out.LiveQueried = true
+			out.LibrarySource = "mediaserver_live"
 			if live.MovieExists {
 				out.MovieExists = true
 			}
 			mergeSeasonMapInto(out.SeasonEpisodes, live.SeasonEpisodes)
+		} else if hasConfiguredLiveMS {
+			out.QueryFailed = true
+			out.FailedServers = append([]string(nil), failedServers...)
+			if len(failedServers) > 0 {
+				out.QueryError = "实时媒体服务器查询失败: " + strings.Join(failedServers, ", ")
+			} else {
+				out.QueryError = "实时媒体服务器查询失败或不可达"
+			}
 		}
 	}
 
@@ -355,18 +366,38 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 	if c.database != nil {
 		if !liveQueried {
 			if dbPres, err := c.database.QueryMediaServerPresence(ctx, sub.Type, sub.TMDBID, sub.IMDBID, sub.Name, sub.Year); err == nil {
+				if out.LibrarySource == "" {
+					out.LibrarySource = "mediaserver_cache"
+				}
 				if dbPres.MovieExists {
 					out.MovieExists = true
 				}
 				mergeSeasonMapInto(out.SeasonEpisodes, dbPres.SeasonEpisodes)
+			} else {
+				out.QueryFailed = true
+				if out.QueryError == "" {
+					out.QueryError = "本地媒体库快照查询失败: " + err.Error()
+				}
 			}
 		} else if len(failedServers) > 0 {
+			out.FailedServers = append([]string(nil), failedServers...)
+			if !out.MovieExists && len(out.SeasonEpisodes) == 0 {
+				out.QueryFailed = true
+				out.QueryError = "部分媒体服务器查询失败: " + strings.Join(failedServers, ", ")
+			}
 			if dbPres, err := c.database.QueryMediaServerPresence(ctx, sub.Type, sub.TMDBID, sub.IMDBID, sub.Name, sub.Year, failedServers...); err == nil {
 				if dbPres.MovieExists {
 					out.MovieExists = true
 				}
 				mergeSeasonMapInto(out.SeasonEpisodes, dbPres.SeasonEpisodes)
 			}
+		}
+	}
+	if out.LibrarySource == "" {
+		if out.QueryFailed {
+			out.LibrarySource = "failed"
+		} else {
+			out.LibrarySource = "unavailable"
 		}
 	}
 
