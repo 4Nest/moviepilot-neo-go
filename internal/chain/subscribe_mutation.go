@@ -743,6 +743,258 @@ func EvaluateBestVersionStatusFallback(sub *SubscribeRecord) (bool, []int) {
 	return overall, satEps
 }
 
+// VersionBestVersionStatus 表示多版本订阅下单个版本的只读缺集与洗版达标评估结果。
+type VersionBestVersionStatus struct {
+	MissingEpisodes              []int
+	BestVersionSatisfied         bool
+	BestVersionSatisfiedEpisodes []int
+}
+
+func computeVersionMissingEpisodes(sub *SubscribeRecord, vp VersionProgress) []int {
+	if sub == nil || sub.Type == domain.MediaTypeMovie {
+		return nil
+	}
+	expected := expectedEpisodeRange(sub)
+	if len(expected) == 0 {
+		return nil
+	}
+	compSet := make(map[int]struct{}, len(vp.CompletedEpisodes))
+	for _, ep := range vp.CompletedEpisodes {
+		if ep > 0 {
+			compSet[ep] = struct{}{}
+		}
+	}
+	var missing []int
+	for _, ep := range expected {
+		if ep <= 0 {
+			continue
+		}
+		if _, ok := compSet[ep]; !ok {
+			missing = append(missing, ep)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return missing
+}
+
+func resolveVersionRuleForProgress(sub *SubscribeRecord, versionID string) (rule VersionRule, matched bool, bestEnabled bool) {
+	if sub == nil {
+		return VersionRule{}, false, false
+	}
+	vid := strings.TrimSpace(versionID)
+	if vid != "" && len(sub.VersionRules) > 0 {
+		for idx, r := range sub.VersionRules {
+			if r.ResolvedID(idx) == vid {
+				if !r.IsEnabled() {
+					return r, true, false
+				}
+				return r, true, r.IsBestVersionEnabled() || r.HoldForBest || sub.BestVersion || sub.HoldForBestVersion
+			}
+		}
+		return VersionRule{}, false, false
+	}
+	return VersionRule{}, false, sub.BestVersion || sub.HoldForBestVersion
+}
+
+// EvaluateVersionBestVersionStatus 统一计算多版本订阅下单个版本的只读缺集与洗版达标摘要。
+func (c *SubscribeChain) EvaluateVersionBestVersionStatus(
+	ctx context.Context,
+	sub *SubscribeRecord,
+	versionID string,
+) VersionBestVersionStatus {
+	if sub == nil {
+		return VersionBestVersionStatus{}
+	}
+	vid := strings.TrimSpace(versionID)
+	if vid == "" || sub.VersionProgress == nil {
+		return VersionBestVersionStatus{}
+	}
+	vp, exists := sub.VersionProgress[vid]
+	if !exists {
+		return VersionBestVersionStatus{}
+	}
+	if c == nil {
+		return EvaluateVersionBestVersionStatusFallback(sub, vid)
+	}
+	out := VersionBestVersionStatus{
+		MissingEpisodes: computeVersionMissingEpisodes(sub, vp),
+	}
+	rule, matchedRule, bestEnabled := resolveVersionRuleForProgress(sub, vid)
+	if !bestEnabled {
+		return out
+	}
+	// 无对应启用 VersionRule 时（例如历史残留 VersionProgress），回退至版本局部持久化评估避免串读订阅级字段。
+	if !matchedRule {
+		return EvaluateVersionBestVersionStatusFallback(sub, vid)
+	}
+
+	prof := ""
+	if fgs := rule.resolvedFilterGroups(); len(fgs) > 0 {
+		prof = fgs[0]
+	} else if len(sub.FilterGroups) > 0 {
+		prof = sub.FilterGroups[0]
+	}
+	delta := rule.UpgradeMinDelta
+	if delta <= 0 {
+		delta = sub.UpgradeMinDelta
+	}
+
+	if sub.Type == domain.MediaTypeMovie {
+		if !vp.Completed && len(vp.CompletedEpisodes) == 0 {
+			return out
+		}
+		completed := vp.CompletedEpisodes
+		if len(completed) == 0 {
+			completed = []int{0}
+		}
+		out.BestVersionSatisfied = isExplicitBestVersionSatisfiedEpisode(sub, vid, 0) ||
+			c.isTopTierReachedForScope(ctx, sub, vid, prof, completed, delta)
+		return out
+	}
+
+	candSet := make(map[int]struct{})
+	for _, ep := range vp.CompletedEpisodes {
+		if ep > 0 {
+			candSet[ep] = struct{}{}
+		}
+	}
+	for k, p := range vp.EpisodePriority {
+		if p <= 0 {
+			continue
+		}
+		if ep, err := strconv.Atoi(strings.TrimSpace(k)); err == nil && ep > 0 {
+			candSet[ep] = struct{}{}
+		}
+	}
+	for _, ep := range extractExplicitBestVersionSatisfiedEpisodesForVersion(sub, vid) {
+		if ep > 0 {
+			candSet[ep] = struct{}{}
+		}
+	}
+	if len(candSet) > 0 {
+		cands := make([]int, 0, len(candSet))
+		for ep := range candSet {
+			cands = append(cands, ep)
+		}
+		sort.Ints(cands)
+		for _, ep := range cands {
+			if c.isSingleEpisodeBestVersionSatisfied(ctx, sub, vid, ep) {
+				out.BestVersionSatisfiedEpisodes = append(out.BestVersionSatisfiedEpisodes, ep)
+			}
+		}
+	}
+
+	expected := expectedEpisodeRange(sub)
+	allCollected := len(expected) > 0 && len(out.MissingEpisodes) == 0 && (vp.Completed || len(vp.CompletedEpisodes) > 0)
+	if allCollected {
+		completed := vp.CompletedEpisodes
+		if len(completed) == 0 {
+			completed = expected
+		}
+		if c.isTopTierReachedForScope(ctx, sub, vid, prof, completed, delta) {
+			out.BestVersionSatisfied = true
+		} else if len(out.BestVersionSatisfiedEpisodes) >= len(expected) {
+			satSet := make(map[int]struct{}, len(out.BestVersionSatisfiedEpisodes))
+			for _, ep := range out.BestVersionSatisfiedEpisodes {
+				satSet[ep] = struct{}{}
+			}
+			allSat := true
+			for _, ep := range expected {
+				if _, ok := satSet[ep]; !ok {
+					allSat = false
+					break
+				}
+			}
+			out.BestVersionSatisfied = allSat
+		}
+	}
+	return out
+}
+
+// EvaluateVersionBestVersionStatusFallback 在未装配 SubscribeChain 或无匹配规则时提供基于版本持久化状态的轻量只读评估。
+func EvaluateVersionBestVersionStatusFallback(sub *SubscribeRecord, versionID string) VersionBestVersionStatus {
+	if sub == nil {
+		return VersionBestVersionStatus{}
+	}
+	vid := strings.TrimSpace(versionID)
+	if vid == "" || sub.VersionProgress == nil {
+		return VersionBestVersionStatus{}
+	}
+	vp, exists := sub.VersionProgress[vid]
+	if !exists {
+		return VersionBestVersionStatus{}
+	}
+	out := VersionBestVersionStatus{
+		MissingEpisodes: computeVersionMissingEpisodes(sub, vp),
+	}
+	_, _, bestEnabled := resolveVersionRuleForProgress(sub, vid)
+	if !bestEnabled {
+		return out
+	}
+	defaultTop := domain.EncodePriority(1, 0, maxEncodableL3Score)
+	if sub.Type == domain.MediaTypeMovie {
+		if !vp.Completed && len(vp.CompletedEpisodes) == 0 {
+			return out
+		}
+		out.BestVersionSatisfied = isTopTierReached(sub) ||
+			isExplicitBestVersionSatisfiedEpisode(sub, vid, 0) ||
+			vp.CurrentPriority >= defaultTop ||
+			vp.EpisodePriority["0"] >= defaultTop
+		return out
+	}
+
+	satSet := make(map[int]struct{})
+	if isTopTierReached(sub) {
+		for _, ep := range vp.CompletedEpisodes {
+			if ep > 0 {
+				satSet[ep] = struct{}{}
+			}
+		}
+	}
+	for _, ep := range extractExplicitBestVersionSatisfiedEpisodesForVersion(sub, vid) {
+		if ep > 0 {
+			if vp.EpisodePriority[strconv.Itoa(ep)] > 0 || isTopTierReached(sub) {
+				satSet[ep] = struct{}{}
+			}
+		}
+	}
+	for k, p := range vp.EpisodePriority {
+		if p < defaultTop {
+			continue
+		}
+		if ep, err := strconv.Atoi(strings.TrimSpace(k)); err == nil && ep > 0 {
+			satSet[ep] = struct{}{}
+		}
+	}
+	if len(satSet) > 0 {
+		out.BestVersionSatisfiedEpisodes = make([]int, 0, len(satSet))
+		for ep := range satSet {
+			out.BestVersionSatisfiedEpisodes = append(out.BestVersionSatisfiedEpisodes, ep)
+		}
+		sort.Ints(out.BestVersionSatisfiedEpisodes)
+	}
+
+	expected := expectedEpisodeRange(sub)
+	allCollected := len(expected) > 0 && len(out.MissingEpisodes) == 0 && (vp.Completed || len(vp.CompletedEpisodes) > 0)
+	if allCollected {
+		if isTopTierReached(sub) {
+			out.BestVersionSatisfied = true
+		} else {
+			allSat := true
+			for _, ep := range expected {
+				if _, ok := satSet[ep]; !ok {
+					allSat = false
+					break
+				}
+			}
+			out.BestVersionSatisfied = allSat
+		}
+	}
+	return out
+}
+
 func validateControlledEpisodesInput(sub *SubscribeRecord, rawEpisodes []int, allowEmpty bool) ([]int, error) {
 	if sub == nil {
 		return nil, fmt.Errorf("%w: 订阅无效", ErrInvalidSubscribeParam)
