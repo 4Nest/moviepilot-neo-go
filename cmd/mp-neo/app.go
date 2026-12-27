@@ -6264,6 +6264,7 @@ func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Conte
 		"download_hash":     strings.TrimSpace(downloadHash),
 		"downloader":        strings.TrimSpace(downloaderName),
 		"save_path":         strings.TrimSpace(savePath),
+		"title":             mediaName,
 		"title_year":        titleYear,
 		"type":              mediaType,
 		"category":          categoryText,
@@ -6290,6 +6291,9 @@ func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Conte
 	}
 	if tor.Size > 0 {
 		payload["size_bytes"] = tor.Size
+	}
+	if sub != nil && sub.ID > 0 {
+		payload["subscribe_id"] = sub.ID
 	}
 	if tmdbID > 0 {
 		payload["tmdbid"] = tmdbID

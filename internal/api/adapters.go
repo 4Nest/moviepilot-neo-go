@@ -3943,6 +3943,16 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 	mediaSource, _ := args["media_source"].(string)
 	mediaID, _ := args["media_id"].(string)
 	tmdbID, _ := mcpArgInt(args["tmdbid"])
+	if tmdbID <= 0 {
+		tmdbID, _ = mcpArgInt(args["tmdb_id"])
+	}
+	subscribeID, _ := mcpArgInt64(args["subscribe_id"])
+	if subscribeID <= 0 {
+		subscribeID, _ = mcpArgInt64(args["sub_id"])
+	}
+	if subscribeID < 0 {
+		subscribeID = 0
+	}
 
 	// 1. 站点参数优先读取 Schema 声明的 site，向后兼容历史调用方传入的 site_id
 	siteIDRaw := args["site"]
@@ -4322,13 +4332,17 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 	}
 
 	// 6. 写入 downloadhistory 表、广播 EventDownloadAdded 并记录 ScopeDownload 结构化日志
-	if resHash != "" {
-		resLockKey := strings.ToLower(strings.TrimSpace(dlName)) + "\x00" + strings.ToLower(resHash)
+	eventHash := strings.TrimSpace(resHash)
+	if eventHash == "" {
+		eventHash = strings.ToLower(strings.TrimSpace(preHashes.Primary()))
+	}
+	if eventHash != "" {
+		resLockKey := strings.ToLower(strings.TrimSpace(dlName)) + "\x00" + strings.ToLower(eventHash)
 		if _, alreadyLocked := lockedDownloadKeys[resLockKey]; !alreadyLocked {
 			if unlockDownloadAdd != nil {
 				unlockDownloadAdd()
 			}
-			unlockDownloadAdd, lockedDownloadKeys = sharedDownloadAddLocker.LockAll(dlName, resHash)
+			unlockDownloadAdd, lockedDownloadKeys = sharedDownloadAddLocker.LockAll(dlName, eventHash)
 		}
 	}
 	torrentName := strings.TrimSpace(title)
@@ -4349,13 +4363,13 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 	skipHistInsert := false
 	if a.deps.DB != nil {
 		histCheckHashes := make([]string, 0, 1+len(preHashCandidates))
-		if resHash != "" {
-			histCheckHashes = append(histCheckHashes, resHash)
+		if eventHash != "" {
+			histCheckHashes = append(histCheckHashes, eventHash)
 		}
 		histCheckHashes = append(histCheckHashes, preHashCandidates...)
 		skipHistInsert = hasExistingDownloadHistoryLocked(ctx, a.deps.DB, dlName, resAlreadyExists, histCheckHashes...)
 		if !skipHistInsert {
-			_, _ = a.deps.DB.InsertDownloadHistory(ctx, &db.DownloadHistoryRow{
+			histRow := &db.DownloadHistoryRow{
 				Path:               histSavePath,
 				Type:               mediaType,
 				Title:              mediaTitle,
@@ -4366,13 +4380,18 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 				Image:              backdropURL,
 				Poster:             posterURL,
 				Downloader:         dlName,
-				DownloadHash:       resHash,
+				DownloadHash:       eventHash,
 				TorrentName:        torrentName,
 				TorrentDescription: strings.TrimSpace(description),
 				TorrentSite:        torrentSite,
 				Username:           strings.TrimSpace(username),
 				Channel:            "MCP",
-			})
+			}
+			if subscribeID > 0 {
+				subIDCopy := subscribeID
+				histRow.SubscribeID = &subIDCopy
+			}
+			_, _ = a.deps.DB.InsertDownloadHistory(ctx, histRow)
 		}
 	}
 	if a.deps.Bus != nil && !resAlreadyExists && !skipHistInsert {
@@ -4399,9 +4418,10 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			titleYear = fmt.Sprintf("%s (%s)", mediaTitle, mediaYear)
 		}
 		dlPayload := map[string]any{
-			"download_hash":     resHash,
+			"download_hash":     eventHash,
 			"downloader":        strings.TrimSpace(dlName),
 			"save_path":         stripLocalStoragePrefix(opts.SavePath),
+			"title":             mediaTitle,
 			"title_year":        titleYear,
 			"type":              mediaType,
 			"category":          mediaCat,
@@ -4423,6 +4443,9 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		}
 		if sizeBytes > 0 {
 			dlPayload["size_bytes"] = sizeBytes
+		}
+		if subscribeID > 0 {
+			dlPayload["subscribe_id"] = subscribeID
 		}
 		if tmdbID > 0 {
 			dlPayload["tmdbid"] = tmdbID
