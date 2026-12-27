@@ -1744,175 +1744,328 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
     return opts
   }, [result, profile, rejectReason, subtitle])
 
+  const submitRuleTest = () => {
+    if (!title.trim()) {
+      toast.warning('请输入测试标题')
+      return
+    }
+    ruleUndoSnapshotRef.current = {}
+    setRuleRecResetKey(k => k + 1)
+    testMut.mutate(undefined)
+  }
+
+  const handleRuleTestKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault()
+      if (!testMut.isPending) submitRuleTest()
+    }
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent size="lg">
+      <DialogContent className="max-w-[65rem]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <FlaskConical className="h-4 w-4 text-[var(--accent-text)]" />
             过滤规则测试
           </DialogTitle>
-          <DialogDescription>输入种子标题，查看过滤命中与优先级打分</DialogDescription>
+          <DialogDescription>输入种子标题与副标题，右侧实时呈现 L1-L3 规则裁决与优先级打分</DialogDescription>
         </DialogHeader>
-        <DialogBody className="space-y-4 max-h-[68vh]">
-          <div className="space-y-3">
-            <div>
-              <Label>种子标题</Label>
-              <Input
-                value={title}
-                onChange={e => setTitle(e.target.value)}
-                placeholder="例如：Dune.Part.Two.2024.2160p.BluRay.REMUX.HEVC.DV.TrueHD.7.1-WiKi"
-              />
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <DialogBody className="p-0 flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden">
+          <div className="flex flex-col lg:flex-row lg:flex-1 lg:min-h-0 lg:overflow-hidden divide-y lg:divide-y-0 lg:divide-x divide-[var(--border-subtle)]">
+            {/* 左栏：输入与规则组选择（移动端自然流，桌面端独立滚动） */}
+            <form
+              onSubmit={e => {
+                e.preventDefault()
+                submitRuleTest()
+              }}
+              className="shrink-0 lg:w-[42%] p-4 sm:p-5 space-y-4 lg:min-h-0 lg:overflow-y-auto"
+            >
               <div>
-                <Label>副标题（可选）</Label>
-                <Input value={subtitle} onChange={e => setSubtitle(e.target.value)} placeholder="中字 / 特效字幕" />
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <Label htmlFor="ruletest-title" className="mb-0">
+                    种子标题
+                  </Label>
+                  {title.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setTitle('')}
+                      className="mp-text-ui text-[var(--fg-muted)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                    >
+                      清空
+                    </button>
+                  )}
+                </div>
+                <Textarea
+                  id="ruletest-title"
+                  rows={3}
+                  value={title}
+                  onChange={e => setTitle(e.target.value)}
+                  onKeyDown={handleRuleTestKeyDown}
+                  placeholder="例如：Dune.Part.Two.2024.2160p.BluRay.REMUX.HEVC.DV.TrueHD.7.1-WiKi"
+                />
               </div>
+
               <div>
-                <Label>过滤规则组</Label>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <Label htmlFor="ruletest-subtitle" className="mb-0">
+                    副标题（可选）
+                  </Label>
+                  {subtitle.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSubtitle('')}
+                      className="mp-text-ui text-[var(--fg-muted)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                    >
+                      清空
+                    </button>
+                  )}
+                </div>
+                <Textarea
+                  id="ruletest-subtitle"
+                  rows={3}
+                  value={subtitle}
+                  onChange={e => setSubtitle(e.target.value)}
+                  onKeyDown={handleRuleTestKeyDown}
+                  placeholder="粘贴完整站点副标题（中文名 / 别称 / 字幕音轨标签等）"
+                />
+              </div>
+
+              <div>
+                <Label htmlFor="ruletest-profile">过滤规则组</Label>
                 <Select
+                  id="ruletest-profile"
                   value={profile}
                   onValueChange={setProfile}
                   options={profileOptions}
                   placeholder="默认规则组"
                 />
               </div>
-            </div>
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div>
-                {testMut.isPending && (
+
+              <div className="pt-1 flex items-center justify-between gap-3">
+                <span className="mp-text-ui text-[var(--fg-muted)] hidden sm:inline">
+                  ⌘ / Ctrl + Enter 快捷运行
+                </span>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  loading={testMut.isPending}
+                  className="ml-auto"
+                >
+                  <FlaskConical className="h-3.5 w-3.5" />
+                  执行测试
+                </Button>
+              </div>
+            </form>
+
+            {/* 右栏：规则裁决与 L1-L3 透明账单舞台 */}
+            <div
+              data-testid="ruletest-decision-panel"
+              className="shrink-0 lg:shrink lg:flex-1 min-w-0 p-4 sm:p-5 space-y-4 lg:min-h-0 lg:overflow-y-auto overflow-x-hidden bg-[var(--surface-recessed)]/45"
+            >
+              {testMut.isPending && !result ? (
+                <div className="space-y-4" aria-busy="true" aria-label="正在执行过滤规则测试">
                   <ThinkingLoader
                     phases={['解析种子标题与副标题', '评估 L1 硬门槛与 L2 档位', '计算 L3 优先级透明账单']}
                     interval={800}
                     size="sm"
                   />
-                )}
-              </div>
-              <Button
-                variant="primary"
-                size="sm"
-                loading={testMut.isPending}
-                onClick={() => {
-                  if (!title.trim()) {
-                    toast.warning('请输入测试标题')
-                    return
-                  }
-                  ruleUndoSnapshotRef.current = {}
-                  setRuleRecResetKey(k => k + 1)
-                  testMut.mutate(undefined)
-                }}
-              >
-                执行测试
-              </Button>
-            </div>
-          </div>
-
-          {result && (
-            <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
-              <Well padding="sm" className="space-y-2">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-2">
-                    <Badge tone={result.matched ? 'ok' : 'err'}>{result.matched ? '通过过滤' : '已被拦截'}</Badge>
-                    {decision?.tier_name && <Badge tone="accent">L2: {decision.tier_name}</Badge>}
-                    {typeof decision?.l3_score === 'number' && (
-                      <Badge tone="neutral">L3 得分 {decision.l3_score >= 0 ? `+${decision.l3_score}` : decision.l3_score}</Badge>
-                    )}
-                  </div>
-                  {typeof result.priority === 'number' && (
-                    <span className="text-xs font-semibold text-[var(--fg-primary)] tabular-nums">
-                      编码优先级 #{result.priority}
-                    </span>
-                  )}
+                  <Well padding="sm" className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Skeleton className="h-5 w-16 rounded-md" />
+                        <Skeleton className="h-5 w-28 rounded-md" />
+                      </div>
+                      <Skeleton className="h-5 w-20 rounded-md" />
+                    </div>
+                    <Skeleton className="h-3 w-1/2" />
+                  </Well>
+                  <Well padding="sm" className="space-y-3">
+                    <Skeleton className="h-4 w-36" />
+                    <Skeleton className="h-7 w-full rounded-md" />
+                    <Skeleton className="h-7 w-full rounded-md" />
+                    <Skeleton className="h-7 w-full rounded-md" />
+                  </Well>
                 </div>
-                {rejectReason && <div className="text-xs text-[var(--status-err)]">拦截原因：{rejectReason}</div>}
-              </Well>
-
-              {/* L1-L3 透明账单明细 */}
-              {traces.length > 0 && (
-                <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] overflow-hidden">
-                  <div className="px-3.5 py-2 border-b border-[var(--mp-hairline)] text-xs font-semibold text-[var(--fg-primary)]">
-                    L1-L3 透明裁决账单 ({traces.length} 项)
+              ) : !result ? (
+                <div className="lg:h-full min-h-[180px] lg:min-h-[300px] flex flex-col items-center justify-center text-center gap-3 px-4 text-xs text-[var(--fg-muted)]">
+                  <div className="h-10 w-10 rounded-[10px] bg-[var(--tile-bg)] flex items-center justify-center text-[var(--fg-muted)]">
+                    <FlaskConical className="h-5 w-5" />
                   </div>
-                  <div className="divide-y divide-[var(--mp-hairline)]">
-                    {traces.map((tr, idx) => (
-                      <div key={`${tr.layer}-${tr.rule_id || tr.label}-${idx}`} className="px-3.5 py-2 flex items-center justify-between gap-3 text-xs">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Badge tone={tr.layer === 'L1' ? (tr.passed ? 'ok' : 'err') : tr.layer === 'L2' ? 'accent' : 'neutral'}>
-                            {tr.layer || 'L3'}
+                  <p className="max-w-[34ch] leading-5">
+                    在左侧输入种子标题并点击「执行测试」，右侧将呈现 L1-L3 规则裁决、命中档位与加权明细
+                  </p>
+                </div>
+              ) : (
+                <div className={cn('space-y-4 transition-opacity duration-150', testMut.isPending && 'opacity-65')}>
+                  {testMut.isPending && (
+                    <ThinkingLoader
+                      phases={['重新评估 L1-L3 过滤规则', '刷新透明裁决账单']}
+                      interval={800}
+                      size="sm"
+                    />
+                  )}
+
+                  {/* 1. 裁决总览卡片 */}
+                  <Well padding="sm" className="space-y-2">
+                    <div className="flex items-start justify-between gap-3 flex-wrap">
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <Badge tone={result.matched ? 'ok' : 'err'}>
+                            {result.matched ? '通过过滤' : '已被拦截'}
                           </Badge>
-                          <div className="min-w-0">
-                            <div className="font-medium text-[var(--fg-primary)] truncate">{tr.label || tr.rule_id || '规则项'}</div>
-                            {tr.reason && <div className="mp-text-ui text-[var(--fg-muted)] truncate">{tr.reason}</div>}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0 tabular-nums">
-                          {typeof tr.delta === 'number' && tr.delta !== 0 && (
-                            <span className={tr.delta > 0 ? 'text-[var(--status-ok)] font-semibold' : 'text-[var(--status-err)] font-semibold'}>
-                              {tr.delta > 0 ? `+${tr.delta}` : tr.delta}
-                            </span>
+                          {decision?.tier_name && <Badge tone="accent">L2: {decision.tier_name}</Badge>}
+                          {typeof decision?.l3_score === 'number' && (
+                            <Badge tone="neutral">
+                              L3 得分 {decision.l3_score >= 0 ? `+${decision.l3_score}` : decision.l3_score}
+                            </Badge>
                           )}
-                          <Badge tone={tr.passed === false ? 'err' : 'ok'}>{tr.passed === false ? '未通过' : '命中'}</Badge>
+                        </div>
+                        <div className="mp-text-ui text-[var(--fg-muted)]">
+                          规则组：{profile || '默认规则组'}
                         </div>
                       </div>
-                    ))}
+                      {typeof result.priority === 'number' && (
+                        <div className="text-right shrink-0">
+                          <div className="mp-text-ui text-[var(--fg-muted)]">编码优先级</div>
+                          <div className="text-sm font-semibold font-mono text-[var(--fg-primary)] tabular-nums">
+                            #{result.priority}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                    {rejectReason && (
+                      <div className="pt-2 border-t border-[var(--mp-hairline)] text-xs text-[var(--status-err)] leading-relaxed">
+                        拦截原因：{rejectReason}
+                      </div>
+                    )}
+                  </Well>
+
+                  {/* 2. L1-L3 透明裁决账单 */}
+                  {traces.length > 0 && (
+                    <div className="mp-well overflow-hidden">
+                      <div className="px-4 py-2.5 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[var(--fg-primary)]">
+                          L1-L3 透明裁决账单
+                        </span>
+                        <span className="mp-text-ui tabular-nums text-[var(--fg-muted)]">
+                          {traces.length} 项
+                        </span>
+                      </div>
+                      <div className="divide-y divide-[var(--mp-hairline)]">
+                        {traces.map((tr, idx) => (
+                          <div
+                            key={`${tr.layer}-${tr.rule_id || tr.label}-${idx}`}
+                            className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
+                          >
+                            <div className="flex items-start gap-3 min-w-0">
+                              <Badge
+                                tone={
+                                  tr.layer === 'L1'
+                                    ? tr.passed
+                                      ? 'ok'
+                                      : 'err'
+                                    : tr.layer === 'L2'
+                                      ? 'accent'
+                                      : 'neutral'
+                                }
+                                className="w-8 justify-center shrink-0 mt-0.5 tabular-nums"
+                              >
+                                {tr.layer || 'L3'}
+                              </Badge>
+                              <div className="min-w-0">
+                                <div className="font-medium text-[var(--fg-primary)] break-words">
+                                  {tr.label || tr.rule_id || '规则项'}
+                                </div>
+                                {tr.reason && (
+                                  <div className="mt-0.5 mp-text-ui text-[var(--fg-muted)] break-words">
+                                    {tr.reason}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                              {typeof tr.delta === 'number' && tr.delta !== 0 && (
+                                <span
+                                  className={
+                                    tr.delta > 0
+                                      ? 'text-[var(--status-ok)] font-semibold'
+                                      : 'text-[var(--status-err)] font-semibold'
+                                  }
+                                >
+                                  {tr.delta > 0 ? `+${tr.delta}` : tr.delta}
+                                </span>
+                              )}
+                              <Badge tone={tr.passed === false ? 'err' : 'ok'}>
+                                {tr.passed === false ? '未通过' : '命中'}
+                              </Badge>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 3. 拦截排查建议 */}
+                  {ruleTestRecommendations.length > 0 && (
+                    <SmartRecommendation
+                      key={ruleRecResetKey}
+                      title="拦截排查建议"
+                      options={ruleTestRecommendations}
+                      className="max-w-none"
+                      onAccept={opt => {
+                        ruleUndoSnapshotRef.current[opt.id] = { profile, subtitle }
+                        if (opt.id === 'try-default-profile') {
+                          setProfile('')
+                          toast.info('已切换为默认规则组并自动重跑对比')
+                          if (title.trim() && !testMut.isPending) testMut.mutate({ profile: '' })
+                        } else if (opt.id === 'clear-subtitle') {
+                          setSubtitle('')
+                          toast.info('已清空副标题并自动重跑对比')
+                          if (title.trim() && !testMut.isPending) testMut.mutate({ subtitle: '' })
+                        }
+                      }}
+                      onUndo={opt => {
+                        const snap = ruleUndoSnapshotRef.current[opt.id]
+                        if (!snap) return
+                        delete ruleUndoSnapshotRef.current[opt.id]
+                        setProfile(snap.profile)
+                        setSubtitle(snap.subtitle)
+                        toast.info('已撤销排查切换并还原测试条件')
+                        if (title.trim() && !testMut.isPending) {
+                          testMut.mutate({ profile: snap.profile, subtitle: snap.subtitle })
+                        }
+                      }}
+                    />
+                  )}
+
+                  {/* 4. 底部快捷动作 */}
+                  <div className="flex items-center justify-between gap-2 pt-1 min-w-0">
+                    <span className="mp-text-ui text-[var(--fg-muted)] truncate">
+                      复制裁决账单或重新执行测试
+                    </span>
+                    <MessageActions
+                      quiet={false}
+                      actions={['copy', 'regenerate']}
+                      text={ruleTestSummaryText}
+                      regenerating={testMut.isPending}
+                      onCopy={() => toast.success('规则测试账单已复制')}
+                      onRegenerate={() => {
+                        if (title.trim() && !testMut.isPending) {
+                          ruleUndoSnapshotRef.current = {}
+                          setRuleRecResetKey(k => k + 1)
+                          testMut.mutate(undefined)
+                        }
+                      }}
+                      label="规则测试结果操作"
+                      className="w-auto shrink-0"
+                    />
                   </div>
                 </div>
               )}
-
-              {ruleTestRecommendations.length > 0 && (
-                <SmartRecommendation
-                  key={ruleRecResetKey}
-                  title="拦截排查建议"
-                  options={ruleTestRecommendations}
-                  className="max-w-none"
-                  onAccept={opt => {
-                    ruleUndoSnapshotRef.current[opt.id] = { profile, subtitle }
-                    if (opt.id === 'try-default-profile') {
-                      setProfile('')
-                      toast.info('已切换为默认规则组并自动重跑对比')
-                      if (title.trim() && !testMut.isPending) testMut.mutate({ profile: '' })
-                    } else if (opt.id === 'clear-subtitle') {
-                      setSubtitle('')
-                      toast.info('已清空副标题并自动重跑对比')
-                      if (title.trim() && !testMut.isPending) testMut.mutate({ subtitle: '' })
-                    }
-                  }}
-                  onUndo={opt => {
-                    const snap = ruleUndoSnapshotRef.current[opt.id]
-                    if (!snap) return
-                    delete ruleUndoSnapshotRef.current[opt.id]
-                    setProfile(snap.profile)
-                    setSubtitle(snap.subtitle)
-                    toast.info('已撤销排查切换并还原测试条件')
-                    if (title.trim() && !testMut.isPending) {
-                      testMut.mutate({ profile: snap.profile, subtitle: snap.subtitle })
-                    }
-                  }}
-                />
-              )}
-
-              <div className="flex items-center justify-between gap-2 pt-1 min-w-0">
-                <span className="mp-text-ui text-[var(--fg-muted)] truncate">复制裁决账单或重新执行测试</span>
-                <MessageActions
-                  quiet={false}
-                  actions={['copy', 'regenerate']}
-                  text={ruleTestSummaryText}
-                  regenerating={testMut.isPending}
-                  onCopy={() => toast.success('规则测试账单已复制')}
-                  onRegenerate={() => {
-                    if (title.trim() && !testMut.isPending) {
-                      ruleUndoSnapshotRef.current = {}
-                      setRuleRecResetKey(k => k + 1)
-                      testMut.mutate(undefined)
-                    }
-                  }}
-                  label="规则测试结果操作"
-                  className="w-auto shrink-0"
-                />
-              </div>
             </div>
-          )}
+          </div>
         </DialogBody>
       </DialogContent>
     </Dialog>
