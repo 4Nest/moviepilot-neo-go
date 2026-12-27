@@ -132,6 +132,14 @@ func (a *pluginSubscribeAdapter) CreateSubscribe(
 	pluginID string,
 	req pluginsdk.CreateSubscribeRequest,
 ) (*pluginsdk.CreateSubscribeResponse, error) {
+	if _, _, _, _, verr := validateAndNormalizePluginSubscribeV1015Config(
+		req.UpgradeMinDelta,
+		req.VersionMode,
+		req.IncludeVariantTypes,
+		req.MediaCategory,
+	); verr != nil {
+		return nil, mapSubscribeMutationError(verr)
+	}
 	addRes, err := a.AddSubscribe(ctx, req)
 	if err != nil {
 		return nil, mapSubscribeMutationError(err)
@@ -201,6 +209,33 @@ func (a *pluginSubscribeAdapter) UpdateSubscribe(
 	}
 	if req.StartEpisode != nil && *req.StartEpisode < 0 {
 		return nil, fmt.Errorf("%w: start_episode 不能为负数", pluginhost.ErrSubscribeBadRequest)
+	}
+	if req.UpgradeMinDelta != nil && *req.UpgradeMinDelta < 0 {
+		return nil, fmt.Errorf("%w: 升级最小分差 (upgrade_min_delta) 不能为负数", pluginhost.ErrSubscribeBadRequest)
+	}
+	var normalizedVersionMode *string
+	if req.VersionMode != nil {
+		normMode, merr := chain.ValidateVersionMode(*req.VersionMode)
+		if merr != nil {
+			return nil, mapSubscribeMutationError(merr)
+		}
+		normalizedVersionMode = &normMode
+	}
+	var normalizedVariantTypes []string
+	if len(req.IncludeVariantTypes) > 0 {
+		normVariants, verr := chain.ValidateIncludeVariantTypes(req.IncludeVariantTypes)
+		if verr != nil {
+			return nil, mapSubscribeMutationError(verr)
+		}
+		normalizedVariantTypes = normVariants
+	}
+	var validatedMediaCategory *string
+	if req.MediaCategory != nil {
+		cleanCat, cerr := validatePluginSubscribeMediaCategory(*req.MediaCategory)
+		if cerr != nil {
+			return nil, mapSubscribeMutationError(cerr)
+		}
+		validatedMediaCategory = &cleanCat
 	}
 
 	a.mu.RLock()
@@ -401,17 +436,17 @@ func (a *pluginSubscribeAdapter) UpdateSubscribe(
 	if req.SearchIMDBID != nil {
 		merged.SearchIMDBID = *req.SearchIMDBID
 	}
-	if req.MediaCategory != nil {
-		merged.MediaCategory = strings.TrimSpace(*req.MediaCategory)
+	if validatedMediaCategory != nil {
+		merged.MediaCategory = *validatedMediaCategory
 	}
 	if req.IncludeVariants != nil {
 		merged.IncludeVariants = *req.IncludeVariants
 	}
-	if len(req.IncludeVariantTypes) > 0 {
-		merged.IncludeVariantTypes = append([]string(nil), req.IncludeVariantTypes...)
+	if len(normalizedVariantTypes) > 0 {
+		merged.IncludeVariantTypes = append([]string(nil), normalizedVariantTypes...)
 	}
-	if req.VersionMode != nil {
-		merged.VersionMode = strings.TrimSpace(*req.VersionMode)
+	if normalizedVersionMode != nil {
+		merged.VersionMode = *normalizedVersionMode
 	}
 	if req.UserNote != nil {
 		merged.UserNote = strings.TrimSpace(*req.UserNote)

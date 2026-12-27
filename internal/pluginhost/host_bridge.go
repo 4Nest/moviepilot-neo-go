@@ -1475,6 +1475,11 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		if res == nil {
 			res = &pluginsdk.SubscribeMutationResponse{Success: true}
+		} else if res.Subscribe != nil {
+			clean := sanitizePluginSubscribeItem(*res.Subscribe)
+			cp := *res
+			cp.Subscribe = &clean
+			res = &cp
 		}
 		auditFields := map[string]any{
 			"plugin_id":    pluginID,
@@ -1532,6 +1537,11 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		if res == nil {
 			res = &pluginsdk.SubscribeMutationResponse{Success: true}
+		} else if res.Subscribe != nil {
+			clean := sanitizePluginSubscribeItem(*res.Subscribe)
+			cp := *res
+			cp.Subscribe = &clean
+			res = &cp
 		}
 		auditFields := map[string]any{
 			"plugin_id":           pluginID,
@@ -1665,6 +1675,11 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		if res == nil {
 			res = &pluginsdk.SubscribeMutationResponse{Success: true}
+		} else if res.Subscribe != nil {
+			clean := sanitizePluginSubscribeItem(*res.Subscribe)
+			cp := *res
+			cp.Subscribe = &clean
+			res = &cp
 		}
 		auditFields := map[string]any{
 			"plugin_id":           pluginID,

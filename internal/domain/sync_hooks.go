@@ -55,12 +55,17 @@ type SubscribeHookSnapshot struct {
 	SavePath            string `json:"save_path,omitempty"`
 	Downloader          string `json:"downloader,omitempty"`
 	TargetStorage       string `json:"target_storage,omitempty"`
-	BestVersion         bool   `json:"best_version,omitempty"`
-	BestVersionFull     bool   `json:"best_version_full,omitempty"`
-	HoldForBestVersion  bool   `json:"hold_for_best_version,omitempty"`
-	ReplaceOldOnUpgrade bool   `json:"replace_old_on_upgrade,omitempty"`
-	MediaCategory       string `json:"media_category,omitempty"`
-	Username            string `json:"username,omitempty"`
+	UpgradeMinDelta     int      `json:"upgrade_min_delta,omitempty"`
+	SkipLibraryCheck    bool     `json:"skip_library_check,omitempty"`
+	BestVersion         bool     `json:"best_version,omitempty"`
+	BestVersionFull     bool     `json:"best_version_full,omitempty"`
+	HoldForBestVersion  bool     `json:"hold_for_best_version,omitempty"`
+	ReplaceOldOnUpgrade bool     `json:"replace_old_on_upgrade,omitempty"`
+	MediaCategory       string   `json:"media_category,omitempty"`
+	IncludeVariants     bool     `json:"include_variants,omitempty"`
+	IncludeVariantTypes []string `json:"include_variant_types,omitempty"`
+	VersionMode         string   `json:"version_mode,omitempty"`
+	Username            string   `json:"username,omitempty"`
 	Source              string `json:"source,omitempty"`
 	Date                string `json:"date,omitempty"`
 	LastUpdate          string `json:"last_update,omitempty"`
