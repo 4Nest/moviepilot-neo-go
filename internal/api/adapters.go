@@ -1798,12 +1798,26 @@ func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *c
 	if len(bestSatisfiedEps) > 0 {
 		satEpsCopy = append([]int(nil), bestSatisfiedEps...)
 	}
+	var sitesCopy []int64
+	if len(s.Sites) > 0 {
+		sitesCopy = append([]int64(nil), s.Sites...)
+	}
+	var fgCopy []string
+	if len(s.FilterGroups) > 0 {
+		fgCopy = append([]string(nil), s.FilterGroups...)
+	}
+	var varTypesCopy []string
+	if len(s.IncludeVariantTypes) > 0 {
+		varTypesCopy = append([]string(nil), s.IncludeVariantTypes...)
+	}
 	return pluginsdk.SubscribeItem{
 		ID:                           s.ID,
 		Name:                         s.Name,
 		Year:                         s.Year,
 		Type:                         string(s.Type),
+		Keyword:                      s.Keyword,
 		TMDBID:                       s.TMDBID,
+		IMDBID:                       s.IMDBID,
 		DoubanID:                     s.DoubanID,
 		BangumiID:                    s.BangumiID,
 		Season:                       &se,
@@ -1812,15 +1826,36 @@ func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *c
 		Vote:                         s.Vote,
 		State:                        s.State,
 		TotalEpisode:                 &tot,
+		ManualTotalEpisode:           s.ManualTotalEpisode,
 		StartEpisode:                 &start,
 		LackEpisode:                  &lack,
 		CompletedEpisodes:            compCopy,
+		Sites:                        sitesCopy,
+		Downloader:                   s.Downloader,
+		SavePath:                     s.SavePath,
+		TargetStorage:                s.TargetStorage,
+		FilterGroups:                 fgCopy,
+		Include:                      s.Include,
+		Exclude:                      s.Exclude,
+		Quality:                      s.Quality,
+		Resolution:                   s.Resolution,
+		Effect:                       s.Effect,
+		ReleaseGroup:                 s.ReleaseGroup,
+		EpisodeOffset:                s.EpisodeOffset,
+		CustomWords:                  s.CustomWords,
+		UpgradeMinDelta:              s.UpgradeMinDelta,
 		BestVersion:                  s.BestVersion,
 		BestVersionFull:              s.BestVersionFull,
 		BestVersionSatisfied:         bestSatisfied,
 		BestVersionSatisfiedEpisodes: satEpsCopy,
 		ReplaceOldOnUpgrade:          s.ReplaceOldOnUpgrade,
 		HoldForBestVersion:           s.HoldForBestVersion,
+		SkipLibraryCheck:             s.SkipLibraryCheck,
+		SearchIMDBID:                 s.SearchIMDBID,
+		MediaCategory:                s.MediaCategory,
+		IncludeVariants:              s.IncludeVariants,
+		IncludeVariantTypes:          varTypesCopy,
+		VersionMode:                  s.VersionMode,
 		UserNote:                     s.UserNote,
 		Date:                         s.Date,
 		LastUpdate:                   s.LastUpdate,
@@ -2035,6 +2070,7 @@ func buildSubscribeRecordFromPluginRequest(req pluginsdk.AddSubscribeRequest, sa
 		Resolution:          strings.TrimSpace(req.Resolution),
 		Effect:              strings.TrimSpace(req.Effect),
 		ReleaseGroup:        strings.TrimSpace(req.ReleaseGroup),
+		EpisodeOffset:       strings.TrimSpace(req.EpisodeOffset),
 		Include:             strings.TrimSpace(req.Include),
 		Exclude:             strings.TrimSpace(req.Exclude),
 		CustomWords:         strings.TrimSpace(req.CustomWords),
@@ -2047,6 +2083,21 @@ func buildSubscribeRecordFromPluginRequest(req pluginsdk.AddSubscribeRequest, sa
 		SkipNotify:          req.SkipNotify,
 		UserNote:            strings.TrimSpace(req.UserNote),
 		EpisodeGroup:        epGroup,
+	}
+	if strings.TrimSpace(req.Filter) != "" && len(rec.FilterGroups) == 0 {
+		rec.FilterGroups = []string{strings.TrimSpace(req.Filter)}
+	}
+	if req.ManualTotalEpisode != nil {
+		rec.ManualTotalEpisode = *req.ManualTotalEpisode
+		if *req.ManualTotalEpisode {
+			if rec.Note == nil {
+				rec.Note = map[string]any{}
+			}
+			rec.Note["manual_total_episode"] = true
+		}
+	}
+	if st := strings.TrimSpace(req.State); st != "" && chain.IsValidSubscribeState(st) {
+		rec.State = chain.NormalizeSubscribeState(st)
 	}
 	if req.Vote != nil {
 		rec.Vote = *req.Vote

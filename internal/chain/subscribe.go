@@ -474,6 +474,10 @@ type LibraryPresence struct {
 	MovieExists    bool          // 电影已存在
 	SeasonEpisodes map[int][]int // 剧集各季已存在的集号列表（season -> sorted unique episodes）
 	LiveQueried    bool          // 本次是否成功查询了至少一个实时媒体服务器（Emby/Jellyfin/Plex）
+	QueryFailed    bool          // 实时或快照媒体库查询发生故障（用于严格区分「查询失败」与「未找到/缺集」）
+	QueryError     string        // 媒体库查询失败原因摘要（脱敏）
+	FailedServers  []string      // 发生查询失败的媒体服务器名称列表
+	LibrarySource  string        // mediaserver_live | mediaserver_cache | transfer_history | failed | unavailable
 }
 
 // LibraryChecker 抽象媒体库存在性查询窄接口（由 L4 装配实时媒体服务器与 mediaserveritem 表实现）。
@@ -649,6 +653,9 @@ type SubscribeChain struct {
 	rawURLs     map[string]rawCandidateURL
 	rawURLOrder []string
 
+	evidenceMu             sync.RWMutex
+	candidateEvidenceBySub map[int64][]SubscribeCandidateEvidence
+
 	aliasMu    sync.RWMutex
 	aliasCache map[string]cachedMediaAliases
 
@@ -712,7 +719,8 @@ func NewSubscribeChain(deps SubscribeChainDeps) *SubscribeChain {
 		deps:           deps,
 		createMu:       keylock.NewKeyedMutex(),
 		leases:         make(map[EpisodeLeaseKey]*InFlightEpisodeLease),
-		rssSeenMap:     make(map[rssSeenKey]time.Time),
+		rssSeenMap:             make(map[rssSeenKey]time.Time),
+		candidateEvidenceBySub: make(map[int64][]SubscribeCandidateEvidence),
 		rssMissMap:     make(map[rssMissKey]int32),
 		rssGlobalMiss:  make(map[[20]byte]rssGlobalMissEntry),
 		rssSubSig:      make(map[int64]string),
@@ -2654,8 +2662,28 @@ func sameLibraryQueryIdentity(a, b *SubscribeRecord) bool {
 
 func mergeLibraryPresence(a, b LibraryPresence) LibraryPresence {
 	out := LibraryPresence{
-		MovieExists: a.MovieExists || b.MovieExists,
-		LiveQueried: a.LiveQueried || b.LiveQueried,
+		MovieExists:   a.MovieExists || b.MovieExists,
+		LiveQueried:   a.LiveQueried || b.LiveQueried,
+		QueryFailed:   a.QueryFailed || b.QueryFailed,
+		QueryError:    firstNonEmptyStr(a.QueryError, b.QueryError),
+		LibrarySource: firstNonEmptyStr(a.LibrarySource, b.LibrarySource),
+	}
+	if len(a.FailedServers) > 0 || len(b.FailedServers) > 0 {
+		seen := make(map[string]struct{}, len(a.FailedServers)+len(b.FailedServers))
+		for _, s := range a.FailedServers {
+			if s != "" {
+				seen[s] = struct{}{}
+			}
+		}
+		for _, s := range b.FailedServers {
+			if s != "" {
+				seen[s] = struct{}{}
+			}
+		}
+		for s := range seen {
+			out.FailedServers = append(out.FailedServers, s)
+		}
+		sort.Strings(out.FailedServers)
 	}
 	if len(a.SeasonEpisodes) == 0 && len(b.SeasonEpisodes) == 0 {
 		return out
@@ -6308,6 +6336,18 @@ versionLoop:
 		}
 	}
 
+	// 同步写入脱敏站点候选证据环形缓存（供插件只读诊断接口查询，绝不留存凭据/下载链）
+	if len(preCands) > 0 {
+		evInputs := make([]candidateEvidenceInput, 0, len(preCands))
+		for _, pc := range preCands {
+			evInputs = append(evInputs, candidateEvidenceInput{
+				torrent: pc.item.Torrent,
+				parsed:  pc.parsed,
+			})
+		}
+		c.recordCandidateEvidenceFromRound(sub.ID, trigger, evInputs, round)
+	}
+
 	// 新建态 'N' 完成首次实际检索后推进为运行态 'R'，避免 5 分钟新建订阅任务反复空刷
 	stateTransitioned := false
 	if sub.State == SubscribeStateNew {
@@ -8634,6 +8674,7 @@ func (c *SubscribeChain) ReleaseLeasesBySubscribeID(subID int64) int {
 	if c == nil || subID <= 0 {
 		return 0
 	}
+	c.clearCandidateEvidenceForSubscribe(subID)
 	c.leaseMu.Lock()
 	defer c.leaseMu.Unlock()
 	released := 0

@@ -654,6 +654,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			SubscribeRepo:          subRepo,
 			Notifier:               notifier,
 			Cloud115:               cloudClient,
+			Cloud139:               cloud139Client,
 			StrmWriter:             strmWriter,
 			Recognizer:             recognizer,
 			MediaChain:             mediaChain,
@@ -1004,6 +1005,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 
 	apiServer := api.NewServer(baseDeps)
 	apiServerRef.Store(apiServer)
+	api.BindPluginAPIServer(pluginCaps, apiServer)
 	syncTelegramClient := func(tgCli *notify.TelegramClient) {
 		apiServer.SetTelegramClient(tgCli)
 		if tgPollCtrl != nil {

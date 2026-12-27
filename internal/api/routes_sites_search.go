@@ -2303,6 +2303,38 @@ func (s *Server) handleSearchLast(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sanitizeSearchItemsForViewer(r.Context(), s.getLastSearch(r.Context())))
 }
 
+// SnapshotLastSearchForPlugin 返回最近一次有效（未过期）搜索结果的只读副本，供插件桥做强类型脱敏投影。
+func (s *Server) SnapshotLastSearchForPlugin() []indexer.SearchResultItem {
+	if s == nil {
+		return nil
+	}
+	now := time.Now()
+	s.lastSearchMu.RLock()
+	defer s.lastSearchMu.RUnlock()
+	var (
+		latestAt time.Time
+		selected []indexer.SearchResultItem
+	)
+	for _, ent := range s.lastSearchByUser {
+		if len(ent.items) == 0 {
+			continue
+		}
+		if !ent.updatedAt.IsZero() && now.Sub(ent.updatedAt) > lastSearchTTL {
+			continue
+		}
+		if selected == nil || ent.updatedAt.After(latestAt) {
+			latestAt = ent.updatedAt
+			selected = ent.items
+		}
+	}
+	if len(selected) == 0 {
+		return nil
+	}
+	out := make([]indexer.SearchResultItem, len(selected))
+	copy(out, selected)
+	return out
+}
+
 func parseSiteIDsParam(raw string) []int64 {
 	if strings.TrimSpace(raw) == "" {
 		return nil

@@ -48,17 +48,23 @@ const (
 	HostFeatureCapabilitiesEndpoint = "host.capabilities.v1"
 	HostFeatureSiteFetch            = "site.fetch.v1"
 	HostFeatureSiteFetchAPI         = "site.fetch.api.v1"
-	HostFeatureSubscribeSkipNotify  = "subscribe.skip_notify.v1"
-	HostFeatureSubscribeControl     = "subscribe.control.v1"
-	HostFeatureSubscribeMutation    = "subscribe.mutation.v1"
-	HostFeatureLibraryLite          = "library.lite.v1"
-	HostFeatureTransferSafetyPaging = "transfer.safety_index.paging.v1"
-	HostFeatureTransferRenameHook   = "hook.transfer_rename.v1"
-	HostFeatureEpisodeRemapHook     = "hook.episode_remap.v1"
-	HostFeatureTMDBTVEpisodes       = "metadata.tmdb_episodes.v1"
-	HostFeatureDownloadContext      = "download.context.v1"
-	HostFeatureNetFetch             = "net.fetch.v1"
-	HostFeatureStorageBridge        = "storage.bridge.v1"
+	HostFeatureSubscribeSkipNotify        = "subscribe.skip_notify.v1"
+	HostFeatureSubscribeControl           = "subscribe.control.v1"
+	HostFeatureSubscribeMutation          = "subscribe.mutation.v1"
+	HostFeatureSubscribeResolveMissing    = "subscribe.resolve_missing.v1"
+	HostFeatureSubscribeCRUD              = "subscribe.crud.v1"
+	HostFeatureSubscribeCandidateEvidence = "subscribe.candidate_evidence.v1"
+	HostFeatureLibraryLite                = "library.lite.v1"
+	HostFeatureTransferSafetyPaging       = "transfer.safety_index.paging.v1"
+	HostFeatureTransferHistoryDelete      = "transfer.history_delete.v1"
+	HostFeatureHistoryRead                = "history.read.v1"
+	HostFeatureTransferRenameHook         = "hook.transfer_rename.v1"
+	HostFeatureEpisodeRemapHook           = "hook.episode_remap.v1"
+	HostFeatureTMDBTVEpisodes             = "metadata.tmdb_episodes.v1"
+	HostFeatureDownloadContext            = "download.context.v1"
+	HostFeatureNetFetch                   = "net.fetch.v1"
+	HostFeatureStorageBridge              = "storage.bridge.v1"
+	HostFeatureStorageDelete              = "storage.delete.v1"
 	HostFeatureMediaRecognize       = "media.recognize.v1"
 	HostFeatureMediaServerRefresh   = "mediaserver.refresh.v1"
 	HostFeatureCrossPluginRPC       = "plugin.call.v1"
@@ -508,32 +514,55 @@ type DeleteMPUserRequest struct {
 
 // SubscribeItem 表示订阅记录摘要。
 type SubscribeItem struct {
-	ID                           int64   `json:"id"`
-	Name                         string  `json:"name"`
-	Year                         string  `json:"year,omitempty"`
-	Type                         string  `json:"type"` // 电影 | 电视剧
-	TMDBID                       int     `json:"tmdbid,omitempty"`
-	DoubanID                     string  `json:"doubanid,omitempty"`
-	BangumiID                    int     `json:"bangumiid,omitempty"`
-	Season                       *int    `json:"season,omitempty"`
-	EpisodeGroup                 string  `json:"episode_group,omitempty"`
-	Poster                       string  `json:"poster,omitempty"`
-	Vote                         float64 `json:"vote,omitempty"`
-	State                        string  `json:"state,omitempty"`
-	TotalEpisode                 *int    `json:"total_episode,omitempty"`
-	StartEpisode                 *int    `json:"start_episode,omitempty"`
-	LackEpisode                  *int    `json:"lack_episode,omitempty"`
-	CompletedEpisodes            []int   `json:"completed_episodes,omitempty"`
-	BestVersion                  bool    `json:"best_version,omitempty"`
-	BestVersionFull              bool    `json:"best_version_full,omitempty"`
-	BestVersionSatisfied         bool    `json:"best_version_satisfied"`
-	BestVersionSatisfiedEpisodes []int   `json:"best_version_satisfied_episodes,omitempty"`
-	ReplaceOldOnUpgrade          bool    `json:"replace_old_on_upgrade,omitempty"`
-	HoldForBestVersion           bool    `json:"hold_for_best_version,omitempty"`
-	UserNote                     string  `json:"user_note,omitempty"`
-	Date                         string  `json:"date,omitempty"`
-	LastUpdate                   string  `json:"last_update,omitempty"`
-	Username                     string  `json:"username,omitempty"`
+	ID                           int64    `json:"id"`
+	Name                         string   `json:"name"`
+	Year                         string   `json:"year,omitempty"`
+	Type                         string   `json:"type"` // 电影 | 电视剧
+	Keyword                      string   `json:"keyword,omitempty"`
+	TMDBID                       int      `json:"tmdbid,omitempty"`
+	IMDBID                       string   `json:"imdbid,omitempty"`
+	DoubanID                     string   `json:"doubanid,omitempty"`
+	BangumiID                    int      `json:"bangumiid,omitempty"`
+	Season                       *int     `json:"season,omitempty"`
+	EpisodeGroup                 string   `json:"episode_group,omitempty"`
+	Poster                       string   `json:"poster,omitempty"`
+	Vote                         float64  `json:"vote,omitempty"`
+	State                        string   `json:"state,omitempty"`
+	TotalEpisode                 *int     `json:"total_episode,omitempty"`
+	ManualTotalEpisode           bool     `json:"manual_total_episode,omitempty"`
+	StartEpisode                 *int     `json:"start_episode,omitempty"`
+	LackEpisode                  *int     `json:"lack_episode,omitempty"`
+	CompletedEpisodes            []int    `json:"completed_episodes,omitempty"`
+	Sites                        []int64  `json:"sites,omitempty"`
+	Downloader                   string   `json:"downloader,omitempty"`
+	SavePath                     string   `json:"save_path,omitempty"`
+	TargetStorage                string   `json:"target_storage,omitempty"`
+	FilterGroups                 []string `json:"filter_groups,omitempty"`
+	Include                      string   `json:"include,omitempty"`
+	Exclude                      string   `json:"exclude,omitempty"`
+	Quality                      string   `json:"quality,omitempty"`
+	Resolution                   string   `json:"resolution,omitempty"`
+	Effect                       string   `json:"effect,omitempty"`
+	ReleaseGroup                 string   `json:"release_group,omitempty"`
+	EpisodeOffset                string   `json:"episode_offset,omitempty"`
+	CustomWords                  string   `json:"custom_words,omitempty"`
+	UpgradeMinDelta              int      `json:"upgrade_min_delta,omitempty"`
+	BestVersion                  bool     `json:"best_version,omitempty"`
+	BestVersionFull              bool     `json:"best_version_full,omitempty"`
+	BestVersionSatisfied         bool     `json:"best_version_satisfied"`
+	BestVersionSatisfiedEpisodes []int    `json:"best_version_satisfied_episodes,omitempty"`
+	ReplaceOldOnUpgrade          bool     `json:"replace_old_on_upgrade,omitempty"`
+	HoldForBestVersion           bool     `json:"hold_for_best_version,omitempty"`
+	SkipLibraryCheck             bool     `json:"skip_library_check,omitempty"`
+	SearchIMDBID                 bool     `json:"search_imdbid,omitempty"`
+	MediaCategory                string   `json:"media_category,omitempty"`
+	IncludeVariants              bool     `json:"include_variants,omitempty"`
+	IncludeVariantTypes          []string `json:"include_variant_types,omitempty"`
+	VersionMode                  string   `json:"version_mode,omitempty"`
+	UserNote                     string   `json:"user_note,omitempty"`
+	Date                         string   `json:"date,omitempty"`
+	LastUpdate                   string   `json:"last_update,omitempty"`
+	Username                     string   `json:"username,omitempty"`
 }
 
 // SubscribeHistoryItem 表示已归档完成的订阅历史摘要（含海报/背景图与订阅用户）。
@@ -588,8 +617,10 @@ type AddSubscribeRequest struct {
 	Vote                *float64 `json:"vote,omitempty"`
 	Description         string   `json:"description,omitempty"`
 	TotalEpisode        *int     `json:"total_episode,omitempty"`
+	ManualTotalEpisode  *bool    `json:"manual_total_episode,omitempty"`
 	StartEpisode        *int     `json:"start_episode,omitempty"`
 	Sites               []int64  `json:"sites,omitempty"`
+	Filter              string   `json:"filter,omitempty"`
 	FilterGroups        []string `json:"filter_groups,omitempty"`
 	Downloader          string   `json:"downloader,omitempty"`
 	SavePath            string   `json:"save_path,omitempty"`
@@ -598,6 +629,7 @@ type AddSubscribeRequest struct {
 	Resolution          string   `json:"resolution,omitempty"`
 	Effect              string   `json:"effect,omitempty"`
 	ReleaseGroup        string   `json:"release_group,omitempty"`
+	EpisodeOffset       string   `json:"episode_offset,omitempty"`
 	Include             string   `json:"include,omitempty"`
 	Exclude             string   `json:"exclude,omitempty"`
 	CustomWords         string   `json:"custom_words,omitempty"`
@@ -607,6 +639,7 @@ type AddSubscribeRequest struct {
 	ReplaceOldOnUpgrade bool     `json:"replace_old_on_upgrade,omitempty"`
 	SearchIMDBID        bool     `json:"search_imdbid,omitempty"`
 	SkipLibraryCheck    bool     `json:"skip_library_check,omitempty"`
+	State               string   `json:"state,omitempty"`
 	UserNote            string   `json:"user_note,omitempty"`
 	Username            string   `json:"username"`
 	ExistOK             bool     `json:"exist_ok"`
@@ -1009,19 +1042,22 @@ type DownloadContextResponse struct {
 
 // MediaExistsRequest 查询媒体库（Emby/Jellyfin/本地快照/近期整理）是否已存在影片或缺失集数。
 type MediaExistsRequest struct {
-	Type   string `json:"type"` // 电影 | 电视剧 | movie | tv
-	Title  string `json:"title,omitempty"`
-	Year   string `json:"year,omitempty"`
-	TMDBID int    `json:"tmdb_id,omitempty"`
-	IMDBID string `json:"imdb_id,omitempty"`
-	Season *int   `json:"season,omitempty"`
+	Type                string `json:"type"` // 电影 | 电视剧 | movie | tv
+	Title               string `json:"title,omitempty"`
+	Year                string `json:"year,omitempty"`
+	TMDBID              int    `json:"tmdb_id,omitempty"`
+	IMDBID              string `json:"imdb_id,omitempty"`
+	Season              *int   `json:"season,omitempty"`
+	RaiseOnQueryFailure bool   `json:"raise_on_query_failure,omitempty"` // 为 true 且媒体库查询失败时由宿主返回明确 502/503 错误
 }
 
-// MediaExistsResponse 返回媒体库存在性快照（电影存在标识及剧集每季已有集号列表）。
+// MediaExistsResponse 返回媒体库存在性快照（电影存在标识、剧集每季已有集号列表及查询健康状态）。
 type MediaExistsResponse struct {
 	MovieExists    bool          `json:"movie_exists"`
 	SeasonEpisodes map[int][]int `json:"season_episodes,omitempty"`
 	QueriedLive    bool          `json:"queried_live,omitempty"`
+	QueryFailed    bool          `json:"query_failed,omitempty"` // 明确区分「媒体库查询失败」与「未找到」
+	QueryError     string        `json:"query_error,omitempty"`
 }
 
 // DoubanMetadataResponse 返回复用宿主 DoubanClient 查得的豆瓣条目详情与限流信号。
@@ -1087,11 +1123,14 @@ type TransferHistoryEntry struct {
 	CloudUploaded bool   `json:"cloud_uploaded,omitempty"`
 }
 
-// TransferHistoryPage 是 GET /host/v1/transfer/history?since_id= 的分页响应。
+// TransferHistoryPage 是 GET /host/v1/transfer/history 的分页/游标响应。
 type TransferHistoryPage struct {
 	Items   []TransferHistoryEntry `json:"items"`
 	LastID  int64                  `json:"last_id"`
 	HasMore bool                   `json:"has_more"`
+	Total   int                    `json:"total,omitempty"`
+	Page    int                    `json:"page,omitempty"`
+	Count   int                    `json:"count,omitempty"`
 }
 
 // SiteSummary 是脱敏后的站点摘要（强类型白名单投影：严禁包含 Cookie、UA、Token、APIKey、Proxy、Passkey）。

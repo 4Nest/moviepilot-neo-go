@@ -186,6 +186,15 @@ func (m *Manager) HostFeatures() []string {
 		if _, ok := m.caps.Subscribes.(SubscribeMutationGateway); ok {
 			features = append(features, pluginsdk.HostFeatureSubscribeMutation)
 		}
+		if _, ok := m.caps.Subscribes.(SubscribeMissingResolver); ok {
+			features = append(features, pluginsdk.HostFeatureSubscribeResolveMissing)
+		}
+		if _, ok := m.caps.Subscribes.(SubscribeCRUDGateway); ok {
+			features = append(features, pluginsdk.HostFeatureSubscribeCRUD)
+		}
+		if _, ok := m.caps.Subscribes.(SubscribeCandidateEvidenceGateway); ok {
+			features = append(features, pluginsdk.HostFeatureSubscribeCandidateEvidence)
+		}
 	}
 	if m.caps.Library != nil {
 		features = append(features, pluginsdk.HostFeatureLibraryLite)
@@ -193,11 +202,22 @@ func (m *Manager) HostFeatures() []string {
 	if m.caps.TransferSafety != nil {
 		features = append(features, pluginsdk.HostFeatureTransferSafetyPaging)
 	}
+	if m.caps.TransferHistory != nil {
+		if _, ok := m.caps.TransferHistory.(TransferHistoryDeleter); ok {
+			features = append(features, pluginsdk.HostFeatureTransferHistoryDelete)
+		}
+	}
+	if m.caps.DownloadHistory != nil || m.caps.TransferHistory != nil || m.caps.Subscribes != nil {
+		features = append(features, pluginsdk.HostFeatureHistoryRead)
+	}
 	if m.caps.NetFetch != nil {
 		features = append(features, pluginsdk.HostFeatureNetFetch)
 	}
 	if m.caps.Storage != nil {
 		features = append(features, pluginsdk.HostFeatureStorageBridge)
+	}
+	if m.caps.Directories != nil || m.caps.Storage != nil {
+		features = append(features, pluginsdk.HostFeatureStorageDelete)
 	}
 	if m.caps.MediaRecognize != nil {
 		features = append(features, pluginsdk.HostFeatureMediaRecognize)
@@ -972,50 +992,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 	}))
 
 	mux.HandleFunc("/host/v1/transfer/history", withAuth(pluginsdk.PermTransferRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
-		if m.caps.TransferHistory == nil {
-			writeBridgeJSON(w, http.StatusOK, pluginsdk.TransferHistoryPage{Items: []pluginsdk.TransferHistoryEntry{}})
-			return
-		}
-		var sinceID int64
-		if rawSince := strings.TrimSpace(r.URL.Query().Get("since_id")); rawSince != "" {
-			v, err := strconv.ParseInt(rawSince, 10, 64)
-			if err != nil || v < 0 {
-				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "since_id 必须为非负整数"})
-				return
-			}
-			sinceID = v
-		}
-		limit := 50
-		if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
-			v, err := strconv.Atoi(rawLimit)
-			if err != nil || v <= 0 {
-				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "limit 必须为正整数"})
-				return
-			}
-			if v > 200 {
-				v = 200
-			}
-			limit = v
-		}
-		items, hasMore, err := m.caps.TransferHistory.ListTransferHistorySince(r.Context(), sinceID, limit)
-		if err != nil {
-			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
-			return
-		}
-		if items == nil {
-			items = []pluginsdk.TransferHistoryEntry{}
-		}
-		lastID := sinceID
-		for _, it := range items {
-			if it.ID > lastID {
-				lastID = it.ID
-			}
-		}
-		writeBridgeJSON(w, http.StatusOK, pluginsdk.TransferHistoryPage{
-			Items:   items,
-			LastID:  lastID,
-			HasMore: hasMore,
-		})
+		m.handleHostTransferHistory(w, r)
 	}))
 
 	// ==================== 5. Emby 媒体服用户 CRUD & 局部/任务刷新 ====================
@@ -1284,19 +1261,31 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 	}))
 
 	// ==================== 7. 订阅管理 ====================
-	mux.HandleFunc("/host/v1/subscribes", withAuth(pluginsdk.PermSubscribeRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
-		if m.caps.Subscribes == nil {
-			writeBridgeJSON(w, http.StatusOK, map[string]any{"items": []pluginsdk.SubscribeItem{}})
+	mux.HandleFunc("/host/v1/subscribes", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			withAuth(pluginsdk.PermSubscribeWrite, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
+				m.handleHostCreateSubscribe(w, r, mp)
+			})(w, r)
 			return
 		}
-		username := strings.TrimSpace(r.URL.Query().Get("username"))
-		items, err := m.caps.Subscribes.ListSubscribes(r.Context(), username)
-		if err != nil {
-			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
-			return
-		}
-		writeBridgeJSON(w, http.StatusOK, map[string]any{"items": items})
-	}))
+		withAuth(pluginsdk.PermSubscribeRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+			if r.Method != http.MethodGet {
+				writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+				return
+			}
+			if m.caps.Subscribes == nil {
+				writeBridgeJSON(w, http.StatusOK, map[string]any{"items": []pluginsdk.SubscribeItem{}})
+				return
+			}
+			username := strings.TrimSpace(r.URL.Query().Get("username"))
+			items, err := m.caps.Subscribes.ListSubscribes(r.Context(), username)
+			if err != nil {
+				writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+				return
+			}
+			writeBridgeJSON(w, http.StatusOK, map[string]any{"items": items})
+		})(w, r)
+	})
 
 	mux.HandleFunc("/host/v1/subscribes/exists", withAuth(pluginsdk.PermSubscribeRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
 		if m.caps.Subscribes == nil {
@@ -1342,32 +1331,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		withAuth(perm, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
 			switch r.Method {
 			case http.MethodGet:
-				reader, ok := m.caps.Subscribes.(SubscribeHistoryReader)
-				if !ok || reader == nil {
-					writeBridgeJSON(w, http.StatusOK, map[string]any{"items": []pluginsdk.SubscribeHistoryItem{}})
-					return
-				}
-				limit := 200
-				if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
-					v, perr := strconv.Atoi(rawLimit)
-					if perr != nil || v <= 0 {
-						writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "limit 必须为正整数"})
-						return
-					}
-					limit = v
-				}
-				if limit > 500 {
-					limit = 500
-				}
-				items, err := reader.ListSubscribeHistory(r.Context(), limit)
-				if err != nil {
-					writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
-					return
-				}
-				if items == nil {
-					items = []pluginsdk.SubscribeHistoryItem{}
-				}
-				writeBridgeJSON(w, http.StatusOK, map[string]any{"items": items})
+				m.handleHostGetSubscribeHistory(w, r)
 			case http.MethodPost:
 				if m.caps.Subscribes == nil {
 					writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "订阅网关未配置"})
@@ -2120,11 +2084,33 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		res, err := m.caps.MediaPresence.CheckMediaExists(r.Context(), req)
 		if err != nil {
-			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			if errors.Is(err, ErrLibraryQueryFailed) {
+				writeBridgeJSON(w, http.StatusBadGateway, map[string]any{
+					"success":      false,
+					"query_failed": true,
+					"query_error":  sanitizeBridgeErrorText(err.Error()),
+					"message":      sanitizeBridgeErrorText(err.Error()),
+				})
+				return
+			}
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
 			return
 		}
 		if res == nil {
 			res = &pluginsdk.MediaExistsResponse{SeasonEpisodes: map[int][]int{}}
+		}
+		if req.RaiseOnQueryFailure && res.QueryFailed {
+			msg := sanitizeBridgeErrorText(res.QueryError)
+			if msg == "" {
+				msg = ErrLibraryQueryFailed.Error()
+			}
+			writeBridgeJSON(w, http.StatusBadGateway, map[string]any{
+				"success":      false,
+				"query_failed": true,
+				"query_error":  msg,
+				"message":      msg,
+			})
+			return
 		}
 		writeBridgeJSON(w, http.StatusOK, res)
 	}))
@@ -2828,6 +2814,9 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		writeBridgeJSON(w, http.StatusOK, res)
 	}))
+
+	// Phase 2 能力桥路由注册（#8 缺集查询 / #9 订阅 CRUD 与历史 / #10 受控删除 / #11 候选证据）
+	m.registerPhase2HostRoutes(mux, withAuth)
 
 	return mux
 }
