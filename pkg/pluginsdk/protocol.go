@@ -540,6 +540,21 @@ type DeleteMPUserRequest struct {
 	Username string `json:"username"`
 }
 
+// SubscribeVersionProgress 表示多版本订阅下单个版本的只读运行态优先级与集数进度摘要。
+// 字段命名与 REST GET /api/v1/subscribe 的 version_progress 对齐，严格仅投影非敏感只读摘要，
+// 绝不包含 existing_rel_paths 等本机路径或任何凭据信息；写入仍须走受控 mutation 接口。
+type SubscribeVersionProgress struct {
+	CurrentPriority              int            `json:"current_priority,omitempty"`
+	EpisodePriority              map[string]int `json:"episode_priority,omitempty"`
+	CompletedEpisodes            []int          `json:"completed_episodes,omitempty"`
+	MissingEpisodes              []int          `json:"missing_episodes,omitempty"`
+	LackEpisode                  int            `json:"lack_episode,omitempty"`
+	Completed                    bool           `json:"completed,omitempty"`
+	State                        string         `json:"state,omitempty"`
+	BestVersionSatisfied         bool           `json:"best_version_satisfied,omitempty"`
+	BestVersionSatisfiedEpisodes []int          `json:"best_version_satisfied_episodes,omitempty"`
+}
+
 // SubscribeItem 表示订阅记录摘要。
 type SubscribeItem struct {
 	ID                           int64    `json:"id"`
@@ -589,6 +604,10 @@ type SubscribeItem struct {
 	BestVersionFull              bool     `json:"best_version_full,omitempty"`
 	BestVersionSatisfied         bool     `json:"best_version_satisfied"`
 	BestVersionSatisfiedEpisodes []int    `json:"best_version_satisfied_episodes,omitempty"`
+	// 以下 3 个运行态字段为只读投影（对齐 REST GET /api/v1/subscribe），写入须经宿主受控 mutation 接口。
+	CurrentPriority              int                                 `json:"current_priority,omitempty"`
+	EpisodePriority              map[string]int                      `json:"episode_priority,omitempty"`
+	VersionProgress              map[string]SubscribeVersionProgress `json:"version_progress,omitempty"`
 	ReplaceOldOnUpgrade          bool     `json:"replace_old_on_upgrade,omitempty"`
 	HoldForBestVersion           bool     `json:"hold_for_best_version,omitempty"`
 	SkipLibraryCheck             bool     `json:"skip_library_check,omitempty"`

@@ -1614,8 +1614,103 @@ func anyToNonNegativeInt(v any) int {
 	return int(n)
 }
 
+const maxPluginSubscribeEpisodeNumber = 5000
+
+func sanitizePluginEpisodePriority(src map[string]int) map[string]int {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(src))
+	for rawKey, val := range src {
+		if val <= 0 {
+			continue
+		}
+		ep, err := strconv.Atoi(strings.TrimSpace(rawKey))
+		if err != nil || ep < 0 || ep > maxPluginSubscribeEpisodeNumber {
+			continue
+		}
+		key := strconv.Itoa(ep)
+		if prev, exists := out[key]; !exists || val > prev {
+			out[key] = val
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sanitizePluginEpisodeNumbers(src []int, allowZero bool) []int {
+	if len(src) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(src))
+	out := make([]int, 0, len(src))
+	for _, ep := range src {
+		if allowZero {
+			if ep < 0 || ep > maxPluginSubscribeEpisodeNumber {
+				continue
+			}
+		} else if ep <= 0 || ep > maxPluginSubscribeEpisodeNumber {
+			continue
+		}
+		if _, dup := seen[ep]; dup {
+			continue
+		}
+		seen[ep] = struct{}{}
+		out = append(out, ep)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Ints(out)
+	return out
+}
+
+func sanitizePluginVersionProgress(src map[string]pluginsdk.SubscribeVersionProgress, allowZeroCompleted bool) map[string]pluginsdk.SubscribeVersionProgress {
+	if len(src) == 0 {
+		return nil
+	}
+	const maxVersionEntries = 64
+	out := make(map[string]pluginsdk.SubscribeVersionProgress, len(src))
+	for rawVID, vp := range src {
+		if len(out) >= maxVersionEntries {
+			break
+		}
+		vid := sanitizeSubscribeConfigString(rawVID, 64, false)
+		if vid == "" {
+			continue
+		}
+		curPri := vp.CurrentPriority
+		if curPri < 0 {
+			curPri = 0
+		}
+		lack := vp.LackEpisode
+		if lack < 0 {
+			lack = 0
+		}
+		state := sanitizeSubscribeConfigString(vp.State, 16, false)
+		out[vid] = pluginsdk.SubscribeVersionProgress{
+			CurrentPriority:              curPri,
+			EpisodePriority:              sanitizePluginEpisodePriority(vp.EpisodePriority),
+			CompletedEpisodes:            sanitizePluginEpisodeNumbers(vp.CompletedEpisodes, allowZeroCompleted),
+			MissingEpisodes:              sanitizePluginEpisodeNumbers(vp.MissingEpisodes, false),
+			LackEpisode:                  lack,
+			Completed:                    vp.Completed,
+			State:                        state,
+			BestVersionSatisfied:         vp.BestVersionSatisfied,
+			BestVersionSatisfiedEpisodes: sanitizePluginEpisodeNumbers(vp.BestVersionSatisfiedEpisodes, false),
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // sanitizePluginSubscribeItem 对宿主能力桥返回的 SubscribeItem 执行统一脱敏护栏，
-// 确保规范媒体身份（media_source/media_id）与非敏感订阅配置安全输出，阻断凭据、内网 IP 与本机绝对路径。
+// 确保规范媒体身份（media_source/media_id）、只读运行态优先级与非敏感订阅配置安全输出，
+// 阻断凭据、内网 IP 与本机绝对路径，并对 map/slice 字段做深拷贝避免共享底层引用。
 func sanitizePluginSubscribeItem(item pluginsdk.SubscribeItem) pluginsdk.SubscribeItem {
 	out := item
 	out.MediaSource = sanitizePluginEventMeta(item.MediaSource)
@@ -1643,6 +1738,12 @@ func sanitizePluginSubscribeItem(item pluginsdk.SubscribeItem) pluginsdk.Subscri
 	if out.UpgradeMinDelta < 0 {
 		out.UpgradeMinDelta = 0
 	}
+	if out.CurrentPriority < 0 {
+		out.CurrentPriority = 0
+	}
+	out.EpisodePriority = sanitizePluginEpisodePriority(item.EpisodePriority)
+	allowZeroCompleted := domain.NormalizeMediaType(item.Type) == domain.MediaTypeMovie
+	out.VersionProgress = sanitizePluginVersionProgress(item.VersionProgress, allowZeroCompleted)
 	out.MediaCategory = sanitizeSubscribeConfigString(item.MediaCategory, maxNoticeMetaRunes, false)
 	out.IncludeVariantTypes = sanitizeSubscribeVariantTypes(item.IncludeVariantTypes)
 	out.VersionMode = sanitizeSubscribeVersionMode(item.VersionMode)

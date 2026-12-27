@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1919,6 +1920,104 @@ func BindPluginSubscribeChain(caps pluginhost.Capabilities, subChain *chain.Subs
 	}
 }
 
+func clonePluginEpisodePriority(src map[string]int) map[string]int {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(src))
+	for rawKey, val := range src {
+		if val <= 0 {
+			continue
+		}
+		ep, err := strconv.Atoi(strings.TrimSpace(rawKey))
+		if err != nil || ep < 0 || ep > chain.MaxBackfillEpisodeNumber {
+			continue
+		}
+		key := strconv.Itoa(ep)
+		if prev, exists := out[key]; !exists || val > prev {
+			out[key] = val
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func cloneNormalizedPluginEpisodes(src []int, allowZero bool) []int {
+	if len(src) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(src))
+	out := make([]int, 0, len(src))
+	for _, ep := range src {
+		if allowZero {
+			if ep < 0 || ep > chain.MaxBackfillEpisodeNumber {
+				continue
+			}
+		} else if ep <= 0 || ep > chain.MaxBackfillEpisodeNumber {
+			continue
+		}
+		if _, dup := seen[ep]; dup {
+			continue
+		}
+		seen[ep] = struct{}{}
+		out = append(out, ep)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Ints(out)
+	return out
+}
+
+func projectPluginVersionProgress(
+	ctx context.Context,
+	sc *chain.SubscribeChain,
+	s *chain.SubscribeRecord,
+) map[string]pluginsdk.SubscribeVersionProgress {
+	if s == nil || len(s.VersionProgress) == 0 {
+		return nil
+	}
+	out := make(map[string]pluginsdk.SubscribeVersionProgress, len(s.VersionProgress))
+	for rawVID, vp := range s.VersionProgress {
+		vid := strings.TrimSpace(rawVID)
+		if vid == "" {
+			continue
+		}
+		curPri := vp.CurrentPriority
+		if curPri < 0 {
+			curPri = 0
+		}
+		lack := vp.LackEpisode
+		if lack < 0 {
+			lack = 0
+		}
+		var status chain.VersionBestVersionStatus
+		if sc != nil {
+			status = sc.EvaluateVersionBestVersionStatus(ctx, s, vid)
+		} else {
+			status = chain.EvaluateVersionBestVersionStatusFallback(s, vid)
+		}
+		// 严格仅投影非敏感只读字段，绝不透出 vp.ExistingRelPaths 等本机路径。
+		out[vid] = pluginsdk.SubscribeVersionProgress{
+			CurrentPriority:              curPri,
+			EpisodePriority:              clonePluginEpisodePriority(vp.EpisodePriority),
+			CompletedEpisodes:            cloneNormalizedPluginEpisodes(vp.CompletedEpisodes, s.Type == domain.MediaTypeMovie),
+			MissingEpisodes:              cloneNormalizedPluginEpisodes(status.MissingEpisodes, false),
+			LackEpisode:                  lack,
+			Completed:                    vp.Completed,
+			State:                        strings.TrimSpace(vp.State),
+			BestVersionSatisfied:         status.BestVersionSatisfied,
+			BestVersionSatisfiedEpisodes: cloneNormalizedPluginEpisodes(status.BestVersionSatisfiedEpisodes, false),
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *chain.SubscribeRecord) pluginsdk.SubscribeItem {
 	if s == nil {
 		return pluginsdk.SubscribeItem{}
@@ -1942,6 +2041,12 @@ func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *c
 	} else {
 		bestSatisfied, bestSatisfiedEps = chain.EvaluateBestVersionStatusFallback(s)
 	}
+	curPri := s.CurrentPriority
+	if curPri < 0 {
+		curPri = 0
+	}
+	epPriCopy := clonePluginEpisodePriority(s.EpisodePriority)
+	verProgCopy := projectPluginVersionProgress(ctx, sc, s)
 	var compCopy []int
 	if len(s.CompletedEpisodes) > 0 {
 		compCopy = append([]int(nil), s.CompletedEpisodes...)
@@ -2010,6 +2115,9 @@ func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *c
 		BestVersionFull:              s.BestVersionFull,
 		BestVersionSatisfied:         bestSatisfied,
 		BestVersionSatisfiedEpisodes: satEpsCopy,
+		CurrentPriority:              curPri,
+		EpisodePriority:              epPriCopy,
+		VersionProgress:              verProgCopy,
 		ReplaceOldOnUpgrade:          s.ReplaceOldOnUpgrade,
 		HoldForBestVersion:           s.HoldForBestVersion,
 		SkipLibraryCheck:             s.SkipLibraryCheck,
