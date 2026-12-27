@@ -1,7 +1,9 @@
 package pluginhost
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -506,7 +508,7 @@ func TestSiteFetch_APIChannel_SunnyPT_APIKeyOnly_NoCookieNoAuth(t *testing.T) {
 		t.Fatalf("缺失 APIURL 的 target=api 应返回 ErrPolicyBlocked (403)，实际: %v", err)
 	}
 
-	// 5. 纯网页架构（如 NexusPhp）禁止使用 target=api
+	// 5. 纯网页架构（如 NexusPhp）禁止使用 target=api，且报错必须指明 Schema 不支持而非误报未配置 API Key
 	_, err = client.SiteFetch(context.Background(), pluginsdk.SiteFetchRequest{
 		SiteID: 4,
 		Method: http.MethodGet,
@@ -515,6 +517,12 @@ func TestSiteFetch_APIChannel_SunnyPT_APIKeyOnly_NoCookieNoAuth(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatalf("NexusPhp 不应允许走 target=api")
+	}
+	if !strings.Contains(err.Error(), "NexusPhp") || !strings.Contains(err.Error(), "不支持 API 通道") {
+		t.Fatalf("NexusPhp 拒绝错误应明确包含 Schema 名称与不支持 API 通道说明，实际: %v", err)
+	}
+	if strings.Contains(err.Error(), "未配置 API Key") {
+		t.Fatalf("已配置 API Key 但 Schema 不支持时绝不应误报未配置 API Key，实际: %v", err)
 	}
 }
 
@@ -619,5 +627,352 @@ func TestSiteFetch_APIChannel_PathBoundaryAndRedirectGuards(t *testing.T) {
 	})
 	if strings.Contains(sanitized, "sunny-secret-key") || strings.Contains(sanitized, "tok-xyz") {
 		t.Fatalf("错误消息未脱敏 APIKey/Token: %q", sanitized)
+	}
+}
+
+func TestSiteFetch_BinaryBodyEncoding_And_TextCompatibility(t *testing.T) {
+	oldHook := siteFetchAllowLoopbackForTest
+	siteFetchAllowLoopbackForTest = true
+	defer func() { siteFetchAllowLoopbackForTest = oldHook }()
+
+	// 含典型非 UTF-8 piece 字节的 bencode .torrent 载荷（含 0xff/0xfe/0x80/0x00 与非法多字节序列）
+	pieceBytes := []byte{
+		0xff, 0xfe, 0x80, 0x00, 0x9a, 0xc3, 0x28, 0xa0, 0xa1, 0xe2,
+		0x28, 0xa1, 0xf0, 0x28, 0x8c, 0xbc, 0x81, 0x7f, 0xde, 0xad,
+	}
+	torrentPayload := append(
+		[]byte("d8:announce31:https://tracker.example.test/an4:infod6:lengthi1024e4:name8:demo.mkv12:piece lengthi16384e6:pieces20:"),
+		pieceBytes...,
+	)
+	torrentPayload = append(torrentPayload, []byte("ee")...)
+
+	asciiOctetPayload := []byte("plain-ascii-octet-stream-content")
+	invalidUTF8HTML := []byte("<html><body>\xc4\xe3\xba\xc3\xff\xfe</body></html>")
+	validHTML := []byte("<html><body>签到成功</body></html>")
+	validJSON := []byte(`{"ok":true,"msg":"正常文本"}`)
+	validRSS := []byte(`<?xml version="1.0" encoding="UTF-8"?><rss><channel><title>Demo</title></channel></rss>`)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/download.php":
+			w.Header().Set("Content-Type", "application/x-bittorrent; name=\"demo.torrent\"")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(torrentPayload)
+		case "/octet":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(asciiOctetPayload)
+		case "/gbk-html":
+			w.Header().Set("Content-Type", "text/html; charset=gbk")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(invalidUTF8HTML)
+		case "/utf8-html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(validHTML)
+		case "/utf8-json":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(validJSON)
+		case "/utf8-rss":
+			w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(validRSS)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	provider := &mockSiteFetchProvider{
+		profiles: map[int64]*SiteFetchProfile{
+			1: {
+				ID:      1,
+				Name:    "BinaryTestPT",
+				Domain:  "tracker.example.test",
+				URL:     srv.URL,
+				Cookie:  "uid=1; pass=mock-cookie",
+				Enabled: true,
+			},
+		},
+	}
+	client, cleanup := startTestBridge(t, []string{pluginsdk.PermSiteFetch}, provider)
+	defer cleanup()
+
+	// 1. application/x-bittorrent + 非 UTF-8 bencode 载荷必须走 base64，逐字节一致且无 U+FFFD 损坏
+	t.Run("bittorrent binary round-trip lossless", func(t *testing.T) {
+		resp, err := client.SiteFetch(context.Background(), pluginsdk.SiteFetchRequest{
+			SiteID: 1,
+			URL:    "/download.php?id=42",
+		})
+		if err != nil {
+			t.Fatalf("SiteFetch torrent failed: %v", err)
+		}
+		if resp.Body != "" {
+			t.Fatalf("二进制 .torrent 响应 Body 必须为空，实际长度=%d", len(resp.Body))
+		}
+		if resp.BodyEncoding != pluginsdk.SiteFetchBodyEncodingBase64 {
+			t.Fatalf("预期 BodyEncoding=base64，实际=%q", resp.BodyEncoding)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(resp.BodyBase64)
+		if err != nil {
+			t.Fatalf("BodyBase64 解码失败: %v", err)
+		}
+		if !bytes.Equal(decoded, torrentPayload) {
+			t.Fatalf("解码后的 .torrent 与原始字节不一致: gotLen=%d wantLen=%d", len(decoded), len(torrentPayload))
+		}
+		if bytes.Contains(decoded, []byte("\ufffd")) {
+			t.Fatalf("解码后的 .torrent 不应包含 U+FFFD 替换符")
+		}
+		rawBody, err := resp.RawBody()
+		if err != nil {
+			t.Fatalf("RawBody 失败: %v", err)
+		}
+		if !bytes.Equal(rawBody, torrentPayload) {
+			t.Fatalf("RawBody 返回字节与原始 .torrent 不一致")
+		}
+	})
+
+	// 2. application/octet-stream 即使全为 ASCII 也必须走 base64
+	t.Run("octet-stream pure ASCII uses base64", func(t *testing.T) {
+		resp, err := client.SiteFetch(context.Background(), pluginsdk.SiteFetchRequest{
+			SiteID: 1,
+			URL:    "/octet",
+		})
+		if err != nil {
+			t.Fatalf("SiteFetch octet-stream failed: %v", err)
+		}
+		if resp.Body != "" || resp.BodyEncoding != pluginsdk.SiteFetchBodyEncodingBase64 {
+			t.Fatalf("application/octet-stream 应走 base64 通道，实际 body=%q encoding=%q", resp.Body, resp.BodyEncoding)
+		}
+		rawBody, err := resp.RawBody()
+		if err != nil {
+			t.Fatalf("RawBody failed: %v", err)
+		}
+		if !bytes.Equal(rawBody, asciiOctetPayload) {
+			t.Fatalf("octet-stream 字节不一致: got=%q want=%q", rawBody, asciiOctetPayload)
+		}
+	})
+
+	// 3. text/html 含非法 UTF-8 字节自动回退 base64
+	t.Run("text/html invalid UTF-8 falls back to base64", func(t *testing.T) {
+		resp, err := client.SiteFetch(context.Background(), pluginsdk.SiteFetchRequest{
+			SiteID: 1,
+			URL:    "/gbk-html",
+		})
+		if err != nil {
+			t.Fatalf("SiteFetch invalid UTF-8 html failed: %v", err)
+		}
+		if resp.Body != "" || resp.BodyEncoding != pluginsdk.SiteFetchBodyEncodingBase64 {
+			t.Fatalf("非法 UTF-8 text/html 应自动回退 base64，实际 body=%q encoding=%q", resp.Body, resp.BodyEncoding)
+		}
+		rawBody, err := resp.RawBody()
+		if err != nil {
+			t.Fatalf("RawBody failed: %v", err)
+		}
+		if !bytes.Equal(rawBody, invalidUTF8HTML) {
+			t.Fatalf("非法 UTF-8 字节还原不一致: got=%x want=%x", rawBody, invalidUTF8HTML)
+		}
+	})
+
+	// 4. 合法 UTF-8 HTML / JSON / RSS+XML 保持 text 通道与原样 Body
+	textCases := []struct {
+		name string
+		path string
+		want []byte
+	}{
+		{name: "utf8 html", path: "/utf8-html", want: validHTML},
+		{name: "utf8 json", path: "/utf8-json", want: validJSON},
+		{name: "utf8 rss+xml", path: "/utf8-rss", want: validRSS},
+	}
+	for _, tc := range textCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := client.SiteFetch(context.Background(), pluginsdk.SiteFetchRequest{
+				SiteID: 1,
+				URL:    tc.path,
+			})
+			if err != nil {
+				t.Fatalf("SiteFetch %s failed: %v", tc.name, err)
+			}
+			if resp.BodyEncoding != pluginsdk.SiteFetchBodyEncodingText || resp.BodyBase64 != "" {
+				t.Fatalf("%s 应保持 text 通道且 BodyBase64 为空，实际 encoding=%q base64Len=%d", tc.name, resp.BodyEncoding, len(resp.BodyBase64))
+			}
+			if resp.Body != string(tc.want) {
+				t.Fatalf("%s Body 不一致: got=%q want=%q", tc.name, resp.Body, string(tc.want))
+			}
+			rawBody, err := resp.RawBody()
+			if err != nil || !bytes.Equal(rawBody, tc.want) {
+				t.Fatalf("%s RawBody 不一致: got=%q err=%v", tc.name, rawBody, err)
+			}
+		})
+	}
+}
+
+func TestResolveSiteAPIAuth_BranchesAndEndToEndErrors(t *testing.T) {
+	// 1. 直接单测 resolveSiteAPIAuth 全分支
+	t.Run("missing API key returns missing key error", func(t *testing.T) {
+		cases := []*SiteFetchProfile{
+			nil,
+			{Schema: "SunnyPT", APIKey: "   "},
+			{Schema: "SunnyPT", Token: "only-token-not-apikey"},
+			{Schema: "MTorrent", APIKey: "", Token: "  "},
+			{Schema: "NexusPhp", APIKey: "", Token: ""},
+			{Schema: "", APIKey: "  ", Token: ""},
+		}
+		for i, prof := range cases {
+			_, _, err := resolveSiteAPIAuth(prof)
+			if err == nil {
+				t.Fatalf("case %d: expected error, got nil", i)
+			}
+			if err.status != http.StatusBadRequest {
+				t.Fatalf("case %d: expected status 400, got %d", i, err.status)
+			}
+			if !strings.Contains(err.msg, "站点未配置 API Key") {
+				t.Fatalf("case %d: expected missing API Key message, got %q", i, err.msg)
+			}
+		}
+	})
+
+	t.Run("configured API key with empty schema returns unsupported schema empty", func(t *testing.T) {
+		for _, prof := range []*SiteFetchProfile{
+			{Schema: "", APIKey: "mock-key-1"},
+			{Schema: "   ", Token: "mock-tok-1"},
+		} {
+			_, _, err := resolveSiteAPIAuth(prof)
+			if err == nil {
+				t.Fatalf("expected error for empty schema, got nil")
+			}
+			if err.status != http.StatusBadRequest {
+				t.Fatalf("expected status 400, got %d", err.status)
+			}
+			if !strings.Contains(err.msg, "<empty>") || !strings.Contains(err.msg, "不支持 API 通道") {
+				t.Fatalf("expected unsupported <empty> schema error, got %q", err.msg)
+			}
+			if strings.Contains(err.msg, "未配置 API Key") {
+				t.Fatalf("must not mislead as missing API Key, got %q", err.msg)
+			}
+		}
+	})
+
+	t.Run("configured API key with non-whitelisted schema returns unsupported schema name", func(t *testing.T) {
+		for _, schema := range []string{"NexusPhp", "CustomWeb"} {
+			_, _, err := resolveSiteAPIAuth(&SiteFetchProfile{
+				Schema: schema,
+				APIKey: "mock-key-2",
+			})
+			if err == nil {
+				t.Fatalf("expected error for schema %q, got nil", schema)
+			}
+			if err.status != http.StatusBadRequest {
+				t.Fatalf("expected status 400 for schema %q, got %d", schema, err.status)
+			}
+			if !strings.Contains(err.msg, schema) || !strings.Contains(err.msg, "不支持 API 通道") {
+				t.Fatalf("expected unsupported schema message with %q, got %q", schema, err.msg)
+			}
+			if strings.Contains(err.msg, "未配置 API Key") {
+				t.Fatalf("must not mislead as missing API Key for schema %q, got %q", schema, err.msg)
+			}
+		}
+	})
+
+	t.Run("configured API key with whitelisted schema succeeds", func(t *testing.T) {
+		cases := []struct {
+			prof       *SiteFetchProfile
+			wantHeader string
+			wantValue  string
+		}{
+			{&SiteFetchProfile{Schema: "SunnyPT", APIKey: "k-sunny"}, "X-API-Key", "k-sunny"},
+			{&SiteFetchProfile{Schema: "MTorrent", APIKey: "k-mt"}, "x-api-key", "k-mt"},
+			{&SiteFetchProfile{Schema: "HDDolby", Token: "t-hd"}, "x-api-key", "t-hd"},
+			{&SiteFetchProfile{Schema: "Unit3D", APIKey: "k-u3d"}, "Authorization", "Bearer k-u3d"},
+			{&SiteFetchProfile{Schema: "RousiPro", Token: "t-rp"}, "Authorization", "Bearer t-rp"},
+			{&SiteFetchProfile{Schema: "Gazelle", APIKey: "k-gz"}, "Authorization", "k-gz"},
+		}
+		for _, tc := range cases {
+			h, v, err := resolveSiteAPIAuth(tc.prof)
+			if err != nil {
+				t.Fatalf("schema %q expected success, got err=%v", tc.prof.Schema, err)
+			}
+			if h != tc.wantHeader || v != tc.wantValue {
+				t.Fatalf("schema %q got (%q, %q), want (%q, %q)", tc.prof.Schema, h, v, tc.wantHeader, tc.wantValue)
+			}
+		}
+	})
+
+	// 2. 端到端 SiteFetch API 通道错误语义验证（空 Schema 与非白名单 Schema）
+	t.Run("end-to-end SiteFetch distinguishes empty schema from missing API key", func(t *testing.T) {
+		provider := &mockSiteFetchProvider{
+			profiles: map[int64]*SiteFetchProfile{
+				10: {
+					ID:      10,
+					Name:    "EmptySchemaWithKey",
+					Domain:  "empty-schema.example.test",
+					URL:     "https://empty-schema.example.test",
+					APIURL:  "https://empty-schema.example.test/api",
+					Schema:  "",
+					APIKey:  "configured-key",
+					Enabled: true,
+				},
+			},
+		}
+		client, cleanup := startTestBridge(t, []string{pluginsdk.PermSiteFetch}, provider)
+		defer cleanup()
+
+		_, err := client.SiteFetch(context.Background(), pluginsdk.SiteFetchRequest{
+			SiteID: 10,
+			Method: http.MethodGet,
+			Target: pluginsdk.SiteFetchTargetAPI,
+			URL:    "/status",
+		})
+		if err == nil {
+			t.Fatalf("空 Schema 站点不应允许走 target=api")
+		}
+		if !strings.Contains(err.Error(), "400") || !strings.Contains(err.Error(), "<empty>") || !strings.Contains(err.Error(), "不支持 API 通道") {
+			t.Fatalf("空 Schema 拒绝报错不符合预期: %v", err)
+		}
+		if strings.Contains(err.Error(), "未配置 API Key") {
+			t.Fatalf("空 Schema 已配 API Key 时绝不能误报未配置 API Key: %v", err)
+		}
+	})
+}
+
+func TestShouldBase64EncodeSiteFetchBody(t *testing.T) {
+	ascii := []byte("hello world")
+	invalidUTF8 := []byte{0xff, 0xfe, 0x80}
+
+	cases := []struct {
+		name        string
+		contentType string
+		raw         []byte
+		wantBase64  bool
+	}{
+		{"bittorrent binary", "application/x-bittorrent", invalidUTF8, true},
+		{"bittorrent ascii", "application/x-bittorrent; charset=utf-8", ascii, true},
+		{"octet-stream ascii", "application/octet-stream", ascii, true},
+		{"image png", "image/png", ascii, true},
+		{"image svg", "image/svg+xml", ascii, true},
+		{"audio mpeg", "audio/mpeg", ascii, true},
+		{"video mp4", "video/mp4", ascii, true},
+		{"pdf", "application/pdf", ascii, true},
+		{"zip", "application/zip", ascii, true},
+		{"gzip", "application/gzip", ascii, true},
+		{"text html valid utf8", "text/html; charset=utf-8", ascii, false},
+		{"text html invalid utf8", "text/html; charset=utf-8", invalidUTF8, true},
+		{"text javascript", "text/javascript; charset=utf-8", ascii, false},
+		{"application javascript", "application/javascript", ascii, false},
+		{"application json", "application/json; charset=utf-8", ascii, false},
+		{"application problem+json", "application/problem+json", ascii, false},
+		{"application xml", "application/xml", ascii, false},
+		{"application xhtml+xml", "application/xhtml+xml", ascii, false},
+		{"application form", "application/x-www-form-urlencoded", ascii, false},
+		{"empty content-type valid utf8", "", ascii, false},
+		{"empty content-type invalid utf8", "", invalidUTF8, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldBase64EncodeSiteFetchBody(tc.contentType, tc.raw); got != tc.wantBase64 {
+				t.Fatalf("shouldBase64EncodeSiteFetchBody(%q, %x) = %v, want %v", tc.contentType, tc.raw, got, tc.wantBase64)
+			}
+		})
 	}
 }

@@ -1,6 +1,9 @@
 package pluginsdk
 
-import "strings"
+import (
+	"encoding/base64"
+	"strings"
+)
 
 // 宿主向插件子进程注入的标准环境变量。
 const (
@@ -1188,13 +1191,33 @@ type SiteFetchRequest struct {
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
 }
 
+// SiteFetch 响应体编码标识常量。
+const (
+	SiteFetchBodyEncodingText   = "text"   // 合法 UTF-8 文本响应，正文在 Body 字段
+	SiteFetchBodyEncodingBase64 = "base64" // 二进制或非 UTF-8 响应，原始字节经标准 Base64 编码后在 BodyBase64 字段
+)
+
 // SiteFetchResponse 返回站点代发响应（已剥离 Set-Cookie 等敏感响应头；FinalURL 仅含脱敏后的 scheme://host/path）。
 type SiteFetchResponse struct {
-	StatusCode  int               `json:"status_code"`
-	FinalURL    string            `json:"final_url,omitempty"`
-	ContentType string            `json:"content_type,omitempty"`
-	Headers     map[string]string `json:"headers,omitempty"`
-	Body        string            `json:"body"`
+	StatusCode   int               `json:"status_code"`
+	FinalURL     string            `json:"final_url,omitempty"`
+	ContentType  string            `json:"content_type,omitempty"`
+	Headers      map[string]string `json:"headers,omitempty"`
+	Body         string            `json:"body,omitempty"`
+	BodyBase64   string            `json:"body_base64,omitempty"`
+	BodyEncoding string            `json:"body_encoding,omitempty"` // text | base64
+}
+
+// RawBody 返回原始响应体字节：当 BodyEncoding 为 "base64" 或 BodyBase64 非空时按标准 Base64 解码，
+// 否则返回 []byte(r.Body)。
+func (r *SiteFetchResponse) RawBody() ([]byte, error) {
+	if r == nil {
+		return nil, nil
+	}
+	if strings.EqualFold(strings.TrimSpace(r.BodyEncoding), SiteFetchBodyEncodingBase64) || r.BodyBase64 != "" {
+		return base64.StdEncoding.DecodeString(r.BodyBase64)
+	}
+	return []byte(r.Body), nil
 }
 
 // 媒体服刷新模式常量。
