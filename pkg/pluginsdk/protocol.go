@@ -130,16 +130,20 @@ func containsFeature(features []string, target string) bool {
 // InitResponse 是插件初始化响应。
 // 语义约定：
 //   - OK=false 表示初始化失败（宿主将中止启动并清理进程，或回滚热更新配置），Message 用于说明失败原因；
-//   - OK=true 且 Enabled=false 表示初始化成功但插件处于合法禁用态（不执行自动 Hook/事件/Cron，保留配置管理接口以便重新启用）。
+//   - OK=true 且 Enabled=false 表示初始化成功但插件处于合法禁用态（不执行自动 Hook/事件/Cron，保留配置管理接口以便重新启用）；
+//   - CronJobs 支持三态语义：nil（或旧插件缺省 cron_jobs 字段）保留宿主现有/manifest 动态 cron；
+//     非 nil 空切片 []CronJobSpec{} 显式清空动态 cron；非空切片正常覆盖。
 type InitResponse struct {
 	OK         bool             `json:"ok"`
 	Enabled    bool             `json:"enabled"`
 	Message    string           `json:"message,omitempty"`
 	SidebarNav []SidebarNavItem `json:"sidebar_nav,omitempty"`
-	CronJobs   []CronJobSpec    `json:"cron_jobs,omitempty"`
+	CronJobs   []CronJobSpec    `json:"cron_jobs"`
 }
 
 // HealthResponse 是插件健康心跳响应。
+// CronJobs 支持与 InitResponse 一致的三态语义：nil（或旧插件缺省 cron_jobs 字段）不覆盖宿主现有动态 cron；
+// 非 nil 空切片 []CronJobSpec{} 显式清空动态 cron；非空切片正常覆盖。
 type HealthResponse struct {
 	OK         bool             `json:"ok"`
 	PluginID   string           `json:"plugin_id"`
@@ -148,7 +152,7 @@ type HealthResponse struct {
 	Enabled    bool             `json:"enabled"`
 	UptimeSec  int64            `json:"uptime_sec"`
 	SidebarNav []SidebarNavItem `json:"sidebar_nav,omitempty"`
-	CronJobs   []CronJobSpec    `json:"cron_jobs,omitempty"`
+	CronJobs   []CronJobSpec    `json:"cron_jobs"`
 }
 
 // AuthInterceptRequest 是宿主派发给插件的同步登录拦截入参（超管已由宿主无条件豁免）。
