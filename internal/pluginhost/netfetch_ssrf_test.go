@@ -138,7 +138,7 @@ func TestSiteFetchAndNetFetch_PolicyErrorDistinctFromAuthError(t *testing.T) {
 	}
 	defer func() { _ = mgr.Shutdown(context.Background()) }()
 
-	granted := []string{pluginsdk.PermSiteFetch, pluginsdk.PermMetadataRead}
+	granted := []string{pluginsdk.PermSiteFetch, pluginsdk.PermNetFetch}
 	mp := &managedPlugin{
 		manifest: pluginsdk.Manifest{
 			APIVersion:  pluginsdk.CurrentAPIVersion,

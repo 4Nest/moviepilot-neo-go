@@ -288,6 +288,11 @@ const BUILTIN_PERMISSION_CATALOG: Record<
     description: '复用宿主 TMDB 缓存与代理查询影视元数据（不暴露 API Key）。',
     risk: 'low',
   },
+  'net:fetch': {
+    name: '外发公网 HTTP 请求',
+    description: '通过宿主受 SSRF 保护的外网代发网关向公网地址发起 HTTP 请求（支持自定义方法、请求头与请求体，不携带站点 Cookie）。',
+    risk: 'medium',
+  },
   'site:read': {
     name: '读取站点脱敏列表',
     description: '读取站点 ID、名称、域名与启用态（严禁包含 Cookie、UA、Token 或代理凭据）。',
