@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -311,6 +314,120 @@ func isBlockedWebSiteFetchHeader(kl string) bool {
 	return strings.HasPrefix(kl, "x-mp-")
 }
 
+type siteAPIAuthSpec struct {
+	headerName     string
+	valuePrefix    string
+	preferToken    bool
+	allowToken     bool
+	allowAPIKey    bool
+}
+
+// siteAPIAuthSpecs 是站点 Schema API 能力的唯一权威数据源（Single Source of Truth）：
+// 同时驱动 SiteSummary.SupportsAPI、SiteSummary.HasAPIKey 的 Token 回退以及 resolveSiteAPIAuth，
+// 确保能力探测与 SiteFetch(TargetAPI) 行为 100% 一致。
+var siteAPIAuthSpecs = map[string]siteAPIAuthSpec{
+	// SunnyPT API 严格要求仅使用站点设置的 API Key 通过 X-API-Key 传输，不得混用 JWT/Token 或发送 Authorization。
+	"sunnypt": {
+		headerName:  "X-API-Key",
+		allowAPIKey: true,
+		allowToken:  false,
+	},
+	"mtorrent": {
+		headerName:  "x-api-key",
+		allowAPIKey: true,
+		allowToken:  true,
+	},
+	"hddolby": {
+		headerName:  "x-api-key",
+		allowAPIKey: true,
+		allowToken:  true,
+	},
+	"piggo": {
+		headerName:  "Authorization",
+		valuePrefix: "Bearer ",
+		allowAPIKey: true,
+		allowToken:  true,
+	},
+	"unit3d": {
+		headerName:  "Authorization",
+		valuePrefix: "Bearer ",
+		allowAPIKey: true,
+		allowToken:  true,
+	},
+	"rousipro": {
+		headerName:  "Authorization",
+		valuePrefix: "Bearer ",
+		preferToken: true,
+		allowAPIKey: true,
+		allowToken:  true,
+	},
+	"hdarea": {
+		headerName:  "Authorization",
+		valuePrefix: "Bearer ",
+		preferToken: true,
+		allowAPIKey: true,
+		allowToken:  true,
+	},
+	"fluxtorrent": {
+		headerName:  "Authorization",
+		valuePrefix: "Bearer ",
+		preferToken: true,
+		allowAPIKey: true,
+		allowToken:  true,
+	},
+	"colapt": {
+		headerName:  "Authorization",
+		valuePrefix: "Bearer ",
+		preferToken: true,
+		allowAPIKey: true,
+		allowToken:  true,
+	},
+	"gazelle": {
+		headerName:  "Authorization",
+		allowAPIKey: true,
+		allowToken:  true,
+	},
+}
+
+func lookupSiteAPIAuthSpec(schema string) (siteAPIAuthSpec, bool) {
+	spec, ok := siteAPIAuthSpecs[strings.ToLower(strings.TrimSpace(schema))]
+	return spec, ok
+}
+
+// SchemaSupportsAPI 返回指定站点 Schema 是否支持 SiteFetch(TargetAPI) 通道（与 resolveSiteAPIAuth 共用单一数据源）。
+func SchemaSupportsAPI(schema string) bool {
+	_, ok := lookupSiteAPIAuthSpec(schema)
+	return ok
+}
+
+// SchemaAcceptsTokenAsAPIKey 返回指定站点 Schema 在 APIKey 留空时是否将站点 Token 视为有效 API 凭据。
+func SchemaAcceptsTokenAsAPIKey(schema string) bool {
+	spec, ok := lookupSiteAPIAuthSpec(schema)
+	return ok && spec.allowToken
+}
+
+// SanitizeAPIURLHost 对站点 API 基址执行严格脱敏投影：仅返回小写规范化主机名（不含 scheme、userinfo、port、path、query、fragment）。
+// 非法或包含空白/控制字符时 Fail-Closed 返回空字符串。
+func SanitizeAPIURLHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return ""
+	}
+	candidate := s
+	if !strings.Contains(candidate, "://") {
+		candidate = "https://" + candidate
+	}
+	u, err := url.Parse(candidate)
+	if err != nil || u == nil {
+		return ""
+	}
+	host := normalizeSiteHost(u.Hostname())
+	if host == "" || strings.ContainsAny(host, " \t\r\n@?/#\\") {
+		return ""
+	}
+	return host
+}
+
 func resolveSiteAPIAuth(profile *SiteFetchProfile) (headerName string, headerValue string, err *siteFetchError) {
 	missingAPIKeyErr := func() *siteFetchError {
 		return &siteFetchError{status: http.StatusBadRequest, msg: "站点未配置 API Key，请在站点设置中填写"}
@@ -321,50 +438,8 @@ func resolveSiteAPIAuth(profile *SiteFetchProfile) (headerName string, headerVal
 	apiKey := strings.TrimSpace(profile.APIKey)
 	token := strings.TrimSpace(profile.Token)
 	rawSchema := strings.TrimSpace(profile.Schema)
-	switch strings.ToLower(rawSchema) {
-	case "sunnypt":
-		// SunnyPT API 严格要求仅使用站点设置的 API Key 通过 X-API-Key 传输，不得混用 JWT/Token 或发送 Authorization。
-		if apiKey == "" {
-			return "", "", missingAPIKeyErr()
-		}
-		return "X-API-Key", apiKey, nil
-	case "mtorrent", "hddolby":
-		val := apiKey
-		if val == "" {
-			val = token
-		}
-		if val == "" {
-			return "", "", missingAPIKeyErr()
-		}
-		return "x-api-key", val, nil
-	case "piggo", "unit3d":
-		val := apiKey
-		if val == "" {
-			val = token
-		}
-		if val == "" {
-			return "", "", missingAPIKeyErr()
-		}
-		return "Authorization", "Bearer " + val, nil
-	case "rousipro", "hdarea", "fluxtorrent", "colapt":
-		val := token
-		if val == "" {
-			val = apiKey
-		}
-		if val == "" {
-			return "", "", missingAPIKeyErr()
-		}
-		return "Authorization", "Bearer " + val, nil
-	case "gazelle":
-		val := apiKey
-		if val == "" {
-			val = token
-		}
-		if val == "" {
-			return "", "", missingAPIKeyErr()
-		}
-		return "Authorization", val, nil
-	default:
+	spec, ok := lookupSiteAPIAuthSpec(rawSchema)
+	if !ok {
 		// 仅允许显式声明的 API 协议架构，未知或纯网页站点 Fail-Closed 拒绝；
 		// 当站点已配置 API Key/Token 时明确指出 Schema 不支持 API 通道，避免误报“未配置 API Key”。
 		if apiKey == "" && token == "" {
@@ -379,6 +454,25 @@ func resolveSiteAPIAuth(profile *SiteFetchProfile) (headerName string, headerVal
 			msg:    fmt.Sprintf("站点 Schema (%s) 不支持 API 通道", schemaLabel),
 		}
 	}
+
+	var val string
+	if spec.preferToken {
+		if spec.allowToken && token != "" {
+			val = token
+		} else if spec.allowAPIKey {
+			val = apiKey
+		}
+	} else {
+		if spec.allowAPIKey && apiKey != "" {
+			val = apiKey
+		} else if spec.allowToken {
+			val = token
+		}
+	}
+	if val == "" {
+		return "", "", missingAPIKeyErr()
+	}
+	return spec.headerName, spec.valuePrefix + val, nil
 }
 
 func resolveAndValidateSiteURL(ctx context.Context, profile *SiteFetchProfile, targetMode string, rawTarget string) (baseParsed *url.URL, targetParsed *url.URL, apiPathPrefix string, err error) {
@@ -411,7 +505,7 @@ func resolveAndValidateSiteURL(ctx context.Context, profile *SiteFetchProfile, t
 	if baseScheme != "http" && baseScheme != "https" {
 		return nil, nil, "", &siteFetchError{status: http.StatusForbidden, msg: fmt.Sprintf("站点主地址协议不受支持: %q", baseParsed.Scheme)}
 	}
-	if targetMode == pluginsdk.SiteFetchTargetAPI && !siteFetchAllowLoopbackForTest && baseScheme != "https" {
+	if targetMode == pluginsdk.SiteFetchTargetAPI && !siteFetchAllowLoopbackForTest && baseScheme != "https" && !isExplicitlyAllowedPrivateAPIHTTP(ctx, baseParsed) {
 		return nil, nil, "", &siteFetchError{status: http.StatusForbidden, msg: "同域校验拦截：API 通道仅允许使用 HTTPS 协议"}
 	}
 	if baseParsed.User != nil {
@@ -586,6 +680,65 @@ func normalizeSiteHost(host string) string {
 	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 }
 
+func isAllowedPrivateAPIHTTPTargetIP(ctx context.Context, ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	// 始终拒绝云元数据/链路本地/组播/未指定地址，绝不放行其明文 HTTP API 访问
+	if addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast() {
+		return false
+	}
+	return domain.IsRestrictedIP(ip) && domain.IsAllowedPrivateIP(ctx, ip)
+}
+
+// isExplicitlyAllowedPrivateAPIHTTP 判断目标 HTTP API 地址是否属于管理员通过
+// IMAGE_PROXY_ALLOWED_PRIVATE_RANGES（含运行期配置与环境变量）显式放行的纯私网/回环目标。
+// 保持 Fail-Closed：未配置白名单、解析失败、无记录或任意解析 IP 为公网/链路本地 IP 时一律返回 false，
+// 绝不放宽公网 API 强制 HTTPS 要求。
+func isExplicitlyAllowedPrivateAPIHTTP(ctx context.Context, u *url.URL) bool {
+	if u == nil || !strings.EqualFold(strings.TrimSpace(u.Scheme), "http") {
+		return false
+	}
+	// 未配置任何有效私网白名单时零 DNS IO 立即 Fail-Closed 返回 false
+	if !domain.HasAllowedPrivateRanges(ctx) {
+		return false
+	}
+	host := normalizeSiteHost(u.Hostname())
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return isAllowedPrivateAPIHTTPTargetIP(ctx, net.IP(addr.Unmap().AsSlice()))
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return isAllowedPrivateAPIHTTPTargetIP(ctx, ip)
+	}
+	if domain.IsNonCanonicalNumericIPv4Host(host) {
+		return false
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+	if err != nil || len(ips) == 0 {
+		return false
+	}
+	for _, ipAddr := range ips {
+		if !isAllowedPrivateAPIHTTPTargetIP(ctx, ipAddr.IP) {
+			return false
+		}
+	}
+	return true
+}
+
 func effectivePort(u *url.URL) string {
 	if p := u.Port(); p != "" {
 		return p
@@ -664,26 +817,43 @@ func isSameSiteOrSSRFError(err error) bool {
 		strings.Contains(msg, "拦截跨站")
 }
 
-func sanitizeSiteFetchErrMsg(msg string, profile *SiteFetchProfile) string {
+var (
+	rePathRSSKeyInText      = regexp.MustCompile(`(?i)(/rss/\d+\.)([A-Za-z0-9_-]+)`)
+	rePathTorrentKeyInText  = regexp.MustCompile(`(?i)(/torrents/download/\d+\.)([A-Za-z0-9_-]+)`)
+	reTorrentPassKVInText   = regexp.MustCompile(`(?i)\b(torrent_pass|downhash)\s*([=:])\s*([^\s&;,"'<>()\[\]{}]+)`)
+)
+
+func sanitizeSiteFetchErrMsg(msg string, profile *SiteFetchProfile, extraSecrets ...string) string {
 	out := msg
-	if profile != nil {
-		for _, secret := range []string{
-			profile.Cookie, strings.TrimSpace(profile.Cookie),
-			profile.APIKey, strings.TrimSpace(profile.APIKey),
-			profile.Token, strings.TrimSpace(profile.Token),
-		} {
-			if secret != "" && strings.Contains(out, secret) {
-				out = strings.ReplaceAll(out, secret, "[REDACTED]")
-			}
+	replaceSecret := func(secret, placeholder string) {
+		if secret != "" && strings.Contains(out, secret) {
+			out = strings.ReplaceAll(out, secret, placeholder)
 		}
-		if profile.ProxyURL != "" {
-			if strings.Contains(out, profile.ProxyURL) {
-				out = strings.ReplaceAll(out, profile.ProxyURL, "[REDACTED_PROXY]")
-			}
-			if trimmedProxy := strings.TrimSpace(profile.ProxyURL); trimmedProxy != "" && strings.Contains(out, trimmedProxy) {
-				out = strings.ReplaceAll(out, trimmedProxy, "[REDACTED_PROXY]")
-			}
+		if trimmed := strings.TrimSpace(secret); trimmed != "" && trimmed != secret && strings.Contains(out, trimmed) {
+			out = strings.ReplaceAll(out, trimmed, placeholder)
 		}
 	}
+	if profile != nil {
+		for _, secret := range []string{
+			profile.Cookie,
+			profile.APIKey,
+			profile.Token,
+			profile.Passkey,
+			profile.RSS,
+		} {
+			replaceSecret(secret, "[REDACTED]")
+		}
+		if profile.ProxyURL != "" {
+			replaceSecret(profile.ProxyURL, "[REDACTED_PROXY]")
+		}
+	}
+	for _, secret := range extraSecrets {
+		replaceSecret(secret, "[REDACTED]")
+	}
+	out = reURLUserInfoInText.ReplaceAllString(out, "$1://******@")
+	out = reSensitiveKVInText.ReplaceAllString(out, "$1$2[REDACTED]")
+	out = reTorrentPassKVInText.ReplaceAllString(out, "$1$2[REDACTED]")
+	out = rePathRSSKeyInText.ReplaceAllString(out, "$1[REDACTED]")
+	out = rePathTorrentKeyInText.ReplaceAllString(out, "$1[REDACTED]")
 	return out
 }

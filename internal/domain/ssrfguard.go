@@ -128,6 +128,11 @@ func allowedPrivatePrefixes(ctx context.Context) []netip.Prefix {
 	return parseAllowedPrivatePrefixes(tokens)
 }
 
+// HasAllowedPrivateRanges 返回当前是否显式配置了任意有效的 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES 私网白名单前缀。
+func HasAllowedPrivateRanges(ctx context.Context) bool {
+	return len(allowedPrivatePrefixes(ctx)) > 0
+}
+
 // IsAllowedPrivateIP 判断 IP 是否命中用户显式配置的 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES 白名单。
 func IsAllowedPrivateIP(ctx context.Context, ip net.IP) bool {
 	if ip == nil {
