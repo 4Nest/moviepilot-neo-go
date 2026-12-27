@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -61,6 +62,13 @@ func formatHostForbiddenError(resp *http.Response, rawResp []byte) error {
 // DefaultMaxHostResponseBytes 为单次宿主 JSON 响应体的默认读取上限（24 MiB）。
 const DefaultMaxHostResponseBytes int64 = 24 << 20
 
+// DefaultHostClientTimeout 为常规宿主能力桥 RPC 的默认超时（35s），仅在调用方 ctx 未设置 Deadline 时生效。
+const DefaultHostClientTimeout = 35 * time.Second
+
+// DefaultLongOperationTimeout 为下载器转种、加种、批量控制等已知长耗时宿主能力桥 RPC 的默认超时（3m），
+// 仅在调用方 ctx 未设置 Deadline 时生效；调用方传入带 Deadline 的 ctx 时始终以 ctx 为准。
+const DefaultLongOperationTimeout = 3 * time.Minute
+
 const (
 	defaultTransferSafetyPageLimit    = 2000
 	defaultTransferSafetyPageMaxBytes = 4 << 20
@@ -84,13 +92,24 @@ func (e *hostStatusError) Error() string {
 
 // HostClient 封装插件通过 Unix Domain Socket + Scoped Token 访问宿主 /host/v1/* 受权能力的客户端。
 // 插件进程严禁直接连接 SQLite / PostgreSQL，必须经由本客户端调用受权 API。
+//
+// 超时契约：
+//   - 当调用方传入的 ctx 带有显式 Deadline 时，请求完全由 ctx Deadline 控制（可缩短亦可延长，不再受默认 35s 硬顶截断）；
+//   - 当调用方传入的 ctx 未设置 Deadline 时，常规 RPC 受 DefaultHostClientTimeout（默认 35s，可通过 SetTimeout 调整）保护，
+//     长耗时下载器写操作（TransferTorrent、AddTorrent、ControlTorrents）受 DefaultLongOperationTimeout（默认 3m）保护；
+//   - 客户端超时错误保留底层 error chain，调用方可通过 errors.Is(err, context.DeadlineExceeded) 及 net.Error 的 Timeout()
+//     可靠识别客户端超时，并与宿主返回的结构化业务错误区分；
+//   - 客户端超时仅表示插件侧停止等待响应，不代表宿主侧已发往下载器的操作必然中止或回滚；涉及跨下载器转种或入种等写操作时，
+//     调用方应在超时后回查目标状态或按幂等逻辑收敛。
 type HostClient struct {
 	socketPath       string
 	token            string
 	transport        *http.Transport
 	httpClient       *http.Client
-	streamClient     *http.Client // 流式大文件读取专用客户端：不设固定整请求 Timeout，由调用方 ctx 全权控制
+	streamClient     *http.Client // 无整请求 Timeout 的共享连接池客户端：供流式读取与按 ctx deadline 控制的 RPC 复用
 	maxResponseBytes int64        // 可选单次 JSON 响应上限覆盖（<=0 时使用 DefaultMaxHostResponseBytes）
+	defaultTimeoutNs atomic.Int64 // 可选常规 RPC 默认超时覆盖（<=0 时使用 DefaultHostClientTimeout）
+	longOpTimeoutNs  atomic.Int64 // 包内测试覆盖长耗时默认超时用（<=0 时使用 DefaultLongOperationTimeout）
 }
 
 // NewHostClient 构造基于 Unix Domain Socket 的受权宿主客户端。
@@ -110,13 +129,76 @@ func NewHostClient(socketPath, token string) *HostClient {
 		transport:  transport,
 		httpClient: &http.Client{
 			Transport: transport,
-			Timeout:   35 * time.Second,
+			Timeout:   DefaultHostClientTimeout,
 		},
 		streamClient: &http.Client{
 			Transport: transport,
 			Timeout:   0,
 		},
 	}
+}
+
+// SetTimeout 设置常规宿主 RPC 在调用方 ctx 未指定 Deadline 时的默认超时；传入 <=0 时恢复 DefaultHostClientTimeout（35s）。
+// 当调用方传入的 ctx 已携带 Deadline 时，始终以 ctx 的 Deadline 为准（支持缩短或延长）。
+func (c *HostClient) SetTimeout(timeout time.Duration) {
+	if c == nil {
+		return
+	}
+	if timeout <= 0 {
+		c.defaultTimeoutNs.Store(0)
+		return
+	}
+	c.defaultTimeoutNs.Store(int64(timeout))
+}
+
+func (c *HostClient) effectiveTimeout() time.Duration {
+	if c != nil {
+		if ns := c.defaultTimeoutNs.Load(); ns > 0 {
+			return time.Duration(ns)
+		}
+	}
+	return DefaultHostClientTimeout
+}
+
+func (c *HostClient) effectiveLongOpTimeout() time.Duration {
+	longDefault := DefaultLongOperationTimeout
+	if c != nil {
+		if ns := c.longOpTimeoutNs.Load(); ns > 0 {
+			longDefault = time.Duration(ns)
+		}
+	}
+	if base := c.effectiveTimeout(); base > longDefault {
+		return base
+	}
+	return longDefault
+}
+
+func (c *HostClient) noTimeoutClient() *http.Client {
+	if c == nil {
+		return nil
+	}
+	if c.streamClient != nil {
+		return c.streamClient
+	}
+	if c.transport != nil {
+		return &http.Client{Transport: c.transport, Timeout: 0}
+	}
+	return c.httpClient
+}
+
+func (c *HostClient) requestClientAndContext(ctx context.Context, fallbackTimeout time.Duration) (*http.Client, context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cli := c.noTimeoutClient()
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return cli, ctx, func() {}
+	}
+	if fallbackTimeout <= 0 {
+		fallbackTimeout = c.effectiveTimeout()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, fallbackTimeout)
+	return cli, reqCtx, cancel
 }
 
 // SetMaxResponseBytes 设置单次 JSON 响应体的读取上限（字节）；传入 <=0 时恢复默认 24 MiB。
@@ -138,16 +220,29 @@ func (c *HostClient) doJSON(ctx context.Context, method, path string, reqBody an
 	return c.doJSONWithHeaders(ctx, method, path, nil, reqBody, respOut)
 }
 
+func (c *HostClient) doJSONLong(ctx context.Context, method, path string, reqBody any, respOut any) error {
+	cli, reqCtx, cancel := c.requestClientAndContext(ctx, c.effectiveLongOpTimeout())
+	defer cancel()
+	return c.doJSONWithClient(reqCtx, cli, method, path, nil, reqBody, respOut)
+}
+
 func (c *HostClient) doJSONWithHeaders(ctx context.Context, method, path string, headers map[string]string, reqBody any, respOut any) error {
-	return c.doJSONWithClient(ctx, c.httpClient, method, path, headers, reqBody, respOut)
+	cli, reqCtx, cancel := c.requestClientAndContext(ctx, c.effectiveTimeout())
+	defer cancel()
+	return c.doJSONWithClient(reqCtx, cli, method, path, headers, reqBody, respOut)
 }
 
 func (c *HostClient) doJSONWithClient(ctx context.Context, cli *http.Client, method, path string, headers map[string]string, reqBody any, respOut any) error {
 	if c == nil || c.socketPath == "" {
 		return errors.New("宿主客户端未初始化")
 	}
-	if cli == nil {
-		cli = c.httpClient
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cli == nil || cli == c.httpClient {
+		var cancel context.CancelFunc
+		cli, ctx, cancel = c.requestClientAndContext(ctx, c.effectiveTimeout())
+		defer cancel()
 	}
 	var bodyReader io.Reader
 	if reqBody != nil {
@@ -278,9 +373,11 @@ func (c *HostClient) DeleteTorrent(ctx context.Context, req DeleteTorrentRequest
 }
 
 // ControlTorrents 请求宿主对指定下载器的种子批量执行 start/stop/recheck/reannounce 操作（需 downloader:write）。
+// 当 ctx 未设置 Deadline 时使用 DefaultLongOperationTimeout（3m）；传入带 Deadline 的 ctx 时以 ctx 为准。
+// 注意：若返回客户端超时（errors.Is(err, context.DeadlineExceeded)），宿主侧下载器操作仍可能在后台继续完成。
 func (c *HostClient) ControlTorrents(ctx context.Context, req ControlTorrentsRequest) (*ControlTorrentsResponse, error) {
 	var out ControlTorrentsResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/downloaders/control", req, &out); err != nil {
+	if err := c.doJSONLong(ctx, http.MethodPost, "/host/v1/downloaders/control", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -296,18 +393,22 @@ func (c *HostClient) SetTorrentTags(ctx context.Context, req SetTorrentTagsReque
 }
 
 // AddTorrent 请求宿主向指定下载器添加种子（torrent_base64 / magnet / url 三选一，需 downloader:write）。
+// 当 ctx 未设置 Deadline 时使用 DefaultLongOperationTimeout（3m）；传入带 Deadline 的 ctx 时以 ctx 为准。
+// 注意：若返回客户端超时（errors.Is(err, context.DeadlineExceeded)），宿主侧加种仍可能在后台成功，调用方应通过下载器状态确认。
 func (c *HostClient) AddTorrent(ctx context.Context, req AddTorrentRequest) (*AddTorrentResponse, error) {
 	var out AddTorrentResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/downloaders/add", req, &out); err != nil {
+	if err := c.doJSONLong(ctx, http.MethodPost, "/host/v1/downloaders/add", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 // TransferTorrent 请求宿主在进程内部将源下载器种子安全转种至目标下载器（原始 .torrent 绝不出宿主，需 downloader:write）。
+// 当 ctx 未设置 Deadline 时使用 DefaultLongOperationTimeout（3m）；传入带 Deadline 的 ctx 时以 ctx 为准。
+// 注意：若返回客户端超时（errors.Is(err, context.DeadlineExceeded)），宿主侧转种仍可能在后台继续完成，调用方应回查目标下载器状态避免重复处理或误判失败。
 func (c *HostClient) TransferTorrent(ctx context.Context, req TransferTorrentRequest) (*TransferTorrentResponse, error) {
 	var out TransferTorrentResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/downloaders/transfer", req, &out); err != nil {
+	if err := c.doJSONLong(ctx, http.MethodPost, "/host/v1/downloaders/transfer", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -751,7 +852,10 @@ func (c *HostClient) WriteStorageFile(ctx context.Context, target, storage, dest
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://plugin-host/host/v1/storage/write", bytes.NewReader(buf.Bytes()))
+	cli, reqCtx, cancel := c.requestClientAndContext(ctx, c.effectiveTimeout())
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://plugin-host/host/v1/storage/write", bytes.NewReader(buf.Bytes()))
 	if err != nil {
 		return nil, err
 	}
@@ -759,7 +863,7 @@ func (c *HostClient) WriteStorageFile(ctx context.Context, target, storage, dest
 	req.Header.Set(HeaderMPPluginToken, c.token)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("调用宿主 POST /host/v1/storage/write 失败: %w", err)
 	}
