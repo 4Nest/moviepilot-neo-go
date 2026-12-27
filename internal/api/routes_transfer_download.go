@@ -1320,6 +1320,44 @@ func (n *flexJSONInt) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type flexJSONInt64 int64
+
+func (n *flexJSONInt64) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*n = 0
+		return nil
+	}
+	var iv int64
+	if err := json.Unmarshal(trimmed, &iv); err == nil {
+		*n = flexJSONInt64(iv)
+		return nil
+	}
+	var fv float64
+	if err := json.Unmarshal(trimmed, &fv); err == nil {
+		*n = flexJSONInt64(int64(fv))
+		return nil
+	}
+	var sv string
+	if err := json.Unmarshal(trimmed, &sv); err == nil {
+		sv = strings.TrimSpace(sv)
+		if sv == "" {
+			*n = 0
+			return nil
+		}
+		if parsed, err := strconv.ParseInt(sv, 10, 64); err == nil {
+			*n = flexJSONInt64(parsed)
+			return nil
+		}
+		if fv2, err := strconv.ParseFloat(sv, 64); err == nil {
+			*n = flexJSONInt64(int64(fv2))
+			return nil
+		}
+	}
+	*n = 0
+	return nil
+}
+
 type flexJSONFloat64 float64
 
 func (f *flexJSONFloat64) UnmarshalJSON(data []byte) error {
@@ -1602,6 +1640,8 @@ type downloadAddRequest struct {
 	TName          flexJSONString            `json:"tname"`
 	Title          flexJSONString            `json:"title"`
 	Username       flexJSONString            `json:"username"`
+	SubscribeID    flexJSONInt64             `json:"subscribe_id"`
+	SubID          flexJSONInt64             `json:"sub_id"`
 	TorrentIn      *downloadTorrentInPayload `json:"torrent_in"`
 	MediaIn        *downloadMediaInPayload   `json:"media_in"`
 }
@@ -1725,6 +1765,11 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		req.TName = flexJSONString(strings.TrimSpace(r.FormValue("tname")))
 		req.Title = flexJSONString(strings.TrimSpace(r.FormValue("title")))
 		req.Username = flexJSONString(strings.TrimSpace(r.FormValue("username")))
+		if rawSubID := firstNonEmptyAPI(r.FormValue("subscribe_id"), r.FormValue("sub_id")); rawSubID != "" {
+			if parsedSubID, err := strconv.ParseInt(rawSubID, 10, 64); err == nil && parsedSubID > 0 {
+				req.SubscribeID = flexJSONInt64(parsedSubID)
+			}
+		}
 		if rawTags := strings.TrimSpace(r.FormValue("tags")); rawTags != "" {
 			if err := json.Unmarshal([]byte(rawTags), &req.Tags); err != nil {
 				for _, p := range strings.Split(rawTags, ",") {
@@ -2423,6 +2468,16 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		if res != nil {
 			hash = strings.TrimSpace(res.Hash)
 		}
+		if hash == "" {
+			hash = strings.ToLower(strings.TrimSpace(preHashes.Primary()))
+		}
+		subscribeID := int64(req.SubscribeID)
+		if subscribeID <= 0 {
+			subscribeID = int64(req.SubID)
+		}
+		if subscribeID < 0 {
+			subscribeID = 0
+		}
 		// 若添加前未提取到 hash（例如裸 URL）或下载器返回了未加锁的规范 hash，补持 (downloader, hash) 互斥锁再查重落库。
 		if hash != "" {
 			resLockKey := strings.ToLower(strings.TrimSpace(dlName)) + "\x00" + strings.ToLower(hash)
@@ -2444,7 +2499,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		histCheckHashes = append(histCheckHashes, preHashCandidates...)
 		skipHistInsert := hasExistingDownloadHistoryLocked(r.Context(), s.deps.DB, dlName, resAlreadyExists, histCheckHashes...)
 		if !skipHistInsert {
-			_, _ = s.deps.DB.InsertDownloadHistory(r.Context(), &db.DownloadHistoryRow{
+			histRow := &db.DownloadHistoryRow{
 				Path:               histSavePath,
 				Type:               mediaType,
 				Title:              mediaTitle,
@@ -2461,7 +2516,12 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				TorrentSite:        torrentSite,
 				Username:           username,
 				Channel:            "Web",
-			})
+			}
+			if subscribeID > 0 {
+				subIDCopy := subscribeID
+				histRow.SubscribeID = &subIDCopy
+			}
+			_, _ = s.deps.DB.InsertDownloadHistory(r.Context(), histRow)
 		}
 		if s.deps.Bus != nil && !resAlreadyExists && !skipHistInsert {
 			titleYear := mediaTitle
@@ -2512,6 +2572,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				"download_hash":     hash,
 				"downloader":        strings.TrimSpace(dlName),
 				"save_path":         stripLocalStoragePrefix(opts.SavePath),
+				"title":             mediaTitle,
 				"title_year":        titleYear,
 				"type":              mediaType,
 				"category":          dlCategory,
@@ -2538,6 +2599,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			}
 			if sizeBytes > 0 {
 				dlPayload["size_bytes"] = sizeBytes
+			}
+			if subscribeID > 0 {
+				dlPayload["subscribe_id"] = subscribeID
 			}
 			if tmdbID > 0 {
 				dlPayload["tmdbid"] = tmdbID

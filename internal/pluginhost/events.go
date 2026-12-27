@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -23,11 +25,13 @@ const (
 	// EventDeliveryTimeout 是单次向插件 /_internal/event 投递事件的硬超时上限。
 	EventDeliveryTimeout = 2 * time.Second
 
-	maxNoticeTitleRunes = 512
-	maxNoticeTextRunes  = 8192
-	maxNoticeURLRunes   = 2048
-	maxNoticeMetaRunes  = 256
-	maxPrimaryKeyRunes  = 128
+	maxNoticeTitleRunes   = 512
+	maxNoticeTextRunes    = 8192
+	maxNoticeURLRunes     = 2048
+	maxNoticeMetaRunes    = 256
+	maxPrimaryKeyRunes    = 128
+	maxDownloadTitleRunes = 512
+	maxDownloadMetaRunes  = 256
 
 	maxEmitEventSuffixLen = 64
 	maxEmitPayloadKeys    = 64
@@ -490,13 +494,43 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 		return toPayloadMap(dto), pk
 
 	case pluginsdk.EventDownloadAdded:
+		titleYear := sanitizePluginEventText(anyToString(in["title_year"]), maxDownloadTitleRunes)
+		torrentTitle := sanitizePluginEventText(anyToString(in["torrent_title"]), maxDownloadTitleRunes)
+		if torrentTitle == "" {
+			torrentTitle = sanitizePluginEventText(anyToString(in["original_name"]), maxDownloadTitleRunes)
+		}
+		title := sanitizePluginEventText(anyToString(in["title"]), maxDownloadTitleRunes)
+		if title == "" {
+			title = sanitizePluginEventText(anyToString(in["name"]), maxDownloadTitleRunes)
+		}
+		if title == "" {
+			title = titleYear
+		}
+		if title == "" {
+			title = torrentTitle
+		}
+		seasonEpisode := sanitizePluginEventToken(anyToString(in["season_episode"]), maxDownloadMetaRunes)
+		downloadEpisodes := sanitizeDownloadEpisodes(in["download_episodes"])
+		tmdbID := int(anyToInt64(firstAny(in["tmdbid"], in["tmdb_id"])))
+		if tmdbID < 0 {
+			tmdbID = 0
+		}
+		subscribeID := anyToInt64(firstAny(in["subscribe_id"], in["sub_id"]))
+		if subscribeID < 0 {
+			subscribeID = 0
+		}
 		dto := pluginsdk.DownloadAddedEventData{
-			DownloadHash: strings.TrimSpace(anyToString(firstAny(in["download_hash"], in["hash"], in["info_hash"]))),
-			Downloader:   strings.TrimSpace(anyToString(firstAny(in["downloader"], in["downloader_name"]))),
-			Title:        strings.TrimSpace(anyToString(firstAny(in["title"], in["name"], in["title_year"], in["torrent_title"], in["original_name"]))),
-			SavePath:     sanitizePluginSavePath(anyToString(in["save_path"])),
-			Size:         anyToByteSize(in["size_bytes"], in["size"]),
-			SubscribeID:  anyToInt64(firstAny(in["subscribe_id"], in["sub_id"])),
+			DownloadHash:     sanitizePluginEventToken(anyToString(firstAny(in["download_hash"], in["hash"], in["info_hash"])), maxDownloadMetaRunes),
+			Downloader:       sanitizePluginEventToken(anyToString(firstAny(in["downloader"], in["downloader_name"])), maxDownloadMetaRunes),
+			Title:            title,
+			TitleYear:        titleYear,
+			TorrentTitle:     torrentTitle,
+			SeasonEpisode:    seasonEpisode,
+			DownloadEpisodes: downloadEpisodes,
+			TMDBID:           tmdbID,
+			SavePath:         sanitizePluginSavePath(anyToString(in["save_path"])),
+			Size:             anyToByteSize(in["size_bytes"], in["size"]),
+			SubscribeID:      subscribeID,
 		}
 		pk := dto.DownloadHash
 		if pk == "" {
@@ -650,9 +684,132 @@ func anyToString(v any) string {
 	}
 }
 
+// stripControlChars 清理控制字符（将换行/制表折叠为单空格，剔除其余不可见控制字符）并裁剪首尾空白。
+func stripControlChars(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r == '\r' || r == '\n' || r == '\t' {
+			b.WriteByte(' ')
+			continue
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// sanitizePluginEventToken 清理发往插件的短标识字段（去控制字符、去首尾空白与长度截断）。
+func sanitizePluginEventToken(raw string, maxRunes int) string {
+	s := stripControlChars(raw)
+	if s == "" {
+		return ""
+	}
+	return truncateRunes(s, maxRunes)
+}
+
+// sanitizePluginEventText 清理发往插件的脱敏媒体文本字段（去控制字符、掩码可能夹带的凭据/私有下载链接与长度截断）。
+func sanitizePluginEventText(raw string, maxRunes int) string {
+	s := stripControlChars(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimSpace(SanitizeDownloadContextText(s))
+	return truncateRunes(s, maxRunes)
+}
+
+// formatEpisodeRangesForPlugin 将正整数集号切片去重排序并格式化为标准紧凑范围字符串（如 E01、E01-E03、E01,E03,E05）。
+func formatEpisodeRangesForPlugin(eps []int) string {
+	if len(eps) == 0 {
+		return ""
+	}
+	seen := make(map[int]struct{}, len(eps))
+	uniq := make([]int, 0, len(eps))
+	for _, ep := range eps {
+		if ep <= 0 {
+			continue
+		}
+		if _, ok := seen[ep]; ok {
+			continue
+		}
+		seen[ep] = struct{}{}
+		uniq = append(uniq, ep)
+	}
+	if len(uniq) == 0 {
+		return ""
+	}
+	sort.Ints(uniq)
+	var parts []string
+	start, prev := uniq[0], uniq[0]
+	flush := func(s, e int) {
+		if s == e {
+			parts = append(parts, fmt.Sprintf("E%02d", s))
+		} else {
+			parts = append(parts, fmt.Sprintf("E%02d-E%02d", s, e))
+		}
+	}
+	for i := 1; i < len(uniq); i++ {
+		if uniq[i] == prev+1 {
+			prev = uniq[i]
+			continue
+		}
+		flush(start, prev)
+		start, prev = uniq[i], uniq[i]
+	}
+	flush(start, prev)
+	return strings.Join(parts, ",")
+}
+
+// sanitizeDownloadEpisodes 兼容上游 string（如 "E01-E12"）与 []int / []any / []string 集数切片，统一输出脱敏紧凑字符串。
+func sanitizeDownloadEpisodes(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		return sanitizePluginEventToken(x, maxDownloadMetaRunes)
+	case []int:
+		return truncateRunes(formatEpisodeRangesForPlugin(x), maxDownloadMetaRunes)
+	case []string:
+		if len(x) == 0 {
+			return ""
+		}
+		parts := make([]string, 0, len(x))
+		for _, item := range x {
+			if clean := sanitizePluginEventToken(item, maxDownloadMetaRunes); clean != "" {
+				parts = append(parts, clean)
+			}
+		}
+		return truncateRunes(strings.Join(parts, ","), maxDownloadMetaRunes)
+	case []any:
+		if len(x) == 0 {
+			return ""
+		}
+		if ints := anyToIntSlice(x); len(ints) > 0 {
+			if formatted := formatEpisodeRangesForPlugin(ints); formatted != "" {
+				return truncateRunes(formatted, maxDownloadMetaRunes)
+			}
+		}
+		parts := make([]string, 0, len(x))
+		for _, item := range x {
+			if clean := sanitizePluginEventToken(anyToString(item), maxDownloadMetaRunes); clean != "" {
+				parts = append(parts, clean)
+			}
+		}
+		return truncateRunes(strings.Join(parts, ","), maxDownloadMetaRunes)
+	default:
+		return sanitizePluginEventToken(anyToString(v), maxDownloadMetaRunes)
+	}
+}
+
 // sanitizePluginSavePath 对发往插件的下载保存路径做基础脱敏：剥离存储前缀并阻断凭据 URL、UNC 内网路径与敏感宿主系统路径。
 func sanitizePluginSavePath(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := stripControlChars(raw)
 	if s == "" {
 		return ""
 	}
@@ -682,7 +839,7 @@ func sanitizePluginSavePath(raw string) string {
 			return ""
 		}
 	}
-	return s
+	return truncateRunes(s, maxDownloadTitleRunes)
 }
 
 // sanitizePluginEventMeta 清洗事件中的短元数据字符串，阻断疑似凭据片段与 URL 凭据并限长。
@@ -908,6 +1065,15 @@ func anyToInt64(v any) int64 {
 		}
 		if f, err := x.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			return int64(f)
+		}
+		return 0
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return 0
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return n
 		}
 		return 0
 	default:

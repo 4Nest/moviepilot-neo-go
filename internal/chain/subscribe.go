@@ -6201,9 +6201,10 @@ versionLoop:
 				c.deps.Events.Publish(ctx, domain.EventSubscribeMatched, matchedPayload)
 
 				payload := map[string]any{
-					"download_hash":     dlHash,
+					"download_hash":     strings.TrimSpace(dlHash),
 					"downloader":        actualDownloader,
 					"save_path":         actualSavePath,
+					"title":             firstNonEmptyStr(strings.TrimSpace(sub.Name), cleanTitle),
 					"title_year":        titleYear,
 					"type":              string(sub.Type),
 					"category":          categoryText,

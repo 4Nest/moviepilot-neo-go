@@ -561,6 +561,8 @@ if err == nil {
 
 支持的公共事件类型：`transfer.complete`、`subscribe.added`、`subscribe.matched`、`subscribe.modified`、`subscribe.complete`、`subscribe.deleted`、`download.added`、`download.file_deleted`、`media.scraped`、`message.action`、`notice.message`。
 
+其中 `download.added`（`pluginsdk.DownloadAddedEventData`）按白名单透传脱敏任务与媒体字段：`download_hash`、`downloader`、`title`、`title_year`、`torrent_title`、`season_episode`、`download_episodes`、`tmdbid`、`save_path`、`size`、`subscribe_id`（除 `download_hash` 外均按 `omitempty` 省略空值）；严格过滤并**禁止暴露**私有站点名称（`site_name`/`torrent_site`）、页面链接（`page_url`）、种子描述（`description`）、用户名（`username`）、封面图（`image`）及任何凭据（`cookie`/`passkey`/`enclosure`）。
+
 ### 6.2 可靠消费模式（必读）
 
 > **投递语义为「至多一次」（Best-Effort）**：当插件正在重启、崩溃熔断或有界队列（64）满时，实时推送的事件可能丢失。

@@ -345,6 +345,7 @@ func (s *Server) registerAllTools() {
 					"description":        map[string]any{"type": "string", "description": "种子副标题"},
 					"downloader":         map[string]any{"type": "string", "description": "指定下载器名称，省略时按站点绑定与系统默认解析"},
 					"save_path":          map[string]any{"type": "string", "description": "保存目录，省略时按识别结果自动分配"},
+					"subscribe_id":       map[string]any{"type": "integer", "description": "可选关联订阅 ID（存在订阅上下文时透传至下载历史与 download.added 事件）"},
 					"tmdbid":             map[string]any{"type": "integer", "description": "TMDB ID"},
 					"media_source":       map[string]any{"type": "string", "enum": []string{"themoviedb", "douban", "bangumi", "anilist"}, "description": "媒体识别来源"},
 					"media_id":           map[string]any{"type": "string", "description": "来源对应的媒体 ID"},

@@ -102,13 +102,19 @@ type SubscribeMatchedEventData struct {
 }
 
 // DownloadAddedEventData 是 download.added 事件的标准脱敏载荷 DTO。
+// 仅透传任务标识与脱敏媒体元数据，严禁暴露私有站点名称、页面链接、种子描述、用户名或凭据。
 type DownloadAddedEventData struct {
-	DownloadHash string `json:"download_hash"`
-	Downloader   string `json:"downloader,omitempty"`
-	Title        string `json:"title,omitempty"`
-	SavePath     string `json:"save_path,omitempty"`
-	Size         int64  `json:"size,omitempty"`
-	SubscribeID  int64  `json:"subscribe_id,omitempty"`
+	DownloadHash     string `json:"download_hash"`
+	Downloader       string `json:"downloader,omitempty"`
+	Title            string `json:"title,omitempty"`
+	TitleYear        string `json:"title_year,omitempty"`
+	TorrentTitle     string `json:"torrent_title,omitempty"`
+	SeasonEpisode    string `json:"season_episode,omitempty"`
+	DownloadEpisodes string `json:"download_episodes,omitempty"`
+	TMDBID           int    `json:"tmdbid,omitempty"`
+	SavePath         string `json:"save_path,omitempty"`
+	Size             int64  `json:"size,omitempty"`
+	SubscribeID      int64  `json:"subscribe_id,omitempty"`
 }
 
 // MediaScrapedEventData 是 media.scraped 事件的标准脱敏载荷 DTO。
