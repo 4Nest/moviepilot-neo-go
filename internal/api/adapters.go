@@ -570,7 +570,7 @@ func NewPluginCapabilities(
 		TransferSafety: pluginhost.DomainTransferSafetyAdapter{Checker: database},
 		EmbyUsers:      &pluginEmbyUserAdapter{ms: ms, db: database},
 		LocalUsers:     &pluginLocalUserAdapter{db: database},
-		Subscribes:     &pluginSubscribeAdapter{db: database, chain: subChain, repo: subRepo, bus: bus},
+		Subscribes:     &pluginSubscribeAdapter{db: database, chain: subChain, repo: subRepo, bus: bus, logs: logs},
 		Notify: pluginhost.DomainNotifyAdapter{
 			Sender:       notifier,
 			ApproverFunc: makeTGApproverChecker(database),
@@ -1751,6 +1751,7 @@ type pluginSubscribeAdapter struct {
 	repo       *chain.DBSubscribeRepository
 	bus        domain.EventPublisher
 	libChecker chain.LibraryChecker
+	logs       *logging.Manager
 }
 
 // BindPluginSubscribeChain 在 SubscribeChain 完成构造后延迟绑定至插件宿主能力集合。
@@ -1762,6 +1763,68 @@ func BindPluginSubscribeChain(caps pluginhost.Capabilities, subChain *chain.Subs
 	}
 	if dlAdapter, ok := caps.Downloader.(*pluginDownloaderAdapter); ok && dlAdapter != nil {
 		dlAdapter.setSubChain(subChain)
+	}
+}
+
+func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *chain.SubscribeRecord) pluginsdk.SubscribeItem {
+	if s == nil {
+		return pluginsdk.SubscribeItem{}
+	}
+	se := s.Season
+	tot := s.TotalEpisode
+	start := s.StartEpisode
+	lack := s.LackEpisode
+	epGroup := ""
+	if s.EpisodeGroup != nil {
+		epGroup = *s.EpisodeGroup
+	}
+	a.mu.RLock()
+	sc := a.chain
+	a.mu.RUnlock()
+	var (
+		bestSatisfied    bool
+		bestSatisfiedEps []int
+	)
+	if sc != nil {
+		bestSatisfied, bestSatisfiedEps = sc.EvaluateBestVersionStatus(ctx, s)
+	} else {
+		bestSatisfied, bestSatisfiedEps = chain.EvaluateBestVersionStatusFallback(s)
+	}
+	var compCopy []int
+	if len(s.CompletedEpisodes) > 0 {
+		compCopy = append([]int(nil), s.CompletedEpisodes...)
+	}
+	var satEpsCopy []int
+	if len(bestSatisfiedEps) > 0 {
+		satEpsCopy = append([]int(nil), bestSatisfiedEps...)
+	}
+	return pluginsdk.SubscribeItem{
+		ID:                           s.ID,
+		Name:                         s.Name,
+		Year:                         s.Year,
+		Type:                         string(s.Type),
+		TMDBID:                       s.TMDBID,
+		DoubanID:                     s.DoubanID,
+		BangumiID:                    s.BangumiID,
+		Season:                       &se,
+		EpisodeGroup:                 epGroup,
+		Poster:                       s.Poster,
+		Vote:                         s.Vote,
+		State:                        s.State,
+		TotalEpisode:                 &tot,
+		StartEpisode:                 &start,
+		LackEpisode:                  &lack,
+		CompletedEpisodes:            compCopy,
+		BestVersion:                  s.BestVersion,
+		BestVersionFull:              s.BestVersionFull,
+		BestVersionSatisfied:         bestSatisfied,
+		BestVersionSatisfiedEpisodes: satEpsCopy,
+		ReplaceOldOnUpgrade:          s.ReplaceOldOnUpgrade,
+		HoldForBestVersion:           s.HoldForBestVersion,
+		UserNote:                     s.UserNote,
+		Date:                         s.Date,
+		LastUpdate:                   s.LastUpdate,
+		Username:                     s.Username,
 	}
 }
 
@@ -1778,37 +1841,7 @@ func (a *pluginSubscribeAdapter) ListSubscribes(ctx context.Context, username st
 		if username != "" && s.Username != username {
 			continue
 		}
-		se := s.Season
-		tot := s.TotalEpisode
-		lack := s.LackEpisode
-		epGroup := ""
-		if s.EpisodeGroup != nil {
-			epGroup = *s.EpisodeGroup
-		}
-		out = append(out, pluginsdk.SubscribeItem{
-			ID:                  s.ID,
-			Name:                s.Name,
-			Year:                s.Year,
-			Type:                string(s.Type),
-			TMDBID:              s.TMDBID,
-			DoubanID:            s.DoubanID,
-			BangumiID:           s.BangumiID,
-			Season:              &se,
-			EpisodeGroup:        epGroup,
-			Poster:              s.Poster,
-			Vote:                s.Vote,
-			State:               s.State,
-			TotalEpisode:        &tot,
-			LackEpisode:         &lack,
-			BestVersion:         s.BestVersion,
-			BestVersionFull:     s.BestVersionFull,
-			ReplaceOldOnUpgrade: s.ReplaceOldOnUpgrade,
-			HoldForBestVersion:  s.HoldForBestVersion,
-			UserNote:            s.UserNote,
-			Date:                s.Date,
-			LastUpdate:          s.LastUpdate,
-			Username:            s.Username,
-		})
+		out = append(out, a.toPluginSubscribeItem(ctx, s))
 	}
 	return out, nil
 }
@@ -2243,6 +2276,170 @@ func (a *pluginSubscribeAdapter) AddSubscribeHistory(ctx context.Context, req pl
 }
 
 var _ pluginhost.SubscribeHistoryReader = (*pluginSubscribeAdapter)(nil)
+var _ pluginhost.SubscribeMutationGateway = (*pluginSubscribeAdapter)(nil)
+
+func mapSubscribeMutationError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, chain.ErrSubscribeNotFound):
+		return fmt.Errorf("%w: %s", pluginhost.ErrSubscribeNotFound, err.Error())
+	case errors.Is(err, chain.ErrInvalidSubscribeParam):
+		return fmt.Errorf("%w: %s", pluginhost.ErrSubscribeBadRequest, err.Error())
+	default:
+		return err
+	}
+}
+
+func (a *pluginSubscribeAdapter) buildTransferPresenceFetcher() chain.SubscribeTransferPresenceFetcher {
+	if a.db == nil {
+		return nil
+	}
+	return func(ctx context.Context, target *chain.SubscribeRecord, basePresence chain.LibraryPresence) (chain.LibraryPresence, bool) {
+		if target == nil || target.TMDBID <= 0 {
+			return chain.LibraryPresence{}, false
+		}
+		queryFn := a.db.QueryVerifiedTransferPresence
+		if basePresence.LiveQueried {
+			queryFn = a.db.QueryVerifiedLocalTransferPresence
+		}
+		tfPres, qerr := queryFn(ctx, target.Type, target.TMDBID)
+		if qerr != nil || (!tfPres.MovieExists && len(tfPres.SeasonEpisodes) == 0) {
+			return chain.LibraryPresence{}, false
+		}
+		return chain.LibraryPresence{
+			MovieExists:    tfPres.MovieExists,
+			SeasonEpisodes: tfPres.SeasonEpisodes,
+		}, true
+	}
+}
+
+func (a *pluginSubscribeAdapter) RefreshSubscribeProgress(
+	ctx context.Context,
+	pluginID string,
+	req pluginsdk.RefreshSubscribeProgressRequest,
+) (*pluginsdk.SubscribeMutationResponse, error) {
+	a.mu.RLock()
+	sc := a.chain
+	a.mu.RUnlock()
+	if sc == nil {
+		return nil, pluginhost.ErrSubscribeUnavailable
+	}
+	if req.SubscribeID <= 0 {
+		return nil, fmt.Errorf("%w: subscribe_id 必须为正整数", pluginhost.ErrSubscribeBadRequest)
+	}
+	updated, err := sc.RecomputeSubscribeProgress(ctx, req.SubscribeID, a.buildTransferPresenceFetcher())
+	if err != nil {
+		return nil, mapSubscribeMutationError(err)
+	}
+	if updated == nil {
+		return nil, pluginhost.ErrSubscribeNotFound
+	}
+	item := a.toPluginSubscribeItem(ctx, updated)
+	if a.logs != nil {
+		a.logs.Logger(domain.ScopeSubscribe).InfoContext(ctx, "插件受控重算订阅进度完成",
+			"plugin_id", pluginID,
+			"sub_id", updated.ID,
+			"name", updated.Name,
+			"season", updated.Season,
+			"completed_count", len(updated.CompletedEpisodes),
+			"lack_episode", updated.LackEpisode,
+			"best_version_satisfied", item.BestVersionSatisfied,
+		)
+	}
+	return &pluginsdk.SubscribeMutationResponse{
+		Success:   true,
+		Message:   "订阅进度重算完成",
+		Subscribe: &item,
+	}, nil
+}
+
+func (a *pluginSubscribeAdapter) BackfillSubscribeEpisodes(
+	ctx context.Context,
+	pluginID string,
+	req pluginsdk.BackfillSubscribeEpisodesRequest,
+) (*pluginsdk.SubscribeMutationResponse, error) {
+	a.mu.RLock()
+	sc := a.chain
+	a.mu.RUnlock()
+	if sc == nil {
+		return nil, pluginhost.ErrSubscribeUnavailable
+	}
+	updated, err := sc.BackfillSubscribeEpisodes(ctx, req.SubscribeID, chain.SubscribeBackfillOptions{
+		Episodes:          req.Episodes,
+		VersionID:         req.VersionID,
+		MarkBestSatisfied: req.MarkBestSatisfied,
+	})
+	if err != nil {
+		return nil, mapSubscribeMutationError(err)
+	}
+	item := a.toPluginSubscribeItem(ctx, updated)
+	if a.logs != nil {
+		a.logs.Logger(domain.ScopeSubscribe).InfoContext(ctx, "插件受控回填订阅集数完成",
+			"plugin_id", pluginID,
+			"sub_id", updated.ID,
+			"name", updated.Name,
+			"season", updated.Season,
+			"episodes", req.Episodes,
+			"mark_best_satisfied", req.MarkBestSatisfied,
+			"lack_episode", updated.LackEpisode,
+			"best_version_satisfied", item.BestVersionSatisfied,
+		)
+	}
+	return &pluginsdk.SubscribeMutationResponse{
+		Success:   true,
+		Message:   "已受控回填订阅进度",
+		Subscribe: &item,
+	}, nil
+}
+
+func (a *pluginSubscribeAdapter) MutateSubscribeBestVersion(
+	ctx context.Context,
+	pluginID string,
+	req pluginsdk.MutateSubscribeBestVersionRequest,
+) (*pluginsdk.SubscribeMutationResponse, error) {
+	a.mu.RLock()
+	sc := a.chain
+	a.mu.RUnlock()
+	if sc == nil {
+		return nil, pluginhost.ErrSubscribeUnavailable
+	}
+	res, err := sc.MutateSubscribeBestVersion(ctx, req.SubscribeID, chain.SubscribeBestVersionMutationOptions{
+		Action:            req.Action,
+		Episodes:          req.Episodes,
+		VersionID:         req.VersionID,
+		ArchiveIfComplete: req.ArchiveIfComplete,
+	})
+	if err != nil {
+		return nil, mapSubscribeMutationError(err)
+	}
+	item := a.toPluginSubscribeItem(ctx, res.Subscribe)
+	if a.logs != nil {
+		a.logs.Logger(domain.ScopeSubscribe).InfoContext(ctx, "插件受控洗版状态变更完成",
+			"plugin_id", pluginID,
+			"action", req.Action,
+			"sub_id", res.Subscribe.ID,
+			"name", res.Subscribe.Name,
+			"season", res.Subscribe.Season,
+			"episodes", req.Episodes,
+			"archived", res.Archived,
+			"best_version_satisfied", item.BestVersionSatisfied,
+		)
+	}
+	msg := "已更新洗版状态"
+	if res.Archived {
+		msg = "洗版已达标并归档订阅"
+	} else if strings.EqualFold(req.Action, pluginsdk.SubscribeBestVersionActionRollback) {
+		msg = "已回滚洗版优先级"
+	}
+	return &pluginsdk.SubscribeMutationResponse{
+		Success:   true,
+		Message:   msg,
+		Archived:  res.Archived,
+		Subscribe: &item,
+	}, nil
+}
 
 func (a *pluginSubscribeAdapter) ListSubscribeHistory(ctx context.Context, limit int) ([]pluginsdk.SubscribeHistoryItem, error) {
 	if a.db == nil {

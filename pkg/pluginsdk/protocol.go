@@ -50,6 +50,7 @@ const (
 	HostFeatureSiteFetchAPI         = "site.fetch.api.v1"
 	HostFeatureSubscribeSkipNotify  = "subscribe.skip_notify.v1"
 	HostFeatureSubscribeControl     = "subscribe.control.v1"
+	HostFeatureSubscribeMutation    = "subscribe.mutation.v1"
 	HostFeatureLibraryLite          = "library.lite.v1"
 	HostFeatureTransferSafetyPaging = "transfer.safety_index.paging.v1"
 	HostFeatureTransferRenameHook   = "hook.transfer_rename.v1"
@@ -507,28 +508,32 @@ type DeleteMPUserRequest struct {
 
 // SubscribeItem 表示订阅记录摘要。
 type SubscribeItem struct {
-	ID                  int64   `json:"id"`
-	Name                string  `json:"name"`
-	Year                string  `json:"year,omitempty"`
-	Type                string  `json:"type"` // 电影 | 电视剧
-	TMDBID              int     `json:"tmdbid,omitempty"`
-	DoubanID            string  `json:"doubanid,omitempty"`
-	BangumiID           int     `json:"bangumiid,omitempty"`
-	Season              *int    `json:"season,omitempty"`
-	EpisodeGroup        string  `json:"episode_group,omitempty"`
-	Poster              string  `json:"poster,omitempty"`
-	Vote                float64 `json:"vote,omitempty"`
-	State               string  `json:"state,omitempty"`
-	TotalEpisode        *int    `json:"total_episode,omitempty"`
-	LackEpisode         *int    `json:"lack_episode,omitempty"`
-	BestVersion         bool    `json:"best_version,omitempty"`
-	BestVersionFull     bool    `json:"best_version_full,omitempty"`
-	ReplaceOldOnUpgrade bool    `json:"replace_old_on_upgrade,omitempty"`
-	HoldForBestVersion  bool    `json:"hold_for_best_version,omitempty"`
-	UserNote            string  `json:"user_note,omitempty"`
-	Date                string  `json:"date,omitempty"`
-	LastUpdate          string  `json:"last_update,omitempty"`
-	Username            string  `json:"username,omitempty"`
+	ID                           int64   `json:"id"`
+	Name                         string  `json:"name"`
+	Year                         string  `json:"year,omitempty"`
+	Type                         string  `json:"type"` // 电影 | 电视剧
+	TMDBID                       int     `json:"tmdbid,omitempty"`
+	DoubanID                     string  `json:"doubanid,omitempty"`
+	BangumiID                    int     `json:"bangumiid,omitempty"`
+	Season                       *int    `json:"season,omitempty"`
+	EpisodeGroup                 string  `json:"episode_group,omitempty"`
+	Poster                       string  `json:"poster,omitempty"`
+	Vote                         float64 `json:"vote,omitempty"`
+	State                        string  `json:"state,omitempty"`
+	TotalEpisode                 *int    `json:"total_episode,omitempty"`
+	StartEpisode                 *int    `json:"start_episode,omitempty"`
+	LackEpisode                  *int    `json:"lack_episode,omitempty"`
+	CompletedEpisodes            []int   `json:"completed_episodes,omitempty"`
+	BestVersion                  bool    `json:"best_version,omitempty"`
+	BestVersionFull              bool    `json:"best_version_full,omitempty"`
+	BestVersionSatisfied         bool    `json:"best_version_satisfied"`
+	BestVersionSatisfiedEpisodes []int   `json:"best_version_satisfied_episodes,omitempty"`
+	ReplaceOldOnUpgrade          bool    `json:"replace_old_on_upgrade,omitempty"`
+	HoldForBestVersion           bool    `json:"hold_for_best_version,omitempty"`
+	UserNote                     string  `json:"user_note,omitempty"`
+	Date                         string  `json:"date,omitempty"`
+	LastUpdate                   string  `json:"last_update,omitempty"`
+	Username                     string  `json:"username,omitempty"`
 }
 
 // SubscribeHistoryItem 表示已归档完成的订阅历史摘要（含海报/背景图与订阅用户）。
@@ -631,6 +636,42 @@ type RemoveSubscribesRequest struct {
 type RemoveSubscribesResponse struct {
 	DeletedIDs []int64          `json:"deleted_ids,omitempty"`
 	FailedIDs  map[int64]string `json:"failed_ids,omitempty"`
+}
+
+// 宿主受控订阅洗版语义动作枚举（由宿主统一维护内部 EncodePriority 编码与状态机一致性）。
+const (
+	SubscribeBestVersionActionMarkSatisfied = "mark_satisfied" // 标记整部或指定分集已洗版达标（写入宿主顶档优先级）
+	SubscribeBestVersionActionRollback      = "rollback"       // 回滚整部或指定分集洗版优先级以恢复重洗
+)
+
+// RefreshSubscribeProgressRequest 请求宿主重算指定订阅进度（复用宿主媒体库核验、元数据季集数与整理历史逻辑）。
+type RefreshSubscribeProgressRequest struct {
+	SubscribeID int64 `json:"subscribe_id"`
+}
+
+// BackfillSubscribeEpisodesRequest 请求宿主受控回填指定订阅的已入库集数（绝不由插件直接裸拼运行态字段）。
+type BackfillSubscribeEpisodesRequest struct {
+	SubscribeID       int64  `json:"subscribe_id"`
+	Episodes          []int  `json:"episodes,omitempty"`            // 电视剧必填（正整数集号）；电影可留空或传 [0]
+	VersionID         string `json:"version_id,omitempty"`          // 可选：多版本订阅目标版本 ID
+	MarkBestSatisfied bool   `json:"mark_best_satisfied,omitempty"` // 可选：回填同时将目标集标记为洗版达标（仅启用洗版时生效）
+}
+
+// MutateSubscribeBestVersionRequest 请求宿主执行受控洗版达标或优先级回滚动作。
+type MutateSubscribeBestVersionRequest struct {
+	SubscribeID       int64  `json:"subscribe_id"`
+	Action            string `json:"action"`                        // mark_satisfied | rollback
+	Episodes          []int  `json:"episodes,omitempty"`            // 电视剧可选指定分集（为空表示整部）；电影可留空或传 [0]
+	VersionID         string `json:"version_id,omitempty"`          // 可选：多版本订阅目标版本 ID
+	ArchiveIfComplete bool   `json:"archive_if_complete,omitempty"` // 仅 mark_satisfied 生效：整部集齐且洗版达标时由宿主自动归档
+}
+
+// SubscribeMutationResponse 是受控订阅进度/洗版变更的统一响应。
+type SubscribeMutationResponse struct {
+	Success   bool           `json:"success"`
+	Message   string         `json:"message,omitempty"`
+	Archived  bool           `json:"archived,omitempty"`
+	Subscribe *SubscribeItem `json:"subscribe,omitempty"`
 }
 
 // MediaLibraryExistsRequest 请求宿主核验某影视或指定季是否已在媒体库存在。

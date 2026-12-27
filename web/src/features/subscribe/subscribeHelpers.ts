@@ -243,3 +243,77 @@ export const SUBSCRIBE_VARIANT_TYPE_OPTIONS = [
   { value: 'Backstage', label: '幕后 (Backstage)' },
   { value: 'VIP', label: '会员版 (VIP)' },
 ]
+
+/**
+ * 通用 PUT /api/v1/subscribe/{id} 严格拒绝的受保护归属与运行态顶层字段集合（与后端 routes_subscribe.go 对齐）。
+ */
+export const PROTECTED_SUBSCRIBE_UPDATE_FIELDS = [
+  'username',
+  'decision_summary',
+  'completed_episodes',
+  'completed_variants',
+  'missing_episodes',
+  'existing_rel_paths',
+  'episode_priority',
+  'current_priority',
+  'version_progress',
+  'last_update',
+  'in_flight_episodes',
+  'search_status',
+  'best_version_satisfied',
+  'best_version_satisfied_episodes',
+  'date',
+] as const
+
+/**
+ * 通用 PUT /api/v1/subscribe/{id} 中 note 对象内禁止提交的运行态子键集合。
+ */
+export const PROTECTED_SUBSCRIBE_UPDATE_NOTE_KEYS = [
+  'missing_episodes',
+  'completed_episodes',
+  'completed_variants',
+  'existing_rel_paths',
+  'rss_unlocked_episodes',
+  'early_release',
+  'early_release_days',
+  'main_completed_at',
+  'top_tier_reached',
+  'backfill_fields',
+  'best_version_satisfied_episodes',
+  'best_version_satisfied_episodes_by_version',
+] as const
+
+const PROTECTED_TOP_FIELD_SET = new Set<string>(PROTECTED_SUBSCRIBE_UPDATE_FIELDS)
+const PROTECTED_NOTE_KEY_SET = new Set<string>(PROTECTED_SUBSCRIBE_UPDATE_NOTE_KEYS)
+
+/**
+ * 清理 PUT /api/v1/subscribe 载荷：剥离全部受保护运行态字段、username 与 note 运行态子键，
+ * 避免编辑弹窗或快捷更新因携带 GET 返回的只读/运行态字段触发后端 422 拒绝。
+ */
+export function sanitizeSubscribeUpdatePayload<T extends Record<string, unknown>>(payload: T): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(payload)) {
+    if (PROTECTED_TOP_FIELD_SET.has(key)) {
+      continue
+    }
+    if (key === 'note') {
+      if (Array.isArray(value)) {
+        continue
+      }
+      if (value && typeof value === 'object') {
+        const cleanNote: Record<string, unknown> = {}
+        for (const [nk, nv] of Object.entries(value as Record<string, unknown>)) {
+          if (!PROTECTED_NOTE_KEY_SET.has(nk)) {
+            cleanNote[nk] = nv
+          }
+        }
+        if (Object.keys(cleanNote).length > 0) {
+          out.note = cleanNote
+        }
+        continue
+      }
+    }
+    out[key] = value
+  }
+  return out
+}

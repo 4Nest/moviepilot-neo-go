@@ -433,8 +433,11 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 | `POST /host/v1/downloaders/tags` | `downloader:write` | 批量维护种子标签与分类（能力标识 `downloader.control.v1`）：请求含 `downloader`、`hashes`（≤200）、可选 `tags`+`mode`（`set` / `append` / `remove`）及指针语义 `category`（`null` 表示不修改，空串/非空串表示清空/修改分类），需至少提供标签或分类之一 |
 | `POST /host/v1/downloaders/add` | `downloader:write` | 安全添加种子（能力标识 `downloader.control.v1`）：`torrent_base64`（解码上限 10 MB）/ `magnet`（校验 `magnet:?` 前缀）/ `url`（经宿主 SSRF 护栏校验与受控 HTTP Client 限体 10 MB 代拉，严禁回环/私网/云元数据与 `file://`）三者互斥必填其一；`save_path` 强制拒绝 NUL、`..` 路径穿越及系统/配置敏感路径 |
 | `POST /host/v1/downloaders/transfer` | `downloader:write` | 宿主内部跨下载器安全转种（能力标识 `downloader.control.v1`）：传入 `source_downloader`、`target_downloader`、`hash` 及可选 `save_path`、`paused`、`skip_checking`、`tags`、`category`、`auto_tmm`、`recheck`、`stop_source`。**安全红线**：宿主严禁暴露 `/host/v1/downloaders/export` 返回原始 `.torrent` 字节；转种过程原始 `.torrent` 仅在宿主内存中流转且绝不写入日志或响应体（不泄露私有站 `passkey`/`announce`），若源下载器（如 Transmission/rTorrent）不支持远端导出则返回结构化 `501` 错误 |
-| `GET /host/v1/subscribes` | `subscribe:read` | 查询活跃订阅 |
-| `POST /host/v1/subscribes/{exists\|add\|history\|delete}` | `subscribe:read` / `subscribe:write` | 订阅查重、提交、归档与清理 |
+| `GET /host/v1/subscribes` | `subscribe:read` | 查询活跃订阅（含 `completed_episodes` 与只读洗版达标契约 `best_version_satisfied` / `best_version_satisfied_episodes`） |
+| `POST /host/v1/subscribes/{exists\|add\|history\|delete\|state\|remove}` | `subscribe:read` / `subscribe:write` | 订阅查重、提交、归档、按用户删除、启停与按 ID 取消 |
+| `POST /host/v1/subscribes/refresh-progress` | `subscribe:write` | 高层受控订阅进度重算（能力标识 `subscribe.mutation.v1`）：传入 `{"subscribe_id": 123}`，由宿主复用媒体库核验、元数据季集数与整理历史重算 `completed_episodes` / `missing_episodes` / `lack_episode` 并记录 `plugin_id` 审计日志 |
+| `POST /host/v1/subscribes/backfill-episodes` | `subscribe:write` | 高层受控已入库集数回填（能力标识 `subscribe.mutation.v1`）：传入 `subscribe_id`、`episodes`（电视剧正整数集号，电影留空或 `[0]`）、可选 `version_id` 与 `mark_best_satisfied`；宿主校验集数边界并统一重算进度与可选顶档优先级 |
+| `POST /host/v1/subscribes/best-version` | `subscribe:write` | 高层受控洗版达标与优先级回滚（能力标识 `subscribe.mutation.v1`）：传入 `subscribe_id`、`action`（`mark_satisfied` \| `rollback`）、可选 `episodes`、`version_id` 与 `archive_if_complete`；由宿主内部通过 Neo `EncodePriority` 编码维护顶档/清零与状态机一致性，绝不暴露裸写 `username` 或任意运行态覆盖 |
 | `GET /host/v1/users` / `POST /host/v1/users/{status\|rename\|delete}` | `user:read` / `user:write` | 本地非超管用户管理 |
 | `POST /host/v1/notify/{send\|edit\|tg-approvers}` | `notify:send` | 发送/编辑通知与校验 TG 审批人 |
 | `POST /host/v1/events/emit` | `event:emit` | 向宿主 EventBus 广播事件 |
@@ -516,6 +519,40 @@ if err == nil {
   "date": "2025-04-06 20:00:00",
   "created_at": "2025-04-06 20:00:00"
 }
+```
+
+#### 5.4.2 订阅优先级编码、洗版达标契约与受控 Mutation 说明
+
+- **Neo 内部优先级编码与上游差异**：MoviePilot-Neo-Go 内部使用三层过滤编码公式 `EncodedPriority = (TierCount - TierIdx) * 2000 + clamp(L3Score + 500, 0, 1999)`（见 `internal/domain/filter.go`），**不存在**上游 V3 的 `priority == 100` 固定标度约定。
+- **通用 REST `PUT /api/v1/subscribe/{id}` 严格校验**：通用 REST 更新仅允许修改用户可编辑配置字段；携带受保护运行态字段（如 `episode_priority`、`current_priority`、`completed_episodes`、`missing_episodes`、`existing_rel_paths`、`version_progress`、`decision_summary`、`last_update`、`best_version_satisfied`）、`username` 或 `note` 运行态子键时，宿主直接返回 **HTTP 422 Unprocessable Entity** 并在响应中列出 `rejected_fields`（不再静默 200 忽略）。
+- **只读洗版达标契约**：插件应通过 `SubscribeItem.best_version_satisfied`（整部是否已集齐且达到洗版顶档）与 `SubscribeItem.best_version_satisfied_episodes`（电视剧已达洗版顶档的升序集号列表）判定洗版完成状态，严禁硬编码比较 `priority == 100`。
+- **高层受控 Mutation（能力标识 `subscribe.mutation.v1`，需 `subscribe:write` 权限）**：
+
+```go
+// 1. 触发宿主基于媒体库与整理历史重算订阅进度
+refreshed, err := host.RefreshSubscribeProgress(ctx, subID)
+
+// 2. 受控回填已入库集数（可选同步标记为洗版达标）
+backfilled, err := host.BackfillSubscribeEpisodes(ctx, pluginsdk.BackfillSubscribeEpisodesRequest{
+	SubscribeID:       subID,
+	Episodes:          []int{1, 2, 3},
+	MarkBestSatisfied: true,
+})
+
+// 3. 标记指定分集（或整部）洗版达标（可选整部完成时由宿主自动归档）
+marked, err := host.MutateSubscribeBestVersion(ctx, pluginsdk.MutateSubscribeBestVersionRequest{
+	SubscribeID:       subID,
+	Action:            pluginsdk.SubscribeBestVersionActionMarkSatisfied,
+	Episodes:          []int{1, 2},
+	ArchiveIfComplete: false,
+})
+
+// 4. 回滚指定分集（或整部）洗版优先级以恢复重洗
+rolled, err := host.MutateSubscribeBestVersion(ctx, pluginsdk.MutateSubscribeBestVersionRequest{
+	SubscribeID: subID,
+	Action:      pluginsdk.SubscribeBestVersionActionRollback,
+	Episodes:    []int{2},
+})
 ```
 
 ### 5.5 轻量只读媒体库聚合、文件目标与沙箱安全封面

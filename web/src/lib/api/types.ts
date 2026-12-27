@@ -454,6 +454,8 @@ export interface SubscribeItem {
   sites?: number[]
   best_version?: boolean | number
   best_version_full?: boolean | number
+  best_version_satisfied?: boolean
+  best_version_satisfied_episodes?: number[]
   hold_for_best_version?: boolean
   in_flight_episodes?: number[]
   search_status?: 'queued' | 'running' | ''

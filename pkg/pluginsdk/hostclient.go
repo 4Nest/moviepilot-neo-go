@@ -964,6 +964,35 @@ func (c *HostClient) RemoveSubscribes(ctx context.Context, ids []int64) (*Remove
 	return &out, nil
 }
 
+// RefreshSubscribeProgress 请求宿主重算指定订阅的缺集与完成进度（需 subscribe:write 权限）。
+func (c *HostClient) RefreshSubscribeProgress(ctx context.Context, subscribeID int64) (*SubscribeMutationResponse, error) {
+	var out SubscribeMutationResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/subscribes/refresh-progress", RefreshSubscribeProgressRequest{
+		SubscribeID: subscribeID,
+	}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// BackfillSubscribeEpisodes 请求宿主受控回填指定订阅的已入库集数并重算缺集进度（需 subscribe:write 权限）。
+func (c *HostClient) BackfillSubscribeEpisodes(ctx context.Context, req BackfillSubscribeEpisodesRequest) (*SubscribeMutationResponse, error) {
+	var out SubscribeMutationResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/subscribes/backfill-episodes", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// MutateSubscribeBestVersion 请求宿主执行受控洗版达标（mark_satisfied）或优先级回滚（rollback）动作（需 subscribe:write 权限）。
+func (c *HostClient) MutateSubscribeBestVersion(ctx context.Context, req MutateSubscribeBestVersionRequest) (*SubscribeMutationResponse, error) {
+	var out SubscribeMutationResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/subscribes/best-version", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // CheckMediaLibraryExists 查询指定电影或剧集季在媒体库中的存在与完整度。
 func (c *HostClient) CheckMediaLibraryExists(ctx context.Context, req MediaLibraryExistsRequest) (*MediaLibraryExistsResponse, error) {
 	var out MediaLibraryExistsResponse

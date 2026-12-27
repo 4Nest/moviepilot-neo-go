@@ -83,6 +83,15 @@ type SubscribeControlGateway interface {
 	RemoveSubscribes(ctx context.Context, ids []int64) (*pluginsdk.RemoveSubscribesResponse, error)
 }
 
+// SubscribeMutationGateway 为 SubscribeGateway 的可选扩展子接口，
+// 提供由宿主全权维护内部优先级编码（EncodePriority）与状态机一致性的高层受控订阅进度与洗版变更能力。
+// 严禁开放裸写 username 或任意运行态覆盖。
+type SubscribeMutationGateway interface {
+	RefreshSubscribeProgress(ctx context.Context, pluginID string, req pluginsdk.RefreshSubscribeProgressRequest) (*pluginsdk.SubscribeMutationResponse, error)
+	BackfillSubscribeEpisodes(ctx context.Context, pluginID string, req pluginsdk.BackfillSubscribeEpisodesRequest) (*pluginsdk.SubscribeMutationResponse, error)
+	MutateSubscribeBestVersion(ctx context.Context, pluginID string, req pluginsdk.MutateSubscribeBestVersionRequest) (*pluginsdk.SubscribeMutationResponse, error)
+}
+
 // MediaLibraryExistsGateway 提供媒体库存在性检查能力（复用宿主 LibraryChecker 与 mediaserveritem 索引）。
 type MediaLibraryExistsGateway interface {
 	CheckMediaLibraryExists(ctx context.Context, req pluginsdk.MediaLibraryExistsRequest) (*pluginsdk.MediaLibraryExistsResponse, error)
@@ -120,6 +129,15 @@ var ErrDownloaderUnavailable = errors.New("下载器网关未配置或不可用"
 
 // ErrSuperuserProtected 表示插件尝试修改、改名或删除超级管理员账号被宿主拦截（Host Bridge 映射为 HTTP 403）。
 var ErrSuperuserProtected = errors.New("不允许修改超级管理员账号")
+
+// ErrSubscribeBadRequest 表示插件受控订阅变更请求参数非法或状态不满足前置条件（Host Bridge 映射为 HTTP 400）。
+var ErrSubscribeBadRequest = errors.New("订阅变更参数无效")
+
+// ErrSubscribeNotFound 表示目标订阅不存在或已归档（Host Bridge 映射为 HTTP 404）。
+var ErrSubscribeNotFound = errors.New("订阅不存在")
+
+// ErrSubscribeUnavailable 表示宿主订阅变更网关未配置或不可用（Host Bridge 映射为 HTTP 503）。
+var ErrSubscribeUnavailable = errors.New("宿主订阅变更网关未配置或不可用")
 
 // LibraryRequestContext 携带单次媒体库只读能力桥调用的实时插件身份与实时授权目录边界。
 type LibraryRequestContext struct {

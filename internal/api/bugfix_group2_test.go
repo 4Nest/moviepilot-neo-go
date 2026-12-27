@@ -344,12 +344,32 @@ func TestGroup2_SubscribeValidationConcurrencyAndUpdateConsistency(t *testing.T)
 		t.Fatalf("更新为无法验证的 tmdbid 应返回 400，实际=%d", badTMDBResp.StatusCode)
 	}
 
-	// 修改为有效 tmdbid=551，同时携带 username:"someone_else" 与未映射字段 team:"team"
-	putResp, putBody := doAuthedJSON(t, http.MethodPut, fmt.Sprintf("%s/api/v1/subscribe/%d", env.ts.URL, subID), env.token, map[string]any{
+	// 修改请求携带受保护的归属字段 username -> 严格返回 422 且列出 rejected_fields，数据库保持原值不变
+	rejectResp, rejectBody := doAuthedJSON(t, http.MethodPut, fmt.Sprintf("%s/api/v1/subscribe/%d", env.ts.URL, subID), env.token, map[string]any{
 		"tmdbid":   551,
 		"year":     2000,
 		"username": "someone_else",
-		"team":     "team",
+	})
+	if rejectResp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("通用 PUT 携带 username 应返回 422，实际=%d body=%s", rejectResp.StatusCode, string(rejectBody))
+	}
+	var rejectOut struct {
+		Success        bool     `json:"success"`
+		RejectedFields []string `json:"rejected_fields"`
+	}
+	if err := json.Unmarshal(rejectBody, &rejectOut); err != nil || rejectOut.Success || len(rejectOut.RejectedFields) != 1 || rejectOut.RejectedFields[0] != "username" {
+		t.Fatalf("422 响应应准确列出 rejected_fields=[username]，实际=%s", string(rejectBody))
+	}
+	unchanged, _ := env.subRepo.GetSubscribe(ctx, subID)
+	if unchanged == nil || unchanged.TMDBID != 550 || unchanged.Username != "admin" {
+		t.Fatalf("被 422 拒绝的 PUT 不得修改数据库，实际=%+v", unchanged)
+	}
+
+	// 仅携带合法可编辑字段修改为有效 tmdbid=551（含未映射扩展字段 team），应返回 200 并同步刷新权威元数据
+	putResp, putBody := doAuthedJSON(t, http.MethodPut, fmt.Sprintf("%s/api/v1/subscribe/%d", env.ts.URL, subID), env.token, map[string]any{
+		"tmdbid": 551,
+		"year":   2000,
+		"team":   "team",
 	})
 	if putResp.StatusCode != http.StatusOK {
 		t.Fatalf("更新为有效 tmdbid=551 应成功，实际=%d body=%s", putResp.StatusCode, string(putBody))
@@ -362,7 +382,7 @@ func TestGroup2_SubscribeValidationConcurrencyAndUpdateConsistency(t *testing.T)
 		t.Fatalf("解析 PUT 响应失败: %v %s", err, string(putBody))
 	}
 	if putOut.Data.Username != "admin" {
-		t.Fatalf("通用 PUT 严禁篡改或回显伪造的 username: got=%q", putOut.Data.Username)
+		t.Fatalf("通用 PUT 应保留原有 username: got=%q", putOut.Data.Username)
 	}
 	if putOut.Data.IMDBID != "tt0069113" || putOut.Data.Poster != "/poseidon.jpg" || putOut.Data.Year != "1972" || putOut.Data.Name != "波塞冬历险" {
 		t.Fatalf("修改 tmdbid 后必须同步刷新权威元数据，实际: %+v", putOut.Data)

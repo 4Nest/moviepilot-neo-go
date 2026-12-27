@@ -63,6 +63,7 @@ import {
   SUBSCRIBE_VARIANT_TYPE_OPTIONS,
   extractReplaceOldOnUpgrade,
   formatSeasonBadge,
+  sanitizeSubscribeUpdatePayload,
   type SubscribeBestVersionPreset,
 } from './subscribeHelpers'
 
@@ -2119,7 +2120,7 @@ export function SubscribeFormDialog({
       }
 
       return isEdit
-        ? api.put<ApiWriteResult>('subscribe/', payload)
+        ? api.put<ApiWriteResult>('subscribe/', sanitizeSubscribeUpdatePayload(payload))
         : api.post<ApiWriteResult>('subscribe/', payload)
     },
     onSuccess: res => {
