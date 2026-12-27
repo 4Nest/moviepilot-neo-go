@@ -99,6 +99,7 @@ type SubscribeMatchedEventData struct {
 	Year         string `json:"year,omitempty"`
 	MediaType    string `json:"media_type,omitempty"`
 	TMDBID       int    `json:"tmdb_id,omitempty"`
+	// Season 为有效季号（语义与 SubscribeItem.Season 一致：电影为 nil，剧集显式 S00 为 &0，默认季为 &1，常规季为 &N）。
 	Season       *int   `json:"season,omitempty"`
 	TorrentTitle string `json:"torrent_title,omitempty"`
 	Site         string `json:"site,omitempty"`
@@ -156,6 +157,7 @@ type SubscribeLifecycleEventData struct {
 	IMDBID              string   `json:"imdbid,omitempty"`
 	MediaSource         string   `json:"media_source,omitempty"`
 	MediaID             string   `json:"media_id,omitempty"`
+	// Season 为与 SubscribeItem.Season 一致的有效季号（电影或最小未知类型载荷为 nil，剧集显式 S00 为 &0，默认季为 &1，常规季为 &N）。
 	Season              *int     `json:"season,omitempty"`
 	EpisodeGroup        string   `json:"episode_group,omitempty"`
 	Poster              string   `json:"poster,omitempty"`

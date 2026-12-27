@@ -1923,7 +1923,6 @@ func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *c
 	if s == nil {
 		return pluginsdk.SubscribeItem{}
 	}
-	se := s.Season
 	tot := s.TotalEpisode
 	start := s.StartEpisode
 	lack := s.LackEpisode
@@ -1980,7 +1979,7 @@ func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *c
 		BangumiID:                    s.BangumiID,
 		MediaSource:                  mediaSource,
 		MediaID:                      mediaID,
-		Season:                       &se,
+		Season:                       chain.EffectiveSubscribeSeasonPtr(s),
 		EpisodeGroup:                 epGroup,
 		Poster:                       s.Poster,
 		Vote:                         s.Vote,
@@ -2077,17 +2076,17 @@ func (a *pluginSubscribeAdapter) UserHasSubscribe(ctx context.Context, req plugi
 			continue
 		}
 		if req.TMDBID != nil && *req.TMDBID > 0 && s.TMDBID == *req.TMDBID {
-			if wantType == domain.MediaTypeMovie || wantSeason == nil || s.Season == *wantSeason {
+			if wantType == domain.MediaTypeMovie || wantSeason == nil || chain.EffectiveSubscribeSeason(s) == *wantSeason {
 				return true, nil
 			}
 		}
 		if wantDouban != "" && strings.TrimSpace(s.DoubanID) == wantDouban {
-			if wantType == domain.MediaTypeMovie || wantSeason == nil || s.Season == *wantSeason {
+			if wantType == domain.MediaTypeMovie || wantSeason == nil || chain.EffectiveSubscribeSeason(s) == *wantSeason {
 				return true, nil
 			}
 		}
 		if req.BangumiID != nil && *req.BangumiID > 0 && s.BangumiID == *req.BangumiID {
-			if wantType == domain.MediaTypeMovie || wantSeason == nil || s.Season == *wantSeason {
+			if wantType == domain.MediaTypeMovie || wantSeason == nil || chain.EffectiveSubscribeSeason(s) == *wantSeason {
 				return true, nil
 			}
 		}
@@ -2272,6 +2271,12 @@ func buildSubscribeRecordFromPluginRequest(req pluginsdk.AddSubscribeRequest, sa
 	}
 	if req.Season != nil {
 		rec.Season = *req.Season
+		if rec.Type == domain.MediaTypeTV && *req.Season == 0 {
+			if rec.Note == nil {
+				rec.Note = map[string]any{}
+			}
+			rec.Note["explicit_season_zero"] = true
+		}
 	}
 	if req.TotalEpisode != nil {
 		rec.TotalEpisode = *req.TotalEpisode
@@ -2312,10 +2317,7 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 				return &pluginsdk.AddSubscribeResponse{Success: false, Message: "该电影已在媒体库中，已跳过重复订阅"}, nil
 			}
 			if rec.Type == domain.MediaTypeTV && rec.TotalEpisode > 0 {
-				targetSeason := rec.Season
-				if targetSeason <= 0 {
-					targetSeason = 1
-				}
+				targetSeason := chain.EffectiveSubscribeSeason(rec)
 				eps := pres.SeasonEpisodes[targetSeason]
 				if len(eps) >= rec.TotalEpisode {
 					epSet := make(map[int]bool, len(eps))

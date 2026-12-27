@@ -610,7 +610,7 @@ if err == nil {
 
 | 分类 | 字段（JSON 名） | 类型 | 说明 |
 |---|---|---|---|
-| 规范媒体身份 | `media_source`、`media_id` | `string` | 与 `SubscribeRecord` / `AddSubscribeRequest` 一致的规范媒体源与标识（TMDB/豆瓣/Bangumi 自动归一化，支持自定义媒体源） |
+| 规范媒体身份 | `media_source`、`media_id`、`season` | `string` / `*int` | `media_source`/`media_id` 与 `SubscribeRecord` 一致；`season` 为与宿主 `subscribeSeasonKey` 对齐的有效季号：电影恒为 `nil`（JSON 省略），电视剧显式 S00 为 `0`、默认季（非显式 0）归一化为 `1`、常规季为正整数 |
 | 检索约束 | `keyword`、`include`、`exclude`、`quality`、`resolution`、`effect`、`custom_words`、`search_imdbid` | `string` / `bool` | 经脱敏护栏过滤凭据、内网 IP 与本机绝对路径 |
 | 过滤与站点 | `filter`、`filter_groups`、`sites` | `string` / `[]string` / `[]int64` | `filter` 为单规则过滤字段（显式配置优先，空且单规则组时回填首项）；`sites` 仅保留正整数站点 ID，严禁暴露站点域名/Cookie/Passkey |
 | 入库与集数 | `save_path`、`downloader`、`target_storage`、`release_group`、`episode_offset`、`poster` | `string` | `poster` 仅放行公网无凭据 `http(s)` URL 或安全相对图片路径 |
@@ -719,7 +719,7 @@ rolledBack, err := host.RollbackSubscribeEpisodes(ctx, pluginsdk.RollbackSubscri
 
 | 分类 | 字段（JSON 名） | 类型 | 说明 |
 |---|---|---|---|
-| 主标识与媒体身份 | `subscribe_id`、`name`、`year`、`type`、`tmdbid`、`doubanid`、`bangumiid`、`imdbid`、`media_source`、`media_id`、`season`、`episode_group` | `int64`/`int`/`*int`/`string` | `media_id` 与 `SubscribeRecord`/`SubscribeItem` 命名一致（输入兼容旧键 `mediaid`，`media_id` 优先） |
+| 主标识与媒体身份 | `subscribe_id`、`name`、`year`、`type`、`tmdbid`、`doubanid`、`bangumiid`、`imdbid`、`media_source`、`media_id`、`season`、`episode_group` | `int64`/`int`/`*int`/`string` | `media_id` 与 `SubscribeRecord`/`SubscribeItem` 命名一致（输入兼容旧键 `mediaid`，`media_id` 优先）；`season` 与 `SubscribeItem.season` 保持一致的有效季号语义（电影或最小无类型载荷为 `nil`，剧集显式 S00 为 `0`、默认季为 `1`、常规季为正整数） |
 | 状态与集数进度 | `state`、`total_episode`、`start_episode`、`lack_episode`、`manual_total_episode` | `string`/`*int`/`bool` | 指针集数字段精确区分 `0`（如 S00/缺 0 集）与未设置 |
 | 检索约束 | `keyword`、`include`、`exclude`、`quality`、`resolution`、`effect`、`custom_words`、`search_imdbid` | `string`/`bool` | 经安全清理拦截凭据参数、内网 IP 与本机绝对路径 |
 | 过滤与站点 | `filter`、`filter_groups`、`sites` | `string`/`[]string`/`[]int64` | `sites` 仅透传正整数站点 ID（与 `SubscribeItem.sites` 对齐），绝不暴露站点域名/URL/Cookie/Passkey |

@@ -553,6 +553,11 @@ type SubscribeItem struct {
 	BangumiID                    int      `json:"bangumiid,omitempty"`
 	MediaSource                  string   `json:"media_source,omitempty"`
 	MediaID                      string   `json:"media_id,omitempty"`
+	// Season 为与宿主 subscribeSeasonKey 对齐的有效季号：
+	//   - 电影订阅恒为 nil（JSON 省略）；
+	//   - 电视剧显式第 0 季 / 特别篇（S00）返回 &0；
+	//   - 电视剧常规季返回对应正整数季号（&1、&2...）；
+	//   - 电视剧未显式指定季号（DB 默认 0 且非显式 S00）按宿主默认语义归一化返回 &1。
 	Season                       *int     `json:"season,omitempty"`
 	EpisodeGroup                 string   `json:"episode_group,omitempty"`
 	Poster                       string   `json:"poster,omitempty"`
