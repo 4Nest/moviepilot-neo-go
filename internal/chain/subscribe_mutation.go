@@ -34,6 +34,19 @@ type SubscribeBackfillOptions struct {
 	MarkBestSatisfied bool
 }
 
+// SubscribeRollbackOptions 描述宿主受控已完成集数回退参数。
+type SubscribeRollbackOptions struct {
+	Episodes  []int
+	VersionID string
+}
+
+// SubscribeRollbackResult 返回已完成集数回退后的最新订阅视图与实质变更明细。
+type SubscribeRollbackResult struct {
+	Subscribe       *SubscribeRecord
+	Changed         bool
+	RemovedEpisodes []int
+}
+
 // SubscribeBestVersionMutationOptions 描述宿主受控洗版达标与优先级回滚参数。
 type SubscribeBestVersionMutationOptions struct {
 	Action            string
@@ -961,6 +974,524 @@ func (c *SubscribeChain) BackfillSubscribeEpisodes(
 	sub.BestVersionSatisfied = sat
 	sub.BestVersionSatisfiedEpisodes = satEps
 	return sub, nil
+}
+
+func removeEpisodesFromSlice(existing []int, removeSet map[int]bool) ([]int, []int) {
+	if len(existing) == 0 || len(removeSet) == 0 {
+		return existing, nil
+	}
+	seenKept := make(map[int]struct{}, len(existing))
+	seenRemoved := make(map[int]struct{})
+	var kept []int
+	var removed []int
+	for _, ep := range existing {
+		if removeSet[ep] {
+			if _, dup := seenRemoved[ep]; !dup {
+				seenRemoved[ep] = struct{}{}
+				removed = append(removed, ep)
+			}
+			continue
+		}
+		if _, dup := seenKept[ep]; dup {
+			continue
+		}
+		seenKept[ep] = struct{}{}
+		kept = append(kept, ep)
+	}
+	sort.Ints(kept)
+	sort.Ints(removed)
+	if len(kept) == 0 {
+		kept = nil
+	}
+	if len(removed) == 0 {
+		removed = nil
+	}
+	return kept, removed
+}
+
+func (c *SubscribeChain) rollbackCompletedEpisodesLocked(sub *SubscribeRecord, versionID string, episodes []int) (bool, []int) {
+	if sub == nil || len(episodes) == 0 {
+		return false, nil
+	}
+	epSet := intSliceToSet(episodes)
+	enabled := enabledIndexedVersionRules(sub)
+	removedSet := make(map[int]struct{})
+	addRemoved := func(eps []int) {
+		for _, ep := range eps {
+			removedSet[ep] = struct{}{}
+		}
+	}
+	changed := false
+
+	if sub.Type == domain.MediaTypeMovie {
+		if len(enabled) > 0 {
+			if versionID != "" {
+				vp := sub.VersionProgress[versionID]
+				verChanged := false
+				if containsInt(vp.CompletedEpisodes, 0) {
+					vp.CompletedEpisodes = nil
+					vp.Completed = false
+					vp.LackEpisode = 1
+					removedSet[0] = struct{}{}
+					verChanged = true
+				}
+				if _, hasPri := vp.EpisodePriority["0"]; hasPri {
+					delete(vp.EpisodePriority, "0")
+					if len(vp.EpisodePriority) == 0 {
+						vp.EpisodePriority = nil
+					}
+					verChanged = true
+				}
+				if vp.CurrentPriority != 0 {
+					vp.CurrentPriority = 0
+					verChanged = true
+				}
+				if byVer := extractExplicitBestVersionSatisfiedEpisodesByVersion(sub); byVer != nil {
+					if keptEx, remEx := removeEpisodesFromSlice(byVer[versionID], epSet); len(remEx) > 0 {
+						if len(keptEx) == 0 {
+							delete(byVer, versionID)
+						} else {
+							byVer[versionID] = keptEx
+						}
+						setExplicitBestVersionSatisfiedEpisodesByVersion(sub, byVer)
+						verChanged = true
+					}
+				}
+				if verChanged {
+					if vp.State == SubscribeStateHold {
+						vp.State = SubscribeStateRunning
+					}
+					if sub.VersionProgress == nil {
+						sub.VersionProgress = make(map[string]VersionProgress, len(enabled))
+					}
+					sub.VersionProgress[versionID] = vp
+					changed = true
+					if sub.Note != nil {
+						delete(sub.Note, "top_tier_reached")
+					}
+					reconcileMultiVersionAggregate(sub, "0")
+					if len(sub.CompletedEpisodes) > 0 {
+						sub.LackEpisode = 0
+					} else {
+						sub.LackEpisode = 1
+						if sub.Note != nil {
+							delete(sub.Note, "main_completed_at")
+						}
+					}
+					recomputeAggregatePrioritiesFromVersions(sub)
+				}
+			} else {
+				for _, ir := range enabled {
+					vid := ir.Rule.ResolvedID(ir.Index)
+					vp := sub.VersionProgress[vid]
+					verChanged := false
+					if containsInt(vp.CompletedEpisodes, 0) {
+						vp.CompletedEpisodes = nil
+						vp.Completed = false
+						vp.LackEpisode = 1
+						removedSet[0] = struct{}{}
+						verChanged = true
+					}
+					if _, hasPri := vp.EpisodePriority["0"]; hasPri {
+						delete(vp.EpisodePriority, "0")
+						if len(vp.EpisodePriority) == 0 {
+							vp.EpisodePriority = nil
+						}
+						verChanged = true
+					}
+					if vp.CurrentPriority != 0 {
+						vp.CurrentPriority = 0
+						verChanged = true
+					}
+					if verChanged {
+						if vp.State == SubscribeStateHold {
+							vp.State = SubscribeStateRunning
+						}
+						if sub.VersionProgress == nil {
+							sub.VersionProgress = make(map[string]VersionProgress, len(enabled))
+						}
+						sub.VersionProgress[vid] = vp
+						changed = true
+					}
+				}
+				if containsInt(sub.CompletedEpisodes, 0) {
+					sub.CompletedEpisodes = nil
+					removedSet[0] = struct{}{}
+					changed = true
+				}
+				if _, hasPri := sub.EpisodePriority["0"]; hasPri {
+					delete(sub.EpisodePriority, "0")
+					if len(sub.EpisodePriority) == 0 {
+						sub.EpisodePriority = nil
+					}
+					changed = true
+				}
+				if sub.CurrentPriority != 0 {
+					sub.CurrentPriority = 0
+					changed = true
+				}
+				if byVer := extractExplicitBestVersionSatisfiedEpisodesByVersion(sub); byVer != nil {
+					byVerChanged := false
+					for k, existing := range byVer {
+						if keptEx, remEx := removeEpisodesFromSlice(existing, epSet); len(remEx) > 0 {
+							if len(keptEx) == 0 {
+								delete(byVer, k)
+							} else {
+								byVer[k] = keptEx
+							}
+							byVerChanged = true
+						}
+					}
+					if byVerChanged {
+						setExplicitBestVersionSatisfiedEpisodesByVersion(sub, byVer)
+						changed = true
+					}
+				}
+				if existingEx := extractExplicitBestVersionSatisfiedEpisodes(sub); len(existingEx) > 0 {
+					if keptEx, remEx := removeEpisodesFromSlice(existingEx, epSet); len(remEx) > 0 {
+						setExplicitBestVersionSatisfiedEpisodes(sub, keptEx)
+						changed = true
+					}
+				}
+				if changed {
+					if sub.Note != nil {
+						delete(sub.Note, "top_tier_reached")
+						delete(sub.Note, "main_completed_at")
+					}
+					reconcileMultiVersionAggregate(sub, "0")
+					sub.LackEpisode = 1
+					recomputeAggregatePrioritiesFromVersions(sub)
+				}
+			}
+		} else {
+			if containsInt(sub.CompletedEpisodes, 0) {
+				sub.CompletedEpisodes = nil
+				removedSet[0] = struct{}{}
+				changed = true
+			}
+			if _, hasPri := sub.EpisodePriority["0"]; hasPri {
+				delete(sub.EpisodePriority, "0")
+				if len(sub.EpisodePriority) == 0 {
+					sub.EpisodePriority = nil
+				}
+				changed = true
+			}
+			if sub.CurrentPriority != 0 {
+				sub.CurrentPriority = 0
+				changed = true
+			}
+			if existingEx := extractExplicitBestVersionSatisfiedEpisodes(sub); len(existingEx) > 0 {
+				if keptEx, remEx := removeEpisodesFromSlice(existingEx, epSet); len(remEx) > 0 {
+					setExplicitBestVersionSatisfiedEpisodes(sub, keptEx)
+					changed = true
+				}
+			}
+			if byVer := extractExplicitBestVersionSatisfiedEpisodesByVersion(sub); byVer != nil {
+				byVerChanged := false
+				for k, existing := range byVer {
+					if keptEx, remEx := removeEpisodesFromSlice(existing, epSet); len(remEx) > 0 {
+						if len(keptEx) == 0 {
+							delete(byVer, k)
+						} else {
+							byVer[k] = keptEx
+						}
+						byVerChanged = true
+					}
+				}
+				if byVerChanged {
+					setExplicitBestVersionSatisfiedEpisodesByVersion(sub, byVer)
+					changed = true
+				}
+			}
+			if changed {
+				if sub.Note != nil {
+					delete(sub.Note, "top_tier_reached")
+					delete(sub.Note, "main_completed_at")
+				}
+				sub.LackEpisode = 1
+				sub.MissingEpisodes = nil
+			}
+		}
+	} else {
+		// 电视剧分集回退
+		if len(enabled) > 0 {
+			if versionID != "" {
+				vp := sub.VersionProgress[versionID]
+				verChanged := false
+				if kept, rem := removeEpisodesFromSlice(vp.CompletedEpisodes, epSet); len(rem) > 0 {
+					vp.CompletedEpisodes = kept
+					addRemoved(rem)
+					verChanged = true
+				}
+				if len(enabled) == 1 {
+					if keptTop, remTop := removeEpisodesFromSlice(sub.CompletedEpisodes, epSet); len(remTop) > 0 {
+						sub.CompletedEpisodes = keptTop
+						addRemoved(remTop)
+						verChanged = true
+					}
+				}
+				for _, ep := range episodes {
+					epKey := strconv.Itoa(ep)
+					if _, hasPri := vp.EpisodePriority[epKey]; hasPri {
+						delete(vp.EpisodePriority, epKey)
+						verChanged = true
+					}
+				}
+				if len(vp.EpisodePriority) == 0 {
+					vp.EpisodePriority = nil
+				}
+				if byVer := extractExplicitBestVersionSatisfiedEpisodesByVersion(sub); byVer != nil {
+					if keptEx, remEx := removeEpisodesFromSlice(byVer[versionID], epSet); len(remEx) > 0 {
+						if len(keptEx) == 0 {
+							delete(byVer, versionID)
+						} else {
+							byVer[versionID] = keptEx
+						}
+						setExplicitBestVersionSatisfiedEpisodesByVersion(sub, byVer)
+						verChanged = true
+					}
+				}
+				if verChanged {
+					vp.CurrentPriority = 0
+					if sub.VersionProgress == nil {
+						sub.VersionProgress = make(map[string]VersionProgress, len(enabled))
+					}
+					sub.VersionProgress[versionID] = vp
+					// 防止 reconcileTVProgressLocked 在 any/单规则模式下用旧顶层 CompletedEpisodes 倒灌回已回退集
+					sub.CompletedEpisodes, _ = removeEpisodesFromSlice(sub.CompletedEpisodes, epSet)
+					if sub.Note != nil {
+						delete(sub.Note, "top_tier_reached")
+					}
+					recomputeAggregatePrioritiesFromVersions(sub)
+					c.reconcileTVProgressLocked(sub)
+					changed = true
+				}
+			} else {
+				for _, ir := range enabled {
+					vid := ir.Rule.ResolvedID(ir.Index)
+					vp := sub.VersionProgress[vid]
+					verChanged := false
+					if kept, rem := removeEpisodesFromSlice(vp.CompletedEpisodes, epSet); len(rem) > 0 {
+						vp.CompletedEpisodes = kept
+						addRemoved(rem)
+						verChanged = true
+					}
+					for _, ep := range episodes {
+						epKey := strconv.Itoa(ep)
+						if _, hasPri := vp.EpisodePriority[epKey]; hasPri {
+							delete(vp.EpisodePriority, epKey)
+							verChanged = true
+						}
+					}
+					if len(vp.EpisodePriority) == 0 {
+						vp.EpisodePriority = nil
+					}
+					if verChanged {
+						vp.CurrentPriority = 0
+						if sub.VersionProgress == nil {
+							sub.VersionProgress = make(map[string]VersionProgress, len(enabled))
+						}
+						sub.VersionProgress[vid] = vp
+						changed = true
+					}
+				}
+				if keptTop, remTop := removeEpisodesFromSlice(sub.CompletedEpisodes, epSet); len(remTop) > 0 {
+					sub.CompletedEpisodes = keptTop
+					addRemoved(remTop)
+					changed = true
+				}
+				for _, ep := range episodes {
+					epKey := strconv.Itoa(ep)
+					if _, hasPri := sub.EpisodePriority[epKey]; hasPri {
+						delete(sub.EpisodePriority, epKey)
+						changed = true
+					}
+				}
+				if len(sub.EpisodePriority) == 0 {
+					sub.EpisodePriority = nil
+				}
+				if byVer := extractExplicitBestVersionSatisfiedEpisodesByVersion(sub); byVer != nil {
+					byVerChanged := false
+					for k, existing := range byVer {
+						if keptEx, remEx := removeEpisodesFromSlice(existing, epSet); len(remEx) > 0 {
+							if len(keptEx) == 0 {
+								delete(byVer, k)
+							} else {
+								byVer[k] = keptEx
+							}
+							if sub.VersionProgress != nil {
+								if vp, exists := sub.VersionProgress[k]; exists && vp.CurrentPriority != 0 {
+									vp.CurrentPriority = 0
+									sub.VersionProgress[k] = vp
+								}
+							}
+							byVerChanged = true
+						}
+					}
+					if byVerChanged {
+						setExplicitBestVersionSatisfiedEpisodesByVersion(sub, byVer)
+						changed = true
+					}
+				}
+				if existingEx := extractExplicitBestVersionSatisfiedEpisodes(sub); len(existingEx) > 0 {
+					if keptEx, remEx := removeEpisodesFromSlice(existingEx, epSet); len(remEx) > 0 {
+						setExplicitBestVersionSatisfiedEpisodes(sub, keptEx)
+						changed = true
+					}
+				}
+				if changed {
+					sub.CurrentPriority = 0
+					if sub.Note != nil {
+						delete(sub.Note, "top_tier_reached")
+					}
+					recomputeAggregatePrioritiesFromVersions(sub)
+					c.reconcileTVProgressLocked(sub)
+				}
+			}
+		} else {
+			if kept, rem := removeEpisodesFromSlice(sub.CompletedEpisodes, epSet); len(rem) > 0 {
+				sub.CompletedEpisodes = kept
+				addRemoved(rem)
+				changed = true
+			}
+			for _, ep := range episodes {
+				epKey := strconv.Itoa(ep)
+				if _, hasPri := sub.EpisodePriority[epKey]; hasPri {
+					delete(sub.EpisodePriority, epKey)
+					changed = true
+				}
+			}
+			if len(sub.EpisodePriority) == 0 {
+				sub.EpisodePriority = nil
+			}
+			if existingEx := extractExplicitBestVersionSatisfiedEpisodes(sub); len(existingEx) > 0 {
+				if keptEx, remEx := removeEpisodesFromSlice(existingEx, epSet); len(remEx) > 0 {
+					setExplicitBestVersionSatisfiedEpisodes(sub, keptEx)
+					changed = true
+				}
+			}
+			if byVer := extractExplicitBestVersionSatisfiedEpisodesByVersion(sub); byVer != nil {
+				byVerChanged := false
+				for k, existing := range byVer {
+					if keptEx, remEx := removeEpisodesFromSlice(existing, epSet); len(remEx) > 0 {
+						if len(keptEx) == 0 {
+							delete(byVer, k)
+						} else {
+							byVer[k] = keptEx
+						}
+						byVerChanged = true
+					}
+				}
+				if byVerChanged {
+					setExplicitBestVersionSatisfiedEpisodesByVersion(sub, byVer)
+					changed = true
+				}
+			}
+			if changed {
+				sub.CurrentPriority = 0
+				if sub.Note != nil {
+					delete(sub.Note, "top_tier_reached")
+				}
+				c.reconcileTVProgressLocked(sub)
+			}
+		}
+	}
+
+	if len(removedSet) == 0 {
+		return changed, nil
+	}
+	removedEpisodes := make([]int, 0, len(removedSet))
+	for ep := range removedSet {
+		removedEpisodes = append(removedEpisodes, ep)
+	}
+	sort.Ints(removedEpisodes)
+	return changed, removedEpisodes
+}
+
+// RollbackSubscribeEpisodes 由宿主持锁执行受控已完成集数回退：
+// 移除指定已完成集号、同步清理受影响集洗版态、必要时切出 Hold、重算缺集与进度、失效 RSS seen 并锁外广播 subscribe.modified。
+// 重复回退已不在已完成列表且无洗版残留的集号时幂等返回 Changed=false。
+func (c *SubscribeChain) RollbackSubscribeEpisodes(
+	ctx context.Context,
+	subID int64,
+	opts SubscribeRollbackOptions,
+) (*SubscribeRollbackResult, error) {
+	if c == nil || c.deps.Repo == nil {
+		return nil, fmt.Errorf("订阅链或订阅仓储未初始化")
+	}
+	if subID <= 0 {
+		return nil, fmt.Errorf("%w: subscribe_id 必须为正整数", ErrInvalidSubscribeParam)
+	}
+
+	unlock, lerr := c.AcquireSubscribeLock(ctx, subID)
+	if lerr != nil {
+		return nil, lerr
+	}
+	unlocked := false
+	releaseLock := func() {
+		if !unlocked {
+			unlocked = true
+			unlock()
+		}
+	}
+	defer releaseLock()
+
+	sub, err := c.getSubscribeLite(ctx, subID)
+	if err != nil {
+		return nil, err
+	}
+	if sub == nil {
+		return nil, ErrSubscribeNotFound
+	}
+	initSnap := cloneSubscribeUserSnapshot(sub)
+
+	vid, verr := validateVersionIDForSubscribe(sub, opts.VersionID)
+	if verr != nil {
+		return nil, verr
+	}
+	episodes, eerr := validateControlledEpisodesInput(sub, opts.Episodes, sub.Type == domain.MediaTypeMovie)
+	if eerr != nil {
+		return nil, eerr
+	}
+
+	changed, removedEpisodes := c.rollbackCompletedEpisodesLocked(sub, vid, episodes)
+	if changed {
+		if sub.State == SubscribeStateHold {
+			allCollected, wantHold, _, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
+			if !allCollected || !wantHold || topTierReached || sub.BestVersion {
+				sub.State = SubscribeStateRunning
+			}
+		}
+		nowFn := time.Now
+		if c.deps.NowFunc != nil {
+			nowFn = c.deps.NowFunc
+		}
+		sub.LastUpdate = nowFn().Format("2006-01-02 15:04:05")
+
+		if err := c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap); err != nil {
+			return nil, err
+		}
+		c.InvalidateRSSSeenForSubscribe(subID)
+	}
+
+	sat, satEps := c.EvaluateBestVersionStatus(ctx, sub)
+	sub.BestVersionSatisfied = sat
+	sub.BestVersionSatisfiedEpisodes = satEps
+
+	var eventSub *SubscribeRecord
+	if changed && c.deps.Events != nil {
+		eventSub = cloneSubscribeRecordShallow(sub)
+	}
+	releaseLock()
+	if eventSub != nil {
+		c.deps.Events.Publish(ctx, domain.EventSubscribeModified, eventSub)
+	}
+
+	return &SubscribeRollbackResult{
+		Subscribe:       sub,
+		Changed:         changed,
+		RemovedEpisodes: removedEpisodes,
+	}, nil
 }
 
 // MutateSubscribeBestVersion 由宿主持锁执行高层受控洗版达标（mark_satisfied）或优先级回滚（rollback）。

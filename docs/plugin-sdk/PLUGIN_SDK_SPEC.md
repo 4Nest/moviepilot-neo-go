@@ -452,7 +452,7 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 
 | 端点 | Go SDK 方法 | 所需权限 | 说明 |
 |---|---|---|---|
-| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`hook.subscribe_completion_check.v1`、`hook.subscribe_episodes_refresh.v1`、`hook.resource_pipeline.v1`、`hook.transfer_intercept.v1`、`hook.plugin_data_reset.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`transfer.history_delete.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`、`plugin.commands.v1`、`notify.structured.v1`、`notify.plugin_types.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
+| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`hook.subscribe_completion_check.v1`、`hook.subscribe_episodes_refresh.v1`、`hook.resource_pipeline.v1`、`hook.transfer_intercept.v1`、`hook.plugin_data_reset.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.rollback_episodes.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`transfer.history_delete.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`、`plugin.commands.v1`、`notify.structured.v1`、`notify.plugin_types.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
 
 ### 5.1 存储、KV 与配置
 
@@ -516,6 +516,7 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 | `POST /host/v1/subscribes/{exists\|add\|history\|delete\|state\|remove}` | `subscribe:read` / `subscribe:write` | 订阅查重、提交、归档、按用户删除、启停与按 ID 取消 |
 | `POST /host/v1/subscribes/refresh-progress` | `subscribe:write` | 高层受控订阅进度重算（能力标识 `subscribe.mutation.v1`）：传入 `{"subscribe_id": 123}`，由宿主复用媒体库核验、元数据季集数与整理历史重算 `completed_episodes` / `missing_episodes` / `lack_episode` 并记录 `plugin_id` 审计日志 |
 | `POST /host/v1/subscribes/backfill-episodes` | `subscribe:write` | 高层受控已入库集数回填（能力标识 `subscribe.mutation.v1`）：传入 `subscribe_id`、`episodes`（电视剧正整数集号，电影留空或 `[0]`）、可选 `version_id` 与 `mark_best_satisfied`；宿主校验集数边界并统一重算进度与可选顶档优先级 |
+| `POST /host/v1/subscribes/rollback-episodes` | `subscribe:write` | 高层受控已完成集数回退（能力标识 `subscribe.rollback_episodes.v1`，`HostClient.RollbackSubscribeEpisodes`）：传入 `subscribe_id`、`episodes`（电视剧非空正整数集号列表，电影留空或 `[0]`）与可选 `version_id`；持 `SubLock` 从 `completed_episodes`（及目标 `version_id` 的 `version_progress.completed_episodes`）移除指定集号，同步清理受影响集 `episode_priority`/`current_priority`/`best_version_satisfied*` 并在不再满足 Hold 条件时切回 Running，重算 `missing_episodes`/`lack_episode`、失效 RSS seen 并广播 `subscribe.modified`；重复回退不在已完成列表中的集号时幂等返回 `changed: false`；`PUT /host/v1/subscribes/{id}` 与 `PUT /api/v1/subscribe/{id}` 对 `completed_episodes` 的 `422` 保护保持不变 |
 | `POST /host/v1/subscribes/best-version` | `subscribe:write` | 高层受控洗版达标与优先级回滚（能力标识 `subscribe.mutation.v1`）：传入 `subscribe_id`、`action`（`mark_satisfied` \| `rollback`）、可选 `episodes`、`version_id` 与 `archive_if_complete`；由宿主内部通过 Neo `EncodePriority` 编码维护顶档/清零与状态机一致性，绝不暴露裸写 `username` 或任意运行态覆盖 |
 | `GET /host/v1/users` / `POST /host/v1/users/{status\|rename\|delete}` | `user:read` / `user:write` | 本地非超管用户管理 |
 | `POST /host/v1/notify/{send\|edit\|tg-approvers}` | `notify:send` | 发送/编辑通知与校验 TG 审批人 |
@@ -639,6 +640,14 @@ rolled, err := host.MutateSubscribeBestVersion(ctx, pluginsdk.MutateSubscribeBes
 	SubscribeID: subID,
 	Action:      pluginsdk.SubscribeBestVersionActionRollback,
 	Episodes:    []int{2},
+})
+
+// 5. 受控回退已完成集数并同步清理洗版态（能力标识 subscribe.rollback_episodes.v1，需 subscribe:write 权限）
+// 电视剧传正整数集号，电影传 nil 或 []int{0}；多版本可传 version_id 仅回退指定版本
+rolledBack, err := host.RollbackSubscribeEpisodes(ctx, pluginsdk.RollbackSubscribeEpisodesRequest{
+	SubscribeID: subID,
+	Episodes:    []int{2},
+	VersionID:   "", // 可选：多版本订阅目标版本 ID
 })
 ```
 

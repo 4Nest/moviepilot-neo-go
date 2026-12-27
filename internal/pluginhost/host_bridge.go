@@ -194,6 +194,9 @@ func (m *Manager) HostFeatures() []string {
 		if _, ok := m.caps.Subscribes.(SubscribeMutationGateway); ok {
 			features = append(features, pluginsdk.HostFeatureSubscribeMutation)
 		}
+		if _, ok := m.caps.Subscribes.(SubscribeEpisodeRollbackGateway); ok {
+			features = append(features, pluginsdk.HostFeatureSubscribeRollbackEpisodes)
+		}
 		if _, ok := m.caps.Subscribes.(SubscribeMissingResolver); ok {
 			features = append(features, pluginsdk.HostFeatureSubscribeResolveMissing)
 		}
@@ -1547,6 +1550,70 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			auditFields["completed_count"] = len(res.Subscribe.CompletedEpisodes)
 		}
 		m.logHost("INFO", "plugin:"+pluginID, "插件受控回填订阅集数完成", auditFields)
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	// 高层受控已完成集数回退（持 SubLock 移除已完成集号、同步清理受影响集洗版态并重算缺集，需 subscribe:write + 审计日志）
+	mux.HandleFunc("/host/v1/subscribes/rollback-episodes", withAuth(pluginsdk.PermSubscribeWrite, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		roller, ok := m.caps.Subscribes.(SubscribeEpisodeRollbackGateway)
+		if !ok || roller == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrSubscribeUnavailable.Error()})
+			return
+		}
+		var req pluginsdk.RollbackSubscribeEpisodesRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "请求体解析失败: " + err.Error()})
+			return
+		}
+		if req.SubscribeID <= 0 {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "subscribe_id 必须为正整数"})
+			return
+		}
+		req.VersionID = strings.TrimSpace(req.VersionID)
+		pluginID := mp.getManifest().ID
+		res, err := roller.RollbackSubscribeEpisodes(r.Context(), pluginID, req)
+		if err != nil {
+			m.logHost("WARN", "plugin:"+pluginID, "插件受控回退订阅已完成集数失败", map[string]any{
+				"plugin_id":    pluginID,
+				"action":       "rollback_episodes",
+				"subscribe_id": req.SubscribeID,
+				"episodes":     req.Episodes,
+				"version_id":   req.VersionID,
+				"error":        sanitizeBridgeErrorText(err.Error()),
+			})
+			writeSubscribeMutationBridgeError(w, err)
+			return
+		}
+		if res == nil {
+			res = &pluginsdk.RollbackSubscribeEpisodesResponse{Success: true}
+		} else if res.Subscribe != nil {
+			clean := sanitizePluginSubscribeItem(*res.Subscribe)
+			cp := *res
+			cp.Subscribe = &clean
+			res = &cp
+		}
+		auditFields := map[string]any{
+			"plugin_id":        pluginID,
+			"action":           "rollback_episodes",
+			"subscribe_id":     req.SubscribeID,
+			"episodes":         req.Episodes,
+			"version_id":       req.VersionID,
+			"changed":          res.Changed,
+			"removed_episodes": res.RemovedEpisodes,
+		}
+		if res.Subscribe != nil {
+			auditFields["state"] = res.Subscribe.State
+			auditFields["best_version_satisfied"] = res.Subscribe.BestVersionSatisfied
+			if res.Subscribe.LackEpisode != nil {
+				auditFields["lack_episode"] = *res.Subscribe.LackEpisode
+			}
+			auditFields["completed_count"] = len(res.Subscribe.CompletedEpisodes)
+		}
+		m.logHost("INFO", "plugin:"+pluginID, "插件受控回退订阅已完成集数完成", auditFields)
 		writeBridgeJSON(w, http.StatusOK, res)
 	}))
 

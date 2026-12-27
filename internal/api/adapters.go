@@ -2490,6 +2490,7 @@ func (a *pluginSubscribeAdapter) AddSubscribeHistory(ctx context.Context, req pl
 
 var _ pluginhost.SubscribeHistoryReader = (*pluginSubscribeAdapter)(nil)
 var _ pluginhost.SubscribeMutationGateway = (*pluginSubscribeAdapter)(nil)
+var _ pluginhost.SubscribeEpisodeRollbackGateway = (*pluginSubscribeAdapter)(nil)
 
 func mapSubscribeMutationError(err error) error {
 	if err == nil {
@@ -2604,6 +2605,52 @@ func (a *pluginSubscribeAdapter) BackfillSubscribeEpisodes(
 		Success:   true,
 		Message:   "已受控回填订阅进度",
 		Subscribe: &item,
+	}, nil
+}
+
+func (a *pluginSubscribeAdapter) RollbackSubscribeEpisodes(
+	ctx context.Context,
+	pluginID string,
+	req pluginsdk.RollbackSubscribeEpisodesRequest,
+) (*pluginsdk.RollbackSubscribeEpisodesResponse, error) {
+	a.mu.RLock()
+	sc := a.chain
+	a.mu.RUnlock()
+	if sc == nil {
+		return nil, pluginhost.ErrSubscribeUnavailable
+	}
+	res, err := sc.RollbackSubscribeEpisodes(ctx, req.SubscribeID, chain.SubscribeRollbackOptions{
+		Episodes:  req.Episodes,
+		VersionID: req.VersionID,
+	})
+	if err != nil {
+		return nil, mapSubscribeMutationError(err)
+	}
+	item := a.toPluginSubscribeItem(ctx, res.Subscribe)
+	if a.logs != nil {
+		a.logs.Logger(domain.ScopeSubscribe).InfoContext(ctx, "插件受控回退订阅已完成集数完成",
+			"plugin_id", pluginID,
+			"sub_id", res.Subscribe.ID,
+			"name", res.Subscribe.Name,
+			"season", res.Subscribe.Season,
+			"episodes", req.Episodes,
+			"version_id", req.VersionID,
+			"changed", res.Changed,
+			"removed_episodes", res.RemovedEpisodes,
+			"lack_episode", res.Subscribe.LackEpisode,
+			"best_version_satisfied", item.BestVersionSatisfied,
+		)
+	}
+	msg := "目标集数未在已完成列表中，无需回退"
+	if res.Changed {
+		msg = "已受控回退订阅已完成集数"
+	}
+	return &pluginsdk.RollbackSubscribeEpisodesResponse{
+		Success:         true,
+		Message:         msg,
+		Changed:         res.Changed,
+		RemovedEpisodes: res.RemovedEpisodes,
+		Subscribe:       &item,
 	}, nil
 }
 

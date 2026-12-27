@@ -1107,6 +1107,15 @@ func (c *HostClient) BackfillSubscribeEpisodes(ctx context.Context, req Backfill
 	return &out, nil
 }
 
+// RollbackSubscribeEpisodes 请求宿主受控回退指定订阅的已完成集数、同步清理受影响集洗版态并重算缺集进度（需 subscribe:write 权限）。
+func (c *HostClient) RollbackSubscribeEpisodes(ctx context.Context, req RollbackSubscribeEpisodesRequest) (*RollbackSubscribeEpisodesResponse, error) {
+	var out RollbackSubscribeEpisodesResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/subscribes/rollback-episodes", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // MutateSubscribeBestVersion 请求宿主执行受控洗版达标（mark_satisfied）或优先级回滚（rollback）动作（需 subscribe:write 权限）。
 func (c *HostClient) MutateSubscribeBestVersion(ctx context.Context, req MutateSubscribeBestVersionRequest) (*SubscribeMutationResponse, error) {
 	var out SubscribeMutationResponse

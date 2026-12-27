@@ -125,6 +125,15 @@ func cloneSubscribeRecordShallow(src *SubscribeRecord) *SubscribeRecord {
 	if len(src.CompletedEpisodes) > 0 {
 		cp.CompletedEpisodes = append([]int(nil), src.CompletedEpisodes...)
 	}
+	if len(src.BestVersionSatisfiedEpisodes) > 0 {
+		cp.BestVersionSatisfiedEpisodes = append([]int(nil), src.BestVersionSatisfiedEpisodes...)
+	}
+	if len(src.MissingEpisodes) > 0 {
+		cp.MissingEpisodes = make(map[string][]int, len(src.MissingEpisodes))
+		for k, v := range src.MissingEpisodes {
+			cp.MissingEpisodes[k] = append([]int(nil), v...)
+		}
+	}
 	if len(src.Sites) > 0 {
 		cp.Sites = append([]int64(nil), src.Sites...)
 	}
@@ -135,6 +144,22 @@ func cloneSubscribeRecordShallow(src *SubscribeRecord) *SubscribeRecord {
 		cp.EpisodePriority = make(map[string]int, len(src.EpisodePriority))
 		for k, v := range src.EpisodePriority {
 			cp.EpisodePriority[k] = v
+		}
+	}
+	if len(src.VersionProgress) > 0 {
+		cp.VersionProgress = make(map[string]VersionProgress, len(src.VersionProgress))
+		for k, vp := range src.VersionProgress {
+			vpCopy := vp
+			if len(vp.CompletedEpisodes) > 0 {
+				vpCopy.CompletedEpisodes = append([]int(nil), vp.CompletedEpisodes...)
+			}
+			if len(vp.EpisodePriority) > 0 {
+				vpCopy.EpisodePriority = make(map[string]int, len(vp.EpisodePriority))
+				for ek, ev := range vp.EpisodePriority {
+					vpCopy.EpisodePriority[ek] = ev
+				}
+			}
+			cp.VersionProgress[k] = vpCopy
 		}
 	}
 	if len(src.Note) > 0 {
