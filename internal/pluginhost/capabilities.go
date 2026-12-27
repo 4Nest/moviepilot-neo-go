@@ -98,6 +98,12 @@ type SubscribeMutationGateway interface {
 	MutateSubscribeBestVersion(ctx context.Context, pluginID string, req pluginsdk.MutateSubscribeBestVersionRequest) (*pluginsdk.SubscribeMutationResponse, error)
 }
 
+// SubscribeEpisodeRollbackGateway 为 SubscribeGateway 的可选扩展子接口，
+// 提供由宿主持锁执行的受控已完成集数回退能力（同步清理受影响集洗版态并重算缺集进度）。
+type SubscribeEpisodeRollbackGateway interface {
+	RollbackSubscribeEpisodes(ctx context.Context, pluginID string, req pluginsdk.RollbackSubscribeEpisodesRequest) (*pluginsdk.RollbackSubscribeEpisodesResponse, error)
+}
+
 // MediaLibraryExistsGateway 提供媒体库存在性检查能力（复用宿主 LibraryChecker 与 mediaserveritem 索引）。
 type MediaLibraryExistsGateway interface {
 	CheckMediaLibraryExists(ctx context.Context, req pluginsdk.MediaLibraryExistsRequest) (*pluginsdk.MediaLibraryExistsResponse, error)

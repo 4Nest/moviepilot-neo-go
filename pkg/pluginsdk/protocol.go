@@ -55,6 +55,7 @@ const (
 	HostFeatureSubscribeSkipNotify        = "subscribe.skip_notify.v1"
 	HostFeatureSubscribeControl           = "subscribe.control.v1"
 	HostFeatureSubscribeMutation          = "subscribe.mutation.v1"
+	HostFeatureSubscribeRollbackEpisodes  = "subscribe.rollback_episodes.v1"
 	HostFeatureSubscribeResolveMissing    = "subscribe.resolve_missing.v1"
 	HostFeatureSubscribeCRUD              = "subscribe.crud.v1"
 	HostFeatureSubscribeCandidateEvidence = "subscribe.candidate_evidence.v1"
@@ -718,6 +719,22 @@ type BackfillSubscribeEpisodesRequest struct {
 	Episodes          []int  `json:"episodes,omitempty"`            // 电视剧必填（正整数集号）；电影可留空或传 [0]
 	VersionID         string `json:"version_id,omitempty"`          // 可选：多版本订阅目标版本 ID
 	MarkBestSatisfied bool   `json:"mark_best_satisfied,omitempty"` // 可选：回填同时将目标集标记为洗版达标（仅启用洗版时生效）
+}
+
+// RollbackSubscribeEpisodesRequest 请求宿主受控回退指定订阅的已完成集数并同步清理受影响集洗版态（绝不由插件直接裸写 completed_episodes）。
+type RollbackSubscribeEpisodesRequest struct {
+	SubscribeID int64  `json:"subscribe_id"`
+	Episodes    []int  `json:"episodes,omitempty"`   // 电视剧必填（正整数集号）；电影可留空或传 [0]
+	VersionID   string `json:"version_id,omitempty"` // 可选：多版本订阅目标版本 ID
+}
+
+// RollbackSubscribeEpisodesResponse 是受控回退订阅已完成集数的响应。
+type RollbackSubscribeEpisodesResponse struct {
+	Success         bool           `json:"success"`
+	Message         string         `json:"message,omitempty"`
+	Changed         bool           `json:"changed"`
+	RemovedEpisodes []int          `json:"removed_episodes,omitempty"`
+	Subscribe       *SubscribeItem `json:"subscribe,omitempty"`
 }
 
 // MutateSubscribeBestVersionRequest 请求宿主执行受控洗版达标或优先级回滚动作。
