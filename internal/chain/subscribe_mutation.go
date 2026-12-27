@@ -876,9 +876,6 @@ func (c *SubscribeChain) applyCompletedEpisodesLocked(sub *SubscribeRecord, vers
 		return
 	}
 	if sub.Type == domain.MediaTypeMovie {
-		if !containsInt(sub.CompletedEpisodes, 0) {
-			sub.CompletedEpisodes = []int{0}
-		}
 		if enabled := enabledIndexedVersionRules(sub); len(enabled) > 0 {
 			if sub.VersionProgress == nil {
 				sub.VersionProgress = make(map[string]VersionProgress, len(enabled))
@@ -895,6 +892,15 @@ func (c *SubscribeChain) applyCompletedEpisodesLocked(sub *SubscribeRecord, vers
 				sub.VersionProgress[vid] = vp
 			}
 			reconcileMultiVersionAggregate(sub, "0")
+			if len(sub.CompletedEpisodes) > 0 {
+				sub.LackEpisode = 0
+			} else {
+				sub.LackEpisode = 1
+			}
+			return
+		}
+		if !containsInt(sub.CompletedEpisodes, 0) {
+			sub.CompletedEpisodes = []int{0}
 		}
 		sub.LackEpisode = 0
 		return
@@ -964,15 +970,14 @@ func (c *SubscribeChain) BackfillSubscribeEpisodes(
 		c.applyTopTierPriorityForEpisodesLocked(sub, vid, episodes)
 	}
 	sub.LastUpdate = time.Now().Format("2006-01-02 15:04:05")
+	sat, satEps := c.EvaluateBestVersionStatus(ctx, sub)
+	sub.BestVersionSatisfied = sat
+	sub.BestVersionSatisfiedEpisodes = satEps
 
 	if err := c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap); err != nil {
 		return nil, err
 	}
 	c.InvalidateRSSSeenForSubscribe(subID)
-
-	sat, satEps := c.EvaluateBestVersionStatus(ctx, sub)
-	sub.BestVersionSatisfied = sat
-	sub.BestVersionSatisfiedEpisodes = satEps
 	return sub, nil
 }
 
@@ -1028,11 +1033,13 @@ func (c *SubscribeChain) rollbackCompletedEpisodesLocked(sub *SubscribeRecord, v
 			if versionID != "" {
 				vp := sub.VersionProgress[versionID]
 				verChanged := false
-				if containsInt(vp.CompletedEpisodes, 0) {
+				if containsInt(vp.CompletedEpisodes, 0) || vp.Completed {
+					if containsInt(vp.CompletedEpisodes, 0) {
+						removedSet[0] = struct{}{}
+					}
 					vp.CompletedEpisodes = nil
 					vp.Completed = false
 					vp.LackEpisode = 1
-					removedSet[0] = struct{}{}
 					verChanged = true
 				}
 				if _, hasPri := vp.EpisodePriority["0"]; hasPri {
@@ -1057,6 +1064,55 @@ func (c *SubscribeChain) rollbackCompletedEpisodesLocked(sub *SubscribeRecord, v
 						verChanged = true
 					}
 				}
+				// 单启用版本规则或仅存历史孤立顶层 [0] 时同步清理顶层残留，
+				// 防止回退后顶层残留过期 [0] 或后续 RecomputeSubscribeProgress 倒灌回目标版本。
+				if len(enabled) == 1 {
+					if containsInt(sub.CompletedEpisodes, 0) {
+						sub.CompletedEpisodes = nil
+						removedSet[0] = struct{}{}
+						verChanged = true
+					}
+					if _, hasPri := sub.EpisodePriority["0"]; hasPri {
+						delete(sub.EpisodePriority, "0")
+						if len(sub.EpisodePriority) == 0 {
+							sub.EpisodePriority = nil
+						}
+						verChanged = true
+					}
+					if sub.CurrentPriority != 0 {
+						sub.CurrentPriority = 0
+						verChanged = true
+					}
+					if existingEx := extractExplicitBestVersionSatisfiedEpisodes(sub); len(existingEx) > 0 {
+						if keptEx, remEx := removeEpisodesFromSlice(existingEx, epSet); len(remEx) > 0 {
+							setExplicitBestVersionSatisfiedEpisodes(sub, keptEx)
+							verChanged = true
+						}
+					}
+				} else if containsInt(sub.CompletedEpisodes, 0) {
+					modeAny := strings.EqualFold(strings.TrimSpace(sub.VersionMode), "any")
+					if modeAny {
+						anyVerDone := false
+						for _, ir := range enabled {
+							if containsInt(sub.VersionProgress[ir.Rule.ResolvedID(ir.Index)].CompletedEpisodes, 0) {
+								anyVerDone = true
+								break
+							}
+						}
+						if !anyVerDone {
+							if idx, rule, ok := firstEnabledVersionRuleForAnyMode(sub); ok && rule.ResolvedID(idx) == versionID {
+								sub.CompletedEpisodes = nil
+								removedSet[0] = struct{}{}
+								verChanged = true
+							}
+						}
+					} else if !containsInt(vp.CompletedEpisodes, 0) {
+						// all 模式下目标版本未完成时，顶层不得残留过期的 [0]
+						sub.CompletedEpisodes = nil
+						removedSet[0] = struct{}{}
+						verChanged = true
+					}
+				}
 				if verChanged {
 					if vp.State == SubscribeStateHold {
 						vp.State = SubscribeStateRunning
@@ -1066,6 +1122,8 @@ func (c *SubscribeChain) rollbackCompletedEpisodesLocked(sub *SubscribeRecord, v
 					}
 					sub.VersionProgress[versionID] = vp
 					changed = true
+					// 先清除旧顶层完成态，再按 version_mode（any/all）从各启用版本聚合重算，保证顶层自洽且无倒灌
+					sub.CompletedEpisodes = nil
 					if sub.Note != nil {
 						delete(sub.Note, "top_tier_reached")
 					}
@@ -1076,6 +1134,11 @@ func (c *SubscribeChain) rollbackCompletedEpisodesLocked(sub *SubscribeRecord, v
 						sub.LackEpisode = 1
 						if sub.Note != nil {
 							delete(sub.Note, "main_completed_at")
+						}
+						if existingEx := extractExplicitBestVersionSatisfiedEpisodes(sub); len(existingEx) > 0 {
+							if keptEx, remEx := removeEpisodesFromSlice(existingEx, epSet); len(remEx) > 0 {
+								setExplicitBestVersionSatisfiedEpisodes(sub, keptEx)
+							}
 						}
 					}
 					recomputeAggregatePrioritiesFromVersions(sub)
@@ -1468,15 +1531,20 @@ func (c *SubscribeChain) RollbackSubscribeEpisodes(
 		}
 		sub.LastUpdate = nowFn().Format("2006-01-02 15:04:05")
 
+		// 在落盘前重算 BestVersionSatisfied*，确保仓储持久化状态与接口返回值完全一致
+		sat, satEps := c.EvaluateBestVersionStatus(ctx, sub)
+		sub.BestVersionSatisfied = sat
+		sub.BestVersionSatisfiedEpisodes = satEps
+
 		if err := c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap); err != nil {
 			return nil, err
 		}
 		c.InvalidateRSSSeenForSubscribe(subID)
+	} else {
+		sat, satEps := c.EvaluateBestVersionStatus(ctx, sub)
+		sub.BestVersionSatisfied = sat
+		sub.BestVersionSatisfiedEpisodes = satEps
 	}
-
-	sat, satEps := c.EvaluateBestVersionStatus(ctx, sub)
-	sub.BestVersionSatisfied = sat
-	sub.BestVersionSatisfiedEpisodes = satEps
 
 	var eventSub *SubscribeRecord
 	if changed && c.deps.Events != nil {
@@ -1736,6 +1804,9 @@ func (c *SubscribeChain) MutateSubscribeBestVersion(
 			sub.State = SubscribeStateRunning
 		}
 		sub.LastUpdate = time.Now().Format("2006-01-02 15:04:05")
+		sat, satEps := c.EvaluateBestVersionStatus(ctx, sub)
+		sub.BestVersionSatisfied = sat
+		sub.BestVersionSatisfiedEpisodes = satEps
 
 		if err := c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap); err != nil {
 			return nil, err
@@ -1744,10 +1815,6 @@ func (c *SubscribeChain) MutateSubscribeBestVersion(
 			c.ReleaseLeasesBySubscribeID(subID)
 		}
 		c.InvalidateRSSSeenForSubscribe(subID)
-
-		sat, satEps := c.EvaluateBestVersionStatus(ctx, sub)
-		sub.BestVersionSatisfied = sat
-		sub.BestVersionSatisfiedEpisodes = satEps
 		return &SubscribeBestVersionMutationResult{
 			Subscribe: sub,
 			Archived:  false,
