@@ -153,11 +153,13 @@ func executeSiteFetchTorrent(ctx context.Context, provider SiteProfileProvider, 
 		ua = defaultSiteFetchUA
 	}
 
+	limiter, _ := provider.(SiteRateLimiter)
+
 	schemaLower := strings.ToLower(strings.TrimSpace(profile.Schema))
 
 	// 分支 1：MTorrent 等 API 换票协议站点（服务端换取一次性下载链接并直接拉取 .torrent，绝不向插件暴露临时链接）
 	if schemaLower == "mtorrent" && (downloadURL == "" || isMTorrentGenDlTokenPath(downloadURL)) {
-		return executeMTorrentSiteFetchTorrent(ctx, profile, torrentID, downloadURL, timeout, ua, secretList)
+		return executeMTorrentSiteFetchTorrent(ctx, limiter, profile, torrentID, downloadURL, timeout, ua, secretList)
 	}
 
 	// 解析站点 Web 主基址（以及可选的可信 API 基址）
@@ -225,7 +227,7 @@ func executeSiteFetchTorrent(ctx context.Context, provider SiteProfileProvider, 
 		cookie:        strings.TrimSpace(profile.Cookie),
 		referer:       webBase.Scheme + "://" + webBase.Host + "/",
 	}
-	return downloadAndValidateSiteTorrent(ctx, profile, targetURL, torrentID, timeout, authCfg, secretList)
+	return downloadAndValidateSiteTorrent(ctx, limiter, profile, targetURL, torrentID, timeout, authCfg, secretList)
 }
 
 func isMTorrentGenDlTokenPath(raw string) bool {
@@ -450,6 +452,7 @@ func buildTorrentDownloadURLBySchema(
 
 func executeMTorrentSiteFetchTorrent(
 	ctx context.Context,
+	limiter SiteRateLimiter,
 	profile *SiteFetchProfile,
 	torrentID string,
 	downloadURL string,
@@ -555,6 +558,10 @@ func executeMTorrentSiteFetchTorrent(
 	hreq.Header.Set("User-Agent", ua)
 	hreq.Header.Set(apiAuthHeader, apiAuthValue)
 
+	if rlErr := waitSiteRateLimitBeforeRequest(ctx, limiter, profile, genEndpoint, timeout); rlErr != nil {
+		return nil, rlErr
+	}
+
 	resp, err := cli1.Do(hreq)
 	if err != nil {
 		status := http.StatusBadGateway
@@ -564,6 +571,20 @@ func executeMTorrentSiteFetchTorrent(
 		return nil, &siteFetchError{status: status, msg: sanitizeSiteFetchErrMsg(fmt.Sprintf("换取种子下载链接失败: %v", err), profile, secretList...)}
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		sec := recordUpstreamSiteRateLimit(ctx, limiter, profile, genEndpoint, resp, "插件 FetchSiteTorrent 换票上游返回 HTTP 429 限流")
+		msg := "换取种子下载链接触发站点 HTTP 429 限流"
+		if sec > 0 {
+			msg = fmt.Sprintf("%s，请在 %d 秒后重试", msg, sec)
+		}
+		return nil, &siteFetchError{
+			status:        http.StatusTooManyRequests,
+			code:          pluginsdk.HostErrorCodeRateLimited,
+			retryAfterSec: sec,
+			msg:           msg,
+		}
+	}
 
 	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxMTorrentExchangeRespBytes+1))
 	if rerr != nil {
@@ -613,7 +634,7 @@ func executeMTorrentSiteFetchTorrent(
 		ua:        ua,
 		noAuth:    true,
 	}
-	return downloadAndValidateSiteTorrent(ctx, profile, dlParsed, torrentID, timeout, step2Auth, allSecrets)
+	return downloadAndValidateSiteTorrent(ctx, limiter, profile, dlParsed, torrentID, timeout, step2Auth, allSecrets)
 }
 
 func parseMTorrentExchangeResponse(raw []byte, profile *SiteFetchProfile, secretList []string) (string, *siteFetchError) {
@@ -774,6 +795,7 @@ func stripAllAuthHeaders(h http.Header) {
 
 func downloadAndValidateSiteTorrent(
 	ctx context.Context,
+	limiter SiteRateLimiter,
 	profile *SiteFetchProfile,
 	targetURL *url.URL,
 	torrentID string,
@@ -807,6 +829,10 @@ func downloadAndValidateSiteTorrent(
 		}
 	}
 
+	if rlErr := waitSiteRateLimitBeforeRequest(ctx, limiter, profile, targetURL, timeout); rlErr != nil {
+		return nil, rlErr
+	}
+
 	resp, err := cli.Do(hreq)
 	if err != nil {
 		status := http.StatusBadGateway
@@ -816,6 +842,20 @@ func downloadAndValidateSiteTorrent(
 		return nil, &siteFetchError{status: status, msg: sanitizeSiteFetchErrMsg(fmt.Sprintf("抓取种子失败: %v", err), profile, secretList...)}
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		sec := recordUpstreamSiteRateLimit(ctx, limiter, profile, targetURL, resp, "插件 FetchSiteTorrent 下载上游返回 HTTP 429 限流")
+		msg := "站点返回 HTTP 429 限流，无法获取种子文件"
+		if sec > 0 {
+			msg = fmt.Sprintf("%s，请在 %d 秒后重试", msg, sec)
+		}
+		return nil, &siteFetchError{
+			status:        http.StatusTooManyRequests,
+			code:          pluginsdk.HostErrorCodeRateLimited,
+			retryAfterSec: sec,
+			msg:           msg,
+		}
+	}
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, &siteFetchError{status: http.StatusBadGateway, msg: fmt.Sprintf("站点拒绝种子下载请求 (HTTP %d)，请检查站点认证配置", resp.StatusCode)}

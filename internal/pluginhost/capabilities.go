@@ -378,27 +378,37 @@ type SiteGateway interface {
 
 // SiteFetchProfile 描述宿主内部用于站点代发的站点配置与凭据（严禁序列化或暴露给插件）。
 type SiteFetchProfile struct {
-	ID       int64
-	Name     string
-	Domain   string
-	URL      string
-	APIURL   string // 站点可信 API 基址（仅 target=api 时生效）
-	RSS      string // 宿主站点已配置的 RSS URL（仅宿主内存提取 rsskey/passkey，严禁暴露给插件）
-	Passkey  string // 宿主站点可选显式 Passkey（仅宿主内存使用，严禁暴露给插件）
-	Schema   string // 站点协议架构标识（如 SunnyPT / MTorrent / NexusPhp）
-	UA       string
-	Cookie   string
-	APIKey   string
-	Token    string
-	Proxy    bool
-	ProxyURL string
-	Timeout  int
-	Enabled  bool
+	ID            int64
+	Name          string
+	Domain        string
+	URL           string
+	APIURL        string // 站点可信 API 基址（仅 target=api 时生效）
+	RSS           string // 宿主站点已配置的 RSS URL（仅宿主内存提取 rsskey/passkey，严禁暴露给插件）
+	Passkey       string // 宿主站点可选显式 Passkey（仅宿主内存使用，严禁暴露给插件）
+	Schema        string // 站点协议架构标识（如 SunnyPT / MTorrent / NexusPhp）
+	UA            string
+	Cookie        string
+	APIKey        string
+	Token         string
+	Proxy         bool
+	ProxyURL      string
+	Timeout       int
+	LimitInterval int // 站点访问频率流控周期（秒）
+	LimitCount    int // 站点访问频率单位周期最大请求次数
+	LimitSeconds  int // 站点单次请求最小间隔（秒）
+	Enabled       bool
 }
 
 // SiteProfileProvider 为 SiteGateway 的可选扩展接口，供宿主内部代发引擎按 site_id 读取站点配置与凭据。
 type SiteProfileProvider interface {
 	GetSiteFetchProfile(ctx context.Context, siteID int64) (*SiteFetchProfile, error)
+}
+
+// SiteRateLimiter 为 SiteGateway 的可选扩展接口，由 L4 桥接到宿主共享 SiteHealthSentinel，
+// 使插件站点代发（SiteFetch / FetchSiteTorrent）与宿主自有链路共享站点访问频率流控与 HTTP 429 冷却窗口。
+type SiteRateLimiter interface {
+	WaitSiteRateLimit(ctx context.Context, domain string, limitInterval, limitCount, limitSeconds int, maxWait time.Duration) (limited bool, reason string, retryAfter time.Duration)
+	RecordSiteRateLimit(ctx context.Context, domain string, retryAfter time.Duration, reason string) time.Duration
 }
 
 // MediaServerRefreshGateway 封装 Emby / Jellyfin / Plex 刷新能力（API Key 永不出宿主）。

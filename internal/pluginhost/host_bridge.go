@@ -184,6 +184,9 @@ func (m *Manager) HostFeatures() []string {
 	if m.caps.Sites != nil {
 		if _, ok := m.caps.Sites.(SiteProfileProvider); ok {
 			features = append(features, pluginsdk.HostFeatureSiteFetch, pluginsdk.HostFeatureSiteFetchAPI, pluginsdk.HostFeatureSiteFetchTorrent)
+			if _, hasRL := m.caps.Sites.(SiteRateLimiter); hasRL {
+				features = append(features, pluginsdk.HostFeatureSiteRateLimit)
+			}
 		}
 	}
 	if m.caps.Subscribes != nil {
@@ -2479,21 +2482,24 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		// 强类型白名单投影：仅保留脱敏元数据与布尔状态，确保绝不泄露 Cookie/UA/APIKey/Token/Proxy/Passkey/RSS
+		// 强类型白名单投影：仅保留脱敏元数据、布尔状态与非敏感流控参数，确保绝不泄露 Cookie/UA/APIKey/Token/Proxy/Passkey/RSS
 		clean := make([]pluginsdk.SiteSummary, 0, len(rawSites))
 		for _, s := range rawSites {
 			clean = append(clean, pluginsdk.SiteSummary{
-				ID:          s.ID,
-				Name:        s.Name,
-				Domain:      s.Domain,
-				Enabled:     s.Enabled,
-				Public:      s.Public,
-				RSS:         s.RSS,
-				Schema:      s.Schema,
-				SupportsAPI: SchemaSupportsAPI(s.Schema),
-				APIURLHost:  SanitizeAPIURLHost(s.APIURLHost),
-				HasAPIKey:   s.HasAPIKey,
-				HasCookie:   s.HasCookie,
+				ID:            s.ID,
+				Name:          s.Name,
+				Domain:        s.Domain,
+				Enabled:       s.Enabled,
+				Public:        s.Public,
+				RSS:           s.RSS,
+				Schema:        s.Schema,
+				SupportsAPI:   SchemaSupportsAPI(s.Schema),
+				APIURLHost:    SanitizeAPIURLHost(s.APIURLHost),
+				HasAPIKey:     s.HasAPIKey,
+				HasCookie:     s.HasCookie,
+				LimitInterval: max(0, s.LimitInterval),
+				LimitCount:    max(0, s.LimitCount),
+				LimitSeconds:  max(0, s.LimitSeconds),
 			})
 		}
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"sites": clean})
@@ -2516,16 +2522,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		res, err := executeSiteFetch(r.Context(), provider, req)
 		if err != nil {
-			status := http.StatusBadGateway
-			var sfe *siteFetchError
-			if errors.As(err, &sfe) && sfe.status > 0 {
-				status = sfe.status
-			}
-			if status == http.StatusForbidden {
-				writeBridgePolicyDenied(w, err.Error())
-				return
-			}
-			writeBridgeJSON(w, status, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			writeSiteFetchBridgeError(w, err)
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, res)
@@ -2548,16 +2545,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		res, err := executeSiteFetchTorrent(r.Context(), provider, req)
 		if err != nil {
-			status := http.StatusBadGateway
-			var sfe *siteFetchError
-			if errors.As(err, &sfe) && sfe.status > 0 {
-				status = sfe.status
-			}
-			if status == http.StatusForbidden {
-				writeBridgePolicyDenied(w, err.Error())
-				return
-			}
-			writeBridgeJSON(w, status, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			writeSiteFetchBridgeError(w, err)
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, res)
@@ -3337,6 +3325,39 @@ func writeBridgeJSON(w http.ResponseWriter, status int, payload any) {
 func writeBridgePolicyDenied(w http.ResponseWriter, msg string) {
 	w.Header().Set(pluginsdk.HeaderHostRejectReason, pluginsdk.HostRejectReasonPolicy)
 	writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: msg})
+}
+
+func writeSiteFetchBridgeError(w http.ResponseWriter, err error) {
+	status := http.StatusBadGateway
+	var sfe *siteFetchError
+	if errors.As(err, &sfe) && sfe.status > 0 {
+		status = sfe.status
+	}
+	if status == http.StatusForbidden {
+		writeBridgePolicyDenied(w, err.Error())
+		return
+	}
+	if status == http.StatusTooManyRequests {
+		code := pluginsdk.HostErrorCodeRateLimited
+		retryAfter := 0
+		if sfe != nil {
+			if strings.TrimSpace(sfe.code) != "" {
+				code = strings.TrimSpace(sfe.code)
+			}
+			retryAfter = sfe.retryAfterSec
+		}
+		if retryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		}
+		writeBridgeJSON(w, http.StatusTooManyRequests, pluginsdk.HostRateLimitErrorResponse{
+			Success:    false,
+			Code:       code,
+			Message:    err.Error(),
+			RetryAfter: retryAfter,
+		})
+		return
+	}
+	writeBridgeJSON(w, status, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 }
 
 var (

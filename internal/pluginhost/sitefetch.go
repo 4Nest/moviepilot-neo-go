@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,22 +24,158 @@ import (
 )
 
 const (
-	defaultSiteFetchUA      = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	defaultSiteFetchTimeout = 18 * time.Second
-	maxSiteFetchTimeout     = 30 * time.Second
-	maxSiteFetchBodyBytes   = 8 << 20 // 8 MiB
+	defaultSiteFetchUA               = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	defaultSiteFetchTimeout          = 18 * time.Second
+	maxSiteFetchTimeout              = 30 * time.Second
+	maxSiteFetchBodyBytes            = 8 << 20 // 8 MiB
+	defaultSiteFetchRateLimitMaxWait = 5 * time.Second
+	maxSiteFetchRetryAfter           = 30 * time.Minute
 )
 
 // siteFetchAllowLoopbackForTest 仅用于包内单元测试连接 httptest.NewServer，生产路径始终为 false。
 var siteFetchAllowLoopbackForTest bool
 
+// siteFetchRateLimitMaxWait 控制插件站点代发在触发站点访问频率流控时的平滑等待上限，避免单次 RPC 长时间挂起。
+var siteFetchRateLimitMaxWait = defaultSiteFetchRateLimitMaxWait
+
 type siteFetchError struct {
-	status int
-	msg    string
+	status        int
+	code          string
+	retryAfterSec int
+	msg           string
 }
 
 func (e *siteFetchError) Error() string {
 	return e.msg
+}
+
+func siteRateLimitDomain(profile *SiteFetchProfile, targetURL *url.URL) string {
+	if profile != nil {
+		if d := strings.TrimSpace(profile.Domain); d != "" {
+			return d
+		}
+		if u := strings.TrimSpace(profile.URL); u != "" {
+			return u
+		}
+	}
+	if targetURL != nil {
+		return strings.TrimSpace(targetURL.Hostname())
+	}
+	return ""
+}
+
+func effectiveSiteRateLimitMaxWait(timeout time.Duration) time.Duration {
+	maxWait := siteFetchRateLimitMaxWait
+	if maxWait < 0 {
+		maxWait = 0
+	}
+	if timeout > 0 {
+		half := timeout / 2
+		if half < maxWait {
+			maxWait = half
+		}
+	}
+	return maxWait
+}
+
+func retryAfterSeconds(d time.Duration) int {
+	if d <= 0 {
+		return 0
+	}
+	sec := int(math.Ceil(d.Seconds()))
+	if sec < 1 {
+		sec = 1
+	}
+	return sec
+}
+
+func parseSiteRetryAfterHeader(raw string, now time.Time) time.Duration {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if secs, err := strconv.Atoi(s); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxSiteFetchRetryAfter {
+			return maxSiteFetchRetryAfter
+		}
+		return d
+	}
+	if ts, err := http.ParseTime(s); err == nil {
+		d := ts.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxSiteFetchRetryAfter {
+			return maxSiteFetchRetryAfter
+		}
+		return d
+	}
+	return 0
+}
+
+func waitSiteRateLimitBeforeRequest(ctx context.Context, limiter SiteRateLimiter, profile *SiteFetchProfile, targetURL *url.URL, timeout time.Duration) error {
+	if limiter == nil || profile == nil {
+		return nil
+	}
+	rateDomain := siteRateLimitDomain(profile, targetURL)
+	if rateDomain == "" {
+		return nil
+	}
+	maxWait := effectiveSiteRateLimitMaxWait(timeout)
+	limited, reason, retryAfter := limiter.WaitSiteRateLimit(
+		ctx,
+		rateDomain,
+		profile.LimitInterval,
+		profile.LimitCount,
+		profile.LimitSeconds,
+		maxWait,
+	)
+	if !limited {
+		return nil
+	}
+	if reason == "context_cancelled" && ctx.Err() != nil {
+		return &siteFetchError{
+			status: http.StatusGatewayTimeout,
+			msg:    "站点代发等待流控期间被取消或超时",
+		}
+	}
+	sec := retryAfterSeconds(retryAfter)
+	if sec <= 0 {
+		sec = 1
+	}
+	msg := strings.TrimSpace(reason)
+	if msg == "" {
+		msg = "触发站点访问频率流控"
+	}
+	return &siteFetchError{
+		status:        http.StatusTooManyRequests,
+		code:          pluginsdk.HostErrorCodeRateLimited,
+		retryAfterSec: sec,
+		msg:           fmt.Sprintf("%s，请在 %d 秒后重试", msg, sec),
+	}
+}
+
+func recordUpstreamSiteRateLimit(ctx context.Context, limiter SiteRateLimiter, profile *SiteFetchProfile, targetURL *url.URL, resp *http.Response, reason string) int {
+	var parsedRA time.Duration
+	if resp != nil {
+		parsedRA = parseSiteRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
+	}
+	effective := parsedRA
+	if limiter != nil && profile != nil {
+		if rateDomain := siteRateLimitDomain(profile, targetURL); rateDomain != "" {
+			if backoff := limiter.RecordSiteRateLimit(context.WithoutCancel(ctx), rateDomain, parsedRA, reason); backoff > effective {
+				effective = backoff
+			}
+		}
+	}
+	return retryAfterSeconds(effective)
 }
 
 func executeSiteFetch(ctx context.Context, provider SiteProfileProvider, req pluginsdk.SiteFetchRequest) (*pluginsdk.SiteFetchResponse, error) {
@@ -186,6 +324,11 @@ func executeSiteFetch(ctx context.Context, provider SiteProfileProvider, req plu
 		hreq.Header.Set("Cookie", cookie)
 	}
 
+	limiter, _ := provider.(SiteRateLimiter)
+	if rlErr := waitSiteRateLimitBeforeRequest(ctx, limiter, profile, targetParsed, timeout); rlErr != nil {
+		return nil, rlErr
+	}
+
 	resp, err := cli.Do(hreq)
 	if err != nil {
 		status := http.StatusBadGateway
@@ -195,6 +338,10 @@ func executeSiteFetch(ctx context.Context, provider SiteProfileProvider, req plu
 		return nil, &siteFetchError{status: status, msg: sanitizeSiteFetchErrMsg(err.Error(), profile)}
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		recordUpstreamSiteRateLimit(ctx, limiter, profile, targetParsed, resp, "插件 SiteFetch 上游返回 HTTP 429 限流")
+	}
 
 	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxSiteFetchBodyBytes+1))
 	if rerr != nil {
