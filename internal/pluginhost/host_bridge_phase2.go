@@ -80,9 +80,20 @@ var systemSensitiveDeletePrefixes = []string{
 }
 
 var (
-	rePrivateIPForBridge = regexp.MustCompile(`\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3})\b`)
-	reRawURLForBridge    = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
+	rePrivateIPForBridge        = regexp.MustCompile(`\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3})\b`)
+	reRawURLForBridge           = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
+	reAuthHeaderSchemeForBridge = regexp.MustCompile(`(?i)\b(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[^\s&;,"'<>()\[\]{}]+`)
+	reBearerTokenForBridge      = regexp.MustCompile(`(?i)\bbearer\s+[^\s&;,"'<>()\[\]{}]+`)
 )
+
+// downloadHistoryNoteAllowedKeys 列出下载历史 note 允许暴露给插件的严格白名单非敏感键：
+//   - source: 归档/下单来源标识（如旧归档匹配分支依赖的 Subscribe|123 / Search / RSS 等）
+//   - episode_group: TMDB 剧集组 ID（兼容历史记录写在 note 中的分集组信息）
+// 严禁放行任何凭据、cookie、passkey、token、authorization、下载链接/URL、私有站点敏感字段、内网 IP 或本机路径键。
+var downloadHistoryNoteAllowedKeys = map[string]struct{}{
+	"source":        {},
+	"episode_group": {},
+}
 
 func sanitizePluginReadText(raw string) string {
 	s := strings.TrimSpace(raw)
@@ -90,9 +101,120 @@ func sanitizePluginReadText(raw string) string {
 		return ""
 	}
 	s = reRawURLForBridge.ReplaceAllString(s, "[redacted-url]")
+	s = reAuthHeaderSchemeForBridge.ReplaceAllString(s, "${1}******")
+	s = reBearerTokenForBridge.ReplaceAllString(s, "Bearer ******")
 	s = sanitizeBridgeErrorText(s)
 	s = rePrivateIPForBridge.ReplaceAllString(s, "[redacted-ip]")
 	return s
+}
+
+func sanitizeDownloadHistoryFieldText(raw string, maxRunes int) string {
+	s := stripControlChars(raw)
+	if s == "" {
+		return ""
+	}
+	if containsLocalAbsPathInConfig(s) {
+		return ""
+	}
+	// 先掩码 Authorization Bearer/Basic/Token 凭据，防止 reSensitiveKVInText 先替换 scheme 导致真实令牌残留
+	s = reAuthHeaderSchemeForBridge.ReplaceAllString(s, "${1}******")
+	s = reBearerTokenForBridge.ReplaceAllString(s, "Bearer ******")
+	s = SanitizeDownloadContextText(s)
+	s = sanitizePluginReadText(s)
+	s = reSubscribeExtraLocalIP.ReplaceAllString(s, "[redacted-ip]")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if maxRunes > 0 {
+		s = truncateRunes(s, maxRunes)
+	}
+	return strings.TrimSpace(s)
+}
+
+// SanitizeDownloadHistoryEpisodeGroup 对下载历史 episode_group 字段执行去空白、脱敏与限长清洗。
+func SanitizeDownloadHistoryEpisodeGroup(raw string) string {
+	return sanitizeDownloadHistoryFieldText(raw, maxDownloadMetaRunes)
+}
+
+// SanitizeDownloadHistoryNote 对下载历史 note 对象执行严格白名单过滤与值脱敏（供 Adapter 与 Host Bridge 双重守卫复用）。
+// 仅保留 downloadHistoryNoteAllowedKeys 中允许的非空字符串值，其余非白名单键、空值或非法类型一律丢弃；
+// 若脱敏后无任何合法键，返回 nil（配合 json omitempty 避免输出空对象 {}）。
+func SanitizeDownloadHistoryNote(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	// 先按规范小写键读取，再兼容非规范大小写键（规范小写键优先，避免 map 遍历顺序引起非确定性）
+	out := make(map[string]any, len(downloadHistoryNoteAllowedKeys))
+	for canonicalKey := range downloadHistoryNoteAllowedKeys {
+		if rawVal, exists := in[canonicalKey]; exists {
+			if strVal, ok := rawVal.(string); ok {
+				if clean := sanitizeDownloadHistoryFieldText(strVal, maxDownloadMetaRunes); clean != "" {
+					out[canonicalKey] = clean
+				}
+			}
+		}
+	}
+	// 按字典序处理可能存在的大小写变体键，确保完全确定性
+	extraKeys := make([]string, 0, len(in))
+	for k := range in {
+		if _, exact := downloadHistoryNoteAllowedKeys[k]; exact {
+			continue
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if _, allowed := downloadHistoryNoteAllowedKeys[lk]; allowed {
+			extraKeys = append(extraKeys, k)
+		}
+	}
+	sort.Strings(extraKeys)
+	for _, k := range extraKeys {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if _, already := out[lk]; already {
+			continue
+		}
+		if strVal, ok := in[k].(string); ok {
+			if clean := sanitizeDownloadHistoryFieldText(strVal, maxDownloadMetaRunes); clean != "" {
+				out[lk] = clean
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ParseAndSanitizeDownloadHistoryNote 安全解析数据库 downloadhistory.note 文本（兼容 SQLite TEXT 与 PG17 CAST(note AS TEXT)）
+// 并执行白名单脱敏。面对 NULL/空串/"null"/非对象或非法 JSON 时安全降级返回 nil，绝不中断列表查询。
+func ParseAndSanitizeDownloadHistoryNote(raw string) map[string]any {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "null") || !strings.HasPrefix(trimmed, "{") {
+		return nil
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil || len(parsed) == 0 {
+		return nil
+	}
+	return SanitizeDownloadHistoryNote(parsed)
+}
+
+// ResolveDownloadHistoryEpisodeGroup 解析并清洗下载历史最终的 episode_group 字段：
+// 与订阅事件/查询的既有语义一致，优先使用数据库 episode_group 列清洗后的非空值；
+// 仅当列值为空且已脱敏的 note["episode_group"] 为非空合法分集组标识（不含脱敏占位符）时安全回填兜底。
+func ResolveDownloadHistoryEpisodeGroup(columnValue string, sanitizedNote map[string]any) string {
+	if clean := SanitizeDownloadHistoryEpisodeGroup(columnValue); clean != "" {
+		return clean
+	}
+	if len(sanitizedNote) == 0 {
+		return ""
+	}
+	if noteEG, ok := sanitizedNote["episode_group"].(string); ok {
+		clean := SanitizeDownloadHistoryEpisodeGroup(noteEG)
+		if clean != "" && !strings.Contains(clean, "[redacted-") {
+			return clean
+		}
+	}
+	return ""
 }
 
 func collectProtectedSubscribeUpdateFields(raw map[string]any) []string {
@@ -488,6 +610,8 @@ func (m *Manager) registerPhase2HostRoutes(
 		}
 		cleanItems := make([]pluginsdk.DownloadHistoryItem, 0, len(res.Items))
 		for _, it := range res.Items {
+			cleanNote := SanitizeDownloadHistoryNote(it.Note)
+			cleanEpisodeGroup := ResolveDownloadHistoryEpisodeGroup(it.EpisodeGroup, cleanNote)
 			cleanItems = append(cleanItems, pluginsdk.DownloadHistoryItem{
 				ID:                 it.ID,
 				Type:               strings.TrimSpace(it.Type),
@@ -496,6 +620,7 @@ func (m *Manager) registerPhase2HostRoutes(
 				TMDBID:             it.TMDBID,
 				Seasons:            strings.TrimSpace(it.Seasons),
 				Episodes:           strings.TrimSpace(it.Episodes),
+				EpisodeGroup:       cleanEpisodeGroup,
 				Downloader:         strings.TrimSpace(it.Downloader),
 				DownloadHash:       strings.TrimSpace(it.DownloadHash),
 				TorrentName:        sanitizePluginReadText(it.TorrentName),
@@ -506,6 +631,7 @@ func (m *Manager) registerPhase2HostRoutes(
 				Date:               strings.TrimSpace(it.Date),
 				SubscribeID:        it.SubscribeID,
 				VersionRuleID:      strings.TrimSpace(it.VersionRuleID),
+				Note:               cleanNote,
 			})
 		}
 		writeBridgeJSON(w, http.StatusOK, pluginsdk.DownloadHistoryPage{

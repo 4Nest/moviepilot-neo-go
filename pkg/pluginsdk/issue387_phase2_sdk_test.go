@@ -143,8 +143,24 @@ func TestPhase2HostClientEndpointsRoundTrip(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(DownloadHistoryPage{
-			Items: []DownloadHistoryItem{{ID: 5, Title: "Test Show", DownloadHash: "abc123"}},
-			Total: 1, Page: 1, Count: 20,
+			Items: []DownloadHistoryItem{
+				{
+					ID:           5,
+					Title:        "Test Show",
+					DownloadHash: "abc123",
+					EpisodeGroup: "grp-88",
+					Note: map[string]any{
+						"source":        "Subscribe|88",
+						"episode_group": "grp-88",
+					},
+				},
+				{
+					ID:           6,
+					Title:        "Test Show Without Note",
+					DownloadHash: "def456",
+				},
+			},
+			Total: 2, Page: 1, Count: 20,
 		})
 	})
 	mux.HandleFunc("/host/v1/transfer/history", func(w http.ResponseWriter, r *http.Request) {
@@ -208,8 +224,15 @@ func TestPhase2HostClientEndpointsRoundTrip(t *testing.T) {
 	if cfg, err := cli.GetDefaultTVSubscribeConfig(ctx); err != nil || !cfg.Found {
 		t.Fatalf("GetDefaultTVSubscribeConfig 失败: cfg=%+v err=%v", cfg, err)
 	}
-	if dlh, err := cli.ListDownloadHistory(ctx, ListDownloadHistoryRequest{SubscribeID: 88}); err != nil || len(dlh.Items) != 1 {
+	if dlh, err := cli.ListDownloadHistory(ctx, ListDownloadHistoryRequest{SubscribeID: 88}); err != nil || len(dlh.Items) != 2 {
 		t.Fatalf("ListDownloadHistory 失败: dlh=%+v err=%v", dlh, err)
+	} else {
+		if dlh.Items[0].EpisodeGroup != "grp-88" || dlh.Items[0].Note["source"] != "Subscribe|88" || dlh.Items[0].Note["episode_group"] != "grp-88" {
+			t.Fatalf("ListDownloadHistory 解码 episode_group/note 异常: %+v", dlh.Items[0])
+		}
+		if dlh.Items[1].EpisodeGroup != "" || dlh.Items[1].Note != nil {
+			t.Fatalf("ListDownloadHistory 空 episode_group/note 解码异常: %+v", dlh.Items[1])
+		}
 	}
 	stTrue := true
 	if tfh, err := cli.ListTransferHistory(ctx, ListTransferHistoryRequest{SubscribeID: 88, Status: &stTrue}); err != nil || len(tfh.Items) != 1 {
