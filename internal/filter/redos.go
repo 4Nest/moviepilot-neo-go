@@ -28,6 +28,7 @@ const (
 // 不含 PCRE 回溯特性的常规正则优先使用 Go 原生线性时间 RE2；含前瞻/后顾/反向引用时回退带超时保护的 regexp2。
 type SafeRegex interface {
 	MatchString(content string) (bool, error)
+	FindString(content string) (string, bool, error)
 }
 
 type re2SafeRegex struct {
@@ -54,6 +55,20 @@ func (r *re2SafeRegex) MatchString(content string) (bool, error) {
 	return r.re.MatchString(content), nil
 }
 
+// FindString 返回首个命中的实际文本片段（用于诊断与拦截原因展示，不干扰 MatchString 热路径）。
+func (r *re2SafeRegex) FindString(content string) (string, bool, error) {
+	if r.fastLits != nil && !r.fastLits.matchFold(content) {
+		if !r.hasFoldKS || !containsUnicodeKSFold(content) {
+			return "", false, nil
+		}
+	}
+	loc := r.re.FindStringIndex(content)
+	if loc == nil {
+		return "", false, nil
+	}
+	return content[loc[0]:loc[1]], true, nil
+}
+
 type pcreSafeRegex struct {
 	re *regexp2.Regexp
 }
@@ -61,6 +76,15 @@ type pcreSafeRegex struct {
 // MatchString 执行带超时保护的 PCRE 兼容正则匹配。
 func (r *pcreSafeRegex) MatchString(content string) (bool, error) {
 	return r.re.MatchString(content)
+}
+
+// FindString 返回带超时保护的首个 PCRE 命中文本片段。
+func (r *pcreSafeRegex) FindString(content string) (string, bool, error) {
+	m, err := r.re.FindStringMatch(content)
+	if err != nil || m == nil {
+		return "", false, err
+	}
+	return m.String(), true, nil
 }
 
 type regexCacheEntry struct {

@@ -2352,7 +2352,7 @@ func evaluateCompiledL1(
 			return reject("l1_exclude_regex_invalid", "排除正则安全拦截", err.Error())
 		}
 		if matched {
-			return reject("l1_exclude_regex", "排除正则命中", "命中 L1 排除正则: "+pat.raw)
+			return reject("l1_exclude_regex", "排除正则命中", formatL1ExcludeRegexReason(pat, ctx))
 		}
 	}
 	for i := range l1.includePatterns {
@@ -2365,7 +2365,7 @@ func evaluateCompiledL1(
 			return reject("l1_include_regex_invalid", "必含正则安全拦截", err.Error())
 		}
 		if !matched {
-			return reject("l1_include_regex", "必含正则未命中", "未命中 L1 必含正则: "+pat.raw)
+			return reject("l1_include_regex", "必含正则未命中", "未命中 L1 必含正则: "+truncateRunePreview(pat.raw, 120))
 		}
 	}
 
@@ -3508,4 +3508,81 @@ func isVariantAllowedCompiled(variant string, allowList []string) bool {
 		}
 	}
 	return false
+}
+
+// formatL1ExcludeRegexReason 提取排除正则实际命中的片段与来源（主标题/副标题/标签），
+// 避免超长排除正则将数百字符原文全部刷屏到规则测试与日志输出中。
+func formatL1ExcludeRegexReason(pat *compiledPattern, ctx *filterEvalCtx) string {
+	var matchedText, source string
+	if ctx.title != "" {
+		if s, ok, err := pat.matcher.FindString(ctx.title); err == nil && ok {
+			matchedText, source = s, "主标题"
+		}
+	}
+	if matchedText == "" && ctx.desc != "" {
+		if s, ok, err := pat.matcher.FindString(ctx.desc); err == nil && ok {
+			matchedText, source = s, "副标题"
+		}
+	}
+	if matchedText == "" && ctx.ti != nil && len(ctx.ti.Labels) > 0 {
+		if lbls := strings.TrimSpace(strings.Join(ctx.ti.Labels, " ")); lbls != "" {
+			if s, ok, err := pat.matcher.FindString(lbls); err == nil && ok {
+				matchedText, source = s, "标签"
+			}
+		}
+	}
+	if matchedText == "" {
+		if s, ok, err := pat.matcher.FindString(ctx.getPatternText()); err == nil && ok {
+			matchedText = s
+		}
+	}
+
+	snippet := cleanRegexMatchSnippet(matchedText)
+	rawTrim := strings.TrimSpace(pat.raw)
+	if snippet == "" {
+		return "命中 L1 排除正则: " + truncateRunePreview(rawTrim, 80)
+	}
+
+	var b strings.Builder
+	b.WriteString("命中 L1 排除词「")
+	b.WriteString(snippet)
+	b.WriteString("」")
+	if source != "" {
+		b.WriteString("（来自")
+		b.WriteString(source)
+		b.WriteString("）")
+	}
+	if rawTrim != "" && utf8.RuneCountInString(rawTrim) <= 60 && !strings.EqualFold(snippet, rawTrim) {
+		b.WriteString(" [规则: ")
+		b.WriteString(rawTrim)
+		b.WriteString("]")
+	}
+	return b.String()
+}
+
+func cleanRegexMatchSnippet(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	// 去除边界匹配正则顺带吞入的常见首尾分隔符（如 -HDSWEB / .AV1. / [CAM]）
+	cleaned := strings.Trim(trimmed, " \t\r\n.,-_[]()【】/@|")
+	if cleaned != "" {
+		trimmed = cleaned
+	}
+	return truncateRunePreview(trimmed, 60)
+}
+
+func truncateRunePreview(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for idx := range s {
+		if count == maxRunes {
+			return s[:idx] + "…"
+		}
+		count++
+	}
+	return s
 }
