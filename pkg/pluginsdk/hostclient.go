@@ -25,20 +25,42 @@ var ErrForbidden = errors.New("宿主拒绝访问：插件未声明所需权限�
 // ErrPolicyBlocked 表示请求因宿主安全策略（如 SSRF 防护、同域校验或目标地址限制）被拒绝，而非插件权限或令牌问题。
 var ErrPolicyBlocked = errors.New("宿主安全策略拒绝访问")
 
-// hostPolicyBlockedError 在展示清晰安全策略拒绝文案的同时，兼容 errors.Is(..., ErrPolicyBlocked) 与 errors.Is(..., ErrForbidden)。
+// hostPolicyBlockedError 在展示清晰安全策略拒绝文案的同时，兼容 errors.Is(..., ErrPolicyBlocked)、errors.Is(..., ErrForbidden) 与 IsHostStatus。
 type hostPolicyBlockedError struct {
-	detail string
+	status *hostStatusError
 }
 
 func (e *hostPolicyBlockedError) Error() string {
-	if e.detail != "" {
-		return fmt.Sprintf("%s: %s", ErrPolicyBlocked.Error(), e.detail)
+	if e.status != nil && e.status.message != "" {
+		return fmt.Sprintf("%s: %s", ErrPolicyBlocked.Error(), e.status.message)
 	}
 	return ErrPolicyBlocked.Error()
 }
 
 func (e *hostPolicyBlockedError) Unwrap() []error {
-	return []error{ErrPolicyBlocked, ErrForbidden}
+	if e.status == nil {
+		return []error{ErrPolicyBlocked, ErrForbidden}
+	}
+	return []error{ErrPolicyBlocked, ErrForbidden, e.status}
+}
+
+// hostForbiddenError 在保留 ErrForbidden 语义的同时携带底层 HTTP 状态码（401/403），供 IsHostStatus 精确识别。
+type hostForbiddenError struct {
+	status *hostStatusError
+}
+
+func (e *hostForbiddenError) Error() string {
+	if e.status != nil && e.status.message != "" {
+		return fmt.Sprintf("%s: %s", ErrForbidden.Error(), e.status.message)
+	}
+	return ErrForbidden.Error()
+}
+
+func (e *hostForbiddenError) Unwrap() []error {
+	if e.status == nil {
+		return []error{ErrForbidden}
+	}
+	return []error{ErrForbidden, e.status}
 }
 
 func formatHostForbiddenError(resp *http.Response, rawResp []byte) error {
@@ -47,17 +69,19 @@ func formatHostForbiddenError(resp *http.Response, rawResp []byte) error {
 	if json.Unmarshal(rawResp, &apiErr) == nil && strings.TrimSpace(apiErr.Message) != "" {
 		detail = strings.TrimSpace(apiErr.Message)
 	}
+	statusCode := http.StatusForbidden
 	reason := ""
 	if resp != nil {
+		if resp.StatusCode > 0 {
+			statusCode = resp.StatusCode
+		}
 		reason = strings.ToLower(strings.TrimSpace(resp.Header.Get(HeaderHostRejectReason)))
 	}
-	if resp != nil && resp.StatusCode == http.StatusForbidden && (reason == HostRejectReasonPolicy || reason == "ssrf") {
-		return &hostPolicyBlockedError{detail: detail}
+	stErr := &hostStatusError{statusCode: statusCode, message: detail}
+	if statusCode == http.StatusForbidden && (reason == HostRejectReasonPolicy || reason == "ssrf") {
+		return &hostPolicyBlockedError{status: stErr}
 	}
-	if detail != "" {
-		return fmt.Errorf("%w: %s", ErrForbidden, detail)
-	}
-	return ErrForbidden
+	return &hostForbiddenError{status: stErr}
 }
 
 // DefaultMaxHostResponseBytes 为单次宿主 JSON 响应体的默认读取上限（24 MiB）。
@@ -79,8 +103,31 @@ const (
 // ErrResponseTooLarge 表示宿主单次 JSON 响应体超过客户端安全读取上限。
 var ErrResponseTooLarge = errors.New("宿主响应体超过单次读取上限")
 
-// ErrUnsupportedCapability 表示较老版本宿主尚未实现对应能力探测或桥接端点（如 HTTP 404/501）。
+// ErrUnsupportedCapability 表示较老版本宿主尚未实现对应能力探测或桥接端点（如未注册端点 HTTP 404，或 HTTP 405/501）。
 var ErrUnsupportedCapability = errors.New("当前宿主版本不支持该能力端点")
+
+// IsUnsupportedCapability 判断错误是否表示当前宿主不支持目标能力端点（等价于 errors.Is(err, ErrUnsupportedCapability)）。
+func IsUnsupportedCapability(err error) bool {
+	return errors.Is(err, ErrUnsupportedCapability)
+}
+
+// IsHostStatus 判断错误链中是否包含宿主返回的指定 HTTP 状态码之一。
+// 当 err 为 nil 或未提供任何 codes 时返回 false。
+func IsHostStatus(err error, codes ...int) bool {
+	if err == nil || len(codes) == 0 {
+		return false
+	}
+	var stErr *hostStatusError
+	if !errors.As(err, &stErr) {
+		return false
+	}
+	for _, code := range codes {
+		if stErr.statusCode == code {
+			return true
+		}
+	}
+	return false
+}
 
 type hostStatusError struct {
 	statusCode int
@@ -285,11 +332,7 @@ func (c *HostClient) doJSONWithClient(ctx context.Context, cli *http.Client, met
 		return formatHostForbiddenError(resp, rawResp)
 	}
 	if resp.StatusCode >= 400 {
-		var apiErr APIResponse
-		if json.Unmarshal(rawResp, &apiErr) == nil && apiErr.Message != "" {
-			return &hostStatusError{statusCode: resp.StatusCode, message: apiErr.Message}
-		}
-		return &hostStatusError{statusCode: resp.StatusCode, message: strings.TrimSpace(string(rawResp))}
+		return formatHostStatusError(method, path, resp, rawResp)
 	}
 	if respOut == nil || len(rawResp) == 0 {
 		return nil
@@ -802,7 +845,7 @@ func (c *HostClient) ReadStorageStream(ctx context.Context, storage, filePath, p
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 		resp.Body.Close()
-		return nil, fmt.Errorf("宿主返回错误 (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, formatHostStatusError(http.MethodGet, "/host/v1/storage/read", resp, raw)
 	}
 	return resp, nil
 }
@@ -878,11 +921,7 @@ func (c *HostClient) WriteStorageFile(ctx context.Context, target, storage, dest
 		return nil, formatHostForbiddenError(resp, rawResp)
 	}
 	if resp.StatusCode >= 400 {
-		var apiErr APIResponse
-		if json.Unmarshal(rawResp, &apiErr) == nil && apiErr.Message != "" {
-			return nil, fmt.Errorf("宿主返回错误 (%d): %s", resp.StatusCode, apiErr.Message)
-		}
-		return nil, fmt.Errorf("宿主返回错误 (%d): %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		return nil, formatHostStatusError(http.MethodPost, "/host/v1/storage/write", resp, rawResp)
 	}
 	var out StorageWriteResponse
 	if err := json.Unmarshal(rawResp, &out); err != nil {
@@ -1234,14 +1273,10 @@ func (c *HostClient) ResolveLibraryArtwork(ctx context.Context, req ResolveLibra
 // ---------------- 宿主运行时能力探测（免提高 min_core_version 优雅降级） ----------------
 
 // GetHostCapabilities 查询宿主当前版本、协议版本、已启用的特性清单与当前插件已获授权权限。
-// 对不支持该端点的老版本宿主（HTTP 404/501），返回包装了 ErrUnsupportedCapability 的错误。
+// 对不支持该端点的老版本宿主（HTTP 404/405/501），返回同时包装 ErrUnsupportedCapability 与底层宿主状态码的错误。
 func (c *HostClient) GetHostCapabilities(ctx context.Context) (*HostCapabilitiesResponse, error) {
 	var out HostCapabilitiesResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/host/v1/capabilities", nil, &out); err != nil {
-		var stErr *hostStatusError
-		if errors.As(err, &stErr) && (stErr.statusCode == http.StatusNotFound || stErr.statusCode == http.StatusNotImplemented) {
-			return nil, fmt.Errorf("%w: %v", ErrUnsupportedCapability, err)
-		}
 		return nil, err
 	}
 	if out.Features == nil {
