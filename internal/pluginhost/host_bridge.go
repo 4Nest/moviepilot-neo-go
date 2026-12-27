@@ -3296,7 +3296,8 @@ func SanitizePluginTrackerURL(raw string) string {
 }
 
 // sanitizePluginDownloaderSnapshots 对 /host/v1/downloaders 返回的下载器快照执行出站脱敏，
-// 确保所有路径（含自定义/mock DownloaderGateway）均不会向低风险插件外泄 tracker passkey/authkey/token。
+// 确保所有路径（含自定义/mock DownloaderGateway）均不会向低风险插件外泄 tracker passkey/authkey/token，
+// 同时完整保留 raw_state / completed / queue_waiting 等非敏感运行态字段。
 func sanitizePluginDownloaderSnapshots(list []pluginsdk.DownloaderSnapshot) []pluginsdk.DownloaderSnapshot {
 	if len(list) == 0 {
 		return list
@@ -3316,6 +3317,9 @@ func sanitizePluginDownloaderSnapshots(list []pluginsdk.DownloaderSnapshot) []pl
 				m := make(map[string]any, len(row))
 				for k, v := range row {
 					m[k] = v
+				}
+				if rs, ok := m["raw_state"].(string); ok {
+					m["raw_state"] = strings.TrimSpace(rs)
 				}
 				if tr, ok := m["tracker"].(string); ok {
 					m["tracker"] = SanitizePluginTrackerURL(tr)

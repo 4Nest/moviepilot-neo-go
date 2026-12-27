@@ -265,10 +265,24 @@ type KVEntry struct {
 	Found bool   `json:"found"`
 }
 
-// DownloaderSnapshot 表示单个下载器实例的实时种子与磁盘空间快照。
+// DownloaderSnapshot 表示单个下载器实例的实时种子与磁盘空间快照（GET /host/v1/downloaders）。
+//
+// Torrents 中每个元素为非敏感运行态字典，标准字段包含：
+//   - hash (string), name (string), size (int64), progress (float64, 0~100), ratio (float64)
+//   - state (string): 兼容归一化状态（downloading | seeding | paused | stalled；历史兼容下 qB stalledUP 仍映射为 stalled）
+//   - raw_state (string): 下载器原始状态字符串（如 qBittorrent 的 queuedDL/stalledUP/stalledDL/pausedDL/uploading，
+//     Transmission 的 download_pending/downloading/seed_pending/seeding/stopped，rTorrent 的 started/complete/stopped）
+//   - completed (bool): 宿主统一判定的下载完成/做种态标记（未完成下载即便已有部分已下载字节仍为 false，stalledUP 稳定为 true）
+//   - queue_waiting (bool): 宿主统一判定的下载排队等待标记（覆盖 qBittorrent queuedDL、Transmission download_pending/download pending
+//     及未完成任务的通用 queued；做种排队 queuedUP/seed_pending 恒为 false）
+//   - save_path (string), content_path (string), tags ([]string), category (string)
+//   - added_on (int64), completion_on (int64), seeding_time (int64), upspeed (int64), dlspeed (int64)
+//   - tracker (string, 已脱敏仅保留协议与主机端口), tracker_msg (string), error_string (string)
+//
+// 向后兼容：若连接旧版宿主未返回 raw_state / completed / queue_waiting，插件可在缺失字段时降级回退至 state / progress / completion_on 判定。
 type DownloaderSnapshot struct {
 	Name          string           `json:"name"`
-	Type          string           `json:"type"` // qbittorrent | transmission
+	Type          string           `json:"type"` // qbittorrent | transmission | rtorrent
 	FreeSpace     *float64         `json:"free_space,omitempty"`
 	TotalSpace    *float64         `json:"total_space,omitempty"`
 	DownloadSpeed float64          `json:"download_speed"`

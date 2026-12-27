@@ -996,10 +996,13 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 				if trackerMsg == "" && len(trackerMsgs) > 0 {
 					trackerMsg = trackerMsgs[strings.ToLower(strings.TrimSpace(t.Hash))]
 				}
+				rawState := strings.TrimSpace(t.RawState)
 				state := t.State
-				if strings.EqualFold(strings.TrimSpace(t.RawState), "stalledUP") {
+				if strings.EqualFold(rawState, "stalledUP") {
 					state = "stalled"
 				}
+				completed := isPluginTorrentCompleted(t)
+				queueWaiting := isPluginTorrentQueueWaiting(t, completed)
 				torrents = append(torrents, map[string]any{
 					"hash":          t.Hash,
 					"name":          t.Name,
@@ -1007,6 +1010,9 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 					"progress":      t.Progress,
 					"ratio":         t.Ratio,
 					"state":         state,
+					"raw_state":     rawState,
+					"completed":     completed,
+					"queue_waiting": queueWaiting,
 					"save_path":     t.SavePath,
 					"content_path":  t.ContentPath,
 					"tags":          t.Tags,
@@ -1028,6 +1034,107 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 		out = append(out, snap)
 	}
 	return out, nil
+}
+
+// normalizePluginTorrentStateToken 将下载器状态字符串归一化为小写下划线形式，
+// 以便同时兼容 "download pending"、"download-pending" 与 "download_pending" 等写法。
+func normalizePluginTorrentStateToken(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "-", " ")
+	s = strings.ReplaceAll(s, "_", " ")
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Join(fields, "_")
+}
+
+// isExplicitCompletedRawState 判断下载器原始状态是否明确代表已完成下载/进入做种阶段。
+// qBittorrent 全部 *UP 状态（含 stalledUP/queuedUP/pausedUP/stoppedUP/uploading/forcedUP/checkingUP）、
+// Transmission 的 seeding/seed_pending/seed pending 以及 rTorrent 的 complete 均属完成态。
+func isExplicitCompletedRawState(rawState string) bool {
+	switch normalizePluginTorrentStateToken(rawState) {
+	case "uploading", "stalledup", "queuedup", "forcedup", "checkingup", "pausedup", "stoppedup",
+		"seeding", "seed_pending", "complete", "completed", "finished":
+		return true
+	default:
+		return false
+	}
+}
+
+// isExplicitIncompleteRawState 判断下载器原始状态是否明确代表尚未完成下载阶段。
+func isExplicitIncompleteRawState(rawState string) bool {
+	switch normalizePluginTorrentStateToken(rawState) {
+	case "downloading", "stalleddl", "queueddl", "queued_dl", "pauseddl", "stoppeddl",
+		"forceddl", "checkingdl", "metadl", "allocating", "missingfiles", "error",
+		"download_pending", "check_pending", "checking",
+		"queued", "queued_for_download", "pending_download":
+		return true
+	default:
+		return false
+	}
+}
+
+// isPluginTorrentCompleted 严谨判定下载器快照中的种子是否已完成下载或处于完成做种态。
+// 注意：TorrentItem.Completed 为已下载字节数（int64），切忌用 t.Completed > 0 判定完成态，
+// 否则部分下载中的种子会误判为已完成。
+func isPluginTorrentCompleted(t downloader.TorrentItem) bool {
+	if t.IsCompleted {
+		return true
+	}
+	if isExplicitCompletedRawState(t.RawState) {
+		return true
+	}
+	switch normalizePluginTorrentStateToken(t.State) {
+	case "seeding", "completed", "complete", "uploading":
+		return true
+	}
+	// 处于明确未完成下载原始态时，绝不被历史 CompletionOn 或部分字节误判完成；仅当进度明确达到 100% 才视为完成。
+	if isExplicitIncompleteRawState(t.RawState) {
+		return t.Progress >= 100
+	}
+	if t.Progress >= 100 {
+		return true
+	}
+	if t.Progress > 0 && t.Progress < 100 {
+		return false
+	}
+	if t.Size > 0 {
+		if t.Completed >= t.Size {
+			return true
+		}
+		if t.Completed > 0 {
+			return false
+		}
+	}
+	return t.CompletionOn > 0
+}
+
+// isPluginTorrentQueueWaiting 宿主侧统一判定种子是否处于“下载排队等待”状态。
+// 覆盖 qBittorrent 的 queuedDL、Transmission 的 download_pending / download pending，
+// 以及未完成任务上的通用 queued 原始状态；做种排队（queuedUP / seed_pending）恒返回 false。
+func isPluginTorrentQueueWaiting(t downloader.TorrentItem, completed bool) bool {
+	if completed {
+		return false
+	}
+	matchQueue := func(raw string) bool {
+		switch normalizePluginTorrentStateToken(raw) {
+		case "queueddl", "queued_dl", "download_pending", "queued", "queued_for_download", "pending_download":
+			return true
+		default:
+			return false
+		}
+	}
+	if matchQueue(t.RawState) {
+		return true
+	}
+	if strings.TrimSpace(t.RawState) == "" {
+		return matchQueue(t.State)
+	}
+	return false
 }
 
 func (a *pluginDownloaderAdapter) DeleteTorrent(ctx context.Context, req pluginsdk.DeleteTorrentRequest) (bool, string, error) {
