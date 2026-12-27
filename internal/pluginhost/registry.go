@@ -2315,6 +2315,9 @@ func (m *Manager) Uninstall(ctx context.Context, pluginID string, purgeData bool
 		return nil, fmt.Errorf("卸载前查询插件 %s 工作流引用失败: %w", canonicalID, refErr)
 	}
 
+	if purgeData {
+		m.invokePluginDataResetLocked(ctx, mp, "uninstall_purge", "plugin_uninstall_purge")
+	}
 	m.stopPluginLocked(ctx, mp)
 
 	mp.mu.RLock()

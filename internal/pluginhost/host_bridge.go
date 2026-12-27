@@ -170,6 +170,11 @@ func (m *Manager) HostFeatures() []string {
 		pluginsdk.HostFeatureCapabilitiesEndpoint,
 		pluginsdk.HostFeatureCrossPluginRPC,
 		pluginsdk.HostFeatureEpisodeRemapHook,
+		pluginsdk.HostFeaturePluginDataResetHook,
+		pluginsdk.HostFeatureResourcePipelineHooks,
+		pluginsdk.HostFeatureSubscribeCompletionCheckHook,
+		pluginsdk.HostFeatureSubscribeEpisodesRefreshHook,
+		pluginsdk.HostFeatureTransferInterceptHook,
 		pluginsdk.HostFeatureTransferRenameHook,
 		pluginsdk.HostFeatureUIESMCSS,
 	}

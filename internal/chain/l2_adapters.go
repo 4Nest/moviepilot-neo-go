@@ -50,11 +50,17 @@ type SubscribeDispatchMeta struct {
 	CompletedSet           map[int]bool
 	BestVersion            bool
 	StartEpisode           int
+	VersionID              string
+	EncodedPriority        int
+	IsUpgrade              bool
 	PrefetchedTorrentBytes []byte
 	PrefetchedMagnet       string
 	DispatchedEpisodes     *[]int
 	ResolvedDownloader     *string
 	ResolvedSavePath       *string
+	MarkPending            *bool
+	MarkPendingSource      *string
+	MarkPendingReason      *string
 	MediaCategory          string
 }
 
@@ -361,9 +367,11 @@ type DownloaderDispatcherAdapter struct {
 	httpClient          *http.Client
 	httpClientFactory   func(ctx context.Context, useProxy bool) *http.Client
 	logger              *slog.Logger
-	recognizer          domain.MediaRecognizer
-	episodeRemapHook    domain.EpisodeRemapHookInvoker
-	downloadDirResolver func(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) string
+	recognizer           domain.MediaRecognizer
+	episodeRemapHook     domain.EpisodeRemapHookInvoker
+	resourceSubmitHook   domain.ResourceSubmitHookInvoker
+	resourceDownloadHook domain.ResourceDownloadHookInvoker
+	downloadDirResolver  func(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) string
 	onDownloadCanceled  func(downloadHash string)
 	testAllowedSiteURL  string // 仅供同包单测显式声明 httptest.Server 仿真站点地址，生产代码恒为空
 }
@@ -424,6 +432,22 @@ func (d *DownloaderDispatcherAdapter) WithRecognizer(r domain.MediaRecognizer) *
 func (d *DownloaderDispatcherAdapter) WithEpisodeRemapHook(h domain.EpisodeRemapHookInvoker) *DownloaderDispatcherAdapter {
 	d.episodeRemapHook = h
 	return d
+}
+
+// WithResourceSubmitHook 注入 resource.submit 同步钩子执行器，在向下载器实际提交种子前执行二次校验。
+func (d *DownloaderDispatcherAdapter) WithResourceSubmitHook(h domain.ResourceSubmitHookInvoker) *DownloaderDispatcherAdapter {
+	d.resourceSubmitHook = h
+	return d
+}
+
+// WithResourceDownloadHook 注入 resource.download 同步钩子执行器，在通过 resource.submit 后、正式下载前触发前置回调。
+func (d *DownloaderDispatcherAdapter) WithResourceDownloadHook(h domain.ResourceDownloadHookInvoker) *DownloaderDispatcherAdapter {
+	d.resourceDownloadHook = h
+	return d
+}
+
+func (d *DownloaderDispatcherAdapter) handlesResourceSubmitHooks() bool {
+	return d != nil && (d.resourceSubmitHook != nil || d.resourceDownloadHook != nil)
 }
 
 // withTestAllowedSiteURL 仅供同包单元测试声明本地 httptest.Server 模拟站点地址，生产环境禁止使用。
@@ -995,6 +1019,62 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	origPaused := opts.Paused
 	if partialSkipPlan != nil && !alreadyPresentBeforeAdd {
 		opts.Paused = true
+	}
+
+	// Phase 3 #4：向下载器实际提交种子前依次触发 resource.submit 与 resource.download 同步钩子
+	// （仅传脱敏摘要与真实预解析 info_hash，严禁暴露原始 .torrent 字节、Cookie、Passkey 或私有下载链）
+	if d.resourceSubmitHook != nil {
+		submitIn := buildResourceSubmitInput(sub, tor, dlName, savePath, preHash, versionID, dispatchMeta)
+		submitRes := d.resourceSubmitHook.InvokeResourceSubmit(ctx, submitIn)
+		if submitRes.Cancel {
+			if d.logger != nil {
+				var subID int64
+				if sub != nil {
+					subID = sub.ID
+				}
+				d.logger.InfoContext(ctx, "resource.submit 同步钩子拦截下载提交",
+					"sub_id", subID,
+					"downloader", dlName,
+					"hash", preHash,
+					"title", tor.Title,
+					"source", submitRes.Source,
+					"reason", submitRes.Reason,
+				)
+			}
+			return "", newPluginHookCancelError(ErrResourceSubmitCancelled, submitRes.Source, submitRes.Reason)
+		}
+	}
+	if d.resourceDownloadHook != nil {
+		dlIn := buildResourceDownloadInput(sub, tor, dlName, savePath, preHash, versionID, dispatchMeta)
+		dlRes := d.resourceDownloadHook.InvokeResourceDownload(ctx, dlIn)
+		if dlRes.Cancel {
+			if d.logger != nil {
+				var subID int64
+				if sub != nil {
+					subID = sub.ID
+				}
+				d.logger.InfoContext(ctx, "resource.download 同步钩子拦截下载触发",
+					"sub_id", subID,
+					"downloader", dlName,
+					"hash", preHash,
+					"title", tor.Title,
+					"source", dlRes.Source,
+					"reason", dlRes.Reason,
+				)
+			}
+			return "", newPluginHookCancelError(ErrResourceDownloadCancelled, dlRes.Source, dlRes.Reason)
+		}
+		if dlRes.MarkPending && dispatchMeta != nil {
+			if dispatchMeta.MarkPending != nil {
+				*dispatchMeta.MarkPending = true
+			}
+			if dispatchMeta.MarkPendingSource != nil {
+				*dispatchMeta.MarkPendingSource = dlRes.Source
+			}
+			if dispatchMeta.MarkPendingReason != nil {
+				*dispatchMeta.MarkPendingReason = dlRes.Reason
+			}
+		}
 	}
 
 	submittedRemoteURLOnly := len(opts.TorrentBytes) == 0 && strings.TrimSpace(opts.Magnet) == "" && strings.TrimSpace(opts.URL) != ""

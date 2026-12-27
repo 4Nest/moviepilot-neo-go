@@ -78,11 +78,18 @@ func PluginCallPermission(targetPluginID string) string {
 
 // 标准 Hook 名称常量。
 const (
-	HookAuthIntercept      = "auth.intercept"
-	HookSubscribeIntercept = "subscribe.intercept"
-	HookMessageAction      = "message.action"
-	HookTransferRename     = "transfer.rename"
-	HookEpisodeRemap       = "episode.remap"
+	HookAuthIntercept            = "auth.intercept"
+	HookSubscribeIntercept       = "subscribe.intercept"
+	HookMessageAction            = "message.action"
+	HookTransferRename           = "transfer.rename"
+	HookEpisodeRemap             = "episode.remap"
+	HookSubscribeCompletionCheck = "subscribe.completion_check"
+	HookSubscribeEpisodesRefresh = "subscribe.episodes_refresh"
+	HookResourceSelection        = "resource.selection"
+	HookResourceSubmit           = "resource.submit"
+	HookResourceDownload         = "resource.download"
+	HookTransferIntercept        = "transfer.intercept"
+	HookPluginDataReset          = "plugin.data.reset"
 )
 
 // 前端渲染模式常量。
@@ -143,12 +150,19 @@ var (
 		{Permission: PermUIESM, Label: "加载自定义前端界面", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：在插件页加载自定义前端代码（official/verified 走 Shadow DOM，community 走无同源权限 sandbox iframe）。"},
 	}
 	knownPerms      map[string]PermissionRiskInfo
-	knownHooks      = map[string]struct{}{
-		HookAuthIntercept:      {},
-		HookSubscribeIntercept: {},
-		HookMessageAction:      {},
-		HookTransferRename:     {},
-		HookEpisodeRemap:       {},
+	knownHooks = map[string]struct{}{
+		HookAuthIntercept:            {},
+		HookSubscribeIntercept:       {},
+		HookMessageAction:            {},
+		HookTransferRename:           {},
+		HookEpisodeRemap:             {},
+		HookSubscribeCompletionCheck: {},
+		HookSubscribeEpisodesRefresh: {},
+		HookResourceSelection:        {},
+		HookResourceSubmit:           {},
+		HookResourceDownload:         {},
+		HookTransferIntercept:        {},
+		HookPluginDataReset:          {},
 	}
 )
 
