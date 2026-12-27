@@ -518,13 +518,18 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 		return sanitizeSubscribeLifecyclePayload(in)
 
 	case pluginsdk.EventSubscribeMatched:
+		mediaTypeStr := strings.TrimSpace(anyToString(firstAny(in["media_type"], in["type"])))
+		var matchedSeason *int
+		if domain.NormalizeMediaType(mediaTypeStr) != domain.MediaTypeMovie {
+			matchedSeason = anyToIntPtr(in["season"])
+		}
 		dto := pluginsdk.SubscribeMatchedEventData{
 			SubscribeID:  anyToInt64(firstAny(in["subscribe_id"], in["sub_id"], in["id"])),
 			Title:        strings.TrimSpace(anyToString(firstAny(in["title"], in["name"], in["title_year"]))),
 			Year:         strings.TrimSpace(anyToString(in["year"])),
-			MediaType:    strings.TrimSpace(anyToString(firstAny(in["media_type"], in["type"]))),
+			MediaType:    mediaTypeStr,
 			TMDBID:       int(anyToInt64(firstAny(in["tmdb_id"], in["tmdbid"]))),
-			Season:       anyToIntPtr(in["season"]),
+			Season:       matchedSeason,
 			TorrentTitle: strings.TrimSpace(anyToString(firstAny(in["torrent_title"], in["original_name"]))),
 			Site:         strings.TrimSpace(anyToString(firstAny(in["site"], in["site_name"]))),
 		}
@@ -1644,6 +1649,69 @@ func sanitizePluginSubscribeItem(item pluginsdk.SubscribeItem) pluginsdk.Subscri
 	return out
 }
 
+// hasExplicitSeasonZeroMap 与宿主 isExplicitSpecialSeason 判定保持一致，识别 note 与 missing_episodes 中的显式 S00 标记。
+func hasExplicitSeasonZeroMap(src, in, noteMap map[string]any) bool {
+	if noteMap != nil {
+		if anyToBoolDefault(noteMap["explicit_season_zero"], false) || anyToBoolDefault(noteMap["special_season"], false) {
+			return true
+		}
+	}
+	for _, candidate := range []any{
+		src["missing_episodes"],
+		in["missing_episodes"],
+		func() any {
+			if noteMap == nil {
+				return nil
+			}
+			return noteMap["missing_episodes"]
+		}(),
+	} {
+		if m, ok := candidate.(map[string]any); ok {
+			if _, exists := m["0"]; exists {
+				return true
+			}
+		}
+		if m, ok := candidate.(map[string][]int); ok {
+			if _, exists := m["0"]; exists {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolveSubscribeLifecycleSeason 将订阅事件载荷中的季号归一化为与 SubscribeItem.Season 一致的有效季号指针：
+//   - 电影恒返回 nil；
+//   - 电视剧常规季返回 &season，显式 S00 返回 &0，非显式 0/缺省（默认季）返回 &1；
+//   - 未知类型（如最小 subscribe.deleted 载荷）仅在存在正季号或显式 S00 标记时返回对应指针，否则返回 nil。
+func resolveSubscribeLifecycleSeason(src, in, noteMap map[string]any, mediaType domain.MediaType) *int {
+	rawSeason := anyToIntPtr(firstAny(src["season"], in["season"]))
+	explicitS0 := hasExplicitSeasonZeroMap(src, in, noteMap)
+	switch mediaType {
+	case domain.MediaTypeMovie:
+		return nil
+	case domain.MediaTypeTV:
+		if rawSeason != nil && *rawSeason > 0 {
+			return rawSeason
+		}
+		if explicitS0 && (rawSeason == nil || *rawSeason == 0) {
+			zero := 0
+			return &zero
+		}
+		one := 1
+		return &one
+	default:
+		if rawSeason != nil && *rawSeason > 0 {
+			return rawSeason
+		}
+		if explicitS0 && (rawSeason == nil || *rawSeason == 0) {
+			zero := 0
+			return &zero
+		}
+		return nil
+	}
+}
+
 // sanitizeSubscribeLifecyclePayload 将订阅生命周期事件（支持顶层记录、嵌套 subscribe_info/subscribe 与最小 ID 负载）转换为脱敏 DTO。
 func sanitizeSubscribeLifecyclePayload(in map[string]any) (map[string]any, string) {
 	src := in
@@ -1654,12 +1722,8 @@ func sanitizeSubscribeLifecyclePayload(in map[string]any) (map[string]any, strin
 	}
 
 	noteMap := extractSubscribeNoteMap(firstAny(src["note"], in["note"]))
-
-	seasonPtr := anyToIntPtr(firstAny(src["season"], in["season"]))
-	if seasonPtr == nil && noteMap != nil && anyToBoolDefault(noteMap["explicit_season_zero"], false) {
-		zero := 0
-		seasonPtr = &zero
-	}
+	mediaTypeStr := sanitizePluginEventMeta(anyToString(firstAny(src["type"], src["media_type"], in["type"], in["media_type"])))
+	seasonPtr := resolveSubscribeLifecycleSeason(src, in, noteMap, domain.NormalizeMediaType(mediaTypeStr))
 
 	filterGroups := sanitizeSubscribeFilterGroups(firstAny(src["filter_groups"], in["filter_groups"]))
 	rawFilter := strings.TrimSpace(anyToString(firstAny(src["filter"], in["filter"])))
@@ -1672,7 +1736,7 @@ func sanitizeSubscribeLifecyclePayload(in map[string]any) (map[string]any, strin
 		SubscribeID:         anyToInt64(firstAny(in["subscribe_id"], in["sub_id"], src["subscribe_id"], src["sub_id"], src["id"], in["id"])),
 		Name:                truncateRunes(strings.TrimSpace(anyToString(firstAny(src["name"], src["title"], in["name"], in["title"]))), maxNoticeTitleRunes),
 		Year:                sanitizePluginEventMeta(anyToString(firstAny(src["year"], in["year"]))),
-		Type:                sanitizePluginEventMeta(anyToString(firstAny(src["type"], src["media_type"], in["type"], in["media_type"]))),
+		Type:                mediaTypeStr,
 		Keyword:             sanitizeSubscribeConfigString(anyToString(firstAny(src["keyword"], in["keyword"])), maxDownloadTitleRunes, false),
 		TMDBID:              int(anyToInt64(firstAny(src["tmdbid"], src["tmdb_id"], in["tmdbid"], in["tmdb_id"]))),
 		DoubanID:            sanitizePluginEventMeta(anyToString(firstAny(src["doubanid"], src["douban_id"], in["doubanid"], in["douban_id"]))),

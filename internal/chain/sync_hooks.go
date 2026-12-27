@@ -139,10 +139,7 @@ func buildSubscribeHookSnapshot(sub *SubscribeRecord) domain.SubscribeHookSnapsh
 		Date:                strings.TrimSpace(sub.Date),
 		LastUpdate:          strings.TrimSpace(sub.LastUpdate),
 	}
-	if sub.Type == domain.MediaTypeTV {
-		s := sub.Season
-		snap.Season = &s
-	}
+	snap.Season = EffectiveSubscribeSeasonPtr(sub)
 	if sub.TotalEpisode > 0 {
 		t := sub.TotalEpisode
 		snap.TotalEpisode = &t

@@ -6319,7 +6319,7 @@ versionLoop:
 					"site":          strings.TrimSpace(sel.item.Torrent.SiteName),
 				}
 				if sub.Type == domain.MediaTypeTV {
-					matchedPayload["season"] = sub.Season
+					matchedPayload["season"] = EffectiveSubscribeSeason(sub)
 				}
 				c.deps.Events.Publish(ctx, domain.EventSubscribeMatched, matchedPayload)
 
@@ -8822,7 +8822,7 @@ type allSubscribeLister interface {
 }
 
 func normalizeSubscribeSeasonForDedup(s *SubscribeRecord) int {
-	if s == nil || s.Type == domain.MediaTypeMovie {
+	if s == nil || domain.NormalizeMediaType(string(s.Type)) == domain.MediaTypeMovie {
 		return 0
 	}
 	if isExplicitSpecialSeason(s) {
@@ -9727,7 +9727,7 @@ func shortHash(s string) string {
 }
 
 func isExplicitSpecialSeason(sub *SubscribeRecord) bool {
-	if sub == nil || sub.Type != domain.MediaTypeTV || sub.Season != 0 {
+	if sub == nil || domain.NormalizeMediaType(string(sub.Type)) != domain.MediaTypeTV || sub.Season != 0 {
 		return false
 	}
 	if sub.Note != nil {
@@ -9744,6 +9744,47 @@ func isExplicitSpecialSeason(sub *SubscribeRecord) bool {
 		}
 	}
 	return false
+}
+
+// IsExplicitSpecialSeason 判断订阅是否为显式第 0 季 / 特别篇（S00）。
+// 仅当媒体类型为电视剧、原始 Season==0 且具备任一显式 S00 标记
+// （Note["explicit_season_zero"]、Note["special_season"] 或 MissingEpisodes["0"]）时返回 true。
+func IsExplicitSpecialSeason(sub *SubscribeRecord) bool {
+	return isExplicitSpecialSeason(sub)
+}
+
+// EffectiveSubscribeSeason 返回与宿主 subscribeSeasonKey 对齐的有效季号整数：
+//   - 电影或 nil 返回 0；
+//   - 电视剧显式 S00 返回 0；
+//   - 电视剧常规季（Season > 0）返回原季号；
+//   - 电视剧默认季（非显式 Season <= 0）按宿主默认语义归一化为 1。
+func EffectiveSubscribeSeason(sub *SubscribeRecord) int {
+	return normalizeSubscribeSeasonForDedup(sub)
+}
+
+// EffectiveSubscribeSeasonPtr 返回面向插件 DTO（*int + omitempty）的有效季号指针：
+//   - 电影或 nil 返回 nil（无季号，JSON 省略）；
+//   - 电视剧显式 S00 返回 &0；
+//   - 电视剧常规季（Season > 0）返回 &Season；
+//   - 电视剧默认季（非显式 Season <= 0）按宿主 subscribeSeasonKey 语义返回 &1；
+//   - 未知类型仅当 Season > 0 时返回 &Season，否则返回 nil。
+func EffectiveSubscribeSeasonPtr(sub *SubscribeRecord) *int {
+	if sub == nil {
+		return nil
+	}
+	switch domain.NormalizeMediaType(string(sub.Type)) {
+	case domain.MediaTypeMovie:
+		return nil
+	case domain.MediaTypeTV:
+		v := EffectiveSubscribeSeason(sub)
+		return &v
+	default:
+		if sub.Season > 0 {
+			v := sub.Season
+			return &v
+		}
+		return nil
+	}
 }
 
 func subscribeSeasonKey(sub *SubscribeRecord) string {
