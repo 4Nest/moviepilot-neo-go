@@ -464,6 +464,129 @@ func TestIssue431_FetchSiteTorrent_AllSiteStrategies(t *testing.T) {
 			t.Fatalf("Gazelle URL mismatch: path=%q query=%q", gotPath, gotQuery)
 		}
 	})
+
+	// 5. 自定义无 Schema 站点（Schema == ""）：按 UNIT3D 通用 RSS 形态自动补全 .<rsskey>（无单站硬编码，不泄露密钥）
+	t.Run("custom empty schema site generalizes unit3d rsskey for torrent_id and download_url", func(t *testing.T) {
+		const customRSSKey = "CustomUnit3DRssKey_8899"
+		var gotPaths []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPaths = append(gotPaths, r.URL.Path)
+			w.Header().Set("Content-Type", "application/x-bittorrent")
+			_, _ = w.Write(validTorrent)
+		}))
+		defer srv.Close()
+
+		provider := &mockSiteFetchProvider{
+			profiles: map[int64]*SiteFetchProfile{
+				40: {
+					ID:      40,
+					Name:    "MockCustomUnit3D",
+					Domain:  "mock-unit3d.example.com",
+					URL:     srv.URL,
+					RSS:     srv.URL + "/rss/77." + customRSSKey,
+					Schema:  "",
+					Enabled: true,
+				},
+			},
+		}
+		client, cleanup := startTestBridge(t, []string{pluginsdk.PermSiteFetch}, provider)
+		defer cleanup()
+
+		r1, err := client.FetchSiteTorrent(context.Background(), pluginsdk.SiteFetchTorrentRequest{
+			SiteID:    40,
+			TorrentID: "24680",
+		})
+		if err != nil || !bytes.Equal(r1.Data, validTorrent) {
+			t.Fatalf("custom empty schema torrent_id fetch failed: err=%v", err)
+		}
+		r2, err := client.FetchSiteTorrent(context.Background(), pluginsdk.SiteFetchTorrentRequest{
+			SiteID:      40,
+			DownloadURL: "/torrents/download/13579",
+		})
+		if err != nil || !bytes.Equal(r2.Data, validTorrent) {
+			t.Fatalf("custom empty schema download_url fetch failed: err=%v", err)
+		}
+
+		wantPaths := []string{
+			"/torrents/download/24680." + customRSSKey,
+			"/torrents/download/13579." + customRSSKey,
+		}
+		if len(gotPaths) != len(wantPaths) || gotPaths[0] != wantPaths[0] || gotPaths[1] != wantPaths[1] {
+			t.Fatalf("custom empty schema paths mismatch: got=%v want=%v", gotPaths, wantPaths)
+		}
+		for _, r := range []*pluginsdk.SiteFetchTorrentResponse{r1, r2} {
+			rawJSON, _ := json.Marshal(r)
+			if strings.Contains(string(rawJSON), customRSSKey) {
+				t.Fatalf("响应中严禁泄露自定义站点 rsskey: %s", string(rawJSON))
+			}
+		}
+	})
+
+	// 6. Gazelle useAPI 同源与 HTTPS 守卫：webBase 与 apiBase 不同源或明文 HTTP 时绝不发送 Authorization API Key
+	t.Run("gazelle useAPI guards same-origin and https before sending API key", func(t *testing.T) {
+		const secretGazelleKey = "gazelle-secret-api-key-555"
+		var webGotAuth string
+		webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			webGotAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/x-bittorrent")
+			_, _ = w.Write(validTorrent)
+		}))
+		defer webSrv.Close()
+
+		// 6a. 端到端：webBase (webSrv) 与 apiBase (不同 host) 不同源时，绝不把 APIKey 发送给 webBase
+		provider := &mockSiteFetchProvider{
+			profiles: map[int64]*SiteFetchProfile{
+				50: {
+					ID:      50,
+					Name:    "MockGazelleCrossOriginAPI",
+					Domain:  "mock-gazelle.example.com",
+					URL:     webSrv.URL,
+					APIURL:  "https://api.mock-gazelle.example.com",
+					Schema:  "Gazelle",
+					APIKey:  secretGazelleKey,
+					Enabled: true,
+				},
+			},
+		}
+		client, cleanup := startTestBridge(t, []string{pluginsdk.PermSiteFetch}, provider)
+		defer cleanup()
+
+		resp, err := client.FetchSiteTorrent(context.Background(), pluginsdk.SiteFetchTorrentRequest{
+			SiteID:    50,
+			TorrentID: "9001",
+		})
+		if err != nil || !bytes.Equal(resp.Data, validTorrent) {
+			t.Fatalf("Gazelle cross-origin fetch failed: err=%v", err)
+		}
+		if webGotAuth != "" {
+			t.Fatalf("Gazelle webBase 与 apiBase 不同源时严禁发送 Authorization API Key，实际收到: %q", webGotAuth)
+		}
+
+		// 6b. 单元测试 buildTorrentDownloadURLBySchema 在不同源 / 明文 HTTP / 合法 HTTPS 同源场景下的 useAPI 判定
+		prof := &SiteFetchProfile{Schema: "Gazelle", APIKey: secretGazelleKey}
+		httpsWeb, _ := url.Parse("https://mock-gazelle.example.com")
+		httpWeb, _ := url.Parse("http://mock-gazelle.example.com")
+		httpsSameAPI, _ := url.Parse("https://mock-gazelle.example.com/api")
+		httpsDiffAPI, _ := url.Parse("https://api.mock-gazelle.example.com")
+		httpSameAPI, _ := url.Parse("http://mock-gazelle.example.com/api")
+
+		// 模拟生产环境（非 loopback 测试模式）
+		siteFetchAllowLoopbackForTest = false
+		defer func() { siteFetchAllowLoopbackForTest = true }()
+
+		if _, useAPI, err := buildTorrentDownloadURLBySchema(httpsWeb, httpsDiffAPI, "gazelle", "10", prof, siteDerivedSecrets{}); err != nil || useAPI {
+			t.Fatalf("webBase 与 apiBase 不同 host 时 useAPI 必须为 false，got useAPI=%v err=%v", useAPI, err)
+		}
+		if _, useAPI, err := buildTorrentDownloadURLBySchema(httpWeb, httpsSameAPI, "gazelle", "10", prof, siteDerivedSecrets{}); err != nil || useAPI {
+			t.Fatalf("webBase 为明文 HTTP 而 apiBase 为 HTTPS 时 useAPI 必须为 false，got useAPI=%v err=%v", useAPI, err)
+		}
+		if _, useAPI, err := buildTorrentDownloadURLBySchema(httpWeb, httpSameAPI, "gazelle", "10", prof, siteDerivedSecrets{}); err != nil || useAPI {
+			t.Fatalf("非测试模式下明文 HTTP 目标 useAPI 必须为 false，got useAPI=%v err=%v", useAPI, err)
+		}
+		if _, useAPI, err := buildTorrentDownloadURLBySchema(httpsWeb, httpsSameAPI, "gazelle", "10", prof, siteDerivedSecrets{}); err != nil || !useAPI {
+			t.Fatalf("同源 HTTPS 且无 Cookie/torrent_pass 时 useAPI 应为 true，got useAPI=%v err=%v", useAPI, err)
+		}
+	})
 }
 
 func TestIssue431_FetchSiteTorrent_RejectsInvalidTorrentContent(t *testing.T) {

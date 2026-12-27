@@ -333,8 +333,8 @@ func enrichTorrentDownloadURL(u *url.URL, schemaLower string, secrets siteDerive
 	if u == nil || urlHasAuthQueryParam(u) {
 		return
 	}
-	// UNIT3D 通用框架：若为 /torrents/download/<id> 且宿主有 rsskey，自动补全 .<rsskey> 后缀
-	if schemaLower == "unit3d" && secrets.rssKey != "" {
+	// UNIT3D 通用框架（含未命中内置表的无 Schema 自定义站）：若为 /torrents/download/<id> 且宿主有 rsskey，自动补全 .<rsskey> 后缀
+	if (schemaLower == "unit3d" || schemaLower == "") && secrets.rssKey != "" {
 		if m := reUnit3DDownloadPath.FindStringSubmatch(u.Path); len(m) == 2 {
 			u.Path = m[1] + "." + secrets.rssKey
 			u.RawPath = ""
@@ -416,10 +416,13 @@ func buildTorrentDownloadURLBySchema(
 			q.Set("torrent_pass", tp)
 		}
 		baseCopy.RawQuery = q.Encode()
-		// 若无 Cookie/torrent_pass 但配置了 API Key 且存在可信 API 基址，允许通过 API Authorization 头下载
+		// 若无 Cookie/torrent_pass 但配置了 API Key，仅当目标与可信 API 基址严格同源（且非测试模式下必须为 HTTPS）时才允许通过 API Authorization 头下载，
+		// 严禁在 webBase 与 apiBase 不同源或明文 HTTP 时将 API Key 发送给非预期目标。
 		useAPI := strings.TrimSpace(profile.Cookie) == "" && tp == "" &&
 			(strings.TrimSpace(profile.APIKey) != "" || strings.TrimSpace(profile.Token) != "") &&
-			apiBase != nil
+			apiBase != nil &&
+			validateSameSiteTarget(apiBase, &baseCopy) == nil &&
+			(siteFetchAllowLoopbackForTest || strings.EqualFold(baseCopy.Scheme, "https"))
 		return &baseCopy, useAPI, nil
 
 	case "torrentleech":
@@ -427,6 +430,11 @@ func buildTorrentDownloadURLBySchema(
 		return &baseCopy, false, nil
 
 	default:
+		// 未命中内置站点表的无 Schema 自定义站：若配置了 UNIT3D 通用形态 RSS 密钥且无 passkey，走通用 /torrents/download/<id>.<rsskey>
+		if schemaLower == "" && secrets.rssKey != "" && secrets.passkey == "" {
+			baseCopy.Path = basePrefix + "/torrents/download/" + torrentID + "." + secrets.rssKey
+			return &baseCopy, false, nil
+		}
 		// 通用 NexusPHP 及其他标准 PT 站点模板：/download.php?id=<torrentID>[&passkey=<passkey>]
 		baseCopy.Path = basePrefix + "/download.php"
 		q := url.Values{}
