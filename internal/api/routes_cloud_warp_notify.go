@@ -2653,9 +2653,10 @@ func (s *Server) handlePostWebMessage(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	pluginCmdMatched := false
 	if s.deps.PluginManager != nil {
 		if cmd, args, isCmd := parseTelegramCommand(content); isCmd {
-			_, _, _ = s.deps.PluginManager.DispatchPluginCommand(r.Context(), pluginhost.PluginCommandDispatchInput{
+			reg, matched, derr := s.deps.PluginManager.DispatchPluginCommand(r.Context(), pluginhost.PluginCommandDispatchInput{
 				Command:  "/" + cmd,
 				Args:     args,
 				RawText:  content,
@@ -2664,9 +2665,33 @@ func (s *Server) handlePostWebMessage(w http.ResponseWriter, r *http.Request) {
 				Username: uname,
 				ChatID:   uname,
 			})
+			if matched {
+				pluginCmdMatched = true
+				cmdName, actionName, pluginID := "/"+cmd, "", ""
+				if reg != nil {
+					cmdName, actionName, pluginID = reg.Command, reg.Action, reg.PluginID
+				}
+				if derr != nil {
+					if s.deps.Logs != nil {
+						s.deps.Logs.Logger(domain.ScopeNotification).WarnContext(r.Context(), "投递 Web 插件命令失败",
+							"command", cmdName,
+							"plugin_id", pluginID,
+							"user", uname,
+							"error", derr.Error(),
+						)
+					}
+				} else if s.deps.Logs != nil {
+					s.deps.Logs.Logger(domain.ScopeNotification).InfoContext(r.Context(), "已路由 Web 插件命令",
+						"command", cmdName,
+						"action", actionName,
+						"plugin_id", pluginID,
+						"user", uname,
+					)
+				}
+			}
 		}
 	}
-	if s.deps.Bus != nil {
+	if !pluginCmdMatched && s.deps.Bus != nil {
 		s.deps.Bus.Publish(r.Context(), domain.EventMessageAction, map[string]any{"channel": "web", "user": uname, "title": title, "text": content})
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
