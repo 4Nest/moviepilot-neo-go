@@ -3969,6 +3969,62 @@ func (d *DB) ListSubscribeHistory(ctx context.Context, mtype string, page, count
 	return d.ListSubscribeHistoryForUser(ctx, mtype, "", page, count)
 }
 
+func parseDBBoolString(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "t", "true", "yes", "y", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseDBBool(v any) bool {
+	switch val := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return val
+	case int:
+		return val != 0
+	case int32:
+		return val != 0
+	case int64:
+		return val != 0
+	case uint64:
+		return val != 0
+	case float64:
+		return val != 0
+	case []byte:
+		return parseDBBoolString(string(val))
+	case string:
+		return parseDBBoolString(val)
+	default:
+		return parseDBBoolString(fmt.Sprint(val))
+	}
+}
+
+func parseJSONInt64Slice(ns sql.NullString) []int64 {
+	if !ns.Valid || strings.TrimSpace(ns.String) == "" {
+		return []int64{}
+	}
+	var out []int64
+	if err := json.Unmarshal([]byte(ns.String), &out); err != nil || out == nil {
+		return []int64{}
+	}
+	return out
+}
+
+func parseJSONStringSlice(ns sql.NullString) []string {
+	if !ns.Valid || strings.TrimSpace(ns.String) == "" {
+		return []string{}
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(ns.String), &out); err != nil || out == nil {
+		return []string{}
+	}
+	return out
+}
+
 // ListSubscribeHistoryForUser 按媒体类型与可选归属用户名分页查询订阅历史；username 非空时仅返回该用户记录。
 func (d *DB) ListSubscribeHistoryForUser(ctx context.Context, mtype, username string, page, count int) ([]map[string]any, error) {
 	if page < 1 {
@@ -3986,8 +4042,17 @@ func (d *DB) ListSubscribeHistoryForUser(ctx context.Context, mtype, username st
 	}
 	normType := string(domain.NormalizeMediaType(mtype))
 	owner := strings.ToLower(strings.TrimSpace(username))
-	q := `SELECT id, name, COALESCE(year,''), COALESCE(type,''), COALESCE(tmdbid,0), COALESCE(season,0),
-		COALESCE(poster,''), COALESCE(date,''), COALESCE(username,''), COALESCE(episode_group,''), COALESCE(total_episode,0)
+	// 注意：sites / filter_groups 在旧版 PostgreSQL 存量库可能为 JSON 类型，
+	// best_version / best_version_full / search_imdbid 可能为 BOOLEAN / INTEGER / TEXT，
+	// 此处直接查询并在 Go 层安全解析，避免 PG17 COALESCE 类型不匹配。
+	q := `SELECT id, name, COALESCE(year,''), COALESCE(type,''), COALESCE(keyword,''),
+		COALESCE(tmdbid,0), COALESCE(imdbid,''), COALESCE(doubanid,''), COALESCE(bangumiid,0),
+		COALESCE(media_source,''), COALESCE(media_id,''), COALESCE(season,0),
+		COALESCE(poster,''), COALESCE(backdrop,''), vote, COALESCE(description,''),
+		COALESCE(include,''), COALESCE(exclude,''), COALESCE(quality,''), COALESCE(resolution,''), COALESCE(effect,''),
+		COALESCE(total_episode,0), COALESCE(start_episode,0), COALESCE(date,''), COALESCE(username,''),
+		sites, best_version, best_version_full, COALESCE(save_path,''), search_imdbid,
+		COALESCE(custom_words,''), COALESCE(media_category,''), filter_groups, COALESCE(episode_group,'')
 		FROM subscribehistory`
 	conds := make([]string, 0, 2)
 	args := make([]any, 0, 4)
@@ -4011,16 +4076,41 @@ func (d *DB) ListSubscribeHistoryForUser(ctx context.Context, mtype, username st
 	defer rows.Close()
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var id int64
-		var tmdbid, season, totalEp int
-		var name, year, tp, poster, dt, uname, eg string
-		if err := rows.Scan(&id, &name, &year, &tp, &tmdbid, &season, &poster, &dt, &uname, &eg, &totalEp); err != nil {
+		var (
+			id                                                                       int64
+			tmdbid, bangumiid, season, totalEp, startEp                              int
+			name, year, tp, keyword, imdbid, doubanid, mediaSource, mediaID          string
+			poster, backdrop, desc, inc, exc, quality, resolution, effect            string
+			dt, uname, savePath, customWords, mediaCategory, eg                      string
+			vote                                                                     sql.NullFloat64
+			sitesRaw, filterGroupsRaw                                                sql.NullString
+			bestVerRaw, bestVerFullRaw, searchIMDBRaw                                any
+		)
+		if err := rows.Scan(
+			&id, &name, &year, &tp, &keyword,
+			&tmdbid, &imdbid, &doubanid, &bangumiid,
+			&mediaSource, &mediaID, &season,
+			&poster, &backdrop, &vote, &desc,
+			&inc, &exc, &quality, &resolution, &effect,
+			&totalEp, &startEp, &dt, &uname,
+			&sitesRaw, &bestVerRaw, &bestVerFullRaw, &savePath, &searchIMDBRaw,
+			&customWords, &mediaCategory, &filterGroupsRaw, &eg,
+		); err != nil {
 			return nil, err
 		}
 		out = append(out, map[string]any{
-			"id": id, "name": name, "year": year, "type": tp, "tmdbid": tmdbid,
-			"season": season, "poster": poster, "date": dt, "username": uname,
-			"episode_group": eg, "total_episode": totalEp,
+			"id": id, "name": name, "year": year, "type": tp, "keyword": keyword,
+			"tmdbid": tmdbid, "imdbid": imdbid, "doubanid": doubanid, "bangumiid": bangumiid,
+			"media_source": mediaSource, "media_id": mediaID, "season": season,
+			"poster": poster, "backdrop": backdrop, "vote": vote.Float64, "description": desc,
+			"include": inc, "exclude": exc, "quality": quality, "resolution": resolution, "effect": effect,
+			"total_episode": totalEp, "start_episode": startEp, "date": dt, "username": uname,
+			"sites": parseJSONInt64Slice(sitesRaw),
+			"best_version": parseDBBool(bestVerRaw), "best_version_full": parseDBBool(bestVerFullRaw),
+			"save_path": savePath, "search_imdbid": parseDBBool(searchIMDBRaw),
+			"custom_words": customWords, "media_category": mediaCategory,
+			"filter_groups": parseJSONStringSlice(filterGroupsRaw),
+			"episode_group": eg,
 		})
 	}
 	return out, rows.Err()

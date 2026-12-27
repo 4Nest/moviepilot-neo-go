@@ -1924,22 +1924,60 @@ func validatePluginSubscribeSavePath(ctx context.Context, database *db.DB, raw s
 	return cleaned, nil
 }
 
-func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk.AddSubscribeRequest) (*pluginsdk.AddSubscribeResponse, error) {
-	a.mu.RLock()
-	sc := a.chain
-	libChk := a.libChecker
-	a.mu.RUnlock()
-	if sc == nil {
-		return &pluginsdk.AddSubscribeResponse{Success: false, Message: "订阅链未初始化"}, nil
+func backfillPluginSubscribeRecordIdentity(rec *chain.SubscribeRecord) {
+	if rec == nil {
+		return
 	}
-	safeSavePath, perr := validatePluginSubscribeSavePath(ctx, a.db, req.SavePath)
-	if perr != nil {
-		return &pluginsdk.AddSubscribeResponse{Success: false, Message: perr.Error()}, nil
+	rawMediaID := strings.TrimSpace(rec.MediaID)
+	if rawMediaID == "" {
+		return
 	}
+	source := normalizeSubscribeMediaSource(rec.MediaSource)
+	idBody := rawMediaID
+	if idx := strings.IndexByte(rawMediaID, ':'); idx > 0 {
+		if prefix := normalizeSubscribeMediaSource(rawMediaID[:idx]); prefix != "" {
+			source = prefix
+			idBody = strings.TrimSpace(rawMediaID[idx+1:])
+		}
+	}
+	if idBody == "" {
+		return
+	}
+	switch source {
+	case "tmdb":
+		if rec.TMDBID <= 0 {
+			if v, err := strconv.Atoi(idBody); err == nil && v > 0 {
+				rec.TMDBID = v
+			}
+		}
+	case "douban":
+		if rec.DoubanID == "" {
+			rec.DoubanID = idBody
+		}
+	case "bangumi":
+		if rec.BangumiID <= 0 {
+			if v, err := strconv.Atoi(idBody); err == nil && v > 0 {
+				rec.BangumiID = v
+			}
+		}
+	case "imdb":
+		if rec.IMDBID == "" {
+			rec.IMDBID = idBody
+		}
+	}
+}
+
+// buildSubscribeRecordFromPluginRequest 将插件侧 AddSubscribeRequest 统一映射为 SubscribeRecord，
+// 供 AddSubscribe 与 AddSubscribeHistory 共享，消除两处字段映射漂移。
+func buildSubscribeRecordFromPluginRequest(req pluginsdk.AddSubscribeRequest, savePath string) *chain.SubscribeRecord {
 	var epGroup *string
-	if strings.TrimSpace(req.EpisodeGroup) != "" {
-		g := strings.TrimSpace(req.EpisodeGroup)
+	if g := strings.TrimSpace(req.EpisodeGroup); g != "" {
 		epGroup = &g
+	}
+	mediaSource := strings.TrimSpace(req.MediaSource)
+	mediaID := strings.TrimSpace(req.MediaID)
+	if mediaID == "" {
+		mediaID = strings.TrimSpace(req.MediaIDRaw)
 	}
 	rec := &chain.SubscribeRecord{
 		Name:                req.Title,
@@ -1948,6 +1986,8 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 		Keyword:             strings.TrimSpace(req.Keyword),
 		IMDBID:              strings.TrimSpace(req.IMDBID),
 		DoubanID:            strings.TrimSpace(req.DoubanID),
+		MediaSource:         mediaSource,
+		MediaID:             mediaID,
 		Poster:              strings.TrimSpace(req.Poster),
 		Backdrop:            strings.TrimSpace(req.Backdrop),
 		Description:         strings.TrimSpace(req.Description),
@@ -1955,7 +1995,7 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 		Sites:               append([]int64(nil), req.Sites...),
 		FilterGroups:        append([]string(nil), req.FilterGroups...),
 		Downloader:          strings.TrimSpace(req.Downloader),
-		SavePath:            safeSavePath,
+		SavePath:            savePath,
 		TargetStorage:       strings.TrimSpace(req.TargetStorage),
 		Quality:             strings.TrimSpace(req.Quality),
 		Resolution:          strings.TrimSpace(req.Resolution),
@@ -1973,7 +2013,6 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 		SkipNotify:          req.SkipNotify,
 		UserNote:            strings.TrimSpace(req.UserNote),
 		EpisodeGroup:        epGroup,
-		State:               chain.SubscribeStateNew,
 	}
 	if req.Vote != nil {
 		rec.Vote = *req.Vote
@@ -1993,6 +2032,32 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 	if req.StartEpisode != nil {
 		rec.StartEpisode = *req.StartEpisode
 	}
+	if rec.TMDBID <= 0 && rec.DoubanID == "" && rec.BangumiID <= 0 && req.AniListID != nil && *req.AniListID > 0 {
+		if rec.MediaSource == "" {
+			rec.MediaSource = "anilist"
+		}
+		if rec.MediaID == "" {
+			rec.MediaID = strconv.Itoa(*req.AniListID)
+		}
+	}
+	backfillPluginSubscribeRecordIdentity(rec)
+	return rec
+}
+
+func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk.AddSubscribeRequest) (*pluginsdk.AddSubscribeResponse, error) {
+	a.mu.RLock()
+	sc := a.chain
+	libChk := a.libChecker
+	a.mu.RUnlock()
+	if sc == nil {
+		return &pluginsdk.AddSubscribeResponse{Success: false, Message: "订阅链未初始化"}, nil
+	}
+	safeSavePath, perr := validatePluginSubscribeSavePath(ctx, a.db, req.SavePath)
+	if perr != nil {
+		return &pluginsdk.AddSubscribeResponse{Success: false, Message: perr.Error()}, nil
+	}
+	rec := buildSubscribeRecordFromPluginRequest(req, safeSavePath)
+	rec.State = chain.SubscribeStateNew
 	// 宿主侧二次入库防重兜底：当调用方未显式放行 ExistOK/SkipLibraryCheck 时，拦截媒体库已完整存在的影视
 	if !req.ExistOK && !req.SkipLibraryCheck && libChk != nil {
 		if pres, perr := libChk.CheckLibraryPresence(ctx, rec); perr == nil {
@@ -2147,21 +2212,11 @@ func (a *pluginSubscribeAdapter) AddSubscribeHistory(ctx context.Context, req pl
 	if a.repo == nil {
 		return nil
 	}
-	var epGroup *string
-	if strings.TrimSpace(req.EpisodeGroup) != "" {
-		g := strings.TrimSpace(req.EpisodeGroup)
-		epGroup = &g
+	savePath := strings.TrimSpace(req.SavePath)
+	if strings.ContainsRune(savePath, 0) {
+		return errors.New("save_path 含非法空字节")
 	}
-	rec := &chain.SubscribeRecord{
-		Name: req.Title, Year: req.Year, Type: domain.NormalizeMediaType(req.Type),
-		Username: req.Username, EpisodeGroup: epGroup,
-	}
-	if req.TMDBID != nil {
-		rec.TMDBID = *req.TMDBID
-	}
-	if req.Season != nil {
-		rec.Season = *req.Season
-	}
+	rec := buildSubscribeRecordFromPluginRequest(req, savePath)
 	return a.repo.ArchiveSubscribe(ctx, rec)
 }
 
