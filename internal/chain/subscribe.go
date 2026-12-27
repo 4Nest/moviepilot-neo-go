@@ -2388,6 +2388,7 @@ func (c *SubscribeChain) RebuildSubscribeProgress(ctx context.Context, sub *Subs
 			delete(sub.Note, "main_completed_at")
 			delete(sub.Note, "top_tier_reached")
 			delete(sub.Note, "best_version_satisfied_episodes")
+			delete(sub.Note, "best_version_satisfied_episodes_by_version")
 		}
 	}
 	if sub.Type != domain.MediaTypeTV {
@@ -3764,7 +3765,7 @@ func (c *SubscribeChain) evaluateExistingMediaBaselineDetailForVersion(
 		}
 	}
 
-	if fallback > 0 && (isTopTierReached(sub) || isExplicitBestVersionSatisfiedEpisode(sub, episode)) {
+	if fallback > 0 && (isTopTierReached(sub) || isExplicitBestVersionSatisfiedEpisode(sub, versionID, episode)) {
 		return fallback, nil, false
 	}
 
@@ -10601,7 +10602,7 @@ func (c *SubscribeChain) isTopTierReachedForScope(
 			if enc <= 0 {
 				return false
 			}
-			if !isExplicitBestVersionSatisfiedEpisode(sub, ep) && enc < defaultTop {
+			if !isExplicitBestVersionSatisfiedEpisode(sub, versionID, ep) && enc < defaultTop {
 				return false
 			}
 		}

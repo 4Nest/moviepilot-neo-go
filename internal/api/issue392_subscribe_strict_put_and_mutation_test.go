@@ -293,8 +293,9 @@ func TestIssue392StrictPUTSubscribeValidation(t *testing.T) {
 			"rss_unlocked_episodes":           []int{1},
 			"early_release":                   true,
 			"early_release_days":              2,
-			"top_tier_reached":                true,
-			"best_version_satisfied_episodes": []int{1},
+			"top_tier_reached":                           true,
+			"best_version_satisfied_episodes":            []int{1},
+			"best_version_satisfied_episodes_by_version": map[string][]int{"v1": {1}},
 		},
 	})
 	if code != http.StatusUnprocessableEntity {
@@ -311,6 +312,7 @@ func TestIssue392StrictPUTSubscribeValidation(t *testing.T) {
 	}
 	wantNoteRejected := []string{
 		"note.best_version_satisfied_episodes",
+		"note.best_version_satisfied_episodes_by_version",
 		"note.completed_episodes",
 		"note.early_release",
 		"note.early_release_days",
@@ -561,6 +563,223 @@ func TestIssue392PluginSubscribeAdapterControlledMutations(t *testing.T) {
 		Action:      pluginsdk.SubscribeBestVersionActionMarkSatisfied,
 	}); err == nil || !errorIs(err, pluginhost.ErrSubscribeBadRequest) {
 		t.Fatalf("未开启洗版的订阅调用 mark_satisfied 应返回 ErrSubscribeBadRequest，实际=%v", err)
+	}
+}
+
+func TestIssue392MultiVersionBestVersionIsolationAndHoldModeRollback(t *testing.T) {
+	env := newIssue392TestEnv(t)
+
+	// 场景 A：双版本 v1/v2 显式达标与回滚严格按 version_id 隔离（无过滤规则组回退路径同样零串味）
+	noFilterChain := chain.NewSubscribeChain(chain.SubscribeChainDeps{
+		Repo:   env.subRepo,
+		Filter: nil,
+	})
+	noFilterAdapter := &pluginSubscribeAdapter{
+		db:    env.db,
+		chain: noFilterChain,
+		repo:  env.subRepo,
+	}
+
+	mvSubID, err := noFilterChain.AddSubscribe(env.ctx, &chain.SubscribeRecord{
+		Name:         "双版本隔离剧集",
+		Year:         "2025",
+		Type:         domain.MediaTypeTV,
+		TMDBID:       392001,
+		Season:       1,
+		TotalEpisode: 2,
+		BestVersion:  true,
+		VersionMode:  "all",
+		VersionRules: []chain.VersionRule{
+			{VersionID: "v1", Name: "4K DoVi", BestVersion: true},
+			{VersionID: "v2", Name: "1080p SDR", BestVersion: true},
+		},
+		Username: "admin",
+		State:    chain.SubscribeStateRunning,
+	}, true, false)
+	if err != nil {
+		t.Fatalf("AddSubscribe multi-version failed: %v", err)
+	}
+
+	// 1) 仅对 v1 标记第 1 集达标：绝不写订阅级全局键，且不得污染 v2 导致 all 模式误判第 1 集达标
+	resV1E1, err := noFilterAdapter.MutateSubscribeBestVersion(env.ctx, "SubAssist", pluginsdk.MutateSubscribeBestVersionRequest{
+		SubscribeID: mvSubID,
+		Action:      pluginsdk.SubscribeBestVersionActionMarkSatisfied,
+		VersionID:   "v1",
+		Episodes:    []int{1},
+	})
+	if err != nil || resV1E1 == nil || resV1E1.Subscribe == nil {
+		t.Fatalf("mark_satisfied(v1, [1]) 失败: res=%+v err=%v", resV1E1, err)
+	}
+	if resV1E1.Subscribe.BestVersionSatisfied || len(resV1E1.Subscribe.BestVersionSatisfiedEpisodes) != 0 {
+		t.Fatalf("仅 v1 标记第 1 集时，all 模式下 v2 未达标，不应误判达标: sat=%v eps=%v",
+			resV1E1.Subscribe.BestVersionSatisfied, resV1E1.Subscribe.BestVersionSatisfiedEpisodes)
+	}
+	rawMV, _ := env.subRepo.GetSubscribe(env.ctx, mvSubID)
+	if rawMV.Note["best_version_satisfied_episodes"] != nil {
+		t.Fatalf("多版本按 version_id 标记不得写入订阅级全局 best_version_satisfied_episodes: note=%+v", rawMV.Note)
+	}
+	if rawMV.VersionProgress["v1"].EpisodePriority["1"] <= 0 {
+		t.Fatalf("v1 第 1 集应写入顶档优先级: %+v", rawMV.VersionProgress["v1"])
+	}
+	if len(rawMV.VersionProgress["v2"].EpisodePriority) != 0 {
+		t.Fatalf("v2 优先级不应被 v1 污染: %+v", rawMV.VersionProgress["v2"])
+	}
+
+	// 2) 对 v2 也标记第 1 集达标：all 模式下第 1 集才进入 best_version_satisfied_episodes=[1]
+	resV2E1, err := noFilterAdapter.MutateSubscribeBestVersion(env.ctx, "SubAssist", pluginsdk.MutateSubscribeBestVersionRequest{
+		SubscribeID: mvSubID,
+		Action:      pluginsdk.SubscribeBestVersionActionMarkSatisfied,
+		VersionID:   "v2",
+		Episodes:    []int{1},
+	})
+	if err != nil || !reflect.DeepEqual(resV2E1.Subscribe.BestVersionSatisfiedEpisodes, []int{1}) {
+		t.Fatalf("v1 与 v2 第 1 集均达标后应返回 [1]: res=%+v err=%v", resV2E1, err)
+	}
+
+	// 3) 仅回滚 v1 第 1 集：v1 清零，v2 第 1 集的优先级与显式达标标记必须完好无损
+	rbV1E1, err := noFilterAdapter.MutateSubscribeBestVersion(env.ctx, "SubAssist", pluginsdk.MutateSubscribeBestVersionRequest{
+		SubscribeID: mvSubID,
+		Action:      pluginsdk.SubscribeBestVersionActionRollback,
+		VersionID:   "v1",
+		Episodes:    []int{1},
+	})
+	if err != nil || len(rbV1E1.Subscribe.BestVersionSatisfiedEpisodes) != 0 {
+		t.Fatalf("rollback(v1, [1]) 后 all 模式应无达标集: res=%+v err=%v", rbV1E1, err)
+	}
+	rawAfterV1RB, _ := env.subRepo.GetSubscribe(env.ctx, mvSubID)
+	if rawAfterV1RB.VersionProgress["v1"].EpisodePriority["1"] != 0 {
+		t.Fatalf("v1 第 1 集优先级应已清零: %+v", rawAfterV1RB.VersionProgress["v1"])
+	}
+	if rawAfterV1RB.VersionProgress["v2"].EpisodePriority["1"] <= 0 {
+		t.Fatalf("rollback(v1, [1]) 不得误伤 v2 优先级: %+v", rawAfterV1RB.VersionProgress["v2"])
+	}
+	byVerAfterV1RB, _ := rawAfterV1RB.Note["best_version_satisfied_episodes_by_version"].(map[string]any)
+	if _, hasV1 := byVerAfterV1RB["v1"]; hasV1 {
+		t.Fatalf("rollback(v1, [1]) 后 v1 显式标记应已清空: %+v", byVerAfterV1RB)
+	}
+	if _, hasV2 := byVerAfterV1RB["v2"]; !hasV2 {
+		t.Fatalf("rollback(v1, [1]) 不得误删 v2 显式标记: %+v", byVerAfterV1RB)
+	}
+
+	// 4) 双版本补齐 [1,2] 后，仅对 v1 执行整版本 rollback(v1, nil)：v1 彻底清理且 v2 完好无损
+	_, err = noFilterAdapter.MutateSubscribeBestVersion(env.ctx, "SubAssist", pluginsdk.MutateSubscribeBestVersionRequest{
+		SubscribeID: mvSubID,
+		Action:      pluginsdk.SubscribeBestVersionActionMarkSatisfied,
+		VersionID:   "v1",
+		Episodes:    []int{1, 2},
+	})
+	if err != nil {
+		t.Fatalf("mark_satisfied(v1, [1,2]) failed: %v", err)
+	}
+	_, err = noFilterAdapter.MutateSubscribeBestVersion(env.ctx, "SubAssist", pluginsdk.MutateSubscribeBestVersionRequest{
+		SubscribeID: mvSubID,
+		Action:      pluginsdk.SubscribeBestVersionActionMarkSatisfied,
+		VersionID:   "v2",
+		Episodes:    []int{1, 2},
+	})
+	if err != nil {
+		t.Fatalf("mark_satisfied(v2, [1,2]) failed: %v", err)
+	}
+	rbV1All, err := noFilterAdapter.MutateSubscribeBestVersion(env.ctx, "SubAssist", pluginsdk.MutateSubscribeBestVersionRequest{
+		SubscribeID: mvSubID,
+		Action:      pluginsdk.SubscribeBestVersionActionRollback,
+		VersionID:   "v1",
+	})
+	if err != nil || rbV1All.Subscribe.BestVersionSatisfied || len(rbV1All.Subscribe.BestVersionSatisfiedEpisodes) != 0 {
+		t.Fatalf("rollback(v1, nil) 后 all 模式应为未达标: res=%+v err=%v", rbV1All, err)
+	}
+	rawAfterV1All, _ := env.subRepo.GetSubscribe(env.ctx, mvSubID)
+	if len(rawAfterV1All.VersionProgress["v1"].EpisodePriority) != 0 {
+		t.Fatalf("rollback(v1, nil) 后 v1 优先级应清空: %+v", rawAfterV1All.VersionProgress["v1"])
+	}
+	if rawAfterV1All.VersionProgress["v2"].EpisodePriority["1"] <= 0 || rawAfterV1All.VersionProgress["v2"].EpisodePriority["2"] <= 0 {
+		t.Fatalf("rollback(v1, nil) 不得误伤 v2 优先级: %+v", rawAfterV1All.VersionProgress["v2"])
+	}
+	byVerAfterV1All, _ := rawAfterV1All.Note["best_version_satisfied_episodes_by_version"].(map[string]any)
+	if _, hasV1 := byVerAfterV1All["v1"]; hasV1 {
+		t.Fatalf("rollback(v1, nil) 后 v1 显式标记应被清理: %+v", byVerAfterV1All)
+	}
+	if _, hasV2 := byVerAfterV1All["v2"]; !hasV2 {
+		t.Fatalf("rollback(v1, nil) 不得误删 v2 显式标记: %+v", byVerAfterV1All)
+	}
+
+	// 场景 B：HoldMode=true 回滚通过 rebaseAndSaveStateOnlyLocked -> rebaseAndSaveWithSnapshotLocked 安全落盘，
+	// 清除 HoldMode 的同时完整保留历史 DecisionSummary.Rounds 与全部用户/元数据字段
+	holdSubID, err := env.subChain.AddSubscribe(env.ctx, &chain.SubscribeRecord{
+		Name:         "星际穿越",
+		Year:         "2014",
+		Type:         domain.MediaTypeMovie,
+		TMDBID:       157336,
+		Poster:       "/interstellar-poster.jpg",
+		Backdrop:     "/interstellar-bg.jpg",
+		Quality:      "Blu-?Ray",
+		SavePath:     "/media/movies",
+		UserNote:     "保留用户自定义备注",
+		BestVersion:  true,
+		FilterGroups: []string{"default"},
+		Username:     "admin",
+		State:        chain.SubscribeStateHold,
+	}, true, false)
+	if err != nil {
+		t.Fatalf("AddSubscribe hold movie failed: %v", err)
+	}
+	fullHold, err := env.subRepo.GetSubscribe(env.ctx, holdSubID)
+	if err != nil || fullHold == nil {
+		t.Fatalf("GetSubscribe hold movie failed: %v", err)
+	}
+	fullHold.State = chain.SubscribeStateHold
+	fullHold.CompletedEpisodes = []int{0}
+	fullHold.LackEpisode = 0
+	fullHold.CurrentPriority = domain.EncodePriority(2, 0, 70)
+	fullHold.EpisodePriority = map[string]int{"0": domain.EncodePriority(2, 0, 70)}
+	fullHold.DecisionSummary = &chain.SubscribeDecisionHistory{
+		HoldMode: true,
+		Rounds: []chain.DecisionRoundSummary{
+			{
+				RoundID:       "round-keep-1",
+				Trigger:       "schedule",
+				TotalFound:    5,
+				SelectedCount: 1,
+				Candidates: []chain.CandidateDecisionRecord{
+					{CandidateID: "cand-1", Title: "Interstellar.2014.2160p.REMUX", Outcome: "selected"},
+				},
+			},
+		},
+	}
+	if err := env.subRepo.SaveSubscribe(env.ctx, fullHold); err != nil {
+		t.Fatalf("SaveSubscribe hold fixture failed: %v", err)
+	}
+
+	holdRB, err := env.adapter.MutateSubscribeBestVersion(env.ctx, "SubAssist", pluginsdk.MutateSubscribeBestVersionRequest{
+		SubscribeID: holdSubID,
+		Action:      pluginsdk.SubscribeBestVersionActionRollback,
+	})
+	if err != nil || holdRB == nil || holdRB.Subscribe == nil {
+		t.Fatalf("HoldMode rollback 失败: res=%+v err=%v", holdRB, err)
+	}
+	if holdRB.Subscribe.State != chain.SubscribeStateRunning || holdRB.Subscribe.BestVersionSatisfied {
+		t.Fatalf("HoldMode rollback 后应转为 R 且 best_version_satisfied=false: %+v", holdRB.Subscribe)
+	}
+
+	persistedHold, err := env.subRepo.GetSubscribe(env.ctx, holdSubID)
+	if err != nil || persistedHold == nil {
+		t.Fatalf("重新读取 HoldMode rollback 后订阅失败: %v", err)
+	}
+	if persistedHold.State != chain.SubscribeStateRunning {
+		t.Fatalf("落库状态应为 R，实际=%s", persistedHold.State)
+	}
+	if persistedHold.DecisionSummary == nil || persistedHold.DecisionSummary.HoldMode {
+		t.Fatalf("落库后 DecisionSummary.HoldMode 应清为 false 且保留对象: %+v", persistedHold.DecisionSummary)
+	}
+	if len(persistedHold.DecisionSummary.Rounds) != 1 || persistedHold.DecisionSummary.Rounds[0].RoundID != "round-keep-1" ||
+		len(persistedHold.DecisionSummary.Rounds[0].Candidates) != 1 {
+		t.Fatalf("HoldMode 回滚必须完整保留历史 DecisionSummary.Rounds 与候选明细: %+v", persistedHold.DecisionSummary)
+	}
+	if persistedHold.Name != "星际穿越" || persistedHold.UserNote != "保留用户自定义备注" ||
+		persistedHold.Quality != "Blu-?Ray" || persistedHold.SavePath != "/media/movies" ||
+		persistedHold.Poster != "/interstellar-poster.jpg" || persistedHold.Backdrop != "/interstellar-bg.jpg" ||
+		persistedHold.Username != "admin" {
+		t.Fatalf("HoldMode 回滚不得丢失任何用户或元数据字段: %+v", persistedHold)
 	}
 }
 

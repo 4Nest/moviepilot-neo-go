@@ -858,17 +858,18 @@ var protectedSubscribeUpdateTopFields = map[string]struct{}{
 
 // protectedSubscribeUpdateNoteKeys 列出通用 PUT /api/v1/subscribe/{id} 中 note 对象内禁止篡改的运行态子键。
 var protectedSubscribeUpdateNoteKeys = map[string]struct{}{
-	"missing_episodes":                {},
-	"completed_episodes":              {},
-	"completed_variants":              {},
-	"existing_rel_paths":              {},
-	"rss_unlocked_episodes":           {},
-	"early_release":                   {},
-	"early_release_days":              {},
-	"main_completed_at":               {},
-	"top_tier_reached":                {},
-	"backfill_fields":                 {},
-	"best_version_satisfied_episodes": {},
+	"missing_episodes":                           {},
+	"completed_episodes":                         {},
+	"completed_variants":                         {},
+	"existing_rel_paths":                         {},
+	"rss_unlocked_episodes":                      {},
+	"early_release":                              {},
+	"early_release_days":                         {},
+	"main_completed_at":                          {},
+	"top_tier_reached":                           {},
+	"backfill_fields":                            {},
+	"best_version_satisfied_episodes":            {},
+	"best_version_satisfied_episodes_by_version": {},
 }
 
 func collectRejectedSubscribeUpdateFields(raw map[string]any) []string {
@@ -3028,6 +3029,7 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 		delete(sub.Note, "manual_total_episode")
 		delete(sub.Note, "top_tier_reached")
 		delete(sub.Note, "best_version_satisfied_episodes")
+		delete(sub.Note, "best_version_satisfied_episodes_by_version")
 	}
 	sub.MissingEpisodes = rebuildSubscribeMissingMap(sub, nil)
 	if sub.Type == domain.MediaTypeMovie {

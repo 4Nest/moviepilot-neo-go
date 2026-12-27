@@ -280,6 +280,7 @@ export const PROTECTED_SUBSCRIBE_UPDATE_NOTE_KEYS = [
   'top_tier_reached',
   'backfill_fields',
   'best_version_satisfied_episodes',
+  'best_version_satisfied_episodes_by_version',
 ] as const
 
 const PROTECTED_TOP_FIELD_SET = new Set<string>(PROTECTED_SUBSCRIBE_UPDATE_FIELDS)

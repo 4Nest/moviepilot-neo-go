@@ -22,6 +22,9 @@ const (
 	BestVersionActionMarkSatisfied = "mark_satisfied"
 	// BestVersionActionRollback 回滚整部或指定分集的洗版优先级以恢复重洗。
 	BestVersionActionRollback = "rollback"
+
+	noteKeyBestVersionSatisfiedEpisodes          = "best_version_satisfied_episodes"
+	noteKeyBestVersionSatisfiedEpisodesByVersion = "best_version_satisfied_episodes_by_version"
 )
 
 // SubscribeBackfillOptions 描述宿主受控已入库集数回填参数。
@@ -79,12 +82,8 @@ func isVersionBestVersionEnabled(sub *SubscribeRecord, versionID string) bool {
 	return false
 }
 
-func extractExplicitBestVersionSatisfiedEpisodes(sub *SubscribeRecord) []int {
-	if sub == nil || sub.Note == nil {
-		return nil
-	}
-	raw, exists := sub.Note["best_version_satisfied_episodes"]
-	if !exists || raw == nil {
+func parseEpisodeListFromAny(raw any) []int {
+	if raw == nil {
 		return nil
 	}
 	seen := make(map[int]struct{})
@@ -129,9 +128,9 @@ func extractExplicitBestVersionSatisfiedEpisodes(sub *SubscribeRecord) []int {
 	return out
 }
 
-func setExplicitBestVersionSatisfiedEpisodes(sub *SubscribeRecord, eps []int) {
-	if sub == nil {
-		return
+func normalizeEpisodeList(eps []int) []int {
+	if len(eps) == 0 {
+		return nil
 	}
 	seen := make(map[int]struct{}, len(eps))
 	clean := make([]int, 0, len(eps))
@@ -145,21 +144,122 @@ func setExplicitBestVersionSatisfiedEpisodes(sub *SubscribeRecord, eps []int) {
 		seen[ep] = struct{}{}
 		clean = append(clean, ep)
 	}
+	if len(clean) == 0 {
+		return nil
+	}
 	sort.Ints(clean)
+	return clean
+}
+
+func extractExplicitBestVersionSatisfiedEpisodes(sub *SubscribeRecord) []int {
+	if sub == nil || sub.Note == nil {
+		return nil
+	}
+	raw, exists := sub.Note[noteKeyBestVersionSatisfiedEpisodes]
+	if !exists {
+		return nil
+	}
+	return parseEpisodeListFromAny(raw)
+}
+
+func extractExplicitBestVersionSatisfiedEpisodesByVersion(sub *SubscribeRecord) map[string][]int {
+	if sub == nil || sub.Note == nil {
+		return nil
+	}
+	raw, exists := sub.Note[noteKeyBestVersionSatisfiedEpisodesByVersion]
+	if !exists || raw == nil {
+		return nil
+	}
+	out := make(map[string][]int)
+	switch m := raw.(type) {
+	case map[string][]int:
+		for k, v := range m {
+			vid := strings.TrimSpace(k)
+			if vid == "" {
+				continue
+			}
+			if clean := normalizeEpisodeList(v); len(clean) > 0 {
+				out[vid] = clean
+			}
+		}
+	case map[string]any:
+		for k, v := range m {
+			vid := strings.TrimSpace(k)
+			if vid == "" {
+				continue
+			}
+			if clean := parseEpisodeListFromAny(v); len(clean) > 0 {
+				out[vid] = clean
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func setExplicitBestVersionSatisfiedEpisodes(sub *SubscribeRecord, eps []int) {
+	if sub == nil {
+		return
+	}
+	clean := normalizeEpisodeList(eps)
 	if len(clean) == 0 {
 		if sub.Note != nil {
-			delete(sub.Note, "best_version_satisfied_episodes")
+			delete(sub.Note, noteKeyBestVersionSatisfiedEpisodes)
 		}
 		return
 	}
 	if sub.Note == nil {
 		sub.Note = make(map[string]any)
 	}
-	sub.Note["best_version_satisfied_episodes"] = clean
+	sub.Note[noteKeyBestVersionSatisfiedEpisodes] = clean
 }
 
-func isExplicitBestVersionSatisfiedEpisode(sub *SubscribeRecord, episode int) bool {
-	for _, ep := range extractExplicitBestVersionSatisfiedEpisodes(sub) {
+func setExplicitBestVersionSatisfiedEpisodesByVersion(sub *SubscribeRecord, byVersion map[string][]int) {
+	if sub == nil {
+		return
+	}
+	cleaned := make(map[string][]int)
+	for k, v := range byVersion {
+		vid := strings.TrimSpace(k)
+		if vid == "" {
+			continue
+		}
+		if norm := normalizeEpisodeList(v); len(norm) > 0 {
+			cleaned[vid] = norm
+		}
+	}
+	if len(cleaned) == 0 {
+		if sub.Note != nil {
+			delete(sub.Note, noteKeyBestVersionSatisfiedEpisodesByVersion)
+		}
+		return
+	}
+	if sub.Note == nil {
+		sub.Note = make(map[string]any)
+	}
+	sub.Note[noteKeyBestVersionSatisfiedEpisodesByVersion] = cleaned
+}
+
+func extractExplicitBestVersionSatisfiedEpisodesForVersion(sub *SubscribeRecord, versionID string) []int {
+	if sub == nil {
+		return nil
+	}
+	vid := strings.TrimSpace(versionID)
+	if vid != "" && len(sub.VersionRules) > 0 {
+		// 多版本场景按 versionID 严格隔离，绝不回退读取订阅级全局键以免跨版本串味
+		byVer := extractExplicitBestVersionSatisfiedEpisodesByVersion(sub)
+		if byVer == nil {
+			return nil
+		}
+		return byVer[vid]
+	}
+	return extractExplicitBestVersionSatisfiedEpisodes(sub)
+}
+
+func isExplicitBestVersionSatisfiedEpisode(sub *SubscribeRecord, versionID string, episode int) bool {
+	for _, ep := range extractExplicitBestVersionSatisfiedEpisodesForVersion(sub, versionID) {
 		if ep == episode {
 			return true
 		}
@@ -341,7 +441,7 @@ func (c *SubscribeChain) isSingleEpisodeBestVersionSatisfied(
 	tierCount, maxPossibleL3, upgradeDelta, ok := c.resolveFilterScopeStatsForVersion(sub, versionID)
 	if !ok {
 		defaultTop := domain.EncodePriority(1, 0, maxEncodableL3Score)
-		return isExplicitBestVersionSatisfiedEpisode(sub, ep) || enc >= defaultTop
+		return isExplicitBestVersionSatisfiedEpisode(sub, versionID, ep) || enc >= defaultTop
 	}
 	effectiveMaxL3 := maxPossibleL3
 	if effectiveMaxL3 > maxEncodableL3Score {
@@ -403,6 +503,28 @@ func (c *SubscribeChain) EvaluateBestVersionStatus(ctx context.Context, sub *Sub
 			candSet[ep] = struct{}{}
 		}
 	}
+	for _, vp := range sub.VersionProgress {
+		for _, ep := range vp.CompletedEpisodes {
+			if ep > 0 {
+				candSet[ep] = struct{}{}
+			}
+		}
+		for k, p := range vp.EpisodePriority {
+			if p <= 0 {
+				continue
+			}
+			if ep, err := strconv.Atoi(strings.TrimSpace(k)); err == nil && ep > 0 {
+				candSet[ep] = struct{}{}
+			}
+		}
+	}
+	for _, eps := range extractExplicitBestVersionSatisfiedEpisodesByVersion(sub) {
+		for _, ep := range eps {
+			if ep > 0 {
+				candSet[ep] = struct{}{}
+			}
+		}
+	}
 	if len(candSet) == 0 {
 		return overallSatisfied, nil
 	}
@@ -461,11 +583,42 @@ func EvaluateBestVersionStatusFallback(sub *SubscribeRecord) (bool, []int) {
 		return false, nil
 	}
 	defaultTop := domain.EncodePriority(1, 0, maxEncodableL3Score)
+	enabled := enabledIndexedVersionRules(sub)
 	if sub.Type == domain.MediaTypeMovie {
 		if len(sub.CompletedEpisodes) == 0 {
 			return false, nil
 		}
-		if isTopTierReached(sub) || isExplicitBestVersionSatisfiedEpisode(sub, 0) {
+		if isTopTierReached(sub) {
+			return true, nil
+		}
+		if len(enabled) > 0 {
+			modeAny := strings.EqualFold(strings.TrimSpace(sub.VersionMode), "any")
+			var bestEnabled []indexedVersionRule
+			for _, ir := range enabled {
+				if ir.Rule.IsBestVersionEnabled() || ir.Rule.HoldForBest || sub.BestVersion || sub.HoldForBestVersion {
+					bestEnabled = append(bestEnabled, ir)
+				}
+			}
+			if len(bestEnabled) == 0 {
+				return false, nil
+			}
+			sat := !modeAny
+			for _, ir := range bestEnabled {
+				vid := ir.Rule.ResolvedID(ir.Index)
+				vp := sub.VersionProgress[vid]
+				vOK := isExplicitBestVersionSatisfiedEpisode(sub, vid, 0) || vp.CurrentPriority >= defaultTop || vp.EpisodePriority["0"] >= defaultTop
+				if modeAny {
+					if vOK {
+						return true, nil
+					}
+				} else if !vOK {
+					sat = false
+					break
+				}
+			}
+			return sat, nil
+		}
+		if isExplicitBestVersionSatisfiedEpisode(sub, "", 0) {
 			return true, nil
 		}
 		if sub.CurrentPriority >= defaultTop || sub.EpisodePriority["0"] >= defaultTop {
@@ -473,28 +626,90 @@ func EvaluateBestVersionStatusFallback(sub *SubscribeRecord) (bool, []int) {
 		}
 		return false, nil
 	}
-	explicit := extractExplicitBestVersionSatisfiedEpisodes(sub)
-	satSet := make(map[int]struct{}, len(explicit))
-	for _, ep := range explicit {
-		if ep > 0 {
-			satSet[ep] = struct{}{}
+
+	satSet := make(map[int]struct{})
+	if len(enabled) > 0 {
+		modeAny := strings.EqualFold(strings.TrimSpace(sub.VersionMode), "any")
+		var bestEnabled []indexedVersionRule
+		for _, ir := range enabled {
+			if ir.Rule.IsBestVersionEnabled() || ir.Rule.HoldForBest || sub.BestVersion || sub.HoldForBestVersion {
+				bestEnabled = append(bestEnabled, ir)
+			}
 		}
-	}
-	if isTopTierReached(sub) {
+		candSet := make(map[int]struct{})
 		for _, ep := range sub.CompletedEpisodes {
+			if ep > 0 {
+				candSet[ep] = struct{}{}
+			}
+		}
+		for _, vp := range sub.VersionProgress {
+			for k, p := range vp.EpisodePriority {
+				if p <= 0 {
+					continue
+				}
+				if ep, err := strconv.Atoi(strings.TrimSpace(k)); err == nil && ep > 0 {
+					candSet[ep] = struct{}{}
+				}
+			}
+		}
+		for _, eps := range extractExplicitBestVersionSatisfiedEpisodesByVersion(sub) {
+			for _, ep := range eps {
+				if ep > 0 {
+					candSet[ep] = struct{}{}
+				}
+			}
+		}
+		for ep := range candSet {
+			if isTopTierReached(sub) {
+				satSet[ep] = struct{}{}
+				continue
+			}
+			if len(bestEnabled) == 0 {
+				continue
+			}
+			epSat := !modeAny
+			for _, ir := range bestEnabled {
+				vid := ir.Rule.ResolvedID(ir.Index)
+				vp := sub.VersionProgress[vid]
+				epKey := strconv.Itoa(ep)
+				vOK := (vp.EpisodePriority[epKey] > 0 && isExplicitBestVersionSatisfiedEpisode(sub, vid, ep)) || vp.EpisodePriority[epKey] >= defaultTop
+				if modeAny {
+					if vOK {
+						epSat = true
+						break
+					}
+				} else if !vOK {
+					epSat = false
+					break
+				}
+			}
+			if epSat {
+				satSet[ep] = struct{}{}
+			}
+		}
+	} else {
+		for _, ep := range extractExplicitBestVersionSatisfiedEpisodes(sub) {
 			if ep > 0 {
 				satSet[ep] = struct{}{}
 			}
 		}
-	}
-	for k, p := range sub.EpisodePriority {
-		if p < defaultTop {
-			continue
+		if isTopTierReached(sub) {
+			for _, ep := range sub.CompletedEpisodes {
+				if ep > 0 {
+					satSet[ep] = struct{}{}
+				}
+			}
 		}
-		if ep, err := strconv.Atoi(strings.TrimSpace(k)); err == nil && ep > 0 {
-			satSet[ep] = struct{}{}
+		for k, p := range sub.EpisodePriority {
+			if p < defaultTop {
+				continue
+			}
+			if ep, err := strconv.Atoi(strings.TrimSpace(k)); err == nil && ep > 0 {
+				satSet[ep] = struct{}{}
+			}
 		}
 	}
+
 	var satEps []int
 	for ep := range satSet {
 		satEps = append(satEps, ep)
@@ -561,63 +776,84 @@ func (c *SubscribeChain) applyTopTierPriorityForEpisodesLocked(sub *SubscribeRec
 		sub.EpisodePriority = make(map[string]int, len(episodes))
 	}
 
-	if versionID != "" && len(enabled) > 0 {
-		topEnc := c.resolveTopTierEncodedPriority(sub, versionID)
-		if sub.VersionProgress == nil {
-			sub.VersionProgress = make(map[string]VersionProgress, len(enabled))
+	if len(enabled) > 0 {
+		byVer := extractExplicitBestVersionSatisfiedEpisodesByVersion(sub)
+		if byVer == nil {
+			byVer = make(map[string][]int)
 		}
-		vp := sub.VersionProgress[versionID]
-		if vp.EpisodePriority == nil {
-			vp.EpisodePriority = make(map[string]int, len(episodes))
-		}
-		for _, ep := range episodes {
-			epKey := strconv.Itoa(ep)
-			vp.EpisodePriority[epKey] = topEnc
-			if sub.EpisodePriority[epKey] < topEnc {
-				sub.EpisodePriority[epKey] = topEnc
-			}
-		}
-		if sub.Type == domain.MediaTypeMovie || len(episodes) >= max(len(vp.CompletedEpisodes), 1) {
-			vp.CurrentPriority = topEnc
-		}
-		sub.VersionProgress[versionID] = vp
-		if sub.Type == domain.MediaTypeMovie {
-			sub.CurrentPriority = topEnc
-		}
-	} else {
-		topEnc := c.resolveTopTierEncodedPriority(sub, "")
-		for _, ep := range episodes {
-			epKey := strconv.Itoa(ep)
-			sub.EpisodePriority[epKey] = topEnc
-		}
-		if sub.Type == domain.MediaTypeMovie {
-			sub.CurrentPriority = topEnc
-		}
-		if len(enabled) > 0 {
+		if versionID != "" {
+			topEnc := c.resolveTopTierEncodedPriority(sub, versionID)
 			if sub.VersionProgress == nil {
 				sub.VersionProgress = make(map[string]VersionProgress, len(enabled))
 			}
-			for _, ir := range enabled {
-				if !ir.Rule.IsBestVersionEnabled() && !ir.Rule.HoldForBest && !sub.BestVersion && !sub.HoldForBestVersion {
-					continue
-				}
-				vid := ir.Rule.ResolvedID(ir.Index)
-				vTop := c.resolveTopTierEncodedPriority(sub, vid)
-				vp := sub.VersionProgress[vid]
-				if vp.EpisodePriority == nil {
-					vp.EpisodePriority = make(map[string]int, len(episodes))
-				}
-				for _, ep := range episodes {
-					vp.EpisodePriority[strconv.Itoa(ep)] = vTop
-				}
-				if sub.Type == domain.MediaTypeMovie {
-					vp.CurrentPriority = vTop
-				}
-				sub.VersionProgress[vid] = vp
+			vp := sub.VersionProgress[versionID]
+			if vp.EpisodePriority == nil {
+				vp.EpisodePriority = make(map[string]int, len(episodes))
 			}
+			for _, ep := range episodes {
+				epKey := strconv.Itoa(ep)
+				vp.EpisodePriority[epKey] = topEnc
+				if sub.EpisodePriority[epKey] < topEnc {
+					sub.EpisodePriority[epKey] = topEnc
+				}
+			}
+			if sub.Type == domain.MediaTypeMovie || len(episodes) >= max(len(vp.CompletedEpisodes), 1) {
+				vp.CurrentPriority = topEnc
+			}
+			sub.VersionProgress[versionID] = vp
+			if sub.Type == domain.MediaTypeMovie {
+				sub.CurrentPriority = topEnc
+			}
+			// 多版本场景严格只写目标 versionID 的显式达标集，绝不写入订阅级全局键以免污染其他版本
+			byVer[versionID] = append(byVer[versionID], episodes...)
+			setExplicitBestVersionSatisfiedEpisodesByVersion(sub, byVer)
+			return
 		}
+
+		// 多版本全版本标记：分别写入各开启洗版的启用版本，仍按版本隔离维护
+		topEnc := c.resolveTopTierEncodedPriority(sub, "")
+		for _, ep := range episodes {
+			sub.EpisodePriority[strconv.Itoa(ep)] = topEnc
+		}
+		if sub.Type == domain.MediaTypeMovie {
+			sub.CurrentPriority = topEnc
+		}
+		if sub.VersionProgress == nil {
+			sub.VersionProgress = make(map[string]VersionProgress, len(enabled))
+		}
+		for _, ir := range enabled {
+			if !ir.Rule.IsBestVersionEnabled() && !ir.Rule.HoldForBest && !sub.BestVersion && !sub.HoldForBestVersion {
+				continue
+			}
+			vid := ir.Rule.ResolvedID(ir.Index)
+			vTop := c.resolveTopTierEncodedPriority(sub, vid)
+			vp := sub.VersionProgress[vid]
+			if vp.EpisodePriority == nil {
+				vp.EpisodePriority = make(map[string]int, len(episodes))
+			}
+			for _, ep := range episodes {
+				vp.EpisodePriority[strconv.Itoa(ep)] = vTop
+			}
+			if sub.Type == domain.MediaTypeMovie {
+				vp.CurrentPriority = vTop
+			}
+			sub.VersionProgress[vid] = vp
+			byVer[vid] = append(byVer[vid], episodes...)
+		}
+		setExplicitBestVersionSatisfiedEpisodesByVersion(sub, byVer)
+		setExplicitBestVersionSatisfiedEpisodes(sub, nil)
+		return
 	}
 
+	// 单版本订阅：写入订阅级优先级与订阅级显式达标键
+	topEnc := c.resolveTopTierEncodedPriority(sub, "")
+	for _, ep := range episodes {
+		epKey := strconv.Itoa(ep)
+		sub.EpisodePriority[epKey] = topEnc
+	}
+	if sub.Type == domain.MediaTypeMovie {
+		sub.CurrentPriority = topEnc
+	}
 	mergedExplicit := append(extractExplicitBestVersionSatisfiedEpisodes(sub), episodes...)
 	setExplicitBestVersionSatisfiedEpisodes(sub, mergedExplicit)
 }
@@ -860,6 +1096,11 @@ func (c *SubscribeChain) MutateSubscribeBestVersion(
 					}
 				}
 				recomputeAggregatePrioritiesFromVersions(sub)
+				// 仅清除目标 versionID 的显式达标标记，绝不误伤其他版本
+				if byVer := extractExplicitBestVersionSatisfiedEpisodesByVersion(sub); byVer != nil {
+					delete(byVer, vid)
+					setExplicitBestVersionSatisfiedEpisodesByVersion(sub, byVer)
+				}
 			} else {
 				sub.EpisodePriority = nil
 				sub.CurrentPriority = 0
@@ -874,6 +1115,7 @@ func (c *SubscribeChain) MutateSubscribeBestVersion(
 					}
 				}
 				setExplicitBestVersionSatisfiedEpisodes(sub, nil)
+				setExplicitBestVersionSatisfiedEpisodesByVersion(sub, nil)
 			}
 		} else {
 			epSet := intSliceToSet(episodes)
@@ -891,6 +1133,23 @@ func (c *SubscribeChain) MutateSubscribeBestVersion(
 					}
 				}
 				recomputeAggregatePrioritiesFromVersions(sub)
+				// 仅从目标 versionID 的显式达标标记中移除目标集，绝不误伤其他版本
+				if byVer := extractExplicitBestVersionSatisfiedEpisodesByVersion(sub); byVer != nil {
+					if existing := byVer[vid]; len(existing) > 0 {
+						remain := make([]int, 0, len(existing))
+						for _, ep := range existing {
+							if !epSet[ep] {
+								remain = append(remain, ep)
+							}
+						}
+						if len(remain) == 0 {
+							delete(byVer, vid)
+						} else {
+							byVer[vid] = remain
+						}
+						setExplicitBestVersionSatisfiedEpisodesByVersion(sub, byVer)
+					}
+				}
 			} else {
 				for _, ep := range episodes {
 					delete(sub.EpisodePriority, strconv.Itoa(ep))
@@ -911,43 +1170,46 @@ func (c *SubscribeChain) MutateSubscribeBestVersion(
 						sub.VersionProgress[k] = vp
 					}
 				}
-			}
-			// 同步移除显式达标集标记
-			if existingExplicit := extractExplicitBestVersionSatisfiedEpisodes(sub); len(existingExplicit) > 0 {
-				remain := make([]int, 0, len(existingExplicit))
-				for _, ep := range existingExplicit {
-					if !epSet[ep] {
-						remain = append(remain, ep)
+				if byVer := extractExplicitBestVersionSatisfiedEpisodesByVersion(sub); byVer != nil {
+					for k, existing := range byVer {
+						remain := make([]int, 0, len(existing))
+						for _, ep := range existing {
+							if !epSet[ep] {
+								remain = append(remain, ep)
+							}
+						}
+						if len(remain) == 0 {
+							delete(byVer, k)
+						} else {
+							byVer[k] = remain
+						}
 					}
+					setExplicitBestVersionSatisfiedEpisodesByVersion(sub, byVer)
 				}
-				setExplicitBestVersionSatisfiedEpisodes(sub, remain)
+				if existingExplicit := extractExplicitBestVersionSatisfiedEpisodes(sub); len(existingExplicit) > 0 {
+					remain := make([]int, 0, len(existingExplicit))
+					for _, ep := range existingExplicit {
+						if !epSet[ep] {
+							remain = append(remain, ep)
+						}
+					}
+					setExplicitBestVersionSatisfiedEpisodes(sub, remain)
+				}
 			}
 		}
 
 		// 若处于 Hold 待机态且开启了常驻洗版，切回 Running 以便立即重新参与洗版；
-		// 若仅开启 HoldForBestVersion，保留 H 态（H 态即为完结洗版激活态）；尊重用户手动暂停 S/P。
-		needFullSave := false
+		// 统一交由 rebaseAndSaveStateOnlyLocked 落盘：当状态从 H 切出时会自动走 rebaseAndSaveWithSnapshotLocked，
+		// 基于最新完整记录合并并发用户编辑字段与全部历史 DecisionSummary.Rounds 并安全清除 HoldMode。
 		if sub.State == SubscribeStateHold && sub.BestVersion {
 			sub.State = SubscribeStateRunning
-			if full, ferr := c.deps.Repo.GetSubscribe(ctx, subID); ferr == nil && full != nil && full.DecisionSummary != nil && full.DecisionSummary.HoldMode {
-				ds := *full.DecisionSummary
-				ds.HoldMode = false
-				sub.DecisionSummary = &ds
-				needFullSave = true
-			}
 		}
 		sub.LastUpdate = time.Now().Format("2006-01-02 15:04:05")
 
-		var saveErr error
-		if needFullSave {
-			saveErr = c.deps.Repo.SaveSubscribe(ctx, sub)
-		} else {
-			saveErr = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
+		if err := c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap); err != nil {
+			return nil, err
 		}
-		if saveErr != nil {
-			return nil, saveErr
-		}
-		if clearAll {
+		if clearAll && vid == "" {
 			c.ReleaseLeasesBySubscribeID(subID)
 		}
 		c.InvalidateRSSSeenForSubscribe(subID)

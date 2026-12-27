@@ -52,6 +52,7 @@ describe('sanitizeSubscribeUpdatePayload (Issue #392 严格 PUT 422 兼容防回
         top_tier_reached: true,
         backfill_fields: ['resolution'],
         best_version_satisfied_episodes: [1, 2, 3],
+        best_version_satisfied_episodes_by_version: { v1: [1, 2] },
       },
     }
 
