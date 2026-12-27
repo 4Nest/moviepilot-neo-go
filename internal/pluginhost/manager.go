@@ -2686,14 +2686,24 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 		limitErr := fmt.Errorf("插件 %s 动作 %s 响应体超过上限 (%d bytes)", pid, cleanAction, MaxActionResponseBytes)
 		return http.StatusBadGateway, []byte(`{"success":false,"message":"插件动作响应体超过 16MiB 上限"}`), "application/json; charset=utf-8", limitErr
 	}
-	if resp.StatusCode < 400 && mp.runtimeStatusDirty.Swap(false) {
-		m.syncPluginRuntimeStatus(callCtx, mp, rt)
-	}
+	m.syncPluginRuntimeStatusIfDirty(mp, rt, resp.StatusCode)
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "application/json; charset=utf-8"
 	}
 	return resp.StatusCode, respBody, ct, nil
+}
+
+// syncPluginRuntimeStatusIfDirty 在响应成功（2xx/3xx）且配置能力桥已置位 runtimeStatusDirty 时，
+// 原子消费脏标记并使用独立超时上下文立即拉取 /_internal/health 同步运行态。
+func (m *Manager) syncPluginRuntimeStatusIfDirty(mp *managedPlugin, rt pluginRuntime, statusCode int) {
+	if mp == nil || rt == nil || statusCode < http.StatusOK || statusCode >= http.StatusBadRequest {
+		return
+	}
+	if !mp.runtimeStatusDirty.Swap(false) {
+		return
+	}
+	m.syncPluginRuntimeStatus(context.Background(), mp, rt)
 }
 
 // syncPluginRuntimeStatus 在插件通过能力桥更新配置后即时拉取 /_internal/health 同步 enabled / sidebar_nav / cron_jobs，
