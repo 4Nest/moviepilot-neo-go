@@ -16,6 +16,7 @@ const (
 	EventDownloadFileDeleted = "download.file_deleted"
 	EventMediaScraped        = "media.scraped"
 	EventMessageAction       = "message.action"
+	EventPluginAction        = "plugin.action"
 	EventNoticeMessage       = "notice.message"
 )
 
@@ -30,6 +31,7 @@ var knownPluginEvents = map[string]struct{}{
 	EventDownloadFileDeleted: {},
 	EventMediaScraped:        {},
 	EventMessageAction:       {},
+	EventPluginAction:        {},
 	EventNoticeMessage:       {},
 }
 
@@ -52,6 +54,7 @@ func KnownPluginEvents() []string {
 		EventDownloadFileDeleted,
 		EventMediaScraped,
 		EventMessageAction,
+		EventPluginAction,
 		EventNoticeMessage,
 	}
 }
@@ -185,6 +188,21 @@ type SubscribeLifecycleEventData struct {
 	Source              string   `json:"source,omitempty"`
 	Date                string   `json:"date,omitempty"`
 	LastUpdate          string   `json:"last_update,omitempty"`
+}
+
+// PluginActionEventData 是 plugin.action 插件远程命令事件的标准脱敏载荷 DTO。
+// 由宿主在完成聊天鉴权与命令路由后精准投递给注册该命令的目标插件，绝不包含 Bot Token / Secret 等敏感凭据。
+type PluginActionEventData struct {
+	PluginID string         `json:"plugin_id"`
+	Command  string         `json:"command"`
+	Action   string         `json:"action,omitempty"`
+	Args     string         `json:"args,omitempty"`
+	RawText  string         `json:"raw_text,omitempty"`
+	Channel  string         `json:"channel,omitempty"`
+	UserID   string         `json:"userid,omitempty"`
+	Username string         `json:"username,omitempty"`
+	ChatID   string         `json:"chat_id,omitempty"`
+	Data     map[string]any `json:"data,omitempty"`
 }
 
 // DownloadFileDeletedEventData 是 download.file_deleted 事件的标准脱敏载荷 DTO。

@@ -20,6 +20,7 @@ func TestKnownPluginEventsIncludesIssue387Phase1(t *testing.T) {
 		pluginsdk.EventDownloadFileDeleted,
 		pluginsdk.EventMediaScraped,
 		pluginsdk.EventMessageAction,
+		pluginsdk.EventPluginAction,
 		pluginsdk.EventNoticeMessage,
 	}
 

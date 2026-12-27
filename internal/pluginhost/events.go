@@ -55,6 +55,7 @@ func isHostReservedEvent(evType string) bool {
 		strings.ToLower(string(domain.EventAuthIntercept)),
 		strings.ToLower(string(domain.EventSubscribeIntercept)),
 		strings.ToLower(string(domain.EventMessageAction)),
+		strings.ToLower(string(domain.EventPluginAction)),
 		strings.ToLower(string(domain.EventPluginReloaded)),
 		strings.ToLower(string(domain.EventConfigUpdated)),
 		strings.ToLower(string(domain.EventSystemError)),
@@ -322,6 +323,44 @@ func (m *Manager) EnqueueEvent(ev pluginsdk.PluginEvent) {
 	}
 }
 
+// enqueueEventToPlugin 将事件非阻塞定向投递至单一目标运行中插件的有界队列（用于 plugin.action 精准路由，绝不广播给无关插件）。
+func (m *Manager) enqueueEventToPlugin(pluginID string, ev pluginsdk.PluginEvent) bool {
+	if m == nil || strings.TrimSpace(pluginID) == "" || ev.Type == "" {
+		return false
+	}
+	mp := m.findPlugin(pluginID)
+	if mp == nil {
+		return false
+	}
+	if ev.Seq == 0 {
+		ev.Seq = m.eventSeq.Add(1)
+	}
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = time.Now().UTC()
+	}
+
+	mp.mu.RLock()
+	state := mp.state
+	enabled := mp.enabled
+	ch := mp.eventCh
+	pid := mp.manifest.ID
+	mp.mu.RUnlock()
+	if state != StateRunning || !enabled || ch == nil {
+		return false
+	}
+	select {
+	case ch <- ev:
+		return true
+	default:
+		m.logHost("WARN", "plugin:"+pid, "插件异步事件队列已满，按至多一次语义丢弃定向事件", map[string]any{
+			"event_type":  ev.Type,
+			"seq":         ev.Seq,
+			"primary_key": ev.PrimaryKey,
+		})
+		return false
+	}
+}
+
 // startPluginEventWorker 为运行中的插件启动独立事件消费协程（随插件停止干净退出）。
 func (m *Manager) startPluginEventWorker(mp *managedPlugin) (chan pluginsdk.PluginEvent, context.CancelFunc, chan struct{}) {
 	ch := make(chan pluginsdk.PluginEvent, EventQueueCapacity)
@@ -562,6 +601,27 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 			Episode:    episodePtr,
 		}
 		return toPayloadMap(dto), dto.TargetPath
+
+	case pluginsdk.EventPluginAction:
+		dto := pluginsdk.PluginActionEventData{
+			PluginID: truncateRunes(strings.TrimSpace(anyToString(in["plugin_id"])), maxNoticeMetaRunes),
+			Command:  truncateRunes(strings.TrimSpace(anyToString(in["command"])), maxNoticeMetaRunes),
+			Action:   truncateRunes(strings.TrimSpace(anyToString(in["action"])), maxNoticeMetaRunes),
+			Args:     truncateRunes(SanitizeDownloadContextText(strings.TrimSpace(anyToString(in["args"]))), maxPluginCommandArgsRunes),
+			RawText:  truncateRunes(SanitizeDownloadContextText(strings.TrimSpace(anyToString(in["raw_text"]))), maxPluginCommandRawTextRunes),
+			Channel:  truncateRunes(strings.TrimSpace(anyToString(in["channel"])), maxNoticeMetaRunes),
+			UserID:   truncateRunes(strings.TrimSpace(anyToString(in["userid"])), maxNoticeMetaRunes),
+			Username: truncateRunes(strings.TrimSpace(anyToString(in["username"])), maxNoticeMetaRunes),
+			ChatID:   truncateRunes(strings.TrimSpace(anyToString(in["chat_id"])), maxNoticeMetaRunes),
+		}
+		if dataMap, ok := in["data"].(map[string]any); ok && len(dataMap) > 0 {
+			dto.Data = SanitizeTemplateVars(dataMap)
+		}
+		pk := dto.Command
+		if pk == "" {
+			pk = dto.Action
+		}
+		return toPayloadMap(dto), truncateRunes(pk, maxPrimaryKeyRunes)
 
 	case pluginsdk.EventNoticeMessage:
 		channel := truncateRunes(strings.TrimSpace(anyToString(in["channel"])), maxNoticeMetaRunes)

@@ -194,7 +194,8 @@ type Manager struct {
 	installLocks      map[string]*sync.Mutex    // key: canonical plugin ID 或 cfg:<ns>
 	opLocks           map[string]*sync.Mutex    // key: lower(pluginID) 每插件生命周期互斥锁（BUG-212/249）
 	inFlightInstalls  map[string]struct{}       // key: lower(pluginID) 单飞安装标记（冲突返回 409）
-	lifecycleListener func(pluginID, event string)
+	lifecycleListener       func(pluginID, event string)
+	extraLifecycleListeners []func(pluginID, event string)
 	closed            bool
 	shutdownDone      chan struct{}
 	inFlightOps       sync.WaitGroup // 追踪在途生命周期操作，供 Shutdown 同步收尾（BUG-250）
@@ -303,12 +304,32 @@ func (m *Manager) SetLifecycleListener(fn func(pluginID, event string)) {
 	m.mu.Unlock()
 }
 
+// AddLifecycleListener 追加插件生命周期监听回调（不覆盖已有监听器，供 Telegram Bot 命令同步等模块订阅）。
+func (m *Manager) AddLifecycleListener(fn func(pluginID, event string)) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.mu.Lock()
+	m.extraLifecycleListeners = append(m.extraLifecycleListeners, fn)
+	m.mu.Unlock()
+}
+
 func (m *Manager) notifyLifecycle(pluginID, event string) {
 	m.mu.RLock()
 	fn := m.lifecycleListener
+	var extras []func(pluginID, event string)
+	if len(m.extraLifecycleListeners) > 0 {
+		extras = make([]func(pluginID, event string), len(m.extraLifecycleListeners))
+		copy(extras, m.extraLifecycleListeners)
+	}
 	m.mu.RUnlock()
 	if fn != nil {
 		fn(pluginID, event)
+	}
+	for _, cb := range extras {
+		if cb != nil {
+			cb(pluginID, event)
+		}
 	}
 }
 
@@ -1192,6 +1213,8 @@ type pluginRuntimeSnapshot struct {
 	grantStatus     string
 	workflowActions []pluginsdk.WorkflowActionSpec
 	mcpTools        []pluginsdk.MCPToolSpec
+	commands        []pluginsdk.PluginCommandSpec
+	noticeTypes     []pluginsdk.PluginNoticeTypeSpec
 	sidebarNav      []pluginsdk.SidebarNavItem
 	cronJobs        []pluginsdk.CronJobSpec
 }
@@ -1310,6 +1333,8 @@ func (m *Manager) listPluginRuntimeSnapshots() []pluginRuntimeSnapshot {
 			grantStatus:     grantStatus,
 			workflowActions: append([]pluginsdk.WorkflowActionSpec(nil), manifest.WorkflowActions...),
 			mcpTools:        append([]pluginsdk.MCPToolSpec(nil), manifest.MCPTools...),
+			commands:        append([]pluginsdk.PluginCommandSpec(nil), manifest.Commands...),
+			noticeTypes:     append([]pluginsdk.PluginNoticeTypeSpec(nil), manifest.NoticeTypes...),
 			sidebarNav:      sidebarNav,
 			cronJobs:        cronJobs,
 		})

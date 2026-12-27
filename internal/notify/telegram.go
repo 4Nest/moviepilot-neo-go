@@ -879,6 +879,13 @@ func extractTelegramMessageID(result json.RawMessage) string {
 // - 三层无缝降级容错（扩展按钮剥离重试 -> 含图去图重试 -> 404/501/unsupported 10分钟熔断降级，非 429 兜底本条降级必达，429 绝不降级）；
 // - 传统模式支持 sendPhoto 海报封面发送及超 1024 字符续段 sendMessage、sendPhoto 失败自动回退纯 sendMessage。
 func (t *TelegramClient) Send(ctx context.Context, msg domain.NotificationMessage) (string, error) {
+	if msg.Content != nil {
+		var rendered *RenderedNotificationContent
+		msg, rendered = applyStructuredContentToMessage(msg)
+		if rendered != nil && !msg.ForcePlain && strings.TrimSpace(msg.RichHTML) == "" && strings.TrimSpace(msg.RichMarkdown) == "" {
+			msg.RichHTML = rendered.RichHTML
+		}
+	}
 	chatID, err := t.resolveChatID(msg.UserID)
 	if err != nil {
 		return "", err

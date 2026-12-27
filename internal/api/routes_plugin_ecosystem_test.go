@@ -301,6 +301,8 @@ mcp_tools:
 		DefaultRedirectBaseURL: "http://127.0.0.1:3801/redirect",
 		StreamSignSecret:       boot.ResourceSecretKey,
 	})
+	regHTTPClient := customRegSrv.Client()
+	regHTTPClient.Timeout = 3 * time.Second
 	pluginMgr, err := pluginhost.NewManager(pluginhost.Config{
 		PluginsDir:          pluginsDir,
 		ConfigDir:           tmpDir,
@@ -308,7 +310,7 @@ mcp_tools:
 		Superuser:           boot.Superuser,
 		ProxySignSecret:     []byte(boot.ResourceSecretKey),
 		OfficialRegistryURL: customRegSrv.URL + "/missing-official.json",
-		HTTPClient:          customRegSrv.Client(),
+		HTTPClient:          regHTTPClient,
 	}, caps)
 	if err != nil {
 		t.Fatal(err)

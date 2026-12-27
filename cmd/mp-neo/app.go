@@ -948,6 +948,17 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Superuser: boot.Superuser,
 	})
 	tgPollCtrl = newTelegramPollingController(tgHandler, notifLog, opts.DisableTelegramPolling)
+	tgPollCtrl.SetCommandsProvider(func() []notify.TelegramBotCommand {
+		return api.BuildTelegramCommands(pluginMgr)
+	})
+	if pluginMgr != nil {
+		pluginMgr.AddLifecycleListener(func(_ string, event string) {
+			switch event {
+			case "started", "stopped", "uninstalled":
+				go tgPollCtrl.RefreshCommands(context.Background())
+			}
+		})
+	}
 
 	// 17. 初始化 MCP 2.0 Streamable HTTP 网关（mpm_ SHA-256 个人令牌实时权限裁剪）
 	baseDeps := api.Dependencies{

@@ -200,23 +200,61 @@ type MediaAwareTorrentFilter interface {
 	EvaluateForMedia(ctx context.Context, profileName string, mediaCtx FilterMediaContext, parsed *ParsedMedia, torrent *TorrentInfo) (*FilterDecision, error)
 }
 
+// NotificationField 表示结构化通知中的单个键值字段。
+type NotificationField struct {
+	Label  string `json:"label"`
+	Value  string `json:"value"`
+	Short  bool   `json:"short,omitempty"`
+	Inline bool   `json:"inline,omitempty"`
+}
+
+// NotificationBlock 表示结构化通知中的内容块（支持折叠诊断明细与截断上限）。
+type NotificationBlock struct {
+	Title     string   `json:"title,omitempty"`
+	Text      string   `json:"text,omitempty"`
+	Lines     []string `json:"lines,omitempty"`
+	Collapsed bool     `json:"collapsed,omitempty"`
+	MaxLines  int      `json:"max_lines,omitempty"`
+	MaxChars  int      `json:"max_chars,omitempty"`
+}
+
+// NotificationLink 表示结构化通知中的安全外链条目（仅允许 http:// 与 https://）。
+type NotificationLink struct {
+	Label string `json:"label"`
+	URL   string `json:"url"`
+}
+
+// NotificationContent 表示 L0 领域层结构化通知内容，由 L2 notify 按目标渠道渲染或无损回退纯文本。
+type NotificationContent struct {
+	Title       string              `json:"title,omitempty"`
+	Subtitle    string              `json:"subtitle,omitempty"`
+	Summary     string              `json:"summary,omitempty"`
+	Fields      []NotificationField `json:"fields,omitempty"`
+	Blocks      []NotificationBlock `json:"blocks,omitempty"`
+	Links       []NotificationLink  `json:"links,omitempty"`
+	Footer      string              `json:"footer,omitempty"`
+	ImagePolicy string              `json:"image_policy,omitempty"` // auto | omit | prefer
+}
+
 // NotificationMessage 表示待发送或待编辑的通知消息。
 type NotificationMessage struct {
-	Channel      string           `json:"channel,omitempty"` // telegram | wechat | apppush | webhook
-	MType        string           `json:"mtype,omitempty"`   // 中文分类枚举兼容存量 message 表
-	Title        string           `json:"title"`
-	Text         string           `json:"text"`
-	Image        string           `json:"image,omitempty"`
-	ImageData    []byte           `json:"image_data,omitempty"` // 可选：直接随消息上传的二进制图片（用于本地生成的海报/卡片）
-	ImageName    string           `json:"image_name,omitempty"`
-	Link         string           `json:"link,omitempty"`
-	UserID       string           `json:"userid,omitempty"`
-	Username     string           `json:"username,omitempty"`
-	Buttons      [][]ActionButton `json:"buttons,omitempty"`
-	MessageID    string           `json:"message_id,omitempty"`    // 原地编辑时传入
-	ParseMode    string           `json:"parse_mode,omitempty"`    // 可选：HTML / MarkdownV2
-	RichHTML     string           `json:"rich_html,omitempty"`     // 可选：Telegram Bot API 10.1+ 自定义 Rich HTML
-	RichMarkdown string           `json:"rich_markdown,omitempty"` // 可选：Telegram Bot API 10.1+ 自定义 Rich Markdown
+	Channel      string               `json:"channel,omitempty"` // telegram | wechat | apppush | webhook
+	MType        string               `json:"mtype,omitempty"`   // 中文分类枚举兼容存量 message 表
+	NoticeType   string               `json:"notice_type,omitempty"`
+	Title        string               `json:"title"`
+	Text         string               `json:"text"`
+	Content      *NotificationContent `json:"content,omitempty"` // 可选：结构化通知内容
+	Image        string               `json:"image,omitempty"`
+	ImageData    []byte               `json:"image_data,omitempty"` // 可选：直接随消息上传的二进制图片（用于本地生成的海报/卡片）
+	ImageName    string               `json:"image_name,omitempty"`
+	Link         string               `json:"link,omitempty"`
+	UserID       string               `json:"userid,omitempty"`
+	Username     string               `json:"username,omitempty"`
+	Buttons      [][]ActionButton     `json:"buttons,omitempty"`
+	MessageID    string               `json:"message_id,omitempty"`    // 原地编辑时传入
+	ParseMode    string               `json:"parse_mode,omitempty"`    // 可选：HTML / MarkdownV2
+	RichHTML     string               `json:"rich_html,omitempty"`     // 可选：Telegram Bot API 10.1+ 自定义 Rich HTML
+	RichMarkdown string               `json:"rich_markdown,omitempty"` // 可选：Telegram Bot API 10.1+ 自定义 Rich Markdown
 	ForcePlain       bool             `json:"force_plain,omitempty"`   // 为 true 时跳过 sendRichMessage 直接走传统渠道
 	ForceRich        bool             `json:"force_rich,omitempty"`    // 为 true 时优先走 sendRichMessage（用于未保存草稿测试）
 	SkipDispatchHook bool             `json:"-"`                       // 内部防环/测试标记：为 true 时不触发 OnDispatch 通知观察回调

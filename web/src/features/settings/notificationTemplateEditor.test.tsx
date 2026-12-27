@@ -684,3 +684,114 @@ describe('NotificationChannelModal Telegram API 地址配置与旧键清理', ()
     expect('API_URL' in cleared.config).toBe(false)
   })
 })
+
+describe('NotificationTemplateDialog 插件自定义通知类型集成（Issue #387 Phase 4）', () => {
+  it('支持切换插件通知类型、展示声明变量与一键加载插件示例并实时预览与保存', async () => {
+    const pluginNoticeTypes = [
+      {
+        type: 'plugin:SubAssist:subscribe_pending',
+        short_type: 'subscribe_pending',
+        plugin_id: 'SubAssist',
+        plugin_name: '订阅助手',
+        name: '待定观察',
+        description: '完成被否决进入待定状态时通知',
+        variables: [
+          { name: 'title_year', description: '影片标题', example: '示例剧集 (2025)' },
+          { name: 'reason', description: '待定原因', example: '站点发现更高集数' },
+        ],
+        sample_plain_title: '示例剧集 (2025) 进入待定观察',
+        sample_plain_text: '原因：站点发现更高集数',
+        sample_rich_html: '<p><b>示例剧集 (2025) 进入待定观察</b></p><details><summary>诊断明细</summary><p>M=12</p></details>',
+      },
+    ]
+
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'system/notification/template/plugin:SubAssist:subscribe_pending') {
+        return {
+          success: true,
+          data: {
+            template_type: 'plugin:SubAssist:subscribe_pending',
+            plain_template: "{'title': '{{ title_year }} 待定', 'text': '原因：{{ reason }}'}",
+            rich_html: '<p><b>{{ title_year | e }} 待定</b></p>',
+            rich_is_generated: true,
+            is_plugin: true,
+            default_plain_template: "{'title': '默认示例：{{ title_year }}', 'text': '原因：{{ reason }}'}",
+            sample_rich_html: '<p><b>默认示例：{{ title_year | e }}</b></p>',
+            plugin_meta: pluginNoticeTypes[0],
+          },
+        }
+      }
+      return { success: false }
+    }) as any)
+
+    const postSpy = vi.spyOn(api, 'post').mockImplementation((async (url: string) => {
+      if (url === 'system/notification/template/validate') {
+        return {
+          success: true,
+          data: {
+            valid: true,
+            plain_errors: [],
+            rich_errors: [],
+            warnings: [],
+            previews: {
+              plugin: {
+                sample_label: '订阅助手 · 待定观察',
+                image: '',
+                plain_title: '示例剧集 (2025) 待定',
+                plain_text: '原因：站点发现更高集数',
+                rich_html: '<p><b>示例剧集 (2025) 待定</b></p><details><summary>诊断明细</summary><p>M=12</p></details>',
+              },
+            },
+          },
+        }
+      }
+      if (url === 'system/notification/template/plugin:SubAssist:subscribe_pending') {
+        return { success: true, message: '模板保存成功', data: { raw_template: "{'title': 'saved'}" } }
+      }
+      return { success: true }
+    }) as any)
+
+    const onSaved = vi.fn()
+    renderWithTooltip(
+      <NotificationTemplateDialog
+        open
+        templateType="plugin:SubAssist:subscribe_pending"
+        pluginNoticeTypes={pluginNoticeTypes}
+        onOpenChange={() => undefined}
+        onSaved={onSaved}
+      />,
+    )
+
+    // 1. 副标题清晰标识插件通知来源，且展示插件示例预览
+    expect(await screen.findByText(/插件通知 · 订阅助手 · 待定观察/)).toBeTruthy()
+    expect(await screen.findByText('插件示例预览')).toBeTruthy()
+    const plainPreview = await screen.findByTestId('template-preview-plain')
+    expect(plainPreview.textContent).toContain('示例剧集 (2025) 待定')
+    expect(plainPreview.textContent).toContain('原因：站点发现更高集数')
+
+    // 2. 展开语法与变量说明，应列出插件声明的可用变量
+    fireEvent.click(screen.getByRole('button', { name: /语法与变量说明/ }))
+    expect(await screen.findByText('{{ reason }}')).toBeTruthy()
+
+    // 3. 一键「加载插件示例」覆盖为插件默认示例模板并触发重新校验
+    fireEvent.click(screen.getByRole('button', { name: /加载插件示例/ }))
+    const textarea = screen.getByTestId('template-source-textarea') as HTMLTextAreaElement
+    expect(textarea.value).toContain('默认示例：{{ title_year }}')
+
+    // 4. 保存提交至插件通知类型对应接口
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'system/notification/template/plugin:SubAssist:subscribe_pending',
+        expect.objectContaining({
+          plain_template: expect.stringContaining('默认示例：{{ title_year }}'),
+        }),
+      )
+      expect(onSaved).toHaveBeenCalledWith(
+        expect.objectContaining({
+          templateType: 'plugin:SubAssist:subscribe_pending',
+        }),
+      )
+    })
+  })
+})

@@ -348,8 +348,10 @@ type Manifest struct {
 	Binary           string               `yaml:"binary" json:"binary"`
 	Permissions      []string             `yaml:"permissions,omitempty" json:"permissions,omitempty"`
 	Hooks            []string             `yaml:"hooks,omitempty" json:"hooks,omitempty"`
-	Events           []string             `yaml:"events,omitempty" json:"events,omitempty"`
-	HTTPProxy        HTTPProxySpec        `yaml:"http_proxy,omitempty" json:"http_proxy"`
+	Events           []string               `yaml:"events,omitempty" json:"events,omitempty"`
+	Commands         []PluginCommandSpec    `yaml:"commands,omitempty" json:"commands,omitempty"`
+	NoticeTypes      []PluginNoticeTypeSpec `yaml:"notice_types,omitempty" json:"notice_types,omitempty"`
+	HTTPProxy        HTTPProxySpec          `yaml:"http_proxy,omitempty" json:"http_proxy"`
 	Exports          []string             `yaml:"exports,omitempty" json:"exports,omitempty"`
 	WorkflowActions  []WorkflowActionSpec `yaml:"workflow_actions,omitempty" json:"workflow_actions,omitempty"`
 	MCPTools         []MCPToolSpec        `yaml:"mcp_tools,omitempty" json:"mcp_tools,omitempty"`
@@ -478,6 +480,48 @@ func (m *Manifest) Normalize() {
 	m.Events = dedupStrings(m.Events)
 	m.Requires.Binaries = dedupStrings(m.Requires.Binaries)
 
+	// 规范化插件命令声明
+	for i := range m.Commands {
+		cmd := strings.ToLower(strings.TrimSpace(m.Commands[i].Cmd))
+		if cmd != "" && !strings.HasPrefix(cmd, "/") {
+			cmd = "/" + cmd
+		}
+		m.Commands[i].Cmd = cmd
+		m.Commands[i].Action = strings.TrimSpace(m.Commands[i].Action)
+		if m.Commands[i].Action == "" && cmd != "" {
+			m.Commands[i].Action = strings.TrimPrefix(cmd, "/")
+		}
+		m.Commands[i].Title = strings.TrimSpace(m.Commands[i].Title)
+		m.Commands[i].Desc = strings.TrimSpace(m.Commands[i].Desc)
+		if m.Commands[i].Title == "" && m.Commands[i].Desc != "" {
+			m.Commands[i].Title = m.Commands[i].Desc
+		}
+		if m.Commands[i].Desc == "" && m.Commands[i].Title != "" {
+			m.Commands[i].Desc = m.Commands[i].Title
+		}
+		m.Commands[i].Category = strings.TrimSpace(m.Commands[i].Category)
+	}
+
+	// 规范化插件自定义通知类型声明
+	for i := range m.NoticeTypes {
+		m.NoticeTypes[i].Type = strings.TrimSpace(m.NoticeTypes[i].Type)
+		m.NoticeTypes[i].Name = strings.TrimSpace(m.NoticeTypes[i].Name)
+		if m.NoticeTypes[i].Name == "" {
+			m.NoticeTypes[i].Name = m.NoticeTypes[i].Type
+		}
+		m.NoticeTypes[i].Description = strings.TrimSpace(m.NoticeTypes[i].Description)
+		for j := range m.NoticeTypes[i].Variables {
+			m.NoticeTypes[i].Variables[j].Name = strings.TrimSpace(m.NoticeTypes[i].Variables[j].Name)
+			m.NoticeTypes[i].Variables[j].Description = strings.TrimSpace(m.NoticeTypes[i].Variables[j].Description)
+		}
+		if m.NoticeTypes[i].Sample != nil && m.NoticeTypes[i].Sample.Content != nil {
+			pol := strings.ToLower(strings.TrimSpace(m.NoticeTypes[i].Sample.Content.ImagePolicy))
+			if pol != "" {
+				m.NoticeTypes[i].Sample.Content.ImagePolicy = pol
+			}
+		}
+	}
+
 	if len(m.Exports) > 0 {
 		cleaned := make([]string, 0, len(m.Exports))
 		for _, exp := range m.Exports {
@@ -545,6 +589,54 @@ func (m *Manifest) Validate() error {
 	for _, ev := range m.Events {
 		if !IsKnownPluginEvent(ev) {
 			return fmt.Errorf("插件 %s 声明了未知订阅事件: %q", m.ID, ev)
+		}
+	}
+
+	// 插件命令注册校验：合法格式、拒绝覆盖内置保留命令、拒绝同插件重名碰撞
+	seenCmds := make(map[string]struct{}, len(m.Commands))
+	for _, cmd := range m.Commands {
+		normCmd, err := NormalizePluginCommand(cmd.Cmd)
+		if err != nil {
+			return fmt.Errorf("插件 %s 声明了非法 commands.cmd: %w", m.ID, err)
+		}
+		if _, dup := seenCmds[normCmd]; dup {
+			return fmt.Errorf("插件 %s 存在重复的 commands.cmd: %q", m.ID, normCmd)
+		}
+		seenCmds[normCmd] = struct{}{}
+	}
+
+	// 插件自定义通知类型校验：合法标识、拒绝覆盖内置类型、拒绝同插件重名、校验变量名与示例外链协议
+	seenNoticeTypes := make(map[string]struct{}, len(m.NoticeTypes))
+	for _, nt := range m.NoticeTypes {
+		if !IsValidPluginNoticeShortType(nt.Type) {
+			return fmt.Errorf("插件 %s 声明了非法或保留的 notice_types.type: %q", m.ID, nt.Type)
+		}
+		normKey := strings.ToLower(nt.Type)
+		if _, dup := seenNoticeTypes[normKey]; dup {
+			return fmt.Errorf("插件 %s 存在重复的 notice_types.type: %q", m.ID, nt.Type)
+		}
+		seenNoticeTypes[normKey] = struct{}{}
+		seenVars := make(map[string]struct{}, len(nt.Variables))
+		for _, v := range nt.Variables {
+			if !validNoticeVarNameRe.MatchString(v.Name) {
+				return fmt.Errorf("插件 %s 的通知类型 %s 包含非法变量名: %q", m.ID, nt.Type, v.Name)
+			}
+			if _, dup := seenVars[v.Name]; dup {
+				return fmt.Errorf("插件 %s 的通知类型 %s 存在重复变量名: %q", m.ID, nt.Type, v.Name)
+			}
+			seenVars[v.Name] = struct{}{}
+		}
+		if nt.Sample != nil && nt.Sample.Content != nil {
+			switch pol := nt.Sample.Content.ImagePolicy; pol {
+			case "", NotificationImagePolicyAuto, NotificationImagePolicyOmit, NotificationImagePolicyPrefer:
+			default:
+				return fmt.Errorf("插件 %s 的通知类型 %s 示例包含无效 image_policy: %q", m.ID, nt.Type, pol)
+			}
+			for _, lk := range nt.Sample.Content.Links {
+				if strings.TrimSpace(lk.URL) != "" && !IsSafeNotificationURL(lk.URL) {
+					return fmt.Errorf("插件 %s 的通知类型 %s 示例包含不安全链接协议: %q", m.ID, nt.Type, lk.URL)
+				}
+			}
 		}
 	}
 

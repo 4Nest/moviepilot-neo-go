@@ -867,3 +867,71 @@ export interface StructuredFilterProfile {
     regex?: string
   }>
 }
+
+export interface NotificationContentField {
+  label: string
+  value: string
+  short?: boolean
+  inline?: boolean
+}
+
+export interface NotificationContentBlock {
+  title?: string
+  text?: string
+  lines?: string[]
+  collapsed?: boolean
+  max_lines?: number
+  max_chars?: number
+}
+
+export interface NotificationContentLink {
+  label: string
+  url: string
+}
+
+export interface NotificationContent {
+  title?: string
+  subtitle?: string
+  summary?: string
+  fields?: NotificationContentField[]
+  blocks?: NotificationContentBlock[]
+  links?: NotificationContentLink[]
+  footer?: string
+  image_policy?: 'auto' | 'omit' | 'prefer' | string
+}
+
+export interface PluginNoticeVariableSpec {
+  name: string
+  description?: string
+  example?: unknown
+}
+
+export interface PluginNoticeSampleSpec {
+  title?: string
+  text?: string
+  content?: NotificationContent
+}
+
+export interface PluginNotificationTemplateMeta {
+  type: string // 宿主唯一规范化键：plugin:<plugin_id>:<short_type>
+  short_type: string
+  plugin_id: string
+  plugin_name: string
+  name: string
+  description?: string
+  variables?: PluginNoticeVariableSpec[]
+  sample?: PluginNoticeSampleSpec
+  sample_plain_title?: string
+  sample_plain_text?: string
+  sample_rich_html?: string
+  customized?: boolean
+}
+
+export interface NotificationTemplateCatalogResponse {
+  builtins: Array<{
+    type: string
+    name: string
+    category?: string
+  }>
+  plugin_types: PluginNotificationTemplateMeta[]
+}

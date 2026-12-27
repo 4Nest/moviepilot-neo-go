@@ -43,6 +43,48 @@ const (
 // 防止将《沙丘2》《哪吒2》等片名末尾数字误判为季号或剧集类型。
 var reTelegramExplicitSeason = regexp.MustCompile(`(?i)(?:第\s*[0-9一二三四五六七八九十百零两]+\s*季|(?:^|[^A-Za-z0-9])S\d{1,2}(?:E\d{1,3})?(?:$|[^A-Za-z0-9])|(?:^|[^A-Za-z0-9])Season\s*\d{1,2}(?:$|[^A-Za-z0-9]))`)
 
+var reTelegramBotMenuCommand = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
+
+// BuildTelegramCommands 汇总宿主内置命令与已启用插件注册的合法 Telegram 斜杠命令菜单（绝不覆盖内置命令，上限 100 条）。
+func BuildTelegramCommands(pluginMgr *pluginhost.Manager) []notify.TelegramBotCommand {
+	cmds := DefaultTelegramCommands()
+	if pluginMgr == nil {
+		return cmds
+	}
+	seen := make(map[string]struct{}, len(cmds))
+	for _, c := range cmds {
+		seen[strings.ToLower(strings.TrimPrefix(strings.TrimSpace(c.Command), "/"))] = struct{}{}
+	}
+	for _, reg := range pluginMgr.ListPluginCommands() {
+		if len(cmds) >= 100 {
+			break
+		}
+		name := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(reg.Command), "/"))
+		if !reTelegramBotMenuCommand.MatchString(name) {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		desc := strings.TrimSpace(reg.Description)
+		if desc == "" {
+			desc = strings.TrimSpace(reg.Title)
+		}
+		if desc == "" {
+			desc = fmt.Sprintf("[%s] %s", reg.PluginName, reg.Action)
+		}
+		if len([]rune(desc)) > 120 {
+			desc = string([]rune(desc)[:120])
+		}
+		cmds = append(cmds, notify.TelegramBotCommand{
+			Command:     name,
+			Description: desc,
+		})
+	}
+	return cmds
+}
+
 // DefaultTelegramCommands 返回需通过 Bot API setMyCommands 注册的内置斜杠命令菜单。
 func DefaultTelegramCommands() []notify.TelegramBotCommand {
 	return []notify.TelegramBotCommand{
@@ -640,6 +682,45 @@ func (rt *tgBotRuntime) handleTextMessage(ctx context.Context, msg *notify.Teleg
 				Buttons:  nil,
 			})
 		default:
+			// 已通过 TelegramClient.isAuthorizedInteraction 鉴权的入站斜杠命令：
+			// 若命中活跃插件命令注册表，构造脱敏 plugin.action 事件精准投递给注册该命令的目标插件。
+			if rt.deps.PluginMgr != nil {
+				var uidStr, uname string
+				if msg.From != nil {
+					uidStr = strconv.FormatInt(msg.From.ID, 10)
+					uname = msg.From.Username
+				}
+				reg, matched, derr := rt.deps.PluginMgr.DispatchPluginCommand(ctx, pluginhost.PluginCommandDispatchInput{
+					Command:  "/" + cmd,
+					Args:     args,
+					RawText:  text,
+					Channel:  "telegram",
+					UserID:   uidStr,
+					Username: uname,
+					ChatID:   chatID,
+				})
+				if matched {
+					if derr != nil {
+						if rt.deps.Logs != nil {
+							rt.deps.Logs.Logger(domain.ScopeNotification).WarnContext(ctx, "投递 Telegram 插件命令失败",
+								"command", reg.Command,
+								"plugin_id", reg.PluginID,
+								"error", derr.Error(),
+							)
+						}
+						return rt.reply(ctx, chatID, "⚠️ 插件命令暂不可用", fmt.Sprintf("命令 %s 对应的插件（%s）当前无法响应，请稍后重试。", reg.Command, reg.PluginName), nil)
+					}
+					if rt.deps.Logs != nil {
+						rt.deps.Logs.Logger(domain.ScopeNotification).InfoContext(ctx, "已路由 Telegram 插件命令",
+							"command", reg.Command,
+							"action", reg.Action,
+							"plugin_id", reg.PluginID,
+							"chat_id", chatID,
+						)
+					}
+					return nil
+				}
+			}
 			plain := fmt.Sprintf("未识别的命令 /%s，可点击下方按钮或发送 /help 查看可用指令。", cmd)
 			rich := buildSimpleRichCard(
 				"未知命令",
@@ -812,6 +893,26 @@ func (rt *tgBotRuntime) buildHelpView() tgBotView {
 	rich.WriteString("<tr><td><code>/mediaserver_sync</code></td><td>触发媒体库快照同步（管理员）</td></tr>\n")
 	rich.WriteString("<tr><td><code>/transfer</code></td><td>触发下载文件立即整理（管理员）</td></tr>\n")
 	rich.WriteString("<tr><td><code>/clear_cache</code></td><td>清理内存与识别缓存（管理员）</td></tr>\n")
+	if rt.deps.PluginMgr != nil {
+		if pluginCmds := rt.deps.PluginMgr.ListPluginCommands(); len(pluginCmds) > 0 {
+			lines = append(lines, "", "插件扩展命令：")
+			for _, pc := range pluginCmds {
+				desc := strings.TrimSpace(pc.Description)
+				if desc == "" {
+					desc = pc.Title
+				}
+				if desc == "" {
+					desc = pc.Action
+				}
+				lines = append(lines, fmt.Sprintf("• %s — %s（%s）", pc.Command, desc, pc.PluginName))
+				rich.WriteString(fmt.Sprintf("<tr><td><code>%s</code></td><td>%s · <i>%s</i></td></tr>\n",
+					html.EscapeString(pc.Command),
+					html.EscapeString(desc),
+					html.EscapeString(pc.PluginName),
+				))
+			}
+		}
+	}
 	rich.WriteString("</table>\n<hr/>\n")
 	rich.WriteString("<p><b>快捷交互</b><br/>直接发送片名，或发送 <code>订阅/洗版 片名 [年份/第N季]</code> 一键搜片订阅；发送磁力 / ed2k / 115 链接自动入库。</p>")
 	btns := [][]domain.ActionButton{

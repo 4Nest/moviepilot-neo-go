@@ -45,6 +45,7 @@ const (
 	EventAuthIntercept      EventType = "auth.intercept"
 	EventSubscribeIntercept EventType = "subscribe.intercept"
 	EventMessageAction      EventType = "message.action"
+	EventPluginAction       EventType = "plugin.action"
 	EventNoticeMessage      EventType = "notice.message"
 	EventPluginReloaded     EventType = "plugin.reloaded"
 	EventConfigUpdated      EventType = "config.updated"

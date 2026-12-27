@@ -5,6 +5,11 @@ import {
 } from './notificationTemplatePresets'
 
 export type { NotificationTemplateKey }
+export type NotificationTemplateTypeKey = NotificationTemplateKey | (string & {})
+
+export function isPluginNotificationTemplateKey(value: string): boolean {
+  return typeof value === 'string' && value.startsWith('plugin:')
+}
 
 export interface NotificationTemplateEntry {
   title_template: string

@@ -455,10 +455,43 @@ func (a DomainTransferSafetyAdapter) ListSafeTransferredItems(ctx context.Contex
 	return out, nil
 }
 
+// RenderedPluginTemplate 表示由宿主自定义通知模板渲染出的最终通知字段。
+type RenderedPluginTemplate struct {
+	Title        string
+	Text         string
+	Image        string
+	Link         string
+	ParseMode    string
+	RichHTML     string
+	RichMarkdown string
+}
+
+// PluginNoticeTemplateRenderer 供 L4 注入模板渲染器（按 plugin:<id>:<type> 查找用户配置模板并用清洗后变量渲染），
+// 保持 L2 pluginhost 与 L2 notify 零同层互导。
+type PluginNoticeTemplateRenderer func(ctx context.Context, noticeType string, vars map[string]any) (*RenderedPluginTemplate, bool, error)
+
 // DomainNotifyAdapter 将 L0 domain.NotificationSender 适配为 pluginhost.NotifyGateway。
 type DomainNotifyAdapter struct {
-	Sender       domain.NotificationSender
-	ApproverFunc func(ctx context.Context, req pluginsdk.CheckTGApproverRequest) (bool, error)
+	Sender           domain.NotificationSender
+	ApproverFunc     func(ctx context.Context, req pluginsdk.CheckTGApproverRequest) (bool, error)
+	TemplateRenderer PluginNoticeTemplateRenderer
+}
+
+type notifyCallerPluginIDCtxKey struct{}
+
+func withNotifyCallerPluginID(ctx context.Context, pluginID string) context.Context {
+	if strings.TrimSpace(pluginID) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, notifyCallerPluginIDCtxKey{}, strings.TrimSpace(pluginID))
+}
+
+func notifyCallerPluginID(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(notifyCallerPluginIDCtxKey{}).(string)
+	return strings.TrimSpace(v)
 }
 
 type skipNotifyDispatchCtxKey struct{}
@@ -544,9 +577,14 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 	if mtype == "" {
 		mtype = "插件"
 	}
+
+	callerID := notifyCallerPluginID(ctx)
+	normNoticeType, hasNoticeType := NormalizePluginNoticeTypeForCaller(callerID, req.NoticeType)
+
 	nmsg := domain.NotificationMessage{
 		Channel:          req.Channel,
 		MType:            mtype,
+		NoticeType:       normNoticeType,
 		Title:            req.Title,
 		Text:             req.Text,
 		Image:            req.Image,
@@ -557,6 +595,70 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 		UserID:           targetUser,
 		Buttons:          buttons,
 		SkipDispatchHook: shouldSkipNotifyDispatch(ctx),
+	}
+
+	// 若携带结构化 content，先完成安全转换与纯文本兜底（防止自定义模板未命中或无富排版渠道丢失正文）
+	var domainContent *domain.NotificationContent
+	if req.Content != nil {
+		domainContent = ConvertPluginNotificationContent(req.Content)
+		if strings.TrimSpace(nmsg.Title) == "" && strings.TrimSpace(domainContent.Title) != "" {
+			nmsg.Title = domainContent.Title
+		}
+		if strings.TrimSpace(nmsg.Text) == "" {
+			if plain := req.Content.PlainText(); plain != "" {
+				nmsg.Text = plain
+			}
+		}
+		if strings.TrimSpace(nmsg.Link) == "" && len(domainContent.Links) > 0 {
+			nmsg.Link = domainContent.Links[0].URL
+		}
+		if domainContent.ImagePolicy == pluginsdk.NotificationImagePolicyOmit {
+			nmsg.Image = ""
+			nmsg.ImageData = nil
+			nmsg.ImageName = ""
+		}
+		nmsg.Content = domainContent
+	}
+
+	// 若插件声明了合法 notice_type 且宿主为该类型配置了自定义模板，使用白名单清洗后的 template_vars 安全渲染；
+	// 未配置自定义模板时无缝回退到上方结构化 content 或纯文本 title/text。
+	if hasNoticeType && a.TemplateRenderer != nil {
+		cleanVars := SanitizeTemplateVars(req.TemplateVars)
+		if _, exists := cleanVars["title"]; !exists && strings.TrimSpace(nmsg.Title) != "" {
+			cleanVars["title"] = nmsg.Title
+		}
+		if _, exists := cleanVars["text"]; !exists && strings.TrimSpace(nmsg.Text) != "" {
+			cleanVars["text"] = nmsg.Text
+		}
+		if callerID != "" {
+			cleanVars["plugin_id"] = callerID
+		}
+		cleanVars["notice_type"] = normNoticeType
+		if rendered, matched, rerr := a.TemplateRenderer(ctx, normNoticeType, cleanVars); rerr == nil && matched && rendered != nil {
+			if strings.TrimSpace(rendered.Title) != "" {
+				nmsg.Title = rendered.Title
+			}
+			if strings.TrimSpace(rendered.Text) != "" {
+				nmsg.Text = rendered.Text
+			}
+			if strings.TrimSpace(rendered.Image) != "" {
+				nmsg.Image = rendered.Image
+			}
+			if strings.TrimSpace(rendered.Link) != "" {
+				nmsg.Link = rendered.Link
+			}
+			if strings.TrimSpace(rendered.ParseMode) != "" {
+				nmsg.ParseMode = rendered.ParseMode
+			}
+			if strings.TrimSpace(rendered.RichHTML) != "" {
+				nmsg.RichHTML = rendered.RichHTML
+			}
+			if strings.TrimSpace(rendered.RichMarkdown) != "" {
+				nmsg.RichMarkdown = rendered.RichMarkdown
+			}
+			// 命中自定义模板时以用户模板结果为准，避免旧结构化内容覆写用户定制的富文本排版
+			nmsg.Content = nil
+		}
 	}
 	var (
 		msgID     string

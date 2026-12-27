@@ -425,6 +425,10 @@ func (w *WeComClient) postMessage(ctx context.Context, payload map[string]any) (
 
 // Send 发送企业微信应用消息（自动路由文本/图文/Markdown，图文或 Markdown 格式受限时自动降级纯文本）。
 func (w *WeComClient) Send(ctx context.Context, msg domain.NotificationMessage) (string, error) {
+	var rendered *RenderedNotificationContent
+	if msg.Content != nil {
+		msg, rendered = applyStructuredContentToMessage(msg)
+	}
 	if strings.TrimSpace(msg.Title) == "" && strings.TrimSpace(msg.Text) == "" {
 		return "", errors.New("企业微信消息标题与正文不能同时为空")
 	}
@@ -432,7 +436,11 @@ func (w *WeComClient) Send(ctx context.Context, msg domain.NotificationMessage) 
 
 	switch w.msgType {
 	case "markdown":
-		return w.sendMarkdownWithLink(ctx, msg.Title, msg.Text, msg.Link, toUser)
+		mdText := msg.Text
+		if rendered != nil && rendered.Markdown != "" {
+			mdText = rendered.Markdown
+		}
+		return w.sendMarkdownWithLink(ctx, msg.Title, mdText, msg.Link, toUser)
 	case "text":
 		return w.SendText(ctx, msg.Title, msg.Text, msg.Link, toUser)
 	default:
