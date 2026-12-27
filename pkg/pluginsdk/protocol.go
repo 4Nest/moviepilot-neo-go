@@ -51,6 +51,7 @@ const (
 	HostFeatureCapabilitiesEndpoint = "host.capabilities.v1"
 	HostFeatureSiteFetch            = "site.fetch.v1"
 	HostFeatureSiteFetchAPI         = "site.fetch.api.v1"
+	HostFeatureSiteFetchTorrent     = "site.fetch_torrent.v1"
 	HostFeatureSubscribeSkipNotify        = "subscribe.skip_notify.v1"
 	HostFeatureSubscribeControl           = "subscribe.control.v1"
 	HostFeatureSubscribeMutation          = "subscribe.mutation.v1"
@@ -1165,17 +1166,19 @@ type TransferHistoryPage struct {
 	Count   int                    `json:"count,omitempty"`
 }
 
-// SiteSummary 是脱敏后的站点摘要（强类型白名单投影：严禁包含 Cookie、UA、Token、APIKey、Proxy、Passkey）。
+// SiteSummary 是脱敏后的站点摘要（强类型白名单投影：严禁包含 Cookie、UA、Token、APIKey、Proxy、Passkey、RSS URL）。
 type SiteSummary struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	Domain    string `json:"domain"`
-	Enabled   bool   `json:"enabled"`
-	Public    bool   `json:"public,omitempty"`
-	RSS       bool   `json:"rss,omitempty"`
-	Schema    string `json:"schema,omitempty"`      // 站点协议架构标识（如 NexusPhp / SunnyPT / MTorrent），脱敏非凭据
-	HasAPIKey bool   `json:"has_api_key,omitempty"` // 宿主是否已为该站点配置 API Key（仅布尔状态，绝不暴露凭据）
-	HasCookie bool   `json:"has_cookie,omitempty"`  // 宿主是否已为该站点配置 Cookie（仅布尔状态，绝不暴露凭据）
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Domain      string `json:"domain"`
+	Enabled     bool   `json:"enabled"`
+	Public      bool   `json:"public,omitempty"`
+	RSS         bool   `json:"rss,omitempty"`
+	Schema      string `json:"schema,omitempty"`       // 站点协议架构标识（如 NexusPhp / SunnyPT / MTorrent），脱敏非凭据
+	SupportsAPI bool   `json:"supports_api"`           // 站点 Schema 是否支持 SiteFetch(TargetAPI) 通道（与宿主 resolveSiteAPIAuth 单一数据源一致）
+	APIURLHost  string `json:"api_url_host,omitempty"` // 脱敏后的站点 API 主机名（仅 host，绝不含 path/query/userinfo）
+	HasAPIKey   bool   `json:"has_api_key,omitempty"`  // 宿主是否已为该站点配置 API Key（仅布尔状态，绝不暴露凭据）
+	HasCookie   bool   `json:"has_cookie,omitempty"`   // 宿主是否已为该站点配置 Cookie（仅布尔状态，绝不暴露凭据）
 }
 
 // SiteFetch 目标通道常量。
@@ -1222,6 +1225,25 @@ func (r *SiteFetchResponse) RawBody() ([]byte, error) {
 		return base64.StdEncoding.DecodeString(r.BodyBase64)
 	}
 	return []byte(r.Body), nil
+}
+
+// SiteFetchTorrentRequest 请求宿主代表指定站点安全抓取 .torrent 种子文件字节（凭据、passkey、rsskey 与一次性换票 URL 永不出宿主）。
+// TorrentID 与 DownloadURL 至少提供一个。
+type SiteFetchTorrentRequest struct {
+	SiteID         int64  `json:"site_id"`
+	TorrentID      string `json:"torrent_id,omitempty"`      // 站点种子 ID（可选；API 换票 / UNIT3D 等通用模板站点适用）
+	DownloadURL    string `json:"download_url,omitempty"`    // 插件解析出的相对路径或同站下载 URL（可选；严格同站校验）
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"` // 单次抓取超时（秒，可选；同时尊重 ctx deadline）
+}
+
+// SiteFetchTorrentResponse 返回宿主校验通过的 .torrent 原始字节。
+// HTTP JSON 传输层以标准 Base64 编码在 DataBase64 中传输，HostClient.FetchSiteTorrent 会自动解码填充 Data。
+type SiteFetchTorrentResponse struct {
+	Data        []byte `json:"-"`                      // 解码后的完整无损 .torrent 原始字节
+	DataBase64  string `json:"data_base64,omitempty"`  // HTTP JSON 传输层标准 Base64 编码的 .torrent 字节
+	Filename    string `json:"filename,omitempty"`     // 安全脱敏后的文件名（不含路径分隔符或凭据）
+	ContentType string `json:"content_type,omitempty"` // 上游响应 Content-Type
+	StatusCode  int    `json:"status_code"`            // 上游响应 HTTP 状态码
 }
 
 // 媒体服刷新模式常量。

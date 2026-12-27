@@ -2086,27 +2086,27 @@ func (a *pluginSiteAdapter) ListSites(ctx context.Context) ([]pluginsdk.SiteSumm
 	}
 	out := make([]pluginsdk.SiteSummary, 0, len(rows))
 	for _, r := range rows {
-		var schema string
+		var schema, apiURL string
 		if def, ok := a.lookupSiteDef(r.Domain, r.URL); ok {
 			schema = strings.TrimSpace(def.Schema)
+			apiURL = strings.TrimSpace(def.APIURL)
 		}
 		hasAPIKey := strings.TrimSpace(r.APIKey) != ""
-		if !hasAPIKey {
-			switch strings.ToLower(schema) {
-			case "mtorrent", "hddolby", "piggo", "unit3d", "rousipro", "hdarea", "fluxtorrent", "colapt", "gazelle":
-				hasAPIKey = strings.TrimSpace(r.Token) != ""
-			}
+		if !hasAPIKey && pluginhost.SchemaAcceptsTokenAsAPIKey(schema) {
+			hasAPIKey = strings.TrimSpace(r.Token) != ""
 		}
 		out = append(out, pluginsdk.SiteSummary{
-			ID:        r.ID,
-			Name:      r.Name,
-			Domain:    r.Domain,
-			Enabled:   r.IsActive,
-			Public:    r.Public != 0,
-			RSS:       strings.TrimSpace(r.RSS) != "",
-			Schema:    schema,
-			HasAPIKey: hasAPIKey,
-			HasCookie: strings.TrimSpace(r.Cookie) != "",
+			ID:          r.ID,
+			Name:        r.Name,
+			Domain:      r.Domain,
+			Enabled:     r.IsActive,
+			Public:      r.Public != 0,
+			RSS:         strings.TrimSpace(r.RSS) != "",
+			Schema:      schema,
+			SupportsAPI: pluginhost.SchemaSupportsAPI(schema),
+			APIURLHost:  pluginhost.SanitizeAPIURLHost(apiURL),
+			HasAPIKey:   hasAPIKey,
+			HasCookie:   strings.TrimSpace(r.Cookie) != "",
 		})
 	}
 	return out, nil
@@ -2135,6 +2135,7 @@ func (a *pluginSiteAdapter) GetSiteFetchProfile(ctx context.Context, siteID int6
 		Domain:   row.Domain,
 		URL:      row.URL,
 		APIURL:   apiURL,
+		RSS:      row.RSS,
 		Schema:   schema,
 		UA:       row.UA,
 		Cookie:   row.Cookie,

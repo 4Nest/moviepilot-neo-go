@@ -3,6 +3,7 @@ package pluginsdk
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -981,6 +982,24 @@ func (c *HostClient) SiteFetch(ctx context.Context, req SiteFetchRequest) (*Site
 	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/sites/fetch", req, &out); err != nil {
 		return nil, err
 	}
+	return &out, nil
+}
+
+// FetchSiteTorrent 请求宿主代表指定站点安全抓取并校验 .torrent 文件（复用站点 Schema、API 换票、RSS 密钥、Cookie/Passkey 与代理配置，凭据与临时链接永不出宿主）。
+// 返回的 SiteFetchTorrentResponse.Data 已自动完成 Base64 解码，可直接获取完整无损的 .torrent 原始字节。
+func (c *HostClient) FetchSiteTorrent(ctx context.Context, req SiteFetchTorrentRequest) (*SiteFetchTorrentResponse, error) {
+	var out SiteFetchTorrentResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/sites/fetch-torrent", req, &out); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(out.DataBase64) == "" {
+		return nil, errors.New("宿主返回的种子响应缺少有效 data_base64 内容")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(out.DataBase64)
+	if err != nil {
+		return nil, fmt.Errorf("解码宿主返回的种子 Base64 内容失败: %w", err)
+	}
+	out.Data = decoded
 	return &out, nil
 }
 

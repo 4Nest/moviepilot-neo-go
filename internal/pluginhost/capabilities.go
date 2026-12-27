@@ -372,6 +372,8 @@ type SiteFetchProfile struct {
 	Domain   string
 	URL      string
 	APIURL   string // 站点可信 API 基址（仅 target=api 时生效）
+	RSS      string // 宿主站点已配置的 RSS URL（仅宿主内存提取 rsskey/passkey，严禁暴露给插件）
+	Passkey  string // 宿主站点可选显式 Passkey（仅宿主内存使用，严禁暴露给插件）
 	Schema   string // 站点协议架构标识（如 SunnyPT / MTorrent / NexusPhp）
 	UA       string
 	Cookie   string

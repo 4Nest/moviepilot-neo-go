@@ -183,7 +183,7 @@ func (m *Manager) HostFeatures() []string {
 	}
 	if m.caps.Sites != nil {
 		if _, ok := m.caps.Sites.(SiteProfileProvider); ok {
-			features = append(features, pluginsdk.HostFeatureSiteFetch, pluginsdk.HostFeatureSiteFetchAPI)
+			features = append(features, pluginsdk.HostFeatureSiteFetch, pluginsdk.HostFeatureSiteFetchAPI, pluginsdk.HostFeatureSiteFetchTorrent)
 		}
 	}
 	if m.caps.Subscribes != nil {
@@ -2371,19 +2371,21 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		// 强类型白名单投影：仅保留脱敏元数据与布尔状态，确保绝不泄露 Cookie/UA/APIKey/Token/Proxy
+		// 强类型白名单投影：仅保留脱敏元数据与布尔状态，确保绝不泄露 Cookie/UA/APIKey/Token/Proxy/Passkey/RSS
 		clean := make([]pluginsdk.SiteSummary, 0, len(rawSites))
 		for _, s := range rawSites {
 			clean = append(clean, pluginsdk.SiteSummary{
-				ID:        s.ID,
-				Name:      s.Name,
-				Domain:    s.Domain,
-				Enabled:   s.Enabled,
-				Public:    s.Public,
-				RSS:       s.RSS,
-				Schema:    s.Schema,
-				HasAPIKey: s.HasAPIKey,
-				HasCookie: s.HasCookie,
+				ID:          s.ID,
+				Name:        s.Name,
+				Domain:      s.Domain,
+				Enabled:     s.Enabled,
+				Public:      s.Public,
+				RSS:         s.RSS,
+				Schema:      s.Schema,
+				SupportsAPI: SchemaSupportsAPI(s.Schema),
+				APIURLHost:  SanitizeAPIURLHost(s.APIURLHost),
+				HasAPIKey:   s.HasAPIKey,
+				HasCookie:   s.HasCookie,
 			})
 		}
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"sites": clean})
@@ -2405,6 +2407,38 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			return
 		}
 		res, err := executeSiteFetch(r.Context(), provider, req)
+		if err != nil {
+			status := http.StatusBadGateway
+			var sfe *siteFetchError
+			if errors.As(err, &sfe) && sfe.status > 0 {
+				status = sfe.status
+			}
+			if status == http.StatusForbidden {
+				writeBridgePolicyDenied(w, err.Error())
+				return
+			}
+			writeBridgeJSON(w, status, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/host/v1/sites/fetch-torrent", withAuth(pluginsdk.PermSiteFetch, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		provider, ok := m.caps.Sites.(SiteProfileProvider)
+		if !ok || provider == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "站点代发网关未配置"})
+			return
+		}
+		var req pluginsdk.SiteFetchTorrentRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		res, err := executeSiteFetchTorrent(r.Context(), provider, req)
 		if err != nil {
 			status := http.StatusBadGateway
 			var sfe *siteFetchError
