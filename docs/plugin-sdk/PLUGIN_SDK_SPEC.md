@@ -559,7 +559,7 @@ if err == nil {
 }
 ```
 
-支持的公共事件类型：`transfer.complete`、`subscribe.matched`、`download.added`、`media.scraped`（以及 `message.action`）。
+支持的公共事件类型：`transfer.complete`、`subscribe.added`、`subscribe.matched`、`subscribe.modified`、`subscribe.complete`、`subscribe.deleted`、`download.added`、`download.file_deleted`、`media.scraped`、`message.action`、`notice.message`。
 
 ### 6.2 可靠消费模式（必读）
 

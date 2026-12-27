@@ -6,21 +6,31 @@ import "time"
 // 投递语义为「至多一次（at-most-once）」：队列满或插件重启期间事件可能丢失，
 // 关键消费方（如自动入库字幕队列）应持久化最后处理的 transfer_id，并在启动后调用 /host/v1/transfer/history?since_id= 补拉。
 const (
-	EventTransferComplete = "transfer.complete"
-	EventSubscribeMatched = "subscribe.matched"
-	EventDownloadAdded    = "download.added"
-	EventMediaScraped     = "media.scraped"
-	EventMessageAction    = "message.action"
-	EventNoticeMessage    = "notice.message"
+	EventTransferComplete    = "transfer.complete"
+	EventSubscribeAdded      = "subscribe.added"
+	EventSubscribeMatched    = "subscribe.matched"
+	EventSubscribeModified   = "subscribe.modified"
+	EventSubscribeComplete   = "subscribe.complete"
+	EventSubscribeDeleted    = "subscribe.deleted"
+	EventDownloadAdded       = "download.added"
+	EventDownloadFileDeleted = "download.file_deleted"
+	EventMediaScraped        = "media.scraped"
+	EventMessageAction       = "message.action"
+	EventNoticeMessage       = "notice.message"
 )
 
 var knownPluginEvents = map[string]struct{}{
-	EventTransferComplete: {},
-	EventSubscribeMatched: {},
-	EventDownloadAdded:    {},
-	EventMediaScraped:     {},
-	EventMessageAction:    {},
-	EventNoticeMessage:    {},
+	EventTransferComplete:    {},
+	EventSubscribeAdded:      {},
+	EventSubscribeMatched:    {},
+	EventSubscribeModified:   {},
+	EventSubscribeComplete:   {},
+	EventSubscribeDeleted:    {},
+	EventDownloadAdded:       {},
+	EventDownloadFileDeleted: {},
+	EventMediaScraped:        {},
+	EventMessageAction:       {},
+	EventNoticeMessage:       {},
 }
 
 // IsKnownPluginEvent 判断事件名是否属于 Plugin API v1 标准可订阅事件。
@@ -33,8 +43,13 @@ func IsKnownPluginEvent(eventType string) bool {
 func KnownPluginEvents() []string {
 	return []string{
 		EventTransferComplete,
+		EventSubscribeAdded,
 		EventSubscribeMatched,
+		EventSubscribeModified,
+		EventSubscribeComplete,
+		EventSubscribeDeleted,
 		EventDownloadAdded,
+		EventDownloadFileDeleted,
 		EventMediaScraped,
 		EventMessageAction,
 		EventNoticeMessage,
@@ -113,4 +128,54 @@ type NoticeMessageEventData struct {
 	Link     string `json:"link,omitempty"`
 	UserID   string `json:"userid,omitempty"`
 	Username string `json:"username,omitempty"`
+}
+
+// SubscribeLifecycleEventData 是 subscribe.added / subscribe.modified / subscribe.complete / subscribe.deleted 事件的标准脱敏载荷 DTO。
+type SubscribeLifecycleEventData struct {
+	SubscribeID         int64  `json:"subscribe_id"`
+	Name                string `json:"name,omitempty"`
+	Year                string `json:"year,omitempty"`
+	Type                string `json:"type,omitempty"`
+	TMDBID              int    `json:"tmdbid,omitempty"`
+	DoubanID            string `json:"doubanid,omitempty"`
+	BangumiID           int    `json:"bangumiid,omitempty"`
+	IMDBID              string `json:"imdbid,omitempty"`
+	MediaSource         string `json:"media_source,omitempty"`
+	MediaID             string `json:"mediaid,omitempty"`
+	Season              *int   `json:"season,omitempty"`
+	EpisodeGroup        string `json:"episode_group,omitempty"`
+	State               string `json:"state,omitempty"`
+	TotalEpisode        *int   `json:"total_episode,omitempty"`
+	StartEpisode        *int   `json:"start_episode,omitempty"`
+	LackEpisode         *int   `json:"lack_episode,omitempty"`
+	ManualTotalEpisode  bool   `json:"manual_total_episode,omitempty"`
+	SavePath            string `json:"save_path,omitempty"`
+	Downloader          string `json:"downloader,omitempty"`
+	TargetStorage       string `json:"target_storage,omitempty"`
+	BestVersion         bool   `json:"best_version,omitempty"`
+	BestVersionFull     bool   `json:"best_version_full,omitempty"`
+	HoldForBestVersion  bool   `json:"hold_for_best_version,omitempty"`
+	ReplaceOldOnUpgrade bool   `json:"replace_old_on_upgrade,omitempty"`
+	MediaCategory       string `json:"media_category,omitempty"`
+	Username            string `json:"username,omitempty"`
+	Source              string `json:"source,omitempty"`
+	Date                string `json:"date,omitempty"`
+	LastUpdate          string `json:"last_update,omitempty"`
+}
+
+// DownloadFileDeletedEventData 是 download.file_deleted 事件的标准脱敏载荷 DTO。
+type DownloadFileDeletedEventData struct {
+	DownloadHash      string `json:"download_hash,omitempty"`
+	Hash              string `json:"hash,omitempty"`
+	Downloader        string `json:"downloader,omitempty"`
+	Storage           string `json:"storage,omitempty"`
+	Src               string `json:"src,omitempty"`
+	Dest              string `json:"dest,omitempty"`
+	FilePath          string `json:"file_path,omitempty"`
+	MediaType         string `json:"media_type,omitempty"`
+	Reason            string `json:"reason,omitempty"`
+	TransferID        int64  `json:"transfer_id,omitempty"`
+	DownloadHistoryID int64  `json:"download_history_id,omitempty"`
+	TorrentsDeleted   int    `json:"torrents_deleted,omitempty"`
+	RemovedFiles      int64  `json:"removed_files,omitempty"`
 }

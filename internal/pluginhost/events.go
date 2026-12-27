@@ -252,7 +252,7 @@ func (m *Manager) BindEventBus(bus domain.EventBus) func() {
 // convertDomainEvent 将宿主 L1 domain.Event 转换为脱敏、稳定的 pluginsdk.PluginEvent DTO，不直接暴露内部结构体。
 func (m *Manager) convertDomainEvent(ev domain.Event) (pluginsdk.PluginEvent, bool) {
 	evType := strings.TrimSpace(string(ev.Type))
-	// 仅转换 Plugin API v1 白名单事件（transfer.complete / subscribe.matched / download.added / media.scraped / message.action / notice.message）
+	// 仅转换 Plugin API v1 白名单事件（由 pluginsdk.IsKnownPluginEvent 统一维护）
 	if !pluginsdk.IsKnownPluginEvent(evType) {
 		return pluginsdk.PluginEvent{}, false
 	}
@@ -445,6 +445,12 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 		}
 		return out, pk
 
+	case pluginsdk.EventSubscribeAdded,
+		pluginsdk.EventSubscribeModified,
+		pluginsdk.EventSubscribeComplete,
+		pluginsdk.EventSubscribeDeleted:
+		return sanitizeSubscribeLifecyclePayload(in)
+
 	case pluginsdk.EventSubscribeMatched:
 		dto := pluginsdk.SubscribeMatchedEventData{
 			SubscribeID:  anyToInt64(firstAny(in["subscribe_id"], in["sub_id"], in["id"])),
@@ -478,6 +484,9 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 			pk = dto.Title
 		}
 		return toPayloadMap(dto), pk
+
+	case pluginsdk.EventDownloadFileDeleted:
+		return sanitizeDownloadFileDeletedPayload(in)
 
 	case pluginsdk.EventMediaScraped:
 		episodes := anyToIntSlice(in["episodes"])
@@ -655,6 +664,120 @@ func sanitizePluginSavePath(raw string) string {
 		}
 	}
 	return s
+}
+
+// sanitizePluginEventMeta 清洗事件中的短元数据字符串，阻断疑似凭据片段与 URL 凭据并限长。
+func sanitizePluginEventMeta(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	for _, secretKey := range []string{"passkey=", "token=", "cookie=", "apikey=", "api_key=", "secret=", "password="} {
+		if strings.Contains(lower, secretKey) {
+			return ""
+		}
+	}
+	return truncateRunes(s, maxNoticeMetaRunes)
+}
+
+// sanitizeSubscribeLifecyclePayload 将订阅生命周期事件（支持顶层记录、嵌套 subscribe_info/subscribe 与最小 ID 负载）转换为脱敏 DTO。
+func sanitizeSubscribeLifecyclePayload(in map[string]any) (map[string]any, string) {
+	src := in
+	if nested, ok := in["subscribe_info"].(map[string]any); ok && len(nested) > 0 {
+		src = nested
+	} else if nested, ok := in["subscribe"].(map[string]any); ok && len(nested) > 0 {
+		src = nested
+	}
+
+	seasonPtr := anyToIntPtr(firstAny(src["season"], in["season"]))
+	if seasonPtr == nil {
+		if note, ok := src["note"].(map[string]any); ok && anyToBoolDefault(note["explicit_season_zero"], false) {
+			zero := 0
+			seasonPtr = &zero
+		}
+	}
+
+	dto := pluginsdk.SubscribeLifecycleEventData{
+		SubscribeID:         anyToInt64(firstAny(in["subscribe_id"], in["sub_id"], src["subscribe_id"], src["sub_id"], src["id"], in["id"])),
+		Name:                truncateRunes(strings.TrimSpace(anyToString(firstAny(src["name"], src["title"], in["name"], in["title"]))), maxNoticeTitleRunes),
+		Year:                sanitizePluginEventMeta(anyToString(firstAny(src["year"], in["year"]))),
+		Type:                sanitizePluginEventMeta(anyToString(firstAny(src["type"], src["media_type"], in["type"], in["media_type"]))),
+		TMDBID:              int(anyToInt64(firstAny(src["tmdbid"], src["tmdb_id"], in["tmdbid"], in["tmdb_id"]))),
+		DoubanID:            sanitizePluginEventMeta(anyToString(firstAny(src["doubanid"], src["douban_id"], in["doubanid"], in["douban_id"]))),
+		BangumiID:           int(anyToInt64(firstAny(src["bangumiid"], src["bangumi_id"], in["bangumiid"], in["bangumi_id"]))),
+		IMDBID:              sanitizePluginEventMeta(anyToString(firstAny(src["imdbid"], src["imdb_id"], in["imdbid"], in["imdb_id"]))),
+		MediaSource:         sanitizePluginEventMeta(anyToString(firstAny(src["media_source"], in["media_source"]))),
+		MediaID:             sanitizePluginEventMeta(anyToString(firstAny(src["mediaid"], src["media_id"], in["mediaid"], in["media_id"]))),
+		Season:              seasonPtr,
+		EpisodeGroup:        sanitizePluginEventMeta(anyToString(firstAny(src["episode_group"], in["episode_group"]))),
+		State:               sanitizePluginEventMeta(anyToString(firstAny(src["state"], in["state"]))),
+		TotalEpisode:        anyToIntPtr(firstAny(src["total_episode"], in["total_episode"])),
+		StartEpisode:        anyToIntPtr(firstAny(src["start_episode"], in["start_episode"])),
+		LackEpisode:         anyToIntPtr(firstAny(src["lack_episode"], in["lack_episode"])),
+		ManualTotalEpisode:  anyToBoolDefault(firstAny(src["manual_total_episode"], in["manual_total_episode"]), false),
+		SavePath:            sanitizePluginSavePath(anyToString(firstAny(src["save_path"], in["save_path"]))),
+		Downloader:          sanitizePluginEventMeta(anyToString(firstAny(src["downloader"], src["downloader_name"], in["downloader"], in["downloader_name"]))),
+		TargetStorage:       sanitizePluginEventMeta(anyToString(firstAny(src["target_storage"], in["target_storage"]))),
+		BestVersion:         anyToBoolDefault(firstAny(src["best_version"], in["best_version"]), false),
+		BestVersionFull:     anyToBoolDefault(firstAny(src["best_version_full"], in["best_version_full"]), false),
+		HoldForBestVersion:  anyToBoolDefault(firstAny(src["hold_for_best_version"], in["hold_for_best_version"]), false),
+		ReplaceOldOnUpgrade: anyToBoolDefault(firstAny(src["replace_old_on_upgrade"], in["replace_old_on_upgrade"]), false),
+		MediaCategory:       sanitizePluginEventMeta(anyToString(firstAny(src["media_category"], in["media_category"]))),
+		Username:            sanitizePluginEventMeta(anyToString(firstAny(src["username"], in["username"]))),
+		Source:              sanitizePluginEventMeta(anyToString(firstAny(in["source"], src["source"]))),
+		Date:                sanitizePluginEventMeta(anyToString(firstAny(src["date"], in["date"]))),
+		LastUpdate:          sanitizePluginEventMeta(anyToString(firstAny(src["last_update"], in["last_update"]))),
+	}
+
+	pk := ""
+	if dto.SubscribeID > 0 {
+		pk = strconv.FormatInt(dto.SubscribeID, 10)
+	} else if dto.Name != "" {
+		pk = dto.Name
+	} else if dto.MediaID != "" {
+		pk = dto.MediaID
+	}
+	return toPayloadMap(dto), pk
+}
+
+// sanitizeDownloadFileDeletedPayload 将 download.file_deleted 事件转换为脱敏 DTO，保留清理联动字段并剥离敏感凭据与危险路径。
+func sanitizeDownloadFileDeletedPayload(in map[string]any) (map[string]any, string) {
+	hash := sanitizePluginEventMeta(anyToString(firstAny(in["download_hash"], in["hash"], in["info_hash"])))
+	srcPath := sanitizePluginSavePath(anyToString(firstAny(in["src"], in["src_path"])))
+	destPath := sanitizePluginSavePath(anyToString(firstAny(in["dest"], in["dest_path"])))
+	filePath := sanitizePluginSavePath(anyToString(firstAny(in["file_path"], in["path"])))
+	if filePath == "" {
+		filePath = srcPath
+	}
+
+	dto := pluginsdk.DownloadFileDeletedEventData{
+		DownloadHash:      hash,
+		Hash:              hash,
+		Downloader:        sanitizePluginEventMeta(anyToString(firstAny(in["downloader"], in["downloader_name"]))),
+		Storage:           sanitizePluginEventMeta(anyToString(firstAny(in["storage"], in["src_storage"]))),
+		Src:               srcPath,
+		Dest:              destPath,
+		FilePath:          filePath,
+		MediaType:         sanitizePluginEventMeta(anyToString(firstAny(in["media_type"], in["type"]))),
+		Reason:            sanitizePluginEventMeta(anyToString(in["reason"])),
+		TransferID:        anyToInt64(in["transfer_id"]),
+		DownloadHistoryID: anyToInt64(in["download_history_id"]),
+		TorrentsDeleted:   int(anyToInt64(in["torrents_deleted"])),
+		RemovedFiles:      anyToInt64(in["removed_files"]),
+	}
+
+	pk := dto.DownloadHash
+	if pk == "" && dto.TransferID > 0 {
+		pk = strconv.FormatInt(dto.TransferID, 10)
+	}
+	if pk == "" && dto.DownloadHistoryID > 0 {
+		pk = strconv.FormatInt(dto.DownloadHistoryID, 10)
+	}
+	if pk == "" {
+		pk = dto.FilePath
+	}
+	return toPayloadMap(dto), pk
 }
 
 // anyToByteSize 优先提取原始字节整数，兼容纯数字字符串与带单位的展示文本（如 "4.20 GB" / "512 MB"）。
