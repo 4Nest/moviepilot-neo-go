@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -135,24 +136,41 @@ func SanitizeNotificationContent(in *domain.NotificationContent) *domain.Notific
 				maxChars = blk.MaxChars
 			}
 
-			var rawLines []string
+			var textLines []string
 			if t := strings.TrimSpace(strings.ReplaceAll(blk.Text, "\r\n", "\n")); t != "" {
 				for _, ln := range strings.Split(t, "\n") {
 					if s := strings.TrimSpace(ln); s != "" {
-						rawLines = append(rawLines, s)
+						textLines = append(textLines, s)
 					}
 				}
 			}
+			var explicitLines []string
 			for _, ln := range blk.Lines {
 				for _, sub := range strings.Split(strings.ReplaceAll(ln, "\r\n", "\n"), "\n") {
 					if s := strings.TrimSpace(sub); s != "" {
-						rawLines = append(rawLines, s)
+						explicitLines = append(explicitLines, s)
 					}
 				}
 			}
 
+			var rawLines []string
+			switch {
+			case len(textLines) > 0 && len(explicitLines) > 0 && slices.Equal(textLines, explicitLines):
+				// 已由前一次 SanitizeNotificationContent 回填到 Text 与 Lines，保持幂等仅保留一份
+				rawLines = textLines
+			case len(textLines) > 0 && len(explicitLines) > 0:
+				rawLines = make([]string, 0, len(textLines)+len(explicitLines))
+				rawLines = append(rawLines, textLines...)
+				rawLines = append(rawLines, explicitLines...)
+			case len(textLines) > 0:
+				rawLines = textLines
+			default:
+				rawLines = explicitLines
+			}
+
+			alreadyTruncated := len(rawLines) == maxLines+1 && rawLines[maxLines] == "…"
 			truncatedLines := false
-			if len(rawLines) > maxLines {
+			if !alreadyTruncated && len(rawLines) > maxLines {
 				rawLines = rawLines[:maxLines]
 				truncatedLines = true
 			}
@@ -210,7 +228,10 @@ func SanitizeNotificationContent(in *domain.NotificationContent) *domain.Notific
 
 // RenderNotificationPlainText 将结构化通知无损回退为清晰规整的纯文本（返回 title 与 body）。
 func RenderNotificationPlainText(in *domain.NotificationContent) (title string, text string) {
-	c := SanitizeNotificationContent(in)
+	return renderNotificationPlainTextSanitized(SanitizeNotificationContent(in))
+}
+
+func renderNotificationPlainTextSanitized(c *domain.NotificationContent) (title string, text string) {
 	if c == nil {
 		return "", ""
 	}
@@ -271,7 +292,10 @@ func RenderNotificationPlainText(in *domain.NotificationContent) (title string, 
 // - collapsed=true 的诊断块渲染为 <details><summary>...</summary><p>...</p></details>（经降级器可安全降级，绝不输出 <blockquote>）；
 // - 全部用户文本严格 HTML 转义，链接严格仅放行 http/https。
 func RenderNotificationRichHTML(in *domain.NotificationContent) string {
-	c := SanitizeNotificationContent(in)
+	return renderNotificationRichHTMLSanitized(SanitizeNotificationContent(in))
+}
+
+func renderNotificationRichHTMLSanitized(c *domain.NotificationContent) string {
 	if c == nil {
 		return ""
 	}
@@ -404,7 +428,10 @@ func escapeMarkdownText(s string) string {
 
 // RenderNotificationMarkdown 将结构化通知渲染为安全转义的富 Markdown（适用于企业微信 Markdown / PushPlus Markdown 等渠道）。
 func RenderNotificationMarkdown(in *domain.NotificationContent) string {
-	c := SanitizeNotificationContent(in)
+	return renderNotificationMarkdownSanitized(SanitizeNotificationContent(in))
+}
+
+func renderNotificationMarkdownSanitized(c *domain.NotificationContent) string {
 	if c == nil {
 		return ""
 	}
@@ -470,7 +497,10 @@ func RenderNotificationMarkdown(in *domain.NotificationContent) string {
 
 // RenderNotificationWebhookJSON 返回供 Webhook 渠道消费的脱敏结构化 JSON 对象。
 func RenderNotificationWebhookJSON(in *domain.NotificationContent) map[string]any {
-	c := SanitizeNotificationContent(in)
+	return renderNotificationWebhookJSONSanitized(SanitizeNotificationContent(in))
+}
+
+func renderNotificationWebhookJSONSanitized(c *domain.NotificationContent) map[string]any {
 	if c == nil {
 		return nil
 	}
@@ -532,7 +562,7 @@ func RenderNotificationContent(in *domain.NotificationContent) *RenderedNotifica
 	if sanitized == nil {
 		return nil
 	}
-	title, plainText := RenderNotificationPlainText(sanitized)
+	title, plainText := renderNotificationPlainTextSanitized(sanitized)
 	firstLink := ""
 	if len(sanitized.Links) > 0 {
 		firstLink = sanitized.Links[0].URL
@@ -541,9 +571,9 @@ func RenderNotificationContent(in *domain.NotificationContent) *RenderedNotifica
 		Sanitized:     sanitized,
 		Title:         title,
 		PlainText:     plainText,
-		RichHTML:      RenderNotificationRichHTML(sanitized),
-		Markdown:      RenderNotificationMarkdown(sanitized),
-		WebhookJSON:   RenderNotificationWebhookJSON(sanitized),
+		RichHTML:      renderNotificationRichHTMLSanitized(sanitized),
+		Markdown:      renderNotificationMarkdownSanitized(sanitized),
+		WebhookJSON:   renderNotificationWebhookJSONSanitized(sanitized),
 		FirstSafeLink: firstLink,
 		OmitImage:     sanitized.ImagePolicy == "omit",
 	}

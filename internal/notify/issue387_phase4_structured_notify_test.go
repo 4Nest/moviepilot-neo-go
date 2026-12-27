@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -260,5 +261,149 @@ func TestIssue387Phase4_ValidatePluginNotificationTemplateDraft(t *testing.T) {
 	)
 	if bad.Valid || len(bad.PlainErrors) == 0 {
 		t.Fatal("期望拦截插件模板中的 SSTI 危险表达式")
+	}
+}
+
+func TestIssue387Phase4_SanitizeNotificationContentIdempotentAndNoDuplicateLines(t *testing.T) {
+	input := &domain.NotificationContent{
+		Title: "幂等性校验",
+		Blocks: []domain.NotificationBlock{
+			{
+				Title:     "诊断步骤",
+				Lines:     []string{"step=1 ok", "step=2 verified"},
+				Collapsed: true,
+			},
+			{
+				Title:    "截断步骤",
+				Text:     "row-1\nrow-2",
+				Lines:    []string{"row-3", "row-4"},
+				MaxLines: 2,
+			},
+			{
+				Title: "同名去重块",
+				Text:  "alpha\nbeta",
+				Lines: []string{"alpha", "beta"},
+			},
+		},
+		Links: []domain.NotificationLink{
+			{Label: "详情", URL: "https://example.com/check"},
+		},
+		Footer: "QA",
+	}
+
+	first := SanitizeNotificationContent(input)
+	second := SanitizeNotificationContent(first)
+	third := SanitizeNotificationContent(second)
+
+	if !reflect.DeepEqual(first, second) {
+		t.Fatalf("SanitizeNotificationContent 第 2 次调用不幂等:\nfirst =%#v\nsecond=%#v", first, second)
+	}
+	if !reflect.DeepEqual(second, third) {
+		t.Fatalf("SanitizeNotificationContent 第 3 次调用不幂等:\nsecond=%#v\nthird =%#v", second, third)
+	}
+	wantLines0 := []string{"step=1 ok", "step=2 verified"}
+	if !reflect.DeepEqual(first.Blocks[0].Lines, wantLines0) || first.Blocks[0].Text != "step=1 ok\nstep=2 verified" {
+		t.Fatalf("blocks[0] 不应重复拼接: lines=%#v text=%q", first.Blocks[0].Lines, first.Blocks[0].Text)
+	}
+	wantLines1 := []string{"row-1", "row-2", "…"}
+	if !reflect.DeepEqual(first.Blocks[1].Lines, wantLines1) || first.Blocks[1].Text != "row-1\nrow-2\n…" {
+		t.Fatalf("blocks[1] 截断结果异常: lines=%#v text=%q", first.Blocks[1].Lines, first.Blocks[1].Text)
+	}
+	wantLines2 := []string{"alpha", "beta"}
+	if !reflect.DeepEqual(first.Blocks[2].Lines, wantLines2) || first.Blocks[2].Text != "alpha\nbeta" {
+		t.Fatalf("blocks[2] 同内容 Text+Lines 不应重复拼接: lines=%#v text=%q", first.Blocks[2].Lines, first.Blocks[2].Text)
+	}
+
+	// 端到端验证 AppPush Webhook 与 PushPlus Markdown 均只出现一次，无二次重复拼接
+	var (
+		mu         sync.Mutex
+		webhookReq map[string]any
+		ppReq      map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		switch r.URL.Path {
+		case "/webhook":
+			webhookReq = body
+		case "/pushplus":
+			ppReq = body
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		if r.URL.Path == "/pushplus" {
+			_, _ = w.Write([]byte(`{"code":200,"msg":"ok","data":"pp-1"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"wh-idempotent"}`))
+	}))
+	defer srv.Close()
+
+	blockContent := &domain.NotificationContent{
+		Title: "幂等推送",
+		Blocks: []domain.NotificationBlock{
+			{
+				Title:     "诊断明细",
+				Lines:     []string{"step=1 ok", "step=2 verified"},
+				Collapsed: true,
+			},
+		},
+	}
+
+	whCli := NewAppPushClient(AppPushConfig{
+		Name:                "wh-idempotent",
+		Provider:            AppPushProviderWebhook,
+		ServerURL:           srv.URL + "/webhook",
+		AllowPrivateNetwork: true,
+		HTTPClient:          srv.Client(),
+	})
+	if _, err := whCli.Send(context.Background(), domain.NotificationMessage{
+		MType:   "插件",
+		Content: blockContent,
+	}); err != nil {
+		t.Fatalf("Webhook 发送失败: %v", err)
+	}
+
+	ppCli := NewAppPushClient(AppPushConfig{
+		Name:                "pp-idempotent",
+		Provider:            AppPushProviderPushPlus,
+		ServerURL:           srv.URL + "/pushplus",
+		TokenOrKey:          "demo-token",
+		Template:            "markdown",
+		AllowPrivateNetwork: true,
+		HTTPClient:          srv.Client(),
+	})
+	if _, err := ppCli.Send(context.Background(), domain.NotificationMessage{
+		MType:   "插件",
+		Content: blockContent,
+	}); err != nil {
+		t.Fatalf("PushPlus Markdown 发送失败: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	contentObj, ok := webhookReq["content"].(map[string]any)
+	if !ok {
+		t.Fatalf("Webhook 缺少 content 对象: %#v", webhookReq)
+	}
+	blocks, ok := contentObj["blocks"].([]any)
+	if !ok || len(blocks) != 1 {
+		t.Fatalf("Webhook content.blocks 异常: %#v", contentObj["blocks"])
+	}
+	blk0, _ := blocks[0].(map[string]any)
+	linesRaw, _ := blk0["lines"].([]any)
+	if len(linesRaw) != 2 || linesRaw[0] != "step=1 ok" || linesRaw[1] != "step=2 verified" {
+		t.Fatalf("Webhook content.blocks[0].lines 出现重复拼接: %#v", linesRaw)
+	}
+	if blk0["text"] != "step=1 ok\nstep=2 verified" {
+		t.Fatalf("Webhook content.blocks[0].text 出现重复拼接: %q", blk0["text"])
+	}
+	if whText, _ := webhookReq["text"].(string); strings.Count(whText, "step=1 ok") != 1 || strings.Count(whText, "step=2 verified") != 1 {
+		t.Fatalf("Webhook 顶层 text 出现重复行: %q", whText)
+	}
+	if ppBody, _ := ppReq["content"].(string); strings.Count(ppBody, "step=1 ok") != 1 || strings.Count(ppBody, "step=2 verified") != 1 {
+		t.Fatalf("PushPlus Markdown 正文出现重复行: %q", ppBody)
 	}
 }

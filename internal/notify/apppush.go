@@ -380,19 +380,20 @@ func (a *AppPushClient) CloseIdleConnections() {
 
 // Send 按配置的 provider 分发到 Bark / Webhook / Gotify / PushPlus，发送前强制通过 SSRF 校验。
 func (a *AppPushClient) Send(ctx context.Context, msg domain.NotificationMessage) (string, error) {
+	var rendered *RenderedNotificationContent
 	if msg.Content != nil {
-		msg, _ = applyStructuredContentToMessage(msg)
+		msg, rendered = applyStructuredContentToMessage(msg)
 	}
 	provider := strings.ToLower(strings.TrimSpace(a.cfg.Provider))
 	switch provider {
 	case AppPushProviderBark:
 		return a.sendBark(ctx, msg)
 	case AppPushProviderWebhook:
-		return a.sendWebhook(ctx, msg)
+		return a.sendWebhook(ctx, msg, rendered)
 	case AppPushProviderGotify:
 		return a.sendGotify(ctx, msg)
 	case AppPushProviderPushPlus:
-		return a.sendPushPlus(ctx, msg)
+		return a.sendPushPlus(ctx, msg, rendered)
 	default:
 		return "", fmt.Errorf("不支持的 AppPush 推送类型: %s", a.cfg.Provider)
 	}
@@ -430,7 +431,7 @@ func (a *AppPushClient) sendBark(ctx context.Context, msg domain.NotificationMes
 	return a.doJSONPost(ctx, endpoint, payload, nil)
 }
 
-func (a *AppPushClient) sendWebhook(ctx context.Context, msg domain.NotificationMessage) (string, error) {
+func (a *AppPushClient) sendWebhook(ctx context.Context, msg domain.NotificationMessage, rendered *RenderedNotificationContent) (string, error) {
 	endpoint := strings.TrimSpace(a.cfg.ServerURL)
 	if err := ValidateExternalURL(ctx, endpoint, a.cfg.AllowPrivateNetwork); err != nil {
 		return "", err
@@ -454,7 +455,9 @@ func (a *AppPushClient) sendWebhook(ctx context.Context, msg domain.Notification
 	if strings.TrimSpace(msg.NoticeType) != "" {
 		payload["notice_type"] = strings.TrimSpace(msg.NoticeType)
 	}
-	if msg.Content != nil {
+	if rendered != nil && len(rendered.WebhookJSON) > 0 {
+		payload["content"] = rendered.WebhookJSON
+	} else if msg.Content != nil {
 		if structured := RenderNotificationWebhookJSON(msg.Content); len(structured) > 0 {
 			payload["content"] = structured
 		}
@@ -536,7 +539,7 @@ func (a *AppPushClient) sendGotify(ctx context.Context, msg domain.NotificationM
 	})
 }
 
-func (a *AppPushClient) sendPushPlus(ctx context.Context, msg domain.NotificationMessage) (string, error) {
+func (a *AppPushClient) sendPushPlus(ctx context.Context, msg domain.NotificationMessage, rendered *RenderedNotificationContent) (string, error) {
 	endpoint := firstNonEmpty(a.cfg.ServerURL, defaultPushPlusServer)
 	tok := strings.TrimSpace(a.cfg.TokenOrKey)
 	if tok == "" {
@@ -547,9 +550,13 @@ func (a *AppPushClient) sendPushPlus(ctx context.Context, msg domain.Notificatio
 	}
 	tpl := firstNonEmpty(a.cfg.Template, "txt")
 	bodyText := firstNonEmpty(msg.Text, msg.Title)
-	if strings.EqualFold(tpl, "markdown") && msg.Content != nil {
-		if md := RenderNotificationMarkdown(msg.Content); md != "" {
-			bodyText = md
+	if strings.EqualFold(tpl, "markdown") {
+		if rendered != nil && rendered.Markdown != "" {
+			bodyText = rendered.Markdown
+		} else if msg.Content != nil {
+			if md := RenderNotificationMarkdown(msg.Content); md != "" {
+				bodyText = md
+			}
 		}
 	}
 	payload := map[string]any{
