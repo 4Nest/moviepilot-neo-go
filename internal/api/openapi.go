@@ -797,14 +797,14 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 		},
 		"PUT /api/v1/subscribe": {
 			Summary:     "增量更新已有订阅（请求体需含 id）",
-			Description: "按请求体实际出现的字段增量合并可编辑项，不覆盖清空运行态进度字段，严禁使用 POST 更新订阅。",
+			Description: "按请求体实际出现的字段增量合并可编辑项；携带受保护运行态字段（如 episode_priority/current_priority/completed_episodes）、username 或 note 运行态键时返回 HTTP 422 并附带 rejected_fields，严禁使用 POST 更新订阅。",
 			RequestBody: subscribePayloadRef,
 			RequestReq:  true,
 			Response200: apiRespRef,
 		},
 		"PUT /api/v1/subscribe/{id}": {
 			Summary:     "按路径 ID 增量更新已有订阅",
-			Description: "按请求体实际出现的字段增量合并可编辑项，不覆盖清空运行态进度字段；若同时传 body.id 必须与路径 {id} 一致。",
+			Description: "按请求体实际出现的字段增量合并可编辑项；携带受保护运行态字段、username 或 note 运行态键时返回 HTTP 422 并附带 rejected_fields；若同时传 body.id 必须与路径 {id} 一致。",
 			RequestBody: subscribePayloadRef,
 			RequestReq:  true,
 			Response200: apiRespRef,

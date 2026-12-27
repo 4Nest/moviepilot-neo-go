@@ -253,15 +253,26 @@ func TestStage2Security_SubscribeIDORAndUsernameGuard(t *testing.T) {
 		t.Fatalf("普通用户删除管理员订阅应返回 403，实际=%d", resp.StatusCode)
 	}
 
-	// 3. bob 修改自己的订阅时不能篡改 username 为 admin
+	// 3. bob 修改自己的订阅时携带 username:"admin" 必须被严格拒绝返回 422 且数据库原值不变
 	resp = doReq(http.MethodPut, "/api/v1/subscribe", bobJWT, map[string]any{"id": bobSubID, "name": "Bob Show V2", "username": "admin"})
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("普通用户修改本人订阅应返回 200，实际=%d", resp.StatusCode)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("普通用户修改本人订阅携带 username 应返回 422，实际=%d", resp.StatusCode)
 	}
 	gotBob, err := srv.deps.SubscribeRepo.GetSubscribe(context.Background(), bobSubID)
+	if err != nil || gotBob == nil || gotBob.Username != "bob" || gotBob.Name != "Bob Show" {
+		t.Fatalf("422 拒绝后不应修改数据库: got=%+v err=%v", gotBob, err)
+	}
+
+	// 合法更新本人订阅可编辑字段返回 200 且保留归属 bob
+	resp = doReq(http.MethodPut, "/api/v1/subscribe", bobJWT, map[string]any{"id": bobSubID, "name": "Bob Show V2"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("普通用户合法修改本人订阅应返回 200，实际=%d", resp.StatusCode)
+	}
+	gotBob, err = srv.deps.SubscribeRepo.GetSubscribe(context.Background(), bobSubID)
 	if err != nil || gotBob == nil || gotBob.Username != "bob" || gotBob.Name != "Bob Show V2" {
-		t.Fatalf("普通用户不应能篡改 username: got=%+v err=%v", gotBob, err)
+		t.Fatalf("普通用户合法更新后应保留归属 bob: got=%+v err=%v", gotBob, err)
 	}
 
 	// 4. bob 可暂停和删除自己的订阅，admin 可操作任意订阅

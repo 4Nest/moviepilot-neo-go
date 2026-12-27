@@ -290,9 +290,11 @@ type SubscribeRecord struct {
 	ReleaseGroup        string                    `json:"release_group,omitempty"`
 	EpisodeOffset       string                    `json:"episode_offset,omitempty"`
 	TargetStorage       string                    `json:"target_storage,omitempty"`
-	BestVersion         bool                      `json:"best_version"`
-	BestVersionFull     bool                      `json:"best_version_full"`
-	HoldForBestVersion  bool                      `json:"hold_for_best_version"` // 完结转洗版待机开关（可同步存 note 兼容旧列）
+	BestVersion                  bool                      `json:"best_version"`
+	BestVersionFull              bool                      `json:"best_version_full"`
+	BestVersionSatisfied         bool                      `json:"best_version_satisfied"`
+	BestVersionSatisfiedEpisodes []int                     `json:"best_version_satisfied_episodes,omitempty"`
+	HoldForBestVersion           bool                      `json:"hold_for_best_version"` // 完结转洗版待机开关（可同步存 note 兼容旧列）
 	ReplaceOldOnUpgrade bool                      `json:"replace_old_on_upgrade"` // 洗版自动替旧开关（同步存 note 兼容旧列）
 	UpgradeMinDelta     int                       `json:"upgrade_min_delta,omitempty"`
 	CurrentPriority     int                       `json:"current_priority,omitempty"`
@@ -2384,6 +2386,8 @@ func (c *SubscribeChain) RebuildSubscribeProgress(ctx context.Context, sub *Subs
 			delete(sub.Note, "existing_rel_paths")
 			delete(sub.Note, "rss_unlocked_episodes")
 			delete(sub.Note, "main_completed_at")
+			delete(sub.Note, "top_tier_reached")
+			delete(sub.Note, "best_version_satisfied_episodes")
 		}
 	}
 	if sub.Type != domain.MediaTypeTV {
@@ -3758,6 +3762,10 @@ func (c *SubscribeChain) evaluateExistingMediaBaselineDetailForVersion(
 		if sub.ExistingRelPaths != nil {
 			relPath = strings.TrimSpace(sub.ExistingRelPaths[episode])
 		}
+	}
+
+	if fallback > 0 && (isTopTierReached(sub) || isExplicitBestVersionSatisfiedEpisode(sub, episode)) {
+		return fallback, nil, false
 	}
 
 	if c.deps.StrmStore == nil || c.deps.Filter == nil || relPath == "" {
@@ -10582,8 +10590,22 @@ func (c *SubscribeChain) isTopTierReachedForScope(
 	if isTopTierReached(sub) {
 		return true
 	}
-	if len(completedEps) == 0 || c.deps.Filter == nil {
+	if len(completedEps) == 0 {
 		return false
+	}
+	if c.deps.Filter == nil {
+		// 无过滤规则组时，若全部已完成集均已由宿主受控标记洗版达标或达到单档顶档编码，则判定达标
+		defaultTop := domain.EncodePriority(1, 0, maxEncodableL3Score)
+		for _, ep := range completedEps {
+			enc, _, _ := c.evaluateExistingMediaBaselineDetailForVersion(ctx, sub, versionID, profileName, ep)
+			if enc <= 0 {
+				return false
+			}
+			if !isExplicitBestVersionSatisfiedEpisode(sub, ep) && enc < defaultTop {
+				return false
+			}
+		}
+		return true
 	}
 	effSub, useBestScene := resolveEffectiveScopeForVersion(sub, versionID)
 	var ordered []string
@@ -10683,6 +10705,11 @@ func (c *SubscribeChain) isTopTierReachedForScope(
 		upgradeDelta = 10
 	}
 
+	effectiveMaxL3 := maxPossibleL3
+	if effectiveMaxL3 > maxEncodableL3Score {
+		effectiveMaxL3 = maxEncodableL3Score
+	}
+
 	for _, ep := range completedEps {
 		enc, realDec, usedReal := c.evaluateExistingMediaBaselineDetailForVersion(ctx, sub, versionID, profileName, ep)
 		if enc <= 0 {
@@ -10695,7 +10722,11 @@ func (c *SubscribeChain) isTopTierReachedForScope(
 			if realDec.TierIndex != 0 {
 				return false
 			}
-			if (maxPossibleL3 - realDec.L3Score) >= upgradeDelta {
+			realL3 := realDec.L3Score
+			if realL3 > maxEncodableL3Score {
+				realL3 = maxEncodableL3Score
+			}
+			if (effectiveMaxL3 - realL3) >= upgradeDelta {
 				return false
 			}
 			continue
@@ -10705,7 +10736,7 @@ func (c *SubscribeChain) isTopTierReachedForScope(
 			return false
 		}
 		// 仅当数学上剩余正向 L3 权重总和已小于洗版门槛（绝无任何候选可再触发 ShouldUpgrade）时判定封顶！
-		if (maxPossibleL3 - curL3) >= upgradeDelta {
+		if (effectiveMaxL3 - curL3) >= upgradeDelta {
 			return false
 		}
 	}

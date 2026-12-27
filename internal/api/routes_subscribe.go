@@ -271,6 +271,11 @@ func (s *Server) enrichSubscribeViews(subs []*chain.SubscribeRecord) {
 		} else {
 			sub.SearchStatus = ""
 		}
+		if s.deps.SubscribeChain != nil {
+			sub.BestVersionSatisfied, sub.BestVersionSatisfiedEpisodes = s.deps.SubscribeChain.EvaluateBestVersionStatus(context.Background(), sub)
+		} else {
+			sub.BestVersionSatisfied, sub.BestVersionSatisfiedEpisodes = chain.EvaluateBestVersionStatusFallback(sub)
+		}
 	}
 }
 
@@ -832,13 +837,104 @@ func normalizeSubscribeExternalIDAliases(raw map[string]any, present map[string]
 	}
 }
 
+// protectedSubscribeUpdateTopFields 列出通用 PUT /api/v1/subscribe/{id} 禁止篡改的归属与运行态只读顶层字段。
+var protectedSubscribeUpdateTopFields = map[string]struct{}{
+	"username":                        {},
+	"decision_summary":                {},
+	"completed_episodes":              {},
+	"completed_variants":              {},
+	"missing_episodes":                {},
+	"existing_rel_paths":              {},
+	"episode_priority":                {},
+	"current_priority":                {},
+	"version_progress":                {},
+	"last_update":                     {},
+	"in_flight_episodes":              {},
+	"search_status":                   {},
+	"best_version_satisfied":          {},
+	"best_version_satisfied_episodes": {},
+	"date":                            {},
+}
+
+// protectedSubscribeUpdateNoteKeys 列出通用 PUT /api/v1/subscribe/{id} 中 note 对象内禁止篡改的运行态子键。
+var protectedSubscribeUpdateNoteKeys = map[string]struct{}{
+	"missing_episodes":                {},
+	"completed_episodes":              {},
+	"completed_variants":              {},
+	"existing_rel_paths":              {},
+	"rss_unlocked_episodes":           {},
+	"early_release":                   {},
+	"early_release_days":              {},
+	"main_completed_at":               {},
+	"top_tier_reached":                {},
+	"backfill_fields":                 {},
+	"best_version_satisfied_episodes": {},
+}
+
+func collectRejectedSubscribeUpdateFields(raw map[string]any) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	addField := func(name string) {
+		if _, dup := seen[name]; dup {
+			return
+		}
+		seen[name] = struct{}{}
+	}
+	for k := range raw {
+		if _, protected := protectedSubscribeUpdateTopFields[k]; protected {
+			addField(k)
+		}
+	}
+	if rawNote, exists := raw["note"]; exists && rawNote != nil {
+		switch nv := rawNote.(type) {
+		case map[string]any:
+			for nk := range nv {
+				if _, protected := protectedSubscribeUpdateNoteKeys[nk]; protected {
+					addField("note." + nk)
+				}
+			}
+		case []any:
+			// 数组形式 note 为存量已完成集数写入通道，通用 PUT 严格禁止修改运行态进度
+			addField("note")
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	rejected := make([]string, 0, len(seen))
+	for k := range seen {
+		rejected = append(rejected, k)
+	}
+	sort.Strings(rejected)
+	return rejected
+}
+
+func writeSubscribeRejectedFieldsError(w http.ResponseWriter, rejected []string) {
+	detail := fmt.Sprintf("通用 PUT 不允许修改受保护的运行态或归属字段: %s", strings.Join(rejected, ", "))
+	recordResponseErrorDetail(w, detail)
+	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+		"success":         false,
+		"detail":          detail,
+		"message":         detail,
+		"rejected_fields": rejected,
+	})
+}
+
 // decodeSubscribeRecordWithMask 兼容存量 SQLite/旧前端传入 0/1 与 true/false 混合布尔、
 // note 为纯文本或数组/对象载荷，同时返回请求体中实际出现的字段掩码供 PUT 增量合并。
 func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[string]bool, error) {
+	rec, present, _, err := decodeSubscribeRecordWithMaskAndRejected(r)
+	return rec, present, err
+}
+
+func decodeSubscribeRecordWithMaskAndRejected(r *http.Request) (chain.SubscribeRecord, map[string]bool, []string, error) {
 	var raw map[string]any
 	if err := decodeJSONBody(r, &raw); err != nil {
-		return chain.SubscribeRecord{}, nil, err
+		return chain.SubscribeRecord{}, nil, nil, err
 	}
+	rejected := collectRejectedSubscribeUpdateFields(raw)
 	present := make(map[string]bool, len(raw))
 	for k := range raw {
 		present[k] = true
@@ -850,7 +946,7 @@ func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[
 	if rawSN, hasSN := raw["skip_notify"]; hasSN {
 		b, ok := coerceFlexBool(rawSN)
 		if !ok {
-			return chain.SubscribeRecord{}, nil, errors.New("skip_notify 参数无效")
+			return chain.SubscribeRecord{}, nil, nil, errors.New("skip_notify 参数无效")
 		}
 		skipNotify = b
 		delete(raw, "skip_notify")
@@ -859,12 +955,12 @@ func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[
 		switch yv := rawYear.(type) {
 		case float64:
 			if math.IsNaN(yv) || math.IsInf(yv, 0) || math.Trunc(yv) != yv {
-				return chain.SubscribeRecord{}, nil, fmt.Errorf("年份必须为 %d-%d 之间的有效整数", chain.MinSubscribeYear, chain.MaxSubscribeYear)
+				return chain.SubscribeRecord{}, nil, nil, fmt.Errorf("年份必须为 %d-%d 之间的有效整数", chain.MinSubscribeYear, chain.MaxSubscribeYear)
 			}
 			if yv == 0 {
 				raw["year"] = ""
 			} else if yv < float64(chain.MinSubscribeYear) || yv > float64(chain.MaxSubscribeYear) {
-				return chain.SubscribeRecord{}, nil, fmt.Errorf("年份超出合法范围 (%d-%d)", chain.MinSubscribeYear, chain.MaxSubscribeYear)
+				return chain.SubscribeRecord{}, nil, nil, fmt.Errorf("年份超出合法范围 (%d-%d)", chain.MinSubscribeYear, chain.MaxSubscribeYear)
 			} else {
 				raw["year"] = strconv.Itoa(int(yv))
 			}
@@ -872,14 +968,14 @@ func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[
 			if yv == 0 {
 				raw["year"] = ""
 			} else if yv < chain.MinSubscribeYear || yv > chain.MaxSubscribeYear {
-				return chain.SubscribeRecord{}, nil, fmt.Errorf("年份超出合法范围 (%d-%d)", chain.MinSubscribeYear, chain.MaxSubscribeYear)
+				return chain.SubscribeRecord{}, nil, nil, fmt.Errorf("年份超出合法范围 (%d-%d)", chain.MinSubscribeYear, chain.MaxSubscribeYear)
 			} else {
 				raw["year"] = strconv.Itoa(yv)
 			}
 		case string:
 			// 保持字符串，由后续 ValidateSubscribeYear 统一校验范围
 		default:
-			return chain.SubscribeRecord{}, nil, fmt.Errorf("年份格式无效，必须为 %d-%d 之间的整数", chain.MinSubscribeYear, chain.MaxSubscribeYear)
+			return chain.SubscribeRecord{}, nil, nil, fmt.Errorf("年份格式无效，必须为 %d-%d 之间的整数", chain.MinSubscribeYear, chain.MaxSubscribeYear)
 		}
 	}
 	for _, field := range subscribeBoolFields {
@@ -956,11 +1052,11 @@ func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[
 
 	b, err := json.Marshal(raw)
 	if err != nil {
-		return chain.SubscribeRecord{}, nil, err
+		return chain.SubscribeRecord{}, nil, nil, err
 	}
 	var rec chain.SubscribeRecord
 	if err := json.Unmarshal(b, &rec); err != nil {
-		return chain.SubscribeRecord{}, nil, err
+		return chain.SubscribeRecord{}, nil, nil, err
 	}
 	if userNoteFromPayload != nil {
 		rec.UserNote = *userNoteFromPayload
@@ -981,7 +1077,7 @@ func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[
 		rec.Note["manual_total_episode"] = *manualTotalEp
 	}
 	rec.SkipNotify = skipNotify
-	return rec, present, nil
+	return rec, present, rejected, nil
 }
 
 // decodeSubscribeRecord 兼容存量 SQLite/旧前端传入 0/1 与 true/false 混合布尔及 note 纯文本载荷。
@@ -1542,7 +1638,7 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅仓储未初始化"})
 		return
 	}
-	rec, present, err := decodeSubscribeRecordWithMask(r)
+	rec, present, rejectedFields, err := decodeSubscribeRecordWithMaskAndRejected(r)
 	if err != nil {
 		writeDetailError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1561,6 +1657,24 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	if rec.ID <= 0 {
 		writeDetailError(w, http.StatusBadRequest, "订阅更新参数无效")
+		return
+	}
+	if len(rejectedFields) > 0 {
+		// 先做存在性与 RBAC 校验，防止未授权用户借助 422 探测他人订阅，随后严格拒绝并返回 422 + rejected_fields，绝不落库。
+		preExisting, gerr := s.getSubscribeLite(r.Context(), rec.ID)
+		if gerr != nil {
+			writeDetailError(w, http.StatusInternalServerError, "查询存量订阅失败")
+			return
+		}
+		if preExisting == nil {
+			writeDetailError(w, http.StatusNotFound, "订阅不存在")
+			return
+		}
+		if !s.canManageSubscribe(r, preExisting) {
+			writeDetailError(w, http.StatusForbidden, "无权修改他人订阅")
+			return
+		}
+		writeSubscribeRejectedFieldsError(w, rejectedFields)
 		return
 	}
 	if present["type"] {
@@ -2912,6 +3026,8 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 		delete(sub.Note, "rss_unlocked_episodes")
 		delete(sub.Note, "main_completed_at")
 		delete(sub.Note, "manual_total_episode")
+		delete(sub.Note, "top_tier_reached")
+		delete(sub.Note, "best_version_satisfied_episodes")
 	}
 	sub.MissingEpisodes = rebuildSubscribeMissingMap(sub, nil)
 	if sub.Type == domain.MediaTypeMovie {

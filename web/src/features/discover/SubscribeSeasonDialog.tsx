@@ -34,6 +34,7 @@ import {
   showSubscribeApprovalNotice,
   type SubscribeApprovalNotice,
 } from '@/features/subscribe/SubscribeApprovalNotice'
+import { sanitizeSubscribeUpdatePayload } from '@/features/subscribe/subscribeHelpers'
 
 export type SeasonSubscribeMode = 'normal' | 'best_version' | 'best_version_full'
 
@@ -501,11 +502,14 @@ export function SubscribeSeasonDialog({
           assertApiSuccess(delRes, `取消第 ${sn} 季订阅失败`)
           removed += 1
         } else if (wantSelected && existing && getSubscribeMode(existing) !== mode) {
-          const putRes = await api.put<{ success?: boolean; message?: string }>('subscribe/', {
-            id: existing.id,
-            best_version: bestVersion,
-            best_version_full: bestVersionFull,
-          })
+          const putRes = await api.put<{ success?: boolean; message?: string }>(
+            'subscribe/',
+            sanitizeSubscribeUpdatePayload({
+              id: existing.id,
+              best_version: bestVersion,
+              best_version_full: bestVersionFull,
+            }),
+          )
           assertApiSuccess(putRes, `更新第 ${sn} 季订阅失败`)
           updated += 1
         }

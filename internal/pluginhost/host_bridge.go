@@ -183,6 +183,9 @@ func (m *Manager) HostFeatures() []string {
 		if _, ok := m.caps.Subscribes.(SubscribeControlGateway); ok {
 			features = append(features, pluginsdk.HostFeatureSubscribeControl)
 		}
+		if _, ok := m.caps.Subscribes.(SubscribeMutationGateway); ok {
+			features = append(features, pluginsdk.HostFeatureSubscribeMutation)
+		}
 	}
 	if m.caps.Library != nil {
 		features = append(features, pluginsdk.HostFeatureLibraryLite)
@@ -1456,6 +1459,185 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	// 高层受控订阅进度重算（复用宿主媒体库/整理历史重算逻辑，需 subscribe:write + 审计日志）
+	mux.HandleFunc("/host/v1/subscribes/refresh-progress", withAuth(pluginsdk.PermSubscribeWrite, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		mutator, ok := m.caps.Subscribes.(SubscribeMutationGateway)
+		if !ok || mutator == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrSubscribeUnavailable.Error()})
+			return
+		}
+		var req pluginsdk.RefreshSubscribeProgressRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "请求体解析失败: " + err.Error()})
+			return
+		}
+		if req.SubscribeID <= 0 {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "subscribe_id 必须为正整数"})
+			return
+		}
+		pluginID := mp.getManifest().ID
+		res, err := mutator.RefreshSubscribeProgress(r.Context(), pluginID, req)
+		if err != nil {
+			m.logHost("WARN", "plugin:"+pluginID, "插件触发订阅进度重算失败", map[string]any{
+				"plugin_id":    pluginID,
+				"action":       "refresh_progress",
+				"subscribe_id": req.SubscribeID,
+				"error":        sanitizeBridgeErrorText(err.Error()),
+			})
+			writeSubscribeMutationBridgeError(w, err)
+			return
+		}
+		if res == nil {
+			res = &pluginsdk.SubscribeMutationResponse{Success: true}
+		}
+		auditFields := map[string]any{
+			"plugin_id":    pluginID,
+			"action":       "refresh_progress",
+			"subscribe_id": req.SubscribeID,
+			"archived":     res.Archived,
+		}
+		if res.Subscribe != nil {
+			auditFields["state"] = res.Subscribe.State
+			auditFields["best_version_satisfied"] = res.Subscribe.BestVersionSatisfied
+			if res.Subscribe.LackEpisode != nil {
+				auditFields["lack_episode"] = *res.Subscribe.LackEpisode
+			}
+			auditFields["completed_count"] = len(res.Subscribe.CompletedEpisodes)
+		}
+		m.logHost("INFO", "plugin:"+pluginID, "插件触发订阅进度重算完成", auditFields)
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	// 高层受控已入库集数回填（宿主校验集数合法性并重算完成态与缺集，需 subscribe:write + 审计日志）
+	mux.HandleFunc("/host/v1/subscribes/backfill-episodes", withAuth(pluginsdk.PermSubscribeWrite, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		mutator, ok := m.caps.Subscribes.(SubscribeMutationGateway)
+		if !ok || mutator == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrSubscribeUnavailable.Error()})
+			return
+		}
+		var req pluginsdk.BackfillSubscribeEpisodesRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "请求体解析失败: " + err.Error()})
+			return
+		}
+		if req.SubscribeID <= 0 {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "subscribe_id 必须为正整数"})
+			return
+		}
+		req.VersionID = strings.TrimSpace(req.VersionID)
+		pluginID := mp.getManifest().ID
+		res, err := mutator.BackfillSubscribeEpisodes(r.Context(), pluginID, req)
+		if err != nil {
+			m.logHost("WARN", "plugin:"+pluginID, "插件受控回填订阅集数失败", map[string]any{
+				"plugin_id":           pluginID,
+				"action":              "backfill_episodes",
+				"subscribe_id":        req.SubscribeID,
+				"episodes":            req.Episodes,
+				"version_id":          req.VersionID,
+				"mark_best_satisfied": req.MarkBestSatisfied,
+				"error":               sanitizeBridgeErrorText(err.Error()),
+			})
+			writeSubscribeMutationBridgeError(w, err)
+			return
+		}
+		if res == nil {
+			res = &pluginsdk.SubscribeMutationResponse{Success: true}
+		}
+		auditFields := map[string]any{
+			"plugin_id":           pluginID,
+			"action":              "backfill_episodes",
+			"subscribe_id":        req.SubscribeID,
+			"episodes":            req.Episodes,
+			"version_id":          req.VersionID,
+			"mark_best_satisfied": req.MarkBestSatisfied,
+		}
+		if res.Subscribe != nil {
+			auditFields["state"] = res.Subscribe.State
+			auditFields["best_version_satisfied"] = res.Subscribe.BestVersionSatisfied
+			if res.Subscribe.LackEpisode != nil {
+				auditFields["lack_episode"] = *res.Subscribe.LackEpisode
+			}
+			auditFields["completed_count"] = len(res.Subscribe.CompletedEpisodes)
+		}
+		m.logHost("INFO", "plugin:"+pluginID, "插件受控回填订阅集数完成", auditFields)
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	// 高层受控洗版达标与优先级回滚（由宿主内部维护 EncodePriority 与状态机，需 subscribe:write + 审计日志）
+	mux.HandleFunc("/host/v1/subscribes/best-version", withAuth(pluginsdk.PermSubscribeWrite, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		mutator, ok := m.caps.Subscribes.(SubscribeMutationGateway)
+		if !ok || mutator == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrSubscribeUnavailable.Error()})
+			return
+		}
+		var req pluginsdk.MutateSubscribeBestVersionRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "请求体解析失败: " + err.Error()})
+			return
+		}
+		if req.SubscribeID <= 0 {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "subscribe_id 必须为正整数"})
+			return
+		}
+		req.Action = strings.ToLower(strings.TrimSpace(req.Action))
+		req.VersionID = strings.TrimSpace(req.VersionID)
+		switch req.Action {
+		case pluginsdk.SubscribeBestVersionActionMarkSatisfied, pluginsdk.SubscribeBestVersionActionRollback:
+		default:
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
+				Success: false,
+				Message: "action 仅支持 mark_satisfied 或 rollback",
+			})
+			return
+		}
+		pluginID := mp.getManifest().ID
+		res, err := mutator.MutateSubscribeBestVersion(r.Context(), pluginID, req)
+		if err != nil {
+			m.logHost("WARN", "plugin:"+pluginID, "插件执行受控洗版状态变更失败", map[string]any{
+				"plugin_id":           pluginID,
+				"action":              req.Action,
+				"subscribe_id":        req.SubscribeID,
+				"episodes":            req.Episodes,
+				"version_id":          req.VersionID,
+				"archive_if_complete": req.ArchiveIfComplete,
+				"error":               sanitizeBridgeErrorText(err.Error()),
+			})
+			writeSubscribeMutationBridgeError(w, err)
+			return
+		}
+		if res == nil {
+			res = &pluginsdk.SubscribeMutationResponse{Success: true}
+		}
+		auditFields := map[string]any{
+			"plugin_id":           pluginID,
+			"action":              req.Action,
+			"subscribe_id":        req.SubscribeID,
+			"episodes":            req.Episodes,
+			"version_id":          req.VersionID,
+			"archive_if_complete": req.ArchiveIfComplete,
+			"archived":            res.Archived,
+		}
+		if res.Subscribe != nil {
+			auditFields["state"] = res.Subscribe.State
+			auditFields["best_version_satisfied"] = res.Subscribe.BestVersionSatisfied
+			auditFields["best_version_satisfied_episodes"] = res.Subscribe.BestVersionSatisfiedEpisodes
+		}
+		m.logHost("INFO", "plugin:"+pluginID, "插件执行受控洗版状态变更完成", auditFields)
 		writeBridgeJSON(w, http.StatusOK, res)
 	}))
 
@@ -3338,6 +3520,20 @@ func writeDownloaderBridgeError(w http.ResponseWriter, err error) {
 			Data:    map[string]any{"code": "unsupported_operation"},
 		})
 	case errors.Is(err, ErrDownloaderUnavailable):
+		writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	default:
+		writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	}
+}
+
+func writeSubscribeMutationBridgeError(w http.ResponseWriter, err error) {
+	cleanMsg := sanitizeBridgeErrorText(err.Error())
+	switch {
+	case errors.Is(err, ErrSubscribeBadRequest):
+		writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	case errors.Is(err, ErrSubscribeNotFound):
+		writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	case errors.Is(err, ErrSubscribeUnavailable):
 		writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
 	default:
 		writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: cleanMsg})

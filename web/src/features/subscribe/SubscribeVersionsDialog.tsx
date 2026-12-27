@@ -33,7 +33,7 @@ import {
 import { api } from '@/lib/api/client'
 import { invalidateSubscribeQueries } from '@/lib/api/queryInvalidation'
 import type { SubscribeItem, SubscribeVersionRule } from '@/lib/api/types'
-import { formatSeasonBadge } from './subscribeHelpers'
+import { formatSeasonBadge, sanitizeSubscribeUpdatePayload } from './subscribeHelpers'
 
 interface ApiWriteResult {
   success?: boolean
@@ -143,11 +143,14 @@ export function SubscribeVersionsDialog({
             ? existingMode
             : 'all'
           : 'any'
-      const res = await api.put<ApiWriteResult>('subscribe/', {
-        id: localSub.id,
-        version_rules: nextRules,
-        version_mode: versionMode,
-      })
+      const res = await api.put<ApiWriteResult>(
+        'subscribe/',
+        sanitizeSubscribeUpdatePayload({
+          id: localSub.id,
+          version_rules: nextRules,
+          version_mode: versionMode,
+        }),
+      )
       if (res && res.success === false) {
         throw new Error(res.message || '保存版本规则失败')
       }
