@@ -178,12 +178,17 @@ type SubscribeLifecycleEventData struct {
 	ReleaseGroup        string   `json:"release_group,omitempty"`
 	EpisodeOffset       string   `json:"episode_offset,omitempty"`
 	CustomWords         string   `json:"custom_words,omitempty"`
+	UpgradeMinDelta     int      `json:"upgrade_min_delta,omitempty"`
 	SearchIMDBID        bool     `json:"search_imdbid,omitempty"`
+	SkipLibraryCheck    bool     `json:"skip_library_check,omitempty"`
 	BestVersion         bool     `json:"best_version,omitempty"`
 	BestVersionFull     bool     `json:"best_version_full,omitempty"`
 	HoldForBestVersion  bool     `json:"hold_for_best_version,omitempty"`
 	ReplaceOldOnUpgrade bool     `json:"replace_old_on_upgrade,omitempty"`
 	MediaCategory       string   `json:"media_category,omitempty"`
+	IncludeVariants     bool     `json:"include_variants,omitempty"`
+	IncludeVariantTypes []string `json:"include_variant_types,omitempty"`
+	VersionMode         string   `json:"version_mode,omitempty"`
 	Username            string   `json:"username,omitempty"`
 	Source              string   `json:"source,omitempty"`
 	Date                string   `json:"date,omitempty"`

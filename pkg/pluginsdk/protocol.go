@@ -556,6 +556,8 @@ type SubscribeItem struct {
 	Season                       *int     `json:"season,omitempty"`
 	EpisodeGroup                 string   `json:"episode_group,omitempty"`
 	Poster                       string   `json:"poster,omitempty"`
+	Backdrop                     string   `json:"backdrop,omitempty"`
+	Description                  string   `json:"description,omitempty"`
 	Vote                         float64  `json:"vote,omitempty"`
 	State                        string   `json:"state,omitempty"`
 	TotalEpisode                 *int     `json:"total_episode,omitempty"`
@@ -664,12 +666,17 @@ type AddSubscribeRequest struct {
 	Include             string   `json:"include,omitempty"`
 	Exclude             string   `json:"exclude,omitempty"`
 	CustomWords         string   `json:"custom_words,omitempty"`
+	UpgradeMinDelta     int      `json:"upgrade_min_delta,omitempty"`
 	BestVersion         int      `json:"best_version,omitempty"`
 	BestVersionFull     bool     `json:"best_version_full,omitempty"`
 	HoldForBestVersion  bool     `json:"hold_for_best_version,omitempty"`
 	ReplaceOldOnUpgrade bool     `json:"replace_old_on_upgrade,omitempty"`
 	SearchIMDBID        bool     `json:"search_imdbid,omitempty"`
 	SkipLibraryCheck    bool     `json:"skip_library_check,omitempty"`
+	MediaCategory       string   `json:"media_category,omitempty"`
+	IncludeVariants     bool     `json:"include_variants,omitempty"`
+	IncludeVariantTypes []string `json:"include_variant_types,omitempty"`
+	VersionMode         string   `json:"version_mode,omitempty"`
 	State               string   `json:"state,omitempty"`
 	UserNote            string   `json:"user_note,omitempty"`
 	Username            string   `json:"username"`

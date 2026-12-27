@@ -114,12 +114,17 @@ func TestIssue387Phase1EventDTOJSONRoundTrip(t *testing.T) {
 		ReleaseGroup:        "DemoSub",
 		EpisodeOffset:       "EP-12",
 		CustomWords:         "旧词 => 新词",
+		UpgradeMinDelta:     25,
 		SearchIMDBID:        true,
+		SkipLibraryCheck:    true,
 		BestVersion:         true,
 		BestVersionFull:     true,
 		HoldForBestVersion:  true,
 		ReplaceOldOnUpgrade: true,
 		MediaCategory:       "日韩剧",
+		IncludeVariants:     true,
+		IncludeVariantTypes: []string{"Plus", "Special"},
+		VersionMode:         "all",
 		Username:            "alice",
 		Source:              "api",
 		Date:                "2026-12-27 09:00:00",
@@ -141,8 +146,9 @@ func TestIssue387Phase1EventDTOJSONRoundTrip(t *testing.T) {
 	}
 	for _, key := range []string{
 		"keyword", "include", "exclude", "quality", "resolution", "effect",
-		"custom_words", "search_imdbid", "filter", "filter_groups", "sites",
-		"release_group", "episode_offset", "poster",
+		"custom_words", "upgrade_min_delta", "search_imdbid", "skip_library_check",
+		"filter", "filter_groups", "sites", "release_group", "episode_offset", "poster",
+		"include_variants", "include_variant_types", "version_mode",
 	} {
 		if _, ok := rawMap[key]; !ok {
 			t.Fatalf("SubscribeLifecycleEventData 序列化缺少字段 %q: %s", key, string(raw))
@@ -160,10 +166,13 @@ func TestIssue387Phase1EventDTOJSONRoundTrip(t *testing.T) {
 		gotSub.Keyword != "示例关键词" || gotSub.Include != "1080p|2160p" ||
 		gotSub.Exclude != "CAM|TS" || gotSub.Quality != "WEB-DL" ||
 		gotSub.Resolution != "2160p" || gotSub.Effect != "Dolby Vision" ||
-		gotSub.CustomWords != "旧词 => 新词" || !gotSub.SearchIMDBID ||
+		gotSub.CustomWords != "旧词 => 新词" || gotSub.UpgradeMinDelta != 25 ||
+		!gotSub.SearchIMDBID || !gotSub.SkipLibraryCheck ||
 		gotSub.Filter != "4K-HDR" || !slices.Equal(gotSub.FilterGroups, []string{"4K-HDR", "Remux"}) ||
 		!slices.Equal(gotSub.Sites, []int64{1, 3}) || gotSub.ReleaseGroup != "DemoSub" ||
-		gotSub.EpisodeOffset != "EP-12" || gotSub.Poster != "https://image.tmdb.org/t/p/w500/demo.jpg" {
+		gotSub.EpisodeOffset != "EP-12" || gotSub.Poster != "https://image.tmdb.org/t/p/w500/demo.jpg" ||
+		!gotSub.IncludeVariants || !slices.Equal(gotSub.IncludeVariantTypes, []string{"Plus", "Special"}) ||
+		gotSub.VersionMode != "all" {
 		t.Fatalf("SubscribeLifecycleEventData JSON 往返异常: %+v", gotSub)
 	}
 
@@ -192,5 +201,67 @@ func TestIssue387Phase1EventDTOJSONRoundTrip(t *testing.T) {
 	}
 	if gotDL != dlDTO {
 		t.Fatalf("DownloadFileDeletedEventData JSON 往返异常: got=%+v want=%+v", gotDL, dlDTO)
+	}
+}
+
+func TestIssue440_SubscribeRequestAndItemJSONRoundTrip(t *testing.T) {
+	req := pluginsdk.CreateSubscribeRequest{
+		Title:               "示例多版本剧集",
+		Type:                "电视剧",
+		Backdrop:            "https://image.tmdb.org/t/p/w780/demo_bg.jpg",
+		Description:         "剧情简介样例",
+		UpgradeMinDelta:     25,
+		SkipLibraryCheck:    true,
+		MediaCategory:       "日番",
+		IncludeVariants:     true,
+		IncludeVariantTypes: []string{"Plus", "Special"},
+		VersionMode:         "all",
+		Username:            "alice",
+	}
+	rawReq, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal CreateSubscribeRequest: %v", err)
+	}
+	var reqMap map[string]any
+	if err := json.Unmarshal(rawReq, &reqMap); err != nil {
+		t.Fatalf("unmarshal CreateSubscribeRequest map: %v", err)
+	}
+	for _, key := range []string{
+		"upgrade_min_delta", "skip_library_check", "media_category",
+		"include_variants", "include_variant_types", "version_mode",
+		"backdrop", "description",
+	} {
+		if _, ok := reqMap[key]; !ok {
+			t.Fatalf("CreateSubscribeRequest 序列化缺少字段 %q: %s", key, string(rawReq))
+		}
+	}
+	var gotReq pluginsdk.AddSubscribeRequest
+	if err := json.Unmarshal(rawReq, &gotReq); err != nil {
+		t.Fatalf("unmarshal AddSubscribeRequest: %v", err)
+	}
+	if gotReq.UpgradeMinDelta != 25 || !gotReq.SkipLibraryCheck || gotReq.MediaCategory != "日番" ||
+		!gotReq.IncludeVariants || !slices.Equal(gotReq.IncludeVariantTypes, []string{"Plus", "Special"}) ||
+		gotReq.VersionMode != "all" {
+		t.Fatalf("AddSubscribeRequest JSON 往返异常: %+v", gotReq)
+	}
+
+	item := pluginsdk.SubscribeItem{
+		ID:          440,
+		Name:        "示例多版本剧集",
+		Type:        "电视剧",
+		Poster:      "https://image.tmdb.org/t/p/w500/demo.jpg",
+		Backdrop:    "https://image.tmdb.org/t/p/w780/demo_bg.jpg",
+		Description: "剧情简介样例",
+	}
+	rawItem, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("marshal SubscribeItem: %v", err)
+	}
+	var gotItem pluginsdk.SubscribeItem
+	if err := json.Unmarshal(rawItem, &gotItem); err != nil {
+		t.Fatalf("unmarshal SubscribeItem: %v", err)
+	}
+	if gotItem.Backdrop != item.Backdrop || gotItem.Description != item.Description {
+		t.Fatalf("SubscribeItem JSON 往返异常: %+v", gotItem)
 	}
 }

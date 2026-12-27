@@ -613,7 +613,8 @@ if err == nil {
 | 规范媒体身份 | `media_source`、`media_id` | `string` | 与 `SubscribeRecord` / `AddSubscribeRequest` 一致的规范媒体源与标识（TMDB/豆瓣/Bangumi 自动归一化，支持自定义媒体源） |
 | 检索约束 | `keyword`、`include`、`exclude`、`quality`、`resolution`、`effect`、`custom_words`、`search_imdbid` | `string` / `bool` | 经脱敏护栏过滤凭据、内网 IP 与本机绝对路径 |
 | 过滤与站点 | `filter`、`filter_groups`、`sites` | `string` / `[]string` / `[]int64` | `filter` 为单规则过滤字段（显式配置优先，空且单规则组时回填首项）；`sites` 仅保留正整数站点 ID，严禁暴露站点域名/Cookie/Passkey |
-| 入库与集数 | `save_path`、`downloader`、`target_storage`、`release_group`、`episode_offset`、`poster` | `string` | `poster` 仅放行公网无凭据 `http(s)` URL 或安全相对图片路径 |
+| 入库与集数 | `save_path`、`downloader`、`target_storage`、`release_group`、`episode_offset`、`poster`、`backdrop`、`description` | `string` | `poster`/`backdrop` 共用 URL 安全脱敏（仅放行公网无凭据 `http(s)` URL 或安全相对图片路径）；`description` 经安全文本脱敏并限长（拦截凭据、嵌入 URL、内网 IP 与本机绝对路径） |
+| 洗版与多版本 | `upgrade_min_delta`、`skip_library_check`、`media_category`、`include_variants`、`include_variant_types`、`version_mode` | `int` / `bool` / `string` / `[]string` | 与受控创建 `AddSubscribeRequest`（`CreateSubscribeRequest` 别名）及受控更新 `UpdateSubscribeRequest` 保持字段、校验与归一化一致（`upgrade_min_delta >= 0`、`version_mode` 为 `""`\|`all`\|`any`、`include_variant_types` 经白名单归一化去重）；严禁放开任何运行态只读字段 |
 - **高层受控 Mutation（能力标识 `subscribe.mutation.v1`，需 `subscribe:write` 权限）**：
 
 ```go
@@ -723,8 +724,8 @@ rolledBack, err := host.RollbackSubscribeEpisodes(ctx, pluginsdk.RollbackSubscri
 | 状态与集数进度 | `state`、`total_episode`、`start_episode`、`lack_episode`、`manual_total_episode` | `string`/`*int`/`bool` | 指针集数字段精确区分 `0`（如 S00/缺 0 集）与未设置 |
 | 检索约束 | `keyword`、`include`、`exclude`、`quality`、`resolution`、`effect`、`custom_words`、`search_imdbid` | `string`/`bool` | 经安全清理拦截凭据参数、内网 IP 与本机绝对路径 |
 | 过滤与站点 | `filter`、`filter_groups`、`sites` | `string`/`[]string`/`[]int64` | `sites` 仅透传正整数站点 ID（与 `SubscribeItem.sites` 对齐），绝不暴露站点域名/URL/Cookie/Passkey |
-| 入库与洗版 | `save_path`、`downloader`、`target_storage`、`release_group`、`episode_offset`、`poster`、`best_version`、`best_version_full`、`hold_for_best_version`、`replace_old_on_upgrade` | `string`/`bool` | `release_group`/`episode_offset` 兼容从宿主 `note` 字典提取；`poster` 仅放行无凭据公网 `http(s)` URL 或安全相对路径 |
-| 归属与时间戳 | `media_category`、`username`、`source`、`date`、`last_update` | `string` | 严格白名单，**绝不透传**原始 `note`、`decision_summary`、`existing_rel_paths`、`version_progress`、`episode_priority` 或任何凭据 |
+| 入库与洗版 | `save_path`、`downloader`、`target_storage`、`release_group`、`episode_offset`、`poster`、`upgrade_min_delta`、`skip_library_check`、`best_version`、`best_version_full`、`hold_for_best_version`、`replace_old_on_upgrade` | `string`/`int`/`bool` | `release_group`/`episode_offset`/`upgrade_min_delta` 兼容从宿主 `note` 字典提取；`poster` 仅放行无凭据公网 `http(s)` URL 或安全相对路径 |
+| 归属、多版本与时间戳 | `media_category`、`include_variants`、`include_variant_types`、`version_mode`、`username`、`source`、`date`、`last_update` | `string`/`bool`/`[]string` | 严格白名单（`version_mode` 仅放行 `all`/`any`，`include_variant_types` 经安全清洗与去重），**绝不透传**原始 `note`、`decision_summary`、`existing_rel_paths`、`version_progress`、`episode_priority`、`current_priority` 或任何凭据 |
 
 ### 6.2 可靠消费模式（必读）
 

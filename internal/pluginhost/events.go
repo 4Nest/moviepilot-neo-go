@@ -1151,7 +1151,7 @@ func containsLocalAbsPathInConfig(s string) bool {
 				return true
 			}
 			prev := norm[idx-1]
-			if prev == ' ' || prev == '\t' || prev == '\n' || prev == '"' || prev == '\'' || prev == '(' || prev == '=' || prev == ',' || prev == ';' {
+			if prev == ' ' || prev == '\t' || prev == '\n' || prev == '"' || prev == '\'' || prev == '(' || prev == '=' || prev == ',' || prev == ';' || prev == ':' || prev >= 0x80 {
 				return true
 			}
 			next := strings.Index(norm[idx+len(prefix):], prefix)
@@ -1503,6 +1503,112 @@ func sanitizeSubscribeFilterGroups(v any) []string {
 	return out
 }
 
+// sanitizeSubscribeDescription 清洗订阅简介文本：按行阻断凭据、嵌入 URL、私网 IP 与本机绝对路径，并做长度限制。
+func sanitizeSubscribeDescription(raw string) string {
+	return sanitizeSubscribeConfigString(raw, maxEmitStringRunes, true)
+}
+
+// sanitizeSubscribeVersionMode 清洗并校验多版本聚合模式枚举，仅放行 all / any（忽略大小写）。
+func sanitizeSubscribeVersionMode(v any) string {
+	clean := sanitizeSubscribeConfigString(anyToString(v), 32, false)
+	switch strings.ToLower(strings.TrimSpace(clean)) {
+	case "all":
+		return "all"
+	case "any":
+		return "any"
+	default:
+		return ""
+	}
+}
+
+var canonicalSubscribeVariantTypes = map[string]string{
+	"plus":      string(domain.VariantPlus),
+	"pure":      string(domain.VariantPure),
+	"preview":   string(domain.VariantPreview),
+	"special":   string(domain.VariantSpecial),
+	"pilot":     string(domain.VariantPilot),
+	"extra":     string(domain.VariantExtra),
+	"egg":       string(domain.VariantEgg),
+	"sidestory": string(domain.VariantSideStory),
+	"ova":       string(domain.VariantOVA),
+	"oad":       string(domain.VariantOAD),
+	"sp":        string(domain.VariantSP),
+	"ncop":      string(domain.VariantNCOP),
+	"nced":      string(domain.VariantNCED),
+}
+
+// sanitizeSubscribeVariantTypes 兼容 []string / []any / JSON 数组字符串提取脱敏且规范化的衍生变体类型列表。
+func sanitizeSubscribeVariantTypes(v any) []string {
+	if v == nil {
+		return nil
+	}
+	const maxTypes = 32
+	seen := make(map[string]struct{})
+	var out []string
+	addType := func(raw string) {
+		if len(out) >= maxTypes {
+			return
+		}
+		clean := sanitizeSubscribeConfigString(raw, maxNoticeMetaRunes, false)
+		if clean == "" {
+			return
+		}
+		key := strings.ToLower(strings.TrimSpace(clean))
+		if key == "" {
+			return
+		}
+		canon := strings.TrimSpace(clean)
+		if mapped, ok := canonicalSubscribeVariantTypes[key]; ok {
+			canon = mapped
+		}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, canon)
+	}
+	switch x := v.(type) {
+	case []string:
+		for _, item := range x {
+			addType(item)
+		}
+	case []any:
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				addType(s)
+			} else if item != nil {
+				addType(anyToString(item))
+			}
+		}
+	case string:
+		trimmed := strings.TrimSpace(x)
+		if strings.HasPrefix(trimmed, "[") {
+			var arr []string
+			if json.Unmarshal([]byte(trimmed), &arr) == nil {
+				for _, item := range arr {
+					addType(item)
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// anyToNonNegativeInt 提取非负整数（负值与非法输入返回 0）。
+func anyToNonNegativeInt(v any) int {
+	n := anyToInt64(v)
+	if n <= 0 {
+		return 0
+	}
+	if n > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(n)
+}
+
 // sanitizePluginSubscribeItem 对宿主能力桥返回的 SubscribeItem 执行统一脱敏护栏，
 // 确保规范媒体身份（media_source/media_id）与非敏感订阅配置安全输出，阻断凭据、内网 IP 与本机绝对路径。
 func sanitizePluginSubscribeItem(item pluginsdk.SubscribeItem) pluginsdk.SubscribeItem {
@@ -1511,6 +1617,8 @@ func sanitizePluginSubscribeItem(item pluginsdk.SubscribeItem) pluginsdk.Subscri
 	out.MediaID = sanitizePluginEventMeta(item.MediaID)
 	out.Keyword = sanitizeSubscribeConfigString(item.Keyword, maxDownloadTitleRunes, false)
 	out.Poster = sanitizeSubscribePoster(item.Poster)
+	out.Backdrop = sanitizeSubscribePoster(item.Backdrop)
+	out.Description = sanitizeSubscribeDescription(item.Description)
 	out.SavePath = sanitizePluginSavePath(item.SavePath)
 	out.Sites = anyToPositiveInt64Slice(item.Sites, 256)
 	out.FilterGroups = sanitizeSubscribeFilterGroups(item.FilterGroups)
@@ -1527,6 +1635,12 @@ func sanitizePluginSubscribeItem(item pluginsdk.SubscribeItem) pluginsdk.Subscri
 	out.ReleaseGroup = sanitizeSubscribeConfigString(item.ReleaseGroup, maxNoticeMetaRunes, false)
 	out.EpisodeOffset = sanitizeSubscribeConfigString(item.EpisodeOffset, maxNoticeMetaRunes, false)
 	out.CustomWords = sanitizeSubscribeConfigString(item.CustomWords, maxEmitStringRunes, true)
+	if out.UpgradeMinDelta < 0 {
+		out.UpgradeMinDelta = 0
+	}
+	out.MediaCategory = sanitizeSubscribeConfigString(item.MediaCategory, maxNoticeMetaRunes, false)
+	out.IncludeVariantTypes = sanitizeSubscribeVariantTypes(item.IncludeVariantTypes)
+	out.VersionMode = sanitizeSubscribeVersionMode(item.VersionMode)
 	return out
 }
 
@@ -1588,12 +1702,17 @@ func sanitizeSubscribeLifecyclePayload(in map[string]any) (map[string]any, strin
 		ReleaseGroup:        sanitizeSubscribeConfigString(anyToString(firstAny(src["release_group"], in["release_group"], noteMap["release_group"])), maxNoticeMetaRunes, false),
 		EpisodeOffset:       extractSubscribeEpisodeOffset(src["episode_offset"], in["episode_offset"], noteMap["episode_offset"]),
 		CustomWords:         sanitizeSubscribeConfigString(anyToString(firstAny(src["custom_words"], in["custom_words"])), maxEmitStringRunes, true),
+		UpgradeMinDelta:     anyToNonNegativeInt(firstAny(src["upgrade_min_delta"], in["upgrade_min_delta"], noteMap["upgrade_min_delta"])),
 		SearchIMDBID:        anyToBoolDefault(firstAny(src["search_imdbid"], in["search_imdbid"]), false),
+		SkipLibraryCheck:    anyToBoolDefault(firstAny(src["skip_library_check"], in["skip_library_check"]), false),
 		BestVersion:         anyToBoolDefault(firstAny(src["best_version"], in["best_version"]), false),
 		BestVersionFull:     anyToBoolDefault(firstAny(src["best_version_full"], in["best_version_full"]), false),
 		HoldForBestVersion:  anyToBoolDefault(firstAny(src["hold_for_best_version"], in["hold_for_best_version"], noteMap["hold_for_best_version"]), false),
 		ReplaceOldOnUpgrade: anyToBoolDefault(firstAny(src["replace_old_on_upgrade"], in["replace_old_on_upgrade"], noteMap["replace_old_on_upgrade"]), false),
 		MediaCategory:       sanitizePluginEventMeta(anyToString(firstAny(src["media_category"], in["media_category"]))),
+		IncludeVariants:     anyToBoolDefault(firstAny(src["include_variants"], in["include_variants"]), false),
+		IncludeVariantTypes: sanitizeSubscribeVariantTypes(firstAny(src["include_variant_types"], in["include_variant_types"])),
+		VersionMode:         sanitizeSubscribeVersionMode(firstAny(src["version_mode"], in["version_mode"])),
 		Username:            sanitizePluginEventMeta(anyToString(firstAny(src["username"], in["username"]))),
 		Source:              sanitizePluginEventMeta(anyToString(firstAny(in["source"], src["source"]))),
 		Date:                sanitizePluginEventMeta(anyToString(firstAny(src["date"], in["date"]))),

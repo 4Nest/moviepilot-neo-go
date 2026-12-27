@@ -1983,6 +1983,8 @@ func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *c
 		Season:                       &se,
 		EpisodeGroup:                 epGroup,
 		Poster:                       s.Poster,
+		Backdrop:                     s.Backdrop,
+		Description:                  s.Description,
 		Vote:                         s.Vote,
 		State:                        s.State,
 		TotalEpisode:                 &tot,
@@ -2197,6 +2199,50 @@ func backfillPluginSubscribeRecordIdentity(rec *chain.SubscribeRecord) {
 	}
 }
 
+const maxPluginSubscribeMediaCategoryRunes = 128
+
+func validatePluginSubscribeMediaCategory(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	runeCount := 0
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			return "", fmt.Errorf("%w: media_category 不能包含控制字符", chain.ErrInvalidSubscribeParam)
+		}
+		runeCount++
+		if runeCount > maxPluginSubscribeMediaCategoryRunes {
+			return "", fmt.Errorf("%w: media_category 长度不能超过 %d 个字符", chain.ErrInvalidSubscribeParam, maxPluginSubscribeMediaCategoryRunes)
+		}
+	}
+	return trimmed, nil
+}
+
+func validateAndNormalizePluginSubscribeV1015Config(
+	upgradeMinDelta int,
+	versionMode string,
+	includeVariantTypes []string,
+	mediaCategory string,
+) (int, string, []string, string, error) {
+	if upgradeMinDelta < 0 {
+		return 0, "", nil, "", fmt.Errorf("%w: 升级最小分差 (upgrade_min_delta) 不能为负数", chain.ErrInvalidSubscribeParam)
+	}
+	normMode, err := chain.ValidateVersionMode(versionMode)
+	if err != nil {
+		return 0, "", nil, "", err
+	}
+	normVariants, err := chain.ValidateIncludeVariantTypes(includeVariantTypes)
+	if err != nil {
+		return 0, "", nil, "", err
+	}
+	cleanCategory, err := validatePluginSubscribeMediaCategory(mediaCategory)
+	if err != nil {
+		return 0, "", nil, "", err
+	}
+	return upgradeMinDelta, normMode, normVariants, cleanCategory, nil
+}
+
 // buildSubscribeRecordFromPluginRequest 将插件侧 AddSubscribeRequest 统一映射为 SubscribeRecord，
 // 供 AddSubscribe 与 AddSubscribeHistory 共享，消除两处字段映射漂移。
 func buildSubscribeRecordFromPluginRequest(req pluginsdk.AddSubscribeRequest, savePath string) *chain.SubscribeRecord {
@@ -2208,6 +2254,10 @@ func buildSubscribeRecordFromPluginRequest(req pluginsdk.AddSubscribeRequest, sa
 	mediaID := strings.TrimSpace(req.MediaID)
 	if mediaID == "" {
 		mediaID = strings.TrimSpace(req.MediaIDRaw)
+	}
+	var variantTypes []string
+	if len(req.IncludeVariantTypes) > 0 {
+		variantTypes = append([]string(nil), req.IncludeVariantTypes...)
 	}
 	rec := &chain.SubscribeRecord{
 		Name:                req.Title,
@@ -2236,12 +2286,17 @@ func buildSubscribeRecordFromPluginRequest(req pluginsdk.AddSubscribeRequest, sa
 		Include:             strings.TrimSpace(req.Include),
 		Exclude:             strings.TrimSpace(req.Exclude),
 		CustomWords:         strings.TrimSpace(req.CustomWords),
+		UpgradeMinDelta:     req.UpgradeMinDelta,
 		BestVersion:         req.BestVersion != 0,
 		BestVersionFull:     req.BestVersionFull,
 		HoldForBestVersion:  req.HoldForBestVersion,
 		ReplaceOldOnUpgrade: req.ReplaceOldOnUpgrade,
 		SearchIMDBID:        req.SearchIMDBID,
 		SkipLibraryCheck:    req.SkipLibraryCheck,
+		MediaCategory:       strings.TrimSpace(req.MediaCategory),
+		IncludeVariants:     req.IncludeVariants,
+		IncludeVariantTypes: variantTypes,
+		VersionMode:         strings.TrimSpace(req.VersionMode),
 		SkipNotify:          req.SkipNotify,
 		UserNote:            strings.TrimSpace(req.UserNote),
 		EpisodeGroup:        epGroup,
@@ -2303,7 +2358,20 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 	if perr != nil {
 		return &pluginsdk.AddSubscribeResponse{Success: false, Message: perr.Error()}, nil
 	}
+	normDelta, normMode, normVariants, cleanCategory, verr := validateAndNormalizePluginSubscribeV1015Config(
+		req.UpgradeMinDelta,
+		req.VersionMode,
+		req.IncludeVariantTypes,
+		req.MediaCategory,
+	)
+	if verr != nil {
+		return &pluginsdk.AddSubscribeResponse{Success: false, Message: verr.Error()}, nil
+	}
 	rec := buildSubscribeRecordFromPluginRequest(req, safeSavePath)
+	rec.UpgradeMinDelta = normDelta
+	rec.VersionMode = normMode
+	rec.IncludeVariantTypes = normVariants
+	rec.MediaCategory = cleanCategory
 	rec.State = chain.SubscribeStateNew
 	// 宿主侧二次入库防重兜底：当调用方未显式放行 ExistOK/SkipLibraryCheck 时，拦截媒体库已完整存在的影视
 	if !req.ExistOK && !req.SkipLibraryCheck && libChk != nil {
@@ -4213,6 +4281,10 @@ func toMCPSubscribe(s *chain.SubscribeRecord) mcp.SubscribeRecord {
 	if s.IncludeVariants {
 		iv = 1
 	}
+	skipLib := 0
+	if s.SkipLibraryCheck {
+		skipLib = 1
+	}
 	simdb := 0
 	if s.SearchIMDBID {
 		simdb = 1
@@ -4246,8 +4318,11 @@ func toMCPSubscribe(s *chain.SubscribeRecord) mcp.SubscribeRecord {
 		LackEpisode:         s.LackEpisode,
 		BestVersion:         bv,
 		BestVersionFull:     bvf,
+		UpgradeMinDelta:     s.UpgradeMinDelta,
+		SkipLibraryCheck:    skipLib,
 		IncludeVariants:     iv,
 		IncludeVariantTypes: s.IncludeVariantTypes,
+		VersionMode:         s.VersionMode,
 		Quality:             s.Quality,
 		Resolution:          s.Resolution,
 		Effect:              s.Effect,
