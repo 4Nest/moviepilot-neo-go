@@ -856,12 +856,15 @@ func (a *pluginDownloadContextAdapter) ListDownloadHistory(
 	}
 
 	queryArgs := append(append([]any(nil), args...), count, offset)
+	// 注意：PostgreSQL 17 存量库中 downloadhistory.note 可能为 JSON 类型，显式 CAST(note AS TEXT) 后再 COALESCE，
+	// 确保 SQLite TEXT 与 PG17 JSON/TEXT 双引擎均无隐式类型转换报错（避免 SQLSTATE 22P02）。
 	rows, err := a.db.Query(
 		ctx,
 		`SELECT id, COALESCE(type,''), COALESCE(title,''), COALESCE(year,''), COALESCE(tmdbid,0),
-		 COALESCE(seasons,''), COALESCE(episodes,''), COALESCE(downloader,''), COALESCE(download_hash,''),
+		 COALESCE(seasons,''), COALESCE(episodes,''), COALESCE(episode_group,''), COALESCE(downloader,''), COALESCE(download_hash,''),
 		 COALESCE(torrent_name,''), COALESCE(torrent_description,''), COALESCE(torrent_site,''),
-		 COALESCE(username,''), COALESCE(channel,''), COALESCE(date,''), subscribe_id, COALESCE(version_rule_id,'')
+		 COALESCE(username,''), COALESCE(channel,''), COALESCE(date,''), subscribe_id, COALESCE(version_rule_id,''),
+		 COALESCE(CAST(note AS TEXT),'')
 		 FROM downloadhistory`+whereSQL+` ORDER BY date DESC, id DESC LIMIT ? OFFSET ?`,
 		queryArgs...,
 	)
@@ -874,11 +877,13 @@ func (a *pluginDownloadContextAdapter) ListDownloadHistory(
 	for rows.Next() {
 		var it pluginsdk.DownloadHistoryItem
 		var subID sql.NullInt64
+		var rawNote string
 		if err := rows.Scan(
 			&it.ID, &it.Type, &it.Title, &it.Year, &it.TMDBID,
-			&it.Seasons, &it.Episodes, &it.Downloader, &it.DownloadHash,
+			&it.Seasons, &it.Episodes, &it.EpisodeGroup, &it.Downloader, &it.DownloadHash,
 			&it.TorrentName, &it.TorrentDescription, &it.TorrentSite,
 			&it.Username, &it.Channel, &it.Date, &subID, &it.VersionRuleID,
+			&rawNote,
 		); err != nil {
 			return nil, err
 		}
@@ -889,6 +894,8 @@ func (a *pluginDownloadContextAdapter) ListDownloadHistory(
 		it.TorrentName = pluginhost.SanitizeDownloadContextText(it.TorrentName)
 		it.TorrentDescription = pluginhost.SanitizeDownloadContextText(it.TorrentDescription)
 		it.TorrentSite = pluginhost.SanitizeDownloadContextText(it.TorrentSite)
+		it.Note = pluginhost.ParseAndSanitizeDownloadHistoryNote(rawNote)
+		it.EpisodeGroup = pluginhost.ResolveDownloadHistoryEpisodeGroup(it.EpisodeGroup, it.Note)
 		items = append(items, it)
 	}
 	if err := rows.Err(); err != nil {

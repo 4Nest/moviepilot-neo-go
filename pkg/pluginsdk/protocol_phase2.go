@@ -212,24 +212,28 @@ type ListDownloadHistoryRequest struct {
 }
 
 // DownloadHistoryItem 表示严格脱敏后的下载历史条目（不含站点凭据、passkey URL 或 cookie）。
+// EpisodeGroup 优先取数据库 episode_group 列；若列为空且脱敏后的 Note 含合法 episode_group 则安全回填。
+// Note 仅输出确认非敏感的白名单键（当前为 source、episode_group），其余键一律剥离；无有效键时为 nil（omitempty 省略）。
 type DownloadHistoryItem struct {
-	ID                 int64  `json:"id"`
-	Type               string `json:"type,omitempty"`
-	Title              string `json:"title,omitempty"`
-	Year               string `json:"year,omitempty"`
-	TMDBID             int    `json:"tmdbid,omitempty"`
-	Seasons            string `json:"seasons,omitempty"`
-	Episodes           string `json:"episodes,omitempty"`
-	Downloader         string `json:"downloader,omitempty"`
-	DownloadHash       string `json:"download_hash,omitempty"`
-	TorrentName        string `json:"torrent_name,omitempty"`
-	TorrentDescription string `json:"torrent_description,omitempty"`
-	TorrentSite        string `json:"torrent_site,omitempty"`
-	Username           string `json:"username,omitempty"`
-	Channel            string `json:"channel,omitempty"`
-	Date               string `json:"date,omitempty"`
-	SubscribeID        *int64 `json:"subscribe_id,omitempty"`
-	VersionRuleID      string `json:"version_rule_id,omitempty"`
+	ID                 int64          `json:"id"`
+	Type               string         `json:"type,omitempty"`
+	Title              string         `json:"title,omitempty"`
+	Year               string         `json:"year,omitempty"`
+	TMDBID             int            `json:"tmdbid,omitempty"`
+	Seasons            string         `json:"seasons,omitempty"`
+	Episodes           string         `json:"episodes,omitempty"`
+	EpisodeGroup       string         `json:"episode_group,omitempty"`
+	Downloader         string         `json:"downloader,omitempty"`
+	DownloadHash       string         `json:"download_hash,omitempty"`
+	TorrentName        string         `json:"torrent_name,omitempty"`
+	TorrentDescription string         `json:"torrent_description,omitempty"`
+	TorrentSite        string         `json:"torrent_site,omitempty"`
+	Username           string         `json:"username,omitempty"`
+	Channel            string         `json:"channel,omitempty"`
+	Date               string         `json:"date,omitempty"`
+	SubscribeID        *int64         `json:"subscribe_id,omitempty"`
+	VersionRuleID      string         `json:"version_rule_id,omitempty"`
+	Note               map[string]any `json:"note,omitempty"`
 }
 
 // DownloadHistoryPage 是 GET /host/v1/download/history 的脱敏分页响应。
