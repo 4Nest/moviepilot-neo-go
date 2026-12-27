@@ -55,19 +55,23 @@ type PluginEvent struct {
 
 // TransferCompleteEventData 是 transfer.complete 事件的标准脱敏载荷 DTO。
 type TransferCompleteEventData struct {
-	TransferID  int64  `json:"transfer_id"`
-	SrcPath     string `json:"src_path,omitempty"`
-	DestPath    string `json:"dest_path,omitempty"`
-	DestStorage string `json:"dest_storage,omitempty"`
-	CloudPath   string `json:"cloud_path,omitempty"`
-	StrmPath    string `json:"strm_path,omitempty"`
-	Title       string `json:"title,omitempty"`
-	Year        string `json:"year,omitempty"`
-	MediaType   string `json:"media_type,omitempty"`
-	TMDBID      int    `json:"tmdb_id,omitempty"`
-	Season      *int   `json:"season,omitempty"`
-	Episode     *int   `json:"episode,omitempty"`
-	Success     bool   `json:"success"`
+	TransferID   int64  `json:"transfer_id"`
+	SubscribeID  int64  `json:"subscribe_id,omitempty"`
+	DownloadHash string `json:"download_hash,omitempty"`
+	Mode         string `json:"mode,omitempty"`
+	SrcPath      string `json:"src_path,omitempty"`
+	DestPath     string `json:"dest_path,omitempty"`
+	DestStorage  string `json:"dest_storage,omitempty"`
+	CloudPath    string `json:"cloud_path,omitempty"`
+	StrmPath     string `json:"strm_path,omitempty"`
+	Title        string `json:"title,omitempty"`
+	Year         string `json:"year,omitempty"`
+	MediaType    string `json:"media_type,omitempty"`
+	TMDBID       int    `json:"tmdb_id,omitempty"`
+	Season       *int   `json:"season,omitempty"`
+	Episode      *int   `json:"episode,omitempty"`
+	Episodes     []int  `json:"episodes,omitempty"`
+	Success      bool   `json:"success"`
 }
 
 // SubscribeMatchedEventData 是 subscribe.matched 事件的标准脱敏载荷 DTO。

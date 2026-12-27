@@ -415,20 +415,42 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 			epVal := episodes[0]
 			episodePtr = &epVal
 		}
+		if len(episodes) == 0 {
+			episodes = nil
+		}
+		srcPath := sanitizePluginSavePath(anyToString(in["src_path"]))
+		cloudPath := sanitizePluginSavePath(anyToString(in["cloud_path"]))
+		strmPath := sanitizePluginSavePath(anyToString(in["strm_path"]))
+		relPath := sanitizePluginSavePath(anyToString(in["media_rel_path"]))
+		rawDestPath := strings.TrimSpace(anyToString(in["dest_path"]))
+		destPath := ""
+		if rawDestPath != "" {
+			destPath = sanitizePluginSavePath(rawDestPath)
+		} else {
+			destPath = sanitizePluginSavePath(anyToString(firstAny(in["cloud_path"], in["media_rel_path"])))
+		}
+		subID := anyToInt64(firstAny(in["subscribe_id"], in["sub_id"]))
+		if subID < 0 {
+			subID = 0
+		}
 		dto := pluginsdk.TransferCompleteEventData{
-			TransferID:  anyToInt64(firstAny(in["transfer_id"], in["id"])),
-			SrcPath:     anyToString(in["src_path"]),
-			DestPath:    anyToString(firstAny(in["dest_path"], in["cloud_path"], in["media_rel_path"])),
-			DestStorage: anyToString(in["dest_storage"]),
-			CloudPath:   anyToString(in["cloud_path"]),
-			StrmPath:    anyToString(in["strm_path"]),
-			Title:       anyToString(in["title"]),
-			Year:        anyToString(in["year"]),
-			MediaType:   anyToString(firstAny(in["media_type"], in["type"])),
-			TMDBID:      int(anyToInt64(firstAny(in["tmdb_id"], in["tmdbid"]))),
-			Season:      anyToIntPtr(in["season"]),
-			Episode:     episodePtr,
-			Success:     anyToBoolDefault(in["success"], anyToBoolDefault(in["status"], true)),
+			TransferID:   anyToInt64(firstAny(in["transfer_id"], in["id"])),
+			SubscribeID:  subID,
+			DownloadHash: strings.ToLower(strings.TrimSpace(anyToString(firstAny(in["download_hash"], in["hash"], in["info_hash"])))),
+			Mode:         strings.ToLower(strings.TrimSpace(anyToString(in["mode"]))),
+			SrcPath:      srcPath,
+			DestPath:     destPath,
+			DestStorage:  anyToString(in["dest_storage"]),
+			CloudPath:    cloudPath,
+			StrmPath:     strmPath,
+			Title:        anyToString(in["title"]),
+			Year:         anyToString(in["year"]),
+			MediaType:    anyToString(firstAny(in["media_type"], in["type"])),
+			TMDBID:       int(anyToInt64(firstAny(in["tmdb_id"], in["tmdbid"]))),
+			Season:       anyToIntPtr(in["season"]),
+			Episode:      episodePtr,
+			Episodes:     episodes,
+			Success:      anyToBoolDefault(in["success"], anyToBoolDefault(in["status"], true)),
 		}
 		pk := ""
 		if dto.TransferID > 0 {
@@ -437,10 +459,7 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 			pk = dto.DestPath
 		}
 		out := toPayloadMap(dto)
-		if len(episodes) > 0 {
-			out["episodes"] = episodes
-		}
-		if relPath := strings.TrimSpace(anyToString(in["media_rel_path"])); relPath != "" {
+		if relPath != "" {
 			out["media_rel_path"] = relPath
 		}
 		return out, pk
