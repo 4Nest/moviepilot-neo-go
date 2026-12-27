@@ -2026,10 +2026,27 @@ func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *c
 }
 
 func (a *pluginSubscribeAdapter) ListSubscribes(ctx context.Context, username string) ([]pluginsdk.SubscribeItem, error) {
+	return a.listSubscribes(ctx, username, false)
+}
+
+// ListAllSubscribes 查询全部未归档订阅（包含 N/R/H/S/P，与 Web 前端 ListAllSubscribes 语义对齐）。
+func (a *pluginSubscribeAdapter) ListAllSubscribes(ctx context.Context, username string) ([]pluginsdk.SubscribeItem, error) {
+	return a.listSubscribes(ctx, username, true)
+}
+
+func (a *pluginSubscribeAdapter) listSubscribes(ctx context.Context, username string, includeInactive bool) ([]pluginsdk.SubscribeItem, error) {
 	if a.repo == nil {
 		return []pluginsdk.SubscribeItem{}, nil
 	}
-	list, err := a.repo.ListActiveSubscribesLite(ctx)
+	var (
+		list []*chain.SubscribeRecord
+		err  error
+	)
+	if includeInactive {
+		list, err = a.repo.ListAllSubscribesLite(ctx)
+	} else {
+		list, err = a.repo.ListActiveSubscribesLite(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2558,6 +2575,7 @@ func (a *pluginSubscribeAdapter) AddSubscribeHistory(ctx context.Context, req pl
 	return a.repo.ArchiveSubscribe(ctx, rec)
 }
 
+var _ pluginhost.SubscribeAllLister = (*pluginSubscribeAdapter)(nil)
 var _ pluginhost.SubscribeHistoryReader = (*pluginSubscribeAdapter)(nil)
 var _ pluginhost.SubscribeMutationGateway = (*pluginSubscribeAdapter)(nil)
 var _ pluginhost.SubscribeEpisodeRollbackGateway = (*pluginSubscribeAdapter)(nil)

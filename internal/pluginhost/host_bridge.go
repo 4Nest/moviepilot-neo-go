@@ -1284,12 +1284,38 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
 				return
 			}
+			q := r.URL.Query()
+			includeInactive := false
+			if rawIncludeInactive := strings.TrimSpace(q.Get("include_inactive")); rawIncludeInactive != "" {
+				switch strings.ToLower(rawIncludeInactive) {
+				case "true", "1":
+					includeInactive = true
+				case "false", "0":
+					includeInactive = false
+				default:
+					writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "include_inactive 仅支持 true、false、1 或 0"})
+					return
+				}
+			}
 			if m.caps.Subscribes == nil {
 				writeBridgeJSON(w, http.StatusOK, map[string]any{"items": []pluginsdk.SubscribeItem{}})
 				return
 			}
-			username := strings.TrimSpace(r.URL.Query().Get("username"))
-			items, err := m.caps.Subscribes.ListSubscribes(r.Context(), username)
+			username := strings.TrimSpace(q.Get("username"))
+			var (
+				items []pluginsdk.SubscribeItem
+				err   error
+			)
+			if includeInactive {
+				allLister, ok := m.caps.Subscribes.(SubscribeAllLister)
+				if !ok || allLister == nil {
+					writeBridgeJSON(w, http.StatusNotImplemented, pluginsdk.APIResponse{Success: false, Message: "当前宿主订阅网关不支持查询非活跃订阅"})
+					return
+				}
+				items, err = allLister.ListAllSubscribes(r.Context(), username)
+			} else {
+				items, err = m.caps.Subscribes.ListSubscribes(r.Context(), username)
+			}
 			if err != nil {
 				writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 				return
