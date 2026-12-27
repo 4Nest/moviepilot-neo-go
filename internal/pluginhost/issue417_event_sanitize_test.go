@@ -359,22 +359,23 @@ func TestIssue417_SubscribeLifecycleWhitelistStripsInternalFields(t *testing.T) 
 		}
 		rawStr := string(raw)
 
-		// 确认仅包含白名单 DTO 字段且彻底剥离内部/敏感字段
+		// 确认仅包含白名单 DTO 字段且彻底剥离内部运行态与敏感凭据字段
+		// （注：filter_groups / sites / release_group 等非敏感订阅配置已由 Issue #422 纳入白名单 DTO）
 		for _, forbidden := range []string{
 			`"note"`,
 			`"decision_summary"`,
 			`"existing_rel_paths"`,
-			`"filter_groups"`,
-			`"sites"`,
+			`"version_progress"`,
+			`"episode_priority"`,
 			`"passkey"`,
 			`"token"`,
 			`"cookie"`,
 			`"subscribe_info"`,
+			`"mediaid"`,
 			"sub-secret-passkey",
 			"sub-secret-token",
 			"sub-secret-cookie",
 			"Demo.S01E01.mkv",
-			"4K-HDR",
 			"low-quality",
 		} {
 			if strings.Contains(rawStr, forbidden) {

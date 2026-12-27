@@ -1288,7 +1288,11 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 				return
 			}
-			writeBridgeJSON(w, http.StatusOK, map[string]any{"items": items})
+			cleanItems := make([]pluginsdk.SubscribeItem, len(items))
+			for i, it := range items {
+				cleanItems[i] = sanitizePluginSubscribeItem(it)
+			}
+			writeBridgeJSON(w, http.StatusOK, map[string]any{"items": cleanItems})
 		})(w, r)
 	})
 

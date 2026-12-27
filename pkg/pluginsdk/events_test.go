@@ -84,6 +84,7 @@ func TestIssue387Phase1EventDTOJSONRoundTrip(t *testing.T) {
 		Name:                "示例剧集",
 		Year:                "2025",
 		Type:                "电视剧",
+		Keyword:             "示例关键词",
 		TMDBID:              123456,
 		DoubanID:            "35000001",
 		BangumiID:           456789,
@@ -92,14 +93,27 @@ func TestIssue387Phase1EventDTOJSONRoundTrip(t *testing.T) {
 		MediaID:             "123456",
 		Season:              &zero,
 		EpisodeGroup:        "group-a",
+		Poster:              "https://image.tmdb.org/t/p/w500/demo.jpg",
 		State:               "R",
 		TotalEpisode:        &total,
 		StartEpisode:        &start,
 		LackEpisode:         &zero,
 		ManualTotalEpisode:  true,
+		Sites:               []int64{1, 3},
 		SavePath:            "/downloads/tv",
 		Downloader:          "qb",
 		TargetStorage:       "local",
+		Filter:              "4K-HDR",
+		FilterGroups:        []string{"4K-HDR", "Remux"},
+		Include:             "1080p|2160p",
+		Exclude:             "CAM|TS",
+		Quality:             "WEB-DL",
+		Resolution:          "2160p",
+		Effect:              "Dolby Vision",
+		ReleaseGroup:        "DemoSub",
+		EpisodeOffset:       "EP-12",
+		CustomWords:         "旧词 => 新词",
+		SearchIMDBID:        true,
 		BestVersion:         true,
 		BestVersionFull:     true,
 		HoldForBestVersion:  true,
@@ -114,6 +128,25 @@ func TestIssue387Phase1EventDTOJSONRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal SubscribeLifecycleEventData: %v", err)
 	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		t.Fatalf("unmarshal SubscribeLifecycleEventData map: %v", err)
+	}
+	if _, hasLegacy := rawMap["mediaid"]; hasLegacy {
+		t.Fatalf("SubscribeLifecycleEventData 不应再输出旧键名 mediaid: %s", string(raw))
+	}
+	if gotMediaID, _ := rawMap["media_id"].(string); gotMediaID != "123456" {
+		t.Fatalf("SubscribeLifecycleEventData 缺少规范字段 media_id=123456: %s", string(raw))
+	}
+	for _, key := range []string{
+		"keyword", "include", "exclude", "quality", "resolution", "effect",
+		"custom_words", "search_imdbid", "filter", "filter_groups", "sites",
+		"release_group", "episode_offset", "poster",
+	} {
+		if _, ok := rawMap[key]; !ok {
+			t.Fatalf("SubscribeLifecycleEventData 序列化缺少字段 %q: %s", key, string(raw))
+		}
+	}
 	var gotSub pluginsdk.SubscribeLifecycleEventData
 	if err := json.Unmarshal(raw, &gotSub); err != nil {
 		t.Fatalf("unmarshal SubscribeLifecycleEventData: %v", err)
@@ -122,7 +155,14 @@ func TestIssue387Phase1EventDTOJSONRoundTrip(t *testing.T) {
 		gotSub.TotalEpisode == nil || *gotSub.TotalEpisode != 12 ||
 		gotSub.StartEpisode == nil || *gotSub.StartEpisode != 1 ||
 		gotSub.LackEpisode == nil || *gotSub.LackEpisode != 0 ||
-		!gotSub.BestVersion || !gotSub.ManualTotalEpisode || gotSub.MediaID != "123456" {
+		!gotSub.BestVersion || !gotSub.ManualTotalEpisode || gotSub.MediaID != "123456" ||
+		gotSub.Keyword != "示例关键词" || gotSub.Include != "1080p|2160p" ||
+		gotSub.Exclude != "CAM|TS" || gotSub.Quality != "WEB-DL" ||
+		gotSub.Resolution != "2160p" || gotSub.Effect != "Dolby Vision" ||
+		gotSub.CustomWords != "旧词 => 新词" || !gotSub.SearchIMDBID ||
+		gotSub.Filter != "4K-HDR" || !slices.Equal(gotSub.FilterGroups, []string{"4K-HDR", "Remux"}) ||
+		!slices.Equal(gotSub.Sites, []int64{1, 3}) || gotSub.ReleaseGroup != "DemoSub" ||
+		gotSub.EpisodeOffset != "EP-12" || gotSub.Poster != "https://image.tmdb.org/t/p/w500/demo.jpg" {
 		t.Fatalf("SubscribeLifecycleEventData JSON 往返异常: %+v", gotSub)
 	}
 

@@ -605,6 +605,14 @@ if err == nil {
 - **Neo 内部优先级编码与上游差异**：MoviePilot-Neo-Go 内部使用三层过滤编码公式 `EncodedPriority = (TierCount - TierIdx) * 2000 + clamp(L3Score + 500, 0, 1999)`（见 `internal/domain/filter.go`），**不存在**上游 V3 的 `priority == 100` 固定标度约定。
 - **通用 REST `PUT /api/v1/subscribe/{id}` 严格校验**：通用 REST 更新仅允许修改用户可编辑配置字段；携带受保护运行态字段（如 `episode_priority`、`current_priority`、`completed_episodes`、`missing_episodes`、`existing_rel_paths`、`version_progress`、`decision_summary`、`last_update`、`best_version_satisfied`）、`username` 或 `note` 运行态子键时，宿主直接返回 **HTTP 422 Unprocessable Entity** 并在响应中列出 `rejected_fields`（不再静默 200 忽略）。
 - **只读洗版达标契约**：插件应通过 `SubscribeItem.best_version_satisfied`（整部是否已集齐且达到洗版顶档）与 `SubscribeItem.best_version_satisfied_episodes`（电视剧已达洗版顶档的升序集号列表）判定洗版完成状态，严禁硬编码比较 `priority == 100`。
+- **`SubscribeItem`（`HostClient.ListSubscribes` / `HostClient.GetSubscribe`）核心字段**：除 `id`、`name`、`year`、`type`、`tmdbid`/`imdbid`/`doubanid`/`bangumiid`、`season`、`episode_group`、`state`、集数/进度、洗版标志外，还统一返回规范媒体身份与完整脱敏检索/过滤/入库配置字段：
+
+| 分类 | 字段（JSON 名） | 类型 | 说明 |
+|---|---|---|---|
+| 规范媒体身份 | `media_source`、`media_id` | `string` | 与 `SubscribeRecord` / `AddSubscribeRequest` 一致的规范媒体源与标识（TMDB/豆瓣/Bangumi 自动归一化，支持自定义媒体源） |
+| 检索约束 | `keyword`、`include`、`exclude`、`quality`、`resolution`、`effect`、`custom_words`、`search_imdbid` | `string` / `bool` | 经脱敏护栏过滤凭据、内网 IP 与本机绝对路径 |
+| 过滤与站点 | `filter`、`filter_groups`、`sites` | `string` / `[]string` / `[]int64` | `filter` 为单规则过滤字段（显式配置优先，空且单规则组时回填首项）；`sites` 仅保留正整数站点 ID，严禁暴露站点域名/Cookie/Passkey |
+| 入库与集数 | `save_path`、`downloader`、`target_storage`、`release_group`、`episode_offset`、`poster` | `string` | `poster` 仅放行公网无凭据 `http(s)` URL 或安全相对图片路径 |
 - **高层受控 Mutation（能力标识 `subscribe.mutation.v1`，需 `subscribe:write` 权限）**：
 
 ```go
@@ -678,6 +686,17 @@ rolled, err := host.MutateSubscribeBestVersion(ctx, pluginsdk.MutateSubscribeBes
 支持的公共事件类型：`transfer.complete`、`subscribe.added`、`subscribe.matched`、`subscribe.modified`、`subscribe.complete`、`subscribe.deleted`、`download.added`、`download.file_deleted`、`media.scraped`、`message.action`、`notice.message`。
 
 其中 `download.added`（`pluginsdk.DownloadAddedEventData`）按白名单透传脱敏任务与媒体字段：`download_hash`、`downloader`、`title`、`title_year`、`torrent_title`、`season_episode`、`download_episodes`、`tmdbid`、`save_path`、`size`、`subscribe_id`（除 `download_hash` 外均按 `omitempty` 省略空值）；严格过滤并**禁止暴露**私有站点名称（`site_name`/`torrent_site`）、页面链接（`page_url`）、种子描述（`description`）、用户名（`username`）、封面图（`image`）及任何凭据（`cookie`/`passkey`/`enclosure`）。
+
+其中 `subscribe.added`、`subscribe.modified`、`subscribe.complete`、`subscribe.deleted` 统一使用标准脱敏白名单 DTO `pluginsdk.SubscribeLifecycleEventData`（宿主输入端兼容顶层 `SubscribeRecord`、嵌套 `subscribe_info`/`subscribe`、`note` 配置子键以及旧键名 `mediaid`，输出端统一序列化为规范字段名 `media_id`；删除前无法读取源记录时降级保留 `subscribe_id`）：
+
+| 分类 | 字段（JSON 名） | 类型 | 说明 |
+|---|---|---|---|
+| 主标识与媒体身份 | `subscribe_id`、`name`、`year`、`type`、`tmdbid`、`doubanid`、`bangumiid`、`imdbid`、`media_source`、`media_id`、`season`、`episode_group` | `int64`/`int`/`*int`/`string` | `media_id` 与 `SubscribeRecord`/`SubscribeItem` 命名一致（输入兼容旧键 `mediaid`，`media_id` 优先） |
+| 状态与集数进度 | `state`、`total_episode`、`start_episode`、`lack_episode`、`manual_total_episode` | `string`/`*int`/`bool` | 指针集数字段精确区分 `0`（如 S00/缺 0 集）与未设置 |
+| 检索约束 | `keyword`、`include`、`exclude`、`quality`、`resolution`、`effect`、`custom_words`、`search_imdbid` | `string`/`bool` | 经安全清理拦截凭据参数、内网 IP 与本机绝对路径 |
+| 过滤与站点 | `filter`、`filter_groups`、`sites` | `string`/`[]string`/`[]int64` | `sites` 仅透传正整数站点 ID（与 `SubscribeItem.sites` 对齐），绝不暴露站点域名/URL/Cookie/Passkey |
+| 入库与洗版 | `save_path`、`downloader`、`target_storage`、`release_group`、`episode_offset`、`poster`、`best_version`、`best_version_full`、`hold_for_best_version`、`replace_old_on_upgrade` | `string`/`bool` | `release_group`/`episode_offset` 兼容从宿主 `note` 字典提取；`poster` 仅放行无凭据公网 `http(s)` URL 或安全相对路径 |
+| 归属与时间戳 | `media_category`、`username`、`source`、`date`、`last_update` | `string` | 严格白名单，**绝不透传**原始 `note`、`decision_summary`、`existing_rel_paths`、`version_progress`、`episode_priority` 或任何凭据 |
 
 ### 6.2 可靠消费模式（必读）
 

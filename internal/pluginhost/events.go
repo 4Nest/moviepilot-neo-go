@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1007,7 +1010,7 @@ func sanitizePluginSavePath(raw string) string {
 
 // sanitizePluginEventMeta 清洗事件中的短元数据字符串，阻断疑似凭据片段与 URL 凭据并限长。
 func sanitizePluginEventMeta(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := stripControlChars(raw)
 	if s == "" {
 		return ""
 	}
@@ -1020,6 +1023,453 @@ func sanitizePluginEventMeta(raw string) string {
 	return truncateRunes(s, maxNoticeMetaRunes)
 }
 
+var (
+	reSubscribeWinAbsPath   = regexp.MustCompile(`(?i)(?:^|[\s"'(=,;])[a-z]:[/\\]`)
+	reSubscribeExtraLocalIP = regexp.MustCompile(`(?i)(?:\b169\.254\.\d{1,3}\.\d{1,3}\b|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b|\b0\.0\.0\.0\b|\[::1\]|(?:^|[^0-9a-f:])::1(?:$|[^0-9a-f:])|\bfe80:[0-9a-f:]*|\bf[cd][0-9a-f]{2}:[0-9a-f:]*|\blocalhost(?::\d+|/|$))`)
+	reSubscribeEmbeddedURL  = regexp.MustCompile(`(?i)(?:https?|ftp|file)://`)
+)
+
+// isPrivateOrLocalSubscribeHost 判断主机名/IP 字面量是否指向回环、内网、链路本地或本机保留域名。
+func isPrivateOrLocalSubscribeHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "" || h == "localhost" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal") {
+		return true
+	}
+	if zoneIdx := strings.IndexByte(h, '%'); zoneIdx > 0 {
+		h = h[:zoneIdx]
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+			addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
+			return true
+		}
+		if addr.Is4() {
+			b := addr.As4()
+			if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// containsForbiddenSubscribeHostOrIP 检测文本中是否夹带回环/私网 IP 或 localhost 地址。
+func containsForbiddenSubscribeHostOrIP(s string) bool {
+	return rePrivateIPForBridge.MatchString(s) || reSubscribeExtraLocalIP.MatchString(s)
+}
+
+// containsLocalAbsPathInConfig 检测配置字符串中是否夹带宿主机本机绝对路径或敏感文件片段。
+func containsLocalAbsPathInConfig(s string) bool {
+	if strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, "//") {
+		return true
+	}
+	if reSubscribeWinAbsPath.MatchString(s) {
+		return true
+	}
+	norm := strings.ReplaceAll(strings.ToLower(s), `\`, "/")
+	if strings.Contains(norm, "file://") {
+		return true
+	}
+	for _, sensitiveFrag := range []string{"/.ssh/", "/.ssh", "/id_rsa", "/id_ed25519", "/.env", "/app.env"} {
+		if strings.Contains(norm, sensitiveFrag) {
+			return true
+		}
+	}
+	for _, prefix := range []string{
+		"/users/", "/home/", "/root/", "/etc/", "/var/", "/tmp/",
+		"/proc/", "/sys/", "/dev/", "/private/", "/volumes/",
+		"/library/", "/system/", "/applications/", "/opt/", "/usr/",
+		"/bin/", "/sbin/", "/mnt/",
+	} {
+		idx := strings.Index(norm, prefix)
+		for idx >= 0 {
+			if idx == 0 {
+				return true
+			}
+			prev := norm[idx-1]
+			if prev == ' ' || prev == '\t' || prev == '\n' || prev == '"' || prev == '\'' || prev == '(' || prev == '=' || prev == ',' || prev == ';' {
+				return true
+			}
+			next := strings.Index(norm[idx+len(prefix):], prefix)
+			if next < 0 {
+				break
+			}
+			idx = idx + len(prefix) + next
+		}
+	}
+	return false
+}
+
+// containsForbiddenSubscribeConfigValue 判断非 URL 订阅配置字段是否夹带凭据参数、URL、内网 IP 或本机绝对路径。
+func containsForbiddenSubscribeConfigValue(s string) bool {
+	if s == "" {
+		return false
+	}
+	if reSensitiveKVInText.MatchString(s) || reURLUserInfoInText.MatchString(s) || reSubscribeEmbeddedURL.MatchString(s) {
+		return true
+	}
+	lower := strings.ToLower(s)
+	for _, secretFrag := range []string{
+		"passkey=", "authkey=", "rsskey=", "token=", "cookie=",
+		"apikey=", "api_key=", "secret=", "password=", "authorization=", "bearer ",
+	} {
+		if strings.Contains(lower, secretFrag) {
+			return true
+		}
+	}
+	if containsForbiddenSubscribeHostOrIP(s) || containsLocalAbsPathInConfig(s) {
+		return true
+	}
+	return false
+}
+
+// sanitizeSubscribeConfigString 清洗订阅检索/过滤/入库配置文本，阻断凭据参数、嵌入 URL、内网 IP 与本机绝对路径。
+// allowNewlines 为 true 时按行保留合法多行配置（供 custom_words 使用），仅剔除命中安全护栏的危险行。
+func sanitizeSubscribeConfigString(raw string, maxRunes int, allowNewlines bool) string {
+	if raw == "" {
+		return ""
+	}
+	if !allowNewlines {
+		s := stripControlChars(raw)
+		if s == "" || containsForbiddenSubscribeConfigValue(s) {
+			return ""
+		}
+		return truncateRunes(s, maxRunes)
+	}
+	norm := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
+	var b strings.Builder
+	b.Grow(len(norm))
+	for _, r := range norm {
+		if r == '\n' {
+			b.WriteByte('\n')
+			continue
+		}
+		if r == '\t' {
+			b.WriteByte(' ')
+			continue
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	lines := strings.Split(b.String(), "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		cleanLine := strings.TrimSpace(line)
+		if cleanLine == "" || containsForbiddenSubscribeConfigValue(cleanLine) {
+			continue
+		}
+		kept = append(kept, cleanLine)
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	return truncateRunes(strings.Join(kept, "\n"), maxRunes)
+}
+
+// sanitizeSubscribePoster 清洗订阅海报地址：仅放行不含凭据/内网主机的公网 http(s) URL 或安全的 TMDB 相对图片路径。
+func sanitizeSubscribePoster(raw string) string {
+	s := stripControlChars(raw)
+	if s == "" {
+		return ""
+	}
+	if reSensitiveKVInText.MatchString(s) || reURLUserInfoInText.MatchString(s) ||
+		containsForbiddenSubscribeHostOrIP(s) || containsLocalAbsPathInConfig(s) {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	for _, secretFrag := range []string{
+		"passkey=", "authkey=", "rsskey=", "token=", "cookie=",
+		"apikey=", "api_key=", "secret=", "password=", "sign=", "signature=",
+	} {
+		if strings.Contains(lower, secretFrag) {
+			return ""
+		}
+	}
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		if scheme != "http" && scheme != "https" {
+			return ""
+		}
+		if u.User != nil {
+			return ""
+		}
+		host := strings.TrimSpace(u.Hostname())
+		if host == "" || isPrivateOrLocalSubscribeHost(host) {
+			return ""
+		}
+		for qk := range u.Query() {
+			if isSensitiveEventPayloadKey(qk) || strings.EqualFold(qk, "sign") || strings.EqualFold(qk, "signature") {
+				return ""
+			}
+		}
+		return truncateRunes(s, maxNoticeURLRunes)
+	}
+	// 仅允许相对海报路径（如 /abc123.jpg 或 /t/p/w500/abc.jpg），拒绝协议相对 URL、路径穿越与本机绝对路径
+	if !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") ||
+		strings.Contains(s, "..") || strings.ContainsAny(s, " \t\r\n\\@") {
+		return ""
+	}
+	if qIdx := strings.IndexByte(s, '?'); qIdx >= 0 {
+		if vals, err := url.ParseQuery(s[qIdx+1:]); err == nil {
+			for qk := range vals {
+				if isSensitiveEventPayloadKey(qk) || strings.EqualFold(qk, "sign") || strings.EqualFold(qk, "signature") {
+					return ""
+				}
+			}
+		} else {
+			return ""
+		}
+	}
+	return truncateRunes(s, maxNoticeURLRunes)
+}
+
+func extractSubscribeNoteMap(v any) map[string]any {
+	switch x := v.(type) {
+	case map[string]any:
+		return x
+	case string:
+		trimmed := strings.TrimSpace(x)
+		if !strings.HasPrefix(trimmed, "{") {
+			return nil
+		}
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var out map[string]any
+		if err := dec.Decode(&out); err == nil && out != nil {
+			return out
+		}
+	}
+	return nil
+}
+
+// extractSubscribeEpisodeOffset 兼容字符串表达式（如 EP-12 / +12）与数值型偏移（数值 0 视为无偏移返回空串）。
+func extractSubscribeEpisodeOffset(vals ...any) string {
+	for _, v := range vals {
+		if v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case string:
+			trimmed := strings.TrimSpace(x)
+			if trimmed == "" {
+				continue
+			}
+			return sanitizeSubscribeConfigString(trimmed, maxNoticeMetaRunes, false)
+		case int:
+			if x == 0 {
+				continue
+			}
+			return strconv.Itoa(x)
+		case int64:
+			if x == 0 {
+				continue
+			}
+			return strconv.FormatInt(x, 10)
+		case float64:
+			if x == 0 || math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x {
+				continue
+			}
+			return strconv.FormatInt(int64(x), 10)
+		case json.Number:
+			if n, err := x.Int64(); err == nil {
+				if n == 0 {
+					continue
+				}
+				return strconv.FormatInt(n, 10)
+			}
+		}
+	}
+	return ""
+}
+
+// anyToPositiveInt64Slice 严格提取正整数站点 ID 列表（去重保序），彻底丢弃域名/URL/凭据等非法字符串项。
+func anyToPositiveInt64Slice(v any, maxItems int) []int64 {
+	if v == nil {
+		return nil
+	}
+	if maxItems <= 0 {
+		maxItems = 256
+	}
+	seen := make(map[int64]struct{})
+	var out []int64
+	addID := func(id int64) {
+		if id <= 0 || len(out) >= maxItems {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	parseItem := func(item any) {
+		switch x := item.(type) {
+		case int:
+			addID(int64(x))
+		case int8:
+			addID(int64(x))
+		case int16:
+			addID(int64(x))
+		case int32:
+			addID(int64(x))
+		case int64:
+			addID(x)
+		case uint:
+			addID(int64(x))
+		case uint8:
+			addID(int64(x))
+		case uint16:
+			addID(int64(x))
+		case uint32:
+			addID(int64(x))
+		case uint64:
+			if x <= math.MaxInt64 {
+				addID(int64(x))
+			}
+		case float64:
+			if !math.IsNaN(x) && !math.IsInf(x, 0) && math.Trunc(x) == x && x > 0 && x <= 9007199254740992 {
+				addID(int64(x))
+			}
+		case json.Number:
+			if n, err := x.Int64(); err == nil {
+				addID(n)
+			}
+		case string:
+			s := strings.TrimSpace(x)
+			if s == "" {
+				return
+			}
+			for i := 0; i < len(s); i++ {
+				if s[i] < '0' || s[i] > '9' {
+					return
+				}
+			}
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+				addID(n)
+			}
+		}
+	}
+	switch x := v.(type) {
+	case []int64:
+		for _, id := range x {
+			addID(id)
+		}
+	case []int:
+		for _, id := range x {
+			addID(int64(id))
+		}
+	case []any:
+		for _, item := range x {
+			parseItem(item)
+		}
+	case string:
+		trimmed := strings.TrimSpace(x)
+		if strings.HasPrefix(trimmed, "[") {
+			dec := json.NewDecoder(strings.NewReader(trimmed))
+			dec.UseNumber()
+			var arr []any
+			if err := dec.Decode(&arr); err == nil {
+				for _, item := range arr {
+					parseItem(item)
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// sanitizeSubscribeFilterGroups 兼容 []string / []any / JSON 数组字符串提取脱敏过滤规则组列表。
+func sanitizeSubscribeFilterGroups(v any) []string {
+	if v == nil {
+		return nil
+	}
+	const maxGroups = 64
+	seen := make(map[string]struct{})
+	var out []string
+	addGroup := func(raw string) {
+		if len(out) >= maxGroups {
+			return
+		}
+		clean := sanitizeSubscribeConfigString(raw, maxNoticeMetaRunes, false)
+		if clean == "" {
+			return
+		}
+		if _, dup := seen[clean]; dup {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	switch x := v.(type) {
+	case []string:
+		for _, g := range x {
+			addGroup(g)
+		}
+	case []any:
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				addGroup(s)
+			} else if item != nil {
+				addGroup(anyToString(item))
+			}
+		}
+	case string:
+		trimmed := strings.TrimSpace(x)
+		if strings.HasPrefix(trimmed, "[") {
+			var arr []string
+			if json.Unmarshal([]byte(trimmed), &arr) == nil {
+				for _, g := range arr {
+					addGroup(g)
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// sanitizePluginSubscribeItem 对宿主能力桥返回的 SubscribeItem 执行统一脱敏护栏，
+// 确保规范媒体身份（media_source/media_id）与非敏感订阅配置安全输出，阻断凭据、内网 IP 与本机绝对路径。
+func sanitizePluginSubscribeItem(item pluginsdk.SubscribeItem) pluginsdk.SubscribeItem {
+	out := item
+	out.MediaSource = sanitizePluginEventMeta(item.MediaSource)
+	out.MediaID = sanitizePluginEventMeta(item.MediaID)
+	out.Keyword = sanitizeSubscribeConfigString(item.Keyword, maxDownloadTitleRunes, false)
+	out.Poster = sanitizeSubscribePoster(item.Poster)
+	out.SavePath = sanitizePluginSavePath(item.SavePath)
+	out.Sites = anyToPositiveInt64Slice(item.Sites, 256)
+	out.FilterGroups = sanitizeSubscribeFilterGroups(item.FilterGroups)
+	rawFilter := strings.TrimSpace(item.Filter)
+	out.Filter = sanitizeSubscribeConfigString(rawFilter, maxNoticeMetaRunes, false)
+	if rawFilter == "" && len(out.FilterGroups) == 1 {
+		out.Filter = out.FilterGroups[0]
+	}
+	out.Include = sanitizeSubscribeConfigString(item.Include, maxDownloadTitleRunes, false)
+	out.Exclude = sanitizeSubscribeConfigString(item.Exclude, maxDownloadTitleRunes, false)
+	out.Quality = sanitizeSubscribeConfigString(item.Quality, maxNoticeMetaRunes, false)
+	out.Resolution = sanitizeSubscribeConfigString(item.Resolution, maxNoticeMetaRunes, false)
+	out.Effect = sanitizeSubscribeConfigString(item.Effect, maxNoticeMetaRunes, false)
+	out.ReleaseGroup = sanitizeSubscribeConfigString(item.ReleaseGroup, maxNoticeMetaRunes, false)
+	out.EpisodeOffset = sanitizeSubscribeConfigString(item.EpisodeOffset, maxNoticeMetaRunes, false)
+	out.CustomWords = sanitizeSubscribeConfigString(item.CustomWords, maxEmitStringRunes, true)
+	return out
+}
+
 // sanitizeSubscribeLifecyclePayload 将订阅生命周期事件（支持顶层记录、嵌套 subscribe_info/subscribe 与最小 ID 负载）转换为脱敏 DTO。
 func sanitizeSubscribeLifecyclePayload(in map[string]any) (map[string]any, string) {
 	src := in
@@ -1029,12 +1479,19 @@ func sanitizeSubscribeLifecyclePayload(in map[string]any) (map[string]any, strin
 		src = nested
 	}
 
+	noteMap := extractSubscribeNoteMap(firstAny(src["note"], in["note"]))
+
 	seasonPtr := anyToIntPtr(firstAny(src["season"], in["season"]))
-	if seasonPtr == nil {
-		if note, ok := src["note"].(map[string]any); ok && anyToBoolDefault(note["explicit_season_zero"], false) {
-			zero := 0
-			seasonPtr = &zero
-		}
+	if seasonPtr == nil && noteMap != nil && anyToBoolDefault(noteMap["explicit_season_zero"], false) {
+		zero := 0
+		seasonPtr = &zero
+	}
+
+	filterGroups := sanitizeSubscribeFilterGroups(firstAny(src["filter_groups"], in["filter_groups"]))
+	rawFilter := strings.TrimSpace(anyToString(firstAny(src["filter"], in["filter"])))
+	cleanFilter := sanitizeSubscribeConfigString(rawFilter, maxNoticeMetaRunes, false)
+	if rawFilter == "" && len(filterGroups) == 1 {
+		cleanFilter = filterGroups[0]
 	}
 
 	dto := pluginsdk.SubscribeLifecycleEventData{
@@ -1042,26 +1499,40 @@ func sanitizeSubscribeLifecyclePayload(in map[string]any) (map[string]any, strin
 		Name:                truncateRunes(strings.TrimSpace(anyToString(firstAny(src["name"], src["title"], in["name"], in["title"]))), maxNoticeTitleRunes),
 		Year:                sanitizePluginEventMeta(anyToString(firstAny(src["year"], in["year"]))),
 		Type:                sanitizePluginEventMeta(anyToString(firstAny(src["type"], src["media_type"], in["type"], in["media_type"]))),
+		Keyword:             sanitizeSubscribeConfigString(anyToString(firstAny(src["keyword"], in["keyword"])), maxDownloadTitleRunes, false),
 		TMDBID:              int(anyToInt64(firstAny(src["tmdbid"], src["tmdb_id"], in["tmdbid"], in["tmdb_id"]))),
 		DoubanID:            sanitizePluginEventMeta(anyToString(firstAny(src["doubanid"], src["douban_id"], in["doubanid"], in["douban_id"]))),
 		BangumiID:           int(anyToInt64(firstAny(src["bangumiid"], src["bangumi_id"], in["bangumiid"], in["bangumi_id"]))),
 		IMDBID:              sanitizePluginEventMeta(anyToString(firstAny(src["imdbid"], src["imdb_id"], in["imdbid"], in["imdb_id"]))),
 		MediaSource:         sanitizePluginEventMeta(anyToString(firstAny(src["media_source"], in["media_source"]))),
-		MediaID:             sanitizePluginEventMeta(anyToString(firstAny(src["mediaid"], src["media_id"], in["mediaid"], in["media_id"]))),
+		MediaID:             sanitizePluginEventMeta(anyToString(firstAny(src["media_id"], src["mediaid"], in["media_id"], in["mediaid"]))),
 		Season:              seasonPtr,
 		EpisodeGroup:        sanitizePluginEventMeta(anyToString(firstAny(src["episode_group"], in["episode_group"]))),
+		Poster:              sanitizeSubscribePoster(anyToString(firstAny(src["poster"], in["poster"]))),
 		State:               sanitizePluginEventMeta(anyToString(firstAny(src["state"], in["state"]))),
 		TotalEpisode:        anyToIntPtr(firstAny(src["total_episode"], in["total_episode"])),
 		StartEpisode:        anyToIntPtr(firstAny(src["start_episode"], in["start_episode"])),
 		LackEpisode:         anyToIntPtr(firstAny(src["lack_episode"], in["lack_episode"])),
-		ManualTotalEpisode:  anyToBoolDefault(firstAny(src["manual_total_episode"], in["manual_total_episode"]), false),
+		ManualTotalEpisode:  anyToBoolDefault(firstAny(src["manual_total_episode"], in["manual_total_episode"], noteMap["manual_total_episode"]), false),
+		Sites:               anyToPositiveInt64Slice(firstAny(src["sites"], in["sites"]), 256),
 		SavePath:            sanitizePluginSavePath(anyToString(firstAny(src["save_path"], in["save_path"]))),
 		Downloader:          sanitizePluginEventMeta(anyToString(firstAny(src["downloader"], src["downloader_name"], in["downloader"], in["downloader_name"]))),
-		TargetStorage:       sanitizePluginEventMeta(anyToString(firstAny(src["target_storage"], in["target_storage"]))),
+		TargetStorage:       sanitizePluginEventMeta(anyToString(firstAny(src["target_storage"], in["target_storage"], noteMap["target_storage"]))),
+		Filter:              cleanFilter,
+		FilterGroups:        filterGroups,
+		Include:             sanitizeSubscribeConfigString(anyToString(firstAny(src["include"], in["include"])), maxDownloadTitleRunes, false),
+		Exclude:             sanitizeSubscribeConfigString(anyToString(firstAny(src["exclude"], in["exclude"])), maxDownloadTitleRunes, false),
+		Quality:             sanitizeSubscribeConfigString(anyToString(firstAny(src["quality"], in["quality"])), maxNoticeMetaRunes, false),
+		Resolution:          sanitizeSubscribeConfigString(anyToString(firstAny(src["resolution"], in["resolution"])), maxNoticeMetaRunes, false),
+		Effect:              sanitizeSubscribeConfigString(anyToString(firstAny(src["effect"], in["effect"])), maxNoticeMetaRunes, false),
+		ReleaseGroup:        sanitizeSubscribeConfigString(anyToString(firstAny(src["release_group"], in["release_group"], noteMap["release_group"])), maxNoticeMetaRunes, false),
+		EpisodeOffset:       extractSubscribeEpisodeOffset(src["episode_offset"], in["episode_offset"], noteMap["episode_offset"]),
+		CustomWords:         sanitizeSubscribeConfigString(anyToString(firstAny(src["custom_words"], in["custom_words"])), maxEmitStringRunes, true),
+		SearchIMDBID:        anyToBoolDefault(firstAny(src["search_imdbid"], in["search_imdbid"]), false),
 		BestVersion:         anyToBoolDefault(firstAny(src["best_version"], in["best_version"]), false),
 		BestVersionFull:     anyToBoolDefault(firstAny(src["best_version_full"], in["best_version_full"]), false),
-		HoldForBestVersion:  anyToBoolDefault(firstAny(src["hold_for_best_version"], in["hold_for_best_version"]), false),
-		ReplaceOldOnUpgrade: anyToBoolDefault(firstAny(src["replace_old_on_upgrade"], in["replace_old_on_upgrade"]), false),
+		HoldForBestVersion:  anyToBoolDefault(firstAny(src["hold_for_best_version"], in["hold_for_best_version"], noteMap["hold_for_best_version"]), false),
+		ReplaceOldOnUpgrade: anyToBoolDefault(firstAny(src["replace_old_on_upgrade"], in["replace_old_on_upgrade"], noteMap["replace_old_on_upgrade"]), false),
 		MediaCategory:       sanitizePluginEventMeta(anyToString(firstAny(src["media_category"], in["media_category"]))),
 		Username:            sanitizePluginEventMeta(anyToString(firstAny(src["username"], in["username"]))),
 		Source:              sanitizePluginEventMeta(anyToString(firstAny(in["source"], src["source"]))),

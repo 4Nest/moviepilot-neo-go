@@ -332,6 +332,9 @@ func (a *pluginSubscribeAdapter) UpdateSubscribe(
 	if req.UpgradeMinDelta != nil {
 		merged.UpgradeMinDelta = *req.UpgradeMinDelta
 	}
+	if req.Filter != nil {
+		merged.Filter = strings.TrimSpace(*req.Filter)
+	}
 	if req.FilterGroupsSet {
 		merged.FilterGroups = append([]string(nil), req.FilterGroups...)
 	} else if req.Filter != nil {
