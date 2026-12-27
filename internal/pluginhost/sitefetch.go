@@ -2,14 +2,17 @@ package pluginhost
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
@@ -68,10 +71,10 @@ func executeSiteFetch(ctx context.Context, provider SiteProfileProvider, req plu
 
 	var apiAuthHeader, apiAuthValue string
 	if targetMode == pluginsdk.SiteFetchTargetAPI {
-		var ok bool
-		apiAuthHeader, apiAuthValue, ok = resolveSiteAPIAuth(profile)
-		if !ok {
-			return nil, &siteFetchError{status: http.StatusBadRequest, msg: "站点未配置 API Key，请在站点设置中填写"}
+		var authErr *siteFetchError
+		apiAuthHeader, apiAuthValue, authErr = resolveSiteAPIAuth(profile)
+		if authErr != nil {
+			return nil, authErr
 		}
 	}
 
@@ -215,13 +218,76 @@ func executeSiteFetch(ctx context.Context, provider SiteProfileProvider, req plu
 		finalURL = u.String()
 	}
 
-	return &pluginsdk.SiteFetchResponse{
+	contentType := resp.Header.Get("Content-Type")
+	siteResp := &pluginsdk.SiteFetchResponse{
 		StatusCode:  resp.StatusCode,
 		FinalURL:    finalURL,
-		ContentType: resp.Header.Get("Content-Type"),
+		ContentType: contentType,
 		Headers:     outHeaders,
-		Body:        string(raw),
-	}, nil
+	}
+	if shouldBase64EncodeSiteFetchBody(contentType, raw) {
+		siteResp.Body = ""
+		siteResp.BodyBase64 = base64.StdEncoding.EncodeToString(raw)
+		siteResp.BodyEncoding = pluginsdk.SiteFetchBodyEncodingBase64
+	} else {
+		siteResp.Body = string(raw)
+		siteResp.BodyBase64 = ""
+		siteResp.BodyEncoding = pluginsdk.SiteFetchBodyEncodingText
+	}
+	return siteResp, nil
+}
+
+func normalizeSiteFetchMediaType(contentType string) string {
+	ct := strings.TrimSpace(contentType)
+	if ct == "" {
+		return ""
+	}
+	if mediaType, _, err := mime.ParseMediaType(ct); err == nil {
+		return strings.ToLower(strings.TrimSpace(mediaType))
+	}
+	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+		ct = ct[:idx]
+	}
+	return strings.ToLower(strings.TrimSpace(ct))
+}
+
+func isTextSiteFetchMediaType(mediaType string) bool {
+	if mediaType == "" {
+		return true
+	}
+	if strings.HasPrefix(mediaType, "text/") {
+		return true
+	}
+	if strings.HasPrefix(mediaType, "image/") ||
+		strings.HasPrefix(mediaType, "audio/") ||
+		strings.HasPrefix(mediaType, "video/") ||
+		strings.HasPrefix(mediaType, "font/") ||
+		strings.HasPrefix(mediaType, "multipart/") {
+		return false
+	}
+	switch mediaType {
+	case "application/json",
+		"application/xml",
+		"application/xhtml+xml",
+		"application/javascript",
+		"application/x-javascript",
+		"application/ecmascript",
+		"application/x-www-form-urlencoded",
+		"application/graphql":
+		return true
+	}
+	if strings.HasSuffix(mediaType, "+json") || strings.HasSuffix(mediaType, "+xml") {
+		return true
+	}
+	return false
+}
+
+func shouldBase64EncodeSiteFetchBody(contentType string, raw []byte) bool {
+	if !utf8.Valid(raw) {
+		return true
+	}
+	mediaType := normalizeSiteFetchMediaType(contentType)
+	return !isTextSiteFetchMediaType(mediaType)
 }
 
 func isAllowedAPISiteFetchHeader(kl string) bool {
@@ -245,58 +311,73 @@ func isBlockedWebSiteFetchHeader(kl string) bool {
 	return strings.HasPrefix(kl, "x-mp-")
 }
 
-func resolveSiteAPIAuth(profile *SiteFetchProfile) (headerName string, headerValue string, ok bool) {
+func resolveSiteAPIAuth(profile *SiteFetchProfile) (headerName string, headerValue string, err *siteFetchError) {
+	missingAPIKeyErr := func() *siteFetchError {
+		return &siteFetchError{status: http.StatusBadRequest, msg: "站点未配置 API Key，请在站点设置中填写"}
+	}
 	if profile == nil {
-		return "", "", false
+		return "", "", missingAPIKeyErr()
 	}
 	apiKey := strings.TrimSpace(profile.APIKey)
 	token := strings.TrimSpace(profile.Token)
-	switch strings.ToLower(strings.TrimSpace(profile.Schema)) {
+	rawSchema := strings.TrimSpace(profile.Schema)
+	switch strings.ToLower(rawSchema) {
 	case "sunnypt":
 		// SunnyPT API 严格要求仅使用站点设置的 API Key 通过 X-API-Key 传输，不得混用 JWT/Token 或发送 Authorization。
 		if apiKey == "" {
-			return "", "", false
+			return "", "", missingAPIKeyErr()
 		}
-		return "X-API-Key", apiKey, true
+		return "X-API-Key", apiKey, nil
 	case "mtorrent", "hddolby":
 		val := apiKey
 		if val == "" {
 			val = token
 		}
 		if val == "" {
-			return "", "", false
+			return "", "", missingAPIKeyErr()
 		}
-		return "x-api-key", val, true
+		return "x-api-key", val, nil
 	case "piggo", "unit3d":
 		val := apiKey
 		if val == "" {
 			val = token
 		}
 		if val == "" {
-			return "", "", false
+			return "", "", missingAPIKeyErr()
 		}
-		return "Authorization", "Bearer " + val, true
+		return "Authorization", "Bearer " + val, nil
 	case "rousipro", "hdarea", "fluxtorrent", "colapt":
 		val := token
 		if val == "" {
 			val = apiKey
 		}
 		if val == "" {
-			return "", "", false
+			return "", "", missingAPIKeyErr()
 		}
-		return "Authorization", "Bearer " + val, true
+		return "Authorization", "Bearer " + val, nil
 	case "gazelle":
 		val := apiKey
 		if val == "" {
 			val = token
 		}
 		if val == "" {
-			return "", "", false
+			return "", "", missingAPIKeyErr()
 		}
-		return "Authorization", val, true
+		return "Authorization", val, nil
 	default:
-		// 仅允许显式声明的 API 协议架构，未知或纯网页站点 Fail-Closed 拒绝
-		return "", "", false
+		// 仅允许显式声明的 API 协议架构，未知或纯网页站点 Fail-Closed 拒绝；
+		// 当站点已配置 API Key/Token 时明确指出 Schema 不支持 API 通道，避免误报“未配置 API Key”。
+		if apiKey == "" && token == "" {
+			return "", "", missingAPIKeyErr()
+		}
+		schemaLabel := rawSchema
+		if schemaLabel == "" {
+			schemaLabel = "<empty>"
+		}
+		return "", "", &siteFetchError{
+			status: http.StatusBadRequest,
+			msg:    fmt.Sprintf("站点 Schema (%s) 不支持 API 通道", schemaLabel),
+		}
 	}
 }
 
