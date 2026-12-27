@@ -132,16 +132,26 @@ type MediaScrapedEventData struct {
 	Episode    *int   `json:"episode,omitempty"`
 }
 
+// NoticeMessageButton 是 notice.message 事件中透传的安全只读按钮摘要（仅保留展示文案、安全 http(s) 外链与白名单语义样式，绝不包含 callback_data 等内部交互凭据）。
+type NoticeMessageButton struct {
+	Text  string `json:"text"`
+	URL   string `json:"url,omitempty"`
+	Style string `json:"style,omitempty"`
+}
+
 // NoticeMessageEventData 是 notice.message 通知广播事件的标准脱敏载荷 DTO（供微信消息转发等插件消费）。
 type NoticeMessageEventData struct {
-	Channel  string `json:"channel,omitempty"`
-	MType    string `json:"mtype,omitempty"`
-	Title    string `json:"title,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Image    string `json:"image,omitempty"`
-	Link     string `json:"link,omitempty"`
-	UserID   string `json:"userid,omitempty"`
-	Username string `json:"username,omitempty"`
+	Channel    string                  `json:"channel,omitempty"`
+	MType      string                  `json:"mtype,omitempty"`
+	NoticeType string                  `json:"notice_type,omitempty"`
+	Title      string                  `json:"title,omitempty"`
+	Text       string                  `json:"text,omitempty"`
+	Content    *NotificationContent    `json:"content,omitempty"`
+	Image      string                  `json:"image,omitempty"`
+	Link       string                  `json:"link,omitempty"`
+	UserID     string                  `json:"userid,omitempty"`
+	Username   string                  `json:"username,omitempty"`
+	Buttons    [][]NoticeMessageButton `json:"buttons,omitempty"`
 }
 
 // SubscribeLifecycleEventData 是 subscribe.added / subscribe.modified / subscribe.complete / subscribe.deleted 事件的标准脱敏载荷 DTO。

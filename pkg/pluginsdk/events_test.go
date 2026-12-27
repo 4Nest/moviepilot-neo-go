@@ -265,3 +265,112 @@ func TestIssue440_SubscribeRequestAndItemJSONRoundTrip(t *testing.T) {
 		t.Fatalf("SubscribeItem JSON 往返异常: %+v", gotItem)
 	}
 }
+
+func TestIssue456_NoticeMessageEventDataJSONRoundTripAndOmitEmpty(t *testing.T) {
+	t.Run("full_structured_payload_round_trip", func(t *testing.T) {
+		dto := pluginsdk.NoticeMessageEventData{
+			Channel:    "telegram",
+			MType:      "整理入库",
+			NoticeType: "plugin:DemoForwarder:sync_done",
+			Title:      "同步完成",
+			Text:       "共处理 3 个文件",
+			Content: &pluginsdk.NotificationContent{
+				Title:    "同步完成",
+				Subtitle: "媒体库增量入库",
+				Summary:  "全部成功，无失败条目",
+				Fields: []pluginsdk.NotificationField{
+					{Label: "数量", Value: "3", Short: true},
+					{Label: "耗时", Value: "1.2s", Inline: true},
+				},
+				Blocks: []pluginsdk.NotificationBlock{
+					{
+						Title:     "明细",
+						Text:      "文件A\n文件B",
+						Lines:     []string{"文件A", "文件B"},
+						Collapsed: true,
+						MaxLines:  10,
+						MaxChars:  500,
+					},
+				},
+				Links: []pluginsdk.NotificationLink{
+					{Label: "查看日志", URL: "https://example.com/logs/1"},
+				},
+				Footer:      "MoviePilot Demo",
+				ImagePolicy: pluginsdk.NotificationImagePolicyPrefer,
+			},
+			Image:    "https://image.tmdb.org/t/p/w500/demo.jpg",
+			Link:     "https://example.com/detail/1",
+			UserID:   "10001",
+			Username: "alice",
+			Buttons: [][]pluginsdk.NoticeMessageButton{
+				{
+					{Text: "打开详情", URL: "https://example.com/detail/1", Style: "primary"},
+					{Text: "重试", Style: "danger"},
+				},
+			},
+		}
+		raw, err := json.Marshal(dto)
+		if err != nil {
+			t.Fatalf("marshal NoticeMessageEventData: %v", err)
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(raw, &rawMap); err != nil {
+			t.Fatalf("unmarshal NoticeMessageEventData map: %v", err)
+		}
+		for _, key := range []string{
+			"channel", "mtype", "notice_type", "title", "text",
+			"content", "image", "link", "userid", "username", "buttons",
+		} {
+			if _, ok := rawMap[key]; !ok {
+				t.Fatalf("NoticeMessageEventData 序列化缺少字段 %q: %s", key, string(raw))
+			}
+		}
+
+		var got pluginsdk.NoticeMessageEventData
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("unmarshal NoticeMessageEventData: %v", err)
+		}
+		if got.NoticeType != dto.NoticeType || got.Channel != dto.Channel || got.MType != dto.MType ||
+			got.Title != dto.Title || got.Text != dto.Text || got.Image != dto.Image ||
+			got.Link != dto.Link || got.UserID != dto.UserID || got.Username != dto.Username {
+			t.Fatalf("NoticeMessageEventData 顶层字段往返不一致: got=%+v want=%+v", got, dto)
+		}
+		if got.Content == nil || got.Content.Title != "同步完成" || got.Content.Footer != "MoviePilot Demo" ||
+			got.Content.ImagePolicy != pluginsdk.NotificationImagePolicyPrefer ||
+			len(got.Content.Fields) != 2 || len(got.Content.Blocks) != 1 || len(got.Content.Links) != 1 ||
+			!got.Content.Blocks[0].Collapsed || got.Content.Links[0].URL != "https://example.com/logs/1" {
+			t.Fatalf("NoticeMessageEventData.Content 往返异常: %+v", got.Content)
+		}
+		if len(got.Buttons) != 1 || len(got.Buttons[0]) != 2 ||
+			got.Buttons[0][0].Text != "打开详情" || got.Buttons[0][0].URL != "https://example.com/detail/1" || got.Buttons[0][0].Style != "primary" ||
+			got.Buttons[0][1].Text != "重试" || got.Buttons[0][1].URL != "" || got.Buttons[0][1].Style != "danger" {
+			t.Fatalf("NoticeMessageEventData.Buttons 往返异常: %+v", got.Buttons)
+		}
+	})
+
+	t.Run("legacy_flat_payload_omits_optional_structured_fields", func(t *testing.T) {
+		legacy := pluginsdk.NoticeMessageEventData{
+			Channel:  "wechat",
+			MType:    "下载",
+			Title:    "开始下载",
+			Text:     "示例电影已加入队列",
+			Image:    "https://image.tmdb.org/t/p/w500/legacy.jpg",
+			Link:     "https://example.com/tasks/9",
+			UserID:   "u1",
+			Username: "bob",
+		}
+		raw, err := json.Marshal(legacy)
+		if err != nil {
+			t.Fatalf("marshal legacy NoticeMessageEventData: %v", err)
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(raw, &rawMap); err != nil {
+			t.Fatalf("unmarshal legacy map: %v", err)
+		}
+		for _, omitted := range []string{"notice_type", "content", "buttons"} {
+			if _, exists := rawMap[omitted]; exists {
+				t.Fatalf("空结构化字段 %q 必须被 omitempty 省略，实际=%s", omitted, string(raw))
+			}
+		}
+	})
+}

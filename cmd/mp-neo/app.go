@@ -50,6 +50,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
 	"github.com/4Nest/moviepilot-neo-go/internal/strm"
 	"github.com/4Nest/moviepilot-neo-go/internal/workflow"
+	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
 const (
@@ -280,16 +281,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		if bus == nil {
 			return
 		}
-		bus.Publish(context.Background(), domain.EventNoticeMessage, map[string]any{
-			"channel":  msg.Channel,
-			"mtype":    msg.MType,
-			"title":    msg.Title,
-			"text":     msg.Text,
-			"image":    msg.Image,
-			"link":     msg.Link,
-			"userid":   msg.UserID,
-			"username": msg.Username,
-		})
+		bus.Publish(context.Background(), domain.EventNoticeMessage, buildNoticeMessageEventPayload(msg))
 	})
 	notifier.SetAdminRecipientsResolver(func(rctx context.Context) notify.AdminRecipients {
 		return loadActiveAdminRecipientsFromDB(rctx, database)
@@ -8827,4 +8819,128 @@ func (f *siteStatFlusher) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	f.Flush(ctx)
+}
+
+// buildNoticeMessageEventPayload 构造 notice.message 广播事件载荷：
+// 1. 保持原有 8 个平铺兼容字段不变，并在仅提供结构化 Content 时自动无损回退 title/text/link 与 image_policy=omit；
+// 2. 补传 notice_type、经 notify.SanitizeNotificationContent 清洗后的结构化 content 及安全只读 buttons 摘要（绝不透传 callback_data）。
+func buildNoticeMessageEventPayload(msg domain.NotificationMessage) map[string]any {
+	title := msg.Title
+	text := msg.Text
+	image := msg.Image
+	link := msg.Link
+
+	var sanitizedContent *domain.NotificationContent
+	if msg.Content != nil {
+		if rendered := notify.RenderNotificationContent(msg.Content); rendered != nil {
+			if strings.TrimSpace(title) == "" && rendered.Title != "" {
+				title = rendered.Title
+			}
+			if strings.TrimSpace(text) == "" && rendered.PlainText != "" {
+				text = rendered.PlainText
+			}
+			if strings.TrimSpace(link) == "" && rendered.FirstSafeLink != "" {
+				link = rendered.FirstSafeLink
+			}
+			if rendered.OmitImage {
+				image = ""
+			}
+			if hasStructuredNoticeEventContent(rendered.Sanitized, msg.Content.ImagePolicy) {
+				sanitizedContent = rendered.Sanitized
+			}
+		}
+	}
+
+	payload := map[string]any{
+		"channel":  msg.Channel,
+		"mtype":    msg.MType,
+		"title":    title,
+		"text":     text,
+		"image":    image,
+		"link":     link,
+		"userid":   msg.UserID,
+		"username": msg.Username,
+	}
+	if noticeType := strings.TrimSpace(msg.NoticeType); noticeType != "" {
+		payload["notice_type"] = noticeType
+	}
+	if sanitizedContent != nil {
+		payload["content"] = sanitizedContent
+	}
+	if safeButtons := buildSafeNoticeEventButtons(msg.Buttons); len(safeButtons) > 0 {
+		payload["buttons"] = safeButtons
+	}
+	return payload
+}
+
+func hasStructuredNoticeEventContent(c *domain.NotificationContent, rawImagePolicy string) bool {
+	if c == nil {
+		return false
+	}
+	if c.Title != "" || c.Subtitle != "" || c.Summary != "" ||
+		len(c.Fields) > 0 || len(c.Blocks) > 0 || len(c.Links) > 0 || c.Footer != "" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(rawImagePolicy)) {
+	case pluginsdk.NotificationImagePolicyOmit, pluginsdk.NotificationImagePolicyPrefer:
+		return true
+	default:
+		return false
+	}
+}
+
+func buildSafeNoticeEventButtons(rows [][]domain.ActionButton) [][]pluginsdk.NoticeMessageButton {
+	if len(rows) == 0 {
+		return nil
+	}
+	const (
+		maxRows   = 8
+		maxPerRow = 6
+		maxTotal  = 24
+	)
+	var out [][]pluginsdk.NoticeMessageButton
+	total := 0
+	for _, row := range rows {
+		if len(out) >= maxRows || total >= maxTotal {
+			break
+		}
+		var cleanRow []pluginsdk.NoticeMessageButton
+		for _, btn := range row {
+			if len(cleanRow) >= maxPerRow || total >= maxTotal {
+				break
+			}
+			text := strings.TrimSpace(btn.Text)
+			if text == "" {
+				continue
+			}
+			safeURL := ""
+			if rawURL := strings.TrimSpace(btn.URL); rawURL != "" && notify.IsSafeStructuredLinkURL(rawURL) {
+				if parsed, err := url.Parse(rawURL); err == nil && parsed.User == nil {
+					safeURL = rawURL
+				}
+			}
+			style := ""
+			switch strings.ToLower(strings.TrimSpace(btn.Style)) {
+			case "primary":
+				style = "primary"
+			case "success":
+				style = "success"
+			case "danger":
+				style = "danger"
+			}
+			cleanRow = append(cleanRow, pluginsdk.NoticeMessageButton{
+				Text:  text,
+				URL:   safeURL,
+				Style: style,
+			})
+			total++
+		}
+		if len(cleanRow) > 0 {
+			out = append(out, cleanRow)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
