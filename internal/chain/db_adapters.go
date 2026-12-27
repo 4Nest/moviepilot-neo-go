@@ -1214,12 +1214,14 @@ func (r *DBSubscribeRepository) ArchiveSubscribe(ctx context.Context, sub *Subsc
 			INSERT INTO subscribehistory (
 				name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, media_source, media_id, season,
 				poster, backdrop, description, vote, custom_words,
+				include, exclude, quality, resolution, effect,
 				total_episode, start_episode, date, username, sites, best_version, best_version_full,
 				episode_priority, version_rules, version_progress, version_mode, save_path,
 				search_imdbid, media_category, filter_groups, episode_group
-			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.MediaSource, sub.MediaID, sub.Season,
 			sub.Poster, sub.Backdrop, sub.Description, sub.Vote, sub.CustomWords,
+			sub.Include, sub.Exclude, sub.Quality, sub.Resolution, sub.Effect,
 			sub.TotalEpisode, sub.StartEpisode, time.Now().Format("2006-01-02 15:04:05"), sub.Username,
 			marshalJSONStr(sub.Sites), boolToInt(sub.BestVersion), bestVerFullArg,
 			marshalJSONStr(sub.EpisodePriority), marshalJSONStr(sub.VersionRules), marshalJSONStr(sub.VersionProgress),
