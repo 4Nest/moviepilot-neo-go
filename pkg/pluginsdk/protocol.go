@@ -38,11 +38,24 @@ const (
 	HostRejectReasonPolicy = "policy"
 )
 
+// 宿主能力桥结构化错误码枚举。
+const (
+	HostErrorCodeRateLimited = "rate_limited"
+)
+
 // APIResponse 是 MoviePilot 插件动作标准响应信封。
 type APIResponse struct {
 	Success bool   `json:"success"`
 	Message string `json:"message,omitempty"`
 	Data    any    `json:"data,omitempty"`
+}
+
+// HostRateLimitErrorResponse 是宿主能力桥返回 HTTP 429 限流拒绝时的结构化错误载荷（向后兼容 APIResponse）。
+type HostRateLimitErrorResponse struct {
+	Success    bool   `json:"success"`
+	Code       string `json:"code"`
+	Message    string `json:"message,omitempty"`
+	RetryAfter int    `json:"retry_after,omitempty"`
 }
 
 // 宿主运行时能力特性标识（通过 InitRequest.HostFeatures 与 GET /host/v1/capabilities 暴露，
@@ -52,6 +65,7 @@ const (
 	HostFeatureSiteFetch            = "site.fetch.v1"
 	HostFeatureSiteFetchAPI         = "site.fetch.api.v1"
 	HostFeatureSiteFetchTorrent     = "site.fetch_torrent.v1"
+	HostFeatureSiteRateLimit        = "site.rate_limit.v1"
 	HostFeatureSubscribeSkipNotify        = "subscribe.skip_notify.v1"
 	HostFeatureSubscribeControl           = "subscribe.control.v1"
 	HostFeatureSubscribeMutation          = "subscribe.mutation.v1"
@@ -1197,17 +1211,20 @@ type TransferHistoryPage struct {
 
 // SiteSummary 是脱敏后的站点摘要（强类型白名单投影：严禁包含 Cookie、UA、Token、APIKey、Proxy、Passkey、RSS URL）。
 type SiteSummary struct {
-	ID          int64  `json:"id"`
-	Name        string `json:"name"`
-	Domain      string `json:"domain"`
-	Enabled     bool   `json:"enabled"`
-	Public      bool   `json:"public,omitempty"`
-	RSS         bool   `json:"rss,omitempty"`
-	Schema      string `json:"schema,omitempty"`       // 站点协议架构标识（如 NexusPhp / SunnyPT / MTorrent），脱敏非凭据
-	SupportsAPI bool   `json:"supports_api"`           // 站点 Schema 是否支持 SiteFetch(TargetAPI) 通道（与宿主 resolveSiteAPIAuth 单一数据源一致）
-	APIURLHost  string `json:"api_url_host,omitempty"` // 脱敏后的站点 API 主机名（仅 host，绝不含 path/query/userinfo）
-	HasAPIKey   bool   `json:"has_api_key,omitempty"`  // 宿主是否已为该站点配置 API Key（仅布尔状态，绝不暴露凭据）
-	HasCookie   bool   `json:"has_cookie,omitempty"`   // 宿主是否已为该站点配置 Cookie（仅布尔状态，绝不暴露凭据）
+	ID            int64  `json:"id"`
+	Name          string `json:"name"`
+	Domain        string `json:"domain"`
+	Enabled       bool   `json:"enabled"`
+	Public        bool   `json:"public,omitempty"`
+	RSS           bool   `json:"rss,omitempty"`
+	Schema        string `json:"schema,omitempty"`         // 站点协议架构标识（如 NexusPhp / SunnyPT / MTorrent），脱敏非凭据
+	SupportsAPI   bool   `json:"supports_api"`             // 站点 Schema 是否支持 SiteFetch(TargetAPI) 通道（与宿主 resolveSiteAPIAuth 单一数据源一致）
+	APIURLHost    string `json:"api_url_host,omitempty"`   // 脱敏后的站点 API 主机名（仅 host，绝不含 path/query/userinfo）
+	HasAPIKey     bool   `json:"has_api_key,omitempty"`    // 宿主是否已为该站点配置 API Key（仅布尔状态，绝不暴露凭据）
+	HasCookie     bool   `json:"has_cookie,omitempty"`     // 宿主是否已为该站点配置 Cookie（仅布尔状态，绝不暴露凭据）
+	LimitInterval int    `json:"limit_interval,omitempty"` // 站点访问频率流控周期（秒，非敏感整数配置）
+	LimitCount    int    `json:"limit_count,omitempty"`    // 站点访问频率单位周期最大请求次数（非敏感整数配置）
+	LimitSeconds  int    `json:"limit_seconds,omitempty"`  // 站点单次请求最小间隔（秒，非敏感整数配置）
 }
 
 // SiteFetch 目标通道常量。

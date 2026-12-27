@@ -64,6 +64,7 @@ type PluginCapabilitiesDeps struct {
 	TMDB                   *metadata.TMDBClient
 	Douban                 *metadata.DoubanClient
 	SiteRegistry           *indexer.BundleRegistry
+	SiteSentinel           *indexer.SiteHealthSentinel
 	DefaultMediaRoot       string
 	DefaultStrmRoot        string
 	DefaultRedirectBaseURL string
@@ -154,9 +155,14 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 	caps.DownloadContext = dlCtxAdapter
 	caps.DownloadHistory = dlCtxAdapter
 	caps.LastSearch = &pluginLastSearchAdapter{}
+	siteSentinel := deps.SiteSentinel
+	if siteSentinel == nil {
+		siteSentinel = indexer.NewSiteHealthSentinel(deps.Bus)
+	}
 	caps.Sites = &pluginSiteAdapter{
 		db:               deps.DB,
 		siteRegistry:     deps.SiteRegistry,
+		sentinel:         siteSentinel,
 		proxyURLProvider: deps.ProxyURLProvider,
 	}
 	caps.MediaServerRefresh = &pluginMediaServerRefreshAdapter{
@@ -2052,6 +2058,7 @@ func defaultBuiltinSiteRegistry() *indexer.BundleRegistry {
 type pluginSiteAdapter struct {
 	db               *db.DB
 	siteRegistry     *indexer.BundleRegistry
+	sentinel         *indexer.SiteHealthSentinel
 	proxyURLProvider func(ctx context.Context) string
 }
 
@@ -2096,17 +2103,20 @@ func (a *pluginSiteAdapter) ListSites(ctx context.Context) ([]pluginsdk.SiteSumm
 			hasAPIKey = strings.TrimSpace(r.Token) != ""
 		}
 		out = append(out, pluginsdk.SiteSummary{
-			ID:          r.ID,
-			Name:        r.Name,
-			Domain:      r.Domain,
-			Enabled:     r.IsActive,
-			Public:      r.Public != 0,
-			RSS:         strings.TrimSpace(r.RSS) != "",
-			Schema:      schema,
-			SupportsAPI: pluginhost.SchemaSupportsAPI(schema),
-			APIURLHost:  pluginhost.SanitizeAPIURLHost(apiURL),
-			HasAPIKey:   hasAPIKey,
-			HasCookie:   strings.TrimSpace(r.Cookie) != "",
+			ID:            r.ID,
+			Name:          r.Name,
+			Domain:        r.Domain,
+			Enabled:       r.IsActive,
+			Public:        r.Public != 0,
+			RSS:           strings.TrimSpace(r.RSS) != "",
+			Schema:        schema,
+			SupportsAPI:   pluginhost.SchemaSupportsAPI(schema),
+			APIURLHost:    pluginhost.SanitizeAPIURLHost(apiURL),
+			HasAPIKey:     hasAPIKey,
+			HasCookie:     strings.TrimSpace(r.Cookie) != "",
+			LimitInterval: max(0, r.LimitInterval),
+			LimitCount:    max(0, r.LimitCount),
+			LimitSeconds:  max(0, r.LimitSeconds),
 		})
 	}
 	return out, nil
@@ -2130,22 +2140,39 @@ func (a *pluginSiteAdapter) GetSiteFetchProfile(ctx context.Context, siteID int6
 		apiURL = strings.TrimSpace(def.APIURL)
 	}
 	return &pluginhost.SiteFetchProfile{
-		ID:       row.ID,
-		Name:     row.Name,
-		Domain:   row.Domain,
-		URL:      row.URL,
-		APIURL:   apiURL,
-		RSS:      row.RSS,
-		Schema:   schema,
-		UA:       row.UA,
-		Cookie:   row.Cookie,
-		APIKey:   row.APIKey,
-		Token:    row.Token,
-		Proxy:    row.Proxy != 0,
-		ProxyURL: proxyURL,
-		Timeout:  row.Timeout,
-		Enabled:  row.IsActive,
+		ID:            row.ID,
+		Name:          row.Name,
+		Domain:        row.Domain,
+		URL:           row.URL,
+		APIURL:        apiURL,
+		RSS:           row.RSS,
+		Schema:        schema,
+		UA:            row.UA,
+		Cookie:        row.Cookie,
+		APIKey:        row.APIKey,
+		Token:         row.Token,
+		Proxy:         row.Proxy != 0,
+		ProxyURL:      proxyURL,
+		Timeout:       row.Timeout,
+		LimitInterval: max(0, row.LimitInterval),
+		LimitCount:    max(0, row.LimitCount),
+		LimitSeconds:  max(0, row.LimitSeconds),
+		Enabled:       row.IsActive,
 	}, nil
+}
+
+func (a *pluginSiteAdapter) WaitSiteRateLimit(ctx context.Context, domain string, limitInterval, limitCount, limitSeconds int, maxWait time.Duration) (bool, string, time.Duration) {
+	if a == nil || a.sentinel == nil {
+		return false, "", 0
+	}
+	return a.sentinel.WaitRateLimitWithRetryAfter(ctx, domain, limitInterval, limitCount, limitSeconds, maxWait)
+}
+
+func (a *pluginSiteAdapter) RecordSiteRateLimit(ctx context.Context, domain string, retryAfter time.Duration, reason string) time.Duration {
+	if a == nil || a.sentinel == nil {
+		return 0
+	}
+	return a.sentinel.RecordRateLimit(ctx, domain, retryAfter, reason)
 }
 
 // ==================== 7. MediaServer 刷新适配器（by_path / item / library / scheduled_task） ====================

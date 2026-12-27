@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type capabilityEndpointKey struct {
@@ -239,6 +241,55 @@ func isUnregisteredRouteNotFound(cleanPath string, apiErr APIResponse, parsedJSO
 	return false
 }
 
+func parseRetryAfterHeaderValue(raw string, now time.Time) time.Duration {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(s); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if fsecs, err := strconv.ParseFloat(s, 64); err == nil {
+		if fsecs <= 0 || math.IsNaN(fsecs) || math.IsInf(fsecs, 0) {
+			return 0
+		}
+		return time.Duration(math.Ceil(fsecs)) * time.Second
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if ts, err := http.ParseTime(s); err == nil {
+		if d := ts.Sub(now); d > 0 {
+			return d.Round(time.Second)
+		}
+	}
+	return 0
+}
+
+func parseHostRateLimitPayload(rawResp []byte) (code string, message string, retryAfter time.Duration) {
+	trimmed := bytes.TrimSpace(rawResp)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", "", 0
+	}
+	var payload struct {
+		Code       string  `json:"code"`
+		Message    string  `json:"message"`
+		RetryAfter float64 `json:"retry_after"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return "", "", 0
+	}
+	code = strings.TrimSpace(payload.Code)
+	message = strings.TrimSpace(payload.Message)
+	if payload.RetryAfter > 0 && !math.IsNaN(payload.RetryAfter) && !math.IsInf(payload.RetryAfter, 0) {
+		retryAfter = time.Duration(math.Ceil(payload.RetryAfter)) * time.Second
+	}
+	return code, message, retryAfter
+}
+
 func formatHostStatusError(method, path string, resp *http.Response, rawResp []byte) error {
 	statusCode := 0
 	if resp != nil {
@@ -250,6 +301,27 @@ func formatHostStatusError(method, path string, resp *http.Response, rawResp []b
 		msg = strings.TrimSpace(string(rawResp))
 	}
 	stErr := &hostStatusError{statusCode: statusCode, message: msg}
+
+	if statusCode == http.StatusTooManyRequests {
+		code, rlMsg, retryAfter := parseHostRateLimitPayload(rawResp)
+		if rlMsg != "" {
+			msg = rlMsg
+			stErr.message = rlMsg
+		}
+		if retryAfter <= 0 && resp != nil {
+			retryAfter = parseRetryAfterHeaderValue(resp.Header.Get("Retry-After"), time.Now())
+		}
+		if code == "" {
+			code = HostErrorCodeRateLimited
+		}
+		return &HostRateLimitError{
+			StatusCode: statusCode,
+			Code:       code,
+			Message:    msg,
+			RetryAfter: retryAfter,
+			status:     stErr,
+		}
+	}
 
 	cleanPath := stripPathQuery(path)
 	if meta, ok := lookupCapabilityEndpoint(method, cleanPath); ok {

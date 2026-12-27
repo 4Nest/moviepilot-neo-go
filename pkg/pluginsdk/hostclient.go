@@ -111,6 +111,60 @@ func IsUnsupportedCapability(err error) bool {
 	return errors.Is(err, ErrUnsupportedCapability)
 }
 
+// ErrRateLimited 表示宿主能力桥因站点访问频率流控或上游 HTTP 429 冷却拒绝了本次请求。
+var ErrRateLimited = errors.New("宿主站点访问频率流控已触发")
+
+// HostRateLimitError 表示宿主能力桥返回 HTTP 429 限流错误，携带状态码、结构化错误码与解析后的建议重试时长 RetryAfter。
+// 支持 errors.Is(err, ErrRateLimited)、IsRateLimited(err)、IsHostStatus(err, http.StatusTooManyRequests) 与 errors.As。
+type HostRateLimitError struct {
+	StatusCode int
+	Code       string
+	Message    string
+	RetryAfter time.Duration
+	status     *hostStatusError
+}
+
+func (e *HostRateLimitError) Error() string {
+	if e == nil {
+		return ErrRateLimited.Error()
+	}
+	if e.status != nil {
+		return e.status.Error()
+	}
+	if strings.TrimSpace(e.Message) != "" {
+		return fmt.Sprintf("宿主返回错误 (%d): %s", e.StatusCode, strings.TrimSpace(e.Message))
+	}
+	return ErrRateLimited.Error()
+}
+
+func (e *HostRateLimitError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	if e.status == nil {
+		return []error{ErrRateLimited}
+	}
+	return []error{ErrRateLimited, e.status}
+}
+
+// IsRateLimited 判断错误是否表示宿主返回了 HTTP 429 限流拒绝（等价于 errors.Is(err, ErrRateLimited)）。
+func IsRateLimited(err error) bool {
+	return errors.Is(err, ErrRateLimited)
+}
+
+// RateLimitRetryAfter 从宿主 429 限流错误链中提取建议等待时长（优先 JSON retry_after，回退 HTTP Retry-After 头）。
+// 若错误不属于限流错误或未携带有效等待时长，返回 0。
+func RateLimitRetryAfter(err error) time.Duration {
+	if err == nil {
+		return 0
+	}
+	var rlErr *HostRateLimitError
+	if errors.As(err, &rlErr) && rlErr != nil && rlErr.RetryAfter > 0 {
+		return rlErr.RetryAfter
+	}
+	return 0
+}
+
 // IsHostStatus 判断错误链中是否包含宿主返回的指定 HTTP 状态码之一。
 // 当 err 为 nil 或未提供任何 codes 时返回 false。
 func IsHostStatus(err error, codes ...int) bool {
