@@ -24,7 +24,7 @@ var (
 		"title": {}, "en_title": {}, "original_title": {}, "original_name": {}, "title_year": {},
 		"name": {}, "en_name": {}, "episode_title": {}, "part": {},
 		"customization": {}, "variant": {}, "releaseGroup": {}, "webSource": {},
-		"audioCodec": {}, "edition": {}, "wordRewrittenName": {}, "org_string": {},
+		"audioCodec": {}, "multiAudio": {}, "edition": {}, "wordRewrittenName": {}, "org_string": {},
 	}
 
 	// strictPathRenameFields 定义除 `/`、`\` 外还需剥离 `..` 的严格单段字段。

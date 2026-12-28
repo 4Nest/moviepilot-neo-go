@@ -1353,6 +1353,7 @@ func populateParsedMedia(pm *domain.ParsedMedia, ev dialectEvidence) {
 	pm.VideoBit = ev.VideoBit
 	pm.AudioEncode = ev.AudioEncode
 	pm.AudioChannels = ev.AudioChannels
+	pm.MultiAudio = ev.MultiAudio
 	pm.DynamicRange = ev.DynamicRange
 	pm.DVProfile = ev.DVProfile
 	if pm.DVProfile == "" && !pm.Negated.NoDV {

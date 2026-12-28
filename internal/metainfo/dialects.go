@@ -38,6 +38,7 @@ type dialectEvidence struct {
 	VideoBit           string
 	AudioEncode        string
 	AudioChannels      string
+	MultiAudio         string
 	DynamicRange       string
 	DVProfile          string
 	WebSource          string
@@ -112,7 +113,7 @@ var (
 	reAliasENSeasonCompact = regexp.MustCompile(`(?i)(?:\s+|)(?:Season[\s._\-]*0*(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)[\s._\-]+Season)\s*$`)
 	reAliasTrailYear4      = regexp.MustCompile(`[\s._]+((?:19|20)\d{2})$`)
 	reLeadingChannelPrefix = regexp.MustCompile(`(?i)^(?:CCTV-?\d{0,2}|ZJTV|BTV|BRTV|JSTV|HNTV|DFTV|GDTV|SZTV)(?:[\s._\-]*(?:4K|8K|UHD|HD))?[\s._\-]+`)
-	reAudioMultiTrack      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(\d+Audios?)(?:$|[^A-Za-z0-9])`)
+	reAudioMultiTrack      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])((?:[2-9]|[1-9]\d)Audios?)(?:$|[^A-Za-z0-9])`)
 	reIsolatedSubExtSeg    = regexp.MustCompile(`(?i)^\.(?:chs|cht|sc|tc|chi|zho|zh|eng|en|ja|jpn|ko|kor|forced|default|sdh|big5|gb)(?:\.[a-z0-9_-]+)*$`)
 	reMovieCodeHyphen      = regexp.MustCompile(`\bM\d{1,2}\s+-`)
 	reWxHResolution        = regexp.MustCompile(`(?i)(?:^|[^0-9])(\d{3,4})x(\d{3,4})(?:$|[^0-9])`)
