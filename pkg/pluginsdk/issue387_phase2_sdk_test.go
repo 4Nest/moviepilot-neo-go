@@ -173,6 +173,14 @@ func TestPhase2HostClientEndpointsRoundTrip(t *testing.T) {
 			Total: 1, Page: 1, Count: 20,
 		})
 	})
+	mux.HandleFunc("/host/v1/capabilities", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(HostCapabilitiesResponse{
+			Features: []string{
+				HostFeatureTransferHistoryDelete,
+				HostFeatureTransferHistoryDeleteGuard,
+			},
+		})
+	})
 	mux.HandleFunc("/host/v1/transfer/history/delete", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(DeleteTransferHistoryResponse{Success: true, ID: 9, RecordDeleted: true, SrcDeleted: true, EventEmitted: true})
 	})

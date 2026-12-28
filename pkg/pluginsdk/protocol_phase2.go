@@ -341,12 +341,17 @@ type StorageDeleteResponse struct {
 	Message string `json:"message,omitempty"`
 }
 
-// DeleteTransferHistoryRequest 请求宿主删除指定整理历史记录，并可选联动删除源/目标文件（含本地/115/139/STRM 守卫）。
-// 基础调用需要 transfer:write；当 delete_src=true 或 delete_dest=true 时必须同时具备 storage:delete 权限。
+// DeleteTransferHistoryRequest 请求宿主删除指定整理历史记录，并可选联动删除源文件、目标媒体文件或关联 STRM（含本地/115/139/STRM 守卫）。
+// 基础调用需要 transfer:write；当 delete_src=true、delete_dest=true 或 delete_strm=true 时必须同时具备 storage:delete 权限。
+// 安全契约（能力标识 HostFeatureTransferHistoryDeleteGuard）：
+//   - delete_src=true 仅删除源文件本身，绝不隐式联动删除下载器种子（删种统一走带 added_on 代际护栏的 DeleteTorrent）；
+//   - delete_strm=false（默认）不隐式删除关联 .strm 文件，仅按既有事务解绑 strm_record.transfer_id；
+//   - delete_strm=true 基于宿主权威 strm_record 关联并经受控根目录与符号链接逃逸检查后安全删除 .strm 文件及对应 strm_record。
 type DeleteTransferHistoryRequest struct {
 	ID         int64 `json:"id"`
 	DeleteSrc  bool  `json:"delete_src,omitempty"`
 	DeleteDest bool  `json:"delete_dest,omitempty"`
+	DeleteSTRM bool  `json:"delete_strm,omitempty"`
 }
 
 // DeleteTransferHistoryResponse 返回整理历史联动删除结果与事件广播状态。
@@ -356,6 +361,7 @@ type DeleteTransferHistoryResponse struct {
 	RecordDeleted   bool     `json:"record_deleted"`
 	SrcDeleted      bool     `json:"src_deleted"`
 	DestDeleted     bool     `json:"dest_deleted"`
+	StrmDeleted     bool     `json:"strm_deleted,omitempty"`
 	TorrentsDeleted int      `json:"torrents_deleted,omitempty"`
 	EventEmitted    bool     `json:"event_emitted"`
 	Warnings        []string `json:"warnings,omitempty"`

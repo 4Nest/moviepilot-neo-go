@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -231,6 +232,9 @@ type HostClient struct {
 	defaultTimeoutNs    atomic.Int64 // 可选常规 RPC 默认超时覆盖（<=0 时使用 DefaultHostClientTimeout）
 	longOpTimeoutNs     atomic.Int64 // 包内测试覆盖长耗时默认超时用（<=0 时使用 DefaultLongOperationTimeout）
 	proxyFetchTimeoutNs atomic.Int64 // 包内测试覆盖代理抓取默认超时用（<=0 时按宿主超时上限与请求预算自动计算）
+	capMu               sync.RWMutex // 保护宿主静态特性探测缓存（仅缓存成功探测的 Features，不缓存动态授权）
+	hostFeaturesLoaded  bool
+	hostFeatures        []string
 }
 
 // NewHostClient 构造基于 Unix Domain Socket 的受权宿主客户端。
@@ -515,6 +519,37 @@ func (c *HostClient) ListDownloaders(ctx context.Context) ([]DownloaderSnapshot,
 	return out.Downloaders, nil
 }
 
+// requireHostFeature 探测宿主是否宣告指定静态能力特性，并在单次成功探测后于客户端生命周期内复用结果；
+// 探测失败（网络错误/5xx/不支持端点）时不缓存，并 fail-closed 返回错误，避免向旧宿主发出会触发危险默认行为的请求。
+func (c *HostClient) requireHostFeature(ctx context.Context, feature, actionDesc string) error {
+	if c != nil {
+		c.capMu.RLock()
+		loaded := c.hostFeaturesLoaded
+		has := containsFeature(c.hostFeatures, feature)
+		c.capMu.RUnlock()
+		if loaded {
+			if !has {
+				return fmt.Errorf("%w: 宿主不支持 %s，已放弃%s", ErrUnsupportedCapability, feature, actionDesc)
+			}
+			return nil
+		}
+	}
+	caps, err := c.GetHostCapabilities(ctx)
+	if err != nil {
+		return fmt.Errorf("探测宿主%s能力失败，已放弃%s: %w", actionDesc, actionDesc, err)
+	}
+	if c != nil {
+		c.capMu.Lock()
+		c.hostFeatures = append([]string(nil), caps.Features...)
+		c.hostFeaturesLoaded = true
+		c.capMu.Unlock()
+	}
+	if !caps.HasFeature(feature) {
+		return fmt.Errorf("%w: 宿主不支持 %s，已放弃%s", ErrUnsupportedCapability, feature, actionDesc)
+	}
+	return nil
+}
+
 // DeleteTorrent 请求宿主删除指定下载器的指定种子。
 //
 // 当 req.AddedOn 非 nil 时，会先探测宿主是否支持 HostFeatureDownloaderDeleteGuard：旧宿主会静默忽略未知的 added_on 字段
@@ -522,12 +557,8 @@ func (c *HostClient) ListDownloaders(ctx context.Context) ([]DownloaderSnapshot,
 // 代际不匹配不视为错误，返回 deleted=false 与具体原因。
 func (c *HostClient) DeleteTorrent(ctx context.Context, req DeleteTorrentRequest) (bool, string, error) {
 	if req.AddedOn != nil {
-		caps, err := c.GetHostCapabilities(ctx)
-		if err != nil {
-			return false, "", fmt.Errorf("探测宿主删种代际校验能力失败，已放弃删除: %w", err)
-		}
-		if !caps.HasFeature(HostFeatureDownloaderDeleteGuard) {
-			return false, "", fmt.Errorf("%w: 宿主不支持 %s，已放弃删除", ErrUnsupportedCapability, HostFeatureDownloaderDeleteGuard)
+		if err := c.requireHostFeature(ctx, HostFeatureDownloaderDeleteGuard, "删种代际校验"); err != nil {
+			return false, "", err
 		}
 	}
 	var out DeleteTorrentResponse

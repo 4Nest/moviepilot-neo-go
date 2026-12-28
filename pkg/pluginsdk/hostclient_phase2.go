@@ -227,11 +227,20 @@ func (c *HostClient) DeleteStorageDirectory(ctx context.Context, req DeleteStora
 	return &out, nil
 }
 
-// DeleteTransferHistory 请求宿主删除指定整理历史记录，并按需联动删除源/目标文件与广播 download.file_deleted。
-// 需 transfer:write 权限；当 delete_src=true 或 delete_dest=true 时必须同时具备 storage:delete 权限。
+// DeleteTransferHistory 请求宿主删除指定整理历史记录，并按需联动删除源文件、目标文件或关联 STRM 与广播 download.file_deleted。
+// 需 transfer:write 权限；当 delete_src=true、delete_dest=true 或 delete_strm=true 时必须同时具备 storage:delete 权限。
+//
+// 旧宿主 fail-closed 保护：当 req.DeleteSrc || req.DeleteSTRM 为真时，会先探测宿主是否宣告 HostFeatureTransferHistoryDeleteGuard：
+// 旧宿主会在 delete_src=true 时隐式联动删种或静默忽略 delete_strm=true，因此不支持或探测失败时直接返回错误且绝不发出删除请求；
+// 当 delete_src=false && delete_strm=false 时不探测该能力位，保持与旧宿主完全向后兼容。
 func (c *HostClient) DeleteTransferHistory(ctx context.Context, req DeleteTransferHistoryRequest) (*DeleteTransferHistoryResponse, error) {
 	if req.ID <= 0 {
 		return nil, errors.New("transfer history id 必须为正整数")
+	}
+	if req.DeleteSrc || req.DeleteSTRM {
+		if err := c.requireHostFeature(ctx, HostFeatureTransferHistoryDeleteGuard, "整理历史安全删除"); err != nil {
+			return nil, err
+		}
 	}
 	var out DeleteTransferHistoryResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/transfer/history/delete", req, &out); err != nil {
