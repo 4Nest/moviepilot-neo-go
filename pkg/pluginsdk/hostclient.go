@@ -90,9 +90,23 @@ const DefaultMaxHostResponseBytes int64 = 24 << 20
 // DefaultHostClientTimeout 为常规宿主能力桥 RPC 的默认超时（35s），仅在调用方 ctx 未设置 Deadline 时生效。
 const DefaultHostClientTimeout = 35 * time.Second
 
-// DefaultLongOperationTimeout 为下载器转种、加种、批量控制等已知长耗时宿主能力桥 RPC 的默认超时（3m），
+// DefaultLongOperationTimeout 为下载器快照采集、转种、加种、批量控制等已知长耗时宿主能力桥 RPC 的默认超时（3m），
 // 仅在调用方 ctx 未设置 Deadline 时生效；调用方传入带 Deadline 的 ctx 时始终以 ctx 为准。
 const DefaultLongOperationTimeout = 3 * time.Minute
+
+const (
+	// hostRequestTimeoutMargin 为携带宿主侧超时预算的代理抓取 RPC 在无 ctx Deadline 时预留的流控与通信余量（10s），
+	// 避免宿主在自身超时上限内完成响应前被 SDK 客户端提前截断。
+	hostRequestTimeoutMargin = 10 * time.Second
+
+	// 以下常量与宿主侧代理抓取端点的超时契约对齐（internal/pluginhost/sitefetch*.go、internal/api/plugin_capabilities.go）。
+	siteFetchHostMaxTimeout        = 30 * time.Second
+	siteFetchTorrentHostMaxTimeout = 60 * time.Second
+	netFetchHostDefaultTimeout     = 18 * time.Second
+	netFetchHostMaxTimeout         = 30 * time.Second
+	rssFetchHostDefaultTimeout     = 60 * time.Second
+	rssFetchHostMaxTimeout         = 240 * time.Second
+)
 
 const (
 	defaultTransferSafetyPageLimit    = 2000
@@ -196,22 +210,27 @@ func (e *hostStatusError) Error() string {
 // 插件进程严禁直接连接 SQLite / PostgreSQL，必须经由本客户端调用受权 API。
 //
 // 超时契约：
-//   - 当调用方传入的 ctx 带有显式 Deadline 时，请求完全由 ctx Deadline 控制（可缩短亦可延长，不再受默认 35s 硬顶截断）；
-//   - 当调用方传入的 ctx 未设置 Deadline 时，常规 RPC 受 DefaultHostClientTimeout（默认 35s，可通过 SetTimeout 调整）保护，
-//     长耗时下载器写操作（TransferTorrent、AddTorrent、ControlTorrents）受 DefaultLongOperationTimeout（默认 3m）保护；
+//   - 当调用方传入的 ctx 带有显式 Deadline 时，请求完全由 ctx Deadline 控制（可缩短亦可延长，不受默认预算截断）；
+//     手动/交互调用方如需按场景收紧或放宽单次调用超时，应显式传入带 Deadline 的 ctx；
+//   - 当调用方传入的 ctx 未设置 Deadline 时，常规 RPC 受 DefaultHostClientTimeout（默认 35s，可通过 SetTimeout 调整）保护；
+//     长耗时下载器操作（ListDownloaders、TransferTorrent、AddTorrent、ControlTorrents）受 DefaultLongOperationTimeout（默认 3m）保护；
+//     携带宿主侧超时预算的代理抓取 RPC（FetchSiteTorrent、SiteFetch、NetFetch、FetchRSSFeed）按请求 TimeoutSeconds/TimeoutSec
+//     与宿主超时上限对齐并预留 10s 流控/通信余量（其中 FetchSiteTorrent 未传 TimeoutSeconds 时默认保底 70s 覆盖宿主 60s 上限）；
+//     若通过 SetTimeout 设置了更大的默认超时，上述长耗时与代理抓取预算均同步取较大值而不会被截短；
 //   - 客户端超时错误保留底层 error chain，调用方可通过 errors.Is(err, context.DeadlineExceeded) 及 net.Error 的 Timeout()
 //     可靠识别客户端超时，并与宿主返回的结构化业务错误区分；
 //   - 客户端超时仅表示插件侧停止等待响应，不代表宿主侧已发往下载器的操作必然中止或回滚；涉及跨下载器转种或入种等写操作时，
 //     调用方应在超时后回查目标状态或按幂等逻辑收敛。
 type HostClient struct {
-	socketPath       string
-	token            string
-	transport        *http.Transport
-	httpClient       *http.Client
-	streamClient     *http.Client // 无整请求 Timeout 的共享连接池客户端：供流式读取与按 ctx deadline 控制的 RPC 复用
-	maxResponseBytes int64        // 可选单次 JSON 响应上限覆盖（<=0 时使用 DefaultMaxHostResponseBytes）
-	defaultTimeoutNs atomic.Int64 // 可选常规 RPC 默认超时覆盖（<=0 时使用 DefaultHostClientTimeout）
-	longOpTimeoutNs  atomic.Int64 // 包内测试覆盖长耗时默认超时用（<=0 时使用 DefaultLongOperationTimeout）
+	socketPath          string
+	token               string
+	transport           *http.Transport
+	httpClient          *http.Client
+	streamClient        *http.Client // 无整请求 Timeout 的共享连接池客户端：供流式读取与按 ctx deadline 控制的 RPC 复用
+	maxResponseBytes    int64        // 可选单次 JSON 响应上限覆盖（<=0 时使用 DefaultMaxHostResponseBytes）
+	defaultTimeoutNs    atomic.Int64 // 可选常规 RPC 默认超时覆盖（<=0 时使用 DefaultHostClientTimeout）
+	longOpTimeoutNs     atomic.Int64 // 包内测试覆盖长耗时默认超时用（<=0 时使用 DefaultLongOperationTimeout）
+	proxyFetchTimeoutNs atomic.Int64 // 包内测试覆盖代理抓取默认超时用（<=0 时按宿主超时上限与请求预算自动计算）
 }
 
 // NewHostClient 构造基于 Unix Domain Socket 的受权宿主客户端。
@@ -275,6 +294,34 @@ func (c *HostClient) effectiveLongOpTimeout() time.Duration {
 	return longDefault
 }
 
+func (c *HostClient) effectiveProxyFetchTimeout(requestedSec int, defaultHostBudget, maxHostBudget time.Duration) time.Duration {
+	if c != nil {
+		if ns := c.proxyFetchTimeoutNs.Load(); ns > 0 {
+			return time.Duration(ns)
+		}
+	}
+	base := c.effectiveTimeout()
+	hostBudget := defaultHostBudget
+	if requestedSec > 0 {
+		if maxHostBudget > 0 && int64(requestedSec) >= int64(maxHostBudget/time.Second) {
+			hostBudget = maxHostBudget
+		} else {
+			hostBudget = time.Duration(requestedSec) * time.Second
+		}
+	}
+	if maxHostBudget > 0 && hostBudget > maxHostBudget {
+		hostBudget = maxHostBudget
+	}
+	if hostBudget <= 0 {
+		return base
+	}
+	needed := hostBudget + hostRequestTimeoutMargin
+	if needed > base {
+		return needed
+	}
+	return base
+}
+
 func (c *HostClient) noTimeoutClient() *http.Client {
 	if c == nil {
 		return nil
@@ -322,10 +369,14 @@ func (c *HostClient) doJSON(ctx context.Context, method, path string, reqBody an
 	return c.doJSONWithHeaders(ctx, method, path, nil, reqBody, respOut)
 }
 
-func (c *HostClient) doJSONLong(ctx context.Context, method, path string, reqBody any, respOut any) error {
-	cli, reqCtx, cancel := c.requestClientAndContext(ctx, c.effectiveLongOpTimeout())
+func (c *HostClient) doJSONWithTimeout(ctx context.Context, fallbackTimeout time.Duration, method, path string, reqBody any, respOut any) error {
+	cli, reqCtx, cancel := c.requestClientAndContext(ctx, fallbackTimeout)
 	defer cancel()
 	return c.doJSONWithClient(reqCtx, cli, method, path, nil, reqBody, respOut)
+}
+
+func (c *HostClient) doJSONLong(ctx context.Context, method, path string, reqBody any, respOut any) error {
+	return c.doJSONWithTimeout(ctx, c.effectiveLongOpTimeout(), method, path, reqBody, respOut)
 }
 
 func (c *HostClient) doJSONWithHeaders(ctx context.Context, method, path string, headers map[string]string, reqBody any, respOut any) error {
@@ -451,11 +502,14 @@ func (c *HostClient) ConfigSave(ctx context.Context, cfg map[string]any) error {
 // ---------------- 下载器受权能力 ----------------
 
 // ListDownloaders 采集所有 qBittorrent / Transmission 下载器快照。
+// 宿主按下载器串行采集状态与 tracker 信息，在多下载器或慢驱动场景下易超过常规 35s 预算；
+// 当 ctx 未设置 Deadline 时使用 DefaultLongOperationTimeout（3m，若 SetTimeout 更大则取较大值）；
+// 手动/交互调用方如需自定义收紧或放宽，请显式传入带 Deadline 的 ctx。
 func (c *HostClient) ListDownloaders(ctx context.Context) ([]DownloaderSnapshot, error) {
 	var out struct {
 		Downloaders []DownloaderSnapshot `json:"downloaders"`
 	}
-	if err := c.doJSON(ctx, http.MethodGet, "/host/v1/downloaders", nil, &out); err != nil {
+	if err := c.doJSONLong(ctx, http.MethodGet, "/host/v1/downloaders", nil, &out); err != nil {
 		return nil, err
 	}
 	return out.Downloaders, nil
@@ -1088,9 +1142,12 @@ func (c *HostClient) ListSites(ctx context.Context) ([]SiteSummary, error) {
 }
 
 // SiteFetch 请求宿主代表指定站点发起受控 HTTP GET/POST 请求（按 target=web|api 自动注入站点 Cookie 或 API Key、UA 与代理，严格同源/路径边界与 SSRF 校验，凭据永不出宿主）。
+// 当 ctx 未设置 Deadline 时，按 req.TimeoutSeconds（未传则按宿主 30s 上限，兼容站点自定义超时与流控等待）预留 10s 余量（默认 40s，且不低于 SetTimeout）；
+// 手动/交互调用方如需自定义收紧或放宽，请显式传入带 Deadline 的 ctx。
 func (c *HostClient) SiteFetch(ctx context.Context, req SiteFetchRequest) (*SiteFetchResponse, error) {
 	var out SiteFetchResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/sites/fetch", req, &out); err != nil {
+	fallbackTimeout := c.effectiveProxyFetchTimeout(req.TimeoutSeconds, siteFetchHostMaxTimeout, siteFetchHostMaxTimeout)
+	if err := c.doJSONWithTimeout(ctx, fallbackTimeout, http.MethodPost, "/host/v1/sites/fetch", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1098,9 +1155,12 @@ func (c *HostClient) SiteFetch(ctx context.Context, req SiteFetchRequest) (*Site
 
 // FetchSiteTorrent 请求宿主代表指定站点安全抓取并校验 .torrent 文件（复用站点 Schema、API 换票、RSS 密钥、Cookie/Passkey 与代理配置，凭据与临时链接永不出宿主）。
 // 返回的 SiteFetchTorrentResponse.Data 已自动完成 Base64 解码，可直接获取完整无损的 .torrent 原始字节。
+// 当 ctx 未设置 Deadline 时，按 req.TimeoutSeconds（封顶宿主 60s 上限；未传时按宿主 60s 上限对齐以兼容站点配置超时）预留 10s 通信/流控余量（默认 70s，且不低于 SetTimeout）；
+// 手动/交互调用方如需自定义收紧或放宽，请显式传入带 Deadline 的 ctx。
 func (c *HostClient) FetchSiteTorrent(ctx context.Context, req SiteFetchTorrentRequest) (*SiteFetchTorrentResponse, error) {
 	var out SiteFetchTorrentResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/sites/fetch-torrent", req, &out); err != nil {
+	fallbackTimeout := c.effectiveProxyFetchTimeout(req.TimeoutSeconds, siteFetchTorrentHostMaxTimeout, siteFetchTorrentHostMaxTimeout)
+	if err := c.doJSONWithTimeout(ctx, fallbackTimeout, http.MethodPost, "/host/v1/sites/fetch-torrent", req, &out); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(out.DataBase64) == "" {
@@ -1146,23 +1206,12 @@ func (c *HostClient) MatchTMDBMetadata(ctx context.Context, req TMDBMatchRequest
 }
 
 // FetchRSSFeed 通过宿主网络客户端（可选复用系统 PROXY_HOST，凭据永不出宿主）抓取 RSS XML 内容。
+// 当 ctx 未设置 Deadline 时，按 req.TimeoutSec（默认 60s，宿主上限 240s）预留 10s 余量（默认 70s、上限 250s，且不低于 SetTimeout）；
+// 手动/交互调用方如需自定义收紧或放宽，请显式传入带 Deadline 的 ctx。
 func (c *HostClient) FetchRSSFeed(ctx context.Context, req RSSFetchRequest) (*RSSFetchResponse, error) {
-	timeoutSec := req.TimeoutSec
-	if timeoutSec <= 0 {
-		timeoutSec = 60
-	}
-	if timeoutSec > 240 {
-		timeoutSec = 240
-	}
-	cli := c.httpClient
-	if c != nil && c.transport != nil {
-		cli = &http.Client{
-			Transport: c.transport,
-			Timeout:   time.Duration(timeoutSec+10) * time.Second,
-		}
-	}
 	var out RSSFetchResponse
-	if err := c.doJSONWithClient(ctx, cli, http.MethodPost, "/host/v1/metadata/rss-fetch", nil, req, &out); err != nil {
+	fallbackTimeout := c.effectiveProxyFetchTimeout(req.TimeoutSec, rssFetchHostDefaultTimeout, rssFetchHostMaxTimeout)
+	if err := c.doJSONWithTimeout(ctx, fallbackTimeout, http.MethodPost, "/host/v1/metadata/rss-fetch", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1264,9 +1313,12 @@ func (c *HostClient) SearchMedia(ctx context.Context, req MediaSearchRequest) (*
 }
 
 // NetFetch 委托宿主代发受 SSRF 防护保护的外网 HTTP GET/POST 请求（可选走宿主全局代理，代理凭据永不出宿主，不携带站点 Cookie；需要 net:fetch 权限）。
+// 当 ctx 未设置 Deadline 时，按 req.TimeoutSeconds（宿主默认 18s、上限 30s）预留 10s 余量并与默认超时取较大值（35s~40s，且不低于 SetTimeout）；
+// 手动/交互调用方如需自定义收紧或放宽，请显式传入带 Deadline 的 ctx。
 func (c *HostClient) NetFetch(ctx context.Context, req NetFetchRequest) (*NetFetchResponse, error) {
 	var out NetFetchResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/net/fetch", req, &out); err != nil {
+	fallbackTimeout := c.effectiveProxyFetchTimeout(req.TimeoutSeconds, netFetchHostDefaultTimeout, netFetchHostMaxTimeout)
+	if err := c.doJSONWithTimeout(ctx, fallbackTimeout, http.MethodPost, "/host/v1/net/fetch", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

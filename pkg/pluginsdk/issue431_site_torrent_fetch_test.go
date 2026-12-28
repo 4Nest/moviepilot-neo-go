@@ -130,18 +130,26 @@ func TestIssue431_HostClientFetchSiteTorrent_DecodeAndContextDeadline(t *testing
 		t.Fatal("expected error for invalid base64")
 	}
 
-	// 3. 尊重 ctx deadline：默认短超时会被更长 ctx deadline 覆盖，更短 ctx deadline 会提前超时
+	// 3. 尊重 ctx deadline：常规 SetTimeout 调小不会截断 FetchSiteTorrent 预算；
+	//    当无 ctx deadline 且超过取种兜底预算时超时，更长 ctx deadline 可覆盖，更短 ctx deadline 会提前超时。
 	cli.SetTimeout(50 * time.Millisecond)
+	slowResp, err := cli.FetchSiteTorrent(context.Background(), SiteFetchTorrentRequest{SiteID: 1, TorrentID: "slow"})
+	if err != nil || !bytes.Equal(slowResp.Data, rawTorrent) {
+		t.Fatalf("expected FetchSiteTorrent to ignore smaller regular SetTimeout and succeed, err=%v", err)
+	}
+
+	cli.proxyFetchTimeoutNs.Store(int64(50 * time.Millisecond))
 	_, err = cli.FetchSiteTorrent(context.Background(), SiteFetchTorrentRequest{SiteID: 1, TorrentID: "slow"})
 	assertClientTimeoutError(t, err)
 
 	longCtx, longCancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
 	defer longCancel()
-	slowResp, err := cli.FetchSiteTorrent(longCtx, SiteFetchTorrentRequest{SiteID: 1, TorrentID: "slow"})
+	slowResp, err = cli.FetchSiteTorrent(longCtx, SiteFetchTorrentRequest{SiteID: 1, TorrentID: "slow"})
 	if err != nil || !bytes.Equal(slowResp.Data, rawTorrent) {
 		t.Fatalf("expected FetchSiteTorrent to honor longer ctx deadline, err=%v", err)
 	}
 
+	cli.proxyFetchTimeoutNs.Store(0)
 	cli.SetTimeout(2 * time.Second)
 	shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer shortCancel()
