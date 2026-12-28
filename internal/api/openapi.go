@@ -1048,6 +1048,10 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 			Summary:     "获取已安装插件列表与运行状态",
 			Response200: apiRespRef,
 		},
+		"GET /api/v1/plugin/diagnostics": {
+			Summary:     "获取插件发现阶段的不兼容或损坏目录诊断信息",
+			Response200: apiRespRef,
+		},
 		"PUT /api/v1/plugin/{id}": {
 			Summary:     "更新插件配置参数（仅交互式管理员）",
 			RequestBody: openAPISchema{"type": "object", "additionalProperties": true},

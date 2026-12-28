@@ -47,6 +47,7 @@ func (s *Server) registerWorkflowPluginMCPRoutes() {
 	s.mux.HandleFunc("GET /api/v1/plugin/{$}", s.RequireAdmin(s.handleListPlugins))
 	s.mux.HandleFunc("GET /api/v1/plugin", s.RequireAdmin(s.handleListPlugins))
 	s.mux.HandleFunc("GET /api/v1/plugin/installed", s.RequireAdmin(s.handleListPlugins))
+	s.mux.HandleFunc("GET /api/v1/plugin/diagnostics", s.RequireAdmin(s.handlePluginDiagnostics))
 	s.mux.HandleFunc("GET /api/v1/plugin/nav", s.RequireUser(s.handlePluginSidebarNav))
 	s.mux.HandleFunc("GET /api/v1/plugin/dashboard/widgets", s.RequireAdmin(s.handlePluginDashboardWidgets))
 	s.mux.HandleFunc("GET /api/v1/plugin/member-view/{id}", s.RequireUser(s.handleGetPluginMemberView))
@@ -1862,16 +1863,78 @@ func (s *Server) handleWorkflowActions(w http.ResponseWriter, _ *http.Request) {
 
 // ==================== /api/v1/plugin/* ====================
 
-func (s *Server) handleListPlugins(w http.ResponseWriter, _ *http.Request) {
+type pluginListWithDiagnosticsResponse struct {
+	Plugins     any                              `json:"plugins"`
+	Diagnostics []pluginhost.DiscoveryDiagnostic `json:"diagnostics,omitempty"`
+}
+
+func (s *Server) handleListPlugins(w http.ResponseWriter, r *http.Request) {
+	includeDiag := false
+	if r != nil {
+		includeDiag = parseBoolFlag(r.URL.Query().Get("include_diagnostics"))
+	}
 	if s.deps.PluginManager != nil {
-		writeJSON(w, http.StatusOK, s.deps.PluginManager.ListPluginDetails())
+		details := s.deps.PluginManager.ListPluginDetails()
+		diags := s.deps.PluginManager.ListDiscoveryDiagnostics()
+		if len(diags) > 0 {
+			w.Header().Set("X-Plugin-Discovery-Warnings", strconv.Itoa(len(diags)))
+		}
+		if includeDiag {
+			writeJSON(w, http.StatusOK, pluginListWithDiagnosticsResponse{
+				Plugins:     details,
+				Diagnostics: diags,
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, details)
 		return
 	}
 	if s.deps.PluginHost != nil {
-		writeJSON(w, http.StatusOK, s.deps.PluginHost.ListPlugins(nil))
+		list := s.deps.PluginHost.ListPlugins(nil)
+		if includeDiag {
+			writeJSON(w, http.StatusOK, pluginListWithDiagnosticsResponse{Plugins: list})
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+		return
+	}
+	if includeDiag {
+		writeJSON(w, http.StatusOK, pluginListWithDiagnosticsResponse{Plugins: []any{}})
 		return
 	}
 	writeJSON(w, http.StatusOK, []any{})
+}
+
+func (s *Server) handlePluginDiagnostics(w http.ResponseWriter, r *http.Request) {
+	if s.deps.PluginManager == nil {
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Data: map[string]any{
+				"diagnostics": []pluginhost.DiscoveryDiagnostic{},
+			},
+		})
+		return
+	}
+	if r != nil && parseBoolFlag(r.URL.Query().Get("refresh")) {
+		if _, err := s.deps.PluginManager.Discover(r.Context()); err != nil {
+			if errors.Is(err, pluginhost.ErrManagerClosed) {
+				writeDetailError(w, http.StatusServiceUnavailable, "插件宿主已关闭")
+				return
+			}
+			writeDetailError(w, http.StatusInternalServerError, "扫描插件目录失败")
+			return
+		}
+	}
+	diags := s.deps.PluginManager.ListDiscoveryDiagnostics()
+	if diags == nil {
+		diags = []pluginhost.DiscoveryDiagnostic{}
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data: map[string]any{
+			"diagnostics": diags,
+		},
+	})
 }
 
 func (s *Server) handlePluginSidebarNav(w http.ResponseWriter, r *http.Request) {
