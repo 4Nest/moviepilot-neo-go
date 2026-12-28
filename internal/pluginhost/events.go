@@ -33,9 +33,10 @@ const (
 	maxNoticeURLRunes     = 2048
 	maxNoticeMetaRunes    = 256
 	maxNoticeTypeRunes    = 128
-	maxPrimaryKeyRunes    = 128
-	maxDownloadTitleRunes = 512
-	maxDownloadMetaRunes  = 256
+	maxPrimaryKeyRunes           = 128
+	maxDownloadTitleRunes        = 512
+	maxDownloadMetaRunes         = 256
+	maxTransferFailedReasonRunes = 512
 
 	// 结构化通知事件清洗硬上限（与宿主 notify.SanitizeNotificationContent 对齐）
 	noticeContentMaxFields          = 32
@@ -533,6 +534,9 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 			out["media_rel_path"] = relPath
 		}
 		return out, pk
+
+	case pluginsdk.EventTransferFailed:
+		return sanitizeTransferFailedPayload(in)
 
 	case pluginsdk.EventSubscribeAdded,
 		pluginsdk.EventSubscribeModified,
@@ -1913,6 +1917,138 @@ func sanitizeSubscribeLifecyclePayload(in map[string]any) (map[string]any, strin
 		pk = dto.MediaID
 	}
 	return toPayloadMap(dto), pk
+}
+
+var (
+	reTransferReasonURL           = regexp.MustCompile(`(?i)(?:https?|udp|ftp|socks5h?)://[^\s"'<>()\[\]{}]+`)
+	reTransferReasonCookie        = regexp.MustCompile(`(?i)\b((?:set-)?cookie)\s*([:=])\s*([^\s;"'<>()\[\]{}]+(?:\s*;\s*[^\s;"'<>()\[\]{}]+)*)`)
+	reTransferReasonBasic         = regexp.MustCompile(`(?i)\bbasic\s+[A-Za-z0-9+/=]{6,}`)
+	reTransferReasonSensitivePath = regexp.MustCompile(`(?i)(?:/etc/(?:passwd|shadow)|/private/etc/[^\s"'<>]*|/root/[^\s"'<>]*|[^\s"'<>]*/\.ssh(?:/[^\s"'<>]*)?|[^\s"'<>]*/(?:id_rsa|id_ed25519|app\.env|\.env)\b)`)
+	reTransferStackFrameLine      = regexp.MustCompile(`(?i)^(?:\S+\.go:\d+(?:\s+\+0x[0-9a-f]+)?|[a-z0-9_./-]+\.\([^)]+\)\.[a-z0-9_]+\(|at\s+\S+\s+\([^)]+:\d+:\d+\)|file\s+"[^"]+",\s+line\s+\d+|0x[0-9a-f]+(?:\s+0x[0-9a-f]+)*)$`)
+)
+
+// stripTransferErrorStackTrace 截断原始调用栈与 panic trace，仅保留前序可读错误摘要并折叠为单行文本。
+func stripTransferErrorStackTrace(raw string) string {
+	norm := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(norm, "\n")
+	const maxSummaryLines = 4
+	kept := make([]string, 0, maxSummaryLines)
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		low := strings.ToLower(trimmed)
+		if (strings.HasPrefix(low, "goroutine ") && strings.Contains(low, "[")) ||
+			strings.HasPrefix(low, "created by ") ||
+			strings.HasPrefix(low, "stack trace:") ||
+			low == "stack trace" ||
+			strings.HasPrefix(low, "stacktrace:") ||
+			strings.HasPrefix(low, "traceback (most recent call last)") ||
+			strings.HasPrefix(low, "runtime/debug.") ||
+			strings.HasPrefix(low, "runtime.gopanic(") ||
+			reTransferStackFrameLine.MatchString(trimmed) {
+			break
+		}
+		kept = append(kept, trimmed)
+		if len(kept) >= maxSummaryLines {
+			break
+		}
+	}
+	return stripControlChars(strings.Join(kept, " "))
+}
+
+// sanitizeTransferFailedReason 对 transfer.failed 的失败原因文本执行堆栈剥离、凭据/URL/内网 IP/敏感路径脱敏与长度截断。
+func sanitizeTransferFailedReason(raw string) string {
+	s := stripTransferErrorStackTrace(raw)
+	if s == "" {
+		return ""
+	}
+	s = reTransferReasonURL.ReplaceAllString(s, "[redacted-url]")
+	s = reTransferReasonCookie.ReplaceAllString(s, "${1}${2} ******")
+	s = reAuthHeaderSchemeForBridge.ReplaceAllString(s, "${1}******")
+	s = reBearerTokenForBridge.ReplaceAllString(s, "Bearer ******")
+	s = reTransferReasonBasic.ReplaceAllString(s, "Basic ******")
+	s = sanitizePluginReadText(s)
+	s = reSubscribeExtraLocalIP.ReplaceAllString(s, "[redacted-ip]")
+	s = reTransferReasonSensitivePath.ReplaceAllString(s, "[redacted-path]")
+	s = strings.Join(strings.Fields(s), " ")
+	return truncateNoticeRunesEllipsis(s, maxTransferFailedReasonRunes)
+}
+
+// sanitizeTransferFailedPayload 将宿主 transfer.failed 事件转换为标准脱敏 DTO：
+// 复用 transfer.complete 的白名单路径与媒体字段规则，强制 success=false，并对 reason 做凭据/堆栈脱敏与截断。
+func sanitizeTransferFailedPayload(in map[string]any) (map[string]any, string) {
+	episodes := anyToIntSlice(in["episodes"])
+	episodePtr := anyToIntPtr(in["episode"])
+	if episodePtr == nil && len(episodes) == 1 {
+		epVal := episodes[0]
+		episodePtr = &epVal
+	}
+	if len(episodes) == 0 {
+		episodes = nil
+	}
+	srcPath := sanitizePluginSavePath(anyToString(firstAny(in["src_path"], in["src"])))
+	cloudPath := sanitizePluginSavePath(anyToString(in["cloud_path"]))
+	strmPath := sanitizePluginSavePath(anyToString(in["strm_path"]))
+	relPath := sanitizePluginSavePath(anyToString(in["media_rel_path"]))
+	rawDestPath := strings.TrimSpace(anyToString(firstAny(in["dest_path"], in["dest"])))
+	destPath := ""
+	if rawDestPath != "" {
+		destPath = sanitizePluginSavePath(rawDestPath)
+	} else {
+		destPath = sanitizePluginSavePath(anyToString(firstAny(in["cloud_path"], in["media_rel_path"])))
+	}
+	transferID := anyToInt64(firstAny(in["transfer_id"], in["id"]))
+	if transferID < 0 {
+		transferID = 0
+	}
+	subID := anyToInt64(firstAny(in["subscribe_id"], in["sub_id"]))
+	if subID < 0 {
+		subID = 0
+	}
+	tmdbID := int(anyToInt64(firstAny(in["tmdb_id"], in["tmdbid"])))
+	if tmdbID < 0 {
+		tmdbID = 0
+	}
+	dto := pluginsdk.TransferFailedEventData{
+		TransferID:   transferID,
+		SubscribeID:  subID,
+		DownloadHash: strings.ToLower(sanitizePluginEventToken(anyToString(firstAny(in["download_hash"], in["hash"], in["info_hash"])), maxDownloadMetaRunes)),
+		Mode:         strings.ToLower(sanitizePluginEventMeta(anyToString(in["mode"]))),
+		SrcPath:      srcPath,
+		DestPath:     destPath,
+		DestStorage:  sanitizePluginEventMeta(anyToString(in["dest_storage"])),
+		CloudPath:    cloudPath,
+		StrmPath:     strmPath,
+		Title:        sanitizePluginEventText(anyToString(in["title"]), maxDownloadTitleRunes),
+		Year:         sanitizePluginEventMeta(anyToString(in["year"])),
+		MediaType:    sanitizePluginEventMeta(anyToString(firstAny(in["media_type"], in["type"]))),
+		TMDBID:       tmdbID,
+		Season:       anyToIntPtr(in["season"]),
+		Episode:      episodePtr,
+		Episodes:     episodes,
+		Success:      false,
+		Reason:       sanitizeTransferFailedReason(anyToString(firstAny(in["reason"], in["error"], in["errmsg"]))),
+	}
+
+	pk := ""
+	if dto.TransferID > 0 {
+		pk = strconv.FormatInt(dto.TransferID, 10)
+	} else if dto.DestPath != "" {
+		pk = dto.DestPath
+	} else if dto.SrcPath != "" {
+		pk = dto.SrcPath
+	} else if dto.DownloadHash != "" {
+		pk = dto.DownloadHash
+	} else if dto.Title != "" {
+		pk = dto.Title
+	}
+	out := toPayloadMap(dto)
+	if relPath != "" {
+		out["media_rel_path"] = relPath
+	}
+	return out, pk
 }
 
 // sanitizeDownloadFileDeletedPayload 将 download.file_deleted 事件转换为脱敏 DTO，保留清理联动字段并剥离敏感凭据与危险路径。

@@ -255,19 +255,27 @@ type TransferCompleteEventPayload struct {
 	Image         string              `json:"image,omitempty"`
 }
 
-// TransferFailedEventPayload 广播至 EventBus（供 SubscribeChain 撤回完成集并拉黑坏种）。
+// TransferFailedEventPayload 广播至 EventBus（供 SubscribeChain 撤回完成集、拉黑坏种及插件消费整理失败事件）。
 type TransferFailedEventPayload struct {
-	TransferID   int64            `json:"transfer_id,omitempty"`
-	SubscribeID  int64            `json:"subscribe_id,omitempty"`
-	TMDBID       int              `json:"tmdb_id,omitempty"`
-	Title        string           `json:"title,omitempty"`
-	MediaType    domain.MediaType `json:"media_type"`
-	Season       int              `json:"season"`
-	Episodes     []int            `json:"episodes,omitempty"`
+	TransferID     int64                 `json:"transfer_id,omitempty"`
+	SubscribeID    int64                 `json:"subscribe_id,omitempty"`
+	TMDBID         int                   `json:"tmdb_id,omitempty"`
+	Title          string                `json:"title,omitempty"`
+	Year           string                `json:"year,omitempty"`
+	MediaType      domain.MediaType      `json:"media_type"`
+	Season         int                   `json:"season"`
+	Episode        *int                  `json:"episode,omitempty"`
+	Episodes       []int                 `json:"episodes,omitempty"`
 	VersionID      string                `json:"version_id,omitempty"`
 	ContentVariant domain.ContentVariant `json:"content_variant,omitempty"`
 	DownloadHash   string                `json:"download_hash,omitempty"`
+	Mode           string                `json:"mode,omitempty"`
 	SrcPath        string                `json:"src_path"`
+	DestPath       string                `json:"dest_path,omitempty"`
+	DestStorage    string                `json:"dest_storage,omitempty"`
+	MediaRelPath   domain.MediaRelPath   `json:"media_rel_path,omitempty"`
+	CloudPath      string                `json:"cloud_path,omitempty"`
+	StrmPath       string                `json:"strm_path,omitempty"`
 	Reason         string                `json:"reason"`
 	Manual         bool                  `json:"manual,omitempty"`
 	SkipBlacklist  bool                  `json:"skip_blacklist,omitempty"`
@@ -2348,7 +2356,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			outcome.Error = compErrMsg
 			c.runTransferScrape(ctx, task, outcome)
 			c.scheduleMediaServerRefresh(ctx, task, firstNonEmptyStr(outcome.StrmPath, outcome.DestPath), tid)
-			c.publishFailure(ctx, task, tid, compErrMsg)
+			c.publishFailureWithOutcome(ctx, task, outcome, tid, compErrMsg)
 			return outcome, errors.New(compErrMsg)
 		}
 		if !sameCloudTarget {
@@ -2551,7 +2559,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			outcome.Error = compErrMsg
 			c.runTransferScrape(ctx, task, outcome)
 			c.scheduleMediaServerRefresh(ctx, task, firstNonEmptyStr(outcome.StrmPath, outcome.DestPath), tid)
-			c.publishFailure(ctx, task, tid, compErrMsg)
+			c.publishFailureWithOutcome(ctx, task, outcome, tid, compErrMsg)
 			return outcome, errors.New(compErrMsg)
 		}
 		if task.Mode == TransferModeLocalMove && !sameLocalDest {
@@ -2845,7 +2853,7 @@ func (c *TransferChain) failTask(ctx context.Context, task TransferTask, outcome
 			"span_ms", time.Since(startedAt).Milliseconds(),
 		)
 	}
-	c.publishFailure(ctx, task, tid, err.Error())
+	c.publishFailureWithOutcome(ctx, task, outcome, tid, err.Error())
 	return outcome, err
 }
 
@@ -2899,6 +2907,7 @@ func (c *TransferChain) RecordBlockedFailure(ctx context.Context, task TransferT
 			"error", msg,
 		)
 	}
+	task.DestStorage = destStorage
 	c.publishFailure(ctx, task, tid, msg)
 	return tid
 }
@@ -5416,8 +5425,43 @@ func writeTempLocalStrm(strmPath, localSrcPath string) error {
 }
 
 func (c *TransferChain) publishFailure(ctx context.Context, task TransferTask, transferID int64, reason string) {
+	c.publishFailureWithOutcome(ctx, task, nil, transferID, reason)
+}
+
+func (c *TransferChain) publishFailureWithOutcome(ctx context.Context, task TransferTask, outcome *TransferOutcome, transferID int64, reason string) {
 	if c.deps.Events == nil || task.SuppressFailureNotify {
 		return
+	}
+	var (
+		destPath, destStorage, cloudPath, strmPath string
+		actualMode                                 string
+		rel                                        domain.MediaRelPath
+	)
+	if outcome != nil {
+		destPath = outcome.DestPath
+		destStorage = outcome.DestStorage
+		cloudPath = outcome.CloudPath
+		strmPath = outcome.StrmPath
+		actualMode = string(outcome.ActualMode)
+		rel = outcome.MediaRelPath
+	}
+	if strings.TrimSpace(rel.String()) == "" {
+		rel = task.MediaRelPath
+	}
+	resolvedMode := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(actualMode, string(task.Mode))))
+	resolvedDestPath := strings.TrimSpace(firstNonEmptyStr(destPath, cloudPath))
+	resolvedDestStorage := strings.TrimSpace(firstNonEmptyStr(destStorage, task.DestStorage))
+	if resolvedDestStorage == "" {
+		if strings.TrimSpace(cloudPath) != "" {
+			resolvedDestStorage = strings.TrimSpace(firstNonEmptyStr(task.StorageSlug, "u115"))
+		} else {
+			resolvedDestStorage = "local"
+		}
+	}
+	var singleEpisode *int
+	if len(task.Episodes) == 1 && task.Episodes[0] >= 0 {
+		epVal := task.Episodes[0]
+		singleEpisode = &epVal
 	}
 	var variant domain.ContentVariant
 	if task.Parsed != nil && task.Parsed.ContentVariant != "" && task.Parsed.ContentVariant != domain.VariantMain {
@@ -5427,11 +5471,18 @@ func (c *TransferChain) publishFailure(ctx context.Context, task TransferTask, t
 		TransferID:     transferID,
 		SubscribeID:    task.SubscribeID,
 		Season:         task.Season,
+		Episode:        singleEpisode,
 		Episodes:       append([]int(nil), task.Episodes...),
 		VersionID:      task.VersionID,
 		ContentVariant: variant,
 		DownloadHash:   strings.ToLower(strings.TrimSpace(task.DownloadHash)),
-		SrcPath:        task.SrcPath,
+		Mode:           resolvedMode,
+		SrcPath:        strings.TrimSpace(task.SrcPath),
+		DestPath:       resolvedDestPath,
+		DestStorage:    resolvedDestStorage,
+		MediaRelPath:   rel,
+		CloudPath:      strings.TrimSpace(cloudPath),
+		StrmPath:       strings.TrimSpace(strmPath),
 		Reason:         reason,
 		Manual:         task.Manual,
 		SkipBlacklist:  task.SkipBlacklist,
@@ -5439,6 +5490,7 @@ func (c *TransferChain) publishFailure(ctx context.Context, task TransferTask, t
 	if task.Media != nil {
 		payload.TMDBID = task.Media.TMDBID
 		payload.Title = task.Media.Title
+		payload.Year = strings.TrimSpace(task.Media.Year)
 		payload.MediaType = task.Media.Type
 	}
 	c.deps.Events.Publish(ctx, domain.EventTransferFailed, payload)

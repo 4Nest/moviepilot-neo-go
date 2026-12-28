@@ -7,6 +7,7 @@ import "time"
 // 关键消费方（如自动入库字幕队列）应持久化最后处理的 transfer_id，并在启动后调用 /host/v1/transfer/history?since_id= 补拉。
 const (
 	EventTransferComplete    = "transfer.complete"
+	EventTransferFailed      = "transfer.failed"
 	EventSubscribeAdded      = "subscribe.added"
 	EventSubscribeMatched    = "subscribe.matched"
 	EventSubscribeModified   = "subscribe.modified"
@@ -22,6 +23,7 @@ const (
 
 var knownPluginEvents = map[string]struct{}{
 	EventTransferComplete:    {},
+	EventTransferFailed:      {},
 	EventSubscribeAdded:      {},
 	EventSubscribeMatched:    {},
 	EventSubscribeModified:   {},
@@ -45,6 +47,7 @@ func IsKnownPluginEvent(eventType string) bool {
 func KnownPluginEvents() []string {
 	return []string{
 		EventTransferComplete,
+		EventTransferFailed,
 		EventSubscribeAdded,
 		EventSubscribeMatched,
 		EventSubscribeModified,
@@ -90,6 +93,29 @@ type TransferCompleteEventData struct {
 	Episode      *int   `json:"episode,omitempty"`
 	Episodes     []int  `json:"episodes,omitempty"`
 	Success      bool   `json:"success"`
+}
+
+// TransferFailedEventData 是 transfer.failed 事件的标准脱敏载荷 DTO。
+// Success 恒为 false，Reason 为经过脱敏、堆栈剥离与长度截断的失败原因摘要（严禁暴露凭据、私有链接或原始堆栈）。
+type TransferFailedEventData struct {
+	TransferID   int64  `json:"transfer_id,omitempty"`
+	SubscribeID  int64  `json:"subscribe_id,omitempty"`
+	DownloadHash string `json:"download_hash,omitempty"`
+	Mode         string `json:"mode,omitempty"`
+	SrcPath      string `json:"src_path,omitempty"`
+	DestPath     string `json:"dest_path,omitempty"`
+	DestStorage  string `json:"dest_storage,omitempty"`
+	CloudPath    string `json:"cloud_path,omitempty"`
+	StrmPath     string `json:"strm_path,omitempty"`
+	Title        string `json:"title,omitempty"`
+	Year         string `json:"year,omitempty"`
+	MediaType    string `json:"media_type,omitempty"`
+	TMDBID       int    `json:"tmdb_id,omitempty"`
+	Season       *int   `json:"season,omitempty"`
+	Episode      *int   `json:"episode,omitempty"`
+	Episodes     []int  `json:"episodes,omitempty"`
+	Success      bool   `json:"success"`
+	Reason       string `json:"reason,omitempty"`
 }
 
 // SubscribeMatchedEventData 是 subscribe.matched 事件的标准脱敏载荷 DTO。
