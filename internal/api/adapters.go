@@ -1039,7 +1039,7 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 				}
 				completed := isPluginTorrentCompleted(t)
 				queueWaiting := isPluginTorrentQueueWaiting(t, completed)
-				torrents = append(torrents, map[string]any{
+				row := map[string]any{
 					"hash":          t.Hash,
 					"name":          t.Name,
 					"size":          t.Size,
@@ -1061,7 +1061,14 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 					"tracker":       pluginhost.SanitizePluginTrackerURL(t.Tracker),
 					"tracker_msg":   trackerMsg,
 					"error_string":  t.ErrorString,
-				})
+				}
+				if infoHashV1 := downloader.NormalizeHash(t.InfoHashV1); infoHashV1 != "" {
+					row["infohash_v1"] = infoHashV1
+				}
+				if infoHashV2 := downloader.NormalizeHash(t.InfoHashV2); infoHashV2 != "" {
+					row["infohash_v2"] = infoHashV2
+				}
+				torrents = append(torrents, row)
 			}
 			snap.Torrents = torrents
 		} else {
