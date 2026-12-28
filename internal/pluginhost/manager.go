@@ -195,6 +195,7 @@ type Manager struct {
 	installLocks      map[string]*sync.Mutex    // key: canonical plugin ID 或 cfg:<ns>
 	opLocks           map[string]*sync.Mutex    // key: lower(pluginID) 每插件生命周期互斥锁（BUG-212/249）
 	inFlightInstalls  map[string]struct{}       // key: lower(pluginID) 单飞安装标记（冲突返回 409）
+	discoveryDiagnostics    []DiscoveryDiagnostic // 最近一次 Discover 收集的异常/不兼容目录诊断（每次 Discover 覆盖刷新）
 	lifecycleListener       func(pluginID, event string)
 	extraLifecycleListeners []func(pluginID, event string)
 	closed            bool
@@ -583,6 +584,7 @@ func prepareRunAndPIDDirs(preferredRunDir, pluginsDir string) (runDir, pidDir st
 }
 
 // Discover 扫描 <CONFIG_DIR>/plugins/<dir>/manifest.yaml 并注册全部合法外挂插件（同时加载授权快照、校验命名空间唯一归属与探测外部依赖）。
+// 对缺失 manifest.yaml、包含不兼容清单（如 manifest.json）或 manifest.yaml 校验失败的插件目录，输出脱敏结构化告警并记录诊断快照。
 func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
 	if err := m.beginLifecycleOp(); err != nil {
 		return nil, err
@@ -590,32 +592,120 @@ func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
 	defer m.endLifecycleOp()
 
 	if strings.TrimSpace(m.cfg.PluginsDir) == "" {
+		m.setDiscoveryDiagnostics(nil)
 		return nil, nil
 	}
 	entries, err := os.ReadDir(m.cfg.PluginsDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			m.setDiscoveryDiagnostics(nil)
 			return nil, nil
 		}
 		return nil, fmt.Errorf("扫描插件目录失败 (%s): %w", m.cfg.PluginsDir, err)
 	}
 
-	var discovered []pluginsdk.Manifest
+	pluginsRootReal := resolveRealDirPath(m.cfg.PluginsDir)
+	nowStr := currentDiagnosticTimestamp()
+	var (
+		discovered []pluginsdk.Manifest
+		diags      []DiscoveryDiagnostic
+	)
+	recordDiag := func(d DiscoveryDiagnostic) {
+		diags = append(diags, d)
+		m.logDiscoveryDiagnostic(d)
+	}
+
 	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+		dirName := entry.Name()
+		pluginDir := filepath.Join(m.cfg.PluginsDir, dirName)
+		if isIgnoredHostPluginSubdir(dirName, pluginDir, m.runDir, m.pidDir) {
 			continue
 		}
-		pluginDir := filepath.Join(m.cfg.PluginsDir, entry.Name())
-		manifestPath := filepath.Join(pluginDir, "manifest.yaml")
-		if _, err := os.Stat(manifestPath); err != nil {
+
+		isSymlink := entry.Type()&os.ModeSymlink != 0
+		if !entry.IsDir() && !isSymlink {
 			continue
 		}
-		manifest, err := pluginsdk.LoadManifestFile(manifestPath)
-		if err != nil {
-			m.logHost("ERROR", "plugin", "忽略非法插件清单", map[string]any{
-				"dir":   entry.Name(),
-				"error": err.Error(),
+		var pluginDirReal string
+		if isSymlink {
+			targetReal, evalErr := filepath.EvalSymlinks(pluginDir)
+			if evalErr != nil {
+				recordDiag(DiscoveryDiagnostic{
+					Directory:  dirName,
+					Code:       DiagnosticCodeManifestUnsafePath,
+					Expected:   expectedNeoGoManifestContract,
+					Detected:   []string{"symlink_outside_plugins_dir"},
+					Reason:     "插件目录为无效或悬空符号链接，已出于安全原因拒绝扫描",
+					Suggestion: "请移除该符号链接，并将合法的 Neo-Go 插件目录直接置于 plugins 目录下。",
+					DetectedAt: nowStr,
+				})
+				continue
+			}
+			st, statErr := os.Stat(targetReal)
+			if statErr != nil || !st.IsDir() {
+				// 指向普通文件的符号链接按非目录静默跳过，不产生误报。
+				continue
+			}
+			if !isStrictSubpath(targetReal, pluginsRootReal) {
+				recordDiag(DiscoveryDiagnostic{
+					Directory:  dirName,
+					Code:       DiagnosticCodeManifestUnsafePath,
+					Expected:   expectedNeoGoManifestContract,
+					Detected:   []string{"symlink_outside_plugins_dir"},
+					Reason:     "插件目录为指向插件根目录之外的符号链接，已出于安全原因拒绝扫描",
+					Suggestion: "请移除目录外符号链接，并将合法的 Neo-Go 插件目录直接置于 plugins 目录下。",
+					DetectedAt: nowStr,
+				})
+				continue
+			}
+			pluginDirReal = filepath.Clean(targetReal)
+		} else {
+			pluginDirReal = resolveRealDirPath(pluginDir)
+		}
+
+		rawManifest, status := safeReadFileWithinDir(pluginDirReal, pluginDir, "manifest.yaml", maxPluginManifestYAMLBytes)
+		switch status {
+		case probeFileNotFound:
+			recordDiag(diagnoseMissingManifestYAML(dirName, pluginDirReal, pluginDir, nowStr))
+			continue
+		case probeFileUnsafeSymlink:
+			recordDiag(DiscoveryDiagnostic{
+				Directory:  dirName,
+				Code:       DiagnosticCodeManifestUnsafePath,
+				Expected:   expectedNeoGoManifestContract,
+				Detected:   []string{"manifest.yaml", "symlink_outside_plugin_dir"},
+				Reason:     "manifest.yaml 为指向插件目录之外的符号链接，已出于安全原因拒绝读取与加载",
+				Suggestion: "请移除不安全的符号链接并提供插件目录内的合法 manifest.yaml。",
+				DetectedAt: nowStr,
 			})
+			continue
+		case probeFileTruncated:
+			recordDiag(DiscoveryDiagnostic{
+				Directory:  dirName,
+				Code:       DiagnosticCodeInvalidManifest,
+				Expected:   expectedNeoGoManifestContract,
+				Detected:   []string{"manifest.yaml", "manifest.yaml_oversized"},
+				Reason:     "manifest.yaml 超过大小上限（256 KiB），已出于安全原因拒绝加载",
+				Suggestion: "请检查 manifest.yaml 是否损坏或被异常填充，并恢复标准 Neo-Go Plugin API v1 清单。",
+				DetectedAt: nowStr,
+			})
+			continue
+		case probeFileNotRegular, probeFileReadError:
+			recordDiag(DiscoveryDiagnostic{
+				Directory:  dirName,
+				Code:       DiagnosticCodeInvalidManifest,
+				Expected:   expectedNeoGoManifestContract,
+				Detected:   []string{"manifest.yaml"},
+				Reason:     "manifest.yaml 无法作为普通文件读取，已拒绝加载",
+				Suggestion: "请检查插件目录中 manifest.yaml 的文件类型与权限。",
+				DetectedAt: nowStr,
+			})
+			continue
+		}
+
+		manifest, err := pluginsdk.ParseManifest(rawManifest)
+		if err != nil {
+			recordDiag(diagnoseInvalidManifestYAML(dirName, rawManifest, err, nowStr, m.cfg.PluginsDir, pluginsRootReal, pluginDir, pluginDirReal))
 			continue
 		}
 
@@ -633,7 +723,7 @@ func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
 				nsErr = fmt.Errorf("插件 ID 大小写冲突：已加载插件 %q，拒绝加载变体 %q", existingID, manifest.ID)
 			} else if existingDir != "" && filepath.Clean(existingDir) != filepath.Clean(pluginDir) {
 				if _, statErr := os.Stat(existingDir); statErr == nil {
-					nsErr = fmt.Errorf("插件 ID %q 重复：已在目录 %s 加载，拒绝从 %s 重复加载", manifest.ID, existingDir, pluginDir)
+					nsErr = fmt.Errorf("插件 ID %q 重复：已在目录 %s 加载，拒绝从 %s 重复加载", manifest.ID, filepath.Base(existingDir), dirName)
 				}
 			}
 		}
@@ -660,10 +750,15 @@ func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
 		m.mu.Unlock()
 
 		if nsErr != nil {
-			m.logHost("ERROR", "plugin:"+manifest.ID, "拒绝加载 storage_namespace 冲突的插件", map[string]any{
-				"dir":               entry.Name(),
-				"storage_namespace": manifest.StorageNamespace,
-				"error":             nsErr.Error(),
+			cleanErr := sanitizeDiagnosticText(nsErr.Error(), m.cfg.PluginsDir, pluginsRootReal, pluginDir, pluginDirReal)
+			recordDiag(DiscoveryDiagnostic{
+				Directory:  dirName,
+				Code:       DiagnosticCodeNamespaceConflict,
+				Expected:   expectedNeoGoManifestContract,
+				Detected:   []string{"manifest.yaml", "namespace_conflict"},
+				Reason:     cleanErr,
+				Suggestion: "请移除重复的插件目录，确保每个插件 ID 与 storage_namespace 全局唯一。",
+				DetectedAt: nowStr,
 			})
 			continue
 		}
@@ -684,6 +779,7 @@ func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
 
 		discovered = append(discovered, *manifest)
 	}
+	m.setDiscoveryDiagnostics(diags)
 	sort.Slice(discovered, func(i, j int) bool {
 		if discovered[i].Order != discovered[j].Order {
 			return discovered[i].Order < discovered[j].Order

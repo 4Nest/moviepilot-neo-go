@@ -2984,10 +2984,17 @@ func (s *Server) handleSystemModuleTest(w http.ResponseWriter, r *http.Request) 
 					running++
 				}
 			}
+			diags := s.deps.PluginManager.ListDiscoveryDiagnostics()
 			ok = true
 			details["total"] = len(list)
 			details["running"] = running
-			msg = fmt.Sprintf("插件宿主运行正常（运行中 %d/%d）", running, len(list))
+			if len(diags) > 0 {
+				details["incompatible_count"] = len(diags)
+				details["diagnostics"] = diags
+				msg = fmt.Sprintf("插件宿主运行正常（运行中 %d/%d，发现 %d 个不兼容或异常插件目录）", running, len(list), len(diags))
+			} else {
+				msg = fmt.Sprintf("插件宿主运行正常（运行中 %d/%d）", running, len(list))
+			}
 		}
 
 	default:
