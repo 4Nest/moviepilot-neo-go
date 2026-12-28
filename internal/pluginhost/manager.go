@@ -45,7 +45,35 @@ var (
 	ErrManagerClosed = errors.New("插件宿主已关闭")
 	// ErrCronJobRunning 标识目标插件定时任务正在执行中，单飞跳过本次重入（BUG-256）。
 	ErrCronJobRunning = errors.New("插件定时任务正在执行中，跳过重入")
+	// ErrConfigRevisionConflict 标识插件配置写入携带的修订版本（If-Match / X-Config-Revision）已过期，拒绝覆盖更新的配置。
+	ErrConfigRevisionConflict = errors.New("插件配置版本冲突，请重新读取最新配置后再保存")
 )
+
+// pluginConfigState 维护单个 storage_namespace 的短持配置序列化锁与单调递增提交版本号。
+// 锁序约束：opLock -> configState.mu -> mp.mu；严禁持有 configState.mu 跨 UDS/HTTP 调用插件 RPC，
+// 从而保证 Init 内回调 /host/v1/config 以及插件持内部锁调 /host/v1/config 均绝不死锁。
+type pluginConfigState struct {
+	mu  sync.Mutex
+	rev uint64
+}
+
+type configWriteCondition struct {
+	enforced bool
+	wildcard bool
+	revs     []uint64
+}
+
+type configRevisionConflictError struct {
+	current uint64
+}
+
+func (e *configRevisionConflictError) Error() string {
+	return fmt.Sprintf("%s (current_revision=%d)", ErrConfigRevisionConflict.Error(), e.current)
+}
+
+func (e *configRevisionConflictError) Unwrap() error {
+	return ErrConfigRevisionConflict
+}
 
 func actionTimeoutFor(cleanAction string) time.Duration {
 	a := strings.ToLower(strings.TrimSpace(cleanAction))
@@ -192,10 +220,11 @@ type Manager struct {
 	plugins           map[string]*managedPlugin // key: normalizePluginIDKey(Manifest.ID)（统一小写规范键）
 	namespaceOwners   map[string]string         // key: lower(storage_namespace) -> canonical plugin ID（BUG-245）
 	tokenIndex        map[string]*managedPlugin // key: active scoped token
-	installLocks      map[string]*sync.Mutex    // key: canonical plugin ID 或 cfg:<ns>
-	opLocks           map[string]*sync.Mutex    // key: lower(pluginID) 每插件生命周期互斥锁（BUG-212/249）
-	inFlightInstalls  map[string]struct{}       // key: lower(pluginID) 单飞安装标记（冲突返回 409）
-	discoveryDiagnostics    []DiscoveryDiagnostic // 最近一次 Discover 收集的异常/不兼容目录诊断（每次 Discover 覆盖刷新）
+	installLocks         map[string]*sync.Mutex        // key: canonical plugin ID
+	opLocks              map[string]*sync.Mutex        // key: lower(pluginID) 每插件生命周期互斥锁（BUG-212/249）
+	configStates         map[string]*pluginConfigState // key: normalizeNamespaceKey(ns) 每命名空间配置序列化与版本号边界
+	inFlightInstalls     map[string]struct{}           // key: lower(pluginID) 单飞安装标记（冲突返回 409）
+	discoveryDiagnostics []DiscoveryDiagnostic         // 最近一次 Discover 收集的异常/不兼容目录诊断（每次 Discover 覆盖刷新）
 	lifecycleListener       func(pluginID, event string)
 	extraLifecycleListeners []func(pluginID, event string)
 	closed            bool
@@ -251,6 +280,7 @@ func NewManager(cfg Config, caps Capabilities) (*Manager, error) {
 		tokenIndex:       make(map[string]*managedPlugin),
 		installLocks:     make(map[string]*sync.Mutex),
 		opLocks:          make(map[string]*sync.Mutex),
+		configStates:     make(map[string]*pluginConfigState),
 		inFlightInstalls: make(map[string]struct{}),
 		cronTickInterval: 30 * time.Second,
 		cronInFlight:     make(map[string]cronFlightEntry),
@@ -384,6 +414,92 @@ func (m *Manager) pluginOpLock(pluginID string) *sync.Mutex {
 	lk := &sync.Mutex{}
 	m.opLocks[key] = lk
 	return lk
+}
+
+// configState 返回单个 storage_namespace 共享的配置序列化锁与修订版本状态。
+func (m *Manager) configState(ns string) *pluginConfigState {
+	key := normalizeNamespaceKey(ns)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.configStates == nil {
+		m.configStates = make(map[string]*pluginConfigState)
+	}
+	if st, ok := m.configStates[key]; ok {
+		return st
+	}
+	st := &pluginConfigState{}
+	m.configStates[key] = st
+	return st
+}
+
+func (m *Manager) configRevision(ns string) uint64 {
+	st := m.configState(ns)
+	st.mu.Lock()
+	rev := st.rev
+	st.mu.Unlock()
+	return rev
+}
+
+func formatConfigETag(rev uint64) string {
+	return fmt.Sprintf(`"cfg-rev-%d"`, rev)
+}
+
+func parseConfigRevisionToken(token string) (uint64, bool) {
+	t := strings.TrimSpace(token)
+	if t == "" {
+		return 0, false
+	}
+	if strings.HasPrefix(t, "W/") || strings.HasPrefix(t, "w/") {
+		t = strings.TrimSpace(t[2:])
+	}
+	t = strings.Trim(t, `"`)
+	t = strings.TrimSpace(t)
+	if strings.HasPrefix(strings.ToLower(t), "cfg-rev-") {
+		t = t[len("cfg-rev-"):]
+	}
+	rev, err := strconv.ParseUint(t, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return rev, true
+}
+
+func parseConfigWriteCondition(ifMatch, revHeader string) configWriteCondition {
+	raw := strings.TrimSpace(ifMatch)
+	if raw == "" {
+		raw = strings.TrimSpace(revHeader)
+	}
+	if raw == "" {
+		return configWriteCondition{}
+	}
+	cond := configWriteCondition{enforced: true}
+	if raw == "*" {
+		cond.wildcard = true
+		return cond
+	}
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p == "*" {
+			cond.wildcard = true
+			return cond
+		}
+		if rev, ok := parseConfigRevisionToken(p); ok {
+			cond.revs = append(cond.revs, rev)
+		}
+	}
+	return cond
+}
+
+func (c configWriteCondition) matches(current uint64) bool {
+	if !c.enforced || c.wildcard {
+		return true
+	}
+	for _, r := range c.revs {
+		if r == current {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) isClosed() bool {
@@ -2855,28 +2971,55 @@ func (m *Manager) syncPluginRuntimeStatusIfDirty(mp *managedPlugin, rt pluginRun
 }
 
 // syncPluginRuntimeStatus 在插件通过能力桥更新配置后即时拉取 /_internal/health 同步 enabled / sidebar_nav / cron_jobs，
-// 避免宿主需等待下一轮 15s 健康心跳才感知启用态变更。
+// 避免宿主需等待下一轮 15s 健康心跳才感知启用态变更；同时校验配置版本与实例代际，防止旧健康响应覆写更新的 Init 状态。
 func (m *Manager) syncPluginRuntimeStatus(ctx context.Context, mp *managedPlugin, rt pluginRuntime) {
 	if mp == nil || rt == nil || rt.Client() == nil {
 		return
 	}
+	mp.mu.RLock()
+	same := !mp.uninstalled && mp.runtime == rt && mp.state == StateRunning
+	gen := mp.runtimeGen
+	ns := mp.manifest.StorageNamespace
+	pid := mp.manifest.ID
+	mp.mu.RUnlock()
+	if !same {
+		return
+	}
+	preRev := m.configRevision(ns)
+
 	hCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var hResp pluginsdk.HealthResponse
 	if err := callPluginJSON(hCtx, rt.Client(), rt.Token(), http.MethodGet, "/_internal/health", nil, &hResp); err != nil || !hResp.OK {
 		return
 	}
+
+	st := m.configState(ns)
+	st.mu.Lock()
+	curRev := st.rev
+	if curRev != preRev {
+		// 探测期间已有更新的配置提交，绝不拿旧健康响应覆盖运行态；若存在高于 preRev 的未同步脏版本，确保脏标记不被吞掉。
+		if mp.runtimeStatusDirtyRev.Load() > preRev {
+			mp.runtimeStatusDirty.Store(true)
+		}
+		st.mu.Unlock()
+		return
+	}
+	var changed bool
 	mp.mu.Lock()
-	changed := mp.enabled != hResp.Enabled
-	mp.enabled = hResp.Enabled
-	if hResp.SidebarNav != nil {
-		mp.sidebarNav = hResp.SidebarNav
+	if !mp.uninstalled && mp.runtime == rt && mp.runtimeGen == gen && mp.state == StateRunning && curRev >= mp.runtimeStatusRev {
+		changed = mp.enabled != hResp.Enabled
+		mp.enabled = hResp.Enabled
+		if hResp.SidebarNav != nil {
+			mp.sidebarNav = hResp.SidebarNav
+		}
+		if hResp.CronJobs != nil {
+			mp.cronJobs = hResp.CronJobs
+		}
+		mp.runtimeStatusRev = curRev
 	}
-	if hResp.CronJobs != nil {
-		mp.cronJobs = hResp.CronJobs
-	}
-	pid := mp.manifest.ID
 	mp.mu.Unlock()
+	st.mu.Unlock()
 	if changed {
 		m.notifyLifecycle(pid, "config_updated")
 	}
@@ -3213,6 +3356,9 @@ func (m *Manager) GetPluginConfig(ctx context.Context, pluginID string) (map[str
 // SavePluginConfig 保存配置并实时向运行中插件重发 Init 热生效；若 Init 失败自动回滚至旧配置并恢复健康态。
 // B-12：加持 pluginOpLock 与 Start/Stop/Restart/Uninstall 严格串行，并校验 runtime 实例代际，
 // 杜绝并发重启/卸载导致误回滚或旧 Init 响应污染新实例。
+// Issue #487：与 /host/v1/config 共享 per-storage-namespace 的短持 configState 锁与单调修订版本 rev，
+// 在调用 /_internal/init 前释放 configState.mu 杜绝 Init 内回调及跨进程 AB-BA 死锁；
+// 并在 Init 返回后通过版本号校验与有界收敛同步确保落盘配置、插件 Init、cron/enabled 及 dirty 状态完全一致。
 func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map[string]any) error {
 	if err := m.beginLifecycleOp(); err != nil {
 		return err
@@ -3236,23 +3382,29 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 	if mp != nil {
 		ns = mp.getManifest().StorageNamespace
 	}
-	cfgLock := m.pluginInstallLock("cfg:" + strings.ToLower(strings.TrimSpace(ns)))
-	cfgLock.Lock()
-	defer cfgLock.Unlock()
+	st := m.configState(ns)
 
+	// 在短持 configState.mu 临界区内原子完成“读旧快照 + 写新配置 + 推进版本号”，调用插件 Init 前立即释放以杜绝死锁。
+	st.mu.Lock()
 	// BUG-252：读取旧配置快照失败时必须 fail-closed 立即中止保存，严禁以空 map 作为回滚快照覆盖持久化旧配置。
-	oldCfg, oldErr := m.getConfig(ctx, ns)
+	oldCfg, oldErr := m.getConfigLocked(ctx, ns)
 	if oldErr != nil {
+		st.mu.Unlock()
 		return fmt.Errorf("读取插件 %s 旧配置快照失败，中止保存: %w", pluginID, oldErr)
 	}
 	if oldCfg == nil {
 		oldCfg = map[string]any{}
 	}
 	oldSnapshot := deepCloneJSONMap(oldCfg)
-
-	if err := m.saveConfig(ctx, ns, cfg); err != nil {
+	committedCfg := deepCloneJSONMap(cfg)
+	if err := m.saveConfigLocked(ctx, ns, committedCfg); err != nil {
+		st.mu.Unlock()
 		return err
 	}
+	st.rev++
+	writeRev := st.rev
+	st.mu.Unlock()
+
 	if mp == nil {
 		return nil
 	}
@@ -3269,47 +3421,75 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 	}
 	if state == StateRunning && rt != nil && rt.Client() != nil {
 		dataDir, tempDir, _ := ensurePluginPrivateDirs(m.configDir(), manifest.ID)
-		initCtx, initCancel := withDefaultTimeout(ctx, DefaultInternalCallTimeout)
-		defer initCancel()
-		var initResp pluginsdk.InitResponse
-		var initFailErr error
-		if err := callPluginJSON(initCtx, rt.Client(), rt.Token(), http.MethodPost, "/_internal/init", pluginsdk.InitRequest{
-			PluginID:         manifest.ID,
-			StorageNamespace: manifest.StorageNamespace,
-			Superuser:        m.cfg.Superuser,
-			CoreVersion:      m.cfg.CoreVersion,
-			DataDir:          dataDir,
-			TempDir:          tempDir,
-			Config:           cfg,
-			HostFeatures:     m.HostFeatures(),
-		}, &initResp); err != nil {
-			initFailErr = err
-		} else if !initResp.OK {
-			// BUG-255：热更新 InitResponse.OK == false 明确视为拒绝配置并回滚
-			msg := strings.TrimSpace(initResp.Message)
-			if msg == "" {
-				msg = "插件拒绝应用新配置 (ok=false)"
+		applyInit := func(targetCfg map[string]any) (pluginsdk.InitResponse, error) {
+			initCtx, initCancel := withDefaultTimeout(ctx, DefaultInternalCallTimeout)
+			defer initCancel()
+			var resp pluginsdk.InitResponse
+			if err := callPluginJSON(initCtx, rt.Client(), rt.Token(), http.MethodPost, "/_internal/init", pluginsdk.InitRequest{
+				PluginID:         manifest.ID,
+				StorageNamespace: manifest.StorageNamespace,
+				Superuser:        m.cfg.Superuser,
+				CoreVersion:      m.cfg.CoreVersion,
+				DataDir:          dataDir,
+				TempDir:          tempDir,
+				Config:           targetCfg,
+				HostFeatures:     m.HostFeatures(),
+			}, &resp); err != nil {
+				return resp, err
 			}
-			initFailErr = fmt.Errorf("插件 %s 配置热更新被拒绝: %s", manifest.ID, msg)
+			if !resp.OK {
+				// BUG-255：热更新 InitResponse.OK == false 明确视为拒绝配置并回滚
+				msg := strings.TrimSpace(resp.Message)
+				if msg == "" {
+					msg = "插件拒绝应用新配置 (ok=false)"
+				}
+				return resp, fmt.Errorf("插件 %s 配置热更新被拒绝: %s", manifest.ID, msg)
+			}
+			return resp, nil
 		}
 
-		// 校验 runtime 实例指针与代际；初始化失败时无论插件是否因坏配置崩溃退出，只要未卸载且宿主未关闭，必须回滚旧配置并恢复健康态。
-		mp.mu.Lock()
-		sameRuntime := !mp.uninstalled && mp.runtime == rt && mp.runtimeGen == gen && mp.state == StateRunning
-		shouldRollback := !mp.uninstalled && !m.isClosed() && !mp.launchAborted
+		appliedCfg := committedCfg
+		appliedRev := writeRev
+		initResp, initFailErr := applyInit(appliedCfg)
+
+		// 校验 runtime 实例指针与代际；初始化失败时无论插件是否因坏配置崩溃退出，只要未卸载且宿主未关闭，
+		// 在确认期间未被并发 /host/v1/config 新写入覆盖（CAS: st.rev == writeRev）的前提下回滚旧配置并恢复健康态。
 		if initFailErr != nil {
-			mp.mu.Unlock()
+			mp.mu.RLock()
+			sameRuntime := !mp.uninstalled && mp.runtime == rt && mp.runtimeGen == gen && mp.state == StateRunning
+			shouldRollback := !mp.uninstalled && !m.isClosed() && !mp.launchAborted
+			mp.mu.RUnlock()
 			if !shouldRollback {
 				return initFailErr
 			}
-			// BUG-106 / BUG-252 / H20-R10-03：init 失败或崩溃退出均立即回滚持久化旧配置；回滚失败合并报错告警，不静默吞错
-			if rbErr := m.saveConfig(context.Background(), ns, oldSnapshot); rbErr != nil {
+
+			st.mu.Lock()
+			superseded := st.rev != writeRev
+			var (
+				rbErr              error
+				latestAfterFail    map[string]any
+				latestRevAfterFail uint64
+			)
+			if !superseded {
+				// BUG-106 / BUG-252 / H20-R10-03：仅在无更新并发写覆盖时回滚持久化旧配置；回滚失败合并报错告警，不静默吞错
+				rbErr = m.saveConfigLocked(context.Background(), ns, oldSnapshot)
+				if rbErr == nil {
+					st.rev++
+				}
+			} else {
+				latestAfterFail, _ = m.getConfigLocked(context.Background(), ns)
+				latestRevAfterFail = st.rev
+			}
+			st.mu.Unlock()
+
+			if !superseded && rbErr != nil {
 				m.logHost("ERROR", "plugin:"+manifest.ID, "热更新配置失败且回滚旧配置失败", map[string]any{
 					"init_error":     initFailErr.Error(),
 					"rollback_error": rbErr.Error(),
 				})
 				return fmt.Errorf("%w（且回滚旧配置失败: %v）", initFailErr, rbErr)
 			}
+
 			needRestartRecover := !sameRuntime
 			if !needRestartRecover && strings.TrimSpace(mpDir) != "" {
 				// 防止子进程刚 os.Exit 导致连接 EOF 先于 Watchdog cleanupAfterExit 到达：做一次快速健康探测确认进程是否存活
@@ -3330,24 +3510,123 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 					})
 					return fmt.Errorf("%w（已回滚旧配置，但恢复插件运行失败: %v）", initFailErr, recErr)
 				}
+			} else if superseded && sameRuntime && latestAfterFail != nil {
+				// 期间已有更新的 /host/v1/config 提交且进程仍健康存活：尽力将最新落盘配置同步回运行时，避免内存残留被拒配置。
+				if syncResp, syncErr := applyInit(latestAfterFail); syncErr == nil {
+					st.mu.Lock()
+					if st.rev == latestRevAfterFail {
+						if m.commitRuntimeInitStateLocked(mp, rt, gen, latestRevAfterFail, syncResp, true) {
+							st.mu.Unlock()
+							m.notifyLifecycle(manifest.ID, "config_updated")
+							return initFailErr
+						}
+					}
+					st.mu.Unlock()
+				}
 			}
 			return initFailErr
 		}
-		if sameRuntime {
-			mp.enabled = initResp.Enabled
-			if initResp.SidebarNav != nil {
-				mp.sidebarNav = initResp.SidebarNav
+
+		// Init 成功：若在 Init 飞行期间插件内部 /host/v1/config 提交了更新配置（st.rev != appliedRev），
+		// 在有界轮次内追赶最新落盘配置，确保插件运行态（Init / enabled / sidebar_nav / cron_jobs / dirty）与持久化完全一致。
+		const maxConfigSyncRounds = 3
+		for round := 0; round < maxConfigSyncRounds; round++ {
+			st.mu.Lock()
+			curRev := st.rev
+			if curRev == appliedRev {
+				sameRuntime := m.commitRuntimeInitStateLocked(mp, rt, gen, appliedRev, initResp, true)
+				st.mu.Unlock()
+				if sameRuntime {
+					m.notifyLifecycle(manifest.ID, "config_updated")
+				}
+				return nil
 			}
-			if initResp.CronJobs != nil {
-				mp.cronJobs = initResp.CronJobs
+			latestCfg, readErr := m.getConfigLocked(ctx, ns)
+			st.mu.Unlock()
+			if readErr != nil {
+				return nil
 			}
+			if latestCfg == nil {
+				latestCfg = map[string]any{}
+			}
+			// 若新提交的配置内容与刚成功 Init 的配置语义等价（如插件在 Init 内原样回写），直接收敛，无需重复发 Init。
+			if jsonMapsEqual(appliedCfg, latestCfg) {
+				st.mu.Lock()
+				if st.rev == curRev {
+					sameRuntime := m.commitRuntimeInitStateLocked(mp, rt, gen, curRev, initResp, true)
+					st.mu.Unlock()
+					if sameRuntime {
+						m.notifyLifecycle(manifest.ID, "config_updated")
+					}
+					return nil
+				}
+				st.mu.Unlock()
+				appliedCfg = deepCloneJSONMap(latestCfg)
+				appliedRev = curRev
+				continue
+			}
+
+			mp.mu.RLock()
+			stillSame := !mp.uninstalled && mp.runtime == rt && mp.runtimeGen == gen && mp.state == StateRunning
+			mp.mu.RUnlock()
+			if !stillSame {
+				return nil
+			}
+
+			nextResp, nextErr := applyInit(latestCfg)
+			if nextErr != nil {
+				m.logHost("WARN", "plugin:"+manifest.ID, "同步并发更新的最新配置至运行时失败", map[string]any{
+					"error": nextErr.Error(),
+				})
+				return nextErr
+			}
+			appliedCfg = deepCloneJSONMap(latestCfg)
+			appliedRev = curRev
+			initResp = nextResp
 		}
-		mp.mu.Unlock()
+
+		// 达到最大追赶轮次（例如插件每次 Init 都会主动写入变动字段）：应用最后一次成功响应，且仅清理 <= appliedRev 的脏标记。
+		st.mu.Lock()
+		sameRuntime := m.commitRuntimeInitStateLocked(mp, rt, gen, appliedRev, initResp, st.rev == appliedRev)
+		st.mu.Unlock()
 		if sameRuntime {
 			m.notifyLifecycle(manifest.ID, "config_updated")
 		}
 	}
 	return nil
+}
+
+// commitRuntimeInitStateLocked 假定调用方已持有对应 namespace 的 configState.mu（锁序：opLock -> configState.mu -> mp.mu）。
+func (m *Manager) commitRuntimeInitStateLocked(mp *managedPlugin, rt pluginRuntime, gen uint64, appliedRev uint64, initResp pluginsdk.InitResponse, clearDirty bool) bool {
+	mp.mu.Lock()
+	sameRuntime := !mp.uninstalled && mp.runtime == rt && mp.runtimeGen == gen && mp.state == StateRunning
+	if sameRuntime && appliedRev >= mp.runtimeStatusRev {
+		mp.enabled = initResp.Enabled
+		if initResp.SidebarNav != nil {
+			mp.sidebarNav = initResp.SidebarNav
+		}
+		if initResp.CronJobs != nil {
+			mp.cronJobs = initResp.CronJobs
+		}
+		mp.runtimeStatusRev = appliedRev
+	}
+	mp.mu.Unlock()
+	if sameRuntime && clearDirty {
+		mp.clearRuntimeStatusDirtyUpTo(appliedRev)
+	}
+	return sameRuntime
+}
+
+func jsonMapsEqual(a, b map[string]any) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	ba, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return bytes.Equal(ba, bb)
 }
 
 func deepCloneJSONMap(src map[string]any) map[string]any {
@@ -3455,7 +3734,7 @@ func (m *Manager) deleteAllKV(ctx context.Context, ns string) error {
 	return nil
 }
 
-func (m *Manager) getConfig(ctx context.Context, ns string) (map[string]any, error) {
+func (m *Manager) getConfigLocked(ctx context.Context, ns string) (map[string]any, error) {
 	if m.caps.Config != nil {
 		cfg, err := m.caps.Config.GetPluginConfig(ctx, ns)
 		if err != nil {
@@ -3469,7 +3748,10 @@ func (m *Manager) getConfig(ctx context.Context, ns string) (map[string]any, err
 	return m.memStore.GetPluginConfig(ns), nil
 }
 
-func (m *Manager) saveConfig(ctx context.Context, ns string, cfg map[string]any) error {
+func (m *Manager) saveConfigLocked(ctx context.Context, ns string, cfg map[string]any) error {
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
 	if m.caps.Config != nil {
 		return m.caps.Config.SavePluginConfig(ctx, ns, cfg)
 	}
@@ -3477,10 +3759,66 @@ func (m *Manager) saveConfig(ctx context.Context, ns string, cfg map[string]any)
 	return nil
 }
 
-func (m *Manager) deleteConfig(ctx context.Context, ns string) error {
+func (m *Manager) deleteConfigLocked(ctx context.Context, ns string) error {
 	if m.caps.Config != nil {
 		return m.caps.Config.DeletePluginConfig(ctx, ns)
 	}
 	m.memStore.DeletePluginConfig(ns)
+	return nil
+}
+
+func (m *Manager) getConfigWithRev(ctx context.Context, ns string) (map[string]any, uint64, error) {
+	st := m.configState(ns)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	cfg, err := m.getConfigLocked(ctx, ns)
+	if err != nil {
+		return nil, st.rev, err
+	}
+	return cfg, st.rev, nil
+}
+
+func (m *Manager) getConfig(ctx context.Context, ns string) (map[string]any, error) {
+	cfg, _, err := m.getConfigWithRev(ctx, ns)
+	return cfg, err
+}
+
+func (m *Manager) saveConfig(ctx context.Context, ns string, cfg map[string]any) error {
+	st := m.configState(ns)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if err := m.saveConfigLocked(ctx, ns, deepCloneJSONMap(cfg)); err != nil {
+		return err
+	}
+	st.rev++
+	return nil
+}
+
+// saveConfigBridge 供内部 /host/v1/config 写路径调用：与 L4 SavePluginConfig 共享同一 per-storage-namespace 锁与修订版本，
+// 支持可选 If-Match / X-Config-Revision CAS 校验，并在同一临界区内原子推进版本号与置位 runtimeStatusDirty。
+func (m *Manager) saveConfigBridge(ctx context.Context, mp *managedPlugin, ns string, cfg map[string]any, cond configWriteCondition) (uint64, uint64, error) {
+	st := m.configState(ns)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !cond.matches(st.rev) {
+		return 0, st.rev, &configRevisionConflictError{current: st.rev}
+	}
+	if err := m.saveConfigLocked(ctx, ns, deepCloneJSONMap(cfg)); err != nil {
+		return 0, st.rev, err
+	}
+	st.rev++
+	newRev := st.rev
+	mp.markRuntimeStatusDirty(newRev)
+	return newRev, newRev, nil
+}
+
+func (m *Manager) deleteConfig(ctx context.Context, ns string) error {
+	st := m.configState(ns)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if err := m.deleteConfigLocked(ctx, ns); err != nil {
+		return err
+	}
+	st.rev++
 	return nil
 }

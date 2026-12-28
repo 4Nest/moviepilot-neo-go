@@ -58,10 +58,12 @@ type managedPlugin struct {
 	watchdogDone       chan struct{}
 
 	// 生命周期取消与卸载守卫（BUG-212 / BUG-249 / BUG-250）
-	launchCancel       context.CancelFunc
-	launchAborted      bool
-	uninstalled        bool
-	runtimeStatusDirty atomic.Bool
+	launchCancel          context.CancelFunc
+	launchAborted         bool
+	uninstalled           bool
+	runtimeStatusDirty    atomic.Bool
+	runtimeStatusDirtyRev atomic.Uint64 // 记录通过能力桥写入配置的最新脏版本号
+	runtimeStatusRev      uint64        // mp.mu 保护：当前 enabled/sidebarNav/cronJobs 已同步对应的配置版本号
 
 	// 阶段 A/B/C 新增状态字段
 	grants          *PluginGrantRecord
@@ -99,6 +101,31 @@ func (mp *managedPlugin) getManifest() pluginsdk.Manifest {
 	mp.mu.RLock()
 	defer mp.mu.RUnlock()
 	return mp.manifest
+}
+
+func (mp *managedPlugin) markRuntimeStatusDirty(rev uint64) {
+	if mp == nil {
+		return
+	}
+	for {
+		cur := mp.runtimeStatusDirtyRev.Load()
+		if rev <= cur {
+			break
+		}
+		if mp.runtimeStatusDirtyRev.CompareAndSwap(cur, rev) {
+			break
+		}
+	}
+	mp.runtimeStatusDirty.Store(true)
+}
+
+func (mp *managedPlugin) clearRuntimeStatusDirtyUpTo(rev uint64) {
+	if mp == nil {
+		return
+	}
+	if mp.runtimeStatusDirtyRev.Load() <= rev {
+		mp.runtimeStatusDirty.Store(false)
+	}
 }
 
 func (mp *managedPlugin) invalidateAssetsCacheLocked() {
@@ -264,7 +291,7 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 	}
 
 	// BUG-252：严格区分未配置与读取失败；拉起前读取配置，若持久化失败立即 fail-closed 中止启动，绝不以空配置启动插件。
-	storedCfg, err := m.getConfig(ctx, manifest.StorageNamespace)
+	storedCfg, startCfgRev, err := m.getConfigWithRev(ctx, manifest.StorageNamespace)
 	if err != nil {
 		return nil, fmt.Errorf("读取插件 %s 持久化配置失败: %w", manifest.ID, err)
 	}
@@ -451,6 +478,7 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 	mp.startedAt = time.Now()
 	mp.state = StateRunning
 	mp.enabled = initResp.Enabled
+	mp.runtimeStatusRev = startCfgRev
 	mp.lastError = ""
 	mp.proxySem = make(chan struct{}, manifest.EffectiveMaxConcurrency())
 	mp.eventCh = evCh
@@ -463,6 +491,10 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 		mp.cronJobs = initResp.CronJobs
 	}
 	mp.mu.Unlock()
+	// 若启动握手期间无更新的配置提交，清理已被本次 Init 覆盖的旧脏标记；否则保留给后续同步。
+	if m.configRevision(manifest.StorageNamespace) == startCfgRev {
+		mp.clearRuntimeStatusDirtyUpTo(startCfgRev)
+	}
 
 	if oldEvCancel != nil {
 		oldEvCancel()
@@ -632,12 +664,15 @@ func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialW
 			case <-healthTicker.C:
 				mp.mu.RLock()
 				rt := mp.runtime
+				gen := mp.runtimeGen
 				started := mp.startedAt
 				pid := mp.manifest.ID
+				ns := mp.manifest.StorageNamespace
 				mp.mu.RUnlock()
 				if rt == nil {
 					continue
 				}
+				preRev := m.configRevision(ns)
 
 				hCtx, hCancel := context.WithTimeout(wdCtx, 2*time.Second)
 				var hResp pluginsdk.HealthResponse
@@ -662,13 +697,18 @@ func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialW
 					continue
 				}
 				healthFails = 0
+				curRev := m.configRevision(ns)
 				mp.mu.Lock()
-				mp.enabled = hResp.Enabled
-				if hResp.SidebarNav != nil {
-					mp.sidebarNav = hResp.SidebarNav
-				}
-				if hResp.CronJobs != nil {
-					mp.cronJobs = hResp.CronJobs
+				// 仅当实例代际一致且心跳飞行期间配置版本未推进时，才写回运行态字段，防止旧心跳快照覆写新 Init 结果。
+				if mp.runtime == rt && mp.runtimeGen == gen && mp.state == StateRunning && curRev == preRev && curRev >= mp.runtimeStatusRev {
+					mp.enabled = hResp.Enabled
+					if hResp.SidebarNav != nil {
+						mp.sidebarNav = hResp.SidebarNav
+					}
+					if hResp.CronJobs != nil {
+						mp.cronJobs = hResp.CronJobs
+					}
+					mp.runtimeStatusRev = curRev
 				}
 				if mp.consecutiveCrashes > 0 && time.Since(started) >= m.cfg.CrashResetWindow {
 					mp.consecutiveCrashes = 0

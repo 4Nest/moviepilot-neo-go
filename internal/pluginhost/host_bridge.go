@@ -430,11 +430,13 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			}
 			switch r.Method {
 			case http.MethodGet:
-				cfg, err := m.getConfig(r.Context(), ns)
+				cfg, rev, err := m.getConfigWithRev(r.Context(), ns)
 				if err != nil {
 					writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 					return
 				}
+				w.Header().Set("ETag", formatConfigETag(rev))
+				w.Header().Set("X-Config-Revision", strconv.FormatUint(rev, 10))
 				writeBridgeJSON(w, http.StatusOK, cfg)
 			case http.MethodPut:
 				var cfg map[string]any
@@ -442,11 +444,20 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 					writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 					return
 				}
-				if err := m.saveConfig(r.Context(), ns, cfg); err != nil {
+				cond := parseConfigWriteCondition(r.Header.Get("If-Match"), r.Header.Get("X-Config-Revision"))
+				newRev, curRev, err := m.saveConfigBridge(r.Context(), mp, ns, cfg, cond)
+				if err != nil {
+					if errors.Is(err, ErrConfigRevisionConflict) {
+						w.Header().Set("ETag", formatConfigETag(curRev))
+						w.Header().Set("X-Config-Revision", strconv.FormatUint(curRev, 10))
+						writeBridgeJSON(w, http.StatusPreconditionFailed, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+						return
+					}
 					writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 					return
 				}
-				mp.runtimeStatusDirty.Store(true)
+				w.Header().Set("ETag", formatConfigETag(newRev))
+				w.Header().Set("X-Config-Revision", strconv.FormatUint(newRev, 10))
 				writeBridgeJSON(w, http.StatusOK, pluginsdk.APIResponse{Success: true})
 			default:
 				writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
