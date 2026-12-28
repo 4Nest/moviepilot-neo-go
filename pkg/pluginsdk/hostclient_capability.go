@@ -69,6 +69,7 @@ var capabilityExactEndpoints = map[capabilityEndpointKey]capabilityEndpointMeta{
 	{http.MethodPost, "/host/v1/storage/write"}:       {feature: HostFeatureStorageBridge},
 	{http.MethodPost, "/host/v1/storage/delete-file"}: {feature: HostFeatureStorageDelete},
 	{http.MethodPost, "/host/v1/storage/delete-dir"}:  {feature: HostFeatureStorageDelete},
+	{http.MethodPost, "/host/v1/storage/move"}:        {feature: HostFeatureStorageMove},
 
 	// 媒体识别 / 刷新 / 存在性 / 元数据桥
 	{http.MethodPost, "/host/v1/media/recognize"}:      {feature: HostFeatureMediaRecognize},

@@ -454,6 +454,20 @@ func TestIssue446_SubscribeMutationAndCapabilityEndpoints(t *testing.T) {
 			},
 		},
 		{
+			name:             "MoveStorage",
+			path:             "/host/v1/storage/move",
+			method:           http.MethodPost,
+			businessNotFound: "目标存储文件或目录不存在",
+			call: func(cli *HostClient) error {
+				_, err := cli.MoveStorage(context.Background(), StorageMoveRequest{
+					Storage:    "local",
+					Items:      []StorageMoveItem{{Path: "/downloads/a.mkv"}},
+					TargetPath: "/upload/115",
+				})
+				return err
+			},
+		},
+		{
 			name:   "RecognizeMedia",
 			path:   "/host/v1/media/recognize",
 			method: http.MethodPost,

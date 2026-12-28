@@ -212,6 +212,9 @@ type Manager struct {
 
 	safetySnapshots *transferSafetySnapshotStore
 
+	storageMoveMu    sync.Mutex
+	storageMoveHooks *storageMoveHooks // 仅供包内单测注入 EXDEV/失败钩子，生产为 nil
+
 	httpClientMu       sync.Mutex
 	cachedHTTPClient   *http.Client
 	cachedHTTPTrans    *http.Transport

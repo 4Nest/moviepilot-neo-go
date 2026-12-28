@@ -73,6 +73,13 @@ type DownloaderHostPathBinder interface {
 	BindHostPaths(configDir, pluginsDir string)
 }
 
+// DownloaderLocalRootProvider 为 DownloaderGateway 的可选扩展接口：
+// 返回宿主全部已启用下载器配置的宿主机本地下载根目录（save_path / bt_save_path / download_root / path_mapping 本地前缀），
+// 供 /host/v1/storage/move 构建受控本地目录白名单边界。
+type DownloaderLocalRootProvider interface {
+	ListDownloaderLocalRoots(ctx context.Context) ([]string, error)
+}
+
 // TransferSafetyProvider 为 SeedCleaner 提供单次 SQL 整理安全锁记录（可由 domain.TransferSafetyChecker 适配）。
 type TransferSafetyProvider interface {
 	ListSafeTransferredItems(ctx context.Context) ([]pluginsdk.TransferSafetyItem, error)
