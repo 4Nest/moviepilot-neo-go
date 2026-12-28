@@ -2,12 +2,14 @@ package api_test
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/api"
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
+	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
@@ -69,5 +71,38 @@ func TestIssue470_DeleteTorrentAddedOnGuard(t *testing.T) {
 				t.Fatalf("剩余订阅租约 %d 条，期望 %d 条（拒绝删除时不得释放租约）", n, wantLeases)
 			}
 		})
+	}
+}
+
+// TestIssue470_ProductionWiringExposesDeleteGuard 验证生产装配确实宣告代际校验能力，且快照提供插件所需的 added_on 原值。
+// 特性标识使用字面量，锁定与已发布插件之间的跨版本契约。
+func TestIssue470_ProductionWiringExposesDeleteGuard(t *testing.T) {
+	const addedOn = int64(1700000000)
+	qb := newMockQBLenientServer([]mockQBTorrentEntry{
+		{Hash: "4700000000000000000000000000000000000002", Name: "Wiring.mkv", State: "stalledUP", AddedOn: addedOn},
+	})
+	defer qb.Close()
+	dlMgr := downloader.NewMultiManager(nil)
+	if _, err := dlMgr.Register(downloader.InstanceConfig{Name: "MainQB", Type: downloader.TypeQBittorrent, BaseURL: qb.srv.URL, Enabled: true, Default: true}); err != nil {
+		t.Fatal(err)
+	}
+	caps := api.NewFullPluginCapabilities(api.PluginCapabilitiesDeps{Downloader: dlMgr})
+
+	dir := t.TempDir()
+	mgr, err := pluginhost.NewManager(pluginhost.Config{PluginsDir: dir, ConfigDir: dir}, caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Shutdown(context.Background())
+	if features := mgr.HostFeatures(); !slices.Contains(features, "downloader.delete_guard.v1") {
+		t.Fatalf("生产装配未宣告 downloader.delete_guard.v1: %v", features)
+	}
+
+	snaps, err := caps.Downloader.ListDownloaders(context.Background())
+	if err != nil || len(snaps) != 1 || len(snaps[0].Torrents) != 1 {
+		t.Fatalf("快照异常: snaps=%+v err=%v", snaps, err)
+	}
+	if got := snaps[0].Torrents[0]["added_on"]; got != addedOn {
+		t.Fatalf("快照 added_on=%v，期望 %d", got, addedOn)
 	}
 }

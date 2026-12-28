@@ -547,7 +547,7 @@ func isRTorrentLoadDateUnsupported(err error) bool {
 }
 
 // ListTorrents 通过 d.multicall2 批量查询种子属性（含标签 custom1、保存目录与内容路径）。
-// 入队时间严格查询 d.load_date=（旧版不支持时降级为 d.timestamp.started=），避免误用 .torrent 制种时间 d.creation_date= 导致新加老种被死种收割误删。
+// 入队时间以 d.load_date=（任务载入当前进程的时间，rTorrent 重启后会变化；不支持时降级为 d.timestamp.started=）近似，避免误用 .torrent 制种时间 d.creation_date= 导致新加老种被死种收割误删。
 func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([]TorrentItem, error) {
 	query := func(addedField string) (any, error) {
 		return r.callXMLRPC(
