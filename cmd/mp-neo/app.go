@@ -762,6 +762,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	})
 	api.BindPluginSubscribeChain(pluginCaps, subChain)
 	api.BindPluginLibraryChecker(pluginCaps, libraryChecker)
+	// 启动时恢复在途下载占坑租约（持久化优先 + 下载器活跃任务与下载历史兜底），防进程重启后跨站重复推送
+	subChain.RestoreLeases(ctx)
 	// 手动搜索后台池随整进程存活，由 ShutdownStepsFor.StopScheduler 优雅停机关闭；严禁绑定短超时启动 startupCtx
 	subChain.StartManualSearchWorkers(context.Background(), chain.DefaultManualSearchWorkers)
 	subUnbind := subChain.BindEvents(bus)

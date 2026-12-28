@@ -899,6 +899,7 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	if config.SensitiveWriteBlocklist[normKey] ||
 		normKey == "CLOUD115PENDINGRESUMES" || normKey == "CLOUD115UPLOADHASHCACHE" ||
 		normKey == "NOTIFICATIONREADSTATE" || normKey == "NOTIFICATIONCLEARBEFORE" ||
+		normKey == strings.ToUpper(chain.SubscribeInFlightLeasesConfigKey) ||
 		normKey == strings.ToUpper(auth.RevokedTokensConfigKey) {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "修改受保护系统配置被拒绝",

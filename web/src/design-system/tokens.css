@@ -1786,3 +1786,20 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
     animation: none !important;
   }
 }
+
+/* 桌面端 html 已通过 scrollbar-gutter: stable 固定预留滚动条槽位：
+   中和 Radix react-remove-scroll-bar 在 body[data-scroll-locked] 上重复注入的 margin/padding 补偿，
+   彻底消除点开 DropdownMenu（「更多」/「排序」/「工具」）或 Dialog 时整页向左挤压抖动。 */
+@media (min-width: 960px) {
+  html body[data-scroll-locked] {
+    margin-right: 0 !important;
+    padding-right: 0 !important;
+    --removed-body-scroll-bar-size: 0px !important;
+  }
+  html body[data-scroll-locked] .right-scroll-bar-position {
+    right: 0 !important;
+  }
+  html body[data-scroll-locked] .width-before-scroll-bar {
+    margin-right: 0 !important;
+  }
+}

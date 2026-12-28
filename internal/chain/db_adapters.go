@@ -1187,6 +1187,68 @@ func (r *DBSubscribeRepository) GetConfig(ctx context.Context, key string) (any,
 	return r.db.GetConfig(ctx, key)
 }
 
+// LoadInFlightLeases 从 systemconfig.SubscribeInFlightLeases 读取持久化的在途下载占坑租约。
+func (r *DBSubscribeRepository) LoadInFlightLeases(ctx context.Context) ([]InFlightEpisodeLease, error) {
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
+	val, ok, err := r.db.GetConfig(ctx, SubscribeInFlightLeasesConfigKey)
+	if err != nil || !ok || val == nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return nil, err
+	}
+	var out []InFlightEpisodeLease
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SaveInFlightLeases 将最新在途下载占坑租约快照持久化到 systemconfig.SubscribeInFlightLeases。
+func (r *DBSubscribeRepository) SaveInFlightLeases(ctx context.Context, leases []InFlightEpisodeLease) error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	if leases == nil {
+		leases = []InFlightEpisodeLease{}
+	}
+	return r.db.SetConfig(ctx, SubscribeInFlightLeasesConfigKey, leases)
+}
+
+// ListDownloadHistoryHintsByHashes 按下载器活跃任务 hash 批量反查下载历史归属线索，供跨重启兜底恢复租约。
+func (r *DBSubscribeRepository) ListDownloadHistoryHintsByHashes(ctx context.Context, hashes []string) (map[string]DownloadHistoryLeaseHint, error) {
+	if r == nil || r.db == nil || len(hashes) == 0 {
+		return nil, nil
+	}
+	rows, err := r.db.GetDownloadHistoryByHashes(ctx, hashes)
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	out := make(map[string]DownloadHistoryLeaseHint, len(rows))
+	for k, row := range rows {
+		var subID int64
+		if row.SubscribeID != nil {
+			subID = *row.SubscribeID
+		}
+		out[k] = DownloadHistoryLeaseHint{
+			DownloadHash:  k,
+			Downloader:    row.Downloader,
+			Title:         row.Title,
+			TorrentName:   row.TorrentName,
+			Type:          domain.NormalizeMediaType(row.Type),
+			TMDBID:        row.TMDBID,
+			Seasons:       row.Seasons,
+			Episodes:      row.Episodes,
+			SubscribeID:   subID,
+			VersionRuleID: row.VersionRuleID,
+		}
+	}
+	return out, nil
+}
+
 func (r *DBSubscribeRepository) ArchiveSubscribe(ctx context.Context, sub *SubscribeRecord) error {
 	if r == nil || r.db == nil || sub == nil {
 		return nil

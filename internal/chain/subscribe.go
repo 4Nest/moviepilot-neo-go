@@ -447,6 +447,30 @@ type BroadcastScheduleEpisode struct {
 	Name    string `json:"name,omitempty"` // 单集标题（TMDB/Bangumi）
 }
 
+// SubscribeInFlightLeasesConfigKey 在 systemconfig 中持久化订阅在途下载占坑租约，防止进程重启后跨站重复下载。
+const SubscribeInFlightLeasesConfigKey = "SubscribeInFlightLeases"
+
+// DownloadHistoryLeaseHint 描述用于启动兜底重建在途租约的下载历史归属线索。
+type DownloadHistoryLeaseHint struct {
+	DownloadHash  string
+	Downloader    string
+	Title         string
+	TorrentName   string
+	Type          domain.MediaType
+	TMDBID        int
+	Seasons       string
+	Episodes      string
+	SubscribeID   int64
+	VersionRuleID string
+}
+
+// SubscribeLeaseStore 为 SubscribeRepository 的可选扩展接口，用于在途下载占坑租约的跨重启持久化与兜底重建。
+type SubscribeLeaseStore interface {
+	LoadInFlightLeases(ctx context.Context) ([]InFlightEpisodeLease, error)
+	SaveInFlightLeases(ctx context.Context, leases []InFlightEpisodeLease) error
+	ListDownloadHistoryHintsByHashes(ctx context.Context, hashes []string) (map[string]DownloadHistoryLeaseHint, error)
+}
+
 // SubscribeRepository 抽象存量 subscribe 表与 downloadfailure 表的持久化读写。
 type SubscribeRepository interface {
 	GetSubscribe(ctx context.Context, id int64) (*SubscribeRecord, error)
@@ -640,8 +664,9 @@ type SubscribeChain struct {
 
 	createMu *keylock.KeyedMutex
 
-	leaseMu sync.Mutex
-	leases  map[EpisodeLeaseKey]*InFlightEpisodeLease
+	leaseMu     sync.Mutex
+	leaseSaveMu sync.Mutex
+	leases      map[EpisodeLeaseKey]*InFlightEpisodeLease
 
 	rssMu         sync.Mutex
 	rssSeenOrder  []rssSeenKey
@@ -8765,13 +8790,16 @@ func (c *SubscribeChain) ReleaseLeasesBySubscribeID(subID int64) int {
 	}
 	c.clearCandidateEvidenceForSubscribe(subID)
 	c.leaseMu.Lock()
-	defer c.leaseMu.Unlock()
 	released := 0
 	for k := range c.leases {
 		if k.SubscribeID == subID {
 			delete(c.leases, k)
 			released++
 		}
+	}
+	c.leaseMu.Unlock()
+	if released > 0 {
+		c.persistLeases()
 	}
 	return released
 }
@@ -9458,15 +9486,22 @@ func (c *SubscribeChain) activeInFlightEpisodesForSub(subID int64, subSeason int
 
 func (c *SubscribeChain) putLease(l InFlightEpisodeLease) {
 	c.leaseMu.Lock()
-	defer c.leaseMu.Unlock()
 	cp := l
 	c.leases[l.Key] = &cp
+	c.leaseMu.Unlock()
+	c.persistLeases()
 }
 
 func (c *SubscribeChain) deleteLease(key EpisodeLeaseKey) {
 	c.leaseMu.Lock()
-	defer c.leaseMu.Unlock()
-	delete(c.leases, key)
+	_, existed := c.leases[key]
+	if existed {
+		delete(c.leases, key)
+	}
+	c.leaseMu.Unlock()
+	if existed {
+		c.persistLeases()
+	}
 }
 
 func (c *SubscribeChain) releaseLeasesByHash(hash string) []InFlightEpisodeLease {
@@ -9475,13 +9510,16 @@ func (c *SubscribeChain) releaseLeasesByHash(hash string) []InFlightEpisodeLease
 		return nil
 	}
 	c.leaseMu.Lock()
-	defer c.leaseMu.Unlock()
 	var removed []InFlightEpisodeLease
 	for k, l := range c.leases {
 		if l != nil && strings.EqualFold(strings.TrimSpace(l.DownloadHash), norm) {
 			removed = append(removed, *l)
 			delete(c.leases, k)
 		}
+	}
+	c.leaseMu.Unlock()
+	if len(removed) > 0 {
+		c.persistLeases()
 	}
 	return removed
 }
@@ -9492,7 +9530,6 @@ func (c *SubscribeChain) releaseLeasesForSubByHash(subID int64, hash string) []I
 		return nil
 	}
 	c.leaseMu.Lock()
-	defer c.leaseMu.Unlock()
 	var removed []InFlightEpisodeLease
 	for k, l := range c.leases {
 		if l == nil {
@@ -9506,6 +9543,10 @@ func (c *SubscribeChain) releaseLeasesForSubByHash(subID int64, hash string) []I
 			delete(c.leases, k)
 		}
 	}
+	c.leaseMu.Unlock()
+	if len(removed) > 0 {
+		c.persistLeases()
+	}
 	return removed
 }
 
@@ -9515,7 +9556,6 @@ func (c *SubscribeChain) releaseLeasesByHashInScope(subID int64, versionID, vari
 		return 0
 	}
 	c.leaseMu.Lock()
-	defer c.leaseMu.Unlock()
 	removed := 0
 	for k, l := range c.leases {
 		if l == nil {
@@ -9532,7 +9572,304 @@ func (c *SubscribeChain) releaseLeasesByHashInScope(subID int64, versionID, vari
 			removed++
 		}
 	}
+	c.leaseMu.Unlock()
+	if removed > 0 {
+		c.persistLeases()
+	}
 	return removed
+}
+
+// persistLeases 将当前所有未过期在途租约快照串行持久化至 SubscribeLeaseStore（若已装配）。
+// 严格先持 leaseSaveMu 再短暂持 leaseMu 采集最新快照后放锁写库，确保并发下永不乱序覆盖且不阻塞内存读路径。
+func (c *SubscribeChain) persistLeases() {
+	if c == nil || c.deps.Repo == nil {
+		return
+	}
+	store, ok := c.deps.Repo.(SubscribeLeaseStore)
+	if !ok {
+		return
+	}
+	c.leaseSaveMu.Lock()
+	defer c.leaseSaveMu.Unlock()
+
+	now := c.deps.NowFunc().UTC()
+	c.leaseMu.Lock()
+	snap := make([]InFlightEpisodeLease, 0, len(c.leases))
+	for k, l := range c.leases {
+		if l == nil || (!l.ExpiresAt.IsZero() && now.After(l.ExpiresAt)) {
+			delete(c.leases, k)
+			continue
+		}
+		snap = append(snap, *l)
+	}
+	c.leaseMu.Unlock()
+
+	saveCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := store.SaveInFlightLeases(saveCtx, snap); err != nil && c.deps.Logger != nil {
+		c.deps.Logger.Warn("持久化订阅在途租约失败", "count", len(snap), "error", err.Error())
+	}
+}
+
+// RestoreLeases 在进程启动时恢复在途下载占坑租约，防止重启后对尚未入库的同部作品跨站重复下载：
+// 1. 优先从 systemconfig.SubscribeInFlightLeases 精确加载未过期且订阅仍活跃的租约；
+// 2. 再对照下载器当前活跃任务与 downloadhistory，为升级前/缺失租约的在途订阅任务自动兜底补建占坑锁。
+func (c *SubscribeChain) RestoreLeases(ctx context.Context) int {
+	if c == nil || c.deps.Repo == nil {
+		return 0
+	}
+	store, ok := c.deps.Repo.(SubscribeLeaseStore)
+	if !ok {
+		return 0
+	}
+	now := c.deps.NowFunc().UTC()
+
+	var (
+		activeSubs []*SubscribeRecord
+		err        error
+	)
+	if lite, hasLite := c.deps.Repo.(interface {
+		ListActiveSubscribesLite(context.Context) ([]*SubscribeRecord, error)
+	}); hasLite {
+		activeSubs, err = lite.ListActiveSubscribesLite(ctx)
+	} else {
+		activeSubs, err = c.deps.Repo.ListActiveSubscribes(ctx)
+	}
+	if err != nil {
+		if c.deps.Logger != nil {
+			c.deps.Logger.WarnContext(ctx, "启动恢复在途租约时加载活跃订阅失败", "error", err.Error())
+		}
+		return 0
+	}
+	activeByID := make(map[int64]*SubscribeRecord, len(activeSubs))
+	for _, s := range activeSubs {
+		if s != nil && s.ID > 0 {
+			activeByID[s.ID] = s
+		}
+	}
+
+	dirty := false
+	loadedHashes := make(map[string]bool)
+
+	// 1. 精确恢复持久化租约
+	saved, loadErr := store.LoadInFlightLeases(ctx)
+	if loadErr != nil && c.deps.Logger != nil {
+		c.deps.Logger.WarnContext(ctx, "读取持久化在途租约失败", "error", loadErr.Error())
+	}
+	c.leaseMu.Lock()
+	for _, l := range saved {
+		if l.Key.SubscribeID <= 0 || activeByID[l.Key.SubscribeID] == nil {
+			dirty = true
+			continue
+		}
+		if !l.ExpiresAt.IsZero() && now.After(l.ExpiresAt) {
+			dirty = true
+			continue
+		}
+		if l.ExpiresAt.IsZero() {
+			l.ExpiresAt = now.Add(DefaultLeaseTTL)
+			dirty = true
+		}
+		cp := l
+		c.leases[l.Key] = &cp
+		if h := strings.ToLower(strings.TrimSpace(l.DownloadHash)); h != "" {
+			loadedHashes[h] = true
+		}
+	}
+	c.leaseMu.Unlock()
+
+	// 2. 兜底重建：扫描下载器当前在途任务并结合 downloadhistory 精确回填缺失租约
+	if c.deps.Dispatcher != nil && len(activeSubs) > 0 {
+		listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		activeDownloads, derr := c.deps.Dispatcher.ListActiveDownloads(listCtx)
+		cancel()
+		if derr == nil && len(activeDownloads) > 0 {
+			missingHashes := make([]string, 0, len(activeDownloads))
+			dlByHash := make(map[string]StalledDownloadItem, len(activeDownloads))
+			for _, item := range activeDownloads {
+				h := strings.ToLower(strings.TrimSpace(item.DownloadHash))
+				if h == "" || loadedHashes[h] {
+					continue
+				}
+				missingHashes = append(missingHashes, h)
+				dlByHash[h] = item
+			}
+			if len(missingHashes) > 0 {
+				hints, herr := store.ListDownloadHistoryHintsByHashes(ctx, missingHashes)
+				if herr == nil && len(hints) > 0 {
+					rebuilt := c.rebuildMissingLeasesFromHints(activeSubs, activeByID, dlByHash, hints, now)
+					if rebuilt > 0 {
+						dirty = true
+					}
+				}
+			}
+		}
+	}
+
+	if dirty {
+		c.persistLeases()
+	}
+
+	c.leaseMu.Lock()
+	total := len(c.leases)
+	c.leaseMu.Unlock()
+	if total > 0 && c.deps.Logger != nil {
+		c.deps.Logger.InfoContext(ctx, "已恢复订阅在途下载占坑租约", "count", total)
+	}
+	return total
+}
+
+func (c *SubscribeChain) rebuildMissingLeasesFromHints(
+	activeSubs []*SubscribeRecord,
+	activeByID map[int64]*SubscribeRecord,
+	dlByHash map[string]StalledDownloadItem,
+	hints map[string]DownloadHistoryLeaseHint,
+	now time.Time,
+) int {
+	rebuilt := 0
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
+
+	for h, hint := range hints {
+		dlItem, ok := dlByHash[h]
+		if !ok {
+			continue
+		}
+		var targetSub *SubscribeRecord
+		if hint.SubscribeID > 0 {
+			targetSub = activeByID[hint.SubscribeID]
+		}
+		if targetSub == nil && hint.TMDBID > 0 {
+			hintType := domain.NormalizeMediaType(string(hint.Type))
+			hintSeason := parseLeaseSeasonHint(hint.Seasons)
+			for _, s := range activeSubs {
+				if s == nil || s.TMDBID != hint.TMDBID {
+					continue
+				}
+				subType := domain.NormalizeMediaType(string(s.Type))
+				if hintType != domain.MediaTypeUnknown && subType != domain.MediaTypeUnknown && subType != hintType {
+					continue
+				}
+				if subType == domain.MediaTypeTV && hintSeason > 0 && s.Season > 0 && s.Season != hintSeason {
+					continue
+				}
+				targetSub = s
+				break
+			}
+		}
+		if targetSub == nil {
+			continue
+		}
+
+		subType := domain.NormalizeMediaType(string(targetSub.Type))
+		var eps []int
+		if subType == domain.MediaTypeMovie {
+			eps = []int{0}
+		} else {
+			doneSet := make(map[int]bool, len(targetSub.CompletedEpisodes))
+			for _, ep := range targetSub.CompletedEpisodes {
+				doneSet[ep] = true
+			}
+			for _, ep := range parseLeaseEpisodesHint(hint.Episodes) {
+				if ep > 0 && !doneSet[ep] {
+					eps = append(eps, ep)
+				}
+			}
+		}
+		if len(eps) == 0 {
+			continue
+		}
+
+		createdAt := dlItem.AddedAt.UTC()
+		if createdAt.IsZero() {
+			createdAt = now
+		}
+		expiresAt := createdAt.Add(DefaultLeaseTTL)
+		if expiresAt.Before(now.Add(6 * time.Hour)) {
+			expiresAt = now.Add(6 * time.Hour)
+		}
+		title := firstNonEmptyStr(strings.TrimSpace(hint.TorrentName), strings.TrimSpace(dlItem.Title), strings.TrimSpace(hint.Title))
+		dlName := firstNonEmptyStr(strings.TrimSpace(dlItem.Downloader), strings.TrimSpace(hint.Downloader), strings.TrimSpace(targetSub.Downloader))
+		versionID := strings.TrimSpace(hint.VersionRuleID)
+
+		for _, ep := range eps {
+			key := EpisodeLeaseKey{
+				SubscribeID: targetSub.ID,
+				Season:      targetSub.Season,
+				Episode:     ep,
+				VersionID:   versionID,
+			}
+			if existing, exists := c.leases[key]; exists && existing != nil && !now.After(existing.ExpiresAt) {
+				continue
+			}
+			pri := targetSub.CurrentPriority
+			if epPri := targetSub.EpisodePriority[strconv.Itoa(ep)]; epPri > 0 {
+				pri = epPri
+			}
+			c.leases[key] = &InFlightEpisodeLease{
+				Key:             key,
+				TMDBID:          targetSub.TMDBID,
+				DownloadHash:    h,
+				Downloader:      dlName,
+				TorrentTitle:    title,
+				EncodedPriority: pri,
+				CreatedAt:       createdAt,
+				ExpiresAt:       expiresAt,
+			}
+			rebuilt++
+		}
+	}
+	return rebuilt
+}
+
+func parseLeaseSeasonHint(raw string) int {
+	s := strings.TrimSpace(strings.ToUpper(raw))
+	s = strings.TrimPrefix(s, "S")
+	if idx := strings.IndexAny(s, "-, "); idx > 0 {
+		s = s[:idx]
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func parseLeaseEpisodesHint(raw string) []int {
+	s := strings.TrimSpace(strings.ToUpper(raw))
+	if s == "" {
+		return nil
+	}
+	var out []int
+	seen := make(map[int]bool)
+	add := func(ep int) {
+		if ep > 0 && !seen[ep] {
+			seen[ep] = true
+			out = append(out, ep)
+		}
+	}
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' || r == ';' }) {
+		part = strings.TrimPrefix(strings.TrimSpace(part), "E")
+		if part == "" {
+			continue
+		}
+		if dash := strings.IndexByte(part, '-'); dash > 0 {
+			aStr := strings.TrimPrefix(strings.TrimSpace(part[:dash]), "E")
+			bStr := strings.TrimPrefix(strings.TrimSpace(part[dash+1:]), "E")
+			a, errA := strconv.Atoi(aStr)
+			b, errB := strconv.Atoi(bStr)
+			if errA == nil && errB == nil && a > 0 && b >= a && b-a <= 200 {
+				for ep := a; ep <= b; ep++ {
+					add(ep)
+				}
+			}
+			continue
+		}
+		if ep, err := strconv.Atoi(part); err == nil {
+			add(ep)
+		}
+	}
+	return out
 }
 
 func (c *SubscribeChain) cancelSupersededLeases(
