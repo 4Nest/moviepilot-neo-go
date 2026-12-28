@@ -324,6 +324,10 @@ func formatHostStatusError(method, path string, resp *http.Response, rawResp []b
 		}
 	}
 
+	if strings.EqualFold(strings.TrimSpace(apiErr.Code), HostErrorCodeResponseTooLarge) {
+		return fmt.Errorf("%w: %w", ErrResponseTooLarge, stErr)
+	}
+
 	cleanPath := stripPathQuery(path)
 	if meta, ok := lookupCapabilityEndpoint(method, cleanPath); ok {
 		switch statusCode {

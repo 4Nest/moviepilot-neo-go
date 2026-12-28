@@ -115,8 +115,13 @@ const (
 	maxTransferSafetyPages            = 10000
 )
 
-// ErrResponseTooLarge 表示宿主单次 JSON 响应体超过客户端安全读取上限。
+// ErrResponseTooLarge 表示响应体超过安全读取上限（包括宿主侧代理响应体上限拒绝如 net/fetch 8 MiB 上限，以及客户端单次 JSON 读取上限）。
 var ErrResponseTooLarge = errors.New("宿主响应体超过单次读取上限")
+
+// IsResponseTooLarge 判断错误是否表示响应体超过安全读取上限（等价于 errors.Is(err, ErrResponseTooLarge)）。
+func IsResponseTooLarge(err error) bool {
+	return errors.Is(err, ErrResponseTooLarge)
+}
 
 // ErrUnsupportedCapability 表示较老版本宿主尚未实现对应能力探测或桥接端点（如未注册端点 HTTP 404，或 HTTP 405/501）。
 var ErrUnsupportedCapability = errors.New("当前宿主版本不支持该能力端点")

@@ -40,12 +40,17 @@ const (
 
 // 宿主能力桥结构化错误码枚举。
 const (
-	HostErrorCodeRateLimited = "rate_limited"
+	HostErrorCodeRateLimited      = "rate_limited"
+	HostErrorCodeResponseTooLarge = "response_too_large"
 )
+
+// MaxNetFetchResponseBytes 为宿主 /host/v1/net/fetch 单次允许读取的上游响应体最大字节数（8 MiB）。
+const MaxNetFetchResponseBytes int64 = 8 << 20
 
 // APIResponse 是 MoviePilot 插件动作标准响应信封。
 type APIResponse struct {
 	Success bool   `json:"success"`
+	Code    string `json:"code,omitempty"`
 	Message string `json:"message,omitempty"`
 	Data    any    `json:"data,omitempty"`
 }
