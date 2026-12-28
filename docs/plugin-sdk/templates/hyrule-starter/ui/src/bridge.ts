@@ -153,9 +153,16 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
   const proxyBaseUrl = `/api/v1/plugin/proxy/${encodeURIComponent(pluginId)}`
   const listeners = new Set<(theme: ThemeMode) => void>()
   const pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }>()
+  const extractNonce = () => {
+    const raw = (window.location.hash || '').replace(/^#/, '')
+    const m = /(?:^|&)mp_bridge_nonce=([^&]+)/.exec(raw)
+    return m && m[1] ? decodeURIComponent(m[1]).trim() : ''
+  }
+  const bridgeNonce = extractNonce()
+  const withNonce = (msg: Record<string, unknown>) => (bridgeNonce ? { ...msg, nonce: bridgeNonce } : msg)
+  let bridgePort: MessagePort | null = null
 
-  const onMessage = (ev: MessageEvent) => {
-    const msg = ev.data
+  const handleHostPayload = (msg: any) => {
     if (!msg || typeof msg !== 'object' || msg.channel !== BRIDGE_CHANNEL) return
     if (msg.type === 'theme' && (msg.theme === 'light' || msg.theme === 'dark')) {
       currentTheme = msg.theme
@@ -173,27 +180,57 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
       }
     }
   }
-  window.addEventListener('message', onMessage)
+
+  // 通知宿主 iframe 已就绪并优先通过 MessageChannel 绑定文档专属双向端口
+  if (typeof MessageChannel === 'function') {
+    const ch = new MessageChannel()
+    bridgePort = ch.port1
+    bridgePort.onmessage = ev => handleHostPayload(ev.data)
+    bridgePort.start?.()
+    window.parent.postMessage(withNonce({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'ready' }), '*', [
+      ch.port2,
+    ])
+  } else {
+    window.addEventListener('message', (ev: MessageEvent) => {
+      if (ev.source !== window.parent) return
+      handleHostPayload(ev.data)
+    })
+    window.parent.postMessage(withNonce({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'ready' }), '*')
+  }
+
+  const postToHost = (msg: Record<string, unknown>) => {
+    const outbound = withNonce(msg)
+    if (bridgePort) {
+      bridgePort.postMessage(outbound)
+      return
+    }
+    window.parent.postMessage(outbound, '*')
+  }
 
   const callHost = (method: string, payload?: Record<string, unknown>) =>
     new Promise<any>((resolve, reject) => {
       const id = `req-${Date.now()}-${reqSeq++}`
       pending.set(id, { resolve, reject })
-      window.parent.postMessage(
-        {
-          channel: BRIDGE_CHANNEL,
-          version: BRIDGE_VERSION,
-          type: 'request',
-          id,
-          method,
-          payload: payload || {},
-        },
-        '*',
-      )
+      postToHost({
+        channel: BRIDGE_CHANNEL,
+        version: BRIDGE_VERSION,
+        type: 'request',
+        id,
+        method,
+        payload: payload || {},
+      })
     })
 
-  // 通知宿主 iframe 已就绪，触发宿主下发当前主题
-  window.parent.postMessage({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'ready' }, '*')
+  window.addEventListener('pagehide', () => {
+    if (bridgeNonce) {
+      postToHost({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'unload' })
+    }
+    if (bridgePort) {
+      bridgePort.onmessage = null
+      bridgePort.close()
+      bridgePort = null
+    }
+  })
 
   const cleanSub = (p: string) => (p.startsWith('/') ? p : `/${p}`)
 

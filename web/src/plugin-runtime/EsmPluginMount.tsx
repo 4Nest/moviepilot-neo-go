@@ -1,4 +1,4 @@
-import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { QueryClientContext } from '@tanstack/react-query'
 import { useInRouterContext, useNavigate } from 'react-router-dom'
 import { AlertTriangle, RefreshCw, ScrollText, ShieldAlert } from 'lucide-react'
@@ -13,9 +13,11 @@ import {
   splitAndDeduplicatePluginCss,
 } from './lightDomCss'
 import {
+  appendBridgeNonceToIframeSrc,
   attachCommunityIframeBridge,
   createPluginMountContext,
   createScopedPluginSdkApi,
+  generateCommunityBridgeNonce,
   initHostPluginSDK,
   type MPPluginSDK,
   type PluginMountContext,
@@ -723,9 +725,20 @@ function CommunityIframeMount({
     }
   }, [pluginId, effectiveSrc, authToken])
 
-  useEffect(() => {
+  const bridgeSession = useMemo(() => {
+    if (!resolvedSrc) return null
+    const nonce = generateCommunityBridgeNonce()
+    return {
+      nonce,
+      srcWithNonce: appendBridgeNonceToIframeSrc(resolvedSrc, nonce),
+    }
+  }, [resolvedSrc, reloadNonce, pluginId])
+
+  // 使用 useLayoutEffect 在 DOM commit 同步阶段即绑定 load/message 监听，
+  // 彻底消除浏览器命中缓存导致首次 load 早于异步 useEffect 注册的竞态。
+  useLayoutEffect(() => {
     const iframe = iframeRef.current
-    if (!iframe) return
+    if (!iframe || !bridgeSession) return
 
     const managed = createPluginMountContext({
       pluginId,
@@ -739,6 +752,7 @@ function CommunityIframeMount({
     managedRef.current = managed
 
     const detach = attachCommunityIframeBridge(iframe, managed.ctx, {
+      nonce: bridgeSession.nonce,
       onReady: () => {
         setIframeLoaded(true)
         setLoadTimedOut(false)
@@ -757,7 +771,7 @@ function CommunityIframeMount({
       }
       managed.dispose()
     }
-  }, [pluginId, effectiveSrc, surface, widgetId, hasNavigate])
+  }, [pluginId, bridgeSession, surface, widgetId, hasNavigate])
 
   const handleReload = () => {
     setIframeLoaded(false)
@@ -806,13 +820,13 @@ function CommunityIframeMount({
           key={reloadNonce}
           ref={iframeRef}
           title={`${pluginId} 社区插件沙箱面板`}
-          src={resolvedSrc}
+          src={bridgeSession?.srcWithNonce}
           // 安全硬约束：严禁添加 allow-same-origin，确保社区插件无法读取主站 localStorage 中的 JWT
           sandbox="allow-scripts allow-forms"
           referrerPolicy="no-referrer"
           data-plugin-iframe={pluginId}
           onLoad={() => {
-            if (!resolvedSrc) return
+            if (!bridgeSession) return
             setIframeLoaded(true)
             setLoadTimedOut(false)
           }}

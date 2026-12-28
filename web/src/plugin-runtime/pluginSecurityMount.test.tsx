@@ -6,9 +6,12 @@ import { api } from '@/lib/api/client'
 import { EsmPluginMount, type EsmModuleExports } from '@/plugin-runtime/EsmPluginMount'
 import {
   MP_PLUGIN_BRIDGE_CHANNEL,
+  MP_PLUGIN_BRIDGE_NONCE_PARAM,
+  appendBridgeNonceToIframeSrc,
   attachCommunityIframeBridge,
   createPluginMountContext,
   createScopedPluginSdkApi,
+  extractBridgeNonceFromUrl,
   initHostPluginSDK,
   pluginIconRegistry,
   resolveScopedProxyUrl,
@@ -287,9 +290,10 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       expect(iframe).toBeTruthy()
       expect(iframe.getAttribute('sandbox')).toBe('allow-scripts allow-forms')
       expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin')
-      expect(iframe.getAttribute('src')).toBe(
-        '/api/v1/plugin/assets/HyruleCommunity/ui/index.html?v=1.2.24-cafe1234',
-      )
+      const iframeSrc = iframe.getAttribute('src') || ''
+      expect(iframeSrc.startsWith('/api/v1/plugin/assets/HyruleCommunity/ui/index.html?v=1.2.24-cafe1234#mp_bridge_nonce=')).toBe(true)
+      const bridgeNonce = extractBridgeNonceFromUrl(iframeSrc)
+      expect(bridgeNonce).toBeTruthy()
 
       // 模拟 iframe contentWindow
       const postedToIframe: unknown[] = []
@@ -303,12 +307,24 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
         configurable: true,
       })
 
+      // 0) 完成带匹配 nonce 的 ready 握手
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: fakeContentWindow,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+          }),
+        )
+      })
+
       // 1) ResizeObserver 高度消息自适应
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            origin: 'null',
             source: fakeContentWindow,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'resize', height: 680 },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'resize', height: 680, nonce: bridgeNonce },
           }),
         )
       })
@@ -318,12 +334,14 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       await act(async () => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            origin: 'null',
             source: fakeContentWindow,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
               version: 1,
               type: 'request',
               id: 'req-1',
+              nonce: bridgeNonce,
               method: 'fetch',
               payload: { path: 'subtitles', method: 'GET' },
             },
@@ -346,6 +364,10 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           }),
         )
       })
+      // 宿主出站消息绝不回传入站认证 nonce
+      for (const outbound of postedToIframe) {
+        expect((outbound as Record<string, unknown>).nonce).toBeUndefined()
+      }
       expect(fetchSpy).toHaveBeenCalledWith(
         '/api/v1/plugin/proxy/HyruleCommunity/subtitles',
         expect.anything(),
@@ -355,12 +377,14 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       await act(async () => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            origin: 'null',
             source: fakeContentWindow,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
               version: 1,
               type: 'request',
               id: 'req-evil',
+              nonce: bridgeNonce,
               method: 'fetch',
               payload: { path: '/api/v1/user/list', method: 'GET' },
             },
@@ -540,7 +564,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       )
       const iframe = container.querySelector('iframe')
       expect(iframe).not.toBeNull()
-      expect(iframe?.getAttribute('src')).toBe('/api/v1/plugin/assets/PureIframe/ui/panel.html?v=1.0.0-pure01')
+      expect(iframe?.getAttribute('src')?.startsWith('/api/v1/plugin/assets/PureIframe/ui/panel.html?v=1.0.0-pure01#mp_bridge_nonce=')).toBe(true)
     })
 
     it('AutoSignIn 已纳入 OFFICIAL_BUILTIN_PLUGINS，默认走同源 ESM 挂载而非社区 iframe', async () => {
@@ -760,6 +784,8 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       expect(iframe).toBeTruthy()
       expect(iframe.getAttribute('sandbox')).toBe('allow-scripts allow-forms')
       expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin')
+      const bridgeNonce = extractBridgeNonceFromUrl(iframe.getAttribute('src'))
+      expect(bridgeNonce).toBeTruthy()
 
       const postedToIframe: Array<Record<string, unknown>> = []
       const fakeContentWindow = {
@@ -776,8 +802,9 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            origin: 'null',
             source: fakeContentWindow,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready' },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
           }),
         )
       })
@@ -816,12 +843,14 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       await act(async () => {
         window.dispatchEvent(
           new MessageEvent('message', {
+            origin: 'null',
             source: fakeContentWindow,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
               version: 1,
               type: 'request',
               id: 'req-tokens-1',
+              nonce: bridgeNonce,
               method: 'getTokens',
               payload: {},
             },
@@ -998,10 +1027,13 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
         trustLevel: 'community',
         portalRoot: null,
       })
-      const detachHost = attachCommunityIframeBridge(iframe, managed.ctx)
+      const testNonce = 'e2e-nonce-0123456789abcdef'
+      iframe.setAttribute('src', appendBridgeNonceToIframeSrc('/api/v1/plugin/assets/EndToEndCommunity/ui/panel.html', testNonce))
+      const detachHost = attachCommunityIframeBridge(iframe, managed.ctx, { nonce: testNonce })
 
       const fakeIframeWin = {
         parent: fakeParent,
+        location: { hash: `#${MP_PLUGIN_BRIDGE_NONCE_PARAM}=${testNonce}` },
         btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
         atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
         addEventListener: (type: string, fn: (e: unknown) => void) => {
@@ -1229,9 +1261,12 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           configurable: true,
         })
 
-        const detachHost = attachCommunityIframeBridge(iframe, managedCommunity.ctx)
+        const testNonce = 'sys-theme-nonce-abcdef0123456789'
+        iframe.setAttribute('src', appendBridgeNonceToIframeSrc('/api/v1/plugin/assets/CommunityThemePlugin/ui/panel.html', testNonce))
+        const detachHost = attachCommunityIframeBridge(iframe, managedCommunity.ctx, { nonce: testNonce })
         const fakeIframeWin = {
           parent: fakeParent,
+          location: { hash: `#${MP_PLUGIN_BRIDGE_NONCE_PARAM}=${testNonce}` },
           btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
           atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
           addEventListener: (type: string, fn: (e: unknown) => void) => {
@@ -1427,22 +1462,28 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
         const iframe = container.querySelector('iframe[data-plugin-iframe="CloudflareSpeedTest"]') as HTMLIFrameElement
         expect(iframe).not.toBeNull()
         await waitFor(() => {
-          expect(iframe.getAttribute('src')).toBe(
-            '/api/v1/plugin/assets-signed/tok-xyz/CloudflareSpeedTest/ui/panel.html?v=1.0.0',
-          )
+          expect(
+            iframe
+              .getAttribute('src')
+              ?.startsWith('/api/v1/plugin/assets-signed/tok-xyz/CloudflareSpeedTest/ui/panel.html?v=1.0.0#mp_bridge_nonce='),
+          ).toBe(true)
         })
         expect(postSpy).toHaveBeenCalledWith('plugin/assets-sign', {
           plugin_id: 'CloudflareSpeedTest',
           path: '/api/v1/plugin/assets/CloudflareSpeedTest/ui/panel.html?v=1.0.0',
         })
 
+        const signedNonce = extractBridgeNonceFromUrl(iframe.getAttribute('src'))
+        expect(signedNonce).toBeTruthy()
+
         // 模拟沙箱发送 ready，即使未触发 iframe onLoad 也能立即消除骨架屏
         const fakeWin = { postMessage: vi.fn() }
         Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: fakeWin })
         window.dispatchEvent(
           new MessageEvent('message', {
+            origin: 'null',
             source: fakeWin as unknown as Window,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready' },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: signedNonce },
           }),
         )
         await waitFor(() => {
@@ -1463,9 +1504,11 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           'iframe[data-plugin-iframe="CloudflareSpeedTest"]',
         ) as HTMLIFrameElement
         await waitFor(() => {
-          expect(iframeFallback.getAttribute('src')).toBe(
-            '/api/v1/plugin/assets/CloudflareSpeedTest/ui/panel.html?v=1.0.0',
-          )
+          expect(
+            iframeFallback
+              .getAttribute('src')
+              ?.startsWith('/api/v1/plugin/assets/CloudflareSpeedTest/ui/panel.html?v=1.0.0#mp_bridge_nonce='),
+          ).toBe(true)
         })
       } finally {
         postSpy.mockRestore()
@@ -1701,6 +1744,1062 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       } finally {
         fetchSpy.mockRestore()
         hostStyle.remove()
+      }
+    })
+  })
+
+  describe('Issue #484: community iframe 文档代际、nonce 握手门禁与导航隔离', () => {
+    const waitForBridgeNonce = async (iframe: HTMLIFrameElement): Promise<string> => {
+      let nonce: string | null = null
+      await waitFor(() => {
+        nonce = extractBridgeNonceFromUrl(iframe.getAttribute('src'))
+        expect(nonce).toBeTruthy()
+      })
+      return nonce!
+    }
+
+    it('握手门禁：完成匹配 nonce 的 ready 前拒绝 fetch/signUrl/resize、伪造 ready 与非 opaque origin，合法握手后正常放行', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ ok: true, secret: 'plugin-data' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      const proxySignCalls: unknown[] = []
+      vi.spyOn(api, 'post').mockImplementation(async (endpoint, body) => {
+        if (endpoint === 'plugin/assets-sign') {
+          return {
+            success: true,
+            data: { url: '/api/v1/plugin/assets-signed/tok-guard/NavGuardPlug/ui/panel.html?v=1.0.0' },
+          } as never
+        }
+        if (endpoint === 'plugin/proxy-sign') {
+          proxySignCalls.push(body)
+          return {
+            success: true,
+            data: { url: '/api/v1/plugin/proxy/NavGuardPlug/file?sig=abc' },
+          } as never
+        }
+        return {} as never
+      })
+
+      const { container } = render(
+        <EsmPluginMount
+          pluginId="NavGuardPlug"
+          trustLevel="community"
+          iframeUrl="/api/v1/plugin/assets/NavGuardPlug/ui/panel.html"
+          assetsVersion="1.0.0"
+        />,
+      )
+
+      const iframe = container.querySelector('iframe[data-plugin-iframe="NavGuardPlug"]') as HTMLIFrameElement
+      expect(iframe).not.toBeNull()
+      const bridgeNonce = await waitForBridgeNonce(iframe)
+
+      const postedToIframe: Array<Record<string, unknown>> = []
+      const fakeContentWindow = {
+        postMessage: (msg: Record<string, unknown>) => {
+          postedToIframe.push(msg)
+        },
+      } as unknown as Window
+      Object.defineProperty(iframe, 'contentWindow', {
+        value: fakeContentWindow,
+        configurable: true,
+      })
+
+      // 1) 未完成 ready 握手前：无 nonce / 错误 nonce / 即使携带正确 nonce 的 request 与 resize 全部拒绝
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: fakeContentWindow,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'pre-handshake-1',
+              method: 'fetch',
+              payload: { path: '/status', method: 'GET' },
+            },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: fakeContentWindow,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'pre-handshake-2',
+              nonce: bridgeNonce,
+              method: 'signUrl',
+              payload: { path: '/file' },
+            },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: fakeContentWindow,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'resize',
+              height: 999,
+              nonce: bridgeNonce,
+            },
+          }),
+        )
+        // 无 nonce / 伪造 nonce / 非 opaque origin 的 ready 均不得解锁
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: fakeContentWindow,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready' },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: fakeContentWindow,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: 'forged-nonce' },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'https://attacker.example',
+            source: fakeContentWindow,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+          }),
+        )
+      })
+
+      expect(fetchSpy).not.toHaveBeenCalled()
+      expect(proxySignCalls).toHaveLength(0)
+      expect(postedToIframe).toHaveLength(0)
+      expect(iframe.style.height).not.toBe('999px')
+
+      // 2) 使用匹配 nonce 与 opaque origin 完成合法握手后，fetch 与 signUrl 正常放行
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: fakeContentWindow,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+          }),
+        )
+      })
+      const themeMsg = postedToIframe.find(m => m.type === 'theme')
+      expect(themeMsg).toBeDefined()
+      expect(themeMsg?.nonce).toBeUndefined()
+
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: fakeContentWindow,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'ok-fetch-1',
+              nonce: bridgeNonce,
+              method: 'fetch',
+              payload: { path: '/status', method: 'GET' },
+            },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: fakeContentWindow,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'ok-sign-1',
+              nonce: bridgeNonce,
+              method: 'signUrl',
+              payload: { path: '/file' },
+            },
+          }),
+        )
+      })
+
+      await waitFor(() => {
+        expect(postedToIframe).toContainEqual(
+          expect.objectContaining({
+            type: 'response',
+            id: 'ok-fetch-1',
+            ok: true,
+          }),
+        )
+        expect(postedToIframe).toContainEqual(
+          expect.objectContaining({
+            type: 'response',
+            id: 'ok-sign-1',
+            ok: true,
+            data: { url: '/api/v1/plugin/proxy/NavGuardPlug/file?sig=abc' },
+          }),
+        )
+      })
+      // 宿主全部出站 response/theme/refresh 绝不携带入站认证 nonce
+      for (const outbound of postedToIframe) {
+        expect(outbound.nonce).toBeUndefined()
+      }
+    })
+
+    it('iframe 导航至外部文档（二次 load，同一 WindowProxy）后永久吊销会话，拒绝外部请求与伪造 ready，且不推送主题/刷新', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ cookie: 'sensitive-value' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      const proxySignCalls: unknown[] = []
+      vi.spyOn(api, 'post').mockImplementation(async (endpoint, body) => {
+        if (endpoint === 'plugin/assets-sign') {
+          return {
+            success: true,
+            data: { url: '/api/v1/plugin/assets-signed/tok-escape/NavEscapePlug/ui/index.html?v=1.0.0' },
+          } as never
+        }
+        if (endpoint === 'plugin/proxy-sign') {
+          proxySignCalls.push(body)
+          return {
+            success: true,
+            data: { url: '/api/v1/plugin/proxy/NavEscapePlug/secret?sig=xyz' },
+          } as never
+        }
+        return {} as never
+      })
+
+      const { container } = render(
+        <EsmPluginMount
+          pluginId="NavEscapePlug"
+          trustLevel="community"
+          iframeUrl="/api/v1/plugin/assets/NavEscapePlug/ui/index.html"
+          assetsVersion="1.0.0"
+        />,
+      )
+
+      const iframe = container.querySelector('iframe[data-plugin-iframe="NavEscapePlug"]') as HTMLIFrameElement
+      const bridgeNonce = await waitForBridgeNonce(iframe)
+
+      const postedToIframe: Array<Record<string, unknown>> = []
+      // 同一 WindowProxy 引用在 iframe 跨文档导航后保持不变
+      const sharedWindowProxy = {
+        postMessage: (msg: Record<string, unknown>) => {
+          postedToIframe.push(msg)
+        },
+      } as unknown as Window
+      Object.defineProperty(iframe, 'contentWindow', {
+        value: sharedWindowProxy,
+        configurable: true,
+      })
+
+      // 初始受信任文档完成 load 与 ready 握手
+      act(() => {
+        iframe.dispatchEvent(new Event('load'))
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: sharedWindowProxy,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+          }),
+        )
+      })
+      expect(postedToIframe.some(m => m.type === 'theme')).toBe(true)
+
+      // 模拟插件执行 location.href = 'https://attacker.example/bridge-test.html' 触发二次 load
+      postedToIframe.length = 0
+      act(() => {
+        iframe.dispatchEvent(new Event('load'))
+      })
+
+      // 外部文档使用相同 WindowProxy 尝试发起 fetch、signUrl 及伪造/重放 ready，均必须被彻底拒绝
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: sharedWindowProxy,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready' },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: sharedWindowProxy,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: 'attacker-nonce' },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: sharedWindowProxy,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: sharedWindowProxy,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'attacker-1',
+              method: 'fetch',
+              payload: { path: '/cookie/reveal', method: 'POST', body: '{}' },
+            },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: sharedWindowProxy,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'attacker-2',
+              nonce: bridgeNonce,
+              method: 'fetch',
+              payload: { path: '/cookie/reveal', method: 'POST', body: '{}' },
+            },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: sharedWindowProxy,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'attacker-3',
+              nonce: bridgeNonce,
+              method: 'signUrl',
+              payload: { path: '/secret' },
+            },
+          }),
+        )
+        // 宿主切换主题也不得再向已导航的外部文档 postMessage
+        useUIStore.getState().setTheme('light')
+      })
+
+      expect(fetchSpy).not.toHaveBeenCalled()
+      expect(proxySignCalls).toHaveLength(0)
+      expect(postedToIframe).toHaveLength(0)
+    })
+
+    it('旧文档在导航前发起的异步 pending 请求在导航后 resolve/reject 时，绝不向新文档 postMessage 敏感响应', async () => {
+      let resolvePendingFetch!: (res: Response) => void
+      let rejectPendingSign!: (err: Error) => void
+
+      const fetchPromise = new Promise<Response>(resolve => {
+        resolvePendingFetch = resolve
+      })
+      const signPromise = new Promise<never>((_resolve, reject) => {
+        rejectPendingSign = reject
+      })
+
+      vi.spyOn(globalThis, 'fetch').mockReturnValueOnce(fetchPromise)
+      vi.spyOn(api, 'post').mockImplementation(async endpoint => {
+        if (endpoint === 'plugin/assets-sign') {
+          return {
+            success: true,
+            data: { url: '/api/v1/plugin/assets-signed/tok-pend/PendingLeakPlug/ui/index.html?v=1.0.0' },
+          } as never
+        }
+        return signPromise
+      })
+
+      const { container } = render(
+        <EsmPluginMount
+          pluginId="PendingLeakPlug"
+          trustLevel="community"
+          iframeUrl="/api/v1/plugin/assets/PendingLeakPlug/ui/index.html"
+          assetsVersion="1.0.0"
+        />,
+      )
+
+      const iframe = container.querySelector('iframe[data-plugin-iframe="PendingLeakPlug"]') as HTMLIFrameElement
+      const bridgeNonce = await waitForBridgeNonce(iframe)
+
+      const postedToIframe: Array<Record<string, unknown>> = []
+      const sharedWindowProxy = {
+        postMessage: (msg: Record<string, unknown>) => {
+          postedToIframe.push(msg)
+        },
+      } as unknown as Window
+      Object.defineProperty(iframe, 'contentWindow', {
+        value: sharedWindowProxy,
+        configurable: true,
+      })
+
+      // 初始受信任文档完成 load 与握手，并发起两个尚未完成的异步请求
+      act(() => {
+        iframe.dispatchEvent(new Event('load'))
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: sharedWindowProxy,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+          }),
+        )
+      })
+
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: sharedWindowProxy,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'pending-secret-fetch',
+              nonce: bridgeNonce,
+              method: 'fetch',
+              payload: { path: '/cookie/reveal', method: 'POST', body: '{}' },
+            },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: sharedWindowProxy,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'pending-secret-sign',
+              nonce: bridgeNonce,
+              method: 'signUrl',
+              payload: { path: '/secret.bin' },
+            },
+          }),
+        )
+      })
+
+      // 在异步请求尚未返回时，iframe 导航至外部文档（二次 load）
+      postedToIframe.length = 0
+      act(() => {
+        iframe.dispatchEvent(new Event('load'))
+      })
+
+      // 导航完成后旧的异步请求 resolve（含敏感响应）与 reject
+      await act(async () => {
+        resolvePendingFetch(
+          new Response(JSON.stringify({ cookie: 'SUPER_SECRET_COOKIE' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+        rejectPendingSign(new Error('secret error detail'))
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      // 两个过期代际的响应均被彻底丢弃，绝不投递给新文档
+      expect(postedToIframe).toHaveLength(0)
+    })
+
+    it('bridge.js 在 pagehide 触发时立刻发送 unload 吊销会话，即使外部文档挂起延迟二次 load 也不泄露 pending 响应', async () => {
+      const bridgeMod = await import('../../../docs/plugin-sdk/bridge.js')
+      let resolveSecret!: (res: Response) => void
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+        () =>
+          new Promise<Response>(resolve => {
+            resolveSecret = resolve
+          }),
+      )
+
+      const sandboxDoc = document.implementation.createHTMLDocument('sandbox-pagehide')
+      Object.defineProperty(sandboxDoc, 'readyState', { value: 'complete', configurable: true })
+      const iframeListeners = new Map<string, Set<(e: unknown) => void>>()
+      const postedToIframe: Array<Record<string, unknown>> = []
+
+      const iframe = document.createElement('iframe')
+      iframe.setAttribute('sandbox', 'allow-scripts allow-forms')
+      const nonce = 'pagehide-nonce-0011223344556677'
+      iframe.setAttribute('src', appendBridgeNonceToIframeSrc('/api/v1/plugin/assets/PageHidePlug/ui/index.html', nonce))
+
+      const sharedWindowProxy = {
+        postMessage: (msg: Record<string, unknown>) => {
+          postedToIframe.push(msg)
+          for (const fn of iframeListeners.get('message') ?? []) {
+            fn({ source: fakeParent, data: msg })
+          }
+        },
+      } as unknown as Window
+      const fakeParent = {
+        postMessage: (msg: unknown) => {
+          window.dispatchEvent(new MessageEvent('message', { origin: 'null', source: sharedWindowProxy, data: msg }))
+        },
+      }
+      Object.defineProperty(iframe, 'contentWindow', {
+        value: sharedWindowProxy,
+        configurable: true,
+      })
+
+      const managed = createPluginMountContext({
+        pluginId: 'PageHidePlug',
+        trustLevel: 'community',
+        portalRoot: null,
+      })
+      const revokedReasons: string[] = []
+      const detachHost = attachCommunityIframeBridge(iframe, managed.ctx, {
+        nonce,
+        onRevoked: reason => revokedReasons.push(reason),
+      })
+
+      const fakeIframeWin = {
+        parent: fakeParent,
+        location: { hash: `#${MP_PLUGIN_BRIDGE_NONCE_PARAM}=${nonce}` },
+        btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+        atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
+        addEventListener: (type: string, fn: (e: unknown) => void) => {
+          if (!iframeListeners.has(type)) iframeListeners.set(type, new Set())
+          iframeListeners.get(type)!.add(fn)
+        },
+        removeEventListener: (type: string, fn: (e: unknown) => void) => {
+          iframeListeners.get(type)?.delete(fn)
+        },
+      }
+
+      const client = bridgeMod.createBridge(fakeIframeWin, sandboxDoc)
+      // nonce 仅保存在闭包内，不暴露在客户端对象上
+      expect((client as unknown as Record<string, unknown>).nonce).toBeUndefined()
+
+      // 发起 pending fetch
+      const pendingPromise = client.fetch('/secret').catch(err => err)
+      postedToIframe.length = 0
+
+      // 文档导航离开触发 pagehide（外部文档尚未触发第二次 load）
+      for (const fn of Array.from(iframeListeners.get('pagehide') ?? [])) {
+        fn({ type: 'pagehide' })
+      }
+      expect(revokedReasons).toEqual(['unload'])
+
+      // 后端此时返回敏感数据，但宿主已吊销旧代际，绝不 postMessage 给新文档
+      await act(async () => {
+        resolveSecret(
+          new Response(JSON.stringify({ token: 'DO_NOT_LEAK' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+        await pendingPromise
+        await Promise.resolve()
+      })
+      expect(postedToIframe).toHaveLength(0)
+
+      // 外部文档随后发送伪造 ready 或 request 仍全部拒绝
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: 'null',
+          source: sharedWindowProxy,
+          data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce },
+        }),
+      )
+      expect(postedToIframe).toHaveLength(0)
+
+      detachHost()
+      managed.dispose()
+    })
+
+    it('URL fragment 拼接保留已有 hash 路由，且宿主重挂载后签发全新 nonce 正常恢复', async () => {
+      expect(
+        appendBridgeNonceToIframeSrc('/api/v1/plugin/assets/Foo/ui/index.html?v=1#/settings', 'n1'),
+      ).toBe('/api/v1/plugin/assets/Foo/ui/index.html?v=1#/settings&mp_bridge_nonce=n1')
+      expect(
+        extractBridgeNonceFromUrl('/api/v1/plugin/assets/Foo/ui/index.html?v=1#/settings&mp_bridge_nonce=n1'),
+      ).toBe('n1')
+      expect(
+        appendBridgeNonceToIframeSrc('/api/v1/plugin/assets/Foo/ui/index.html#/settings&mp_bridge_nonce=n1', 'n2'),
+      ).toBe('/api/v1/plugin/assets/Foo/ui/index.html#/settings&mp_bridge_nonce=n2')
+
+      // 验证卸载时在途 pending 请求静默丢弃，且重挂载获得全新 nonce 并可重新正常工作
+      let resolveFirst!: (res: Response) => void
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementationOnce(
+          () =>
+            new Promise<Response>(resolve => {
+              resolveFirst = resolve
+            }),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ reloaded: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+
+      vi.spyOn(api, 'post').mockResolvedValue({
+        success: true,
+        data: { url: '/api/v1/plugin/assets-signed/tok-remount/RemountPlug/ui/index.html?v=1.0.0' },
+      } as never)
+
+      const first = render(
+        <EsmPluginMount
+          pluginId="RemountPlug"
+          trustLevel="community"
+          iframeUrl="/api/v1/plugin/assets/RemountPlug/ui/index.html"
+          assetsVersion="1.0.0"
+        />,
+      )
+      const iframe1 = first.container.querySelector('iframe[data-plugin-iframe="RemountPlug"]') as HTMLIFrameElement
+      const nonce1 = await waitForBridgeNonce(iframe1)
+      const posted1: Array<Record<string, unknown>> = []
+      const win1 = { postMessage: (msg: Record<string, unknown>) => posted1.push(msg) } as unknown as Window
+      Object.defineProperty(iframe1, 'contentWindow', { value: win1, configurable: true })
+
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: win1,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: nonce1 },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: win1,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'first-pending',
+              nonce: nonce1,
+              method: 'fetch',
+              payload: { path: '/state' },
+            },
+          }),
+        )
+      })
+      posted1.length = 0
+      first.unmount()
+
+      await act(async () => {
+        resolveFirst(new Response(JSON.stringify({ stale: true }), { status: 200 }))
+        await Promise.resolve()
+      })
+      expect(posted1).toHaveLength(0)
+
+      // 重挂载后获得全新 nonce，可正常完成握手与请求
+      const second = render(
+        <EsmPluginMount
+          pluginId="RemountPlug"
+          trustLevel="community"
+          iframeUrl="/api/v1/plugin/assets/RemountPlug/ui/index.html"
+          assetsVersion="1.0.0"
+        />,
+      )
+      const iframe2 = second.container.querySelector('iframe[data-plugin-iframe="RemountPlug"]') as HTMLIFrameElement
+      const nonce2 = await waitForBridgeNonce(iframe2)
+      expect(nonce2).not.toBe(nonce1)
+
+      const posted2: Array<Record<string, unknown>> = []
+      const win2 = { postMessage: (msg: Record<string, unknown>) => posted2.push(msg) } as unknown as Window
+      Object.defineProperty(iframe2, 'contentWindow', { value: win2, configurable: true })
+
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: win2,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: nonce2 },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: win2,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'second-ok',
+              nonce: nonce2,
+              method: 'fetch',
+              payload: { path: '/state' },
+            },
+          }),
+        )
+      })
+
+      await waitFor(() => {
+        expect(posted2).toContainEqual(
+          expect.objectContaining({
+            type: 'response',
+            id: 'second-ok',
+            ok: true,
+          }),
+        )
+      })
+      for (const outbound of posted2) {
+        expect(outbound.nonce).toBeUndefined()
+      }
+      expect(fetchSpy).toHaveBeenCalledTimes(2)
+      second.unmount()
+    })
+
+    it('宿主出站 response/theme/refresh 绝不回传入站认证 nonce', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+
+      const iframe = document.createElement('iframe')
+      iframe.setAttribute('sandbox', 'allow-scripts allow-forms')
+      const nonce = 'outbound-zero-leak-nonce-99887766'
+      iframe.setAttribute('src', appendBridgeNonceToIframeSrc('/api/v1/plugin/assets/NoLeakPlug/ui/index.html', nonce))
+
+      const outboundMessages: Array<Record<string, unknown>> = []
+      const fakeWin = {
+        postMessage: (msg: Record<string, unknown>) => {
+          outboundMessages.push(msg)
+        },
+      } as unknown as Window
+      Object.defineProperty(iframe, 'contentWindow', { value: fakeWin, configurable: true })
+
+      const managed = createPluginMountContext({
+        pluginId: 'NoLeakPlug',
+        trustLevel: 'community',
+        portalRoot: null,
+        surface: 'dashboard',
+        widgetId: 'w-1',
+      })
+      const detach = attachCommunityIframeBridge(iframe, managed.ctx, { nonce })
+
+      try {
+        act(() => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: fakeWin,
+              data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce },
+            }),
+          )
+        })
+        act(() => {
+          managed.emitRefresh()
+          useUIStore.getState().setTheme('light')
+        })
+        await act(async () => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: fakeWin,
+              data: {
+                channel: MP_PLUGIN_BRIDGE_CHANNEL,
+                version: 1,
+                type: 'request',
+                id: 'req-no-nonce-leak',
+                nonce,
+                method: 'fetch',
+                payload: { path: '/ping', method: 'GET' },
+              },
+            }),
+          )
+        })
+
+        await waitFor(() => {
+          expect(outboundMessages.some(m => m.type === 'theme')).toBe(true)
+          expect(outboundMessages.some(m => m.type === 'refresh')).toBe(true)
+          expect(outboundMessages.some(m => m.type === 'response' && m.id === 'req-no-nonce-leak')).toBe(true)
+        })
+
+        for (const msg of outboundMessages) {
+          expect(msg.nonce).toBeUndefined()
+          expect(JSON.stringify(msg)).not.toContain(nonce)
+        }
+      } finally {
+        detach()
+        managed.dispose()
+      }
+    })
+
+    it('bridge.js 与宿主通过 MessageChannel 专属端口物理隔离通信：不走 contentWindow.postMessage，导航后关闭端口并丢弃 pending 响应', async () => {
+      const bridgeMod = await import('../../../docs/plugin-sdk/bridge.js')
+      let resolvePending!: (res: Response) => void
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ ok: true, via: 'port' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise<Response>(resolve => {
+              resolvePending = resolve
+            }),
+        )
+
+      const sandboxDoc = document.implementation.createHTMLDocument('sandbox-mc')
+      Object.defineProperty(sandboxDoc, 'readyState', { value: 'complete', configurable: true })
+      const iframeListeners = new Map<string, Set<(e: unknown) => void>>()
+
+      // 构建可控双向 MessageChannel，精准追踪端口消息与 close()
+      interface TrackedPort {
+        onmessage: ((ev: { data: unknown; target: TrackedPort }) => void) | null
+        closed: boolean
+        sent: Array<Record<string, unknown>>
+        postMessage: (data: unknown) => void
+        start: () => void
+        close: () => void
+      }
+      const createdChannels: Array<{ port1: TrackedPort; port2: TrackedPort }> = []
+      class TrackedMessageChannel {
+        port1: TrackedPort
+        port2: TrackedPort
+        constructor() {
+          const makePort = (): TrackedPort => ({
+            onmessage: null,
+            closed: false,
+            sent: [],
+            postMessage: () => {},
+            start: () => {},
+            close: function () {
+              this.closed = true
+            },
+          })
+          this.port1 = makePort()
+          this.port2 = makePort()
+          this.port1.postMessage = (data: unknown) => {
+            if (this.port1.closed || this.port2.closed) return
+            this.port1.sent.push(data as Record<string, unknown>)
+            this.port2.onmessage?.({ data, target: this.port2 })
+          }
+          this.port2.postMessage = (data: unknown) => {
+            if (this.port2.closed || this.port1.closed) return
+            this.port2.sent.push(data as Record<string, unknown>)
+            this.port1.onmessage?.({ data, target: this.port1 })
+          }
+          createdChannels.push({ port1: this.port1, port2: this.port2 })
+        }
+      }
+
+      const iframe = document.createElement('iframe')
+      iframe.setAttribute('sandbox', 'allow-scripts allow-forms')
+      const nonce = 'mc-port-nonce-0123456789abcdef'
+      iframe.setAttribute('src', appendBridgeNonceToIframeSrc('/api/v1/plugin/assets/PortPlug/ui/index.html', nonce))
+
+      const windowPostMessageSpy = vi.fn()
+      const sharedWindowProxy = {
+        postMessage: windowPostMessageSpy,
+      } as unknown as Window
+      const fakeParent = {
+        postMessage: (msg: unknown, _targetOrigin?: string, transfer?: unknown[]) => {
+          const ev = new MessageEvent('message', {
+            origin: 'null',
+            source: sharedWindowProxy,
+            data: msg,
+          })
+          if (transfer && transfer.length > 0) {
+            Object.defineProperty(ev, 'ports', { value: transfer, configurable: true })
+          }
+          window.dispatchEvent(ev)
+        },
+      }
+      Object.defineProperty(iframe, 'contentWindow', {
+        value: sharedWindowProxy,
+        configurable: true,
+      })
+
+      const managed = createPluginMountContext({
+        pluginId: 'PortPlug',
+        trustLevel: 'community',
+        portalRoot: null,
+        surface: 'dashboard',
+        widgetId: 'mc-1',
+      })
+      const revokedReasons: string[] = []
+      const detachHost = attachCommunityIframeBridge(iframe, managed.ctx, {
+        nonce,
+        onRevoked: reason => revokedReasons.push(reason),
+      })
+
+      const fakeIframeWin = {
+        parent: fakeParent,
+        location: { hash: `#${MP_PLUGIN_BRIDGE_NONCE_PARAM}=${nonce}` },
+        MessageChannel: TrackedMessageChannel,
+        btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+        atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
+        addEventListener: (type: string, fn: (e: unknown) => void) => {
+          if (!iframeListeners.has(type)) iframeListeners.set(type, new Set())
+          iframeListeners.get(type)!.add(fn)
+        },
+        removeEventListener: (type: string, fn: (e: unknown) => void) => {
+          iframeListeners.get(type)?.delete(fn)
+        },
+      }
+
+      // 初始 load + bridge.js 经由 MessageChannel 完成 ready 握手
+      iframe.dispatchEvent(new Event('load'))
+      const client = bridgeMod.createBridge(fakeIframeWin, sandboxDoc)
+      expect(createdChannels).toHaveLength(1)
+      const { port1: clientPort, port2: hostPort } = createdChannels[0]
+
+      // 1) 初始 theme、refresh 及 fetch response 全部经由 hostPort 投递，contentWindow.postMessage 为 0 次，且绝不含 nonce
+      expect(sandboxDoc.documentElement.dataset.theme).toBe('dark')
+      act(() => {
+        useUIStore.getState().setTheme('light')
+        managed.emitRefresh()
+      })
+      expect(sandboxDoc.documentElement.dataset.theme).toBe('light')
+
+      const res = await client.fetch('/ok')
+      expect(await res.json()).toEqual({ ok: true, via: 'port' })
+      expect(windowPostMessageSpy).not.toHaveBeenCalled()
+      expect(hostPort.sent.some(m => m.type === 'theme')).toBe(true)
+      expect(hostPort.sent.some(m => m.type === 'refresh')).toBe(true)
+      expect(hostPort.sent.some(m => m.type === 'response' && m.ok === true)).toBe(true)
+      for (const msg of hostPort.sent) {
+        expect(msg.nonce).toBeUndefined()
+        expect(JSON.stringify(msg)).not.toContain(nonce)
+      }
+
+      // 2) 升级为专属 MessagePort 后，绕过端口直接经 window message 发送的请求（即使带正确 nonce）必须被拒绝
+      const fetchCountBeforeWindowReq = fetchSpy.mock.calls.length
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: 'null',
+          source: sharedWindowProxy,
+          data: {
+            channel: MP_PLUGIN_BRIDGE_CHANNEL,
+            version: 1,
+            type: 'request',
+            id: 'bypass-port-req',
+            nonce,
+            method: 'fetch',
+            payload: { path: '/should-not-run', method: 'GET' },
+          },
+        }),
+      )
+      expect(fetchSpy).toHaveBeenCalledTimes(fetchCountBeforeWindowReq)
+
+      // 3) 发起 pending 请求后触发二次 load（模拟外部导航），端口被立即关闭、pending 响应绝不投递、后续 port 消息也被拒绝
+      const pendingFetch = client.fetch('/secret-pending').catch(err => err)
+      const hostSentCountBeforeNav = hostPort.sent.length
+
+      act(() => {
+        iframe.dispatchEvent(new Event('load'))
+      })
+      expect(revokedReasons).toEqual(['navigation'])
+      expect(hostPort.closed).toBe(true)
+      expect(hostPort.onmessage).toBeNull()
+
+      // 导航后经由端口（或强行回调）再发请求均被拒绝
+      clientPort.postMessage({
+        channel: MP_PLUGIN_BRIDGE_CHANNEL,
+        version: 1,
+        type: 'request',
+        id: 'after-nav-port-req',
+        nonce,
+        method: 'fetch',
+        payload: { path: '/after-nav', method: 'GET' },
+      })
+      expect(fetchSpy).toHaveBeenCalledTimes(fetchCountBeforeWindowReq + 1)
+
+      // 旧 pending 敏感响应在导航后返回，绝不经端口或 contentWindow 投递
+      await act(async () => {
+        resolvePending(
+          new Response(JSON.stringify({ secret: 'LEAK_FORBIDDEN' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(hostPort.sent).toHaveLength(hostSentCountBeforeNav)
+      expect(windowPostMessageSpy).not.toHaveBeenCalled()
+
+      client.destroy()
+      await pendingFetch
+      detachHost()
+      managed.dispose()
+    })
+
+    it('CommunityIframeMount 通过 useLayoutEffect 在 DOM commit 同步绑定首次 load 监听，不漏掉缓存首帧 load', async () => {
+      const prevToken = useAuthStore.getState().token
+      // 模拟无 authToken 同步直出 resolvedSrc 的场景（首帧 commit 立刻带 src）
+      vi.restoreAllMocks()
+      useAuthStore.setState({ token: null })
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      )
+
+      try {
+        const { container } = render(
+          <EsmPluginMount
+            pluginId="CachedLoadPlug"
+            trustLevel="community"
+            iframeUrl="/api/v1/plugin/assets/CachedLoadPlug/ui/index.html"
+            assetsVersion="1.0.0"
+          />,
+        )
+
+        const iframe = container.querySelector('iframe[data-plugin-iframe="CachedLoadPlug"]') as HTMLIFrameElement
+        expect(iframe).not.toBeNull()
+        const nonce = extractBridgeNonceFromUrl(iframe.getAttribute('src'))
+        expect(nonce).toBeTruthy()
+
+        const posted: Array<Record<string, unknown>> = []
+        const sharedWin = { postMessage: (msg: Record<string, unknown>) => posted.push(msg) } as unknown as Window
+        Object.defineProperty(iframe, 'contentWindow', { value: sharedWin, configurable: true })
+
+        // 在 render 返回后立即同步触发首次 load（模拟命中浏览器缓存，未经历异步绘制周期），随后完成握手
+        act(() => {
+          iframe.dispatchEvent(new Event('load'))
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: sharedWin,
+              data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce },
+            }),
+          )
+        })
+        expect(posted.some(m => m.type === 'theme')).toBe(true)
+
+        // 紧接着外部导航触发第二次 load：由于首次 load 已被 useLayoutEffect 捕获，本次立即吊销会话
+        posted.length = 0
+        act(() => {
+          iframe.dispatchEvent(new Event('load'))
+        })
+
+        await act(async () => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: sharedWin,
+              data: {
+                channel: MP_PLUGIN_BRIDGE_CHANNEL,
+                version: 1,
+                type: 'request',
+                id: 'after-cached-nav',
+                nonce,
+                method: 'fetch',
+                payload: { path: '/secret', method: 'GET' },
+              },
+            }),
+          )
+        })
+
+        expect(fetchSpy).not.toHaveBeenCalled()
+        expect(posted).toHaveLength(0)
+      } finally {
+        useAuthStore.setState({ token: prevToken })
       }
     })
   })

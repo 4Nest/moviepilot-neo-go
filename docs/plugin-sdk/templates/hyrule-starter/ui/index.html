@@ -69,23 +69,19 @@
     <script type="module">
       const CHANNEL = 'mp-plugin-bridge'
       const VERSION = 1
+      const extractBridgeNonce = () => {
+        const raw = (window.location.hash || '').replace(/^#/, '')
+        const m = /(?:^|&)mp_bridge_nonce=([^&]+)/.exec(raw)
+        return m && m[1] ? decodeURIComponent(m[1]).trim() : ''
+      }
+      const BRIDGE_NONCE = extractBridgeNonce()
+      const withNonce = msg => (BRIDGE_NONCE ? { ...msg, nonce: BRIDGE_NONCE } : msg)
       let seq = 1
       const pending = new Map()
       const root = document.getElementById('app')
+      let bridgePort = null
 
-      const callHost = (method, payload = {}) =>
-        new Promise((resolve, reject) => {
-          const id = `if-${Date.now()}-${seq++}`
-          pending.set(id, { resolve, reject })
-          window.parent.postMessage({ channel: CHANNEL, version: VERSION, type: 'request', id, method, payload }, '*')
-        })
-
-      const notifyToast = (level, title) => {
-        void callHost('toast', { level, title }).catch(() => {})
-      }
-
-      window.addEventListener('message', ev => {
-        const msg = ev.data
+      const handleHostPayload = msg => {
         if (!msg || typeof msg !== 'object' || msg.channel !== CHANNEL) return
         if (msg.type === 'theme' && (msg.theme === 'light' || msg.theme === 'dark')) {
           root.setAttribute('data-theme', msg.theme)
@@ -97,16 +93,59 @@
           if (msg.ok) slot.resolve(msg.data)
           else slot.reject(new Error(msg.error || '宿主桥调用失败'))
         }
-      })
+      }
+
+      if (typeof MessageChannel === 'function') {
+        const ch = new MessageChannel()
+        bridgePort = ch.port1
+        bridgePort.onmessage = ev => handleHostPayload(ev.data)
+        bridgePort.start?.()
+        window.parent.postMessage(withNonce({ channel: CHANNEL, version: VERSION, type: 'ready' }), '*', [ch.port2])
+      } else {
+        window.addEventListener('message', ev => {
+          if (ev.source !== window.parent) return
+          handleHostPayload(ev.data)
+        })
+        window.parent.postMessage(withNonce({ channel: CHANNEL, version: VERSION, type: 'ready' }), '*')
+      }
+
+      const postToHost = msg => {
+        const outbound = withNonce(msg)
+        if (bridgePort) {
+          bridgePort.postMessage(outbound)
+          return
+        }
+        window.parent.postMessage(outbound, '*')
+      }
+
+      const callHost = (method, payload = {}) =>
+        new Promise((resolve, reject) => {
+          const id = `if-${Date.now()}-${seq++}`
+          pending.set(id, { resolve, reject })
+          postToHost({ channel: CHANNEL, version: VERSION, type: 'request', id, method, payload })
+        })
+
+      const notifyToast = (level, title) => {
+        void callHost('toast', { level, title }).catch(() => {})
+      }
 
       const reportHeight = () => {
         const height = Math.max(240, Math.ceil(root.scrollHeight + 16))
-        window.parent.postMessage({ channel: CHANNEL, version: VERSION, type: 'resize', height }, '*')
+        postToHost({ channel: CHANNEL, version: VERSION, type: 'resize', height })
       }
       if (typeof ResizeObserver !== 'undefined') {
         new ResizeObserver(reportHeight).observe(root)
       }
-      window.parent.postMessage({ channel: CHANNEL, version: VERSION, type: 'ready' }, '*')
+      window.addEventListener('pagehide', () => {
+        if (BRIDGE_NONCE) {
+          postToHost({ channel: CHANNEL, version: VERSION, type: 'unload' })
+        }
+        if (bridgePort) {
+          bridgePort.onmessage = null
+          bridgePort.close()
+          bridgePort = null
+        }
+      })
 
       const parseSerializedJSON = res => {
         const text = typeof res?.body === 'string' ? res.body : ''

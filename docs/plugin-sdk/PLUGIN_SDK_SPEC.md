@@ -870,11 +870,12 @@ export interface PluginMountContext {
   - 客户端 `bridge.js` 对变量名（仅限 `--[a-z0-9-]+`）与样式值执行严格白名单校验后，直接通过 `document.documentElement.style.setProperty(...)` 写入根节点并同步更新 `document.documentElement.dataset.theme` 与 `document.documentElement.style.colorScheme`（严禁注入 `<style>` HTML 或放宽 `sandbox`），社区插件**零改动**即可直接使用 `var(--bg-surface)`、`var(--fg-primary)`、`var(--border-hairline)` 等主站语义令牌；Canvas/图表类插件亦可调用 `bridge.getTokens()` 同步获取当前生效令牌的浅拷贝。
   - **面板可用高度**：宿主通过同一通道下发 `--mp-panel-available-height`（像素值），表示从 iframe 顶部到页面内容区底部的剩余高度，随窗口和布局变化更新。需要铺满内容区的插件可在内容根节点使用 `min-block-size: var(--mp-panel-available-height, 0px)`，允许详情按内容继续展开。若需从长详情缩回列表，使用 `ResizeObserver` 观察内容根节点并通过 `bridge.reportHeight` 上报实测高度，避免把 iframe 自身高度作为内容下限。
   - **兼容旧版宿主建议**：若插件需向下兼容尚未下发 `tokens` 或未暴露 `getTheme` / `getTokens` 的旧版宿主，建议对方法做特性探测（`typeof bridge?.getTheme === 'function'`、`typeof bridge?.getTokens === 'function'`）并为异步调用附加 `.catch(...)` 兜底，同时在插件 CSS 中保留基础回退色值（如 `color: var(--fg-primary, #181a22)`）。
-- **`postMessage` 协议**（双向 `mp-plugin-bridge` v1 通道）：
-  - iframe -> 宿主请求：`{ channel: 'mp-plugin-bridge', version: 1, type: 'request', id, method: 'fetch' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'getTokens' | 'openLogModal', payload }`
-  - 宿主 -> iframe 响应：`{ channel: 'mp-plugin-bridge', version: 1, type: 'response', id, ok: true, data }` 或 `{ ..., ok: false, error }`
-  - iframe -> 宿主就绪/高度：`{ channel: 'mp-plugin-bridge', version: 1, type: 'ready' }`、`{ channel: 'mp-plugin-bridge', version: 1, type: 'resize', height }`
-  - 宿主 -> iframe 主题与设计令牌推送：`{ channel: 'mp-plugin-bridge', version: 1, type: 'theme', theme: 'dark' | 'light', colorScheme: 'dark' | 'light', tokens: Record<string, string> }`
+- **`postMessage` 协议**（双向 `mp-plugin-bridge` v1 通道，绑定 per-document `nonce`、文档代际与 `MessageChannel` 专属端口物理隔离）：
+  - **文档握手凭据与专属端口**：宿主在渲染受信任沙箱 iframe 时通过 URL fragment `#mp_bridge_nonce=<nonce>` 下发不可预测的随机凭据（不经 HTTP 发送、不进入 Referer、302 跳转自动保留，跨文档导航至外部页面后失效）。官方 `/api/v1/plugin/bridge.js` 自动读取该 `nonce` 并在首次 `ready` 握手时通过 `MessageChannel` 将 `port2` 转移给宿主；此后全部 `request`/`response`/`theme`/`refresh`/`resize`/`unload` 均经由该文档专属 `MessagePort` 物理隔离通信，宿主**绝不在出站消息中回传入站认证 `nonce`**。未完成匹配握手或文档发生自导航/卸载后，宿主立即递增代际、关闭专属端口并永久作废旧会话，丢弃在途 pending 响应并拒绝后续所有调用。
+  - iframe -> 宿主请求：`{ channel: 'mp-plugin-bridge', version: 1, type: 'request', id, nonce, method: 'fetch' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'getTokens' | 'openLogModal', payload }`
+  - 宿主 -> iframe 响应：`{ channel: 'mp-plugin-bridge', version: 1, type: 'response', id, ok: true, data }` 或 `{ ..., ok: false, error }`（不含 `nonce`）
+  - iframe -> 宿主就绪/高度/卸载：`{ channel: 'mp-plugin-bridge', version: 1, type: 'ready', nonce }`（附带转移 `MessagePort`）、`{ channel: 'mp-plugin-bridge', version: 1, type: 'resize', height, nonce }`、`{ channel: 'mp-plugin-bridge', version: 1, type: 'unload', nonce }`
+  - 宿主 -> iframe 主题与设计令牌推送：`{ channel: 'mp-plugin-bridge', version: 1, type: 'theme', theme: 'dark' | 'light', colorScheme: 'dark' | 'light', tokens: Record<string, string> }`（不含 `nonce`）
   - 文件上传：`fetch` payload 支持 `headers: { 'Content-Type': 'multipart/form-data; boundary=...' }` + `body: '<base64>'` + `bodyEncoding: 'base64'`，由宿主还原二进制 `ArrayBuffer` 代发至 `/api/v1/plugin/proxy/<id>/...`，返回 `{ status, statusText, ok, headers, body, bodyEncoding: 'text' | 'base64' }`。
 
 最小可用社区插件 `ui/panel.html` 示例（约 35 行，直接复用宿主自动注入的设计令牌并兼容旧版宿主）：
