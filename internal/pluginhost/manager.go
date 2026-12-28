@@ -112,6 +112,7 @@ type PluginDetail struct {
 	WorkflowActions    []pluginsdk.WorkflowActionSpec `json:"workflow_actions,omitempty"`
 	MCPTools           []pluginsdk.MCPToolSpec        `json:"mcp_tools,omitempty"`
 	SidebarNav         []pluginsdk.SidebarNavItem     `json:"sidebar_nav,omitempty"`
+	DashboardWidgets   []pluginsdk.DashboardWidgetSpec `json:"dashboard_widgets,omitempty"`
 	CronJobs           []pluginsdk.CronJobSpec        `json:"cron_jobs,omitempty"`
 	ConsecutiveCrashes int                            `json:"consecutive_crashes"`
 	LastError          string                         `json:"last_error,omitempty"`
@@ -1555,7 +1556,10 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 
 	hasESM, esmEntry, esmCSS, iframeEntry, assetsVer, icon := resolvePluginAssetsCached(mp)
 	uiESMAuthorized := manifest.HasPermission(pluginsdk.PermUIESM) && isPermissionInRecord(grants, pluginsdk.PermUIESM)
-	rawHasCustomUI := (hasESM || iframeEntry != "") && manifest.UI.Mode != pluginsdk.RenderModeJSONSchema
+	rawHasCustomUI := (hasESM || iframeEntry != "" || manifest.HasCustomDashboardWidget()) && manifest.UI.Mode != pluginsdk.RenderModeJSONSchema
+	if !rawHasCustomUI && manifest.HasCustomDashboardWidget() {
+		rawHasCustomUI = true
+	}
 	uiESMBlocked := false
 	if !uiESMAuthorized {
 		hasESM = false
@@ -1594,6 +1598,18 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 	var wfRefs []WorkflowReference
 	if m.caps.WorkflowRefs != nil {
 		wfRefs, _ = m.caps.WorkflowRefs.FindPluginWorkflowRefs(context.Background(), manifest.ID)
+	}
+
+	detailWidgets := manifest.EffectiveDashboardWidgets()
+	if !uiESMAuthorized && len(detailWidgets) > 0 {
+		for i := range detailWidgets {
+			if detailWidgets[i].Mode == pluginsdk.DashboardWidgetModeESM {
+				detailWidgets[i].Entry = ""
+				detailWidgets[i].ESMEntry = ""
+				detailWidgets[i].ESMCSS = ""
+				detailWidgets[i].IframeEntry = ""
+			}
+		}
 	}
 
 	return PluginDetail{
@@ -1642,6 +1658,7 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 		WorkflowActions:    append([]pluginsdk.WorkflowActionSpec(nil), manifest.WorkflowActions...),
 		MCPTools:           append([]pluginsdk.MCPToolSpec(nil), manifest.MCPTools...),
 		SidebarNav:         sidebarNav,
+		DashboardWidgets:   detailWidgets,
 		CronJobs:           cronJobs,
 		ConsecutiveCrashes: crashes,
 		LastError:          lastErr,

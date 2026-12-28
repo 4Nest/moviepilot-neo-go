@@ -180,6 +180,7 @@ func (m *Manager) HostFeatures() []string {
 		pluginsdk.HostFeatureTransferInterceptHook,
 		pluginsdk.HostFeatureTransferRenameHook,
 		pluginsdk.HostFeatureUIESMCSS,
+		pluginsdk.HostFeatureDashboardWidgets,
 	}
 	if m.caps.Sites != nil {
 		if _, ok := m.caps.Sites.(SiteProfileProvider); ok {

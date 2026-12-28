@@ -182,6 +182,12 @@ export interface PluginToastApi {
   error: (title: string, description?: string) => void
 }
 
+export interface PluginActionCallInit {
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE' | string
+  body?: unknown
+  query?: Record<string, string | number | boolean | undefined>
+}
+
 /**
  * 阶段 D1 标准插件挂载上下文（Shadow DOM 的 mount(container, ctx) 与 community iframe postMessage 桥共用同一契约）。
  */
@@ -190,20 +196,36 @@ export interface PluginMountContext {
   trustLevel: PluginTrustLevel
   portalRoot: HTMLElement | null
   proxyBaseUrl: string
+  /** 当前挂载宿主表面：插件详情页（page）或主仪表盘卡片（dashboard） */
+  surface?: 'page' | 'dashboard'
+  /** 当 surface === 'dashboard' 时标识当前注册的仪表盘组件 ID */
+  widgetId?: string
   fetch: (input: string, init?: RequestInit) => Promise<Response>
+  /** 受限的同插件动作调用器：严格限定在本插件 /api/v1/plugin/<id>/action/* 范围内 */
+  callAction: <T = unknown>(actionPath: string, init?: PluginActionCallInit) => Promise<T>
   signUrl: (path: string) => Promise<string>
   toast: PluginToastApi
   navigate: (to: string) => void
   readonly theme: PluginTheme
   getTheme: () => PluginTheme
   onThemeChange: (listener: (theme: PluginTheme) => void) => () => void
+  /** 订阅宿主刷新信号（例如主仪表盘手动刷新或定时周期触发），返回取消订阅函数 */
+  onRefresh: (listener: () => void) => () => void
   openLogModal: (opts?: { traceId?: string; search?: string }) => void
 }
 
 export const MP_PLUGIN_BRIDGE_CHANNEL = 'mp-plugin-bridge'
 export const MP_PLUGIN_BRIDGE_VERSION = 1
 
-export type PluginBridgeMethod = 'fetch' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'getTokens' | 'openLogModal'
+export type PluginBridgeMethod =
+  | 'fetch'
+  | 'callAction'
+  | 'signUrl'
+  | 'toast'
+  | 'navigate'
+  | 'getTheme'
+  | 'getTokens'
+  | 'openLogModal'
 
 export interface PluginBridgeRequestMessage {
   channel: typeof MP_PLUGIN_BRIDGE_CHANNEL
@@ -244,6 +266,13 @@ export interface PluginBridgeThemeMessage {
   theme: PluginTheme
   colorScheme: PluginTheme
   tokens: Record<string, string>
+}
+
+export interface PluginBridgeRefreshMessage {
+  channel: typeof MP_PLUGIN_BRIDGE_CHANNEL
+  version: number
+  type: 'refresh'
+  widgetId?: string
 }
 
 export interface SerializedBridgeFetchResponse {
@@ -621,7 +650,38 @@ function safeNavigate(to: string, routerNavigate?: (path: string) => void) {
 
 export interface ManagedPluginMountContext {
   ctx: PluginMountContext
+  emitRefresh: () => void
   dispose: () => void
+}
+
+/**
+ * 构建受限的同插件动作调用器，严格收敛到 /api/v1/plugin/<id>/action/*。
+ */
+export function createScopedPluginActionCaller(
+  pluginId: string,
+  opts: { onMutated?: () => void } = {},
+): <T = unknown>(actionPath: string, init?: PluginActionCallInit) => Promise<T> {
+  return async <T = unknown>(actionPath: string, init?: PluginActionCallInit): Promise<T> => {
+    const scopedPath = resolveDeclarativeActionUrl(pluginId, actionPath)
+    const method = (init?.method || 'GET').toUpperCase()
+    const cleanParams: Record<string, string | number | boolean | undefined> | undefined = init?.query
+    let res: T
+    if (method === 'GET') {
+      res = await api.get<T>(scopedPath, cleanParams)
+    } else if (method === 'DELETE') {
+      res = await api.delete<T>(scopedPath, cleanParams ? { params: cleanParams } : undefined)
+    } else if (method === 'PUT') {
+      res = await api.put<T>(scopedPath, init?.body)
+    } else if (method === 'POST') {
+      res = await api.post<T>(scopedPath, init?.body)
+    } else {
+      throw new Error(`不支持的插件动作 HTTP 方法: ${method}`)
+    }
+    if (isPluginMutatingMethod(method)) {
+      opts.onMutated?.()
+    }
+    return res
+  }
 }
 
 /**
@@ -631,20 +691,27 @@ export function createPluginMountContext(opts: {
   pluginId: string
   trustLevel: PluginTrustLevel
   portalRoot: HTMLElement | null
+  surface?: 'page' | 'dashboard'
+  widgetId?: string
   navigate?: (to: string) => void
   onMutated?: () => void
 }): ManagedPluginMountContext {
-  const { pluginId, trustLevel, portalRoot, navigate: routerNavigate, onMutated } = opts
+  const { pluginId, trustLevel, portalRoot, surface = 'page', widgetId, navigate: routerNavigate, onMutated } = opts
   const proxyBaseUrl = getPluginProxyBaseUrl(pluginId)
   const scopedFetch = createScopedPluginFetch(pluginId, { onMutated })
+  const scopedCallAction = createScopedPluginActionCaller(pluginId, { onMutated })
   const unsubscribers = new Set<() => void>()
+  const refreshListeners = new Set<() => void>()
 
   const ctx: PluginMountContext = {
     pluginId,
     trustLevel,
     portalRoot,
     proxyBaseUrl,
+    surface,
+    widgetId,
     fetch: scopedFetch,
+    callAction: scopedCallAction,
     signUrl: (path: string) => requestPluginProxySign(pluginId, path),
     toast: {
       success: (title, description) => DesignSystem.toast.success(title, description),
@@ -672,6 +739,15 @@ export function createPluginMountContext(opts: {
       unsubscribers.add(wrapped)
       return wrapped
     },
+    onRefresh: listener => {
+      refreshListeners.add(listener)
+      const wrapped = () => {
+        refreshListeners.delete(listener)
+        unsubscribers.delete(wrapped)
+      }
+      unsubscribers.add(wrapped)
+      return wrapped
+    },
     openLogModal: logOpts => {
       useUIStore.getState().openLogModal({
         scope: `plugin:${pluginId}`,
@@ -683,11 +759,21 @@ export function createPluginMountContext(opts: {
 
   return {
     ctx,
+    emitRefresh: () => {
+      for (const listener of Array.from(refreshListeners)) {
+        try {
+          listener()
+        } catch {
+          // 隔离单个监听器异常，避免影响宿主刷新流程
+        }
+      }
+    },
     dispose: () => {
       for (const unsub of Array.from(unsubscribers)) {
         unsub()
       }
       unsubscribers.clear()
+      refreshListeners.clear()
     },
   }
 }
@@ -739,7 +825,7 @@ export function attachCommunityIframeBridge(
     onResize?: (height: number) => void
   } = {},
 ): () => void {
-  const postToIframe = (msg: PluginBridgeResponseMessage | PluginBridgeThemeMessage) => {
+  const postToIframe = (msg: PluginBridgeResponseMessage | PluginBridgeThemeMessage | PluginBridgeRefreshMessage) => {
     try {
       // 无 allow-same-origin 的 sandbox iframe origin 为 "null"，由发送侧绑定到特定 iframe.contentWindow
       iframe.contentWindow?.postMessage(msg, '*')
@@ -765,6 +851,14 @@ export function attachCommunityIframeBridge(
 
   const stopViewport = observePanelViewport(iframe, () => pushTheme(ctx.getTheme()))
   const unsubTheme = ctx.onThemeChange(pushTheme)
+  const unsubRefresh = ctx.onRefresh(() => {
+    postToIframe({
+      channel: MP_PLUGIN_BRIDGE_CHANNEL,
+      version: MP_PLUGIN_BRIDGE_VERSION,
+      type: 'refresh',
+      widgetId: ctx.widgetId,
+    })
+  })
   let lastTheme = useUIStore.getState().theme
   let lastAccent = useUIStore.getState().accentColor
   const unsubAccent = useUIStore.subscribe(state => {
@@ -874,6 +968,27 @@ export function attachCommunityIframeBridge(
           return
         }
 
+        case 'callAction': {
+          const actionPath =
+            typeof payload.action === 'string'
+              ? payload.action
+              : typeof payload.path === 'string'
+                ? payload.path
+                : ''
+          const method = typeof payload.method === 'string' ? payload.method.toUpperCase() : 'GET'
+          const query =
+            payload.query && typeof payload.query === 'object' && !Array.isArray(payload.query)
+              ? (payload.query as Record<string, string | number | boolean | undefined>)
+              : undefined
+          const data = await ctx.callAction(actionPath, {
+            method,
+            body: payload.body,
+            query,
+          })
+          reply(true, data)
+          return
+        }
+
         case 'signUrl': {
           const path = typeof payload.path === 'string' ? payload.path : ''
           const signedUrl = await ctx.signUrl(path)
@@ -954,6 +1069,7 @@ export function attachCommunityIframeBridge(
     iframe.removeEventListener('load', handleLoad)
     stopViewport()
     unsubTheme()
+    unsubRefresh()
     unsubAccent()
   }
 }

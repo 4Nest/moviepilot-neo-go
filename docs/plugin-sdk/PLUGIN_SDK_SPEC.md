@@ -159,6 +159,21 @@ ui:
   esm_css: ui/dist/style.css      # 可选：自动注入 ShadowRoot 的样式
   iframe_entry: ui/index.html     # 可选：community 等级 iframe 入口（默认 ui/index.html）
   mount_protocol: mount           # mount | legacy_react | iframe
+  # 可选：向宿主主仪表盘注册声明式卡片或自定义 ESM 视图（兼容单数 dashboard_widget 与复数 dashboard_widgets）
+  dashboard_widget:
+    id: default                   # 可选，缺省归一化为 default
+    title: 硬盘守卫
+    icon: HardDrive               # 可选 Lucide 图标名
+    data_action: /state           # 严格限定为本插件自身动作路径
+    refresh_interval_sec: 30      # 宿主施加安全下限 >= 10s
+    enabled_config_key: dashboard_widget # 可选：联动插件持久化配置中的布尔开关
+    cards:
+      - type: metric              # 支持 metric | status | kv | progress | badge | list | table
+        label: 等待保种
+        data_path: counts.waiting
+      - type: status
+        label: 真实移动能力
+        data_path: capabilities.storage_move.supported
 ```
 
 ### 2.2 全量权限与风险目录
@@ -906,6 +921,18 @@ export interface PluginMountContext {
 </body>
 </html>
 ```
+
+### 8.3 主仪表盘组件与自定义视图注册（`ui.dashboard_widget` / `ui.dashboard_widgets`）
+
+宿主通过 `HostFeatures` 宣告 `ui.dashboard_widgets.v1`（可通过 `InitRequest.HasHostFeature(pluginsdk.HostFeatureDashboardWidgets)` 或 `GET /host/v1/capabilities` 探测），并通过 `GET /api/v1/plugin/dashboard/widgets` 仅向管理员聚合返回**已安装、已启动且已启用**插件的仪表盘组件。
+
+- **单/复数兼容**：同时支持单数 `ui.dashboard_widget` 与复数 `ui.dashboard_widgets`（单插件最多 8 个），后端统一归一化为有序列表，未声明该字段的旧插件 100% 向后兼容。
+- **两种渲染模式**：
+  1. **声明式卡片视图（`mode: json_schema`，默认）**：通过 `data_action`（严格限定当前插件自身动作路径，拒绝 `..`、编码穿越、绝对 URL、`/api/*` 与 `/_internal`/`/_proxy`）拉取插件主动返回的脱敏快照，使用防原型链污染的 `data_path`（拒绝 `__proto__`/`prototype`/`constructor`）渲染 `metric`、`status`、`kv`、`progress`、`badge`、`list`、`table` 卡片块。宿主对 `refresh_interval_sec` 强制施加下限 `>= 10s`，并在页面隐藏、卡片隐藏或插件禁用时自动暂停轮询。
+  2. **自定义前端视图（`mode: esm` / `custom`）**：支持 `entry`/`esm_entry`、`esm_css`、`iframe_entry`、`export_name`/`component` 与 `mount_protocol`。受高危权限 `ui:esm` Fail-Closed 门禁与插件目录内真实文件校验（防目录穿越与 symlink 逃逸）保护：`official`/`verified` 走 Shadow DOM `mount(container, ctx)`，`community` 强制走无 `allow-same-origin` 的 `sandbox` iframe + `postMessage` 桥；宿主向 `ctx` 注入 `surface: 'dashboard'`、`widgetId`、同插件受限 `callAction(actionPath, init)` 与 `onRefresh(listener)` 刷新信号，外包独立 React `ErrorBoundary` 实现故障隔离。
+- **配置开关与默认显隐语义**：
+  - 声明 `enabled_config_key`（如 `"dashboard_widget"`）时，宿主读取插件持久化配置中的对应布尔键：存在时严格按其布尔值决定是否暴露；未配置时仅当 `default_enabled: true` 才暴露，否则静默不暴露（不触发轮询）。
+  - 未声明 `enabled_config_key` 时，默认 `default_enabled: true` 自动纳入主仪表盘 12 列 Bento 栅格；显式 `default_enabled: false` 时归入仪表盘编辑态「添加卡片」按需开启。用户可在仪表盘自定义显隐、排序、跨宽与高度并持久化。
 
 ---
 

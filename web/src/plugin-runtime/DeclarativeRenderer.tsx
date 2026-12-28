@@ -119,9 +119,25 @@ export interface DeclarativeSchema {
   tabs?: PluginUITab[]
 }
 
+const FORBIDDEN_DOT_PATH_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor'])
+
 function resolveDotPath(obj: any, path?: string): any {
   if (!path) return obj
-  return path.split('.').reduce((acc, part) => (acc && typeof acc === 'object' ? acc[part] : undefined), obj)
+  const parts = path.split('.')
+  let acc: any = obj
+  for (const part of parts) {
+    if (!part || FORBIDDEN_DOT_PATH_SEGMENTS.has(part.toLowerCase())) {
+      return undefined
+    }
+    if (acc === null || acc === undefined || typeof acc !== 'object') {
+      return undefined
+    }
+    if (!Object.prototype.hasOwnProperty.call(acc, part)) {
+      return undefined
+    }
+    acc = acc[part]
+  }
+  return acc
 }
 
 function mapTone(tone?: string): 'ok' | 'warn' | 'err' | 'accent' | 'idle' {

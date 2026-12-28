@@ -48,6 +48,7 @@ func (s *Server) registerWorkflowPluginMCPRoutes() {
 	s.mux.HandleFunc("GET /api/v1/plugin", s.RequireAdmin(s.handleListPlugins))
 	s.mux.HandleFunc("GET /api/v1/plugin/installed", s.RequireAdmin(s.handleListPlugins))
 	s.mux.HandleFunc("GET /api/v1/plugin/nav", s.RequireUser(s.handlePluginSidebarNav))
+	s.mux.HandleFunc("GET /api/v1/plugin/dashboard/widgets", s.RequireAdmin(s.handlePluginDashboardWidgets))
 	s.mux.HandleFunc("GET /api/v1/plugin/member-view/{id}", s.RequireUser(s.handleGetPluginMemberView))
 	s.mux.HandleFunc("GET /api/v1/plugin/page/{id}", s.RequireAdmin(s.handlePluginUISchema))
 	s.mux.HandleFunc("GET /api/v1/plugin/reload/{id}", s.RequireInteractiveAdmin(s.handleReloadPlugin))
@@ -1878,6 +1879,16 @@ func (s *Server) handlePluginSidebarNav(w http.ResponseWriter, r *http.Request) 
 	isSuper := p.IsAdmin()
 	if s.deps.PluginManager != nil {
 		writeJSON(w, http.StatusOK, s.deps.PluginManager.GetSidebarNav(isSuper))
+		return
+	}
+	writeJSON(w, http.StatusOK, []any{})
+}
+
+func (s *Server) handlePluginDashboardWidgets(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	isSuper := p.IsAdmin()
+	if s.deps.PluginManager != nil {
+		writeJSON(w, http.StatusOK, s.deps.PluginManager.GetDashboardWidgets(r.Context(), isSuper))
 		return
 	}
 	writeJSON(w, http.StatusOK, []any{})

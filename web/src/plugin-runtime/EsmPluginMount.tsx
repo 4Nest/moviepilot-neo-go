@@ -46,8 +46,11 @@ export type PluginMountFn = (
 export interface EsmModuleExports {
   mount?: PluginMountFn
   unmount?: (container: HTMLElement) => void
+  mountDashboardWidget?: PluginMountFn
+  DashboardWidget?: React.ComponentType<EsmPluginPanelProps> | { mount?: PluginMountFn; unmount?: (container: HTMLElement) => void }
   default?: React.ComponentType<EsmPluginPanelProps> | { mount?: PluginMountFn; unmount?: (container: HTMLElement) => void }
   PluginPanel?: React.ComponentType<EsmPluginPanelProps>
+  [key: string]: unknown
 }
 
 export interface EsmPluginMountProps {
@@ -57,6 +60,16 @@ export interface EsmPluginMountProps {
   iframeUrl?: string
   trustLevel?: PluginTrustLevel
   mountProtocol?: 'mount' | 'legacy_react' | 'react' | 'iframe' | 'auto' | string
+  /** 可选具名导出名称（供仪表盘自定义组件指定 mount 函数或组件导出） */
+  exportName?: string
+  /** 宿主挂载表面：插件详情页（默认 page）或主仪表盘卡片（dashboard） */
+  surface?: 'page' | 'dashboard'
+  /** 当 surface === 'dashboard' 时传入当前仪表盘组件 ID */
+  widgetId?: string
+  /** 宿主刷新信号计数（递增时经 ctx.onRefresh 通知自定义视图，无需卸载重挂） */
+  refreshSignal?: number
+  /** 仪表盘卡片等紧凑场景，减少外层嵌套边线与高度 */
+  compact?: boolean
   /** 显式传入 false 时强制 Fail-Closed 拦截，不发起任何 ESM/iframe 加载请求 */
   uiEsmAuthorized?: boolean
   assetsVersion?: PluginAssetVersionInput
@@ -156,10 +169,46 @@ export function usesSandboxIframe(pluginId: string, trustLevel?: PluginTrustLeve
   return resolveEffectiveTrustLevel(pluginId, trustLevel) === 'community' || mountProtocol === 'iframe'
 }
 
-function extractMountFn(mod: EsmModuleExports): {
+const FORBIDDEN_EXPORT_NAMES = new Set(['__proto__', 'prototype', 'constructor'])
+
+function getSafeNamedExport(mod: EsmModuleExports, exportName?: string): unknown {
+  const clean = (exportName || '').trim()
+  if (!clean || FORBIDDEN_EXPORT_NAMES.has(clean.toLowerCase())) {
+    return undefined
+  }
+  if (!Object.prototype.hasOwnProperty.call(mod, clean)) {
+    return undefined
+  }
+  return mod[clean]
+}
+
+function extractMountFn(
+  mod: EsmModuleExports,
+  exportName?: string,
+  surface?: 'page' | 'dashboard',
+): {
   mountFn?: PluginMountFn
   unmountFn?: (container: HTMLElement) => void
 } {
+  if (exportName) {
+    const named = getSafeNamedExport(mod, exportName)
+    if (typeof named === 'function') {
+      return { mountFn: named as PluginMountFn, unmountFn: mod.unmount }
+    }
+    if (named && typeof named === 'object' && typeof (named as { mount?: unknown }).mount === 'function') {
+      const obj = named as { mount: PluginMountFn; unmount?: (container: HTMLElement) => void }
+      return { mountFn: obj.mount, unmountFn: obj.unmount ?? mod.unmount }
+    }
+    return {}
+  }
+  if (surface === 'dashboard') {
+    if (typeof mod.mountDashboardWidget === 'function') {
+      return { mountFn: mod.mountDashboardWidget, unmountFn: mod.unmount }
+    }
+    if (mod.DashboardWidget && typeof mod.DashboardWidget === 'object' && typeof mod.DashboardWidget.mount === 'function') {
+      return { mountFn: mod.DashboardWidget.mount, unmountFn: mod.DashboardWidget.unmount ?? mod.unmount }
+    }
+  }
   if (typeof mod.mount === 'function') {
     return { mountFn: mod.mount, unmountFn: mod.unmount }
   }
@@ -169,7 +218,21 @@ function extractMountFn(mod: EsmModuleExports): {
   return {}
 }
 
-function extractLegacyReactComponent(mod: EsmModuleExports): React.ComponentType<EsmPluginPanelProps> | undefined {
+function extractLegacyReactComponent(
+  mod: EsmModuleExports,
+  exportName?: string,
+  surface?: 'page' | 'dashboard',
+): React.ComponentType<EsmPluginPanelProps> | undefined {
+  if (exportName) {
+    const named = getSafeNamedExport(mod, exportName)
+    if (typeof named === 'function') {
+      return named as React.ComponentType<EsmPluginPanelProps>
+    }
+    return undefined
+  }
+  if (surface === 'dashboard' && typeof mod.DashboardWidget === 'function') {
+    return mod.DashboardWidget
+  }
   if (typeof mod.default === 'function') {
     return mod.default
   }
@@ -360,6 +423,9 @@ function buildShadowBaseStyleText(theme: string): string {
 function ShadowDomPluginContainer({
   pluginId,
   trustLevel,
+  surface,
+  widgetId,
+  refreshSignal,
   mountFn,
   unmountFn,
   cssUrls,
@@ -368,6 +434,9 @@ function ShadowDomPluginContainer({
 }: {
   pluginId: string
   trustLevel: 'official' | 'verified'
+  surface?: 'page' | 'dashboard'
+  widgetId?: string
+  refreshSignal?: number
   mountFn: PluginMountFn
   unmountFn?: (container: HTMLElement) => void
   cssUrls: string[]
@@ -375,6 +444,8 @@ function ShadowDomPluginContainer({
   onPluginMutated?: () => void
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null)
+  const managedRef = useRef<ReturnType<typeof createPluginMountContext> | null>(null)
+  const lastRefreshSignalRef = useRef<number | undefined>(refreshSignal)
   const navigateRef = useRef(navigate)
   const onPluginMutatedRef = useRef(onPluginMutated)
   const hasNavigate = Boolean(navigate)
@@ -390,6 +461,13 @@ function ShadowDomPluginContainer({
   useEffect(() => {
     onPluginMutatedRef.current = onPluginMutated
   }, [onPluginMutated])
+
+  useEffect(() => {
+    if (refreshSignal !== undefined && refreshSignal !== lastRefreshSignalRef.current) {
+      lastRefreshSignalRef.current = refreshSignal
+      managedRef.current?.emitRefresh()
+    }
+  }, [refreshSignal])
 
   useEffect(() => {
     const hostEl = hostRef.current
@@ -455,9 +533,12 @@ function ShadowDomPluginContainer({
       pluginId,
       trustLevel,
       portalRoot,
+      surface,
+      widgetId,
       navigate: hasNavigate ? to => navigateRef.current?.(to) : undefined,
       onMutated: () => onPluginMutatedRef.current?.(),
     })
+    managedRef.current = managed
 
     const unsubHostTheme = managed.ctx.onThemeChange(nextTheme => {
       hostEl.dataset.theme = nextTheme
@@ -498,11 +579,14 @@ function ShadowDomPluginContainer({
       }
       headStyleObserver?.disconnect()
       unsubHostTheme()
+      if (managedRef.current === managed) {
+        managedRef.current = null
+      }
       managed.dispose()
       shadowRoot.replaceChildren()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pluginId, trustLevel, mountFn, unmountFn, cssUrlsKey, hasNavigate, mountNonce])
+  }, [pluginId, trustLevel, surface, widgetId, mountFn, unmountFn, cssUrlsKey, hasNavigate, mountNonce])
 
   const handleRemount = () => {
     setMountError(null)
@@ -546,19 +630,29 @@ function ShadowDomPluginContainer({
 function CommunityIframeMount({
   pluginId,
   iframeSrc,
+  surface,
+  widgetId,
+  refreshSignal,
+  compact,
   navigate,
   onPluginMutated,
 }: {
   pluginId: string
   iframeSrc: string
+  surface?: 'page' | 'dashboard'
+  widgetId?: string
+  refreshSignal?: number
+  compact?: boolean
   navigate?: (to: string) => void
   onPluginMutated?: () => void
 }) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const managedRef = useRef<ReturnType<typeof createPluginMountContext> | null>(null)
+  const lastRefreshSignalRef = useRef<number | undefined>(refreshSignal)
   const navigateRef = useRef(navigate)
   const onPluginMutatedRef = useRef(onPluginMutated)
   const hasNavigate = Boolean(navigate)
-  const [height, setHeight] = useState(420)
+  const [height, setHeight] = useState(compact ? 220 : 420)
 
   useEffect(() => {
     navigateRef.current = navigate
@@ -567,6 +661,13 @@ function CommunityIframeMount({
   useEffect(() => {
     onPluginMutatedRef.current = onPluginMutated
   }, [onPluginMutated])
+
+  useEffect(() => {
+    if (refreshSignal !== undefined && refreshSignal !== lastRefreshSignalRef.current) {
+      lastRefreshSignalRef.current = refreshSignal
+      managedRef.current?.emitRefresh()
+    }
+  }, [refreshSignal])
   const [reloadNonce, setReloadNonce] = useState(0)
   const [iframeLoaded, setIframeLoaded] = useState(false)
   const [loadTimedOut, setLoadTimedOut] = useState(false)
@@ -630,9 +731,12 @@ function CommunityIframeMount({
       pluginId,
       trustLevel: 'community',
       portalRoot: null,
+      surface,
+      widgetId,
       navigate: hasNavigate ? to => navigateRef.current?.(to) : undefined,
       onMutated: () => onPluginMutatedRef.current?.(),
     })
+    managedRef.current = managed
 
     const detach = attachCommunityIframeBridge(iframe, managed.ctx, {
       onReady: () => {
@@ -648,9 +752,12 @@ function CommunityIframeMount({
 
     return () => {
       detach()
+      if (managedRef.current === managed) {
+        managedRef.current = null
+      }
       managed.dispose()
     }
-  }, [pluginId, effectiveSrc, hasNavigate])
+  }, [pluginId, effectiveSrc, surface, widgetId, hasNavigate])
 
   const handleReload = () => {
     setIframeLoaded(false)
@@ -678,7 +785,13 @@ function CommunityIframeMount({
         </InlineNote>
       )}
 
-      <div className="relative w-full min-w-0 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+      <div
+        className={
+          compact
+            ? 'relative w-full min-w-0 overflow-hidden rounded-[10px] bg-[var(--surface-recessed)]'
+            : 'relative w-full min-w-0 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]'
+        }
+      >
         {!iframeLoaded && (
           <div
             data-testid="community-iframe-skeleton"
@@ -762,6 +875,11 @@ function EsmPluginMountInner({
   iframeUrl,
   trustLevel,
   mountProtocol,
+  exportName,
+  surface = 'page',
+  widgetId,
+  refreshSignal,
+  compact = false,
   uiEsmAuthorized,
   assetsVersion,
   fallback,
@@ -891,13 +1009,24 @@ function EsmPluginMountInner({
     loadPromise
       .then((mod: EsmModuleExports) => {
         if (!active) return
-        const { mountFn, unmountFn } = extractMountFn(mod)
+        const preferLegacyReact =
+          effectiveTrust === 'official' &&
+          (mountProtocol === 'legacy_react' || mountProtocol === 'react')
+        if (preferLegacyReact) {
+          const LegacyComp = extractLegacyReactComponent(mod, exportName, surface)
+          if (LegacyComp) {
+            setLoadedMod({ legacyComponent: LegacyComp })
+            setLoading(false)
+            return
+          }
+        }
+        const { mountFn, unmountFn } = extractMountFn(mod, exportName, surface)
         if (mountFn) {
           setLoadedMod({ mountFn, unmountFn })
           setLoading(false)
           return
         }
-        const LegacyComp = extractLegacyReactComponent(mod)
+        const LegacyComp = extractLegacyReactComponent(mod, exportName, surface)
         if (LegacyComp && effectiveTrust === 'official') {
           setLoadedMod({ legacyComponent: LegacyComp })
           setLoading(false)
@@ -906,7 +1035,11 @@ function EsmPluginMountInner({
         if (LegacyComp && effectiveTrust !== 'official') {
           throw new Error('verified 级插件必须导出标准 mount(container, ctx) 函数，不允许直挂宿主 React 上下文')
         }
-        throw new Error('插件 ESM 模块未导出 mount(container, ctx) 或兼容组件')
+        throw new Error(
+          exportName
+            ? `插件 ESM 模块未找到合法导出 "${exportName}"`
+            : '插件 ESM 模块未导出 mount(container, ctx) 或兼容组件',
+        )
       })
       .catch(err => {
         if (!active) return
@@ -917,7 +1050,7 @@ function EsmPluginMountInner({
     return () => {
       active = false
     }
-  }, [permissionBlocked, useSandboxIframe, blockedUrl, resolvedEsmUrl, pluginId, effectiveTrust, reloadNonce, moduleLoader])
+  }, [permissionBlocked, useSandboxIframe, blockedUrl, resolvedEsmUrl, pluginId, effectiveTrust, mountProtocol, exportName, surface, reloadNonce, moduleLoader])
 
   if (permissionBlocked) {
     if (fallback) {
@@ -938,10 +1071,33 @@ function EsmPluginMountInner({
     if (!resolvedIframeUrl) {
       return <CommunityMissingHtmlEntryCard pluginId={pluginId} rawEntry={rawRequestedUrl || undefined} />
     }
-    return <CommunityIframeMount pluginId={pluginId} iframeSrc={resolvedIframeUrl} navigate={navigate} onPluginMutated={notifyPluginMutated} />
+    const iframeSrcWithWidget =
+      surface === 'dashboard' && widgetId
+        ? `${resolvedIframeUrl}${resolvedIframeUrl.includes('?') ? '&' : '?'}widget=${encodeURIComponent(widgetId)}`
+        : resolvedIframeUrl
+    return (
+      <CommunityIframeMount
+        pluginId={pluginId}
+        iframeSrc={iframeSrcWithWidget}
+        surface={surface}
+        widgetId={widgetId}
+        refreshSignal={refreshSignal}
+        compact={compact}
+        navigate={navigate}
+        onPluginMutated={notifyPluginMutated}
+      />
+    )
   }
 
   if (loading) {
+    if (compact) {
+      return (
+        <div className="space-y-3 py-1">
+          <Skeleton className="h-5 w-32" />
+          <Skeleton className="h-24 w-full" />
+        </div>
+      )
+    }
     return (
       <Surface padding="md" className="space-y-3">
         <Skeleton className="h-6 w-48" />
@@ -952,10 +1108,13 @@ function EsmPluginMountInner({
 
   if (loadedMod?.mountFn) {
     return (
-      <PluginErrorBoundary key={pluginId} pluginId={pluginId} onRemount={() => setReloadNonce(n => n + 1)}>
+      <PluginErrorBoundary key={`${pluginId}:${widgetId || ''}`} pluginId={pluginId} onRemount={() => setReloadNonce(n => n + 1)}>
         <ShadowDomPluginContainer
           pluginId={pluginId}
           trustLevel={effectiveTrust === 'official' ? 'official' : 'verified'}
+          surface={surface}
+          widgetId={widgetId}
+          refreshSignal={refreshSignal}
           mountFn={loadedMod.mountFn}
           unmountFn={loadedMod.unmountFn}
           cssUrls={resolvedCssUrls}
@@ -969,7 +1128,7 @@ function EsmPluginMountInner({
   if (loadedMod?.legacyComponent && sdk) {
     const LegacyComp = loadedMod.legacyComponent
     return (
-      <PluginErrorBoundary key={pluginId} pluginId={pluginId} onRemount={() => setReloadNonce(n => n + 1)}>
+      <PluginErrorBoundary key={`${pluginId}:${widgetId || ''}`} pluginId={pluginId} onRemount={() => setReloadNonce(n => n + 1)}>
         <LegacyOfficialPluginContainer pluginId={pluginId} cssUrls={resolvedCssUrls}>
           <LegacyComp pluginId={pluginId} sdk={sdk} />
         </LegacyOfficialPluginContainer>

@@ -562,6 +562,112 @@ export function normalizeInstalledPlugin(raw: Record<string, unknown>): Installe
   }
 }
 
+export interface PluginDashboardWidgetKVItem {
+  label: string
+  data_path?: string
+  value?: string
+  format?: string
+  tone?: string
+}
+
+export interface PluginDashboardWidgetCard {
+  id?: string
+  type: 'metric' | 'status' | 'kv' | 'progress' | 'badge' | 'list' | 'table' | string
+  label?: string
+  data_path?: string
+  unit?: string
+  format?: string
+  tone?: string
+  true_label?: string
+  false_label?: string
+  hint?: string
+  max?: number
+  max_path?: string
+  items?: PluginDashboardWidgetKVItem[]
+  columns?: Array<{
+    key: string
+    label: string
+    type?: string
+    mono?: boolean
+  }>
+  max_items?: number
+  empty_text?: string
+  col_span?: number
+}
+
+/**
+ * 后端 GET /api/v1/plugin/dashboard/widgets 返回的可用插件仪表盘组件描述。
+ */
+export interface PluginDashboardWidget {
+  key: string
+  plugin_id: string
+  plugin_name: string
+  plugin_version: string
+  plugin_icon?: string
+  trust_level: PluginTrustLevel
+  widget_id: string
+  title: string
+  description?: string
+  icon?: string
+  mode: 'json_schema' | 'esm' | string
+  data_action?: string
+  refresh_interval_sec: number
+  cols: number
+  order: number
+  default_enabled: boolean
+  cards?: PluginDashboardWidgetCard[]
+  esm_entry?: string
+  esm_css?: string
+  iframe_entry?: string
+  export_name?: string
+  mount_protocol?: string
+  assets_version?: string
+  ui_esm_authorized?: boolean
+}
+
+export async function listPluginDashboardWidgets(): Promise<PluginDashboardWidget[]> {
+  const res = await api.get<unknown>('plugin/dashboard/widgets')
+  const list = Array.isArray(res) ? res : unwrapData<unknown>(res)
+  if (!Array.isArray(list)) return []
+  return list
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map(raw => {
+      const pluginId = String(raw.plugin_id || '').trim()
+      const widgetId = String(raw.widget_id || 'default').trim()
+      const key = String(raw.key || (pluginId ? `plugin:${pluginId}:${widgetId}` : '')).trim()
+      const rawCols = typeof raw.cols === 'number' ? raw.cols : 4
+      const cols = rawCols === 4 || rawCols === 6 || rawCols === 8 || rawCols === 12 ? rawCols : 4
+      const rawRefresh = typeof raw.refresh_interval_sec === 'number' ? raw.refresh_interval_sec : 60
+      return {
+        key,
+        plugin_id: pluginId,
+        plugin_name: String(raw.plugin_name || pluginId).trim(),
+        plugin_version: String(raw.plugin_version || '').trim(),
+        plugin_icon: typeof raw.plugin_icon === 'string' && raw.plugin_icon.trim() ? raw.plugin_icon.trim() : undefined,
+        trust_level: normalizeTrustLevel(raw.trust_level, pluginId),
+        widget_id: widgetId,
+        title: String(raw.title || raw.plugin_name || pluginId).trim(),
+        description: typeof raw.description === 'string' && raw.description.trim() ? raw.description.trim() : undefined,
+        icon: typeof raw.icon === 'string' && raw.icon.trim() ? raw.icon.trim() : undefined,
+        mode: String(raw.mode || 'json_schema').toLowerCase() === 'esm' ? 'esm' : 'json_schema',
+        data_action: typeof raw.data_action === 'string' && raw.data_action.trim() ? raw.data_action.trim() : undefined,
+        refresh_interval_sec: Math.max(10, Math.min(3600, Math.round(rawRefresh || 60))),
+        cols,
+        order: typeof raw.order === 'number' ? raw.order : 0,
+        default_enabled: raw.default_enabled !== false,
+        cards: Array.isArray(raw.cards) ? (raw.cards as PluginDashboardWidgetCard[]) : undefined,
+        esm_entry: typeof raw.esm_entry === 'string' && raw.esm_entry.trim() ? raw.esm_entry.trim() : undefined,
+        esm_css: typeof raw.esm_css === 'string' && raw.esm_css.trim() ? raw.esm_css.trim() : undefined,
+        iframe_entry: typeof raw.iframe_entry === 'string' && raw.iframe_entry.trim() ? raw.iframe_entry.trim() : undefined,
+        export_name: typeof raw.export_name === 'string' && raw.export_name.trim() ? raw.export_name.trim() : undefined,
+        mount_protocol: typeof raw.mount_protocol === 'string' && raw.mount_protocol.trim() ? raw.mount_protocol.trim() : undefined,
+        assets_version: typeof raw.assets_version === 'string' && raw.assets_version.trim() ? raw.assets_version.trim() : undefined,
+        ui_esm_authorized: typeof raw.ui_esm_authorized === 'boolean' ? raw.ui_esm_authorized : undefined,
+      } satisfies PluginDashboardWidget
+    })
+    .filter(item => Boolean(item.key && item.plugin_id && item.widget_id))
+}
+
 export async function listInstalledPlugins(): Promise<InstalledPlugin[]> {
   const res = await api.get<unknown>('plugin/installed')
   const list = Array.isArray(res) ? res : unwrapData<unknown>(res)

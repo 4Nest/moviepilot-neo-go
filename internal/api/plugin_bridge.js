@@ -36,6 +36,7 @@
     var seq = 0;
     var pending = Object.create(null);
     var themeListeners = [];
+    var refreshListeners = [];
     var currentTheme = 'dark';
     var currentTokens = Object.create(null);
     var appliedTokenNames = [];
@@ -181,6 +182,16 @@
       }
       if (data.type === 'theme') {
         notifyTheme(data.theme, data.tokens, data.colorScheme);
+        return;
+      }
+      if (data.type === 'refresh') {
+        for (var r = 0; r < refreshListeners.length; r++) {
+          try {
+            refreshListeners[r](data.widgetId);
+          } catch (_err) {
+            // 忽略单个监听器异常
+          }
+        }
         return;
       }
       if (data.type === 'response' && typeof data.id === 'string') {
@@ -363,6 +374,15 @@
       version: VERSION,
       request: request,
       fetch: bridgeFetch,
+      callAction: function (action, init) {
+        init = init || {};
+        return request('callAction', {
+          action: action,
+          method: (init.method || 'GET').toUpperCase(),
+          body: init.body,
+          query: init.query,
+        }, init.timeoutMs);
+      },
       signUrl: function (path) {
         return request('signUrl', { path: path }).then(function (d) {
           return d && d.url ? d.url : '';
@@ -399,6 +419,18 @@
           var idx = themeListeners.indexOf(listener);
           if (idx >= 0) {
             themeListeners.splice(idx, 1);
+          }
+        };
+      },
+      onRefresh: function (listener) {
+        if (typeof listener !== 'function') {
+          return function () {};
+        }
+        refreshListeners.push(listener);
+        return function () {
+          var idx = refreshListeners.indexOf(listener);
+          if (idx >= 0) {
+            refreshListeners.splice(idx, 1);
           }
         };
       },
