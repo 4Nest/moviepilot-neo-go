@@ -252,6 +252,11 @@ func NewManager(cfg Config, caps Capabilities) (*Manager, error) {
 		safetySnapshots:  newTransferSafetySnapshotStore(),
 	}
 
+	// 将宿主真实的 ConfigDir 与 PluginsDir 同步给下载器网关，确保自定义插件目录同样受硬底线保护
+	if binder, ok := caps.Downloader.(DownloaderHostPathBinder); ok && binder != nil {
+		binder.BindHostPaths(m.cfg.ConfigDir, m.cfg.PluginsDir)
+	}
+
 	// A5 启动时安全回收前次崩溃残留的孤儿插件进程组
 	ReapOrphanProcesses(m.pidDir, m.logHost)
 

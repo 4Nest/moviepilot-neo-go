@@ -236,3 +236,164 @@ func TestPathGuardBlocksSymlinkToRoot(t *testing.T) {
 		t.Fatalf("expected InspectSymlinkEntry to block symlink to /, got ok=%v info=%v", ok, info)
 	}
 }
+
+func TestDownloaderSavePathHardBaselineAndWhitelist(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "appdata", "moviepilot")
+	pluginsDir := filepath.Join(cfgDir, "plugins")
+	customPluginsDir := filepath.Join(tmp, "custom_plugins")
+	wlDir := filepath.Join(tmp, "wl")
+	outsideDir := filepath.Join(tmp, "outside")
+	for _, d := range []string{pluginsDir, customPluginsDir, wlDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dbPath := filepath.Join(cfgDir, "user.db")
+	if err := os.WriteFile(dbPath, []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hardOpts := domain.DownloaderHardGuardOptions{
+		ExactBlockedDirs: []string{cfgDir, "/config"},
+		BlockedSubtrees:  []string{pluginsDir, customPluginsDir, "/config/plugins"},
+		BlockedFiles:     []string{dbPath, dbPath + "-wal", dbPath + "-shm", filepath.Join(cfgDir, "app.env"), filepath.Join(cfgDir, ".secret_key")},
+	}
+
+	// 1. 词法与硬底线：合法候选路径（非核心系统目录、非 ConfigDir 本身、非 PluginsDir）应通过硬底线
+	for _, allowedByBaseline := range []string{
+		"",
+		"   ",
+		"/config/downloads",
+		"/app/downloads",
+		"/var/lib/transmission-daemon/downloads",
+		"/run/media/user/disk1/downloads",
+		filepath.Join(tmp, "appdata"),
+		filepath.Join(cfgDir, "downloads"),
+	} {
+		_, code, msg := domain.ValidateDownloaderSavePathHardBaseline(allowedByBaseline, hardOpts)
+		if code != domain.PathStatusOK {
+			t.Fatalf("expected hard baseline OK for %q, got code=%d msg=%q", allowedByBaseline, code, msg)
+		}
+	}
+
+	// 2. 硬底线 400（控制字符、相对路径、根目录）
+	for _, badReq := range []string{
+		"relative/downloads",
+		"/",
+		"/downloads/\x00bad",
+		"/downloads/\r\nevil",
+		"/downloads/\tbad",
+	} {
+		if _, code, _ := domain.ValidateDownloaderSavePathHardBaseline(badReq, hardOpts); code != domain.PathStatusBadRequest {
+			t.Fatalf("expected 400 for %q, got %d", badReq, code)
+		}
+	}
+
+	// 3. 硬底线 403（.. 穿越、核心系统目录、敏感段/文件名、ConfigDir 本身、PluginsDir 子树、DB 与敏感文件）
+	for _, forbidden := range []string{
+		"/downloads/../etc",
+		"/etc",
+		"/etc/passwd",
+		"/private/etc/hosts",
+		"/proc/1",
+		"/sys/fs",
+		"/dev/null",
+		"/boot/grub",
+		"/sbin/init",
+		"/usr/sbin/sshd",
+		"/usr/bin/env",
+		"/bin/sh",
+		"/lib/modules",
+		"/lib64/ld.so",
+		"/root",
+		"/root/downloads",
+		"/downloads/.ssh/keys",
+		"/downloads/.gnupg/pub",
+		"/downloads/.aws/config",
+		"/downloads/.kube/config",
+		"/downloads/.git/config",
+		"/downloads/user.db",
+		"/downloads/.env",
+		"/downloads/cert.pem",
+		"/downloads/private.key",
+		"/config",
+		"/config/plugins",
+		"/config/plugins/sub",
+		cfgDir,
+		pluginsDir,
+		filepath.Join(pluginsDir, "myplug"),
+		customPluginsDir,
+		filepath.Join(customPluginsDir, "nested"),
+		dbPath,
+		dbPath + "-wal",
+		dbPath + "-shm",
+		filepath.Join(cfgDir, "app.env"),
+		filepath.Join(cfgDir, ".secret_key"),
+	} {
+		if _, code, msg := domain.ValidateDownloaderSavePathHardBaseline(forbidden, hardOpts); code != domain.PathStatusForbidden {
+			t.Fatalf("expected 403 for %q, got code=%d msg=%q", forbidden, code, msg)
+		}
+	}
+
+	// 4. 符号链接逃逸硬底线拦截（指向根目录 / 核心系统目录 / ConfigDir / PluginsDir）
+	symEtc := filepath.Join(wlDir, "sym_etc")
+	symCfg := filepath.Join(wlDir, "sym_cfg")
+	symPlug := filepath.Join(wlDir, "sym_plug")
+	symOut := filepath.Join(wlDir, "sym_out")
+	for link, target := range map[string]string{
+		symEtc:  "/etc",
+		symCfg:  cfgDir,
+		symPlug: pluginsDir,
+		symOut:  outsideDir,
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("symlink %s -> %s: %v", link, target, err)
+		}
+	}
+	for _, badLink := range []string{symEtc, symCfg, symPlug} {
+		if _, code, _ := domain.ValidateDownloaderSavePathHardBaseline(badLink, hardOpts); code != domain.PathStatusForbidden {
+			t.Fatalf("expected 403 for symlink escape %q, got %d", badLink, code)
+		}
+	}
+
+	// 5. 白名单匹配：本地软链逃逸出白名单根必须拒绝；祖先目录防反渗必须拦截 ConfigDir 内部子目录
+	if domain.MatchDownloaderWhitelistPath(symOut, []string{wlDir}, nil, []string{cfgDir}) {
+		t.Fatal("symlink escaping whitelist root to outsideDir must not match")
+	}
+	if !domain.MatchDownloaderWhitelistPath(filepath.Join(wlDir, "movies"), []string{wlDir}, nil, []string{cfgDir}) {
+		t.Fatal("normal child under whitelist root must match")
+	}
+	// 祖先目录白名单（tmp）允许 tmp 与 tmp/downloads，禁止反渗进 cfgDir 或 cfgDir/plugin_data
+	if !domain.MatchDownloaderWhitelistPath(tmp, []string{tmp}, nil, []string{cfgDir}) {
+		t.Fatal("ancestor root itself should match when not inside ConfigDir")
+	}
+	if !domain.MatchDownloaderWhitelistPath(filepath.Join(tmp, "downloads"), []string{tmp}, nil, []string{cfgDir}) {
+		t.Fatal("sibling under ancestor root should match")
+	}
+	if domain.MatchDownloaderWhitelistPath(cfgDir, []string{tmp}, nil, []string{cfgDir}) {
+		t.Fatal("ancestor root must not infiltrate ConfigDir itself")
+	}
+	if domain.MatchDownloaderWhitelistPath(filepath.Join(cfgDir, "plugin_data"), []string{tmp}, nil, []string{cfgDir}) {
+		t.Fatal("ancestor root must not infiltrate ConfigDir subdirs")
+	}
+	if domain.MatchDownloaderWhitelistPath(filepath.Join(cfgDir, "plugin_data"), []string{cfgDir}, nil, []string{cfgDir}) {
+		t.Fatal("ConfigDir itself as whitelist root must not infiltrate ConfigDir subdirs")
+	}
+	// 显式指向 ConfigDir 下独立下载目录的白名单根允许匹配
+	explicitCfgDownloads := filepath.Join(cfgDir, "downloads")
+	if !domain.MatchDownloaderWhitelistPath(filepath.Join(explicitCfgDownloads, "tv"), []string{explicitCfgDownloads}, nil, []string{cfgDir}) {
+		t.Fatal("explicit downloads subdir root under ConfigDir should match")
+	}
+	// 精确白名单只匹配精确路径，不扩散到子目录
+	if !domain.MatchDownloaderWhitelistPath("/var/lib/transmission-daemon/downloads", nil, []string{"/var/lib/transmission-daemon/downloads"}, nil) {
+		t.Fatal("exact whitelist should match exact path")
+	}
+	if domain.MatchDownloaderWhitelistPath("/var/lib/transmission-daemon/downloads/sub", nil, []string{"/var/lib/transmission-daemon/downloads"}, nil) {
+		t.Fatal("exact whitelist must not match child subdir")
+	}
+	// 脏白名单根（/、相对路径、..）必须被忽略
+	if domain.MatchDownloaderWhitelistPath("/config/downloads", []string{"/", "relative/dir", "/config/../etc"}, nil, nil) {
+		t.Fatal("dirty whitelist roots must be ignored")
+	}
+}

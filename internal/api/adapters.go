@@ -567,7 +567,7 @@ func NewPluginCapabilities(
 	return pluginhost.Capabilities{
 		KV:             &pluginKVAdapter{db: database},
 		Config:         &pluginConfigAdapter{db: database},
-		Downloader:     &pluginDownloaderAdapter{dl: dl, subChain: subChain},
+		Downloader:     &pluginDownloaderAdapter{dl: dl, subChain: subChain, db: database},
 		TransferSafety: pluginhost.DomainTransferSafetyAdapter{Checker: database},
 		EmbyUsers:      &pluginEmbyUserAdapter{ms: ms, db: database},
 		LocalUsers:     &pluginLocalUserAdapter{db: database},
@@ -928,11 +928,57 @@ func (a *pluginConfigAdapter) DeletePluginConfig(ctx context.Context, pluginID s
 	return errors.Join(errDel, errMark)
 }
 
+var (
+	_ pluginhost.DownloaderControlGateway         = (*pluginDownloaderAdapter)(nil)
+	_ pluginhost.DownloaderAwareSavePathValidator = (*pluginDownloaderAdapter)(nil)
+	_ pluginhost.DownloaderHostPathBinder         = (*pluginDownloaderAdapter)(nil)
+)
+
 type pluginDownloaderAdapter struct {
-	mu       sync.RWMutex
-	dl       *downloader.MultiManager
-	subChain *chain.SubscribeChain
-	cfg      *config.Manager
+	mu         sync.RWMutex
+	dl         *downloader.MultiManager
+	subChain   *chain.SubscribeChain
+	cfg        *config.Manager
+	db         *db.DB
+	configDir  string
+	pluginsDir string
+}
+
+func (a *pluginDownloaderAdapter) ValidatesDownloaderSavePath() bool {
+	return true
+}
+
+func (a *pluginDownloaderAdapter) BindHostPaths(configDir, pluginsDir string) {
+	a.mu.Lock()
+	if cd := strings.TrimSpace(configDir); cd != "" {
+		a.configDir = cd
+	}
+	if pd := strings.TrimSpace(pluginsDir); pd != "" {
+		a.pluginsDir = pd
+	}
+	a.mu.Unlock()
+}
+
+func (a *pluginDownloaderAdapter) setDB(database *db.DB) {
+	a.mu.Lock()
+	if database != nil {
+		a.db = database
+	}
+	a.mu.Unlock()
+}
+
+func (a *pluginDownloaderAdapter) getConfigStore() domain.SystemConfigStore {
+	a.mu.RLock()
+	database := a.db
+	cfg := a.cfg
+	a.mu.RUnlock()
+	if database != nil {
+		return database
+	}
+	if cfg != nil && cfg.Store != nil {
+		return cfg.Store
+	}
+	return nil
 }
 
 func (a *pluginDownloaderAdapter) setConfig(cfg *config.Manager) {
@@ -1210,31 +1256,328 @@ func (a *pluginDownloaderAdapter) DeleteTorrent(ctx context.Context, req plugins
 	return deleted, "ok", nil
 }
 
-func (a *pluginDownloaderAdapter) validateSavePath(raw string) (string, error) {
-	sp := strings.TrimSpace(raw)
-	if sp == "" {
-		return "", nil
+func (a *pluginDownloaderAdapter) buildSavePathGuardOptions() (domain.PathGuardOptions, domain.DownloaderHardGuardOptions, []string) {
+	a.mu.RLock()
+	cfg := a.cfg
+	boundConfigDir := strings.TrimSpace(a.configDir)
+	boundPluginsDir := strings.TrimSpace(a.pluginsDir)
+	a.mu.RUnlock()
+
+	var (
+		configDirs   []string
+		pluginsDirs  []string
+		blockedFiles []string
+	)
+	appendUnique := func(dst *[]string, raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return
+		}
+		for _, existing := range *dst {
+			if existing == p {
+				return
+			}
+		}
+		*dst = append(*dst, p)
 	}
-	var opts domain.PathGuardOptions
-	if cfg := a.getConfig(); cfg != nil && cfg.Bootstrap != nil {
+
+	if cfg != nil && cfg.Bootstrap != nil {
 		if cd := strings.TrimSpace(cfg.Bootstrap.ConfigDir); cd != "" {
-			opts.ProtectedDirs = append(opts.ProtectedDirs, cd)
+			appendUnique(&configDirs, cd)
 		}
 		if dbp := strings.TrimSpace(cfg.Bootstrap.DBSQLitePath); dbp != "" {
-			opts.ProtectedFiles = append(opts.ProtectedFiles, dbp, dbp+"-wal", dbp+"-shm")
+			appendUnique(&blockedFiles, dbp)
+			appendUnique(&blockedFiles, dbp+"-wal")
+			appendUnique(&blockedFiles, dbp+"-shm")
+		}
+		if envp := strings.TrimSpace(cfg.Bootstrap.EnvFilePath); envp != "" {
+			appendUnique(&blockedFiles, envp)
 		}
 	}
-	clean, status, msg := domain.ValidateSafeLocalPath(sp, opts)
+	if boundConfigDir != "" {
+		appendUnique(&configDirs, boundConfigDir)
+	}
+	if boundPluginsDir != "" {
+		appendUnique(&pluginsDirs, boundPluginsDir)
+	}
+	for _, cd := range configDirs {
+		appendUnique(&pluginsDirs, filepath.Join(cd, "plugins"))
+		appendUnique(&blockedFiles, filepath.Join(cd, "app.env"))
+		appendUnique(&blockedFiles, filepath.Join(cd, ".secret_key"))
+		appendUnique(&blockedFiles, filepath.Join(cd, "user.db"))
+		appendUnique(&blockedFiles, filepath.Join(cd, "user.db-wal"))
+		appendUnique(&blockedFiles, filepath.Join(cd, "user.db-shm"))
+	}
+
+	defaultOpts := domain.PathGuardOptions{
+		ProtectedDirs:  append(append([]string(nil), configDirs...), pluginsDirs...),
+		ProtectedFiles: append([]string(nil), blockedFiles...),
+	}
+	hardOpts := domain.DownloaderHardGuardOptions{
+		ExactBlockedDirs: configDirs,
+		BlockedSubtrees:  pluginsDirs,
+		BlockedFiles:     blockedFiles,
+	}
+	return defaultOpts, hardOpts, configDirs
+}
+
+// prepareSavePathCheck 执行下载器 save_path 的前置校验：
+//  1. 空路径直接放行；
+//  2. 先执行永不豁免的硬安全底线校验（控制字符/..穿越/非绝对路径/根目录/敏感段名/核心系统目录/ConfigDir本身/PluginsDir/DB及敏感文件）；
+//  3. 再走零额外 RPC 开销的默认严格 PathGuard 快速路径；通过则 fastOK=true，未通过则由调用方继续匹配下载器白名单。
+func (a *pluginDownloaderAdapter) prepareSavePathCheck(raw string) (string, bool, error) {
+	sp := strings.TrimSpace(raw)
+	if sp == "" {
+		return "", true, nil
+	}
+	defaultOpts, hardOpts, _ := a.buildSavePathGuardOptions()
+	clean, status, msg := domain.ValidateDownloaderSavePathHardBaseline(sp, hardOpts)
 	if status != domain.PathStatusOK {
 		if status == domain.PathStatusForbidden {
-			return "", fmt.Errorf("%w: %s", pluginhost.ErrDownloaderPolicyDenied, msg)
+			return "", false, fmt.Errorf("%w: %s", pluginhost.ErrDownloaderPolicyDenied, msg)
 		}
-		return "", fmt.Errorf("%w: %s", pluginhost.ErrDownloaderBadRequest, msg)
+		return "", false, fmt.Errorf("%w: %s", pluginhost.ErrDownloaderBadRequest, msg)
 	}
-	if domain.IsProtectedOrAncestorPath(clean, opts) {
-		return "", fmt.Errorf("%w: 禁止将敏感系统或配置目录设为 save_path", pluginhost.ErrDownloaderPolicyDenied)
+	// 快速路径：直接通过原有严格 PathGuard 且非受保护目录或其祖先目录时零额外 RPC 放行
+	if _, dStatus, _ := domain.ValidateSafeLocalPath(clean, defaultOpts); dStatus == domain.PathStatusOK &&
+		!domain.IsProtectedOrAncestorPath(clean, defaultOpts) {
+		return clean, true, nil
 	}
-	return clean, nil
+	return clean, false, nil
+}
+
+func extractLocalDownloadWhitelistPath(raw, storage string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	hasLocalPrefix := len(trimmed) > 6 && strings.EqualFold(trimmed[:6], "local:")
+	st := strings.ToLower(strings.TrimSpace(storage))
+	if st != "" && st != "local" && !hasLocalPrefix {
+		return ""
+	}
+	p := stripLocalStoragePrefix(trimmed)
+	if p == "" {
+		return ""
+	}
+	// 排除带其他云盘存储前缀（如 u115:/...、cloud139:/...）的非本地路径
+	if idx := strings.IndexByte(p, ':'); idx > 1 {
+		prefix := p[:idx]
+		if !strings.ContainsAny(prefix, `/\`) {
+			return ""
+		}
+	}
+	return p
+}
+
+func appendDownloaderConfigMappingRoots(dst *[]string, raw any) {
+	if raw == nil {
+		return
+	}
+	appendPair := func(remote, local string) {
+		if p := extractLocalDownloadWhitelistPath(remote, "local"); p != "" {
+			*dst = append(*dst, p)
+		}
+		if p := extractLocalDownloadWhitelistPath(local, "local"); p != "" {
+			*dst = append(*dst, p)
+		}
+	}
+	parseLine := func(line string) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			return
+		}
+		searchStart := 0
+		if len(trimmed) >= 2 && ((trimmed[0] >= 'A' && trimmed[0] <= 'Z') || (trimmed[0] >= 'a' && trimmed[0] <= 'z')) && trimmed[1] == ':' {
+			searchStart = 2
+		}
+		relIdx := strings.IndexByte(trimmed[searchStart:], ':')
+		if relIdx <= 0 {
+			return
+		}
+		idx := searchStart + relIdx
+		appendPair(trimmed[:idx], trimmed[idx+1:])
+	}
+	parseText := func(text string) {
+		for _, seg := range strings.FieldsFunc(text, func(r rune) bool {
+			return r == '\n' || r == '\r' || r == ';'
+		}) {
+			parseLine(seg)
+		}
+	}
+
+	switch v := raw.(type) {
+	case []downloader.PathMapping:
+		for _, pm := range v {
+			appendPair(pm.RemotePrefix, pm.LocalPrefix)
+		}
+	case [][]string:
+		for _, pair := range v {
+			if len(pair) >= 2 {
+				appendPair(pair[0], pair[1])
+			}
+		}
+	case []string:
+		for _, line := range v {
+			parseText(line)
+		}
+	case string:
+		parseText(v)
+	case []any:
+		for _, item := range v {
+			switch it := item.(type) {
+			case []any:
+				if len(it) >= 2 {
+					r, _ := it[0].(string)
+					l, _ := it[1].(string)
+					appendPair(r, l)
+				}
+			case []string:
+				if len(it) >= 2 {
+					appendPair(it[0], it[1])
+				}
+			case map[string]any:
+				r := firstNonEmptyMapStr(it, "remote_prefix", "remote", "from", "download_path")
+				l := firstNonEmptyMapStr(it, "local_prefix", "local", "to", "local_path")
+				appendPair(r, l)
+			case string:
+				parseText(it)
+			}
+		}
+	}
+}
+
+func (a *pluginDownloaderAdapter) collectConfiguredWhitelistRoots(ctx context.Context, dlName string) []string {
+	var roots []string
+	appendRoot := func(raw, storage string) {
+		if p := extractLocalDownloadWhitelistPath(raw, storage); p != "" {
+			roots = append(roots, p)
+		}
+	}
+
+	// 1. 内存下载器实例配置（PathMappings / SavePath / BTSavePath / DownloadRoot）
+	if a.dl != nil {
+		if instCfg, ok := a.dl.GetConfig(dlName); ok {
+			appendRoot(instCfg.SavePath, "local")
+			appendRoot(instCfg.BTSavePath, "local")
+			appendRoot(instCfg.DownloadRoot, "local")
+			for _, pm := range instCfg.PathMappings {
+				appendRoot(pm.RemotePrefix, "local")
+				appendRoot(pm.LocalPrefix, "local")
+			}
+		}
+	}
+
+	store := a.getConfigStore()
+	if store == nil {
+		return roots
+	}
+
+	// 2. 系统目录规则 Directories 中的 DownloadPath（兼容 dir_src_path）
+	if rawDirs, ok, err := store.GetConfig(ctx, "Directories"); err == nil && ok && rawDirs != nil {
+		var arr []any
+		switch typed := rawDirs.(type) {
+		case []any:
+			arr = typed
+		default:
+			if b, merr := json.Marshal(rawDirs); merr == nil {
+				_ = json.Unmarshal(b, &arr)
+			}
+		}
+		for _, it := range arr {
+			m, ok := it.(map[string]any)
+			if !ok || !isDirectoryEntryEnabled(m) {
+				continue
+			}
+			dlStorage := firstNonEmptyMapStr(m, "storage", "download_storage")
+			appendRoot(firstNonEmptyMapStr(m, "download_path", "dir_src_path"), dlStorage)
+		}
+	}
+
+	// 3. systemconfig("Downloaders") 中匹配 dlName 的实例配置（补齐仅写入配置的映射根与保存目录）
+	if rawDLs, ok, err := store.GetConfig(ctx, "Downloaders"); err == nil && ok && rawDLs != nil {
+		var arr []any
+		switch typed := rawDLs.(type) {
+		case []any:
+			arr = typed
+		default:
+			if b, merr := json.Marshal(rawDLs); merr == nil {
+				_ = json.Unmarshal(b, &arr)
+			}
+		}
+		for _, it := range arr {
+			m, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			if enabled, exists := m["enabled"].(bool); exists && !enabled {
+				continue
+			}
+			name := strings.TrimSpace(firstNonEmptyMapStr(m, "name"))
+			if name == "" || !strings.EqualFold(name, dlName) {
+				continue
+			}
+			cfgMap, _ := m["config"].(map[string]any)
+			appendRoot(firstNonEmptyMapStr(m, "save_path"), "local")
+			appendRoot(firstNonEmptyMapStr(m, "bt_save_path"), "local")
+			appendRoot(firstNonEmptyMapStr(m, "download_root"), "local")
+			appendDownloaderConfigMappingRoots(&roots, m["path_mapping"])
+			appendDownloaderConfigMappingRoots(&roots, m["path_mappings"])
+			if cfgMap != nil {
+				appendRoot(firstNonEmptyMapStr(cfgMap, "save_path"), "local")
+				appendRoot(firstNonEmptyMapStr(cfgMap, "bt_save_path"), "local")
+				appendRoot(firstNonEmptyMapStr(cfgMap, "download_root"), "local")
+				appendDownloaderConfigMappingRoots(&roots, cfgMap["path_mapping"])
+				appendDownloaderConfigMappingRoots(&roots, cfgMap["path_mappings"])
+			}
+		}
+	}
+
+	return roots
+}
+
+func (a *pluginDownloaderAdapter) matchConfiguredSavePathWhitelist(ctx context.Context, dlName, cleanSavePath string) bool {
+	_, _, antiInfiltrationDirs := a.buildSavePathGuardOptions()
+	roots := a.collectConfiguredWhitelistRoots(ctx, dlName)
+	if len(roots) == 0 {
+		return false
+	}
+	return domain.MatchDownloaderWhitelistPath(cleanSavePath, roots, nil, antiInfiltrationDirs)
+}
+
+func (a *pluginDownloaderAdapter) matchDriverSnapshotSavePathWhitelist(ctx context.Context, drv downloader.Downloader, cleanSavePath string) bool {
+	if drv == nil {
+		return false
+	}
+	items, err := drv.ListTorrents(ctx, downloader.ListFilter{})
+	if err != nil || len(items) == 0 {
+		return false
+	}
+	exactPaths := make([]string, 0, len(items))
+	for _, it := range items {
+		if p := extractLocalDownloadWhitelistPath(it.SavePath, "local"); p != "" {
+			exactPaths = append(exactPaths, p)
+		}
+	}
+	if len(exactPaths) == 0 {
+		return false
+	}
+	_, _, antiInfiltrationDirs := a.buildSavePathGuardOptions()
+	return domain.MatchDownloaderWhitelistPath(cleanSavePath, nil, exactPaths, antiInfiltrationDirs)
+}
+
+func (a *pluginDownloaderAdapter) matchExactSavePathWhitelist(cleanSavePath string, rawExactPaths ...string) bool {
+	exactPaths := make([]string, 0, len(rawExactPaths))
+	for _, raw := range rawExactPaths {
+		if p := extractLocalDownloadWhitelistPath(raw, "local"); p != "" {
+			exactPaths = append(exactPaths, p)
+		}
+	}
+	if len(exactPaths) == 0 {
+		return false
+	}
+	_, _, antiInfiltrationDirs := a.buildSavePathGuardOptions()
+	return domain.MatchDownloaderWhitelistPath(cleanSavePath, nil, exactPaths, antiInfiltrationDirs)
 }
 
 func resolveTorrentHashesInDriver(ctx context.Context, drv downloader.Downloader, dlName string, hashes []string) ([]string, error) {
@@ -1380,9 +1723,15 @@ func (a *pluginDownloaderAdapter) AddTorrent(ctx context.Context, req pluginsdk.
 	if err != nil || drv == nil {
 		return nil, fmt.Errorf("%w: 下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dlName)
 	}
-	cleanSavePath, err := a.validateSavePath(req.SavePath)
+	cleanSavePath, fastOK, err := a.prepareSavePathCheck(req.SavePath)
 	if err != nil {
 		return nil, err
+	}
+	if !fastOK {
+		if !a.matchConfiguredSavePathWhitelist(ctx, dlName, cleanSavePath) &&
+			!a.matchDriverSnapshotSavePathWhitelist(ctx, drv, cleanSavePath) {
+			return nil, fmt.Errorf("%w: 禁止将未命中下载器白名单的受限目录设为 save_path", pluginhost.ErrDownloaderPolicyDenied)
+		}
 	}
 
 	opts := downloader.AddOptions{
@@ -1450,14 +1799,28 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 	if err != nil || dstDrv == nil {
 		return nil, fmt.Errorf("%w: 目标下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dstName)
 	}
-	cleanSavePath, err := a.validateSavePath(req.SavePath)
+	cleanSavePath, savePathOK, err := a.prepareSavePathCheck(req.SavePath)
 	if err != nil {
 		return nil, err
 	}
+	if !savePathOK {
+		savePathOK = a.matchConfiguredSavePathWhitelist(ctx, dstName, cleanSavePath)
+	}
 
-	srcItem, srcActualHash, found, err := findTorrentInDriver(ctx, srcDrv, req.Hash)
-	if err != nil {
-		return nil, err
+	srcItem, srcActualHash, found, srcErr := findTorrentInDriver(ctx, srcDrv, req.Hash)
+	if !savePathOK {
+		if srcErr == nil && found && strings.TrimSpace(srcItem.SavePath) != "" &&
+			a.matchExactSavePathWhitelist(cleanSavePath, srcItem.SavePath) {
+			savePathOK = true
+		} else if a.matchDriverSnapshotSavePathWhitelist(ctx, dstDrv, cleanSavePath) {
+			savePathOK = true
+		}
+	}
+	if !savePathOK {
+		return nil, fmt.Errorf("%w: 禁止将未命中下载器白名单的受限目录设为 save_path", pluginhost.ErrDownloaderPolicyDenied)
+	}
+	if srcErr != nil {
+		return nil, srcErr
 	}
 	if !found {
 		return nil, fmt.Errorf("%w: 源下载器 %s 中未找到种子 %s", pluginhost.ErrDownloaderNotFound, srcName, req.Hash)

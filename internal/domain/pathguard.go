@@ -23,6 +23,13 @@ var (
 		"/var/run", "/run", "/var/log", "/var/lib", "/root", "/app",
 		"/config",
 	}
+	// hardBlockedSystemPrefixes 定义下载器 save_path 永不豁免的核心系统目录，
+	// 即使配置或下载器快照中存在异常条目也绝不允许放行。
+	hardBlockedSystemPrefixes = []string{
+		"/etc", "/private/etc", "/proc", "/sys", "/dev", "/boot",
+		"/sbin", "/usr/sbin", "/usr/bin", "/bin", "/lib", "/lib64",
+		"/root",
+	}
 	blockedPathSegments = map[string]bool{
 		".ssh": true, ".gnupg": true, ".aws": true, ".kube": true, ".git": true,
 	}
@@ -922,4 +929,241 @@ func isStrictlyUnder(child, root string) bool {
 		return false
 	}
 	return c != r && strings.HasPrefix(c, r+"/")
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isRootOrDriveRoot(clean string) bool {
+	if clean == "" || clean == "/" || clean == "." {
+		return true
+	}
+	if filepath.Dir(clean) == clean {
+		return true
+	}
+	// 兼容 POSIX 下传入类似 "C:\" 或 "C:/" 的 Windows 盘符根
+	slashed := filepath.ToSlash(clean)
+	if len(slashed) == 2 && ((slashed[0] >= 'A' && slashed[0] <= 'Z') || (slashed[0] >= 'a' && slashed[0] <= 'z')) && slashed[1] == ':' {
+		return true
+	}
+	if len(slashed) == 3 && ((slashed[0] >= 'A' && slashed[0] <= 'Z') || (slashed[0] >= 'a' && slashed[0] <= 'z')) && slashed[1] == ':' && slashed[2] == '/' {
+		return true
+	}
+	return false
+}
+
+func matchesHardBlockedSystemPrefixNormalized(candNorm string) bool {
+	for _, pref := range hardBlockedSystemPrefixes {
+		if pathSameOrUnderNormalized(candNorm, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+// DownloaderHardGuardOptions 定义下载器 save_path 永不豁免的硬安全底线保护目标。
+type DownloaderHardGuardOptions struct {
+	// ExactBlockedDirs 精确禁止等于该目录本身的路径（如宿主 ConfigDir 本身，
+	// 允许白名单命中其下独立下载子目录，但绝不允许 save_path == ConfigDir）。
+	ExactBlockedDirs []string
+	// BlockedSubtrees 禁止等于或位于其子树下的目录（如 PluginsDir 及其子目录）。
+	BlockedSubtrees []string
+	// BlockedFiles 禁止等于或位于其下的受保护文件（如 DBSQLitePath 及其 -wal/-shm、app.env、.secret_key）。
+	BlockedFiles []string
+}
+
+// ValidateDownloaderSavePathLexical 对下载器 save_path 执行基础词法安全校验：
+// 空串返回 OK；拒绝控制字符/NUL、.. 路径穿越段、非绝对路径、根目录/盘符根、
+// 敏感隐藏路径段（.ssh/.gnupg/.aws/.kube/.git）、敏感文件名以及核心系统目录。
+func ValidateDownloaderSavePathLexical(rawPath string) (string, int, string) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", PathStatusOK, ""
+	}
+	if hasControlChars(trimmed) {
+		return "", PathStatusBadRequest, "非法路径：包含控制字符"
+	}
+	if HasDotDotSegment(trimmed) {
+		return "", PathStatusForbidden, "非法路径：禁止路径穿越"
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) {
+		return "", PathStatusBadRequest, "仅支持绝对路径"
+	}
+	if isRootOrDriveRoot(clean) {
+		return "", PathStatusBadRequest, "禁止将根目录设为 save_path"
+	}
+	if hasBlockedSegmentOrName(clean) {
+		return "", PathStatusForbidden, "禁止访问或操作敏感路径"
+	}
+	if matchesHardBlockedSystemPrefixNormalized(normalizeLowerSlashClean(clean)) {
+		return "", PathStatusForbidden, "禁止将核心系统目录设为 save_path"
+	}
+	return clean, PathStatusOK, ""
+}
+
+// ValidateDownloaderSavePathHardBaseline 对下载器 save_path 执行永不豁免的硬安全底线校验：
+// 包含基础词法校验、本地符号链接防逃逸展开、核心系统目录拦截，以及对宿主 ConfigDir 本身、
+// PluginsDir 子树与 SQLite DB/敏感配置文件的硬性拦截。
+func ValidateDownloaderSavePathHardBaseline(rawPath string, opts DownloaderHardGuardOptions) (string, int, string) {
+	clean, status, msg := ValidateDownloaderSavePathLexical(rawPath)
+	if status != PathStatusOK || clean == "" {
+		return clean, status, msg
+	}
+
+	realTarget, err := EvalNearestExistingSymlinks(clean)
+	if err != nil {
+		return "", PathStatusForbidden, "禁止访问或操作敏感路径"
+	}
+	realTarget = filepath.Clean(realTarget)
+	if isRootOrDriveRoot(realTarget) {
+		return "", PathStatusForbidden, "禁止通过符号链接操作根目录"
+	}
+	if hasBlockedSegmentOrName(realTarget) {
+		return "", PathStatusForbidden, "禁止通过符号链接操作敏感路径"
+	}
+
+	candNorms := make([]string, 0, 2)
+	cleanNorm := normalizeLowerSlashClean(clean)
+	candNorms = append(candNorms, cleanNorm)
+	realNorm := normalizeLowerSlashClean(realTarget)
+	if realNorm != "" && realNorm != cleanNorm {
+		candNorms = append(candNorms, realNorm)
+	}
+
+	exactBlocked := appendNormalizedVariants(nil, opts.ExactBlockedDirs)
+	blockedSubtrees := appendNormalizedVariants(nil, opts.BlockedSubtrees)
+	blockedFiles := appendNormalizedVariants(nil, opts.BlockedFiles)
+
+	for _, cand := range candNorms {
+		if matchesHardBlockedSystemPrefixNormalized(cand) {
+			return "", PathStatusForbidden, "禁止将核心系统目录设为 save_path"
+		}
+		for _, exact := range exactBlocked {
+			if cand == exact {
+				return "", PathStatusForbidden, "禁止将宿主配置目录设为 save_path"
+			}
+		}
+		for _, sub := range blockedSubtrees {
+			if pathSameOrUnderNormalized(cand, sub) {
+				return "", PathStatusForbidden, "禁止将插件目录或受保护子树设为 save_path"
+			}
+		}
+		for _, f := range blockedFiles {
+			if pathSameOrUnderNormalized(cand, f) {
+				return "", PathStatusForbidden, "禁止将数据库或敏感配置文件设为 save_path"
+			}
+		}
+	}
+	return clean, PathStatusOK, ""
+}
+
+// MatchDownloaderWhitelistPath 判断已通过硬底线校验的 candidate 是否命中下载器白名单：
+//   - allowedRoots：允许精确匹配或其合法子目录（同时校核本地符号链接真实目标 containment，
+//     且若某白名单根为 antiInfiltrationDirs 中宿主配置目录的严格祖先，禁止经由该祖先根反渗进入配置目录子树）；
+//   - allowedExact：仅允许精确匹配（用于下载器现有种子 SavePath 或转种源种子 SavePath）。
+func MatchDownloaderWhitelistPath(candidate string, allowedRoots, allowedExact, antiInfiltrationDirs []string) bool {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" || hasControlChars(trimmed) || HasDotDotSegment(trimmed) {
+		return false
+	}
+	cleanCand := filepath.Clean(trimmed)
+	if !filepath.IsAbs(cleanCand) || isRootOrDriveRoot(cleanCand) {
+		return false
+	}
+	realCand, err := EvalNearestExistingSymlinks(cleanCand)
+	if err != nil {
+		return false
+	}
+	realCand = filepath.Clean(realCand)
+	if isRootOrDriveRoot(realCand) {
+		return false
+	}
+	cleanCandNorm := normalizeLowerSlashClean(cleanCand)
+	realCandNorm := normalizeLowerSlashClean(realCand)
+
+	// 收集候选路径落入的防反渗保护目录（如 ConfigDir）
+	antiDirs := appendNormalizedVariants(nil, antiInfiltrationDirs)
+	var hitAntiDirs []string
+	for _, prot := range antiDirs {
+		if pathSameOrUnderNormalized(cleanCandNorm, prot) || pathSameOrUnderNormalized(realCandNorm, prot) {
+			hitAntiDirs = append(hitAntiDirs, prot)
+		}
+	}
+
+	// 1. 匹配白名单根（允许根本身或其合法子目录）
+	for _, rawRoot := range allowedRoots {
+		rTrim := strings.TrimSpace(rawRoot)
+		if rTrim == "" || hasControlChars(rTrim) || HasDotDotSegment(rTrim) {
+			continue
+		}
+		cleanRoot := filepath.Clean(rTrim)
+		if !filepath.IsAbs(cleanRoot) || isRootOrDriveRoot(cleanRoot) {
+			continue
+		}
+		realRoot, rerr := EvalNearestExistingSymlinks(cleanRoot)
+		if rerr != nil {
+			continue
+		}
+		realRoot = filepath.Clean(realRoot)
+		if isRootOrDriveRoot(realRoot) {
+			continue
+		}
+		cleanRootNorm := normalizeLowerSlashClean(cleanRoot)
+		realRootNorm := normalizeLowerSlashClean(realRoot)
+
+		// 本地符号链接真实目标必须落在真实白名单根内，防止软链逃逸
+		if !pathSameOrUnderNormalized(realCandNorm, realRootNorm) {
+			continue
+		}
+		if !pathSameOrUnderNormalized(cleanCandNorm, cleanRootNorm) && !pathSameOrUnderNormalized(cleanCandNorm, realRootNorm) {
+			continue
+		}
+		// 防反渗：若该白名单根等于宿主 ConfigDir 本身或是其祖先目录，禁止借此匹配 ConfigDir 内部任何子目录
+		infiltrated := false
+		for _, prot := range hitAntiDirs {
+			if pathSameOrUnderNormalized(prot, cleanRootNorm) || pathSameOrUnderNormalized(prot, realRootNorm) {
+				infiltrated = true
+				break
+			}
+		}
+		if infiltrated {
+			continue
+		}
+		return true
+	}
+
+	// 2. 精确匹配白名单（仅允许精确相等，禁止子目录扩散）
+	for _, rawExact := range allowedExact {
+		eTrim := strings.TrimSpace(rawExact)
+		if eTrim == "" || hasControlChars(eTrim) || HasDotDotSegment(eTrim) {
+			continue
+		}
+		cleanExact := filepath.Clean(eTrim)
+		if !filepath.IsAbs(cleanExact) || isRootOrDriveRoot(cleanExact) {
+			continue
+		}
+		realExact, rerr := EvalNearestExistingSymlinks(cleanExact)
+		if rerr != nil {
+			continue
+		}
+		realExact = filepath.Clean(realExact)
+		if isRootOrDriveRoot(realExact) {
+			continue
+		}
+		cleanExactNorm := normalizeLowerSlashClean(cleanExact)
+		realExactNorm := normalizeLowerSlashClean(realExact)
+
+		if realCandNorm == realExactNorm && (cleanCandNorm == cleanExactNorm || cleanCandNorm == realExactNorm) {
+			return true
+		}
+	}
+
+	return false
 }

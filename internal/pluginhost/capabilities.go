@@ -52,6 +52,20 @@ type DownloaderControlGateway interface {
 	TransferTorrent(ctx context.Context, req pluginsdk.TransferTorrentRequest) (*pluginsdk.TransferTorrentResponse, error)
 }
 
+// DownloaderAwareSavePathValidator 为 DownloaderControlGateway 的可选标记接口：
+// 表示该实现内部自行承担下载器感知 save_path 完整校验（硬底线 + 默认 PathGuard + 白名单豁免），
+// Host Bridge 入口仅做基础词法与硬底线校验后交由实现结合下载器配置与快照裁决；
+// 未实现该接口时 Host Bridge 回退执行原有宿主全量 PathGuard 校验。
+type DownloaderAwareSavePathValidator interface {
+	ValidatesDownloaderSavePath() bool
+}
+
+// DownloaderHostPathBinder 为 DownloaderGateway 的可选绑定接口：
+// 供 pluginhost.Manager 在初始化时将宿主 ConfigDir 与 PluginsDir 注入下载器网关，确保硬底线保护一致。
+type DownloaderHostPathBinder interface {
+	BindHostPaths(configDir, pluginsDir string)
+}
+
 // TransferSafetyProvider 为 SeedCleaner 提供单次 SQL 整理安全锁记录（可由 domain.TransferSafetyChecker 适配）。
 type TransferSafetyProvider interface {
 	ListSafeTransferredItems(ctx context.Context) ([]pluginsdk.TransferSafetyItem, error)

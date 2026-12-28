@@ -662,8 +662,8 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			return
 		}
 
-		// save_path 路径安全校验
-		cleanSavePath, spStatus, spMsg := m.validateDownloaderSavePath(req.SavePath)
+		// save_path 路径安全校验（支持下载器感知校验时仅做基础词法与硬底线预检，由适配器结合下载器白名单做最终裁决）
+		cleanSavePath, spStatus, spMsg := m.validateDownloaderSavePathForGateway(ctrl, req.SavePath)
 		if spStatus != http.StatusOK {
 			if spStatus == http.StatusForbidden {
 				writeBridgePolicyDenied(w, spMsg)
@@ -765,7 +765,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		req.Hash = cleanHash
 
-		cleanSavePath, spStatus, spMsg := m.validateDownloaderSavePath(req.SavePath)
+		cleanSavePath, spStatus, spMsg := m.validateDownloaderSavePathForGateway(ctrl, req.SavePath)
 		if spStatus != http.StatusOK {
 			if spStatus == http.StatusForbidden {
 				writeBridgePolicyDenied(w, spMsg)
@@ -3618,6 +3618,40 @@ func decodePluginTorrentBase64(raw string) ([]byte, int, error) {
 		return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("种子文件超过最大允许体积 (%d MB)", MaxPluginTorrentBytes>>20)
 	}
 	return decoded, http.StatusOK, nil
+}
+
+func (m *Manager) validateDownloaderSavePathForGateway(ctrl DownloaderControlGateway, raw string) (string, int, string) {
+	if aware, ok := ctrl.(DownloaderAwareSavePathValidator); ok && aware != nil && aware.ValidatesDownloaderSavePath() {
+		return m.validateDownloaderSavePathBaseline(raw)
+	}
+	return m.validateDownloaderSavePath(raw)
+}
+
+func (m *Manager) validateDownloaderSavePathBaseline(raw string) (string, int, string) {
+	sp := strings.TrimSpace(raw)
+	if sp == "" {
+		return "", http.StatusOK, ""
+	}
+	var opts domain.DownloaderHardGuardOptions
+	if cd := strings.TrimSpace(m.cfg.ConfigDir); cd != "" {
+		opts.ExactBlockedDirs = append(opts.ExactBlockedDirs, cd)
+		opts.BlockedSubtrees = append(opts.BlockedSubtrees, filepath.Join(cd, "plugins"))
+		opts.BlockedFiles = append(opts.BlockedFiles,
+			filepath.Join(cd, "app.env"),
+			filepath.Join(cd, ".secret_key"),
+		)
+	}
+	if pd := strings.TrimSpace(m.cfg.PluginsDir); pd != "" {
+		opts.BlockedSubtrees = append(opts.BlockedSubtrees, pd)
+	}
+	clean, status, msg := domain.ValidateDownloaderSavePathHardBaseline(sp, opts)
+	if status != domain.PathStatusOK {
+		if status == domain.PathStatusForbidden {
+			return "", http.StatusForbidden, "不安全的保存路径 save_path: " + msg
+		}
+		return "", http.StatusBadRequest, "无效的保存路径 save_path: " + msg
+	}
+	return clean, http.StatusOK, ""
 }
 
 func (m *Manager) validateDownloaderSavePath(raw string) (string, int, string) {

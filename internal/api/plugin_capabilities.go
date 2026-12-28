@@ -68,6 +68,7 @@ type PluginCapabilitiesDeps struct {
 	DefaultMediaRoot       string
 	DefaultStrmRoot        string
 	DefaultRedirectBaseURL string
+	PluginsDir             string
 	StreamSignSecret       string
 	HTTPClient             *http.Client
 	ProxyURLProvider       func(ctx context.Context) string
@@ -88,6 +89,10 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 	)
 	if dlAdapter, ok := caps.Downloader.(*pluginDownloaderAdapter); ok && dlAdapter != nil {
 		dlAdapter.setConfig(deps.Config)
+		dlAdapter.setDB(deps.DB)
+		if strings.TrimSpace(deps.PluginsDir) != "" {
+			dlAdapter.BindHostPaths("", deps.PluginsDir)
+		}
 	}
 	caps.SystemConfig = deps.DB
 	caps.EventBus = deps.Bus
