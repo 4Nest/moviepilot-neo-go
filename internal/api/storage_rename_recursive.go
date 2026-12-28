@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 )
@@ -299,6 +300,7 @@ func (c *dirMediaCache) computeRecommendedFileName(virtualRelPath, fileName stri
 
 	tpl := c.server.loadConfiguredRenameFormat(c.ctx, mType)
 	ctxMap := metainfo.BuildRenameContext(parsed, media, ext)
+	chain.EnrichRenameContextWithEpisodeMeta(c.ctx, c.server.deps.MediaChain, tpl, ctxMap, parsed, media)
 	rendered, err := metainfo.RenderRenamePath(tpl, ctxMap, "")
 	if err != nil || strings.TrimSpace(rendered) == "" {
 		return "", false

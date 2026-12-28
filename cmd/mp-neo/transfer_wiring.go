@@ -3435,7 +3435,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 					}
 				}
 				dirRule := resolveDirectoryRuleForMediaSource(ctx, deps.DB, vf, media.Type, mediaCat, localRoot)
-				relPath, rerr := buildMediaRelPathForPolicy(ctx, deps.DB, deps.CategoryMatcher, parsed, media, vf, dirRule, deps.RenameHooks)
+				relPath, rerr := buildMediaRelPathForPolicyWithMeta(ctx, deps.DB, deps.CategoryMatcher, deps.MediaChain, parsed, media, vf, dirRule, deps.RenameHooks)
 				if rerr != nil {
 					skippedReason = fmt.Sprintf("渲染标准整理路径失败: %v", rerr)
 					torrentSkippedAtomic.Add(1)
@@ -5041,8 +5041,22 @@ func buildMediaRelPathForPolicy(
 	pol resolvedDirectoryPolicy,
 	renameHooks ...domain.TransferRenameHookInvoker,
 ) (domain.MediaRelPath, error) {
+	return buildMediaRelPathForPolicyWithMeta(ctx, database, catMatcher, nil, parsed, media, filePath, pol, renameHooks...)
+}
+
+func buildMediaRelPathForPolicyWithMeta(
+	ctx context.Context,
+	database *db.DB,
+	catMatcher *metainfo.CategoryMatcher,
+	mediaChain *chain.MediaChain,
+	parsed *domain.ParsedMedia,
+	media *domain.MediaInfo,
+	filePath string,
+	pol resolvedDirectoryPolicy,
+	renameHooks ...domain.TransferRenameHookInvoker,
+) (domain.MediaRelPath, error) {
 	if pol.Renaming {
-		return buildStandardMediaRelPathWithFlags(ctx, database, catMatcher, parsed, media, filePath, pol.HasFolderFlags, pol.UseTypeFolder, pol.UseCatFolder, renameHooks...)
+		return buildStandardMediaRelPathWithMeta(ctx, database, catMatcher, mediaChain, parsed, media, filePath, pol.HasFolderFlags, pol.UseTypeFolder, pol.UseCatFolder, renameHooks...)
 	}
 	baseName := filepath.Base(strings.TrimSpace(filePath))
 	if baseName == "" || baseName == "." || baseName == "/" {
@@ -5119,6 +5133,22 @@ func buildStandardMediaRelPathWithFlags(
 	overrideCatFolder bool,
 	renameHooks ...domain.TransferRenameHookInvoker,
 ) (domain.MediaRelPath, error) {
+	return buildStandardMediaRelPathWithMeta(ctx, database, catMatcher, nil, parsed, media, filePath, overrideFlags, overrideTypeFolder, overrideCatFolder, renameHooks...)
+}
+
+func buildStandardMediaRelPathWithMeta(
+	ctx context.Context,
+	database *db.DB,
+	catMatcher *metainfo.CategoryMatcher,
+	mediaChain *chain.MediaChain,
+	parsed *domain.ParsedMedia,
+	media *domain.MediaInfo,
+	filePath string,
+	overrideFlags bool,
+	overrideTypeFolder bool,
+	overrideCatFolder bool,
+	renameHooks ...domain.TransferRenameHookInvoker,
+) (domain.MediaRelPath, error) {
 	ext := filepath.Ext(filePath)
 	if ext == "" {
 		ext = ".mkv"
@@ -5168,6 +5198,7 @@ func buildStandardMediaRelPathWithFlags(
 	}
 
 	ctxMap := metainfo.BuildRenameContext(parsed, media, ext)
+	chain.EnrichRenameContextWithEpisodeMeta(ctx, mediaChain, tpl, ctxMap, parsed, media)
 	usedTpl := tpl
 	rendered, err := metainfo.RenderRenamePath(tpl, ctxMap, "")
 	if err != nil || strings.TrimSpace(rendered) == "" {

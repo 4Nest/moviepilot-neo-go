@@ -5927,6 +5927,7 @@ func (a *mcpTransferAdapter) Preview(ctx context.Context, args map[string]any) (
 		}
 	}
 	ctxMap := metainfo.BuildRenameContext(parsed, media, ext)
+	chain.EnrichRenameContextWithEpisodeMeta(ctx, a.deps.MediaChain, tpl, ctxMap, parsed, media)
 	rendered, rerr := metainfo.RenderRenamePath(tpl, ctxMap, "")
 	if rerr != nil {
 		return false, rerr.Error(), nil, rerr

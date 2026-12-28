@@ -3041,10 +3041,11 @@ func (m *u115DirectoryMonitor) buildTargetRelPath(
 	pol resolvedDirectoryPolicy,
 ) (domain.MediaRelPath, error) {
 	if pol.Renaming {
-		return buildStandardMediaRelPathWithFlags(
+		return buildStandardMediaRelPathWithMeta(
 			ctx,
 			m.deps.DB,
 			m.deps.CategoryMatcher,
+			m.deps.MediaChain,
 			parsed,
 			media,
 			cand.Path,

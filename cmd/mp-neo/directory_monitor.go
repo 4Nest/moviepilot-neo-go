@@ -1460,7 +1460,7 @@ func runDirectoryMonitorWithOptions(
 				}
 				return
 			}
-			relPath, rerr := buildMediaRelPathForPolicy(ctx, deps.DB, deps.CategoryMatcher, parsed, media, cand.path, dirRule, deps.RenameHooks)
+			relPath, rerr := buildMediaRelPathForPolicyWithMeta(ctx, deps.DB, deps.CategoryMatcher, deps.MediaChain, parsed, media, cand.path, dirRule, deps.RenameHooks)
 			if rerr != nil {
 				failedFiles++
 				failedFP := recordSyncFailure(rerr.Error())

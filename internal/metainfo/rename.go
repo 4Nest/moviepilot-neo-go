@@ -176,6 +176,14 @@ func BuildRenameContext(pm *domain.ParsedMedia, media *domain.MediaInfo, fileExt
 	if media != nil {
 		ctx["imdbid"] = strings.TrimSpace(media.IMDBID)
 		ctx["doubanid"] = strings.TrimSpace(media.DoubanID)
+		if media.BangumiID > 0 {
+			ctx["bangumiid"] = strconv.Itoa(media.BangumiID)
+		}
+		if media.Extra != nil {
+			if ani := extractExtraString(media.Extra, "anilist_id", "anilistid"); ani != "" {
+				ctx["anilistid"] = ani
+			}
+		}
 		ctx["category"] = strings.TrimSpace(media.Category)
 	}
 	if fileExt != "" && !strings.HasPrefix(fileExt, ".") {
@@ -212,6 +220,20 @@ func BuildRenameContext(pm *domain.ParsedMedia, media *domain.MediaInfo, fileExt
 		ctx["season"] = seasonStr
 		ctx["season_format"] = seasonFmt
 		ctx["season_fmt"] = seasonFmt
+		if media != nil && media.Extra != nil {
+			if sy := sanitizeControlChars(extractExtraString(media.Extra, "season_year")); sy != "" {
+				ctx["season_year"] = sy
+			}
+			if et := sanitizeEpisodeTitleForPath(extractExtraString(media.Extra, "episode_title")); et != "" {
+				ctx["episode_title"] = et
+			}
+			if ed := sanitizeControlChars(extractExtraString(media.Extra, "episode_date")); ed != "" {
+				ctx["episode_date"] = ed
+			}
+		}
+		if _, hasSY := ctx["season_year"]; !hasSY && year != "" {
+			ctx["season_year"] = year
+		}
 
 		if pm != nil {
 			if epStr := formatEpisodeValue(pm); epStr != "" {
@@ -301,6 +323,9 @@ func BuildRenameContext(pm *domain.ParsedMedia, media *domain.MediaInfo, fileExt
 		ctx["videoBit"] = videoBit
 		ctx["effect"] = effect
 		ctx["audioCodec"] = audioCodec
+		if pm.FPS != nil && *pm.FPS > 0 {
+			ctx["fps"] = fmt.Sprintf("%dfps", *pm.FPS)
+		}
 		ctx["webSource"] = webSource
 		ctx["part"] = pm.Part
 		ctx["customization"] = pm.Customization
@@ -309,6 +334,183 @@ func BuildRenameContext(pm *domain.ParsedMedia, media *domain.MediaInfo, fileExt
 		ctx["wordRewrittenName"] = rewrittenClean
 	}
 	return ctx
+}
+
+// RenameEpisodeMeta 描述供重命名模板使用的单集元数据（单集名与播出日期）。
+type RenameEpisodeMeta struct {
+	Season  int
+	Episode int
+	Name    string
+	AirDate string
+}
+
+// TemplateNeedsEpisodeMeta 判断重命名模板是否引用了需要按季/集日历回填的字段。
+// 未引用这些字段的模板可完全跳过分集日历查询，保持零额外开销。
+func TemplateNeedsEpisodeMeta(tpl string) bool {
+	if strings.TrimSpace(tpl) == "" {
+		return false
+	}
+	return strings.Contains(tpl, "episode_title") ||
+		strings.Contains(tpl, "episode_date") ||
+		strings.Contains(tpl, "season_year")
+}
+
+// ResolveRenameTargetSeason 判断当前重命名上下文是否属于剧集并返回目标季号。
+func ResolveRenameTargetSeason(pm *domain.ParsedMedia, media *domain.MediaInfo) (int, bool) {
+	resolvedType := domain.MediaTypeUnknown
+	if media != nil && media.Type != domain.MediaTypeUnknown && media.Type != "" {
+		resolvedType = domain.NormalizeMediaType(string(media.Type))
+	}
+	if resolvedType == domain.MediaTypeUnknown && pm != nil && pm.Type != domain.MediaTypeUnknown && pm.Type != "" {
+		resolvedType = domain.NormalizeMediaType(string(pm.Type))
+	}
+	hasTVSignal := (pm != nil && (pm.BeginSeason != nil || pm.BeginEpisode != nil || len(pm.EpisodeList) > 0)) ||
+		(media != nil && media.Season != nil)
+	if resolvedType != domain.MediaTypeTV && !(resolvedType == domain.MediaTypeUnknown && hasTVSignal) {
+		return 0, false
+	}
+	if pm != nil && pm.BeginSeason != nil && *pm.BeginSeason >= 0 {
+		return *pm.BeginSeason, true
+	}
+	if media != nil && media.Season != nil && *media.Season >= 0 {
+		return *media.Season, true
+	}
+	return 1, true
+}
+
+// ApplyEpisodeMetaToRenameContext 根据季集播出日历向重命名上下文回填 episode_title、episode_date 与 season_year。
+// 多集合并文件（如 S01E01-E02）不会强填某一集的单集名，避免错误命名。
+func ApplyEpisodeMetaToRenameContext(ctx map[string]any, pm *domain.ParsedMedia, media *domain.MediaInfo, episodes []RenameEpisodeMeta) {
+	if ctx == nil || len(episodes) == 0 {
+		return
+	}
+	targetSeason, isTV := ResolveRenameTargetSeason(pm, media)
+	if !isTV {
+		return
+	}
+
+	// 1. 提取该季最早有效播出日期的年份作为 season_year
+	var earliestAir string
+	for _, ep := range episodes {
+		if ep.Season != 0 && ep.Season != targetSeason {
+			continue
+		}
+		air := strings.TrimSpace(ep.AirDate)
+		if len(air) >= 4 && isFourDigitYear(air[:4]) {
+			if earliestAir == "" || air < earliestAir {
+				earliestAir = air
+			}
+		}
+	}
+	if earliestAir != "" {
+		ctx["season_year"] = earliestAir[:4]
+	}
+
+	// 2. 仅单集文件匹配回填 episode_title 与 episode_date
+	targetEp, singleEp := resolveSingleRenameEpisode(pm)
+	if !singleEp {
+		return
+	}
+
+	var matched *RenameEpisodeMeta
+	for i := range episodes {
+		ep := &episodes[i]
+		if ep.Episode != targetEp {
+			continue
+		}
+		if ep.Season == targetSeason {
+			matched = ep
+			break
+		}
+		if ep.Season == 0 && matched == nil {
+			matched = ep
+		}
+	}
+	if matched == nil {
+		return
+	}
+	if cleanTitle := sanitizeEpisodeTitleForPath(matched.Name); cleanTitle != "" {
+		ctx["episode_title"] = cleanTitle
+	}
+	if cleanDate := sanitizeControlChars(matched.AirDate); cleanDate != "" {
+		ctx["episode_date"] = cleanDate
+	}
+}
+
+func resolveSingleRenameEpisode(pm *domain.ParsedMedia) (int, bool) {
+	if pm == nil {
+		return 0, false
+	}
+	if len(pm.EpisodeList) > 1 {
+		return 0, false
+	}
+	if pm.BeginEpisode != nil {
+		if pm.EndEpisode != nil && *pm.EndEpisode > *pm.BeginEpisode {
+			return 0, false
+		}
+		return *pm.BeginEpisode, true
+	}
+	if len(pm.EpisodeList) == 1 {
+		return pm.EpisodeList[0], true
+	}
+	return 0, false
+}
+
+func sanitizeEpisodeTitleForPath(raw string) string {
+	seg := sanitizeControlChars(raw)
+	if seg == "" {
+		return ""
+	}
+	seg = pluginsdk.SanitizeSingleSegment(seg)
+	seg = strings.ReplaceAll(seg, "..", "")
+	seg = collapseSpaces(seg)
+	if seg == "" || rePureDots.MatchString(seg) {
+		return ""
+	}
+	return seg
+}
+
+func extractExtraString(extra map[string]any, keys ...string) string {
+	if len(extra) == 0 {
+		return ""
+	}
+	for _, k := range keys {
+		v, ok := extra[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case string:
+			if s := strings.TrimSpace(x); s != "" {
+				return s
+			}
+		case int:
+			if x > 0 {
+				return strconv.Itoa(x)
+			}
+		case int64:
+			if x > 0 {
+				return strconv.FormatInt(x, 10)
+			}
+		case float64:
+			if x > 0 {
+				return strconv.FormatInt(int64(x), 10)
+			}
+		}
+	}
+	return ""
+}
+
+func isFourDigitYear(s string) bool {
+	if len(s) != 4 {
+		return false
+	}
+	for i := 0; i < 4; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveOriginalFilename 从 ParsedMedia.OrgString 提取清洗后的原始文件名（去路径、去安全媒体扩展名、去危险路径字符），

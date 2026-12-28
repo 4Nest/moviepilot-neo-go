@@ -688,7 +688,7 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 			continue
 		}
 
-		rel, relErr := buildStandardMediaRelPathWithFlags(ctx, deps.Transfer.DB, deps.Transfer.CategoryMatcher, parsed, media, cand.Path, pol.HasFolderFlags, pol.UseTypeFolder, pol.UseCatFolder, deps.Transfer.RenameHooks)
+		rel, relErr := buildStandardMediaRelPathWithMeta(ctx, deps.Transfer.DB, deps.Transfer.CategoryMatcher, deps.Transfer.MediaChain, parsed, media, cand.Path, pol.HasFolderFlags, pol.UseTypeFolder, pol.UseCatFolder, deps.Transfer.RenameHooks)
 		if relErr != nil {
 			errMsgs = append(errMsgs, cand.Name+": 生成目标路径失败: "+relErr.Error())
 			continue

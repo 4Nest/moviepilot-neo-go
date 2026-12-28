@@ -1202,6 +1202,11 @@ func validateRenameFormatTemplate(rawTpl string, isTV bool) string {
 		samplePM.TotalEpisode = 12
 		samplePM.SeasonEpisode = "S01E01"
 		sampleMedia.Season = &s1
+		sampleMedia.Extra = map[string]any{
+			"episode_title": "Pilot",
+			"episode_date":  "1999-01-01",
+			"season_year":   "1999",
+		}
 	}
 	ctxMap := metainfo.BuildRenameContext(samplePM, sampleMedia, ".mkv")
 	if _, err := metainfo.RenderRenamePath(trimmed, ctxMap, ""); err != nil {

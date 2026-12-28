@@ -3588,6 +3588,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			}
 			tpl := s.loadConfiguredRenameFormat(runCtx, mType)
 			ctxMap := metainfo.BuildRenameContext(parsed, media, ext)
+			chain.EnrichRenameContextWithEpisodeMeta(runCtx, s.deps.MediaChain, tpl, ctxMap, parsed, media)
 			usedTpl := tpl
 			rendered, rerr := metainfo.RenderRenamePath(tpl, ctxMap, "")
 			if rerr != nil || strings.TrimSpace(rendered) == "" {
@@ -5378,6 +5379,7 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 			tpl = s.loadConfiguredRenameFormat(ctx, mType)
 		}
 		ctxMap := metainfo.BuildRenameContext(parsed, media, ext)
+		chain.EnrichRenameContextWithEpisodeMeta(ctx, s.deps.MediaChain, tpl, ctxMap, parsed, media)
 		if out, err := metainfo.RenderRenamePath(tpl, ctxMap, ""); err != nil {
 			renderErr = err.Error()
 		} else {

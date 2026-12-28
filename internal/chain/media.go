@@ -6,8 +6,10 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 )
 
 // EpisodeAirDate 描述单集播出日历信息（来自 TMDB / Bangumi / TVDB）。
@@ -190,4 +192,46 @@ func (c *MediaChain) GetEpisodeAirDates(ctx context.Context, tmdbID, bangumiID, 
 		return nil, nil
 	}
 	return c.metadata.GetEpisodeAirDates(ctx, tmdbID, bangumiID, season, episodeGroup)
+}
+
+// EnrichRenameContextWithEpisodeMeta 按需查询当季分集日历（底层带 3h LRU 缓存与 singleflight），
+// 为引用了 episode_title / episode_date / season_year 的重命名模板补齐单集标题与播出日期。
+func EnrichRenameContextWithEpisodeMeta(
+	ctx context.Context,
+	mediaChain *MediaChain,
+	tpl string,
+	ctxMap map[string]any,
+	parsed *domain.ParsedMedia,
+	media *domain.MediaInfo,
+) {
+	if mediaChain == nil || media == nil || ctxMap == nil || !metainfo.TemplateNeedsEpisodeMeta(tpl) {
+		return
+	}
+	if media.TMDBID <= 0 && media.BangumiID <= 0 {
+		return
+	}
+	season, isTV := metainfo.ResolveRenameTargetSeason(parsed, media)
+	if !isTV {
+		return
+	}
+	epGroup := strings.TrimSpace(media.EpisodeGroup)
+	if epGroup == "" && parsed != nil {
+		epGroup = strings.TrimSpace(parsed.EpisodeGroup)
+	}
+	epCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	eps, err := mediaChain.GetEpisodeAirDates(epCtx, media.TMDBID, media.BangumiID, season, epGroup)
+	if err != nil || len(eps) == 0 {
+		return
+	}
+	metaList := make([]metainfo.RenameEpisodeMeta, 0, len(eps))
+	for _, ep := range eps {
+		metaList = append(metaList, metainfo.RenameEpisodeMeta{
+			Season:  ep.SeasonNumber,
+			Episode: ep.EpisodeNumber,
+			Name:    ep.Name,
+			AirDate: ep.AirDate,
+		})
+	}
+	metainfo.ApplyEpisodeMetaToRenameContext(ctxMap, parsed, media, metaList)
 }
