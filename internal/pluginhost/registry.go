@@ -991,6 +991,10 @@ func (m *Manager) loadVerifiedOfficialDiskCache(srcURL, pubKey string) (*plugins
 	if err := json.Unmarshal(env.RawJSON, &idx); err != nil {
 		return nil, false
 	}
+	if err := idx.Validate(); err != nil {
+		m.logHost("WARN", "plugin", "官方插件索引本地缓存 Schema 校验失败，已忽略", map[string]any{"error": err.Error()})
+		return nil, false
+	}
 	return &idx, true
 }
 
@@ -1002,7 +1006,7 @@ func (m *Manager) loadBestOfficialFallback(src RegistrySource, pubKey string, is
 	if isDefaultOfficial && len(builtinOfficialRegistryJSON) > 0 && len(builtinOfficialRegistrySig) > 0 {
 		if err := m.verifyOfficialRegistrySignature(pubKey, builtinOfficialRegistryJSON, builtinOfficialRegistrySig); err == nil {
 			var parsed pluginsdk.RegistryIndex
-			if uErr := json.Unmarshal(builtinOfficialRegistryJSON, &parsed); uErr == nil {
+			if uErr := json.Unmarshal(builtinOfficialRegistryJSON, &parsed); uErr == nil && parsed.Validate() == nil {
 				builtinIdx = &parsed
 				hasBuiltin = true
 			}
@@ -1115,7 +1119,10 @@ func (m *Manager) fetchVerifiedRegistry(ctx context.Context, src RegistrySource,
 		if verifyErr := m.verifyOfficialRegistrySignature(pubKey, rawIndex, sigRaw); verifyErr != nil {
 			return nil, fmt.Errorf("官方源签名校验失败: %w", verifyErr)
 		}
-		// 仅在远端索引与签名均验签通过后，原子落盘持久化缓存，确保离线/受限网络优先回退最新已验签索引
+		if schemaErr := idx.Validate(); schemaErr != nil {
+			return nil, fmt.Errorf("插件源 %s 不符合 Neo-Go Registry Schema: %w", src.ID, schemaErr)
+		}
+		// 仅在远端索引验签且 Schema 校验均通过后，原子落盘持久化缓存，确保离线/受限网络优先回退最新合法索引
 		m.saveVerifiedOfficialRegistryCache(src.URL, pubKey, &idx, rawIndex, sigRaw)
 		res.trustLevel = pluginsdk.TrustLevelOfficial
 		res.publisher = "MoviePilot Official"
@@ -1136,10 +1143,17 @@ func (m *Manager) fetchVerifiedRegistry(ctx context.Context, src RegistrySource,
 		if err := VerifyEd25519Signature(pub.PublicKey, rawIndex, sigRaw); err != nil {
 			return nil, fmt.Errorf("认证作者源 %s 签名校验失败: %w", pub.Name, err)
 		}
+		if schemaErr := idx.Validate(); schemaErr != nil {
+			return nil, fmt.Errorf("插件源 %s 不符合 Neo-Go Registry Schema: %w", src.ID, schemaErr)
+		}
 		res.trustLevel = pluginsdk.TrustLevelVerified
 		res.publisher = pub.Name
 		res.verified = true
 		return res, nil
+	}
+
+	if schemaErr := idx.Validate(); schemaErr != nil {
+		return nil, fmt.Errorf("插件源 %s 不符合 Neo-Go Registry Schema: %w", src.ID, schemaErr)
 	}
 
 	return res, nil
