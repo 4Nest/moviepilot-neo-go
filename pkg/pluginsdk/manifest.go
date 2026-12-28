@@ -325,11 +325,13 @@ type ResourcesSpec struct {
 
 // UISpec 描述插件的前端渲染声明。
 type UISpec struct {
-	Mode          string `yaml:"mode" json:"mode"`                                         // json_schema | esm | hybrid
-	ESMEntry      string `yaml:"esm_entry,omitempty" json:"esm_entry,omitempty"`           // 相对插件目录，如 ui/dist/index.mjs
-	ESMCSS        string `yaml:"esm_css,omitempty" json:"esm_css,omitempty"`               // 相对插件目录，如 ui/dist/style.css
-	IframeEntry   string `yaml:"iframe_entry,omitempty" json:"iframe_entry,omitempty"`     // 相对插件目录，如 ui/panel.html 或 ui/index.html
-	MountProtocol string `yaml:"mount_protocol,omitempty" json:"mount_protocol,omitempty"` // mount | legacy_react | iframe
+	Mode             string                `yaml:"mode" json:"mode"`                                         // json_schema | esm | hybrid
+	ESMEntry         string                `yaml:"esm_entry,omitempty" json:"esm_entry,omitempty"`           // 相对插件目录，如 ui/dist/index.mjs
+	ESMCSS           string                `yaml:"esm_css,omitempty" json:"esm_css,omitempty"`               // 相对插件目录，如 ui/dist/style.css
+	IframeEntry      string                `yaml:"iframe_entry,omitempty" json:"iframe_entry,omitempty"`     // 相对插件目录，如 ui/panel.html 或 ui/index.html
+	MountProtocol    string                `yaml:"mount_protocol,omitempty" json:"mount_protocol,omitempty"` // mount | legacy_react | iframe
+	DashboardWidget  *DashboardWidgetSpec  `yaml:"dashboard_widget,omitempty" json:"dashboard_widget,omitempty"`
+	DashboardWidgets []DashboardWidgetSpec `yaml:"dashboard_widgets,omitempty" json:"dashboard_widgets,omitempty"`
 }
 
 // Manifest 对应 <CONFIG_DIR>/plugins/<dir>/manifest.yaml 的 Plugin API v1 标准清单契约。
@@ -426,6 +428,7 @@ func (m *Manifest) Normalize() {
 		m.UI.IframeEntry = filepath.ToSlash(m.UI.IframeEntry)
 	}
 	m.UI.MountProtocol = strings.ToLower(strings.TrimSpace(m.UI.MountProtocol))
+	m.normalizeDashboardWidgets()
 
 	// HTTP 代理默认值
 	if m.HTTPProxy.Enabled {
@@ -726,6 +729,9 @@ func (m *Manifest) Validate() error {
 	default:
 		return fmt.Errorf("插件 %s 的 ui.mount_protocol 无效: %q", m.ID, m.UI.MountProtocol)
 	}
+	if err := m.validateDashboardWidgets(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -752,7 +758,10 @@ func (m *Manifest) DeclaresCustomUI() bool {
 	if m.UI.Mode == RenderModeESM || m.UI.Mode == RenderModeHybrid {
 		return true
 	}
-	return strings.TrimSpace(m.UI.ESMEntry) != "" || strings.TrimSpace(m.UI.IframeEntry) != ""
+	if strings.TrimSpace(m.UI.ESMEntry) != "" || strings.TrimSpace(m.UI.IframeEntry) != "" {
+		return true
+	}
+	return m.HasCustomDashboardWidget()
 }
 
 // HasHook 判断清单是否声明了指定 Hook。

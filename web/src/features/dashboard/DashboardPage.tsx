@@ -61,7 +61,17 @@ import type {
 } from '@/lib/api/types'
 import { useAuthStore } from '@/stores/authStore'
 import { type BentoWidgetId, DEFAULT_BENTO_WIDGETS, useUIStore } from '@/stores/uiStore'
+import { listPluginDashboardWidgets, type PluginDashboardWidget } from '@/api/plugins'
+import { PluginDashboardWidgetCard } from '@/plugin-runtime/PluginDashboardWidgetView'
 import { SiteAuthRequiredNotice } from '@/features/sites/SiteAuthRequiredNotice'
+import {
+  type DashboardWidgetKey,
+  type PluginCanvasWidgetId,
+  type WidgetColSpan,
+  buildOrderedCanvasWidgets,
+  isPluginWidgetKey,
+  normalizePluginWidgetSpan,
+} from './pluginWidgets'
 import {
   AiringTodayWidget,
   Cloud115Widget,
@@ -109,8 +119,6 @@ import {
 
 const GRID_LAYOUT_STORAGE_KEY = 'mp-neo-dashboard-grid-layout'
 const CLOUD_WARP_BANNER_DISMISSED_KEY = 'mp-neo-dashboard-cloud-warp-banner-dismissed'
-
-type WidgetColSpan = 4 | 6 | 8 | 12
 
 const MIN_WIDGET_HEIGHT = 144
 const MAX_WIDGET_HEIGHT = 768
@@ -189,17 +197,20 @@ class WidgetErrorBoundary extends React.Component<WidgetErrorBoundaryProps, Widg
 }
 
 interface PersistedGridLayout {
-  order?: BentoWidgetId[]
-  spans?: Partial<Record<BentoWidgetId, WidgetColSpan>>
-  heights?: Partial<Record<BentoWidgetId, number>>
-  hidden?: BentoWidgetId[]
+  order?: DashboardWidgetKey[]
+  spans?: Partial<Record<DashboardWidgetKey, WidgetColSpan>>
+  heights?: Partial<Record<DashboardWidgetKey, number>>
+  hidden?: DashboardWidgetKey[]
+  pluginShown?: PluginCanvasWidgetId[]
 }
 
 interface LayoutSnapshot {
-  order: BentoWidgetId[]
-  spans: Partial<Record<BentoWidgetId, WidgetColSpan>>
-  heights: Partial<Record<BentoWidgetId, number>>
-  visibleIds: BentoWidgetId[]
+  order: DashboardWidgetKey[]
+  spans: Partial<Record<DashboardWidgetKey, WidgetColSpan>>
+  heights: Partial<Record<DashboardWidgetKey, number>>
+  visibleIds: DashboardWidgetKey[]
+  hiddenPlugins: PluginCanvasWidgetId[]
+  shownPlugins: PluginCanvasWidgetId[]
 }
 
 const DEFAULT_WIDGET_SPANS: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
@@ -345,11 +356,12 @@ function getColSpanLabel(span: WidgetColSpan): string {
  * 3. 不增删任何已启用卡片。
  */
 function autoArrangeWidgets(
-  visibleIds: BentoWidgetId[],
-  currentSpans: Partial<Record<BentoWidgetId, WidgetColSpan>>,
-): { order: BentoWidgetId[]; spans: Partial<Record<BentoWidgetId, WidgetColSpan>> } {
-  const rows: Array<Array<{ id: BentoWidgetId; span: WidgetColSpan }>> = []
-  const pinnedTop = new Set<BentoWidgetId>()
+  visibleIds: DashboardWidgetKey[],
+  currentSpans: Partial<Record<DashboardWidgetKey, WidgetColSpan>>,
+  defaultSpanLookup?: (id: DashboardWidgetKey) => WidgetColSpan,
+): { order: DashboardWidgetKey[]; spans: Partial<Record<DashboardWidgetKey, WidgetColSpan>> } {
+  const rows: Array<Array<{ id: DashboardWidgetKey; span: WidgetColSpan }>> = []
+  const pinnedTop = new Set<DashboardWidgetKey>()
 
   // 顶行态势带约定：若「运行态势」可见，自动排版优先以满宽 12 列置顶
   if (visibleIds.includes('opsStatus')) {
@@ -371,7 +383,7 @@ function autoArrangeWidgets(
     .filter(id => !pinnedTop.has(id))
     .map(id => ({
       id,
-      span: (currentSpans[id] ?? DEFAULT_WIDGET_SPANS[id] ?? 4) as WidgetColSpan,
+      span: (currentSpans[id] ?? defaultSpanLookup?.(id) ?? DEFAULT_WIDGET_SPANS[id as BentoWidgetId] ?? 4) as WidgetColSpan,
     }))
 
   while (remaining.length > 0) {
@@ -426,8 +438,8 @@ function autoArrangeWidgets(
     }
   }
 
-  const nextOrder: BentoWidgetId[] = []
-  const nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...currentSpans }
+  const nextOrder: DashboardWidgetKey[] = []
+  const nextSpans: Partial<Record<DashboardWidgetKey, WidgetColSpan>> = { ...currentSpans }
   for (const row of rows) {
     for (const item of row) {
       nextOrder.push(item.id)
@@ -515,11 +527,12 @@ export default function DashboardPage() {
   const [runningJobIds, setRunningJobIds] = useState<Set<string>>(() => new Set())
   const [undoToast, setUndoToast] = useState<{ id: string; message: string; snapshot: LayoutSnapshot } | null>(null)
   const [lastRefreshedAt, setLastRefreshedAt] = useState<number>(() => Date.now())
-  const [draggingId, setDraggingId] = useState<BentoWidgetId | null>(null)
-  const [dragOverId, setDragOverId] = useState<BentoWidgetId | null>(null)
-  const [resizingState, setResizingState] = useState<{ id: BentoWidgetId; height: number } | null>(null)
+  const [draggingId, setDraggingId] = useState<DashboardWidgetKey | null>(null)
+  const [dragOverId, setDragOverId] = useState<DashboardWidgetKey | null>(null)
+  const [resizingState, setResizingState] = useState<{ id: DashboardWidgetKey; height: number } | null>(null)
+  const [pluginRefreshNonce, setPluginRefreshNonce] = useState(0)
   const lastLiveSwapRef = useRef<number>(0)
-  const cardBodyRefs = useRef<Partial<Record<BentoWidgetId, HTMLDivElement | null>>>({})
+  const cardBodyRefs = useRef<Partial<Record<DashboardWidgetKey, HTMLDivElement | null>>>({})
   const undoTimerRef = useRef<number | null>(null)
 
   const [recommendSources, setRecommendSources] = useState<string[]>(() => loadLocalRecommendSources())
@@ -550,12 +563,15 @@ export default function DashboardPage() {
   const openLogModal = useUIStore(s => s.openLogModal)
 
   // 自定义排序与跨宽状态（本地优先初始化，后台同步 /user/config/DashboardGridLayout）
-  // 仅在未自定义布局时采用新的默认顺序与紧凑横幅跨度，已保存布局完全保留
-  const [layoutOrder, setLayoutOrder] = useState<BentoWidgetId[]>(() => {
+  // 仅在未自定义布局时采用新的默认顺序与紧凑横幅跨度，已保存布局完全保留（含插件组件偏好）
+  const [layoutOrder, setLayoutOrder] = useState<DashboardWidgetKey[]>(() => {
     const saved = loadLocalGridLayout()
     const baseIds = DEFAULT_LAYOUT_ORDER
     if (saved?.order && Array.isArray(saved.order) && saved.order.length > 0) {
-      const valid = saved.order.filter(id => baseIds.includes(id))
+      const valid = saved.order.filter(
+        (id): id is DashboardWidgetKey =>
+          typeof id === 'string' && (baseIds.includes(id as BentoWidgetId) || isPluginWidgetKey(id)),
+      )
       for (const id of baseIds) {
         if (!valid.includes(id)) {
           if (id === 'opsStatus') {
@@ -567,29 +583,41 @@ export default function DashboardPage() {
       }
       return valid
     }
-    return baseIds
+    return [...baseIds]
   })
 
-  const [layoutSpans, setLayoutSpans] = useState<Partial<Record<BentoWidgetId, WidgetColSpan>>>(() => {
+  const [layoutSpans, setLayoutSpans] = useState<Partial<Record<DashboardWidgetKey, WidgetColSpan>>>(() => {
     const saved = loadLocalGridLayout()
-    const merged: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
+    const merged: Partial<Record<DashboardWidgetKey, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
     if (saved?.spans && typeof saved.spans === 'object') {
       for (const [k, v] of Object.entries(saved.spans)) {
-        if (isValidSpan(v)) merged[k as BentoWidgetId] = v
+        if (isValidSpan(v)) merged[k as DashboardWidgetKey] = v
       }
     }
     return merged
   })
 
-  const [layoutHeights, setLayoutHeights] = useState<Partial<Record<BentoWidgetId, number>>>(() => {
+  const [layoutHeights, setLayoutHeights] = useState<Partial<Record<DashboardWidgetKey, number>>>(() => {
     const saved = loadLocalGridLayout()
-    const out: Partial<Record<BentoWidgetId, number>> = {}
+    const out: Partial<Record<DashboardWidgetKey, number>> = {}
     if (saved?.heights && typeof saved.heights === 'object') {
       for (const [k, v] of Object.entries(saved.heights)) {
-        if (isValidHeight(v)) out[k as BentoWidgetId] = clampWidgetHeight(v)
+        if (isValidHeight(v)) out[k as DashboardWidgetKey] = clampWidgetHeight(v)
       }
     }
     return out
+  })
+
+  const [hiddenPluginKeys, setHiddenPluginKeys] = useState<PluginCanvasWidgetId[]>(() => {
+    const saved = loadLocalGridLayout()
+    if (!Array.isArray(saved?.hidden)) return []
+    return saved.hidden.filter((id): id is PluginCanvasWidgetId => isPluginWidgetKey(id))
+  })
+
+  const [shownPluginKeys, setShownPluginKeys] = useState<PluginCanvasWidgetId[]>(() => {
+    const saved = loadLocalGridLayout()
+    if (!Array.isArray(saved?.pluginShown)) return []
+    return saved.pluginShown.filter((id): id is PluginCanvasWidgetId => isPluginWidgetKey(id))
   })
 
   const saveTimerRef = useRef<number | null>(null)
@@ -739,10 +767,11 @@ export default function DashboardPage() {
 
   const persistLayout = useCallback(
     (
-      nextOrder: BentoWidgetId[],
-      nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>>,
-      nextHeights?: Partial<Record<BentoWidgetId, number>>,
-      nextHidden?: BentoWidgetId[],
+      nextOrder: DashboardWidgetKey[],
+      nextSpans: Partial<Record<DashboardWidgetKey, WidgetColSpan>>,
+      nextHeights?: Partial<Record<DashboardWidgetKey, number>>,
+      nextHidden?: DashboardWidgetKey[],
+      nextPluginShown?: PluginCanvasWidgetId[],
     ) => {
       if (unmountedRef.current) return
       // 一旦用户产生本地布局编辑，立即递增编辑版本、标记 dirty 并中止在途初始远端 GET
@@ -751,17 +780,19 @@ export default function DashboardPage() {
       remoteLoadAbortRef.current?.abort()
       remoteLoadAbortRef.current = null
 
+      const builtinHidden: DashboardWidgetKey[] = useUIStore
+        .getState()
+        .bentoWidgets.filter(w => !w.visible)
+        .map(w => w.id)
       const hidden =
-        nextHidden ??
-        useUIStore
-          .getState()
-          .bentoWidgets.filter(w => !w.visible)
-          .map(w => w.id)
+        nextHidden ?? Array.from(new Set<DashboardWidgetKey>([...builtinHidden, ...hiddenPluginKeys]))
+      const effectivePluginShown = nextPluginShown ?? shownPluginKeys
       const payload: PersistedGridLayout = {
         order: nextOrder,
         spans: nextSpans,
         heights: nextHeights,
         hidden,
+        ...(effectivePluginShown.length > 0 ? { pluginShown: effectivePluginShown } : {}),
       }
       saveLocalGridLayout(payload)
       pendingLayoutPayloadRef.current = payload
@@ -789,7 +820,7 @@ export default function DashboardPage() {
           })
       }, 350)
     },
-    [queryClient],
+    [queryClient, hiddenPluginKeys, shownPluginKeys],
   )
 
   useEffect(() => {
@@ -829,7 +860,10 @@ export default function DashboardPage() {
           if (!remote || typeof remote !== 'object') return
           const baseIds = DEFAULT_BENTO_WIDGETS.map(w => w.id)
           if (Array.isArray(remote.order) && remote.order.length > 0) {
-            const valid = remote.order.filter(id => baseIds.includes(id))
+            const valid = remote.order.filter(
+              (id): id is DashboardWidgetKey =>
+                typeof id === 'string' && (baseIds.includes(id as BentoWidgetId) || isPluginWidgetKey(id)),
+            )
             for (const id of baseIds) {
               if (!valid.includes(id)) {
                 if (id === 'opsStatus') {
@@ -842,16 +876,16 @@ export default function DashboardPage() {
             setLayoutOrder(valid)
           }
           if (remote.spans && typeof remote.spans === 'object') {
-            const nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
+            const nextSpans: Partial<Record<DashboardWidgetKey, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
             for (const [k, v] of Object.entries(remote.spans)) {
-              if (isValidSpan(v)) nextSpans[k as BentoWidgetId] = v
+              if (isValidSpan(v)) nextSpans[k as DashboardWidgetKey] = v
             }
             setLayoutSpans(nextSpans)
           }
           if (remote.heights && typeof remote.heights === 'object') {
-            const nextHeights: Partial<Record<BentoWidgetId, number>> = {}
+            const nextHeights: Partial<Record<DashboardWidgetKey, number>> = {}
             for (const [k, v] of Object.entries(remote.heights)) {
-              if (isValidHeight(v)) nextHeights[k as BentoWidgetId] = clampWidgetHeight(v)
+              if (isValidHeight(v)) nextHeights[k as DashboardWidgetKey] = clampWidgetHeight(v)
             }
             setLayoutHeights(nextHeights)
           }
@@ -864,6 +898,10 @@ export default function DashboardPage() {
                 useUIStore.getState().toggleBentoWidget(w.id)
               }
             }
+            setHiddenPluginKeys(remote.hidden.filter((id): id is PluginCanvasWidgetId => isPluginWidgetKey(id)))
+          }
+          if (Array.isArray(remote.pluginShown)) {
+            setShownPluginKeys(remote.pluginShown.filter((id): id is PluginCanvasWidgetId => isPluginWidgetKey(id)))
           }
           saveLocalGridLayout(remote)
           queryClient.setQueryData(DASHBOARD_GRID_LAYOUT_QUERY_KEY, remote)
@@ -894,21 +932,54 @@ export default function DashboardPage() {
     }
   }, [flushPendingLayout, queryClient])
 
-  const widgetMap = useMemo(() => new Map(bentoWidgets.map(w => [w.id, w])), [bentoWidgets])
+  const pluginWidgetsQ = useQuery({
+    queryKey: ['plugin', 'dashboard', 'widgets'],
+    queryFn: listPluginDashboardWidgets,
+    enabled: isSuperuser,
+    staleTime: 30_000,
+    retry: false,
+  })
 
-  const orderedWidgets = useMemo(() => {
-    const out = layoutOrder.map(id => widgetMap.get(id)).filter((w): w is (typeof bentoWidgets)[number] => Boolean(w))
-    for (const w of bentoWidgets) {
-      if (!out.some(x => x.id === w.id)) out.push(w)
-    }
-    return out
-  }, [layoutOrder, widgetMap, bentoWidgets])
+  const pluginWidgets = useMemo<PluginDashboardWidget[]>(
+    () => (isSuperuser && Array.isArray(pluginWidgetsQ.data) ? pluginWidgetsQ.data : []),
+    [isSuperuser, pluginWidgetsQ.data],
+  )
+
+  const pluginWidgetByKey = useMemo(
+    () => new Map<string, PluginDashboardWidget>(pluginWidgets.map(pw => [pw.key, pw])),
+    [pluginWidgets],
+  )
+
+  const hiddenPluginSet = useMemo(() => new Set<string>(hiddenPluginKeys), [hiddenPluginKeys])
+  const shownPluginSet = useMemo(() => new Set<string>(shownPluginKeys), [shownPluginKeys])
+
+  const orderedWidgets = useMemo(
+    () =>
+      buildOrderedCanvasWidgets({
+        builtinWidgets: bentoWidgets,
+        pluginWidgets,
+        layoutOrder,
+        hiddenPluginKeys: hiddenPluginSet,
+        shownPluginKeys: shownPluginSet,
+      }),
+    [bentoWidgets, pluginWidgets, layoutOrder, hiddenPluginSet, shownPluginSet],
+  )
 
   const visibleWidgets = useMemo(() => orderedWidgets.filter(w => w.visible), [orderedWidgets])
   const hiddenWidgets = useMemo(() => orderedWidgets.filter(w => !w.visible), [orderedWidgets])
-  const visibleSet = useMemo(() => new Set(visibleWidgets.map(w => w.id)), [visibleWidgets])
+  const visibleSet = useMemo(() => new Set<DashboardWidgetKey>(visibleWidgets.map(w => w.id)), [visibleWidgets])
 
-  const reorderWidgets = (sourceId: BentoWidgetId, targetId: BentoWidgetId) => {
+  const resolveDefaultSpan = useCallback(
+    (id: DashboardWidgetKey): WidgetColSpan => {
+      if (isPluginWidgetKey(id)) {
+        return normalizePluginWidgetSpan(pluginWidgetByKey.get(id)?.cols)
+      }
+      return DEFAULT_WIDGET_SPANS[id] ?? 4
+    },
+    [pluginWidgetByKey],
+  )
+
+  const reorderWidgets = (sourceId: DashboardWidgetKey, targetId: DashboardWidgetKey) => {
     if (sourceId === targetId) return
     const next = [...orderedWidgets.map(w => w.id)]
     const fromIdx = next.indexOf(sourceId)
@@ -921,7 +992,7 @@ export default function DashboardPage() {
   }
 
   /** 仅在当前可见卡片间精确前移/后移 1 格，绝不会被中间隐藏卡片吃掉步数 */
-  const moveVisibleWidget = (id: BentoWidgetId, delta: -1 | 1) => {
+  const moveVisibleWidget = (id: DashboardWidgetKey, delta: -1 | 1) => {
     const visIds = visibleWidgets.map(w => w.id)
     const curVisIdx = visIds.indexOf(id)
     const targetVisIdx = curVisIdx + delta
@@ -936,7 +1007,7 @@ export default function DashboardPage() {
     persistLayout(allIds, layoutSpans, layoutHeights)
   }
 
-  const updateWidgetSpan = (id: BentoWidgetId, span: WidgetColSpan) => {
+  const updateWidgetSpan = (id: DashboardWidgetKey, span: WidgetColSpan) => {
     const nextSpans = { ...layoutSpans, [id]: span }
     setLayoutSpans(nextSpans)
     persistLayout(
@@ -947,7 +1018,7 @@ export default function DashboardPage() {
   }
 
   const updateWidgetHeight = useCallback(
-    (id: BentoWidgetId, heightPx: number | null) => {
+    (id: DashboardWidgetKey, heightPx: number | null) => {
       const next = { ...layoutHeights }
       if (heightPx === null) {
         delete next[id]
@@ -964,14 +1035,14 @@ export default function DashboardPage() {
     [layoutHeights, layoutSpans, orderedWidgets, persistLayout],
   )
 
-  const stepWidgetHeight = (id: BentoWidgetId, delta: number) => {
+  const stepWidgetHeight = (id: DashboardWidgetKey, delta: number) => {
     const currentExplicit = layoutHeights[id]
     const measured = cardBodyRefs.current[id]?.getBoundingClientRect().height
     const base = currentExplicit ?? (measured && measured > 80 ? clampWidgetHeight(measured) : 320)
     updateWidgetHeight(id, clampWidgetHeight(base + delta))
   }
 
-  const startHeightResize = (id: BentoWidgetId, e: React.PointerEvent<HTMLDivElement>) => {
+  const startHeightResize = (id: DashboardWidgetKey, e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault()
     e.stopPropagation()
     resizeCleanupRef.current?.()
@@ -1025,9 +1096,25 @@ export default function DashboardPage() {
     window.addEventListener('blur', finish)
   }
 
-  const handleToggleVisible = (id: BentoWidgetId, insertPosition?: 'start' | 'end') => {
+  const handleToggleVisible = (id: DashboardWidgetKey, insertPosition?: 'start' | 'end') => {
     const wasVisible = visibleSet.has(id)
-    toggleBentoWidget(id)
+    let nextHiddenPlugins = hiddenPluginKeys
+    let nextShownPlugins = shownPluginKeys
+
+    if (isPluginWidgetKey(id)) {
+      if (wasVisible) {
+        nextHiddenPlugins = Array.from(new Set<PluginCanvasWidgetId>([...hiddenPluginKeys, id]))
+        nextShownPlugins = shownPluginKeys.filter(k => k !== id)
+      } else {
+        nextHiddenPlugins = hiddenPluginKeys.filter(k => k !== id)
+        nextShownPlugins = Array.from(new Set<PluginCanvasWidgetId>([...shownPluginKeys, id]))
+      }
+      setHiddenPluginKeys(nextHiddenPlugins)
+      setShownPluginKeys(nextShownPlugins)
+    } else {
+      toggleBentoWidget(id)
+    }
+
     let nextOrder = orderedWidgets.map(w => w.id)
     if (!wasVisible && insertPosition) {
       // 新添加的卡片可置顶（立即可见）或放至可见列表末尾
@@ -1039,11 +1126,12 @@ export default function DashboardPage() {
         setAddCardOpen(false)
       }
     }
-    const hidden = useUIStore
+    const builtinHidden: DashboardWidgetKey[] = useUIStore
       .getState()
       .bentoWidgets.filter(w => !w.visible)
       .map(w => w.id)
-    persistLayout(nextOrder, layoutSpans, layoutHeights, hidden)
+    const nextHidden = Array.from(new Set<DashboardWidgetKey>([...builtinHidden, ...nextHiddenPlugins]))
+    persistLayout(nextOrder, layoutSpans, layoutHeights, nextHidden, nextShownPlugins)
   }
 
   const captureLayoutSnapshot = useCallback((): LayoutSnapshot => {
@@ -1052,8 +1140,10 @@ export default function DashboardPage() {
       spans: { ...layoutSpans },
       heights: { ...layoutHeights },
       visibleIds: visibleWidgets.map(w => w.id),
+      hiddenPlugins: [...hiddenPluginKeys],
+      shownPlugins: [...shownPluginKeys],
     }
-  }, [orderedWidgets, layoutSpans, layoutHeights, visibleWidgets])
+  }, [orderedWidgets, layoutSpans, layoutHeights, visibleWidgets, hiddenPluginKeys, shownPluginKeys])
 
   const showUndoToast = useCallback((message: string, snapshot: LayoutSnapshot) => {
     if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current)
@@ -1076,13 +1166,19 @@ export default function DashboardPage() {
       undoTimerRef.current = null
     }
     setUndoToast(null)
-    const allIds = DEFAULT_BENTO_WIDGETS.map(w => w.id)
-    const nextHidden = allIds.filter(id => !snapshot.visibleIds.includes(id))
-    setBentoWidgetsVisible(snapshot.visibleIds)
+    const allBuiltinIds = DEFAULT_BENTO_WIDGETS.map(w => w.id)
+    const visibleBuiltinIds = snapshot.visibleIds.filter((id): id is BentoWidgetId => !isPluginWidgetKey(id))
+    const nextHidden: DashboardWidgetKey[] = [
+      ...allBuiltinIds.filter(id => !visibleBuiltinIds.includes(id)),
+      ...snapshot.hiddenPlugins,
+    ]
+    setBentoWidgetsVisible(visibleBuiltinIds)
+    setHiddenPluginKeys(snapshot.hiddenPlugins)
+    setShownPluginKeys(snapshot.shownPlugins)
     setLayoutOrder(snapshot.order)
     setLayoutSpans(snapshot.spans)
     setLayoutHeights(snapshot.heights)
-    persistLayout(snapshot.order, snapshot.spans, snapshot.heights, nextHidden)
+    persistLayout(snapshot.order, snapshot.spans, snapshot.heights, nextHidden, snapshot.shownPlugins)
     toast.info('已撤销布局更改')
   }, [undoToast, setBentoWidgetsVisible, persistLayout])
 
@@ -1100,9 +1196,10 @@ export default function DashboardPage() {
     const { order: arrangedVisible, spans: arrangedSpans } = autoArrangeWidgets(
       visibleWidgets.map(w => w.id),
       layoutSpans,
+      resolveDefaultSpan,
     )
-    const nextOrder: BentoWidgetId[] = [...arrangedVisible, ...hiddenWidgets.map(w => w.id)]
-    const nextHeights: Partial<Record<BentoWidgetId, number>> = {}
+    const nextOrder: DashboardWidgetKey[] = [...arrangedVisible, ...hiddenWidgets.map(w => w.id)]
+    const nextHeights: Partial<Record<DashboardWidgetKey, number>> = {}
     setLayoutOrder(nextOrder)
     setLayoutSpans(arrangedSpans)
     setLayoutHeights(nextHeights)
@@ -1115,33 +1212,49 @@ export default function DashboardPage() {
     if (!preset) return
     const prevSnapshot = captureLayoutSnapshot()
     const allIds = DEFAULT_BENTO_WIDGETS.map(w => w.id)
-    const nextOrder: BentoWidgetId[] = [
+    const activePluginOrder = orderedWidgets
+      .filter(w => w.isPlugin && w.visible)
+      .map(w => w.id)
+    const hiddenPluginOrder = orderedWidgets
+      .filter(w => w.isPlugin && !w.visible)
+      .map(w => w.id)
+    const nextOrder: DashboardWidgetKey[] = [
       ...preset.visible,
+      ...activePluginOrder,
       ...allIds.filter(id => !preset.visible.includes(id)),
+      ...hiddenPluginOrder,
     ]
-    const nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
+    const nextSpans: Partial<Record<DashboardWidgetKey, WidgetColSpan>> = {
       ...DEFAULT_WIDGET_SPANS,
       ...preset.spans,
     }
-    const nextHidden = allIds.filter(id => !preset.visible.includes(id))
+    const nextHidden: DashboardWidgetKey[] = [
+      ...allIds.filter(id => !preset.visible.includes(id)),
+      ...hiddenPluginKeys,
+    ]
     setBentoWidgetsVisible(preset.visible)
     setLayoutOrder(nextOrder)
     setLayoutSpans(nextSpans)
     setLayoutHeights({})
-    persistLayout(nextOrder, nextSpans, {}, nextHidden)
+    persistLayout(nextOrder, nextSpans, {}, nextHidden, shownPluginKeys)
     showUndoToast(`已套用「${preset.label}」布局`, prevSnapshot)
   }
 
   const handleResetAllLayout = () => {
     const prevSnapshot = captureLayoutSnapshot()
     resetBentoWidgets()
-    const defaultOrder = [...DEFAULT_LAYOUT_ORDER]
-    const defaultSpans = { ...DEFAULT_WIDGET_SPANS }
-    const defaultHidden = DEFAULT_BENTO_WIDGETS.filter(w => !w.visible).map(w => w.id)
+    const defaultOrder: DashboardWidgetKey[] = [
+      ...DEFAULT_LAYOUT_ORDER,
+      ...pluginWidgets.map(pw => pw.key as PluginCanvasWidgetId),
+    ]
+    const defaultSpans: Partial<Record<DashboardWidgetKey, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
+    const defaultHidden: DashboardWidgetKey[] = DEFAULT_BENTO_WIDGETS.filter(w => !w.visible).map(w => w.id)
+    setHiddenPluginKeys([])
+    setShownPluginKeys([])
     setLayoutOrder(defaultOrder)
     setLayoutSpans(defaultSpans)
     setLayoutHeights({})
-    persistLayout(defaultOrder, defaultSpans, {}, defaultHidden)
+    persistLayout(defaultOrder, defaultSpans, {}, defaultHidden, [])
     showUndoToast('已恢复默认仪表板布局', prevSnapshot)
   }
 
@@ -1452,7 +1565,7 @@ export default function DashboardPage() {
     warpQ.data,
   ])
 
-  const firstCollapsedCloudWarpId = useMemo<BentoWidgetId | null>(() => {
+  const firstCollapsedCloudWarpId = useMemo<DashboardWidgetKey | null>(() => {
     if (!shouldCollapseCloudAndWarp) return null
     return visibleWidgets.find(w => w.id === 'cloud115' || w.id === 'neowarp')?.id ?? null
   }, [shouldCollapseCloudAndWarp, visibleWidgets])
@@ -1710,9 +1823,11 @@ export default function DashboardPage() {
     if (isManualRefreshing) return
     setIsManualRefreshing(true)
     setLastRefreshedAt(Date.now())
+    setPluginRefreshNonce(n => n + 1)
     try {
       await Promise.allSettled([
         queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
+        queryClient.invalidateQueries({ queryKey: ['plugin', 'dashboard'] }),
         queryClient.invalidateQueries({ queryKey: ['mediaproxy'] }),
         queryClient.invalidateQueries({ queryKey: ['mediaserver'] }),
         queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] }),
@@ -1730,7 +1845,18 @@ export default function DashboardPage() {
     }
   }
 
-  const renderWidgetContent = (id: BentoWidgetId, hasCustomHeight: boolean, span: WidgetColSpan): React.ReactNode => {
+  const renderWidgetContent = (id: DashboardWidgetKey, hasCustomHeight: boolean, span: WidgetColSpan): React.ReactNode => {
+    if (isPluginWidgetKey(id)) {
+      const pw = pluginWidgetByKey.get(id)
+      if (!pw) return null
+      return (
+        <PluginDashboardWidgetCard
+          widget={pw}
+          active={visibleSet.has(id)}
+          externalRefreshNonce={pluginRefreshNonce}
+        />
+      )
+    }
     switch (id) {
       case 'opsStatus':
         return (
@@ -2090,7 +2216,7 @@ export default function DashboardPage() {
                   </div>
                   <div className="grid grid-cols-2 gap-1.5 max-h-[300px] overflow-y-auto pr-0.5">
                     {hiddenWidgets.map(w => {
-                      const recommendedSpan = (layoutSpans[w.id] ?? DEFAULT_WIDGET_SPANS[w.id] ?? 4) as WidgetColSpan
+                      const recommendedSpan = (layoutSpans[w.id] ?? resolveDefaultSpan(w.id)) as WidgetColSpan
                       return (
                         <button
                           key={w.id}
@@ -2099,8 +2225,15 @@ export default function DashboardPage() {
                           className="group/add mp-tile mp-touch-target h-10 px-2.5 rounded-[8px] flex items-center justify-between gap-1.5 text-left hover:border-[var(--accent-primary)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                         >
                           <div className="min-w-0 flex flex-col">
-                            <span className="text-xs font-medium text-[var(--fg-primary)] group-hover/add:text-[var(--accent-text)] truncate">
-                              {w.label}
+                            <span className="inline-flex items-center gap-1 min-w-0">
+                              <span className="text-xs font-medium text-[var(--fg-primary)] group-hover/add:text-[var(--accent-text)] truncate">
+                                {w.label}
+                              </span>
+                              {w.isPlugin && (
+                                <Badge tone="accent" className="shrink-0">
+                                  插件
+                                </Badge>
+                              )}
                             </span>
                             <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
                               推荐 {getColSpanLabel(recommendedSpan)}
@@ -2162,7 +2295,7 @@ export default function DashboardPage() {
                 </div>
               )
             }
-            const span = layoutSpans[w.id] ?? DEFAULT_WIDGET_SPANS[w.id] ?? 4
+            const span = layoutSpans[w.id] ?? resolveDefaultSpan(w.id)
             const activeResizeH = resizingState?.id === w.id ? resizingState.height : undefined
             const explicitHeight = activeResizeH ?? layoutHeights[w.id]
             const hasCustomHeight = typeof explicitHeight === 'number' && explicitHeight > 0
@@ -2196,7 +2329,7 @@ export default function DashboardPage() {
                 onDrop={e => {
                   if (!editLayout) return
                   e.preventDefault()
-                  const srcId = (e.dataTransfer.getData('text/plain') as BentoWidgetId) || draggingId
+                  const srcId = (e.dataTransfer.getData('text/plain') as DashboardWidgetKey) || draggingId
                   if (srcId) reorderWidgets(srcId, w.id)
                   setDraggingId(null)
                   setDragOverId(null)
@@ -2222,6 +2355,11 @@ export default function DashboardPage() {
                     <div className="flex items-center gap-1.5 min-w-0">
                       <GripVertical className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
                       <span className="text-[12px] font-semibold text-[var(--fg-primary)] truncate">{w.label}</span>
+                      {w.isPlugin && (
+                        <Badge tone="accent" className="shrink-0">
+                          插件
+                        </Badge>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">

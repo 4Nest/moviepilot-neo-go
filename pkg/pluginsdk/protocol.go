@@ -95,6 +95,8 @@ const (
 	HostFeatureMediaServerRefresh   = "mediaserver.refresh.v1"
 	HostFeatureCrossPluginRPC       = "plugin.call.v1"
 	HostFeatureUIESMCSS             = "ui.esm_css.v1"
+	// HostFeatureDashboardWidgets 表示宿主支持插件通过 manifest.ui.dashboard_widget(s) 注册声明式或自定义 ESM 仪表盘组件。
+	HostFeatureDashboardWidgets     = "ui.dashboard_widgets.v1"
 	HostFeatureAnnualStats          = "stats.annual.v1"
 	HostFeatureDownloaderControl    = "downloader.control.v1"
 	// HostFeatureDownloaderDeleteGuard 表示宿主会按 DeleteTorrentRequest.AddedOn 执行删种代际校验（不匹配即拒绝删除）。

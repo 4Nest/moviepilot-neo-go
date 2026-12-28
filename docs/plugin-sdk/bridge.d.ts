@@ -3,7 +3,22 @@ export const MP_PLUGIN_BRIDGE_VERSION = 1
 
 export type PluginBridgeTheme = 'dark' | 'light'
 
-export type PluginBridgeMethod = 'fetch' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'getTokens' | 'openLogModal'
+export type PluginBridgeMethod =
+  | 'fetch'
+  | 'callAction'
+  | 'signUrl'
+  | 'toast'
+  | 'navigate'
+  | 'getTheme'
+  | 'getTokens'
+  | 'openLogModal'
+
+export interface BridgeActionInit {
+  method?: string
+  body?: unknown
+  query?: Record<string, string | number | boolean | undefined>
+  timeoutMs?: number
+}
 
 export interface BridgeFetchInit {
   method?: string
@@ -37,6 +52,7 @@ export interface MPPluginBridgeClient {
   readonly version: typeof MP_PLUGIN_BRIDGE_VERSION
   request<T = unknown>(method: PluginBridgeMethod, payload?: Record<string, unknown>, timeoutMs?: number): Promise<T>
   fetch(path: string, init?: BridgeFetchInit): Promise<BridgeFetchResponse>
+  callAction<T = unknown>(action: string, init?: BridgeActionInit): Promise<T>
   signUrl(path: string): Promise<string>
   toast: BridgeToastAPI
   navigate(to: string): Promise<{ navigated: boolean }>
@@ -44,6 +60,7 @@ export interface MPPluginBridgeClient {
   getTokens(): Record<string, string>
   openLogModal(opts?: { traceId?: string; search?: string }): Promise<{ opened: boolean }>
   onThemeChange(listener: (theme: PluginBridgeTheme) => void): () => void
+  onRefresh(listener: (widgetId?: string) => void): () => void
   reportHeight(height?: number): void
   destroy(): void
 }
