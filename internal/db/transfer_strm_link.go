@@ -215,6 +215,34 @@ func (d *DB) GetMatchedStrmForTransferHistory(ctx context.Context, key TransferH
 	return matched[key.ID], nil
 }
 
+// ListMatchedStrmsForTransferHistory 按 transfer_id 查询并过滤出全部通过路径/文件一致性校验的权威关联 strm_record。
+// 兼容 SQLite 与 PostgreSQL 17，彻底排除无关作品的陈旧串号脏关联。
+func (d *DB) ListMatchedStrmsForTransferHistory(ctx context.Context, key TransferHistoryStrmKey) ([]*domain.StrmRecord, error) {
+	if d == nil || key.ID <= 0 {
+		return nil, nil
+	}
+	rows, err := d.Query(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE transfer_id = ? ORDER BY id DESC`, key.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var matched []*domain.StrmRecord
+	for rows.Next() {
+		rec, serr := scanStrmRecord(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		if rec != nil && MatchTransferHistoryStrm(key, rec) {
+			matched = append(matched, rec)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return matched, nil
+}
+
 func normalizeTransferStorageSlug(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	switch s {

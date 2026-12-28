@@ -950,7 +950,12 @@ func (a *pluginDownloadContextAdapter) ListDownloadHistory(
 var (
 	_ pluginhost.TransferHistoryFilterGateway = (*pluginTransferHistoryAdapter)(nil)
 	_ pluginhost.TransferHistoryDeleter       = (*pluginTransferHistoryAdapter)(nil)
+	_ pluginhost.TransferHistoryDeleteGuard   = (*pluginTransferHistoryAdapter)(nil)
 )
+
+// GuardsTransferHistoryDelete 声明插件桥整理历史删除已落实安全删除守卫契约
+// （delete_src=true 不隐式删种 + 显式 delete_strm 控制，对应 transfer.history_delete_guard.v1）。
+func (a *pluginTransferHistoryAdapter) GuardsTransferHistoryDelete() bool { return true }
 
 func (a *pluginTransferHistoryAdapter) ListTransferHistoryFiltered(
 	ctx context.Context,
@@ -1135,13 +1140,13 @@ func (a *pluginTransferHistoryAdapter) DeleteTransferHistory(
 	srv := a.srv
 	a.mu.RUnlock()
 	if srv != nil {
-		return srv.DeleteTransferHistoryForPlugin(ctx, req.ID, req.DeleteSrc, req.DeleteDest)
+		return srv.DeleteTransferHistoryForPlugin(ctx, req)
 	}
 	if a.db == nil {
 		return nil, errors.New("整理历史删除服务未初始化")
 	}
-	// 无绑定 Server 的轻量场景仅允许纯删历史记录，需要删源/目标文件时 fail-closed 拒绝
-	if req.DeleteSrc || req.DeleteDest {
+	// 无绑定 Server 的轻量场景仅允许纯删历史记录，需要删源/目标/STRM 文件时 fail-closed 拒绝
+	if req.DeleteSrc || req.DeleteDest || req.DeleteSTRM {
 		return nil, errors.New("整理记录联动删文件服务未绑定")
 	}
 	deleted, err := a.db.DeleteTransferHistoryChecked(ctx, req.ID)
@@ -1159,13 +1164,21 @@ func (a *pluginTransferHistoryAdapter) DeleteTransferHistory(
 	}, nil
 }
 
-// DeleteTransferHistoryForPlugin 复用宿主整理记录与源/目标文件（本地/115/139/STRM）安全删除守卫，
-// 供插件能力桥 /host/v1/transfer/history/delete 受控调用。
-func (s *Server) DeleteTransferHistoryForPlugin(ctx context.Context, id int64, deleteSrc, deleteDest bool) (*pluginsdk.DeleteTransferHistoryResponse, error) {
+// DeleteTransferHistoryForPlugin 复用宿主整理记录与源/目标/关联 STRM 安全删除守卫，
+// 供插件能力桥 /host/v1/transfer/history/delete 受控调用：
+// 1) delete_src=true 严禁隐式联动删除下载器种子（删种统一走带 added_on 的 DeleteTorrent）；
+// 2) delete_strm 独立控制是否按权威 strm_record 删除关联 .strm 文件与记录（默认 false 仅解绑 transfer_id）。
+func (s *Server) DeleteTransferHistoryForPlugin(ctx context.Context, req pluginsdk.DeleteTransferHistoryRequest) (*pluginsdk.DeleteTransferHistoryResponse, error) {
 	if s == nil || s.deps.DB == nil {
 		return nil, errors.New("整理历史删除服务未初始化")
 	}
-	outcome, status, err := s.deleteTransferHistoryCore(ctx, id, deleteSrc, deleteDest)
+	outcome, status, err := s.deleteTransferHistoryCore(ctx, req.ID, transferHistoryDeleteOptions{
+		DeleteSrc:                req.DeleteSrc,
+		DeleteDest:               req.DeleteDest,
+		DeleteSTRM:               req.DeleteSTRM,
+		AllowLinkedTorrentDelete: false,
+		DeleteSTRMExplicit:       true,
+	})
 	if err != nil {
 		if status == http.StatusNotFound {
 			return nil, fmt.Errorf("%w: %s", pluginhost.ErrTransferNotFound, err.Error())
@@ -1179,6 +1192,7 @@ func (s *Server) DeleteTransferHistoryForPlugin(ctx context.Context, id int64, d
 			RecordDeleted:   outcome.RecordDeleted,
 			SrcDeleted:      outcome.SrcDeleted,
 			DestDeleted:     outcome.DestDeleted,
+			StrmDeleted:     outcome.StrmDeleted,
 			TorrentsDeleted: outcome.TorrentsDeleted,
 			EventEmitted:    outcome.EventEmitted,
 			Warnings:        outcome.Warnings,
@@ -1191,6 +1205,7 @@ func (s *Server) DeleteTransferHistoryForPlugin(ctx context.Context, id int64, d
 		RecordDeleted:   outcome.RecordDeleted,
 		SrcDeleted:      outcome.SrcDeleted,
 		DestDeleted:     outcome.DestDeleted,
+		StrmDeleted:     outcome.StrmDeleted,
 		TorrentsDeleted: outcome.TorrentsDeleted,
 		EventEmitted:    outcome.EventEmitted,
 		Warnings:        outcome.Warnings,

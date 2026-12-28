@@ -252,6 +252,15 @@ type TransferHistoryDeleter interface {
 	DeleteTransferHistory(ctx context.Context, pluginID string, req pluginsdk.DeleteTransferHistoryRequest) (*pluginsdk.DeleteTransferHistoryResponse, error)
 }
 
+// TransferHistoryDeleteGuard 为 TransferHistoryDeleter 的可选标记接口：
+// 表示插件桥 DeleteTransferHistory 已落实安全删除守卫契约：
+//   - delete_src=true 仅删除源文件本身，绝不隐式联动删除下载器种子；
+//   - 支持显式 delete_strm 字段独立控制关联 STRM 删除（delete_strm=false 时不隐式删 .strm，仅解绑 strm_record.transfer_id）。
+// 未实现该接口时 Host Bridge 不宣告 transfer.history_delete_guard.v1，并在遇到 delete_src=true 或 delete_strm=true 时返回 501 fail-closed。
+type TransferHistoryDeleteGuard interface {
+	GuardsTransferHistoryDelete() bool
+}
+
 // StorageDeleteGateway 为 StorageGateway 的可选扩展子接口，提供经宿主路径守卫校验后的文件/目录受控删除能力。
 type StorageDeleteGateway interface {
 	DeleteFile(ctx context.Context, storage, cleanPath string) (*pluginsdk.StorageDeleteResponse, error)

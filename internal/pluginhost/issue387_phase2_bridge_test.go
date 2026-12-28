@@ -79,6 +79,8 @@ func (g *phase2StubTransferGW) ListTransferHistorySince(context.Context, int64, 
 func (g *phase2StubTransferGW) ListTransferHistoryFiltered(_ context.Context, req pluginsdk.ListTransferHistoryRequest) (*pluginsdk.TransferHistoryPage, error) {
 	return &pluginsdk.TransferHistoryPage{Items: []pluginsdk.TransferHistoryEntry{}, Page: req.Page, Count: req.Count}, nil
 }
+func (g *phase2StubTransferGW) GuardsTransferHistoryDelete() bool { return true }
+
 func (g *phase2StubTransferGW) DeleteTransferHistory(_ context.Context, _ string, req pluginsdk.DeleteTransferHistoryRequest) (*pluginsdk.DeleteTransferHistoryResponse, error) {
 	g.deleteCalled = true
 	g.lastReq = req
@@ -88,6 +90,7 @@ func (g *phase2StubTransferGW) DeleteTransferHistory(_ context.Context, _ string
 		RecordDeleted: true,
 		SrcDeleted:    req.DeleteSrc,
 		DestDeleted:   req.DeleteDest,
+		StrmDeleted:   req.DeleteSTRM,
 		EventEmitted:  req.DeleteSrc || req.DeleteDest,
 	}, nil
 }

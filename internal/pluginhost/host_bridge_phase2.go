@@ -711,7 +711,7 @@ func (m *Manager) registerPhase2HostRoutes(
 		m.handleHostStorageMove(w, r, mp)
 	}))
 
-	// ==================== #10：整理历史联动删除（transfer:write；删源/目标文件须叠加 storage:delete） ====================
+	// ==================== #10：整理历史联动删除（transfer:write；删源/目标/关联 STRM 须叠加 storage:delete） ====================
 	mux.HandleFunc("/host/v1/transfer/history/delete", withAuth(pluginsdk.PermTransferWrite, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
 		if r.Method != http.MethodPost {
 			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
@@ -726,8 +726,8 @@ func (m *Manager) registerPhase2HostRoutes(
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "id 必须为正整数"})
 			return
 		}
-		// 联动删除源文件或目标文件时，必须额外具备独立高危 storage:delete 权限（缺任一权限返回 403）
-		if req.DeleteSrc || req.DeleteDest {
+		// 联动删除源文件、目标文件或关联 STRM 时，必须额外具备独立高危 storage:delete 权限（缺任一权限返回 403）
+		if req.DeleteSrc || req.DeleteDest || req.DeleteSTRM {
 			if !m.checkExtraPermission(w, r, mp, pluginsdk.PermStorageDelete) {
 				return
 			}
@@ -737,16 +737,27 @@ func (m *Manager) registerPhase2HostRoutes(
 			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "整理历史删除网关未配置"})
 			return
 		}
+		// 网关未实现显式安全删除守卫时，遇 delete_src=true 或 delete_strm=true 必须 501 fail-closed，
+		// 绝不降级调用可能隐式删种或静默忽略 delete_strm 的旧实现。
+		if (req.DeleteSrc || req.DeleteSTRM) && !m.transferHistoryGuardsDelete() {
+			writeBridgeJSON(w, http.StatusNotImplemented, pluginsdk.APIResponse{
+				Success: false,
+				Message: "当前整理历史删除网关不支持安全删除守卫（transfer.history_delete_guard.v1），已拒绝带 delete_src/delete_strm 的删除请求",
+			})
+			return
+		}
 		pluginID := mp.getManifest().ID
 		res, err := deleter.DeleteTransferHistory(r.Context(), pluginID, req)
 		if err != nil {
 			m.logHost("WARN", "plugin:"+pluginID, "插件删除整理历史记录失败", map[string]any{
-				"plugin_id":   pluginID,
-				"action":      "delete_transfer_history",
-				"transfer_id": req.ID,
-				"delete_src":  req.DeleteSrc,
-				"delete_dest": req.DeleteDest,
-				"error":       sanitizeBridgeErrorText(err.Error()),
+				"plugin_id":            pluginID,
+				"action":               "delete_transfer_history",
+				"transfer_id":          req.ID,
+				"delete_src":           req.DeleteSrc,
+				"delete_dest":          req.DeleteDest,
+				"delete_strm":          req.DeleteSTRM,
+				"skip_linked_torrents": true,
+				"error":                sanitizeBridgeErrorText(err.Error()),
 			})
 			switch {
 			case errors.Is(err, ErrTransferNotFound):
@@ -762,17 +773,20 @@ func (m *Manager) registerPhase2HostRoutes(
 			res = &pluginsdk.DeleteTransferHistoryResponse{Success: true, ID: req.ID}
 		}
 		m.logHost("INFO", "plugin:"+pluginID, "插件删除整理历史记录完成", map[string]any{
-			"plugin_id":        pluginID,
-			"action":           "delete_transfer_history",
-			"transfer_id":      req.ID,
-			"delete_src":       req.DeleteSrc,
-			"delete_dest":      req.DeleteDest,
-			"record_deleted":   res.RecordDeleted,
-			"src_deleted":      res.SrcDeleted,
-			"dest_deleted":     res.DestDeleted,
-			"torrents_deleted": res.TorrentsDeleted,
-			"event_emitted":    res.EventEmitted,
-			"success":          res.Success,
+			"plugin_id":            pluginID,
+			"action":               "delete_transfer_history",
+			"transfer_id":          req.ID,
+			"delete_src":           req.DeleteSrc,
+			"delete_dest":          req.DeleteDest,
+			"delete_strm":          req.DeleteSTRM,
+			"skip_linked_torrents": true,
+			"record_deleted":       res.RecordDeleted,
+			"src_deleted":          res.SrcDeleted,
+			"dest_deleted":         res.DestDeleted,
+			"strm_deleted":         res.StrmDeleted,
+			"torrents_deleted":     res.TorrentsDeleted,
+			"event_emitted":        res.EventEmitted,
+			"success":              res.Success,
 		})
 		writeBridgeJSON(w, http.StatusOK, res)
 	}))

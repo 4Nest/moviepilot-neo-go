@@ -7071,21 +7071,141 @@ type transferHistoryDeleteOutcome struct {
 	RecordDeleted   bool
 	SrcDeleted      bool
 	DestDeleted     bool
+	StrmDeleted     bool
 	TorrentsDeleted int
 	EventEmitted    bool
 	Warnings        []string
 	FileErrs        []string
 }
 
-func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, deleteSrc, deleteDest bool) (*transferHistoryDeleteOutcome, int, error) {
+type transferHistoryDeleteOptions struct {
+	DeleteSrc                bool
+	DeleteDest               bool
+	DeleteSTRM               bool
+	AllowLinkedTorrentDelete bool // Web 端为 true（保留既有联动删种）；插件桥强制 false（严禁隐式删种）
+	DeleteSTRMExplicit       bool // true 表示由 DeleteSTRM 显式独立控制关联 STRM 删除（插件桥）；false 表示 Web 端既有 deleteDest 联动语义
+}
+
+// deleteAssociatedStrmTarget 在受控根目录与 PathGuard/符号链接守卫下安全删除单条权威关联 .strm 文件并同步清理 strm_record。
+// 当 strictRootGuard=true（插件桥显式 delete_strm=true）时，强制要求目标为 .strm 文件、非符号链接且严格位于宿主已配置受控根目录内。
+func (s *Server) deleteAssociatedStrmTarget(ctx context.Context, id int64, rawStrmPath string, strictRootGuard bool) (bool, string) {
+	trimmed := strings.TrimSpace(rawStrmPath)
+	if trimmed == "" {
+		return false, ""
+	}
+	transferLog := s.transferLogger()
+	if hasDotDotSegment(trimmed) {
+		return false, fmt.Sprintf("拒绝删除含路径穿越的 STRM 路径: %s", filepath.Base(trimmed))
+	}
+	cleanStrm := filepath.Clean(trimmed)
+	if !filepath.IsAbs(cleanStrm) || cleanStrm == "/" || cleanStrm == "." {
+		return false, "拒绝删除非法 STRM 路径"
+	}
+	baseName := filepath.Base(cleanStrm)
+
+	if strictRootGuard {
+		if !strings.HasSuffix(strings.ToLower(cleanStrm), ".strm") {
+			return false, fmt.Sprintf("拒绝删除非 .strm 文件: %s", baseName)
+		}
+		if s.isBlockedSensitivePath(cleanStrm) {
+			return false, fmt.Sprintf("拒绝删除系统敏感路径下的 STRM 文件: %s", baseName)
+		}
+		allowedRoots := s.collectAllowedLibraryAndStrmRoots(ctx, true)
+		if len(allowedRoots) == 0 {
+			return false, fmt.Sprintf("未配置受控 STRM 根目录，已拒绝删除关联 STRM: %s", baseName)
+		}
+		validPath, rerr := domain.ValidatePathStrictlyUnderRoots(cleanStrm, allowedRoots...)
+		if rerr != nil {
+			return false, fmt.Sprintf("关联 STRM 路径越界或发生符号链接逃逸，已拒绝删除: %s", baseName)
+		}
+		cleanStrm = validPath
+		if resolvedParent, perr := filepath.EvalSymlinks(filepath.Dir(cleanStrm)); perr == nil {
+			if s.isBlockedSensitivePath(filepath.Join(resolvedParent, filepath.Base(cleanStrm))) {
+				return false, fmt.Sprintf("关联 STRM 父目录指向系统敏感路径，已拒绝删除: %s", baseName)
+			}
+		}
+		if fi, lerr := os.Lstat(cleanStrm); lerr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return false, fmt.Sprintf("拒绝删除符号链接 STRM 文件: %s", baseName)
+			}
+			if fi.IsDir() {
+				return false, fmt.Sprintf("关联 STRM 路径为目录，已拒绝删除: %s", baseName)
+			}
+		} else if !os.IsNotExist(lerr) {
+			return false, fmt.Sprintf("检查关联 STRM 文件状态失败(%s): %v", baseName, lerr)
+		}
+	}
+
+	strmCleanupOK := false
+	strmDeleted := false
+	if s.deps.StrmWriter != nil {
+		if serr := s.deps.StrmWriter.SafeDeleteStrm(ctx, cleanStrm); serr != nil {
+			return false, fmt.Sprintf("清理本地 STRM 失败(%s): %s", baseName, serr.Error())
+		}
+		if s.deps.DB != nil {
+			if derr := s.deps.DB.DeleteStrmByPath(ctx, cleanStrm); derr != nil {
+				return false, fmt.Sprintf("清理关联 STRM 数据库记录失败(%s): %s", baseName, derr.Error())
+			}
+		}
+		strmDeleted = true
+		strmCleanupOK = true
+		if transferLog != nil {
+			transferLog.InfoContext(ctx, fmt.Sprintf("已清理本地 STRM 文件：%s", baseName), "transfer_id", id, "storage", "local")
+		}
+	} else {
+		if s.deps.WebhookProc != nil && s.deps.WebhookProc.SelfDeleteSuppressor != nil {
+			s.deps.WebhookProc.SelfDeleteSuppressor.Record(cleanStrm)
+		}
+		ok, warn := s.safeDeleteLocalTransferPath(cleanStrm)
+		if warn != "" {
+			return false, warn
+		}
+		if s.deps.DB != nil {
+			if derr := s.deps.DB.DeleteStrmByPath(ctx, cleanStrm); derr != nil {
+				return false, fmt.Sprintf("清理关联 STRM 数据库记录失败(%s): %s", baseName, derr.Error())
+			}
+		}
+		strmCleanupOK = true
+		if ok {
+			strmDeleted = true
+			if transferLog != nil {
+				transferLog.InfoContext(ctx, fmt.Sprintf("已删除本地 STRM 文件：%s", baseName), "transfer_id", id, "storage", "local")
+			}
+			if s.deps.MediaServer != nil {
+				_ = s.deps.MediaServer.ScheduleDeleteRefresh(ctx, "", cleanStrm, domain.MediaTypeUnknown)
+			}
+		} else if strictRootGuard {
+			// 磁盘 .strm 已不存在但权威 strm_record 已同步清理，记为已清理 STRM 关联
+			strmDeleted = true
+		}
+	}
+
+	if strmCleanupOK {
+		baseStrmRoots := s.collectAllowedLibraryAndStrmRoots(ctx, true)
+		if removedStrmSidecars := s.cleanupStrmSiblingMediaSidecars(cleanStrm, baseStrmRoots); removedStrmSidecars > 0 {
+			strmDeleted = true
+		}
+		protectedStrmRoots := s.collectProtectedLibraryAndStrmRoots(ctx, true, cleanStrm)
+		chain.CleanupOrphanLibraryParents(filepath.Dir(cleanStrm), protectedStrmRoots)
+	}
+	return strmDeleted, ""
+}
+
+func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts transferHistoryDeleteOptions) (*transferHistoryDeleteOutcome, int, error) {
 	if id <= 0 {
 		return nil, http.StatusBadRequest, errors.New("缺少整理历史 ID")
 	}
+
+	deleteSrc := opts.DeleteSrc
+	deleteDest := opts.DeleteDest
+	deleteSTRM := opts.DeleteSTRM
+	willDeleteSTRM := (!opts.DeleteSTRMExplicit && deleteDest) || (opts.DeleteSTRMExplicit && deleteSTRM)
 
 	transferLog := s.transferLogger()
 	var (
 		srcDeleted         bool
 		destDeleted        bool
+		strmDeleted        bool
 		torrentsDeleted    int
 		eventEmitted       bool
 		warnings           []string
@@ -7108,7 +7228,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, delete
 	}
 
 	// 删除数据库记录前先查出源/目标路径及关联 115 云端 / STRM 信息，按需安全删除物理与云端文件
-	if (deleteSrc || deleteDest) && s.deps.DB != nil {
+	if (deleteSrc || deleteDest || deleteSTRM) && s.deps.DB != nil {
 		snap, rowErr := s.loadTransferHistoryDestSnapshot(ctx, id)
 		if rowErr != nil && !errors.Is(rowErr, sql.ErrNoRows) {
 			if transferLog != nil {
@@ -7160,7 +7280,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, delete
 						}
 					}
 					ignoreStrmForSrc := ""
-					if deleteDest {
+					if willDeleteSTRM {
 						ignoreStrmForSrc = cleanCurStrm
 					}
 					skipSrcCloudDelete := false
@@ -7346,17 +7466,20 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, delete
 							transferLog.InfoContext(ctx, fmt.Sprintf("本地源文件已不存在，跳过删除：%s", filepath.Base(trimmedSrc)),
 								"transfer_id", id, "storage", "local", "removed_companions", srcCompanionsRemoved)
 						}
-						// 本地源文件已删除、已不存在或仅带 download_hash（且未触发路径保护告警）时，联动清理关联种子及空下载子目录
-						removedTorrents, dlErrs, dlSkipWarns := s.deleteLinkedDownloaderTorrentsForSrc(ctx, id, trimmedSrc, snap.DownloadHash)
-						torrentsDeleted += removedTorrents
-						for _, de := range dlErrs {
-							if strings.TrimSpace(de) != "" {
-								recordFileWarn(de, "transfer_id", id, "target", "src_torrent", "file", filepath.Base(trimmedSrc))
+						// 本地源文件已删除、已不存在或仅带 download_hash（且未触发路径保护告警）时，
+						// 仅在允许联动删种（Web 端既有语义）时联动清理关联下载器种子；插件桥严禁隐式删种。
+						if opts.AllowLinkedTorrentDelete {
+							removedTorrents, dlErrs, dlSkipWarns := s.deleteLinkedDownloaderTorrentsForSrc(ctx, id, trimmedSrc, snap.DownloadHash)
+							torrentsDeleted += removedTorrents
+							for _, de := range dlErrs {
+								if strings.TrimSpace(de) != "" {
+									recordFileWarn(de, "transfer_id", id, "target", "src_torrent", "file", filepath.Base(trimmedSrc))
+								}
 							}
-						}
-						for _, sw := range dlSkipWarns {
-							if strings.TrimSpace(sw) != "" {
-								warnings = append(warnings, sw)
+							for _, sw := range dlSkipWarns {
+								if strings.TrimSpace(sw) != "" {
+									warnings = append(warnings, sw)
+								}
 							}
 						}
 						if trimmedSrc != "" {
@@ -7396,6 +7519,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, delete
 				}
 			}
 
+			destProtectedBlocked := false
 			if deleteDest {
 				if IsSupportedCloudStorage(destStor) || cloudPath != "" {
 					targetCloudPath := strings.TrimSpace(cloudPath)
@@ -7412,7 +7536,6 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, delete
 					// 防线 0：受保护云盘根目录与边界目录校验（Fail-Closed）
 					// 防线 1 (Issue #182/#184 V-2)：DB 共享 remote_file_id 引用硬护栏，防止按旧历史记录误删已迁新路径的有效云端文件
 					skipCloudDelete := false
-					destProtectedBlocked := false
 					if reason, auditReason, blocked := s.checkHistoryCloudDeleteProtected(ctx, storageSlug, targetCloudPath, fid, "", ""); blocked {
 						skipCloudDelete = true
 						destProtectedBlocked = true
@@ -7554,47 +7677,13 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, delete
 						}
 					}
 
-					if !destProtectedBlocked && strings.TrimSpace(strmPath) != "" {
-						cleanStrm := filepath.Clean(strings.TrimSpace(strmPath))
-						strmCleanupOK := false
-						if s.deps.StrmWriter != nil {
-							if serr := s.deps.StrmWriter.SafeDeleteStrm(ctx, cleanStrm); serr != nil {
-								recordFileWarn("清理本地 STRM 失败: "+serr.Error(), "transfer_id", id, "storage", "local", "file", filepath.Base(cleanStrm), "error", serr.Error())
-							} else {
-								destDeleted = true
-								strmCleanupOK = true
-								if transferLog != nil {
-									transferLog.InfoContext(ctx, fmt.Sprintf("已清理本地 STRM 文件：%s", filepath.Base(cleanStrm)), "transfer_id", id, "storage", "local")
-								}
-							}
-						} else {
-							if s.deps.WebhookProc != nil && s.deps.WebhookProc.SelfDeleteSuppressor != nil {
-								s.deps.WebhookProc.SelfDeleteSuppressor.Record(cleanStrm)
-							}
-							if ok, warn := s.safeDeleteLocalTransferPath(cleanStrm); ok {
-								destDeleted = true
-								strmCleanupOK = true
-								if transferLog != nil {
-									transferLog.InfoContext(ctx, fmt.Sprintf("已删除本地 STRM 文件：%s", filepath.Base(cleanStrm)), "transfer_id", id, "storage", "local")
-								}
-								if s.deps.MediaServer != nil {
-									_ = s.deps.MediaServer.ScheduleDeleteRefresh(ctx, "", cleanStrm, domain.MediaTypeUnknown)
-								}
-							} else if warn != "" {
-								recordFileWarn(warn, "transfer_id", id, "storage", "local", "target", "strm", "file", filepath.Base(cleanStrm))
-							} else {
-								// 本地 .strm 已不存在且未触发安全拦截，仍继续收尾同 stem 伴生与孤立目录
-								strmCleanupOK = true
-							}
-							_ = s.deps.DB.DeleteStrmByPath(ctx, cleanStrm)
-						}
-						if strmCleanupOK {
-							baseStrmRoots := s.collectAllowedLibraryAndStrmRoots(ctx, true)
-							if removedStrmSidecars := s.cleanupStrmSiblingMediaSidecars(cleanStrm, baseStrmRoots); removedStrmSidecars > 0 {
-								destDeleted = true
-							}
-							protectedStrmRoots := s.collectProtectedLibraryAndStrmRoots(ctx, true, cleanStrm)
-							chain.CleanupOrphanLibraryParents(filepath.Dir(cleanStrm), protectedStrmRoots)
+					if !opts.DeleteSTRMExplicit && !destProtectedBlocked && strings.TrimSpace(strmPath) != "" {
+						sd, swarn := s.deleteAssociatedStrmTarget(ctx, id, strmPath, false)
+						if swarn != "" {
+							recordFileWarn(swarn, "transfer_id", id, "storage", "local", "target", "strm", "file", filepath.Base(strings.TrimSpace(strmPath)))
+						} else if sd {
+							destDeleted = true
+							strmDeleted = true
 						}
 					}
 				} else if strings.TrimSpace(dest) != "" {
@@ -7630,6 +7719,22 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, delete
 					}
 				}
 			}
+
+			// 插件桥显式 delete_strm=true：仅基于宿主权威 strm_record 关联（严禁凭目标路径拼接猜测）执行受控根目录与符号链接守卫清理。
+			if opts.DeleteSTRMExplicit && deleteSTRM && !destProtectedBlocked {
+				targetStrms := snap.StrmPaths
+				if len(targetStrms) == 0 && strings.TrimSpace(strmPath) != "" {
+					targetStrms = []string{strings.TrimSpace(strmPath)}
+				}
+				for _, sp := range targetStrms {
+					sd, swarn := s.deleteAssociatedStrmTarget(ctx, id, sp, true)
+					if swarn != "" {
+						recordFileWarn(swarn, "transfer_id", id, "storage", "local", "target", "strm", "file", filepath.Base(strings.TrimSpace(sp)))
+					} else if sd {
+						strmDeleted = true
+					}
+				}
+			}
 		}
 	}
 
@@ -7639,6 +7744,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, delete
 			RecordDeleted:   false,
 			SrcDeleted:      srcDeleted,
 			DestDeleted:     destDeleted,
+			StrmDeleted:     strmDeleted,
 			TorrentsDeleted: torrentsDeleted,
 			EventEmitted:    eventEmitted,
 			Warnings:        warnings,
@@ -7711,8 +7817,11 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, delete
 			"transfer_id", id,
 			"delete_src", deleteSrc,
 			"delete_dest", deleteDest,
+			"delete_strm", deleteSTRM,
+			"skip_linked_torrents", !opts.AllowLinkedTorrentDelete,
 			"src_deleted", srcDeleted,
 			"dest_deleted", destDeleted,
+			"strm_deleted", strmDeleted,
 			"torrents_deleted", torrentsDeleted,
 			"warnings", warnings,
 		)
@@ -7722,6 +7831,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, delete
 		RecordDeleted:   true,
 		SrcDeleted:      srcDeleted,
 		DestDeleted:     destDeleted,
+		StrmDeleted:     strmDeleted,
 		TorrentsDeleted: torrentsDeleted,
 		EventEmitted:    eventEmitted,
 		Warnings:        warnings,
@@ -7760,7 +7870,13 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 			}
 		}
 	}
-	outcome, status, err := s.deleteTransferHistoryCore(ctx, id, deleteSrc, deleteDest)
+	outcome, status, err := s.deleteTransferHistoryCore(ctx, id, transferHistoryDeleteOptions{
+		DeleteSrc:                deleteSrc,
+		DeleteDest:               deleteDest,
+		DeleteSTRM:               false,
+		AllowLinkedTorrentDelete: true,
+		DeleteSTRMExplicit:       false,
+	})
 	if err != nil {
 		writeDetailError(w, status, err.Error())
 		return
@@ -10387,6 +10503,7 @@ type transferHistoryDestSnapshot struct {
 	RemoteFileID string
 	CloudPath    string
 	StrmPath     string
+	StrmPaths    []string
 }
 
 func normalizeManualStorageSlug(raw string) string {
@@ -10427,17 +10544,39 @@ func (s *Server) loadTransferHistoryDestSnapshot(ctx context.Context, logID int6
 	if err != nil {
 		return nil, err
 	}
-	if matched, merr := s.deps.DB.GetMatchedStrmForTransferHistory(ctx, db.TransferHistoryStrmKey{
+	strmKey := db.TransferHistoryStrmKey{
 		ID:           logID,
 		Status:       statusBool.Valid && statusBool.Bool,
 		Dest:         snap.Dest,
 		DestStorage:  snap.DestStorage,
 		DestFileItem: snap.DestFileItem,
 		Src:          snap.Src,
-	}); merr == nil && matched != nil {
-		snap.RemoteFileID = strings.TrimSpace(matched.RemoteFileID)
-		snap.CloudPath = strings.TrimSpace(matched.CloudPath)
-		snap.StrmPath = strings.TrimSpace(matched.StrmPath)
+	}
+	seenStrmPaths := make(map[string]struct{}, 2)
+	addStrmPath := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return
+		}
+		norm := strings.ToLower(filepath.ToSlash(filepath.Clean(p)))
+		if _, dup := seenStrmPaths[norm]; dup {
+			return
+		}
+		seenStrmPaths[norm] = struct{}{}
+		snap.StrmPaths = append(snap.StrmPaths, p)
+	}
+	if matchedList, merr := s.deps.DB.ListMatchedStrmsForTransferHistory(ctx, strmKey); merr == nil && len(matchedList) > 0 {
+		if best := db.PickBestTransferHistoryStrm(strmKey, matchedList); best != nil {
+			snap.RemoteFileID = strings.TrimSpace(best.RemoteFileID)
+			snap.CloudPath = strings.TrimSpace(best.CloudPath)
+			snap.StrmPath = strings.TrimSpace(best.StrmPath)
+			addStrmPath(best.StrmPath)
+		}
+		for _, rec := range matchedList {
+			if rec != nil {
+				addStrmPath(rec.StrmPath)
+			}
+		}
 	}
 	destStor := normalizeManualStorageSlug(snap.DestStorage)
 	if destStor == "u115" || destStor == "u139" || strings.TrimSpace(snap.CloudPath) != "" {
@@ -10461,6 +10600,7 @@ func (s *Server) loadTransferHistoryDestSnapshot(ctx context.Context, logID int6
 				if strings.TrimSpace(snap.StrmPath) == "" {
 					snap.StrmPath = strings.TrimSpace(fbStrm)
 				}
+				addStrmPath(fbStrm)
 			}
 		}
 		if fid == "" && targetCloudPath != "" {

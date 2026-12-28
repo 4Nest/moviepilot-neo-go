@@ -220,6 +220,9 @@ func (m *Manager) HostFeatures() []string {
 	if m.caps.TransferHistory != nil {
 		if _, ok := m.caps.TransferHistory.(TransferHistoryDeleter); ok {
 			features = append(features, pluginsdk.HostFeatureTransferHistoryDelete)
+			if m.transferHistoryGuardsDelete() {
+				features = append(features, pluginsdk.HostFeatureTransferHistoryDeleteGuard)
+			}
 		}
 	}
 	if m.caps.DownloadHistory != nil || m.caps.TransferHistory != nil || m.caps.Subscribes != nil {
@@ -270,6 +273,15 @@ func (m *Manager) HostFeatures() []string {
 func (m *Manager) downloaderGuardsDelete() bool {
 	g, ok := m.caps.Downloader.(DownloaderDeleteGuard)
 	return ok && g.GuardsDeleteByAddedOn()
+}
+
+// transferHistoryGuardsDelete 判断当前整理历史删除网关是否支持插件桥安全删除守卫（禁隐式删种 + 显式 delete_strm）。
+func (m *Manager) transferHistoryGuardsDelete() bool {
+	if _, ok := m.caps.TransferHistory.(TransferHistoryDeleter); !ok {
+		return false
+	}
+	g, ok := m.caps.TransferHistory.(TransferHistoryDeleteGuard)
+	return ok && g.GuardsTransferHistoryDelete()
 }
 
 // buildHostBridgeHandler 构建宿主侧 /host/v1/* 能力桥（A8 干净切换，不保留旧 /host/* 路径）。

@@ -76,6 +76,9 @@ const (
 	HostFeatureLibraryLite                = "library.lite.v1"
 	HostFeatureTransferSafetyPaging       = "transfer.safety_index.paging.v1"
 	HostFeatureTransferHistoryDelete      = "transfer.history_delete.v1"
+	// HostFeatureTransferHistoryDeleteGuard 表示插件桥 POST /host/v1/transfer/history/delete 遵循安全删除契约：
+	// delete_src=true 仅删除源文件本身而不隐式联动删种，并支持显式 delete_strm 独立控制关联 STRM 删除。
+	HostFeatureTransferHistoryDeleteGuard = "transfer.history_delete_guard.v1"
 	HostFeatureHistoryRead                = "history.read.v1"
 	HostFeatureTransferRenameHook           = "hook.transfer_rename.v1"
 	HostFeatureEpisodeRemapHook             = "hook.episode_remap.v1"
