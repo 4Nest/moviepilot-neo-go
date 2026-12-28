@@ -3,10 +3,29 @@
 
   var CHANNEL = 'mp-plugin-bridge';
   var VERSION = 1;
+  var NONCE_PARAM = 'mp_bridge_nonce';
   var DEFAULT_TIMEOUT_MS = 30000;
   var CSS_TOKEN_NAME_RE = /^--[a-z0-9-]+$/;
   var CSS_TOKEN_MAX_LEN = 1024;
   var CSS_TOKEN_FORBIDDEN_RE = /[\u0000-\u001f\u007f;{}<>\\]|(?:url|expression)\s*\(|@import|javascript\s*:/i;
+
+  function extractBridgeNonce(win) {
+    try {
+      var hash = win && win.location && typeof win.location.hash === 'string' ? win.location.hash : '';
+      if (!hash) {
+        return '';
+      }
+      var raw = hash.charAt(0) === '#' ? hash.slice(1) : hash;
+      var re = new RegExp('(?:^|&)' + NONCE_PARAM + '=([^&]+)');
+      var match = re.exec(raw);
+      if (!match || !match[1]) {
+        return '';
+      }
+      return decodeURIComponent(match[1]).trim();
+    } catch (_err) {
+      return '';
+    }
+  }
 
   function isSafeCssTokenName(name) {
     return typeof name === 'string' && CSS_TOKEN_NAME_RE.test(name);
@@ -43,9 +62,22 @@
     var lastReportedHeight = 0;
     var resizeObserver = null;
     var destroyed = false;
+    var sentUnload = false;
+    // 仅在文档初始化阶段捕获一次 per-document nonce 并保存在闭包中，不暴露到全局对象
+    var bridgeNonce = extractBridgeNonce(win);
 
     function postToHost(msg) {
       if (destroyed || !win.parent || typeof win.parent.postMessage !== 'function') {
+        return;
+      }
+      if (bridgeNonce) {
+        var outbound = Object.create(null);
+        var keys = Object.keys(msg);
+        for (var i = 0; i < keys.length; i++) {
+          outbound[keys[i]] = msg[keys[i]];
+        }
+        outbound.nonce = bridgeNonce;
+        win.parent.postMessage(outbound, '*');
         return;
       }
       win.parent.postMessage(msg, '*');
@@ -178,6 +210,9 @@
       }
       var data = event.data;
       if (!data || typeof data !== 'object' || data.channel !== CHANNEL) {
+        return;
+      }
+      if (bridgeNonce && typeof data.nonce === 'string' && data.nonce !== bridgeNonce) {
         return;
       }
       if (data.type === 'theme') {
@@ -359,15 +394,48 @@
       }
     }
 
+    function handleLoadEvent() {
+      reportHeight();
+    }
+
+    function destroyBridge() {
+      if (destroyed) return;
+      destroyed = true;
+      win.removeEventListener('message', handleMessage);
+      win.removeEventListener('load', handleLoadEvent);
+      win.removeEventListener('pagehide', handlePageHide);
+      if (resizeObserver && typeof resizeObserver.disconnect === 'function') {
+        resizeObserver.disconnect();
+      }
+      var ids = Object.keys(pending);
+      for (var i = 0; i < ids.length; i++) {
+        var item = pending[ids[i]];
+        clearTimeout(item.timer);
+        item.reject(new Error('mpPluginBridge destroyed'));
+        delete pending[ids[i]];
+      }
+    }
+
+    function handlePageHide() {
+      if (!sentUnload && !destroyed && bridgeNonce) {
+        sentUnload = true;
+        postToHost({
+          channel: CHANNEL,
+          version: VERSION,
+          type: 'unload',
+        });
+      }
+      destroyBridge();
+    }
+
     win.addEventListener('message', handleMessage);
     if (doc && doc.readyState === 'loading') {
       doc.addEventListener('DOMContentLoaded', startObservers, { once: true });
     } else {
       startObservers();
     }
-    win.addEventListener('load', function () {
-      reportHeight();
-    });
+    win.addEventListener('load', handleLoadEvent);
+    win.addEventListener('pagehide', handlePageHide);
 
     return {
       channel: CHANNEL,
@@ -435,21 +503,7 @@
         };
       },
       reportHeight: reportHeight,
-      destroy: function () {
-        if (destroyed) return;
-        destroyed = true;
-        win.removeEventListener('message', handleMessage);
-        if (resizeObserver && typeof resizeObserver.disconnect === 'function') {
-          resizeObserver.disconnect();
-        }
-        var ids = Object.keys(pending);
-        for (var i = 0; i < ids.length; i++) {
-          var item = pending[ids[i]];
-          clearTimeout(item.timer);
-          item.reject(new Error('mpPluginBridge destroyed'));
-          delete pending[ids[i]];
-        }
-      },
+      destroy: destroyBridge,
     };
   }
 

@@ -153,10 +153,20 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
   const proxyBaseUrl = `/api/v1/plugin/proxy/${encodeURIComponent(pluginId)}`
   const listeners = new Set<(theme: ThemeMode) => void>()
   const pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }>()
+  const extractNonce = () => {
+    const raw = (window.location.hash || '').replace(/^#/, '')
+    const m = /(?:^|&)mp_bridge_nonce=([^&]+)/.exec(raw)
+    return m && m[1] ? decodeURIComponent(m[1]).trim() : ''
+  }
+  const bridgeNonce = extractNonce()
+  const postToHost = (msg: Record<string, unknown>) => {
+    window.parent.postMessage(bridgeNonce ? { ...msg, nonce: bridgeNonce } : msg, '*')
+  }
 
   const onMessage = (ev: MessageEvent) => {
     const msg = ev.data
     if (!msg || typeof msg !== 'object' || msg.channel !== BRIDGE_CHANNEL) return
+    if (bridgeNonce && typeof msg.nonce === 'string' && msg.nonce !== bridgeNonce) return
     if (msg.type === 'theme' && (msg.theme === 'light' || msg.theme === 'dark')) {
       currentTheme = msg.theme
       document.documentElement.setAttribute('data-theme', currentTheme)
@@ -179,21 +189,23 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
     new Promise<any>((resolve, reject) => {
       const id = `req-${Date.now()}-${reqSeq++}`
       pending.set(id, { resolve, reject })
-      window.parent.postMessage(
-        {
-          channel: BRIDGE_CHANNEL,
-          version: BRIDGE_VERSION,
-          type: 'request',
-          id,
-          method,
-          payload: payload || {},
-        },
-        '*',
-      )
+      postToHost({
+        channel: BRIDGE_CHANNEL,
+        version: BRIDGE_VERSION,
+        type: 'request',
+        id,
+        method,
+        payload: payload || {},
+      })
     })
 
   // 通知宿主 iframe 已就绪，触发宿主下发当前主题
-  window.parent.postMessage({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'ready' }, '*')
+  postToHost({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'ready' })
+  window.addEventListener('pagehide', () => {
+    if (bridgeNonce) {
+      postToHost({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'unload' })
+    }
+  })
 
   const cleanSub = (p: string) => (p.startsWith('/') ? p : `/${p}`)
 

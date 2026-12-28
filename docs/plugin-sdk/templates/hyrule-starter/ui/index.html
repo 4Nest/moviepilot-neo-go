@@ -69,6 +69,14 @@
     <script type="module">
       const CHANNEL = 'mp-plugin-bridge'
       const VERSION = 1
+      const extractBridgeNonce = () => {
+        const raw = (window.location.hash || '').replace(/^#/, '')
+        const m = /(?:^|&)mp_bridge_nonce=([^&]+)/.exec(raw)
+        return m && m[1] ? decodeURIComponent(m[1]).trim() : ''
+      }
+      const BRIDGE_NONCE = extractBridgeNonce()
+      const postToHost = msg =>
+        window.parent.postMessage(BRIDGE_NONCE ? { ...msg, nonce: BRIDGE_NONCE } : msg, '*')
       let seq = 1
       const pending = new Map()
       const root = document.getElementById('app')
@@ -77,7 +85,7 @@
         new Promise((resolve, reject) => {
           const id = `if-${Date.now()}-${seq++}`
           pending.set(id, { resolve, reject })
-          window.parent.postMessage({ channel: CHANNEL, version: VERSION, type: 'request', id, method, payload }, '*')
+          postToHost({ channel: CHANNEL, version: VERSION, type: 'request', id, method, payload })
         })
 
       const notifyToast = (level, title) => {
@@ -87,6 +95,7 @@
       window.addEventListener('message', ev => {
         const msg = ev.data
         if (!msg || typeof msg !== 'object' || msg.channel !== CHANNEL) return
+        if (BRIDGE_NONCE && typeof msg.nonce === 'string' && msg.nonce !== BRIDGE_NONCE) return
         if (msg.type === 'theme' && (msg.theme === 'light' || msg.theme === 'dark')) {
           root.setAttribute('data-theme', msg.theme)
           return
@@ -101,12 +110,17 @@
 
       const reportHeight = () => {
         const height = Math.max(240, Math.ceil(root.scrollHeight + 16))
-        window.parent.postMessage({ channel: CHANNEL, version: VERSION, type: 'resize', height }, '*')
+        postToHost({ channel: CHANNEL, version: VERSION, type: 'resize', height })
       }
       if (typeof ResizeObserver !== 'undefined') {
         new ResizeObserver(reportHeight).observe(root)
       }
-      window.parent.postMessage({ channel: CHANNEL, version: VERSION, type: 'ready' }, '*')
+      postToHost({ channel: CHANNEL, version: VERSION, type: 'ready' })
+      window.addEventListener('pagehide', () => {
+        if (BRIDGE_NONCE) {
+          postToHost({ channel: CHANNEL, version: VERSION, type: 'unload' })
+        }
+      })
 
       const parseSerializedJSON = res => {
         const text = typeof res?.body === 'string' ? res.body : ''

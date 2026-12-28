@@ -216,6 +216,7 @@ export interface PluginMountContext {
 
 export const MP_PLUGIN_BRIDGE_CHANNEL = 'mp-plugin-bridge'
 export const MP_PLUGIN_BRIDGE_VERSION = 1
+export const MP_PLUGIN_BRIDGE_NONCE_PARAM = 'mp_bridge_nonce'
 
 export type PluginBridgeMethod =
   | 'fetch'
@@ -234,6 +235,7 @@ export interface PluginBridgeRequestMessage {
   id: string
   method: PluginBridgeMethod
   payload?: Record<string, unknown>
+  nonce?: string
 }
 
 export interface PluginBridgeResponseMessage {
@@ -244,6 +246,7 @@ export interface PluginBridgeResponseMessage {
   ok: boolean
   data?: unknown
   error?: string
+  nonce?: string
 }
 
 export interface PluginBridgeResizeMessage {
@@ -251,12 +254,21 @@ export interface PluginBridgeResizeMessage {
   version?: number
   type: 'resize'
   height: number
+  nonce?: string
 }
 
 export interface PluginBridgeReadyMessage {
   channel: typeof MP_PLUGIN_BRIDGE_CHANNEL
   version?: number
   type: 'ready'
+  nonce?: string
+}
+
+export interface PluginBridgeUnloadMessage {
+  channel: typeof MP_PLUGIN_BRIDGE_CHANNEL
+  version?: number
+  type: 'unload'
+  nonce?: string
 }
 
 export interface PluginBridgeThemeMessage {
@@ -266,6 +278,7 @@ export interface PluginBridgeThemeMessage {
   theme: PluginTheme
   colorScheme: PluginTheme
   tokens: Record<string, string>
+  nonce?: string
 }
 
 export interface PluginBridgeRefreshMessage {
@@ -273,6 +286,7 @@ export interface PluginBridgeRefreshMessage {
   version: number
   type: 'refresh'
   widgetId?: string
+  nonce?: string
 }
 
 export interface SerializedBridgeFetchResponse {
@@ -814,21 +828,158 @@ function clampIframeHeight(height: number): number {
 }
 
 /**
+ * 为社区沙箱 iframe 生成不可预测的 per-document 随机握手凭据（128-bit hex）。
+ */
+export function generateCommunityBridgeNonce(): string {
+  const cryptoApi = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined
+  if (cryptoApi && typeof cryptoApi.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16)
+    cryptoApi.getRandomValues(bytes)
+    let out = ''
+    for (let i = 0; i < bytes.length; i += 1) {
+      out += bytes[i].toString(16).padStart(2, '0')
+    }
+    return out
+  }
+  if (cryptoApi && typeof cryptoApi.randomUUID === 'function') {
+    return cryptoApi.randomUUID().replace(/-/g, '')
+  }
+  throw new Error('当前运行环境缺少安全随机数生成器，无法创建社区沙箱桥接凭据')
+}
+
+/**
+ * 从 URL 或 hash fragment 中提取 mp_bridge_nonce 参数。
+ */
+export function extractBridgeNonceFromUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null
+  const hashIdx = rawUrl.indexOf('#')
+  if (hashIdx < 0) return null
+  const fragment = rawUrl.slice(hashIdx + 1)
+  if (!fragment) return null
+  const match = /(?:^|&)mp_bridge_nonce=([^&]+)/.exec(fragment)
+  if (!match || !match[1]) return null
+  try {
+    const decoded = decodeURIComponent(match[1]).trim()
+    return decoded || null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 将 per-document 随机 nonce 附加到 iframe URL 的 hash fragment。
+ * fragment 不会随 HTTP 请求或 Referer 外发，302 跳转时自动保留，且跨文档导航至外部页面后自然失效。
+ */
+export function appendBridgeNonceToIframeSrc(src: string, nonce: string): string {
+  const cleanNonce = encodeURIComponent(nonce.trim())
+  const param = `${MP_PLUGIN_BRIDGE_NONCE_PARAM}=${cleanNonce}`
+  const hashIdx = src.indexOf('#')
+  if (hashIdx < 0) {
+    return `${src}#${param}`
+  }
+  const base = src.slice(0, hashIdx)
+  const rawHash = src.slice(hashIdx + 1)
+  if (!rawHash) {
+    return `${base}#${param}`
+  }
+  const replaced = rawHash.replace(/(^|&)mp_bridge_nonce=[^&]*/, `$1${param}`)
+  if (replaced !== rawHash) {
+    return `${base}#${replaced}`
+  }
+  return `${base}#${rawHash}&${param}`
+}
+
+function timingSafeEqualString(a: string, b: string): boolean {
+  if (a.length !== b.length) {
+    return false
+  }
+  let diff = 0
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  }
+  return diff === 0
+}
+
+function isAllowedSandboxOrigin(origin: string): boolean {
+  // 真实浏览器中无 allow-same-origin 的 sandbox iframe 的 origin 恒为字面量 "null"；
+  // 单元测试中合成的 MessageEvent 未显式传入 origin 时默认为 ""；
+  // 任何具名源（如 "https://attacker.example"）均予以拒绝。
+  return origin === 'null' || origin === ''
+}
+
+export interface AttachCommunityIframeBridgeOptions {
+  /** 宿主为本次授权文档生成的不可预测随机握手凭据；缺省时尝试从 iframe.src 提取或自动生成 */
+  nonce?: string
+  onReady?: () => void
+  onResize?: (height: number) => void
+  onRevoked?: (reason: 'navigation' | 'unload' | 'dispose') => void
+}
+
+/**
  * 为 community 级沙箱 iframe 挂载 postMessage 受限能力桥。
- * 严格校验 event.source === iframe.contentWindow，确保令牌绝不暴露给沙箱。
+ * 严格绑定文档代际（generation）、活跃 source WindowProxy 与 per-document 随机 nonce：
+ * - 受信任文档必须先使用匹配的 nonce 完成 ready 握手，才允许调用 fetch/signUrl 等桥接方法；
+ * - 一旦检测到非宿主授权的文档导航（二次 load）、文档卸载（unload）或宿主重挂载/清理，
+ *   立即递增 generation 并永久作废旧会话与凭据，静默丢弃所有在途 pending 响应，拒绝外部文档的任何请求与伪造握手。
  */
 export function attachCommunityIframeBridge(
   iframe: HTMLIFrameElement,
   ctx: PluginMountContext,
-  options: {
-    onReady?: () => void
-    onResize?: (height: number) => void
-  } = {},
+  options: AttachCommunityIframeBridgeOptions = {},
 ): () => void {
-  const postToIframe = (msg: PluginBridgeResponseMessage | PluginBridgeThemeMessage | PluginBridgeRefreshMessage) => {
+  const initialNonce =
+    (typeof options.nonce === 'string' && options.nonce.trim()) ||
+    extractBridgeNonceFromUrl(iframe.getAttribute('src')) ||
+    generateCommunityBridgeNonce()
+
+  let generation = 1
+  let expectedNonce: string | null = initialNonce
+  let handshakeCompleted = false
+  let boundSource: Window | null = null
+  let initialLoadObserved = false
+  let revoked = false
+  let disposed = false
+
+  const invalidateSession = (reason: 'navigation' | 'unload' | 'dispose') => {
+    const firstRevoke = !revoked
+    generation += 1
+    revoked = true
+    handshakeCompleted = false
+    expectedNonce = null
+    boundSource = null
+    if (firstRevoke) {
+      options.onRevoked?.(reason)
+    }
+  }
+
+  const isActiveSession = (snapshot?: { generation: number; nonce: string; source: Window }): boolean => {
+    if (disposed || revoked || !handshakeCompleted || !expectedNonce || !boundSource) {
+      return false
+    }
+    const currentWin = iframe.contentWindow
+    if (!currentWin || currentWin !== boundSource) {
+      return false
+    }
+    if (!snapshot) {
+      return true
+    }
+    return (
+      snapshot.generation === generation &&
+      snapshot.source === currentWin &&
+      timingSafeEqualString(snapshot.nonce, expectedNonce)
+    )
+  }
+
+  const postToIframe = (
+    msg: PluginBridgeResponseMessage | PluginBridgeThemeMessage | PluginBridgeRefreshMessage,
+    snapshot?: { generation: number; nonce: string; source: Window },
+  ) => {
+    if (!isActiveSession(snapshot) || !boundSource || !expectedNonce) {
+      return
+    }
     try {
-      // 无 allow-same-origin 的 sandbox iframe origin 为 "null"，由发送侧绑定到特定 iframe.contentWindow
-      iframe.contentWindow?.postMessage(msg, '*')
+      // 无 allow-same-origin 的 sandbox iframe origin 为 "null"，由发送侧严格校验 generation/nonce/source 后定向投递
+      boundSource.postMessage({ ...msg, nonce: expectedNonce }, '*')
     } catch {
       // iframe 已被移除时忽略
     }
@@ -872,7 +1023,14 @@ export function attachCommunityIframeBridge(
   })
 
   const handleMessage = async (event: MessageEvent) => {
-    if (!iframe.contentWindow || event.source !== iframe.contentWindow) {
+    if (disposed || revoked || !expectedNonce) {
+      return
+    }
+    const currentWin = iframe.contentWindow
+    if (!currentWin || event.source !== currentWin) {
+      return
+    }
+    if (!isAllowedSandboxOrigin(event.origin)) {
       return
     }
     const raw = event.data
@@ -880,11 +1038,34 @@ export function attachCommunityIframeBridge(
       return
     }
 
-    const msg = raw as PluginBridgeRequestMessage | PluginBridgeResizeMessage | PluginBridgeReadyMessage
+    const msg = raw as
+      | PluginBridgeRequestMessage
+      | PluginBridgeResizeMessage
+      | PluginBridgeReadyMessage
+      | PluginBridgeUnloadMessage
+
+    if (typeof msg.nonce !== 'string' || !msg.nonce || !timingSafeEqualString(msg.nonce, expectedNonce)) {
+      return
+    }
+
+    if (msg.type === 'unload') {
+      invalidateSession('unload')
+      return
+    }
 
     if (msg.type === 'ready') {
+      if (handshakeCompleted) {
+        return
+      }
+      handshakeCompleted = true
+      boundSource = currentWin
       pushTheme(ctx.getTheme())
       options.onReady?.()
+      return
+    }
+
+    // 握手门禁：完成匹配的受信任文档握手前，拒绝所有 resize 与桥接方法调用
+    if (!handshakeCompleted || boundSource !== currentWin) {
       return
     }
 
@@ -899,16 +1080,25 @@ export function attachCommunityIframeBridge(
       return
     }
 
+    const requestSnapshot = {
+      generation,
+      nonce: expectedNonce,
+      source: currentWin,
+    }
+
     const reply = (ok: boolean, data?: unknown, error?: string) => {
-      postToIframe({
-        channel: MP_PLUGIN_BRIDGE_CHANNEL,
-        version: MP_PLUGIN_BRIDGE_VERSION,
-        type: 'response',
-        id: msg.id,
-        ok,
-        data,
-        error,
-      })
+      postToIframe(
+        {
+          channel: MP_PLUGIN_BRIDGE_CHANNEL,
+          version: MP_PLUGIN_BRIDGE_VERSION,
+          type: 'response',
+          id: msg.id,
+          ok,
+          data,
+          error,
+        },
+        requestSnapshot,
+      )
     }
 
     try {
@@ -1058,13 +1248,30 @@ export function attachCommunityIframeBridge(
   }
 
   const handleLoad = () => {
-    pushTheme(ctx.getTheme())
+    if (disposed || revoked) {
+      return
+    }
+    // 忽略未设置 src 时的初始 about:blank load 事件
+    if (!iframe.getAttribute('src')) {
+      return
+    }
+    if (!initialLoadObserved) {
+      initialLoadObserved = true
+      if (handshakeCompleted) {
+        pushTheme(ctx.getTheme())
+      }
+      return
+    }
+    // 二次及以上 load 代表文档发生了非宿主授权的导航或自重载，立即永久吊销当前代际会话
+    invalidateSession('navigation')
   }
 
   window.addEventListener('message', handleMessage)
   iframe.addEventListener('load', handleLoad)
 
   return () => {
+    disposed = true
+    invalidateSession('dispose')
     window.removeEventListener('message', handleMessage)
     iframe.removeEventListener('load', handleLoad)
     stopViewport()

@@ -17,7 +17,7 @@ import { PluginUninstallDialog } from '@/features/plugins/PluginUninstallDialog'
 import PluginsPage from '@/features/plugins/PluginsPage'
 import { DeclarativeRenderer, type DeclarativeSchema } from '@/plugin-runtime/DeclarativeRenderer'
 import { EsmPluginMount, type EsmModuleExports } from '@/plugin-runtime/EsmPluginMount'
-import { MP_PLUGIN_BRIDGE_CHANNEL } from '@/plugin-runtime/hostBridge'
+import { MP_PLUGIN_BRIDGE_CHANNEL, extractBridgeNonceFromUrl } from '@/plugin-runtime/hostBridge'
 import { useUIStore } from '@/stores/uiStore'
 
 function renderWithProviders(ui: React.ReactElement) {
@@ -1253,16 +1253,34 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
         configurable: true,
         value: fakeContentWindow,
       })
+      const bridgeNonce = extractBridgeNonceFromUrl(iframe.getAttribute('src'))
+      expect(bridgeNonce).toBeTruthy()
+
+      // 先完成带合法 nonce 的文档握手
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: 'null',
+          source: fakeContentWindow as unknown as Window,
+          data: {
+            channel: MP_PLUGIN_BRIDGE_CHANNEL,
+            version: 1,
+            type: 'ready',
+            nonce: bridgeNonce,
+          },
+        }),
+      )
 
       // 模拟 bridge GET 请求，不应触发刷新循环
       window.dispatchEvent(
         new MessageEvent('message', {
+          origin: 'null',
           source: fakeContentWindow as unknown as Window,
           data: {
             channel: MP_PLUGIN_BRIDGE_CHANNEL,
             version: 1,
             type: 'request',
             id: 'req-get-1',
+            nonce: bridgeNonce,
             method: 'fetch',
             payload: { path: 'config', method: 'GET' },
           },
@@ -1274,12 +1292,14 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
       // 模拟 bridge POST 保存配置
       window.dispatchEvent(
         new MessageEvent('message', {
+          origin: 'null',
           source: fakeContentWindow as unknown as Window,
           data: {
             channel: MP_PLUGIN_BRIDGE_CHANNEL,
             version: 1,
             type: 'request',
             id: 'req-post-1',
+            nonce: bridgeNonce,
             method: 'fetch',
             payload: { path: 'config', method: 'POST', body: { enabled: true } },
           },
