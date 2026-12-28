@@ -89,6 +89,8 @@ const (
 	HostFeatureNetFetch                   = "net.fetch.v1"
 	HostFeatureStorageBridge              = "storage.bridge.v1"
 	HostFeatureStorageDelete              = "storage.delete.v1"
+	// HostFeatureStorageMove 表示宿主支持 POST /host/v1/storage/move 受控本地文件/目录移动（需独立高危权限 storage:move）。
+	HostFeatureStorageMove                = "storage.move.v1"
 	HostFeatureMediaRecognize       = "media.recognize.v1"
 	HostFeatureMediaServerRefresh   = "mediaserver.refresh.v1"
 	HostFeatureCrossPluginRPC       = "plugin.call.v1"

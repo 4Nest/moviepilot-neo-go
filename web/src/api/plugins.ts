@@ -278,6 +278,18 @@ const BUILTIN_PERMISSION_CATALOG: Record<
     risk: 'high',
     high_risk: true,
   },
+  'storage:delete': {
+    name: '删除已授权存储文件与目录',
+    description: '高危：可在宿主已授权下载/媒体/转移根目录内执行受控文件或目录删除，或随整理记录联动删除源/目标文件（独立高危权限，绝不默认授予也不由 storage:write 隐式包含）。',
+    risk: 'high',
+    high_risk: true,
+  },
+  'storage:move': {
+    name: '受控移动本地存储文件与目录',
+    description: '高危：可在宿主已配置的下载根目录与整理/监控目录根之间受控移动本地文件或目录（支持 dry-run、同盘防覆盖 rename 与跨盘校验复制替换；独立高危权限，绝不默认授予也不由 storage:write 或 storage:delete 隐式包含）。',
+    risk: 'high',
+    high_risk: true,
+  },
   'media:recognize': {
     name: '调用媒体名称识别',
     description: '调用宿主 NeoLex v2 媒体解析引擎识别文件名与路径。',
@@ -314,7 +326,7 @@ const BUILTIN_PERMISSION_CATALOG: Record<
 
 /**
  * 按计划 C4 与 pkg/pluginsdk 判定是否为高危权限：
- * storage:write、downloader:write、plugin:call:*、ui:esm、user:write、site:fetch 或后端 high_risk/risk_level=high。
+ * storage:write、storage:delete、storage:move、downloader:write、plugin:call:*、ui:esm、user:write、site:fetch 或后端 high_risk/risk_level=high。
  */
 export function isHighRiskPermission(
   permission: string,
@@ -325,7 +337,15 @@ export function isHighRiskPermission(
     return true
   }
   const p = (permission || '').trim()
-  if (p === 'storage:write' || p === 'downloader:write' || p === 'ui:esm' || p === 'user:write' || p === 'site:fetch') {
+  if (
+    p === 'storage:write' ||
+    p === 'storage:delete' ||
+    p === 'storage:move' ||
+    p === 'downloader:write' ||
+    p === 'ui:esm' ||
+    p === 'user:write' ||
+    p === 'site:fetch'
+  ) {
     return true
   }
   if (p === 'plugin:call:*' || p.startsWith('plugin:call:')) {

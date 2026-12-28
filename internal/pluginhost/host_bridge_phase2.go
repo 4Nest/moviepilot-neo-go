@@ -706,6 +706,11 @@ func (m *Manager) registerPhase2HostRoutes(
 		m.handleHostStorageDeleteDirectory(w, r, mp)
 	}))
 
+	// ==================== #469：高危受控本地存储移动（独立 storage:move 权限 + 白名单根目录 + 防覆盖同盘/跨盘原子替换 + 审计日志） ====================
+	mux.HandleFunc("/host/v1/storage/move", withAuth(pluginsdk.PermStorageMove, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
+		m.handleHostStorageMove(w, r, mp)
+	}))
+
 	// ==================== #10：整理历史联动删除（transfer:write；删源/目标文件须叠加 storage:delete） ====================
 	mux.HandleFunc("/host/v1/transfer/history/delete", withAuth(pluginsdk.PermTransferWrite, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
 		if r.Method != http.MethodPost {

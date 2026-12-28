@@ -932,6 +932,7 @@ var (
 	_ pluginhost.DownloaderControlGateway         = (*pluginDownloaderAdapter)(nil)
 	_ pluginhost.DownloaderAwareSavePathValidator = (*pluginDownloaderAdapter)(nil)
 	_ pluginhost.DownloaderHostPathBinder         = (*pluginDownloaderAdapter)(nil)
+	_ pluginhost.DownloaderLocalRootProvider      = (*pluginDownloaderAdapter)(nil)
 )
 
 type pluginDownloaderAdapter struct {
@@ -1558,6 +1559,155 @@ func (a *pluginDownloaderAdapter) collectConfiguredWhitelistRoots(ctx context.Co
 	}
 
 	return roots
+}
+
+// appendDownloaderLocalMappingRoots 仅提取 path_mapping 配置中的宿主机本地侧路径（local_prefix / local / to / local_path），
+// 供受控本地文件移动白名单使用，避免将容器远端路径误当作宿主机本地根。
+func appendDownloaderLocalMappingRoots(dst *[]string, raw any) {
+	if raw == nil {
+		return
+	}
+	appendLocal := func(local string) {
+		if p := extractLocalDownloadWhitelistPath(local, "local"); p != "" {
+			*dst = append(*dst, p)
+		}
+	}
+	parseLine := func(line string) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			return
+		}
+		searchStart := 0
+		if len(trimmed) >= 2 && ((trimmed[0] >= 'A' && trimmed[0] <= 'Z') || (trimmed[0] >= 'a' && trimmed[0] <= 'z')) && trimmed[1] == ':' {
+			searchStart = 2
+		}
+		relIdx := strings.IndexByte(trimmed[searchStart:], ':')
+		if relIdx <= 0 {
+			return
+		}
+		idx := searchStart + relIdx
+		appendLocal(trimmed[idx+1:])
+	}
+	parseText := func(text string) {
+		for _, seg := range strings.FieldsFunc(text, func(r rune) bool {
+			return r == '\n' || r == '\r' || r == ';'
+		}) {
+			parseLine(seg)
+		}
+	}
+	switch v := raw.(type) {
+	case []downloader.PathMapping:
+		for _, pm := range v {
+			appendLocal(pm.LocalPrefix)
+		}
+	case [][]string:
+		for _, pair := range v {
+			if len(pair) >= 2 {
+				appendLocal(pair[1])
+			}
+		}
+	case []string:
+		for _, line := range v {
+			parseText(line)
+		}
+	case string:
+		parseText(v)
+	case []any:
+		for _, item := range v {
+			switch it := item.(type) {
+			case []any:
+				if len(it) >= 2 {
+					l, _ := it[1].(string)
+					appendLocal(l)
+				}
+			case []string:
+				if len(it) >= 2 {
+					appendLocal(it[1])
+				}
+			case map[string]any:
+				appendLocal(firstNonEmptyMapStr(it, "local_prefix", "local", "to", "local_path"))
+			case string:
+				parseText(it)
+			}
+		}
+	}
+}
+
+// ListDownloaderLocalRoots 返回宿主全部已启用下载器配置的宿主机本地下载根目录，
+// 供 /host/v1/storage/move 构建本地目录白名单边界（严禁包含凭据）。
+func (a *pluginDownloaderAdapter) ListDownloaderLocalRoots(ctx context.Context) ([]string, error) {
+	seen := make(map[string]struct{})
+	var roots []string
+	addRoot := func(raw string) {
+		p := extractLocalDownloadWhitelistPath(raw, "local")
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if !filepath.IsAbs(clean) || clean == "/" {
+			return
+		}
+		if _, dup := seen[clean]; !dup {
+			seen[clean] = struct{}{}
+			roots = append(roots, clean)
+		}
+	}
+	addMappings := func(raw any) {
+		var tmp []string
+		appendDownloaderLocalMappingRoots(&tmp, raw)
+		for _, p := range tmp {
+			addRoot(p)
+		}
+	}
+
+	if a.dl != nil {
+		for _, name := range a.dl.ListNames() {
+			if instCfg, ok := a.dl.GetConfig(name); ok {
+				addRoot(instCfg.SavePath)
+				addRoot(instCfg.BTSavePath)
+				addRoot(instCfg.DownloadRoot)
+				addMappings(instCfg.PathMappings)
+			}
+		}
+	}
+
+	if store := a.getConfigStore(); store != nil {
+		if rawDLs, ok, err := store.GetConfig(ctx, "Downloaders"); err == nil && ok && rawDLs != nil {
+			var arr []any
+			switch typed := rawDLs.(type) {
+			case []any:
+				arr = typed
+			default:
+				if b, merr := json.Marshal(rawDLs); merr == nil {
+					_ = json.Unmarshal(b, &arr)
+				}
+			}
+			for _, it := range arr {
+				m, ok := it.(map[string]any)
+				if !ok {
+					continue
+				}
+				if enabled, exists := m["enabled"].(bool); exists && !enabled {
+					continue
+				}
+				cfgMap, _ := m["config"].(map[string]any)
+				addRoot(firstNonEmptyMapStr(m, "save_path"))
+				addRoot(firstNonEmptyMapStr(m, "bt_save_path"))
+				addRoot(firstNonEmptyMapStr(m, "download_root"))
+				addMappings(m["path_mapping"])
+				addMappings(m["path_mappings"])
+				if cfgMap != nil {
+					addRoot(firstNonEmptyMapStr(cfgMap, "save_path"))
+					addRoot(firstNonEmptyMapStr(cfgMap, "bt_save_path"))
+					addRoot(firstNonEmptyMapStr(cfgMap, "download_root"))
+					addMappings(cfgMap["path_mapping"])
+					addMappings(cfgMap["path_mappings"])
+				}
+			}
+		}
+	}
+
+	return roots, nil
 }
 
 func (a *pluginDownloaderAdapter) matchConfiguredSavePathWhitelist(ctx context.Context, dlName, cleanSavePath string) bool {

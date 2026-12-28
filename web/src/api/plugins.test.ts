@@ -26,3 +26,30 @@ describe('Issue #457: net:fetch 权限目录与风险分级一致性', () => {
     expect(isHighRiskPermission('site:fetch')).toBe(true)
   })
 })
+
+describe('Issue #469: storage:move 独立高危权限目录与边界一致性', () => {
+  it('storage:move 在前端权限目录中定级为 high 且标记为高危', () => {
+    const desc = describePermission('storage:move')
+    expect(desc.permission).toBe('storage:move')
+    expect(desc.name).toBe('受控移动本地存储文件与目录')
+    expect(desc.risk).toBe('high')
+    expect(desc.high_risk).toBe(true)
+    expect(desc.description).toContain('dry-run')
+    expect(desc.description).toContain('storage:write')
+    expect(desc.description).toContain('storage:delete')
+    expect(isHighRiskPermission('storage:move')).toBe(true)
+  })
+
+  it('storage:write 与 storage:delete 均保持高危且与 storage:move 语义分离', () => {
+    const writeDesc = describePermission('storage:write')
+    expect(writeDesc.risk).toBe('high')
+    expect(writeDesc.high_risk).toBe(true)
+    expect(writeDesc.description).not.toContain('storage:move')
+
+    const deleteDesc = describePermission('storage:delete')
+    expect(deleteDesc.risk).toBe('high')
+    expect(deleteDesc.high_risk).toBe(true)
+    expect(isHighRiskPermission('storage:delete')).toBe(true)
+    expect(deleteDesc.description).not.toContain('storage:move')
+  })
+})

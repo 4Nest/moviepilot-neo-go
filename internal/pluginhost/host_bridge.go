@@ -233,6 +233,9 @@ func (m *Manager) HostFeatures() []string {
 	if m.caps.Directories != nil || m.caps.Storage != nil {
 		features = append(features, pluginsdk.HostFeatureStorageDelete)
 	}
+	if m.hasStorageMoveRootSource() {
+		features = append(features, pluginsdk.HostFeatureStorageMove)
+	}
 	if m.caps.MediaRecognize != nil {
 		features = append(features, pluginsdk.HostFeatureMediaRecognize)
 	}
