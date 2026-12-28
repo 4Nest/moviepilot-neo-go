@@ -72,7 +72,7 @@ if [ -n "$GO_FILES" ]; then
   CGO_ENABLED=0 go vet ./...
   CGO_ENABLED=0 go build -o /dev/null ./cmd/mp-neo
 
-  # 提取改动到的主模块 Go 包（排除独立子模块 pkg/pluginsdk，兼容 macOS/Linux）
+  # 提取改动到的主模块 Go 包（排除独立子模块如 pkg/pluginsdk 及 docs/plugin-sdk/templates/*，兼容 macOS/Linux）
   GO_PKGS="$(
     printf '%s\n' "$GO_FILES" \
       | grep -E '\.go$' \
@@ -80,7 +80,16 @@ if [ -n "$GO_FILES" ]; then
       | while IFS= read -r f; do [ -n "$f" ] && dirname "$f"; done \
       | sort -u \
       | while IFS= read -r dir; do
-          if [ -d "$dir" ] && ls "$dir"/*.go >/dev/null 2>&1; then
+          cur="$dir"
+          in_submod=0
+          while [ "$cur" != "." ] && [ "$cur" != "/" ]; do
+            if [ -f "$cur/go.mod" ]; then
+              in_submod=1
+              break
+            fi
+            cur="$(dirname "$cur")"
+          done
+          if [ "$in_submod" -eq 0 ] && [ -d "$dir" ] && ls "$dir"/*.go >/dev/null 2>&1; then
             echo "./$dir"
           fi
         done

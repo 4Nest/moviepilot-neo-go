@@ -827,7 +827,7 @@ type Config struct {
 	PluginsDir            string        // 扫描目录：<CONFIG_DIR>/plugins
 	ConfigDir             string        // <CONFIG_DIR>，用于 plugin_data/、plugin_tmp/、plugin_backups/（空则取 PluginsDir 父目录）
 	RunDir                string        // Unix Socket 与 pids 存放目录（Socket 路径过长自动回退到 /tmp 短路径）
-	CoreVersion           string        // 当前核心版本号（注入 MP_CORE_VERSION，默认 "v2.0.0-go"）
+	CoreVersion           string        // 当前核心版本号（注入 MP_CORE_VERSION，默认 "dev"）
 	Superuser             string        // 本地超级管理员用户名（默认 "admin"）
 	HookTimeout                time.Duration // 同步拦截 Hook 硬超时上限（默认 800ms）
 	SyncHookTimeout            time.Duration // 同步链式业务 Hook 单插件硬超时上限（默认 3s）
@@ -856,7 +856,7 @@ func (c *Config) applyDefaults() {
 		c.Superuser = "admin"
 	}
 	if c.CoreVersion == "" {
-		c.CoreVersion = "v2.0.0-go"
+		c.CoreVersion = "dev"
 	}
 	if c.HookTimeout <= 0 {
 		c.HookTimeout = DefaultHookTimeout

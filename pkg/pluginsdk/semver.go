@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// Semver 表示解析后的语义化版本号，兼容 MoviePilot-Neo-Go 的 v2.0.0-go 等发行通道后缀。
+// Semver 表示解析后的语义化版本号（遵循 v1.0.x 正式版与 -dev.<sha>/-beta.<sha> 预发布号，并向下兼容历史 -go 发行形态后缀）。
 type Semver struct {
 	Major      int
 	Minor      int
@@ -157,7 +157,7 @@ func isReleaseFlavorSuffix(pre string) bool {
 }
 
 // CompareSemver 比较两个语义化版本号：a < b 返回 -1，a == b 返回 0，a > b 返回 1。
-// 对 v2.0.0-go 这类发行形态后缀视为与 2.0.0 等价正式版，避免与 min_core_version: "2.0.0" 误判不兼容。
+// 对历史 -go 等发行形态后缀视为等价正式版（如 v1.0.15-go == 1.0.15），而 -dev/-beta/-alpha/-rc 按标准 SemVer 严格小于同号正式版。
 func CompareSemver(aStr, bStr string) (int, error) {
 	a, err := ParseSemver(aStr)
 	if err != nil {

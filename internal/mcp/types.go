@@ -600,7 +600,7 @@ func (b *Backend) version() string {
 	if b != nil && b.Version != "" {
 		return b.Version
 	}
-	return "2.0.0-neo-go"
+	return "dev"
 }
 
 func (b *Backend) superuser() string {

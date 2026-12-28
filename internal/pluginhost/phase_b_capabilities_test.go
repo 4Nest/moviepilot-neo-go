@@ -470,7 +470,7 @@ requires:
 	mgr, err := pluginhost.NewManager(pluginhost.Config{
 		PluginsDir:  pluginsDir,
 		ConfigDir:   configDir,
-		CoreVersion: "v2.0.0-go",
+		CoreVersion: "v1.0.16",
 	}, pluginhost.Capabilities{
 		EventBus:           bus,
 		Events:             bus,
@@ -520,7 +520,7 @@ requires:
 	}
 
 	_, envBody, _, err := mgr.InvokeAction(ctx, "HyrulePlug", "/env", http.MethodGet, nil, nil)
-	if err != nil || !strings.Contains(string(envBody), "mycustombin") || !strings.Contains(string(envBody), "v2.0.0-go") || !strings.Contains(string(envBody), "plugin_data") {
+	if err != nil || !strings.Contains(string(envBody), "mycustombin") || !strings.Contains(string(envBody), "v1.0.16") || !strings.Contains(string(envBody), "plugin_data") {
 		t.Fatalf("B2/B3 环境变量注入异常: %v %s", err, string(envBody))
 	}
 

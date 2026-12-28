@@ -1,6 +1,6 @@
 # MoviePilot-Neo-Go Plugin API v1 完整开发规范（AI-Friendly Single-File Spec）
 
-> **适用版本**：MoviePilot-Neo-Go `v2.x`（`api_version: 1`）
+> **适用版本**：MoviePilot-Neo-Go `v1.0.x`（`api_version: 1`）
 > **运行形态**：一期统一采用 `runtime: binary`（独立子进程 + Unix Domain Socket 双向 HTTP/JSON 通信；任何语言只要实现本协议均可开发，Go 开发者推荐使用 `github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk`）。
 > **架构红线**：插件**严禁**直连宿主 SQLite/PostgreSQL 数据库、**严禁**读取宿主 `app.env` 或站点 Cookie / 115 凭据 / Emby API Key / TMDB Key；全部受权能力必须经由宿主 UDS `/host/v1/*` 能力桥按「`manifest.yaml` 声明 ∩ 用户授权快照」最小权限原则调用。
 
@@ -44,8 +44,8 @@ id: HyruleSubtitleStarter         # 必需：^[A-Za-z][A-Za-z0-9_-]{1,63}$
 storage_namespace: HyruleSubtitleStarter # 可选，默认同 id（用于 plugindata / PluginConfig:<ns> 隔离）
 name: 海拉鲁字幕工坊示例
 version: 1.0.0                    # 必需：SemVer（如 1.0.0 / 1.2.3-rc.1）
-min_core_version: "2.0.0"         # 可选：最低兼容核心版本（兼容 v2.0.0-go 后缀）
-max_core_version: "3.0.0"         # 可选：最高兼容核心版本
+min_core_version: "1.0.16"        # 可选：最低兼容核心版本（遵循标准 SemVer，详见 2.3 节）
+max_core_version: "1.9.9"         # 可选：最高兼容核心版本
 description: 演示 Multipart 上传、事件与游标补拉、识别/TMDB、Emby 局部刷新、字幕写回、工作流节点与 MCP 工具
 author: CommunityDev
 author_url: https://github.com/example/hyrule-starter
@@ -209,6 +209,17 @@ ui:
 
 > **授权快照机制**：宿主将用户批准的权限持久化在 `systemconfig` 的 `PluginGrants:<id>`（含 `version`、`granted[]`、`granted_at`、`granted_by`）。运行期宿主能力桥校验「`manifest.yaml` 声明 ∩ 用户授权快照」。插件升级后若新增未授权权限，对应端点立即返回 `403`，插件列表呈现 `grant_status: "pending_grant"`（待授权），待管理员重新确认后自动生效。
 
+### 2.3 宿主版本与 `min_core_version` 约定
+
+- **正式版本口径**：MoviePilot-Neo-Go 正式版本遵循 `v1.0.x`（当前最新正式版 `v1.0.15`，下一目标正式版 `v1.0.16`）；未通过 `-ldflags` 注入版本号的裸编译与本地开发构建默认上报 `dev`（宿主与 `conformance` 对非 SemVer 的 `dev` 默认放行，便于本地调试）。
+- **非 Tag 预发布构建**：`main` / `beta` / `Makefile` 在非正式 Tag 提交上构建时，由 `scripts/resolve_version.sh` 基于最近正式 Tag 自动递增 patch 位，上报下一目标版本的预发布号：
+  - `beta` 通道：`v1.0.16-beta.<short_sha>`；
+  - `main` / `latest` / `sha-only` / `Makefile` 本地构建：`v1.0.16-dev.<short_sha>`（若 `HEAD` 恰好位于正式版 Tag 且非强制 `beta` 通道，则直接上报该精确正式 Tag）。
+- **SemVer 兼容性比较**：宿主按标准 SemVer 判定 `[min_core_version, max_core_version]`（预发布版严格小于同号正式版，即 `v1.0.15 < v1.0.16-0 < v1.0.16-beta.<sha> / v1.0.16-dev.<sha> < v1.0.16`；同时向下兼容历史 `-go` 发行形态后缀）：
+  - 仅依赖已有正式版能力的插件，可声明对应正式版（如 `min_core_version: "1.0.15"`）或留空；
+  - 依赖未发布新能力（仅在 `main`/`beta` 中可用）的插件，测试阶段可声明预发布下界（如 `min_core_version: "1.0.16-0"`）以放行 `v1.0.16-dev.<sha>` / `v1.0.16-beta.<sha>` 并拒绝旧正式版 `v1.0.15`，待目标正式版发布后正式上架再对齐为正式版号（如 `min_core_version: "1.0.16"`）；
+  - 可选增强能力优先通过 `InitRequest.HostFeatures` 或 `GET /host/v1/capabilities` 运行时探测并优雅降级，避免为单个可选特性一刀切抬高 `min_core_version`。
+
 ---
 
 ## 3. 进程生命周期、环境变量与孤儿进程双保险
@@ -224,7 +235,7 @@ ui:
 | `MP_PLUGIN_DIR` | 插件安装目录绝对路径 |
 | `MP_PLUGIN_DATA_DIR` | 插件私有持久化数据目录 `<CONFIG_DIR>/plugin_data/<id>`（升级/卸载默认保留） |
 | `MP_PLUGIN_TEMP_DIR` | 插件临时目录 `<CONFIG_DIR>/plugin_tmp/<id>`（宿主启动时自动清理 24h 前旧文件） |
-| `MP_CORE_VERSION` | 宿主核心版本（如 `v2.0.0-go`） |
+| `MP_CORE_VERSION` | 宿主核心版本（如 `v1.0.16`、`v1.0.16-beta.<sha>`、`v1.0.16-dev.<sha>` 或本地裸编译 `dev`） |
 | `MP_PARENT_WATCH` | 值为 `stdin` 时，插件必须在 stdin 收到 EOF 时 ≤ 1 秒优雅退出；未设置时不得因 `/dev/null` 自杀 |
 | `MP_PLUGIN_BIN_<NAME>` | `requires.binaries` 探测到的外部二进制绝对路径（如 `MP_PLUGIN_BIN_FFMPEG=/usr/bin/ffmpeg`） |
 
@@ -974,7 +985,7 @@ export interface PluginMountContext {
       "name": "海拉鲁字幕工坊示例",
       "version": "1.0.0",
       "api_version": 1,
-      "min_core_version": "2.0.0",
+      "min_core_version": "1.0.15",
       "description": "...",
       "author": "CommunityDev",
       "permissions": ["kv:read", "storage:read", "storage:write"],

@@ -268,7 +268,7 @@ mcp_tools:
 						Version:        "1.1.0",
 						APIVersion:     1,
 						Runtime:        "binary",
-						MinCoreVersion: "v2.0.0",
+						MinCoreVersion: "1.0.15",
 						Permissions:    []string{"kv:read", "storage:write"},
 						Artifacts: map[string]pluginsdk.RegistryArtifact{
 							runtime.GOOS + "/" + runtime.GOARCH: {
@@ -306,7 +306,7 @@ mcp_tools:
 	pluginMgr, err := pluginhost.NewManager(pluginhost.Config{
 		PluginsDir:          pluginsDir,
 		ConfigDir:           tmpDir,
-		CoreVersion:         "v2.0.0-go",
+		CoreVersion:         "v1.0.16",
 		Superuser:           boot.Superuser,
 		ProxySignSecret:     []byte(boot.ResourceSecretKey),
 		OfficialRegistryURL: customRegSrv.URL + "/missing-official.json",
