@@ -343,6 +343,7 @@ type DownloaderSnapshot struct {
 //     不一致或下载器未提供 added_on 时拒绝删除（Deleted=false，Message 给出原因）。
 //
 // 快照中 added_on 缺失或为 0 时，自动化插件应放弃删除，切勿退化为不带 AddedOn 的 hash-only 删除。
+// rTorrent 的 added_on 是任务载入当前进程的时间，重启后会变化；因此不匹配时应重新获取快照并确认任务，勿持久化旧值反复重试。
 // 校验与删除是两次下载器调用（下载器均无条件删除接口），只能缩小竞态窗口，无法完全消除。
 //
 // DeleteFiles=false 仅移除下载器任务，不删除任何磁盘文件（含已被移动到其他目录的文件）。
