@@ -2800,9 +2800,24 @@ func (a *pluginMediaSearchAdapter) SearchMedia(ctx context.Context, req pluginsd
 	return &pluginsdk.MediaSearchResponse{Items: out}, nil
 }
 
+const maxNetFetchResponseBytes = pluginsdk.MaxNetFetchResponseBytes
+
+type netFetchResponseTooLargeError struct {
+	limitBytes int64
+}
+
+func (e netFetchResponseTooLargeError) Error() string {
+	return fmt.Sprintf("外网响应体超过最大限制 (%d MiB)", e.limitBytes>>20)
+}
+
+func (e netFetchResponseTooLargeError) Unwrap() error {
+	return pluginsdk.ErrResponseTooLarge
+}
+
 type pluginNetFetchAdapter struct {
-	proxyURLProvider func(ctx context.Context) string
-	directClient     *http.Client
+	proxyURLProvider    func(ctx context.Context) string
+	directClient        *http.Client
+	allowPrivateForTest bool // 仅用于包内单测连接本地 httptest 服务，生产路径恒为 false
 }
 
 func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetFetchRequest) (*pluginsdk.NetFetchResponse, error) {
@@ -2821,7 +2836,7 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 		timeout = 30 * time.Second
 	}
 
-	if err := notify.ValidateExternalURL(ctx, req.URL, false); err != nil {
+	if err := notify.ValidateExternalURL(ctx, req.URL, a.allowPrivateForTest); err != nil {
 		return nil, err
 	}
 
@@ -2851,14 +2866,14 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 					if len(via) >= 5 {
 						return errors.New("重定向次数过多")
 					}
-					return notify.ValidateExternalURL(r.Context(), r.URL.String(), false)
+					return notify.ValidateExternalURL(r.Context(), r.URL.String(), a.allowPrivateForTest)
 				},
 			}
 			closeIdle = tr.CloseIdleConnections
 		}
 	}
 	if cli == nil {
-		cli = notify.NewSSRFSafeHTTPClient(timeout, false)
+		cli = notify.NewSSRFSafeHTTPClient(timeout, a.allowPrivateForTest)
 		if tr, ok := cli.Transport.(*http.Transport); ok && tr != nil {
 			closeIdle = tr.CloseIdleConnections
 		}
@@ -2892,10 +2907,15 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 	}
 	defer resp.Body.Close()
 
-	const maxFetchBody = 8 << 20
-	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxFetchBody))
+	if resp.ContentLength > maxNetFetchResponseBytes {
+		return nil, netFetchResponseTooLargeError{limitBytes: maxNetFetchResponseBytes}
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxNetFetchResponseBytes+1))
 	if rerr != nil {
 		return nil, rerr
+	}
+	if int64(len(raw)) > maxNetFetchResponseBytes {
+		return nil, netFetchResponseTooLargeError{limitBytes: maxNetFetchResponseBytes}
 	}
 	outHeaders := make(map[string]string)
 	for _, k := range []string{"Content-Type", "ETag", "Last-Modified", "Retry-After"} {

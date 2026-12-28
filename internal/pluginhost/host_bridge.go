@@ -2454,6 +2454,14 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				writeBridgePolicyDenied(w, err.Error())
 				return
 			}
+			if errors.Is(err, pluginsdk.ErrResponseTooLarge) {
+				writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{
+					Success: false,
+					Code:    pluginsdk.HostErrorCodeResponseTooLarge,
+					Message: err.Error(),
+				})
+				return
+			}
 			writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
