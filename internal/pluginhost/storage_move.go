@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -31,12 +32,13 @@ var (
 	errStorageMoveTargetExists = errors.New("目标路径已存在（拒绝覆盖）")
 )
 
-// storageMoveHooks 仅供包内测试注入跨盘 EXDEV、复制故障、校验损坏与删源失败钩子，生产环境为 nil。
+// storageMoveHooks 仅供包内测试注入跨盘 EXDEV、复制故障、校验损坏、删源失败与空父目录删除钩子，生产环境为 nil。
 type storageMoveHooks struct {
-	rename        func(oldpath, newpath string) error
-	copyFileHook  func(src, dst string) error
-	afterCopyHook func(tmpPath string) error
-	removeSource  func(path string, isDir bool) error
+	rename         func(oldpath, newpath string) error
+	copyFileHook   func(src, dst string) error
+	afterCopyHook  func(tmpPath string) error
+	removeSource   func(path string, isDir bool) error
+	removeEmptyDir func(dir string) error
 }
 
 // hasStorageMoveRootSource 判断宿主是否已装配至少一个本地白名单目录来源（目录配置/下载器本地根/存储桥），
@@ -484,36 +486,81 @@ func (m *Manager) validateSourceDirTree(rootDir string, allowedRoots []string) e
 }
 
 type storageMovePlan struct {
-	rawSource string
-	realSrc   string
-	srcInfo   os.FileInfo
-	targetDir string
-	finalDest string
-	conflict  bool
+	rawSource       string
+	cleanSrc        string
+	realSrc         string
+	srcInfo         os.FileInfo
+	targetDir       string
+	finalDest       string
+	conflict        bool
+	cleanSourceRoot string
+	boundaryRoots   []string
+}
+
+// validateAndCollectPreserveDirs 校验 preserve_dirs 的每一项输入（fail-closed 返回 400），
+// 并构建同时包含 clean 绝对路径与存在/可解析真实路径的受保护集合。
+func validateAndCollectPreserveDirs(rawDirs []string) ([]string, error) {
+	if len(rawDirs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(rawDirs)*2)
+	out := make([]string, 0, len(rawDirs)*2)
+	add := func(p string) {
+		p = filepath.Clean(p)
+		if p == "" || p == "." {
+			return
+		}
+		if _, dup := seen[p]; !dup {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	for idx, raw := range rawDirs {
+		if err := rejectUnsafePath(raw); err != nil {
+			return nil, fmt.Errorf("%w: preserve_dirs[%d] 无效: %v", errStorageMoveBadRequest, idx, err)
+		}
+		clean := filepath.Clean(strings.TrimSpace(raw))
+		if !filepath.IsAbs(clean) {
+			return nil, fmt.Errorf("%w: preserve_dirs[%d] 必须为绝对路径", errStorageMoveBadRequest, idx)
+		}
+		add(clean)
+		if realPath, err := filepath.EvalSymlinks(clean); err == nil {
+			add(realPath)
+		} else if resolved, rErr := resolvePathForRootCheck(clean, false); rErr == nil {
+			add(resolved)
+		}
+	}
+	return out, nil
 }
 
 func (m *Manager) buildStorageMovePlans(
 	ctx context.Context,
 	req pluginsdk.StorageMoveRequest,
-) (realTargetDir string, allowedRoots []string, plans []storageMovePlan, err error) {
+) (realTargetDir string, allowedRoots []string, preservedDirs []string, plans []storageMovePlan, err error) {
+	preservedDirs, err = validateAndCollectPreserveDirs(req.PreserveDirs)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+
 	allowedRoots, err = m.collectStorageMoveAllowedRoots(ctx)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	if len(allowedRoots) == 0 {
-		return "", nil, nil, fmt.Errorf("%w: 宿主未配置任何有效的本地下载、整理或监控白名单根目录（fail-closed）", ErrStoragePolicyDenied)
+		return "", nil, nil, nil, fmt.Errorf("%w: 宿主未配置任何有效的本地下载、整理或监控白名单根目录（fail-closed）", ErrStoragePolicyDenied)
 	}
 
 	realTargetDir, err = m.resolveMoveDirectoryPath(req.TargetPath, allowedRoots, "target_path")
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 
-	var realSourceRoot string
+	var cleanSourceRoot, realSourceRoot string
 	if strings.TrimSpace(req.SourceRoot) != "" {
+		cleanSourceRoot = filepath.Clean(strings.TrimSpace(req.SourceRoot))
 		realSourceRoot, err = m.resolveMoveDirectoryPath(req.SourceRoot, allowedRoots, "source_root")
 		if err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, nil, err
 		}
 	}
 
@@ -522,61 +569,61 @@ func (m *Manager) buildStorageMovePlans(
 
 	for idx, item := range req.Items {
 		if err := rejectUnsafePath(item.Path); err != nil {
-			return "", nil, nil, fmt.Errorf("%w: items[%d].path 无效: %v", ErrStoragePolicyDenied, idx, err)
+			return "", nil, nil, nil, fmt.Errorf("%w: items[%d].path 无效: %v", ErrStoragePolicyDenied, idx, err)
 		}
 		cleanSrc := filepath.Clean(strings.TrimSpace(item.Path))
 		if !filepath.IsAbs(cleanSrc) {
-			return "", nil, nil, fmt.Errorf("%w: items[%d].path 必须为绝对路径", ErrStoragePolicyDenied, idx)
+			return "", nil, nil, nil, fmt.Errorf("%w: items[%d].path 必须为绝对路径", ErrStoragePolicyDenied, idx)
 		}
 		if err := m.isForbiddenStorageMovePath(cleanSrc); err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, nil, err
 		}
 
 		// 先按最近已存在祖先解析白名单边界，防止通过 404/403 差异探测白名单根目录外文件是否存在
 		preResolvedSrc, preErr := resolvePathForRootCheck(cleanSrc, false)
 		if preErr != nil {
-			return "", nil, nil, fmt.Errorf("%w: 解析源路径失败: %v", ErrStoragePolicyDenied, preErr)
+			return "", nil, nil, nil, fmt.Errorf("%w: 解析源路径失败: %v", ErrStoragePolicyDenied, preErr)
 		}
 		preResolvedSrc = filepath.Clean(preResolvedSrc)
 		if err := m.isForbiddenStorageMovePath(preResolvedSrc); err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, nil, err
 		}
 		if !isStrictSubpathOfAnyRoot(preResolvedSrc, allowedRoots) {
-			return "", nil, nil, fmt.Errorf("%w: 源路径 %q 必须位于宿主已配置下载/整理/监控根目录的严格子路径内", ErrStoragePolicyDenied, item.Path)
+			return "", nil, nil, nil, fmt.Errorf("%w: 源路径 %q 必须位于宿主已配置下载/整理/监控根目录的严格子路径内", ErrStoragePolicyDenied, item.Path)
 		}
 
 		// Lstat 源本身，严禁移动符号链接或特殊设备文件
 		linfo, lerr := os.Lstat(cleanSrc)
 		if lerr != nil {
 			if os.IsNotExist(lerr) {
-				return "", nil, nil, fmt.Errorf("%w: %s", ErrStorageNotFound, cleanSrc)
+				return "", nil, nil, nil, fmt.Errorf("%w: %s", ErrStorageNotFound, cleanSrc)
 			}
-			return "", nil, nil, fmt.Errorf("%w: 无法访问源路径: %v", ErrStoragePolicyDenied, lerr)
+			return "", nil, nil, nil, fmt.Errorf("%w: 无法访问源路径: %v", ErrStoragePolicyDenied, lerr)
 		}
 		if linfo.Mode()&os.ModeSymlink != 0 {
-			return "", nil, nil, fmt.Errorf("%w: 禁止移动符号链接 %q", ErrStoragePolicyDenied, item.Path)
+			return "", nil, nil, nil, fmt.Errorf("%w: 禁止移动符号链接 %q", ErrStoragePolicyDenied, item.Path)
 		}
 		if !linfo.Mode().IsRegular() && !linfo.IsDir() {
-			return "", nil, nil, fmt.Errorf("%w: 仅支持移动普通文件或目录 %q", ErrStoragePolicyDenied, item.Path)
+			return "", nil, nil, nil, fmt.Errorf("%w: 仅支持移动普通文件或目录 %q", ErrStoragePolicyDenied, item.Path)
 		}
 
 		// 对源父目录与源本身执行 EvalSymlinks 防逃逸
 		realParent, perr := filepath.EvalSymlinks(filepath.Dir(cleanSrc))
 		if perr != nil {
-			return "", nil, nil, fmt.Errorf("%w: 解析源父目录真实路径失败: %v", ErrStoragePolicyDenied, perr)
+			return "", nil, nil, nil, fmt.Errorf("%w: 解析源父目录真实路径失败: %v", ErrStoragePolicyDenied, perr)
 		}
 		realSrc := filepath.Clean(filepath.Join(realParent, filepath.Base(cleanSrc)))
 		if evalSrc, terr := filepath.EvalSymlinks(cleanSrc); terr == nil {
 			realSrc = filepath.Clean(evalSrc)
 		}
 		if err := m.isForbiddenStorageMovePath(realSrc); err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, nil, err
 		}
 		if !isStrictSubpathOfAnyRoot(realSrc, allowedRoots) {
-			return "", nil, nil, fmt.Errorf("%w: 源路径 %q 必须位于宿主已配置下载/整理/监控根目录的严格子路径内", ErrStoragePolicyDenied, item.Path)
+			return "", nil, nil, nil, fmt.Errorf("%w: 源路径 %q 必须位于宿主已配置下载/整理/监控根目录的严格子路径内", ErrStoragePolicyDenied, item.Path)
 		}
 		if realSourceRoot != "" && !isStrictSubpathOfRoot(realSrc, realSourceRoot) {
-			return "", nil, nil, fmt.Errorf("%w: 源路径 %q 不在指定 source_root 范围内", ErrStoragePolicyDenied, item.Path)
+			return "", nil, nil, nil, fmt.Errorf("%w: 源路径 %q 不在指定 source_root 范围内", ErrStoragePolicyDenied, item.Path)
 		}
 
 		// 校验目标文件名（未传 item.Name 时默认取源基名）
@@ -585,68 +632,82 @@ func (m *Manager) buildStorageMovePlans(
 			destName = filepath.Base(realSrc)
 		}
 		if err := validateSingleLevelMoveName(destName); err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, nil, err
 		}
 
 		finalDest := filepath.Clean(filepath.Join(realTargetDir, destName))
 		if err := m.isForbiddenStorageMovePath(finalDest); err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, nil, err
 		}
 		if !isStrictSubpathOfAnyRoot(finalDest, allowedRoots) {
-			return "", nil, nil, fmt.Errorf("%w: 最终目标路径 %q 必须位于白名单根目录的严格子路径内", ErrStoragePolicyDenied, finalDest)
+			return "", nil, nil, nil, fmt.Errorf("%w: 最终目标路径 %q 必须位于白名单根目录的严格子路径内", ErrStoragePolicyDenied, finalDest)
 		}
 
 		// 禁止源与目标相同、禁止源与目标互为包含关系（含目标目录位于源目录内）
 		if realSrc == finalDest {
-			return "", nil, nil, fmt.Errorf("%w: 源路径与目标路径相同", ErrStoragePolicyDenied)
+			return "", nil, nil, nil, fmt.Errorf("%w: 源路径与目标路径相同", ErrStoragePolicyDenied)
 		}
 		if isPathSameOrUnderRoot(finalDest, realSrc) || isPathSameOrUnderRoot(realTargetDir, realSrc) {
-			return "", nil, nil, fmt.Errorf("%w: 目标路径不能位于源目录之内", ErrStoragePolicyDenied)
+			return "", nil, nil, nil, fmt.Errorf("%w: 目标路径不能位于源目录之内", ErrStoragePolicyDenied)
 		}
 		if isPathSameOrUnderRoot(realSrc, finalDest) {
-			return "", nil, nil, fmt.Errorf("%w: 源路径不能位于目标路径之内", ErrStoragePolicyDenied)
+			return "", nil, nil, nil, fmt.Errorf("%w: 源路径不能位于目标路径之内", ErrStoragePolicyDenied)
 		}
 
 		// 检查目标是否已存在（含物理同源与 symlink 逃逸检查）
 		conflict := false
 		if dInfo, derr := os.Lstat(finalDest); derr == nil {
 			if os.SameFile(linfo, dInfo) {
-				return "", nil, nil, fmt.Errorf("%w: 源路径与目标路径指向同一物理对象", ErrStoragePolicyDenied)
+				return "", nil, nil, nil, fmt.Errorf("%w: 源路径与目标路径指向同一物理对象", ErrStoragePolicyDenied)
 			}
 			if dInfo.Mode()&os.ModeSymlink != 0 {
 				if evalDest, eErr := filepath.EvalSymlinks(finalDest); eErr != nil || !isPathSameOrUnderAnyRoot(filepath.Clean(evalDest), allowedRoots) || m.isForbiddenStorageMovePath(filepath.Clean(evalDest)) != nil {
-					return "", nil, nil, fmt.Errorf("%w: 目标位置存在指向白名单外的符号链接", ErrStoragePolicyDenied)
+					return "", nil, nil, nil, fmt.Errorf("%w: 目标位置存在指向白名单外的符号链接", ErrStoragePolicyDenied)
 				}
 			}
 			conflict = true
 		} else if !os.IsNotExist(derr) {
-			return "", nil, nil, fmt.Errorf("%w: 无法检查目标路径: %v", ErrStoragePolicyDenied, derr)
+			return "", nil, nil, nil, fmt.Errorf("%w: 无法检查目标路径: %v", ErrStoragePolicyDenied, derr)
 		}
 
 		// 目录源前置安全扫描（阻断目录内逃逸 symlink、敏感文件与特殊文件）
 		if linfo.IsDir() {
 			if err := m.validateSourceDirTree(realSrc, allowedRoots); err != nil {
-				return "", nil, nil, err
+				return "", nil, nil, nil, err
 			}
 		}
 
 		// 同批次多 item 目标路径碰撞检测（fail-closed）
 		if prevIdx, dup := seenDest[finalDest]; dup {
-			return "", nil, nil, fmt.Errorf("%w: 批次中第 %d 项与第 %d 项映射到同一目标路径 %q（fail-closed 拒绝）", errStorageMoveBadRequest, prevIdx, idx, destName)
+			return "", nil, nil, nil, fmt.Errorf("%w: 批次中第 %d 项与第 %d 项映射到同一目标路径 %q（fail-closed 拒绝）", errStorageMoveBadRequest, prevIdx, idx, destName)
 		}
 		seenDest[finalDest] = idx
 
+		// 记录本次源路径命中的白名单边界根（含显式 source_root），用于空父目录回收的严格子目录硬边界
+		boundaryRoots := make([]string, 0, 2)
+		for _, root := range allowedRoots {
+			if isStrictSubpathOfRoot(realSrc, root) {
+				boundaryRoots = append(boundaryRoots, root)
+			}
+		}
+		if realSourceRoot != "" && !slices.Contains(boundaryRoots, realSourceRoot) {
+			boundaryRoots = append(boundaryRoots, realSourceRoot)
+		}
+
 		plans = append(plans, storageMovePlan{
-			rawSource: item.Path,
-			realSrc:   realSrc,
-			srcInfo:   linfo,
-			targetDir: realTargetDir,
-			finalDest: finalDest,
-			conflict:  conflict,
+			rawSource:       item.Path,
+			cleanSrc:        cleanSrc,
+			realSrc:         realSrc,
+			srcInfo:         linfo,
+			targetDir:       realTargetDir,
+			finalDest:       finalDest,
+			conflict:        conflict,
+			cleanSourceRoot: cleanSourceRoot,
+			boundaryRoots:   boundaryRoots,
 		})
 	}
 
-	return realTargetDir, allowedRoots, plans, nil
+	return realTargetDir, allowedRoots, preservedDirs, plans, nil
 }
 
 func isEXDEV(err error) bool {
@@ -678,6 +739,152 @@ func (m *Manager) removeMoveSource(src string, isDir bool) error {
 		return os.RemoveAll(src)
 	}
 	return os.Remove(src)
+}
+
+func (m *Manager) removeEmptyParentDir(dir string) error {
+	if m.storageMoveHooks != nil && m.storageMoveHooks.removeEmptyDir != nil {
+		return m.storageMoveHooks.removeEmptyDir(dir)
+	}
+	return os.Remove(dir)
+}
+
+func isDirNotEmptyOrMissing(err error) bool {
+	if err == nil {
+		return false
+	}
+	return os.IsNotExist(err) ||
+		errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOTEMPTY) ||
+		errors.Is(err, syscall.EEXIST)
+}
+
+func formatEmptyParentCleanupWarning(prefix string, err error) string {
+	if err == nil {
+		return sanitizePluginReadText(sanitizeBridgeErrorText(prefix))
+	}
+	detail := err.Error()
+	var pe *os.PathError
+	if errors.As(err, &pe) && pe.Err != nil {
+		detail = pe.Err.Error()
+	}
+	return sanitizePluginReadText(sanitizeBridgeErrorText(fmt.Sprintf("%s: %s", prefix, detail)))
+}
+
+func isPreservedOrAncestor(candidate string, preservedDirs []string) bool {
+	for _, p := range preservedDirs {
+		if isPathSameOrUnderRoot(p, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedRootOrAncestor(candidate string, allowedRoots []string) bool {
+	for _, root := range allowedRoots {
+		if isPathSameOrUnderRoot(root, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStrictSubpathOfAllRoots(candidate string, roots []string) bool {
+	if len(roots) == 0 {
+		return false
+	}
+	for _, root := range roots {
+		if !isStrictSubpathOfRoot(candidate, root) {
+			return false
+		}
+	}
+	return true
+}
+
+// cleanupEmptySourceParents 在单条移动实际移除源路径后，从直接父目录起向上逐级原子回收严格为空的真实父目录。
+// 严格止步于命中的 source_root / 白名单根目录、敏感目录、preserve_dirs（及其祖先）与符号链接；
+// 清理遇到非空或不存在静默停止，权限等异常仅记录脱敏告警且绝不改变已成功的 moved 状态。
+func (m *Manager) cleanupEmptySourceParents(
+	plan storageMovePlan,
+	allowedRoots []string,
+	preservedDirs []string,
+) (cleaned int, warnings []string) {
+	if len(plan.boundaryRoots) == 0 {
+		return 0, nil
+	}
+
+	cur := filepath.Clean(filepath.Dir(plan.cleanSrc))
+	for depth := 0; depth < 128; depth++ {
+		if cur == "" || cur == "." || cur == "/" {
+			break
+		}
+		// 1. clean 路径前置安全与硬边界检查（在任何符号链接跟随前）
+		if m.isForbiddenStorageMovePath(cur) != nil {
+			break
+		}
+		if plan.cleanSourceRoot != "" && isPathSameOrUnderRoot(plan.cleanSourceRoot, cur) {
+			break
+		}
+		if isAllowedRootOrAncestor(cur, allowedRoots) {
+			break
+		}
+		if isPreservedOrAncestor(cur, preservedDirs) {
+			break
+		}
+
+		// 2. Lstat 确认是真实目录而非符号链接
+		linfo, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if !os.IsNotExist(lerr) {
+				warnings = append(warnings, formatEmptyParentCleanupWarning("跳过空父目录清理（状态检查失败）", lerr))
+			}
+			break
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			warnings = append(warnings, "跳过空父目录清理：检测到符号链接父目录")
+			break
+		}
+		if !linfo.IsDir() {
+			break
+		}
+
+		// 3. EvalSymlinks 二次确认真实目录严格位于命中的 source_root 之下且未命中任何受保护目录
+		realDir, eerr := filepath.EvalSymlinks(cur)
+		if eerr != nil {
+			if !os.IsNotExist(eerr) {
+				warnings = append(warnings, formatEmptyParentCleanupWarning("跳过空父目录清理（真实路径校验失败）", eerr))
+			}
+			break
+		}
+		realDir = filepath.Clean(realDir)
+		if !isStrictSubpathOfAllRoots(realDir, plan.boundaryRoots) {
+			break
+		}
+		if m.isForbiddenStorageMovePath(realDir) != nil {
+			break
+		}
+		if isAllowedRootOrAncestor(realDir, allowedRoots) {
+			break
+		}
+		if isPreservedOrAncestor(realDir, preservedDirs) {
+			break
+		}
+
+		// 4. 直接调用原子级 os.Remove 删除严格为空的目录（严禁 RemoveAll 或先 ReadDir 再强删）
+		if rmErr := m.removeEmptyParentDir(realDir); rmErr != nil {
+			if !isDirNotEmptyOrMissing(rmErr) {
+				warnings = append(warnings, formatEmptyParentCleanupWarning("清理空父目录失败", rmErr))
+			}
+			break
+		}
+		cleaned++
+
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return cleaned, warnings
 }
 
 // placeFileNoReplace 将同文件系统上的临时文件原子落位到 finalDest，绝不覆盖既有目标。
@@ -1289,20 +1496,22 @@ func (m *Manager) handleHostStorageMove(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	realTargetDir, allowedRoots, plans, err := m.buildStorageMovePlans(r.Context(), req)
+	realTargetDir, allowedRoots, preservedDirs, plans, err := m.buildStorageMovePlans(r.Context(), req)
 	if err != nil {
 		cleanErr := sanitizePluginReadText(sanitizeBridgeErrorText(err.Error()))
 		m.logHost("WARN", "plugin:"+pluginID, "安全拦截插件存储移动请求", map[string]any{
-			"plugin_id":    pluginID,
-			"action":       "move_storage",
-			"storage":      "local",
-			"dry_run":      req.DryRun,
-			"on_conflict":  onConflict,
-			"target_path":  sanitizePluginReadText(sanitizeBridgeErrorText(req.TargetPath)),
-			"source_count": len(req.Items),
-			"sources":      summarizeMoveSourcesForAudit(req.Items),
-			"result":       "blocked",
-			"error":        cleanErr,
+			"plugin_id":             pluginID,
+			"action":                "move_storage",
+			"storage":               "local",
+			"dry_run":               req.DryRun,
+			"on_conflict":           onConflict,
+			"cleanup_empty_parents": req.CleanupEmptyParents,
+			"cleaned_empty_dirs":    0,
+			"target_path":           sanitizePluginReadText(sanitizeBridgeErrorText(req.TargetPath)),
+			"source_count":          len(req.Items),
+			"sources":               summarizeMoveSourcesForAudit(req.Items),
+			"result":                "blocked",
+			"error":                 cleanErr,
 		})
 		switch {
 		case errors.Is(err, errStorageMoveBadRequest):
@@ -1353,18 +1562,20 @@ func (m *Manager) handleHostStorageMove(w http.ResponseWriter, r *http.Request, 
 			resp.Message = fmt.Sprintf("dry-run 检测到 %d 项同名目标冲突（绝不覆盖）", resp.ConflictCount)
 		}
 		m.logHost("INFO", "plugin:"+pluginID, "插件受控存储移动 dry-run 完成", map[string]any{
-			"plugin_id":      pluginID,
-			"action":         "move_storage",
-			"storage":        "local",
-			"dry_run":        true,
-			"on_conflict":    onConflict,
-			"target_path":    sanitizePluginReadText(realTargetDir),
-			"source_count":   len(plans),
-			"sources":        summarizeMoveSourcesForAudit(req.Items),
-			"planned_count":  resp.PlannedCount,
-			"skipped_count":  resp.SkippedCount,
-			"conflict_count": resp.ConflictCount,
-			"result":         "dry_run",
+			"plugin_id":             pluginID,
+			"action":                "move_storage",
+			"storage":               "local",
+			"dry_run":               true,
+			"on_conflict":           onConflict,
+			"cleanup_empty_parents": req.CleanupEmptyParents,
+			"cleaned_empty_dirs":    0,
+			"target_path":           sanitizePluginReadText(realTargetDir),
+			"source_count":          len(plans),
+			"sources":               summarizeMoveSourcesForAudit(req.Items),
+			"planned_count":         resp.PlannedCount,
+			"skipped_count":         resp.SkippedCount,
+			"conflict_count":        resp.ConflictCount,
+			"result":                "dry_run",
 		})
 		writeBridgeJSON(w, http.StatusOK, resp)
 		return
@@ -1398,16 +1609,18 @@ func (m *Manager) handleHostStorageMove(w http.ResponseWriter, r *http.Request, 
 			resp.Success = false
 			resp.Message = fmt.Sprintf("存在 %d 项同名目标冲突，已按 fail-closed 策略拒绝移动（不覆盖既有目标）", resp.ConflictCount)
 			m.logHost("WARN", "plugin:"+pluginID, "插件受控存储移动命中同名冲突（fail-closed 拒绝）", map[string]any{
-				"plugin_id":      pluginID,
-				"action":         "move_storage",
-				"storage":        "local",
-				"dry_run":        false,
-				"on_conflict":    onConflict,
-				"target_path":    sanitizePluginReadText(realTargetDir),
-				"source_count":   len(plans),
-				"sources":        summarizeMoveSourcesForAudit(req.Items),
-				"conflict_count": resp.ConflictCount,
-				"result":         "conflict",
+				"plugin_id":             pluginID,
+				"action":                "move_storage",
+				"storage":               "local",
+				"dry_run":               false,
+				"on_conflict":           onConflict,
+				"cleanup_empty_parents": req.CleanupEmptyParents,
+				"cleaned_empty_dirs":    0,
+				"target_path":           sanitizePluginReadText(realTargetDir),
+				"source_count":          len(plans),
+				"sources":               summarizeMoveSourcesForAudit(req.Items),
+				"conflict_count":        resp.ConflictCount,
+				"result":                "conflict",
 			})
 			writeBridgeJSON(w, http.StatusConflict, resp)
 			return
@@ -1455,6 +1668,12 @@ func (m *Manager) handleHostStorageMove(w http.ResponseWriter, r *http.Request, 
 			continue
 		}
 		itemRes := m.executeSingleStorageMove(r.Context(), plan, allowedRoots, onConflict)
+		if req.CleanupEmptyParents && itemRes.Status == pluginsdk.StorageMoveStatusMoved && !itemRes.SourceRemaining {
+			cleaned, warnings := m.cleanupEmptySourceParents(plan, allowedRoots, preservedDirs)
+			itemRes.CleanedEmptyDirs = cleaned
+			itemRes.CleanupWarnings = warnings
+			resp.CleanedEmptyDirs += cleaned
+		}
 		switch itemRes.Status {
 		case pluginsdk.StorageMoveStatusMoved:
 			resp.MovedCount++
@@ -1494,6 +1713,8 @@ func (m *Manager) handleHostStorageMove(w http.ResponseWriter, r *http.Request, 
 		"storage":                "local",
 		"dry_run":                false,
 		"on_conflict":            onConflict,
+		"cleanup_empty_parents":  req.CleanupEmptyParents,
+		"cleaned_empty_dirs":     resp.CleanedEmptyDirs,
 		"target_path":            sanitizePluginReadText(realTargetDir),
 		"source_count":           len(plans),
 		"sources":                summarizeMoveSourcesForAudit(req.Items),

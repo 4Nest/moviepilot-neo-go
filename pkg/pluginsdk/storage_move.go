@@ -35,22 +35,26 @@ type StorageMoveItem struct {
 
 // StorageMoveRequest 请求宿主在已授权本地下载根目录与整理/监控目录根之间执行受控移动（需独立高危权限 storage:move）。
 type StorageMoveRequest struct {
-	Storage    string            `json:"storage,omitempty"`     // 首版仅支持空或 "local"
-	Items      []StorageMoveItem `json:"items"`
-	TargetPath string            `json:"target_path"`
-	SourceRoot string            `json:"source_root,omitempty"`
-	DryRun     bool              `json:"dry_run,omitempty"`
-	OnConflict string            `json:"on_conflict,omitempty"` // error（默认）| skip
+	Storage             string            `json:"storage,omitempty"`               // 首版仅支持空或 "local"
+	Items               []StorageMoveItem `json:"items"`
+	TargetPath          string            `json:"target_path"`
+	SourceRoot          string            `json:"source_root,omitempty"`
+	DryRun              bool              `json:"dry_run,omitempty"`
+	OnConflict          string            `json:"on_conflict,omitempty"`           // error（默认）| skip
+	CleanupEmptyParents bool              `json:"cleanup_empty_parents,omitempty"` // 默认 false；开启后在非 dry_run 移动成功后受控回收变空的源父目录链
+	PreserveDirs        []string          `json:"preserve_dirs,omitempty"`         // 受保护目录列表（如保种根/任务 save_path），清理空父目录命中时立即停止且绝不删除
 }
 
 // StorageMoveItemResult 描述单个条目的受控移动执行或预演结果。
 type StorageMoveItemResult struct {
-	SourcePath      string `json:"source_path"`
-	TargetPath      string `json:"target_path"`
-	Status          string `json:"status"`                     // moved | planned | skipped | conflict | source_remaining | error
-	Method          string `json:"method,omitempty"`           // rename | copy_delete | dry_run
-	SourceRemaining bool   `json:"source_remaining,omitempty"`
-	Error           string `json:"error,omitempty"`
+	SourcePath       string   `json:"source_path"`
+	TargetPath       string   `json:"target_path"`
+	Status           string   `json:"status"`                       // moved | planned | skipped | conflict | source_remaining | error
+	Method           string   `json:"method,omitempty"`             // rename | copy_delete | dry_run
+	SourceRemaining  bool     `json:"source_remaining,omitempty"`
+	Error            string   `json:"error,omitempty"`
+	CleanedEmptyDirs int      `json:"cleaned_empty_dirs,omitempty"` // 本条目移动成功后回收的空源父目录数量
+	CleanupWarnings  []string `json:"cleanup_warnings,omitempty"`   // 空源父目录清理阶段的脱敏告警（不影响 moved 状态）
 }
 
 // StorageMoveResponse 返回受控存储移动的逐项明细与汇总计数。
@@ -67,6 +71,7 @@ type StorageMoveResponse struct {
 	ConflictCount        int                     `json:"conflict_count"`
 	SourceRemainingCount int                     `json:"source_remaining_count"`
 	ErrorCount           int                     `json:"error_count"`
+	CleanedEmptyDirs     int                     `json:"cleaned_empty_dirs,omitempty"` // 本次请求总计回收的空源父目录数量
 	Message              string                  `json:"message,omitempty"`
 }
 

@@ -220,3 +220,61 @@ func TestIssue469_MoveStorageClientContractTimeoutAndUnsupported(t *testing.T) {
 		t.Fatalf("409 冲突必须保留 HTTP 409 状态码，实际: %v", err)
 	}
 }
+
+func TestIssue475_StorageMoveCleanupEmptyParentsSDKContract(t *testing.T) {
+	// 1. 默认值零值 omitempty 序列化，100% 向后兼容旧版协议
+	baseReq := StorageMoveRequest{
+		Items:      []StorageMoveItem{{Path: "/downloads/task1/a.mkv"}},
+		TargetPath: "/upload/115",
+	}
+	rawBase, err := json.Marshal(baseReq)
+	if err != nil {
+		t.Fatalf("marshal baseReq: %v", err)
+	}
+	if strings.Contains(string(rawBase), "cleanup_empty_parents") || strings.Contains(string(rawBase), "preserve_dirs") {
+		t.Fatalf("默认关闭时请求 JSON 不应包含 cleanup_empty_parents/preserve_dirs: %s", string(rawBase))
+	}
+
+	// 2. 开启 cleanup_empty_parents 与 preserve_dirs 后正确往返编解码响应中的 cleaned_empty_dirs 与 cleanup_warnings
+	var gotReq StorageMoveRequest
+	mux := http.NewServeMux()
+	mux.HandleFunc("/host/v1/storage/move", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(StorageMoveResponse{
+			Success:          true,
+			Storage:          "local",
+			TargetPath:       gotReq.TargetPath,
+			Total:            1,
+			MovedCount:       1,
+			CleanedEmptyDirs: 2,
+			Items: []StorageMoveItemResult{{
+				SourcePath:       gotReq.Items[0].Path,
+				TargetPath:       gotReq.TargetPath + "/a.mkv",
+				Status:           StorageMoveStatusMoved,
+				Method:           StorageMoveMethodRename,
+				CleanedEmptyDirs: 2,
+				CleanupWarnings:  []string{"跳过空父目录清理：检测到符号链接父目录"},
+			}},
+		})
+	})
+
+	cli := newIssue469TestUDSClient(t, mux)
+	resp, err := cli.MoveStorage(context.Background(), StorageMoveRequest{
+		Storage:             "local",
+		Items:               []StorageMoveItem{{Path: "/downloads/seed/task1/sub/a.mkv"}},
+		TargetPath:          "/upload/115",
+		SourceRoot:          "/downloads",
+		CleanupEmptyParents: true,
+		PreserveDirs:        []string{"/downloads/seed"},
+	})
+	if err != nil {
+		t.Fatalf("MoveStorage 失败: %v", err)
+	}
+	if !gotReq.CleanupEmptyParents || len(gotReq.PreserveDirs) != 1 || gotReq.PreserveDirs[0] != "/downloads/seed" {
+		t.Fatalf("服务端收到的清理参数异常: %+v", gotReq)
+	}
+	if !resp.Success || resp.CleanedEmptyDirs != 2 || len(resp.Items) != 1 || resp.Items[0].CleanedEmptyDirs != 2 || len(resp.Items[0].CleanupWarnings) != 1 {
+		t.Fatalf("客户端解析清理响应字段异常: %+v", resp)
+	}
+}
