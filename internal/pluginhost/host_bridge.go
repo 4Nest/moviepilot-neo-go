@@ -251,12 +251,21 @@ func (m *Manager) HostFeatures() []string {
 		if _, ok := m.caps.Downloader.(DownloaderControlGateway); ok {
 			features = append(features, pluginsdk.HostFeatureDownloaderControl)
 		}
+		if m.downloaderGuardsDelete() {
+			features = append(features, pluginsdk.HostFeatureDownloaderDeleteGuard)
+		}
 	}
 	if m.caps.AnnualStats != nil {
 		features = append(features, pluginsdk.HostFeatureAnnualStats)
 	}
 	sort.Strings(features)
 	return features
+}
+
+// downloaderGuardsDelete 判断当前下载器网关是否支持按 added_on 执行删种代际校验。
+func (m *Manager) downloaderGuardsDelete() bool {
+	g, ok := m.caps.Downloader.(DownloaderDeleteGuard)
+	return ok && g.GuardsDeleteByAddedOn()
 }
 
 // buildHostBridgeHandler 构建宿主侧 /host/v1/* 能力桥（A8 干净切换，不保留旧 /host/* 路径）。
@@ -451,6 +460,11 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		var req pluginsdk.DeleteTorrentRequest
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		// 网关不支持代际校验时必须拒绝，绝不能忽略 added_on 退化为 hash-only 删除
+		if req.AddedOn != nil && !m.downloaderGuardsDelete() {
+			writeBridgeJSON(w, http.StatusNotImplemented, pluginsdk.APIResponse{Success: false, Message: "当前下载器网关不支持 added_on 代际校验，已拒绝删除"})
 			return
 		}
 		ok, msg, err := m.caps.Downloader.DeleteTorrent(r.Context(), req)

@@ -43,6 +43,13 @@ type DownloaderGateway interface {
 	DeleteTorrent(ctx context.Context, req pluginsdk.DeleteTorrentRequest) (bool, string, error)
 }
 
+// DownloaderDeleteGuard 为 DownloaderGateway 的可选标记接口：
+// 表示 DeleteTorrent 会在 req.AddedOn 非 nil 时对当前任务的 added_on 做精确代际校验，不匹配即拒绝删除。
+// 未实现该接口时 Host Bridge 不宣告 downloader.delete_guard.v1，并直接拒绝携带 added_on 的删种请求。
+type DownloaderDeleteGuard interface {
+	GuardsDeleteByAddedOn() bool
+}
+
 // DownloaderControlGateway 为 DownloaderGateway 的可选扩展子接口，提供种子控制、标签/分类更新、安全加种与宿主内跨下载器转种能力。
 // 严禁向插件暴露原始 .torrent 导出接口；AddTorrent 的 decodedTorrent 参数由宿主桥解码或经 SSRF 护栏下载后在内存传入。
 type DownloaderControlGateway interface {
