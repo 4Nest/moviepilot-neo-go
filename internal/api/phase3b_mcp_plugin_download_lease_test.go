@@ -29,6 +29,7 @@ type mockQBTorrentEntry struct {
 	InfohashV2 string `json:"infohash_v2,omitempty"`
 	Name       string `json:"name"`
 	State      string `json:"state"`
+	AddedOn    int64  `json:"added_on,omitempty"`
 }
 
 // mockQBLenientServer 模拟真实 qBittorrent 行为：

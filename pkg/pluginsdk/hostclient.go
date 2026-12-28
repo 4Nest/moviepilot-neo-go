@@ -516,7 +516,20 @@ func (c *HostClient) ListDownloaders(ctx context.Context) ([]DownloaderSnapshot,
 }
 
 // DeleteTorrent 请求宿主删除指定下载器的指定种子。
+//
+// 当 req.AddedOn 非 nil 时，会先探测宿主是否支持 HostFeatureDownloaderDeleteGuard：旧宿主会静默忽略未知的 added_on 字段
+// 并退化为 hash-only 删除，因此不支持时直接返回包装 ErrUnsupportedCapability 的错误且不发出删除请求（fail-closed）。
+// 代际不匹配不视为错误，返回 deleted=false 与具体原因。
 func (c *HostClient) DeleteTorrent(ctx context.Context, req DeleteTorrentRequest) (bool, string, error) {
+	if req.AddedOn != nil {
+		caps, err := c.GetHostCapabilities(ctx)
+		if err != nil {
+			return false, "", fmt.Errorf("探测宿主删种代际校验能力失败，已放弃删除: %w", err)
+		}
+		if !caps.HasFeature(HostFeatureDownloaderDeleteGuard) {
+			return false, "", fmt.Errorf("%w: 宿主不支持 %s，已放弃删除", ErrUnsupportedCapability, HostFeatureDownloaderDeleteGuard)
+		}
+	}
 	var out DeleteTorrentResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/downloaders/delete", req, &out); err != nil {
 		return false, "", err

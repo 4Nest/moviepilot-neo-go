@@ -95,6 +95,8 @@ const (
 	HostFeatureUIESMCSS             = "ui.esm_css.v1"
 	HostFeatureAnnualStats          = "stats.annual.v1"
 	HostFeatureDownloaderControl    = "downloader.control.v1"
+	// HostFeatureDownloaderDeleteGuard 表示宿主会按 DeleteTorrentRequest.AddedOn 执行删种代际校验（不匹配即拒绝删除）。
+	HostFeatureDownloaderDeleteGuard = "downloader.delete_guard.v1"
 )
 
 // InitRequest 由宿主在握手后下发给插件，包含当前持久化配置与运行环境上下文。
@@ -334,9 +336,20 @@ type DownloaderSnapshot struct {
 }
 
 // DeleteTorrentRequest 表示请求宿主通过下载器删除单个种子。
+//
+// AddedOn 为可选代际校验（能力标识 HostFeatureDownloaderDeleteGuard），用于避免扫描后同 hash 任务被删除重加时误删新任务：
+//   - nil：沿用仅按 downloader + hash 删除的既有语义；
+//   - 非 nil：须传入 ListDownloaders 快照中的 added_on 原值（Unix 秒，必须 > 0），宿主在删除前重新读取当前任务并精确比对，
+//     不一致或下载器未提供 added_on 时拒绝删除（Deleted=false，Message 给出原因）。
+//
+// 快照中 added_on 缺失或为 0 时，自动化插件应放弃删除，切勿退化为不带 AddedOn 的 hash-only 删除。
+// 校验与删除是两次下载器调用（下载器均无条件删除接口），只能缩小竞态窗口，无法完全消除。
+//
+// DeleteFiles=false 仅移除下载器任务，不删除任何磁盘文件（含已被移动到其他目录的文件）。
 type DeleteTorrentRequest struct {
 	Downloader  string `json:"downloader"`
 	Hash        string `json:"hash"`
+	AddedOn     *int64 `json:"added_on,omitempty"`
 	DeleteFiles bool   `json:"delete_files"`
 }
 

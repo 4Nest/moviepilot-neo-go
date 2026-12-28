@@ -1226,6 +1226,27 @@ func isPluginTorrentQueueWaiting(t downloader.TorrentItem, completed bool) bool 
 	return false
 }
 
+var _ pluginhost.DownloaderDeleteGuard = (*pluginDownloaderAdapter)(nil)
+
+// GuardsDeleteByAddedOn 声明 DeleteTorrent 支持 added_on 代际校验（downloader.delete_guard.v1）。
+func (a *pluginDownloaderAdapter) GuardsDeleteByAddedOn() bool { return true }
+
+// checkTorrentAddedOn 校验当前任务与插件扫描到的是否为同一代任务；返回非空字符串表示必须拒绝删除及其原因。
+func checkTorrentAddedOn(expected *int64, current int64) string {
+	switch {
+	case expected == nil:
+		return ""
+	case *expected <= 0:
+		return "added_on 必须为正整数（Unix 秒），已拒绝删除"
+	case current <= 0:
+		return "下载器未提供当前任务的 added_on，无法完成代际校验，已拒绝删除"
+	case current != *expected:
+		return fmt.Sprintf("下载任务 added_on 不匹配（期望 %d，当前 %d），任务可能已被重新添加，已拒绝删除", *expected, current)
+	default:
+		return ""
+	}
+}
+
 func (a *pluginDownloaderAdapter) DeleteTorrent(ctx context.Context, req pluginsdk.DeleteTorrentRequest) (bool, string, error) {
 	if a.dl == nil {
 		return false, "下载器未初始化", nil
@@ -1244,6 +1265,9 @@ func (a *pluginDownloaderAdapter) DeleteTorrent(ctx context.Context, req plugins
 	}
 	if !found {
 		return false, "下载任务不存在: " + normHash, nil
+	}
+	if reason := checkTorrentAddedOn(req.AddedOn, matchedItem.AddedOn); reason != "" {
+		return false, reason, nil
 	}
 	res, err := drv.RemoveTorrents(ctx, []string{targetHash}, req.DeleteFiles)
 	if err != nil {
