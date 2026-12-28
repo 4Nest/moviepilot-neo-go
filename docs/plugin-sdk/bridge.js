@@ -65,22 +65,107 @@
     var sentUnload = false;
     // 仅在文档初始化阶段捕获一次 per-document nonce 并保存在闭包中，不暴露到全局对象
     var bridgeNonce = extractBridgeNonce(win);
+    var bridgePort = null;
+    var pendingTransferPort = null;
+    var portHandshakeSent = false;
 
-    function postToHost(msg) {
+    if (typeof win.MessageChannel === 'function') {
+      try {
+        var ch = new win.MessageChannel();
+        if (ch && ch.port1 && ch.port2 && typeof ch.port1.postMessage === 'function') {
+          bridgePort = ch.port1;
+          pendingTransferPort = ch.port2;
+        }
+      } catch (_err) {
+        bridgePort = null;
+        pendingTransferPort = null;
+      }
+    }
+
+    function buildOutbound(msg) {
+      if (!bridgeNonce) {
+        return msg;
+      }
+      var outbound = Object.create(null);
+      var keys = Object.keys(msg);
+      for (var i = 0; i < keys.length; i++) {
+        outbound[keys[i]] = msg[keys[i]];
+      }
+      outbound.nonce = bridgeNonce;
+      return outbound;
+    }
+
+    function closePorts() {
+      if (bridgePort) {
+        try {
+          bridgePort.onmessage = null;
+          if (typeof bridgePort.close === 'function') {
+            bridgePort.close();
+          }
+        } catch (_err) {
+          // 忽略已关闭端口异常
+        }
+        bridgePort = null;
+      }
+      if (pendingTransferPort) {
+        try {
+          if (typeof pendingTransferPort.close === 'function') {
+            pendingTransferPort.close();
+          }
+        } catch (_err) {
+          // 忽略已关闭端口异常
+        }
+        pendingTransferPort = null;
+      }
+      portHandshakeSent = false;
+    }
+
+    function sendReadyToHost() {
       if (destroyed || !win.parent || typeof win.parent.postMessage !== 'function') {
         return;
       }
-      if (bridgeNonce) {
-        var outbound = Object.create(null);
-        var keys = Object.keys(msg);
-        for (var i = 0; i < keys.length; i++) {
-          outbound[keys[i]] = msg[keys[i]];
+      var readyMsg = buildOutbound({
+        channel: CHANNEL,
+        version: VERSION,
+        type: 'ready',
+      });
+      if (bridgePort && pendingTransferPort) {
+        var portToTransfer = pendingTransferPort;
+        pendingTransferPort = null;
+        try {
+          bridgePort.onmessage = handlePortMessage;
+          if (typeof bridgePort.start === 'function') {
+            bridgePort.start();
+          }
+          win.parent.postMessage(readyMsg, '*', [portToTransfer]);
+          portHandshakeSent = true;
+          return;
+        } catch (_err) {
+          // 运行环境不支持 MessagePort 转移时安全清理并回退普通 postMessage
+          pendingTransferPort = portToTransfer;
+          closePorts();
         }
-        outbound.nonce = bridgeNonce;
-        win.parent.postMessage(outbound, '*');
+      }
+      win.parent.postMessage(readyMsg, '*');
+    }
+
+    function postToHost(msg) {
+      if (destroyed) {
         return;
       }
-      win.parent.postMessage(msg, '*');
+      var outbound = buildOutbound(msg);
+      if (bridgePort && portHandshakeSent) {
+        try {
+          bridgePort.postMessage(outbound);
+          return;
+        } catch (_err) {
+          return;
+        }
+      }
+      if (!win.parent || typeof win.parent.postMessage !== 'function') {
+        return;
+      }
+      win.parent.postMessage(outbound, '*');
     }
 
     function encodeBytesToBase64(bytes) {
@@ -204,15 +289,8 @@
       }
     }
 
-    function handleMessage(event) {
-      if (destroyed || !event || event.source !== win.parent) {
-        return;
-      }
-      var data = event.data;
-      if (!data || typeof data !== 'object' || data.channel !== CHANNEL) {
-        return;
-      }
-      if (bridgeNonce && typeof data.nonce === 'string' && data.nonce !== bridgeNonce) {
+    function processHostMessage(data) {
+      if (destroyed || !data || typeof data !== 'object' || data.channel !== CHANNEL) {
         return;
       }
       if (data.type === 'theme') {
@@ -240,6 +318,24 @@
           entry.reject(new Error(data.error || 'Bridge request failed'));
         }
       }
+    }
+
+    function handlePortMessage(event) {
+      if (destroyed || !event) {
+        return;
+      }
+      processHostMessage(event.data);
+    }
+
+    function handleMessage(event) {
+      if (destroyed || !event || event.source !== win.parent) {
+        return;
+      }
+      // 已升级至 MessageChannel 专属端口时，忽略普通 window message 通道
+      if (portHandshakeSent) {
+        return;
+      }
+      processHostMessage(event.data);
     }
 
     function request(method, payload, timeoutMs) {
@@ -374,11 +470,7 @@
     };
 
     function startObservers() {
-      postToHost({
-        channel: CHANNEL,
-        version: VERSION,
-        type: 'ready',
-      });
+      sendReadyToHost();
       reportHeight();
 
       if (typeof win.ResizeObserver === 'function' && doc) {
@@ -404,6 +496,7 @@
       win.removeEventListener('message', handleMessage);
       win.removeEventListener('load', handleLoadEvent);
       win.removeEventListener('pagehide', handlePageHide);
+      closePorts();
       if (resizeObserver && typeof resizeObserver.disconnect === 'function') {
         resizeObserver.disconnect();
       }

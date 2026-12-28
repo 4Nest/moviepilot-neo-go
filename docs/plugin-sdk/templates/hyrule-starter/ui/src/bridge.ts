@@ -159,14 +159,11 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
     return m && m[1] ? decodeURIComponent(m[1]).trim() : ''
   }
   const bridgeNonce = extractNonce()
-  const postToHost = (msg: Record<string, unknown>) => {
-    window.parent.postMessage(bridgeNonce ? { ...msg, nonce: bridgeNonce } : msg, '*')
-  }
+  const withNonce = (msg: Record<string, unknown>) => (bridgeNonce ? { ...msg, nonce: bridgeNonce } : msg)
+  let bridgePort: MessagePort | null = null
 
-  const onMessage = (ev: MessageEvent) => {
-    const msg = ev.data
+  const handleHostPayload = (msg: any) => {
     if (!msg || typeof msg !== 'object' || msg.channel !== BRIDGE_CHANNEL) return
-    if (bridgeNonce && typeof msg.nonce === 'string' && msg.nonce !== bridgeNonce) return
     if (msg.type === 'theme' && (msg.theme === 'light' || msg.theme === 'dark')) {
       currentTheme = msg.theme
       document.documentElement.setAttribute('data-theme', currentTheme)
@@ -183,7 +180,32 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
       }
     }
   }
-  window.addEventListener('message', onMessage)
+
+  // 通知宿主 iframe 已就绪并优先通过 MessageChannel 绑定文档专属双向端口
+  if (typeof MessageChannel === 'function') {
+    const ch = new MessageChannel()
+    bridgePort = ch.port1
+    bridgePort.onmessage = ev => handleHostPayload(ev.data)
+    bridgePort.start?.()
+    window.parent.postMessage(withNonce({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'ready' }), '*', [
+      ch.port2,
+    ])
+  } else {
+    window.addEventListener('message', (ev: MessageEvent) => {
+      if (ev.source !== window.parent) return
+      handleHostPayload(ev.data)
+    })
+    window.parent.postMessage(withNonce({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'ready' }), '*')
+  }
+
+  const postToHost = (msg: Record<string, unknown>) => {
+    const outbound = withNonce(msg)
+    if (bridgePort) {
+      bridgePort.postMessage(outbound)
+      return
+    }
+    window.parent.postMessage(outbound, '*')
+  }
 
   const callHost = (method: string, payload?: Record<string, unknown>) =>
     new Promise<any>((resolve, reject) => {
@@ -199,11 +221,14 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
       })
     })
 
-  // 通知宿主 iframe 已就绪，触发宿主下发当前主题
-  postToHost({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'ready' })
   window.addEventListener('pagehide', () => {
     if (bridgeNonce) {
       postToHost({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'unload' })
+    }
+    if (bridgePort) {
+      bridgePort.onmessage = null
+      bridgePort.close()
+      bridgePort = null
     }
   })
 

@@ -246,7 +246,6 @@ export interface PluginBridgeResponseMessage {
   ok: boolean
   data?: unknown
   error?: string
-  nonce?: string
 }
 
 export interface PluginBridgeResizeMessage {
@@ -278,7 +277,6 @@ export interface PluginBridgeThemeMessage {
   theme: PluginTheme
   colorScheme: PluginTheme
   tokens: Record<string, string>
-  nonce?: string
 }
 
 export interface PluginBridgeRefreshMessage {
@@ -286,7 +284,6 @@ export interface PluginBridgeRefreshMessage {
   version: number
   type: 'refresh'
   widgetId?: string
-  nonce?: string
 }
 
 export interface SerializedBridgeFetchResponse {
@@ -917,10 +914,12 @@ export interface AttachCommunityIframeBridgeOptions {
 
 /**
  * 为 community 级沙箱 iframe 挂载 postMessage 受限能力桥。
- * 严格绑定文档代际（generation）、活跃 source WindowProxy 与 per-document 随机 nonce：
+ * 严格绑定文档代际（generation）、活跃 source WindowProxy、per-document 随机 nonce 与可选 MessageChannel 专属端口：
  * - 受信任文档必须先使用匹配的 nonce 完成 ready 握手，才允许调用 fetch/signUrl 等桥接方法；
+ * - 若客户端在 ready 握手中转交 MessagePort，则后续所有双向通信物理隔离至该专属端口，不再经由 WindowProxy postMessage('*', ...)；
+ * - 宿主绝不在任何出站消息（response/theme/refresh）中回传入站认证 nonce；
  * - 一旦检测到非宿主授权的文档导航（二次 load）、文档卸载（unload）或宿主重挂载/清理，
- *   立即递增 generation 并永久作废旧会话与凭据，静默丢弃所有在途 pending 响应，拒绝外部文档的任何请求与伪造握手。
+ *   立即递增 generation、关闭专属 MessagePort 并永久作废旧会话与凭据，静默丢弃所有在途 pending 响应，拒绝外部文档的任何请求与伪造握手。
  */
 export function attachCommunityIframeBridge(
   iframe: HTMLIFrameElement,
@@ -936,9 +935,24 @@ export function attachCommunityIframeBridge(
   let expectedNonce: string | null = initialNonce
   let handshakeCompleted = false
   let boundSource: Window | null = null
+  let boundPort: MessagePort | null = null
   let initialLoadObserved = false
   let revoked = false
   let disposed = false
+
+  const closeBoundPort = () => {
+    const portToClose = boundPort
+    boundPort = null
+    if (!portToClose) {
+      return
+    }
+    try {
+      portToClose.onmessage = null
+      portToClose.close()
+    } catch {
+      // 端口已关闭时忽略
+    }
+  }
 
   const invalidateSession = (reason: 'navigation' | 'unload' | 'dispose') => {
     const firstRevoke = !revoked
@@ -947,12 +961,20 @@ export function attachCommunityIframeBridge(
     handshakeCompleted = false
     expectedNonce = null
     boundSource = null
+    closeBoundPort()
     if (firstRevoke) {
       options.onRevoked?.(reason)
     }
   }
 
-  const isActiveSession = (snapshot?: { generation: number; nonce: string; source: Window }): boolean => {
+  type SessionSnapshot = {
+    generation: number
+    nonce: string
+    source: Window
+    port: MessagePort | null
+  }
+
+  const isActiveSession = (snapshot?: SessionSnapshot): boolean => {
     if (disposed || revoked || !handshakeCompleted || !expectedNonce || !boundSource) {
       return false
     }
@@ -966,22 +988,28 @@ export function attachCommunityIframeBridge(
     return (
       snapshot.generation === generation &&
       snapshot.source === currentWin &&
+      snapshot.port === boundPort &&
       timingSafeEqualString(snapshot.nonce, expectedNonce)
     )
   }
 
   const postToIframe = (
     msg: PluginBridgeResponseMessage | PluginBridgeThemeMessage | PluginBridgeRefreshMessage,
-    snapshot?: { generation: number; nonce: string; source: Window },
+    snapshot?: SessionSnapshot,
   ) => {
-    if (!isActiveSession(snapshot) || !boundSource || !expectedNonce) {
+    if (!isActiveSession(snapshot) || !boundSource) {
       return
     }
     try {
-      // 无 allow-same-origin 的 sandbox iframe origin 为 "null"，由发送侧严格校验 generation/nonce/source 后定向投递
-      boundSource.postMessage({ ...msg, nonce: expectedNonce }, '*')
+      // 安全硬约束：绝不在宿主出站消息中回传入站认证 nonce；
+      // 若已建立专属 MessagePort，所有出站响应/主题/刷新严格物理隔离于该端口，不走 WindowProxy postMessage(..., '*')
+      if (boundPort) {
+        boundPort.postMessage(msg)
+        return
+      }
+      boundSource.postMessage(msg, '*')
     } catch {
-      // iframe 已被移除时忽略
+      // iframe 或端口已被移除/关闭时忽略
     }
   }
 
@@ -1022,18 +1050,34 @@ export function attachCommunityIframeBridge(
     }
   })
 
-  const handleMessage = async (event: MessageEvent) => {
-    if (disposed || revoked || !expectedNonce) {
+  const isUsableMessagePort = (candidate: unknown): candidate is MessagePort =>
+    Boolean(
+      candidate &&
+        typeof candidate === 'object' &&
+        typeof (candidate as MessagePort).postMessage === 'function' &&
+        typeof (candidate as MessagePort).close === 'function',
+    )
+
+  const handlePortMessage = (event: MessageEvent) => {
+    if (!boundPort || event.target !== boundPort) {
       return
     }
     const currentWin = iframe.contentWindow
-    if (!currentWin || event.source !== currentWin) {
+    if (!currentWin || currentWin !== boundSource) {
       return
     }
-    if (!isAllowedSandboxOrigin(event.origin)) {
+    void dispatchIncomingMessage(event.data, currentWin, true, null)
+  }
+
+  const dispatchIncomingMessage = async (
+    raw: unknown,
+    currentWin: Window,
+    fromPort: boolean,
+    transferredPort: MessagePort | null,
+  ) => {
+    if (disposed || revoked || !expectedNonce) {
       return
     }
-    const raw = event.data
     if (!raw || typeof raw !== 'object' || (raw as { channel?: unknown }).channel !== MP_PLUGIN_BRIDGE_CHANNEL) {
       return
     }
@@ -1054,18 +1098,29 @@ export function attachCommunityIframeBridge(
     }
 
     if (msg.type === 'ready') {
-      if (handshakeCompleted) {
+      if (fromPort || handshakeCompleted) {
         return
       }
       handshakeCompleted = true
       boundSource = currentWin
+      if (transferredPort) {
+        boundPort = transferredPort
+        boundPort.onmessage = handlePortMessage
+        if (typeof boundPort.start === 'function') {
+          boundPort.start()
+        }
+      }
       pushTheme(ctx.getTheme())
       options.onReady?.()
       return
     }
 
-    // 握手门禁：完成匹配的受信任文档握手前，拒绝所有 resize 与桥接方法调用
+    // 握手门禁：完成匹配的受信任文档握手前，拒绝所有 resize 与桥接方法调用；
+    // 若本次会话已升级为专属 MessagePort，则后续 resize/request 仅允许经由专属端口进入
     if (!handshakeCompleted || boundSource !== currentWin) {
+      return
+    }
+    if (boundPort && !fromPort) {
       return
     }
 
@@ -1080,10 +1135,11 @@ export function attachCommunityIframeBridge(
       return
     }
 
-    const requestSnapshot = {
+    const requestSnapshot: SessionSnapshot = {
       generation,
       nonce: expectedNonce,
       source: currentWin,
+      port: boundPort,
     }
 
     const reply = (ok: boolean, data?: unknown, error?: string) => {
@@ -1245,6 +1301,21 @@ export function attachCommunityIframeBridge(
     } catch (err) {
       reply(false, undefined, err instanceof Error ? err.message : String(err))
     }
+  }
+
+  const handleMessage = (event: MessageEvent) => {
+    if (disposed || revoked || !expectedNonce) {
+      return
+    }
+    const currentWin = iframe.contentWindow
+    if (!currentWin || event.source !== currentWin) {
+      return
+    }
+    if (!isAllowedSandboxOrigin(event.origin)) {
+      return
+    }
+    const candidatePort = event.ports && event.ports.length > 0 && isUsableMessagePort(event.ports[0]) ? event.ports[0] : null
+    void dispatchIncomingMessage(event.data, currentWin, false, candidatePort)
   }
 
   const handleLoad = () => {

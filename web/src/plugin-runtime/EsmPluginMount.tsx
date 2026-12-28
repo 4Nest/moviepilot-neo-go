@@ -1,4 +1,4 @@
-import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { QueryClientContext } from '@tanstack/react-query'
 import { useInRouterContext, useNavigate } from 'react-router-dom'
 import { AlertTriangle, RefreshCw, ScrollText, ShieldAlert } from 'lucide-react'
@@ -734,7 +734,9 @@ function CommunityIframeMount({
     }
   }, [resolvedSrc, reloadNonce, pluginId])
 
-  useEffect(() => {
+  // 使用 useLayoutEffect 在 DOM commit 同步阶段即绑定 load/message 监听，
+  // 彻底消除浏览器命中缓存导致首次 load 早于异步 useEffect 注册的竞态。
+  useLayoutEffect(() => {
     const iframe = iframeRef.current
     if (!iframe || !bridgeSession) return
 
