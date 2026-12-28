@@ -1488,5 +1488,82 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
         { cache: 'no-store' },
       )
     })
+
+    it('Issue #485：PluginRegistryDrawer 展示源 Schema 校验错误并过滤空白目录条目', async () => {
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/registries') {
+          return { registries: [], download_proxy: '' }
+        }
+        if (path === 'plugin/registries/catalog') {
+          return {
+            registries: [
+              {
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                url: 'https://example.invalid/official/registry.json',
+                trust_level: 'official',
+                fetched_via_proxy: false,
+                verified: true,
+                plugin_count: 1,
+              },
+              {
+                registry_id: 'invalid-src',
+                registry_name: '非标准外部源',
+                url: 'https://example.invalid/third-party/plugins.json',
+                trust_level: 'community',
+                fetched_via_proxy: false,
+                verified: false,
+                plugin_count: 0,
+                error: '插件源 invalid-src 不符合 Neo-Go Registry Schema: 不支持或缺失的 schema_version: 0',
+              },
+            ],
+            plugins: [
+              {
+                id: 'mock-plugin',
+                name: '示例插件',
+                version: '1.0.0',
+                author: 'ExampleAuthor',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: true,
+                platform_supported: true,
+                installed: false,
+                permissions: [],
+              },
+              {
+                id: '',
+                name: '不该出现的空白卡片',
+                version: '',
+                registry_id: 'invalid-src',
+                registry_name: '非标准外部源',
+                trust_level: 'community',
+                compatible: false,
+              },
+            ],
+          }
+        }
+        return []
+      })
+
+      const { PluginRegistryDrawer } = await import('@/features/plugins/PluginRegistryDrawer')
+      const qc = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false },
+          mutations: { retry: false },
+        },
+      })
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter>
+            <PluginRegistryDrawer open onOpenChange={() => {}} installedPlugins={[]} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+
+      expect(await screen.findByText('示例插件')).toBeInTheDocument()
+      expect(await screen.findByText(/源「非标准外部源」拉取异常：.*Neo-Go Registry Schema/)).toBeInTheDocument()
+      expect(screen.queryByText('不该出现的空白卡片')).toBeNull()
+    })
   })
 })

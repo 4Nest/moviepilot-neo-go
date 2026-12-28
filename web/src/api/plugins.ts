@@ -815,7 +815,7 @@ export async function fetchPluginCatalog(opts?: { refresh?: boolean; registryId?
   )
   const unwrapped = unwrapData<unknown>(res)
   if (Array.isArray(unwrapped)) {
-    const items = unwrapped.map(normalizeCatalogEntry)
+    const items = unwrapped.map(normalizeCatalogEntry).filter(isValidCatalogEntry)
     return {
       registries: [],
       items,
@@ -830,7 +830,7 @@ export async function fetchPluginCatalog(opts?: { refresh?: boolean; registryId?
       : Array.isArray(obj.catalog)
         ? obj.catalog
         : []
-  const items = rawItems.map(normalizeCatalogEntry)
+  const items = rawItems.map(normalizeCatalogEntry).filter(isValidCatalogEntry)
   const registries: PluginRegistryFetchStatus[] = Array.isArray(obj.registries)
     ? obj.registries
         .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
@@ -842,7 +842,7 @@ export async function fetchPluginCatalog(opts?: { refresh?: boolean; registryId?
           fetched_via_proxy: Boolean(r.fetched_via_proxy),
           verified: Boolean(r.verified),
           plugin_count: typeof r.plugin_count === 'number' ? r.plugin_count : 0,
-          error: typeof r.error === 'string' && r.error ? r.error : undefined,
+          error: typeof r.error === 'string' && r.error.trim() ? r.error.trim() : undefined,
         }))
     : []
 
@@ -860,6 +860,10 @@ export async function fetchPluginCatalog(opts?: { refresh?: boolean; registryId?
     fetched_via_proxy: fetchedViaProxy,
     warnings: asStringArray(obj.warnings),
   }
+}
+
+function isValidCatalogEntry(entry: PluginCatalogEntry): boolean {
+  return Boolean(entry.id.trim() && entry.version.trim())
 }
 
 function normalizeCatalogEntry(rawVal: unknown): PluginCatalogEntry {
