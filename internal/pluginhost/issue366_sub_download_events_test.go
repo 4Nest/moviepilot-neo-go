@@ -270,8 +270,8 @@ func TestIssue366_EventConversionAndSanitization(t *testing.T) {
 	})
 
 	t.Run("non_whitelist_events_stay_blocked", func(t *testing.T) {
+		// 注：domain.EventTransferFailed 已于 Issue #467 正式纳入标准可订阅插件事件白名单。
 		blocked := []domain.EventType{
-			domain.EventTransferFailed,
 			domain.EventDownloadFailed,
 			domain.EventPluginReloaded,
 			domain.EventSystemError,

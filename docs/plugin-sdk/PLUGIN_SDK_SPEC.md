@@ -76,6 +76,7 @@ permissions:
 # 订阅的异步系统事件白名单（投递至插件 UDS /_internal/event）
 events:
   - transfer.complete
+  - transfer.failed
   - media.scraped
 
 # 同步拦截与修正 Hook（超管认证无条件豁免；单插件超时自动熔断跳过）
@@ -698,7 +699,33 @@ rolledBack, err := host.RollbackSubscribeEpisodes(ctx, pluginsdk.RollbackSubscri
 }
 ```
 
-支持的公共事件类型：`transfer.complete`、`subscribe.added`、`subscribe.matched`、`subscribe.modified`、`subscribe.complete`、`subscribe.deleted`、`download.added`、`download.file_deleted`、`media.scraped`、`message.action`、`plugin.action`、`notice.message`。
+支持的公共事件类型：`transfer.complete`、`transfer.failed`、`subscribe.added`、`subscribe.matched`、`subscribe.modified`、`subscribe.complete`、`subscribe.deleted`、`download.added`、`download.file_deleted`、`media.scraped`、`message.action`、`plugin.action`、`notice.message`。
+
+#### `transfer.complete` 与 `transfer.failed` 语义边界及 DTO 规范
+
+- **语义边界（100% 向后兼容）**：
+  - `transfer.complete`（`pluginsdk.TransferCompleteEventData`）维持「整理入库完成（成功）」契约不变；**仅订阅 `transfer.complete` 的插件绝不会收到失败事件**。
+  - `transfer.failed`（`pluginsdk.TransferFailedEventData`）为独立标准只读事件，由宿主整理失败路径（含伴生文件整理失败、前置护栏拦截等）广播，仅投递给在 `manifest.events` 中显式订阅 `transfer.failed` 的运行中插件。
+  - 两者均属宿主保留核心事件，无特权插件严禁通过 `/host/v1/events/emit` 伪造（返回 `403 Forbidden`）。
+- **`transfer.failed`（`pluginsdk.TransferFailedEventData`）脱敏白名单字段**：
+
+| 字段（JSON 名） | 类型 | 说明 |
+|---|---|---|
+| `transfer_id` | `int64` | 整理历史记录 ID（前置校验失败未落库时省略） |
+| `subscribe_id` | `int64` | 关联订阅 ID（可选） |
+| `download_hash` | `string` | 关联下载任务小写 InfoHash（可选） |
+| `mode` | `string` | 整理模式（如 `copy`/`move`/`link`/`u115_rapid`，可选） |
+| `src_path` / `dest_path` / `dest_storage` / `cloud_path` / `strm_path` | `string` | 与 `transfer.complete` 同源的路径与存储标识（经 `sanitizePluginSavePath` 清洗，拦截 URL 凭据、UNC 内网路径与系统敏感路径） |
+| `title` / `year` / `media_type` / `tmdb_id` | `string` / `int` | 脱敏媒体标识摘要（可选） |
+| `season` / `episode` / `episodes` | `*int` / `[]int` | 季号（保留 `0` 表示 S00 特别篇）、单集集号与集数列表（可选） |
+| `success` | `bool` | **恒为 `false`**（宿主强制覆盖，始终显式序列化输出） |
+| `reason` | `string` | 脱敏后的失败原因摘要（可选） |
+
+- **`reason` 脱敏与长度守卫**：
+  - 自动剥离原始调用栈与 panic trace（截断 `goroutine ... [running]:`、`created by ...`、`*.go:<line>` 等堆栈帧），折叠控制字符为单行摘要；
+  - 统一抹除 URL（含 query/userinfo/tracker/私有站点链接）为 `[redacted-url]`，掩码 `Authorization`（Bearer/Basic/Token）、`Cookie`/`Set-Cookie`（含多段分号键值对）、`passkey`/`authkey`/`token`/`apikey`/`secret`/`password` 等敏感凭据，掩码内网/回环 IP 为 `[redacted-ip]` 及宿主机敏感文件路径（如 `/.ssh`、`app.env`、`/etc/passwd`）为 `[redacted-path]`；
+  - 强制截断至 **512 runes**（超长末尾追加 `…`），确保不泄露敏感凭据或原始长堆栈。
+  - `PrimaryKey` 优先取 `transfer_id`，缺失时依次回退至 `dest_path` → `src_path` → `download_hash` → `title`（受 128 runes 上限守卫）。
 
 其中 `plugin.action`（`pluginsdk.PluginActionEventData`）由宿主在完成聊天入口鉴权后，仅**精准单播投递**给在 `manifest.commands` 中注册了对应斜杠命令的目标运行中插件（绝不广播给无关插件，绝不泄露 Bot Token / Secret）。载荷字段包括：`plugin_id`、`command`、`action`、`args`、`raw_text`、`channel`、`userid`、`username`、`chat_id`、`data`。
 

@@ -11,6 +11,7 @@ import (
 func TestKnownPluginEventsIncludesIssue387Phase1(t *testing.T) {
 	wantEvents := []string{
 		pluginsdk.EventTransferComplete,
+		pluginsdk.EventTransferFailed,
 		pluginsdk.EventSubscribeAdded,
 		pluginsdk.EventSubscribeMatched,
 		pluginsdk.EventSubscribeModified,
@@ -373,4 +374,110 @@ func TestIssue456_NoticeMessageEventDataJSONRoundTripAndOmitEmpty(t *testing.T) 
 			}
 		}
 	})
+}
+
+func TestIssue467_TransferFailedEventConstantAndDTO(t *testing.T) {
+	if pluginsdk.EventTransferFailed != "transfer.failed" {
+		t.Fatalf("EventTransferFailed = %q, want %q", pluginsdk.EventTransferFailed, "transfer.failed")
+	}
+	if !pluginsdk.IsKnownPluginEvent(pluginsdk.EventTransferFailed) {
+		t.Fatal("IsKnownPluginEvent(EventTransferFailed) = false, want true")
+	}
+	if !slices.Contains(pluginsdk.KnownPluginEvents(), pluginsdk.EventTransferFailed) {
+		t.Fatalf("KnownPluginEvents() 缺少 %q: %v", pluginsdk.EventTransferFailed, pluginsdk.KnownPluginEvents())
+	}
+
+	manifestYAML := `
+api_version: 1
+runtime: binary
+id: TransferFailureObserver
+name: 整理失败事件测试插件
+version: 1.0.0
+binary: tf-observer
+events:
+  - transfer.complete
+  - transfer.failed
+`
+	m, err := pluginsdk.ParseManifest([]byte(manifestYAML))
+	if err != nil {
+		t.Fatalf("包含 transfer.failed 的 manifest 应校验通过: %v", err)
+	}
+	if !m.SubscribesEvent(pluginsdk.EventTransferFailed) || !m.SubscribesEvent(pluginsdk.EventTransferComplete) {
+		t.Fatalf("manifest 事件订阅解析异常: %+v", m.Events)
+	}
+
+	season := 0
+	ep := 1
+	dto := pluginsdk.TransferFailedEventData{
+		TransferID:   46701,
+		SubscribeID:  88,
+		DownloadHash: "0123456789abcdef0123456789abcdef01234567",
+		Mode:         "move",
+		SrcPath:      "/downloads/tv/Special.S00E01.mkv",
+		DestPath:     "/media/tv/Special/Season 00/Special - S00E01.mkv",
+		DestStorage:  "local",
+		CloudPath:    "/cloud/tv/Special/Season 00/Special - S00E01.mkv",
+		StrmPath:     "/strm/tv/Special/Season 00/Special - S00E01.strm",
+		Title:        "示例剧集",
+		Year:         "2026",
+		MediaType:    "电视剧",
+		TMDBID:       123456,
+		Season:       &season,
+		Episode:      &ep,
+		Episodes:     []int{1},
+		Success:      false,
+		Reason:       "目标磁盘空间不足",
+	}
+	raw, err := json.Marshal(dto)
+	if err != nil {
+		t.Fatalf("marshal TransferFailedEventData: %v", err)
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		t.Fatalf("unmarshal TransferFailedEventData map: %v", err)
+	}
+	if v, ok := rawMap["success"].(bool); !ok || v {
+		t.Fatalf("TransferFailedEventData 必须显式序列化 success=false: %s", string(raw))
+	}
+	if gotReason, _ := rawMap["reason"].(string); gotReason != "目标磁盘空间不足" {
+		t.Fatalf("TransferFailedEventData 缺少 reason 字段: %s", string(raw))
+	}
+	var got pluginsdk.TransferFailedEventData
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal TransferFailedEventData: %v", err)
+	}
+	if got.TransferID != dto.TransferID || got.SubscribeID != dto.SubscribeID ||
+		got.DownloadHash != dto.DownloadHash || got.Mode != dto.Mode ||
+		got.SrcPath != dto.SrcPath || got.DestPath != dto.DestPath ||
+		got.DestStorage != dto.DestStorage || got.CloudPath != dto.CloudPath ||
+		got.StrmPath != dto.StrmPath || got.Title != dto.Title ||
+		got.Year != dto.Year || got.MediaType != dto.MediaType ||
+		got.TMDBID != dto.TMDBID || got.Season == nil || *got.Season != 0 ||
+		got.Episode == nil || *got.Episode != 1 || !slices.Equal(got.Episodes, []int{1}) ||
+		got.Success || got.Reason != dto.Reason {
+		t.Fatalf("TransferFailedEventData JSON 往返异常: got=%+v want=%+v", got, dto)
+	}
+
+	// 最小失败载荷仍须显式输出 success:false 且省略未设置的可选字段
+	minimal := pluginsdk.TransferFailedEventData{
+		SrcPath: "/downloads/broken.mkv",
+		Success: false,
+		Reason:  "元数据识别失败",
+	}
+	minRaw, err := json.Marshal(minimal)
+	if err != nil {
+		t.Fatalf("marshal minimal TransferFailedEventData: %v", err)
+	}
+	var minMap map[string]any
+	if err := json.Unmarshal(minRaw, &minMap); err != nil {
+		t.Fatalf("unmarshal minimal map: %v", err)
+	}
+	if v, ok := minMap["success"].(bool); !ok || v {
+		t.Fatalf("最小失败 DTO 必须显式包含 success=false: %s", string(minRaw))
+	}
+	for _, omitted := range []string{"transfer_id", "subscribe_id", "download_hash", "dest_path", "season", "episode", "episodes"} {
+		if _, exists := minMap[omitted]; exists {
+			t.Fatalf("最小失败 DTO 空字段 %q 应被省略: %s", omitted, string(minRaw))
+		}
+	}
 }
