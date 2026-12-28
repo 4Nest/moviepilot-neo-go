@@ -601,6 +601,7 @@ func decodeCompatParsedMedia(raw json.RawMessage) (*domain.ParsedMedia, error) {
 	p.FPS = decodeFlexIntPtr(obj["fps"])
 	p.AudioEncode = decodeFlexString(obj["audio_encode"])
 	p.AudioChannels = decodeFlexString(obj["audio_channels"])
+	p.MultiAudio = decodeFlexString(obj["multi_audio"])
 	p.DynamicRange = decodeFlexString(obj["dynamic_range"])
 	p.DVProfile = decodeFlexString(obj["dv_profile"])
 	p.WebSource = decodeFlexString(obj["web_source"])

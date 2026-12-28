@@ -261,6 +261,7 @@ func BuildRenameContext(pm *domain.ParsedMedia, media *domain.MediaInfo, fileExt
 		videoBit := pm.VideoBit
 		effect := pm.ResourceEffect
 		audioCodec := pm.AudioEncode
+		multiAudio := pm.MultiAudio
 		webSource := pm.WebSource
 		releaseGroup := pm.ReleaseGroupSource
 		if releaseGroup == "" {
@@ -289,6 +290,9 @@ func BuildRenameContext(pm *domain.ParsedMedia, media *domain.MediaInfo, fileExt
 			if audioCodec == "" {
 				audioCodec = reEv.AudioEncode
 			}
+			if multiAudio == "" {
+				multiAudio = reEv.MultiAudio
+			}
 			if webSource == "" {
 				webSource = reEv.WebSource
 			}
@@ -304,6 +308,11 @@ func BuildRenameContext(pm *domain.ParsedMedia, media *domain.MediaInfo, fileExt
 		// 若 releaseGroup 头部重复携带了已被 webSource 单独表达的平台短码（含大小写与别名，如 NF@ADWeb / Netflix@ADWeb / NF@NF@ADWeb），
 		// 在渲染上下文层剔除该冗余前缀，防止模板拼出 NF@NF@ADWeb，同时保留解析层 ReleaseGroupSource 与合法多段 @ 组名链。
 		releaseGroup = trimRedundantWebSourcePrefix(releaseGroup, webSource)
+
+		// 无音频编码时 AudioEncode 已向后兼容回退为多音轨标记（如 4Audio），此时清空 multiAudio 避免模板重复输出 4Audio.4Audio。
+		if multiAudio != "" && strings.EqualFold(strings.TrimSpace(multiAudio), strings.TrimSpace(audioCodec)) {
+			multiAudio = ""
+		}
 
 		edition := FormatEditionCombined(pm)
 		if edition == "" {
@@ -323,6 +332,7 @@ func BuildRenameContext(pm *domain.ParsedMedia, media *domain.MediaInfo, fileExt
 		ctx["videoBit"] = videoBit
 		ctx["effect"] = effect
 		ctx["audioCodec"] = audioCodec
+		ctx["multiAudio"] = multiAudio
 		if pm.FPS != nil && *pm.FPS > 0 {
 			ctx["fps"] = fmt.Sprintf("%dfps", *pm.FPS)
 		}

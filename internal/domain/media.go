@@ -182,6 +182,7 @@ type ParsedMedia struct {
 	FPS                *int           `json:"fps,omitempty"`                  // 帧率（如 60 / 120）
 	AudioEncode        string         `json:"audio_encode,omitempty"`         // TrueHD / DTS-HD MA / EAC3 / AAC / FLAC
 	AudioChannels      string         `json:"audio_channels,omitempty"`       // 7.1 / 5.1 / 2.0
+	MultiAudio         string         `json:"multi_audio,omitempty"`          // 2Audio / 3Audio / 4Audio 等多音轨标记
 	DynamicRange       string         `json:"dynamic_range,omitempty"`        // SDR / HDR10 / HDR10+ / HLG / DoVi
 	DVProfile          string         `json:"dv_profile,omitempty"`           // DVP5 / DVP7 / DVP8 / DOLBY
 	WebSource          string         `json:"web_source,omitempty"`           // NF / AMZN / DSNP / ATVP / Baha 等

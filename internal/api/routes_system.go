@@ -1182,6 +1182,7 @@ func validateRenameFormatTemplate(rawTpl string, isTV bool) string {
 		VideoBit:       "10bit",
 		AudioEncode:    "TrueHD",
 		AudioChannels:  "7.1",
+		MultiAudio:     "4Audio",
 		ResourceEffect: "DV",
 		WebSource:      "NF",
 		ResourceTeam:   "WiKi",

@@ -825,7 +825,14 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 		}
 	} else if hasMultiAudioHint {
 		if m := reAudioMultiTrack.FindStringSubmatch(scope); m != nil {
-			ev.AudioEncode = m[1]
+			norm := normalizeMultiAudio(m[1])
+			ev.AudioEncode = norm
+			ev.MultiAudio = norm
+		}
+	}
+	if hasMultiAudioHint && ev.MultiAudio == "" {
+		if m := reAudioMultiTrack.FindStringSubmatch(scope); m != nil {
+			ev.MultiAudio = normalizeMultiAudio(m[1])
 		}
 	}
 
@@ -835,6 +842,20 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 	} else if firstNonUpperCRPos >= 0 {
 		ev.WebSource = "CR"
 	}
+}
+
+func normalizeMultiAudio(raw string) string {
+	i := 0
+	for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+		i++
+	}
+	if i == 0 || i >= len(raw) {
+		return raw
+	}
+	if len(raw)-i == 6 && (raw[len(raw)-1] == 's' || raw[len(raw)-1] == 'S') {
+		return raw[:i] + "Audios"
+	}
+	return raw[:i] + "Audio"
 }
 
 func isKResolutionToken(raw string) bool {
