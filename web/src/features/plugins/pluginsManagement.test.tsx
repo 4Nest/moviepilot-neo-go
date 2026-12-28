@@ -232,7 +232,7 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
         if (path === 'plugin/registries/catalog') {
           return {
             platform: 'darwin/arm64',
-            core_version: 'v2.0.0-go',
+            core_version: 'v1.0.16',
             registries: [
               {
                 registry_id: 'community-1',

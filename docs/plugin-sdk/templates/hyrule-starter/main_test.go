@@ -26,7 +26,7 @@ func TestHyruleStarterConformance(t *testing.T) {
 	defer os.Remove(binPath)
 
 	conformance.Assert(t, cwd, conformance.Options{
-		CoreVersion: "v2.0.0-go",
+		CoreVersion: "v1.0.16",
 		ProxyPath:   "/ping",
 	})
 }

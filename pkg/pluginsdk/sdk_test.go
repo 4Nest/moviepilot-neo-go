@@ -79,8 +79,8 @@ runtime: binary
 id: HyruleSub
 name: 海拉鲁字幕大师
 version: 1.2.24
-min_core_version: 2.0.0
-max_core_version: 2.9.9
+min_core_version: 1.0.15
+max_core_version: 1.9.9
 binary: hyrulesub
 permissions:
   - kv:read
@@ -145,14 +145,14 @@ ui:
 	if !m.SubscribesEvent(pluginsdk.EventTransferComplete) {
 		t.Fatalf("事件订阅判断错误")
 	}
-	if ok, reason := pluginsdk.IsCoreVersionCompatible("v2.0.0-go", m.MinCoreVersion, m.MaxCoreVersion); !ok {
-		t.Fatalf("v2.0.0-go 应兼容 [2.0.0, 2.9.9]，实际拒绝: %s", reason)
+	if ok, reason := pluginsdk.IsCoreVersionCompatible("v1.0.15", m.MinCoreVersion, m.MaxCoreVersion); !ok {
+		t.Fatalf("v1.0.15 应兼容 [1.0.15, 1.9.9]，实际拒绝: %s", reason)
 	}
-	if ok, _ := pluginsdk.IsCoreVersionCompatible("v1.9.9-go", m.MinCoreVersion, m.MaxCoreVersion); ok {
-		t.Fatalf("v1.9.9-go 不应满足 min_core_version 2.0.0")
+	if ok, _ := pluginsdk.IsCoreVersionCompatible("v1.0.14", m.MinCoreVersion, m.MaxCoreVersion); ok {
+		t.Fatalf("v1.0.14 不应满足 min_core_version 1.0.15")
 	}
-	if ok, _ := pluginsdk.IsCoreVersionCompatible("v3.0.0-go", m.MinCoreVersion, m.MaxCoreVersion); ok {
-		t.Fatalf("v3.0.0-go 不应满足 max_core_version 2.9.9")
+	if ok, _ := pluginsdk.IsCoreVersionCompatible("v2.0.0", m.MinCoreVersion, m.MaxCoreVersion); ok {
+		t.Fatalf("v2.0.0 不应满足 max_core_version 1.9.9")
 	}
 
 	// 校验风险目录
@@ -203,12 +203,21 @@ func TestSemverCompare(t *testing.T) {
 		a, b string
 		want int
 	}{
+		// 历史 -go 发行形态后缀向下兼容
+		{"v1.0.15-go", "1.0.15", 0},
 		{"v2.0.0-go", "2.0.0", 0},
 		{"v2.0.0-go", "v2.0.0", 0},
-		{"v2.0.0-alpha.1", "2.0.0", -1},
-		{"v2.0.0-alpha.1", "v2.0.0-beta.1", -1},
-		{"2.1.0", "v2.0.9-go", 1},
-		{"v2.0", "2.0.0", 0},
+		// v1.0.x 正式版与预发布版全序关系
+		{"v1.0.15", "v1.0.16-0", -1},
+		{"v1.0.15", "v1.0.16-beta.abc1234", -1},
+		{"v1.0.15", "v1.0.16-dev.abc1234", -1},
+		{"v1.0.16-0", "v1.0.16-beta.abc1234", -1},
+		{"v1.0.16-0", "v1.0.16-dev.abc1234", -1},
+		{"v1.0.16-beta.abc1234", "v1.0.16", -1},
+		{"v1.0.16-dev.abc1234", "v1.0.16", -1},
+		{"v1.0.16-alpha.1", "v1.0.16-beta.1", -1},
+		{"1.1.0", "v1.0.16-go", 1},
+		{"v1.0", "1.0.0", 0},
 	}
 	for _, tc := range cases {
 		got, err := pluginsdk.CompareSemver(tc.a, tc.b)
@@ -217,6 +226,32 @@ func TestSemverCompare(t *testing.T) {
 		}
 		if got != tc.want {
 			t.Errorf("CompareSemver(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestIsCoreVersionCompatible_PrereleaseAndDev(t *testing.T) {
+	cases := []struct {
+		core   string
+		minV   string
+		maxV   string
+		wantOK bool
+	}{
+		{"v1.0.15", "1.0.16-0", "", false},
+		{"v1.0.15", "1.0.16", "", false},
+		{"v1.0.16-beta.abc1234", "1.0.16-0", "", true},
+		{"v1.0.16-dev.abc1234", "1.0.16-0", "", true},
+		{"v1.0.16-beta.abc1234", "1.0.16", "", false},
+		{"v1.0.16-dev.abc1234", "1.0.16", "", false},
+		{"v1.0.16", "1.0.16-0", "", true},
+		{"v1.0.16", "1.0.16", "", true},
+		{"dev", "1.0.16", "", true},
+		{"dev", "1.0.16-0", "1.0.16", true},
+	}
+	for _, tc := range cases {
+		got, reason := pluginsdk.IsCoreVersionCompatible(tc.core, tc.minV, tc.maxV)
+		if got != tc.wantOK {
+			t.Errorf("IsCoreVersionCompatible(%q, %q, %q) = %v (%s), want %v", tc.core, tc.minV, tc.maxV, got, reason, tc.wantOK)
 		}
 	}
 }

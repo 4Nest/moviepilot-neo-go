@@ -41,7 +41,7 @@ type Report struct {
 
 // Options 控制一致性验证行为。
 type Options struct {
-	CoreVersion  string        // 校验 min/max_core_version 用的目标核心版本，默认 "v2.0.0-go"
+	CoreVersion  string        // 校验 min/max_core_version 用的目标核心版本，默认 "dev"
 	StartTimeout time.Duration // 插件启动与握手等待上限，默认 8s
 	SkipProcess  bool          // 为 true 时仅做静态 manifest 与文件检查，不拉起二进制
 	ProxyPath    string        // 可选自定义代理探测路径（默认 "/ping"，未返回 5xx 且拒绝错误 token 即视为代理通路健康）
@@ -52,7 +52,7 @@ type Options struct {
 // /_internal/health -> /_internal/init -> /_internal/ui-schema -> 可选 /_proxy/ -> 可选 /_internal/event -> stdin EOF ≤1s 退出。
 func Run(ctx context.Context, pluginDir string, opts Options) (*Report, error) {
 	if opts.CoreVersion == "" {
-		opts.CoreVersion = "v2.0.0-go"
+		opts.CoreVersion = "dev"
 	}
 	if opts.StartTimeout <= 0 {
 		opts.StartTimeout = 8 * time.Second

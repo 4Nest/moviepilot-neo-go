@@ -142,6 +142,6 @@ cd web && pnpm typecheck && pnpm test && pnpm build
   2. **强对齐 `origin/main`**：执行 `git fetch origin --prune && git pull --ff-only origin main`，确保本地 `HEAD == origin/main`；
   3. **核心与插件独立发版**：官方插件在 `4Nest/moviepilot-neo-go-plugins` 独立构建发布，不阻塞主程序发版；仅当主程序大/中版本需要刷新离线兜底快照时，才按需同步一次 `builtin_official_registry.json(.sig)`；
   4. **合并态全量体检**：基于最终 `HEAD` 执行第 6 节全套验证（Go/SDK `-race` + NeoLex 语料门禁 + 前端构建 + `scripts/test_telegram_release.py`）；
-  5. **创建 Release 与 Tag**：更新 `Makefile` 默认 `VERSION` 推送 `main` → 创建 `v1.0.x` GitHub Release（同时生成 `v1.0.x` Tag）→ 盯防 `Build moviepilot-neo-go Image` 全绿并核验双源镜像与频道公告。
+  5. **创建 Release 与 Tag**：创建 `v1.0.x` GitHub Release（同时生成 `v1.0.x` Tag；`Makefile` 与 `build-custom.yml` 均通过 `scripts/resolve_version.sh` 自动解析版本号，无需手工修改默认值）→ 盯防 `Build moviepilot-neo-go Image` 全绿并核验双源镜像与频道公告。
 - `.github/workflows/ci.yml` 故意不开启 `on.push` 以节约编译资源，**不要重新加回 `push: branches: [main]`**。
 - 修改 `Dockerfile`、`.github/workflows/*` 或发版脚本 `scripts/telegram_release.py` 时，须单独说明并由管理员复核。

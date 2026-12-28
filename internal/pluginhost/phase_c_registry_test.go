@@ -287,7 +287,7 @@ runtime: binary
 id: DistDemo
 name: 分发演示插件
 version: 1.0.0
-min_core_version: 2.0.0
+min_core_version: 1.0.15
 binary: distdemo
 permissions:
   - kv:read
@@ -309,7 +309,7 @@ runtime: binary
 id: DistDemo
 name: 分发演示插件
 version: 1.1.0
-min_core_version: 2.0.0
+min_core_version: 1.0.15
 binary: distdemo
 permissions:
   - kv:read
@@ -332,7 +332,7 @@ runtime: binary
 id: DistDemo
 name: 分发演示插件
 version: 1.2.0
-min_core_version: 2.0.0
+min_core_version: 1.0.15
 binary: distdemo
 permissions:
   - kv:read
@@ -413,7 +413,7 @@ permissions:
 					Version:        ver,
 					APIVersion:     1,
 					Runtime:        "binary",
-					MinCoreVersion: "2.0.0",
+					MinCoreVersion: "1.0.15",
 					Permissions:    perms,
 					Artifacts:      map[string]pluginsdk.RegistryArtifact{platformKey: art},
 				},
@@ -464,7 +464,7 @@ permissions:
 	mgr, err := pluginhost.NewManager(pluginhost.Config{
 		PluginsDir:                pluginsDir,
 		ConfigDir:                 configDir,
-		CoreVersion:               "v2.0.0-go",
+		CoreVersion:               "v1.0.16",
 		OfficialRegistryURL:       srvURL + "/official/registry.json",
 		OfficialPublicKey:         hex.EncodeToString(offPub),
 		StartTimeout:              2 * time.Second,

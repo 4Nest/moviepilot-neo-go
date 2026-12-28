@@ -11,7 +11,7 @@ const (
 	moviePilotUAProductPrefix  = "MoviePilot-Neo"
 )
 
-// MoviePilotUserAgentToken 返回带构建版本号的 MoviePilot-Neo 专属 UA 产品令牌（如 MoviePilot-Neo/v1.0.12）。
+// MoviePilotUserAgentToken 返回带构建版本号的 MoviePilot-Neo 专属 UA 产品令牌（如 MoviePilot-Neo/v1.0.16）。
 func MoviePilotUserAgentToken() string {
 	ver := strings.TrimSpace(config.AppVersion)
 	if ver == "" {

@@ -28,7 +28,7 @@ RUN go mod download
 COPY . .
 COPY --from=web-builder /src/web/dist ./web/dist
 
-ARG VERSION=v2.0.0-go
+ARG VERSION=dev
 ARG BUILD_SHA=docker
 ARG BUILD_TIME=unknown
 RUN set -eu; \

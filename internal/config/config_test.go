@@ -391,3 +391,9 @@ func TestIssue228_StoragesCookieAppNotMaskedWhileSecretsStayMasked(t *testing.T)
 		}
 	}
 }
+
+func TestDefaultAppVersionIsDev(t *testing.T) {
+	if config.AppVersion != "dev" {
+		t.Fatalf("未注入 ldflags 的默认 AppVersion 应为 dev，实际 %q", config.AppVersion)
+	}
+}

@@ -239,7 +239,7 @@ hooks:
 	mgr, err := pluginhost.NewManager(pluginhost.Config{
 		PluginsDir:                 pluginsDir,
 		ConfigDir:                  tmp,
-		CoreVersion:                "v2.0.0-go",
+		CoreVersion:                "v1.0.16",
 		Superuser:                  boot.Superuser,
 		ProxySignSecret:            []byte(boot.ResourceSecretKey),
 		SyncHookTimeout:            4 * time.Second,

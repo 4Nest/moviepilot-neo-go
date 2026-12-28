@@ -54,7 +54,7 @@ func newIssue362TestManager(t *testing.T, store *memSysConfigStore, officialURL 
 	cfg := pluginhost.Config{
 		PluginsDir:                filepath.Join(tmpDir, "plugins"),
 		ConfigDir:                 tmpDir,
-		CoreVersion:               "v2.0.0-go",
+		CoreVersion:               "v1.0.16",
 		AllowLocalRegistryForTest: true,
 	}
 	if officialURL != "" {

@@ -101,7 +101,7 @@ func setupGroup3TestServer(t *testing.T) (http.Handler, *db.DB, string, string, 
 	pluginMgr, err := pluginhost.NewManager(pluginhost.Config{
 		PluginsDir:      filepath.Join(tmpDir, "plugins"),
 		ConfigDir:       tmpDir,
-		CoreVersion:     "v2.0.0-go",
+		CoreVersion:     "v1.0.16",
 		Superuser:       boot.Superuser,
 		ProxySignSecret: []byte(boot.ResourceSecretKey),
 	}, pluginhost.Capabilities{

@@ -165,7 +165,7 @@ func TestIssue364_PluginRegistriesCatalogRefreshQueryParam(t *testing.T) {
 	pluginMgr, err := pluginhost.NewManager(pluginhost.Config{
 		PluginsDir:                pluginsDir,
 		ConfigDir:                 tmpDir,
-		CoreVersion:               "v2.0.0-go",
+		CoreVersion:               "v1.0.16",
 		Superuser:                 boot.Superuser,
 		ProxySignSecret:           []byte(boot.ResourceSecretKey),
 		OfficialRegistryURL:       regSrv.URL + "/missing-official.json",

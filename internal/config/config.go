@@ -17,9 +17,9 @@ import (
 	"strings"
 )
 
-// AppVersion 标识 MoviePilot-Neo-Go 当前构建版本（可由 -ldflags 覆盖）。
+// AppVersion 标识 MoviePilot-Neo-Go 当前构建版本（可由 -ldflags 覆盖；裸编译默认为 dev）。
 var (
-	AppVersion   = "v2.0.0-go"
+	AppVersion   = "dev"
 	BuildSHA     = "dev"
 	BuildChannel = "neo-go"
 	BuildTime    = "unknown"

@@ -90,7 +90,7 @@ runtime: binary
 id: ConfDemo
 name: 一致性演示插件
 version: 1.0.0
-min_core_version: 2.0.0
+min_core_version: 1.0.16
 binary: confdemo
 permissions:
   - kv:read
@@ -104,18 +104,26 @@ http_proxy:
 		t.Fatal(err)
 	}
 
-	report := conformance.Assert(t, plugDir, conformance.Options{CoreVersion: "v2.0.0-go"})
+	report := conformance.Assert(t, plugDir, conformance.Options{CoreVersion: "v1.0.16"})
 	if !report.Passed || len(report.PermissionRisks) != 2 {
 		raw, _ := json.MarshalIndent(report, "", "  ")
 		t.Fatalf("期望一致性测试全通过，实际:\n%s", string(raw))
 	}
-	// 验证不兼容版本被捕获
-	badRep, err := conformance.Run(context.Background(), plugDir, conformance.Options{CoreVersion: "v1.5.0-go", SkipProcess: true})
+	// 验证不兼容正式版被捕获
+	badRep, err := conformance.Run(context.Background(), plugDir, conformance.Options{CoreVersion: "v1.0.15", SkipProcess: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if badRep.Passed {
-		t.Fatalf("v1.5.0-go 不应通过 min_core_version 2.0.0 检查")
+		t.Fatalf("v1.0.15 不应通过 min_core_version 1.0.16 检查")
+	}
+	// 验证裸编译默认 CoreVersion("dev") 放行本地开发调试
+	devRep, err := conformance.Run(context.Background(), plugDir, conformance.Options{SkipProcess: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !devRep.Passed {
+		t.Fatalf("默认 CoreVersion=dev 应放行本地开发验证，实际失败: %+v", devRep.Checks)
 	}
 	_ = http.StatusOK
 }
