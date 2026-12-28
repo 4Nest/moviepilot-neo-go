@@ -301,8 +301,11 @@ type KVEntry struct {
 
 // DownloaderSnapshot 表示单个下载器实例的实时种子与磁盘空间快照（GET /host/v1/downloaders）。
 //
-// Torrents 中每个元素为非敏感运行态字典，标准字段包含：
-//   - hash (string), name (string), size (int64), progress (float64, 0~100), ratio (float64)
+// Torrents 中每个元素为非敏感运行态字典（也可反序列化为 DownloaderTorrent），标准字段包含：
+//   - hash (string): 下载器实例的主索引 hash（保留向后兼容；qBittorrent 5.x 对 BEP-52 Hybrid 种子返回 40 位 v2 截断 hash）
+//   - infohash_v1 (string, 可选): 规范化小写 40 位 BitTorrent v1 InfoHash（空值省略）
+//   - infohash_v2 (string, 可选): 规范化小写 64 位 BitTorrent v2 SHA-256 InfoHash（空值省略）
+//   - name (string), size (int64), progress (float64, 0~100), ratio (float64)
 //   - state (string): 兼容归一化状态（downloading | seeding | paused | stalled；历史兼容下 qB stalledUP 仍映射为 stalled）
 //   - raw_state (string): 下载器原始状态字符串（如 qBittorrent 的 queuedDL/stalledUP/stalledDL/pausedDL/uploading，
 //     Transmission 的 download_pending/downloading/seed_pending/seeding/stopped，rTorrent 的 started/complete/stopped）
@@ -313,7 +316,12 @@ type KVEntry struct {
 //   - added_on (int64), completion_on (int64), seeding_time (int64), upspeed (int64), dlspeed (int64)
 //   - tracker (string, 已脱敏仅保留协议与主机端口), tracker_msg (string), error_string (string)
 //
-// 向后兼容：若连接旧版宿主未返回 raw_state / completed / queue_waiting，插件可在缺失字段时降级回退至 state / progress / completion_on 判定。
+// BEP-52 Hybrid 跨下载器对账：建议使用 DownloaderTorrent.HashCandidates / MatchesHash / MatchesTorrent
+// 或 TorrentMapHashCandidates / TorrentMapMatchesHash 按全部候选（hash、infohash_v1、infohash_v2 及 64->40 截断）比对；
+// 向宿主发起删种/控制/转种等写操作时仍应优先传入主索引 hash。
+//
+// 向后兼容：若连接旧版宿主未返回 infohash_v1 / infohash_v2 或 raw_state / completed / queue_waiting，
+// 插件可在缺失字段时安全退化至 hash 及 state / progress / completion_on 兜底。
 type DownloaderSnapshot struct {
 	Name          string           `json:"name"`
 	Type          string           `json:"type"` // qbittorrent | transmission | rtorrent
