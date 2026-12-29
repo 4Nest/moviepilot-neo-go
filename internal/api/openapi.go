@@ -736,6 +736,11 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 			},
 			Response200: apiRespRef,
 		},
+		"POST /api/v1/transfer/name": {
+			Summary:     "预览文件识别与整理目标命名（JSON 请求体，支持大词表避免 414）",
+			RequestBody: openAPISchema{"type": "object", "additionalProperties": true},
+			Response200: apiRespRef,
+		},
 		"GET /api/v1/history/transfer": {
 			Summary: "分页查询媒体整理历史记录",
 			QueryParams: []openAPIParamSpec{
@@ -914,6 +919,11 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 				{Name: "custom_words", In: "query", SchemaType: "string", Description: "可选临时自定义识别词（支持 @global 展开）"},
 				{Name: "isfile", In: "query", SchemaType: "boolean", Description: "是否按文件路径模式解析"},
 			},
+			Response200: apiRespRef,
+		},
+		"POST /api/v1/media/recognize": {
+			Summary:     "识别标题或路径并返回解析与元数据结果（JSON 请求体，支持大词表避免 414）",
+			RequestBody: openAPISchema{"type": "object", "additionalProperties": true},
 			Response200: apiRespRef,
 		},
 		"GET /api/v1/media/recognize_file": {

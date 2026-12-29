@@ -379,6 +379,18 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
       if (path.startsWith('system/moduletest/')) {
         return { success: true, data: { ok: true, latency_ms: 35, message: '正常' } }
       }
+      if (path.startsWith('system/setting/StructuredFilterProfiles')) {
+        return {
+          success: true,
+          data: { value: [{ name: '动漫 1080p 优选', media_type: '电视剧' }, { name: '4K HDR 电影', media_type: '电影' }] },
+        }
+      }
+      if (path.startsWith('system/setting/')) {
+        return { success: true, data: { value: ['DemoRule => 测试'] } }
+      }
+      return []
+    })
+    mockedPost.mockImplementation(async (path: string) => {
       if (path === 'media/recognize') {
         return {
           success: true,
@@ -414,16 +426,7 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
           data: { name: '动漫/葬送的芙莉莲 (2023)/Season 1/葬送的芙莉莲 - S01E01.mkv' },
         }
       }
-      if (path.startsWith('system/setting/StructuredFilterProfiles')) {
-        return {
-          success: true,
-          data: { value: [{ name: '动漫 1080p 优选', media_type: '电视剧' }, { name: '4K HDR 电影', media_type: '电影' }] },
-        }
-      }
-      if (path.startsWith('system/setting/')) {
-        return { success: true, data: { value: ['DemoRule => 测试'] } }
-      }
-      return []
+      return { success: true }
     })
     mockedDelete.mockResolvedValue({ success: true, data: { removed: 42, prefix: 'search' } })
 
@@ -481,15 +484,15 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     fireEvent.click(screen.getByRole('button', { name: /开始识别/ }))
 
     await waitFor(() => {
-      expect(mockedGet).toHaveBeenCalledWith(
+      expect(mockedPost).toHaveBeenCalledWith(
         'media/recognize',
         expect.objectContaining({
           title: '[ANi] Frieren - 01 [1080P][DV].mkv',
         }),
       )
-      const lastRecCall = mockedGet.mock.calls.filter(c => c[0] === 'media/recognize').at(-1)
+      const lastRecCall = mockedPost.mock.calls.filter(c => c[0] === 'media/recognize').at(-1)
       expect((lastRecCall?.[1] as Record<string, unknown> | undefined)?.custom_words).toBeUndefined()
-      expect(mockedGet).toHaveBeenCalledWith(
+      expect(mockedPost).toHaveBeenCalledWith(
         'transfer/name',
         expect.objectContaining({ filename: '[ANi] Frieren - 01 [1080P][DV].mkv' }),
       )

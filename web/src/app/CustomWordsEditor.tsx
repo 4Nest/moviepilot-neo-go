@@ -455,17 +455,16 @@ export function CustomWordsEditor({
     }
   }
 
-  // 实时试跑：携带当前未保存草稿词表直连后端 NeoLex v2 试跑
+  // 实时试跑：携带当前未保存草稿词表通过 POST JSON Body 直连后端 NeoLex v2（彻底避免大词表触发 HTTP 414 URI Too Long）
   const sandboxMut = useMutation({
     mutationFn: async () => {
       const cleanedTitle = sandboxTitle.trim()
       if (!cleanedTitle) throw new Error('请输入测试标题或文件名')
       const draftWords = serializeWordsDraftForSave(value)
-      const params: Record<string, string> = {
+      const data = await api.post<SandboxRecognizeResult>('media/recognize', {
         title: cleanedTitle,
         custom_words: draftWords.join('\n'),
-      }
-      const data = await api.get<SandboxRecognizeResult>('media/recognize', params)
+      })
       assertApiSuccess(data, '试跑识别失败')
       return data
     },

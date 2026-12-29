@@ -193,6 +193,7 @@ func (s *Server) registerTransferAndDownloadRoutes() {
 	s.mux.HandleFunc("GET /api/v1/transfer/now", s.RequireAdmin(s.handleTransferNow))
 	s.mux.HandleFunc("POST /api/v1/transfer/now", s.RequireAdmin(s.handleTransferNow))
 	s.mux.HandleFunc("GET /api/v1/transfer/name", s.RequireAdmin(s.handleTransferNamePreview))
+	s.mux.HandleFunc("POST /api/v1/transfer/name", s.RequireAdmin(s.handleTransferNamePreview))
 
 	// /api/v1/cloud115/upload-policy（115 秒传与上传策略配置）
 	s.mux.HandleFunc("GET /api/v1/cloud115/upload-policy", s.RequireAdmin(s.handleGetCloud115UploadPolicy))
@@ -5325,32 +5326,92 @@ func applyFolderPrefixes(rendered string, mType domain.MediaType, category strin
 
 func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	filename := strings.TrimSpace(r.URL.Query().Get("filename"))
-	rawPathQuery := strings.TrimSpace(r.URL.Query().Get("path"))
+	qVals := r.URL.Query()
+	var postParams map[string]string
+	if r.Method == http.MethodPost && r.Body != nil {
+		var bodyMap map[string]any
+		if err := decodeJSONBody(r, &bodyMap); err != nil && !errors.Is(err, io.EOF) {
+			writeDetailError(w, http.StatusBadRequest, "命名预览参数无效: "+err.Error())
+			return
+		}
+		if len(bodyMap) > 0 {
+			postParams = make(map[string]string, len(bodyMap))
+			for k, v := range bodyMap {
+				if v == nil {
+					continue
+				}
+				switch tv := v.(type) {
+				case string:
+					postParams[k] = tv
+				case bool:
+					if tv {
+						postParams[k] = "true"
+					} else {
+						postParams[k] = "false"
+					}
+				case float64:
+					if tv == float64(int64(tv)) {
+						postParams[k] = strconv.FormatInt(int64(tv), 10)
+					} else {
+						postParams[k] = strconv.FormatFloat(tv, 'f', -1, 64)
+					}
+				case []any:
+					lines := make([]string, 0, len(tv))
+					for _, item := range tv {
+						if sItem, ok := item.(string); ok {
+							lines = append(lines, sItem)
+						}
+					}
+					postParams[k] = strings.Join(lines, "\n")
+				}
+			}
+		}
+	}
+	getParam := func(key string) string {
+		if postParams != nil {
+			if v, ok := postParams[key]; ok {
+				return v
+			}
+		}
+		return qVals.Get(key)
+	}
+	getIntParam := func(key string, def int) int {
+		raw := strings.TrimSpace(getParam(key))
+		if raw == "" {
+			return def
+		}
+		if n, err := strconv.Atoi(raw); err == nil {
+			return n
+		}
+		return def
+	}
+
+	filename := strings.TrimSpace(getParam("filename"))
+	rawPathQuery := strings.TrimSpace(getParam("path"))
 	// 优先保留完整 path（含父目录上下文：字幕组/季号/年份/显式锚点），仅在未传 path 时回退裸 filename
 	if rawPathQuery != "" {
 		filename = rawPathQuery
 	}
-	subtitle := strings.TrimSpace(r.URL.Query().Get("subtitle"))
-	customFmt := strings.TrimSpace(r.URL.Query().Get("format"))
-	fileType := strings.TrimSpace(r.URL.Query().Get("filetype"))
-	rawIsDir := strings.TrimSpace(r.URL.Query().Get("is_dir"))
-	rawEntryType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("entry_type")))
+	subtitle := strings.TrimSpace(getParam("subtitle"))
+	customFmt := strings.TrimSpace(getParam("format"))
+	fileType := strings.TrimSpace(getParam("filetype"))
+	rawIsDir := strings.TrimSpace(getParam("is_dir"))
+	rawEntryType := strings.ToLower(strings.TrimSpace(getParam("entry_type")))
 	isDir := strings.EqualFold(rawIsDir, "true") || rawIsDir == "1" || rawEntryType == "dir" || rawEntryType == "directory"
-	destRoot := strings.TrimSpace(r.URL.Query().Get("dest_root"))
-	targetStorQuery, okTargetStor := s.resolveAllowedStorageSlug(ctx, r.URL.Query().Get("target_storage"), true)
+	destRoot := strings.TrimSpace(getParam("dest_root"))
+	targetStorQuery, okTargetStor := s.resolveAllowedStorageSlug(ctx, getParam("target_storage"), true)
 	if !okTargetStor {
-		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的目标存储类型: %s", strings.TrimSpace(r.URL.Query().Get("target_storage"))))
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的目标存储类型: %s", strings.TrimSpace(getParam("target_storage"))))
 		return
 	}
-	srcStorQuery, okSrcStor := s.resolveAllowedStorageSlug(ctx, r.URL.Query().Get("src_storage"), true)
+	srcStorQuery, okSrcStor := s.resolveAllowedStorageSlug(ctx, getParam("src_storage"), true)
 	if !okSrcStor {
-		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的源存储类型: %s", strings.TrimSpace(r.URL.Query().Get("src_storage"))))
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的源存储类型: %s", strings.TrimSpace(getParam("src_storage"))))
 		return
 	}
 	// BUG-206：与 manual 整理统一校验季号边界 0..100，越界或非法整数返回 400
 	var reqSeason *int
-	if rawSeason := strings.TrimSpace(r.URL.Query().Get("season")); rawSeason != "" {
+	if rawSeason := strings.TrimSpace(getParam("season")); rawSeason != "" {
 		sn, serr := strconv.Atoi(rawSeason)
 		if serr != nil || sn < 0 || sn > 100 {
 			writeDetailError(w, http.StatusBadRequest, "季号必须在 0 到 100 之间")
@@ -5391,36 +5452,36 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	episodeOffset := strings.TrimSpace(r.URL.Query().Get("episode_offset"))
-	episodeFormat := strings.TrimSpace(r.URL.Query().Get("episode_format"))
-	episodeGroup := strings.TrimSpace(r.URL.Query().Get("episode_group"))
-	partHint := strings.TrimSpace(r.URL.Query().Get("part"))
+	episodeOffset := strings.TrimSpace(getParam("episode_offset"))
+	episodeFormat := strings.TrimSpace(getParam("episode_format"))
+	episodeGroup := strings.TrimSpace(getParam("episode_group"))
+	partHint := strings.TrimSpace(getParam("part"))
 	if partHint == "" {
-		partHint = strings.TrimSpace(r.URL.Query().Get("episode_part"))
+		partHint = strings.TrimSpace(getParam("episode_part"))
 	}
 	tmdbID, doubanID, bangumiID, aniListID, extIDErr := resolveManualExternalMediaIDs(
-		r.URL.Query().Get("media_source"),
-		r.URL.Query().Get("media_id"),
-		parseIntQuery(r, "tmdbid", 0),
-		r.URL.Query().Get("doubanid"),
-		parseIntQuery(r, "bangumiid", 0),
-		parseIntQuery(r, "anilistid", 0),
+		getParam("media_source"),
+		getParam("media_id"),
+		getIntParam("tmdbid", 0),
+		getParam("doubanid"),
+		getIntParam("bangumiid", 0),
+		getIntParam("anilistid", 0),
 	)
 	if extIDErr != nil {
 		writeDetailError(w, http.StatusBadRequest, extIDErr.Error())
 		return
 	}
 	explicitExternalID := tmdbID > 0 || doubanID != "" || bangumiID > 0 || aniListID > 0
-	fromHistory := parseBoolParam(r.URL.Query().Get("from_history"))
+	fromHistory := parseBoolParam(getParam("from_history"))
 	var reqTypeDir, reqCatDir *bool
-	if raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("library_type_folder"))); raw == "true" || raw == "1" {
+	if raw := strings.ToLower(strings.TrimSpace(getParam("library_type_folder"))); raw == "true" || raw == "1" {
 		b := true
 		reqTypeDir = &b
 	} else if raw == "false" || raw == "0" {
 		b := false
 		reqTypeDir = &b
 	}
-	if raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("library_category_folder"))); raw == "true" || raw == "1" {
+	if raw := strings.ToLower(strings.TrimSpace(getParam("library_category_folder"))); raw == "true" || raw == "1" {
 		b := true
 		reqCatDir = &b
 	} else if raw == "false" || raw == "0" {
@@ -5455,7 +5516,7 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		// 防止 filepath.Base 误将多语标题斜杠当作目录分隔符而截丢行首字幕组与前段片名。
 		treatAsPath := rawPathQuery != "" || isBlurayPreview || metainfo.LooksLikeFilePath(parseTarget)
 		isFile := !isDir && !isBlurayPreview && (metainfo.ExtractSafeMediaExt(parseTarget) != "" || treatAsPath)
-		if rawIsFile := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("isfile"))); !isDir && !isBlurayPreview {
+		if rawIsFile := strings.ToLower(strings.TrimSpace(getParam("isfile"))); !isDir && !isBlurayPreview {
 			if rawIsFile == "true" || rawIsFile == "1" {
 				isFile = true
 			} else if rawIsFile == "false" || rawIsFile == "0" {
@@ -5489,7 +5550,7 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				}
 			}
 		}
-		customWords := parseTemporaryCustomWords(r.URL.Query().Get("custom_words"))
+		customWords := parseTemporaryCustomWords(getParam("custom_words"))
 		if len(customWords) > 0 {
 			parsed = s.parseWithTemporaryCustomWords(ctx, baseInput, subtitle, dirChain, isFile, customWords)
 			if explicitExternalID && s.deps.Metadata != nil {

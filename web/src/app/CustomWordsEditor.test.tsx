@@ -27,7 +27,7 @@ describe('CustomWordsEditor 实时试跑命中词契约', () => {
 
   it('后端返回 meta_info.apply_words 时渲染命中词表并支持点击定位到源码行', async () => {
     const toastInfoSpy = vi.spyOn(toast, 'info').mockImplementation(() => '' as never)
-    const getSpy = vi.spyOn(api, 'get').mockResolvedValue({
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({
       success: true,
       meta_info: {
         title: '标准片名',
@@ -50,7 +50,7 @@ describe('CustomWordsEditor 实时试跑命中词契约', () => {
     fireEvent.click(screen.getByRole('button', { name: '试跑' }))
 
     await waitFor(() => {
-      expect(getSpy).toHaveBeenCalledWith(
+      expect(postSpy).toHaveBeenCalledWith(
         'media/recognize',
         expect.objectContaining({
           title: '[ExampleSub] 错误片名 - 01.mkv',
@@ -70,7 +70,7 @@ describe('CustomWordsEditor 实时试跑命中词契约', () => {
   })
 
   it('兼容回退旧夹具字段 meta_info.applied_words 且空结果展示未命中提示', async () => {
-    vi.spyOn(api, 'get').mockResolvedValueOnce({
+    vi.spyOn(api, 'post').mockResolvedValueOnce({
       success: true,
       meta_info: {
         title: '标准片名',
@@ -87,7 +87,7 @@ describe('CustomWordsEditor 实时试跑命中词契约', () => {
     expect(await screen.findByText('命中 (1)：')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '旧片名 => 标准片名' })).toBeInTheDocument()
 
-    vi.spyOn(api, 'get').mockResolvedValueOnce({
+    vi.spyOn(api, 'post').mockResolvedValueOnce({
       success: true,
       meta_info: {
         title: '无关片名',
@@ -98,5 +98,35 @@ describe('CustomWordsEditor 实时试跑命中词契约', () => {
     fireEvent.click(screen.getByRole('button', { name: '试跑' }))
 
     expect(await screen.findByText('未命中自定义识别词')).toBeInTheDocument()
+  })
+
+  it('超大词表（数百行）实时试跑通过 POST Body 提交而非 GET query，避免 HTTP 414', async () => {
+    const getSpy = vi.spyOn(api, 'get')
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({
+      success: true,
+      meta_info: {
+        title: '钻石王牌',
+        apply_words: ['Ace of Diamond Act II S2 -\\s => 钻石王牌.{[tmdbid=60761;type=tv;s=4]}'],
+      },
+    } as never)
+
+    const hugeDraft = Array.from({ length: 700 }, (_, idx) => `RuleAlias${idx} => 规范片名${idx}`).join('\n')
+    renderEditor(`${hugeDraft}\nAce of Diamond Act II S2 -\\s => 钻石王牌.{[tmdbid=60761;type=tv;s=4]}`)
+
+    fireEvent.click(screen.getByRole('button', { name: /实时试跑/ }))
+    const input = await screen.findByLabelText('试跑测试标题')
+    fireEvent.change(input, { target: { value: '[LoliHouse] Ace of Diamond Act II S2 - 02.mkv' } })
+    fireEvent.click(screen.getByRole('button', { name: '试跑' }))
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'media/recognize',
+        expect.objectContaining({
+          title: '[LoliHouse] Ace of Diamond Act II S2 - 02.mkv',
+        }),
+      )
+    })
+    expect(getSpy).not.toHaveBeenCalled()
+    expect(await screen.findByText('命中 (1)：')).toBeInTheDocument()
   })
 })

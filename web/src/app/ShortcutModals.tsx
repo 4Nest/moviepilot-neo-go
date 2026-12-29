@@ -200,11 +200,11 @@ function RecognizeModal({
         }
       }
 
-      const data = await api.get<RecognizeResponse & { success?: boolean; message?: string }>('media/recognize', {
+      const data = await api.post<RecognizeResponse & { success?: boolean; message?: string }>('media/recognize', {
         title: cleanTitle,
         subtitle: cleanSubtitle || undefined,
         custom_words: effectiveCustomWords,
-        isfile: nextIsFile ? 'true' : undefined,
+        isfile: nextIsFile || undefined,
       })
       assertApiSuccess(data, '名称识别失败')
       return { data, cleanTitle, cleanSubtitle, effectiveCustomWords, nextIsFile }
@@ -230,13 +230,13 @@ function RecognizeModal({
       const reqSeq = ++previewSeqRef.current
       setPreviewLoading(true)
       try {
-        const prev = await api.get<TransferNamePreviewResponse>('transfer/name', {
+        const prev = await api.post<TransferNamePreviewResponse>('transfer/name', {
           filename: cleanTitle,
           subtitle: cleanSubtitle || undefined,
           custom_words: effectiveCustomWords,
           filetype: filetype || undefined,
           tmdbid: tmdbid ? String(tmdbid) : undefined,
-          isfile: nextIsFile ? 'true' : undefined,
+          isfile: nextIsFile || undefined,
         })
         if (previewSeqRef.current === reqSeq && prev?.data?.name) {
           setPreviewPath(prev.data.name)

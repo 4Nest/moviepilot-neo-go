@@ -2,8 +2,10 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -18,6 +20,7 @@ import (
 func (s *Server) registerMediaAndDiscoverRoutes() {
 	// /api/v1/media/*
 	s.mux.HandleFunc("GET /api/v1/media/recognize", s.RequireUser(s.handleMediaRecognize))
+	s.mux.HandleFunc("POST /api/v1/media/recognize", s.RequireUser(s.handleMediaRecognize))
 	s.mux.HandleFunc("GET /api/v1/media/search", s.RequireUser(s.handleMediaSearch))
 	s.mux.HandleFunc("GET /api/v1/media/groups/{tmdbid}", s.RequireUser(s.handleMediaEpisodeGroups))
 	s.mux.HandleFunc("GET /api/v1/media/person/{id}", s.RequireUser(s.handlePersonDetailForProvider(metadata.SourceTMDB)))
@@ -169,6 +172,53 @@ func (s *Server) handleMediaRecognize(w http.ResponseWriter, r *http.Request) {
 	subtitle := strings.TrimSpace(r.URL.Query().Get("subtitle"))
 	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
 	isFile := r.URL.Query().Get("isfile") == "true" || r.URL.Query().Get("isfile") == "1"
+	rawCustomWords := r.URL.Query().Get("custom_words")
+
+	if r.Method == http.MethodPost && r.Body != nil {
+		var body struct {
+			Title       string          `json:"title"`
+			Subtitle    string          `json:"subtitle"`
+			Path        string          `json:"path"`
+			CustomWords json.RawMessage `json:"custom_words"`
+			IsFile      json.RawMessage `json:"isfile"`
+		}
+		if err := decodeJSONBody(r, &body); err != nil && !errors.Is(err, io.EOF) {
+			writeDetailError(w, http.StatusBadRequest, "识别请求参数无效: "+err.Error())
+			return
+		}
+		if t := strings.TrimSpace(body.Title); t != "" {
+			title = t
+		}
+		if sub := strings.TrimSpace(body.Subtitle); sub != "" {
+			subtitle = sub
+		}
+		if p := strings.TrimSpace(body.Path); p != "" {
+			rawPath = p
+		}
+		if len(body.CustomWords) > 0 && string(body.CustomWords) != "null" {
+			var asStr string
+			if err := json.Unmarshal(body.CustomWords, &asStr); err == nil {
+				rawCustomWords = asStr
+			} else {
+				var asSlice []string
+				if err := json.Unmarshal(body.CustomWords, &asSlice); err == nil {
+					rawCustomWords = strings.Join(asSlice, "\n")
+				}
+			}
+		}
+		if len(body.IsFile) > 0 && string(body.IsFile) != "null" {
+			var b bool
+			if err := json.Unmarshal(body.IsFile, &b); err == nil {
+				isFile = b
+			} else {
+				var asStr string
+				if err := json.Unmarshal(body.IsFile, &asStr); err == nil {
+					low := strings.ToLower(strings.TrimSpace(asStr))
+					isFile = low == "true" || low == "1"
+				}
+			}
+		}
+	}
 
 	var dirChain []string
 	if rawPath != "" {
@@ -179,7 +229,7 @@ func (s *Server) handleMediaRecognize(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	customWords := parseTemporaryCustomWords(r.URL.Query().Get("custom_words"))
+	customWords := parseTemporaryCustomWords(rawCustomWords)
 
 	var parsed *domain.ParsedMedia
 	var media *domain.MediaInfo

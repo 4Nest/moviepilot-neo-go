@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -220,5 +221,71 @@ func TestMediaRecognize_ExposesModelProvenanceAndCustomWordsUseExtModel(t *testi
 	}
 	if !resp3.Success || resp3.Data.Parsed.ResourceTeam != "VCB-Studio" || !strings.HasSuffix(resp3.Data.Name, "-VCB-Studio.mkv") {
 		t.Fatalf("expected VCB-Studio preserved in transfer/name preview, got name=%q team=%q", resp3.Data.Name, resp3.Data.Parsed.ResourceTeam)
+	}
+
+	// 4. 回归验证：超大自定义词表（700 行 > 30KB）经 POST /api/v1/media/recognize 与 POST /api/v1/transfer/name 提交，彻底避免 HTTP 414 并精确命中规则
+	var hugeWords strings.Builder
+	for i := 0; i < 700; i++ {
+		fmt.Fprintf(&hugeWords, "FillerAliasRule_%04d => 占位测试片名_%04d\n", i, i)
+	}
+	hugeWords.WriteString("Ace of Diamond Act II S2 => 钻石王牌.{[tmdbid=60761;type=tv;s=4]}\n")
+	if hugeWords.Len() < 20000 {
+		t.Fatalf("expected huge custom_words payload > 20KB, got %d bytes", hugeWords.Len())
+	}
+
+	postRecBody, _ := json.Marshal(map[string]any{
+		"title":        "[LoliHouse] Ace of Diamond Act II S2 - 02 [WebRip 1080p HEVC-10bit AAC SRTx2].mkv",
+		"custom_words": hugeWords.String(),
+		"isfile":       true,
+	})
+	req4 := httptest.NewRequest(http.MethodPost, "/api/v1/media/recognize", bytes.NewReader(postRecBody))
+	req4.Header.Set("Authorization", "Bearer "+tok)
+	req4.Header.Set("Content-Type", "application/json")
+	rr4 := httptest.NewRecorder()
+	handler.ServeHTTP(rr4, req4)
+	if rr4.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/media/recognize large words returned %d: %s", rr4.Code, rr4.Body.String())
+	}
+	var resp4 struct {
+		Success  bool `json:"success"`
+		MetaInfo struct {
+			Title          string   `json:"title"`
+			SeasonEpisode  string   `json:"season_episode"`
+			ExplicitTMDBID *int     `json:"explicit_tmdbid"`
+			ApplyWords     []string `json:"apply_words"`
+		} `json:"meta_info"`
+	}
+	if err := json.Unmarshal(rr4.Body.Bytes(), &resp4); err != nil {
+		t.Fatal(err)
+	}
+	if !resp4.Success || !strings.Contains(resp4.MetaInfo.Title, "钻石王牌") || resp4.MetaInfo.SeasonEpisode != "S04E02" || len(resp4.MetaInfo.ApplyWords) == 0 {
+		t.Fatalf("POST /api/v1/media/recognize failed to apply large custom_words: %+v (raw=%s)", resp4, rr4.Body.String())
+	}
+
+	postNameBody, _ := json.Marshal(map[string]any{
+		"filename":     "[LoliHouse] Ace of Diamond Act II S2 - 02 [WebRip 1080p HEVC-10bit AAC SRTx2].mkv",
+		"custom_words": hugeWords.String(),
+		"filetype":     "电视剧",
+		"isfile":       true,
+	})
+	req5 := httptest.NewRequest(http.MethodPost, "/api/v1/transfer/name", bytes.NewReader(postNameBody))
+	req5.Header.Set("Authorization", "Bearer "+tok)
+	req5.Header.Set("Content-Type", "application/json")
+	rr5 := httptest.NewRecorder()
+	handler.ServeHTTP(rr5, req5)
+	if rr5.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/transfer/name large words returned %d: %s", rr5.Code, rr5.Body.String())
+	}
+	var resp5 struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Name string `json:"name"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rr5.Body.Bytes(), &resp5); err != nil {
+		t.Fatal(err)
+	}
+	if !resp5.Success || !strings.Contains(resp5.Data.Name, "钻石王牌") || !strings.Contains(resp5.Data.Name, "S04E02") {
+		t.Fatalf("POST /api/v1/transfer/name failed with large custom_words: %+v (raw=%s)", resp5, rr5.Body.String())
 	}
 }
