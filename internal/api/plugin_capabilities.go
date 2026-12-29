@@ -1810,7 +1810,7 @@ func buildTMDBMetadataResponse(mtype domain.MediaType, m domain.MediaInfo) *plug
 
 func (a *pluginMetadataAdapter) GetTMDB(ctx context.Context, mediaType string, tmdbID int, _ string) (*pluginsdk.TMDBMetadataResponse, error) {
 	if a.tmdb == nil {
-		return nil, errors.New("TMDB 元数据客户端未初始化")
+		return nil, fmt.Errorf("%w: TMDB 元数据客户端未初始化", pluginhost.ErrMetadataUnavailable)
 	}
 	mtype := domain.MediaTypeMovie
 	if strings.EqualFold(mediaType, "tv") || mediaType == string(domain.MediaTypeTV) {
@@ -1818,10 +1818,16 @@ func (a *pluginMetadataAdapter) GetTMDB(ctx context.Context, mediaType string, t
 	}
 	detail, err := a.tmdb.GetDetail(ctx, mtype, tmdbID, 0, "")
 	if err != nil {
+		if isTMDBUnavailableErr(err) || errors.Is(err, metadata.ErrMetadataProviderUnavailable) {
+			return nil, fmt.Errorf("%w: %v", pluginhost.ErrMetadataUnavailable, err)
+		}
+		if isTMDBNotFoundErr(err) || errors.Is(err, metadata.ErrNoMetadataResult) {
+			return nil, fmt.Errorf("%w: TMDB %s/%d 不存在", pluginhost.ErrMetadataNotFound, mediaType, tmdbID)
+		}
 		return nil, err
 	}
 	if detail == nil {
-		return nil, fmt.Errorf("未找到 TMDB %s/%d", mediaType, tmdbID)
+		return nil, fmt.Errorf("%w: 未找到 TMDB %s/%d", pluginhost.ErrMetadataNotFound, mediaType, tmdbID)
 	}
 	return buildTMDBMetadataResponse(mtype, detail.Media), nil
 }
@@ -2148,11 +2154,11 @@ func (a *pluginMetadataAdapter) getTMDBTVEpisodesByGroup(ctx context.Context, tm
 
 func (a *pluginMetadataAdapter) MatchTMDB(ctx context.Context, req pluginsdk.TMDBMatchRequest) (*pluginsdk.TMDBMetadataResponse, error) {
 	if a.tmdb == nil {
-		return nil, errors.New("TMDB 元数据客户端未初始化")
+		return nil, fmt.Errorf("%w: TMDB 元数据客户端未初始化", pluginhost.ErrMetadataUnavailable)
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		return nil, errors.New("匹配名称不能为空")
+		return nil, fmt.Errorf("%w: 匹配名称不能为空", pluginhost.ErrMetadataInvalidParam)
 	}
 	mtype := domain.NormalizeMediaType(req.MediaType)
 	year := strings.TrimSpace(req.Year)
@@ -2169,6 +2175,12 @@ func (a *pluginMetadataAdapter) MatchTMDB(ctx context.Context, req pluginsdk.TMD
 		items, err = a.tmdb.Search(ctx, name, mtype, "", 1)
 	}
 	if err != nil {
+		if isTMDBUnavailableErr(err) || errors.Is(err, metadata.ErrMetadataProviderUnavailable) {
+			return nil, fmt.Errorf("%w: %v", pluginhost.ErrMetadataUnavailable, err)
+		}
+		if errors.Is(err, metadata.ErrNoMetadataResult) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	if len(items) == 0 {
@@ -2290,11 +2302,11 @@ func isDoubanRateLimitErr(err error) bool {
 
 func (a *pluginMetadataAdapter) GetDouban(ctx context.Context, doubanID string, mediaType string) (*pluginsdk.DoubanMetadataResponse, error) {
 	if a.douban == nil {
-		return nil, errors.New("豆瓣元数据客户端未初始化")
+		return nil, fmt.Errorf("%w: 豆瓣元数据客户端未初始化", pluginhost.ErrMetadataUnavailable)
 	}
 	id := metadata.ExtractDoubanID(doubanID)
 	if id == "" {
-		return nil, errors.New("无效的豆瓣条目 ID")
+		return nil, fmt.Errorf("%w: 无效的豆瓣条目 ID", pluginhost.ErrMetadataInvalidParam)
 	}
 	info, err := a.douban.GetSubject(ctx, id)
 	if err != nil {
@@ -3882,6 +3894,31 @@ func mergeMatchedTMDBIntoDetail(det, matched *domain.MediaInfo) {
 	}
 }
 
+// mapPluginMetadataSearchError 将 metadata 层哨兵错误统一映射为 pluginhost 桥接错误，
+// 确保所有内置来源（IMDB 及 douban/bangumi/anilist/tvdb/tmdb 等）均返回语义化 HTTP 400/404/503，
+// 仅真实上游异常透出 500。
+func mapPluginMetadataSearchError(err error, src, mid string, imdbRequested bool) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, metadata.ErrInvalidIMDBID):
+		return fmt.Errorf("%w: %v", pluginhost.ErrMetadataInvalidParam, err)
+	case errors.Is(err, metadata.ErrMetadataProviderUnavailable):
+		return fmt.Errorf("%w: %v", pluginhost.ErrMetadataUnavailable, err)
+	case errors.Is(err, metadata.ErrNoMetadataResult):
+		if imdbRequested {
+			return fmt.Errorf("%w: 无法通过 IMDB ID %s 匹配到影视条目", pluginhost.ErrMetadataNotFound, mid)
+		}
+		if src != "" && mid != "" {
+			return fmt.Errorf("%w: 无法通过 %s ID %s 匹配到影视条目", pluginhost.ErrMetadataNotFound, src, mid)
+		}
+		return fmt.Errorf("%w: %v", pluginhost.ErrMetadataNotFound, err)
+	default:
+		return err
+	}
+}
+
 func (a *pluginMediaSearchAdapter) SearchMedia(ctx context.Context, req pluginsdk.MediaSearchRequest) (*pluginsdk.MediaSearchResponse, error) {
 	if req.Season != nil && *req.Season < 0 {
 		return nil, fmt.Errorf("%w: season 不能为负数 (%d)", pluginhost.ErrMetadataInvalidParam, *req.Season)
@@ -3992,17 +4029,7 @@ func (a *pluginMediaSearchAdapter) SearchMedia(ctx context.Context, req pluginsd
 	if src != "" && mid != "" {
 		det, err := a.mediaChain.GetDetailWithSeason(ctx, src, mid, mtype, season)
 		if err != nil {
-			if imdbRequested {
-				switch {
-				case errors.Is(err, metadata.ErrInvalidIMDBID):
-					return nil, fmt.Errorf("%w: %v", pluginhost.ErrMetadataInvalidParam, err)
-				case errors.Is(err, metadata.ErrMetadataProviderUnavailable):
-					return nil, fmt.Errorf("%w: %v", pluginhost.ErrMetadataUnavailable, err)
-				case errors.Is(err, metadata.ErrNoMetadataResult):
-					return nil, fmt.Errorf("%w: 无法通过 IMDB ID %s 匹配到影视条目", pluginhost.ErrMetadataNotFound, mid)
-				}
-			}
-			return nil, err
+			return nil, mapPluginMetadataSearchError(err, src, mid, imdbRequested)
 		}
 		if det == nil {
 			if imdbRequested {
@@ -4101,7 +4128,7 @@ func (a *pluginMediaSearchAdapter) SearchMedia(ctx context.Context, req pluginsd
 	}
 	items, err := a.mediaChain.Search(ctx, kw, mtype, 1)
 	if err != nil {
-		return nil, err
+		return nil, mapPluginMetadataSearchError(err, "", "", false)
 	}
 	out := make([]pluginsdk.MediaCandidate, 0, min(limit, len(items)))
 	for i := range items {

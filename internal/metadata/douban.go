@@ -260,20 +260,56 @@ func (c *DoubanClient) GetSubjectWithOptions(ctx context.Context, idOrURL string
 			return webInfo, nil
 		}
 		if rexxarErr != nil && webErr != nil {
+			if isDoubanNotFoundErr(rexxarErr) && isDoubanNotFoundErr(webErr) {
+				return nil, fmt.Errorf("%w: 豆瓣双通道均未找到条目 (rexxar: %w; web: %w)", ErrNoMetadataResult, rexxarErr, webErr)
+			}
 			return nil, fmt.Errorf("豆瓣双通道均失败 (rexxar: %w; web: %w)", rexxarErr, webErr)
 		}
 		if rexxarErr != nil {
+			if isDoubanNotFoundErr(rexxarErr) {
+				return nil, fmt.Errorf("%w: 豆瓣 Rexxar 未找到条目: %w", ErrNoMetadataResult, rexxarErr)
+			}
 			return nil, fmt.Errorf("豆瓣 Rexxar 失败: %w", rexxarErr)
 		}
 		if webErr != nil {
+			if isDoubanNotFoundErr(webErr) {
+				return nil, fmt.Errorf("%w: 豆瓣 Web 兜底未找到条目: %w", ErrNoMetadataResult, webErr)
+			}
 			return nil, fmt.Errorf("豆瓣 Web 兜底失败: %w", webErr)
 		}
-		return nil, errors.New("豆瓣未返回可用条目详情")
+		return nil, fmt.Errorf("%w: 豆瓣未返回可用条目详情", ErrNoMetadataResult)
 	})
 	if err != nil || info == nil {
 		return nil, err
 	}
 	return cloneMediaInfoPtr(info), nil
+}
+
+// isDoubanNotFoundErr 判断单通道豆瓣错误是否为明确的条目不存在（HTTP 404 或页面不存在），
+// 严格排除限流/封禁（403/429）、5xx 及网络瞬时故障。
+func isDoubanNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrDoubanRateLimited) {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "401") ||
+		strings.Contains(low, "403") ||
+		strings.Contains(low, "429") ||
+		strings.Contains(low, "500") ||
+		strings.Contains(low, "502") ||
+		strings.Contains(low, "503") ||
+		strings.Contains(low, "504") ||
+		strings.Contains(low, "timeout") ||
+		strings.Contains(low, "deadline") ||
+		strings.Contains(low, "connection") ||
+		strings.Contains(low, "proxy") ||
+		strings.Contains(low, "canceled") {
+		return false
+	}
+	return strings.Contains(low, "http 404") || strings.Contains(low, "豆瓣条目不存在")
 }
 
 func parseDoubanRexxarDetail(subjectID string, detail map[string]any) *domain.MediaInfo {
