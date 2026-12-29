@@ -484,9 +484,9 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
     tab: 'notification',
     sectionId: 'sec-notif-matrix',
     title: '场景通知开关矩阵',
-    subtitle: '按下载、整理、订阅、站点、115 风控、媒体服等场景独立控制推送范围',
+    subtitle: '按下载、整理、订阅、站点、115 风控、媒体服、插件与系统场景独立控制推送范围',
     envKeys: ['NotificationSwitchs'],
-    keywords: ['通知开关', '场景通知', '推送范围', 'tzkg'],
+    keywords: ['通知开关', '场景通知', '推送范围', '插件通知', 'tzkg'],
   },
 
   // 7. STRM / 115 / Neo-Warp 快捷跳板（统一收口在 /cloud「STRM」页面）

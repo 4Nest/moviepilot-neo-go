@@ -239,8 +239,10 @@ const (
 	NotificationScopeOff NotificationScope = "off"
 )
 
-// DefaultGlobalNotificationScopes 返回与前端「场景通知开关」面板完全一致的默认全局范围基线：
-// 站点、115风控、媒体服务器、系统默认仅通知管理员（Fail-Closed，严禁在未手动保存前泄露到公开群组/频道）。
+// DefaultGlobalNotificationScopes 返回与前端「场景通知开关」面板一致的默认全局范围基线：
+// 站点、115风控、媒体服务器、系统默认仅通知管理员（Fail-Closed，严禁在未手动保存前泄露到公开群组/频道）；
+// 「插件」「智能体」「手动处理」在未显式配置时自动继承「系统」范围（默认同为 admin），
+// 既与前端面板「插件」默认 admin 一致，也保证仅配置过「系统」的旧版 NotificationSwitchs 平滑继承。
 func DefaultGlobalNotificationScopes() map[string]NotificationScope {
 	return map[string]NotificationScope{
 		"资源下载":  NotificationScopeAll,
@@ -321,7 +323,7 @@ type Dispatcher struct {
 	channelSwitchs    map[string]map[string]bool
 	globalSwitchs     map[string]bool // 显式配置为关闭（off）的分类
 	globalAdminOnly   map[string]bool // 显式配置为仅管理员（admin）的分类
-	globalAllExplicit map[string]bool // 显式配置为全员（all）的分类（供插件独立覆盖“系统与插件”用）
+	globalAllExplicit map[string]bool // 显式配置为全员（all）的分类（供插件/智能体/手动处理及自定义分类独立覆盖「系统」继承用）
 	adminResolver     AdminRecipientsResolver
 	workers           map[string]*channelWorker
 	detached          []workerHandle
@@ -728,6 +730,8 @@ func NormalizeNotificationCategory(raw string) string {
 		return "手动处理"
 	case "插件", "插件消息", "plugin":
 		return "插件"
+	case "智能体", "agent", "aiagent", "ai_agent":
+		return "智能体"
 	case "系统", "系统通知", "系统与插件", "system", "其它", "其他", "other", "工作流", "workflow", "告警", "alert":
 		return "系统"
 	default:
@@ -747,7 +751,7 @@ func IsKnownNotificationCategory(raw string) bool {
 
 func isKnownNotificationCategory(normCat string) bool {
 	switch normCat {
-	case "资源下载", "整理入库", "订阅", "站点", "115风控", "媒体服务器", "手动处理", "插件", "系统":
+	case "资源下载", "整理入库", "订阅", "站点", "115风控", "媒体服务器", "手动处理", "插件", "智能体", "系统":
 		return true
 	default:
 		return false
@@ -788,13 +792,19 @@ func (d *Dispatcher) resolveGlobalScopeLocked(normCat string) NotificationScope 
 		}
 		return NotificationScopeAll
 	}
-	// 面板「系统与插件」写入 mtype="系统"：当未对「插件」单独配置全局开关时，自动继承「系统」范围
-	if normCat == "插件" {
+	// 向后兼容回退「系统」：
+	// 当未对「插件」「智能体」「手动处理」单独配置全局开关时，统一继承「系统」范围（默认 admin，Fail-Closed）；
+	// 其中「插件」支持在前端场景面板单独配置，显式配置时已在上方优先命中。
+	switch normCat {
+	case "插件", "智能体", "手动处理":
 		if d.globalSwitchs["系统"] {
 			return NotificationScopeOff
 		}
 		if d.globalAdminOnly["系统"] {
 			return NotificationScopeAdmin
+		}
+		if d.globalAllExplicit["系统"] {
+			return NotificationScopeAll
 		}
 	}
 	return NotificationScopeAll
@@ -807,12 +817,17 @@ func channelAllowsCategory(swSet map[string]bool, normCat string) bool {
 	if swSet[normCat] {
 		return true
 	}
-	// 兼容旧版 8 项渠道 switchs（含「其它」即归一化「系统」，尚未单独勾选「115风控」）
-	if normCat == "115风控" && swSet["系统"] {
-		return true
+	// 兼容未单独勾选「115风控」「插件」「智能体」「手动处理」的渠道 switchs（含「系统」/「其它」）：
+	// 回退至「系统」开关，避免默认 MType="插件"(Plugin) 及 Agent/Manual 通知被静默丢弃；
+	// 若渠道仅配置了精确业务白名单（不含对应分类且不含「系统」），则仍严格过滤。
+	switch normCat {
+	case "115风控", "插件", "智能体", "手动处理":
+		if swSet["系统"] {
+			return true
+		}
 	}
-	// 自定义/未知分类（常见于插件自定义 MType）匹配渠道的「插件」开关
-	if !isKnownNotificationCategory(normCat) && swSet["插件"] {
+	// 自定义/未知分类（常见于插件自定义 MType）依次兼容渠道的「插件」与「系统」开关
+	if !isKnownNotificationCategory(normCat) && (swSet["插件"] || swSet["系统"]) {
 		return true
 	}
 	return false
