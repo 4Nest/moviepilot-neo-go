@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
@@ -39,6 +40,8 @@ type Client struct {
 	httpClient         *http.Client
 	uploadHTTPClient   *http.Client
 	logger             *slog.Logger
+	defaultInterval    time.Duration
+	defaultIntervalSet bool
 	minRequestInterval time.Duration
 	downURLInterval    time.Duration
 	onCredentialUpdate func(Credential)
@@ -57,7 +60,8 @@ type Client struct {
 	lastRequestAt    time.Time
 	lastDownURLAt    time.Time
 	throttleMu       sync.Mutex
-	readySF        singleflight.Group
+	throttleNotify   chan struct{}
+	readySF          singleflight.Group
 
 	cacheMu   sync.RWMutex
 	cacheGen  uint64
@@ -99,7 +103,7 @@ func NewClient(cfg Config) *Client {
 	}
 	interval := cfg.MinRequestInterval
 	if interval == 0 {
-		interval = 180 * time.Millisecond
+		interval = defaultMinRequestInterval
 	}
 	if interval < 0 {
 		interval = 0
@@ -125,6 +129,8 @@ func NewClient(cfg Config) *Client {
 		httpClient:         httpCli,
 		uploadHTTPClient:   uploadCli,
 		logger:             cfg.Logger,
+		defaultInterval:    interval,
+		defaultIntervalSet: true,
 		minRequestInterval: interval,
 		downURLInterval:    interval,
 		onCredentialUpdate: cfg.OnCredentialUpdate,
@@ -134,6 +140,7 @@ func NewClient(cfg Config) *Client {
 		legacyBaseURL:      legacyBase,
 		allowAnyHost:       cfg.AllowAnyHost,
 		cred:               Credential{Mode: ModePersonalNew, RootID: RootIDPersonalNew},
+		throttleNotify:     make(chan struct{}),
 		pathIndex:          make(map[string]FileItem),
 		dirCache:           make(map[string]dirCacheEntry),
 	}
@@ -281,31 +288,50 @@ func (c *Client) invalidateMissingSubtree(cloudPath string) {
 	}
 }
 
+const defaultMinRequestInterval = 180 * time.Millisecond
+
+func (c *Client) defaultRateInterval() time.Duration {
+	if c != nil && c.defaultIntervalSet {
+		return c.defaultInterval
+	}
+	return defaultMinRequestInterval
+}
+
+func clampRateIntervalOrDefault(qps float64, def time.Duration) time.Duration {
+	if math.IsNaN(qps) || qps <= 0 {
+		return def
+	}
+	if math.IsInf(qps, 1) || qps > 10 {
+		qps = 10
+	}
+	if qps < 0.5 {
+		qps = 0.5
+	}
+	return time.Duration(float64(time.Second) / qps)
+}
+
 // SetRateLimits 动态更新移动云盘目录浏览（apiQPS）与直链签发（downURLQPS）速率上限（线程安全，热生效）。
+// 参数 <= 0 时将对应维度恢复为构造时的默认速率；热更新时同步钳位过远的未来时间锚点并唤醒等待者。
 func (c *Client) SetRateLimits(apiQPS, downURLQPS float64) {
 	if c == nil {
 		return
 	}
+	defInt := c.defaultRateInterval()
 	c.throttleMu.Lock()
-	defer c.throttleMu.Unlock()
-	if apiQPS > 0 {
-		if apiQPS < 0.5 {
-			apiQPS = 0.5
-		}
-		if apiQPS > 10 {
-			apiQPS = 10
-		}
-		c.minRequestInterval = time.Duration(float64(time.Second) / apiQPS)
+	c.minRequestInterval = clampRateIntervalOrDefault(apiQPS, defInt)
+	c.downURLInterval = clampRateIntervalOrDefault(downURLQPS, defInt)
+	now := time.Now()
+	if c.lastRequestAt.After(now) {
+		c.lastRequestAt = now
 	}
-	if downURLQPS > 0 {
-		if downURLQPS < 0.5 {
-			downURLQPS = 0.5
-		}
-		if downURLQPS > 10 {
-			downURLQPS = 10
-		}
-		c.downURLInterval = time.Duration(float64(time.Second) / downURLQPS)
+	if c.lastDownURLAt.After(now) {
+		c.lastDownURLAt = now
 	}
+	if c.throttleNotify != nil {
+		close(c.throttleNotify)
+	}
+	c.throttleNotify = make(chan struct{})
+	c.throttleMu.Unlock()
 }
 
 // RateLimits 返回当前生效的目录浏览与直链签发速率上限（QPS）。
@@ -327,33 +353,50 @@ func (c *Client) RateLimits() (apiQPS, downURLQPS float64) {
 }
 
 func (c *Client) waitThrottleFor(ctx context.Context, isDownURL bool) error {
-	c.throttleMu.Lock()
-	interval := c.minRequestInterval
-	lastPtr := &c.lastRequestAt
-	if isDownURL {
-		interval = c.downURLInterval
-		lastPtr = &c.lastDownURLAt
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if interval <= 0 {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.throttleMu.Lock()
+		interval := c.minRequestInterval
+		lastPtr := &c.lastRequestAt
+		if isDownURL {
+			interval = c.downURLInterval
+			lastPtr = &c.lastDownURLAt
+		}
+		if interval <= 0 {
+			c.throttleMu.Unlock()
+			return nil
+		}
+		now := time.Now()
+		var wait time.Duration
+		if !lastPtr.IsZero() {
+			if next := lastPtr.Add(interval); next.After(now) {
+				wait = next.Sub(now)
+			}
+		}
+		if wait <= 0 {
+			// 仅在真正放行瞬间推进时间锚点，确保已取消/超时请求零槽位债务
+			*lastPtr = now
+			c.throttleMu.Unlock()
+			return nil
+		}
+		notifyCh := c.throttleNotify
 		c.throttleMu.Unlock()
-		return nil
-	}
-	wait := time.Until(lastPtr.Add(interval))
-	if wait <= 0 {
-		*lastPtr = time.Now()
-		c.throttleMu.Unlock()
-		return nil
-	}
-	*lastPtr = lastPtr.Add(interval)
-	c.throttleMu.Unlock()
 
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-notifyCh:
+			// 速率被热更新时立刻中断旧等待并按新速率重新评估
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
 }
 

@@ -39,7 +39,21 @@ func (b *BootstrapConfig) SetAPIToken(tok string) {
 	apiTokenMu.Unlock()
 }
 
-// IsMaskedPlaceholder 判断字符串是否为系统脱敏掩码占位符，避免回写时误覆盖真实凭据。
+// IsMaskedSecretPlaceholder 仅精确匹配普通密钥脱敏占位符（纯 "******" 或 MaskSecretValue 产出的
+// 固定 10 字节 "XX******YY" 形态），避免误判包含连续星号的合法新凭据。
+func IsMaskedSecretPlaceholder(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	if trimmed == "******" {
+		return true
+	}
+	return len(trimmed) == 10 && trimmed[2:8] == "******"
+}
+
+// IsMaskedPlaceholder 判断字符串是否为系统脱敏掩码占位符（含普通密钥占位与代理 URL 密码占位），
+// 避免回写时误覆盖真实凭据，同时不误拒含连续星号的合法新凭据。
 func IsMaskedPlaceholder(s string) bool {
 	return isMaskedPlaceholder(s)
 }
@@ -923,9 +937,37 @@ func stringField(m map[string]any, key string) string {
 	return strings.TrimSpace(s)
 }
 
+func isMaskedURLPlaceholder(trimmed string) bool {
+	if !strings.Contains(trimmed, "://") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	if u.User != nil {
+		if pwd, hasPwd := u.User.Password(); hasPwd && pwd == "******" {
+			return true
+		}
+	}
+	if u.RawQuery != "" {
+		for _, vals := range u.Query() {
+			for _, v := range vals {
+				if v == "******" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func isMaskedPlaceholder(s string) bool {
 	trimmed := strings.TrimSpace(s)
-	return trimmed == "******" || strings.Contains(trimmed, "******")
+	if trimmed == "" {
+		return false
+	}
+	return IsMaskedSecretPlaceholder(trimmed) || isMaskedURLPlaceholder(trimmed)
 }
 
 func isSecretFieldOrProxy(key string) bool {
