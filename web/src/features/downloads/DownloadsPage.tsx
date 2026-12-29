@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   ArrowDown,
@@ -58,7 +58,12 @@ import {
   toast,
   useSearchShortcut,
 } from '@/design-system'
-import { api, getResponseDownloadErrors, type DownloadInstanceErrorMeta } from '@/lib/api/client'
+import {
+  api,
+  attachResponseDownloadErrors,
+  getResponseDownloadErrors,
+  type DownloadInstanceErrorMeta,
+} from '@/lib/api/client'
 import { invalidateDownloadQueries } from '@/lib/api/queryInvalidation'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import type { DownloadingTask } from '@/lib/api/types'
@@ -125,6 +130,24 @@ function getApiFailureMessage(res: unknown, fallback: string): string | null {
     return typeof msg === 'string' && msg.trim() ? msg.trim() : fallback
   }
   return null
+}
+
+function areDownloadErrorsEqual(
+  a: DownloadInstanceErrorMeta[],
+  b: DownloadInstanceErrorMeta[],
+): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].downloader !== b[i].downloader ||
+      a[i].code !== b[i].code ||
+      a[i].message !== b[i].message
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 function isTaskPaused(state?: string): boolean {
@@ -554,32 +577,41 @@ export default function DownloadsPage() {
 
   const clients = useMemo(() => clientsQ.data || [], [clientsQ.data])
 
-  const tasksQ = useQuery<{
-    tasks: ExtendedDownloadingTask[]
-    partialErrors: DownloadInstanceErrorMeta[]
-  }>({
+  const tasksQ = useQuery<ExtendedDownloadingTask[]>({
     queryKey: ['download', 'tasks', activeClient],
     queryFn: async () => {
       const res = await api.get<ExtendedDownloadingTask[]>('download/', {
         name: activeClient || undefined,
         status: 'active',
       })
-      const tasks = Array.isArray(res) ? res : []
-      // 将响应头中的部分失败实例列表显式纳入查询结果对象，避免 TanStack Query structuralSharing 复用旧数组引用导致 WeakMap 元数据陈旧
-      const partialErrors = getResponseDownloadErrors(res)
-      return { tasks, partialErrors }
+      return Array.isArray(res) ? res : []
+    },
+    // 与 AppShell / DashboardPage 共享 ACTIVE_DOWNLOADS_QUERY_KEY（必须保持数组结构），
+    // 同时将 WeakMap 上的部分失败元数据纳入 structuralSharing 判定，防止相同数组复用旧引用导致告警漏报/残留，
+    // 并在部分元素变更生成新数组时透传最新错误元数据。
+    structuralSharing: (oldData, newData) => {
+      const prevErrs = getResponseDownloadErrors(oldData)
+      const nextErrs = getResponseDownloadErrors(newData)
+      if (!areDownloadErrorsEqual(prevErrs, nextErrs)) {
+        return newData
+      }
+      const merged = replaceEqualDeep(oldData, newData)
+      if (nextErrs.length > 0 && merged && typeof merged === 'object' && merged !== newData) {
+        attachResponseDownloadErrors(merged as object, nextErrs)
+      }
+      return merged
     },
     refetchIntervalInBackground: false,
     refetchInterval: query => {
-      const list = Array.isArray(query.state.data?.tasks) ? query.state.data.tasks : []
+      const list = Array.isArray(query.state.data) ? query.state.data : []
       const hasActiveDownloading = list.some(t => getTaskBucket(t) === 'downloading')
       return hasActiveDownloading ? 3000 : 10000
     },
   })
 
   const partialInstanceErrors = useMemo(
-    () => tasksQ.data?.partialErrors ?? [],
-    [tasksQ.data?.partialErrors],
+    () => getResponseDownloadErrors(tasksQ.data),
+    [tasksQ.data],
   )
 
   const loadHistoryPage = async (targetPage: number, reset = false) => {
@@ -815,14 +847,14 @@ export default function DownloadsPage() {
   })
 
   const rawTasks = useMemo(() => {
-    const list = Array.isArray(tasksQ.data?.tasks) ? tasksQ.data.tasks : []
+    const list = Array.isArray(tasksQ.data) ? tasksQ.data : []
     const now = Date.now()
     return list.filter(t => {
       const removedAt = optimisticRemoved[t.hash]
       // 防 3s 轮询旧快照回弹（保留 6 秒乐观窗口）
       return !removedAt || now - removedAt > 6000
     })
-  }, [tasksQ.data?.tasks, optimisticRemoved])
+  }, [tasksQ.data, optimisticRemoved])
 
   const counts = useMemo(() => {
     let downloading = 0
