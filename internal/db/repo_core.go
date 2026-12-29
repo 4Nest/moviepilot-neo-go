@@ -65,6 +65,7 @@ var runtimeStateConfigKeys = []string{
 	"Cloud115UploadHashCache",
 	"NotificationReadState",
 	"SiteMessageSentState",
+	"MediaServerSyncState",
 	"__revoked_jwt_tokens__",
 }
 

@@ -4761,6 +4761,7 @@ func bindConfigHotReload(
 					}
 				} else if database != nil {
 					_, _ = database.ClearMediaServerItems(ctx)
+					clearAllServerSyncStates(ctx, database)
 				}
 				if apiServer != nil {
 					apiServer.InvalidateDashboardStatCache()
@@ -8483,9 +8484,12 @@ func safeRemoveStrmDirectoryInRoots(ctx context.Context, strmWriter *strm.Writer
 }
 
 type mediaServerSnapshotSyncer struct {
-	msMgr    *mediaserver.Manager
-	database *db.DB
-	logger   *slog.Logger
+	msMgr            *mediaserver.Manager
+	database         *db.DB
+	logger           *slog.Logger
+	perServerTimeout time.Duration
+	maxConcurrency   int
+	syncFn           func(ctx context.Context, opts mediaServerSyncOptions) int
 
 	mu             sync.Mutex
 	timer          *time.Timer
@@ -8614,9 +8618,20 @@ func (s *mediaServerSnapshotSyncer) runWorker() {
 			return
 		}
 		didSync := false
-		if len(s.msMgr.ListClients()) > 0 {
-			syncCtx, cancel := context.WithTimeout(s.stopCtx, 5*time.Minute)
-			synced := syncAllMediaServersToDB(syncCtx, s.msMgr, s.database, s.logger)
+		if clients := s.msMgr.ListClients(); len(clients) > 0 {
+			workerTimeout := calcMediaServerSyncTimeout(len(clients), s.perServerTimeout, s.maxConcurrency)
+			syncCtx, cancel := context.WithTimeout(s.stopCtx, workerTimeout)
+			opts := mediaServerSyncOptions{
+				reconcileInterval: skipPeriodicFullReconcile,
+				perServerTimeout:  s.perServerTimeout,
+				maxConcurrency:    s.maxConcurrency,
+			}
+			var synced int
+			if s.syncFn != nil {
+				synced = s.syncFn(syncCtx, opts)
+			} else {
+				synced = syncAllMediaServersToDBWithConfig(syncCtx, s.msMgr, s.database, s.logger, opts)
+			}
 			syncOK := synced > 0 && syncCtx.Err() == nil && s.stopCtx.Err() == nil
 			cancel()
 			didSync = syncOK

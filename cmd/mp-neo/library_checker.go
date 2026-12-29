@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -419,7 +420,50 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 	return out, nil
 }
 
-const defaultFullReconcileInterval = 6 * time.Hour
+const (
+	defaultFullReconcileInterval = 6 * time.Hour
+	// skipPeriodicFullReconcile 表示增量优先模式：只要存在有效本地基线就不因周期到期触发全量重拉，
+	// 仅在冷启动无基线时自动走全量（用于启动与入库事件驱动同步，周期全量校对交由定时任务执行）。
+	skipPeriodicFullReconcile time.Duration = -1
+
+	// defaultMediaServerPerServerSyncTimeout 单台媒体服务器独立同步超时上限（覆盖大库 30 万+ 集全量同步且避免单台卡死连坐其他服）。
+	defaultMediaServerPerServerSyncTimeout = 45 * time.Minute
+	// defaultMediaServerSyncConcurrency 多台媒体服务器并发同步上限（兼顾吞吐与数据库连接/远端负载）。
+	defaultMediaServerSyncConcurrency = 3
+	// maxMediaServerSnapshotSyncTimeout 后台快照同步单轮外层总超时上限（与 scheduler.DefaultJobTimeout 对齐）。
+	maxMediaServerSnapshotSyncTimeout = 2 * time.Hour
+
+	// mediaServerSyncStateConfigKey 存储每台媒体服务器最近一次全量校对时间戳的极简 JSON（仅 ~100B，已纳入 runtimeStateConfigKeys 隔离）。
+	mediaServerSyncStateConfigKey = "MediaServerSyncState"
+)
+
+type mediaServerSyncOptions struct {
+	reconcileInterval  time.Duration // >0: 定期全量校对周期；<0: 仅无基线时全量；0: 默认 6h
+	forceFullReconcile bool
+	perServerTimeout   time.Duration // <=0 使用 defaultMediaServerPerServerSyncTimeout
+	maxConcurrency     int           // <=0 使用 defaultMediaServerSyncConcurrency
+}
+
+func calcMediaServerSyncTimeout(serverCount int, perServerTimeout time.Duration, maxConcurrency int) time.Duration {
+	if perServerTimeout <= 0 {
+		perServerTimeout = defaultMediaServerPerServerSyncTimeout
+	}
+	if maxConcurrency <= 0 {
+		maxConcurrency = defaultMediaServerSyncConcurrency
+	}
+	if serverCount <= 0 {
+		return perServerTimeout
+	}
+	rounds := (serverCount + maxConcurrency - 1) / maxConcurrency
+	total := time.Duration(rounds) * perServerTimeout
+	if total < perServerTimeout {
+		total = perServerTimeout
+	}
+	if total > maxMediaServerSnapshotSyncTimeout {
+		total = maxMediaServerSnapshotSyncTimeout
+	}
+	return total
+}
 
 type msFullSyncFlightKey struct {
 	msMgr    *mediaserver.Manager
@@ -443,11 +487,12 @@ type msServerSyncState struct {
 
 // msFullSyncMu 串行化全量媒体库快照同步与陈旧条目清理，防止定时任务与事件触发并发交叉误删新入库条目。
 var (
-	msFullSyncMu       sync.Mutex
-	msFullSyncFlightMu sync.Mutex
-	msFullSyncFlights  = make(map[msFullSyncFlightKey]*msFullSyncFlight)
-	msSyncStateMu      sync.Mutex
-	msSyncStates       = make(map[msServerSyncStateKey]*msServerSyncState)
+	msFullSyncMu         sync.Mutex
+	msFullSyncFlightMu   sync.Mutex
+	msFullSyncFlights    = make(map[msFullSyncFlightKey]*msFullSyncFlight)
+	msSyncStateMu        sync.Mutex
+	msSyncStates         = make(map[msServerSyncStateKey]*msServerSyncState)
+	msSyncStatePersistMu sync.Mutex
 )
 
 // syncAllMediaServersToDB 全量/增量同步已启用 Emby/Jellyfin/Plex/绿联 媒体服务器的电影与剧集季集快照至 mediaserveritem，
@@ -461,7 +506,9 @@ func syncAllMediaServersToDB(
 		WarnContext(context.Context, string, ...any)
 	},
 ) int {
-	return syncAllMediaServersToDBWithOptions(ctx, msMgr, database, sysLog, defaultFullReconcileInterval, false)
+	return syncAllMediaServersToDBWithConfig(ctx, msMgr, database, sysLog, mediaServerSyncOptions{
+		reconcileInterval: defaultFullReconcileInterval,
+	})
 }
 
 func syncAllMediaServersToDBWithOptions(
@@ -474,6 +521,22 @@ func syncAllMediaServersToDBWithOptions(
 	},
 	reconcileInterval time.Duration,
 	forceFullReconcile bool,
+) int {
+	return syncAllMediaServersToDBWithConfig(ctx, msMgr, database, sysLog, mediaServerSyncOptions{
+		reconcileInterval:  reconcileInterval,
+		forceFullReconcile: forceFullReconcile,
+	})
+}
+
+func syncAllMediaServersToDBWithConfig(
+	ctx context.Context,
+	msMgr *mediaserver.Manager,
+	database *db.DB,
+	sysLog interface {
+		InfoContext(context.Context, string, ...any)
+		WarnContext(context.Context, string, ...any)
+	},
+	opts mediaServerSyncOptions,
 ) int {
 	if msMgr == nil || database == nil {
 		return 0
@@ -508,56 +571,244 @@ func syncAllMediaServersToDBWithOptions(
 		close(fl.done)
 	}()
 
-	fl.synced = doSyncAllMediaServersToDB(ctx, msMgr, database, sysLog, reconcileInterval, forceFullReconcile)
+	fl.synced = doSyncAllMediaServersToDBWithConfig(ctx, msMgr, database, sysLog, opts)
 	return fl.synced
 }
 
-func getServerSyncSnapshot(ctx context.Context, database *db.DB, srvName string, reconcileInterval time.Duration, forceFull bool) (map[string]mediaserver.MediaSeriesSnapshot, bool) {
-	if reconcileInterval <= 0 {
-		reconcileInterval = defaultFullReconcileInterval
+func loadPersistedServerReconcileMap(ctx context.Context, database *db.DB) map[string]string {
+	out := make(map[string]string)
+	if database == nil {
+		return out
 	}
-	key := msServerSyncStateKey{database: database, server: srvName}
+	raw, ok, err := database.GetConfigRaw(ctx, mediaServerSyncStateConfigKey)
+	if err != nil || !ok {
+		return out
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return out
+	}
+	_ = json.Unmarshal([]byte(trimmed), &out)
+	if out == nil {
+		return make(map[string]string)
+	}
+	return out
+}
+
+func loadPersistedServerReconcileTime(ctx context.Context, database *db.DB, srvName string) time.Time {
+	if database == nil || strings.TrimSpace(srvName) == "" {
+		return time.Time{}
+	}
+	m := loadPersistedServerReconcileMap(ctx, database)
+	rawTS := strings.TrimSpace(m[strings.TrimSpace(srvName)])
+	if rawTS == "" {
+		return time.Time{}
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, rawTS); err == nil {
+		return ts
+	}
+	if ts, err := time.Parse(time.RFC3339, rawTS); err == nil {
+		return ts
+	}
+	return time.Time{}
+}
+
+func persistServerReconcileTime(ctx context.Context, database *db.DB, srvName string, ts time.Time) {
+	srv := strings.TrimSpace(srvName)
+	if database == nil || srv == "" || ts.IsZero() {
+		return
+	}
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	msSyncStatePersistMu.Lock()
+	defer msSyncStatePersistMu.Unlock()
+	m := loadPersistedServerReconcileMap(ctx, database)
+	m[srv] = ts.UTC().Format(time.RFC3339)
+	_ = database.SetConfig(ctx, mediaServerSyncStateConfigKey, m)
+}
+
+func deletePersistedServerReconcileTime(ctx context.Context, database *db.DB, srvName string) {
+	srv := strings.TrimSpace(srvName)
+	if database == nil || srv == "" {
+		return
+	}
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	msSyncStatePersistMu.Lock()
+	defer msSyncStatePersistMu.Unlock()
+	m := loadPersistedServerReconcileMap(ctx, database)
+	if _, exists := m[srv]; !exists {
+		return
+	}
+	delete(m, srv)
+	if len(m) == 0 {
+		_ = database.DeleteConfig(ctx, mediaServerSyncStateConfigKey)
+		return
+	}
+	_ = database.SetConfig(ctx, mediaServerSyncStateConfigKey, m)
+}
+
+func pruneServerSyncStates(ctx context.Context, database *db.DB, activeServers []string) {
+	if database == nil {
+		return
+	}
+	activeSet := make(map[string]struct{}, len(activeServers))
+	for _, s := range activeServers {
+		if clean := strings.TrimSpace(s); clean != "" {
+			activeSet[clean] = struct{}{}
+		}
+	}
 	msSyncStateMu.Lock()
-	st := msSyncStates[key]
-	if st == nil || forceFull || st.lastFullReconcileAt.IsZero() || time.Since(st.lastFullReconcileAt) >= reconcileInterval || len(st.fingerprints) == 0 {
-		msSyncStateMu.Unlock()
-		return nil, true
-	}
-	fps := make(map[string]string, len(st.fingerprints))
-	for k, v := range st.fingerprints {
-		fps[k] = v
+	for k := range msSyncStates {
+		if k.database != database {
+			continue
+		}
+		if _, ok := activeSet[k.server]; !ok {
+			delete(msSyncStates, k)
+		}
 	}
 	msSyncStateMu.Unlock()
 
-	dbSeasons, err := database.QueryMediaServerSeriesSeasons(ctx, srvName)
-	if err != nil || len(dbSeasons) == 0 {
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	msSyncStatePersistMu.Lock()
+	defer msSyncStatePersistMu.Unlock()
+	m := loadPersistedServerReconcileMap(ctx, database)
+	if len(m) == 0 {
+		return
+	}
+	changed := false
+	for srv := range m {
+		if _, ok := activeSet[srv]; !ok {
+			delete(m, srv)
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	if len(m) == 0 {
+		_ = database.DeleteConfig(ctx, mediaServerSyncStateConfigKey)
+		return
+	}
+	_ = database.SetConfig(ctx, mediaServerSyncStateConfigKey, m)
+}
+
+func clearAllServerSyncStates(ctx context.Context, database *db.DB) {
+	if database == nil {
+		return
+	}
+	msSyncStateMu.Lock()
+	for k := range msSyncStates {
+		if k.database == database {
+			delete(msSyncStates, k)
+		}
+	}
+	msSyncStateMu.Unlock()
+
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	msSyncStatePersistMu.Lock()
+	defer msSyncStatePersistMu.Unlock()
+	_ = database.DeleteConfig(ctx, mediaServerSyncStateConfigKey)
+}
+
+func getServerSyncSnapshot(ctx context.Context, database *db.DB, srvName string, reconcileInterval time.Duration, forceFull bool) (map[string]mediaserver.MediaSeriesSnapshot, bool) {
+	if forceFull {
 		return nil, true
 	}
-	known := make(map[string]mediaserver.MediaSeriesSnapshot, len(fps))
-	for itemID, fp := range fps {
-		if eps := dbSeasons[itemID]; len(eps) > 0 && fp != "" {
-			known[itemID] = mediaserver.MediaSeriesSnapshot{
-				Fingerprint: fp,
-				SeasonInfo:  eps,
+	skipPeriodic := reconcileInterval < 0
+	if reconcileInterval == 0 {
+		reconcileInterval = defaultFullReconcileInterval
+	}
+	srv := strings.TrimSpace(srvName)
+	key := msServerSyncStateKey{database: database, server: srv}
+
+	msSyncStateMu.Lock()
+	st := msSyncStates[key]
+	if st != nil && len(st.fingerprints) > 0 {
+		lastFullAt := st.lastFullReconcileAt
+		if !skipPeriodic && (lastFullAt.IsZero() || time.Since(lastFullAt) >= reconcileInterval) {
+			msSyncStateMu.Unlock()
+			return nil, true
+		}
+		fps := make(map[string]string, len(st.fingerprints))
+		for k, v := range st.fingerprints {
+			fps[k] = v
+		}
+		msSyncStateMu.Unlock()
+
+		dbSeasons, err := database.QueryMediaServerSeriesSeasons(ctx, srv)
+		if err != nil || len(dbSeasons) == 0 {
+			return nil, true
+		}
+		known := make(map[string]mediaserver.MediaSeriesSnapshot, len(fps))
+		for itemID, fp := range fps {
+			if eps := dbSeasons[itemID]; len(eps) > 0 && fp != "" {
+				known[itemID] = mediaserver.MediaSeriesSnapshot{
+					Fingerprint: fp,
+					SeasonInfo:  eps,
+				}
 			}
+		}
+		if len(known) == 0 {
+			return nil, true
+		}
+		return known, false
+	}
+	msSyncStateMu.Unlock()
+
+	// 内存基线为空（如进程重启后首次同步）：从本地 mediaserveritem 重建剧集指纹与季集快照，避免重启退化全量拉取。
+	dbSnapshots, err := database.QueryMediaServerSeriesSnapshots(ctx, srv)
+	if err != nil || len(dbSnapshots) == 0 {
+		return nil, true
+	}
+	known := make(map[string]mediaserver.MediaSeriesSnapshot, len(dbSnapshots))
+	rebuiltFPs := make(map[string]string, len(dbSnapshots))
+	for itemID, snap := range dbSnapshots {
+		if len(snap.SeasonInfo) > 0 && snap.SyncFingerprint != "" {
+			known[itemID] = mediaserver.MediaSeriesSnapshot{
+				Fingerprint: snap.SyncFingerprint,
+				SeasonInfo:  snap.SeasonInfo,
+			}
+			rebuiltFPs[itemID] = snap.SyncFingerprint
 		}
 	}
 	if len(known) == 0 {
 		return nil, true
 	}
+
+	lastFullAt := loadPersistedServerReconcileTime(ctx, database, srv)
+	msSyncStateMu.Lock()
+	if cur := msSyncStates[key]; cur == nil || len(cur.fingerprints) == 0 {
+		msSyncStates[key] = &msServerSyncState{
+			lastFullReconcileAt: lastFullAt,
+			fingerprints:        rebuiltFPs,
+		}
+	}
+	msSyncStateMu.Unlock()
+
+	if !skipPeriodic && (lastFullAt.IsZero() || time.Since(lastFullAt) >= reconcileInterval) {
+		return nil, true
+	}
 	return known, false
 }
 
-func saveServerSyncState(database *db.DB, srvName string, items []mediaserver.MediaItem, reconciledFull bool) {
+func saveServerSyncState(ctx context.Context, database *db.DB, srvName string, items []mediaserver.MediaItem, reconciledFull bool) {
+	srv := strings.TrimSpace(srvName)
 	fps := make(map[string]string)
 	for _, it := range items {
 		if it.SyncFingerprint != "" && strings.TrimSpace(it.ItemID) != "" {
 			fps[strings.TrimSpace(it.ItemID)] = it.SyncFingerprint
 		}
 	}
-	key := msServerSyncStateKey{database: database, server: srvName}
+	now := time.Now()
+	key := msServerSyncStateKey{database: database, server: srv}
 	msSyncStateMu.Lock()
-	defer msSyncStateMu.Unlock()
 	st := msSyncStates[key]
 	if st == nil {
 		st = &msServerSyncState{}
@@ -565,18 +816,25 @@ func saveServerSyncState(database *db.DB, srvName string, items []mediaserver.Me
 	}
 	st.fingerprints = fps
 	if reconciledFull {
-		st.lastFullReconcileAt = time.Now()
+		st.lastFullReconcileAt = now
+	}
+	msSyncStateMu.Unlock()
+
+	if reconciledFull {
+		persistServerReconcileTime(ctx, database, srv, now)
 	}
 }
 
-func clearServerSyncState(database *db.DB, srvName string) {
-	if database == nil || strings.TrimSpace(srvName) == "" {
+func clearServerSyncState(ctx context.Context, database *db.DB, srvName string) {
+	srv := strings.TrimSpace(srvName)
+	if database == nil || srv == "" {
 		return
 	}
-	key := msServerSyncStateKey{database: database, server: strings.TrimSpace(srvName)}
+	key := msServerSyncStateKey{database: database, server: srv}
 	msSyncStateMu.Lock()
 	delete(msSyncStates, key)
 	msSyncStateMu.Unlock()
+	deletePersistedServerReconcileTime(ctx, database, srv)
 }
 
 func isMediaServerClientActive(msMgr *mediaserver.Manager, cli mediaserver.ServerClient) bool {
@@ -607,7 +865,29 @@ func doSyncAllMediaServersToDB(
 	reconcileInterval time.Duration,
 	forceFullReconcile bool,
 ) int {
+	return doSyncAllMediaServersToDBWithConfig(ctx, msMgr, database, sysLog, mediaServerSyncOptions{
+		reconcileInterval:  reconcileInterval,
+		forceFullReconcile: forceFullReconcile,
+	})
+}
+
+func doSyncAllMediaServersToDBWithConfig(
+	ctx context.Context,
+	msMgr *mediaserver.Manager,
+	database *db.DB,
+	sysLog interface {
+		InfoContext(context.Context, string, ...any)
+		WarnContext(context.Context, string, ...any)
+	},
+	opts mediaServerSyncOptions,
+) int {
 	if msMgr == nil || database == nil {
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return 0
 	}
 	msFullSyncMu.Lock()
@@ -615,67 +895,120 @@ func doSyncAllMediaServersToDB(
 	syncMediaServerVariantPathMatcher(ctx, database)
 
 	clients := msMgr.ListClients()
-	totalSynced := 0
-	var totalPruned int64
-	syncedServers := 0
-	removedDuringSync := false
+	type syncTarget struct {
+		cli     mediaserver.ServerClient
+		syncer  mediaserver.MediaLibrarySyncer
+		srvName string
+	}
+	targets := make([]syncTarget, 0, len(clients))
 	for _, cli := range clients {
 		syncer, ok := cli.(mediaserver.MediaLibrarySyncer)
 		if !ok {
 			continue
 		}
-		srvName := strings.TrimSpace(cli.Config().Name)
+		targets = append(targets, syncTarget{
+			cli:     cli,
+			syncer:  syncer,
+			srvName: strings.TrimSpace(cli.Config().Name),
+		})
+	}
+	if len(targets) == 0 {
+		return 0
+	}
+
+	perServerTimeout := opts.perServerTimeout
+	if perServerTimeout <= 0 {
+		perServerTimeout = defaultMediaServerPerServerSyncTimeout
+	}
+	maxConcurrency := opts.maxConcurrency
+	if maxConcurrency <= 0 {
+		maxConcurrency = defaultMediaServerSyncConcurrency
+	}
+	if len(targets) < maxConcurrency {
+		maxConcurrency = len(targets)
+	}
+
+	var (
+		dbWriteMu         sync.Mutex
+		totalSynced       int
+		totalPruned       int64
+		syncedServers     int
+		failedServers     int
+		removedDuringSync bool
+		wg                sync.WaitGroup
+		sem               = make(chan struct{}, maxConcurrency)
+	)
+
+	syncOne := func(target syncTarget) {
+		// 为每台服务器派生独立超时子上下文：单台超时/慢响应仅取消自身，不连坐其他服；父 ctx 关闭时仍能优雅取消。
+		srvCtx, srvCancel := context.WithTimeout(ctx, perServerTimeout)
+		defer srvCancel()
+
 		var (
 			items          []mediaserver.MediaItem
 			err            error
 			isIncremental  bool
 			reconciledFull bool
 		)
-		if incSyncer, hasInc := cli.(mediaserver.IncrementalMediaLibrarySyncer); hasInc {
+		if incSyncer, hasInc := target.cli.(mediaserver.IncrementalMediaLibrarySyncer); hasInc {
 			isIncremental = true
-			known, forceFull := getServerSyncSnapshot(ctx, database, srvName, reconcileInterval, forceFullReconcile)
+			known, forceFull := getServerSyncSnapshot(srvCtx, database, target.srvName, opts.reconcileInterval, opts.forceFullReconcile)
 			reconciledFull = forceFull
-			items, err = incSyncer.ListAllMediaItemsIncremental(ctx, known, forceFull)
+			items, err = incSyncer.ListAllMediaItemsIncremental(srvCtx, known, forceFull)
 		} else {
-			items, err = syncer.ListAllMediaItemsWithSeasons(ctx)
+			items, err = target.syncer.ListAllMediaItemsWithSeasons(srvCtx)
 		}
 		if err != nil {
 			// 上游报错/超时严格 Fail-Closed：保留既有快照不做清空或裁剪
+			dbWriteMu.Lock()
+			failedServers++
+			dbWriteMu.Unlock()
 			if sysLog != nil {
-				sysLog.WarnContext(ctx, "同步媒体服务器条目失败", "server", srvName, "error", err.Error())
+				sysLog.WarnContext(ctx, "同步媒体服务器条目失败", "server", target.srvName, "error", err.Error())
 			}
-			continue
+			return
+		}
+
+		// 串行化各台服务器落库与裁剪阶段，避免 SQLite 写锁竞争同时保持网络拉取阶段高并发。
+		dbWriteMu.Lock()
+		defer dbWriteMu.Unlock()
+
+		if ctx.Err() != nil {
+			failedServers++
+			return
 		}
 		// 落库前二次核验实例是否仍注册且未被热更新替换/停用，防止在途同步复活已注销服务器快照
-		if !isMediaServerClientActive(msMgr, cli) {
+		if !isMediaServerClientActive(msMgr, target.cli) {
 			removedDuringSync = true
-			clearServerSyncState(database, srvName)
-			continue
+			clearServerSyncState(ctx, database, target.srvName)
+			return
 		}
-		syncedServers++
 		if len(items) == 0 {
 			// 请求 200 成功且明确返回空库：清空该服增量指纹与陈旧快照行
+			syncedServers++
 			if isIncremental {
-				saveServerSyncState(database, srvName, nil, true)
+				saveServerSyncState(ctx, database, target.srvName, nil, true)
 			}
-			if pruned, perr := database.PruneMediaServerItemsForServer(ctx, srvName, nil); perr != nil {
+			if pruned, perr := database.PruneMediaServerItemsForServer(ctx, target.srvName, nil); perr != nil {
 				if sysLog != nil {
-					sysLog.WarnContext(ctx, "清理空媒体服务器残留快照失败", "server", srvName, "error", perr.Error())
+					sysLog.WarnContext(ctx, "清理空媒体服务器残留快照失败", "server", target.srvName, "error", perr.Error())
 				}
 			} else {
 				totalPruned += pruned
 			}
-			continue
+			return
 		}
 		rows := convertMediaItemsToDBRows(items)
 		if uerr := database.UpsertMediaServerItems(ctx, rows); uerr != nil {
+			failedServers++
 			if sysLog != nil {
-				sysLog.WarnContext(ctx, "写入 mediaserveritem 失败", "server", srvName, "error", uerr.Error())
+				sysLog.WarnContext(ctx, "写入 mediaserveritem 失败", "server", target.srvName, "error", uerr.Error())
 			}
-			continue
+			return
 		}
+		syncedServers++
 		if isIncremental {
-			saveServerSyncState(database, srvName, items, reconciledFull)
+			saveServerSyncState(ctx, database, target.srvName, items, reconciledFull)
 		}
 		totalSynced += len(rows)
 
@@ -685,14 +1018,40 @@ func doSyncAllMediaServersToDB(
 				keepIDs = append(keepIDs, id)
 			}
 		}
-		if pruned, perr := database.PruneMediaServerItemsForServer(ctx, srvName, keepIDs); perr != nil {
+		if pruned, perr := database.PruneMediaServerItemsForServer(ctx, target.srvName, keepIDs); perr != nil {
 			if sysLog != nil {
-				sysLog.WarnContext(ctx, "清理已删除媒体服务器条目快照失败", "server", srvName, "error", perr.Error())
+				sysLog.WarnContext(ctx, "清理已删除媒体服务器条目快照失败", "server", target.srvName, "error", perr.Error())
 			}
 		} else {
 			totalPruned += pruned
 		}
 	}
+
+	if maxConcurrency == 1 || len(targets) == 1 {
+		for _, target := range targets {
+			if ctx.Err() != nil {
+				break
+			}
+			syncOne(target)
+		}
+	} else {
+		for _, target := range targets {
+			t := target
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				defer func() { <-sem }()
+				syncOne(t)
+			}()
+		}
+		wg.Wait()
+	}
+
 	// 清理停用服前重新读取当前活跃服务器列表，防止长耗时同步期间新添加的服务器被陈旧快照误删；
 	// 若全部媒体服务器已在同步期间被删除/停用（activeServers 为空），则执行整表清空防止在途回写残留幽灵快照。
 	if syncedServers > 0 || removedDuringSync {
@@ -708,6 +1067,7 @@ func doSyncAllMediaServersToDB(
 			}
 		}
 		if len(activeServers) > 0 {
+			pruneServerSyncStates(ctx, database, activeServers)
 			if prunedSrv, perr := database.PruneRemovedMediaServers(ctx, activeServers); perr != nil {
 				if sysLog != nil {
 					sysLog.WarnContext(ctx, "清理停用媒体服务器残留快照失败", "error", perr.Error())
@@ -716,6 +1076,7 @@ func doSyncAllMediaServersToDB(
 				totalPruned += prunedSrv
 			}
 		} else {
+			clearAllServerSyncStates(ctx, database)
 			if cleared, cerr := database.ClearMediaServerItems(ctx); cerr != nil {
 				if sysLog != nil {
 					sysLog.WarnContext(ctx, "清空已停用全部媒体服务器残留快照失败", "error", cerr.Error())
@@ -726,7 +1087,12 @@ func doSyncAllMediaServersToDB(
 		}
 	}
 	if (totalSynced > 0 || totalPruned > 0) && sysLog != nil {
-		sysLog.InfoContext(ctx, "媒体服务器全库条目同步完成", "synced_items", totalSynced, "pruned_items", totalPruned)
+		sysLog.InfoContext(ctx, "媒体服务器全库条目同步完成",
+			"synced_servers", syncedServers,
+			"failed_servers", failedServers,
+			"synced_items", totalSynced,
+			"pruned_items", totalPruned,
+		)
 	}
 	return totalSynced
 }

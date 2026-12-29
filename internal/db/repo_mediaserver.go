@@ -142,6 +142,66 @@ func (d *DB) QueryMediaServerPresence(
 	return out, nil
 }
 
+// MediaServerSeriesSnapshotRow 描述 mediaserveritem 中单部剧集的季集与增量指纹快照。
+type MediaServerSeriesSnapshotRow struct {
+	SeasonInfo      map[int][]int
+	SyncFingerprint string
+}
+
+// QueryMediaServerSeriesSnapshots 查询指定媒体服务器已落库的剧集 item_id -> (seasoninfo, sync_fp) 映射，
+// 供进程重启后从本地 mediaserveritem 重建增量同步基线，避免重启后必退化为全量拉取全部剧集。
+func (d *DB) QueryMediaServerSeriesSnapshots(ctx context.Context, serverName string) (map[string]MediaServerSeriesSnapshotRow, error) {
+	out := make(map[string]MediaServerSeriesSnapshotRow)
+	srv := strings.TrimSpace(serverName)
+	if d == nil || srv == "" {
+		return out, nil
+	}
+	rows, err := d.Query(ctx,
+		`SELECT COALESCE(item_id,''), COALESCE(CAST(seasoninfo AS TEXT),''), COALESCE(CAST(note AS TEXT),'')
+		 FROM mediaserveritem
+		 WHERE server = ? AND item_type IN ('电视剧','Series','TV','tv','show')`,
+		srv,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var itemID, seasonRaw, noteRaw string
+		if serr := rows.Scan(&itemID, &seasonRaw, &noteRaw); serr != nil {
+			continue
+		}
+		itemID = strings.TrimSpace(itemID)
+		if itemID == "" {
+			continue
+		}
+		if parsed := parseSeasonInfoJSON(seasonRaw); len(parsed) > 0 {
+			out[itemID] = MediaServerSeriesSnapshotRow{
+				SeasonInfo:      parsed,
+				SyncFingerprint: parseSyncFingerprintFromNoteJSON(noteRaw),
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func parseSyncFingerprintFromNoteJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" || !strings.Contains(trimmed, `"sync_fp"`) {
+		return ""
+	}
+	var doc struct {
+		SyncFP string `json:"sync_fp"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(doc.SyncFP)
+}
+
 // QueryMediaServerSeriesSeasons 查询指定媒体服务器已落库的剧集 item_id -> seasoninfo 映射，
 // 供增量全库同步复用未变化剧集的季集信息。
 func (d *DB) QueryMediaServerSeriesSeasons(ctx context.Context, serverName string) (map[string]map[int][]int, error) {
