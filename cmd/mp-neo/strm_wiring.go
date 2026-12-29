@@ -212,11 +212,11 @@ func normalizeAuditCloudPath(raw string) string {
 }
 
 // newCloudExistenceCheckerEx 构造支持同路径覆写更换 RemoteFileID 的增强云端存在性校验与自愈回调（支持 115 与移动云盘 u139）：
-// - cacheFirst=true（审计巡检场景）：优先查本地 cloud_file_cache 零 API 消耗，缓存缺失或发现同 ID 路径漂移时再低优核验对应云盘；
-// - cacheFirst=false（播放自愈场景）：直接请求对应云盘获取最新状态；
-// - 若旧 RemoteFileID 已迁往他处且原路径无文件 -> 返回 Exists=false, Reason="stale_moved"；
-// - 若云端原路径存在合法非目录文件（含同路径覆盖上传导致 FileID / PickCode 变更）-> 返回 Exists=true 及最新 NewRemoteFileID / NewPickCode，
-//   触发 PlayHealth / Auditor 原地原子自愈重建 .strm，严禁把同路径覆写误删为死链。
+//   - cacheFirst=true（审计巡检场景）：优先查本地 cloud_file_cache 零 API 消耗，缓存缺失或发现同 ID 路径漂移时再低优核验对应云盘；
+//   - cacheFirst=false（播放自愈场景）：直接请求对应云盘获取最新状态；
+//   - 若旧 RemoteFileID 已迁往他处且原路径无文件 -> 返回 Exists=false, Reason="stale_moved"；
+//   - 若云端原路径存在合法非目录文件（含同路径覆盖上传导致 FileID / PickCode 变更）-> 返回 Exists=true 及最新 NewRemoteFileID / NewPickCode，
+//     触发 PlayHealth / Auditor 原地原子自愈重建 .strm，严禁把同路径覆写误删为死链。
 func firstGuangyaClient(extra []*cloudguangya.Client) *cloudguangya.Client {
 	for _, c := range extra {
 		if c != nil {
@@ -1304,7 +1304,17 @@ func handleCloudDirLifeEvent(
 			logger.WarnContext(ctx, "LifeEvent 目录删除查询关联 STRM 失败", "cloud_dir", delDir, "error", err.Error())
 		}
 		byPath := make(map[string]domain.StrmRecord, len(records))
+		recordBelongsToEventSlug := func(rec domain.StrmRecord) bool {
+			recSlug := normalizeCloudStorageSlug(rec.StorageSlug)
+			if recSlug == "" {
+				recSlug = "u115"
+			}
+			return recSlug == slug
+		}
 		for _, rec := range records {
+			if !recordBelongsToEventSlug(rec) {
+				continue
+			}
 			if p := strings.TrimSpace(rec.StrmPath); p != "" {
 				byPath[filepath.Clean(p)] = rec
 			}
@@ -1312,6 +1322,11 @@ func handleCloudDirLifeEvent(
 		if mappedLocalDir := mapCloudDirPrefixToLocalStrmDir(delDir, slugMappings, proj); mappedLocalDir != "" {
 			if localRecs, lerr := database.ListStrmByPathPrefix(ctx, mappedLocalDir); lerr == nil {
 				for _, rec := range localRecs {
+					// GY-30 防御性多云隔离：按本地目录前缀收集待删记录时严格过滤 StorageSlug == slug，
+					// 绝不在共享/重叠本地 StrmDir 下跨云误删他云 .strm、伴生字幕/NFO 与 DB 索引记录。
+					if !recordBelongsToEventSlug(rec) {
+						continue
+					}
 					if p := strings.TrimSpace(rec.StrmPath); p != "" {
 						cleanP := filepath.Clean(p)
 						if _, exists := byPath[cleanP]; !exists {
@@ -1333,6 +1348,9 @@ func handleCloudDirLifeEvent(
 		parentDirs := make(map[string]struct{}, len(orderedStrms))
 		deletedCount := 0
 		for _, cleanStrm := range orderedStrms {
+			if !recordBelongsToEventSlug(byPath[cleanStrm]) {
+				continue
+			}
 			if derr := strmWriter.SafeDeleteStrm(ctx, cleanStrm); derr != nil {
 				if logger != nil {
 					logger.WarnContext(ctx, "LifeEvent 目录删除清理单条 STRM 失败",

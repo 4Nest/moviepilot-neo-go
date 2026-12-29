@@ -987,7 +987,7 @@ func applyMatchedStrmToTransferHistoryView(r *TransferHistoryView, rec *domain.S
 			r.Size = rec.FileSize
 		}
 	}
-	if strings.EqualFold(r.DestStorage, "u115") || strings.EqualFold(r.DestStorage, "u139") || strings.EqualFold(r.DestStorage, "guangya") {
+	if ds := normalizeStorageSlug(r.DestStorage); ds == "u115" || ds == "u139" || ds == "guangya" {
 		r.CloudUploaded = true
 	}
 }
@@ -1672,9 +1672,9 @@ type SucceededSrcTransferSummary struct {
 }
 
 func isCloudTransferHistoryRow(mode, destStorage string) bool {
-	ds := strings.ToLower(strings.TrimSpace(destStorage))
+	ds := normalizeStorageSlug(destStorage)
 	switch ds {
-	case "u115", "115", "cloud115", "u139", "139", "cloud139", "guangya", "guangyapan", "uguangya", "alipan":
+	case "u115", "115", "cloud115", "u139", "139", "cloud139", "guangya", "alipan":
 		return true
 	}
 	m := strings.ToLower(strings.TrimSpace(mode))
@@ -2472,9 +2472,9 @@ func (d *DB) DeleteDownloadHistoryChecked(ctx context.Context, id int64) (bool, 
 }
 
 // DeleteDownloadFilesBySrcOrHash 在整理历史删除源文件后，精准清理关联的 downloadfiles 记录与孤儿行（兼容 SQLite 与 PG17 强类型）。
-// - 若提供 srcPath，先按 fullpath 精确匹配（同时兼容 Clean/Slash 变体）删除对应记录；
-// - 若提供 downloadHash：当 cleanAllForHash 为 true（如种子已删除或仅按 hash 清理）时直接清理该 hash 全部行；
-//   否则当 downloadhistory 中已无该 hash 引用时清理残留孤儿行。
+//   - 若提供 srcPath，先按 fullpath 精确匹配（同时兼容 Clean/Slash 变体）删除对应记录；
+//   - 若提供 downloadHash：当 cleanAllForHash 为 true（如种子已删除或仅按 hash 清理）时直接清理该 hash 全部行；
+//     否则当 downloadhistory 中已无该 hash 引用时清理残留孤儿行。
 func (d *DB) DeleteDownloadFilesBySrcOrHash(ctx context.Context, srcPath, downloadHash string, cleanAllForHash bool) (int64, error) {
 	trimmedSrc := strings.TrimSpace(srcPath)
 	trimmedHash := strings.TrimSpace(downloadHash)
@@ -4077,14 +4077,14 @@ func (d *DB) ListSubscribeHistoryForUser(ctx context.Context, mtype, username st
 	out := make([]map[string]any, 0)
 	for rows.Next() {
 		var (
-			id                                                                       int64
-			tmdbid, bangumiid, season, totalEp, startEp                              int
-			name, year, tp, keyword, imdbid, doubanid, mediaSource, mediaID          string
-			poster, backdrop, desc, inc, exc, quality, resolution, effect            string
-			dt, uname, savePath, customWords, mediaCategory, eg                      string
-			vote                                                                     sql.NullFloat64
-			sitesRaw, filterGroupsRaw                                                sql.NullString
-			bestVerRaw, bestVerFullRaw, searchIMDBRaw                                any
+			id                                                              int64
+			tmdbid, bangumiid, season, totalEp, startEp                     int
+			name, year, tp, keyword, imdbid, doubanid, mediaSource, mediaID string
+			poster, backdrop, desc, inc, exc, quality, resolution, effect   string
+			dt, uname, savePath, customWords, mediaCategory, eg             string
+			vote                                                            sql.NullFloat64
+			sitesRaw, filterGroupsRaw                                       sql.NullString
+			bestVerRaw, bestVerFullRaw, searchIMDBRaw                       any
 		)
 		if err := rows.Scan(
 			&id, &name, &year, &tp, &keyword,
@@ -4105,7 +4105,7 @@ func (d *DB) ListSubscribeHistoryForUser(ctx context.Context, mtype, username st
 			"poster": poster, "backdrop": backdrop, "vote": vote.Float64, "description": desc,
 			"include": inc, "exclude": exc, "quality": quality, "resolution": resolution, "effect": effect,
 			"total_episode": totalEp, "start_episode": startEp, "date": dt, "username": uname,
-			"sites": parseJSONInt64Slice(sitesRaw),
+			"sites":        parseJSONInt64Slice(sitesRaw),
 			"best_version": parseDBBool(bestVerRaw), "best_version_full": parseDBBool(bestVerFullRaw),
 			"save_path": savePath, "search_imdbid": parseDBBool(searchIMDBRaw),
 			"custom_words": customWords, "media_category": mediaCategory,

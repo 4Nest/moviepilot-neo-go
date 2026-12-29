@@ -45,7 +45,7 @@ func normalizeRedirectStorageSlug(raw string) string {
 		return "u115"
 	case "u139", "139", "移动云盘", "cmcc", "caiyun":
 		return "u139"
-	case "guangya", "guangyapan", "uguangya", "gyp", "gy", "光鸭", "光鸭云盘":
+	case "guangya", "guangyapan", "uguangya", "cloudguangya", "gyp", "gy", "光鸭", "光鸭云盘":
 		return "guangya"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
@@ -613,6 +613,11 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 验签完成后统一将存储别名收敛为规范 slug（如 guangyapan/gy -> guangya），保证 DB 检索与直链路由一致。
+	if normStorage := normalizeRedirectStorageSlug(storage); normStorage != "" {
+		storage = normStorage
+	}
+
 	// 尝试用双候选路径查询 StrmMetaStore 补全 pick_code / cloud_path / share_code；
 	// 当请求携带的旧 pick_code 在库中已失效时，按 remote_file_id / pathCands / 唯一文件名兜底定位最新活跃记录并切换新标识。
 	var matchedRec *domain.StrmRecord
@@ -676,7 +681,7 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if matchedRec != nil {
 		if storage == "" {
-			storage = matchedRec.StorageSlug
+			storage = normalizeRedirectStorageSlug(matchedRec.StorageSlug)
 		}
 		// 若请求携带旧 pick_code 未命中索引，但通过路径/文件名定位到最新活跃记录，必须改用最新 PickCode/RemoteFileID 防死循环
 		if pickCode == "" || (!foundByPickCode && matchedRec.PickCode != "" && matchedRec.PickCode != pickCode) {

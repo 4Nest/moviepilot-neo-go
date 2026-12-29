@@ -851,19 +851,35 @@ type strmMediaInfoStorageRelStore interface {
 	GetStrmMediaInfoByStorageAndRelPath(ctx context.Context, storageSlug, mediaRelPath string) (*domain.StrmMediaInfo, error)
 }
 
+type strmStorageRelPathStore interface {
+	GetStrmByStorageAndRelPath(ctx context.Context, storageSlug, mediaRelPath string) (*domain.StrmRecord, error)
+}
+
 func normalizeMediaProxyStorageSlug(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
 		return ""
-	case "u115", "115", "cloud115":
+	case "u115", "115", "cloud115", "115网盘":
 		return "u115"
-	case "u139", "139", "139yun", "cloud139", "mobile139":
+	case "u139", "139", "139yun", "cloud139", "mobile139", "移动云盘", "cmcc", "caiyun":
 		return "u139"
-	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
+	case "guangya", "guangyapan", "uguangya", "cloudguangya", "gyp", "gy", "光鸭", "光鸭云盘":
 		return "guangya"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
+}
+
+func strmRecordMatchesMediaProxyStorage(rec *domain.StrmRecord, wantStorage string) bool {
+	if rec == nil {
+		return false
+	}
+	want := normalizeMediaProxyStorageSlug(wantStorage)
+	if want == "" {
+		return true
+	}
+	got := normalizeMediaProxyStorageSlug(rec.StorageSlug)
+	return got != "" && got == want
 }
 
 // mediaInfoMatchesIdentity 校验按 media_rel_path 回退查出的 MediaInfo 是否与目标 STRM 记录同云且同版本，
@@ -945,9 +961,9 @@ func (p *Proxy) lookupMediaInfoForRecord(ctx context.Context, rec *domain.StrmRe
 	if p.cfg.StrmStore == nil || rec == nil {
 		return nil
 	}
-	slug := strings.TrimSpace(rec.StorageSlug)
+	slug := normalizeMediaProxyStorageSlug(rec.StorageSlug)
 	if slug == "" {
-		slug = p.cfg.DefaultStorage
+		slug = normalizeMediaProxyStorageSlug(p.cfg.DefaultStorage)
 	}
 	var mi *domain.StrmMediaInfo
 	if rec.PickCode != "" {
@@ -966,11 +982,11 @@ func (p *Proxy) lookupMediaInfoForRecord(ctx context.Context, rec *domain.StrmRe
 }
 
 // resolveMediaSourceRecord 对 PlaybackInfo 的每个 MediaSource 执行 3 级解析（100% 兼容 Emby 4.10 解包 .strm 为 Http URL）：
-// 1. 若 msPath 以 .strm 结尾直接查 StrmStore；
-// 2. 若 msPath 为 http(s)://（Emby 4.10 自动解包 .strm 内容），依次查：
-//    (a) 内存缓存 lookupSourceMapping(itemID, normMSID)（精确 MediaSource.Id 优先）；
-//    (b) 解包 URL 中的 pick_code / path / share_code 参数反查 StrmStore；
-//    (c) 兜底调用 MediaReader.GetItemMeta（多版本先查 normMSID 再查 itemID）取顶层 .strm 路径反查 StrmStore。
+//  1. 若 msPath 以 .strm 结尾直接查 StrmStore；
+//  2. 若 msPath 为 http(s)://（Emby 4.10 自动解包 .strm 内容），依次查：
+//     (a) 内存缓存 lookupSourceMapping(itemID, normMSID)（精确 MediaSource.Id 优先）；
+//     (b) 解包 URL 中的 pick_code / path / share_code 参数反查 StrmStore；
+//     (c) 兜底调用 MediaReader.GetItemMeta（多版本先查 normMSID 再查 itemID）取顶层 .strm 路径反查 StrmStore。
 func (p *Proxy) resolveMediaSourceRecord(ctx context.Context, itemID, normMSID, msPath string, totalSources int) (*domain.StrmRecord, *domain.StrmMediaInfo) {
 	// 第 1 级：直接 .strm 路径（Emby <=4.8 / Jellyfin）
 	if isStrmPath(msPath) {
@@ -1098,7 +1114,7 @@ func (p *Proxy) resolveStrmFromHTTPURL(ctx context.Context, rawURL string) (*dom
 		return nil, nil
 	}
 	q := u.Query()
-	storage := queryGetFold(q, "storage")
+	storage := strings.TrimSpace(queryGetFold(q, "storage"))
 	pc := strings.TrimSpace(queryGetFold(q, "pick_code"))
 	if pc == "" {
 		pc = strings.TrimSpace(queryGetFold(q, "pickcode"))
@@ -1110,11 +1126,11 @@ func (p *Proxy) resolveStrmFromHTTPURL(ctx context.Context, rawURL string) (*dom
 	shareCode := strings.TrimSpace(queryGetFold(q, "share_code"))
 	receiveCode := strings.TrimSpace(queryGetFold(q, "receive_code"))
 	fileID := strings.TrimSpace(queryGetFold(q, "file_id"))
+	pStorage, pPick, pShare, pFileID := parseRedirectPathTarget(u.Path)
+	if storage == "" && pStorage != "" {
+		storage = pStorage
+	}
 	if pc == "" && fileID == "" && shareCode == "" {
-		pStorage, pPick, pShare, pFileID := parseRedirectPathTarget(u.Path)
-		if storage == "" && pStorage != "" {
-			storage = pStorage
-		}
 		if pPick != "" {
 			pc = pPick
 		}
@@ -1128,8 +1144,9 @@ func (p *Proxy) resolveStrmFromHTTPURL(ctx context.Context, rawURL string) (*dom
 	if storage == "" {
 		storage = p.cfg.DefaultStorage
 	}
+	storage = normalizeMediaProxyStorageSlug(storage)
 	if pc != "" {
-		if rec, _ := p.cfg.StrmStore.GetStrmByPickCode(ctx, storage, pc); rec != nil {
+		if rec, _ := p.cfg.StrmStore.GetStrmByPickCode(ctx, storage, pc); strmRecordMatchesMediaProxyStorage(rec, storage) {
 			return rec, p.lookupMediaInfoForRecord(ctx, rec)
 		}
 	}
@@ -1137,7 +1154,7 @@ func (p *Proxy) resolveStrmFromHTTPURL(ctx context.Context, rawURL string) (*dom
 		if rfStore, ok := p.cfg.StrmStore.(interface {
 			GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error)
 		}); ok {
-			if rec, _ := rfStore.GetStrmByRemoteFileID(ctx, storage, fileID); rec != nil {
+			if rec, _ := rfStore.GetStrmByRemoteFileID(ctx, storage, fileID); strmRecordMatchesMediaProxyStorage(rec, storage) {
 				return rec, p.lookupMediaInfoForRecord(ctx, rec)
 			}
 		}
@@ -1154,12 +1171,12 @@ func (p *Proxy) resolveStrmFromHTTPURL(ctx context.Context, rawURL string) (*dom
 		if rfStore, ok := p.cfg.StrmStore.(interface {
 			GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error)
 		}); ok {
-			if rec, _ := rfStore.GetStrmByRemoteFileID(ctx, storage, fileID); rec != nil {
+			if rec, _ := rfStore.GetStrmByRemoteFileID(ctx, storage, fileID); strmRecordMatchesMediaProxyStorage(rec, storage) {
 				return rec, p.lookupMediaInfoForRecord(ctx, rec)
 			}
 		}
 	}
-	// 兼容 path 参数（保留字面 '+' 与裸 '&'）
+	// 兼容 path 参数（保留字面 '+' 与裸 '&'），严格按归一化 storage 隔离绝不跨云串播
 	rawPathVal := queryGetFold(q, "path")
 	pathCands := make([]string, 0, 3)
 	if u.RawQuery != "" {
@@ -1180,15 +1197,22 @@ func (p *Proxy) resolveStrmFromHTTPURL(ctx context.Context, rawURL string) (*dom
 			pathCands = append(pathCands, rawPathVal)
 		}
 	}
+	storageRelStore, hasStorageRelStore := p.cfg.StrmStore.(strmStorageRelPathStore)
 	for _, cand := range pathCands {
 		cand = strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(cand), "\\", "/"), "/")
 		if cand == "" {
 			continue
 		}
-		if rec, _ := p.cfg.StrmStore.GetStrmByRelPath(ctx, cand); rec != nil {
+		var rec *domain.StrmRecord
+		if storage != "" && hasStorageRelStore {
+			rec, _ = storageRelStore.GetStrmByStorageAndRelPath(ctx, storage, cand)
+		} else {
+			rec, _ = p.cfg.StrmStore.GetStrmByRelPath(ctx, cand)
+		}
+		if strmRecordMatchesMediaProxyStorage(rec, storage) {
 			return rec, p.lookupMediaInfoForRecord(ctx, rec)
 		}
-		if rec, _ := p.cfg.StrmStore.GetStrmByPath(ctx, "/"+cand); rec != nil {
+		if rec, _ = p.cfg.StrmStore.GetStrmByPath(ctx, "/"+cand); strmRecordMatchesMediaProxyStorage(rec, storage) {
 			return rec, p.lookupMediaInfoForRecord(ctx, rec)
 		}
 	}
@@ -1253,9 +1277,9 @@ func (p *Proxy) hasReadyMediaInfo(ctx context.Context, storage, pickCode, shareC
 	if p.cfg.StrmStore == nil {
 		return false
 	}
-	effSlug := strings.TrimSpace(storage)
+	effSlug := normalizeMediaProxyStorageSlug(storage)
 	if effSlug == "" {
-		effSlug = p.cfg.DefaultStorage
+		effSlug = normalizeMediaProxyStorageSlug(p.cfg.DefaultStorage)
 	}
 	if pickCode != "" {
 		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, effSlug, pickCode); !domain.IsShellMediaInfo(mi) {

@@ -257,6 +257,29 @@ func (a *Auditor) classifyPartition(relPath string) string {
 	return a.partitions[len(a.partitions)-1]
 }
 
+// isAuditIgnoredSystemEntry 判断目录/文件名是否属于系统或 NAS 保留项（如 ext4 lost+found、Synology @eaDir/#recycle、
+// macOS .DS_Store/._*、Windows System Volume Information/$RECYCLE.BIN、Linux .Trash*）。
+// 空盘或掉盘重挂载卷仅残留此类保留项时不得视为非空，避免击穿 Auditor Fail-Closed 保护。
+func isAuditIgnoredSystemEntry(name string, isDir bool) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return false
+	}
+	switch low {
+	case "lost+found", "@eadir", "#recycle", "#snapshot", "synoindex_media",
+		"system volume information", "$recycle.bin", "recycler",
+		".ds_store", "thumbs.db", "desktop.ini",
+		".trashes", ".spotlight-v100", ".fseventsd", ".temporaryitems",
+		".appledouble", ".volumeicon.icns":
+		return true
+	}
+	if strings.HasPrefix(low, ".trash") || strings.HasPrefix(low, "._") {
+		return true
+	}
+	_ = isDir
+	return false
+}
+
 // Run 扫描主 STRM 根目录及附加映射根目录并按分区汇总死链审计，可选清理孤儿 .strm（严格保护所有伴生文件）并自动修正漂移 pick_code。
 func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	a.mu.RLock()
@@ -296,18 +319,18 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 		return strings.Trim(partitions[len(partitions)-1], "/")
 	}
 
-	// 去重合并主 STRM 根与附加映射 STRM 根（跳过互相嵌套的子目录防重复统计）
+	// 收集主 STRM 根与全部附加映射 STRM 根（仅做精确去重，严格保留嵌套子根用于独立掉盘/空卷 Fail-Closed 保护）
 	scanRoots := make([]string, 0, 1+len(extraRoots))
+	configuredRootSet := make(map[string]struct{}, 1+len(extraRoots))
 	addRoot := func(r string) {
 		c := filepath.Clean(strings.TrimSpace(r))
 		if c == "" || c == "." || c == "/" {
 			return
 		}
-		for _, exist := range scanRoots {
-			if exist == c || strings.HasPrefix(c, exist+string(os.PathSeparator)) {
-				return
-			}
+		if _, exists := configuredRootSet[c]; exists {
+			return
 		}
+		configuredRootSet[c] = struct{}{}
 		scanRoots = append(scanRoots, c)
 	}
 	addRoot(mainRoot)
@@ -317,6 +340,22 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	if len(scanRoots) == 0 {
 		report.FinishedAt = time.Now()
 		return report, nil
+	}
+	resolveRootRel := func(cleanPath string) (string, string, bool) {
+		bestRoot := ""
+		for _, r := range scanRoots {
+			if domain.PathSameOrUnder(cleanPath, r) && len(r) > len(bestRoot) {
+				bestRoot = r
+			}
+		}
+		if bestRoot == "" {
+			return "", "", false
+		}
+		rel, rerr := filepath.Rel(bestRoot, cleanPath)
+		if rerr != nil {
+			return "", "", false
+		}
+		return bestRoot, rel, true
 	}
 
 	var walkErrFinal error
@@ -627,10 +666,6 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 		}
 	}
 
-	var seenPaths map[string]bool
-	if len(scanRoots) > 1 {
-		seenPaths = make(map[string]bool)
-	}
 	seenDiskStrms := make(map[string]struct{})
 	type rootScanState struct {
 		statOK         bool
@@ -639,6 +674,7 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 		firstWalkError error
 	}
 	rootStates := make(map[string]*rootScanState, len(scanRoots))
+	statOKRoots := make([]string, 0, len(scanRoots))
 	for _, root := range scanRoots {
 		st := &rootScanState{}
 		rootStates[root] = st
@@ -658,27 +694,59 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 			continue
 		}
 		st.statOK = true
+		statOKRoots = append(statOKRoots, root)
+	}
 
-		werr := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+	// 将可访问的根按最小顶层前缀折叠后再执行 WalkDir，避免嵌套子根被重复扫描与重复统计，
+	// 同时在遍历过程中为每个已配置根（含嵌套子根）独立维护 seenAnyEntry 与 walkIOErrors。
+	walkRoots := collapseStrmRootPrefixes(statOKRoots)
+	var seenPaths map[string]bool
+	if len(walkRoots) > 1 {
+		seenPaths = make(map[string]bool)
+	}
+	for _, walkRoot := range walkRoots {
+		werr := filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, walkErr error) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			cleanP := filepath.Clean(p)
+			_, isConfiguredRoot := configuredRootSet[cleanP]
 			if walkErr != nil {
-				st.walkIOErrors++
-				if st.firstWalkError == nil {
-					st.firstWalkError = walkErr
+				if !isConfiguredRoot && isAuditIgnoredSystemEntry(filepath.Base(cleanP), true) {
+					return nil
 				}
-				rel, rerr := filepath.Rel(root, p)
+				ownerRoot, rel, matched := resolveRootRel(cleanP)
+				if !matched || ownerRoot == "" {
+					ownerRoot = walkRoot
+					rel, _ = filepath.Rel(walkRoot, p)
+				}
+				if ownerState := rootStates[ownerRoot]; ownerState != nil {
+					ownerState.walkIOErrors++
+					if ownerState.firstWalkError == nil {
+						ownerState.firstWalkError = walkErr
+					}
+				}
 				pIdx := len(report.Partitions) - 1
-				if rerr == nil {
+				if rel != "" && rel != "." {
 					pIdx = indexByPart[classify(rel)]
 				}
-				recordCheckError(pIdx, filepath.Clean(p), fmt.Errorf("遍历 STRM 目录 I/O 失败（将对该根触发 Fail-Closed 保护）: %w", walkErr))
+				recordCheckError(pIdx, cleanP, fmt.Errorf("遍历 STRM 目录 I/O 失败（将对该根触发 Fail-Closed 保护）: %w", walkErr))
 				return nil
 			}
-			cleanP := filepath.Clean(p)
-			if cleanP != root {
-				st.seenAnyEntry = true
+			if !isConfiguredRoot && isAuditIgnoredSystemEntry(d.Name(), d.IsDir()) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !isConfiguredRoot {
+				for _, r := range scanRoots {
+					if cleanP != r && domain.PathSameOrUnder(cleanP, r) {
+						if st := rootStates[r]; st != nil {
+							st.seenAnyEntry = true
+						}
+					}
+				}
 			}
 			if d.IsDir() {
 				return nil
@@ -690,7 +758,10 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 				seenPaths[cleanP] = true
 			}
 
-			rel, _ := filepath.Rel(root, p)
+			_, rel, matched := resolveRootRel(cleanP)
+			if !matched {
+				rel, _ = filepath.Rel(walkRoot, p)
+			}
 			partName := classify(rel)
 			pIdx := indexByPart[partName]
 
@@ -783,23 +854,6 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 			deleteByPath = legacyStore.DeleteStrmByPath
 		}
 		if deleteByPath != nil {
-			resolveRootRel := func(cleanStrm string) (string, string, bool) {
-				bestRoot := ""
-				for _, r := range scanRoots {
-					if domain.PathSameOrUnder(cleanStrm, r) && len(r) > len(bestRoot) {
-						bestRoot = r
-					}
-				}
-				if bestRoot == "" {
-					return "", "", false
-				}
-				rel, rerr := filepath.Rel(bestRoot, cleanStrm)
-				if rerr != nil {
-					return "", "", false
-				}
-				return bestRoot, rel, true
-			}
-
 			type dupKey struct {
 				slug string
 				fid  string
