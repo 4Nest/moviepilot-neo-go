@@ -147,6 +147,8 @@ const (
 	// HostFeatureDownloaderDeleteGuard 表示宿主会按 DeleteTorrentRequest.AddedOn 执行删种代际校验（不匹配即拒绝删除）。
 	HostFeatureDownloaderDeleteGuard = "downloader.delete_guard.v1"
 	// HostFeatureDownloaderTrackers 表示下载器快照（及按需单种上下文）暴露严格脱敏的 trackers 列表（仅保留 scheme://host[:port]，去重保序，全量快照零 N+1 放大）。
+	// Transmission、rTorrent 及 qBittorrent >= 5.1（Web API >= 2.11.4，经 /api/v2/torrents/info?includeTrackers=true）快照返回全量脱敏 trackers；
+	// 旧版 qBittorrent 快照平稳回退单条 info.tracker；GetDownloadContext 仅对命中下载历史行的任务按需补查全量 trackers。
 	HostFeatureDownloaderTrackers = "downloader.trackers.v1"
 	// HostFeatureEventDownloadAddedContext 表示 download.added 事件携带脱敏站点名、媒体类型、题材 ID 及规范媒体身份上下文（零额外阻塞 IO）。
 	HostFeatureEventDownloadAddedContext = "event.download_added.context.v1"
@@ -393,7 +395,7 @@ type KVEntry struct {
 //     及未完成任务的通用 queued；做种排队 queuedUP/seed_pending 恒为 false）
 //   - save_path (string), content_path (string), tags ([]string), category (string)
 //   - added_on (int64), completion_on (int64), seeding_time (int64), upspeed (int64), dlspeed (int64)
-//   - tracker (string, 已脱敏仅保留协议与主机端口), trackers ([]string, 可选, 已脱敏去重保序仅保留协议与主机端口), tracker_msg (string), error_string (string)
+//   - tracker (string, 已脱敏仅保留协议与主机端口), trackers ([]string, 可选, 已脱敏去重保序仅保留协议与主机端口；Transmission/rTorrent 及 qBittorrent >= 5.1 返回全量，旧版 qB 回退单条 info.tracker), tracker_msg (string), error_string (string)
 //
 // BEP-52 Hybrid 跨下载器对账：建议使用 DownloaderTorrent.HashCandidates / MatchesHash / MatchesTorrent
 // 或 TorrentMapHashCandidates / TorrentMapMatchesHash 按全部候选（hash、infohash_v1、infohash_v2 及 64->40 截断）比对；
@@ -1331,7 +1333,8 @@ type TMDBTVEpisodesResponse struct {
 }
 
 // DownloadContextResponse 是 GET /host/v1/download/context?hash=... 的严格脱敏只读下载上下文响应。
-// 仅白名单返回安全上下文，严禁暴露宿主机本地路径、下载器信息、私有站点域名/URL、种子下载链接及任何凭据明文。
+// 仅对命中宿主下载历史行的任务返回白名单安全上下文并按需补查全量脱敏 trackers（无下载历史行的辅种不经此接口返回）；
+// 严禁暴露宿主机本地路径、下载器信息、私有站点域名/URL、种子下载链接及任何凭据明文。
 type DownloadContextResponse struct {
 	DownloadHash       string   `json:"download_hash"`
 	Title              string   `json:"title,omitempty"`

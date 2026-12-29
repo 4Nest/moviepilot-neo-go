@@ -32,7 +32,7 @@ type DownloaderTorrent struct {
 	UpSpeed      int64    `json:"upspeed,omitempty"`
 	DlSpeed      int64    `json:"dlspeed,omitempty"`
 	Tracker      string   `json:"tracker,omitempty"`
-	Trackers     []string `json:"trackers,omitempty"`
+	Trackers     []string `json:"trackers,omitempty"` // 已脱敏去重保序仅保留 scheme://host[:port]（TR/rTorrent 及 qB >= 5.1 返回全量，旧版 qB 回退单条 info.tracker）
 	TrackerMsg   string   `json:"tracker_msg,omitempty"`
 	ErrorString  string   `json:"error_string,omitempty"`
 }

@@ -113,11 +113,12 @@ type QBittorrentClient struct {
 	syncFullResetSeq            int64
 	syncChangelog               []qbSyncChangeEntry
 	syncChangelogHashes         int
-	tagsCached                  []string
-	tagsKnown                   bool
-	tagsCachedAt                time.Time
-	startStyle                  qbControlStyle
-	stopStyle                   qbControlStyle
+	tagsCached                 []string
+	tagsKnown                  bool
+	tagsCachedAt               time.Time
+	startStyle                 qbControlStyle
+	stopStyle                  qbControlStyle
+	includeTrackersUnsupported bool
 
 	// freeSpaceMu 串行化同会话的 /api/v2/sync/maindata 同步请求，保证 rid 单调推进且绝不阻塞分页回退。
 	freeSpaceMu sync.Mutex
@@ -436,32 +437,82 @@ func (q *QBittorrentClient) Ping(ctx context.Context) (string, error) {
 	return resp.text(), nil
 }
 
+type qbRawTracker struct {
+	URL string `json:"url"`
+	Msg string `json:"msg"`
+}
+
 type qbRawTorrent struct {
-	Hash          string  `json:"hash"`
-	InfohashV1    string  `json:"infohash_v1"`
-	InfohashV2    string  `json:"infohash_v2"`
-	Name          string  `json:"name"`
-	Size          int64   `json:"size"`
-	TotalSize     int64   `json:"total_size"`
-	Completed     int64   `json:"completed"`
-	Progress      float64 `json:"progress"`
-	State         string  `json:"state"`
-	SavePath      string  `json:"save_path"`
-	ContentPath   string  `json:"content_path"`
-	Category      string  `json:"category"`
-	Tags          string  `json:"tags"`
-	Ratio         float64 `json:"ratio"`
-	Dlspeed       int64   `json:"dlspeed"`
-	Upspeed       int64   `json:"upspeed"`
-	AddedOn       int64   `json:"added_on"`
-	CompletionOn  int64   `json:"completion_on"`
-	SeedingTime   int64   `json:"seeding_time"`
-	LastActivity  int64   `json:"last_activity"`
-	Tracker       string  `json:"tracker"`
-	NumSeeds      int     `json:"num_seeds"`
-	NumComplete   int     `json:"num_complete"`
-	NumLeechs     int     `json:"num_leechs"`
-	NumIncomplete int     `json:"num_incomplete"`
+	Hash          string         `json:"hash"`
+	InfohashV1    string         `json:"infohash_v1"`
+	InfohashV2    string         `json:"infohash_v2"`
+	Name          string         `json:"name"`
+	Size          int64          `json:"size"`
+	TotalSize     int64          `json:"total_size"`
+	Completed     int64          `json:"completed"`
+	Progress      float64        `json:"progress"`
+	State         string         `json:"state"`
+	SavePath      string         `json:"save_path"`
+	ContentPath   string         `json:"content_path"`
+	Category      string         `json:"category"`
+	Tags          string         `json:"tags"`
+	Ratio         float64        `json:"ratio"`
+	Dlspeed       int64          `json:"dlspeed"`
+	Upspeed       int64          `json:"upspeed"`
+	AddedOn       int64          `json:"added_on"`
+	CompletionOn  int64          `json:"completion_on"`
+	SeedingTime   int64          `json:"seeding_time"`
+	LastActivity  int64          `json:"last_activity"`
+	Tracker       string         `json:"tracker"`
+	Trackers      []qbRawTracker `json:"trackers,omitempty"`
+	NumSeeds      int            `json:"num_seeds"`
+	NumComplete   int            `json:"num_complete"`
+	NumLeechs     int            `json:"num_leechs"`
+	NumIncomplete int            `json:"num_incomplete"`
+}
+
+func isQBPseudoTrackerURL(raw string) bool {
+	return strings.HasPrefix(strings.TrimSpace(raw), "** [")
+}
+
+// extractQBItemTrackers 解析 qBittorrent 种子对象中的 tracker 与（qB >= 5.1 includeTrackers=true 返回的）trackers 列表：
+// 过滤内置伪条目（** [DHT] / [PeX] / [LSD]），保序去重且确保不丢失 raw.Tracker；
+// 当服务端未返回 trackers 字段（旧版 qB < 5.1）时平稳回退为单条 raw.Tracker。
+func extractQBItemTrackers(r qbRawTorrent) (tracker string, trackers []string, trackerMsg string, detailsLoaded bool) {
+	tracker = strings.TrimSpace(r.Tracker)
+	detailsLoaded = r.Trackers != nil
+
+	seenURL := make(map[string]struct{}, len(r.Trackers)+1)
+	var msgs []string
+	seenMsg := make(map[string]struct{})
+	for _, tr := range r.Trackers {
+		u := strings.TrimSpace(tr.URL)
+		if isQBPseudoTrackerURL(u) {
+			continue
+		}
+		if u != "" {
+			if _, dup := seenURL[u]; !dup {
+				seenURL[u] = struct{}{}
+				trackers = append(trackers, u)
+			}
+		}
+		if msg := strings.TrimSpace(tr.Msg); msg != "" {
+			if _, dup := seenMsg[msg]; !dup {
+				seenMsg[msg] = struct{}{}
+				msgs = append(msgs, msg)
+			}
+		}
+	}
+	if tracker != "" && !isQBPseudoTrackerURL(tracker) {
+		if _, dup := seenURL[tracker]; !dup {
+			seenURL[tracker] = struct{}{}
+			trackers = append(trackers, tracker)
+		}
+	}
+	if len(msgs) > 0 {
+		trackerMsg = strings.Join(msgs, " | ")
+	}
+	return tracker, trackers, trackerMsg, detailsLoaded
 }
 
 func isQBPausedState(state string) bool {
@@ -526,43 +577,41 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 		normState = "downloading"
 	}
 
-	tracker := strings.TrimSpace(r.Tracker)
-	var trackers []string
-	if tracker != "" {
-		trackers = []string{tracker}
-	}
+	tracker, trackers, trackerMsg, trackerDetailsLoaded := extractQBItemTrackers(r)
 
 	return TorrentItem{
-		Downloader:    q.cfg.Name,
-		Hash:          NormalizeHash(r.Hash),
-		InfoHashV1:    NormalizeHash(r.InfohashV1),
-		InfoHashV2:    NormalizeHash(r.InfohashV2),
-		Name:          r.Name,
-		Size:          size,
-		Completed:     r.Completed,
-		Progress:      pct,
-		State:         normState,
-		RawState:      rawState,
-		SavePath:      r.SavePath,
-		ContentPath:   resolveQBContentPath(r.ContentPath, r.SavePath, r.Name),
-		Category:      strings.TrimSpace(r.Category),
-		Tags:          NormalizeTags([]string{r.Tags}),
-		Ratio:         r.Ratio,
-		DownloadSpeed: max(int64(0), r.Dlspeed),
-		UploadSpeed:   max(int64(0), r.Upspeed),
-		AddedOn:       r.AddedOn,
-		CompletionOn:  r.CompletionOn,
-		SeedingTime:   max(int64(0), r.SeedingTime),
-		LastActivity:  r.LastActivity,
-		Tracker:       tracker,
-		Trackers:      trackers,
-		NumSeeds:      r.NumSeeds,
-		NumComplete:   r.NumComplete,
-		NumLeechs:     r.NumLeechs,
-		NumIncomplete: r.NumIncomplete,
-		IsCompleted:   completed,
-		IsPaused:      paused,
-		IsStalled:     stalled,
+		Downloader:           q.cfg.Name,
+		Hash:                 NormalizeHash(r.Hash),
+		InfoHashV1:           NormalizeHash(r.InfohashV1),
+		InfoHashV2:           NormalizeHash(r.InfohashV2),
+		Name:                 r.Name,
+		Size:                 size,
+		Completed:            r.Completed,
+		Progress:             pct,
+		State:                normState,
+		RawState:             rawState,
+		SavePath:             r.SavePath,
+		ContentPath:          resolveQBContentPath(r.ContentPath, r.SavePath, r.Name),
+		Category:             strings.TrimSpace(r.Category),
+		Tags:                 NormalizeTags([]string{r.Tags}),
+		Ratio:                r.Ratio,
+		DownloadSpeed:        max(int64(0), r.Dlspeed),
+		UploadSpeed:          max(int64(0), r.Upspeed),
+		AddedOn:              r.AddedOn,
+		CompletionOn:         r.CompletionOn,
+		SeedingTime:          max(int64(0), r.SeedingTime),
+		LastActivity:         r.LastActivity,
+		Tracker:              tracker,
+		Trackers:             trackers,
+		TrackerMsg:           trackerMsg,
+		TrackerDetailsLoaded: trackerDetailsLoaded,
+		NumSeeds:             r.NumSeeds,
+		NumComplete:          r.NumComplete,
+		NumLeechs:            r.NumLeechs,
+		NumIncomplete:        r.NumIncomplete,
+		IsCompleted:          completed,
+		IsPaused:             paused,
+		IsStalled:            stalled,
 	}
 }
 
@@ -664,20 +713,70 @@ func cloneURLValues(in url.Values) url.Values {
 	return out
 }
 
-func (q *QBittorrentClient) fetchTorrentsPageUnlocked(ctx context.Context, params url.Values) ([]qbRawTorrent, int, error) {
-	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", params, "", nil)
-	if err != nil {
-		return nil, 0, err
-	}
+func (q *QBittorrentClient) isIncludeTrackersUnsupported() bool {
+	q.stateMu.RLock()
+	v := q.includeTrackersUnsupported
+	q.stateMu.RUnlock()
+	return v
+}
+
+func (q *QBittorrentClient) markIncludeTrackersUnsupported() {
+	q.stateMu.Lock()
+	q.includeTrackersUnsupported = true
+	q.stateMu.Unlock()
+}
+
+func decodeQBTorrentsPage(body []byte) ([]qbRawTorrent, error) {
 	var rows []qbRawTorrent
-	if err := json.Unmarshal(resp.body, &rows); err != nil {
-		return nil, len(resp.body), &DriverError{
+	if err := json.Unmarshal(body, &rows); err != nil {
+		return nil, &DriverError{
 			Driver:  TypeQBittorrent,
 			Message: fmt.Sprintf("解析种子列表失败: %v", err),
 			Cause:   ErrResponseDecode,
 		}
 	}
-	return rows, len(resp.body), nil
+	return rows, nil
+}
+
+func isQBIncludeTrackersFallbackStatus(code int) bool {
+	return code == http.StatusBadRequest ||
+		code == http.StatusUnprocessableEntity ||
+		code == http.StatusNotImplemented
+}
+
+func (q *QBittorrentClient) fetchTorrentsPageUnlocked(ctx context.Context, params url.Values) ([]qbRawTorrent, int, error) {
+	reqParams := params
+	triedIncludeTrackers := false
+	if reqParams.Has("includeTrackers") {
+		if q.isIncludeTrackersUnsupported() {
+			reqParams = cloneURLValues(params)
+			reqParams.Del("includeTrackers")
+		} else {
+			triedIncludeTrackers = true
+		}
+	}
+
+	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", reqParams, "", nil)
+	if err != nil && triedIncludeTrackers {
+		var dErr *DriverError
+		if errors.As(err, &dErr) && isQBIncludeTrackersFallbackStatus(dErr.StatusCode) {
+			fallback := cloneURLValues(reqParams)
+			fallback.Del("includeTrackers")
+			if fbResp, fbErr := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", fallback, "", nil); fbErr == nil {
+				rows, decErr := decodeQBTorrentsPage(fbResp.body)
+				if decErr == nil {
+					q.markIncludeTrackersUnsupported()
+					return rows, len(fbResp.body), nil
+				}
+				return nil, len(fbResp.body), decErr
+			}
+		}
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	rows, decErr := decodeQBTorrentsPage(resp.body)
+	return rows, len(resp.body), decErr
 }
 
 // fetchRawTorrentsPagedUnlocked 通过 /api/v2/torrents/info 的有界分页（limit/offset + sort=hash + 重叠窗口）
@@ -888,16 +987,24 @@ func sameStringSlice(a, b []string) bool {
 }
 
 func (q *QBittorrentClient) fetchRawTorrentsUnlocked(ctx context.Context, filter ListFilter) ([]qbRawTorrent, error) {
+	useIncludeTrackers := !q.isIncludeTrackersUnsupported()
+
 	// 无 hashes / category / status 约束的宽列表查询（如下载页 status=active 高频轮询），
 	// 优先尝试实例级 /api/v2/sync/maindata 增量同步，避免每轮全量重读数千条不变保种任务；
-	// 当服务端不支持 maindata、响应超限或 sync 正在并发进行中时，自动无缝回退至 /api/v2/torrents/info 有界分页。
-	if len(filter.Hashes) == 0 && strings.TrimSpace(filter.Category) == "" && strings.TrimSpace(filter.Status) == "" {
+	// 注意：/api/v2/sync/maindata 协议不包含全量 trackers 列表，当调用方显式要求 IncludeTrackers
+	// （如插件快照 ListDownloaders）且服务端尚未被标记不支持 includeTrackers 时，跳过 maindata 增量缓存，
+	// 直接走 /api/v2/torrents/info?includeTrackers=true 有界分页以单次批量获取全量 trackers（零 N+1）。
+	skipMaindata := filter.IncludeTrackers && useIncludeTrackers
+	if !skipMaindata && len(filter.Hashes) == 0 && strings.TrimSpace(filter.Category) == "" && strings.TrimSpace(filter.Status) == "" {
 		if rows, ok := q.tryFetchRawTorrentsViaMaindata(ctx); ok {
 			return rows, nil
 		}
 	}
 
 	params := url.Values{}
+	if useIncludeTrackers {
+		params.Set("includeTrackers", "true")
+	}
 	if len(filter.Hashes) > 0 {
 		norm := make([]string, 0, len(filter.Hashes))
 		for _, h := range filter.Hashes {
@@ -2477,7 +2584,7 @@ func (q *QBittorrentClient) FetchTorrentTrackers(ctx context.Context, hash strin
 	seen := make(map[string]struct{}, len(rows))
 	for _, r := range rows {
 		u := strings.TrimSpace(r.URL)
-		if u == "" || strings.HasPrefix(u, "** [") {
+		if u == "" || isQBPseudoTrackerURL(u) {
 			continue
 		}
 		if _, dup := seen[u]; dup {
@@ -2522,8 +2629,7 @@ func (q *QBittorrentClient) FetchTrackerMessages(ctx context.Context, hashes []s
 		var msgs []string
 		seen := make(map[string]struct{})
 		for _, r := range rows {
-			u := strings.TrimSpace(r.URL)
-			if strings.HasPrefix(u, "** [") {
+			if isQBPseudoTrackerURL(r.URL) {
 				continue
 			}
 			msg := strings.TrimSpace(r.Msg)
