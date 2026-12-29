@@ -3574,10 +3574,10 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		parsed = applyManualOverridesToParsed(parsed, itemSeason, itemEpisodes, req.EpisodeOffset, partHintReq, itemEpisodeGroup)
 
 		// 逐项解析目标存储、根目录与目录默认整理方式：显式 target_storage → Directories 目录规则 → 旧历史 dest_storage → local
-		itemDestStorage, itemDestRoot, itemDirTransferType := s.resolveManualItemTransferPolicy(
-			runCtx, srcPath, mType, media.Category, explicitTargetStorage, explicitDestRoot, primarySnap,
+		itemDestStorage, itemDestRoot, itemDirTransferType := s.resolveManualItemTransferPolicyForStorage(
+			runCtx, srcPath, srcStorage, mType, media.Category, explicitTargetStorage, explicitDestRoot, primarySnap,
 		)
-		itemSourceRoot, itemScraping := s.resolveManualItemDirectoryExtras(runCtx, srcPath, mType, media.Category, itemDestRoot)
+		itemSourceRoot, itemScraping := s.resolveManualItemDirectoryExtrasForStorage(runCtx, srcPath, srcStorage, mType, media.Category, itemDestStorage, itemDestRoot)
 		if req.Scrape != nil {
 			itemScraping = *req.Scrape
 		}
@@ -3616,7 +3616,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					Stage:  hookStage,
 				})
 				useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(
-					runCtx, srcPath, mType, media.Category, itemDestRoot, req.LibraryTypeFolder, req.LibraryCategoryFolder,
+					runCtx, srcPath, srcStorage, mType, media.Category, itemDestStorage, itemDestRoot, req.LibraryTypeFolder, req.LibraryCategoryFolder,
 				)
 				rawTarget = applyFolderPrefixes(rendered, mType, media.Category, useTypeDir, useCatDir)
 			}
@@ -3834,13 +3834,13 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				return cached
 			}
 			dirID := ""
-			if normDir != "/" {
-				if dirItem, err := s.deps.CloudGuangya.GetItemStrict(runCtx, normDir); err == nil && dirItem != nil {
-					dirID = strings.TrimSpace(dirItem.FileID)
-				} else {
-					cloudGuangyaDirItemsCache[normDir] = nil
-					return nil
-				}
+			if normDir == "/" {
+				dirID = strings.TrimSpace(s.deps.CloudGuangya.SnapshotCredential().RootID)
+			} else if dirItem, err := s.deps.CloudGuangya.GetItemStrict(runCtx, normDir); err == nil && dirItem != nil {
+				dirID = strings.TrimSpace(dirItem.FileID)
+			} else {
+				cloudGuangyaDirItemsCache[normDir] = nil
+				return nil
 			}
 			list, err := s.deps.CloudGuangya.ListDir(runCtx, dirID, normDir)
 			if err != nil {
@@ -3937,7 +3937,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			itemDestRoot := resolved.destRoot
 			itemOverwriteMode := baseOverwriteMode
 			if itemOverwriteMode == "" {
-				itemOverwriteMode = s.resolveDirectoryOverwriteMode(itemCtx, itemDestRoot)
+				itemOverwriteMode = s.resolveDirectoryOverwriteMode(itemCtx, itemDestStorage, itemDestRoot)
 			}
 			rawTarget := resolved.rawTarget
 			parsed := resolved.parsed
@@ -4136,6 +4136,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			var cloud139DirItems []cloud139.FileItem
 			var cloudGuangyaDirItems []cloudguangya.FileItem
 			cloudSrcIsDir := false
+			cloudSrcVerifyErr := ""
 			if srcStorage == "local" {
 				if isBlurayDir {
 					fileSize = chain.CalcBlurayDirSize(effectiveSrcPath)
@@ -4144,101 +4145,113 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				}
 			} else if srcStorage == "u115" && s.deps.Cloud115 != nil && strings.TrimSpace(effectiveSrcPath) != "" {
 				cloudDirItems = loadCloudDirItems(effectiveSrcPath)
-				targetBase := path.Base(path.Clean("/" + strings.TrimLeft(strings.TrimSpace(effectiveSrcPath), "/")))
+				metas := make([]cloudManualSrcMeta, 0, len(cloudDirItems))
 				for _, ci := range cloudDirItems {
-					if strings.EqualFold(ci.Name, targetBase) || (remoteFileID != "" && ci.FileID == remoteFileID) {
-						if ci.IsDir {
-							cloudSrcIsDir = true
-							break
-						}
-						if remoteFileID == "" && strings.TrimSpace(ci.FileID) != "" {
-							remoteFileID = strings.TrimSpace(ci.FileID)
-						}
-						if fileSize <= 0 && ci.Size > 0 {
-							fileSize = ci.Size
-						}
-						break
-					}
+					metas = append(metas, cloudManualSrcMeta{
+						FileID: ci.FileID,
+						Name:   ci.Name,
+						Path:   ci.Path,
+						Size:   ci.Size,
+						IsDir:  ci.IsDir,
+					})
 				}
-				if !cloudSrcIsDir && (remoteFileID == "" || fileSize <= 0) {
-					if item, ierr := s.deps.Cloud115.GetItemStrict(itemCtx, effectiveSrcPath); ierr == nil && item != nil {
-						if item.IsDir {
-							cloudSrcIsDir = true
-						} else {
-							if fileSize <= 0 && item.Size > 0 {
-								fileSize = item.Size
-							}
-							if remoteFileID == "" && strings.TrimSpace(item.FileID) != "" {
-								remoteFileID = strings.TrimSpace(item.FileID)
-							}
+				remoteFileID, fileSize, cloudSrcIsDir, cloudSrcVerifyErr = verifyAndResolveCloudManualSrcItem(
+					"115 云盘",
+					effectiveSrcPath,
+					remoteFileID,
+					fileSize,
+					metas,
+					func() (*cloudManualSrcMeta, error) {
+						item, ierr := s.deps.Cloud115.GetItemStrict(itemCtx, effectiveSrcPath)
+						if ierr != nil || item == nil {
+							return nil, ierr
 						}
-					}
-				}
+						return &cloudManualSrcMeta{
+							FileID: item.FileID,
+							Name:   item.Name,
+							Path:   item.Path,
+							Size:   item.Size,
+							IsDir:  item.IsDir,
+						}, nil
+					},
+				)
 			} else if srcStorage == "u139" && s.deps.Cloud139 != nil && strings.TrimSpace(effectiveSrcPath) != "" {
 				// BUG-097：u139→u139 手动整理仅传路径时，同样严格反查 FileID、size 与同目录伴生文件列表
 				cloud139DirItems = loadCloud139DirItems(effectiveSrcPath)
-				targetBase := path.Base(path.Clean("/" + strings.TrimLeft(strings.TrimSpace(effectiveSrcPath), "/")))
+				metas := make([]cloudManualSrcMeta, 0, len(cloud139DirItems))
 				for _, ci := range cloud139DirItems {
-					if strings.EqualFold(ci.Name, targetBase) || (remoteFileID != "" && ci.FileID == remoteFileID) {
-						if ci.IsDir {
-							cloudSrcIsDir = true
-							break
-						}
-						if remoteFileID == "" && strings.TrimSpace(ci.FileID) != "" {
-							remoteFileID = strings.TrimSpace(ci.FileID)
-						}
-						if fileSize <= 0 && ci.Size > 0 {
-							fileSize = ci.Size
-						}
-						break
-					}
+					metas = append(metas, cloudManualSrcMeta{
+						FileID: ci.FileID,
+						Name:   ci.Name,
+						Path:   ci.Path,
+						Size:   ci.Size,
+						IsDir:  ci.IsDir,
+					})
 				}
-				if !cloudSrcIsDir && (remoteFileID == "" || fileSize <= 0) {
-					if item, ierr := s.deps.Cloud139.GetItemStrict(itemCtx, effectiveSrcPath); ierr == nil && item != nil {
-						if item.IsDir {
-							cloudSrcIsDir = true
-						} else {
-							if fileSize <= 0 && item.Size > 0 {
-								fileSize = item.Size
-							}
-							if remoteFileID == "" && strings.TrimSpace(item.FileID) != "" {
-								remoteFileID = strings.TrimSpace(item.FileID)
-							}
+				remoteFileID, fileSize, cloudSrcIsDir, cloudSrcVerifyErr = verifyAndResolveCloudManualSrcItem(
+					"移动云盘",
+					effectiveSrcPath,
+					remoteFileID,
+					fileSize,
+					metas,
+					func() (*cloudManualSrcMeta, error) {
+						item, ierr := s.deps.Cloud139.GetItemStrict(itemCtx, effectiveSrcPath)
+						if ierr != nil || item == nil {
+							return nil, ierr
 						}
-					}
-				}
+						return &cloudManualSrcMeta{
+							FileID: item.FileID,
+							Name:   item.Name,
+							Path:   item.Path,
+							Size:   item.Size,
+							IsDir:  item.IsDir,
+						}, nil
+					},
+				)
 			} else if srcStorage == "guangya" && s.deps.CloudGuangya != nil && strings.TrimSpace(effectiveSrcPath) != "" {
 				cloudGuangyaDirItems = loadCloudGuangyaDirItems(effectiveSrcPath)
-				targetBase := path.Base(path.Clean("/" + strings.TrimLeft(strings.TrimSpace(effectiveSrcPath), "/")))
+				metas := make([]cloudManualSrcMeta, 0, len(cloudGuangyaDirItems))
 				for _, ci := range cloudGuangyaDirItems {
-					if strings.EqualFold(ci.Name, targetBase) || (remoteFileID != "" && ci.FileID == remoteFileID) {
-						if ci.IsDir {
-							cloudSrcIsDir = true
-							break
-						}
-						if remoteFileID == "" && strings.TrimSpace(ci.FileID) != "" {
-							remoteFileID = strings.TrimSpace(ci.FileID)
-						}
-						if fileSize <= 0 && ci.Size > 0 {
-							fileSize = ci.Size
-						}
-						break
-					}
+					metas = append(metas, cloudManualSrcMeta{
+						FileID: ci.FileID,
+						Name:   ci.Name,
+						Path:   ci.Path,
+						Size:   ci.Size,
+						IsDir:  ci.IsDir,
+					})
 				}
-				if !cloudSrcIsDir && (remoteFileID == "" || fileSize <= 0) {
-					if item, ierr := s.deps.CloudGuangya.GetItemStrict(itemCtx, effectiveSrcPath); ierr == nil && item != nil {
-						if item.IsDir {
-							cloudSrcIsDir = true
-						} else {
-							if fileSize <= 0 && item.Size > 0 {
-								fileSize = item.Size
-							}
-							if remoteFileID == "" && strings.TrimSpace(item.FileID) != "" {
-								remoteFileID = strings.TrimSpace(item.FileID)
-							}
+				remoteFileID, fileSize, cloudSrcIsDir, cloudSrcVerifyErr = verifyAndResolveCloudManualSrcItem(
+					"光鸭云盘",
+					effectiveSrcPath,
+					remoteFileID,
+					fileSize,
+					metas,
+					func() (*cloudManualSrcMeta, error) {
+						item, ierr := s.deps.CloudGuangya.GetItemStrict(itemCtx, effectiveSrcPath)
+						if ierr != nil || item == nil {
+							return nil, ierr
 						}
-					}
+						return &cloudManualSrcMeta{
+							FileID: item.FileID,
+							Name:   item.Name,
+							Path:   item.Path,
+							Size:   item.Size,
+							IsDir:  item.IsDir,
+						}, nil
+					},
+				)
+			}
+			// 硬护栏：严禁使用与 path 归属不一致的云端 fileid 误改名/移动无关云文件（Fail-Closed）
+			if cloudSrcVerifyErr != "" {
+				if qKey != "" && s.deps.TransferChain != nil {
+					s.deps.TransferChain.RemovePendingTask(qKey)
 				}
+				if transferLog != nil {
+					transferLog.WarnContext(runCtx, fmt.Sprintf("手动整理已拦截：%s（%s）", filepath.Base(effectiveSrcPath), cloudSrcVerifyErr),
+						"src", effectiveSrcPath, "src_storage", srcStorage, "remote_file_id", remoteFileID, "error", cloudSrcVerifyErr)
+				}
+				failedMsgs = append(failedMsgs, filepath.Base(effectiveSrcPath)+": "+cloudSrcVerifyErr)
+				continue
 			}
 			// 硬护栏：严禁对云端文件夹执行单文件云端改名/移动（防止把整个剧集目录重命名成 .mkv 并写入假 STRM）
 			if cloudSrcIsDir {
@@ -4417,10 +4430,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			if qKey != "" && s.deps.TransferChain != nil {
 				s.deps.TransferChain.RemovePendingTask(qKey)
 			}
-			asyncUpload := !isBlurayDir && (mode == chain.TransferModeLocalUpload115 ||
-				mode == chain.TransferModeLocalRapid115 ||
-				mode == chain.TransferModeLocalUpload139 ||
-				mode == chain.TransferModeLocalRapid139)
+			asyncUpload := !isBlurayDir && isManualCloudUploadOrRapidMode(mode)
 			execStorageSlug := NormalizeCloudStorageSlug(itemDestStorage)
 			if !IsSupportedCloudStorage(execStorageSlug) {
 				execStorageSlug = "u115"
@@ -4486,7 +4496,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			outcome, err := s.deps.TransferChain.Execute(itemCtx, chain.TransferTask{
+			execTask := chain.TransferTask{
 				Mode:                     mode,
 				DeleteSource:             execDeleteSource,
 				SourceRoot:               execSourceRoot,
@@ -4517,7 +4527,11 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				ReplaceLogIDs:            itemReplaceLogIDs,
 				ReplaceOldTargets:        replaceOldTargets,
 				OnAsyncComplete:          manualOnAsyncComplete,
-			})
+			}
+			if obs, ok := itemCtx.Value(manualTransferTaskObserverKey{}).(func(chain.TransferTask)); ok && obs != nil {
+				obs(execTask)
+			}
+			outcome, err := s.deps.TransferChain.Execute(itemCtx, execTask)
 			if err != nil {
 				failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+err.Error())
 				continue
@@ -4703,8 +4717,8 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			if len(itemSnaps) > 0 {
 				primarySnap = itemSnaps[0]
 			}
-			hintDestStorage, _, hintDirTransferType := s.resolveManualItemTransferPolicy(
-				ctx, it.Path, domain.NormalizeMediaType(req.MediaType), "", explicitTargetStorage, explicitDestRoot, primarySnap,
+			hintDestStorage, _, hintDirTransferType := s.resolveManualItemTransferPolicyForStorage(
+				ctx, it.Path, srcStorage, domain.NormalizeMediaType(req.MediaType), "", explicitTargetStorage, explicitDestRoot, primarySnap,
 			)
 			itemRawMode := rawMode
 			if itemRawMode == "" {
@@ -4970,18 +4984,22 @@ func (s *Server) loadConfiguredRenameFormat(ctx context.Context, mType domain.Me
 	return metainfo.MovieLibraryFormat
 }
 
-func (s *Server) resolveDirectoryFolderFlags(ctx context.Context, destRoot string, reqType, reqCat *bool) (useTypeFolder bool, useCategoryFolder bool) {
+func (s *Server) resolveDirectoryFolderFlags(ctx context.Context, destStorage, destRoot string, reqType, reqCat *bool) (useTypeFolder bool, useCategoryFolder bool) {
 	useTypeFolder = false
 	useCategoryFolder = true
 	if s.deps.DB != nil {
 		if raw, ok, _ := s.deps.DB.GetConfig(ctx, "Directories"); ok {
 			if arr, ok := raw.([]any); ok {
 				normDest := strings.TrimRight(strings.TrimSpace(destRoot), "/")
+				normDestStor := normalizeManualStorageSlug(destStorage)
 				var matched map[string]any
 				var firstFallback map[string]any
 				for _, item := range arr {
 					m, ok := item.(map[string]any)
 					if !ok {
+						continue
+					}
+					if normDestStor != "" && directoryRuleDestStorage(m) != normDestStor {
 						continue
 					}
 					if firstFallback == nil {
@@ -5023,13 +5041,17 @@ func (s *Server) resolveDirectoryFolderFlags(ctx context.Context, destRoot strin
 	return useTypeFolder, useCategoryFolder
 }
 
-func (s *Server) resolveDirectoryOverwriteMode(ctx context.Context, destRoot string) string {
+func (s *Server) resolveDirectoryOverwriteMode(ctx context.Context, destStorage, destRoot string) string {
 	if s.deps.DB == nil {
 		return ""
 	}
 	normDest := strings.TrimRight(strings.TrimSpace(destRoot), "/")
 	if normDest == "" {
 		return ""
+	}
+	normDestStor := normalizeManualStorageSlug(destStorage)
+	if normDestStor == "" {
+		normDestStor = "local"
 	}
 	raw, ok, err := s.deps.DB.GetConfig(ctx, "Directories")
 	if err != nil || !ok || raw == nil {
@@ -5049,6 +5071,9 @@ func (s *Server) resolveDirectoryOverwriteMode(ctx context.Context, destRoot str
 				continue
 			}
 		}
+		if directoryRuleDestStorage(m) != normDestStor {
+			continue
+		}
 		ov := strings.ToLower(strings.TrimSpace(fmt.Sprint(m["overwrite_mode"])))
 		if ov == "<nil>" || ov == "" {
 			continue
@@ -5060,7 +5085,7 @@ func (s *Server) resolveDirectoryOverwriteMode(ctx context.Context, destRoot str
 			}
 		}
 	}
-	// 自定义 dest_root 未命中任何目录规则 library_path 时返回空，交由整理链默认策略处理，严禁借用全表无关首条规则的 overwrite_mode。
+	// 自定义 dest_root 未命中同存储目录规则 library_path 时返回空，交由整理链默认策略处理，严禁跨存储借用或借用全表无关首条规则的 overwrite_mode。
 	return ""
 }
 
@@ -5498,7 +5523,7 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				}
 				rendered = dirName
 			} else {
-				useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(ctx, filename, mType, category, resolvedDestRoot, reqTypeDir, reqCatDir)
+				useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(ctx, filename, srcStorQuery, mType, category, resolvedDestStorage, resolvedDestRoot, reqTypeDir, reqCatDir)
 				resolvedUseTypeDir = useTypeDir
 				resolvedUseCatDir = useCatDir
 				rendered = applyFolderPrefixes(out, mType, category, useTypeDir, useCatDir)
@@ -7736,6 +7761,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 					// 防线 0：受保护云盘根目录与边界目录校验（Fail-Closed）
 					// 防线 1 (Issue #182/#184 V-2)：DB 共享 remote_file_id 引用硬护栏，防止按旧历史记录误删已迁新路径的有效云端文件
 					skipCloudDelete := false
+					destCloudConfirmedGone := false
 					if reason, auditReason, blocked := s.checkHistoryCloudDeleteProtected(ctx, storageSlug, targetCloudPath, fid, "", ""); blocked {
 						skipCloudDelete = true
 						destProtectedBlocked = true
@@ -7746,6 +7772,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 						ctx, storageSlug, fid, targetCloudPath, cleanCurStrm, "", "", "", false,
 					); blocked {
 						skipCloudDelete = true
+						destProtectedBlocked = true
 						recordFileWarn(reason,
 							"transfer_id", id, "storage", storageSlug, "remote_file_id", fid,
 							"target_cloud_path", targetCloudPath, "active_strm_path", activeStrm,
@@ -7761,6 +7788,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 								cItem, gerr := s.deps.Cloud139.GetItemStrict(ctx, targetCloudPath)
 								if gerr != nil {
 									if isHistoryCloudNotFound(gerr) {
+										destCloudConfirmedGone = true
 										if fid != "" {
 											_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", fid, targetCloudPath)
 										}
@@ -7773,13 +7801,16 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 											"transfer_id", id, "storage", "u139", "file", filepath.Base(targetCloudPath), "error", gerr.Error())
 									}
 								} else if cItem == nil {
+									destCloudConfirmedGone = true
 									if fid != "" {
 										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", fid, targetCloudPath)
 									}
 								} else if actualPath := strings.TrimSpace(cItem.Path); actualPath != "" && normalizeHistoryCloudPath(actualPath) != normTargetCloud {
+									destProtectedBlocked = true
 									recordFileWarn("移动云盘目标文件当前实际路径与历史记录不符，已保护跳过云端删除",
 										"transfer_id", id, "storage", "u139", "expected_path", normTargetCloud, "actual_path", actualPath)
 								} else if fid != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != fid {
+									destProtectedBlocked = true
 									recordFileWarn("移动云盘目标路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
 										"transfer_id", id, "storage", "u139", "expected_fid", fid, "actual_fid", cItem.FileID, "cloud_path", targetCloudPath)
 								} else {
@@ -7797,6 +7828,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 									} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
 										ctx, "u139", delID, targetCloudPath, cleanCurStrm, "", "", "", false,
 									); blocked {
+										destProtectedBlocked = true
 										recordFileWarn(reason,
 											"transfer_id", id, "storage", "u139", "remote_file_id", delID,
 											"target_cloud_path", targetCloudPath, "active_strm_path", activeStrm,
@@ -7805,6 +7837,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 										recordFileWarn("删除移动云盘目标文件失败: "+err.Error(), "transfer_id", id, "storage", "u139", "file", filepath.Base(targetCloudPath), "error", err.Error())
 									} else {
 										destDeleted = true
+										destCloudConfirmedGone = true
 										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", delID, targetCloudPath)
 										cloudSubsRemoved := s.cleanupCloudSiblingSubtitles(ctx, "u139", targetCloudPath, delID)
 										if transferLog != nil {
@@ -7821,6 +7854,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 								cItem, gerr := s.deps.CloudGuangya.GetItemStrict(ctx, targetCloudPath)
 								if gerr != nil {
 									if isHistoryCloudNotFound(gerr) {
+										destCloudConfirmedGone = true
 										if fid != "" {
 											_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "guangya", fid, targetCloudPath)
 										}
@@ -7833,13 +7867,16 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 											"transfer_id", id, "storage", "guangya", "file", filepath.Base(targetCloudPath), "error", gerr.Error())
 									}
 								} else if cItem == nil {
+									destCloudConfirmedGone = true
 									if fid != "" {
 										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "guangya", fid, targetCloudPath)
 									}
 								} else if actualPath := strings.TrimSpace(cItem.Path); actualPath != "" && normalizeHistoryCloudPath(actualPath) != normTargetCloud {
+									destProtectedBlocked = true
 									recordFileWarn("光鸭云盘目标文件当前实际路径与历史记录不符，已保护跳过云端删除",
 										"transfer_id", id, "storage", "guangya", "expected_path", normTargetCloud, "actual_path", actualPath)
 								} else if fid != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != fid {
+									destProtectedBlocked = true
 									recordFileWarn("光鸭云盘目标路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
 										"transfer_id", id, "storage", "guangya", "expected_fid", fid, "actual_fid", cItem.FileID, "cloud_path", targetCloudPath)
 								} else {
@@ -7857,6 +7894,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 									} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
 										ctx, "guangya", delID, targetCloudPath, cleanCurStrm, "", "", "", false,
 									); blocked {
+										destProtectedBlocked = true
 										recordFileWarn(reason,
 											"transfer_id", id, "storage", "guangya", "target", "dest",
 											"remote_file_id", delID, "target_cloud_path", targetCloudPath,
@@ -7866,6 +7904,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 										recordFileWarn("删除光鸭云盘目标文件失败: "+err.Error(), "transfer_id", id, "storage", "guangya", "file", filepath.Base(targetCloudPath), "error", err.Error())
 									} else {
 										destDeleted = true
+										destCloudConfirmedGone = true
 										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "guangya", delID, targetCloudPath)
 										cloudSubsRemoved := s.cleanupCloudSiblingSubtitles(ctx, "guangya", targetCloudPath, delID)
 										if transferLog != nil {
@@ -7881,6 +7920,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 							cItem, gerr := s.deps.Cloud115.GetItemStrict(ctx, targetCloudPath)
 							if gerr != nil {
 								if isHistoryCloudNotFound(gerr) {
+									destCloudConfirmedGone = true
 									if fid != "" {
 										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", fid, targetCloudPath)
 									}
@@ -7893,13 +7933,16 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 										"transfer_id", id, "storage", "u115", "file", filepath.Base(targetCloudPath), "error", gerr.Error())
 								}
 							} else if cItem == nil {
+								destCloudConfirmedGone = true
 								if fid != "" {
 									_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", fid, targetCloudPath)
 								}
 							} else if actualPath := strings.TrimSpace(cItem.Path); actualPath != "" && normalizeHistoryCloudPath(actualPath) != normTargetCloud {
+								destProtectedBlocked = true
 								recordFileWarn("115 目标文件当前实际路径与历史记录不符，已保护跳过云端删除",
 									"transfer_id", id, "storage", "u115", "expected_path", normTargetCloud, "actual_path", actualPath)
 							} else if fid != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != fid {
+								destProtectedBlocked = true
 								recordFileWarn("115 目标路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
 									"transfer_id", id, "storage", "u115", "expected_fid", fid, "actual_fid", cItem.FileID, "cloud_path", targetCloudPath)
 							} else {
@@ -7915,6 +7958,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 								} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
 									ctx, "u115", delID, targetCloudPath, cleanCurStrm, "", "", "", false,
 								); blocked {
+									destProtectedBlocked = true
 									recordFileWarn(reason,
 										"transfer_id", id, "storage", "u115", "remote_file_id", delID,
 										"target_cloud_path", targetCloudPath, "active_strm_path", activeStrm,
@@ -7923,6 +7967,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 									recordFileWarn("删除 115 目标文件失败: "+err.Error(), "transfer_id", id, "storage", "u115", "file", filepath.Base(targetCloudPath), "error", err.Error())
 								} else {
 									destDeleted = true
+									destCloudConfirmedGone = true
 									if delID != "" {
 										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", delID, targetCloudPath)
 									}
@@ -7938,7 +7983,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 						}
 					}
 
-					if !opts.DeleteSTRMExplicit && !destProtectedBlocked && strings.TrimSpace(strmPath) != "" {
+					if !opts.DeleteSTRMExplicit && !destProtectedBlocked && destCloudConfirmedGone && strings.TrimSpace(strmPath) != "" {
 						sd, swarn := s.deleteAssociatedStrmTarget(ctx, id, strmPath, false)
 						if swarn != "" {
 							recordFileWarn(swarn, "transfer_id", id, "storage", "local", "target", "strm", "file", filepath.Base(strings.TrimSpace(strmPath)))
@@ -11017,19 +11062,64 @@ func (s *Server) loadTransferHistoryDestSnapshot(ctx context.Context, logID int6
 		if fid == "" {
 			fid = extractFileIDFromJSON(snap.DestFileItem)
 		}
-		// 若 transfer_id 未直接关联到 strm_record（如历史迁移或 LifeEvent 建档），按 cloud_path 兜底反查 strm_record
+		// 若 transfer_id 未直接关联到 strm_record（如历史迁移或 LifeEvent 建档），按 cloud_path + 归一化 storage_slug 兜底反查 strm_record，
+		// 并经 ScoreTransferHistoryStrmMatch 校验，严禁跨云串号。
 		if (strings.TrimSpace(snap.StrmPath) == "" || fid == "") && targetCloudPath != "" {
-			var fbFID, fbStrm string
-			if fbErr := s.deps.DB.QueryRow(ctx, `
-				SELECT COALESCE(remote_file_id,''), COALESCE(strm_path,'')
-				FROM strm_record WHERE cloud_path = ? ORDER BY id DESC LIMIT 1`, targetCloudPath).Scan(&fbFID, &fbStrm); fbErr == nil {
-				if fid == "" {
-					fid = strings.TrimSpace(fbFID)
+			var (
+				rows  *sql.Rows
+				fbErr error
+			)
+			if IsSupportedCloudStorage(destStor) {
+				aliases := cloudStorageSlugAliases(destStor)
+				placeholders := make([]string, len(aliases))
+				args := make([]any, 0, len(aliases)+1)
+				args = append(args, targetCloudPath)
+				for i, al := range aliases {
+					placeholders[i] = "?"
+					args = append(args, al)
 				}
-				if strings.TrimSpace(snap.StrmPath) == "" {
-					snap.StrmPath = strings.TrimSpace(fbStrm)
+				q := `SELECT id, COALESCE(strm_path,''), COALESCE(media_rel_path,''), COALESCE(storage_slug,''), COALESCE(remote_file_id,''), COALESCE(cloud_path,''), cloud_uploaded
+				      FROM strm_record
+				      WHERE cloud_path = ? AND LOWER(TRIM(storage_slug)) IN (` + strings.Join(placeholders, ",") + `)
+				      ORDER BY id DESC LIMIT 20`
+				rows, fbErr = s.deps.DB.Query(ctx, q, args...)
+			} else {
+				q := `SELECT id, COALESCE(strm_path,''), COALESCE(media_rel_path,''), COALESCE(storage_slug,''), COALESCE(remote_file_id,''), COALESCE(cloud_path,''), cloud_uploaded
+				      FROM strm_record
+				      WHERE cloud_path = ?
+				      ORDER BY id DESC LIMIT 20`
+				rows, fbErr = s.deps.DB.Query(ctx, q, targetCloudPath)
+			}
+			if fbErr == nil && rows != nil {
+				var cands []*domain.StrmRecord
+				for rows.Next() {
+					var rec domain.StrmRecord
+					if serr := rows.Scan(&rec.ID, &rec.StrmPath, &rec.MediaRelPath, &rec.StorageSlug, &rec.RemoteFileID, &rec.CloudPath, &rec.CloudUploaded); serr != nil {
+						continue
+					}
+					if IsSupportedCloudStorage(destStor) && NormalizeCloudStorageSlug(rec.StorageSlug) != destStor {
+						continue
+					}
+					// 若历史记录已携带明确 remote_file_id，禁止绑定同路径下不同 file_id 的无关记录
+					if fid != "" && strings.TrimSpace(rec.RemoteFileID) != "" && strings.TrimSpace(rec.RemoteFileID) != fid {
+						continue
+					}
+					if db.ScoreTransferHistoryStrmMatch(strmKey, &rec) <= 0 {
+						continue
+					}
+					recCopy := rec
+					cands = append(cands, &recCopy)
 				}
-				addStrmPath(fbStrm)
+				_ = rows.Close()
+				if best := db.PickBestTransferHistoryStrm(strmKey, cands); best != nil {
+					if fid == "" {
+						fid = strings.TrimSpace(best.RemoteFileID)
+					}
+					if strings.TrimSpace(snap.StrmPath) == "" {
+						snap.StrmPath = strings.TrimSpace(best.StrmPath)
+					}
+					addStrmPath(best.StrmPath)
+				}
 			}
 		}
 		if fid == "" && targetCloudPath != "" {
@@ -11076,10 +11166,24 @@ func (s *Server) resolveManualItemTransferPolicy(
 	explicitTargetStorage, explicitDestRoot string,
 	oldSnap *transferHistoryDestSnapshot,
 ) (destStorage string, destRoot string, dirTransferType string) {
+	return s.resolveManualItemTransferPolicyForStorage(
+		ctx, srcPath, "", mediaType, mediaCategory, explicitTargetStorage, explicitDestRoot, oldSnap,
+	)
+}
+
+func (s *Server) resolveManualItemTransferPolicyForStorage(
+	ctx context.Context,
+	srcPath string,
+	srcStorage string,
+	mediaType domain.MediaType,
+	mediaCategory string,
+	explicitTargetStorage, explicitDestRoot string,
+	oldSnap *transferHistoryDestSnapshot,
+) (destStorage string, destRoot string, dirTransferType string) {
 	destStorage = normalizeManualStorageSlug(explicitTargetStorage)
 	destRoot = strings.TrimSpace(explicitDestRoot)
 
-	ruleStorage, ruleRoot, ruleTransferType, matched := s.matchDirectoryRuleWithTransferTypeForManual(ctx, srcPath, mediaType, mediaCategory)
+	ruleStorage, ruleRoot, ruleTransferType, matched := s.matchDirectoryRuleWithTransferTypeForManualWithStorage(ctx, srcPath, srcStorage, mediaType, mediaCategory, destStorage)
 	if matched {
 		if destStorage == "" && ruleStorage != "" {
 			destStorage = ruleStorage
@@ -11087,7 +11191,7 @@ func (s *Server) resolveManualItemTransferPolicy(
 		if destRoot == "" && ruleRoot != "" && (destStorage == "" || destStorage == ruleStorage) {
 			destRoot = ruleRoot
 		}
-		if ruleTransferType != "" {
+		if ruleTransferType != "" && (destStorage == "" || ruleStorage == "" || destStorage == ruleStorage) {
 			dirTransferType = ruleTransferType
 		}
 	}
@@ -11117,9 +11221,21 @@ func (s *Server) resolveManualItemDirectoryExtras(
 	mediaCategory string,
 	destRoot string,
 ) (sourceRoot string, scraping bool) {
+	return s.resolveManualItemDirectoryExtrasForStorage(ctx, srcPath, "", mediaType, mediaCategory, "", destRoot)
+}
+
+func (s *Server) resolveManualItemDirectoryExtrasForStorage(
+	ctx context.Context,
+	srcPath string,
+	srcStorage string,
+	mediaType domain.MediaType,
+	mediaCategory string,
+	destStorage string,
+	destRoot string,
+) (sourceRoot string, scraping bool) {
 	// 与自动整理默认策略保持一致：未命中已配置 Directories 规则时默认开启刮削，仅在命中规则显式配置 scraping=false 时关闭。
 	scraping = true
-	chosen := s.matchDirectoryRuleEntryForManual(ctx, srcPath, mediaType, mediaCategory, destRoot)
+	chosen := s.matchDirectoryRuleEntryForManualWithStorage(ctx, srcPath, srcStorage, mediaType, mediaCategory, destStorage, destRoot)
 	if chosen != nil {
 		for _, k := range []string{"download_path", "dir_src_path"} {
 			if v, ok := chosen[k]; ok && v != nil {
@@ -11140,7 +11256,7 @@ func (s *Server) resolveManualItemDirectoryExtras(
 			}
 		}
 	}
-	if sourceRoot == "" && strings.TrimSpace(srcPath) != "" {
+	if sourceRoot == "" && strings.TrimSpace(srcPath) != "" && (srcStorage == "" || normalizeManualStorageSlug(srcStorage) == "local") {
 		cleanSrc := filepath.Clean(strings.TrimSpace(srcPath))
 		_, byKey := s.listConfiguredTransferRoots()
 		for _, k := range []string{"download_path", "path"} {
@@ -11281,20 +11397,22 @@ func ResolveSafeFallbackManualSourceRoot(srcPath, searchRoot string, isBlurayDir
 	return parentStop
 }
 
-// resolveDirectoryFolderFlagsForItem 结合具体源路径、媒体类型、二级分类与目标根目录，
-// 精准解析该条目对应的「按类型目录 / 按二级分类目录」开关，避免空 destRoot 时误退回到第 0 条目录规则造成套娃路径。
+// resolveDirectoryFolderFlagsForItem 结合具体源路径、源存储、媒体类型、二级分类与目标存储/根目录，
+// 精准解析该条目对应的「按类型目录 / 按二级分类目录」开关，避免空 destRoot 或跨存储同路径误借用规则造成套娃路径。
 func (s *Server) resolveDirectoryFolderFlagsForItem(
 	ctx context.Context,
 	srcPath string,
+	srcStorage string,
 	mediaType domain.MediaType,
 	mediaCategory string,
+	destStorage string,
 	destRoot string,
 	reqType, reqCat *bool,
 ) (useTypeFolder bool, useCategoryFolder bool) {
 	if reqType != nil && reqCat != nil {
 		return *reqType, *reqCat
 	}
-	if chosen := s.matchDirectoryRuleEntryForManual(ctx, srcPath, mediaType, mediaCategory, destRoot); chosen != nil {
+	if chosen := s.matchDirectoryRuleEntryForManualWithStorage(ctx, srcPath, srcStorage, mediaType, mediaCategory, destStorage, destRoot); chosen != nil {
 		useTypeFolder = false
 		useCategoryFolder = true
 		if v, exists := chosen["library_type_folder"]; exists {
@@ -11315,7 +11433,7 @@ func (s *Server) resolveDirectoryFolderFlagsForItem(
 		}
 		return useTypeFolder, useCategoryFolder
 	}
-	return s.resolveDirectoryFolderFlags(ctx, destRoot, reqType, reqCat)
+	return s.resolveDirectoryFolderFlags(ctx, destStorage, destRoot, reqType, reqCat)
 }
 
 func (s *Server) matchDirectoryRuleForManual(
@@ -11334,7 +11452,18 @@ func (s *Server) matchDirectoryRuleWithTransferTypeForManual(
 	mediaType domain.MediaType,
 	mediaCategory string,
 ) (storage string, root string, transferType string, ok bool) {
-	chosen := s.matchDirectoryRuleEntryForManual(ctx, srcPath, mediaType, mediaCategory, "")
+	return s.matchDirectoryRuleWithTransferTypeForManualWithStorage(ctx, srcPath, "", mediaType, mediaCategory, "")
+}
+
+func (s *Server) matchDirectoryRuleWithTransferTypeForManualWithStorage(
+	ctx context.Context,
+	srcPath string,
+	srcStorage string,
+	mediaType domain.MediaType,
+	mediaCategory string,
+	destStorage string,
+) (storage string, root string, transferType string, ok bool) {
+	chosen := s.matchDirectoryRuleEntryForManualWithStorage(ctx, srcPath, srcStorage, mediaType, mediaCategory, destStorage, "")
 	if chosen == nil {
 		return "", "", "", false
 	}
@@ -11362,6 +11491,18 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 	mediaCategory string,
 	destRoot string,
 ) map[string]any {
+	return s.matchDirectoryRuleEntryForManualWithStorage(ctx, srcPath, "", mediaType, mediaCategory, "", destRoot)
+}
+
+func (s *Server) matchDirectoryRuleEntryForManualWithStorage(
+	ctx context.Context,
+	srcPath string,
+	srcStorage string,
+	mediaType domain.MediaType,
+	mediaCategory string,
+	destStorage string,
+	destRoot string,
+) map[string]any {
 	if s.deps.DB == nil {
 		return nil
 	}
@@ -11375,6 +11516,8 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 	}
 	cleanSrc := filepath.Clean(strings.TrimSpace(srcPath))
 	normDest := strings.TrimRight(strings.TrimSpace(destRoot), "/")
+	normSrcStor := normalizeManualStorageSlug(srcStorage)
+	normDestStor := normalizeManualStorageSlug(destStorage)
 
 	strField := func(m map[string]any, keys ...string) string {
 		for _, k := range keys {
@@ -11432,6 +11575,9 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 		if !domain.IsDirectoryRuleEnabledForTransfer(strField(m, "monitor_type")) {
 			continue
 		}
+		if normDestStor != "" && directoryRuleDestStorage(m) != normDestStor {
+			continue
+		}
 		mediaOK, specScore, unmatched := domain.MatchDirectoryRuleMedia(m, mediaType, mediaCategory)
 		if !mediaOK {
 			continue
@@ -11451,7 +11597,7 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 		}
 
 		dlPath := strField(m, "download_path", "dir_src_path")
-		if dlPath != "" && cleanSrc != "" && cleanSrc != "." {
+		if dlPath != "" && cleanSrc != "" && cleanSrc != "." && (normSrcStor == "" || directoryRuleSrcStorage(m) == normSrcStor) {
 			cleanDL := filepath.Clean(dlPath)
 			if cleanSrc == cleanDL || strings.HasPrefix(cleanSrc, cleanDL+string(filepath.Separator)) {
 				dlLen := len(cleanDL)
@@ -11481,6 +11627,162 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 		return bestEntry
 	}
 	return mediaFallback
+}
+
+type manualTransferTaskObserverKey struct{}
+
+func isManualCloudUploadOrRapidMode(mode chain.TransferMode) bool {
+	switch mode {
+	case chain.TransferModeLocalUpload115, chain.TransferModeLocalRapid115,
+		chain.TransferModeLocalUpload139, chain.TransferModeLocalRapid139,
+		chain.TransferModeLocalUploadGuangya, chain.TransferModeLocalRapidGuangya:
+		return true
+	default:
+		return false
+	}
+}
+
+func cloudStorageSlugAliases(normSlug string) []string {
+	switch NormalizeCloudStorageSlug(normSlug) {
+	case "u115":
+		return []string{"u115", "115"}
+	case "u139":
+		return []string{"u139", "139", "139yun", "cloud139", "mobile139"}
+	case "guangya":
+		return []string{"guangya", "guangyapan", "uguangya", "gyp", "gy"}
+	default:
+		s := strings.ToLower(strings.TrimSpace(normSlug))
+		if s == "" {
+			return nil
+		}
+		return []string{s}
+	}
+}
+
+func directoryRuleDestStorage(m map[string]any) string {
+	for _, k := range []string{"library_storage", "dir_dest_storage"} {
+		if v, has := m[k]; has && v != nil {
+			if st := normalizeManualStorageSlug(fmt.Sprint(v)); st != "" {
+				return st
+			}
+		}
+	}
+	return "local"
+}
+
+func directoryRuleSrcStorage(m map[string]any) string {
+	for _, k := range []string{"storage", "dir_src_storage"} {
+		if v, has := m[k]; has && v != nil {
+			if st := normalizeManualStorageSlug(fmt.Sprint(v)); st != "" {
+				return st
+			}
+		}
+	}
+	return "local"
+}
+
+type cloudManualSrcMeta struct {
+	FileID string
+	Name   string
+	Path   string
+	Size   int64
+	IsDir  bool
+}
+
+// verifyAndResolveCloudManualSrcItem 在云盘手动整理前补齐并交叉校验源文件 fileid 与 effectiveSrcPath 的归属一致性。
+// 若调用方显式携带了非空 remoteFileID，则必须经目录权威列表或 GetItemStrict 确认该 fileid 确实归属 effectiveSrcPath，
+// 任何缺失、不匹配或校验失败均 Fail-Closed 返回明确错误，防止误改名/移动无关云端文件。
+func verifyAndResolveCloudManualSrcItem(
+	storageLabel string,
+	effectiveSrcPath string,
+	remoteFileID string,
+	fileSize int64,
+	dirItems []cloudManualSrcMeta,
+	strictLookup func() (*cloudManualSrcMeta, error),
+) (resolvedFID string, resolvedSize int64, isDir bool, verifyErr string) {
+	resolvedFID = strings.TrimSpace(remoteFileID)
+	resolvedSize = fileSize
+	normSrcPath := normalizeHistoryCloudPath(effectiveSrcPath)
+	targetBase := path.Base(normSrcPath)
+
+	if resolvedFID != "" {
+		var exactMatch *cloudManualSrcMeta
+		for i := range dirItems {
+			ci := &dirItems[i]
+			if !strings.EqualFold(ci.Name, targetBase) || strings.TrimSpace(ci.FileID) != resolvedFID {
+				continue
+			}
+			if ap := strings.TrimSpace(ci.Path); ap != "" && normalizeHistoryCloudPath(ap) != normSrcPath {
+				continue
+			}
+			exactMatch = ci
+			break
+		}
+		if exactMatch != nil {
+			if exactMatch.IsDir {
+				return resolvedFID, resolvedSize, true, ""
+			}
+			if resolvedSize <= 0 && exactMatch.Size > 0 {
+				resolvedSize = exactMatch.Size
+			}
+			return resolvedFID, resolvedSize, false, ""
+		}
+
+		// 目录列表中未证实 (path, fileid) 一致：必须经 GetItemStrict 权威交叉校验，失败即 Fail-Closed 拒绝。
+		if strictLookup == nil {
+			return resolvedFID, resolvedSize, false, fmt.Sprintf("%s源路径校验器不可用，无法确认文件 ID(%s) 与路径(%s) 归属一致，已拒绝整理", storageLabel, resolvedFID, effectiveSrcPath)
+		}
+		strictItem, err := strictLookup()
+		if err != nil || strictItem == nil {
+			if err != nil {
+				return resolvedFID, resolvedSize, false, fmt.Sprintf("%s源路径校验失败，无法确认文件 ID(%s) 与路径(%s) 归属一致（%v），已拒绝整理", storageLabel, resolvedFID, effectiveSrcPath, err)
+			}
+			return resolvedFID, resolvedSize, false, fmt.Sprintf("%s源路径不存在，无法确认文件 ID(%s) 与路径(%s) 归属一致，已拒绝整理", storageLabel, resolvedFID, effectiveSrcPath)
+		}
+		if strictItem.IsDir {
+			return resolvedFID, resolvedSize, true, ""
+		}
+		actualFID := strings.TrimSpace(strictItem.FileID)
+		if actualFID == "" || actualFID != resolvedFID {
+			return resolvedFID, resolvedSize, false, fmt.Sprintf("%s源文件 ID(%s) 与路径(%s) 实际文件 ID(%s) 不一致，已拒绝整理以防误操作无关文件", storageLabel, resolvedFID, effectiveSrcPath, actualFID)
+		}
+		if ap := strings.TrimSpace(strictItem.Path); ap != "" && normalizeHistoryCloudPath(ap) != normSrcPath {
+			return resolvedFID, resolvedSize, false, fmt.Sprintf("%s源文件实际路径(%s) 与请求路径(%s) 不一致，已拒绝整理", storageLabel, ap, effectiveSrcPath)
+		}
+		if resolvedSize <= 0 && strictItem.Size > 0 {
+			resolvedSize = strictItem.Size
+		}
+		return resolvedFID, resolvedSize, false, ""
+	}
+
+	for _, ci := range dirItems {
+		if strings.EqualFold(ci.Name, targetBase) {
+			if ci.IsDir {
+				return resolvedFID, resolvedSize, true, ""
+			}
+			if resolvedFID == "" && strings.TrimSpace(ci.FileID) != "" {
+				resolvedFID = strings.TrimSpace(ci.FileID)
+			}
+			if resolvedSize <= 0 && ci.Size > 0 {
+				resolvedSize = ci.Size
+			}
+			break
+		}
+	}
+	if (resolvedFID == "" || resolvedSize <= 0) && strictLookup != nil {
+		if item, ierr := strictLookup(); ierr == nil && item != nil {
+			if item.IsDir {
+				return resolvedFID, resolvedSize, true, ""
+			}
+			if resolvedSize <= 0 && item.Size > 0 {
+				resolvedSize = item.Size
+			}
+			if resolvedFID == "" && strings.TrimSpace(item.FileID) != "" {
+				resolvedFID = strings.TrimSpace(item.FileID)
+			}
+		}
+	}
+	return resolvedFID, resolvedSize, false, ""
 }
 
 // unused strconv guard
