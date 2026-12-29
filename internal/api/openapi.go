@@ -479,16 +479,17 @@ type openAPIParamSpec struct {
 }
 
 type openAPIOpOverride struct {
-	Summary     string
-	Description string
-	AuthNotes   string
-	QueryParams []openAPIParamSpec
-	RequestBody openAPISchema
-	RequestDesc string
-	RequestReq  bool
-	ContentType string // 默认 application/json
-	Response200 openAPISchema
-	Resp200Desc string
+	Summary        string
+	Description    string
+	AuthNotes      string
+	QueryParams    []openAPIParamSpec
+	RequestBody    openAPISchema
+	RequestDesc    string
+	RequestReq     bool
+	ContentType    string // 默认 application/json
+	Response200    openAPISchema
+	Resp200Desc    string
+	ExtraResponses map[string]map[string]any
 }
 
 func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverride {
@@ -1052,11 +1053,51 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 			Summary:     "获取插件发现阶段的不兼容或损坏目录诊断信息",
 			Response200: apiRespRef,
 		},
+		"GET /api/v1/plugin/{id}": {
+			Summary:     "获取插件运行态详情与当前配置修订版本",
+			Description: "返回插件详情（含 config_revision 字段），并在响应头中暴露 ETag 与 X-Config-Revision 供乐观并发保存（CAS）使用。",
+			Response200: openAPISchema{"type": "object", "additionalProperties": true},
+		},
 		"PUT /api/v1/plugin/{id}": {
-			Summary:     "更新插件配置参数（仅交互式管理员）",
+			Summary:     "更新插件配置参数（支持可选 If-Match / X-Config-Revision CAS 校验，仅交互式管理员）",
+			Description: "未携带条件头时保持无条件覆盖兼容；携带 If-Match 或 X-Config-Revision 时在配置锁内执行原子 CAS 校验，成功在响应头返回最新 ETag 与 X-Config-Revision，版本过期或格式非法时拒绝落盘与 Init 并返回 HTTP 412 Precondition Failed 及最新 current_revision。",
+			QueryParams: []openAPIParamSpec{
+				{
+					Name:        "If-Match",
+					In:          "header",
+					Required:    false,
+					SchemaType:  "string",
+					Description: "可选乐观锁条件头（如 \"cfg-rev-1\" 或十进制版本号），不匹配或格式非法时返回 412 Precondition Failed。",
+				},
+				{
+					Name:        "X-Config-Revision",
+					In:          "header",
+					Required:    false,
+					SchemaType:  "string",
+					Description: "可选配置修订版本条件头（If-Match 为空时生效）。",
+				},
+			},
 			RequestBody: openAPISchema{"type": "object", "additionalProperties": true},
 			RequestReq:  true,
 			Response200: apiRespRef,
+			ExtraResponses: map[string]map[string]any{
+				"412": {
+					"description": "配置修订版本冲突或条件头无效（响应头附带最新 ETag 与 X-Config-Revision，响应体含 current_revision）",
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": openAPISchema{
+								"type": "object",
+								"properties": map[string]any{
+									"success":          map[string]any{"type": "boolean"},
+									"message":          map[string]any{"type": "string"},
+									"current_revision": map[string]any{"type": "string"},
+									"etag":             map[string]any{"type": "string"},
+								},
+							},
+						},
+					},
+				},
+			},
 		},
 		"GET /api/v1/mcp/keys": {
 			Summary:     "列出当前登录用户的个人 MCP 密钥（mpm_）",
@@ -1282,6 +1323,11 @@ func (s *Server) buildOpenAPISpec(appVersion string) map[string]any {
 							"schema": errRespRef,
 						},
 					},
+				}
+			}
+			if hasOv && len(ov.ExtraResponses) > 0 {
+				for code, spec := range ov.ExtraResponses {
+					responses[code] = spec
 				}
 			}
 			op["responses"] = responses

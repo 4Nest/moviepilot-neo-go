@@ -518,6 +518,8 @@ export default function PluginDetailPage() {
                   key={pluginId}
                   pluginId={pluginId}
                   schema={schema}
+                  configRevision={plugin?.config_revision}
+                  configEtag={plugin?.config_etag}
                   onRefresh={() => {
                     void pageSchemaQ.refetch()
                     void queryClient.invalidateQueries({ queryKey: ['plugin', 'detail', pluginId] })
@@ -532,6 +534,8 @@ export default function PluginDetailPage() {
             key={pluginId}
             pluginId={pluginId}
             schema={schema}
+            configRevision={plugin?.config_revision}
+            configEtag={plugin?.config_etag}
             onRefresh={() => {
               void pageSchemaQ.refetch()
               void queryClient.invalidateQueries({ queryKey: ['plugin', 'detail', pluginId] })

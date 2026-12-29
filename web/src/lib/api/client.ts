@@ -2,16 +2,25 @@ import { useAuthStore } from '@/stores/authStore'
 import { toast } from '@/design-system'
 import {
   attachResponsePaginationMeta,
+  attachResponseRevisionMeta,
   attachResponseTotalCount,
+  getResponseConfigRevision,
+  getResponseETag,
   getResponsePaginationMeta,
+  getResponseRevisionMeta,
   getResponseTotalCount,
   parsePaginationMetaHeaders,
+  parseRevisionMetaHeaders,
 } from './responseMeta'
 
 export {
   attachResponsePaginationMeta,
+  attachResponseRevisionMeta,
   attachResponseTotalCount,
+  getResponseConfigRevision,
+  getResponseETag,
   getResponsePaginationMeta,
+  getResponseRevisionMeta,
   getResponseTotalCount,
 }
 
@@ -33,12 +42,21 @@ let lastForbiddenToastAt = 0
 export class ApiError extends Error {
   status: number
   payload: unknown
+  configRevision?: string
+  etag?: string
 
-  constructor(message: string, status: number, payload?: unknown) {
+  constructor(
+    message: string,
+    status: number,
+    payload?: unknown,
+    meta?: { configRevision?: string; etag?: string },
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.payload = payload
+    this.configRevision = meta?.configRevision
+    this.etag = meta?.etag
   }
 }
 
@@ -207,13 +225,29 @@ export async function apiRequest<T = any>(path: string, options: RequestOptions 
   }
 
   if (!res.ok) {
-    throw new ApiError(extractErrorMessage(payload, `请求失败 (${res.status})`), res.status, payload)
+    const revMeta = parseRevisionMetaHeaders(res.headers)
+    const obj = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : undefined
+    const payloadRev =
+      obj && (typeof obj.current_revision === 'string' || typeof obj.current_revision === 'number')
+        ? String(obj.current_revision).trim() || undefined
+        : undefined
+    const payloadEtag = obj && typeof obj.etag === 'string' ? obj.etag.trim() || undefined : undefined
+    const configRevision = revMeta.revision || payloadRev || revMeta.etag || payloadEtag
+    const etag = revMeta.etag || payloadEtag
+    throw new ApiError(extractErrorMessage(payload, `请求失败 (${res.status})`), res.status, payload, {
+      configRevision,
+      etag,
+    })
   }
 
   if (payload && typeof payload === 'object') {
     const meta = parsePaginationMetaHeaders(res.headers)
     if (meta.total !== undefined || meta.pageLimit !== undefined || meta.maxOffset !== undefined) {
       attachResponsePaginationMeta(payload, meta)
+    }
+    const revMeta = parseRevisionMetaHeaders(res.headers)
+    if (revMeta.revision !== undefined || revMeta.etag !== undefined) {
+      attachResponseRevisionMeta(payload, revMeta)
     }
   }
 

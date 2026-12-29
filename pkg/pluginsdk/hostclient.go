@@ -134,6 +134,48 @@ func IsUnsupportedCapability(err error) bool {
 // ErrRateLimited 表示宿主能力桥因站点访问频率流控或上游 HTTP 429 冷却拒绝了本次请求。
 var ErrRateLimited = errors.New("宿主站点访问频率流控已触发")
 
+// ErrConfigConflict 表示插件配置条件写入（If-Match / X-Config-Revision）因版本过期或无效被宿主以 HTTP 412 拒绝。
+var ErrConfigConflict = errors.New("插件配置版本冲突，请重新读取最新配置后再保存")
+
+// ConfigConflictError 表示宿主返回 HTTP 412 Precondition Failed 时的结构化配置版本冲突错误，
+// 携带服务端返回的最新修订版本号（CurrentRevision）与 ETag（CurrentETag）。
+// 支持 errors.Is(err, ErrConfigConflict)、IsConfigConflict(err)、IsHostStatus(err, http.StatusPreconditionFailed) 与 errors.As。
+type ConfigConflictError struct {
+	StatusCode      int
+	CurrentRevision string
+	CurrentETag     string
+	Message         string
+	status          *hostStatusError
+}
+
+func (e *ConfigConflictError) Error() string {
+	if e == nil {
+		return ErrConfigConflict.Error()
+	}
+	if e.status != nil {
+		return e.status.Error()
+	}
+	if strings.TrimSpace(e.Message) != "" {
+		return fmt.Sprintf("宿主返回错误 (%d): %s", e.StatusCode, strings.TrimSpace(e.Message))
+	}
+	return ErrConfigConflict.Error()
+}
+
+func (e *ConfigConflictError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	if e.status == nil {
+		return []error{ErrConfigConflict}
+	}
+	return []error{ErrConfigConflict, e.status}
+}
+
+// IsConfigConflict 判断错误是否表示插件配置 CAS 版本冲突（等价于 errors.Is(err, ErrConfigConflict)）。
+func IsConfigConflict(err error) bool {
+	return errors.Is(err, ErrConfigConflict)
+}
+
 // HostRateLimitError 表示宿主能力桥返回 HTTP 429 限流错误，携带状态码、结构化错误码与解析后的建议重试时长 RetryAfter。
 // 支持 errors.Is(err, ErrRateLimited)、IsRateLimited(err)、IsHostStatus(err, http.StatusTooManyRequests) 与 errors.As。
 type HostRateLimitError struct {
@@ -389,14 +431,24 @@ func (c *HostClient) doJSONLong(ctx context.Context, method, path string, reqBod
 }
 
 func (c *HostClient) doJSONWithHeaders(ctx context.Context, method, path string, headers map[string]string, reqBody any, respOut any) error {
+	_, err := c.doJSONWithHeadersAndResponse(ctx, method, path, headers, reqBody, respOut)
+	return err
+}
+
+func (c *HostClient) doJSONWithHeadersAndResponse(ctx context.Context, method, path string, headers map[string]string, reqBody any, respOut any) (http.Header, error) {
 	cli, reqCtx, cancel := c.requestClientAndContext(ctx, c.effectiveTimeout())
 	defer cancel()
-	return c.doJSONWithClient(reqCtx, cli, method, path, headers, reqBody, respOut)
+	return c.doJSONWithClientAndResponse(reqCtx, cli, method, path, headers, reqBody, respOut)
 }
 
 func (c *HostClient) doJSONWithClient(ctx context.Context, cli *http.Client, method, path string, headers map[string]string, reqBody any, respOut any) error {
+	_, err := c.doJSONWithClientAndResponse(ctx, cli, method, path, headers, reqBody, respOut)
+	return err
+}
+
+func (c *HostClient) doJSONWithClientAndResponse(ctx context.Context, cli *http.Client, method, path string, headers map[string]string, reqBody any, respOut any) (http.Header, error) {
 	if c == nil || c.socketPath == "" {
-		return errors.New("宿主客户端未初始化")
+		return nil, errors.New("宿主客户端未初始化")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -410,13 +462,13 @@ func (c *HostClient) doJSONWithClient(ctx context.Context, cli *http.Client, met
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
 		if err != nil {
-			return fmt.Errorf("编码请求体失败: %w", err)
+			return nil, fmt.Errorf("编码请求体失败: %w", err)
 		}
 		bodyReader = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://plugin-host"+path, bodyReader)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set(HeaderPluginToken, c.token)
 	req.Header.Set(HeaderMPPluginToken, c.token)
@@ -430,31 +482,32 @@ func (c *HostClient) doJSONWithClient(ctx context.Context, cli *http.Client, met
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
-		return fmt.Errorf("调用宿主 %s %s 失败: %w", method, path, err)
+		return nil, fmt.Errorf("调用宿主 %s %s 失败: %w", method, path, err)
 	}
 	defer resp.Body.Close()
 
+	respHeaders := resp.Header.Clone()
 	limit := c.responseByteLimit()
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return fmt.Errorf("读取宿主响应失败: %w", err)
+		return respHeaders, fmt.Errorf("读取宿主响应失败: %w", err)
 	}
 	if int64(len(rawResp)) > limit {
-		return fmt.Errorf("%w: %s %s 响应体超过上限 %d 字节", ErrResponseTooLarge, method, path, limit)
+		return respHeaders, fmt.Errorf("%w: %s %s 响应体超过上限 %d 字节", ErrResponseTooLarge, method, path, limit)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return formatHostForbiddenError(resp, rawResp)
+		return respHeaders, formatHostForbiddenError(resp, rawResp)
 	}
 	if resp.StatusCode >= 400 {
-		return formatHostStatusError(method, path, resp, rawResp)
+		return respHeaders, formatHostStatusError(method, path, resp, rawResp)
 	}
 	if respOut == nil || len(rawResp) == 0 {
-		return nil
+		return respHeaders, nil
 	}
 	if err := json.Unmarshal(rawResp, respOut); err != nil {
-		return fmt.Errorf("解码宿主响应 %s 失败: %w", path, err)
+		return respHeaders, fmt.Errorf("解码宿主响应 %s 失败: %w", path, err)
 	}
-	return nil
+	return respHeaders, nil
 }
 
 // ---------------- KV（强制绑定插件自身 storage_namespace） ----------------
@@ -491,21 +544,61 @@ func (c *HostClient) KVDelete(ctx context.Context, key string) error {
 
 // ---------------- 插件自身配置 ----------------
 
+func extractConfigRevisionFromHeaders(h http.Header) (revision string, etag string) {
+	if h == nil {
+		return "", ""
+	}
+	etag = strings.TrimSpace(h.Get(HeaderETag))
+	revision = strings.TrimSpace(h.Get(HeaderConfigRevision))
+	if revision == "" {
+		revision = etag
+	}
+	return revision, etag
+}
+
 // ConfigGet 读取宿主保存的插件配置字典。
 func (c *HostClient) ConfigGet(ctx context.Context) (map[string]any, error) {
+	cfg, _, err := c.ConfigGetWithRevision(ctx)
+	return cfg, err
+}
+
+// ConfigGetWithRevision 读取宿主保存的插件配置字典以及当前配置修订版本（优先 X-Config-Revision，缺省回退 ETag）。
+// 返回的 revision 可直接传入 ConfigSaveIfMatch 执行乐观并发控制（CAS）。
+func (c *HostClient) ConfigGetWithRevision(ctx context.Context) (map[string]any, string, error) {
 	var out map[string]any
-	if err := c.doJSON(ctx, http.MethodGet, "/host/v1/config", nil, &out); err != nil {
-		return nil, err
+	respHeaders, err := c.doJSONWithHeadersAndResponse(ctx, http.MethodGet, "/host/v1/config", nil, nil, &out)
+	if err != nil {
+		return nil, "", err
 	}
 	if out == nil {
 		out = map[string]any{}
 	}
-	return out, nil
+	rev, _ := extractConfigRevisionFromHeaders(respHeaders)
+	return out, rev, nil
 }
 
-// ConfigSave 保存插件配置到宿主持久化存储。
+// ConfigSave 保存插件配置到宿主持久化存储（无条件覆盖，保持向后兼容）。
 func (c *HostClient) ConfigSave(ctx context.Context, cfg map[string]any) error {
 	return c.doJSON(ctx, http.MethodPut, "/host/v1/config", cfg, nil)
+}
+
+// ConfigSaveIfMatch 基于 If-Match 条件头执行插件配置乐观锁保存（CAS）：
+//   - ifMatch 不能为空（空白直接返回参数错误，绝不静默退化为无条件覆盖）；支持传入 ConfigGetWithRevision 返回的 revision 或 ETag；
+//   - 保存成功返回推进后的最新 revision；
+//   - 若配置已被其他路径更新或条件非法，宿主返回 HTTP 412，本方法返回 *ConfigConflictError（满足 errors.Is(err, ErrConfigConflict) 且携带服务端当前 revision/ETag）。
+func (c *HostClient) ConfigSaveIfMatch(ctx context.Context, cfg map[string]any, ifMatch string) (string, error) {
+	cond := strings.TrimSpace(ifMatch)
+	if cond == "" {
+		return "", errors.New("ifMatch 不能为空，请先调用 ConfigGetWithRevision 获取最新修订版本")
+	}
+	respHeaders, err := c.doJSONWithHeadersAndResponse(ctx, http.MethodPut, "/host/v1/config", map[string]string{
+		HeaderIfMatch: cond,
+	}, cfg, nil)
+	if err != nil {
+		return "", err
+	}
+	newRev, _ := extractConfigRevisionFromHeaders(respHeaders)
+	return newRev, nil
 }
 
 // ---------------- 下载器受权能力 ----------------

@@ -186,6 +186,7 @@ export interface PluginActionCallInit {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE' | string
   body?: unknown
   query?: Record<string, string | number | boolean | undefined>
+  headers?: Record<string, string>
 }
 
 /**
@@ -665,6 +666,16 @@ export interface ManagedPluginMountContext {
   dispose: () => void
 }
 
+// 严格限定插件调用同插件动作（/api/v1/plugin/<id>/action/*）允许透传的请求头白名单，
+// 防止插件伪造 X-API-KEY、Authorization、X-MP-*、X-Forwarded-*、X-Real-IP 等敏感头。
+const ALLOWED_PLUGIN_ACTION_REQUEST_HEADERS = new Set([
+  'if-match',
+  'x-config-revision',
+  'if-none-match',
+  'accept',
+  'content-type',
+])
+
 /**
  * 构建受限的同插件动作调用器，严格收敛到 /api/v1/plugin/<id>/action/*。
  */
@@ -676,15 +687,40 @@ export function createScopedPluginActionCaller(
     const scopedPath = resolveDeclarativeActionUrl(pluginId, actionPath)
     const method = (init?.method || 'GET').toUpperCase()
     const cleanParams: Record<string, string | number | boolean | undefined> | undefined = init?.query
+    let cleanHeaders: Record<string, string> | undefined
+    if (init?.headers) {
+      for (const [k, v] of Object.entries(init.headers)) {
+        const lower = k.trim().toLowerCase()
+        if (!ALLOWED_PLUGIN_ACTION_REQUEST_HEADERS.has(lower)) {
+          continue
+        }
+        if (typeof v === 'string' && v.trim() && !CONTROL_CHAR_PATTERN.test(v)) {
+          if (!cleanHeaders) cleanHeaders = {}
+          cleanHeaders[k.trim()] = v.trim()
+        }
+      }
+    }
     let res: T
     if (method === 'GET') {
-      res = await api.get<T>(scopedPath, cleanParams)
+      res = cleanHeaders
+        ? await api.get<T>(scopedPath, cleanParams, { headers: cleanHeaders })
+        : await api.get<T>(scopedPath, cleanParams)
     } else if (method === 'DELETE') {
-      res = await api.delete<T>(scopedPath, cleanParams ? { params: cleanParams } : undefined)
+      res =
+        cleanParams || cleanHeaders
+          ? await api.delete<T>(scopedPath, {
+              ...(cleanParams ? { params: cleanParams } : {}),
+              ...(cleanHeaders ? { headers: cleanHeaders } : {}),
+            })
+          : await api.delete<T>(scopedPath)
     } else if (method === 'PUT') {
-      res = await api.put<T>(scopedPath, init?.body)
+      res = cleanHeaders
+        ? await api.put<T>(scopedPath, init?.body, { headers: cleanHeaders })
+        : await api.put<T>(scopedPath, init?.body)
     } else if (method === 'POST') {
-      res = await api.post<T>(scopedPath, init?.body)
+      res = cleanHeaders
+        ? await api.post<T>(scopedPath, init?.body, { headers: cleanHeaders })
+        : await api.post<T>(scopedPath, init?.body)
     } else {
       throw new Error(`不支持的插件动作 HTTP 方法: ${method}`)
     }

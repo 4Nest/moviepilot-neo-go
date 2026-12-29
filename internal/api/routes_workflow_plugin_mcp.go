@@ -1962,6 +1962,11 @@ func (s *Server) handleGetPluginDetail(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if s.deps.PluginManager != nil {
 		if d := s.deps.PluginManager.GetPluginDetail(id); d != nil {
+			rev, _ := strconv.ParseUint(strings.TrimSpace(d.ConfigRevision), 10, 64)
+			revStr := strconv.FormatUint(rev, 10)
+			d.ConfigRevision = revStr
+			w.Header().Set("ETag", pluginhost.FormatConfigETag(rev))
+			w.Header().Set("X-Config-Revision", revStr)
 			writeJSON(w, http.StatusOK, d)
 			return
 		}
@@ -1991,11 +1996,42 @@ func (s *Server) handleUpdatePluginConfig(w http.ResponseWriter, r *http.Request
 		writeDetailError(w, http.StatusBadRequest, "插件配置无效")
 		return
 	}
-	if err := s.deps.PluginManager.SavePluginConfig(r.Context(), id, cfg); err != nil {
+	newRev, curRev, err := s.deps.PluginManager.SavePluginConfigWithCondition(
+		r.Context(),
+		id,
+		cfg,
+		r.Header.Get("If-Match"),
+		r.Header.Get("X-Config-Revision"),
+	)
+	if err != nil {
+		if errors.Is(err, pluginhost.ErrConfigRevisionConflict) {
+			etag := pluginhost.FormatConfigETag(curRev)
+			revStr := strconv.FormatUint(curRev, 10)
+			w.Header().Set("ETag", etag)
+			w.Header().Set("X-Config-Revision", revStr)
+			writeJSON(w, http.StatusPreconditionFailed, map[string]any{
+				"success":          false,
+				"message":          err.Error(),
+				"current_revision": revStr,
+				"etag":             etag,
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "插件配置已保存并热生效"})
+	etag := pluginhost.FormatConfigETag(newRev)
+	revStr := strconv.FormatUint(newRev, 10)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("X-Config-Revision", revStr)
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "插件配置已保存并热生效",
+		Data: map[string]any{
+			"config_revision": revStr,
+			"etag":            etag,
+		},
+	})
 }
 
 func (s *Server) handlePluginUISchema(w http.ResponseWriter, r *http.Request) {
@@ -2232,7 +2268,21 @@ func (s *Server) proxyPluginAction(w http.ResponseWriter, r *http.Request, id, a
 			TraceID:     logging.TraceIDFromContext(ctx),
 		})
 	}
-	status, respBody, contentType, err := s.deps.PluginHost.InvokeAction(ctx, id, cleanAction, r.Method, body, query)
+	var (
+		status      int
+		respBody    []byte
+		contentType string
+		respHeaders http.Header
+		err         error
+	)
+	type pluginActionHeaderInvoker interface {
+		InvokeActionWithHeaders(ctx context.Context, pluginID, action string, method string, body []byte, query map[string]string, reqHeaders http.Header) (int, []byte, string, http.Header, error)
+	}
+	if invoker, ok := s.deps.PluginHost.(pluginActionHeaderInvoker); ok {
+		status, respBody, contentType, respHeaders, err = invoker.InvokeActionWithHeaders(ctx, id, cleanAction, r.Method, body, query, r.Header)
+	} else {
+		status, respBody, contentType, err = s.deps.PluginHost.InvokeAction(ctx, id, cleanAction, r.Method, body, query)
+	}
 	if err != nil {
 		errStatus := status
 		if errStatus < 400 {
@@ -2240,6 +2290,14 @@ func (s *Server) proxyPluginAction(w http.ResponseWriter, r *http.Request, id, a
 		}
 		writeDetailError(w, errStatus, err.Error())
 		return
+	}
+	if respHeaders != nil {
+		if etag := strings.TrimSpace(respHeaders.Get("ETag")); etag != "" {
+			w.Header().Set("ETag", etag)
+		}
+		if rev := strings.TrimSpace(respHeaders.Get("X-Config-Revision")); rev != "" {
+			w.Header().Set("X-Config-Revision", rev)
+		}
 	}
 	if contentType == "" {
 		contentType = "application/json; charset=utf-8"

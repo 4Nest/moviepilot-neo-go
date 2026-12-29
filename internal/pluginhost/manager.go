@@ -63,15 +63,17 @@ type configWriteCondition struct {
 	revs     []uint64
 }
 
-type configRevisionConflictError struct {
-	current uint64
+// ConfigRevisionConflictError 表示插件配置写入因 If-Match / X-Config-Revision 不匹配或非法而被拒绝，
+// 同时携带服务端当前最新修订版本 Current，并包装 ErrConfigRevisionConflict。
+type ConfigRevisionConflictError struct {
+	Current uint64
 }
 
-func (e *configRevisionConflictError) Error() string {
-	return fmt.Sprintf("%s (current_revision=%d)", ErrConfigRevisionConflict.Error(), e.current)
+func (e *ConfigRevisionConflictError) Error() string {
+	return fmt.Sprintf("%s (current_revision=%d)", ErrConfigRevisionConflict.Error(), e.Current)
 }
 
-func (e *configRevisionConflictError) Unwrap() error {
+func (e *ConfigRevisionConflictError) Unwrap() error {
 	return ErrConfigRevisionConflict
 }
 
@@ -209,6 +211,7 @@ type PluginDetail struct {
 	CronJobs           []pluginsdk.CronJobSpec        `json:"cron_jobs,omitempty"`
 	ConsecutiveCrashes int                            `json:"consecutive_crashes"`
 	LastError          string                         `json:"last_error,omitempty"`
+	ConfigRevision     string                         `json:"config_revision"`
 }
 
 // RegisteredWorkflowAction 描述插件注册给 L3 工作流引擎的自定义节点（类型名：plugin.<ID>.<ActionID>）。
@@ -505,8 +508,13 @@ func (m *Manager) configRevision(ns string) uint64 {
 	return rev
 }
 
-func formatConfigETag(rev uint64) string {
+// FormatConfigETag 将配置修订版本号格式化为标准 HTTP ETag 值（如 "cfg-rev-1"）。
+func FormatConfigETag(rev uint64) string {
 	return fmt.Sprintf(`"cfg-rev-%d"`, rev)
+}
+
+func formatConfigETag(rev uint64) string {
+	return FormatConfigETag(rev)
 }
 
 func parseConfigRevisionToken(token string) (uint64, bool) {
@@ -1889,6 +1897,9 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 		}
 	}
 
+	// 在已释放 mp.mu 之后读取命名空间配置修订版本，严格遵守锁序约束（opLock -> configState.mu -> mp.mu）。
+	cfgRev := m.configRevision(manifest.StorageNamespace)
+
 	return PluginDetail{
 		PluginInfo: domain.PluginInfo{
 			ID:               manifest.ID,
@@ -1940,6 +1951,7 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 		CronJobs:           cronJobs,
 		ConsecutiveCrashes: crashes,
 		LastError:          lastErr,
+		ConfigRevision:     strconv.FormatUint(cfgRev, 10),
 	}
 }
 
@@ -2928,14 +2940,36 @@ func SanitizePluginActionPath(raw string) (string, error) {
 }
 
 // InvokeAction 实现 domain.PluginHostGateway，将 /api/v1/plugin/{id}/action/* 或跨插件 RPC 透传至插件 UDS。
+// allowedPluginActionForwardReqHeaders 严格限定允许从 HTTP 网关透传至插件 UDS /action/* 的入站请求头白名单。
+var allowedPluginActionForwardReqHeaders = []string{
+	pluginsdk.HeaderIfMatch,
+	pluginsdk.HeaderConfigRevision,
+	"If-None-Match",
+	"Accept",
+}
+
+// allowedPluginActionForwardRespHeaders 严格限定允许从插件 UDS /action/* 透传回 HTTP 网关的响应头白名单。
+var allowedPluginActionForwardRespHeaders = []string{
+	pluginsdk.HeaderETag,
+	pluginsdk.HeaderConfigRevision,
+}
+
 func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, method string, body []byte, query map[string]string) (int, []byte, string, error) {
+	status, respBody, ct, _, err := m.InvokeActionWithHeaders(ctx, pluginID, action, method, body, query, nil)
+	return status, respBody, ct, err
+}
+
+// InvokeActionWithHeaders 在保持 InvokeAction 语义与超时策略完全一致的基础上，
+// 按严格白名单透传入站条件/协商头（If-Match / X-Config-Revision / If-None-Match / Accept / Content-Type），
+// 并将插件返回的 ETag / X-Config-Revision 响应头与真实 HTTP 状态码（含 412）完整返回。
+func (m *Manager) InvokeActionWithHeaders(ctx context.Context, pluginID, action string, method string, body []byte, query map[string]string, reqHeaders http.Header) (int, []byte, string, http.Header, error) {
 	cleanAction, aerr := SanitizePluginActionPath(action)
 	if aerr != nil {
-		return http.StatusBadRequest, []byte(`{"success":false,"message":"非法的插件动作路径"}`), "application/json; charset=utf-8", aerr
+		return http.StatusBadRequest, []byte(`{"success":false,"message":"非法的插件动作路径"}`), "application/json; charset=utf-8", nil, aerr
 	}
 	mp := m.findPlugin(pluginID)
 	if mp == nil {
-		return http.StatusNotFound, []byte(`{"success":false,"message":"插件不存在"}`), "application/json; charset=utf-8", fmt.Errorf("插件不存在: %s", pluginID)
+		return http.StatusNotFound, []byte(`{"success":false,"message":"插件不存在"}`), "application/json; charset=utf-8", nil, fmt.Errorf("插件不存在: %s", pluginID)
 	}
 	mp.mu.RLock()
 	rt := mp.runtime
@@ -2945,12 +2979,12 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 	mp.mu.RUnlock()
 
 	if state != StateRunning || rt == nil || rt.Client() == nil {
-		return http.StatusServiceUnavailable, []byte(`{"success":false,"message":"插件未运行"}`), "application/json; charset=utf-8", fmt.Errorf("插件 %s 当前未运行 (%s)", pid, state)
+		return http.StatusServiceUnavailable, []byte(`{"success":false,"message":"插件未运行"}`), "application/json; charset=utf-8", nil, fmt.Errorf("插件 %s 当前未运行 (%s)", pid, state)
 	}
 
 	targetPath := "/action" + cleanAction
 	if cleanedTarget := path.Clean(targetPath); cleanedTarget != "/action" && !strings.HasPrefix(cleanedTarget, "/action/") {
-		return http.StatusBadRequest, []byte(`{"success":false,"message":"非法的插件动作路径"}`), "application/json; charset=utf-8", errors.New("动作路径越界拦截")
+		return http.StatusBadRequest, []byte(`{"success":false,"message":"非法的插件动作路径"}`), "application/json; charset=utf-8", nil, errors.New("动作路径越界拦截")
 	}
 	targetURL := "http://plugin" + targetPath
 	if len(query) > 0 {
@@ -2973,11 +3007,21 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 	}
 	req, err := http.NewRequestWithContext(callCtx, method, targetURL, bodyReader)
 	if err != nil {
-		return http.StatusInternalServerError, nil, "", err
+		return http.StatusInternalServerError, nil, "", nil, err
+	}
+	if reqHeaders != nil {
+		for _, hdr := range allowedPluginActionForwardReqHeaders {
+			if val := strings.TrimSpace(reqHeaders.Get(hdr)); val != "" && !strings.ContainsAny(val, "\r\n\x00") {
+				req.Header.Set(hdr, val)
+			}
+		}
+		if ct := strings.TrimSpace(reqHeaders.Get("Content-Type")); ct != "" && !strings.ContainsAny(ct, "\r\n\x00") {
+			req.Header.Set("Content-Type", ct)
+		}
 	}
 	req.Header.Set(pluginsdk.HeaderPluginToken, rt.Token())
 	req.Header.Set(pluginsdk.HeaderMPPluginToken, rt.Token())
-	if len(body) > 0 {
+	if len(body) > 0 && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	ac := actionContextFrom(ctx)
@@ -3013,26 +3057,35 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 	resp, err := rt.Client().Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
-			return http.StatusGatewayTimeout, []byte(`{"success":false,"message":"插件动作执行超时"}`), "application/json; charset=utf-8", fmt.Errorf("插件 %s 动作 %s 执行超时: %w", pid, cleanAction, err)
+			return http.StatusGatewayTimeout, []byte(`{"success":false,"message":"插件动作执行超时"}`), "application/json; charset=utf-8", nil, fmt.Errorf("插件 %s 动作 %s 执行超时: %w", pid, cleanAction, err)
 		}
-		return http.StatusBadGateway, []byte(`{"success":false,"message":"插件进程通信失败"}`), "application/json; charset=utf-8", err
+		return http.StatusBadGateway, []byte(`{"success":false,"message":"插件进程通信失败"}`), "application/json; charset=utf-8", nil, err
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxActionResponseBytes+1))
 	if err != nil {
-		return http.StatusBadGateway, nil, "", err
+		return http.StatusBadGateway, nil, "", nil, err
 	}
 	if int64(len(respBody)) > MaxActionResponseBytes {
 		limitErr := fmt.Errorf("插件 %s 动作 %s 响应体超过上限 (%d bytes)", pid, cleanAction, MaxActionResponseBytes)
-		return http.StatusBadGateway, []byte(`{"success":false,"message":"插件动作响应体超过 16MiB 上限"}`), "application/json; charset=utf-8", limitErr
+		return http.StatusBadGateway, []byte(`{"success":false,"message":"插件动作响应体超过 16MiB 上限"}`), "application/json; charset=utf-8", nil, limitErr
 	}
 	m.syncPluginRuntimeStatusIfDirty(mp, rt, resp.StatusCode)
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "application/json; charset=utf-8"
 	}
-	return resp.StatusCode, respBody, ct, nil
+	var forwardedRespHeaders http.Header
+	for _, hdr := range allowedPluginActionForwardRespHeaders {
+		if val := strings.TrimSpace(resp.Header.Get(hdr)); val != "" && !strings.ContainsAny(val, "\r\n\x00") {
+			if forwardedRespHeaders == nil {
+				forwardedRespHeaders = make(http.Header, len(allowedPluginActionForwardRespHeaders))
+			}
+			forwardedRespHeaders.Set(hdr, val)
+		}
+	}
+	return resp.StatusCode, respBody, ct, forwardedRespHeaders, nil
 }
 
 // syncPluginRuntimeStatusIfDirty 在响应成功（2xx/3xx）且配置能力桥已置位 runtimeStatusDirty 时，
@@ -3423,24 +3476,37 @@ func (m *Manager) tickCronOnce(ctx context.Context, now time.Time, lastFiredMinu
 
 // GetPluginConfig 读取指定插件配置（供 L4 /api/v1/plugin/{id} GET 兼容使用）。
 func (m *Manager) GetPluginConfig(ctx context.Context, pluginID string) (map[string]any, error) {
+	cfg, _, err := m.GetPluginConfigWithRevision(ctx, pluginID)
+	return cfg, err
+}
+
+// GetPluginConfigWithRevision 读取指定插件配置及其当前单调修订版本号（与 /host/v1/config 共享同一 configState）。
+func (m *Manager) GetPluginConfigWithRevision(ctx context.Context, pluginID string) (map[string]any, uint64, error) {
 	ns := pluginID
 	if mp := m.findPlugin(pluginID); mp != nil {
 		ns = mp.getManifest().StorageNamespace
 	}
-	return m.getConfig(ctx, ns)
+	return m.getConfigWithRev(ctx, ns)
 }
 
 // SavePluginConfig 保存配置并实时向运行中插件重发 Init 热生效；若 Init 失败自动回滚至旧配置并恢复健康态。
-// B-12：加持 pluginOpLock 与 Start/Stop/Restart/Uninstall 严格串行，并校验 runtime 实例代际，
-// 杜绝并发重启/卸载导致误回滚或旧 Init 响应污染新实例。
-// Issue #487：与 /host/v1/config 共享 per-storage-namespace 的短持 configState 锁与单调修订版本 rev，
-// 在调用 /_internal/init 前释放 configState.mu 杜绝 Init 内回调及跨进程 AB-BA 死锁；
-// 并在 Init 返回后通过版本号校验与有界收敛同步确保落盘配置、插件 Init、cron/enabled 及 dirty 状态完全一致。
+// 未携带条件头时保持 100% 向后兼容的无条件覆盖语义；需乐观锁（CAS）校验请调用 SavePluginConfigWithCondition。
 func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map[string]any) error {
+	_, _, err := m.SavePluginConfigWithCondition(ctx, pluginID, cfg, "", "")
+	return err
+}
+
+// SavePluginConfigWithCondition 支持可选 If-Match / X-Config-Revision 条件头的插件配置保存与热更新：
+//   - 与 /host/v1/config 复用同一 per-storage-namespace 的短持 configState 锁与单调修订版本 rev（锁序 opLock -> configState.mu -> mp.mu）；
+//   - 若携带条件头且不匹配或格式非法，在 configState.mu 临界区内原子拒绝，绝不落盘、绝不触发 /_internal/init，并返回 *ConfigRevisionConflictError 与当前最新 rev；
+//   - 未携带条件头时保持无条件保存；保存成功返回最终落盘版本号（含 Init 期间并发追赶后的最新 rev）。
+func (m *Manager) SavePluginConfigWithCondition(ctx context.Context, pluginID string, cfg map[string]any, ifMatch, revHeader string) (uint64, uint64, error) {
 	if err := m.beginLifecycleOp(); err != nil {
-		return err
+		return 0, 0, err
 	}
 	defer m.endLifecycleOp()
+
+	cond := parseConfigWriteCondition(ifMatch, revHeader)
 
 	canonicalID := strings.TrimSpace(pluginID)
 	if initial := m.findPlugin(pluginID); initial != nil {
@@ -3451,7 +3517,7 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 	defer opLock.Unlock()
 
 	if m.isClosed() {
-		return ErrManagerClosed
+		return 0, 0, ErrManagerClosed
 	}
 
 	mp := m.findPlugin(canonicalID)
@@ -3461,13 +3527,19 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 	}
 	st := m.configState(ns)
 
-	// 在短持 configState.mu 临界区内原子完成“读旧快照 + 写新配置 + 推进版本号”，调用插件 Init 前立即释放以杜绝死锁。
+	// 在短持 configState.mu 临界区内原子完成“CAS 校验 + 读旧快照 + 写新配置 + 推进版本号”，调用插件 Init 前立即释放以杜绝死锁。
 	st.mu.Lock()
+	if !cond.matches(st.rev) {
+		cur := st.rev
+		st.mu.Unlock()
+		return 0, cur, &ConfigRevisionConflictError{Current: cur}
+	}
 	// BUG-252：读取旧配置快照失败时必须 fail-closed 立即中止保存，严禁以空 map 作为回滚快照覆盖持久化旧配置。
 	oldCfg, oldErr := m.getConfigLocked(ctx, ns)
 	if oldErr != nil {
+		cur := st.rev
 		st.mu.Unlock()
-		return fmt.Errorf("读取插件 %s 旧配置快照失败，中止保存: %w", pluginID, oldErr)
+		return 0, cur, fmt.Errorf("读取插件 %s 旧配置快照失败，中止保存: %w", pluginID, oldErr)
 	}
 	if oldCfg == nil {
 		oldCfg = map[string]any{}
@@ -3475,15 +3547,16 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 	oldSnapshot := deepCloneJSONMap(oldCfg)
 	committedCfg := deepCloneJSONMap(cfg)
 	if err := m.saveConfigLocked(ctx, ns, committedCfg); err != nil {
+		cur := st.rev
 		st.mu.Unlock()
-		return err
+		return 0, cur, err
 	}
 	st.rev++
 	writeRev := st.rev
 	st.mu.Unlock()
 
 	if mp == nil {
-		return nil
+		return writeRev, writeRev, nil
 	}
 	mp.mu.RLock()
 	rt := mp.runtime
@@ -3494,7 +3567,7 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 	mpDir := mp.dir
 	mp.mu.RUnlock()
 	if uninstalled {
-		return nil
+		return writeRev, writeRev, nil
 	}
 	if state == StateRunning && rt != nil && rt.Client() != nil {
 		dataDir, tempDir, _ := ensurePluginPrivateDirs(m.configDir(), manifest.ID)
@@ -3537,7 +3610,7 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 			shouldRollback := !mp.uninstalled && !m.isClosed() && !mp.launchAborted
 			mp.mu.RUnlock()
 			if !shouldRollback {
-				return initFailErr
+				return 0, m.configRevision(ns), initFailErr
 			}
 
 			st.mu.Lock()
@@ -3555,8 +3628,8 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 				}
 			} else {
 				latestAfterFail, _ = m.getConfigLocked(context.Background(), ns)
-				latestRevAfterFail = st.rev
 			}
+			latestRevAfterFail = st.rev
 			st.mu.Unlock()
 
 			if !superseded && rbErr != nil {
@@ -3564,7 +3637,7 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 					"init_error":     initFailErr.Error(),
 					"rollback_error": rbErr.Error(),
 				})
-				return fmt.Errorf("%w（且回滚旧配置失败: %v）", initFailErr, rbErr)
+				return 0, latestRevAfterFail, fmt.Errorf("%w（且回滚旧配置失败: %v）", initFailErr, rbErr)
 			}
 
 			needRestartRecover := !sameRuntime
@@ -3585,7 +3658,7 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 						"init_error":    initFailErr.Error(),
 						"recover_error": recErr.Error(),
 					})
-					return fmt.Errorf("%w（已回滚旧配置，但恢复插件运行失败: %v）", initFailErr, recErr)
+					return 0, m.configRevision(ns), fmt.Errorf("%w（已回滚旧配置，但恢复插件运行失败: %v）", initFailErr, recErr)
 				}
 			} else if superseded && sameRuntime && latestAfterFail != nil {
 				// 期间已有更新的 /host/v1/config 提交且进程仍健康存活：尽力将最新落盘配置同步回运行时，避免内存残留被拒配置。
@@ -3595,13 +3668,13 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 						if m.commitRuntimeInitStateLocked(mp, rt, gen, latestRevAfterFail, syncResp, true) {
 							st.mu.Unlock()
 							m.notifyLifecycle(manifest.ID, "config_updated")
-							return initFailErr
+							return 0, latestRevAfterFail, initFailErr
 						}
 					}
 					st.mu.Unlock()
 				}
 			}
-			return initFailErr
+			return 0, m.configRevision(ns), initFailErr
 		}
 
 		// Init 成功：若在 Init 飞行期间插件内部 /host/v1/config 提交了更新配置（st.rev != appliedRev），
@@ -3616,12 +3689,12 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 				if sameRuntime {
 					m.notifyLifecycle(manifest.ID, "config_updated")
 				}
-				return nil
+				return appliedRev, appliedRev, nil
 			}
 			latestCfg, readErr := m.getConfigLocked(ctx, ns)
 			st.mu.Unlock()
 			if readErr != nil {
-				return nil
+				return curRev, curRev, nil
 			}
 			if latestCfg == nil {
 				latestCfg = map[string]any{}
@@ -3635,7 +3708,7 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 					if sameRuntime {
 						m.notifyLifecycle(manifest.ID, "config_updated")
 					}
-					return nil
+					return curRev, curRev, nil
 				}
 				st.mu.Unlock()
 				appliedCfg = deepCloneJSONMap(latestCfg)
@@ -3647,7 +3720,7 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 			stillSame := !mp.uninstalled && mp.runtime == rt && mp.runtimeGen == gen && mp.state == StateRunning
 			mp.mu.RUnlock()
 			if !stillSame {
-				return nil
+				return curRev, curRev, nil
 			}
 
 			nextResp, nextErr := applyInit(latestCfg)
@@ -3655,7 +3728,7 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 				m.logHost("WARN", "plugin:"+manifest.ID, "同步并发更新的最新配置至运行时失败", map[string]any{
 					"error": nextErr.Error(),
 				})
-				return nextErr
+				return 0, m.configRevision(ns), nextErr
 			}
 			appliedCfg = deepCloneJSONMap(latestCfg)
 			appliedRev = curRev
@@ -3664,13 +3737,15 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 
 		// 达到最大追赶轮次（例如插件每次 Init 都会主动写入变动字段）：应用最后一次成功响应，且仅清理 <= appliedRev 的脏标记。
 		st.mu.Lock()
-		sameRuntime := m.commitRuntimeInitStateLocked(mp, rt, gen, appliedRev, initResp, st.rev == appliedRev)
+		finalRev := st.rev
+		sameRuntime := m.commitRuntimeInitStateLocked(mp, rt, gen, appliedRev, initResp, finalRev == appliedRev)
 		st.mu.Unlock()
 		if sameRuntime {
 			m.notifyLifecycle(manifest.ID, "config_updated")
 		}
+		return finalRev, finalRev, nil
 	}
-	return nil
+	return writeRev, writeRev, nil
 }
 
 // commitRuntimeInitStateLocked 假定调用方已持有对应 namespace 的 configState.mu（锁序：opLock -> configState.mu -> mp.mu）。
@@ -3878,7 +3953,7 @@ func (m *Manager) saveConfigBridge(ctx context.Context, mp *managedPlugin, ns st
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if !cond.matches(st.rev) {
-		return 0, st.rev, &configRevisionConflictError{current: st.rev}
+		return 0, st.rev, &ConfigRevisionConflictError{Current: st.rev}
 	}
 	if err := m.saveConfigLocked(ctx, ns, deepCloneJSONMap(cfg)); err != nil {
 		return 0, st.rev, err

@@ -30,6 +30,9 @@ const (
 	HeaderCallerPlugin     = "X-MP-Caller-Plugin"
 	HeaderCallDepth        = "X-MP-Call-Depth"
 	HeaderHostRejectReason = "X-MP-Host-Reject-Reason" // 区分宿主 403 拒绝类型：auth（权限/令牌）| policy（SSRF/安全策略）
+	HeaderConfigRevision   = "X-Config-Revision"       // 插件配置单调递增修订版本号（十进制无符号整数）
+	HeaderETag             = "ETag"                    // 插件配置乐观锁实体标签（如 "cfg-rev-1"）
+	HeaderIfMatch          = "If-Match"                // 插件配置条件写入乐观锁请求头
 )
 
 // 宿主能力桥 403 拒绝原因标准枚举（写入 HeaderHostRejectReason）。
