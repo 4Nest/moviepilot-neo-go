@@ -694,6 +694,7 @@ export function WorkflowActionForm({
       if (!seen.has('local')) out.unshift({ value: 'local', label: '本地存储' })
       if (!seen.has('u115')) out.push({ value: 'u115', label: '115 网盘' })
       if (!seen.has('u139')) out.push({ value: 'u139', label: '移动云盘' })
+      if (!seen.has('guangya')) out.push({ value: 'guangya', label: '光鸭云盘' })
       return out
     },
     enabled: needStorages,
@@ -1230,6 +1231,7 @@ export function WorkflowActionForm({
           { value: 'local', label: '本地存储' },
           { value: 'u115', label: '115 网盘' },
           { value: 'u139', label: '移动云盘' },
+          { value: 'guangya', label: '光鸭云盘' },
         ]
         return (
           <div className="space-y-3">
@@ -1261,6 +1263,7 @@ export function WorkflowActionForm({
           { value: 'local', label: '本地存储' },
           { value: 'u115', label: '115 网盘' },
           { value: 'u139', label: '移动云盘' },
+          { value: 'guangya', label: '光鸭云盘' },
         ]
         return (
           <div className="space-y-3">

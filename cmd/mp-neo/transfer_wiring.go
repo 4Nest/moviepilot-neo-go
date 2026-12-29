@@ -23,6 +23,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -1079,6 +1080,7 @@ func (w *strmWriterAdapter) SafeDeleteStrm(ctx context.Context, strmPath string)
 type cloudExecAdapter struct {
 	client    *cloud115.Client
 	c139      *cloud139.Client
+	cGuangya  *cloudguangya.Client
 	treeStore cloud115.CloudTreeStore
 	database  *db.DB
 }
@@ -1112,6 +1114,13 @@ func (a *cloudExecAdapter) EnsureCloudFolder(ctx context.Context, storageSlug st
 			return errors.New("cloud139.Client 未初始化")
 		}
 		_, err := a.c139.EnsureFolder(ctx, norm)
+		return err
+	}
+	if normalizeCloudStorageSlug(storageSlug) == "guangya" {
+		if a == nil || a.cGuangya == nil {
+			return errors.New("cloudguangya.Client 未初始化")
+		}
+		_, err := a.cGuangya.EnsureFolder(ctx, norm)
 		return err
 	}
 	if a == nil || a.client == nil {
@@ -1185,6 +1194,75 @@ func (a *cloudExecAdapter) UploadToCloudWithOptions(ctx context.Context, storage
 			CloudPath:    finalPath,
 			FileSize:     item.Size,
 			SHA1:         res.FileSHA256,
+			Rapid:        res.Rapid,
+		}, nil
+	}
+
+	if normalizeCloudStorageSlug(storageSlug) == "guangya" {
+		if a == nil || a.cGuangya == nil {
+			return nil, errors.New("cloudguangya.Client 未初始化")
+		}
+		dirItem, err := a.cGuangya.EnsureFolder(ctx, cloudDir)
+		if err != nil {
+			return nil, err
+		}
+		var cb func(uploaded, total int64)
+		if opts.OnProgress != nil {
+			startedAt := time.Now()
+			cb = func(uploaded, total int64) {
+				pct := 0.0
+				if total > 0 {
+					pct = float64(uploaded) * 100 / float64(total)
+					if pct > 100 {
+						pct = 100
+					}
+				}
+				elapsed := time.Since(startedAt).Seconds()
+				var speed int64
+				var eta int64
+				if elapsed > 0.2 && uploaded > 0 {
+					speed = int64(float64(uploaded) / elapsed)
+					if speed > 0 && total > uploaded {
+						eta = (total - uploaded) / speed
+					}
+				}
+				opts.OnProgress(chain.UploadProgressSnapshot{
+					Stage:            "uploading",
+					UploadedBytes:    uploaded,
+					TotalBytes:       total,
+					Percent:          pct,
+					SpeedBytesPerSec: speed,
+					ETASeconds:       eta,
+				})
+			}
+		}
+		res, err := a.cGuangya.UploadWithOptions(ctx, *dirItem, localPath, baseName, cloudguangya.UploadOptions{
+			RapidOnly:  opts.RapidOnly,
+			OnProgress: cb,
+		})
+		if err != nil {
+			if errors.Is(err, cloudguangya.ErrRapidUploadMiss) {
+				var fileSize int64
+				if fi, serr := os.Stat(localPath); serr == nil {
+					fileSize = fi.Size()
+				}
+				return &chain.CloudUploadResult{
+					CloudPath:  norm,
+					FileSize:   fileSize,
+					Rapid:      false,
+					NeedUpload: true,
+				}, nil
+			}
+			return nil, err
+		}
+		if res == nil || strings.TrimSpace(res.FileID) == "" {
+			return nil, errors.New("cloudguangya 上传未返回文件元数据")
+		}
+		return &chain.CloudUploadResult{
+			RemoteFileID: res.FileID,
+			CloudPath:    norm,
+			FileSize:     res.Size,
+			SHA1:         res.MD5,
 			Rapid:        res.Rapid,
 		}, nil
 	}
@@ -1285,6 +1363,12 @@ func (a *cloudExecAdapter) RenameCloudFile(ctx context.Context, storageSlug, rem
 		}
 		return err
 	}
+	if normalizeCloudStorageSlug(storageSlug) == "guangya" {
+		if a == nil || a.cGuangya == nil {
+			return errors.New("cloudguangya.Client 未初始化")
+		}
+		return a.cGuangya.Rename(ctx, remoteFileID, newFileName)
+	}
 	if a == nil || a.client == nil {
 		return errors.New("cloud115.Client 未初始化")
 	}
@@ -1344,6 +1428,56 @@ func (a *cloudExecAdapter) MoveCloudFile(ctx context.Context, storageSlug, remot
 			} else {
 				// 无法即时定位移动后文件名时兜底失效旧节点缓存，防止陈旧路径滞留
 				_ = ts.DeleteNode(ctx, "u139", remoteFileID)
+			}
+		}
+		return res, nil
+	}
+	if normalizeCloudStorageSlug(storageSlug) == "guangya" {
+		if a == nil || a.cGuangya == nil {
+			return nil, errors.New("cloudguangya.Client 未初始化")
+		}
+		dirItem, err := a.cGuangya.EnsureFolder(ctx, normDir)
+		if err != nil {
+			return nil, err
+		}
+		dirID := strings.TrimSpace(dirItem.FileID)
+		if err := a.cGuangya.Move(ctx, []string{remoteFileID}, dirID); err != nil {
+			return nil, err
+		}
+		res := &chain.CloudUploadResult{
+			RemoteFileID: remoteFileID,
+		}
+		var matchedItem *cloudguangya.FileItem
+		if entries, lerr := a.cGuangya.ListDir(ctx, dirID, normDir); lerr == nil {
+			for i := range entries {
+				if strings.TrimSpace(entries[i].FileID) == strings.TrimSpace(remoteFileID) {
+					matchedItem = &entries[i]
+					break
+				}
+			}
+		}
+		if matchedItem != nil {
+			res.FileSize = matchedItem.Size
+			if strings.TrimSpace(matchedItem.Path) != "" {
+				res.CloudPath = path.Clean("/" + strings.TrimLeft(strings.TrimSpace(matchedItem.Path), "/"))
+			} else if strings.TrimSpace(matchedItem.Name) != "" {
+				res.CloudPath = path.Join(normDir, strings.TrimSpace(matchedItem.Name))
+			}
+		}
+		if ts := a.resolveTreeStore(); ts != nil {
+			if matchedItem != nil && res.CloudPath != "" {
+				_ = ts.UpsertNode(ctx, cloud115.CloudTreeNode{
+					StorageSlug:  "guangya",
+					RemoteFileID: remoteFileID,
+					ParentCID:    dirID,
+					CloudPath:    res.CloudPath,
+					SHA1:         res.SHA1,
+					FileSize:     res.FileSize,
+					IsDir:        matchedItem.IsDir,
+					UpdatedAt:    time.Now().UTC(),
+				})
+			} else {
+				_ = ts.DeleteNode(ctx, "guangya", remoteFileID)
 			}
 		}
 		return res, nil
@@ -1414,6 +1548,29 @@ func (a *cloudExecAdapter) StatCloudPath(ctx context.Context, storageSlug, cloud
 		}
 		return stat, nil
 	}
+	if normalizeCloudStorageSlug(storageSlug) == "guangya" {
+		if a == nil || a.cGuangya == nil {
+			return nil, errors.New("cloudguangya.Client 未初始化")
+		}
+		item, err := a.cGuangya.GetItemStrict(ctx, norm)
+		if err != nil || item == nil {
+			return nil, err
+		}
+		var modTS int64
+		if !item.ModifiedAt.IsZero() {
+			modTS = item.ModifiedAt.Unix()
+		}
+		stat := &chain.CloudFileStat{
+			RemoteFileID: item.FileID,
+			Size:         item.Size,
+			ModifyTime:   modTS,
+			IsDir:        item.IsDir,
+		}
+		if item.IsDir && item.FileID != "" {
+			stat.Size, stat.ModifyTime = a.calcCloudGuangyaDirStat(ctx, item.FileID, norm, modTS)
+		}
+		return stat, nil
+	}
 	if a == nil || a.client == nil {
 		return nil, errors.New("cloud115.Client 未初始化")
 	}
@@ -1451,6 +1608,35 @@ func (a *cloudExecAdapter) calcCloud139DirStat(ctx context.Context, dirID, dirPa
 		for _, ch := range children {
 			if ch.ModifyTime > latestMod {
 				latestMod = ch.ModifyTime
+			}
+			if ch.IsDir && ch.FileID != "" {
+				queue = append(queue, dirNode{id: ch.FileID, path: ch.Path})
+			} else {
+				totalSize += ch.Size
+			}
+		}
+	}
+	return totalSize, latestMod
+}
+
+func (a *cloudExecAdapter) calcCloudGuangyaDirStat(ctx context.Context, dirID, dirPath string, fallbackMod int64) (int64, int64) {
+	var totalSize int64
+	latestMod := fallbackMod
+	type dirNode struct {
+		id   string
+		path string
+	}
+	queue := []dirNode{{id: dirID, path: dirPath}}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		children, err := a.cGuangya.ListDir(ctx, cur.id, cur.path)
+		if err != nil {
+			continue
+		}
+		for _, ch := range children {
+			if !ch.ModifiedAt.IsZero() && ch.ModifiedAt.Unix() > latestMod {
+				latestMod = ch.ModifiedAt.Unix()
 			}
 			if ch.IsDir && ch.FileID != "" {
 				queue = append(queue, dirNode{id: ch.FileID, path: ch.Path})
@@ -1522,6 +1708,32 @@ func (a *cloudExecAdapter) ListCloudDir(ctx context.Context, storageSlug, cloudD
 		}
 		return item.FileID, out, nil
 	}
+	if normalizeCloudStorageSlug(storageSlug) == "guangya" {
+		if a == nil || a.cGuangya == nil {
+			return "", nil, errors.New("cloudguangya.Client 未初始化")
+		}
+		item, err := a.cGuangya.GetItemStrict(ctx, norm)
+		if err != nil || item == nil {
+			return "", nil, err
+		}
+		if !item.IsDir {
+			return "", nil, fmt.Errorf("cloudguangya 路径不是目录: %s", norm)
+		}
+		children, lerr := a.cGuangya.ListDir(ctx, item.FileID, norm)
+		if lerr != nil {
+			return "", nil, lerr
+		}
+		out := make([]chain.CloudDirEntry, 0, len(children))
+		for _, ch := range children {
+			out = append(out, chain.CloudDirEntry{
+				Name:         ch.Name,
+				Path:         ch.Path,
+				RemoteFileID: ch.FileID,
+				IsDir:        ch.IsDir,
+			})
+		}
+		return item.FileID, out, nil
+	}
 	if a == nil || a.client == nil {
 		return "", nil, errors.New("cloud115.Client 未初始化")
 	}
@@ -1552,7 +1764,7 @@ func isCloudTransferNotFoundErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, cloud115.ErrNotFound) || errors.Is(err, cloud139.ErrNotFound) {
+	if errors.Is(err, cloud115.ErrNotFound) || errors.Is(err, cloud139.ErrNotFound) || errors.Is(err, cloudguangya.ErrNotFound) {
 		return true
 	}
 	low := strings.ToLower(err.Error())
@@ -1636,6 +1848,39 @@ func (a *cloudExecAdapter) DeleteCloudFile(ctx context.Context, storageSlug, rem
 			return err
 		}
 		cleanupTreeCache("u139", fid, cloudPath, isDir)
+		return nil
+	}
+
+	if slug == "guangya" {
+		if a == nil || a.cGuangya == nil {
+			return errors.New("cloudguangya.Client 未初始化")
+		}
+		if normTarget != "" {
+			item, err := a.cGuangya.GetItemStrict(ctx, normTarget)
+			if err != nil {
+				if isCloudTransferNotFoundErr(err) {
+					return nil
+				}
+				return err
+			}
+			if item == nil {
+				return nil
+			}
+			if fid != "" && strings.TrimSpace(item.FileID) != "" && strings.TrimSpace(item.FileID) != fid {
+				return fmt.Errorf("光鸭云盘旧路径 %s 当前文件 ID(%s) 与期望(%s) 不一致，已拒绝删除", normTarget, item.FileID, fid)
+			}
+			if strings.TrimSpace(item.FileID) != "" {
+				fid = strings.TrimSpace(item.FileID)
+			}
+			isDir = item.IsDir
+		}
+		if fid == "" {
+			return nil
+		}
+		if err := a.cGuangya.Delete(ctx, []string{fid}); err != nil && !isCloudTransferNotFoundErr(err) {
+			return err
+		}
+		cleanupTreeCache("guangya", fid, cloudPath, isDir)
 		return nil
 	}
 
@@ -2255,6 +2500,7 @@ type transferJobDeps struct {
 	EpisodeRemapHooks      domain.EpisodeRemapHookInvoker
 	CloudGuardChecker      transferCloudGuardChecker
 	Cloud115               *cloud115.Client
+	CloudGuangya           *cloudguangya.Client
 	TreeSync               *cloud115.TreeSynchronizer
 	U115Monitor            *u115DirectoryMonitor
 	DefaultStrmRoot        string
@@ -4204,14 +4450,12 @@ func isCloudDestPolicy(pol resolvedDirectoryPolicy) bool {
 	if isCloudStorageLabel(pol.DestStorage) {
 		return true
 	}
-	return pol.Mode == chain.TransferModeLocalUpload115 ||
-		pol.Mode == chain.TransferModeLocalRapid115 ||
-		pol.Mode == chain.TransferModeCloud115Move
+	return chain.IsCloudTransferMode(pol.Mode)
 }
 
 func isCloudStorageLabel(s string) bool {
 	low := normalizeCloudStorageSlug(s)
-	return low == "u115" || low == "u139"
+	return low == "u115" || low == "u139" || low == "guangya"
 }
 
 func normalizeWiringCloudPath(p string) string {

@@ -44,6 +44,36 @@ export interface Cloud139StatusInfo {
   root_id?: string
 }
 
+export interface CloudGuangyaStatusInfo {
+  configured?: boolean
+  healthy?: boolean
+  error?: string
+  user_id_masked?: string
+  user_name?: string
+  updated_at?: number
+  total?: number
+  available?: number
+  used?: number
+  total_format?: string
+  used_format?: string
+  remain_format?: string
+  root_id?: string
+  has_custom_client_id?: boolean
+}
+
+export interface GuangyaOfflineTask {
+  task_id: string
+  file_name: string
+  total_size: number
+  status: number
+  status_text: string
+  progress: number
+  file_id?: string
+  is_dir?: boolean
+  url?: string
+  create_time?: number
+}
+
 export interface StorageStat {
   total_storage: number
   used_storage: number

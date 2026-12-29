@@ -49,6 +49,7 @@ import { api } from '@/lib/api/client'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { resolveCloud115AvatarUrl } from '@/lib/mediaImage'
 import type { Cloud115AccountInfo, Cloud139StatusInfo } from '@/lib/api/types'
+import { CloudGuangyaAuthPanel } from './CloudGuangyaAuthPanel'
 import { useUIStore } from '@/stores/uiStore'
 import {
   parsePathMappingLinesDetailed,
@@ -1278,7 +1279,7 @@ export function StorageModal({
 
   const handleSubmit = () => {
     if (!isSupportedStorageType(draft.type)) {
-      toast.error('当前仅原生支持本地存储、115 网盘与中国移动云盘，不支持保存该迁移遗留存储类型')
+      toast.error('当前仅原生支持本地存储、115 网盘、中国移动云盘与光鸭云盘，不支持保存该迁移遗留存储类型')
       return
     }
     if (!draft.name.trim()) {
@@ -1333,12 +1334,13 @@ export function StorageModal({
     { value: 'local', label: '本地存储' },
     { value: 'u115', label: '115 网盘' },
     { value: 'u139', label: '中国移动云盘' },
+    { value: 'guangya', label: '光鸭云盘' },
   ]
   const storageTypeOptions = isLegacyUnsupported
     ? [{ value: typeKey, label: `${STORAGE_TYPE_META[typeKey]?.label || draft.type}（暂不支持）` }]
     : allStorageOptions.filter(opt => {
         if (storageScope === 'local') return opt.value === 'local'
-        if (storageScope === 'cloud') return opt.value === 'u115' || opt.value === 'u139'
+        if (storageScope === 'cloud') return opt.value === 'u115' || opt.value === 'u139' || opt.value === 'guangya'
         return true
       })
 
@@ -1361,7 +1363,7 @@ export function StorageModal({
               <div className="space-y-1">
                 <div className="font-semibold">暂不支持（迁移遗留）</div>
                 <p className="text-xs leading-5">
-                  MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）与中国移动云盘（u139）。此
+                  MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）、中国移动云盘（u139）与光鸭云盘（guangya）。此
                   「{STORAGE_TYPE_META[typeKey]?.label || draft.type}」配置为旧版迁移遗留项，当前仅供只读查看，建议直接在存储列表中删除或改用受支持存储。
                 </p>
               </div>
@@ -1732,6 +1734,31 @@ export function StorageModal({
                   </p>
                 </div>
               </div>
+            )}
+
+            {typeKey === 'guangya' && (
+              <CloudGuangyaAuthPanel
+                open={open}
+                isNew={isNew}
+                config={draft.config || {}}
+                onUpdateConfig={updateCfg}
+                onAuthorized={() => {
+                  setCloudAuthedHint('光鸭云盘已授权')
+                  onCloudAuthorized?.()
+                }}
+                onCleared={() => {
+                  setDraft(prev => {
+                    if (!prev) return prev
+                    const nextCfg = { ...(prev.config || {}) }
+                    delete nextCfg.refresh_token
+                    delete nextCfg.access_token
+                    delete nextCfg.user_id
+                    delete nextCfg.user_name
+                    return { ...prev, config: nextCfg }
+                  })
+                  onCloudAuthorized?.()
+                }}
+              />
             )}
           </div>
         </DialogBody>

@@ -47,6 +47,7 @@ import { normalizeNeoWarpMetrics, type RawNeoWarpMetrics } from '@/lib/formatMet
 import type {
   Cloud115AccountInfo,
   Cloud139StatusInfo,
+  CloudGuangyaStatusInfo,
   CloudGuardStatus,
   DownloaderInfo,
   DownloadingTask,
@@ -1280,6 +1281,14 @@ export default function DashboardPage() {
     staleTime: 60_000,
   })
 
+  const cloudGuangyaUsageQ = useQuery({
+    queryKey: ['storage', 'usage', 'guangya'],
+    queryFn: () => api.get<CloudGuangyaStatusInfo>('storage/usage/guangya').catch(() => null),
+    enabled: isSuperuser,
+    retry: false,
+    staleTime: 60_000,
+  })
+
   const cloudGuardQ = useQuery({
     queryKey: ['cloud', 'guard'],
     queryFn: async () => {
@@ -1537,6 +1546,7 @@ export default function DashboardPage() {
         (cloudGuardQ.data?.state !== 'unconfigured' && (cloudGuardQ.data?.has_cookie || cloudGuardQ.data?.has_openapi)),
     )
     const is139Configured = Boolean(cloud139UsageQ.data?.configured)
+    const isGuangyaConfigured = Boolean(cloudGuangyaUsageQ.data?.configured)
     const warp = warpQ.data
     const isWarpInactive =
       !warp?.enabled &&
@@ -1545,7 +1555,7 @@ export default function DashboardPage() {
       (warp?.redirect_hit_rate ?? 0) === 0 &&
       (warp?.avg_latency_ms ?? 0) === 0
 
-    return !is115Configured && !is139Configured && isWarpInactive
+    return !is115Configured && !is139Configured && !isGuangyaConfigured && isWarpInactive
   }, [
     editLayout,
     isSuperuser,
@@ -1559,6 +1569,7 @@ export default function DashboardPage() {
     cloudGuardQ.isError,
     cloudGuardQ.data,
     cloud139UsageQ.data,
+    cloudGuangyaUsageQ.data,
     warpQ.isLoading,
     warpQ.isFetched,
     warpQ.isError,
@@ -1615,8 +1626,10 @@ export default function DashboardPage() {
     else if (cloudGuardQ.isError) issues.push('115 状态异常')
     const c139 = cloud139UsageQ.data
     if (c139?.configured && c139.healthy === false) issues.push('移动云盘异常')
+    const gy = cloudGuangyaUsageQ.data
+    if (gy?.configured && gy.healthy === false) issues.push('光鸭云盘异常')
     return issues.length > 0 ? issues.join(' · ') : null
-  }, [cloudGuardQ.data, cloudGuardQ.isError, cloud139UsageQ.data])
+  }, [cloudGuardQ.data, cloudGuardQ.isError, cloud139UsageQ.data, cloudGuangyaUsageQ.data])
 
   const navigate = useNavigate()
   const [dismissedDecisions, setDismissedDecisions] = useState<string[]>([])
@@ -1892,14 +1905,16 @@ export default function DashboardPage() {
             account={cloud115UsageQ.data}
             guard={cloudGuardQ.data}
             cloud139={cloud139UsageQ.data}
+            cloudGuangya={cloudGuangyaUsageQ.data}
             loading={cloud115UsageQ.isLoading && !cloudGuardQ.data && !cloud115UsageQ.isError}
             error={cloud115UsageQ.isError ? cloud115UsageQ.error || true : null}
             guardError={cloudGuardQ.isError ? cloudGuardQ.error || true : null}
-            retrying={(cloud115UsageQ.isFetching || cloudGuardQ.isFetching || cloud139UsageQ.isFetching) && !cloud115UsageQ.isLoading}
+            retrying={(cloud115UsageQ.isFetching || cloudGuardQ.isFetching || cloud139UsageQ.isFetching || cloudGuangyaUsageQ.isFetching) && !cloud115UsageQ.isLoading}
             onRetry={() => {
               void cloud115UsageQ.refetch()
               void cloudGuardQ.refetch()
               void cloud139UsageQ.refetch()
+              void cloudGuangyaUsageQ.refetch()
             }}
           />
         )

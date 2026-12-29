@@ -7,6 +7,7 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
@@ -17,16 +18,19 @@ func normalizeCloudStorageSlug(raw string) string {
 		return "u115"
 	case "139", "u139", "139yun", "cloud139", "mobile139":
 		return "u139"
+	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
+		return "guangya"
 	default:
 		return s
 	}
 }
 
-// multiCloudLinkResolver 在 L4 统一实现 domain.CloudLinkResolver，按 StorageSlug 路由至 115 或移动云盘，
-// 保持 L2 internal/cloud115、internal/cloud139、internal/strm、internal/mediaproxy 严格零互导。
+// multiCloudLinkResolver 在 L4 统一实现 domain.CloudLinkResolver，按 StorageSlug 路由至 115 / 移动云盘 / 光鸭云盘，
+// 保持 L2 internal/cloud115、internal/cloud139、internal/cloudguangya、internal/strm、internal/mediaproxy 严格零互导。
 type multiCloudLinkResolver struct {
-	c115 *cloud115.Client
-	c139 *cloud139.Client
+	c115    *cloud115.Client
+	c139    *cloud139.Client
+	cGuangya *cloudguangya.Client
 }
 
 var _ domain.CloudLinkResolver = (*multiCloudLinkResolver)(nil)
@@ -41,6 +45,11 @@ func (r *multiCloudLinkResolver) ResolveDirectLink(ctx context.Context, req doma
 			return nil, errors.New("移动云盘客户端未初始化")
 		}
 		return r.c139.ResolveDirectLink(ctx, req)
+	case "guangya":
+		if r.cGuangya == nil {
+			return nil, errors.New("光鸭云盘客户端未初始化")
+		}
+		return r.cGuangya.ResolveDirectLink(ctx, req)
 	default:
 		if r.c115 == nil {
 			return nil, errors.New("115 客户端未初始化")
@@ -59,6 +68,11 @@ func (r *multiCloudLinkResolver) PrewarmDirectLink(ctx context.Context, req doma
 			return errors.New("移动云盘客户端未初始化")
 		}
 		return r.c139.PrewarmDirectLink(ctx, req)
+	case "guangya":
+		if r.cGuangya == nil {
+			return errors.New("光鸭云盘客户端未初始化")
+		}
+		return r.cGuangya.PrewarmDirectLink(ctx, req)
 	default:
 		if r.c115 == nil {
 			return errors.New("115 客户端未初始化")
@@ -75,6 +89,11 @@ func (r *multiCloudLinkResolver) GuardState(ctx context.Context, storageSlug str
 	case "u139":
 		if r.c139 != nil {
 			return r.c139.GuardState(ctx, storageSlug)
+		}
+		return domain.CloudGuardState{}
+	case "guangya":
+		if r.cGuangya != nil {
+			return r.cGuangya.GuardState(ctx, storageSlug)
 		}
 		return domain.CloudGuardState{}
 	default:

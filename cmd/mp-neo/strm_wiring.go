@@ -17,6 +17,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
@@ -216,7 +217,17 @@ func normalizeAuditCloudPath(raw string) string {
 // - 若旧 RemoteFileID 已迁往他处且原路径无文件 -> 返回 Exists=false, Reason="stale_moved"；
 // - 若云端原路径存在合法非目录文件（含同路径覆盖上传导致 FileID / PickCode 变更）-> 返回 Exists=true 及最新 NewRemoteFileID / NewPickCode，
 //   触发 PlayHealth / Auditor 原地原子自愈重建 .strm，严禁把同路径覆写误删为死链。
-func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool) strm.CloudExistenceCheckerEx {
+func firstGuangyaClient(extra []*cloudguangya.Client) *cloudguangya.Client {
+	for _, c := range extra {
+		if c != nil {
+			return c
+		}
+	}
+	return nil
+}
+
+func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool, guangyaClients ...*cloudguangya.Client) strm.CloudExistenceCheckerEx {
+	cloudGuangyaClient := firstGuangyaClient(guangyaClients)
 	return func(ctx context.Context, rec *domain.StrmRecord) (strm.CloudExistenceResult, error) {
 		if rec == nil {
 			return strm.CloudExistenceResult{Exists: false}, nil
@@ -297,6 +308,48 @@ func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, c
 			return strm.CloudExistenceResult{Exists: true}, nil
 		}
 
+		// 光鸭云盘 guangya 存在性核验
+		if slug == "guangya" {
+			if cloudGuangyaClient == nil || !cloudGuangyaClient.HasAuth() {
+				if driftedInCache {
+					return strm.CloudExistenceResult{Exists: false, Reason: "stale_moved"}, nil
+				}
+				return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, nil
+			}
+			if rec.CloudPath != "" {
+				item, err := cloudGuangyaClient.GetItemStrict(ctx, rec.CloudPath)
+				if err != nil {
+					if err == cloudguangya.ErrNotFound {
+						reason := ""
+						if driftedInCache {
+							reason = "stale_moved"
+						}
+						return strm.CloudExistenceResult{Exists: false, Reason: reason}, nil
+					}
+					return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, err
+				}
+				if item == nil || item.IsDir {
+					return strm.CloudExistenceResult{Exists: false}, nil
+				}
+				newFID := strings.TrimSpace(item.FileID)
+				if database != nil && newFID != "" {
+					_ = database.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
+						StorageSlug:  "guangya",
+						RemoteFileID: newFID,
+						ParentCID:    strings.TrimSpace(item.ParentID),
+						CloudPath:    rec.CloudPath,
+						IsDir:        false,
+						FileSize:     item.Size,
+					})
+				}
+				return strm.CloudExistenceResult{
+					Exists:          true,
+					NewRemoteFileID: newFID,
+				}, nil
+			}
+			return strm.CloudExistenceResult{Exists: true}, nil
+		}
+
 		if cloudClient == nil || (!cloudClient.HasOpenAPIChannel() && !cloudClient.HasCookieChannel()) {
 			if driftedInCache {
 				return strm.CloudExistenceResult{Exists: false, Reason: "stale_moved"}, nil
@@ -364,8 +417,8 @@ func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, c
 	}
 }
 
-func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool) strm.CloudExistenceChecker {
-	ex := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, cacheFirst)
+func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool, guangyaClients ...*cloudguangya.Client) strm.CloudExistenceChecker {
+	ex := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, cacheFirst, guangyaClients...)
 	return func(ctx context.Context, rec *domain.StrmRecord) (bool, string, error) {
 		res, err := ex(ctx, rec)
 		return res.Exists, res.NewPickCode, err
@@ -375,8 +428,8 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, clo
 // newBatchCloudExistenceChecker 为全盘 STRM 审计构建按批次查询 cloud_file_cache 的云端存在性校验器：
 // 仅按当前批次（<=500 条）涉及的存储与 remote_file_id / cloud_path 分批查库，巡检完该批即释放，避免全量加载十万级大 map；
 // 同时校验 cloud_path 规范化一致性，精准识别共享 remote_file_id 的过期旧路径死链（stale_moved）以及同路径覆写更换 FileID 的原地自愈。
-func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client) strm.CloudBatchExistenceChecker {
-	fallbackEx := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, true)
+func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, guangyaClients ...*cloudguangya.Client) strm.CloudBatchExistenceChecker {
+	fallbackEx := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, true, guangyaClients...)
 	return func(ctx context.Context, entries []domain.StrmAuditEntry) ([]strm.CloudBatchCheckResult, error) {
 		results := make([]strm.CloudBatchCheckResult, len(entries))
 		if len(entries) == 0 {
@@ -500,8 +553,39 @@ func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client
 	}
 }
 
-func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, logger *slog.Logger) *strm.Generator {
+func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, logger *slog.Logger, guangyaClients ...*cloudguangya.Client) *strm.Generator {
+	cloudGuangyaClient := firstGuangyaClient(guangyaClients)
 	lister := func(ctx context.Context, storageSlug, cid, cloudPath string) ([]strm.CloudEntry, error) {
+		if normalizeCloudStorageSlug(storageSlug) == "guangya" {
+			if cloudGuangyaClient == nil {
+				return nil, fmt.Errorf("光鸭云盘客户端未初始化")
+			}
+			normPath := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(cloudPath), "/"))
+			if strings.TrimSpace(cid) == "0" && normPath == "/" {
+				cid = ""
+			}
+			items, err := cloudGuangyaClient.ListDir(ctx, cid, cloudPath)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]strm.CloudEntry, 0, len(items))
+			for _, it := range items {
+				var modTS int64
+				if !it.ModifiedAt.IsZero() {
+					modTS = it.ModifiedAt.Unix()
+				}
+				out = append(out, strm.CloudEntry{
+					FileID:     it.FileID,
+					ParentCID:  it.ParentID,
+					Name:       it.Name,
+					Path:       it.Path,
+					Size:       it.Size,
+					IsDir:      it.IsDir,
+					ModifyTime: modTS,
+				})
+			}
+			return out, nil
+		}
 		if normalizeCloudStorageSlug(storageSlug) == "u139" {
 			if cloud139Client == nil {
 				return nil, fmt.Errorf("移动云盘客户端未初始化")
@@ -554,6 +638,19 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 		return out, nil
 	}
 	resolver := func(ctx context.Context, storageSlug, cloudPath string) (string, error) {
+		if normalizeCloudStorageSlug(storageSlug) == "guangya" {
+			if cloudGuangyaClient == nil {
+				return "", fmt.Errorf("光鸭云盘客户端未初始化")
+			}
+			item, err := cloudGuangyaClient.GetItemStrict(ctx, cloudPath)
+			if err != nil {
+				return "", err
+			}
+			if item == nil {
+				return "", fmt.Errorf("光鸭云盘目录不存在: %s", cloudPath)
+			}
+			return item.FileID, nil
+		}
 		if normalizeCloudStorageSlug(storageSlug) == "u139" {
 			if cloud139Client == nil {
 				return "", fmt.Errorf("移动云盘客户端未初始化")
@@ -1385,7 +1482,7 @@ func handleCloudDirLifeEvent(
 	}
 }
 
-// runPendingMediaInfoBackfill 在对应云盘健康可用时按批次对 pending 状态的 STRM 执行 P2 低优云端 4MB 头探测补全（同时支持 115 与移动云盘 u139）。
+// runPendingMediaInfoBackfill 在对应云盘健康可用时按批次对 pending 状态的 STRM 执行 P2 低优云端 4MB 头探测补全（同时支持 115 / 移动云盘 / 光鸭云盘）。
 func runPendingMediaInfoBackfill(
 	ctx context.Context,
 	database *db.DB,
@@ -1394,19 +1491,25 @@ func runPendingMediaInfoBackfill(
 	cloud139Client *cloud139.Client,
 	maxBatch int,
 	logger *slog.Logger,
+	guangyaClients ...*cloudguangya.Client,
 ) (probed int, failed int) {
 	if database == nil || prober == nil {
 		return 0, 0
 	}
+	cloudGuangyaClient := firstGuangyaClient(guangyaClients)
 	has115 := cloudClient != nil && (cloudClient.HasOpenAPIChannel() || cloudClient.HasCookieChannel())
 	has139 := cloud139Client != nil && cloud139Client.HasAuth()
+	hasGuangya := cloudGuangyaClient != nil && cloudGuangyaClient.HasAuth()
 
-	availableSlugs := make([]string, 0, 7)
+	availableSlugs := make([]string, 0, 12)
 	if has115 && !cloudClient.GuardState(ctx, "u115").Tripped {
 		availableSlugs = append(availableSlugs, "u115", "115")
 	}
 	if has139 && !cloud139Client.GuardState(ctx, "u139").Tripped {
 		availableSlugs = append(availableSlugs, "u139", "139", "139yun", "cloud139", "mobile139")
+	}
+	if hasGuangya && !cloudGuangyaClient.GuardState(ctx, "guangya").Tripped {
+		availableSlugs = append(availableSlugs, "guangya", "guangyapan", "uguangya", "gyp", "gy")
 	}
 	if len(availableSlugs) == 0 {
 		return 0, 0
@@ -1424,6 +1527,10 @@ func runPendingMediaInfoBackfill(
 		slug := normalizeCloudStorageSlug(rec.StorageSlug)
 		if slug == "u139" {
 			if !has139 || cloud139Client.GuardState(ctx, "u139").Tripped {
+				continue
+			}
+		} else if slug == "guangya" {
+			if !hasGuangya || cloudGuangyaClient.GuardState(ctx, "guangya").Tripped {
 				continue
 			}
 		} else {

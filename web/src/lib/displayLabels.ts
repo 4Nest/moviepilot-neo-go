@@ -158,6 +158,9 @@ const STORAGE_LABELS: Record<string, string> = {
   '139': '移动云盘',
   '139yun': '移动云盘',
   cloud139: '移动云盘',
+  guangya: '光鸭云盘',
+  guangyapan: '光鸭云盘',
+  uguangya: '光鸭云盘',
   alipan: '阿里云盘',
   aliyun: '阿里云盘',
   rclone: 'Rclone',
@@ -223,6 +226,7 @@ const STRM_SOURCE_LABELS: Record<string, string> = {
   manual: '手动创建',
   u115: '115 网盘',
   u139: '移动云盘',
+  guangya: '光鸭云盘',
 }
 
 export function formatStrmSourceLabel(raw?: string | null): string {

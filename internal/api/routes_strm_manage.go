@@ -260,6 +260,8 @@ func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request)
 		}
 		if sampleStorage == "u139" {
 			sampleInput.RemoteFileID = "Y3B2f139demofileid8899"
+		} else if sampleStorage == "guangya" {
+			sampleInput.RemoteFileID = "GY9f2a88demofileid7766"
 		} else {
 			sampleInput.PickCode = "ea1b2c3d4e5f"
 		}
@@ -404,7 +406,7 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 			if rawSlug != "" {
 				slug = NormalizeCloudStorageSlug(rawSlug)
 				if !IsSupportedCloudStorage(slug) {
-					writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的云盘存储标识: %s（仅支持 u115 / u139）", rawSlug))
+					writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的云盘存储标识: %s（仅支持 u115 / u139 / guangya）", rawSlug))
 					return
 				}
 			}
@@ -734,20 +736,24 @@ func (s *Server) handleCloudStrmRewrite(w http.ResponseWriter, r *http.Request) 
 }
 
 // availableMediaInfoBackfillStorages 返回当前已登录且未触发风控熔断的可用云盘存储标识列表。
-// 当 Cloud115 与 Cloud139 均未装配（如纯单测仅注入 mock StrmProber）时返回 filtered=false。
+// 当 Cloud115、Cloud139 与 CloudGuangya 均未装配（如纯单测仅注入 mock StrmProber）时返回 filtered=false。
 func (s *Server) availableMediaInfoBackfillStorages(ctx context.Context) (slugs []string, filtered bool) {
-	if s.deps.Cloud115 == nil && s.deps.Cloud139 == nil {
+	if s.deps.Cloud115 == nil && s.deps.Cloud139 == nil && s.deps.CloudGuangya == nil {
 		return nil, false
 	}
 	has115 := s.deps.Cloud115 != nil && (s.deps.Cloud115.HasOpenAPIChannel() || s.deps.Cloud115.HasCookieChannel())
 	has139 := s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth()
+	hasGuangya := s.deps.CloudGuangya != nil && s.deps.CloudGuangya.HasAuth()
 
-	available := make([]string, 0, 8)
+	available := make([]string, 0, 12)
 	if has115 && !s.deps.Cloud115.GuardState(ctx, "u115").Tripped {
 		available = append(available, "u115", "115", "cloud115")
 	}
 	if has139 && !s.deps.Cloud139.GuardState(ctx, "u139").Tripped {
 		available = append(available, "u139", "139", "139yun", "cloud139", "mobile139")
+	}
+	if hasGuangya && !s.deps.CloudGuangya.GuardState(ctx, "guangya").Tripped {
+		available = append(available, "guangya", "guangyapan", "uguangya", "gyp", "gy")
 	}
 	return available, true
 }
@@ -801,6 +807,11 @@ func (s *Server) handleCloudStrmMediaInfoBackfill(w http.ResponseWriter, r *http
 			slug := NormalizeCloudStorageSlug(rec.StorageSlug)
 			if slug == "u139" {
 				if s.deps.Cloud139 == nil || !s.deps.Cloud139.HasAuth() || s.deps.Cloud139.GuardState(ctx, "u139").Tripped {
+					skipped++
+					continue
+				}
+			} else if slug == "guangya" {
+				if s.deps.CloudGuangya == nil || !s.deps.CloudGuangya.HasAuth() || s.deps.CloudGuangya.GuardState(ctx, "guangya").Tripped {
 					skipped++
 					continue
 				}

@@ -1090,12 +1090,12 @@ func decodeSubscribeRecord(r *http.Request) (chain.SubscribeRecord, error) {
 func isCloudStorageSavePath(rawSavePath, targetStorage string) (string, bool) {
 	ts := strings.ToLower(strings.TrimSpace(targetStorage))
 	s := strings.TrimSpace(rawSavePath)
-	for _, pref := range []string{"u115:", "115:", "u139:", "139:"} {
+	for _, pref := range []string{"u115:", "115:", "u139:", "139:", "guangya:", "guangyapan:"} {
 		if len(s) >= len(pref) && strings.EqualFold(s[:len(pref)], pref) {
 			return strings.TrimSpace(s[len(pref):]), true
 		}
 	}
-	if ts == "u115" || ts == "115" || ts == "u139" || ts == "139" {
+	if ts == "u115" || ts == "115" || ts == "u139" || ts == "139" || ts == "guangya" || ts == "guangyapan" || ts == "uguangya" {
 		return s, true
 	}
 	return s, false
@@ -1114,6 +1114,9 @@ func (s *Server) isKnownStorageSlug(ctx context.Context, raw string) bool {
 		return true
 	}
 	if norm == "u139" && s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth() {
+		return true
+	}
+	if norm == "guangya" && s.deps.CloudGuangya != nil && s.deps.CloudGuangya.HasAuth() {
 		return true
 	}
 	if s.deps.DB != nil {

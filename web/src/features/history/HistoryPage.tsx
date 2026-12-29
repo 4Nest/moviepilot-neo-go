@@ -100,17 +100,19 @@ const MODE_LABELS: Record<string, string> = {
   upload_115: '115 上传',
   rapid_139: '移动云盘秒传',
   upload_139: '移动云盘上传',
+  rapid_guangya: '光鸭云盘秒传',
+  upload_guangya: '光鸭云盘上传',
   cloud_rename_move: '云端整理',
 }
 
 function isRapidTransferMode(mode?: string): boolean {
   const m = (mode || '').toLowerCase()
-  return m === 'rapid_115' || m === 'rapid_139'
+  return m === 'rapid_115' || m === 'rapid_139' || m === 'rapid_guangya'
 }
 
 function isCloudUploadTransferMode(mode?: string): boolean {
   const m = (mode || '').toLowerCase()
-  return m === 'upload_115' || m === 'upload_139'
+  return m === 'upload_115' || m === 'upload_139' || m === 'upload_guangya'
 }
 
 const STORAGE_LABELS: Record<string, string> = {
@@ -118,6 +120,8 @@ const STORAGE_LABELS: Record<string, string> = {
   u115: '115',
   u139: '移动云盘',
   '139': '移动云盘',
+  guangya: '光鸭云盘',
+  guangyapan: '光鸭云盘',
   alipan: '阿里云盘',
   rclone: 'Rclone',
   alist: 'Alist',
@@ -388,6 +392,11 @@ function getModeLabel(mode?: string, destStorage?: string): string {
     if (m === 'upload_115') return '移动云盘上传'
     if (m === 'cloud_move') return '移动云盘整理'
   }
+  if (ds === 'guangya' || ds === 'guangyapan' || ds === 'uguangya') {
+    if (m === 'rapid_115') return '光鸭云盘秒传'
+    if (m === 'upload_115') return '光鸭云盘上传'
+    if (m === 'cloud_move') return '光鸭云盘整理'
+  }
   return MODE_LABELS[m] || mode
 }
 
@@ -555,7 +564,7 @@ export default function HistoryPage() {
         destCount += 1
         destStorages.add(getStorageLabel(item.dest_storage))
         const ds = (item.dest_storage || '').toLowerCase()
-        const isCloudDest = ds === 'u115' || ds === '115' || ds === 'u139' || ds === '139' || Boolean(item.cloud_path?.trim())
+        const isCloudDest = ds === 'u115' || ds === '115' || ds === 'u139' || ds === '139' || ds === 'guangya' || Boolean(item.cloud_path?.trim())
         if (isCloudDest) {
           cloudDestCount += 1
         } else if (item.dest?.trim()) {
@@ -1607,7 +1616,11 @@ export default function HistoryPage() {
     } else if (isChecking) {
       metaSegments.push(
         qItem.stage_label ||
-          (qItem.dest_storage === 'u139' ? '正在计算特征并探测移动云盘秒传' : '正在计算特征并探测 115 秒传'),
+          (qItem.dest_storage === 'u139'
+            ? '正在计算特征并探测移动云盘秒传'
+            : qItem.dest_storage === 'guangya'
+              ? '正在计算特征并探测光鸭云盘秒传'
+              : '正在计算特征并探测 115 秒传'),
       )
     } else {
       metaSegments.push(qItem.stage_label || '正在处理中')

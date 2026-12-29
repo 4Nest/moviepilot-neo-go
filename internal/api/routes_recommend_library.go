@@ -118,6 +118,8 @@ func normalizeLibraryStorage(raw string) string {
 		return "u115"
 	case "139", "u139", "139yun", "cloud139", "移动云盘":
 		return "u139"
+	case "guangya", "guangyapan", "uguangya", "gyp", "gy", "光鸭", "光鸭云盘":
+		return "guangya"
 	default:
 		return s
 	}

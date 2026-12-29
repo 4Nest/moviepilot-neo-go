@@ -496,31 +496,31 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 	storageBatchRespRef := sb.Ref(storageBatchResponse{})
 
 	storageListReqRef := sb.RegisterWithRequired(storageListRequest{}, []string{"storage"}, map[string]string{
-		"storage": "存储标识：local | u115 | u139（支持别名 115 / 139）",
+		"storage": "存储标识：local | u115 | u139 | guangya（支持别名 115 / 139 / guangyapan）",
 		"path":    "待浏览目录路径（默认根目录 /）",
-		"fileid":  "云盘目录 fileid（u115/u139 可选，优先于 path 定位）",
+		"fileid":  "云盘目录 fileid（u115/u139/guangya 可选，优先于 path 定位）",
 	})
 	storageMkdirReqRef := sb.RegisterWithRequired(storageMkdirRequest{}, []string{"storage", "path"}, map[string]string{
-		"storage": "存储标识：local | u115 | u139",
+		"storage": "存储标识：local | u115 | u139 | guangya",
 		"path":    "父目录路径或完整新建目录路径",
 		"name":    "可选子目录名称（与 path 拼接）",
 	})
 	storageDeleteReqRef := sb.RegisterWithRequired(storageDeleteRequest{}, []string{"storage"}, map[string]string{
-		"storage":        "存储标识：local | u115 | u139（API_TOKEN 模式下仅允许 u115/u139）",
+		"storage":        "存储标识：local | u115 | u139 | guangya（API_TOKEN 模式下仅允许云盘存储）",
 		"path":           "单条模式待删除路径（与 items 二选一）",
-		"fileid":         "云盘文件/目录 fileid（u115/u139 单条模式可选）",
+		"fileid":         "云盘文件/目录 fileid（u115/u139/guangya 单条模式可选）",
 		"items":          "批量删除列表，单次最多 50 项，禁止跨存储",
 		"only_empty_dir": "仅允许删除文件或空目录；API_TOKEN 模式下服务端强制为 true",
 	})
 	storageRenameReqRef := sb.RegisterWithRequired(storageRenameRequest{}, []string{"storage", "new_name"}, map[string]string{
-		"storage":   "存储标识：local | u115 | u139（API_TOKEN 模式下仅允许 u115/u139）",
+		"storage":   "存储标识：local | u115 | u139 | guangya（API_TOKEN 模式下仅允许云盘存储）",
 		"path":      "待重命名文件或目录路径（与 fileid 二选一）",
-		"fileid":    "云盘文件/目录 fileid（u115/u139 可选）",
+		"fileid":    "云盘文件/目录 fileid（u115/u139/guangya 可选）",
 		"new_name":  "目标新名称（禁止包含路径分隔符、.. 或空字符）",
 		"recursive": "目录重命名时是否联动更新内部关联字幕/伴生文件命名",
 	})
 	storageMoveReqRef := sb.RegisterWithRequired(storageMoveRequest{}, []string{"storage"}, map[string]string{
-		"storage":       "存储标识：local | u115 | u139（API_TOKEN 模式下仅允许 u115/u139，禁止跨存储）",
+		"storage":       "存储标识：local | u115 | u139 | guangya（API_TOKEN 模式下仅允许云盘存储，禁止跨存储）",
 		"item":          "单条待移动项对象（可选，亦可直接传 items 或顶层 path/fileid）",
 		"items":         "批量待移动列表，单次最多 50 项",
 		"target":        "目标目录对象（亦可传 target_path / target_fileid）",
@@ -531,10 +531,10 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 
 	manualTransferReqRef := sb.RegisterWithRequired(manualTransferRequest{}, nil, map[string]string{
 		"path":               "单路径整理源路径（与 src / fileitems / logid / logids 任选其一）",
-		"src_storage":        "源存储标识（local | u115 | u139）",
+		"src_storage":        "源存储标识（local | u115 | u139 | guangya）",
 		"fileitems":          "批量手动整理文件项列表（云盘目录会自动递归展开正片视频）",
 		"target_path":        "目标媒体库路径（留空则按目录配置自动路由）",
-		"target_storage":     "目标存储标识（local | u115 | u139）",
+		"target_storage":     "目标存储标识（local | u115 | u139 | guangya）",
 		"transfer_type":      "整理方式：copy | move | link | softlink",
 		"type_name":          "媒体类型覆盖：电影 | 电视剧",
 		"tmdbid":             "强制指定 TMDB ID",
@@ -662,14 +662,14 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 		// Storage 存储管理（含 X-API-KEY 安全护栏显式标注）
 		"POST /api/v1/storage/list": {
 			Summary:     "列出指定存储下的目录文件列表",
-			Description: "支持本地存储（local）与云盘（u115 / u139）。",
+			Description: "支持本地存储（local）与云盘（u115 / u139 / guangya）。",
 			RequestBody: storageListReqRef,
 			RequestReq:  true,
 			Response200: apiRespRef,
 		},
 		"POST /api/v1/storage/mkdir": {
 			Summary:     "在指定存储中创建目录",
-			Description: "支持本地存储（local）与云盘（u115 / u139），禁止路径穿越与写入受保护目录。",
+			Description: "支持本地存储（local）与云盘（u115 / u139 / guangya），禁止路径穿越与写入受保护目录。",
 			RequestBody: storageMkdirReqRef,
 			RequestReq:  true,
 			Response200: apiRespRef,
@@ -677,15 +677,15 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 		"POST /api/v1/storage/delete": {
 			Summary:     "删除文件或目录（支持单条兼容与最多 50 项批量删除）",
 			Description: "支持传单条 path/fileid 或批量 items[]，禁止跨存储批量操作。",
-			AuthNotes:   "支持管理员 JWT 与全局 X-API-KEY。X-API-KEY 安全护栏：仅允许操作云盘存储（u115/u139），操作 local 本地存储强制返回 403；X-API-KEY 模式下服务端强制开启 only_empty_dir=true（仅允许删除文件或空目录）；全存储均禁止删除受保护根目录（ConfigDir、系统目录及媒体库/下载根目录）。",
+			AuthNotes:   "支持管理员 JWT 与全局 X-API-KEY。X-API-KEY 安全护栏：仅允许操作云盘存储（u115/u139/guangya），操作 local 本地存储强制返回 403；X-API-KEY 模式下服务端强制开启 only_empty_dir=true（仅允许删除文件或空目录）；全存储均禁止删除受保护根目录（ConfigDir、系统目录及媒体库/下载根目录）。",
 			RequestBody: storageDeleteReqRef,
 			RequestReq:  true,
 			Response200: storageBatchRespRef,
 		},
 		"POST /api/v1/storage/rename": {
 			Summary:     "重命名文件或目录",
-			Description: "支持本地存储与云盘（u115 / u139），云盘同名冲突返回 409，可选 recursive 联动更新目录内关联字幕命名。",
-			AuthNotes:   "支持管理员 JWT 与全局 X-API-KEY。X-API-KEY 安全护栏：仅允许操作云盘存储（u115/u139），操作 local 本地存储强制返回 403；全存储禁止重命名受保护根目录及非法含路径分隔符/.. 名称。",
+			Description: "支持本地存储与云盘（u115 / u139 / guangya），云盘同名冲突返回 409，可选 recursive 联动更新目录内关联字幕命名。",
+			AuthNotes:   "支持管理员 JWT 与全局 X-API-KEY。X-API-KEY 安全护栏：仅允许操作云盘存储（u115/u139/guangya），操作 local 本地存储强制返回 403；全存储禁止重命名受保护根目录及非法含路径分隔符/.. 名称。",
 			RequestBody: storageRenameReqRef,
 			RequestReq:  true,
 			Response200: apiRespRef,
@@ -693,7 +693,7 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 		"POST /api/v1/storage/move": {
 			Summary:     "同存储内移动文件或目录（支持最多 50 项批量移动）",
 			Description: "支持传 item、items[] 或顶层 path/fileid，以及 target 或 target_path/target_fileid；on_conflict 支持 error（默认）与 skip；严禁跨存储移动。",
-			AuthNotes:   "支持管理员 JWT 与全局 X-API-KEY。X-API-KEY 安全护栏：仅允许操作云盘存储（u115/u139），操作 local 本地存储强制返回 403；全存储禁止移动受保护根目录或移入自身子目录。",
+			AuthNotes:   "支持管理员 JWT 与全局 X-API-KEY。X-API-KEY 安全护栏：仅允许操作云盘存储（u115/u139/guangya），操作 local 本地存储强制返回 403；全存储禁止移动受保护根目录或移入自身子目录。",
 			RequestBody: storageMoveReqRef,
 			RequestReq:  true,
 			Response200: storageBatchRespRef,
@@ -703,7 +703,7 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 		"POST /api/v1/transfer/manual": {
 			Summary:     "执行手动整理或按历史记录重新整理",
 			Description: "支持单路径、fileitems 批量或按 logid/logids 重整理，支持 dry_run 预览、background 异步及多种整理模式（copy/move/link/softlink 等）。",
-			AuthNotes:   "支持管理员 JWT 与全局 X-API-KEY。X-API-KEY 安全护栏：仅允许同云盘整理（u115/u139），禁止涉及 local 本地存储的读写、移动或上传整理（返回 403）；自动触发后台配置规则整理请使用 /api/v1/transfer/now。",
+			AuthNotes:   "支持管理员 JWT 与全局 X-API-KEY。X-API-KEY 安全护栏：仅允许同云盘整理（u115/u139/guangya），禁止涉及 local 本地存储的读写、移动或上传整理（返回 403）；自动触发后台配置规则整理请使用 /api/v1/transfer/now。",
 			RequestBody: manualTransferReqRef,
 			RequestReq:  true,
 			Response200: apiRespRef,

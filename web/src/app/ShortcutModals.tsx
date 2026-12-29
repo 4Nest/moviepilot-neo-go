@@ -2216,6 +2216,16 @@ function SystemHealthModal({
     retry: false,
   })
 
+  const cloudGuangyaQ = useQuery({
+    queryKey: ['cloud', 'guangya', 'status', 'modal'],
+    queryFn: () =>
+      api.get<{ configured?: boolean; healthy?: boolean; user_name?: string; user_id_masked?: string }>(
+        'cloud/guangya/status',
+      ),
+    enabled: open && tab === 'runtime',
+    retry: false,
+  })
+
   const sys = sysQ.data
   const guardStatus: 'ok' | 'warn' | 'idle' = guardQ.isLoading
     ? 'idle'
@@ -2249,6 +2259,25 @@ function SystemHealthModal({
         ? cloud139Q.data?.logged_in && !cloud139Q.data?.expired
           ? '已授权正常'
           : '凭据过期或待重登'
+        : '未配置'
+
+  const guangyaStatus: 'ok' | 'warn' | 'idle' = cloudGuangyaQ.isLoading
+    ? 'idle'
+    : cloudGuangyaQ.isError
+      ? 'warn'
+      : cloudGuangyaQ.data?.configured
+        ? cloudGuangyaQ.data?.healthy !== false
+          ? 'ok'
+          : 'warn'
+        : 'idle'
+  const guangyaLabel = cloudGuangyaQ.isLoading
+    ? '检测中...'
+    : cloudGuangyaQ.isError
+      ? '获取失败'
+      : cloudGuangyaQ.data?.configured
+        ? cloudGuangyaQ.data?.healthy !== false
+          ? '已授权正常'
+          : '凭据异常或待重登'
         : '未配置'
 
   return (
@@ -2300,9 +2329,13 @@ function SystemHealthModal({
                   <span className="text-[var(--fg-secondary)]">115 云盘 CloudGuard 风控</span>
                   <StatusDot status={guardStatus} label={guardLabel} />
                 </div>
-                <div className="py-1.5 last:pb-0 flex items-center justify-between gap-2">
+                <div className="py-1.5 flex items-center justify-between gap-2">
                   <span className="text-[var(--fg-secondary)]">移动云盘（u139）连通态</span>
                   <StatusDot status={u139Status} label={u139Label} />
+                </div>
+                <div className="py-1.5 last:pb-0 flex items-center justify-between gap-2">
+                  <span className="text-[var(--fg-secondary)]">光鸭云盘（guangya）连通态</span>
+                  <StatusDot status={guangyaStatus} label={guangyaLabel} />
                 </div>
               </Well>
             </TabsContent>

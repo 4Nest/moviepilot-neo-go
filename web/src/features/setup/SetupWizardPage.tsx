@@ -189,6 +189,7 @@ const STORAGE_LABELS: Record<string, string> = {
   local: '本地存储',
   u115: '115 网盘',
   u139: '中国移动云盘',
+  guangya: '光鸭云盘',
 }
 
 function formatStorageLabel(storage: string): string {
@@ -2050,6 +2051,7 @@ export default function SetupWizardPage() {
                               { value: 'local', label: '本地存储' },
                               { value: 'u115', label: '115 网盘' },
                               { value: 'u139', label: '中国移动云盘' },
+                              { value: 'guangya', label: '光鸭云盘' },
                             ]}
                           />
                         </div>
@@ -2085,6 +2087,7 @@ export default function SetupWizardPage() {
                               { value: 'local', label: '本地存储' },
                               { value: 'u115', label: '115 网盘' },
                               { value: 'u139', label: '中国移动云盘' },
+                              { value: 'guangya', label: '光鸭云盘' },
                             ]}
                           />
                         </div>

@@ -177,6 +177,8 @@ func expandCloudStorageSlugAliases(storageSlug string) []string {
 		return []string{"u115", "115", "cloud115"}
 	case "u139", "139", "139yun", "cloud139", "mobile139":
 		return []string{"u139", "139", "139yun", "cloud139", "mobile139"}
+	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
+		return []string{"guangya", "guangyapan", "uguangya", "gyp", "gy"}
 	default:
 		return []string{low}
 	}

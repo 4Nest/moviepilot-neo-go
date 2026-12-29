@@ -75,9 +75,9 @@ afterEach(() => {
 })
 
 describe('Issue #285 存储边界收口与 V2 迁移遗留兜底', () => {
-  it('settingsTypes 单一真源仅放行 local / u115 / u139（云盘仅 u115 / u139，本地仅 local）', () => {
-    expect(Array.from(SUPPORTED_STORAGE_TYPES).sort()).toEqual(['local', 'u115', 'u139'])
-    expect(Array.from(CLOUD_STORAGE_TYPES).sort()).toEqual(['u115', 'u139'])
+  it('settingsTypes 单一真源仅放行 local / u115 / u139 / guangya（云盘仅 u115 / u139 / guangya，本地仅 local）', () => {
+    expect(Array.from(SUPPORTED_STORAGE_TYPES).sort()).toEqual(['guangya', 'local', 'u115', 'u139'])
+    expect(Array.from(CLOUD_STORAGE_TYPES).sort()).toEqual(['guangya', 'u115', 'u139'])
     expect(Array.from(LOCAL_STORAGE_TYPES)).toEqual(['local'])
 
     expect(isSupportedStorageType('local')).toBe(true)
@@ -85,7 +85,10 @@ describe('Issue #285 存储边界收口与 V2 迁移遗留兜底', () => {
     expect(isSupportedStorageType('115')).toBe(true)
     expect(isSupportedStorageType('u139')).toBe(true)
     expect(isSupportedStorageType('139yun')).toBe(true)
+    expect(isSupportedStorageType('guangya')).toBe(true)
+    expect(isSupportedStorageType('guangyapan')).toBe(true)
     expect(normalizeSupportedStorageType('139')).toBe('u139')
+    expect(normalizeSupportedStorageType('guangyapan')).toBe('guangya')
 
     for (const legacy of ['openlist', 'alist', 'alipan', 'rclone', 'smb']) {
       expect(isSupportedStorageType(legacy)).toBe(false)
@@ -93,6 +96,7 @@ describe('Issue #285 存储边界收口与 V2 迁移遗留兜底', () => {
     }
     expect(isCloudStorageType('u115')).toBe(true)
     expect(isCloudStorageType('u139')).toBe(true)
+    expect(isCloudStorageType('guangya')).toBe(true)
     expect(isCloudStorageType('local')).toBe(false)
   })
 
@@ -119,6 +123,7 @@ describe('Issue #285 存储边界收口与 V2 迁移遗留兜底', () => {
     })
     expect(within(listbox).getByRole('option', { name: '115 网盘' })).toBeInTheDocument()
     expect(within(listbox).getByRole('option', { name: '中国移动云盘' })).toBeInTheDocument()
+    expect(within(listbox).getByRole('option', { name: '光鸭云盘' })).toBeInTheDocument()
     for (const removed of ['OpenList', 'Alist / WebDAV', '阿里云盘', 'Rclone', 'SMB / NAS', '本地存储']) {
       expect(within(listbox).queryByRole('option', { name: removed })).toBeNull()
     }

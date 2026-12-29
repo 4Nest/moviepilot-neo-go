@@ -12,6 +12,7 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/mcp"
@@ -258,9 +259,9 @@ func matchOfflineTaskStatus(r db.OfflineTaskTrackRecord, statusCode int, want st
 }
 
 func (a *mcpCloudAdapter) ListCloudFiles(ctx context.Context, storage, rawPath, rawFileID string, limit int) ([]mcp.CloudFileItem, error) {
-	storage = strings.ToLower(strings.TrimSpace(storage))
-	if storage != "u115" && storage != "u139" {
-		return nil, fmt.Errorf("不支持的云盘存储类型：%s（仅允许 u115 或 u139）", storage)
+	storage = NormalizeCloudStorageSlug(storage)
+	if storage != "u115" && storage != "u139" && storage != "guangya" {
+		return nil, fmt.Errorf("不支持的云盘存储类型：%s（仅允许 u115、u139 或 guangya）", storage)
 	}
 	if hasCloudPathParentTraversal(rawPath) {
 		return nil, errors.New("云盘路径包含非法路径穿越片段（..）")
@@ -272,7 +273,92 @@ func (a *mcpCloudAdapter) ListCloudFiles(ctx context.Context, storage, rawPath, 
 	if storage == "u139" {
 		return a.listCloud139Files(ctx, rawPath, rawFileID, limit)
 	}
+	if storage == "guangya" {
+		return a.listCloudGuangyaFiles(ctx, rawPath, rawFileID, limit)
+	}
 	return a.listCloud115Files(ctx, rawPath, rawFileID, limit)
+}
+
+func (a *mcpCloudAdapter) listCloudGuangyaFiles(ctx context.Context, rawPath, rawFileID string, limit int) ([]mcp.CloudFileItem, error) {
+	fid := strings.TrimSpace(rawFileID)
+	displayPath, parentPathResolved := resolveCloudGuangyaListParentPath(ctx, a.deps.DB, a.deps.CloudGuangya, rawPath, fid)
+
+	if a.deps.CloudGuangya != nil && a.deps.CloudGuangya.HasAuth() {
+		listCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		remoteItems, err := a.deps.CloudGuangya.ListDir(listCtx, fid, displayPath)
+		cancel()
+		if err == nil {
+			now := time.Now()
+			out := make([]mcp.CloudFileItem, 0, min(len(remoteItems), limit))
+			for _, it := range remoteItems {
+				kind := "file"
+				if it.IsDir {
+					kind = "dir"
+				}
+				name := strings.TrimSpace(it.Name)
+				itemPath := ""
+				hasValidPath := parentPathResolved || strings.TrimSpace(it.Path) != ""
+				if hasValidPath {
+					itemPath = cleanCloudDisplayPath(it.Path)
+					if name == "" {
+						name = filepath.Base(itemPath)
+					}
+				}
+				ext := ""
+				if !it.IsDir {
+					ext = strings.TrimPrefix(filepath.Ext(name), ".")
+				}
+				var modTS int64
+				if !it.ModifiedAt.IsZero() {
+					modTS = it.ModifiedAt.Unix()
+				}
+				if hasValidPath && itemPath != "" && itemPath != "/" && a.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
+					_ = a.deps.DB.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
+						StorageSlug:  "guangya",
+						RemoteFileID: strings.TrimSpace(it.FileID),
+						ParentCID:    it.ParentID,
+						CloudPath:    itemPath,
+						FileSize:     it.Size,
+						IsDir:        it.IsDir,
+						UpdatedAt:    now,
+					})
+				}
+				if len(out) < limit {
+					out = append(out, mcp.CloudFileItem{
+						Storage:    "guangya",
+						Type:       kind,
+						FileID:     strings.TrimSpace(it.FileID),
+						Name:       name,
+						Path:       itemPath,
+						Extension:  ext,
+						Size:       it.Size,
+						ModifyTime: modTS,
+					})
+				}
+			}
+			return out, nil
+		}
+		if a.deps.DB != nil {
+			parent := fid
+			if parent == "" {
+				parent = displayPath
+			}
+			if cached, cerr := a.deps.DB.ListCloudFileCacheChildren(ctx, "guangya", parent); cerr == nil && len(cached) > 0 {
+				return mapCachedCloudFiles("guangya", cached, limit), nil
+			}
+		}
+		return nil, fmt.Errorf("读取光鸭云盘目录失败: %w", err)
+	}
+	if a.deps.DB != nil {
+		parent := fid
+		if parent == "" {
+			parent = displayPath
+		}
+		if cached, cerr := a.deps.DB.ListCloudFileCacheChildren(ctx, "guangya", parent); cerr == nil {
+			return mapCachedCloudFiles("guangya", cached, limit), nil
+		}
+	}
+	return []mcp.CloudFileItem{}, nil
 }
 
 func (a *mcpCloudAdapter) listCloud139Files(ctx context.Context, rawPath, rawFileID string, limit int) ([]mcp.CloudFileItem, error) {
@@ -495,9 +581,9 @@ func mapCachedCloudFiles(storage string, nodes []db.CloudFileCacheRecord, limit 
 }
 
 func (a *mcpCloudAdapter) PreviewDeleteCloudFile(ctx context.Context, storage, rawPath, rawFileID string, allowDir bool) (*mcp.CloudDeletePreview, error) {
-	storage = strings.ToLower(strings.TrimSpace(storage))
-	if storage != "u115" && storage != "u139" {
-		return nil, fmt.Errorf("不支持的云盘存储类型：%s（仅允许 u115 或 u139）", storage)
+	storage = NormalizeCloudStorageSlug(storage)
+	if storage != "u115" && storage != "u139" && storage != "guangya" {
+		return nil, fmt.Errorf("不支持的云盘存储类型：%s（仅允许 u115、u139 或 guangya）", storage)
 	}
 	if hasCloudPathParentTraversal(rawPath) {
 		return nil, errors.New("云盘路径包含非法路径穿越片段（..）")
@@ -526,6 +612,8 @@ func (a *mcpCloudAdapter) PreviewDeleteCloudFile(ctx context.Context, storage, r
 	)
 	if storage == "u115" {
 		resolvedID, resolvedPath, resolvedName, isDir, size, err = a.resolveCloud115DeleteTarget(ctx, rawFID, rawTrimPath)
+	} else if storage == "guangya" {
+		resolvedID, resolvedPath, resolvedName, isDir, size, err = a.resolveCloudGuangyaDeleteTarget(ctx, rawFID, rawTrimPath)
 	} else {
 		resolvedID, resolvedPath, resolvedName, isDir, size, err = a.resolveCloud139DeleteTarget(ctx, rawFID, rawTrimPath)
 	}
@@ -568,9 +656,9 @@ func (a *mcpCloudAdapter) PreviewDeleteCloudFile(ctx context.Context, storage, r
 }
 
 func (a *mcpCloudAdapter) DeleteCloudFile(ctx context.Context, actor, keyID, storage, fileID, cloudPath string, isDir bool) (*mcp.CloudDeleteResult, error) {
-	storage = strings.ToLower(strings.TrimSpace(storage))
-	if storage != "u115" && storage != "u139" {
-		return nil, fmt.Errorf("不支持的云盘存储类型：%s（仅允许 u115 或 u139）", storage)
+	storage = NormalizeCloudStorageSlug(storage)
+	if storage != "u115" && storage != "u139" && storage != "guangya" {
+		return nil, fmt.Errorf("不支持的云盘存储类型：%s（仅允许 u115、u139 或 guangya）", storage)
 	}
 	fileID = strings.TrimSpace(fileID)
 	if fileID == "" || fileID == "0" {
@@ -640,7 +728,7 @@ func (a *mcpCloudAdapter) DeleteCloudFile(ctx context.Context, actor, keyID, sto
 			_ = a.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", fileID, cleanPath)
 		}
 		msg = "已将 115 云端条目移入回收站并清理本地缓存"
-	} else {
+	} else if storage == "u139" {
 		if a.deps.Cloud139 == nil {
 			return nil, errors.New("移动云盘客户端未初始化")
 		}
@@ -668,6 +756,34 @@ func (a *mcpCloudAdapter) DeleteCloudFile(ctx context.Context, actor, keyID, sto
 			_ = a.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", fileID, cleanPath)
 		}
 		msg = "已将移动云盘条目移入回收站并清理本地缓存"
+	} else if storage == "guangya" {
+		if a.deps.CloudGuangya == nil {
+			return nil, errors.New("光鸭云盘客户端未初始化")
+		}
+		if strings.TrimSpace(cloudPath) != "" && a.deps.CloudGuangya.HasAuth() {
+			gCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			item, gerr := a.deps.CloudGuangya.GetItemStrict(gCtx, cleanPath)
+			cancel()
+			if gerr != nil {
+				if errors.Is(gerr, cloudguangya.ErrNotFound) {
+					return nil, fmt.Errorf("光鸭云盘路径 %q 不存在，已拒绝按 fileid=%s 删除", cleanPath, fileID)
+				}
+				return nil, fmt.Errorf("核验光鸭云盘目标路径失败（Fail-Closed 已拒绝删除）: %w", gerr)
+			}
+			if item == nil {
+				return nil, fmt.Errorf("光鸭云盘路径 %q 不存在，已拒绝按 fileid=%s 删除", cleanPath, fileID)
+			}
+			if strings.TrimSpace(item.FileID) != "" && strings.TrimSpace(item.FileID) != fileID {
+				return nil, fmt.Errorf("光鸭云盘路径与 fileid 不一致（路径 %s 对应 %s，传入 %s），已拒绝删除", cleanPath, item.FileID, fileID)
+			}
+		}
+		if err := a.deps.CloudGuangya.Delete(ctx, []string{fileID}); err != nil {
+			return nil, err
+		}
+		if a.deps.DB != nil {
+			_ = a.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "guangya", fileID, cleanPath)
+		}
+		msg = "已将光鸭云盘条目移入回收站并清理本地缓存"
 	}
 
 	// 第 5 层护栏：完整结构化审计日志
@@ -904,6 +1020,53 @@ func (a *mcpCloudAdapter) resolveCloud139DeleteTarget(ctx context.Context, rawFI
 	return "", "", "", false, 0, errors.New("未找到指定的移动云盘文件或目录（请先调用 cloud_files_list 确认 fileid 与路径）")
 }
 
+func (a *mcpCloudAdapter) resolveCloudGuangyaDeleteTarget(ctx context.Context, rawFID, rawPath string) (fid, fullPath, name string, isDir bool, size int64, err error) {
+	if rawPath != "" {
+		clean := cleanCloudDisplayPath(rawPath)
+		if a.deps.CloudGuangya != nil && a.deps.CloudGuangya.HasAuth() {
+			pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			item, gerr := a.deps.CloudGuangya.GetItemStrict(pCtx, clean)
+			cancel()
+			if gerr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
+				cp := cleanCloudDisplayPath(item.Path)
+				if cp == "/" {
+					cp = clean
+				}
+				return strings.TrimSpace(item.FileID), cp, strings.TrimSpace(item.Name), item.IsDir, item.Size, nil
+			}
+		}
+		if a.deps.DB != nil {
+			for _, cand := range []string{clean, clean + "/"} {
+				if cached, cerr := a.deps.DB.GetCloudFileCacheByPath(ctx, "guangya", cand); cerr == nil && cached != nil && cached.RemoteFileID != "" {
+					cp := cleanCloudDisplayPath(cached.CloudPath)
+					return strings.TrimSpace(cached.RemoteFileID), cp, filepath.Base(cp), cached.IsDir, cached.FileSize, nil
+				}
+			}
+		}
+	}
+	if rawFID != "" {
+		if a.deps.DB != nil {
+			if cached, cerr := a.deps.DB.GetCloudFileCacheByID(ctx, "guangya", rawFID); cerr == nil && cached != nil {
+				cp := cleanCloudDisplayPath(cached.CloudPath)
+				if cp == "/" && rawPath != "" {
+					cp = cleanCloudDisplayPath(rawPath)
+				}
+				return rawFID, cp, filepath.Base(cp), cached.IsDir, cached.FileSize, nil
+			}
+		}
+		if a.deps.CloudGuangya != nil {
+			if cached, ok := a.deps.CloudGuangya.LookupCachedItemByID(rawFID); ok && cached != nil {
+				cp := cleanCloudDisplayPath(cached.Path)
+				if cp == "/" && rawPath != "" {
+					cp = cleanCloudDisplayPath(rawPath)
+				}
+				return rawFID, cp, strings.TrimSpace(cached.Name), cached.IsDir, cached.Size, nil
+			}
+		}
+	}
+	return "", "", "", false, 0, errors.New("未找到指定的光鸭云盘文件或目录（请先调用 cloud_files_list 确认 fileid 与路径）")
+}
+
 func (a *mcpCloudAdapter) countCloudDirChildren(ctx context.Context, storage, dirID, dirPath string) (int, bool) {
 	const probeMax = 201
 	if storage == "u115" {
@@ -922,6 +1085,18 @@ func (a *mcpCloudAdapter) countCloudDirChildren(ctx context.Context, storage, di
 		if a.deps.Cloud139 != nil && a.deps.Cloud139.HasAuth() {
 			lCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			items, err := a.deps.Cloud139.ListDir(lCtx, dirID, dirPath)
+			cancel()
+			if err == nil {
+				if len(items) > 200 {
+					return 200, true
+				}
+				return len(items), false
+			}
+		}
+	} else if storage == "guangya" {
+		if a.deps.CloudGuangya != nil && a.deps.CloudGuangya.HasAuth() {
+			lCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			items, err := a.deps.CloudGuangya.ListDir(lCtx, dirID, dirPath)
 			cancel()
 			if err == nil {
 				if len(items) > 200 {

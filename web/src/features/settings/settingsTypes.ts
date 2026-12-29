@@ -55,7 +55,7 @@ export interface MediaServerConf {
   [key: string]: any
 }
 
-export type SupportedStorageType = 'local' | 'u115' | 'u139'
+export type SupportedStorageType = 'local' | 'u115' | 'u139' | 'guangya'
 export type StorageType = SupportedStorageType | 'alipan' | 'openlist' | 'alist' | 'rclone' | 'smb' | 'custom'
 
 export interface StorageConf {
@@ -382,6 +382,8 @@ export function normalizeNotificationMType(raw: string): string {
     case 'u115':
     case 'cloud139':
     case 'u139':
+    case 'cloudguangya':
+    case 'guangya':
       return '115风控'
     case '媒体服务器':
     case '媒体库':
@@ -506,6 +508,7 @@ export const STORAGE_TYPE_META: Record<string, { label: string; short: string; t
   local: { label: '本地存储', short: '本地', toneClass: 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]' },
   u115: { label: '115 网盘', short: '115', toneClass: 'bg-[var(--tone-sky-soft)] text-[var(--tone-sky)]' },
   u139: { label: '中国移动云盘', short: '139', toneClass: 'bg-[var(--tone-cyan-soft)] text-[var(--tone-cyan)]' },
+  guangya: { label: '光鸭云盘', short: '光鸭', toneClass: 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]' },
   alipan: { label: '阿里云盘', short: '阿里', toneClass: 'bg-[var(--tone-indigo-soft)] text-[var(--tone-indigo)]' },
   openlist: { label: 'OpenList', short: 'OL', toneClass: 'bg-[var(--tone-cyan-soft)] text-[var(--tone-cyan)]' },
   alist: { label: 'Alist / WebDAV', short: 'AL', toneClass: 'bg-[var(--tone-teal-soft)] text-[var(--tone-teal)]' },
@@ -514,29 +517,30 @@ export const STORAGE_TYPE_META: Record<string, { label: string; short: string; t
   custom: { label: '自定义存储', short: '盘', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]' },
 }
 
-export const SUPPORTED_CLOUD_STORAGE_TYPES = new Set<string>(['u115', 'u139'])
+export const SUPPORTED_CLOUD_STORAGE_TYPES = new Set<string>(['u115', 'u139', 'guangya'])
 export const SUPPORTED_LOCAL_STORAGE_TYPES = new Set<string>(['local'])
-export const SUPPORTED_STORAGE_TYPES = new Set<string>(['local', 'u115', 'u139'])
+export const SUPPORTED_STORAGE_TYPES = new Set<string>(['local', 'u115', 'u139', 'guangya'])
 
 export const CLOUD_STORAGE_TYPES = SUPPORTED_CLOUD_STORAGE_TYPES
 export const LOCAL_STORAGE_TYPES = SUPPORTED_LOCAL_STORAGE_TYPES
 export const DIRECTORY_MONITOR_SUPPORTED_STORAGES = new Set<string>(['local', 'u115'])
 
-/** 将受支持的存储类型及其别名归一化为标准标识（local / u115 / u139），未知类型返回原小写值。 */
+/** 将受支持的存储类型及其别名归一化为标准标识（local / u115 / u139 / guangya），未知类型返回原小写值。 */
 export function normalizeSupportedStorageType(type?: string | null): string {
   const s = String(type || '').trim().toLowerCase()
   if (s === 'local' || s === '本地') return 'local'
   if (s === 'u115' || s === '115') return 'u115'
   if (s === 'u139' || s === '139' || s === '139yun' || s === 'cloud139' || s === 'mobile139') return 'u139'
+  if (s === 'guangya' || s === 'guangyapan' || s === 'uguangya' || s === 'gyp' || s === 'gy') return 'guangya'
   return s
 }
 
-/** 判断存储类型是否属于 Neo-Go 原生支持的存储（local / u115 / u139）。 */
+/** 判断存储类型是否属于 Neo-Go 原生支持的存储（local / u115 / u139 / guangya）。 */
 export function isSupportedStorageType(type?: string | null): boolean {
   return SUPPORTED_STORAGE_TYPES.has(normalizeSupportedStorageType(type))
 }
 
-/** 判断存储类型是否属于受支持的网盘/云存储（u115 / u139，统一在「云盘与 STRM」页配置）。 */
+/** 判断存储类型是否属于受支持的网盘/云存储（u115 / u139 / guangya，统一在「云盘与 STRM」页配置）。 */
 export function isCloudStorageType(type?: string | null): boolean {
   return CLOUD_STORAGE_TYPES.has(normalizeSupportedStorageType(type))
 }

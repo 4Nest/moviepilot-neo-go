@@ -321,6 +321,7 @@ function formatStorageDisplayName(slug?: string): string {
   if (k === 'local') return '本地存储'
   if (k === 'u115' || k === '115') return '115 网盘'
   if (k === 'u139' || k === '139' || k === '139yun') return '中国移动云盘'
+  if (k === 'guangya' || k === 'guangyapan' || k === 'uguangya') return '光鸭云盘'
   if (k === 'alipan') return '阿里云盘'
   if (k === 'openlist') return 'OpenList'
   if (k === 'alist') return 'Alist'
@@ -1015,7 +1016,7 @@ export function ReorganizeDialog({
                       onValueChange={v => {
                         setTargetStorage(v)
                         // 切换到 115 等云存储时，若原方式是本地专属硬/软链接则平滑切回自动规则，避免非法组合或误删源文件
-                        if ((v === 'u115' || v === 'u139') && (transferType === 'link' || transferType === 'softlink')) {
+                        if ((v === 'u115' || v === 'u139' || v === 'guangya') && (transferType === 'link' || transferType === 'softlink')) {
                           setTransferType('')
                         }
                       }}
@@ -1167,10 +1168,14 @@ export function ReorganizeDialog({
                     </div>
                   </div>
 
-                  {(targetStorage === 'u115' || targetStorage === 'u139') && (firstItem?.storage || 'local') !== targetStorage && (
+                  {(targetStorage === 'u115' || targetStorage === 'u139' || targetStorage === 'guangya') && (firstItem?.storage || 'local') !== targetStorage && (
                     <div className="sm:col-span-2">
                       <Label htmlFor={`${idPrefix}-non-rapid`}>
-                        {targetStorage === 'u139' ? '移动云盘秒传未命中方案' : '115 秒传未命中方案'}
+                        {targetStorage === 'u139'
+                          ? '移动云盘秒传未命中方案'
+                          : targetStorage === 'guangya'
+                            ? '光鸭云盘秒传未命中方案'
+                            : '115 秒传未命中方案'}
                       </Label>
                       <Select
                         id={`${idPrefix}-non-rapid`}
@@ -1782,7 +1787,7 @@ export function ReorganizeDialog({
                             源文件
                           </span>
                           <span className="inline-flex items-center gap-1 mp-text-ui">
-                            {['u115', 'u139'].includes((activeSampleItem?.storage || firstItem?.storage || 'local').toLowerCase()) ? (
+                            {['u115', 'u139', 'guangya'].includes((activeSampleItem?.storage || firstItem?.storage || 'local').toLowerCase()) ? (
                               <Cloud className="h-3 w-3 text-[var(--accent-text)]" />
                             ) : (
                               <HardDrive className="h-3 w-3" />
@@ -2007,7 +2012,7 @@ export function ReorganizeDialog({
           setTargetPath(pickedPath)
           if (pickedStorage) {
             setTargetStorage(pickedStorage)
-            if ((pickedStorage === 'u115' || pickedStorage === 'u139') && (transferType === 'link' || transferType === 'softlink')) {
+            if ((pickedStorage === 'u115' || pickedStorage === 'u139' || pickedStorage === 'guangya') && (transferType === 'link' || transferType === 'softlink')) {
               setTransferType('')
             }
           }

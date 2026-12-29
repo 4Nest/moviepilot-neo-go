@@ -32,9 +32,11 @@ const (
 	TransferModeLocalMove      TransferMode = "move"
 	TransferModeLocalRapid115  TransferMode = "rapid_115"         // 本地文件命中 115 秒传 + 5ms MediaInfo 缓存 + 原子 STRM
 	TransferModeLocalUpload115 TransferMode = "upload_115"        // 本地文件 OSS 分片上传 115 + 5ms MediaInfo 缓存 + 原子 STRM
-	TransferModeLocalRapid139  TransferMode = "rapid_139"         // 本地文件命中移动云盘秒传 + 5ms MediaInfo 缓存 + 原子 STRM
-	TransferModeLocalUpload139 TransferMode = "upload_139"        // 本地文件分片上传移动云盘 + 5ms MediaInfo 缓存 + 原子 STRM
-	TransferModeCloud115Move   TransferMode = "cloud_rename_move" // 云端中转目录：先云端改名(含伴生字幕) -> 后秒移 -> 原子 STRM
+	TransferModeLocalRapid139     TransferMode = "rapid_139"         // 本地文件命中移动云盘秒传 + 5ms MediaInfo 缓存 + 原子 STRM
+	TransferModeLocalUpload139    TransferMode = "upload_139"        // 本地文件分片上传移动云盘 + 5ms MediaInfo 缓存 + 原子 STRM
+	TransferModeLocalRapidGuangya TransferMode = "rapid_guangya"     // 本地文件命中光鸭云盘秒传 + 5ms MediaInfo 缓存 + 原子 STRM
+	TransferModeLocalUploadGuangya TransferMode = "upload_guangya"   // 本地文件分片上传光鸭云盘 + 5ms MediaInfo 缓存 + 原子 STRM
+	TransferModeCloud115Move      TransferMode = "cloud_rename_move" // 云端中转目录：先云端改名(含伴生字幕) -> 后秒移 -> 原子 STRM
 )
 
 // ParseTransferMode 严格解析并校验整理模式枚举，支持常见别名（hardlink -> link, symlink -> softlink），未知值返回 false。
@@ -56,6 +58,10 @@ func ParseTransferMode(raw string) (TransferMode, bool) {
 		return TransferModeLocalRapid139, true
 	case "upload_139":
 		return TransferModeLocalUpload139, true
+	case "rapid_guangya":
+		return TransferModeLocalRapidGuangya, true
+	case "upload_guangya":
+		return TransferModeLocalUploadGuangya, true
 	case "cloud_rename_move":
 		return TransferModeCloud115Move, true
 	default:
@@ -63,7 +69,7 @@ func ParseTransferMode(raw string) (TransferMode, bool) {
 	}
 }
 
-// IsSupportedTransferStorage 判断存储标识是否属于已支持的本地或云盘存储（local / u115 / u139 及官方别名）。
+// IsSupportedTransferStorage 判断存储标识是否属于已支持的本地或云盘存储（local / u115 / u139 / guangya 及官方别名）。
 func IsSupportedTransferStorage(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" || s == "local" {
@@ -73,15 +79,21 @@ func IsSupportedTransferStorage(raw string) bool {
 }
 
 func cloudUploadModesForStorage(storageSlug string) (uploadMode, rapidMode TransferMode) {
-	if normalizeCloudStorageName(storageSlug) == "u139" {
+	switch normalizeCloudStorageName(storageSlug) {
+	case "u139":
 		return TransferModeLocalUpload139, TransferModeLocalRapid139
+	case "guangya":
+		return TransferModeLocalUploadGuangya, TransferModeLocalRapidGuangya
+	default:
+		return TransferModeLocalUpload115, TransferModeLocalRapid115
 	}
-	return TransferModeLocalUpload115, TransferModeLocalRapid115
 }
 
 func isCloudUploadOrRapidMode(mode TransferMode) bool {
 	switch mode {
-	case TransferModeLocalUpload115, TransferModeLocalRapid115, TransferModeLocalUpload139, TransferModeLocalRapid139:
+	case TransferModeLocalUpload115, TransferModeLocalRapid115,
+		TransferModeLocalUpload139, TransferModeLocalRapid139,
+		TransferModeLocalUploadGuangya, TransferModeLocalRapidGuangya:
 		return true
 	default:
 		return false
@@ -94,7 +106,7 @@ func IsCloudTransferMode(mode TransferMode) bool {
 }
 
 func isCloudRapidMode(mode TransferMode) bool {
-	return mode == TransferModeLocalRapid115 || mode == TransferModeLocalRapid139
+	return mode == TransferModeLocalRapid115 || mode == TransferModeLocalRapid139 || mode == TransferModeLocalRapidGuangya
 }
 
 func normalizeCloudTransferMode(mode TransferMode, storageSlug string) TransferMode {
@@ -2916,30 +2928,44 @@ func cloudStorageDisplayName(storage string) string {
 	switch normalizeCloudStorageName(storage) {
 	case "u139":
 		return "移动云盘"
+	case "guangya":
+		return "光鸭云盘"
 	default:
 		return "115"
 	}
 }
 
 func cloudStorageLeadLabel(storage string) string {
-	if normalizeCloudStorageName(storage) == "u139" {
+	switch normalizeCloudStorageName(storage) {
+	case "u139":
 		return "移动云盘"
+	case "guangya":
+		return "光鸭云盘"
+	default:
+		return "115 "
 	}
-	return "115 "
 }
 
 func cloudStorageTailLabel(storage string) string {
-	if normalizeCloudStorageName(storage) == "u139" {
+	switch normalizeCloudStorageName(storage) {
+	case "u139":
 		return "移动云盘"
+	case "guangya":
+		return "光鸭云盘"
+	default:
+		return " 115"
 	}
-	return " 115"
 }
 
 func cloudStorageLabelPrefix(storage string) string {
-	if normalizeCloudStorageName(storage) == "u139" {
+	switch normalizeCloudStorageName(storage) {
+	case "u139":
 		return "移动云盘"
+	case "guangya":
+		return "光鸭云盘"
+	default:
+		return " 115 "
 	}
-	return " 115 "
 }
 
 func formatTransferModeCN(mode TransferMode, storage ...string) string {
@@ -2947,7 +2973,7 @@ func formatTransferModeCN(mode TransferMode, storage ...string) string {
 	if len(storage) > 0 {
 		s = storage[0]
 	}
-	is139 := normalizeCloudStorageName(s) == "u139"
+	norm := normalizeCloudStorageName(s)
 	switch mode {
 	case TransferModeLocalLink:
 		return "硬链接"
@@ -2961,19 +2987,32 @@ func formatTransferModeCN(mode TransferMode, storage ...string) string {
 		return "移动云盘秒传"
 	case TransferModeLocalUpload139:
 		return "移动云盘上传"
+	case TransferModeLocalRapidGuangya:
+		return "光鸭云盘秒传"
+	case TransferModeLocalUploadGuangya:
+		return "光鸭云盘上传"
 	case TransferModeLocalRapid115:
-		if is139 {
+		if norm == "u139" {
 			return "移动云盘秒传"
+		}
+		if norm == "guangya" {
+			return "光鸭云盘秒传"
 		}
 		return "115 秒传"
 	case TransferModeLocalUpload115:
-		if is139 {
+		if norm == "u139" {
 			return "移动云盘上传"
+		}
+		if norm == "guangya" {
+			return "光鸭云盘上传"
 		}
 		return "115 上传"
 	case TransferModeCloud115Move:
-		if is139 {
+		if norm == "u139" {
 			return "移动云盘整理"
+		}
+		if norm == "guangya" {
+			return "光鸭云盘整理"
 		}
 		return "115 云端整理"
 	default:
@@ -2982,7 +3021,7 @@ func formatTransferModeCN(mode TransferMode, storage ...string) string {
 }
 
 func (c *TransferChain) makeUploadProgressCallback(trackKey string, trackToken uint64, storageSlug string) func(UploadProgressSnapshot) {
-	is139 := normalizeCloudStorageName(storageSlug) == "u139"
+	norm := normalizeCloudStorageName(storageSlug)
 	upMode, rapidMode := cloudUploadModesForStorage(storageSlug)
 	cloudName := cloudStorageDisplayName(storageSlug)
 	return func(ev UploadProgressSnapshot) {
@@ -2990,30 +3029,39 @@ func (c *TransferChain) makeUploadProgressCallback(trackKey string, trackToken u
 			switch ev.Stage {
 			case "hashing":
 				at.State = "hashing"
-				if is139 {
+				switch norm {
+				case "u139":
 					at.StageLabel = "计算 SHA256 摘要"
-				} else {
+				case "guangya":
+					at.StageLabel = "计算 MD5/GCID 摘要"
+				default:
 					at.StageLabel = "计算 SHA1 摘要"
 				}
 			case "rapid_checking":
 				at.State = "rapid_checking"
-				if is139 {
+				switch norm {
+				case "u139":
 					at.StageLabel = "校验移动云盘秒传"
-				} else {
+				case "guangya":
+					at.StageLabel = "校验光鸭云盘秒传"
+				default:
 					at.StageLabel = "校验 115 秒传"
 				}
 			case "rapid_hit":
 				at.State = "completing"
-				if is139 {
+				switch norm {
+				case "u139":
 					at.StageLabel = "移动云盘秒传命中"
-				} else {
+				case "guangya":
+					at.StageLabel = "光鸭云盘秒传命中"
+				default:
 					at.StageLabel = "115 秒传命中"
 				}
 				at.IsRapid = true
 				at.Mode = string(rapidMode)
 			case "uploading":
 				at.State = "uploading"
-				if is139 {
+				if norm == "u139" || norm == "guangya" {
 					at.StageLabel = "正在上传至" + cloudName
 				} else {
 					at.StageLabel = "正在上传至 115"
@@ -3562,9 +3610,12 @@ func (c *TransferChain) runAsyncCloud115Upload(
 		}
 		c.updateActiveToken(trackKey, trackToken, func(at *ActiveTransferTask) {
 			at.State = "uploading"
-			if normalizeCloudStorageName(storageSlug) == "u139" {
+			switch normalizeCloudStorageName(storageSlug) {
+			case "u139":
 				at.StageLabel = "正在上传至移动云盘"
-			} else {
+			case "guangya":
+				at.StageLabel = "正在上传至光鸭云盘"
+			default:
 				at.StageLabel = "正在上传至 115"
 			}
 			at.RetryCount = attempt - 1
@@ -4139,7 +4190,7 @@ func (c *TransferChain) deleteReplacedHistoryIDs(ctx context.Context, replaceLog
 
 func isCloudStorageName(storage string) bool {
 	s := normalizeCloudStorageName(storage)
-	return s == "u115" || s == "u139"
+	return s == "u115" || s == "u139" || s == "guangya"
 }
 
 func normalizeCloudStorageName(storage string) string {
@@ -4149,6 +4200,8 @@ func normalizeCloudStorageName(storage string) string {
 		return "u115"
 	case "139", "u139", "139yun", "cloud139", "mobile139":
 		return "u139"
+	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
+		return "guangya"
 	default:
 		return s
 	}

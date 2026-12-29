@@ -651,7 +651,7 @@ const NAV_ITEM_KEYWORDS: Record<string, string[]> = {
   '/downloads': ['下载', '下载管理', '下载器', '任务', 'download'],
   '/history': ['整理', '媒体整理', '整理历史', '历史', '转移', 'history'],
   '/files': ['文件', '文件管理', '目录', 'files'],
-  '/cloud': ['云盘', 'strm', '115', '139', 'u139', '移动云盘', '网盘', 'cloud'],
+  '/cloud': ['云盘', 'strm', '115', '139', 'u139', '移动云盘', '光鸭', '光鸭云盘', 'guangya', '网盘', 'cloud'],
   '/plugins': ['插件', '扩展', 'plugin'],
   '/sites': ['站点', '索引', 'pt', 'site'],
   '/settings': ['设定', '设置', '系统设置', '配置', '规则', 'setting'],

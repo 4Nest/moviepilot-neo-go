@@ -252,13 +252,15 @@ func normalizeTransferStorageSlug(raw string) string {
 		return "u115"
 	case "139", "u139", "139yun", "cloud139", "mobile139":
 		return "u139"
+	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
+		return "guangya"
 	default:
 		return s
 	}
 }
 
 func isCloudTransferStorageSlug(slug string) bool {
-	return slug == "u115" || slug == "u139"
+	return slug == "u115" || slug == "u139" || slug == "guangya"
 }
 
 func normalizeTransferMatchPath(raw string) string {

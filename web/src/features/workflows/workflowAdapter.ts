@@ -438,7 +438,8 @@ export function summarizeNodeParams(actionType: string, params?: Record<string, 
     }
     case 'ScanFileAction': {
       const st = String(p.storage || 'local')
-      const stLabel = st === 'u115' ? '115 网盘' : st === 'u139' ? '移动云盘' : st === 'local' ? '本地' : st
+      const stLabel =
+        st === 'u115' ? '115 网盘' : st === 'u139' ? '移动云盘' : st === 'guangya' ? '光鸭云盘' : st === 'local' ? '本地' : st
       chips.push({ label: stLabel, tone: 'info' })
       if (p.directory) {
         const dir = String(p.directory).trim()
@@ -492,7 +493,8 @@ export function summarizeNodeParams(actionType: string, params?: Record<string, 
     }
     case 'ScrapeFileAction': {
       const st = String(p.storage || 'local')
-      const stLabel = st === 'u115' ? '115 网盘' : st === 'u139' ? '移动云盘' : st === 'local' ? '本地媒体库' : st
+      const stLabel =
+        st === 'u115' ? '115 网盘' : st === 'u139' ? '移动云盘' : st === 'guangya' ? '光鸭云盘' : st === 'local' ? '本地媒体库' : st
       chips.push({ label: stLabel, tone: 'ok' })
       break
     }

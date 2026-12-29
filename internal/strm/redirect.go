@@ -45,6 +45,8 @@ func normalizeRedirectStorageSlug(raw string) string {
 		return "u115"
 	case "u139", "139", "移动云盘", "cmcc", "caiyun":
 		return "u139"
+	case "guangya", "guangyapan", "uguangya", "gyp", "gy", "光鸭", "光鸭云盘":
+		return "guangya"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}

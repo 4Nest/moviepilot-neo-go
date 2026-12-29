@@ -720,7 +720,7 @@ func NormalizeNotificationCategory(raw string) string {
 		return "订阅"
 	case "站点", "站点与签到", "站点签到", "site", "sitemessage":
 		return "站点"
-	case "115风控", "115 风控", "115", "cloudguard", "cloud115", "u115", "cloud139", "u139":
+	case "115风控", "115 风控", "115", "cloudguard", "cloud115", "u115", "cloud139", "u139", "cloudguangya", "guangya":
 		return "115风控"
 	case "媒体服务器", "媒体库", "媒体库通知", "媒体播放", "媒体入库", "mediaserver", "media_server", "emby", "jellyfin", "plex":
 		return "媒体服务器"

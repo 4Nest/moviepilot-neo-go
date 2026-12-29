@@ -1889,6 +1889,7 @@ export function SubscribeFormDialog({
       ['local', '本地存储'],
       ['u115', '115 网盘'],
       ['u139', '中国移动云盘'],
+      ['guangya', '光鸭云盘'],
     ])
     for (const s of storagesQuery.data || []) {
       const key = (s.type || '').trim().toLowerCase()

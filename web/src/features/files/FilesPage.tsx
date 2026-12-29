@@ -141,7 +141,7 @@ interface MoveResultModalState {
 
 function isCloudRecycleBinStorage(storageKey: string): boolean {
   const s = (storageKey || '').trim().toLowerCase()
-  return s === 'u115' || s === 'u139'
+  return s === 'u115' || s === 'u139' || s === 'guangya'
 }
 
 function extractApiErrorStatusAndPayload(err: unknown): { status?: number; message: string; payload?: unknown } {
@@ -731,7 +731,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
 
   const normalizedStorage = normalizeSupportedStorageType(storage)
   const isUnsupportedLegacyStorage = !isSupportedStorageType(storage)
-  const isCloudStorage = normalizedStorage === 'u115' || normalizedStorage === 'u139'
+  const isCloudStorage = normalizedStorage === 'u115' || normalizedStorage === 'u139' || normalizedStorage === 'guangya'
 
   const u115UsageQ = useQuery({
     queryKey: ['storage', 'usage', normalizedStorage],
@@ -1842,7 +1842,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                 type="button"
                 className="h-8 max-sm:h-10 px-2.5 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--fg-primary)] shrink-0 transition-colors cursor-pointer"
               >
-                {storage === 'u115' || storage === 'u139' ? (
+                {storage === 'u115' || storage === 'u139' || storage === 'guangya' ? (
                   <Cloud className="h-[15px] w-[15px] text-[var(--accent-text)] shrink-0" />
                 ) : (
                   <HardDrive className="h-[15px] w-[15px] text-[var(--accent-text)] shrink-0" />
@@ -1854,7 +1854,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
             <DropdownMenuContent align="start">
               {storageOptions.map(opt => (
                 <DropdownMenuItem key={opt.type} onSelect={() => switchStorage(opt.type)}>
-                  {opt.type === 'u115' || opt.type === 'u139' ? (
+                  {opt.type === 'u115' || opt.type === 'u139' || opt.type === 'guangya' ? (
                     <Cloud className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                   ) : (
                     <HardDrive className="h-3.5 w-3.5 text-[var(--fg-secondary)]" />
@@ -2305,7 +2305,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                 <EmptyState
                   icon={<AlertTriangle className="h-8 w-8 text-[var(--status-warn)]" />}
                   title="该存储类型暂不支持（迁移遗留）"
-                  description={`MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）与中国移动云盘（u139）。此「${currentStorageMeta?.name || STORAGE_TYPE_META[storage]?.label || storage}」配置来自旧版 V2 迁移遗留，无法进行目录浏览，建议前往设置清理。`}
+                  description={`MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）、中国移动云盘（u139）与光鸭云盘（guangya）。此「${currentStorageMeta?.name || STORAGE_TYPE_META[storage]?.label || storage}」配置来自旧版 V2 迁移遗留，无法进行目录浏览，建议前往设置清理。`}
                   action={
                     <div className="flex flex-wrap items-center justify-center gap-2">
                       <GoCloudAuthButton to="/settings?tab=directory" label="前往设置清理" />
@@ -2338,20 +2338,36 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                     <div className="mp-illus-box h-24 w-24 rounded-2xl">
                       <FrostCloud
                         color={storage === 'u139' ? 'blue' : 'orange'}
-                        label={storage === 'u139' ? '未配置中国移动云盘' : '未完成 115 网盘授权'}
+                        label={
+                          storage === 'u139'
+                            ? '未配置中国移动云盘'
+                            : storage === 'guangya'
+                              ? '未完成光鸭云盘授权'
+                              : '未完成 115 网盘授权'
+                        }
                       />
                     </div>
                     <EmptyState
                       icon={null}
-                      title={storage === 'u139' ? '尚未配置中国移动云盘凭据' : '尚未完成 115 网盘授权'}
+                      title={
+                        storage === 'u139'
+                          ? '尚未配置中国移动云盘凭据'
+                          : storage === 'guangya'
+                            ? '尚未完成光鸭云盘授权'
+                            : '尚未完成 115 网盘授权'
+                      }
                       description={
                         storage === 'u139'
-                          ? '请前往「设定 → 存储 & 目录」填写移动云盘 Authorization 凭据后再浏览目录'
-                          : '请前往「云盘与 STRM」完成 115 Open 授权后再浏览云盘目录'
+                          ? '请前往「云盘与 STRM」填写移动云盘 Authorization 凭据后再浏览目录'
+                          : storage === 'guangya'
+                            ? '请前往「云盘与 STRM」添加光鸭云盘并扫码授权后再浏览目录'
+                            : '请前往「云盘与 STRM」完成 115 Open 授权后再浏览云盘目录'
                       }
                       action={
                         storage === 'u139' ? (
-                          <GoCloudAuthButton to="/settings?tab=directory" label="前往配置移动云盘" />
+                          <GoCloudAuthButton to="/cloud" label="前往配置移动云盘" />
+                        ) : storage === 'guangya' ? (
+                          <GoCloudAuthButton to="/cloud" label="前往授权光鸭云盘" />
                         ) : (
                           <GoCloudAuthButton />
                         )
@@ -2995,7 +3011,9 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
             ? '115 网盘'
             : targetStorageKey === 'u139'
               ? '中国移动云盘'
-              : currentStorageMeta.name
+              : targetStorageKey === 'guangya'
+                ? '光鸭云盘'
+                : currentStorageMeta.name
         const previewPaths = deleteTargets
           .slice(0, 3)
           .map(t => t.path)
@@ -3605,7 +3623,13 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
         const moveStorageKey = (moveTargets[0]?.storage || storage || 'local').toLowerCase()
         const moveStorageLabel =
           storageOptions.find(s => s.type === moveStorageKey)?.name ||
-          (moveStorageKey === 'u115' ? '115 网盘' : moveStorageKey === 'u139' ? '中国移动云盘' : currentStorageMeta.name)
+          (moveStorageKey === 'u115'
+            ? '115 网盘'
+            : moveStorageKey === 'u139'
+              ? '中国移动云盘'
+              : moveStorageKey === 'guangya'
+                ? '光鸭云盘'
+                : currentStorageMeta.name)
         const moveTitle =
           moveTargets.length === 1
             ? privacyMode

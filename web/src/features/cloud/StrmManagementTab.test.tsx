@@ -314,7 +314,7 @@ describe('StrmManagementTab 搜索防抖、IME 组合态与 AbortSignal 回归�
     fireEvent.click(addBtn)
 
     expect(
-      await screen.findByText('仅补充未在整理目录中的存量云盘路径（115 / 移动云盘）'),
+      await screen.findByText('仅补充未在整理目录中的存量云盘路径（115 / 移动云盘 / 光鸭云盘）'),
     ).toBeTruthy()
   })
 

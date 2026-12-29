@@ -44,6 +44,7 @@ import {
   NumberTicker,
   ProgressBar,
   QueryErrorState,
+  SegmentedControl,
   Select,
   ShimmerSkeleton,
   ShimmerText,
@@ -66,8 +67,10 @@ import { formatPercentSafe, normalizeNeoWarpMetrics, type RawNeoWarpMetrics } fr
 import { resolveCloud115AvatarUrl } from '@/lib/mediaImage'
 import type {
   Cloud139StatusInfo,
+  CloudGuangyaStatusInfo,
   CloudGuardStatus,
   EmbyDeleteConfirmItem,
+  GuangyaOfflineTask,
   OfflineTaskTrack,
   ShareTreeNode,
 } from '@/lib/api/types'
@@ -511,9 +514,13 @@ export default function CloudWorkbenchPage() {
   }, [activeTab])
 
   // 离线与分享表单状态
+  const [offlineProvider, setOfflineProvider] = useState<'u115' | 'guangya'>('u115')
   const [offlineLinks, setOfflineLinks] = useState('')
   const [offlineSavePath, setOfflineSavePath] = useState<string>(() => loadStoredOfflineSaveTarget().path)
   const [offlineWpPathId, setOfflineWpPathId] = useState<string>(() => loadStoredOfflineSaveTarget().wpPathId)
+  const [guangyaOfflineLinks, setGuangyaOfflineLinks] = useState('')
+  const [guangyaOfflineSavePath, setGuangyaOfflineSavePath] = useState('')
+  const [guangyaOfflineParentId, setGuangyaOfflineParentId] = useState('')
   const [offlineTargetPickerOpen, setOfflineTargetPickerOpen] = useState(false)
   const [shareUrl, setShareUrl] = useState('')
   const [shareCode, setShareCode] = useState('')
@@ -673,10 +680,12 @@ export default function CloudWorkbenchPage() {
       void queryClient.invalidateQueries({ queryKey: ['system', 'setting', 'Storages'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', '139', 'status'] })
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'status'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'credentials'] })
       void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
       void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
       void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u139'] })
+      void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'guangya'] })
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
       return true
     } catch (err) {
@@ -776,6 +785,80 @@ export default function CloudWorkbenchPage() {
     enabled: cloudSuiteEnabled && (activeTab === 'cloud115' || activeTab === 'settings'),
     staleTime: 30_000,
     retry: false,
+  })
+
+  const cloudGuangyaQ = useQuery({
+    queryKey: ['cloud', 'guangya', 'status'],
+    queryFn: () => api.get<CloudGuangyaStatusInfo>('cloud/guangya/status'),
+    enabled: cloudSuiteEnabled && (activeTab === 'cloud115' || activeTab === 'settings'),
+    staleTime: 30_000,
+    retry: false,
+  })
+
+  const isGuangyaAuthorized = Boolean(cloudGuangyaQ.data?.configured)
+
+  const guangyaOfflineQ = useQuery({
+    queryKey: ['cloud', 'guangya', 'offline'],
+    queryFn: async () => {
+      const res = await api.get<{ tasks?: GuangyaOfflineTask[]; total?: number }>('cloud/guangya/offline/tasks')
+      return Array.isArray(res?.tasks) ? res.tasks : []
+    },
+    enabled: cloudSuiteEnabled && activeTab === 'cloud115' && offlineProvider === 'guangya' && isGuangyaAuthorized,
+    staleTime: 10_000,
+    retry: false,
+  })
+
+  const submitGuangyaOfflineMut = useMutation({
+    mutationFn: async () => {
+      const res = await api.post<ApiWriteResult>('cloud/guangya/offline/submit', {
+        urls: guangyaOfflineLinks
+          .split('\n')
+          .map(s => s.trim())
+          .filter(Boolean),
+        save_path: guangyaOfflineSavePath.trim() || undefined,
+        parent_id: guangyaOfflineParentId.trim() || undefined,
+      })
+      const errMsg = getApiFailureMessage(res, '提交光鸭云添加任务失败')
+      if (errMsg) throw new Error(errMsg)
+      return res
+    },
+    onSuccess: res => {
+      toast.success(res?.message || '已提交光鸭云添加任务')
+      setGuangyaOfflineLinks('')
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'offline'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '提交光鸭云添加任务失败'),
+  })
+
+  const retryGuangyaOfflineMut = useMutation({
+    mutationFn: async () => {
+      const res = await api.post<ApiWriteResult>('cloud/guangya/offline/retry', {})
+      const errMsg = getApiFailureMessage(res, '重试失败任务失败')
+      if (errMsg) throw new Error(errMsg)
+      return res
+    },
+    onSuccess: res => {
+      toast.success(res?.message || '已重试失败任务')
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'offline'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '重试失败任务失败'),
+  })
+
+  const deleteGuangyaOfflineMut = useMutation({
+    mutationFn: async (taskId: string) => {
+      const res = await api.post<ApiWriteResult>('cloud/guangya/offline/delete', {
+        task_ids: [taskId],
+        delete_file: false,
+      })
+      const errMsg = getApiFailureMessage(res, '删除光鸭离线任务失败')
+      if (errMsg) throw new Error(errMsg)
+      return res
+    },
+    onSuccess: () => {
+      toast.success('已移除光鸭离线任务')
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'offline'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '删除光鸭离线任务失败'),
   })
 
   // 读取脱敏后的凭据元数据（仅提取 AppID 与已绑定 Cookie 客户端列表，不接触明文密钥）
@@ -2085,7 +2168,7 @@ export default function CloudWorkbenchPage() {
               <span className="mp-text-ui text-[var(--fg-muted)]">即时生效</span>
             </div>
             <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
-              统一配置 115 网盘与中国移动云盘账号授权
+              统一配置 115 网盘、中国移动云盘与光鸭云盘账号授权
             </p>
           </div>
         </div>
@@ -2106,18 +2189,23 @@ export default function CloudWorkbenchPage() {
           {cloudStorageEntries.map(({ st, idx }, cloudIdx) => {
             const stType = String(st.type || '').toLowerCase()
             const c139Data = cloud139Q.data
+            const gyData = cloudGuangyaQ.data
             const usage =
               stType === 'u115' && account?.total
                 ? { total: account.total, used: account.used }
                 : stType === 'u139' && c139Data?.total
                   ? { total: c139Data.total, used: c139Data.used }
-                  : undefined
+                  : stType === 'guangya' && gyData?.total
+                    ? { total: gyData.total, used: gyData.used }
+                    : undefined
             const stAccount =
               stType === 'u115' && account
                 ? { user_name: account.user_name, vip_level: account.vip_level }
                 : stType === 'u139' && c139Data?.configured
                   ? { user_name: c139Data.phone_masked || c139Data.user_name }
-                  : undefined
+                  : stType === 'guangya' && gyData?.configured
+                    ? { user_name: gyData.user_name || gyData.user_id_masked }
+                    : undefined
             return (
               <StorageCard
                 key={st.id || `${st.type}-${st.name}-${idx}`}
@@ -2133,7 +2221,7 @@ export default function CloudWorkbenchPage() {
           {cloudStorageEntries.length === 0 && (
             <AddInstanceCard
               label="添加网盘存储"
-              hint="115 网盘 / 中国移动云盘"
+              hint="115 网盘 / 中国移动云盘 / 光鸭云盘"
               onClick={() => openAddCloudStorage('u115')}
             />
           )}
@@ -2838,111 +2926,212 @@ export default function CloudWorkbenchPage() {
             {/* 左 5 列：操作提交区 */}
             <div className="xl:col-span-5 flex flex-col gap-4">
               <section className="mp-card overflow-hidden flex flex-col">
-                <header className="px-4 py-3 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2">
+                <header className="px-4 py-3 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="h-7 w-7 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
                       <Link2 className="h-3.5 w-3.5" />
                     </span>
                     <div className="min-w-0">
-                      <h2 className="text-sm font-semibold text-[var(--fg-primary)] leading-4">离线下载</h2>
-                      <p className="text-xs text-[var(--fg-muted)] mt-0.5 truncate">支持批量 magnet / ed2k 链接</p>
+                      <h2 className="text-sm font-semibold text-[var(--fg-primary)] leading-4">
+                        {offlineProvider === 'guangya' ? '光鸭云添加' : '离线下载'}
+                      </h2>
+                      <p className="text-xs text-[var(--fg-muted)] mt-1 truncate">
+                        {offlineProvider === 'guangya' ? '支持 magnet / ed2k / HTTP 链接' : '支持批量 magnet / ed2k 链接'}
+                      </p>
                     </div>
                   </div>
-                  <Button
-                    size="sm"
-                    variant={isCloudAuthorized && offlineLinks.trim() ? 'primary' : 'secondary'}
-                    disabled={!isCloudAuthorized || !offlineLinks.trim()}
-                    title={
-                      !isCloudAuthorized
-                        ? '请先完成 115 授权登录'
-                        : !offlineLinks.trim()
-                          ? '请先输入 magnet 或 ed2k 链接'
-                          : undefined
-                    }
-                    loading={submitOfflineMut.isPending}
-                    onClick={() => submitOfflineMut.mutate()}
-                  >
-                    <Cloud className="h-3.5 w-3.5" />
-                    提交离线
-                  </Button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <SegmentedControl<'u115' | 'guangya'>
+                      size="xs"
+                      value={offlineProvider}
+                      onValueChange={setOfflineProvider}
+                      options={[
+                        { value: 'u115', label: '115' },
+                        { value: 'guangya', label: '光鸭' },
+                      ]}
+                    />
+                    {offlineProvider === 'guangya' ? (
+                      <Button
+                        size="sm"
+                        variant={isGuangyaAuthorized && guangyaOfflineLinks.trim() ? 'primary' : 'secondary'}
+                        disabled={!isGuangyaAuthorized || !guangyaOfflineLinks.trim()}
+                        title={
+                          !isGuangyaAuthorized
+                            ? '请先完成光鸭云盘授权登录'
+                            : !guangyaOfflineLinks.trim()
+                              ? '请先输入磁力 / ed2k / HTTP 链接'
+                              : undefined
+                        }
+                        loading={submitGuangyaOfflineMut.isPending}
+                        onClick={() => submitGuangyaOfflineMut.mutate()}
+                      >
+                        <Cloud className="h-3.5 w-3.5" />
+                        云添加
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant={isCloudAuthorized && offlineLinks.trim() ? 'primary' : 'secondary'}
+                        disabled={!isCloudAuthorized || !offlineLinks.trim()}
+                        title={
+                          !isCloudAuthorized
+                            ? '请先完成 115 授权登录'
+                            : !offlineLinks.trim()
+                              ? '请先输入 magnet 或 ed2k 链接'
+                              : undefined
+                        }
+                        loading={submitOfflineMut.isPending}
+                        onClick={() => submitOfflineMut.mutate()}
+                      >
+                        <Cloud className="h-3.5 w-3.5" />
+                        提交离线
+                      </Button>
+                    )}
+                  </div>
                 </header>
-                <div className="p-4 space-y-3">
-                  {!isCloudAuthorized && (
-                    <p className="text-xs text-[var(--fg-muted)]">
-                      请先完成上方 115 授权登录，再提交离线下载任务。
-                    </p>
-                  )}
-                  <Textarea
-                    rows={4}
-                    value={offlineLinks}
-                    onChange={e => setOfflineLinks(e.target.value)}
-                    aria-label="离线下载链接（每行一条）"
-                    placeholder="每行一条 magnet:?xt=... 或 ed2k://... 链接"
-                    className="font-mono text-xs min-h-[104px] resize-y mp-privacy"
-                  />
-                  <div className="space-y-1.5 pt-0.5">
-                    <div className="flex items-center justify-between gap-2 text-xs">
+                {offlineProvider === 'guangya' ? (
+                  <div className="p-4 space-y-3">
+                    {!isGuangyaAuthorized && (
+                      <p className="text-xs text-[var(--fg-muted)]">
+                        请先在上方网盘存储中添加并扫码授权光鸭云盘，再提交云添加离线任务。
+                      </p>
+                    )}
+                    <Textarea
+                      rows={4}
+                      value={guangyaOfflineLinks}
+                      onChange={e => setGuangyaOfflineLinks(e.target.value)}
+                      aria-label="光鸭云添加链接（每行一条）"
+                      placeholder="每行一条 magnet:?xt=...、ed2k://... 或 HTTP 直链"
+                      className="font-mono text-xs min-h-[104px] resize-y mp-privacy"
+                    />
+                    <div className="space-y-2">
                       <Label
-                        htmlFor={`${formId}-offline-save-path`}
+                        htmlFor={`${formId}-guangya-offline-save-path`}
                         className="mb-0 text-xs font-medium text-[var(--fg-secondary)]"
                       >
-                        保存目录（可选）
+                        光鸭保存目录（可选）
                       </Label>
-                      {offlineSavePath.trim() && (
-                        <span className="text-[var(--fg-muted)] truncate">将离线到指定 115 目录</span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <div className="relative flex-1 min-w-0">
-                        <Input
-                          id={`${formId}-offline-save-path`}
-                          value={offlineSavePath}
-                          onChange={e => {
-                            const nextVal = e.target.value
-                            setOfflineSavePath(nextVal)
-                            setOfflineWpPathId('')
-                            saveStoredOfflineSaveTarget(nextVal, '')
-                          }}
-                          aria-label="离线保存目录（可选）"
-                          placeholder="默认离线目录（如 /离线下载/剧集）"
-                          title={privacyMode ? undefined : offlineSavePath.trim() || undefined}
-                          className={cn(
-                            'font-mono text-xs w-full mp-privacy',
-                            offlineSavePath && 'pr-7',
-                          )}
-                        />
-                        {offlineSavePath && (
-                          <button
-                            type="button"
-                            aria-label="清空自定义保存目录"
-                            title="清空并恢复默认目录"
-                            onClick={() => {
-                              setOfflineSavePath('')
-                              setOfflineWpPathId('')
-                              saveStoredOfflineSaveTarget('', '')
+                      <div className="flex items-center gap-2">
+                        <div className="relative flex-1 min-w-0">
+                          <Input
+                            id={`${formId}-guangya-offline-save-path`}
+                            value={guangyaOfflineSavePath}
+                            onChange={e => {
+                              setGuangyaOfflineSavePath(e.target.value)
+                              setGuangyaOfflineParentId('')
                             }}
-                            className="absolute right-1.5 top-1/2 -translate-y-1/2 h-5 w-5 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        )}
+                            aria-label="光鸭云添加保存目录（可选）"
+                            placeholder="默认目录（如 /离线下载/剧集）"
+                            className={cn('font-mono text-xs w-full mp-privacy', guangyaOfflineSavePath && 'pr-7')}
+                          />
+                          {guangyaOfflineSavePath && (
+                            <button
+                              type="button"
+                              aria-label="清空光鸭保存目录"
+                              onClick={() => {
+                                setGuangyaOfflineSavePath('')
+                                setGuangyaOfflineParentId('')
+                              }}
+                              className="absolute right-1.5 top-1/2 -translate-y-1/2 h-5 w-5 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          disabled={!isGuangyaAuthorized}
+                          aria-label="选择光鸭保存目录"
+                          className="shrink-0"
+                          onClick={() => setOfflineTargetPickerOpen(true)}
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          选择目录
+                        </Button>
                       </div>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="secondary"
-                        disabled={!isCloudAuthorized}
-                        title={!isCloudAuthorized ? '请先完成 115 授权登录' : '浏览选择 115 保存目录'}
-                        aria-label="选择离线保存目录"
-                        className="shrink-0"
-                        onClick={() => setOfflineTargetPickerOpen(true)}
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                        选择目录
-                      </Button>
                     </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="p-4 space-y-3">
+                    {!isCloudAuthorized && (
+                      <p className="text-xs text-[var(--fg-muted)]">
+                        请先完成上方 115 授权登录，再提交离线下载任务。
+                      </p>
+                    )}
+                    <Textarea
+                      rows={4}
+                      value={offlineLinks}
+                      onChange={e => setOfflineLinks(e.target.value)}
+                      aria-label="离线下载链接（每行一条）"
+                      placeholder="每行一条 magnet:?xt=... 或 ed2k://... 链接"
+                      className="font-mono text-xs min-h-[104px] resize-y mp-privacy"
+                    />
+                    <div className="space-y-1.5 pt-0.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <Label
+                          htmlFor={`${formId}-offline-save-path`}
+                          className="mb-0 text-xs font-medium text-[var(--fg-secondary)]"
+                        >
+                          保存目录（可选）
+                        </Label>
+                        {offlineSavePath.trim() && (
+                          <span className="text-[var(--fg-muted)] truncate">将离线到指定 115 目录</span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <div className="relative flex-1 min-w-0">
+                          <Input
+                            id={`${formId}-offline-save-path`}
+                            value={offlineSavePath}
+                            onChange={e => {
+                              const nextVal = e.target.value
+                              setOfflineSavePath(nextVal)
+                              setOfflineWpPathId('')
+                              saveStoredOfflineSaveTarget(nextVal, '')
+                            }}
+                            aria-label="离线保存目录（可选）"
+                            placeholder="默认离线目录（如 /离线下载/剧集）"
+                            title={privacyMode ? undefined : offlineSavePath.trim() || undefined}
+                            className={cn(
+                              'font-mono text-xs w-full mp-privacy',
+                              offlineSavePath && 'pr-7',
+                            )}
+                          />
+                          {offlineSavePath && (
+                            <button
+                              type="button"
+                              aria-label="清空自定义保存目录"
+                              title="清空并恢复默认目录"
+                              onClick={() => {
+                                setOfflineSavePath('')
+                                setOfflineWpPathId('')
+                                saveStoredOfflineSaveTarget('', '')
+                              }}
+                              className="absolute right-1.5 top-1/2 -translate-y-1/2 h-5 w-5 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          disabled={!isCloudAuthorized}
+                          title={!isCloudAuthorized ? '请先完成 115 授权登录' : '浏览选择 115 保存目录'}
+                          aria-label="选择离线保存目录"
+                          className="shrink-0"
+                          onClick={() => setOfflineTargetPickerOpen(true)}
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          选择目录
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </section>
 
               <section className="mp-card overflow-hidden flex flex-col flex-1">
@@ -3107,40 +3296,155 @@ export default function CloudWorkbenchPage() {
             <section className="mp-card overflow-hidden xl:col-span-7 flex flex-col">
               <header className="px-4 py-3 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-2">
-                  <h2 className="text-[14px] font-semibold text-[var(--fg-primary)]">离线任务队列</h2>
-                  <Badge tone={(offlineQ.data || []).length > 0 ? 'accent' : 'neutral'}>
-                    {(offlineQ.data || []).length}
+                  <h2 className="text-[14px] font-semibold text-[var(--fg-primary)]">
+                    {offlineProvider === 'guangya' ? '光鸭云添加队列' : '离线任务队列'}
+                  </h2>
+                  <Badge
+                    tone={
+                      (offlineProvider === 'guangya' ? guangyaOfflineQ.data || [] : offlineQ.data || []).length > 0
+                        ? 'accent'
+                        : 'neutral'
+                    }
+                  >
+                    {(offlineProvider === 'guangya' ? guangyaOfflineQ.data || [] : offlineQ.data || []).length}
                   </Badge>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  {(offlineQ.data || []).some(
-                    t => t.transfer_state === 'transferred' || t.transfer_state === 'skipped' || t.transfer_state === 'failed',
-                  ) && (
+                {offlineProvider === 'guangya' ? (
+                  <div className="flex items-center gap-2">
+                    {(guangyaOfflineQ.data || []).some(t => t.status === 5 || t.status === 6) && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="mp-touch-target"
+                        loading={retryGuangyaOfflineMut.isPending}
+                        onClick={() => retryGuangyaOfflineMut.mutate()}
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        重试失败
+                      </Button>
+                    )}
                     <Button
                       size="xs"
                       variant="ghost"
                       className="mp-touch-target"
-                      loading={cleanupOfflineMut.isPending}
-                      onClick={() => cleanupOfflineMut.mutate()}
+                      loading={guangyaOfflineQ.isFetching}
+                      onClick={() => void guangyaOfflineQ.refetch()}
                     >
-                      <Trash2 className="h-3 w-3" />
-                      清理终态
+                      <RefreshCw className="h-3 w-3" />
+                      刷新
                     </Button>
-                  )}
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    className="mp-touch-target"
-                    loading={refreshOfflineMut.isPending || offlineQ.isFetching}
-                    onClick={() => refreshOfflineMut.mutate()}
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    刷新
-                  </Button>
-                </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    {(offlineQ.data || []).some(
+                      t => t.transfer_state === 'transferred' || t.transfer_state === 'skipped' || t.transfer_state === 'failed',
+                    ) && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="mp-touch-target"
+                        loading={cleanupOfflineMut.isPending}
+                        onClick={() => cleanupOfflineMut.mutate()}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        清理终态
+                      </Button>
+                    )}
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="mp-touch-target"
+                      loading={refreshOfflineMut.isPending || offlineQ.isFetching}
+                      onClick={() => refreshOfflineMut.mutate()}
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      刷新
+                    </Button>
+                  </div>
+                )}
               </header>
 
-              {offlineQ.isLoading ? (
+              {offlineProvider === 'guangya' ? (
+                !isGuangyaAuthorized ? (
+                  <div className="flex-1 min-h-[260px] flex items-center justify-center p-6">
+                    <EmptyState
+                      icon={<Cloud className="h-8 w-8" />}
+                      title="光鸭云盘未授权"
+                      description="在上方网盘实例中添加并扫码授权光鸭云盘即可查看云添加任务"
+                    />
+                  </div>
+                ) : guangyaOfflineQ.isLoading ? (
+                  <div className="p-4 space-y-4 flex-1" aria-label="正在加载光鸭云添加任务">
+                    {[0, 1, 2].map(idx => (
+                      <div key={idx} className="space-y-2">
+                        <Skeleton className="h-4 w-56" />
+                        <Skeleton className="h-1.5 w-full rounded-full" />
+                      </div>
+                    ))}
+                  </div>
+                ) : (guangyaOfflineQ.data || []).length === 0 ? (
+                  <div className="flex-1 min-h-[260px] flex items-center justify-center p-6">
+                    <EmptyState
+                      icon={<Cloud className="h-8 w-8" />}
+                      title="暂无光鸭云添加任务"
+                      description="在左侧粘贴磁力 / ed2k / HTTP 链接即可提交离线下载"
+                    />
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[var(--mp-hairline)] max-h-[480px] overflow-y-auto flex-1">
+                    {(guangyaOfflineQ.data || []).map(task => {
+                      const badgeTone =
+                        task.status === 4
+                          ? 'ok'
+                          : task.status === 5 || task.status === 6
+                            ? 'err'
+                            : 'accent'
+                      return (
+                        <div key={task.task_id} className="px-4 py-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[13px] font-medium text-[var(--fg-primary)] truncate mp-privacy">
+                                {task.file_name || task.task_id}
+                              </div>
+                              <div className="mt-1 flex items-center gap-2 text-xs text-[var(--fg-muted)] tabular-nums">
+                                <Badge tone={badgeTone}>{task.status_text || '进行中'}</Badge>
+                                {task.total_size > 0 && <span>{formatBytes(task.total_size)}</span>}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-xs font-medium text-[var(--fg-secondary)] tabular-nums">
+                                {Math.min(100, Math.max(0, task.progress || 0))}%
+                              </span>
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                aria-label="删除任务"
+                                loading={deleteGuangyaOfflineMut.isPending}
+                                onClick={() => deleteGuangyaOfflineMut.mutate(task.task_id)}
+                              >
+                                <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />
+                              </Button>
+                            </div>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-[var(--tile-hover-bg)] overflow-hidden">
+                            <div
+                              className={cn(
+                                'h-full rounded-full transition-[width] duration-300',
+                                task.status === 4
+                                  ? 'bg-[var(--status-ok)]'
+                                  : task.status === 5 || task.status === 6
+                                    ? 'bg-[var(--status-err)]'
+                                    : 'bg-[var(--accent-primary)]',
+                              )}
+                              style={{ width: `${Math.min(100, Math.max(0, task.progress || 0))}%` }}
+                            />
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )
+              ) : offlineQ.isLoading ? (
                 <div className="p-4 space-y-4 flex-1" aria-label="正在加载离线任务列表">
                   {[0, 1, 2, 3].map(idx => (
                     <div key={idx} className="space-y-2">
@@ -4623,16 +4927,34 @@ export default function CloudWorkbenchPage() {
       <StoragePathPickerDialog
         open={offlineTargetPickerOpen}
         onOpenChange={setOfflineTargetPickerOpen}
-        storage="u115"
-        initialPath={offlineSavePath.trim() || '/'}
-        storageOptions={[{ value: 'u115', label: '115 网盘' }]}
-        presets={u115DirsQ.data || []}
-        title="选择 115 离线保存目录"
-        description="选择 115 网盘子目录，留空则沿用系统默认离线目录；支持原地新建文件夹。"
+        storage={offlineProvider}
+        initialPath={
+          offlineProvider === 'guangya'
+            ? guangyaOfflineSavePath.trim() || '/'
+            : offlineSavePath.trim() || '/'
+        }
+        storageOptions={
+          offlineProvider === 'guangya'
+            ? [{ value: 'guangya', label: '光鸭云盘' }]
+            : [{ value: 'u115', label: '115 网盘' }]
+        }
+        presets={offlineProvider === 'guangya' ? [] : u115DirsQ.data || []}
+        title={offlineProvider === 'guangya' ? '选择光鸭云添加保存目录' : '选择 115 离线保存目录'}
+        description={
+          offlineProvider === 'guangya'
+            ? '选择光鸭云盘子目录，留空则保存到默认目录；支持原地新建文件夹。'
+            : '选择 115 网盘子目录，留空则沿用系统默认离线目录；支持原地新建文件夹。'
+        }
         allowClear
-        disallowRoot
+        disallowRoot={offlineProvider !== 'guangya'}
         onSelect={({ path, fileid }) => {
           const clean = path.trim()
+          if (offlineProvider === 'guangya') {
+            setGuangyaOfflineSavePath(clean === '/' ? '' : clean)
+            setGuangyaOfflineParentId(clean === '/' ? '' : (fileid || '').trim())
+            setOfflineTargetPickerOpen(false)
+            return
+          }
           if (!clean) {
             setOfflineSavePath('')
             setOfflineWpPathId('')
@@ -4783,10 +5105,12 @@ export default function CloudWorkbenchPage() {
             void queryClient.invalidateQueries({ queryKey: ['system', 'setting', 'Storages'] })
             void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
             void queryClient.invalidateQueries({ queryKey: ['cloud', '139', 'status'] })
+            void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'status'] })
             void queryClient.invalidateQueries({ queryKey: ['cloud', 'credentials'] })
             void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
             void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
             void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u139'] })
+            void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'guangya'] })
             void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
           }}
         />

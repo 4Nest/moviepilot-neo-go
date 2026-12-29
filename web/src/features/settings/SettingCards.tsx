@@ -739,7 +739,7 @@ export function StorageCard({
             meta.toneClass,
           )}
         >
-          {typeKey === 'u115' || typeKey === 'u139' || typeKey === 'alipan' ? (
+          {typeKey === 'u115' || typeKey === 'u139' || typeKey === 'guangya' || typeKey === 'alipan' ? (
             <Cloud className="h-[18px] w-[18px]" aria-hidden="true" />
           ) : (
             <HardDrive className="h-[18px] w-[18px]" aria-hidden="true" />
@@ -788,7 +788,7 @@ export function StorageCard({
             {total > 0 ? (
               <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 tabular-nums">
                 <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[var(--fg-secondary)]">
-                  {(typeKey === 'u115' || typeKey === 'u139') && account?.user_name ? (
+                  {(typeKey === 'u115' || typeKey === 'u139' || typeKey === 'guangya') && account?.user_name ? (
                     <>
                       <span className="mp-privacy text-[var(--fg-muted)]">{account.user_name}</span>
                       <span aria-hidden="true" className="text-[var(--fg-muted)]">·</span>
@@ -805,13 +805,13 @@ export function StorageCard({
                 <span className="shrink-0">{meta.label}</span>
                 <span aria-hidden="true">·</span>
                 <span className="mp-text-ui text-[var(--fg-muted)]">
-                  迁移遗留项，当前仅支持本地 / 115 / 移动云盘，可直接删除清理
+                  迁移遗留项，当前仅支持本地 / 115 / 移动云盘 / 光鸭云盘，可直接删除清理
                 </span>
               </div>
             ) : (
               <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                <span className={cn('shrink-0', (typeKey === 'u115' || typeKey === 'u139') && account?.user_name && 'mp-privacy')}>
-                  {(typeKey === 'u115' || typeKey === 'u139') && account?.user_name ? account.user_name : meta.label}
+                <span className={cn('shrink-0', (typeKey === 'u115' || typeKey === 'u139' || typeKey === 'guangya') && account?.user_name && 'mp-privacy')}>
+                  {(typeKey === 'u115' || typeKey === 'u139' || typeKey === 'guangya') && account?.user_name ? account.user_name : meta.label}
                 </span>
                 <span>·</span>
                 <span className={cn('break-all mp-text-ui mp-privacy', pathHint && 'font-mono')}>
@@ -1204,6 +1204,7 @@ export function DirectoryCard({
         { name: '本地存储', type: 'local' },
         { name: '115 网盘', type: 'u115' },
         { name: '中国移动云盘', type: 'u139' },
+        { name: '光鸭云盘', type: 'guangya' },
       ]
   ).map(st => ({
     value: normalizeSupportedStorageType(st.type),
@@ -1736,7 +1737,7 @@ export function DirectoryCard({
                     </Button>
                   </div>
                 </div>
-                {(draft.library_storage === 'u115' || draft.library_storage === 'u139') && (
+                {(draft.library_storage === 'u115' || draft.library_storage === 'u139' || draft.library_storage === 'guangya') && (
                   <div className="sm:col-span-2">
                     <Label htmlFor={`dir-${index}-strm-dir`}>联动 STRM 输出目录</Label>
                     <div className="flex items-center gap-1.5">

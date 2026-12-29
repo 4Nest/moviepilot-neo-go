@@ -1710,7 +1710,7 @@ func (d *DB) ListSafeTransferredItems(ctx context.Context) ([]domain.TransferSaf
 			item.CloudUploaded = true
 			item.CloudPath = matchedByTID.CloudPath
 			item.StrmPath = matchedByTID.StrmPath
-		} else if ds := strings.ToLower(strings.TrimSpace(item.DestStorage)); ds == "u115" || ds == "u139" {
+		} else if ds := strings.ToLower(strings.TrimSpace(item.DestStorage)); ds == "u115" || ds == "u139" || ds == "guangya" {
 			item.CloudUploaded = true
 		} else if len(byRelPath) > 0 && strings.TrimSpace(item.DestPath) != "" {
 			for _, k := range safetyPathKeys(item.DestPath, 3) {

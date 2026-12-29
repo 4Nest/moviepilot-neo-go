@@ -18,6 +18,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/strm"
 )
@@ -160,7 +161,7 @@ func (s *Server) logStorageOpAudit(r *http.Request, entry storageOpAuditEntry) {
 	var logger *slog.Logger
 	if s != nil && s.deps.Logs != nil {
 		scope := domain.ScopeSystem
-		if entry.Storage == "u115" || entry.Storage == "u139" {
+		if entry.Storage == "u115" || entry.Storage == "u139" || entry.Storage == "guangya" {
 			scope = domain.ScopeCloud115
 		}
 		logger = s.deps.Logs.Logger(scope)
@@ -219,6 +220,11 @@ func (s *Server) isCloudRootID(storage, rawID string) bool {
 			if rootID := strings.TrimSpace(s.deps.Cloud139.SnapshotCredential().RootID); rootID != "" && id == rootID {
 				return true
 			}
+		}
+	}
+	if storage == "guangya" {
+		if isCloudGuangyaRootID(id, s.deps.CloudGuangya) {
+			return true
 		}
 	}
 	return false
@@ -360,7 +366,7 @@ func matchProtectedLocalConfiguredRoot(targetPath string, protectedRoots []strin
 
 // invalidateCloudCacheForNode 在删除/重命名/移动后清理本地 cloud_file_cache 节点与其路径子树（含目标残留缓存）。
 func (s *Server) invalidateCloudCacheForNode(ctx context.Context, storage, fileID, oldPath, newPath string) {
-	if s == nil || (storage != "u115" && storage != "u139") {
+	if s == nil || !IsSupportedCloudStorage(storage) {
 		return
 	}
 	fid := strings.TrimSpace(fileID)
@@ -451,7 +457,7 @@ func filterStrmMappingsForStorage(mappings []strm.SyncMapping, storage string) [
 // syncStrmOnCloudDelete 在文件管理删除 115/139 文件或目录后，同步清理受影响的本地 .strm（含严格同主干伴生）、
 // strm_record 与孤立媒体父目录（严守 StrmRoot 与分类目录边界，单条失败不中断其余条目）。
 func (s *Server) syncStrmOnCloudDelete(ctx context.Context, storage, fileID, cloudPath string, isDir bool) {
-	if s == nil || (storage != "u115" && storage != "u139") || s.deps.DB == nil {
+	if s == nil || !IsSupportedCloudStorage(storage) || s.deps.DB == nil {
 		return
 	}
 	cleanCloud := ""
@@ -578,7 +584,7 @@ func (s *Server) syncStrmOnCloudDelete(ctx context.Context, storage, fileID, clo
 // syncStrmOnCloudMoveOrRename 在文件管理重命名或移动 115/139 文件或目录后，同步联动迁移或清理受影响的本地 .strm
 // （含同主干伴生）与 strm_record 记录，严守 StrmRoot 与分类目录边界，单条失败不中断其余条目。
 func (s *Server) syncStrmOnCloudMoveOrRename(ctx context.Context, storage, fileID, oldCloudPath, newCloudPath string, isDir bool) {
-	if s == nil || (storage != "u115" && storage != "u139") || s.deps.DB == nil {
+	if s == nil || !IsSupportedCloudStorage(storage) || s.deps.DB == nil {
 		return
 	}
 	cleanOld := ""
@@ -755,7 +761,7 @@ func (s *Server) syncStrmOnCloudMoveOrRename(ctx context.Context, storage, fileI
 func (s *Server) collectProtectedCloudRootIDs(ctx context.Context, storage string, protectedRoots []string) (map[string]string, []string) {
 	out := make(map[string]string)
 	var unresolved []string
-	if len(protectedRoots) == 0 || (storage != "u115" && storage != "u139") {
+	if len(protectedRoots) == 0 || !IsSupportedCloudStorage(storage) {
 		return out, nil
 	}
 	seenPaths := make(map[string]struct{})
@@ -812,6 +818,22 @@ func (s *Server) collectProtectedCloudRootIDs(ctx context.Context, storage strin
 				cancel()
 				if gerr != nil {
 					if !errors.Is(gerr, cloud139.ErrNotFound) {
+						unresolved = append(unresolved, p)
+					}
+				} else if item != nil && strings.TrimSpace(item.FileID) != "" {
+					fid = strings.TrimSpace(item.FileID)
+				}
+			} else {
+				unresolved = append(unresolved, p)
+			}
+		}
+		if fid == "" && storage == "guangya" {
+			if s.deps.CloudGuangya != nil && s.deps.CloudGuangya.HasAuth() {
+				gCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				item, gerr := s.deps.CloudGuangya.GetItemStrict(gCtx, p)
+				cancel()
+				if gerr != nil {
+					if !errors.Is(gerr, cloudguangya.ErrNotFound) {
 						unresolved = append(unresolved, p)
 					}
 				} else if item != nil && strings.TrimSpace(item.FileID) != "" {
@@ -1129,6 +1151,92 @@ func (s *Server) resolveCloudItemForOp(ctx context.Context, storage, rawFID, raw
 				}
 			}
 		}
+	} else if storage == "guangya" {
+		if clientFID != "" && !s.isCloudRootID("guangya", clientFID) {
+			if s.deps.DB != nil {
+				if cached, err := s.deps.DB.GetCloudFileCacheByID(ctx, "guangya", clientFID); err == nil && cached != nil {
+					if cp := cleanCloudDisplayPath(cached.CloudPath); cp != "/" {
+						res.AuthoritativePath = cp
+					}
+					if strings.TrimSpace(cached.ParentCID) != "" {
+						res.ParentID = strings.TrimSpace(cached.ParentCID)
+					}
+					res.ServerIsDir = cached.IsDir
+					res.ServerDirKnown = true
+				}
+			}
+			if s.deps.CloudGuangya != nil {
+				if cached, ok := s.deps.CloudGuangya.LookupCachedItemByID(clientFID); ok && cached != nil {
+					if cp := cleanCloudDisplayPath(cached.Path); cp != "/" {
+						res.AuthoritativePath = cp
+					}
+					if strings.TrimSpace(cached.Name) != "" {
+						res.Name = strings.TrimSpace(cached.Name)
+					}
+					if strings.TrimSpace(cached.ParentID) != "" {
+						res.ParentID = strings.TrimSpace(cached.ParentID)
+					}
+					res.ServerIsDir = cached.IsDir
+					res.ServerDirKnown = true
+				}
+			}
+			if clientPath != "" && clientPath != "/" && s.deps.CloudGuangya != nil && s.deps.CloudGuangya.HasAuth() {
+				gCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				item, gerr := s.deps.CloudGuangya.GetItemStrict(gCtx, clientPath)
+				cancel()
+				if gerr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
+					if strings.TrimSpace(item.FileID) == clientFID {
+						if cp := cleanCloudDisplayPath(item.Path); cp != "/" {
+							res.AuthoritativePath = cp
+						}
+						if strings.TrimSpace(item.Name) != "" {
+							res.Name = strings.TrimSpace(item.Name)
+						}
+						if strings.TrimSpace(item.ParentID) != "" {
+							res.ParentID = strings.TrimSpace(item.ParentID)
+						}
+						res.ServerIsDir = item.IsDir
+						res.ServerDirKnown = true
+					} else {
+						res.PathIDConflict = true
+					}
+				}
+			}
+		} else if clientFID == "" && clientPath != "" && clientPath != "/" {
+			if s.deps.CloudGuangya != nil && s.deps.CloudGuangya.HasAuth() {
+				gCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				item, gerr := s.deps.CloudGuangya.GetItemStrict(gCtx, clientPath)
+				cancel()
+				if gerr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
+					res.FileID = strings.TrimSpace(item.FileID)
+					if cp := cleanCloudDisplayPath(item.Path); cp != "/" {
+						res.AuthoritativePath = cp
+					}
+					if strings.TrimSpace(item.Name) != "" {
+						res.Name = strings.TrimSpace(item.Name)
+					}
+					if strings.TrimSpace(item.ParentID) != "" {
+						res.ParentID = strings.TrimSpace(item.ParentID)
+					}
+					res.ServerIsDir = item.IsDir
+					res.ServerDirKnown = true
+				}
+			}
+			if res.FileID == "" && s.deps.DB != nil {
+				for _, cand := range []string{clientPath, clientPath + "/"} {
+					if cached, err := s.deps.DB.GetCloudFileCacheByPath(ctx, "guangya", cand); err == nil && cached != nil && cached.RemoteFileID != "" {
+						res.FileID = strings.TrimSpace(cached.RemoteFileID)
+						if cp := cleanCloudDisplayPath(cached.CloudPath); cp != "/" {
+							res.AuthoritativePath = cp
+						}
+						res.ParentID = strings.TrimSpace(cached.ParentCID)
+						res.ServerIsDir = cached.IsDir
+						res.ServerDirKnown = true
+						break
+					}
+				}
+			}
+		}
 	}
 
 	// 汇总有效路径：服务端权威路径优先，仅无权威路径时回退客户端声明路径
@@ -1266,6 +1374,56 @@ func (s *Server) resolveCloudDirTarget(ctx context.Context, storage, rawPath, ra
 		return fid, cleanPath, nil
 	}
 
+	if storage == "guangya" {
+		rootID := "0"
+		if s.deps.CloudGuangya != nil {
+			if cred := s.deps.CloudGuangya.SnapshotCredential(); strings.TrimSpace(cred.RootID) != "" {
+				rootID = strings.TrimSpace(cred.RootID)
+			}
+		}
+		if (fid == "" || fid == "/" || fid == "0" || fid == rootID) && (trimmedPath == "" || trimmedPath == "/") {
+			return rootID, "/", nil
+		}
+		if fid == "" {
+			if s.deps.CloudGuangya != nil && s.deps.CloudGuangya.HasAuth() {
+				gCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				item, gerr := s.deps.CloudGuangya.GetItemStrict(gCtx, cleanPath)
+				cancel()
+				if gerr != nil {
+					return "", "", fmt.Errorf("读取光鸭云盘目标目录失败: %w", gerr)
+				}
+				if item == nil || strings.TrimSpace(item.FileID) == "" {
+					return "", "", fmt.Errorf("目标目录不存在: %s", cleanPath)
+				}
+				if !item.IsDir {
+					return "", "", fmt.Errorf("目标路径 %s 不是目录", cleanPath)
+				}
+				return strings.TrimSpace(item.FileID), cleanCloudDisplayPath(item.Path), nil
+			}
+			if s.deps.DB != nil {
+				for _, cand := range []string{cleanPath, cleanPath + "/"} {
+					if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(ctx, "guangya", cand); cerr == nil && cached != nil && cached.RemoteFileID != "" {
+						if !cached.IsDir {
+							return "", "", fmt.Errorf("目标路径 %s 不是目录", cleanPath)
+						}
+						return strings.TrimSpace(cached.RemoteFileID), cleanCloudDisplayPath(cached.CloudPath), nil
+					}
+				}
+			}
+			return "", "", fmt.Errorf("无法解析光鸭云盘目标目录: %s", cleanPath)
+		}
+		if trimmedPath == "" || trimmedPath == "/" {
+			meta := s.resolveCloudItemForOp(ctx, "guangya", fid, "", "", "")
+			if meta.DirKnown && !meta.IsDir {
+				return "", "", errors.New("目标 fileid 不是目录")
+			}
+			if meta.Path != "" && meta.Path != "/" {
+				cleanPath = meta.Path
+			}
+		}
+		return fid, cleanPath, nil
+	}
+
 	return "", "", fmt.Errorf("不支持的云盘存储类型: %s", storage)
 }
 
@@ -1337,6 +1495,38 @@ func (s *Server) listCloudDirEntriesRealtime(ctx context.Context, storage, dirID
 		}
 		return out, nil
 	}
+	if storage == "guangya" {
+		if s.deps.CloudGuangya != nil && s.deps.CloudGuangya.HasAuth() {
+			lCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			items, err := s.deps.CloudGuangya.ListDir(lCtx, dirID, dirPath)
+			cancel()
+			if err != nil {
+				return nil, err
+			}
+			for _, it := range items {
+				name := strings.TrimSpace(it.Name)
+				if name == "" && it.Path != "" {
+					name = path.Base(cleanCloudDisplayPath(it.Path))
+				}
+				if name != "" {
+					out[name] = strings.TrimSpace(it.FileID)
+				}
+			}
+			return out, nil
+		}
+		if s.deps.DB != nil && dirID != "" {
+			if nodes, err := s.deps.DB.ListCloudFileCacheChildren(ctx, "guangya", dirID); err == nil {
+				for _, n := range nodes {
+					name := path.Base(cleanCloudDisplayPath(n.CloudPath))
+					if name != "" && name != "/" {
+						out[name] = strings.TrimSpace(n.RemoteFileID)
+					}
+				}
+				return out, nil
+			}
+		}
+		return out, nil
+	}
 	return out, nil
 }
 
@@ -1366,6 +1556,21 @@ func (s *Server) verifyCloudDirIsEmpty(ctx context.Context, storage, dirID, dirP
 		cancel()
 		if err != nil {
 			return fmt.Errorf("实时检查移动云盘目录是否为空失败，拒绝删除: %v", err)
+		}
+		if len(items) > 0 {
+			return errors.New("目标目录非空，当前安全策略仅允许删除文件或空目录")
+		}
+		return nil
+	}
+	if storage == "guangya" {
+		if s.deps.CloudGuangya == nil || !s.deps.CloudGuangya.HasAuth() {
+			return errors.New("无法实时确认光鸭云盘目录是否为空，出于安全限制拒绝删除目录")
+		}
+		lCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		items, err := s.deps.CloudGuangya.ListDir(lCtx, dirID, dirPath)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("实时检查光鸭云盘目录是否为空失败，拒绝删除: %v", err)
 		}
 		if len(items) > 0 {
 			return errors.New("目标目录非空，当前安全策略仅允许删除文件或空目录")
@@ -1743,6 +1948,10 @@ func (s *Server) handleStorageMoveCloud(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 	}
+	if storage == "guangya" && s.deps.CloudGuangya == nil {
+		writeStorageOpError(w, http.StatusServiceUnavailable, "光鸭云盘客户端未初始化")
+		return
+	}
 
 	destID, destPath, derr := s.resolveCloudDirTarget(ctx, storage, targetPath, targetFileID)
 	if derr != nil {
@@ -1929,6 +2138,11 @@ func (s *Server) handleStorageMoveCloud(w http.ResponseWriter, r *http.Request, 
 		)
 		if storage == "u115" {
 			movedIDs, moveErr = s.deps.Cloud115.MoveWithResult(ctx, moveIDs, destID)
+		} else if storage == "guangya" {
+			moveErr = s.deps.CloudGuangya.Move(ctx, moveIDs, destID)
+			if moveErr == nil {
+				movedIDs = append([]string{}, moveIDs...)
+			}
 		} else {
 			movedIDs, moveErr = s.deps.Cloud139.MoveWithResult(ctx, moveIDs, destID)
 		}
@@ -2280,6 +2494,10 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "移动云盘客户端未初始化"})
 		return
 	}
+	if storage == "guangya" && s.deps.CloudGuangya == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "光鸭云盘客户端未初始化"})
+		return
+	}
 
 	protectedRoots := s.collectProtectedStorageRoots(ctx, storage)
 	protectedIDs, unresolvedProtected := s.collectProtectedCloudRootIDs(ctx, storage, protectedRoots)
@@ -2354,6 +2572,8 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 			missingMsg := "缺少云端文件 ID，请刷新目录后重试"
 			if storage == "u139" {
 				missingMsg = "缺少移动云盘文件 ID，请刷新目录后重试"
+			} else if storage == "guangya" {
+				missingMsg = "缺少光鸭云盘文件 ID，请刷新目录后重试"
 			}
 			if failItem(http.StatusOK, missingMsg, false) {
 				return
@@ -2413,6 +2633,17 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 				var doneIDs []string
 				doneIDs, execErr = s.deps.Cloud115.DeleteIDsWithResult(ctx, ids)
 				for _, id := range doneIDs {
+					deletedSet[id] = struct{}{}
+				}
+			}
+		} else if storage == "guangya" {
+			ids := make([]string, 0, len(validEntries))
+			for _, e := range validEntries {
+				ids = append(ids, e.meta.FileID)
+			}
+			execErr = s.deps.CloudGuangya.Delete(ctx, ids)
+			if execErr == nil {
+				for _, id := range ids {
 					deletedSet[id] = struct{}{}
 				}
 			}
@@ -2502,6 +2733,8 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 		msg := "已移入 115 网盘回收站"
 		if storage == "u139" {
 			msg = "已移入移动云盘回收站"
+		} else if storage == "guangya" {
+			msg = "已移入光鸭云盘回收站"
 		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg})
 		return
@@ -2566,7 +2799,7 @@ func (s *Server) handleStorageRenameOps(w http.ResponseWriter, r *http.Request) 
 		origBaseName = ""
 	}
 
-	if storage == "u139" || storage == "u115" {
+	if IsSupportedCloudStorage(storage) {
 		s.handleStorageRenameCloud(w, r, storage, req.Path, req.FileID, req.Type, origBaseName, newName, req.Recursive)
 		return
 	}
@@ -2582,6 +2815,10 @@ func (s *Server) handleStorageRenameCloud(w http.ResponseWriter, r *http.Request
 	}
 	if storage == "u139" && s.deps.Cloud139 == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "移动云盘客户端未初始化"})
+		return
+	}
+	if storage == "guangya" && s.deps.CloudGuangya == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "光鸭云盘客户端未初始化"})
 		return
 	}
 	if hasCloudPathParentTraversal(rawPath) {
@@ -2627,6 +2864,8 @@ func (s *Server) handleStorageRenameCloud(w http.ResponseWriter, r *http.Request
 		msg := "缺少 115 云端文件 ID，请先刷新目录后重试"
 		if storage == "u139" {
 			msg = "缺少移动云盘文件 ID，请先刷新目录后重试"
+		} else if storage == "guangya" {
+			msg = "缺少光鸭云盘文件 ID，请先刷新目录后重试"
 		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: msg})
 		return
@@ -2720,6 +2959,8 @@ func (s *Server) handleStorageRenameCloud(w http.ResponseWriter, r *http.Request
 		var rerr error
 		if storage == "u115" {
 			rerr = s.deps.Cloud115.Rename(ctx, meta.FileID, newName)
+		} else if storage == "guangya" {
+			rerr = s.deps.CloudGuangya.Rename(ctx, meta.FileID, newName)
 		} else {
 			rerr = s.deps.Cloud139.Rename(ctx, meta.FileID, newName, meta.IsDir)
 		}
@@ -2762,6 +3003,16 @@ func (s *Server) handleStorageRenameCloud(w http.ResponseWriter, r *http.Request
 			})
 			return
 		}
+		if storage == "guangya" {
+			summary := s.autoRenameDirFilesCloudGuangya(ctx, meta.FileID, targetDisp, origBaseName)
+			summary.DirRenamed = dirRenamed
+			writeJSON(w, http.StatusOK, APIResponse{
+				Success: true,
+				Message: summary.formatMessage("光鸭云盘目录重命名成功"),
+				Data:    summary,
+			})
+			return
+		}
 		summary := s.autoRenameDirFilesCloud115(ctx, meta.FileID, targetDisp, origBaseName)
 		summary.DirRenamed = dirRenamed
 		writeJSON(w, http.StatusOK, APIResponse{
@@ -2775,6 +3026,8 @@ func (s *Server) handleStorageRenameCloud(w http.ResponseWriter, r *http.Request
 	okMsg := "115 云端条目重命名成功"
 	if storage == "u139" {
 		okMsg = "移动云盘条目重命名成功"
+	} else if storage == "guangya" {
+		okMsg = "光鸭云盘条目重命名成功"
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: okMsg})
 }

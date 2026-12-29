@@ -26,6 +26,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
@@ -3059,6 +3060,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	seenBlurayRoots := make(map[string]bool)
 	preloadedU115Dirs := make(map[string][]cloud115.FileItem)
 	preloadedU139Dirs := make(map[string][]cloud139.FileItem)
+	preloadedGuangyaDirs := make(map[string][]cloudguangya.FileItem)
 	dirExpanded := false
 	skippedCloudBlurays := 0
 	excludedByWords := 0
@@ -3131,6 +3133,9 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			for k, v := range cloudRes.PreloadedU139 {
 				preloadedU139Dirs[k] = v
 			}
+			for k, v := range cloudRes.PreloadedGuangya {
+				preloadedGuangyaDirs[k] = v
+			}
 			expanded = append(expanded, cloudRes.Items...)
 			continue
 		}
@@ -3155,7 +3160,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		minBytes := int64(minFileSizeMB * 1024 * 1024)
 		kept := make([]manualFileItem, 0, len(items))
 		for _, it := range items {
-			sz, known := s.resolveManualItemFileSize(ctx, it, preloadedU115Dirs, preloadedU139Dirs)
+			sz, known := s.resolveManualItemFileSize(ctx, it, preloadedU115Dirs, preloadedU139Dirs, preloadedGuangyaDirs)
 			if known && sz < minBytes {
 				filteredByMinSize++
 				continue
@@ -3753,6 +3758,10 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		for k, v := range preloadedU139Dirs {
 			cloud139DirItemsCache[k] = v
 		}
+		cloudGuangyaDirItemsCache := make(map[string][]cloudguangya.FileItem, len(preloadedGuangyaDirs))
+		for k, v := range preloadedGuangyaDirs {
+			cloudGuangyaDirItemsCache[k] = v
+		}
 		loadCloudDirItems := func(cloudFilePath string) []cloud115.FileItem {
 			if s.deps.Cloud115 == nil || strings.TrimSpace(cloudFilePath) == "" {
 				return nil
@@ -3810,6 +3819,35 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				return nil
 			}
 			cloud139DirItemsCache[normDir] = list
+			return list
+		}
+		loadCloudGuangyaDirItems := func(cloudFilePath string) []cloudguangya.FileItem {
+			if s.deps.CloudGuangya == nil || strings.TrimSpace(cloudFilePath) == "" {
+				return nil
+			}
+			normFile := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(cloudFilePath), "/"))
+			normDir := path.Dir(normFile)
+			if normDir == "." || normDir == "" {
+				normDir = "/"
+			}
+			if cached, ok := cloudGuangyaDirItemsCache[normDir]; ok {
+				return cached
+			}
+			dirID := ""
+			if normDir != "/" {
+				if dirItem, err := s.deps.CloudGuangya.GetItemStrict(runCtx, normDir); err == nil && dirItem != nil {
+					dirID = strings.TrimSpace(dirItem.FileID)
+				} else {
+					cloudGuangyaDirItemsCache[normDir] = nil
+					return nil
+				}
+			}
+			list, err := s.deps.CloudGuangya.ListDir(runCtx, dirID, normDir)
+			if err != nil {
+				cloudGuangyaDirItemsCache[normDir] = nil
+				return nil
+			}
+			cloudGuangyaDirItemsCache[normDir] = list
 			return list
 		}
 		outcomes := make([]*chain.TransferOutcome, 0, len(items))
@@ -3976,6 +4014,20 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 							} else if oldFID != "" && oldCloud != "" {
 								cloudExists = true
 							}
+						} else if itemDestStorage == "guangya" {
+							if s.deps.CloudGuangya != nil && oldCloud != "" {
+								if cItem, cerr := s.deps.CloudGuangya.GetItemStrict(itemCtx, oldCloud); cerr == nil && cItem != nil {
+									cloudExists = true
+									if oldFID == "" {
+										oldFID = strings.TrimSpace(cItem.FileID)
+									}
+									if fileSize <= 0 && cItem.Size > 0 {
+										fileSize = cItem.Size
+									}
+								}
+							} else if oldFID != "" && oldCloud != "" {
+								cloudExists = true
+							}
 						} else if s.deps.Cloud115 != nil && oldCloud != "" {
 							if cItem, cerr := s.deps.Cloud115.GetItemStrict(itemCtx, oldCloud); cerr == nil && cItem != nil {
 								cloudExists = true
@@ -4082,6 +4134,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			itemEpisodeGroup := resolved.episodeGroup
 			var cloudDirItems []cloud115.FileItem
 			var cloud139DirItems []cloud139.FileItem
+			var cloudGuangyaDirItems []cloudguangya.FileItem
 			cloudSrcIsDir := false
 			if srcStorage == "local" {
 				if isBlurayDir {
@@ -4142,6 +4195,38 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				}
 				if !cloudSrcIsDir && (remoteFileID == "" || fileSize <= 0) {
 					if item, ierr := s.deps.Cloud139.GetItemStrict(itemCtx, effectiveSrcPath); ierr == nil && item != nil {
+						if item.IsDir {
+							cloudSrcIsDir = true
+						} else {
+							if fileSize <= 0 && item.Size > 0 {
+								fileSize = item.Size
+							}
+							if remoteFileID == "" && strings.TrimSpace(item.FileID) != "" {
+								remoteFileID = strings.TrimSpace(item.FileID)
+							}
+						}
+					}
+				}
+			} else if srcStorage == "guangya" && s.deps.CloudGuangya != nil && strings.TrimSpace(effectiveSrcPath) != "" {
+				cloudGuangyaDirItems = loadCloudGuangyaDirItems(effectiveSrcPath)
+				targetBase := path.Base(path.Clean("/" + strings.TrimLeft(strings.TrimSpace(effectiveSrcPath), "/")))
+				for _, ci := range cloudGuangyaDirItems {
+					if strings.EqualFold(ci.Name, targetBase) || (remoteFileID != "" && ci.FileID == remoteFileID) {
+						if ci.IsDir {
+							cloudSrcIsDir = true
+							break
+						}
+						if remoteFileID == "" && strings.TrimSpace(ci.FileID) != "" {
+							remoteFileID = strings.TrimSpace(ci.FileID)
+						}
+						if fileSize <= 0 && ci.Size > 0 {
+							fileSize = ci.Size
+						}
+						break
+					}
+				}
+				if !cloudSrcIsDir && (remoteFileID == "" || fileSize <= 0) {
+					if item, ierr := s.deps.CloudGuangya.GetItemStrict(itemCtx, effectiveSrcPath); ierr == nil && item != nil {
 						if item.IsDir {
 							cloudSrcIsDir = true
 						} else {
@@ -4289,6 +4374,18 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			} else if srcStorage == "u139" && !isBlurayDir && len(cloud139DirItems) > 0 {
 				cloudEntries := make([]chain.CloudCompanionEntry, 0, len(cloud139DirItems))
 				for _, ci := range cloud139DirItems {
+					cloudEntries = append(cloudEntries, chain.CloudCompanionEntry{
+						Name:         ci.Name,
+						Path:         ci.Path,
+						RemoteFileID: ci.FileID,
+						Size:         ci.Size,
+						IsDir:        ci.IsDir,
+					})
+				}
+				companions = chain.CollectCloudCompanionFiles(effectiveSrcPath, relPath.Base(), cloudEntries, usedManualCompanions)
+			} else if srcStorage == "guangya" && !isBlurayDir && len(cloudGuangyaDirItems) > 0 {
+				cloudEntries := make([]chain.CloudCompanionEntry, 0, len(cloudGuangyaDirItems))
+				for _, ci := range cloudGuangyaDirItems {
 					cloudEntries = append(cloudEntries, chain.CloudCompanionEntry{
 						Name:         ci.Name,
 						Path:         ci.Path,
@@ -4665,6 +4762,8 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		switch NormalizeCloudStorageSlug(slug) {
 		case "u139":
 			return "移动云盘"
+		case "guangya":
+			return "光鸭云盘"
 		case "u115":
 			return "115 "
 		default:
@@ -6153,7 +6252,7 @@ func (s *Server) cleanupOrphanLocalLibraryParents(ctx context.Context, dir strin
 // cleanupCloudSiblingSubtitles 删除云端主视频后，同步清理云端同目录下严格同主干（stem）的外挂伴生字幕/音轨文件，
 // 严禁误删相邻集或其他视频文件的伴生，并同步失效对应云端缓存节点。
 func (s *Server) cleanupCloudSiblingSubtitles(ctx context.Context, storage, targetCloudPath, primaryFileID string) int {
-	if storage != "u115" && storage != "u139" {
+	if !IsSupportedCloudStorage(storage) {
 		return 0
 	}
 	cleanCloud := cleanCloudDisplayPath(targetCloudPath)
@@ -6233,6 +6332,41 @@ func (s *Server) cleanupCloudSiblingSubtitles(ctx context.Context, storage, targ
 			}
 		}
 		items, err := s.deps.Cloud139.ListDir(listCtx, parentID, parentDir)
+		if err != nil {
+			return 0
+		}
+		for _, it := range items {
+			name := strings.TrimSpace(it.Name)
+			if name == "" && it.Path != "" {
+				name = path.Base(cleanCloudDisplayPath(it.Path))
+			}
+			fullPath := cleanCloudDisplayPath(it.Path)
+			if fullPath == "/" && name != "" {
+				fullPath = cleanCloudDisplayPath(path.Join(parentDir, name))
+			}
+			entries = append(entries, cloudSibling{
+				fileID: strings.TrimSpace(it.FileID),
+				name:   name,
+				path:   fullPath,
+				isDir:  it.IsDir,
+			})
+		}
+	case "guangya":
+		if s.deps.CloudGuangya == nil {
+			return 0
+		}
+		parentID := ""
+		if s.deps.DB != nil {
+			if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(listCtx, "guangya", parentDir); cerr == nil && cached != nil {
+				parentID = strings.TrimSpace(cached.RemoteFileID)
+			}
+		}
+		if parentID == "" {
+			if pItem, gerr := s.deps.CloudGuangya.GetItemStrict(listCtx, parentDir); gerr == nil && pItem != nil {
+				parentID = strings.TrimSpace(pItem.FileID)
+			}
+		}
+		items, err := s.deps.CloudGuangya.ListDir(listCtx, parentID, parentDir)
 		if err != nil {
 			return 0
 		}
@@ -6340,6 +6474,11 @@ func (s *Server) cleanupCloudSiblingSubtitles(ctx context.Context, storage, targ
 		}
 	case "u139":
 		doneIDs, delErr = s.deps.Cloud139.TrashWithResult(ctx, ids, false)
+	case "guangya":
+		delErr = s.deps.CloudGuangya.Delete(ctx, ids)
+		if delErr == nil {
+			doneIDs = append([]string{}, ids...)
+		}
 	}
 	doneSet := make(map[string]struct{}, len(doneIDs))
 	for _, id := range doneIDs {
@@ -6957,7 +7096,7 @@ func isHistoryCloudNotFound(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, cloud115.ErrNotFound) || errors.Is(err, cloud139.ErrNotFound) {
+	if errors.Is(err, cloud115.ErrNotFound) || errors.Is(err, cloud139.ErrNotFound) || errors.Is(err, cloudguangya.ErrNotFound) {
 		return true
 	}
 	low := strings.ToLower(err.Error())
@@ -7272,7 +7411,7 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 			}
 
 			if deleteSrc && (strings.TrimSpace(src) != "" || strings.TrimSpace(snap.DownloadHash) != "") {
-				if (srcStor == "u139" || srcStor == "u115") && strings.TrimSpace(src) != "" {
+				if IsSupportedCloudStorage(srcStor) && strings.TrimSpace(src) != "" {
 					rawSrcCloud := strings.TrimSpace(src)
 					normSrcCloud := normalizeHistoryCloudPath(rawSrcCloud)
 					knownSrcFID := strings.TrimSpace(extractFileIDFromJSON(srcFileItem))
@@ -7366,6 +7505,65 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", delID, rawSrcCloud)
 										if transferLog != nil {
 											transferLog.InfoContext(ctx, fmt.Sprintf("已删除移动云盘源文件：%s", filepath.Base(rawSrcCloud)), "transfer_id", id, "storage", "u139")
+										}
+									}
+								}
+							}
+						} else if srcStor == "guangya" {
+							if s.deps.CloudGuangya == nil {
+								recordFileWarn("光鸭云盘客户端未初始化，未删除云端源文件", "transfer_id", id, "storage", "guangya")
+							} else {
+								cItem, gerr := s.deps.CloudGuangya.GetItemStrict(ctx, rawSrcCloud)
+								if gerr != nil {
+									if isHistoryCloudNotFound(gerr) {
+										if knownSrcFID != "" {
+											_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "guangya", knownSrcFID, rawSrcCloud)
+										}
+										if transferLog != nil {
+											transferLog.InfoContext(ctx, fmt.Sprintf("光鸭云盘源路径已不存在，跳过云端源删除：%s", filepath.Base(rawSrcCloud)),
+												"transfer_id", id, "storage", "guangya", "cloud_path", rawSrcCloud)
+										}
+									} else {
+										recordFileWarn("校验光鸭云盘源路径失败（Fail-Closed 已中止云端删除）: "+gerr.Error(),
+											"transfer_id", id, "storage", "guangya", "file", filepath.Base(rawSrcCloud), "error", gerr.Error())
+									}
+								} else if cItem == nil {
+									if knownSrcFID != "" {
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "guangya", knownSrcFID, rawSrcCloud)
+									}
+								} else if actualPath := strings.TrimSpace(cItem.Path); actualPath != "" && normalizeHistoryCloudPath(actualPath) != normSrcCloud {
+									recordFileWarn("光鸭云盘源文件当前实际路径与历史源路径不符，已保护跳过云端删除",
+										"transfer_id", id, "storage", "guangya", "expected_path", normSrcCloud, "actual_path", actualPath)
+								} else if knownSrcFID != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != knownSrcFID {
+									recordFileWarn("光鸭云盘源路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
+										"transfer_id", id, "storage", "guangya", "expected_fid", knownSrcFID, "actual_fid", cItem.FileID, "cloud_path", rawSrcCloud)
+								} else {
+									delID := strings.TrimSpace(cItem.FileID)
+									if delID == "" {
+										delID = knownSrcFID
+									}
+									if delID == "" {
+										recordFileWarn("未定位到光鸭云盘源文件 ID，未删除", "transfer_id", id, "storage", "guangya", "file", filepath.Base(rawSrcCloud))
+									} else if reason, auditReason, blocked := s.checkHistoryCloudDeleteProtected(ctx, "guangya", rawSrcCloud, knownSrcFID, delID, cItem.Path); blocked {
+										recordFileWarn(reason,
+											"transfer_id", id, "storage", "guangya", "target", "src",
+											"cloud_path", rawSrcCloud, "remote_file_id", delID, "reason", auditReason)
+									} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
+										ctx, "guangya", delID, rawSrcCloud, ignoreStrmForSrc,
+										selfDestCloudSlug, selfDestCloudPath, selfDestFID, !deleteDest,
+									); blocked {
+										recordFileWarn(reason,
+											"transfer_id", id, "storage", "guangya", "target", "src",
+											"remote_file_id", delID, "src_cloud_path", rawSrcCloud,
+											"active_strm_path", activeStrm, "active_cloud_path", activeCloud,
+											"reason", "shared_remote_file_id_protected")
+									} else if err := s.deps.CloudGuangya.Delete(ctx, []string{delID}); err != nil && !isHistoryCloudNotFound(err) {
+										recordFileWarn("删除光鸭云盘源文件失败: "+err.Error(), "transfer_id", id, "storage", "guangya", "file", filepath.Base(rawSrcCloud), "error", err.Error())
+									} else {
+										srcDeleted = true
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "guangya", delID, rawSrcCloud)
+										if transferLog != nil {
+											transferLog.InfoContext(ctx, fmt.Sprintf("已删除光鸭云盘源文件：%s", filepath.Base(rawSrcCloud)), "transfer_id", id, "storage", "guangya")
 										}
 									}
 								}
@@ -7617,6 +7815,67 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 								}
 							} else {
 								recordFileWarn("移动云盘客户端未初始化，未删除云端目标文件", "transfer_id", id, "storage", "u139")
+							}
+						} else if storageSlug == "guangya" {
+							if s.deps.CloudGuangya != nil {
+								cItem, gerr := s.deps.CloudGuangya.GetItemStrict(ctx, targetCloudPath)
+								if gerr != nil {
+									if isHistoryCloudNotFound(gerr) {
+										if fid != "" {
+											_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "guangya", fid, targetCloudPath)
+										}
+										if transferLog != nil {
+											transferLog.InfoContext(ctx, fmt.Sprintf("光鸭云盘旧路径已不存在，跳过云端删除：%s", filepath.Base(targetCloudPath)),
+												"transfer_id", id, "storage", "guangya", "cloud_path", targetCloudPath)
+										}
+									} else {
+										recordFileWarn("校验光鸭云盘目标路径失败（Fail-Closed 已中止云端删除）: "+gerr.Error(),
+											"transfer_id", id, "storage", "guangya", "file", filepath.Base(targetCloudPath), "error", gerr.Error())
+									}
+								} else if cItem == nil {
+									if fid != "" {
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "guangya", fid, targetCloudPath)
+									}
+								} else if actualPath := strings.TrimSpace(cItem.Path); actualPath != "" && normalizeHistoryCloudPath(actualPath) != normTargetCloud {
+									recordFileWarn("光鸭云盘目标文件当前实际路径与历史记录不符，已保护跳过云端删除",
+										"transfer_id", id, "storage", "guangya", "expected_path", normTargetCloud, "actual_path", actualPath)
+								} else if fid != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != fid {
+									recordFileWarn("光鸭云盘目标路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
+										"transfer_id", id, "storage", "guangya", "expected_fid", fid, "actual_fid", cItem.FileID, "cloud_path", targetCloudPath)
+								} else {
+									delID := strings.TrimSpace(cItem.FileID)
+									if delID == "" {
+										delID = fid
+									}
+									if delID == "" {
+										recordFileWarn("未定位到光鸭云盘目标文件 ID，未删除", "transfer_id", id, "storage", "guangya", "file", filepath.Base(targetCloudPath))
+									} else if reason, auditReason, blocked := s.checkHistoryCloudDeleteProtected(ctx, "guangya", targetCloudPath, fid, delID, cItem.Path); blocked {
+										destProtectedBlocked = true
+										recordFileWarn(reason,
+											"transfer_id", id, "storage", "guangya", "target", "dest",
+											"target_cloud_path", targetCloudPath, "remote_file_id", delID, "reason", auditReason)
+									} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
+										ctx, "guangya", delID, targetCloudPath, cleanCurStrm, "", "", "", false,
+									); blocked {
+										recordFileWarn(reason,
+											"transfer_id", id, "storage", "guangya", "target", "dest",
+											"remote_file_id", delID, "target_cloud_path", targetCloudPath,
+											"active_strm_path", activeStrm, "active_cloud_path", activeCloud,
+											"reason", "shared_remote_file_id_protected")
+									} else if err := s.deps.CloudGuangya.Delete(ctx, []string{delID}); err != nil && !isHistoryCloudNotFound(err) {
+										recordFileWarn("删除光鸭云盘目标文件失败: "+err.Error(), "transfer_id", id, "storage", "guangya", "file", filepath.Base(targetCloudPath), "error", err.Error())
+									} else {
+										destDeleted = true
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "guangya", delID, targetCloudPath)
+										cloudSubsRemoved := s.cleanupCloudSiblingSubtitles(ctx, "guangya", targetCloudPath, delID)
+										if transferLog != nil {
+											transferLog.InfoContext(ctx, fmt.Sprintf("已删除光鸭云盘目标文件：%s", filepath.Base(targetCloudPath)),
+												"transfer_id", id, "storage", "guangya", "removed_cloud_subtitles", cloudSubsRemoved)
+										}
+									}
+								}
+							} else {
+								recordFileWarn("光鸭云盘客户端未初始化，未删除云端目标文件", "transfer_id", id, "storage", "guangya")
 							}
 						} else if s.deps.Cloud115 != nil {
 							cItem, gerr := s.deps.Cloud115.GetItemStrict(ctx, targetCloudPath)
@@ -8136,6 +8395,76 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if storage == "guangya" {
+		ctx := r.Context()
+		fid := strings.TrimSpace(req.FileID)
+		displayPath, parentPathResolved := resolveCloudGuangyaListParentPath(ctx, s.deps.DB, s.deps.CloudGuangya, req.Path, fid)
+		if s.deps.CloudGuangya != nil && s.deps.CloudGuangya.HasAuth() {
+			listCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			remoteItems, err := s.deps.CloudGuangya.ListDir(listCtx, fid, displayPath)
+			cancel()
+			if err == nil {
+				items := make([]map[string]any, 0, len(remoteItems))
+				now := time.Now()
+				for _, it := range remoteItems {
+					kind := "file"
+					if it.IsDir {
+						kind = "dir"
+					}
+					name := strings.TrimSpace(it.Name)
+					itemPath := ""
+					hasValidPath := parentPathResolved || strings.TrimSpace(it.Path) != ""
+					if hasValidPath {
+						itemPath = cleanCloudDisplayPath(it.Path)
+						if name == "" {
+							name = filepath.Base(itemPath)
+						}
+					}
+					ext := ""
+					if !it.IsDir {
+						ext = strings.TrimPrefix(filepath.Ext(name), ".")
+					}
+					var modTS int64
+					if !it.ModifiedAt.IsZero() {
+						modTS = it.ModifiedAt.Unix()
+					}
+					if hasValidPath && itemPath != "" && itemPath != "/" && s.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
+						_ = s.deps.DB.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
+							StorageSlug:  "guangya",
+							RemoteFileID: strings.TrimSpace(it.FileID),
+							ParentCID:    it.ParentID,
+							CloudPath:    itemPath,
+							FileSize:     it.Size,
+							IsDir:        it.IsDir,
+							UpdatedAt:    now,
+						})
+					}
+					items = append(items, map[string]any{
+						"storage":     "guangya",
+						"type":        kind,
+						"path":        itemPath,
+						"name":        name,
+						"basename":    name,
+						"extension":   ext,
+						"fileid":      it.FileID,
+						"size":        it.Size,
+						"modify_time": modTS,
+					})
+				}
+				writeJSON(w, http.StatusOK, items)
+				return
+			}
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeCloud115).WarnContext(ctx, "实时读取光鸭云盘目录失败",
+					"path", displayPath, "fileid", fid, "error", err.Error())
+			}
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "读取光鸭云盘目录失败: " + err.Error(), Data: []any{}})
+			return
+		}
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+
 	if storage == "u115" {
 		ctx := r.Context()
 		rawTrimPath := strings.TrimSpace(req.Path)
@@ -8517,6 +8846,22 @@ func (s *Server) handleStorageMkdir(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "移动云盘目录创建成功"})
 		return
 	}
+	if storage == "guangya" {
+		if target == "" {
+			writeDetailError(w, http.StatusBadRequest, "非法目录路径")
+			return
+		}
+		if s.deps.CloudGuangya == nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "光鸭云盘客户端未初始化"})
+			return
+		}
+		if _, err := s.deps.CloudGuangya.EnsureFolder(r.Context(), target); err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "光鸭云盘目录创建成功"})
+		return
+	}
 	if storage == "u115" {
 		if target == "" {
 			writeDetailError(w, http.StatusBadRequest, "非法目录路径")
@@ -8765,6 +9110,8 @@ func (s *Server) handleStorageUsage(w http.ResponseWriter, r *http.Request) {
 		name = "u115"
 	case "u139", "139", "139yun", "cloud139", "mobile139":
 		name = "u139"
+	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
+		name = "guangya"
 	default:
 		cfgType, exists := s.lookupConfiguredStorageType(r.Context(), rawName)
 		if !exists {
@@ -8781,10 +9128,45 @@ func (s *Server) handleStorageUsage(w http.ResponseWriter, r *http.Request) {
 			name = "u115"
 		case "u139", "139", "139yun", "cloud139", "mobile139":
 			name = "u139"
+		case "guangya", "guangyapan", "uguangya", "gyp", "gy":
+			name = "guangya"
 		default:
 			writeJSON(w, http.StatusOK, map[string]any{"total": 0, "available": 0, "used": 0, "configured": true})
 			return
 		}
+	}
+	if name == "guangya" {
+		if s.deps.CloudGuangya != nil && s.deps.CloudGuangya.HasAuth() {
+			uCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			info, err := s.deps.CloudGuangya.Quota(uCtx)
+			cancel()
+			if err == nil && info != nil {
+				snap := s.deps.CloudGuangya.SnapshotCredential()
+				uid := info.UserID
+				if uid == "" {
+					uid = snap.UserID
+				}
+				uname := info.UserName
+				if uname == "" {
+					uname = snap.UserName
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"configured":     true,
+					"total":          info.TotalBytes,
+					"available":      info.FreeBytes,
+					"used":           info.UsedBytes,
+					"total_format":   formatGuangyaBytes(info.TotalBytes),
+					"used_format":    formatGuangyaBytes(info.UsedBytes),
+					"remain_format":  formatGuangyaBytes(info.FreeBytes),
+					"user_name":      uname,
+					"user_id_masked": cloudguangya.MaskUserID(uid),
+					"updated_at":     snap.UpdatedAt,
+				})
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"total": 0, "available": 0, "used": 0, "configured": false})
+		return
 	}
 	if name == "u139" {
 		if s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth() {
@@ -10307,6 +10689,7 @@ func (s *Server) resolveManualItemFileSize(
 	it manualTransferFileItem,
 	preloadedU115 map[string][]cloud115.FileItem,
 	preloadedU139 map[string][]cloud139.FileItem,
+	preloadedGuangya map[string][]cloudguangya.FileItem,
 ) (int64, bool) {
 	stName := normalizeManualStorageSlug(it.Storage)
 	if stName == "" || stName == "local" {
@@ -10350,6 +10733,20 @@ func (s *Server) resolveManualItemFileSize(
 		if s.deps.Cloud139 != nil {
 			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			ci, err := s.deps.Cloud139.GetItemStrict(qCtx, normPath)
+			cancel()
+			if err == nil && ci != nil && !ci.IsDir {
+				return ci.Size, true
+			}
+		}
+	} else if stName == "guangya" {
+		for _, ci := range preloadedGuangya[normDir] {
+			if !ci.IsDir && (strings.EqualFold(ci.Name, base) || (it.FileID != "" && ci.FileID == it.FileID)) {
+				return ci.Size, true
+			}
+		}
+		if s.deps.CloudGuangya != nil {
+			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			ci, err := s.deps.CloudGuangya.GetItemStrict(qCtx, normPath)
 			cancel()
 			if err == nil && ci != nil && !ci.IsDir {
 				return ci.Size, true
@@ -10452,6 +10849,12 @@ func resolveManualTransferMode(srcStorage, destStorage, rawMode string) chain.Tr
 			}
 			return chain.TransferModeLocalUpload139
 		}
+		if normDest == "guangya" {
+			if rawMode == "rapid_guangya" || rawMode == "rapid_115" || rawMode == "rapid_139" {
+				return chain.TransferModeLocalRapidGuangya
+			}
+			return chain.TransferModeLocalUploadGuangya
+		}
 		if rawMode == "rapid_115" {
 			return chain.TransferModeLocalRapid115
 		}
@@ -10472,6 +10875,10 @@ func resolveManualTransferMode(srcStorage, destStorage, rawMode string) chain.Tr
 		return chain.TransferModeLocalUpload139
 	case "rapid_139":
 		return chain.TransferModeLocalRapid139
+	case "upload_guangya":
+		return chain.TransferModeLocalUploadGuangya
+	case "rapid_guangya":
+		return chain.TransferModeLocalRapidGuangya
 	case "cloud_rename_move":
 		return chain.TransferModeCloud115Move
 	default:
@@ -10519,6 +10926,8 @@ func normalizeManualStorageSlug(raw string) string {
 		return "u115"
 	case "139", "u139", "139yun", "cloud139", "mobile139":
 		return "u139"
+	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
+		return "guangya"
 	default:
 		return s
 	}
@@ -10581,7 +10990,7 @@ func (s *Server) loadTransferHistoryDestSnapshot(ctx context.Context, logID int6
 		}
 	}
 	destStor := normalizeManualStorageSlug(snap.DestStorage)
-	if destStor == "u115" || destStor == "u139" || strings.TrimSpace(snap.CloudPath) != "" {
+	if IsSupportedCloudStorage(destStor) || strings.TrimSpace(snap.CloudPath) != "" {
 		targetCloudPath := strings.TrimSpace(snap.CloudPath)
 		if targetCloudPath == "" {
 			targetCloudPath = strings.TrimSpace(snap.Dest)
@@ -10607,7 +11016,7 @@ func (s *Server) loadTransferHistoryDestSnapshot(ctx context.Context, logID int6
 		}
 		if fid == "" && targetCloudPath != "" {
 			cacheSlug := destStor
-			if cacheSlug != "u115" && cacheSlug != "u139" {
+			if !IsSupportedCloudStorage(cacheSlug) {
 				cacheSlug = "u115"
 			}
 			if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(ctx, cacheSlug, targetCloudPath); cerr == nil && cached != nil {

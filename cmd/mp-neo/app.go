@@ -30,6 +30,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -74,6 +75,7 @@ type App struct {
 	Cloud115       *cloud115.Client
 	UploadCache    *api.DBUploadCacheStore
 	Cloud139       *cloud139.Client
+	CloudGuangya   *cloudguangya.Client
 	StrmWriter     *strm.Writer
 	PlayHealth     *strm.PlayHealthMonitor
 	PluginMgr      *pluginhost.Manager
@@ -402,9 +404,18 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	})
 	api.LoadCloud139CredentialsFromDB(ctx, database, cloud139Client)
 
+	cloudGuangyaClient := cloudguangya.NewClient(cloudguangya.Config{
+		Logger: cloud115Log,
+		OnCredentialUpdate: func(cred cloudguangya.Credential) {
+			api.PersistCloudGuangyaCredentialToDB(database, cred)
+		},
+	})
+	api.LoadCloudGuangyaCredentialsFromDB(ctx, database, cloudGuangyaClient)
+
 	cloudLinkRouter := &multiCloudLinkResolver{
-		c115: cloudClient,
-		c139: cloud139Client,
+		c115:     cloudClient,
+		c139:     cloud139Client,
+		cGuangya: cloudGuangyaClient,
 	}
 
 	defaultMediaRoot := filepath.Join(boot.ConfigDir, "media")
@@ -433,15 +444,15 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Logger:             cloud115Log,
 	})
 	strmProber := strm.NewMediaInfoProber(database, cloudLinkRouter)
-	auditChecker := newCloudExistenceChecker(database, cloudClient, cloud139Client, true)
-	auditCheckerEx := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, true)
-	healChecker := newCloudExistenceChecker(database, cloudClient, cloud139Client, false)
-	healCheckerEx := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, false)
+	auditChecker := newCloudExistenceChecker(database, cloudClient, cloud139Client, true, cloudGuangyaClient)
+	auditCheckerEx := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, true, cloudGuangyaClient)
+	healChecker := newCloudExistenceChecker(database, cloudClient, cloud139Client, false, cloudGuangyaClient)
+	healCheckerEx := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, false, cloudGuangyaClient)
 	strmAuditor := strm.NewAuditor(strmWriter, database, projector, strm.DefaultLibraryPartitions, auditChecker)
 	strmAuditor.SetExistenceCheckerEx(auditCheckerEx)
-	strmAuditor.SetCloudBatchChecker(newBatchCloudExistenceChecker(database, cloudClient, cloud139Client))
+	strmAuditor.SetCloudBatchChecker(newBatchCloudExistenceChecker(database, cloudClient, cloud139Client, cloudGuangyaClient))
 	strmAuditor.SetLogger(cloud115Log)
-	strmGenerator := newStrmGenerator(strmWriter, database, cloudClient, cloud139Client, cloud115Log)
+	strmGenerator := newStrmGenerator(strmWriter, database, cloudClient, cloud139Client, cloud115Log, cloudGuangyaClient)
 	shareMounter := strm.NewShareMounter(strmWriter, database)
 	playHealth := strm.NewPlayHealthMonitor(strmWriter, database, healChecker, 3)
 	playHealth.SetCheckerEx(healCheckerEx)
@@ -474,6 +485,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			boot.DBSQLitePath,
 			defaultStrmRoot,
 			defaultRedirectBaseURL,
+			cloudGuangyaClient,
 		),
 	}
 	webhookProc.SetBaseContext(appBaseCtx)
@@ -588,7 +600,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				return collectAllowedStrmRoots(context.Background(), database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL)
 			},
 		},
-		CloudExec:  &cloudExecAdapter{client: cloudClient, c139: cloud139Client, treeStore: api.NewDBCloudTreeStore(database), database: database},
+		CloudExec:  &cloudExecAdapter{client: cloudClient, c139: cloud139Client, cGuangya: cloudGuangyaClient, treeStore: api.NewDBCloudTreeStore(database), database: database},
 		StrmWriter: &strmWriterAdapter{writer: strmWriter},
 		StrmPathResolver: func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
 			curCfg := api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL)
@@ -648,6 +660,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			Notifier:               notifier,
 			Cloud115:               cloudClient,
 			Cloud139:               cloud139Client,
+			CloudGuangya:           cloudGuangyaClient,
 			StrmWriter:             strmWriter,
 			Recognizer:             recognizer,
 			MediaChain:             mediaChain,
@@ -813,10 +826,11 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Superuser: boot.Superuser,
 	}
 	wfStorageGW := &workflowStorageGateway{
-		cloudClient:    cloudClient,
-		cloud139Client: cloud139Client,
-		configDir:      boot.ConfigDir,
-		dbPath:         boot.DBSQLitePath,
+		cloudClient:        cloudClient,
+		cloud139Client:     cloud139Client,
+		cloudGuangyaClient: cloudGuangyaClient,
+		configDir:          boot.ConfigDir,
+		dbPath:             boot.DBSQLitePath,
 	}
 	wfDeps.Storage = wfStorageGW
 	wfDeps.Transfer = &workflowTransferGateway{
@@ -855,6 +869,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		EpisodeRemapHooks:      episodeRemapHooks,
 		CloudGuardChecker:      cloudClient,
 		Cloud115:               cloudClient,
+		CloudGuangya:           cloudGuangyaClient,
 		TreeSync:               treeSync,
 		DefaultStrmRoot:        defaultStrmRoot,
 		DefaultRedirectBaseURL: defaultRedirectBaseURL,
@@ -994,6 +1009,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Scheduler:         sched,
 		Cloud115:               cloudClient,
 		Cloud139:               cloud139Client,
+		CloudGuangya:           cloudGuangyaClient,
 		TreeSync:               treeSync,
 		StrmWriter:             strmWriter,
 		StrmAuditor:            strmAuditor,
@@ -1184,6 +1200,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Cloud115:       cloudClient,
 		UploadCache:    uploadCache,
 		Cloud139:       cloud139Client,
+		CloudGuangya:   cloudGuangyaClient,
 		StrmWriter:     strmWriter,
 		PlayHealth:     playHealth,
 		PluginMgr:      pluginMgr,
@@ -2091,9 +2108,10 @@ func registerBuiltinSchedulerJobs(
 			manual := scheduler.IsManualTrigger(ctx)
 			has115Creds, hasU115Storage := check115AuditAvailability(ctx, database, cloudClient)
 			has139Creds, hasU139Storage := check139AuditAvailability(ctx, database, cloud139Client)
-			if !has115Creds && !has139Creds {
+			hasGuangyaCreds, hasGuangyaStorage := checkGuangyaAuditAvailability(ctx, database, tfDeps.CloudGuangya)
+			if !has115Creds && !has139Creds && !hasGuangyaCreds {
 				summary := "未配置云盘存储，已安静跳过本次 STRM 与目录树巡检"
-				if hasU115Storage || hasU139Storage {
+				if hasU115Storage || hasU139Storage || hasGuangyaStorage {
 					summary = "云盘存储未登录或缺少有效凭证，已安静跳过本次云盘巡检"
 				}
 				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
@@ -2107,9 +2125,9 @@ func registerBuiltinSchedulerJobs(
 			cookieExpired := cloudClient != nil && cloudClient.IsCookieAuthExpired()
 			cookieInBackoff := cloudClient != nil && cloudClient.IsCookieAuthInBackoff()
 
-			// 仅配置了 115 Cookie（无 OpenAPI 且无 139），且 Cookie 已确定性过期处于退避窗口内：
+			// 仅配置了 115 Cookie（无 OpenAPI/139/光鸭），且 Cookie 已确定性过期处于退避窗口内：
 			// 自动调度安静跳过（0 实网请求、0 WARN、记 DEBUG），彻底止血；用户手动触发时放行做显式探活。
-			if !manual && !has139Creds && !has115OpenAPI && has115Cookie && cookieInBackoff {
+			if !manual && !has139Creds && !hasGuangyaCreds && !has115OpenAPI && has115Cookie && cookieInBackoff {
 				if cloudLog != nil {
 					cloudLog.DebugContext(ctx, "115 Cookie 会话已过期且处于退避窗口，安静跳过本次 STRM 与目录树巡检",
 						"reason", "cookie_auth_expired_backoff")
@@ -2135,7 +2153,7 @@ func registerBuiltinSchedulerJobs(
 			u115MonitorPlan := collectU115DirectoryMonitorScanPlan(ctx, database, defaultStrmRoot, defaultRedirectBaseURL)
 			hasU115MonitorRules := len(u115MonitorPlan.WatchRoots) > 0
 			hasActive115Channel := has115OpenAPI || (has115Cookie && !cookieExpired)
-			if !manual && !hasEnabledMapping && !hasU115MonitorRules && !hasU115Storage && !hasU139Storage && !has139Creds && !hasActive115Channel {
+			if !manual && !hasEnabledMapping && !hasU115MonitorRules && !hasU115Storage && !hasU139Storage && !hasGuangyaStorage && !has139Creds && !hasGuangyaCreds && !hasActive115Channel {
 				if cloudLog != nil {
 					cloudLog.DebugContext(ctx, "未配置启用云盘目录/STRM 同步目标且无有效活跃通道，安静跳过本次巡检",
 						"reason", "no_active_cloud_target")
@@ -2161,15 +2179,15 @@ func registerBuiltinSchedulerJobs(
 				if serr == nil && res != nil {
 					syncChanges = len(res.Changes)
 					healedCIDs = len(res.HealedCID)
-				} else if manual && serr != nil && !has139Creds {
+				} else if manual && serr != nil && !has139Creds && !hasGuangyaCreds {
 					return serr
 				}
 			}
-			// 若本轮触发了 115 Cookie 过期且无 OpenAPI/139 通道，后续不再无意义执行云端 MediaInfo 或 TempStream 清理
+			// 若本轮触发了 115 Cookie 过期且无 OpenAPI/139/光鸭通道，后续不再无意义执行云端 MediaInfo 或 TempStream 清理
 			hasActive115Channel = has115OpenAPI || (has115Cookie && (cloudClient == nil || !cloudClient.IsCookieAuthExpired()))
-			if hasActive115Channel || has139Creds {
-				// P2 低优云端 MediaInfo 后台补全（多云适配：115 受 CloudGuard 保护，u139 独立运行，每轮最多探测 20 条 pending）
-				miProbed, miFailed = runPendingMediaInfoBackfill(ctx, database, strmProber, cloudClient, cloud139Client, 20, cloudLog)
+			if hasActive115Channel || has139Creds || hasGuangyaCreds {
+				// P2 低优云端 MediaInfo 后台补全（多云适配：115 受 CloudGuard 保护，u139/guangya 独立运行，每轮最多探测 20 条 pending）
+				miProbed, miFailed = runPendingMediaInfoBackfill(ctx, database, strmProber, cloudClient, cloud139Client, 20, cloudLog, tfDeps.CloudGuangya)
 			}
 			// 兜底清理 /TempStream 下因重启遗留的超龄多端播放临时副本目录（仅 115 且存在活跃通道）
 			if has115Creds && hasActive115Channel && cloudClient != nil {
@@ -2518,6 +2536,23 @@ func check139AuditAvailability(ctx context.Context, database *db.DB, cloud139Cli
 	return false, hasStorage
 }
 
+func checkGuangyaAuditAvailability(ctx context.Context, database *db.DB, cloudGuangyaClient *cloudguangya.Client) (hasCreds bool, hasStorage bool) {
+	hasStorage = hasEnabledCloudStorageType(ctx, database, "guangya")
+	if cloudGuangyaClient == nil {
+		return false, hasStorage
+	}
+	if cloudGuangyaClient.HasAuth() {
+		return true, hasStorage
+	}
+	if hasStorage && database != nil {
+		api.LoadCloudGuangyaCredentialsFromDB(ctx, database, cloudGuangyaClient)
+		if cloudGuangyaClient.HasAuth() {
+			return true, true
+		}
+	}
+	return false, hasStorage
+}
+
 func parsePositiveSiteIDs(raw any) []int64 {
 	var ids []int64
 	switch arr := raw.(type) {
@@ -2784,7 +2819,7 @@ func collectProtectedLibraryRootsForDownloader(ctx context.Context, database *db
 			prefix := strings.ToLower(strings.TrimSpace(trimmed[:idx]))
 			if prefix == "local" {
 				trimmed = strings.TrimSpace(trimmed[idx+1:])
-			} else if prefix == "u115" || prefix == "115" || prefix == "u139" || prefix == "139" || prefix == "139yun" || prefix == "cloud139" {
+			} else if prefix == "u115" || prefix == "115" || prefix == "u139" || prefix == "139" || prefix == "139yun" || prefix == "cloud139" || prefix == "guangya" || prefix == "guangyapan" || prefix == "uguangya" {
 				return
 			}
 		}
@@ -2842,7 +2877,7 @@ func collectConfiguredLocalDownloadPaths(ctx context.Context, database *db.DB) [
 			prefix := strings.ToLower(strings.TrimSpace(trimmed[:idx]))
 			if prefix == "local" {
 				trimmed = strings.TrimSpace(trimmed[idx+1:])
-			} else if prefix == "u115" || prefix == "115" || prefix == "u139" || prefix == "139" || prefix == "139yun" || prefix == "cloud139" {
+			} else if prefix == "u115" || prefix == "115" || prefix == "u139" || prefix == "139" || prefix == "139yun" || prefix == "cloud139" || prefix == "guangya" || prefix == "guangyapan" || prefix == "uguangya" {
 				return ""
 			}
 		}
@@ -6834,10 +6869,11 @@ func (g *workflowMediaGateway) fetchMediaByCatalogPath(ctx context.Context, rawP
 }
 
 type workflowStorageGateway struct {
-	cloudClient    *cloud115.Client
-	cloud139Client *cloud139.Client
-	configDir      string
-	dbPath         string
+	cloudClient        *cloud115.Client
+	cloud139Client     *cloud139.Client
+	cloudGuangyaClient *cloudguangya.Client
+	configDir          string
+	dbPath             string
 }
 
 var _ workflow.StorageGateway = (*workflowStorageGateway)(nil)
@@ -6929,6 +6965,26 @@ func (g *workflowStorageGateway) GetFileItem(ctx context.Context, storage, dirPa
 			Name:      it.Name,
 			Basename:  strings.TrimSuffix(it.Name, path.Ext(it.Name)),
 			Extension: strings.TrimPrefix(it.Extension, "."),
+			Size:      it.Size,
+			FileID:    it.FileID,
+		}, nil
+	}
+	if st == "guangya" && g.cloudGuangyaClient != nil {
+		it, err := g.cloudGuangyaClient.GetItemStrict(ctx, dirPath)
+		if err != nil || it == nil {
+			return nil, err
+		}
+		typ := "file"
+		if it.IsDir {
+			typ = "dir"
+		}
+		return &workflow.FileItem{
+			Storage:   "guangya",
+			Type:      typ,
+			Path:      it.Path,
+			Name:      it.Name,
+			Basename:  strings.TrimSuffix(it.Name, path.Ext(it.Name)),
+			Extension: strings.TrimPrefix(path.Ext(it.Name), "."),
 			Size:      it.Size,
 			FileID:    it.FileID,
 		}, nil
@@ -7090,6 +7146,42 @@ func (g *workflowStorageGateway) ListFiles(ctx context.Context, item workflow.Fi
 		}
 		return out, nil
 	}
+	if st == "guangya" && g.cloudGuangyaClient != nil {
+		var out []workflow.FileItem
+		var walkGY func(fid, dirPath string, depth int) error
+		walkGY = func(fid, dirPath string, depth int) error {
+			if depth > 8 || ctx.Err() != nil {
+				return ctx.Err()
+			}
+			entries, err := g.cloudGuangyaClient.ListDir(ctx, fid, dirPath)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				if e.IsDir {
+					if recursive {
+						_ = walkGY(e.FileID, e.Path, depth+1)
+					}
+					continue
+				}
+				out = append(out, workflow.FileItem{
+					Storage:   "guangya",
+					Type:      "file",
+					Path:      e.Path,
+					Name:      e.Name,
+					Basename:  strings.TrimSuffix(e.Name, path.Ext(e.Name)),
+					Extension: strings.TrimPrefix(path.Ext(e.Name), "."),
+					Size:      e.Size,
+					FileID:    e.FileID,
+				})
+			}
+			return nil
+		}
+		if err := walkGY(item.FileID, item.Path, 0); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
 	return nil, fmt.Errorf("不支持的存储域: %s", item.Storage)
 }
 
@@ -7115,6 +7207,10 @@ func (g *workflowStorageGateway) Exists(ctx context.Context, item workflow.FileI
 	}
 	if st == "u139" && g.cloud139Client != nil {
 		it, err := g.cloud139Client.GetItemStrict(ctx, item.Path)
+		return err == nil && it != nil, nil
+	}
+	if st == "guangya" && g.cloudGuangyaClient != nil {
+		it, err := g.cloudGuangyaClient.GetItemStrict(ctx, item.Path)
 		return err == nil && it != nil, nil
 	}
 	return false, nil
@@ -7960,7 +8056,9 @@ func buildSyncDeleteExecutor(
 	cloud139Client *cloud139.Client,
 	strmWriter *strm.Writer,
 	configDir, dbSQLitePath, defaultStrmRoot, defaultRedirectBaseURL string,
+	guangyaClients ...*cloudguangya.Client,
 ) mediaserver.DeleteActionCallback {
+	cloudGuangyaClient := firstGuangyaClient(guangyaClients)
 	return func(delCtx context.Context, rec *mediaserver.DeleteConfirmRecord, deleteCloud bool) error {
 		// 执行删除前同步刷新 STRM 写入器允许根目录，消除配置刚落库或异步 EventConfigUpdated 尚未执行完毕时的路径守卫竞态
 		latestRoots := collectAllowedStrmRoots(delCtx, database, configDir, dbSQLitePath, defaultStrmRoot, defaultRedirectBaseURL)
@@ -7988,7 +8086,7 @@ func buildSyncDeleteExecutor(
 			if err == nil {
 				return false
 			}
-			if errors.Is(err, cloud115.ErrNotFound) || errors.Is(err, cloud139.ErrNotFound) {
+			if errors.Is(err, cloud115.ErrNotFound) || errors.Is(err, cloud139.ErrNotFound) || errors.Is(err, cloudguangya.ErrNotFound) {
 				return true
 			}
 			low := strings.ToLower(err.Error())
@@ -8142,6 +8240,50 @@ func buildSyncDeleteExecutor(
 					return derr
 				}
 				_ = database.DeleteCloudFileCacheIfPathMatches(delCtx, "u139", delID, normTarget)
+				return nil
+			}
+
+			if slug == "guangya" {
+				if cloudGuangyaClient == nil {
+					return nil
+				}
+				cItem, err := cloudGuangyaClient.GetItemStrict(delCtx, normTarget)
+				if err != nil {
+					if isCloudNotFoundErr(err) {
+						if fid != "" {
+							_ = database.DeleteCloudFileCacheIfPathMatches(delCtx, "guangya", fid, normTarget)
+						}
+						return nil
+					}
+					return err
+				}
+				if cItem == nil {
+					if fid != "" {
+						_ = database.DeleteCloudFileCacheIfPathMatches(delCtx, "guangya", fid, normTarget)
+					}
+					return nil
+				}
+				if !allowDir && cItem.IsDir {
+					return fmt.Errorf("sync_delete: 光鸭云盘目标 %q 为目录，Fail-Closed 拒绝目录级云端删除", normTarget)
+				}
+				actualFID := strings.TrimSpace(cItem.FileID)
+				if fid != "" && actualFID != "" && actualFID != fid {
+					return fmt.Errorf("sync_delete: 光鸭云盘路径 %q 当前文件 ID(%s) 与旧记录(%s) 不一致（可能已被替换），已拒绝删除", normTarget, actualFID, fid)
+				}
+				if cItem.Path != "" && normalizeAuditCloudPath(cItem.Path) != normTarget {
+					return fmt.Errorf("sync_delete: 光鸭云盘真实路径(%s) 与预期(%s) 不一致，已拒绝删除", cItem.Path, normTarget)
+				}
+				delID := actualFID
+				if delID == "" {
+					delID = fid
+				}
+				if delID == "" {
+					return nil
+				}
+				if derr := cloudGuangyaClient.Delete(delCtx, []string{delID}); derr != nil && !isCloudNotFoundErr(derr) {
+					return derr
+				}
+				_ = database.DeleteCloudFileCacheIfPathMatches(delCtx, "guangya", delID, normTarget)
 				return nil
 			}
 

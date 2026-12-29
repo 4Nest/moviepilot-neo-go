@@ -859,6 +859,8 @@ func normalizeMediaProxyStorageSlug(raw string) string {
 		return "u115"
 	case "u139", "139", "139yun", "cloud139", "mobile139":
 		return "u139"
+	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
+		return "guangya"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}

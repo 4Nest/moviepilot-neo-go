@@ -41,6 +41,19 @@ export function resolveLogTroubleshootingHint(rec: NeoLogRecord): LogActionHint 
   }
 
   if (
+    combined.includes('guangya') ||
+    combined.includes('guangyapan') ||
+    combined.includes('光鸭云盘') ||
+    combined.includes('光鸭')
+  ) {
+    return {
+      title: '光鸭云盘（guangya）授权或接口调用异常，请重新扫码授权或检查连接状态。',
+      actionLabel: '检查光鸭云盘',
+      to: '/cloud',
+    }
+  }
+
+  if (
     combined.includes('115') ||
     combined.includes('refresh_token') ||
     combined.includes('pick_code') ||

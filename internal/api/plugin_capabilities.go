@@ -26,6 +26,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -58,6 +59,7 @@ type PluginCapabilitiesDeps struct {
 	Notifier               domain.NotificationSender
 	Cloud115               *cloud115.Client
 	Cloud139               *cloud139.Client
+	CloudGuangya           *cloudguangya.Client
 	StrmWriter             *strm.Writer
 	Recognizer             domain.MediaRecognizer
 	MediaChain             *chain.MediaChain
@@ -106,6 +108,7 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 		db:                     deps.DB,
 		cloud115:               deps.Cloud115,
 		cloud139:               deps.Cloud139,
+		cloudGuangya:           deps.CloudGuangya,
 		strmWriter:             deps.StrmWriter,
 		defaultStrmRoot:        deps.DefaultStrmRoot,
 		defaultRedirectBaseURL: deps.DefaultRedirectBaseURL,
@@ -354,6 +357,7 @@ type pluginStorageAdapter struct {
 	db                     *db.DB
 	cloud115               *cloud115.Client
 	cloud139               *cloud139.Client
+	cloudGuangya           *cloudguangya.Client
 	strmWriter             *strm.Writer
 	defaultStrmRoot        string
 	defaultRedirectBaseURL string
@@ -2654,7 +2658,7 @@ type pluginMetadataOptionsAdapter struct {
 
 func (a *pluginMetadataOptionsAdapter) GetMetadataOptions(ctx context.Context) (*pluginsdk.MetadataOptionsResponse, error) {
 	out := &pluginsdk.MetadataOptionsResponse{
-		TargetStorages: []string{"local", "u115", "u139"},
+		TargetStorages: []string{"local", "u115", "u139", "guangya"},
 	}
 	if a.db != nil {
 		seen := make(map[string]bool)

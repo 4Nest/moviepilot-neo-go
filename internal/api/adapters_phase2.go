@@ -1222,6 +1222,10 @@ func isCloud139Slug(storage string) bool {
 	return s == "u139" || s == "139" || s == "cloud139"
 }
 
+func isCloudGuangyaSlug(storage string) bool {
+	return NormalizeCloudStorageSlug(storage) == "guangya"
+}
+
 func (a *pluginStorageAdapter) DeleteFile(ctx context.Context, storage, cleanPath string) (*pluginsdk.StorageDeleteResponse, error) {
 	s := strings.ToLower(strings.TrimSpace(storage))
 	if s == "" || s == "local" {
@@ -1304,6 +1308,36 @@ func (a *pluginStorageAdapter) DeleteFile(ctx context.Context, storage, cleanPat
 			Storage: "u139",
 			Path:    p,
 			Message: "已安全删除移动云盘文件",
+		}, nil
+	}
+
+	if isCloudGuangyaSlug(s) {
+		if a.cloudGuangya == nil {
+			return nil, errors.New("光鸭云盘客户端未配置")
+		}
+		p := path.Clean("/" + strings.TrimSpace(cleanPath))
+		item, err := a.cloudGuangya.GetItemStrict(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		if item == nil {
+			return nil, fmt.Errorf("%w: %s", pluginhost.ErrStorageNotFound, p)
+		}
+		if item.IsDir {
+			return nil, fmt.Errorf("%w: 目标为光鸭云盘目录，请使用目录删除接口", pluginhost.ErrStoragePolicyDenied)
+		}
+		if err := a.cloudGuangya.Delete(ctx, []string{item.FileID}); err != nil {
+			return nil, err
+		}
+		if a.db != nil && item.FileID != "" {
+			_ = a.db.DeleteCloudFileCacheIfPathMatches(ctx, "guangya", item.FileID, p)
+		}
+		return &pluginsdk.StorageDeleteResponse{
+			Success: true,
+			Deleted: true,
+			Storage: "guangya",
+			Path:    p,
+			Message: "已安全删除光鸭云盘文件",
 		}, nil
 	}
 
@@ -1410,6 +1444,42 @@ func (a *pluginStorageAdapter) DeleteDirectory(ctx context.Context, storage, cle
 			Storage: "u139",
 			Path:    p,
 			Message: "已安全删除移动云盘目录",
+		}, nil
+	}
+
+	if isCloudGuangyaSlug(s) {
+		if a.cloudGuangya == nil {
+			return nil, errors.New("光鸭云盘客户端未配置")
+		}
+		p := path.Clean("/" + strings.TrimSpace(cleanPath))
+		item, err := a.cloudGuangya.GetItemStrict(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		if item == nil {
+			return nil, fmt.Errorf("%w: %s", pluginhost.ErrStorageNotFound, p)
+		}
+		if !item.IsDir {
+			return nil, fmt.Errorf("%w: 目标不是光鸭云盘目录", pluginhost.ErrStoragePolicyDenied)
+		}
+		if !recursive {
+			children, lerr := a.cloudGuangya.ListDir(ctx, item.FileID, p)
+			if lerr != nil {
+				return nil, lerr
+			}
+			if len(children) > 0 {
+				return nil, fmt.Errorf("%w: 光鸭云盘目录非空，必须显式设置 recursive=true 与 confirm_token", pluginhost.ErrStoragePolicyDenied)
+			}
+		}
+		if err := a.cloudGuangya.Delete(ctx, []string{item.FileID}); err != nil {
+			return nil, err
+		}
+		return &pluginsdk.StorageDeleteResponse{
+			Success: true,
+			Deleted: true,
+			Storage: "guangya",
+			Path:    p,
+			Message: "已安全删除光鸭云盘目录",
 		}, nil
 	}
 
