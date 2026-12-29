@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -260,15 +261,17 @@ func NewLocalScraper(deps LocalScraperDeps) *LocalScraper {
 
 // LocalScrapeRequest 描述单个已落盘媒体文件（或 BDMV 目录）的刮削请求。
 type LocalScrapeRequest struct {
-	DestPath     string
-	Media        *domain.MediaInfo
-	Parsed       *domain.ParsedMedia
-	Season       int
-	HasSeason    bool
-	Episodes     []int
-	EpisodeGroup string
-	Switches     ScrapingSwitches
-	Logger       *slog.Logger
+	DestPath       string
+	ShowRootDir    string   // 可选：调用方显式确定的剧集根目录（校验不越界且非受保护根目录后优先采信）
+	ProtectedRoots []string // 可选：受保护目录边界（媒体库根、下载根、STRM 根、一级类型与二级分类目录），禁止向上提升至此边界或之上
+	Media          *domain.MediaInfo
+	Parsed         *domain.ParsedMedia
+	Season         int
+	HasSeason      bool
+	Episodes       []int
+	EpisodeGroup   string
+	Switches       ScrapingSwitches
+	Logger         *slog.Logger
 }
 
 // LocalScrapeReport 汇总本次刮削生成、跳过及告警详情。
@@ -354,12 +357,49 @@ type scrapeNFOEpisode struct {
 	Runtime   int                 `xml:"runtime,omitempty"`
 }
 
-var (
-	reSeasonFolder     = regexp.MustCompile(`(?i)^(season\s*(\d+)|specials|第\s*(\d+)\s*季)$`)
-	reFallbackSERange  = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})(?:\s*[-~]\s*E?(\d{1,4})|E(\d{1,4}))`)
-	reFallbackSE       = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})`)
-	reFallbackEp       = regexp.MustCompile(`(?i)(?:^|[\s._\-\[])(?:EP?|第)(\d{1,4})(?:[\s._\-\]集]|$)`)
+// SeasonFolderMatchKind 描述单季目录名识别级别。
+type SeasonFolderMatchKind int
+
+const (
+	SeasonFolderNone       SeasonFolderMatchKind = iota
+	SeasonFolderStandard                         // Tier 1: 纯结构季目录（Season 01 / S06 / Specials / 第 6 季 等）
+	SeasonFolderWithSuffix                       // Tier 2: 带发布信息的单季目录（S06.480p.WEB-DL... / Season.06.1080p... / 第6季.480p...）
 )
+
+var (
+	reSeasonEpisodeGuard     = regexp.MustCompile(`(?i)^(?:S\d{1,2}|Season[\s._\-]*\d{1,4})[\s._\-]*(?:E|EP)\d`)
+	reSeasonMultiRangeGuard  = regexp.MustCompile(`(?i)^(?:(?:S\d{1,2}|Season[\s._\-]*\d{1,4})\s*[-~～—至]\s*(?:S?\d{1,2}|Season[\s._\-]*\d{1,4})|第\s*\d{1,4}\s*[-~～—至]\s*\d{1,4}\s*季)(?:$|[\s._\-\[\(（【])`)
+	reSeasonTrailingYear     = regexp.MustCompile(`\s*[\(\[（【](?:19|20|21)\d{2}[\)\]）】]\s*$`)
+	reSeasonTier1Specials    = regexp.MustCompile(`(?i)^(?:specials|sps|sp)$`)
+	reSeasonTier1Season      = regexp.MustCompile(`(?i)^season[\s._\-]*(\d{1,4})$`)
+	reSeasonTier1ShortS      = regexp.MustCompile(`(?i)^s(\d{1,2})$`)
+	reSeasonTier1CN          = regexp.MustCompile(`^第\s*(\d{1,4})\s*季$`)
+	reSeasonTier2Season      = regexp.MustCompile(`(?i)^season[\s._\-]*(\d{1,4})[\s._\-\[\(（【]+.+$`)
+	reSeasonTier2ShortS      = regexp.MustCompile(`(?i)^s(\d{1,2})[\s._\-\[\(（【]+.+$`)
+	reSeasonTier2CN          = regexp.MustCompile(`^第\s*(\d{1,4})\s*季[\s._\-\[\(（【]+.+$`)
+	reSeasonTier2Specials    = regexp.MustCompile(`(?i)^(?:specials|sps)[\s._\-\[\(（【]+.+$`)
+	reDirExplicitTMDBTag     = regexp.MustCompile(`(?i)(?:\{|\[|\b)(?:tmdbid|tmdb)[-=:](\d+)(?:\}|\]|\b)`)
+	reShowDirTrailingMetaTag = regexp.MustCompile(`(?i)(?:\s*(?:[\(\[（【](?:18|19|20|21)\d{2}[\)\]）】]|\{(?:tmdb|tmdbid|imdb|imdbid|tvdb|tvdbid|douban|doubanid|bangumi|bangumiid|anilist|anilistid|edition)[-=:][^}]+\}|\[(?:tmdb|tmdbid|imdb|imdbid|tvdb|tvdbid|douban|doubanid|bangumi|bangumiid|anilist|anilistid|edition)[-=:][^\]]+\]))+$`)
+	reFallbackSERange        = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})(?:\s*[-~]\s*E?(\d{1,4})|E(\d{1,4}))`)
+	reFallbackSE             = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})`)
+	reFallbackEp             = regexp.MustCompile(`(?i)(?:^|[\s._\-\[])(?:EP?|第)(\d{1,4})(?:[\s._\-\]集]|$)`)
+)
+
+// genericContainerDirNames 列出不应凭兄弟目录或弱结构证据自动提升为剧集根的常见公共/分类目录名。
+var genericContainerDirNames = map[string]bool{
+	"workspace": true, "work": true, "downloads": true, "download": true, "dl": true,
+	"media": true, "library": true, "libraries": true, "movies": true, "movie": true,
+	"tv": true, "tvshows": true, "tv_shows": true, "shows": true, "show": true, "series": true,
+	"anime": true, "animes": true, "animation": true, "cartoon": true, "cartoons": true,
+	"temp": true, "tmp": true, "video": true, "videos": true, "incoming": true,
+	"complete": true, "completed": true, "finished": true, "torrents": true, "torrent": true,
+	"pt": true, "bt": true, "raw": true, "inbox": true, "share": true, "shared": true,
+	"data": true, "public": true, "storage": true, "strm": true, "unsorted": true,
+	"下载": true, "待整理": true, "临时": true, "缓存": true, "媒体库": true, "影音": true,
+	"电影": true, "电视剧": true, "剧集": true, "动漫": true, "动画": true, "番剧": true, "动漫番剧": true,
+	"日番": true, "国漫": true, "欧美剧": true, "日韩剧": true, "国产剧": true, "美剧": true, "日剧": true, "韩剧": true,
+	"纪录片": true, "综艺": true, "儿童": true, "其他": true, "未分类": true,
+}
 
 // ScrapeLocalMedia 对已落盘的本地视频、STRM 或原盘目录执行 NFO 与封面图片刮削。
 // 剧集场景下即使剧集根目录已存在旧 tvshow.nfo / poster.jpg，仍会独立检查并补齐当前新入库单集的 .nfo 与 -thumb.jpg。
@@ -456,7 +496,7 @@ func (s *LocalScraper) scrapeTVTarget(
 	if !isDir {
 		destDir = filepath.Dir(cleanDest)
 	}
-	tvShowDir := resolveTVShowRootDir(destDir)
+	tvShowDir := resolveTVShowRootDirForRequest(destDir, req, media)
 	seasonDir := resolveTVSeasonDir(destDir, tvShowDir)
 	season, episodes := resolveSeasonEpisodesForScrape(cleanDest, req)
 	primaryEpisode := -1
@@ -1376,24 +1416,81 @@ func shouldWriteScrapeAsset(targetPath string, policy ScrapingPolicy) bool {
 	}
 }
 
+// ParseSeasonFolderName 识别单季目录名并返回季号及匹配级别（Tier 1 纯结构季目录 / Tier 2 带发布信息单季目录）。
+// 严格排除单集目录（如 S06E01 / S06.E01）与多季合集区间（如 S01-S06 / S01~S06 / 第1-6季）。
+func ParseSeasonFolderName(name string) (int, SeasonFolderMatchKind) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return 0, SeasonFolderNone
+	}
+	if reSeasonEpisodeGuard.MatchString(trimmed) || reSeasonMultiRangeGuard.MatchString(trimmed) {
+		return 0, SeasonFolderNone
+	}
+
+	// Tier 1：纯结构季目录（允许尾部附带标准年份括号，如 Season 06 (2002) / S06 (2002)）
+	tier1Core := strings.TrimSpace(reSeasonTrailingYear.ReplaceAllString(trimmed, ""))
+	if tier1Core == "" {
+		tier1Core = trimmed
+	}
+	if reSeasonTier1Specials.MatchString(tier1Core) {
+		return 0, SeasonFolderStandard
+	}
+	for _, re := range []*regexp.Regexp{reSeasonTier1Season, reSeasonTier1ShortS, reSeasonTier1CN} {
+		if m := re.FindStringSubmatch(tier1Core); len(m) == 2 {
+			if sn, err := strconv.Atoi(m[1]); err == nil && sn >= 0 {
+				return sn, SeasonFolderStandard
+			}
+		}
+	}
+
+	// Tier 2：以单季标记起头并带分隔符和发布信息的季目录（如 S06.480p.WEB-DL... / Season.06.1080p... / 第6季.480p...）
+	if reSeasonTier2Specials.MatchString(trimmed) {
+		return 0, SeasonFolderWithSuffix
+	}
+	for _, re := range []*regexp.Regexp{reSeasonTier2Season, reSeasonTier2ShortS, reSeasonTier2CN} {
+		if m := re.FindStringSubmatch(trimmed); len(m) == 2 {
+			if sn, err := strconv.Atoi(m[1]); err == nil && sn >= 0 {
+				return sn, SeasonFolderWithSuffix
+			}
+		}
+	}
+	return 0, SeasonFolderNone
+}
+
 func resolveTVShowRootDir(dir string) string {
+	return resolveTVShowRootDirForRequest(dir, LocalScrapeRequest{}, nil)
+}
+
+func resolveTVShowRootDirForRequest(dir string, req LocalScrapeRequest, media *domain.MediaInfo) string {
 	clean := filepath.Clean(strings.TrimSpace(dir))
 	if clean == "" || clean == "." || clean == "/" {
 		return clean
 	}
-	base := strings.TrimSpace(filepath.Base(clean))
-	if reSeasonFolder.MatchString(base) {
-		parent := filepath.Dir(clean)
-		if parent != "" && parent != "." && parent != "/" && parent != clean {
-			return parent
+
+	// 1. 优先采信调用方显式确认的剧集根目录（须为 clean 自身或最多上溯两层的合法父目录，且不命中禁区）
+	if explicitShow := strings.TrimSpace(req.ShowRootDir); explicitShow != "" {
+		cleanShow := filepath.Clean(explicitShow)
+		if filepath.IsAbs(cleanShow) && isValidExplicitShowRootDir(cleanShow, clean, req.ProtectedRoots) {
+			return cleanShow
 		}
 	}
-	// 支持穿透剧集 BDMV 两层结构：<Show>/Season XX/<DiscFolder> 准确回溯至 <Show> 根目录
+
+	// 2. 直接子目录为季目录：<Show>/<SeasonDir>
+	base := strings.TrimSpace(filepath.Base(clean))
+	if _, kind := ParseSeasonFolderName(base); kind != SeasonFolderNone {
+		parent := filepath.Dir(clean)
+		if canPromoteToTVShowDir(parent, clean, kind, media, req.ProtectedRoots) {
+			return parent
+		}
+		return clean
+	}
+
+	// 3. 穿透剧集 BDMV 两层结构：<Show>/<SeasonDir>/<DiscFolder> 准确回溯至 <Show> 根目录
 	parent := filepath.Dir(clean)
 	if parent != "" && parent != "." && parent != "/" && parent != clean {
-		if reSeasonFolder.MatchString(strings.TrimSpace(filepath.Base(parent))) {
+		if _, parentKind := ParseSeasonFolderName(filepath.Base(parent)); parentKind != SeasonFolderNone {
 			grandParent := filepath.Dir(parent)
-			if grandParent != "" && grandParent != "." && grandParent != "/" && grandParent != parent {
+			if canPromoteToTVShowDir(grandParent, parent, parentKind, media, req.ProtectedRoots) {
 				return grandParent
 			}
 		}
@@ -1401,17 +1498,261 @@ func resolveTVShowRootDir(dir string) string {
 	return clean
 }
 
+func isValidExplicitShowRootDir(cleanShow, cleanDestDir string, protectedRoots []string) bool {
+	if cleanShow == "" || cleanShow == "." || cleanShow == "/" {
+		return false
+	}
+	if cleanShow == cleanDestDir {
+		return true
+	}
+	if isBlockedTVShowPromotionCandidate(cleanShow, protectedRoots) {
+		return false
+	}
+	rel, err := filepath.Rel(cleanShow, cleanDestDir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	segs := strings.Split(filepath.ToSlash(rel), "/")
+	return len(segs) >= 1 && len(segs) <= 2
+}
+
+func splitAbsPathSegments(clean string) []string {
+	trimmed := strings.Trim(filepath.ToSlash(clean), "/")
+	if trimmed == "" {
+		return nil
+	}
+	parts := strings.Split(trimmed, "/")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" && p != "." {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func isBlockedTVShowPromotionCandidate(candidate string, protectedRoots []string) bool {
+	clean := filepath.Clean(strings.TrimSpace(candidate))
+	if clean == "" || clean == "." || clean == "/" || !filepath.IsAbs(clean) {
+		return true
+	}
+	// 禁止提升到一级顶层挂载目录（如 /media、/downloads、/workspace、/tmp）
+	if len(splitAbsPathSegments(clean)) < 2 {
+		return true
+	}
+	// 禁止提升到系统敏感路径
+	if domain.IsBlockedSensitivePath(clean, domain.PathGuardOptions{}) {
+		return true
+	}
+	// 禁止提升到任意受保护根边界（媒体库根、下载根、STRM 根、一级类型目录、二级分类目录）或其祖先目录
+	if len(protectedRoots) > 0 {
+		candVariants := domain.NormalizePathVariants(clean)
+		for _, root := range protectedRoots {
+			if strings.TrimSpace(root) == "" {
+				continue
+			}
+			for _, rv := range domain.NormalizePathVariants(root) {
+				for _, cv := range candVariants {
+					if domain.PathSameOrUnder(rv, cv) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func canPromoteToTVShowDir(candidate, seasonDir string, kind SeasonFolderMatchKind, media *domain.MediaInfo, protectedRoots []string) bool {
+	cleanCand := filepath.Clean(strings.TrimSpace(candidate))
+	cleanSeason := filepath.Clean(strings.TrimSpace(seasonDir))
+	if cleanCand == "" || cleanCand == "." || cleanCand == "/" || cleanCand == cleanSeason {
+		return false
+	}
+	// 硬禁区门控（Tier 1 与 Tier 2 共同遵守）
+	if isBlockedTVShowPromotionCandidate(cleanCand, protectedRoots) {
+		return false
+	}
+	if kind == SeasonFolderStandard {
+		return true
+	}
+	if kind != SeasonFolderWithSuffix {
+		return false
+	}
+
+	// Tier 2 带发布后缀季目录必须具备父目录剧集正证据，防止扁平单季目录污染公共父目录
+	parentBase := strings.TrimSpace(filepath.Base(cleanCand))
+	// 证据 A：父目录名（去年代/ID 标签后）与当前已识别剧集强匹配或显式 TMDB ID 一致
+	if matched, explicitConflict := parentNameMatchesShowMedia(parentBase, media); explicitConflict {
+		return false
+	} else if matched {
+		return true
+	}
+
+	// 证据 B：非公共通用目录名，且存在不冲突的 tvshow.nfo 或其他兄弟季目录
+	if isGenericContainerDirName(parentBase) {
+		return false
+	}
+	if hasCompatibleTVShowNFO(cleanCand, media) {
+		return true
+	}
+	return hasSiblingSeasonDir(cleanCand, cleanSeason)
+}
+
+func isGenericContainerDirName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return true
+	}
+	return genericContainerDirNames[low]
+}
+
+func normalizeShowTitleForMatch(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func isASCIIAlphaNumOnly(s string) bool {
+	for _, r := range s {
+		if r > unicode.MaxASCII {
+			return false
+		}
+	}
+	return true
+}
+
+func parentNameMatchesShowMedia(parentBase string, media *domain.MediaInfo) (matched bool, explicitConflict bool) {
+	if media == nil || strings.TrimSpace(parentBase) == "" {
+		return false, false
+	}
+	if m := reDirExplicitTMDBTag.FindStringSubmatch(parentBase); len(m) == 2 && media.TMDBID > 0 {
+		if dirTMDB, err := strconv.Atoi(m[1]); err == nil && dirTMDB > 0 {
+			if dirTMDB == media.TMDBID {
+				return true, false
+			}
+			return false, true
+		}
+	}
+
+	stripped := strings.TrimSpace(reShowDirTrailingMetaTag.ReplaceAllString(strings.TrimSpace(parentBase), ""))
+	if stripped == "" {
+		return false, false
+	}
+	normParent := normalizeShowTitleForMatch(stripped)
+	if normParent == "" {
+		return false, false
+	}
+
+	candidates := []string{media.Title, media.OriginalTitle}
+	for _, rawTitle := range candidates {
+		t := strings.TrimSpace(reShowDirTrailingMetaTag.ReplaceAllString(strings.TrimSpace(rawTitle), ""))
+		normTitle := normalizeShowTitleForMatch(t)
+		if normTitle == "" {
+			continue
+		}
+		if normParent == normTitle {
+			return true, false
+		}
+		if isGenericContainerDirName(parentBase) {
+			continue
+		}
+		titleRunes := len([]rune(normTitle))
+		parentRunes := len([]rune(normParent))
+		minTitleLen := 2
+		if isASCIIAlphaNumOnly(normTitle) {
+			minTitleLen = 3
+		}
+		minParentLen := 2
+		if isASCIIAlphaNumOnly(normParent) {
+			minParentLen = 3
+		}
+		if titleRunes >= minTitleLen && strings.Contains(normParent, normTitle) {
+			return true, false
+		}
+		if parentRunes >= minParentLen && strings.Contains(normTitle, normParent) {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+func hasCompatibleTVShowNFO(dir string, media *domain.MediaInfo) bool {
+	nfoPath := filepath.Join(dir, "tvshow.nfo")
+	st, err := os.Stat(nfoPath)
+	if err != nil || st.IsDir() || st.Size() == 0 {
+		return false
+	}
+	f, err := os.Open(nfoPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 32*1024))
+	if err != nil || len(bytes.TrimSpace(data)) == 0 {
+		return false
+	}
+	var parsed struct {
+		XMLName   xml.Name            `xml:"tvshow"`
+		TMDBID    int                 `xml:"tmdbid"`
+		UniqueIDs []scrapeNFOUniqueID `xml:"uniqueid"`
+	}
+	if err := xml.Unmarshal(data, &parsed); err != nil {
+		return false
+	}
+	nfoTMDB := parsed.TMDBID
+	if nfoTMDB <= 0 {
+		for _, uid := range parsed.UniqueIDs {
+			if strings.EqualFold(strings.TrimSpace(uid.Type), "tmdb") {
+				if id, aerr := strconv.Atoi(strings.TrimSpace(uid.Value)); aerr == nil && id > 0 {
+					nfoTMDB = id
+					break
+				}
+			}
+		}
+	}
+	if nfoTMDB > 0 && media != nil && media.TMDBID > 0 && nfoTMDB != media.TMDBID {
+		return false
+	}
+	return true
+}
+
+func hasSiblingSeasonDir(parentDir, currentSeasonDir string) bool {
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return false
+	}
+	curBase := filepath.Base(currentSeasonDir)
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.EqualFold(name, curBase) {
+			continue
+		}
+		if _, kind := ParseSeasonFolderName(name); kind != SeasonFolderNone {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveTVSeasonDir(destDir, tvShowDir string) string {
 	clean := filepath.Clean(strings.TrimSpace(destDir))
 	if clean == "" || clean == "." || clean == "/" || clean == tvShowDir {
 		return ""
 	}
-	if reSeasonFolder.MatchString(strings.TrimSpace(filepath.Base(clean))) {
+	if _, kind := ParseSeasonFolderName(filepath.Base(clean)); kind != SeasonFolderNone {
 		return clean
 	}
 	parent := filepath.Dir(clean)
 	if parent != "" && parent != "." && parent != "/" && parent != tvShowDir {
-		if reSeasonFolder.MatchString(strings.TrimSpace(filepath.Base(parent))) {
+		if _, kind := ParseSeasonFolderName(filepath.Base(parent)); kind != SeasonFolderNone {
 			return parent
 		}
 	}
@@ -1419,25 +1760,8 @@ func resolveTVSeasonDir(destDir, tvShowDir string) string {
 }
 
 func parseSeasonNumFromFolderName(name string) (int, bool) {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
-		return 0, false
-	}
-	m := reSeasonFolder.FindStringSubmatch(trimmed)
-	if len(m) == 0 {
-		return 0, false
-	}
-	if strings.EqualFold(trimmed, "specials") {
-		return 0, true
-	}
-	for _, g := range m[2:] {
-		if strings.TrimSpace(g) != "" {
-			if sn, err := strconv.Atoi(strings.TrimSpace(g)); err == nil && sn >= 0 {
-				return sn, true
-			}
-		}
-	}
-	return 0, false
+	sn, kind := ParseSeasonFolderName(name)
+	return sn, kind != SeasonFolderNone
 }
 
 func extractSeasonFromAncestorDirs(destPath string) (int, bool) {
