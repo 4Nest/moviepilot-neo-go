@@ -6448,6 +6448,15 @@ versionLoop:
 				if sub.BangumiID > 0 {
 					payload["bangumiid"] = sub.BangumiID
 				}
+				if imdb := strings.TrimSpace(sub.IMDBID); imdb != "" {
+					payload["imdbid"] = imdb
+				}
+				if ms := strings.TrimSpace(sub.MediaSource); ms != "" {
+					payload["media_source"] = ms
+				}
+				if mid := strings.TrimSpace(sub.MediaID); mid != "" {
+					payload["media_id"] = mid
+				}
 				c.deps.Events.Publish(ctx, domain.EventDownloadAdded, payload)
 			}
 

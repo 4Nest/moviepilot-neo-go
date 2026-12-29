@@ -220,6 +220,8 @@ type DownloadHistoryItem struct {
 	Title              string         `json:"title,omitempty"`
 	Year               string         `json:"year,omitempty"`
 	TMDBID             int            `json:"tmdbid,omitempty"`
+	MediaSource        string         `json:"media_source,omitempty"`
+	MediaID            string         `json:"media_id,omitempty"`
 	Seasons            string         `json:"seasons,omitempty"`
 	Episodes           string         `json:"episodes,omitempty"`
 	EpisodeGroup       string         `json:"episode_group,omitempty"`

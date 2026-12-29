@@ -6283,6 +6283,10 @@ func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Conte
 	tmdbID := 0
 	doubanID := ""
 	bangumiID := 0
+	imdbID := ""
+	mediaSource := ""
+	mediaID := ""
+	var genreIDs []int
 	if media != nil {
 		if t := strings.TrimSpace(media.Title); t != "" {
 			mediaName = t
@@ -6299,6 +6303,11 @@ func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Conte
 		tmdbID = media.TMDBID
 		doubanID = strings.TrimSpace(media.DoubanID)
 		bangumiID = media.BangumiID
+		imdbID = strings.TrimSpace(media.IMDBID)
+		mediaSource = strings.TrimSpace(media.Source)
+		if len(media.GenreIDs) > 0 {
+			genreIDs = append([]int(nil), media.GenreIDs...)
+		}
 	} else if sub != nil {
 		if t := strings.TrimSpace(sub.Name); t != "" {
 			mediaName = t
@@ -6310,6 +6319,19 @@ func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Conte
 			imgURL = strings.TrimSpace(sub.Poster)
 		}
 		tmdbID = sub.TMDBID
+		doubanID = strings.TrimSpace(sub.DoubanID)
+		bangumiID = sub.BangumiID
+		imdbID = strings.TrimSpace(sub.IMDBID)
+		mediaSource = strings.TrimSpace(sub.MediaSource)
+		mediaID = strings.TrimSpace(sub.MediaID)
+	}
+	if sub != nil {
+		if mediaSource == "" {
+			mediaSource = strings.TrimSpace(sub.MediaSource)
+		}
+		if mediaID == "" {
+			mediaID = strings.TrimSpace(sub.MediaID)
+		}
 	}
 	titleYear := mediaName
 	if mediaYear != "" && !strings.Contains(titleYear, mediaYear) {
@@ -6388,6 +6410,18 @@ func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Conte
 	}
 	if bangumiID > 0 {
 		payload["bangumiid"] = bangumiID
+	}
+	if imdbID != "" {
+		payload["imdbid"] = imdbID
+	}
+	if mediaSource != "" {
+		payload["media_source"] = mediaSource
+	}
+	if mediaID != "" {
+		payload["media_id"] = mediaID
+	}
+	if len(genreIDs) > 0 {
+		payload["genre_ids"] = genreIDs
 	}
 	g.bus.Publish(ctx, domain.EventDownloadAdded, payload)
 }

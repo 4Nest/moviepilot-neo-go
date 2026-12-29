@@ -509,6 +509,12 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 		normState = "downloading"
 	}
 
+	tracker := strings.TrimSpace(r.Tracker)
+	var trackers []string
+	if tracker != "" {
+		trackers = []string{tracker}
+	}
+
 	return TorrentItem{
 		Downloader:    q.cfg.Name,
 		Hash:          NormalizeHash(r.Hash),
@@ -531,7 +537,8 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 		CompletionOn:  r.CompletionOn,
 		SeedingTime:   max(int64(0), r.SeedingTime),
 		LastActivity:  r.LastActivity,
-		Tracker:       strings.TrimSpace(r.Tracker),
+		Tracker:       tracker,
+		Trackers:      trackers,
 		NumSeeds:      r.NumSeeds,
 		NumComplete:   r.NumComplete,
 		NumLeechs:     r.NumLeechs,
@@ -2063,6 +2070,42 @@ func (q *QBittorrentClient) ExportTorrent(ctx context.Context, hash string) ([]b
 		return nil, &DriverError{Driver: TypeQBittorrent, Message: "导出的内容不是有效的 .torrent Bencode 数据"}
 	}
 	return resp.body, nil
+}
+
+// FetchTorrentTrackers 按单个 hash 调用一次 /api/v2/torrents/trackers 拉取全部非伪条目 tracker URL（去重保序）。
+// 仅限单种按需查询使用，严禁在全量列表快照循环中逐种调用触发 N+1 放大；返回原始 URL 必须由调用方严格脱敏后再外传。
+func (q *QBittorrentClient) FetchTorrentTrackers(ctx context.Context, hash string) ([]string, error) {
+	nh := NormalizeHash(hash)
+	if nh == "" {
+		return nil, nil
+	}
+	params := url.Values{}
+	params.Set("hash", nh)
+	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/trackers", params, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	type qbTracker struct {
+		URL string `json:"url"`
+	}
+	var rows []qbTracker
+	if err := json.Unmarshal(resp.body, &rows); err != nil {
+		return nil, &DriverError{Driver: TypeQBittorrent, Message: "解析种子 tracker 列表失败", Cause: ErrResponseDecode}
+	}
+	out := make([]string, 0, len(rows))
+	seen := make(map[string]struct{}, len(rows))
+	for _, r := range rows {
+		u := strings.TrimSpace(r.URL)
+		if u == "" || strings.HasPrefix(u, "** [") {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	return out, nil
 }
 
 // FetchTrackerMessages 按需批量查询指定种子的 Tracker 状态消息（用于 SeedCleaner 识别红种/未注册等 tracker_msg）。

@@ -162,6 +162,7 @@ type TorrentItem struct {
 	SeedingTime       int64    `json:"seeding_time,omitempty"`
 	LastActivity      int64    `json:"last_activity"` // Unix 秒
 	Tracker           string   `json:"tracker,omitempty"`
+	Trackers          []string `json:"trackers,omitempty"`
 	TrackerMsg        string   `json:"tracker_msg,omitempty"`
 	NumSeeds          int      `json:"num_seeds,omitempty"`
 	NumComplete       int      `json:"num_complete,omitempty"`
@@ -1902,6 +1903,39 @@ func (l *loggedDownloader) FetchTrackerMessages(ctx context.Context, hashes []st
 		return f.FetchTrackerMessages(ctx, hashes)
 	}
 	return nil
+}
+
+// singleTorrentTrackersFetcher 供支持按单 hash 低成本拉取完整 tracker 列表的驱动实现（例如 qBittorrent /api/v2/torrents/trackers）。
+// 仅限单种按需查询使用（如 GetDownloadContext），严禁在全量列表快照循环中逐种调用触发 N+1 放大。
+type singleTorrentTrackersFetcher interface {
+	FetchTorrentTrackers(ctx context.Context, hash string) ([]string, error)
+}
+
+func (l *loggedDownloader) FetchTorrentTrackers(ctx context.Context, hash string) ([]string, error) {
+	if f, ok := l.inner.(singleTorrentTrackersFetcher); ok {
+		return f.FetchTorrentTrackers(ctx, hash)
+	}
+	return nil, nil
+}
+
+// FetchSingleTorrentTrackers 按单个 hash 向下载器按需拉取原始 tracker 列表（调用方必须做严格脱敏）。
+// 若底层驱动未实现单种查询接口，返回 (nil, false, nil) 以便调用方优雅回退。
+func FetchSingleTorrentTrackers(ctx context.Context, drv Downloader, hash string) ([]string, bool, error) {
+	if drv == nil {
+		return nil, false, nil
+	}
+	if ld, ok := drv.(*loggedDownloader); ok {
+		if f, ok2 := ld.inner.(singleTorrentTrackersFetcher); ok2 {
+			res, err := f.FetchTorrentTrackers(ctx, hash)
+			return res, true, err
+		}
+		return nil, false, nil
+	}
+	if f, ok := drv.(singleTorrentTrackersFetcher); ok {
+		res, err := f.FetchTorrentTrackers(ctx, hash)
+		return res, true, err
+	}
+	return nil, false, nil
 }
 
 func (l *loggedDownloader) ExportTorrent(ctx context.Context, hash string) ([]byte, error) {

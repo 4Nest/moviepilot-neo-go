@@ -161,6 +161,7 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 	}
 	dlCtxAdapter := &pluginDownloadContextAdapter{
 		db: deps.DB,
+		dl: deps.Downloader,
 	}
 	caps.TransferHistory = &pluginTransferHistoryAdapter{
 		db: deps.DB,
@@ -2415,9 +2416,54 @@ func (a *pluginMetadataAdapter) FetchRSS(ctx context.Context, req pluginsdk.RSSF
 
 type pluginDownloadContextAdapter struct {
 	db *db.DB
+	dl *downloader.MultiManager
 }
 
 var _ pluginhost.DownloadContextGateway = (*pluginDownloadContextAdapter)(nil)
+
+// fetchSingleTorrentSanitizedTrackers 仅在单种按 hash 上下文查询时以有界超时按需获取该种子的完整脱敏 trackers：
+// 优先调用支持单种 tracker 列表的驱动（单次调用，零全量 N+1）；失败或不支持时回退单 hash 快照查询，任何异常均优雅降级返回 nil。
+func (a *pluginDownloadContextAdapter) fetchSingleTorrentSanitizedTrackers(ctx context.Context, downloaderName, hash string) []string {
+	if a == nil || a.dl == nil {
+		return nil
+	}
+	cleanHash := strings.TrimSpace(hash)
+	if cleanHash == "" {
+		return nil
+	}
+	var drv downloader.Downloader
+	if dlName := strings.TrimSpace(downloaderName); dlName != "" {
+		if d, err := a.dl.Get(dlName); err == nil && d != nil {
+			drv = d
+		}
+	}
+	if drv == nil {
+		return nil
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	if raw, supported, err := downloader.FetchSingleTorrentTrackers(qCtx, drv, cleanHash); supported && err == nil {
+		if clean := pluginhost.SanitizePluginTrackerURLs(raw); len(clean) > 0 {
+			return clean
+		}
+	}
+	items, err := drv.ListTorrents(qCtx, downloader.ListFilter{Hashes: []string{cleanHash}})
+	if err != nil || len(items) == 0 {
+		return nil
+	}
+	for _, it := range items {
+		raw := make([]string, 0, len(it.Trackers)+1)
+		raw = append(raw, it.Trackers...)
+		if strings.TrimSpace(it.Tracker) != "" {
+			raw = append(raw, it.Tracker)
+		}
+		if clean := pluginhost.SanitizePluginTrackerURLs(raw); len(clean) > 0 {
+			return clean
+		}
+	}
+	return nil
+}
 
 func (a *pluginDownloadContextAdapter) GetDownloadContext(ctx context.Context, hash string) (*pluginsdk.DownloadContextResponse, error) {
 	if a.db == nil {
@@ -2431,19 +2477,31 @@ func (a *pluginDownloadContextAdapter) GetDownloadContext(ctx context.Context, h
 		return nil, pluginhost.ErrDownloadContextNotFound
 	}
 	dateStr := strings.TrimSpace(row.Date)
+	mediaSource, mediaID := pluginhost.ResolvePluginMediaIdentity(
+		row.MediaSource, row.MediaID,
+		row.TMDBID, row.DoubanID, row.BangumiID, row.AniListID, row.IMDBID,
+	)
+	dlHash := strings.TrimSpace(row.DownloadHash)
+	if dlHash == "" {
+		dlHash = strings.TrimSpace(hash)
+	}
+	trackers := a.fetchSingleTorrentSanitizedTrackers(ctx, row.Downloader, dlHash)
 	// 严格白名单映射：绝不返回 path、downloader、torrent_site、username、channel、image、poster 或任何下载链接/凭据。
 	return &pluginsdk.DownloadContextResponse{
-		DownloadHash:       strings.TrimSpace(row.DownloadHash),
+		DownloadHash:       dlHash,
 		Title:              strings.TrimSpace(row.Title),
 		Year:               strings.TrimSpace(row.Year),
 		Type:               strings.TrimSpace(row.Type),
 		TMDBID:             row.TMDBID,
+		MediaSource:        mediaSource,
+		MediaID:            mediaID,
 		Seasons:            strings.TrimSpace(row.Seasons),
 		Episodes:           strings.TrimSpace(row.Episodes),
 		TorrentName:        pluginhost.SanitizeDownloadContextText(row.TorrentName),
 		TorrentDescription: pluginhost.SanitizeDownloadContextText(row.TorrentDescription),
 		Date:               dateStr,
 		CreatedAt:          dateStr,
+		Trackers:           trackers,
 	}, nil
 }
 

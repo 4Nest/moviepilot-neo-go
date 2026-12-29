@@ -546,13 +546,66 @@ func isRTorrentLoadDateUnsupported(err error) bool {
 		strings.Contains(low, "method not found")
 }
 
-// ListTorrents 通过 d.multicall2 批量查询种子属性（含标签 custom1、保存目录与内容路径）。
+// isRTorrentTrackerMulticallUnsupported 判断 XML-RPC 错误是否为服务端不支持在 d.multicall2 中内联 t.multicall=,t.url=。
+func isRTorrentTrackerMulticallUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "t.multicall") ||
+		strings.Contains(low, "t.url") ||
+		strings.Contains(low, "not defined") ||
+		strings.Contains(low, "unknown method") ||
+		strings.Contains(low, "method not found") ||
+		strings.Contains(low, "does not exist") ||
+		strings.Contains(low, "could not find")
+}
+
+// extractRTorrentTrackers 从 d.multicall2 的 t.multicall=,t.url= 返回列安全提取去重保序的 tracker URL 列表。
+// 兼容嵌套数组 ([["url1"], ["url2"]])、扁平数组 (["url1", "url2"]) 及单字符串形式，零额外逐种 RPC。
+func extractRTorrentTrackers(raw any) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	var walk func(v any, depth int)
+	walk = func(v any, depth int) {
+		if v == nil || depth > 4 {
+			return
+		}
+		switch x := v.(type) {
+		case string:
+			for _, part := range strings.FieldsFunc(x, func(r rune) bool {
+				return r == '\n' || r == '\r' || r == ','
+			}) {
+				cand := strings.TrimSpace(part)
+				if cand == "" {
+					continue
+				}
+				if _, dup := seen[cand]; dup {
+					continue
+				}
+				seen[cand] = struct{}{}
+				out = append(out, cand)
+			}
+		case []any:
+			for _, elem := range x {
+				walk(elem, depth+1)
+			}
+		case []string:
+			for _, elem := range x {
+				walk(elem, depth+1)
+			}
+		}
+	}
+	walk(raw, 0)
+	return out
+}
+
+// ListTorrents 通过 d.multicall2 批量查询种子属性（含标签 custom1、保存目录、内容路径与内联 tracker 列表）。
 // 入队时间以 d.load_date=（任务载入当前进程的时间，rTorrent 重启后会变化；不支持时降级为 d.timestamp.started=）近似，避免误用 .torrent 制种时间 d.creation_date= 导致新加老种被死种收割误删。
+// Tracker 列表通过单次 d.multicall2 内联 t.multicall=,t.url= 批量获取（零逐种 N+1 RPC），若旧端不支持则自动降级为不带该列的单次查询。
 func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([]TorrentItem, error) {
-	query := func(addedField string) (any, error) {
-		return r.callXMLRPC(
-			ctx,
-			"d.multicall2",
+	query := func(addedField string, withTrackers bool) (any, error) {
+		args := []any{
 			"",
 			"main",
 			"d.hash=",
@@ -570,11 +623,21 @@ func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([
 			"d.ratio=",
 			"d.base_path=",
 			addedField,
-		)
+		}
+		if withTrackers {
+			args = append(args, "t.multicall=,t.url=")
+		}
+		return r.callXMLRPC(ctx, "d.multicall2", args...)
 	}
-	val, err := query("d.load_date=")
+	val, err := query("d.load_date=", true)
 	if err != nil && isRTorrentLoadDateUnsupported(err) {
-		val, err = query("d.timestamp.started=")
+		val, err = query("d.timestamp.started=", true)
+	}
+	if err != nil && isRTorrentTrackerMulticallUnsupported(err) {
+		val, err = query("d.load_date=", false)
+		if err != nil && isRTorrentLoadDateUnsupported(err) {
+			val, err = query("d.timestamp.started=", false)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -617,6 +680,14 @@ func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([
 		var addedOn int64
 		if len(cols) > 14 {
 			addedOn = xmlrpcToInt64(cols[14])
+		}
+		var trackers []string
+		trackerURL := ""
+		if len(cols) > 15 {
+			trackers = extractRTorrentTrackers(cols[15])
+			if len(trackers) > 0 {
+				trackerURL = trackers[0]
+			}
 		}
 
 		var progress float64
@@ -709,6 +780,8 @@ func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([
 			DownloadSpeed: dlRate,
 			UploadSpeed:   upRate,
 			AddedOn:       addedOn,
+			Tracker:       trackerURL,
+			Trackers:      trackers,
 			IsCompleted:   isCompleted,
 			IsPaused:      isPaused,
 			IsStalled:     isStalled,

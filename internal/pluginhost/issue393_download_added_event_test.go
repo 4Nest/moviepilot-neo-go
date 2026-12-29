@@ -53,11 +53,11 @@ func TestIssue393_DownloadAddedSanitizeMediaFieldsAndStrictIsolation(t *testing.
 		}
 		raw := string(rawBytes)
 
-		// 1. 严禁泄露任何敏感键名或敏感值
+		// 1. 严禁泄露任何敏感键名或敏感值（site_name 展示名按 Issue #537 脱敏透传，其余站点/用户/凭据字段继续严格拦截）
 		forbidden := []string{
-			"site_name", "torrent_site", "page_url", "description", "username", "image",
+			"torrent_site", "page_url", "description", "username", "image",
 			"cookie", "passkey", "enclosure",
-			"SecretTrackerName", "SecretTorrentSite", "tracker.example.invalid",
+			"SecretTorrentSite", "tracker.example.invalid",
 			"SecretDescription", "alice_private_user", "private-backdrop.jpg",
 			"topsecret", "pk_secret_393",
 		}
@@ -67,19 +67,22 @@ func TestIssue393_DownloadAddedSanitizeMediaFieldsAndStrictIsolation(t *testing.
 			}
 		}
 
-		// 2. 精确解码为 pluginsdk.DownloadAddedEventData 核对全部 11 个脱敏字段
+		// 2. 精确解码为 pluginsdk.DownloadAddedEventData 核对全部脱敏字段
 		var dto pluginsdk.DownloadAddedEventData
 		if err := json.Unmarshal(rawBytes, &dto); err != nil {
 			t.Fatal(err)
 		}
 		if dto.DownloadHash != "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2" ||
 			dto.Downloader != "qb_main" ||
+			dto.SiteName != "SecretTrackerName" ||
 			dto.Title != "星际示例" ||
 			dto.TitleYear != "星际示例 (2025)" ||
 			dto.TorrentTitle != "Sample.Space.Show.S02E01-E03.2025.2160p.WEB-DL" ||
 			dto.SeasonEpisode != "S02E01-E03" ||
 			dto.DownloadEpisodes != "E01-E03" ||
 			dto.TMDBID != 600393 ||
+			dto.MediaSource != "tmdb" ||
+			dto.MediaID != "600393" ||
 			dto.SavePath != "/downloads/tv/space" ||
 			dto.Size != 8589934592 ||
 			dto.SubscribeID != 42 {
@@ -230,8 +233,8 @@ func TestIssue393_EndToEndDownloadAddedDeliveryWithSanitizedMediaFields(t *testi
 	select {
 	case got := <-ch:
 		for _, forbidden := range []string{
-			"PrivateSiteDoNotLeak", "private.example.invalid", "PrivateSubtitleDoNotLeak", "private_owner",
-			"site_name", "page_url", "description", "username", "image",
+			"private.example.invalid", "PrivateSubtitleDoNotLeak", "private_owner",
+			"page_url", "description", "username", "image",
 		} {
 			if strings.Contains(got.Raw, forbidden) {
 				t.Fatalf("端到端投递 download.added 泄露禁止内容 %q: %s", forbidden, got.Raw)
@@ -244,12 +247,15 @@ func TestIssue393_EndToEndDownloadAddedDeliveryWithSanitizedMediaFields(t *testi
 		}
 		if dto.DownloadHash != "abcdef0123456789abcdef0123456789abcdef01" ||
 			dto.Downloader != "qb_edge" ||
+			dto.SiteName != "PrivateSiteDoNotLeak" ||
 			dto.Title != "测试剧集" ||
 			dto.TitleYear != "测试剧集 (2026)" ||
 			dto.TorrentTitle != "Sample.Drama.S01E01-E06.2026.2160p.WEB-DL" ||
 			dto.SeasonEpisode != "S01E01-E06" ||
 			dto.DownloadEpisodes != "E01-E06" ||
 			dto.TMDBID != 393001 ||
+			dto.MediaSource != "tmdb" ||
+			dto.MediaID != "393001" ||
 			dto.SavePath != "/downloads/tv" ||
 			dto.Size != 6442450944 ||
 			dto.SubscribeID != 393 {

@@ -594,11 +594,33 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 		if subscribeID < 0 {
 			subscribeID = 0
 		}
+		bangumiID := int(anyToInt64(firstAny(in["bangumiid"], in["bangumi_id"])))
+		if bangumiID < 0 {
+			bangumiID = 0
+		}
+		anilistID := int(anyToInt64(firstAny(in["anilistid"], in["anilist_id"])))
+		if anilistID < 0 {
+			anilistID = 0
+		}
+		mediaSource, mediaID := ResolvePluginMediaIdentity(
+			anyToString(in["media_source"]),
+			anyToString(firstAny(in["media_id"], in["mediaid"])),
+			tmdbID,
+			anyToString(firstAny(in["doubanid"], in["douban_id"])),
+			bangumiID,
+			anilistID,
+			anyToString(firstAny(in["imdbid"], in["imdb_id"])),
+		)
 		dto := pluginsdk.DownloadAddedEventData{
 			DownloadHash:     sanitizePluginEventToken(anyToString(firstAny(in["download_hash"], in["hash"], in["info_hash"])), maxDownloadMetaRunes),
 			Downloader:       sanitizePluginEventToken(anyToString(firstAny(in["downloader"], in["downloader_name"])), maxDownloadMetaRunes),
+			SiteName:         sanitizePluginDownloadSiteName(anyToString(firstAny(in["site_name"], in["site"]))),
 			Title:            title,
 			TitleYear:        titleYear,
+			MediaType:        sanitizePluginEventMeta(anyToString(firstAny(in["media_type"], in["type"]))),
+			GenreIDs:         sanitizeGenreIDs(in["genre_ids"]),
+			MediaSource:      mediaSource,
+			MediaID:          mediaID,
 			TorrentTitle:     torrentTitle,
 			SeasonEpisode:    seasonEpisode,
 			DownloadEpisodes: downloadEpisodes,
@@ -957,6 +979,69 @@ func stripControlChars(raw string) string {
 		b.WriteRune(r)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// sanitizePluginDownloadSiteName 对 download.added 中透传的站点展示名执行安全清洗：
+// 保留正常展示名（去控制字符与限长），若误混入 URL（含 ://）、下载链特征或凭据键值对则 Fail-Closed 返回空串。
+func sanitizePluginDownloadSiteName(raw string) string {
+	s := stripControlChars(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "://") ||
+		strings.Contains(lower, "download.php") ||
+		strings.Contains(lower, ".torrent") {
+		return ""
+	}
+	for _, secretKey := range []string{"passkey=", "authkey=", "token=", "cookie=", "apikey=", "api_key=", "secret=", "password=", "sign="} {
+		if strings.Contains(lower, secretKey) {
+			return ""
+		}
+	}
+	return truncateRunes(s, maxDownloadMetaRunes)
+}
+
+// sanitizeGenreIDs 提取并清洗正整数题材 ID 切片（去重保序，上限 32 项），空时返回 nil（触发 JSON omitempty）。
+func sanitizeGenreIDs(v any) []int {
+	if v == nil {
+		return nil
+	}
+	const maxGenres = 32
+	seen := make(map[int]struct{})
+	var out []int
+	add := func(id int) {
+		if id <= 0 || len(out) >= maxGenres {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	switch x := v.(type) {
+	case []int:
+		for _, id := range x {
+			add(id)
+		}
+	case []int64:
+		for _, id := range x {
+			if id > 0 && id <= math.MaxInt32 {
+				add(int(id))
+			}
+		}
+	case []any:
+		for _, elem := range x {
+			if iv := anyToInt64(elem); iv > 0 && iv <= math.MaxInt32 {
+				add(int(iv))
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // sanitizePluginEventToken 清理发往插件的短标识字段（去控制字符、去首尾空白与长度截断）。
