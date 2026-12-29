@@ -42,11 +42,14 @@ import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import {
   isPluginPendingGrant,
   listInstalledPlugins,
+  listPluginDiscoveryDiagnostics,
   rollbackPlugin,
   type InstalledPlugin,
 } from '@/api/plugins'
 import { resolvePluginAssetUrl } from '@/plugin-runtime/resolvePluginUrl'
+import { useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
+import { PluginDiscoveryDiagnosticsBanner } from './PluginDiscoveryDiagnosticsBanner'
 import { PluginPermissionDialog } from './PluginPermissionDialog'
 import { PluginRegistryDrawer } from './PluginRegistryDrawer'
 import { PluginTrustBadge } from './PluginTrustBadge'
@@ -181,6 +184,9 @@ function PluginIcon({
 export default function PluginsPage() {
   const queryClient = useQueryClient()
   const openLogModal = useUIStore(s => s.openLogModal)
+  const authUser = useAuthStore(s => s.user)
+  // 普通成员（is_superuser === false）跳过管理员专属诊断接口；未显式注入 user 的存量单测保持兼容
+  const isSuperuser = authUser ? Boolean(authUser.is_superuser) : true
 
   const [search, setSearch] = useState('')
   const searchInputRef = useRef<HTMLInputElement | null>(null)
@@ -188,6 +194,7 @@ export default function PluginsPage() {
   const [stateFilter, setStateFilter] = useState<'all' | 'enabled' | 'disabled' | 'attention'>('all')
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [reloadingId, setReloadingId] = useState<string | null>(null)
+  const [rescanningDiagnostics, setRescanningDiagnostics] = useState(false)
 
   // 插件源与安装抽屉
   const [registryDrawerOpen, setRegistryDrawerOpen] = useState(false)
@@ -204,6 +211,28 @@ export default function PluginsPage() {
     queryKey: ['plugin', 'installed'],
     queryFn: listInstalledPlugins,
   })
+
+  const diagnosticsQ = useQuery({
+    queryKey: ['plugin', 'diagnostics'],
+    queryFn: () => listPluginDiscoveryDiagnostics(),
+    enabled: isSuperuser,
+    retry: false,
+  })
+
+  const handleRefreshAll = async () => {
+    if (isSuperuser) {
+      setRescanningDiagnostics(true)
+      try {
+        const nextDiagnostics = await listPluginDiscoveryDiagnostics({ refresh: true })
+        queryClient.setQueryData(['plugin', 'diagnostics'], nextDiagnostics)
+      } catch {
+        // 诊断接口异常时静默忽略，不弹错误提示、不阻塞已安装插件列表刷新
+      } finally {
+        setRescanningDiagnostics(false)
+      }
+    }
+    await listQ.refetch()
+  }
 
   const reloadMut = useMutation({
     mutationFn: async (id: string) => {
@@ -268,6 +297,10 @@ export default function PluginsPage() {
   })
 
   const plugins = useMemo(() => listQ.data || [], [listQ.data])
+  const discoveryDiagnostics = useMemo(
+    () => (isSuperuser ? diagnosticsQ.data || [] : []),
+    [isSuperuser, diagnosticsQ.data],
+  )
   const enabledCount = useMemo(() => plugins.filter(p => p.running && p.enabled).length, [plugins])
   const disabledCount = useMemo(() => plugins.length - enabledCount, [plugins.length, enabledCount])
   const attentionCount = useMemo(
@@ -358,15 +391,25 @@ export default function PluginsPage() {
             <Button
               size="icon"
               variant="secondary"
-              onClick={() => void listQ.refetch()}
+              disabled={listQ.isFetching || rescanningDiagnostics}
+              onClick={() => void handleRefreshAll()}
               title="刷新插件列表"
               aria-label="刷新插件列表"
             >
-              {listQ.isFetching ? <Spinner size={14} /> : <RefreshCw className="h-3.5 w-3.5" />}
+              {listQ.isFetching || rescanningDiagnostics ? <Spinner size={14} /> : <RefreshCw className="h-3.5 w-3.5" />}
             </Button>
           </div>
         }
       />
+
+      {/* 管理员插件发现诊断告警区：空诊断或非管理员时零占位渲染 */}
+      {isSuperuser && discoveryDiagnostics.length > 0 && (
+        <PluginDiscoveryDiagnosticsBanner
+          diagnostics={discoveryDiagnostics}
+          refreshing={rescanningDiagnostics || diagnosticsQ.isFetching}
+          onRefresh={() => void handleRefreshAll()}
+        />
+      )}
 
       {/* 插件网格（统一 1/2/3 列齐整网格 + 等高三段式卡片，消除高矮错落与色块噪音） */}
       {listQ.isLoading ? (

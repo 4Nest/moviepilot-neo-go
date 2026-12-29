@@ -1,4 +1,4 @@
-import { api } from '@/lib/api/client'
+import { api, ApiError } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import type { WorkflowItem } from '@/lib/api/types'
 import type { PluginTrustLevel } from '@/plugin-runtime/hostBridge'
@@ -167,6 +167,24 @@ export interface PluginInstallInspectResult {
   missing_binaries: string[]
   upload_token?: string
   warnings?: string[]
+}
+
+export type PluginDiscoveryDiagnosticCode =
+  | 'incompatible_manifest'
+  | 'missing_manifest'
+  | 'invalid_manifest'
+  | 'unsafe_manifest_path'
+  | 'namespace_conflict'
+  | (string & {})
+
+export interface PluginDiscoveryDiagnostic {
+  directory: string
+  code: PluginDiscoveryDiagnosticCode
+  expected: string
+  detected: string[]
+  reason: string
+  suggestion?: string
+  detected_at?: string
 }
 
 export interface PluginInstallRequest {
@@ -675,6 +693,68 @@ export async function listInstalledPlugins(): Promise<InstalledPlugin[]> {
   return list
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
     .map(normalizeInstalledPlugin)
+}
+
+function isAuthStatusError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.status === 401 || err.status === 403
+  }
+  if (err && typeof err === 'object' && 'status' in err) {
+    const status = Number((err as { status?: unknown }).status)
+    return status === 401 || status === 403
+  }
+  return false
+}
+
+function normalizePluginDiscoveryDiagnostic(rawVal: unknown): PluginDiscoveryDiagnostic | null {
+  if (!rawVal || typeof rawVal !== 'object') return null
+  const raw = rawVal as Record<string, unknown>
+  const directory = String(raw.directory || '').trim()
+  const reason = String(raw.reason || '').trim()
+  if (!directory && !reason) return null
+  return {
+    directory: directory || 'unknown',
+    code: String(raw.code || 'unknown').trim() || 'unknown',
+    expected: String(raw.expected || '').trim(),
+    detected: asStringArray(raw.detected),
+    reason,
+    suggestion: typeof raw.suggestion === 'string' && raw.suggestion.trim() ? raw.suggestion.trim() : undefined,
+    detected_at: typeof raw.detected_at === 'string' && raw.detected_at.trim() ? raw.detected_at.trim() : undefined,
+  }
+}
+
+/**
+ * 获取插件宿主发现阶段的异常/不兼容目录诊断列表（仅管理员接口）。
+ * 遇到 401/403 响应时静默返回空数组，不弹权限提示也不触发登录跳转。
+ */
+export async function listPluginDiscoveryDiagnostics(opts?: {
+  refresh?: boolean
+}): Promise<PluginDiscoveryDiagnostic[]> {
+  try {
+    const res = await api.get<unknown>(
+      'plugin/diagnostics',
+      opts?.refresh ? { refresh: 'true' } : undefined,
+      {
+        skipForbiddenToast: true,
+        skipAuthRedirect: true,
+        ...(opts?.refresh ? { cache: 'no-store' } : {}),
+      },
+    )
+    const unwrapped = unwrapData<unknown>(res)
+    const rawList = Array.isArray(unwrapped)
+      ? unwrapped
+      : unwrapped && typeof unwrapped === 'object' && Array.isArray((unwrapped as Record<string, unknown>).diagnostics)
+        ? ((unwrapped as Record<string, unknown>).diagnostics as unknown[])
+        : []
+    return rawList
+      .map(normalizePluginDiscoveryDiagnostic)
+      .filter((item): item is PluginDiscoveryDiagnostic => item !== null)
+  } catch (err) {
+    if (isAuthStatusError(err)) {
+      return []
+    }
+    throw err
+  }
 }
 
 export async function getInstalledPlugin(pluginId: string): Promise<InstalledPlugin> {

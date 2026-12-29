@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api } from '@/lib/api/client'
-import { describePermission, fetchPluginCatalog, isHighRiskPermission } from '@/api/plugins'
+import { api, ApiError } from '@/lib/api/client'
+import {
+  describePermission,
+  fetchPluginCatalog,
+  isHighRiskPermission,
+  listInstalledPlugins,
+  listPluginDiscoveryDiagnostics,
+} from '@/api/plugins'
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -146,5 +152,74 @@ describe('Issue #469: storage:move 独立高危权限目录与边界一致性', 
     expect(deleteDesc.high_risk).toBe(true)
     expect(isHighRiskPermission('storage:delete')).toBe(true)
     expect(deleteDesc.description).not.toContain('storage:move')
+  })
+})
+
+describe('Issue #504: listPluginDiscoveryDiagnostics 封装与向后兼容契约', () => {
+  it('解析 /api/v1/plugin/diagnostics 标准响应并支持透传 refresh=true', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValueOnce({
+      success: true,
+      data: {
+        diagnostics: [
+          {
+            directory: 'legacy-json-plugin',
+            code: 'incompatible_manifest',
+            expected: 'manifest.yaml (Neo-Go Plugin API v1 binary manifest)',
+            detected: ['manifest.json', 'api_version=2', 'python_entrypoint'],
+            reason: '检测到不兼容的插件清单 manifest.json，已拒绝加载',
+            suggestion: '请移除不兼容插件目录，或安装提供标准 manifest.yaml 的 Neo-Go 插件。',
+            detected_at: '2026-12-29T04:00:00Z',
+          },
+          { directory: '', reason: '' },
+        ],
+      },
+    })
+
+    const res = await listPluginDiscoveryDiagnostics({ refresh: true })
+    expect(getSpy).toHaveBeenCalledWith(
+      'plugin/diagnostics',
+      { refresh: 'true' },
+      {
+        skipForbiddenToast: true,
+        skipAuthRedirect: true,
+        cache: 'no-store',
+      },
+    )
+    expect(res).toHaveLength(1)
+    expect(res[0]).toEqual({
+      directory: 'legacy-json-plugin',
+      code: 'incompatible_manifest',
+      expected: 'manifest.yaml (Neo-Go Plugin API v1 binary manifest)',
+      detected: ['manifest.json', 'api_version=2', 'python_entrypoint'],
+      reason: '检测到不兼容的插件清单 manifest.json，已拒绝加载',
+      suggestion: '请移除不兼容插件目录，或安装提供标准 manifest.yaml 的 Neo-Go 插件。',
+      detected_at: '2026-12-29T04:00:00Z',
+    })
+  })
+
+  it('遇到 403 或 401 时静默返回空数组且不抛出异常', async () => {
+    vi.spyOn(api, 'get')
+      .mockRejectedValueOnce(new ApiError('权限不足', 403))
+      .mockRejectedValueOnce(new ApiError('未登录', 401))
+
+    await expect(listPluginDiscoveryDiagnostics()).resolves.toEqual([])
+    await expect(listPluginDiscoveryDiagnostics()).resolves.toEqual([])
+  })
+
+  it('保持 listInstalledPlugins 调用 plugin/installed 的纯数组响应向后兼容', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValueOnce([
+      {
+        id: 'healthy-demo',
+        name: 'Healthy Demo',
+        version: '1.0.0',
+        enabled: true,
+        state: 'running',
+      },
+    ])
+
+    const plugins = await listInstalledPlugins()
+    expect(getSpy).toHaveBeenCalledWith('plugin/installed')
+    expect(plugins).toHaveLength(1)
+    expect(plugins[0].id).toBe('healthy-demo')
   })
 })
