@@ -103,8 +103,9 @@ http_proxy:
     - prefix: /public/            # 默认全路由要求 admin；可按前缀放宽到 user
       min_role: user              # admin | user
 
-# 插件动作权限白名单（/api/v1/plugin/{id}/action/{path...} -> 插件 UDS /action/{path...}）
-# 未声明或未命中时一律 Fail-Closed 默认要求 admin；禁止以 "/" 或 "/_internal"、"/_proxy" 声明 min_role: user
+# 插件动作路由策略（/api/v1/plugin/{id}/action/{path...} -> 插件 UDS /action/{path...}）
+# 1. min_role 未声明或未命中时一律 Fail-Closed 默认要求 admin；禁止以 "/" 或 "/_internal"、"/_proxy" 声明 min_role: user
+# 2. timeout_seconds 可选声明长耗时动作超时（1~600 秒，0 表示沿用宿主默认 60s 或内置长动作 10m 兜底；禁止在 "/" 声明）
 action_routes:
   - prefix: /status               # 路径段边界匹配：匹配 /status 与 /status/*，绝不匹配 /status-admin
     min_role: user                # admin | user（缺省为 admin）
@@ -112,6 +113,8 @@ action_routes:
     min_role: user
   - prefix: /items/delete         # 最长前缀优先覆盖：/items/delete 仍强制要求 admin
     min_role: admin
+  - prefix: /cleanup_history      # 仅声明 timeout_seconds 时 min_role 仍默认保持 admin
+    timeout_seconds: 600
 
 # 跨插件 RPC 导出白名单（被调方必须显式声明）
 exports:
@@ -289,7 +292,7 @@ ui:
 | `POST /action/workflow/{action_id}` | 声明 `workflow_actions` 时必需（可通过 `workflow_actions[].action` 覆盖路径）。在插件 `HandleAction` 中处理，接收 `{"action_id":"...","params":{...},"context":{...}}`，返回 JSON 对象 |
 | `POST /action/mcp/{tool_name}` | 声明 `mcp_tools` 时必需（可通过 `mcp_tools[].action` 覆盖路径）。在插件 `HandleAction` 中处理，接收 MCP 工具 `arguments` JSON 并透传 `X-MP-Actor`/`X-MP-Role`，返回结构化 JSON 结果 |
 | `POST /action/{export_action}` | 声明 `exports` 时必需。跨插件 RPC 入口（经 `HandleAction` 路由），请求头含 `X-MP-Caller-Plugin` 与 `X-MP-Call-Depth` |
-| `ANY /action/{path...}` | JSON Action 路由（由 `/api/v1/plugin/{id}/action/{path...}` 转发）；默认仅限管理员，可通过 `manifest.action_routes` 显式放宽指定路径前缀至 `min_role: user`（详见 7.3 节），宿主剥离入站伪造头后注入 `X-MP-Actor`、`X-MP-Role` 与 `X-MP-Is-Superuser` |
+| `ANY /action/{path...}` | JSON Action 路由（由 `/api/v1/plugin/{id}/action/{path...}` 转发）；默认仅限管理员且常规超时 60s，可通过 `manifest.action_routes` 按路径前缀显式放宽 `min_role: user` 或声明 `timeout_seconds`（1~600s，详见 7.3 节），宿主剥离入站伪造头后注入 `X-MP-Actor`、`X-MP-Role` 与 `X-MP-Is-Superuser` |
 | `ANY /_proxy/{rest...}` | `http_proxy.enabled: true` 时的透明流式反代入口（支持 `multipart/form-data`、Range、文件下载等） |
 
 ### 4.1 同步 Hook 契约：`episode.remap`（`POST /_internal/hook/episode-remap`）
@@ -491,7 +494,7 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 
 | 端点 | Go SDK 方法 | 所需权限 | 说明 |
 |---|---|---|---|
-| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`downloader.delete_guard.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`hook.subscribe_completion_check.v1`、`hook.subscribe_episodes_refresh.v1`、`hook.resource_pipeline.v1`、`hook.transfer_intercept.v1`、`hook.plugin_data_reset.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.rollback_episodes.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`storage.move.v1`、`transfer.history_delete.v1`、`transfer.history_delete_guard.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`、`plugin.action_min_role.v1`、`plugin.commands.v1`、`notify.structured.v1`、`notify.plugin_types.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
+| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`downloader.delete_guard.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`hook.subscribe_completion_check.v1`、`hook.subscribe_episodes_refresh.v1`、`hook.resource_pipeline.v1`、`hook.transfer_intercept.v1`、`hook.plugin_data_reset.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.rollback_episodes.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`storage.move.v1`、`transfer.history_delete.v1`、`transfer.history_delete_guard.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`、`plugin.action_min_role.v1`、`plugin.action_timeout.v1`、`plugin.commands.v1`、`notify.structured.v1`、`notify.plugin_types.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
 
 > **旧宿主不支持端点判定契约（`ErrUnsupportedCapability`）**：`HostClient` 中所有受控能力型方法（包括 `/host/v1/subscribes/*` 动作/CRUD/查询端点、`/host/v1/downloaders/{control,tags,add,transfer}`、`/host/v1/download/*`、`/host/v1/storage/delete-*`、`/host/v1/storage/move`、`/host/v1/transfer/*`、`/host/v1/sites/fetch*`、`/host/v1/library/*` 等）在遇到旧宿主不支持该能力端点（HTTP `405 Method Not Allowed`、`501 Not Implemented`、非宿主标准 JSON `APIResponse` 的路由级 `404`，或旧前缀兜底路由返回的未匹配路径 `404`）时，统一返回包装了 `pluginsdk.ErrUnsupportedCapability` 的错误链；调用方应直接使用 `errors.Is(err, pluginsdk.ErrUnsupportedCapability)`（或 `pluginsdk.IsUnsupportedCapability(err)`）判定并优雅降级（无需字符串匹配），亦可配合 `pluginsdk.IsHostStatus(err, ...)` 区分具体 HTTP 状态码。相反，宿主业务实体不存在返回的 JSON `404`（例如 `{"success":false,"message":"订阅不存在"}`）绝不会被误包装为 `ErrUnsupportedCapability`。
 
@@ -832,9 +835,9 @@ rolledBack, err := host.RollbackSubscribeEpisodes(ctx, pluginsdk.RollbackSubscri
   - 响应：`{"success": true, "data": {"sig": "...", "url": "/api/v1/plugin/proxy/HyruleSubtitleStarter/preview/123.srt?sig=...", "expires_at": 1765454460}}`
 - 令牌默认有效期 **60 秒**，强绑定 `plugin_id + path + actor + role + expires_at`，过期或篡改返回 `401/403`。
 
-### 7.3 插件动作路由权限白名单（`action_routes`）
+### 7.3 插件动作路由权限白名单与超时声明（`action_routes`）
 
-为支持面向普通成员可见的插件前端（`member-view`，如 `sidebar_nav[].permission: user` + `ui:esm`）安全调用本插件的只读或成员级业务动作，宿主在 `manifest.yaml` 中提供 `action_routes` 动作级 `min_role` 白名单，并通过 `HostFeatures` 宣告能力标识 `plugin.action_min_role.v1`（Go SDK 常量 `pluginsdk.HostFeatureActionMinRole`）：
+为支持面向普通成员可见的插件前端（`member-view`，如 `sidebar_nav[].permission: user` + `ui:esm`）安全调用只读/成员级动作，以及允许长耗时动作声明自定义超时上限，宿主在 `manifest.yaml` 中提供 `action_routes` 路由规则，并通过 `HostFeatures` 分别宣告能力标识 `plugin.action_min_role.v1`（Go SDK 常量 `pluginsdk.HostFeatureActionMinRole`）与 `plugin.action_timeout.v1`（Go SDK 常量 `pluginsdk.HostFeatureActionTimeout`）：
 
 ```yaml
 action_routes:
@@ -844,16 +847,20 @@ action_routes:
     min_role: user
   - prefix: /items/delete
     min_role: admin
+  - prefix: /cleanup_history
+    timeout_seconds: 600          # 省略 min_role 时默认仍为 admin；上限 600s（10 分钟）
 ```
 
-- **Fail-Closed 默认安全语义**：旧插件未声明 `action_routes`、路径未命中任何规则、或插件不存在 / 未启用 / 未运行时，宿主一律 Fail-Closed 要求 `admin`（普通成员返回 `403`，未登录返回 `401`），与旧版行为 100% 向后兼容。
-- **路径与前缀严格校验**：
+- **Fail-Closed 默认安全语义**：旧插件未声明 `action_routes`、路径未命中任何规则、或插件不存在 / 未启用 / 未运行时，宿主一律 Fail-Closed 要求 `admin`（普通成员返回 `403`，未登录返回 `401`）；仅声明 `timeout_seconds` 而省略 `min_role` 的规则，其 `min_role` 依然默认归一为 `admin`，绝不放宽为 `user`。
+- **路径、权限与超时严格校验**：
   - `min_role` 仅允许空（默认 `admin`）、`admin` 或 `user`，其它值拒绝加载；
+  - `timeout_seconds` 为可选整数：`0`（或省略）表示沿用宿主默认/内置兜底超时规则，显式值仅允许 `1..600`（上限 `pluginsdk.MaxActionRouteTimeoutSeconds = 600`，与宿主 `LongActionTimeout = 10m` 一致），负数或超过 `600` 一律拒绝加载；
   - `prefix` 必须以 `/` 开头，拒绝空路径、控制字符、反斜杠、`?`/`#`、`.`/`..` 及百分号编码穿越（`%2e`/`%2f`/`%5c` 等）；
-  - **保留路径限制**：禁止以根路径 `/` 声明 `min_role: user`（防止误放开全部管理动作），并禁止任何规则指向内部保留前缀 `/_internal` 或 `/_proxy`。
+  - **保留路径限制**：禁止以根路径 `/` 声明 `min_role: user` 或 `timeout_seconds > 0`（防止误放开全部管理动作或全局拉长超时），并禁止任何规则指向内部保留前缀 `/_internal` 或 `/_proxy`。
 - **段边界与最长前缀裁决**：
-  - 匹配严格遵循路径段边界（例如 `/status` 仅匹配 `/status` 与 `/status/detail`，绝不误匹配 `/status-admin`）；
-  - 多条规则同时命中时按规范化前缀**最长优先**（如 `/items` 为 `user`、`/items/delete` 为 `admin`，则 `/items/delete` 仍要求 `admin`）；同等前缀长度冲突时取更严角色 `admin`。
+  - 匹配严格遵循路径段边界（例如 `/status` 仅匹配 `/status` 与 `/status/detail`，绝不误匹配 `/status-admin`；`/cleanup` 仅匹配 `/cleanup` 与 `/cleanup/...`，绝不误匹配 `/cleanup-other`）；
+  - **权限裁决**：多条规则同时命中时按规范化前缀**最长优先**（如 `/items` 为 `user`、`/items/delete` 为 `admin`，则 `/items/delete` 仍要求 `admin`）；同等前缀长度冲突时取更严角色 `admin`；
+  - **超时裁决**：优先匹配 `timeout_seconds > 0` 的具名规则（最长前缀优先；同长度冲突取更保守较小值；运行时施加 `<= LongActionTimeout` 二次上限钳制）；仅声明 `min_role` 而 `timeout_seconds == 0` 的规则**不会**遮蔽父前缀声明的 `timeout_seconds` 或宿主内置长动作兜底；未命中任何显式 `timeout_seconds > 0` 规则时回退宿主内置兜底白名单（`/run`、`/dry-run`、`/workflow/*`、`/scan`、`/sync`、`/backfill`、`/refresh`、`/execute`、`/test`、`/cleanup`、`/cleanup_history` 及其段边界子路径走 `10m`，其余走 `60s`）。
 - **认证与入站头清洗 / 权威身份注入**：
   - 命中 `min_role: user` 的动作路径允许已认证普通成员、管理员及合法 `API_TOKEN` 访问（与透明代理 `min_role: user` 对齐），未登录返回 `401`；
   - 宿主在转发至插件 UDS `/action/{path...}` 前**强制剥离**客户端入站 `Authorization`、`Cookie`、`Proxy-Authorization`、`X-Plugin-Token` 与全部伪造 `X-MP-*` 请求头，并由宿主基于真实鉴权结果重新注入：
@@ -1082,4 +1089,4 @@ export interface PluginMountContext {
 | `413 Payload Too Large` | 代理请求体超 `http_proxy.max_body_mb` 或 `storage/write` 超 20 MB | 调整 `http_proxy.max_body_mb`（上限 256）或拆分文件 |
 | `429 Too Many Requests` | 超过插件 `http_proxy.max_concurrency` 或 115 写入限速保护 | 降低前端并发或等待退避重试 |
 | `502 Bad Gateway` | 插件未运行、熔断（`circuit_open`）或 UDS 通信失败 | 查看 `plugin:<id>` 日志板块，确认未触发内存超限或连续崩溃熔断 |
-| `504 Gateway Timeout` | 跨插件 RPC 超 30s、事件投递超 2s 或同步 Hook 超 800ms | 优化耗时操作改为异步队列处理 |
+| `504 Gateway Timeout` | 插件动作超默认 60s（或声明式 `timeout_seconds` / 长动作 10m 上限）、跨插件 RPC 超 30s、事件投递超 2s 或同步 Hook 超 800ms | 对合法长耗时动作在 `manifest.action_routes` 声明 `timeout_seconds`（上限 600s），超长任务请改用定时任务或异步处理 |

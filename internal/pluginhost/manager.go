@@ -34,7 +34,7 @@ var _ domain.PluginHostGateway = (*Manager)(nil)
 // 插件 UDS 调用分级超时与响应上限常量（替代原 http.Client 35s 一刀切硬超时）。
 const (
 	DefaultActionTimeout       = 60 * time.Second
-	LongActionTimeout          = 10 * time.Minute
+	LongActionTimeout          = time.Duration(pluginsdk.MaxActionRouteTimeoutSeconds) * time.Second
 	DefaultCronTimeout         = 10 * time.Minute
 	DefaultInternalCallTimeout = 30 * time.Second
 	MaxActionResponseBytes     = 16 << 20
@@ -86,11 +86,75 @@ func actionTimeoutFor(cleanAction string) time.Duration {
 		a == "/backfill" || strings.HasPrefix(a, "/backfill/"),
 		a == "/refresh" || strings.HasPrefix(a, "/refresh/"),
 		a == "/execute" || strings.HasPrefix(a, "/execute/"),
-		a == "/test" || strings.HasPrefix(a, "/test/"):
+		a == "/test" || strings.HasPrefix(a, "/test/"),
+		a == "/cleanup" || strings.HasPrefix(a, "/cleanup/"),
+		a == "/cleanup_history" || strings.HasPrefix(a, "/cleanup_history/"):
 		return LongActionTimeout
 	default:
 		return DefaultActionTimeout
 	}
+}
+
+// ResolveActionTimeout 解析插件动作（/api/v1/plugin/{id}/action/*）的宿主执行超时预算。
+//
+// 解析优先级与安全语义：
+//  1. 路径经 SanitizePluginActionPath 严格规范化，非法、穿越或保留前缀（/_internal、/_proxy）一律 Fail-Closed 返回 DefaultActionTimeout；
+//  2. 优先匹配已加载插件 manifest.ActionRoutes 中显式声明 timeout_seconds > 0 的合法具名规则（跳过非法前缀、保留前缀、根路径 "/" 与 timeout_seconds <= 0 项），
+//     采用与 ResolveActionMinRole 一致的路径段边界最长前缀匹配（例如 /cleanup 仅匹配 /cleanup 与 /cleanup/...，绝不误匹配 /cleanup-other）；
+//  3. 同等前缀长度冲突时取更保守（较小）超时值，并在运行时施加 <= LongActionTimeout 的二次上限钳制防绕过；
+//  4. 仅配置 min_role 而省略 timeout_seconds（== 0）的规则会被跳过，绝不遮蔽父前缀超时或宿主内置长动作兜底；
+//  5. 未命中任何显式声明规则或插件未加载时，回退至内置长动作兜底白名单（actionTimeoutFor）。
+func (m *Manager) ResolveActionTimeout(pluginID, actionPath string) time.Duration {
+	cleanAction, err := SanitizePluginActionPath(actionPath)
+	if err != nil {
+		return DefaultActionTimeout
+	}
+	if m == nil {
+		return actionTimeoutFor(cleanAction)
+	}
+	mp := m.findPlugin(pluginID)
+	if mp == nil {
+		return actionTimeoutFor(cleanAction)
+	}
+	return resolveActionTimeoutForManifest(mp.getManifest(), cleanAction)
+}
+
+func resolveActionTimeoutForManifest(manifest pluginsdk.Manifest, cleanAction string) time.Duration {
+	bestLen := -1
+	var bestTimeout time.Duration
+	for _, rt := range manifest.ActionRoutes {
+		if rt.TimeoutSeconds <= 0 {
+			continue
+		}
+		normPrefix, pErr := pluginsdk.ValidateActionRoutePrefix(rt.Prefix)
+		if pErr != nil || normPrefix == "/" {
+			continue
+		}
+		matched := cleanAction == normPrefix ||
+			strings.HasPrefix(cleanAction, normPrefix+"/")
+		if !matched {
+			continue
+		}
+		sec := rt.TimeoutSeconds
+		if sec > pluginsdk.MaxActionRouteTimeoutSeconds {
+			sec = pluginsdk.MaxActionRouteTimeoutSeconds
+		}
+		d := time.Duration(sec) * time.Second
+		if d > LongActionTimeout {
+			d = LongActionTimeout
+		}
+		if len(normPrefix) > bestLen {
+			bestLen = len(normPrefix)
+			bestTimeout = d
+		} else if len(normPrefix) == bestLen && d < bestTimeout {
+			// 同等前缀长度冲突时取更保守（较小）超时值
+			bestTimeout = d
+		}
+	}
+	if bestLen >= 0 {
+		return bestTimeout
+	}
+	return actionTimeoutFor(cleanAction)
 }
 
 func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
@@ -2877,6 +2941,7 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 	rt := mp.runtime
 	state := mp.state
 	pid := mp.manifest.ID
+	manifest := mp.manifest
 	mp.mu.RUnlock()
 
 	if state != StateRunning || rt == nil || rt.Client() == nil {
@@ -2899,7 +2964,7 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 	if method == "" {
 		method = http.MethodGet
 	}
-	callCtx, cancel := withDefaultTimeout(ctx, actionTimeoutFor(cleanAction))
+	callCtx, cancel := withDefaultTimeout(ctx, resolveActionTimeoutForManifest(manifest, cleanAction))
 	defer cancel()
 
 	var bodyReader io.Reader
