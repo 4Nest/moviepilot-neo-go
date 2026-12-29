@@ -1028,14 +1028,14 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 			snap.DownloadSpeed = float64(st.DownloadSpeed)
 			snap.UploadSpeed = float64(st.UploadSpeed)
 		}
-		if items, err := drv.ListTorrents(ctx, downloader.ListFilter{}); err == nil {
+		if items, err := drv.ListTorrents(ctx, downloader.ListFilter{IncludeTrackers: true}); err == nil {
 			var trackerMsgs map[string]string
 			if msgFetcher, ok := drv.(interface {
 				FetchTrackerMessages(context.Context, []string) map[string]string
 			}); ok {
 				var priorityHashes, normalHashes []string
 				for _, t := range items {
-					if strings.TrimSpace(t.Hash) == "" || strings.TrimSpace(t.TrackerMsg) != "" {
+					if strings.TrimSpace(t.Hash) == "" || strings.TrimSpace(t.TrackerMsg) != "" || t.TrackerDetailsLoaded {
 						continue
 					}
 					if strings.TrimSpace(t.Tracker) == "" || strings.TrimSpace(t.ErrorString) != "" {

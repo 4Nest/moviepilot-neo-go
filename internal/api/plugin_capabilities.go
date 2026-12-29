@@ -2793,7 +2793,7 @@ func (a *pluginDownloadContextAdapter) fetchSingleTorrentSanitizedTrackers(ctx c
 			return clean
 		}
 	}
-	items, err := drv.ListTorrents(qCtx, downloader.ListFilter{Hashes: []string{cleanHash}})
+	items, err := drv.ListTorrents(qCtx, downloader.ListFilter{Hashes: []string{cleanHash}, IncludeTrackers: true})
 	if err != nil || len(items) == 0 {
 		return nil
 	}

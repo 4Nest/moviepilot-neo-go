@@ -161,9 +161,10 @@ type TorrentItem struct {
 	CompletionOn      int64    `json:"completion_on"` // Unix 秒
 	SeedingTime       int64    `json:"seeding_time,omitempty"`
 	LastActivity      int64    `json:"last_activity"` // Unix 秒
-	Tracker           string   `json:"tracker,omitempty"`
-	Trackers          []string `json:"trackers,omitempty"`
-	TrackerMsg        string   `json:"tracker_msg,omitempty"`
+	Tracker              string   `json:"tracker,omitempty"`
+	Trackers             []string `json:"trackers,omitempty"`
+	TrackerMsg           string   `json:"tracker_msg,omitempty"`
+	TrackerDetailsLoaded bool     `json:"-"` // 内部标志：批量快照接口已返回完整 trackers 详情（如 qB >= 5.1 includeTrackers=true），无需逐种补查 /torrents/trackers
 	NumSeeds          int      `json:"num_seeds,omitempty"`
 	NumComplete       int      `json:"num_complete,omitempty"`
 	NumLeechs         int      `json:"num_leechs,omitempty"`
@@ -224,6 +225,7 @@ type ListFilter struct {
 	Tags                []string `json:"tags,omitempty"`
 	Status              string   `json:"status,omitempty"` // downloading | completed | seeding | paused | stalled
 	ExcludeTransferTags bool     `json:"exclude_transfer_tags,omitempty"`
+	IncludeTrackers     bool     `json:"include_trackers,omitempty"` // 要求尽量返回完整 trackers 列表（qB >= 5.1 绕过不含 trackers 的 sync/maindata，走 /torrents/info?includeTrackers=true）
 }
 
 // SpeedLimit 定义下载器全局限速参数（单位 KB/s；nil 表示不改动，0 表示解除限速）。

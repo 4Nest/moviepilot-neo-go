@@ -25,6 +25,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
+	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
@@ -388,4 +389,254 @@ func TestIssue537_WebDownloadAddPropagatesContextWithoutExtraExternalIO(t *testi
 	if gotGenres, ok := payload["genre_ids"].([]int); !ok || !slices.Equal(gotGenres, []int{16, 10759}) {
 		t.Fatalf("genre_ids = %#v, want [16 10759]", payload["genre_ids"])
 	}
+}
+
+func TestIssue560_ListDownloadersQB51IncludeTrackersAndLegacyFallback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("qb_5_1_snapshot_returns_all_sanitized_trackers_without_history_and_zero_n_plus_1", func(t *testing.T) {
+		database := openIssue537TestDB(t, "issue560_qb51.db")
+
+		const (
+			hashCrossSeed = "5555555555555555555555555555555555555555"
+			hashPaused    = "6666666666666666666666666666666666666666"
+		)
+		var infoCalls atomic.Int32
+		var includeTrackersCalls atomic.Int32
+		var trackerEndpointCalls atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v2/transfer/info":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"dl_info_speed":     1024,
+					"up_info_speed":     4096,
+					"connection_status": "connected",
+				})
+			case "/api/v2/sync/maindata":
+				// 模拟真实 qB 5.1：GetTransferStats 先访问 sync/maindata（仅单条 tracker，无 trackers 列表）
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"rid":         1,
+					"full_update": true,
+					"torrents": map[string]any{
+						hashCrossSeed: map[string]any{
+							"name":    "CrossSeed.NoHistory.S01.mkv",
+							"size":    10000,
+							"state":   "uploading",
+							"tracker": "https://tracker1.example.com/announce?passkey=SECRET_PK_1",
+						},
+					},
+					"server_state": map[string]any{
+						"free_space_on_disk": int64(500_000_000),
+					},
+				})
+			case "/api/v2/torrents/info":
+				infoCalls.Add(1)
+				if r.URL.Query().Get("includeTrackers") == "true" {
+					includeTrackersCalls.Add(1)
+				}
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"hash":    hashCrossSeed,
+						"name":    "CrossSeed.NoHistory.S01.mkv",
+						"size":    10000,
+						"state":   "uploading",
+						"tracker": "https://tracker1.example.com/announce?passkey=SECRET_PK_1",
+						"trackers": []map[string]any{
+							{"url": "** [DHT] **", "msg": "working"},
+							{"url": "** [PeX] **", "msg": ""},
+							{"url": "** [LSD] **", "msg": ""},
+							{"url": "https://tracker1.example.com/custom/announce?passkey=SECRET_PK_1", "msg": ""},
+							{"url": "https://tracker2.example.org:8443/announce?authkey=SECRET_AK_2", "msg": "Unregistered torrent"},
+							{"url": "https://TRACKER1.EXAMPLE.COM/dup/announce?token=SECRET_TK_DUP", "msg": ""},
+							{"url": "udp://tracker3.example.net:6969/announce?token=SECRET_TK_3", "msg": ""},
+						},
+					},
+					{
+						"hash":    hashPaused,
+						"name":    "CrossSeed.Paused.NoHistory.mkv",
+						"size":    20000,
+						"state":   "stoppedUP",
+						"tracker": "",
+						"trackers": []map[string]any{
+							{"url": "** [DHT] **", "msg": ""},
+							{"url": "https://tracker2.example.org:8443/announce?passkey=SECRET_PK_PAUSED", "msg": ""},
+							{"url": "https://tracker1.example.com/announce?passkey=SECRET_PK_1", "msg": ""},
+						},
+					},
+				})
+			case "/api/v2/torrents/trackers":
+				trackerEndpointCalls.Add(1)
+				http.Error(w, "snapshot must not invoke /api/v2/torrents/trackers", http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		qbClient, err := downloader.NewQBittorrentClient(downloader.InstanceConfig{
+			Name:    "qb-560-v51",
+			Type:    downloader.TypeQBittorrent,
+			BaseURL: srv.URL,
+		}, srv.Client())
+		if err != nil {
+			t.Fatalf("NewQBittorrentClient failed: %v", err)
+		}
+
+		dlMgr := downloader.NewMultiManager(nil)
+		dlMgr.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+		dlMgr.RegisterDriver(downloader.InstanceConfig{
+			Name: "qb-560-v51", Type: downloader.TypeQBittorrent, Enabled: true, Default: true,
+		}, qbClient)
+
+		caps := NewFullPluginCapabilities(PluginCapabilitiesDeps{
+			DB:         database,
+			Downloader: dlMgr,
+		})
+
+		snaps, err := caps.Downloader.ListDownloaders(ctx)
+		if err != nil {
+			t.Fatalf("ListDownloaders failed: %v", err)
+		}
+		if trackerEndpointCalls.Load() != 0 {
+			t.Fatalf("ListDownloaders must not invoke /api/v2/torrents/trackers (got %d calls)", trackerEndpointCalls.Load())
+		}
+		if infoCalls.Load() != 1 || includeTrackersCalls.Load() != 1 {
+			t.Fatalf("expected 1 /torrents/info?includeTrackers=true call, got info=%d withFlag=%d",
+				infoCalls.Load(), includeTrackersCalls.Load())
+		}
+
+		rawSnaps, err := json.Marshal(snaps)
+		if err != nil {
+			t.Fatalf("marshal snapshots failed: %v", err)
+		}
+		for _, secret := range []string{"SECRET_PK_1", "SECRET_AK_2", "SECRET_TK_DUP", "SECRET_TK_3", "SECRET_PK_PAUSED", "announce", "passkey", "authkey", "token", "[DHT]"} {
+			if strings.Contains(string(rawSnaps), secret) {
+				t.Fatalf("ListDownloaders leaked %q: %s", secret, string(rawSnaps))
+			}
+		}
+
+		var decoded []struct {
+			Name     string                        `json:"name"`
+			Torrents []pluginsdk.DownloaderTorrent `json:"torrents"`
+		}
+		if err := json.Unmarshal(rawSnaps, &decoded); err != nil {
+			t.Fatalf("unmarshal snapshots failed: %v", err)
+		}
+		if len(decoded) != 1 || len(decoded[0].Torrents) != 2 {
+			t.Fatalf("unexpected decoded snapshots: %+v", decoded)
+		}
+		byHash := map[string]pluginsdk.DownloaderTorrent{}
+		for _, tor := range decoded[0].Torrents {
+			byHash[tor.Hash] = tor
+		}
+
+		wantCross := []string{
+			"https://tracker1.example.com",
+			"https://tracker2.example.org:8443",
+			"udp://tracker3.example.net:6969",
+		}
+		if got := byHash[hashCrossSeed]; got.Tracker != "https://tracker1.example.com" || !slices.Equal(got.Trackers, wantCross) || got.TrackerMsg != "Unregistered torrent" {
+			t.Fatalf("cross-seed snapshot mismatch: tracker=%q trackers=%v msg=%q", got.Tracker, got.Trackers, got.TrackerMsg)
+		}
+
+		wantPaused := []string{
+			"https://tracker2.example.org:8443",
+			"https://tracker1.example.com",
+		}
+		if got := byHash[hashPaused]; got.Tracker != "https://tracker2.example.org:8443" || !slices.Equal(got.Trackers, wantPaused) {
+			t.Fatalf("paused cross-seed snapshot mismatch: tracker=%q trackers=%v", got.Tracker, got.Trackers)
+		}
+
+		// 无下载历史辅种调用 GetDownloadContext 仍返回 NotFound，确认全量 trackers 已由快照直接覆盖
+		if _, err := caps.DownloadContext.GetDownloadContext(ctx, hashCrossSeed); !errors.Is(err, pluginhost.ErrDownloadContextNotFound) {
+			t.Fatalf("expected ErrDownloadContextNotFound for cross-seed without history, got %v", err)
+		}
+	})
+
+	t.Run("legacy_qb_snapshot_falls_back_to_single_sanitized_tracker_without_extra_requests", func(t *testing.T) {
+		database := openIssue537TestDB(t, "issue560_legacy.db")
+
+		const hashLegacy = "7777777777777777777777777777777777777777"
+		var infoCalls atomic.Int32
+		var includeTrackersCalls atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v2/transfer/info":
+				_ = json.NewEncoder(w).Encode(map[string]any{"connection_status": "connected"})
+			case "/api/v2/torrents/info":
+				infoCalls.Add(1)
+				if r.URL.Query().Has("includeTrackers") {
+					includeTrackersCalls.Add(1)
+				}
+				// 旧版 qB < 5.1 忽略未知参数，不返回 trackers 字段
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"hash":    hashLegacy,
+						"name":    "Legacy.QB.NoTrackersField.mkv",
+						"size":    4096,
+						"state":   "uploading",
+						"tracker": "https://tracker1.example.com:8443/secretpath/announce?passkey=LEGACY_SECRET",
+					},
+				})
+			case "/api/v2/torrents/trackers":
+				// 仅返回空数组，模拟旧版 qB 无 tracker 错误消息；不应影响快照单条回退语义
+				_, _ = w.Write([]byte("[]"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		qbClient, err := downloader.NewQBittorrentClient(downloader.InstanceConfig{
+			Name:    "qb-560-legacy",
+			Type:    downloader.TypeQBittorrent,
+			BaseURL: srv.URL,
+		}, srv.Client())
+		if err != nil {
+			t.Fatalf("NewQBittorrentClient failed: %v", err)
+		}
+
+		dlMgr := downloader.NewMultiManager(nil)
+		dlMgr.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+		dlMgr.RegisterDriver(downloader.InstanceConfig{
+			Name: "qb-560-legacy", Type: downloader.TypeQBittorrent, Enabled: true, Default: true,
+		}, qbClient)
+
+		caps := NewFullPluginCapabilities(PluginCapabilitiesDeps{
+			DB:         database,
+			Downloader: dlMgr,
+		})
+
+		snaps, err := caps.Downloader.ListDownloaders(ctx)
+		if err != nil {
+			t.Fatalf("ListDownloaders(legacy) failed: %v", err)
+		}
+		if infoCalls.Load() != 1 || includeTrackersCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 /torrents/info call without extra retry, got info=%d withFlag=%d",
+				infoCalls.Load(), includeTrackersCalls.Load())
+		}
+		rawSnaps, _ := json.Marshal(snaps)
+		for _, secret := range []string{"LEGACY_SECRET", "secretpath", "announce", "passkey"} {
+			if strings.Contains(string(rawSnaps), secret) {
+				t.Fatalf("legacy ListDownloaders leaked %q: %s", secret, string(rawSnaps))
+			}
+		}
+		var decoded []struct {
+			Torrents []pluginsdk.DownloaderTorrent `json:"torrents"`
+		}
+		if err := json.Unmarshal(rawSnaps, &decoded); err != nil {
+			t.Fatalf("unmarshal legacy snapshots failed: %v", err)
+		}
+		if len(decoded) != 1 || len(decoded[0].Torrents) != 1 {
+			t.Fatalf("unexpected legacy snapshot: %+v", decoded)
+		}
+		got := decoded[0].Torrents[0]
+		if got.Tracker != "https://tracker1.example.com:8443" || !slices.Equal(got.Trackers, []string{"https://tracker1.example.com:8443"}) {
+			t.Fatalf("legacy fallback trackers mismatch: tracker=%q trackers=%v", got.Tracker, got.Trackers)
+		}
+	})
 }
