@@ -318,6 +318,15 @@ func TestIssue446_SubscribeMutationAndCapabilityEndpoints(t *testing.T) {
 			},
 		},
 		{
+			name:   "ListSiteUserData",
+			path:   "/host/v1/sites/user-data",
+			method: http.MethodGet,
+			call: func(cli *HostClient) error {
+				_, err := cli.ListSiteUserData(context.Background())
+				return err
+			},
+		},
+		{
 			name:             "SiteFetch",
 			path:             "/host/v1/sites/fetch",
 			method:           http.MethodPost,

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -191,6 +192,9 @@ func (m *Manager) HostFeatures() []string {
 			if _, hasRL := m.caps.Sites.(SiteRateLimiter); hasRL {
 				features = append(features, pluginsdk.HostFeatureSiteRateLimit)
 			}
+		}
+		if _, ok := m.caps.Sites.(SiteUserDataProvider); ok {
+			features = append(features, pluginsdk.HostFeatureSiteUserData)
 		}
 	}
 	if m.caps.Subscribes != nil {
@@ -2599,6 +2603,28 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"sites": clean})
 	}))
 
+	mux.HandleFunc("/host/v1/sites/user-data", withAuth(pluginsdk.PermSiteUserDataRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodGet {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		provider, ok := m.caps.Sites.(SiteUserDataProvider)
+		if !ok || provider == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "站点用户统计网关未配置"})
+			return
+		}
+		rawItems, err := provider.ListSiteUserData(r.Context())
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+			return
+		}
+		clean := sanitizeAndDedupeSiteUserData(rawItems)
+		writeBridgeJSON(w, http.StatusOK, pluginsdk.SiteUserDataResponse{
+			Ready: len(clean) > 0,
+			Items: clean,
+		})
+	}))
+
 	mux.HandleFunc("/host/v1/sites/fetch", withAuth(pluginsdk.PermSiteFetch, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
 		if r.Method != http.MethodPost {
 			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
@@ -4309,4 +4335,126 @@ func sliceSafetyPage(items []pluginsdk.TransferSafetyItem, offset, limit int, ma
 	nextOffset := offset + len(page)
 	hasMore := nextOffset < len(items)
 	return page, nextOffset, hasMore, nil
+}
+
+func sanitizeBridgeFiniteFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+func sanitizeSiteUserDataDomain(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		s = strings.Trim(s, ".")
+		if s == "" {
+			return ""
+		}
+		s = "https://" + s
+	}
+	if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+		host := strings.ToLower(strings.Trim(u.Hostname(), "."))
+		host = strings.TrimPrefix(host, "www.")
+		return strings.Trim(host, ".")
+	}
+	if idx := strings.IndexAny(s, "?#/"); idx >= 0 {
+		s = s[:idx]
+	}
+	if at := strings.LastIndex(s, "@"); at >= 0 {
+		s = s[at+1:]
+	}
+	s = strings.ToLower(strings.Trim(strings.TrimSpace(s), "."))
+	s = strings.TrimPrefix(s, "www.")
+	return strings.Trim(s, ".")
+}
+
+func normalizeBridgeSiteUserDataTimestamps(rawDay, rawTime, rawUpdatedAt string) (day, tm, updatedAt string) {
+	day = strings.TrimSpace(rawDay)
+	if len(day) > 10 && day[4] == '-' && day[7] == '-' && (day[10] == ' ' || day[10] == 'T') {
+		day = day[:10]
+	}
+	tm = strings.TrimSpace(rawTime)
+	updatedAt = strings.TrimSpace(rawUpdatedAt)
+	if updatedAt == "" {
+		switch {
+		case day != "" && tm != "":
+			if strings.HasPrefix(tm, day) {
+				updatedAt = tm
+			} else {
+				updatedAt = day + " " + tm
+			}
+		case day != "":
+			updatedAt = day
+		case tm != "":
+			updatedAt = tm
+		}
+	}
+	return day, tm, updatedAt
+}
+
+// sanitizeAndDedupeSiteUserData 对站点用户统计执行强类型白名单投影、域名凭据剥离、数值边界清洗、
+// 按 site_id 去重保留最新一条及按 site_id 升序稳定排序，确保空切片序列化为 [] 而非 null。
+func sanitizeAndDedupeSiteUserData(rawItems []pluginsdk.SiteUserDataItem) []pluginsdk.SiteUserDataItem {
+	if len(rawItems) == 0 {
+		return []pluginsdk.SiteUserDataItem{}
+	}
+	bySiteID := make(map[int64]pluginsdk.SiteUserDataItem, len(rawItems))
+	for _, it := range rawItems {
+		if it.SiteID <= 0 {
+			continue
+		}
+		dom := sanitizeSiteUserDataDomain(it.Domain)
+		if dom == "" {
+			continue
+		}
+		day, tm, updatedAt := normalizeBridgeSiteUserDataTimestamps(it.UpdatedDay, it.UpdatedTime, it.UpdatedAt)
+		cleanItem := pluginsdk.SiteUserDataItem{
+			SiteID:        it.SiteID,
+			Name:          strings.TrimSpace(it.Name),
+			Domain:        dom,
+			SiteUserID:    strings.TrimSpace(it.SiteUserID),
+			Username:      strings.TrimSpace(it.Username),
+			UserLevel:     strings.TrimSpace(it.UserLevel),
+			JoinAt:        strings.TrimSpace(it.JoinAt),
+			Bonus:         sanitizeBridgeFiniteFloat(it.Bonus),
+			Upload:        max(int64(0), it.Upload),
+			Download:      max(int64(0), it.Download),
+			Ratio:         sanitizeBridgeFiniteFloat(it.Ratio),
+			Seeding:       max(0, it.Seeding),
+			SeedingSize:   max(int64(0), it.SeedingSize),
+			Leeching:      max(0, it.Leeching),
+			LeechingSize:  max(int64(0), it.LeechingSize),
+			MessageUnread: max(0, it.MessageUnread),
+			UpdatedDay:    day,
+			UpdatedTime:   tm,
+			UpdatedAt:     updatedAt,
+		}
+		if prev, exists := bySiteID[cleanItem.SiteID]; exists {
+			replace := false
+			switch {
+			case cleanItem.UpdatedDay != prev.UpdatedDay:
+				replace = cleanItem.UpdatedDay > prev.UpdatedDay
+			case cleanItem.UpdatedTime != prev.UpdatedTime:
+				replace = cleanItem.UpdatedTime > prev.UpdatedTime
+			case cleanItem.UpdatedAt != prev.UpdatedAt:
+				replace = cleanItem.UpdatedAt > prev.UpdatedAt
+			}
+			if !replace {
+				continue
+			}
+		}
+		bySiteID[cleanItem.SiteID] = cleanItem
+	}
+	out := make([]pluginsdk.SiteUserDataItem, 0, len(bySiteID))
+	for _, it := range bySiteID {
+		out = append(out, it)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].SiteID < out[j].SiteID
+	})
+	return out
 }

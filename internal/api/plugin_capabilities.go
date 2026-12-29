@@ -2694,6 +2694,199 @@ func (a *pluginSiteAdapter) RecordSiteRateLimit(ctx context.Context, domain stri
 	return a.sentinel.RecordRateLimit(ctx, domain, retryAfter, reason)
 }
 
+func sanitizeSiteUserDataFiniteFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+func sanitizeSiteUserDataNonNegInt64(v float64) int64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	if v >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(math.Round(v))
+}
+
+func sanitizeSiteUserDataNonNegInt(v float64) int {
+	n := sanitizeSiteUserDataNonNegInt64(v)
+	if n > int64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(n)
+}
+
+func normalizeSiteUserDataTimestamp(rawDay, rawTime string) (day, tm, updatedAt string) {
+	day = strings.TrimSpace(rawDay)
+	if len(day) > 10 && day[4] == '-' && day[7] == '-' && (day[10] == ' ' || day[10] == 'T') {
+		day = day[:10]
+	}
+	tm = strings.TrimSpace(rawTime)
+	switch {
+	case day != "" && tm != "":
+		if strings.HasPrefix(tm, day) {
+			updatedAt = tm
+		} else {
+			updatedAt = day + " " + tm
+		}
+	case day != "":
+		updatedAt = day
+	case tm != "":
+		updatedAt = tm
+	}
+	return day, tm, updatedAt
+}
+
+// ListSiteUserData 复用宿主 ListLatestSiteUserData，仅投影当前受管站点按站点去重后的脱敏最新用户统计，
+// 严禁暴露 Cookie、Passkey、Token、APIKey、UA、Proxy、站内信正文或原始错误，并按 site_id 升序稳定返回。
+func (a *pluginSiteAdapter) ListSiteUserData(ctx context.Context) ([]pluginsdk.SiteUserDataItem, error) {
+	if a == nil || a.db == nil {
+		return []pluginsdk.SiteUserDataItem{}, nil
+	}
+	sites, err := a.db.ListSites(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(sites) == 0 {
+		return []pluginsdk.SiteUserDataItem{}, nil
+	}
+
+	sortedSites := make([]db.SiteRow, len(sites))
+	copy(sortedSites, sites)
+	sort.Slice(sortedSites, func(i, j int) bool {
+		return sortedSites[i].ID < sortedSites[j].ID
+	})
+
+	byExactDomain := make(map[string]db.SiteRow, len(sortedSites))
+	byURLDomain := make(map[string]db.SiteRow, len(sortedSites))
+	byCatalogDomain := make(map[string]db.SiteRow, len(sortedSites))
+	for _, s := range sortedSites {
+		if s.ID <= 0 {
+			continue
+		}
+		if dom := indexer.NormalizeDomain(s.Domain); dom != "" {
+			if _, exists := byExactDomain[dom]; !exists {
+				byExactDomain[dom] = s
+			}
+		}
+		if urlDom := indexer.NormalizeDomain(s.URL); urlDom != "" {
+			if _, exists := byURLDomain[urlDom]; !exists {
+				byURLDomain[urlDom] = s
+			}
+		}
+		if def, ok := a.lookupSiteDef(s.Domain, s.URL); ok {
+			if canonDom := indexer.NormalizeDomain(def.Domain); canonDom != "" {
+				if _, exists := byCatalogDomain[canonDom]; !exists {
+					byCatalogDomain[canonDom] = s
+				}
+			}
+		}
+	}
+
+	matchManagedSite := func(rawDomain string) (db.SiteRow, bool) {
+		key := indexer.NormalizeDomain(rawDomain)
+		if key == "" {
+			return db.SiteRow{}, false
+		}
+		if s, ok := byExactDomain[key]; ok {
+			return s, true
+		}
+		if s, ok := byURLDomain[key]; ok {
+			return s, true
+		}
+		if s, ok := byCatalogDomain[key]; ok {
+			return s, true
+		}
+		return db.SiteRow{}, false
+	}
+
+	rows, err := a.db.ListLatestSiteUserData(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return []pluginsdk.SiteUserDataItem{}, nil
+	}
+
+	type pickedEntry struct {
+		item  pluginsdk.SiteUserDataItem
+		rowID int64
+	}
+	bySiteID := make(map[int64]pickedEntry, len(rows))
+	for _, r := range rows {
+		// 双重防御：忽略带错误信息的失败行
+		if strings.TrimSpace(r.ErrMsg) != "" {
+			continue
+		}
+		site, ok := matchManagedSite(r.Domain)
+		if !ok {
+			continue
+		}
+		day, tm, updatedAt := normalizeSiteUserDataTimestamp(r.UpdatedDay, r.UpdatedTime)
+		siteName := strings.TrimSpace(site.Name)
+		if siteName == "" {
+			siteName = strings.TrimSpace(r.Name)
+		}
+		siteDomain := indexer.NormalizeDomain(site.Domain)
+		if siteDomain == "" {
+			siteDomain = indexer.NormalizeDomain(site.URL)
+		}
+		if siteDomain == "" {
+			siteDomain = indexer.NormalizeDomain(r.Domain)
+		}
+		cand := pluginsdk.SiteUserDataItem{
+			SiteID:        site.ID,
+			Name:          siteName,
+			Domain:        siteDomain,
+			SiteUserID:    strings.TrimSpace(r.UserID),
+			Username:      strings.TrimSpace(r.Username),
+			UserLevel:     strings.TrimSpace(r.UserLevel),
+			JoinAt:        strings.TrimSpace(r.JoinAt),
+			Bonus:         sanitizeSiteUserDataFiniteFloat(r.Bonus),
+			Upload:        sanitizeSiteUserDataNonNegInt64(r.Upload),
+			Download:      sanitizeSiteUserDataNonNegInt64(r.Download),
+			Ratio:         sanitizeSiteUserDataFiniteFloat(r.Ratio),
+			Seeding:       sanitizeSiteUserDataNonNegInt(r.Seeding),
+			SeedingSize:   sanitizeSiteUserDataNonNegInt64(r.SeedingSize),
+			Leeching:      sanitizeSiteUserDataNonNegInt(r.Leeching),
+			LeechingSize:  sanitizeSiteUserDataNonNegInt64(r.LeechingSize),
+			MessageUnread: max(0, r.MessageUnread),
+			UpdatedDay:    day,
+			UpdatedTime:   tm,
+			UpdatedAt:     updatedAt,
+		}
+		if prev, exists := bySiteID[site.ID]; exists {
+			replace := false
+			switch {
+			case cand.UpdatedDay != prev.item.UpdatedDay:
+				replace = cand.UpdatedDay > prev.item.UpdatedDay
+			case cand.UpdatedTime != prev.item.UpdatedTime:
+				replace = cand.UpdatedTime > prev.item.UpdatedTime
+			case cand.UpdatedAt != prev.item.UpdatedAt:
+				replace = cand.UpdatedAt > prev.item.UpdatedAt
+			default:
+				replace = r.ID > prev.rowID
+			}
+			if !replace {
+				continue
+			}
+		}
+		bySiteID[site.ID] = pickedEntry{item: cand, rowID: r.ID}
+	}
+
+	out := make([]pluginsdk.SiteUserDataItem, 0, len(bySiteID))
+	for _, entry := range bySiteID {
+		out = append(out, entry.item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].SiteID < out[j].SiteID
+	})
+	return out, nil
+}
+
 // ==================== 7. MediaServer 刷新适配器（by_path / item / library / scheduled_task） ====================
 
 type pluginMediaServerRefreshAdapter struct {

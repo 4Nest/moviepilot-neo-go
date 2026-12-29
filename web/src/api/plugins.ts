@@ -386,6 +386,11 @@ const BUILTIN_PERMISSION_CATALOG: Record<
     description: '读取站点 ID、名称、域名与启用态（严禁包含 Cookie、UA、Token 或代理凭据）。',
     risk: 'low',
   },
+  'site:userdata:read': {
+    name: '读取站点用户统计',
+    description: '读取当前受管站点脱敏后的最新用户统计快照（含用户名、UID、等级、上传下载量、分享率、积分、保种/下载数及体积、未读消息计数与更新时间，严禁包含 Cookie、Passkey、Token、API Key、代理、站内信正文或原始错误；独立只读权限，不由 site:read 隐式包含）。',
+    risk: 'low',
+  },
   'site:fetch': {
     name: '代表站点发起受控请求',
     description: '高危：允许宿主代为向已配置站点域名发起 HTTP 请求并自动注入站点 Cookie 与代理（凭据永不出宿主，严格限制同域与 SSRF 防护）。',

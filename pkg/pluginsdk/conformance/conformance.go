@@ -166,6 +166,7 @@ func Run(ctx context.Context, pluginDir string, opts Options) (*Report, error) {
 		pluginsdk.HostFeatureNetFetchResponseHeaders,
 		pluginsdk.HostFeatureSiteFetch,
 		pluginsdk.HostFeatureSiteFetchAPI,
+		pluginsdk.HostFeatureSiteUserData,
 		pluginsdk.HostFeatureStorageBridge,
 		pluginsdk.HostFeatureSubscribeControl,
 		pluginsdk.HostFeatureSubscribeMutation,
@@ -463,6 +464,8 @@ func newMockHostBridgeHandler(token, coreVersion string, grantedPerms, hostFeatu
 			_, _ = w.Write([]byte(`{"directories":[]}`))
 		case r.URL.Path == "/host/v1/sites":
 			_, _ = w.Write([]byte(`{"sites":[]}`))
+		case r.URL.Path == "/host/v1/sites/user-data":
+			_, _ = w.Write([]byte(`{"ready":false,"items":[]}`))
 		case r.URL.Path == "/host/v1/transfer/history":
 			_, _ = w.Write([]byte(`{"items":[],"last_id":0,"has_more":false}`))
 		default:

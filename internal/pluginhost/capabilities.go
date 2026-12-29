@@ -416,6 +416,11 @@ type SiteGateway interface {
 	ListSites(ctx context.Context) ([]pluginsdk.SiteSummary, error)
 }
 
+// SiteUserDataProvider 为 SiteGateway 的可选扩展接口，向宿主能力桥提供当前受管站点脱敏后的最新每站点用户统计。
+type SiteUserDataProvider interface {
+	ListSiteUserData(ctx context.Context) ([]pluginsdk.SiteUserDataItem, error)
+}
+
 // SiteFetchProfile 描述宿主内部用于站点代发的站点配置与凭据（严禁序列化或暴露给插件）。
 type SiteFetchProfile struct {
 	ID            int64
