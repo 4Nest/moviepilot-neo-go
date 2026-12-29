@@ -94,6 +94,7 @@ func TestBatch2A_R0205_U115MonitorPartialCacheFallsBackToAPIExpand(t *testing.T)
 
 	mon := newU115DirectoryMonitor(transferJobDeps{
 		DB:                     database,
+		MediaChain:             newTestMatchedMediaChain(fakeOfflineMediaRecognizer{}),
 		Recognizer:             fakeOfflineMediaRecognizer{},
 		TransferChain:          tc,
 		Cloud115:               cli,
@@ -158,7 +159,7 @@ func TestBatch2A_R0209_U115MonitorTransientFailureRequeuesAndRetries(t *testing.
 
 	curNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	mon := newU115DirectoryMonitor(transferJobDeps{
-		DB: database, Recognizer: fakeOfflineMediaRecognizer{}, TransferChain: tc,
+		DB: database, MediaChain: newTestMatchedMediaChain(fakeOfflineMediaRecognizer{}), Recognizer: fakeOfflineMediaRecognizer{}, TransferChain: tc,
 		DefaultStrmRoot: strmRoot, DefaultRedirectBaseURL: "http://127.0.0.1:3801/redirect",
 		EventBus: bus,
 	}, u115DirectoryMonitorOptions{

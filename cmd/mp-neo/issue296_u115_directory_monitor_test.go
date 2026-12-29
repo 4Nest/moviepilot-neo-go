@@ -382,6 +382,7 @@ func TestIssue296_U115LifeEventSingleFileBatchDedupDebounceAndStrmLoopGuard(t *t
 
 	deps := transferJobDeps{
 		DB:                     database,
+		MediaChain:             newTestMatchedMediaChain(fakeOfflineMediaRecognizer{}),
 		Recognizer:             fakeOfflineMediaRecognizer{},
 		TransferChain:          tc,
 		DefaultStrmRoot:        strmRoot,
@@ -609,6 +610,7 @@ func TestIssue296_U115LifeEventFolderTransferCacheAndAPIFallbackExpand(t *testin
 
 	mon := newU115DirectoryMonitor(transferJobDeps{
 		DB:                     database,
+		MediaChain:             newTestMatchedMediaChain(fakeOfflineMediaRecognizer{}),
 		Recognizer:             fakeOfflineMediaRecognizer{},
 		TransferChain:          tc,
 		Cloud115:               cli,
@@ -713,6 +715,7 @@ func TestIssue296_U115MonitorCloudGuardDeferAndResume(t *testing.T) {
 
 	mon := newU115DirectoryMonitor(transferJobDeps{
 		DB:                     database,
+		MediaChain:             newTestMatchedMediaChain(fakeOfflineMediaRecognizer{}),
 		Recognizer:             fakeOfflineMediaRecognizer{},
 		TransferChain:          tc,
 		CloudGuardChecker:      guard,
@@ -880,6 +883,7 @@ func TestIssue296_U115MonitorWithoutStrmAutoSyncAndNo115SilentSkip(t *testing.T)
 
 	deps := transferJobDeps{
 		DB:                     database,
+		MediaChain:             newTestMatchedMediaChain(fakeOfflineMediaRecognizer{}),
 		Recognizer:             fakeOfflineMediaRecognizer{},
 		TransferChain:          tc,
 		Cloud115:               cli,
@@ -941,6 +945,7 @@ func TestIssue296_U115MonitorTimerAndCloseRaceFree(t *testing.T) {
 
 	deps := transferJobDeps{
 		DB:                     database,
+		MediaChain:             newTestMatchedMediaChain(fakeOfflineMediaRecognizer{}),
 		Recognizer:             fakeOfflineMediaRecognizer{},
 		TransferChain:          tc,
 		DefaultStrmRoot:        strmRoot,
@@ -1015,6 +1020,7 @@ func TestIssue296_U115MonitorReTransferSameSHA1PathNewRemoteFileIDAllowed(t *tes
 	curNow := time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
 	deps := transferJobDeps{
 		DB:                     database,
+		MediaChain:             newTestMatchedMediaChain(fakeOfflineMediaRecognizer{}),
 		Recognizer:             fakeOfflineMediaRecognizer{},
 		TransferChain:          tc,
 		DefaultStrmRoot:        strmRoot,

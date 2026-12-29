@@ -587,6 +587,7 @@ func TestIssue335_BackfillBatchCommitAndCrashRecovery(t *testing.T) {
 
 	deps := transferJobDeps{
 		DB:                     database,
+		MediaChain:             newTestMatchedMediaChain(fakeOfflineMediaRecognizer{}),
 		Recognizer:             fakeOfflineMediaRecognizer{},
 		TransferChain:          tc,
 		DefaultStrmRoot:        strmRoot,

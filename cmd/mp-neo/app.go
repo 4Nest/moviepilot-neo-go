@@ -7629,7 +7629,7 @@ func (g *workflowTransferGateway) transferSingleFileWithOutcome(ctx context.Cont
 	}
 	isBlurayDir := srcStorage == "local" && chain.IsLocalBlurayDir(item.Path)
 	parsed, media, err := g.mediaChain.Recognize(ctx, filepath.Base(item.Path), "", buildDirChainForFile(item.Path, ""), !isBlurayDir)
-	if err != nil && media == nil {
+	if err != nil && !media.HasValidExternalMetadata() {
 		reason := fmt.Sprintf("工作流整理识别媒体失败：%v", err)
 		g.transferChain.RecordBlockedFailure(ctx, chain.TransferTask{
 			SrcStorage:      srcStorage,
@@ -7642,7 +7642,7 @@ func (g *workflowTransferGateway) transferSingleFileWithOutcome(ctx context.Cont
 		}, reason)
 		return nil, err
 	}
-	if media == nil {
+	if !media.HasValidExternalMetadata() {
 		reason := fmt.Sprintf("无法识别媒体信息: %s", item.Path)
 		g.transferChain.RecordBlockedFailure(ctx, chain.TransferTask{
 			SrcStorage:      srcStorage,

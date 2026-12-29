@@ -153,6 +153,7 @@ func TestIssue327_DirectoryMonitorLocalStrmEndToEnd(t *testing.T) {
 
 	deps := transferJobDeps{
 		DB:               database,
+		MediaChain:       newTestMatchedMediaChain(nil),
 		TransferChain:    tc,
 		DefaultMediaRoot: libRoot,
 	}
@@ -310,6 +311,7 @@ func TestIssue327_DirectoryMonitorLocalStrmMoveAndCloudRuleBlocked(t *testing.T)
 	var outcome scheduler.JobOutcome
 	err := runDirectoryMonitorWithOptions(ctx, transferJobDeps{
 		DB:               database,
+		MediaChain:       newTestMatchedMediaChain(nil),
 		TransferChain:    tc,
 		DefaultMediaRoot: moveLibRoot,
 		Logger:           warnLog,

@@ -84,6 +84,7 @@ func TestU115DirectoryMonitorHistoryDeleteAndEmptyAllowRetransfer(t *testing.T) 
 	newMon := func(now time.Time) *u115DirectoryMonitor {
 		return newU115DirectoryMonitor(transferJobDeps{
 			DB:                     app.DB,
+			MediaChain:             newTestMatchedMediaChain(u115HistoryForgetStubRecognizer{}),
 			Recognizer:             u115HistoryForgetStubRecognizer{},
 			TransferChain:          tc,
 			DefaultStrmRoot:        strmRoot,
