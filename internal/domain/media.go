@@ -3,6 +3,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -311,6 +312,48 @@ type MediaInfo struct {
 	DigitalReleaseDate string         `json:"digital_release_date,omitempty"`
 	Runtime            int            `json:"runtime,omitempty"`
 	Extra            map[string]any `json:"extra,omitempty"`
+}
+
+// HasValidExternalMetadata 判断 MediaInfo 是否包含至少一个有效的外部元数据源身份标识
+// （TMDB / 豆瓣 / Bangumi / IMDb / TVDB / AniList），用于区分真实多源识别命中与纯文件名兜底空壳。
+func (m *MediaInfo) HasValidExternalMetadata() bool {
+	if m == nil {
+		return false
+	}
+	if m.TMDBID > 0 ||
+		strings.TrimSpace(m.DoubanID) != "" ||
+		m.BangumiID > 0 ||
+		strings.TrimSpace(m.IMDBID) != "" ||
+		strings.TrimSpace(m.TVDBID) != "" {
+		return true
+	}
+	if m.Extra != nil {
+		if raw, ok := m.Extra["anilist_id"]; ok && raw != nil {
+			switch v := raw.(type) {
+			case int:
+				return v > 0
+			case int32:
+				return v > 0
+			case int64:
+				return v > 0
+			case uint:
+				return v > 0
+			case uint64:
+				return v > 0
+			case float64:
+				return v > 0
+			case json.Number:
+				if n, err := v.Int64(); err == nil && n > 0 {
+					return true
+				}
+			case string:
+				if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // TorrentInfo 表示来自 PT/BT 站点索引器或 RSS 的标准化种子记录。

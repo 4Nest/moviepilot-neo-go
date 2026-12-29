@@ -300,6 +300,7 @@ func TestMoveCleanup_DirectoryMonitorDeletesTorrentAndAvoidsJobTransferFailure(t
 	tfDeps := transferJobDeps{
 		DB:               database,
 		Downloader:       mgr,
+		MediaChain:       newTestMatchedMediaChain(nil),
 		TransferChain:    tc,
 		DefaultMediaRoot: libRoot,
 	}

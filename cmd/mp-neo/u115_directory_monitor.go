@@ -18,6 +18,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
+	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 	"github.com/4Nest/moviepilot-neo-go/internal/strm"
 )
@@ -2467,12 +2468,56 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 			continue
 		}
 
-		// 识别媒体信息 + 剧集重映射 Hook + 二级分类
-		parsed, media := m.recognizeU115Candidate(ctx, cand)
-		if parsed == nil || media == nil {
+		// 识别媒体信息 + 有效外部元数据护栏 + 剧集重映射 Hook + 二级分类
+		parsed, media, metaErr := m.recognizeU115Candidate(ctx, cand)
+		if parsed == nil {
 			stats.Failed++
 			if m.deps.Logger != nil {
 				m.deps.Logger.WarnContext(ctx, "115 目录监控无法识别文件名，跳过整理", "file", cand.Name, "path", cand.Path)
+			}
+			continue
+		}
+		if !media.HasValidExternalMetadata() {
+			reason := buildUnrecognizedMetadataBlockReason(metaErr)
+			stats.Failed++
+			isTransientMetaErr := metaErr != nil && !errors.Is(metaErr, metadata.ErrNoMetadataResult)
+			if !isTransientMetaErr || cand.RetryCount == 0 {
+				displayMedia := buildUnrecognizedDisplayMedia(parsed, cand.Name)
+				season, hasSeason, episodes := extractSeasonEpisodesForBlockedTask(parsed, displayMedia)
+				m.deps.TransferChain.RecordBlockedFailure(ctx, chain.TransferTask{
+					SrcStorage:      "u115",
+					SrcPath:         cand.Path,
+					SrcRemoteFileID: cand.FileID,
+					SrcPickCode:     cand.PickCode,
+					DestStorage:     "u115",
+					StorageSlug:     "u115",
+					Mode:            chain.TransferModeCloud115Move,
+					Media:           displayMedia,
+					Parsed:          parsed,
+					Season:          season,
+					HasSeason:       hasSeason,
+					Episodes:        episodes,
+					EpisodeGroup:    strings.TrimSpace(parsed.EpisodeGroup),
+					FileSize:        cand.Size,
+					TransferSource:  "organize",
+					SkipBlacklist:   true,
+				}, reason)
+			}
+			if isTransientMetaErr && cand.RetryCount < u115MonitorMaxTransientRetries {
+				retryIt := candidateToPendingItem(cand, m.now())
+				retryIt.RetryCount = cand.RetryCount + 1
+				retryIt.ReadyAt = m.now().Add(u115MonitorTransientRetryBackoff(retryIt.RetryCount))
+				retryItems = append(retryItems, retryIt)
+			}
+			if m.deps.Logger != nil {
+				m.deps.Logger.WarnContext(ctx, "115 目录监控元数据识别失败，已阻止云端改名、移动及 STRM 入库",
+					"file", cand.Name,
+					"path", cand.Path,
+					"remote_file_id", cand.FileID,
+					"retry_count", cand.RetryCount,
+					"transient", isTransientMetaErr,
+					"error", reason,
+				)
 			}
 			continue
 		}
@@ -2982,14 +3027,15 @@ func (m *u115DirectoryMonitor) expandFromCloud115API(
 	return out, nil
 }
 
-func (m *u115DirectoryMonitor) recognizeU115Candidate(ctx context.Context, cand u115VideoCandidate) (*domain.ParsedMedia, *domain.MediaInfo) {
+func (m *u115DirectoryMonitor) recognizeU115Candidate(ctx context.Context, cand u115VideoCandidate) (*domain.ParsedMedia, *domain.MediaInfo, error) {
 	dirChain := buildDirChainUnderMonitorRoot(cand.Path, cand.ScanRoot)
 	var (
-		parsed *domain.ParsedMedia
-		media  *domain.MediaInfo
+		parsed  *domain.ParsedMedia
+		media   *domain.MediaInfo
+		metaErr error
 	)
 	if m.deps.MediaChain != nil {
-		parsed, media, _ = m.deps.MediaChain.Recognize(ctx, cand.Name, "", dirChain, true)
+		parsed, media, metaErr = m.deps.MediaChain.Recognize(ctx, cand.Name, "", dirChain, true)
 	} else if m.deps.Recognizer != nil {
 		parsed, _ = m.deps.Recognizer.Parse(ctx, cand.Name, "", dirChain, true)
 	}
@@ -2997,20 +3043,19 @@ func (m *u115DirectoryMonitor) recognizeU115Candidate(ctx context.Context, cand 
 		parsed = metainfo.ParsePath(cand.Path)
 	}
 	if parsed == nil {
-		return nil, nil
+		return nil, nil, metaErr
 	}
-	if media == nil {
-		media = buildFallbackMediaInfo(parsed, nil, nil, 0, "")
-	} else {
-		if strings.TrimSpace(media.Title) == "" {
-			media.Title = strings.TrimSpace(parsed.Title)
-		}
-		if media.Type == "" || media.Type == domain.MediaTypeUnknown {
-			media.Type = parsed.Type
-		}
-		if media.Year == "" {
-			media.Year = parsed.Year
-		}
+	if !media.HasValidExternalMetadata() {
+		return parsed, nil, metaErr
+	}
+	if strings.TrimSpace(media.Title) == "" {
+		media.Title = strings.TrimSpace(parsed.Title)
+	}
+	if media.Type == "" || media.Type == domain.MediaTypeUnknown {
+		media.Type = parsed.Type
+	}
+	if media.Year == "" {
+		media.Year = parsed.Year
 	}
 
 	remapInvoker := m.deps.EpisodeRemapHooks
@@ -3030,7 +3075,7 @@ func (m *u115DirectoryMonitor) recognizeU115Candidate(ctx context.Context, cand 
 			strings.TrimSpace(parsed.EpisodeGroup),
 		)
 	}
-	return parsed, media
+	return parsed, media, nil
 }
 
 func (m *u115DirectoryMonitor) buildTargetRelPath(

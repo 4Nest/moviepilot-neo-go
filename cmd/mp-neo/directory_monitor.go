@@ -19,6 +19,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
 )
@@ -1361,11 +1362,12 @@ func runDirectoryMonitorWithOptions(
 				}
 			}
 			var (
-				parsed *domain.ParsedMedia
-				media  *domain.MediaInfo
+				parsed  *domain.ParsedMedia
+				media   *domain.MediaInfo
+				metaErr error
 			)
 			if deps.MediaChain != nil {
-				parsed, media, _ = deps.MediaChain.Recognize(ctx, recogTitle, "", dirChain, !cand.isBlurayDir)
+				parsed, media, metaErr = deps.MediaChain.Recognize(ctx, recogTitle, "", dirChain, !cand.isBlurayDir)
 			} else if deps.Recognizer != nil {
 				parsed, _ = deps.Recognizer.Parse(ctx, recogTitle, "", dirChain, !cand.isBlurayDir)
 			}
@@ -1394,18 +1396,65 @@ func runDirectoryMonitorWithOptions(
 				}
 			}
 
-			if media == nil {
-				media = buildFallbackMediaInfo(parsed, nil, nil, 0, "")
-			} else {
-				if strings.TrimSpace(media.Title) == "" {
-					media.Title = strings.TrimSpace(parsed.Title)
+			if !media.HasValidExternalMetadata() {
+				displayMedia := buildUnrecognizedDisplayMedia(parsed, baseName)
+				dirRule := resolveDirectoryRuleForLocalMonitor(ctx, deps.DB, cand.path, displayMedia.Type, "", localRoot)
+				// 严禁本地 .strm 索引文件触发上传云盘或二次生成 .strm
+				if chain.IsStrmExt(filepath.Ext(cand.path)) &&
+					(isCloudStorageLabel(dirRule.DestStorage) || chain.IsCloudTransferMode(dirRule.Mode)) {
+					excludedSkipped++
+					if deps.Logger != nil {
+						deps.Logger.WarnContext(ctx, "目录监控跳过本地 .strm 文件：目标为云盘存储，禁止二次上传或重复生成 .strm",
+							"file", baseName, "path", cand.path, "dest_storage", dirRule.DestStorage, "mode", string(dirRule.Mode))
+					}
+					return
 				}
-				if media.Type == "" || media.Type == domain.MediaTypeUnknown {
-					media.Type = parsed.Type
+				reason := buildUnrecognizedMetadataBlockReason(metaErr)
+				failedFiles++
+				failedFP := recordSyncFailure(reason)
+				season, hasSeason, episodes := extractSeasonEpisodesForBlockedTask(parsed, displayMedia)
+				targetSlug := normalizeCloudStorageSlug(dirRule.DestStorage)
+				if !isCloudStorageLabel(targetSlug) {
+					targetSlug = "u115"
 				}
-				if media.Year == "" {
-					media.Year = parsed.Year
+				deps.TransferChain.RecordBlockedFailure(ctx, chain.TransferTask{
+					SrcStorage:            "local",
+					SrcPath:               cand.path,
+					DestStorage:           dirRule.DestStorage,
+					DestRoot:              dirRule.DestRoot,
+					StorageSlug:           targetSlug,
+					Mode:                  dirRule.Mode,
+					SourceRoot:            dirRule.SourceRoot,
+					Media:                 displayMedia,
+					Parsed:                parsed,
+					Season:                season,
+					HasSeason:             hasSeason,
+					Episodes:              episodes,
+					EpisodeGroup:          strings.TrimSpace(parsed.EpisodeGroup),
+					FileSize:              cand.size,
+					TransferSource:        "organize",
+					SkipBlacklist:         true,
+					SuppressFailureNotify: priorFailedCount > 0,
+				}, reason)
+				if deps.Logger != nil {
+					deps.Logger.WarnContext(ctx, "目录监控元数据识别失败，已阻止未识别文件入库",
+						"file", baseName,
+						"path", cand.path,
+						"failed_count", failedFP.FailedCount,
+						"next_retry_at", time.Unix(failedFP.NextRetryAt, 0).Format("2006-01-02 15:04:05"),
+						"error", reason,
+					)
 				}
+				return
+			}
+			if strings.TrimSpace(media.Title) == "" {
+				media.Title = strings.TrimSpace(parsed.Title)
+			}
+			if media.Type == "" || media.Type == domain.MediaTypeUnknown {
+				media.Type = parsed.Type
+			}
+			if media.Year == "" {
+				media.Year = parsed.Year
 			}
 
 			remapInvoker := deps.EpisodeRemapHooks
@@ -2847,4 +2896,64 @@ func trimDirectoryMonitorState(state map[string]directoryMonitorFileFingerprint,
 	for i := 0; i < removeCount; i++ {
 		delete(state, items[i].key)
 	}
+}
+
+func buildUnrecognizedMetadataBlockReason(metaErr error) string {
+	const base = "元数据识别失败或超时，已阻止未识别文件名入库"
+	if metaErr == nil || errors.Is(metaErr, metadata.ErrNoMetadataResult) {
+		return base
+	}
+	msg := strings.TrimSpace(metaErr.Error())
+	if msg == "" {
+		return base
+	}
+	return fmt.Sprintf("%s（%s）", base, msg)
+}
+
+// buildUnrecognizedDisplayMedia 构造仅用于整理失败历史展示的媒体信息，严禁填入任何未经外部验证的 ID。
+func buildUnrecognizedDisplayMedia(parsed *domain.ParsedMedia, fallbackName string) *domain.MediaInfo {
+	title := ""
+	year := ""
+	mType := domain.MediaTypeUnknown
+	if parsed != nil {
+		title = strings.TrimSpace(parsed.Title)
+		year = strings.TrimSpace(parsed.Year)
+		mType = parsed.Type
+		if mType == "" || mType == domain.MediaTypeUnknown {
+			if parsed.BeginSeason != nil || parsed.BeginEpisode != nil || len(parsed.EpisodeList) > 0 {
+				mType = domain.MediaTypeTV
+			} else {
+				mType = domain.MediaTypeMovie
+			}
+		}
+	}
+	if title == "" {
+		base := strings.TrimSpace(fallbackName)
+		title = strings.TrimSuffix(base, filepath.Ext(base))
+	}
+	if mType == "" || mType == domain.MediaTypeUnknown {
+		mType = domain.MediaTypeMovie
+	}
+	return &domain.MediaInfo{
+		Title: title,
+		Year:  year,
+		Type:  mType,
+	}
+}
+
+func extractSeasonEpisodesForBlockedTask(parsed *domain.ParsedMedia, media *domain.MediaInfo) (int, bool, []int) {
+	if parsed == nil {
+		return 0, false, nil
+	}
+	season := 0
+	hasSeason := false
+	if parsed.BeginSeason != nil {
+		season = *parsed.BeginSeason
+		hasSeason = true
+	}
+	episodes := extractEpisodesFromParsed(parsed)
+	if media != nil && media.Type == domain.MediaTypeMovie && len(episodes) == 0 {
+		episodes = []int{0}
+	}
+	return season, hasSeason, episodes
 }

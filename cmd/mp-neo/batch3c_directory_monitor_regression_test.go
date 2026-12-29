@@ -657,7 +657,7 @@ func TestBatch3C_H20R0506_PreservedMtimeGrowingFileWaitsUntilStable(t *testing.T
 
 	time.Sleep(40 * time.Millisecond)
 	var outDuring scheduler.JobOutcome
-	if err := runDirectoryMonitorWithOptions(ctx, transferJobDeps{DB: d, TransferChain: tc, DefaultMediaRoot: libDir}, nil, directoryMonitorOptions{
+	if err := runDirectoryMonitorWithOptions(ctx, transferJobDeps{DB: d, MediaChain: newTestMatchedMediaChain(nil), TransferChain: tc, DefaultMediaRoot: libDir}, nil, directoryMonitorOptions{
 		StableWindow:        30 * time.Second,
 		SizeRecheckInterval: 150 * time.Millisecond,
 		OnOutcome:           func(o scheduler.JobOutcome) { outDuring = o },
@@ -676,7 +676,7 @@ func TestBatch3C_H20R0506_PreservedMtimeGrowingFileWaitsUntilStable(t *testing.T
 	}
 
 	// 写入完成静止后再次扫描：应将完整文件一次性 move 入库
-	if err := runDirectoryMonitorWithOptions(ctx, transferJobDeps{DB: d, TransferChain: tc, DefaultMediaRoot: libDir}, nil, directoryMonitorOptions{
+	if err := runDirectoryMonitorWithOptions(ctx, transferJobDeps{DB: d, MediaChain: newTestMatchedMediaChain(nil), TransferChain: tc, DefaultMediaRoot: libDir}, nil, directoryMonitorOptions{
 		StableWindow:        30 * time.Second,
 		SizeRecheckInterval: 80 * time.Millisecond,
 	}); err != nil {
@@ -748,7 +748,7 @@ func TestBatch3C_H20R0507_CorruptStateJSONFailClosedPreservesDB(t *testing.T) {
 		Projector: domain.PathProjector{LocalRoot: libDir},
 	})
 
-	runErr := runDirectoryMonitorWithOptions(ctx, transferJobDeps{DB: d, TransferChain: tc, DefaultMediaRoot: libDir}, nil, directoryMonitorOptions{
+	runErr := runDirectoryMonitorWithOptions(ctx, transferJobDeps{DB: d, MediaChain: newTestMatchedMediaChain(nil), TransferChain: tc, DefaultMediaRoot: libDir}, nil, directoryMonitorOptions{
 		StableWindow:        time.Second,
 		SizeRecheckInterval: 20 * time.Millisecond,
 	})
@@ -768,7 +768,7 @@ func TestBatch3C_H20R0507_CorruptStateJSONFailClosedPreservesDB(t *testing.T) {
 	if err := newDirectoryMonitorStateForgetter(d).ClearProcessedState(ctx); err != nil {
 		t.Fatalf("显式 ClearProcessedState 应能重置损坏状态: %v", err)
 	}
-	if err := runDirectoryMonitorWithOptions(ctx, transferJobDeps{DB: d, TransferChain: tc, DefaultMediaRoot: libDir}, nil, directoryMonitorOptions{
+	if err := runDirectoryMonitorWithOptions(ctx, transferJobDeps{DB: d, MediaChain: newTestMatchedMediaChain(nil), TransferChain: tc, DefaultMediaRoot: libDir}, nil, directoryMonitorOptions{
 		StableWindow:        time.Second,
 		SizeRecheckInterval: 20 * time.Millisecond,
 	}); err != nil {
@@ -1325,7 +1325,7 @@ func TestBatch3C_H20R0510_SkippedRuleChangeRecoveryAndSiblingTempCompanionGuard(
 		lexec := &batch3CCountingLocalExec{rename: true}
 		tc := chain.NewTransferChain(chain.TransferChainDeps{LocalExec: lexec, Projector: domain.PathProjector{LocalRoot: libDir}})
 		var out1 scheduler.JobOutcome
-		if err := runDirectoryMonitorWithOptions(ctx, transferJobDeps{DB: d, TransferChain: tc, DefaultMediaRoot: libDir}, nil, directoryMonitorOptions{
+		if err := runDirectoryMonitorWithOptions(ctx, transferJobDeps{DB: d, MediaChain: newTestMatchedMediaChain(nil), TransferChain: tc, DefaultMediaRoot: libDir}, nil, directoryMonitorOptions{
 			StableWindow:        30 * time.Second,
 			SizeRecheckInterval: 20 * time.Millisecond,
 			OnOutcome:           func(o scheduler.JobOutcome) { out1 = o },
@@ -1349,7 +1349,7 @@ func TestBatch3C_H20R0510_SkippedRuleChangeRecoveryAndSiblingTempCompanionGuard(
 		// 移除临时伴生文件后，两部主视频在下一轮全部正常入库
 		_ = os.Remove(partPath)
 		_ = os.Remove(stemPartPath)
-		if err := runDirectoryMonitorWithOptions(ctx, transferJobDeps{DB: d, TransferChain: tc, DefaultMediaRoot: libDir}, nil, directoryMonitorOptions{
+		if err := runDirectoryMonitorWithOptions(ctx, transferJobDeps{DB: d, MediaChain: newTestMatchedMediaChain(nil), TransferChain: tc, DefaultMediaRoot: libDir}, nil, directoryMonitorOptions{
 			StableWindow:        30 * time.Second,
 			SizeRecheckInterval: 20 * time.Millisecond,
 		}); err != nil {

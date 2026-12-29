@@ -10969,33 +10969,7 @@ func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request
 }
 
 func hasValidManualMetadata(media *domain.MediaInfo) bool {
-	if media == nil {
-		return false
-	}
-	if media.TMDBID > 0 ||
-		strings.TrimSpace(media.DoubanID) != "" ||
-		media.BangumiID > 0 ||
-		strings.TrimSpace(media.IMDBID) != "" ||
-		strings.TrimSpace(media.TVDBID) != "" {
-		return true
-	}
-	if media.Extra != nil {
-		if raw, ok := media.Extra["anilist_id"]; ok && raw != nil {
-			switch v := raw.(type) {
-			case int:
-				return v > 0
-			case int64:
-				return v > 0
-			case float64:
-				return v > 0
-			case string:
-				if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return media.HasValidExternalMetadata()
 }
 
 // resolveManualExternalMediaIDs 统一将前端传入的 media_source / media_id 映射到 tmdbid / doubanid / bangumiid / anilistid，

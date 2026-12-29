@@ -3002,13 +3002,20 @@ func BuildTransferHistoryRecord(task TransferTask, destPath, destStorage string,
 		destSize = srcSize
 	}
 	if strings.TrimSpace(task.SrcPath) != "" {
-		rec.SrcFileItem = map[string]any{
+		srcItem := map[string]any{
 			"storage": srcStorage,
 			"type":    srcItemType,
 			"path":    task.SrcPath,
 			"name":    filepath.Base(task.SrcPath),
 			"size":    srcSize,
 		}
+		if fid := strings.TrimSpace(task.SrcRemoteFileID); fid != "" {
+			srcItem["fileid"] = fid
+		}
+		if pc := strings.TrimSpace(task.SrcPickCode); pc != "" {
+			srcItem["pickcode"] = pc
+		}
+		rec.SrcFileItem = srcItem
 	}
 	if strings.TrimSpace(destPath) != "" {
 		rec.DestFileItem = map[string]any{

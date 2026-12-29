@@ -105,6 +105,7 @@ func TestAuditBatch3_A05_PruneStatOutsideLockDoesNotBlockConcurrentCallbacks(t *
 
 	tfDeps := transferJobDeps{
 		DB:               app.DB,
+		MediaChain:       newTestMatchedMediaChain(app.APIServer.Deps().Recognizer),
 		TransferChain:    app.TransferChain,
 		DefaultMediaRoot: libDir,
 	}
@@ -275,6 +276,7 @@ func TestAuditBatch3_A05_CandidateLoopReusesSingleSnapshotNoNxMUnmarshal(t *test
 
 	tfDeps := transferJobDeps{
 		DB:               app.DB,
+		MediaChain:       newTestMatchedMediaChain(app.APIServer.Deps().Recognizer),
 		TransferChain:    app.TransferChain,
 		DefaultMediaRoot: libDir,
 	}
