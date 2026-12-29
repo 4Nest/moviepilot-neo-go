@@ -21,6 +21,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
+	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 	"github.com/4Nest/moviepilot-neo-go/internal/mcp"
 	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
@@ -2130,29 +2131,56 @@ func (s *Server) handlePluginDeepRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if seg2 == "action" {
-		s.RequireAdmin(func(rw http.ResponseWriter, req *http.Request) {
-			// BUG-208：同时校验原始 EscapedPath/RequestURI 与 rest，彻底阻断 %2e%2e%2f 编码路径穿越至 _internal
-			rawTarget := req.URL.EscapedPath()
-			if rawTarget == "" {
-				rawTarget = req.URL.Path
-			}
-			if idx := strings.Index(rawTarget, "/action/"); idx >= 0 {
-				rawActionPart := rawTarget[idx+len("/action"):]
-				if _, err := pluginhost.SanitizePluginActionPath(rawActionPart); err != nil {
-					writeDetailError(rw, http.StatusBadRequest, err.Error())
-					return
-				}
-			}
-			cleanAction, err := pluginhost.SanitizePluginActionPath("/" + strings.TrimLeft(rest, "/"))
-			if err != nil {
-				writeDetailError(rw, http.StatusBadRequest, err.Error())
+		// BUG-208：前置同时校验原始 EscapedPath/RequestURI 与 rest，彻底阻断 %2e%2e%2f 编码路径穿越至 _internal
+		rawTarget := r.URL.EscapedPath()
+		if rawTarget == "" {
+			rawTarget = r.URL.Path
+		}
+		if idx := strings.Index(rawTarget, "/action/"); idx >= 0 {
+			rawActionPart := rawTarget[idx+len("/action"):]
+			if _, err := pluginhost.SanitizePluginActionPath(rawActionPart); err != nil {
+				writeDetailError(w, http.StatusBadRequest, err.Error())
 				return
 			}
+		}
+		cleanAction, err := pluginhost.SanitizePluginActionPath("/" + strings.TrimLeft(rest, "/"))
+		if err != nil {
+			writeDetailError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		// 查询插件目标动作所需最小角色：未声明、插件未启用/未运行或未命中时一律 Fail-Closed 为 admin
+		minRole := "admin"
+		if s.deps.PluginManager != nil {
+			minRole = s.deps.PluginManager.ResolveActionMinRole(seg1, cleanAction)
+		}
+		invoke := func(rw http.ResponseWriter, req *http.Request) {
 			s.proxyPluginAction(rw, req, seg1, cleanAction)
-		})(w, r)
+		}
+		if minRole == "user" {
+			// 对齐透明代理 min_role: user 认证模型：允许已认证普通成员、管理员及合法 API_TOKEN，未登录返回 401
+			s.RequireUser(invoke)(w, r)
+			return
+		}
+		s.RequireAdmin(invoke)(w, r)
 		return
 	}
 	writeDetailError(w, http.StatusNotFound, "插件接口路径不存在")
+}
+
+func scrubPluginActionInboundHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	h.Del("Authorization")
+	h.Del("Cookie")
+	h.Del("Proxy-Authorization")
+	h.Del("X-Plugin-Token")
+	for k := range h {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-mp-") || lk == "x-plugin-token" {
+			delete(h, k)
+		}
+	}
 }
 
 func (s *Server) proxyPluginAction(w http.ResponseWriter, r *http.Request, id, action string) {
@@ -2160,6 +2188,9 @@ func (s *Server) proxyPluginAction(w http.ResponseWriter, r *http.Request, id, a
 		writeDetailError(w, http.StatusServiceUnavailable, "插件宿主未启用")
 		return
 	}
+	// 安全加固：鉴权完成后强制剥离客户端入站 Authorization/Cookie 与全部伪造 X-MP-* 请求头，
+	// 确保后续转发仅信任宿主经 PrincipalFromContext 重新注入的权威操作者身份。
+	scrubPluginActionInboundHeaders(r.Header)
 	// BUG-208：二次防御校验动作路径
 	cleanAction, aerr := pluginhost.SanitizePluginActionPath(action)
 	if aerr != nil {
@@ -2184,10 +2215,21 @@ func (s *Server) proxyPluginAction(w http.ResponseWriter, r *http.Request, id, a
 		}
 	}
 	ctx := r.Context()
-	if p, ok := PrincipalFromContext(ctx); ok && p.User != nil {
+	if p, ok := PrincipalFromContext(ctx); ok && p != nil {
+		isSuper := p.IsAdmin()
+		role := "user"
+		if isSuper {
+			role = "admin"
+		}
+		actor := ""
+		if p.User != nil {
+			actor = strings.TrimSpace(p.User.Name)
+		}
 		ctx = pluginhost.WithActionContext(ctx, pluginhost.ActionContext{
-			Actor:       p.User.Name,
-			IsSuperuser: p.IsAdmin(),
+			Actor:       actor,
+			Role:        role,
+			IsSuperuser: isSuper,
+			TraceID:     logging.TraceIDFromContext(ctx),
 		})
 	}
 	status, respBody, contentType, err := s.deps.PluginHost.InvokeAction(ctx, id, cleanAction, r.Method, body, query)

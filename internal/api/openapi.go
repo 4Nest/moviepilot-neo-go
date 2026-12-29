@@ -368,7 +368,7 @@ var specialRouteAuthPolicies = map[string]specialRouteAuthPolicy{
 			{"ApiKeyQuery": {}},
 			{"ResourceCookie": {}},
 		},
-		Notes: "插件动态深度路由：/assets/* 支持 API_TOKEN、Bearer JWT 与 resource Cookie（HTML 入口自动签发短时资产令牌跳转）；/{id}/action/* 强制要求管理员权限（Bearer JWT 或 API_TOKEN）。",
+		Notes: "插件动态深度路由：/assets/* 支持 API_TOKEN、Bearer JWT 与 resource Cookie（HTML 入口自动签发短时资产令牌跳转）；/{id}/action/* 默认要求管理员权限（Bearer JWT 或 API_TOKEN），当运行且启用的插件在 manifest.action_routes 显式声明匹配前缀 min_role: user 时放宽至已认证普通成员。",
 	},
 	"/cookiecloud": {
 		AuthLevel: authLevelSignedOrWebhook,

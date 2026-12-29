@@ -102,6 +102,9 @@ const (
 	HostFeatureMediaRecognize       = "media.recognize.v1"
 	HostFeatureMediaServerRefresh   = "mediaserver.refresh.v1"
 	HostFeatureCrossPluginRPC       = "plugin.call.v1"
+	// HostFeatureActionMinRole 表示宿主支持 manifest.action_routes 动作级 min_role 白名单，
+	// 并在转发至插件 UDS /action/* 时剥离伪造入站头、注入宿主权威的 X-MP-Actor 与 X-MP-Role。
+	HostFeatureActionMinRole        = "plugin.action_min_role.v1"
 	HostFeatureUIESMCSS             = "ui.esm_css.v1"
 	// HostFeatureDashboardWidgets 表示宿主支持插件通过 manifest.ui.dashboard_widget(s) 注册声明式或自定义 ESM 仪表盘组件。
 	HostFeatureDashboardWidgets     = "ui.dashboard_widgets.v1"

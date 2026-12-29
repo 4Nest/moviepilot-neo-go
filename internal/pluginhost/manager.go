@@ -134,6 +134,7 @@ type PluginDetail struct {
 	Backups            []PluginBackupInfo             `json:"backups,omitempty"`
 	WorkflowRefs       []WorkflowReference            `json:"workflow_refs,omitempty"`
 	HTTPProxy          pluginsdk.HTTPProxySpec        `json:"http_proxy"`
+	ActionRoutes       []pluginsdk.ActionRouteSpec    `json:"action_routes,omitempty"`
 	Hooks              []string                       `json:"hooks,omitempty"`
 	Events             []string                       `json:"events,omitempty"`
 	Exports            []string                       `json:"exports,omitempty"`
@@ -1864,6 +1865,7 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 		Backups:            backups,
 		WorkflowRefs:       wfRefs,
 		HTTPProxy:          manifest.HTTPProxy,
+		ActionRoutes:       append([]pluginsdk.ActionRouteSpec(nil), manifest.ActionRoutes...),
 		Hooks:              append([]string(nil), manifest.Hooks...),
 		Events:             append([]string(nil), manifest.Events...),
 		Exports:            append([]string(nil), manifest.Exports...),
@@ -2917,11 +2919,21 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 	if ac.Actor != "" {
 		req.Header.Set(pluginsdk.HeaderActor, ac.Actor)
 	}
-	if ac.Role != "" {
-		req.Header.Set(pluginsdk.HeaderRole, ac.Role)
+	role := strings.ToLower(strings.TrimSpace(ac.Role))
+	if role == "" && (ac.Actor != "" || ac.IsSuperuser) {
+		if ac.IsSuperuser {
+			role = "admin"
+		} else {
+			role = "user"
+		}
+	}
+	if role != "" {
+		req.Header.Set(pluginsdk.HeaderRole, role)
 	}
 	if ac.IsSuperuser {
 		req.Header.Set(pluginsdk.HeaderIsSuperuser, "true")
+	} else if role != "" {
+		req.Header.Set(pluginsdk.HeaderIsSuperuser, "false")
 	}
 	if ac.TraceID != "" {
 		req.Header.Set(pluginsdk.HeaderTraceID, ac.TraceID)

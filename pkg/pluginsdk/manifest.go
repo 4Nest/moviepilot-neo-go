@@ -2,6 +2,7 @@ package pluginsdk
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -286,6 +287,71 @@ type HTTPProxyRouteSpec struct {
 	MinRole string `yaml:"min_role" json:"min_role"` // admin | user（默认 admin）
 }
 
+// ActionRouteSpec 描述插件动作（/api/v1/plugin/{id}/action/*）中某个子路径前缀的最低角色访问策略。
+// 未声明或未命中的动作路径一律 Fail-Closed 默认要求 admin；禁止以根路径 "/" 或保留前缀（/_internal、/_proxy）声明 min_role: user。
+type ActionRouteSpec struct {
+	Prefix  string `yaml:"prefix" json:"prefix"`     // 必须以 "/" 开头，如 "/status"、"/items"
+	MinRole string `yaml:"min_role" json:"min_role"` // admin | user（默认 admin）
+}
+
+// ValidateActionRoutePrefix 严格校验并规范化 action_routes[].prefix。
+// 要求以 "/" 开头，拒绝空路径、控制字符、反斜杠、query/fragment、编码穿越、"."/".." 段以及内部保留前缀（/_internal、/_proxy）。
+func ValidateActionRoutePrefix(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") {
+		return "", fmt.Errorf("action_routes.prefix 必须以 '/' 开头: %q", raw)
+	}
+	if strings.ContainsAny(trimmed, "\\?#\x00\r\n") {
+		return "", fmt.Errorf("action_routes.prefix 包含非法字符: %q", raw)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return "", fmt.Errorf("action_routes.prefix 包含控制字符: %q", raw)
+		}
+	}
+	lowRaw := strings.ToLower(trimmed)
+	for _, forbidden := range []string{"%2e", "%2f", "%5c", "%00", "%23", "%3f"} {
+		if strings.Contains(lowRaw, forbidden) {
+			return "", fmt.Errorf("action_routes.prefix 禁止编码穿越或编码保留字符: %q", raw)
+		}
+	}
+	unescaped, err := url.PathUnescape(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("action_routes.prefix 包含无效的百分号编码: %q", raw)
+	}
+	if strings.ContainsAny(unescaped, "\\?#\x00\r\n") {
+		return "", fmt.Errorf("action_routes.prefix 解码后包含非法字符: %q", raw)
+	}
+	for i := 0; i < len(unescaped); i++ {
+		if unescaped[i] < 0x20 || unescaped[i] == 0x7f {
+			return "", fmt.Errorf("action_routes.prefix 解码后包含控制字符: %q", raw)
+		}
+	}
+	for _, seg := range strings.Split(unescaped, "/") {
+		if seg == "." || seg == ".." {
+			return "", fmt.Errorf("action_routes.prefix 禁止路径穿越段: %q", raw)
+		}
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == "." || seg == ".." {
+			return "", fmt.Errorf("action_routes.prefix 禁止路径穿越段: %q", raw)
+		}
+	}
+	clean := path.Clean(trimmed)
+	if !strings.HasPrefix(clean, "/") || strings.Contains(clean, "..") {
+		return "", fmt.Errorf("action_routes.prefix 路径不安全: %q", raw)
+	}
+	firstSeg := strings.TrimPrefix(clean, "/")
+	if idx := strings.IndexByte(firstSeg, '/'); idx >= 0 {
+		firstSeg = firstSeg[:idx]
+	}
+	switch strings.ToLower(firstSeg) {
+	case "_internal", "_proxy":
+		return "", fmt.Errorf("action_routes.prefix 禁止使用内部保留前缀: %q", raw)
+	}
+	return clean, nil
+}
+
 // HTTPProxySpec 描述插件是否开启 UDS HTTP 透明代理（支持 Multipart 流式上传与大响应转发）。
 type HTTPProxySpec struct {
 	Enabled        bool                 `yaml:"enabled" json:"enabled"`
@@ -358,6 +424,7 @@ type Manifest struct {
 	Commands         []PluginCommandSpec    `yaml:"commands,omitempty" json:"commands,omitempty"`
 	NoticeTypes      []PluginNoticeTypeSpec `yaml:"notice_types,omitempty" json:"notice_types,omitempty"`
 	HTTPProxy        HTTPProxySpec          `yaml:"http_proxy,omitempty" json:"http_proxy"`
+	ActionRoutes     []ActionRouteSpec      `yaml:"action_routes,omitempty" json:"action_routes,omitempty"`
 	Exports          []string             `yaml:"exports,omitempty" json:"exports,omitempty"`
 	WorkflowActions  []WorkflowActionSpec `yaml:"workflow_actions,omitempty" json:"workflow_actions,omitempty"`
 	MCPTools         []MCPToolSpec        `yaml:"mcp_tools,omitempty" json:"mcp_tools,omitempty"`
@@ -446,6 +513,16 @@ func (m *Manifest) Normalize() {
 			role = "admin"
 		}
 		m.HTTPProxy.Routes[i].MinRole = role
+	}
+
+	// 插件动作权限白名单规范化（保留原始 Prefix 留给 Validate 严格校验，缺省 min_role 归一为 admin）
+	for i := range m.ActionRoutes {
+		m.ActionRoutes[i].Prefix = strings.TrimSpace(m.ActionRoutes[i].Prefix)
+		role := strings.ToLower(strings.TrimSpace(m.ActionRoutes[i].MinRole))
+		if role == "" {
+			role = "admin"
+		}
+		m.ActionRoutes[i].MinRole = role
 	}
 
 	// 资源看门狗默认值
@@ -660,6 +737,24 @@ func (m *Manifest) Validate() error {
 		}
 		if rt.MinRole != "admin" && rt.MinRole != "user" {
 			return fmt.Errorf("插件 %s 的 http_proxy.routes.min_role 无效: %q（仅允许 admin 或 user）", m.ID, rt.MinRole)
+		}
+	}
+
+	// 插件动作权限白名单校验（Fail-Closed：未声明默认 admin，严禁根路径 "/" 或保留前缀声明 user）
+	for _, rt := range m.ActionRoutes {
+		cleanPrefix, err := ValidateActionRoutePrefix(rt.Prefix)
+		if err != nil {
+			return fmt.Errorf("插件 %s 的 %v", m.ID, err)
+		}
+		role := strings.ToLower(strings.TrimSpace(rt.MinRole))
+		if role == "" {
+			role = "admin"
+		}
+		if role != "admin" && role != "user" {
+			return fmt.Errorf("插件 %s 的 action_routes.min_role 无效: %q（仅允许 admin 或 user）", m.ID, rt.MinRole)
+		}
+		if cleanPrefix == "/" && role == "user" {
+			return fmt.Errorf("插件 %s 的 action_routes 禁止以根路径 '/' 声明 min_role: user", m.ID)
 		}
 	}
 

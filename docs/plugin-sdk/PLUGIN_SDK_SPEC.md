@@ -103,6 +103,16 @@ http_proxy:
     - prefix: /public/            # 默认全路由要求 admin；可按前缀放宽到 user
       min_role: user              # admin | user
 
+# 插件动作权限白名单（/api/v1/plugin/{id}/action/{path...} -> 插件 UDS /action/{path...}）
+# 未声明或未命中时一律 Fail-Closed 默认要求 admin；禁止以 "/" 或 "/_internal"、"/_proxy" 声明 min_role: user
+action_routes:
+  - prefix: /status               # 路径段边界匹配：匹配 /status 与 /status/*，绝不匹配 /status-admin
+    min_role: user                # admin | user（缺省为 admin）
+  - prefix: /items
+    min_role: user
+  - prefix: /items/delete         # 最长前缀优先覆盖：/items/delete 仍强制要求 admin
+    min_role: admin
+
 # 跨插件 RPC 导出白名单（被调方必须显式声明）
 exports:
   - sync_subtitle
@@ -279,7 +289,7 @@ ui:
 | `POST /action/workflow/{action_id}` | 声明 `workflow_actions` 时必需（可通过 `workflow_actions[].action` 覆盖路径）。在插件 `HandleAction` 中处理，接收 `{"action_id":"...","params":{...},"context":{...}}`，返回 JSON 对象 |
 | `POST /action/mcp/{tool_name}` | 声明 `mcp_tools` 时必需（可通过 `mcp_tools[].action` 覆盖路径）。在插件 `HandleAction` 中处理，接收 MCP 工具 `arguments` JSON 并透传 `X-MP-Actor`/`X-MP-Role`，返回结构化 JSON 结果 |
 | `POST /action/{export_action}` | 声明 `exports` 时必需。跨插件 RPC 入口（经 `HandleAction` 路由），请求头含 `X-MP-Caller-Plugin` 与 `X-MP-Call-Depth` |
-| `ANY /action/{path...}` | 兼容传统 JSON Action 路由（由 `/api/v1/plugin/{id}/action/{path...}` 转发） |
+| `ANY /action/{path...}` | JSON Action 路由（由 `/api/v1/plugin/{id}/action/{path...}` 转发）；默认仅限管理员，可通过 `manifest.action_routes` 显式放宽指定路径前缀至 `min_role: user`（详见 7.3 节），宿主剥离入站伪造头后注入 `X-MP-Actor`、`X-MP-Role` 与 `X-MP-Is-Superuser` |
 | `ANY /_proxy/{rest...}` | `http_proxy.enabled: true` 时的透明流式反代入口（支持 `multipart/form-data`、Range、文件下载等） |
 
 ### 4.1 同步 Hook 契约：`episode.remap`（`POST /_internal/hook/episode-remap`）
@@ -481,7 +491,7 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 
 | 端点 | Go SDK 方法 | 所需权限 | 说明 |
 |---|---|---|---|
-| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`downloader.delete_guard.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`hook.subscribe_completion_check.v1`、`hook.subscribe_episodes_refresh.v1`、`hook.resource_pipeline.v1`、`hook.transfer_intercept.v1`、`hook.plugin_data_reset.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.rollback_episodes.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`storage.move.v1`、`transfer.history_delete.v1`、`transfer.history_delete_guard.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`、`plugin.commands.v1`、`notify.structured.v1`、`notify.plugin_types.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
+| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`downloader.delete_guard.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`hook.subscribe_completion_check.v1`、`hook.subscribe_episodes_refresh.v1`、`hook.resource_pipeline.v1`、`hook.transfer_intercept.v1`、`hook.plugin_data_reset.v1`、`metadata.tmdb_episodes.v1`、`download.context.v1`、`site.fetch.api.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.rollback_episodes.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`storage.move.v1`、`transfer.history_delete.v1`、`transfer.history_delete_guard.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`、`plugin.action_min_role.v1`、`plugin.commands.v1`、`notify.structured.v1`、`notify.plugin_types.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
 
 > **旧宿主不支持端点判定契约（`ErrUnsupportedCapability`）**：`HostClient` 中所有受控能力型方法（包括 `/host/v1/subscribes/*` 动作/CRUD/查询端点、`/host/v1/downloaders/{control,tags,add,transfer}`、`/host/v1/download/*`、`/host/v1/storage/delete-*`、`/host/v1/storage/move`、`/host/v1/transfer/*`、`/host/v1/sites/fetch*`、`/host/v1/library/*` 等）在遇到旧宿主不支持该能力端点（HTTP `405 Method Not Allowed`、`501 Not Implemented`、非宿主标准 JSON `APIResponse` 的路由级 `404`，或旧前缀兜底路由返回的未匹配路径 `404`）时，统一返回包装了 `pluginsdk.ErrUnsupportedCapability` 的错误链；调用方应直接使用 `errors.Is(err, pluginsdk.ErrUnsupportedCapability)`（或 `pluginsdk.IsUnsupportedCapability(err)`）判定并优雅降级（无需字符串匹配），亦可配合 `pluginsdk.IsHostStatus(err, ...)` 区分具体 HTTP 状态码。相反，宿主业务实体不存在返回的 JSON `404`（例如 `{"success":false,"message":"订阅不存在"}`）绝不会被误包装为 `ErrUnsupportedCapability`。
 
@@ -822,6 +832,37 @@ rolledBack, err := host.RollbackSubscribeEpisodes(ctx, pluginsdk.RollbackSubscri
   - 响应：`{"success": true, "data": {"sig": "...", "url": "/api/v1/plugin/proxy/HyruleSubtitleStarter/preview/123.srt?sig=...", "expires_at": 1765454460}}`
 - 令牌默认有效期 **60 秒**，强绑定 `plugin_id + path + actor + role + expires_at`，过期或篡改返回 `401/403`。
 
+### 7.3 插件动作路由权限白名单（`action_routes`）
+
+为支持面向普通成员可见的插件前端（`member-view`，如 `sidebar_nav[].permission: user` + `ui:esm`）安全调用本插件的只读或成员级业务动作，宿主在 `manifest.yaml` 中提供 `action_routes` 动作级 `min_role` 白名单，并通过 `HostFeatures` 宣告能力标识 `plugin.action_min_role.v1`（Go SDK 常量 `pluginsdk.HostFeatureActionMinRole`）：
+
+```yaml
+action_routes:
+  - prefix: /status
+    min_role: user
+  - prefix: /items
+    min_role: user
+  - prefix: /items/delete
+    min_role: admin
+```
+
+- **Fail-Closed 默认安全语义**：旧插件未声明 `action_routes`、路径未命中任何规则、或插件不存在 / 未启用 / 未运行时，宿主一律 Fail-Closed 要求 `admin`（普通成员返回 `403`，未登录返回 `401`），与旧版行为 100% 向后兼容。
+- **路径与前缀严格校验**：
+  - `min_role` 仅允许空（默认 `admin`）、`admin` 或 `user`，其它值拒绝加载；
+  - `prefix` 必须以 `/` 开头，拒绝空路径、控制字符、反斜杠、`?`/`#`、`.`/`..` 及百分号编码穿越（`%2e`/`%2f`/`%5c` 等）；
+  - **保留路径限制**：禁止以根路径 `/` 声明 `min_role: user`（防止误放开全部管理动作），并禁止任何规则指向内部保留前缀 `/_internal` 或 `/_proxy`。
+- **段边界与最长前缀裁决**：
+  - 匹配严格遵循路径段边界（例如 `/status` 仅匹配 `/status` 与 `/status/detail`，绝不误匹配 `/status-admin`）；
+  - 多条规则同时命中时按规范化前缀**最长优先**（如 `/items` 为 `user`、`/items/delete` 为 `admin`，则 `/items/delete` 仍要求 `admin`）；同等前缀长度冲突时取更严角色 `admin`。
+- **认证与入站头清洗 / 权威身份注入**：
+  - 命中 `min_role: user` 的动作路径允许已认证普通成员、管理员及合法 `API_TOKEN` 访问（与透明代理 `min_role: user` 对齐），未登录返回 `401`；
+  - 宿主在转发至插件 UDS `/action/{path...}` 前**强制剥离**客户端入站 `Authorization`、`Cookie`、`Proxy-Authorization`、`X-Plugin-Token` 与全部伪造 `X-MP-*` 请求头，并由宿主基于真实鉴权结果重新注入：
+    - `X-MP-Actor`：当前操作用户名（Go SDK 映射到 `ActionRequest.Actor`）
+    - `X-MP-Role`：`admin` 或 `user`（Go SDK 映射到 `ActionRequest.Role`）
+    - `X-MP-Is-Superuser`：`true` 或 `false`（Go SDK 映射到 `ActionRequest.IsSuperuser`）
+    - `X-MP-Trace-ID`：链路追踪 ID（Go SDK 映射到 `ActionRequest.TraceID`）
+  - 插件后端在 `HandleAction` 中可直接依据 `req.Role` / `req.Actor` / `req.IsSuperuser` 区分普通成员与管理员，杜绝客户端提权伪造。
+
 ---
 
 ## 8. 前端自定义 UI 两种挂载方式
@@ -841,6 +882,7 @@ export interface PluginMountContext {
   theme: 'dark' | 'light'
   onThemeChange: (cb: (theme: 'dark' | 'light') => void) => () => void
   fetch: (subPath: string, init?: RequestInit) => Promise<Response> // 仅限 proxyBaseUrl 前缀内
+  callAction: <T = unknown>(actionPath: string, init?: { method?: string; body?: unknown; query?: Record<string, string | number | boolean | undefined> }) => Promise<T> // 仅限本插件 /api/v1/plugin/<id>/action/*，普通成员仅可调用 manifest.action_routes 显式声明 min_role: user 的动作
   signUrl: (subPath: string) => Promise<string>                     // 返回带 ?sig= 的 60s 短链
   toast: { success(m: string): void; error(m: string): void; info(m: string): void }
   navigate: (to: string) => void
@@ -872,7 +914,7 @@ export interface PluginMountContext {
   - **兼容旧版宿主建议**：若插件需向下兼容尚未下发 `tokens` 或未暴露 `getTheme` / `getTokens` 的旧版宿主，建议对方法做特性探测（`typeof bridge?.getTheme === 'function'`、`typeof bridge?.getTokens === 'function'`）并为异步调用附加 `.catch(...)` 兜底，同时在插件 CSS 中保留基础回退色值（如 `color: var(--fg-primary, #181a22)`）。
 - **`postMessage` 协议**（双向 `mp-plugin-bridge` v1 通道，绑定 per-document `nonce`、文档代际与 `MessageChannel` 专属端口物理隔离）：
   - **文档握手凭据与专属端口**：宿主在渲染受信任沙箱 iframe 时通过 URL fragment `#mp_bridge_nonce=<nonce>` 下发不可预测的随机凭据（不经 HTTP 发送、不进入 Referer、302 跳转自动保留，跨文档导航至外部页面后失效）。官方 `/api/v1/plugin/bridge.js` 自动读取该 `nonce` 并在首次 `ready` 握手时通过 `MessageChannel` 将 `port2` 转移给宿主；此后全部 `request`/`response`/`theme`/`refresh`/`resize`/`unload` 均经由该文档专属 `MessagePort` 物理隔离通信，宿主**绝不在出站消息中回传入站认证 `nonce`**。未完成匹配握手或文档发生自导航/卸载后，宿主立即递增代际、关闭专属端口并永久作废旧会话，丢弃在途 pending 响应并拒绝后续所有调用。
-  - iframe -> 宿主请求：`{ channel: 'mp-plugin-bridge', version: 1, type: 'request', id, nonce, method: 'fetch' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'getTokens' | 'openLogModal', payload }`
+  - iframe -> 宿主请求：`{ channel: 'mp-plugin-bridge', version: 1, type: 'request', id, nonce, method: 'fetch' | 'callAction' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'getTokens' | 'openLogModal', payload }`（其中 `callAction` 严格限定至本插件 `/api/v1/plugin/<id>/action/*`，member-view 普通成员场景遵循 `manifest.action_routes` `min_role: user` 白名单）
   - 宿主 -> iframe 响应：`{ channel: 'mp-plugin-bridge', version: 1, type: 'response', id, ok: true, data }` 或 `{ ..., ok: false, error }`（不含 `nonce`）
   - iframe -> 宿主就绪/高度/卸载：`{ channel: 'mp-plugin-bridge', version: 1, type: 'ready', nonce }`（附带转移 `MessagePort`）、`{ channel: 'mp-plugin-bridge', version: 1, type: 'resize', height, nonce }`、`{ channel: 'mp-plugin-bridge', version: 1, type: 'unload', nonce }`
   - 宿主 -> iframe 主题与设计令牌推送：`{ channel: 'mp-plugin-bridge', version: 1, type: 'theme', theme: 'dark' | 'light', colorScheme: 'dark' | 'light', tokens: Record<string, string> }`（不含 `nonce`）

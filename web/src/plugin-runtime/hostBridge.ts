@@ -201,7 +201,7 @@ export interface PluginMountContext {
   /** 当 surface === 'dashboard' 时标识当前注册的仪表盘组件 ID */
   widgetId?: string
   fetch: (input: string, init?: RequestInit) => Promise<Response>
-  /** 受限的同插件动作调用器：严格限定在本插件 /api/v1/plugin/<id>/action/* 范围内 */
+  /** 受限的同插件动作调用器：严格限定在本插件 /api/v1/plugin/<id>/action/* 范围内（遵循 manifest.action_routes min_role 白名单，未声明默认 admin） */
   callAction: <T = unknown>(actionPath: string, init?: PluginActionCallInit) => Promise<T>
   signUrl: (path: string) => Promise<string>
   toast: PluginToastApi

@@ -153,6 +153,74 @@ func (m *Manager) ResolveProxyMinRole(pluginID, restPath string) (minRole string
 	return role, true, nil
 }
 
+// ResolveActionMinRole 查询插件动作路由（/api/v1/plugin/{id}/action/*）要求的最低角色（"admin" 或 "user"）。
+//
+// 安全与 Fail-Closed 语义：
+//  1. 路径经 SanitizePluginActionPath 严格规范化，非法、穿越或保留前缀（/_internal、/_proxy）一律返回 "admin"；
+//  2. 插件不存在、未运行（state != StateRunning）或未启用（!enabled）时一律返回 "admin"；
+//     与 ResolveProxyMinRole 的差异：透明代理仅在 ServeProxy 阶段检查运行态而允许 ResolveProxyMinRole 查询静态配置，
+//     而动作路由直接面向 member-view 成员放行决策，因此在此处前置强制 running && enabled（与 member-view 运行态语义一致），
+//     同时不强绑定 sidebar_nav/ui:esm，使独立白名单动作也能按 manifest.action_routes 生效；
+//  3. 仅采用路径段边界前缀匹配（例如 /status 匹配 /status 与 /status/detail，绝不匹配 /status-admin），
+//     并跳过异常规则（非法前缀、保留前缀、根路径 "/" 声明 user）；
+//  4. 多条规则同时命中时遵循最长前缀优先；同等前缀长度冲突时取更严角色（"admin"）；
+//  5. 未配置 action_routes 或未命中任何规则时，一律 Fail-Closed 返回 "admin"。
+func (m *Manager) ResolveActionMinRole(pluginID, actionPath string) string {
+	if m == nil {
+		return "admin"
+	}
+	cleanAction, err := SanitizePluginActionPath(actionPath)
+	if err != nil {
+		return "admin"
+	}
+	mp := m.findPlugin(pluginID)
+	if mp == nil {
+		return "admin"
+	}
+	mp.mu.RLock()
+	manifest := mp.manifest
+	state := mp.state
+	enabled := mp.enabled
+	mp.mu.RUnlock()
+
+	if state != StateRunning || !enabled || len(manifest.ActionRoutes) == 0 {
+		return "admin"
+	}
+
+	bestLen := -1
+	resolved := "admin"
+	for _, rt := range manifest.ActionRoutes {
+		normPrefix, pErr := pluginsdk.ValidateActionRoutePrefix(rt.Prefix)
+		if pErr != nil {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(rt.MinRole))
+		if role == "" {
+			role = "admin"
+		}
+		if role != "admin" && role != "user" {
+			continue
+		}
+		if normPrefix == "/" && role == "user" {
+			continue
+		}
+		matched := cleanAction == normPrefix ||
+			normPrefix == "/" ||
+			strings.HasPrefix(cleanAction, normPrefix+"/")
+		if !matched {
+			continue
+		}
+		if len(normPrefix) > bestLen {
+			bestLen = len(normPrefix)
+			resolved = role
+		} else if len(normPrefix) == bestLen && role != "user" {
+			// 同等前缀长度冲突时取更严角色（admin）
+			resolved = "admin"
+		}
+	}
+	return resolved
+}
+
 // SignProxyURL 为浏览器 <img>、下载链接等无法携带 Authorization 头的场景签发绑定 plugin+path+TTL 的短时签名令牌。
 func (m *Manager) SignProxyURL(pluginID, restPath string, actor ProxyActor, ttl time.Duration) (ProxySignResult, error) {
 	mp := m.findPlugin(pluginID)
