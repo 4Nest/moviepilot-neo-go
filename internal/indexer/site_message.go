@@ -214,7 +214,11 @@ func (e *UserDataEngine) FetchMessageDetail(ctx context.Context, cli *http.Clien
 			return "", nil
 		}
 	}
-	return extractNexusPHPMessageDetailDecoded(body), nil
+	detail := extractNexusPHPMessageDetailDecoded(body)
+	if detail != "" {
+		detail = e.enrichCommentNotificationDetail(reqCtx, cli, site, base, dom, msg, body, detail)
+	}
+	return detail, nil
 }
 
 func (e *UserDataEngine) fetchMTeamUnreadMessages(ctx context.Context, cli *http.Client, site *ResolvedSite) (*SiteMessageFetchResult, error) {
@@ -2863,6 +2867,527 @@ func isSameSiteMessageURL(baseURL, domainHint, targetURL string) bool {
 		baseNorm := NormalizeDomain(bu.Hostname())
 		if baseNorm != "" && (targetNorm == baseNorm || strings.HasSuffix(targetNorm, "."+baseNorm)) {
 			return true
+		}
+	}
+	return false
+}
+
+type torrentCommentEntry struct {
+	ID      string
+	Author  string
+	Time    string
+	SentAt  time.Time
+	Content string
+}
+
+var (
+	reCommentDetailsLinkID = regexp.MustCompile(`(?i)details\.php\?[^"'#\s]*\bid=\d+`)
+	reCommentAnchorID      = regexp.MustCompile(`(?i)^(?:cid|comm|comment)?(\d+)$`)
+	reCommentPageParam     = regexp.MustCompile(`(?i)[?&]page=(\d+)`)
+)
+
+func isCommentNotificationMessage(title, detail string) bool {
+	if strings.Contains(detail, "评论内容") || strings.Contains(detail, "評論內容") {
+		return false
+	}
+	combined := strings.ToLower(strings.TrimSpace(title + "\n" + detail))
+	for _, kw := range []string{
+		"新评论", "新評論", "收到了新评论", "收到了新評論", "收到了评论", "收到了評論",
+		"new comment", "comment on your torrent", "received a comment",
+	} {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// enrichCommentNotificationDetail 当站内信属于「新评论」系统提醒且正文中仅附带同站种子详情链接时，
+// 按需跟进拉取对应评论楼层（优先按锚点或时间戳匹配）的评论者与评论正文并拼接返回。
+func (e *UserDataEngine) enrichCommentNotificationDetail(
+	ctx context.Context,
+	cli *http.Client,
+	site *ResolvedSite,
+	baseURL, dom string,
+	msg SiteMessage,
+	msgPageBody []byte,
+	detail string,
+) string {
+	if !isCommentNotificationMessage(msg.Title, detail) {
+		return detail
+	}
+	detailsURL := extractTorrentDetailsURLFromMessageBody(msgPageBody, baseURL, dom)
+	if detailsURL == "" {
+		return detail
+	}
+
+	comment, ok := e.fetchMatchingTorrentComment(ctx, cli, site, baseURL, dom, detailsURL, msg)
+	if !ok || strings.TrimSpace(comment.Content) == "" {
+		return detail
+	}
+
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(detail))
+	b.WriteString("\n\n")
+	if author := strings.TrimSpace(comment.Author); author != "" {
+		b.WriteString("评论者：")
+		b.WriteString(author)
+		b.WriteString("\n")
+	}
+	b.WriteString("评论内容：\n")
+	b.WriteString(strings.TrimSpace(comment.Content))
+	return sanitizeMessageContent(b.String())
+}
+
+func extractTorrentDetailsURLFromMessageBody(body []byte, baseURL, dom string) string {
+	doc, err := xhtml.Parse(bytes.NewReader(body))
+	if err != nil {
+		return ""
+	}
+	// 优先仅在显式站内信正文容器内查找，绝不误抓导航栏或页脚的无关链接
+	var roots []*xhtml.Node
+	var collectExplicit func(*xhtml.Node)
+	collectExplicit = func(n *xhtml.Node) {
+		if n == nil {
+			return
+		}
+		if n.Type == xhtml.ElementNode {
+			if isSiteMessageNoiseNode(n) {
+				return
+			}
+			cls := strings.ToLower(xhtmlAttr(n, "class"))
+			for _, tok := range strings.Fields(cls) {
+				if _, ok := explicitBodyTokens[tok]; ok {
+					roots = append(roots, n)
+					return
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			collectExplicit(c)
+		}
+	}
+	collectExplicit(doc)
+	if len(roots) == 0 {
+		if scope, _ := findMessageMainScope(doc); scope != nil {
+			roots = append(roots, scope)
+		}
+	}
+
+	for _, root := range roots {
+		var found string
+		var walk func(*xhtml.Node)
+		walk = func(n *xhtml.Node) {
+			if n == nil || found != "" {
+				return
+			}
+			if n.Type == xhtml.ElementNode {
+				if isSiteMessageNoiseNode(n) {
+					return
+				}
+				if strings.EqualFold(n.Data, "a") {
+					rawHref := decodeMessageHref(xhtmlAttr(n, "href"))
+					if reCommentDetailsLinkID.MatchString(rawHref) {
+						resolved := resolveSiteMessageHref(baseURL, rawHref)
+						if resolved != "" && isSameSiteMessageURL(baseURL, dom, resolved) {
+							found = resolved
+							return
+						}
+					}
+				}
+			}
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walk(c)
+			}
+		}
+		walk(root)
+		if found != "" {
+			return found
+		}
+	}
+	return ""
+}
+
+func (e *UserDataEngine) fetchMatchingTorrentComment(
+	ctx context.Context,
+	cli *http.Client,
+	site *ResolvedSite,
+	baseURL, dom, detailsURL string,
+	msg SiteMessage,
+) (torrentCommentEntry, bool) {
+	fetchPage := func(targetURL string) ([]byte, bool) {
+		if !isSameSiteMessageURL(baseURL, dom, targetURL) {
+			return nil, false
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return nil, false
+		}
+		applySiteMessageHeaders(req, site, false)
+		resp, err := cli.Do(req)
+		if err != nil {
+			return nil, false
+		}
+		defer resp.Body.Close()
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if rerr != nil || resp.StatusCode != http.StatusOK {
+			return nil, false
+		}
+		raw = decodeHTMLBytesToUTF8(raw, resp.Header.Get("Content-Type"), site.Def.Encoding)
+		if (resp.Request != nil && IsLoginRedirectURL(resp.Request.URL)) || looksLikeLoginRedirect(string(raw)) {
+			return nil, false
+		}
+		if resp.Request != nil && resp.Request.URL != nil && !isSameSiteMessageURL(baseURL, dom, resp.Request.URL.String()) {
+			return nil, false
+		}
+		return raw, true
+	}
+
+	pageBody, ok := fetchPage(detailsURL)
+	if !ok {
+		return torrentCommentEntry{}, false
+	}
+
+	anchorID := extractCommentAnchorID(detailsURL)
+	comments := parseNexusPHPTorrentComments(pageBody)
+	if picked, exact := pickMatchingTorrentComment(comments, anchorID, msg.SentAt); exact {
+		return picked, true
+	}
+
+	// 若未精确命中且存在评论末页分页链接，最多跟进一次末页以捕获最新评论
+	if anchorID == "" {
+		if lastPageURL := extractLastCommentPageURL(pageBody, baseURL, dom, detailsURL); lastPageURL != "" && lastPageURL != detailsURL {
+			if lastBody, lok := fetchPage(lastPageURL); lok {
+				lastComments := parseNexusPHPTorrentComments(lastBody)
+				if len(lastComments) > 0 {
+					if picked, ok := pickMatchingTorrentComment(lastComments, "", msg.SentAt); ok {
+						return picked, true
+					}
+					return lastComments[len(lastComments)-1], true
+				}
+			}
+		}
+	}
+
+	if picked, _ := pickMatchingTorrentComment(comments, anchorID, msg.SentAt); strings.TrimSpace(picked.Content) != "" {
+		return picked, true
+	}
+	return torrentCommentEntry{}, false
+}
+
+func extractCommentAnchorID(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || strings.TrimSpace(u.Fragment) == "" {
+		return ""
+	}
+	if m := reCommentAnchorID.FindStringSubmatch(strings.TrimSpace(u.Fragment)); len(m) > 1 {
+		return m[1]
+	}
+	return ""
+}
+
+func extractLastCommentPageURL(body []byte, baseURL, dom, currentURL string) string {
+	doc, err := xhtml.Parse(bytes.NewReader(body))
+	if err != nil {
+		return ""
+	}
+	curPage := 0
+	if m := reCommentPageParam.FindStringSubmatch(currentURL); len(m) > 1 {
+		curPage, _ = strconv.Atoi(m[1])
+	}
+	maxPage := curPage
+	bestURL := ""
+
+	var walk func(*xhtml.Node)
+	walk = func(n *xhtml.Node) {
+		if n == nil {
+			return
+		}
+		if n.Type == xhtml.ElementNode && strings.EqualFold(n.Data, "a") {
+			rawHref := decodeMessageHref(xhtmlAttr(n, "href"))
+			if reCommentDetailsLinkID.MatchString(rawHref) {
+				if pm := reCommentPageParam.FindStringSubmatch(rawHref); len(pm) > 1 {
+					if p, perr := strconv.Atoi(pm[1]); perr == nil && p > maxPage {
+						resolved := resolveSiteMessageHref(baseURL, rawHref)
+						if resolved != "" && isSameSiteMessageURL(baseURL, dom, resolved) {
+							maxPage = p
+							bestURL = resolved
+						}
+					}
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return bestURL
+}
+
+func parseNexusPHPTorrentComments(body []byte) []torrentCommentEntry {
+	doc, err := xhtml.Parse(bytes.NewReader(body))
+	if err != nil {
+		return nil
+	}
+
+	// 1. 现代改版评论卡片（如 audiences.me 的 .torrent-comment-shell / .forum-post-shell）
+	var modern []torrentCommentEntry
+	var walkModern func(*xhtml.Node)
+	walkModern = func(n *xhtml.Node) {
+		if n == nil {
+			return
+		}
+		if n.Type == xhtml.ElementNode && hasAnyClassToken(n, "torrent-comment-shell", "forum-post-shell") {
+			if ent, ok := parseModernTorrentCommentShell(n); ok {
+				modern = append(modern, ent)
+			}
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walkModern(c)
+		}
+	}
+	walkModern(doc)
+	if len(modern) > 0 {
+		return modern
+	}
+
+	// 2. 经典 NexusPHP 种子详情页评论列表（#startcomments 后的 <p class="sub"> + 紧随评论表）
+	return parseClassicNexusPHPComments(doc)
+}
+
+func parseModernTorrentCommentShell(shell *xhtml.Node) (torrentCommentEntry, bool) {
+	ent := torrentCommentEntry{
+		ID: strings.TrimSpace(xhtmlAttr(shell, "id")),
+	}
+	var headNode, bodyNode *xhtml.Node
+	var findParts func(*xhtml.Node)
+	findParts = func(n *xhtml.Node) {
+		if n == nil {
+			return
+		}
+		if n.Type == xhtml.ElementNode {
+			if headNode == nil && hasAnyClassToken(n, "torrent-comment-head", "forum-post-head") {
+				headNode = n
+			}
+			if bodyNode == nil && hasAnyClassToken(n, "torrent-comment-body__content", "forum-post-body__content") {
+				bodyNode = n
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			findParts(c)
+		}
+	}
+	findParts(shell)
+
+	if bodyNode == nil {
+		return torrentCommentEntry{}, false
+	}
+	ent.Content = cleanMessagePlainText(renderMessageNodeText(bodyNode))
+	if ent.Content == "" {
+		return torrentCommentEntry{}, false
+	}
+
+	if headNode != nil {
+		// 提取评论者（优先 .anon-name，跳过仅管理员可见的 .anon-admin-reveal 避免泄露或混入头衔）
+		var isAnon bool
+		var walkHead func(*xhtml.Node)
+		walkHead = func(n *xhtml.Node) {
+			if n == nil {
+				return
+			}
+			if n.Type == xhtml.ElementNode {
+				if hasAnyClassToken(n, "anon-admin-reveal") {
+					return
+				}
+				if hasAnyClassToken(n, "anon-name") {
+					if txt := strings.TrimSpace(renderInlineReadableText(n)); txt != "" {
+						ent.Author = txt
+						isAnon = true
+					}
+					return
+				}
+				if !isAnon && ent.Author == "" && strings.EqualFold(n.Data, "a") {
+					if strings.Contains(strings.ToLower(xhtmlAttr(n, "href")), "userdetails.php") {
+						if txt := strings.TrimSpace(renderInlineReadableText(n)); txt != "" {
+							ent.Author = txt
+						}
+					}
+				}
+				if ent.Time == "" && hasAnyClassToken(n, "torrent-comment-head__time", "forum-post-head__time") {
+					if dt := findDateTimeInNode(n, renderInlineReadableText(n)); dt != "" {
+						ent.Time = dt
+					}
+				}
+			}
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walkHead(c)
+			}
+		}
+		walkHead(headNode)
+		if ent.Time == "" {
+			ent.Time = findDateTimeInNode(headNode, renderInlineReadableText(headNode))
+		}
+		ent.SentAt = parseSiteMessageTime(ent.Time)
+	}
+	return ent, true
+}
+
+func parseClassicNexusPHPComments(doc *xhtml.Node) []torrentCommentEntry {
+	var startNode *xhtml.Node
+	var findStart func(*xhtml.Node)
+	findStart = func(n *xhtml.Node) {
+		if n == nil || startNode != nil {
+			return
+		}
+		if n.Type == xhtml.ElementNode && strings.EqualFold(strings.TrimSpace(xhtmlAttr(n, "id")), "startcomments") {
+			startNode = n
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			findStart(c)
+		}
+	}
+	findStart(doc)
+	if startNode == nil || startNode.Parent == nil {
+		return nil
+	}
+
+	var out []torrentCommentEntry
+	var pendingID, pendingAuthor, pendingTime string
+	for sib := startNode.NextSibling; sib != nil; sib = sib.NextSibling {
+		if sib.Type != xhtml.ElementNode {
+			continue
+		}
+		if strings.EqualFold(sib.Data, "p") && hasAnyClassToken(sib, "sub") {
+			pendingID, pendingAuthor, pendingTime = "", "", ""
+			plain := strings.TrimSpace(renderInlineReadableText(sib))
+			pendingTime = findDateTimeInNode(sib, plain)
+			if strings.Contains(plain, "匿名") || strings.Contains(strings.ToLower(plain), "anonymous") {
+				pendingAuthor = "匿名"
+			}
+			var scanSub func(*xhtml.Node)
+			scanSub = func(n *xhtml.Node) {
+				if n == nil {
+					return
+				}
+				if n.Type == xhtml.ElementNode && strings.EqualFold(n.Data, "a") {
+					if pendingID == "" {
+						if aid := extractCommentAnchorID("#" + xhtmlAttr(n, "id")); aid != "" {
+							pendingID = aid
+						} else if aid := extractCommentAnchorID(xhtmlAttr(n, "href")); aid != "" {
+							pendingID = aid
+						}
+					}
+					if pendingAuthor == "" && strings.Contains(strings.ToLower(xhtmlAttr(n, "href")), "userdetails.php") {
+						pendingAuthor = strings.TrimSpace(renderInlineReadableText(n))
+					}
+				}
+				for c := n.FirstChild; c != nil; c = c.NextSibling {
+					scanSub(c)
+				}
+			}
+			scanSub(sib)
+			continue
+		}
+		if strings.EqualFold(sib.Data, "table") && (pendingAuthor != "" || pendingTime != "" || pendingID != "") {
+			var bodyNode *xhtml.Node
+			var findBody func(*xhtml.Node)
+			findBody = func(n *xhtml.Node) {
+				if n == nil || bodyNode != nil {
+					return
+				}
+				if n.Type == xhtml.ElementNode {
+					if strings.EqualFold(n.Data, "div") && strings.HasPrefix(strings.ToLower(xhtmlAttr(n, "id")), "pid") {
+						bodyNode = n
+						return
+					}
+					if strings.EqualFold(n.Data, "td") && hasAnyClassToken(n, "text") {
+						bodyNode = n
+						return
+					}
+				}
+				for c := n.FirstChild; c != nil; c = c.NextSibling {
+					findBody(c)
+				}
+			}
+			findBody(sib)
+			if bodyNode != nil {
+				if content := cleanMessagePlainText(renderMessageNodeText(bodyNode)); content != "" {
+					out = append(out, torrentCommentEntry{
+						ID:      pendingID,
+						Author:  pendingAuthor,
+						Time:    pendingTime,
+						SentAt:  parseSiteMessageTime(pendingTime),
+						Content: content,
+					})
+				}
+			}
+			pendingID, pendingAuthor, pendingTime = "", "", ""
+		}
+	}
+	return out
+}
+
+func pickMatchingTorrentComment(comments []torrentCommentEntry, anchorID string, msgTime time.Time) (torrentCommentEntry, bool) {
+	if len(comments) == 0 {
+		return torrentCommentEntry{}, false
+	}
+	// 1. 优先精确匹配 URL 锚点 ID
+	if anchorID != "" {
+		for _, c := range comments {
+			if c.ID == anchorID {
+				return c, true
+			}
+		}
+	}
+	// 2. 其次按站内信时间精确匹配（±30 秒内取最接近的评论）
+	if !msgTime.IsZero() {
+		bestIdx := -1
+		bestDiff := 31 * time.Second
+		for i, c := range comments {
+			if c.SentAt.IsZero() {
+				continue
+			}
+			diff := c.SentAt.Sub(msgTime)
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= 30*time.Second && diff < bestDiff {
+				bestDiff = diff
+				bestIdx = i
+			}
+		}
+		if bestIdx >= 0 {
+			return comments[bestIdx], true
+		}
+	}
+	// 3. 回退取时间最新（或末尾）一条评论（exact=false，允许上层尝试评论末页）
+	latestIdx := len(comments) - 1
+	latestTime := comments[latestIdx].SentAt
+	for i, c := range comments {
+		if !c.SentAt.IsZero() && (latestTime.IsZero() || c.SentAt.After(latestTime)) {
+			latestTime = c.SentAt
+			latestIdx = i
+		}
+	}
+	return comments[latestIdx], false
+}
+
+func hasAnyClassToken(n *xhtml.Node, targets ...string) bool {
+	if n == nil || n.Type != xhtml.ElementNode {
+		return false
+	}
+	cls := strings.ToLower(xhtmlAttr(n, "class"))
+	if cls == "" {
+		return false
+	}
+	for _, tok := range strings.Fields(cls) {
+		for _, want := range targets {
+			if tok == want {
+				return true
+			}
 		}
 	}
 	return false
