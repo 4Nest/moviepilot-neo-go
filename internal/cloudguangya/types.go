@@ -24,6 +24,7 @@ const (
 	defaultPageSize        = 100
 	defaultAPIRateInterval = 500 * time.Millisecond
 	defaultDirCacheTTL     = 60 * time.Second
+	defaultIDIndexTTL      = 60 * time.Second
 	defaultLinkCacheTTL    = 20 * time.Minute
 	defaultQRLifetime      = 120 * time.Second
 )
@@ -37,9 +38,59 @@ var (
 	ErrAuthExpired = errors.New("光鸭云盘登录状态已过期，请重新扫码授权")
 	// ErrRapidUploadMiss 表示仅秒传模式（rapid_guangya）下 MD5 与 GCID/CID 均未命中秒传。
 	ErrRapidUploadMiss = errors.New("光鸭云盘秒传未命中（当前配置为仅秒传模式，已跳过上传）")
-	// ErrRootProtected 表示禁止删除或移动根目录。
+	// ErrRootProtected 表示禁止删除、移动或重命名根目录。
 	ErrRootProtected = errors.New("禁止删除或移动光鸭云盘根目录")
 )
+
+// quotaDataDTO 兼容光鸭空间接口不同版本字段命名（totalSpaceSize/usedSpaceSize 与 storageTotal/storageUsed）。
+type quotaDataDTO struct {
+	TotalSpaceSize *int64 `json:"totalSpaceSize"`
+	UsedSpaceSize  *int64 `json:"usedSpaceSize"`
+	StorageTotal   *int64 `json:"storageTotal"`
+	StorageUsed    *int64 `json:"storageUsed"`
+}
+
+func (q quotaDataDTO) resolve() (total, used int64, ok bool) {
+	if q.TotalSpaceSize != nil && (*q.TotalSpaceSize > 0 || q.StorageTotal == nil) {
+		total = *q.TotalSpaceSize
+		ok = true
+	} else if q.StorageTotal != nil {
+		total = *q.StorageTotal
+		ok = true
+	}
+	if q.UsedSpaceSize != nil && (*q.UsedSpaceSize > 0 || q.StorageUsed == nil) {
+		used = *q.UsedSpaceSize
+	} else if q.StorageUsed != nil {
+		used = *q.StorageUsed
+	}
+	return total, used, ok
+}
+
+// fileListItemDTO 兼容光鸭文件列表不同版本目录标识（resType 与 isFolder/isDir）。
+type fileListItemDTO struct {
+	FileID   string `json:"fileId"`
+	ParentID string `json:"parentId"`
+	FileName string `json:"fileName"`
+	FileSize int64  `json:"fileSize"`
+	ResType  *int   `json:"resType"`
+	IsFolder *bool  `json:"isFolder"`
+	IsDir    *bool  `json:"isDir"`
+	CTime    int64  `json:"ctime"`
+	UTime    int64  `json:"utime"`
+}
+
+func (it fileListItemDTO) isDir() bool {
+	if it.ResType != nil {
+		return *it.ResType == 2
+	}
+	if it.IsFolder != nil {
+		return *it.IsFolder
+	}
+	if it.IsDir != nil {
+		return *it.IsDir
+	}
+	return false
+}
 
 // Credential 保存光鸭云盘持久化凭据与设备标识。
 type Credential struct {
