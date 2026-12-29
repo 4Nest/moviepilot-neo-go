@@ -1087,7 +1087,7 @@ func isPurePinyinTitle(enName string) bool {
 var streamingPlatformMap = map[string]string{
 	"amzn": "AMZN", "amazon": "AMZN",
 	"nf": "NF", "netflix": "NF",
-	"atvp": "ATVP", "apple tv+": "Apple TV+", "apple tv": "Apple TV",
+	"atvp": "ATVP", "apple tv+": "Apple TV+", "apple tv": "Apple TV", "appletv+": "Apple TV+", "appletv": "Apple TV",
 	"dsnp": "DSNP", "disney+": "Disney+", "disney": "DSNP",
 	"pmtp": "PMTP", "paramount+": "Paramount+",
 	"hmax": "HMAX", "hbomax": "HMAX", "max": "Max",

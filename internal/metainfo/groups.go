@@ -621,7 +621,14 @@ func (m *releaseGroupMatcher) canMergeHyphenAtSegment(prevSeg, curSeg, combined,
 
 func (m *releaseGroupMatcher) isValidAtChainSegment(seg, prefixCtx string) bool {
 	cleaned := strings.TrimSpace(seg)
-	if cleaned == "" || reAtInvalidChar.MatchString(cleaned) {
+	if cleaned == "" {
+		return false
+	}
+	if strings.Contains(cleaned, " ") {
+		_, isPlat := streamingPlatformMap[strings.ToLower(cleaned)]
+		return isPlat
+	}
+	if reAtInvalidChar.MatchString(cleaned) {
 		return false
 	}
 	if m.isKnownGroupLiteral(cleaned) || m.isKnownHyphenGroupOrPlatform(cleaned) {
@@ -710,6 +717,17 @@ func (m *releaseGroupMatcher) scanAtSegmentLeft(title string, segEnd int) int {
 			segStart = prevStart
 		} else {
 			break
+		}
+	}
+	// 若左侧紧邻空格且与前词合并恰好构成已知含空格流媒体平台（如 "Apple TV+" / "Apple TV"），完整吸收以便后续与 webSource 去重
+	if segStart > 0 && title[segStart-1] == ' ' {
+		prevEnd := segStart - 1
+		prevStart := scanBasicAtTokenLeft(title, prevEnd)
+		if prevStart < prevEnd {
+			combined := title[prevStart:segEnd]
+			if _, ok := streamingPlatformMap[strings.ToLower(combined)]; ok {
+				segStart = prevStart
+			}
 		}
 	}
 	return segStart

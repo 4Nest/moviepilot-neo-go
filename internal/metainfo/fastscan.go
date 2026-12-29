@@ -406,11 +406,8 @@ func init() {
 		{"bd", tkFlag, "BD", true, true, ""},
 	}
 
-	// 将全部流媒体平台表并入同一个 DFA，免去 extractWebSource 的 FieldsFunc 切片分配
+	// 将全部流媒体平台表（含多词平台如 "apple tv+" / "apple tv"）并入同一个 DFA，免去 extractWebSource 的 FieldsFunc 切片分配
 	for k, canon := range streamingPlatformMap {
-		if strings.Contains(k, " ") {
-			continue // 多词平台（如 "apple tv+"）保留给词元匹配或一并加入
-		}
 		up := strings.ToUpper(k)
 		_, upperOnly := uppercaseOnlyPlatformTokens[up]
 		exactCase := ""
@@ -450,6 +447,7 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 		firstPixPos                                                                  = -1
 		firstPixVal                                                                  string
 		firstPlatformPos                                                             = -1
+		firstPlatformLen                                                             = 0
 		firstPlatformVal                                                             string
 		firstNonUpperCRPos                                                           = -1
 		effects                                                                      [6]string
@@ -704,12 +702,18 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 				}
 				return true
 			}
+			// 不带 `+` 的多词平台（如 "apple tv"）需位于括号/结构分隔符或技术词上下文，避免误伤普通英文片名
+			if e.raw == "apple tv" && !isMultiWordPlatformContext(scope, start, end) {
+				return true
+			}
 			// 跳过 DTS-HD MA 中的 MA
 			if e.normalized == "MA" && isPrecededByHDToken(scope, start) {
 				return true
 			}
-			if firstPlatformPos < 0 || start < firstPlatformPos {
+			tokLen := end - start
+			if firstPlatformPos < 0 || start < firstPlatformPos || (start == firstPlatformPos && tokLen > firstPlatformLen) {
 				firstPlatformPos = start
+				firstPlatformLen = tokLen
 				firstPlatformVal = e.normalized
 			}
 		}
@@ -1387,6 +1391,38 @@ func hasPlatformBoundary(s string, start, end int) bool {
 		}
 	}
 	return true
+}
+
+// isMultiWordPlatformContext 判断不带 `+` 的多词平台（如 "Apple TV"）是否位于技术/结构上下文，
+// 防止将普通空格片名（如 "[Sub] Big Apple TV Show - 01 [1080p]"）误识别为流媒体源。
+func isMultiWordPlatformContext(scope string, start, end int) bool {
+	if start == 0 && end == len(scope) {
+		return true
+	}
+	// 完整成对括号包裹：[Apple TV] / (Apple TV) / 【Apple TV】 / （Apple TV）
+	if start > 0 && end < len(scope) {
+		if (scope[start-1] == '[' && scope[end] == ']') || (scope[start-1] == '(' && scope[end] == ')') {
+			return true
+		}
+		if start >= 3 && end+3 <= len(scope) &&
+			((scope[start-3:start] == "【" && scope[end:end+3] == "】") ||
+				(scope[start-3:start] == "（" && scope[end:end+3] == "）")) {
+			return true
+		}
+	}
+	// 紧邻点/下划线/@/& 等技术段分隔符（如 1080p.Apple TV.WEB-DL / Apple TV@ADWeb）
+	if start > 0 {
+		if c := scope[start-1]; c == '.' || c == '_' || c == '@' || c == '&' {
+			return true
+		}
+	}
+	if end < len(scope) {
+		if c := scope[end]; c == '.' || c == '_' || c == '@' || c == '&' {
+			return true
+		}
+	}
+	// 空格分隔场景要求紧邻强技术词（如 1080p Apple TV WEB-DL）
+	return isCRInTechContext(scope, start, end)
 }
 
 func isPrecededByHDToken(scope string, start int) bool {
