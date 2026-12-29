@@ -545,6 +545,64 @@ func scoreTMDBProbeCandidate(q ScrapeQuery, res *TMDBDetailResult, candType doma
 	return score
 }
 
+// hasNonNotFoundHTTPStatus 检查错误文本中是否包含带明确 HTTP 状态上下文的非 404 状态码，
+// 严禁对裸三位数字做无上下文子串匹配，避免条目 ID（如 35004031、26401999、30429001）或 URL 误伤 404 判定。
+func hasNonNotFoundHTTPStatus(low string) bool {
+	for _, prefix := range []string{"http ", "status ", "status=", "status:", "statuscode ", "statuscode=", "statuscode:"} {
+		for _, code := range []string{"401", "403", "429", "500", "502", "503", "504"} {
+			if strings.Contains(low, prefix+code) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasMetadataNonNotFoundErrorSignal 判断错误是否带有明确的非 404 故障信号（限流/鉴权/5xx/取消/超时/传输故障）。
+func hasMetadataNonNotFoundErrorSignal(err error, low string) bool {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrDoubanRateLimited) ||
+		IsTMDBRateLimitError(err) ||
+		errors.Is(err, ErrMetadataProviderUnavailable) ||
+		errors.Is(err, ErrInvalidIMDBID) {
+		return true
+	}
+	if hasNonNotFoundHTTPStatus(low) {
+		return true
+	}
+	return strings.Contains(low, "timeout") ||
+		strings.Contains(low, "deadline") ||
+		strings.Contains(low, "timed out") ||
+		strings.Contains(low, "connection") ||
+		strings.Contains(low, "proxy") ||
+		strings.Contains(low, "canceled") ||
+		strings.Contains(low, "too many requests") ||
+		strings.Contains(low, "rate limit") ||
+		strings.Contains(low, "rate_limit")
+}
+
+// isMetadataNotFoundErr 判断元数据单源查询错误是否为明确的条目不存在（404 / 未找到），
+// 严格排除 401/403/429/5xx、超时与网络故障，避免真实上游错误被误归类为 ErrNoMetadataResult。
+func isMetadataNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNoMetadataResult) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	if hasMetadataNonNotFoundErrorSignal(err, low) {
+		return false
+	}
+	return strings.Contains(low, "tmdb http 404") ||
+		strings.Contains(low, "bangumi http 404") ||
+		strings.Contains(low, "tvdb http 404") ||
+		strings.Contains(low, "anilist http 404") ||
+		strings.Contains(low, "anilist 未找到指定番剧") ||
+		strings.Contains(low, "anilist graphql 错误: not found")
+}
+
 func (a *Aggregator) scrapeUncached(
 	ctx context.Context,
 	q ScrapeQuery,
@@ -601,7 +659,7 @@ func (a *Aggregator) scrapeUncached(
 				if found.Type != "" && found.Type != domain.MediaTypeUnknown {
 					q.MediaType = found.Type
 				}
-			} else if err != nil {
+			} else if err != nil && !isMetadataNotFoundErr(err) {
 				recordErr("tmdb_find_tvdb", err)
 			}
 		}
@@ -798,7 +856,9 @@ func (a *Aggregator) scrapeUncached(
 				phase2Force := q.ForceRefresh && (!probedTMDB || !isLite)
 				res, err := a.tmdb.getDetailWithOptions(ctx, q.MediaType, q.TMDBID, season, q.EpisodeGroup, isLite, wantTMDBCalendar, phase2Force)
 				if err != nil {
-					recordErr(SourceTMDB, err)
+					if !isMetadataNotFoundErr(err) {
+						recordErr(SourceTMDB, err)
+					}
 					return
 				}
 				m := res.Media
@@ -822,7 +882,9 @@ func (a *Aggregator) scrapeUncached(
 			defer fetchWG.Done()
 			info, err := a.douban.GetSubjectWithOptions(ctx, q.DoubanID, q.ForceRefresh)
 			if err != nil {
-				recordErr(SourceDouban, err)
+				if !isMetadataNotFoundErr(err) {
+					recordErr(SourceDouban, err)
+				}
 				return
 			}
 			dataMu.Lock()
@@ -837,7 +899,9 @@ func (a *Aggregator) scrapeUncached(
 			defer fetchWG.Done()
 			info, err := a.tvdb.GetSeriesExtended(ctx, q.TVDBID)
 			if err != nil {
-				recordErr(SourceTVDB, err)
+				if !isMetadataNotFoundErr(err) {
+					recordErr(SourceTVDB, err)
+				}
 				return
 			}
 			var cal []EpisodeAirInfo
@@ -863,7 +927,9 @@ func (a *Aggregator) scrapeUncached(
 			defer fetchWG.Done()
 			info, err := a.bangumi.GetSubject(ctx, q.BangumiID)
 			if err != nil {
-				recordErr(SourceBangumi, err)
+				if !isMetadataNotFoundErr(err) {
+					recordErr(SourceBangumi, err)
+				}
 				return
 			}
 			var cal []EpisodeAirInfo
@@ -889,7 +955,9 @@ func (a *Aggregator) scrapeUncached(
 			defer fetchWG.Done()
 			info, cal, err := a.anilist.GetMedia(ctx, q.AniListID)
 			if err != nil {
-				recordErr(SourceAniList, err)
+				if !isMetadataNotFoundErr(err) {
+					recordErr(SourceAniList, err)
+				}
 				return
 			}
 			dataMu.Lock()

@@ -2597,7 +2597,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		res, err := matcher.MatchTMDB(r.Context(), req)
 		if err != nil {
-			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			writeBridgeMetadataError(w, err)
 			return
 		}
 		if res == nil {
@@ -2706,7 +2706,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		lang := strings.TrimSpace(r.URL.Query().Get("language"))
 		res, err := m.caps.Metadata.GetTMDB(r.Context(), mediaType, tmdbID, lang)
 		if err != nil {
-			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+			writeBridgeMetadataError(w, err)
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, res)
@@ -2775,18 +2775,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 					Season:       req.Season,
 				})
 				if err != nil {
-					switch {
-					case errors.Is(err, ErrMetadataInvalidParam):
-						writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
-					case errors.Is(err, ErrMediaConvertRecursion):
-						writeBridgeJSON(w, http.StatusTooManyRequests, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
-					case errors.Is(err, ErrMetadataNotFound):
-						writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
-					case errors.Is(err, ErrMetadataUnavailable):
-						writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
-					default:
-						writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
-					}
+					writeBridgeMetadataError(w, err)
 					return
 				}
 				writeBridgeJSON(w, http.StatusOK, pluginsdk.MediaSearchResponse{
@@ -2802,18 +2791,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		res, err := m.caps.MediaSearch.SearchMedia(r.Context(), req)
 		if err != nil {
-			switch {
-			case errors.Is(err, ErrMetadataInvalidParam):
-				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
-			case errors.Is(err, ErrMediaConvertRecursion):
-				writeBridgeJSON(w, http.StatusTooManyRequests, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
-			case errors.Is(err, ErrMetadataNotFound):
-				writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
-			case errors.Is(err, ErrMetadataUnavailable):
-				writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
-			default:
-				writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
-			}
+			writeBridgeMetadataError(w, err)
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, res)
@@ -2870,7 +2848,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		res, err := dg.GetDouban(r.Context(), doubanID, strings.TrimSpace(r.URL.Query().Get("type")))
 		if err != nil {
-			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			writeBridgeMetadataError(w, err)
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, res)
@@ -3885,6 +3863,22 @@ func writeBridgeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeBridgeMetadataError(w http.ResponseWriter, err error) {
+	msg := sanitizeBridgeErrorText(err.Error())
+	switch {
+	case errors.Is(err, ErrMetadataInvalidParam):
+		writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: msg})
+	case errors.Is(err, ErrMediaConvertRecursion):
+		writeBridgeJSON(w, http.StatusTooManyRequests, pluginsdk.APIResponse{Success: false, Message: msg})
+	case errors.Is(err, ErrMetadataNotFound):
+		writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: msg})
+	case errors.Is(err, ErrMetadataUnavailable):
+		writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: msg})
+	default:
+		writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: msg})
+	}
 }
 
 func writeBridgePolicyDenied(w http.ResponseWriter, msg string) {
