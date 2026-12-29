@@ -1534,7 +1534,31 @@ func (s *Server) handleMediaRecognizeFile(w http.ResponseWriter, r *http.Request
 	})
 }
 
-var reScrapeSeasonDir = regexp.MustCompile(`(?i)^(season\s*\d+|specials|第\s*\d+\s*季)$`)
+func (s *Server) collectScrapeProtectedRoots(ctx context.Context, targetPaths ...string) []string {
+	protected := s.collectProtectedLibraryAndStrmRoots(ctx, true, targetPaths...)
+	allConfigRoots, _ := s.listConfiguredTransferRoots()
+	seen := make(map[string]struct{}, len(protected)+len(allConfigRoots))
+	out := make([]string, 0, len(protected)+len(allConfigRoots))
+	add := func(raw string) {
+		c := filepath.Clean(strings.TrimSpace(raw))
+		if c == "" || c == "." || c == "/" || !filepath.IsAbs(c) {
+			return
+		}
+		key := strings.ToLower(filepath.ToSlash(c))
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, c)
+	}
+	for _, r := range protected {
+		add(r)
+	}
+	for _, r := range allConfigRoots {
+		add(r)
+	}
+	return out
+}
 
 func (s *Server) resolveLocalScraper() *metadata.LocalScraper {
 	if s.deps.LocalScraper != nil {
@@ -1618,7 +1642,7 @@ func collectTVScrapeTargets(rootDir string) (targets []string, warnings []string
 			targets = append(targets, full)
 			continue
 		}
-		if !reScrapeSeasonDir.MatchString(strings.TrimSpace(e.Name())) {
+		if _, kind := metadata.ParseSeasonFolderName(e.Name()); kind == metadata.SeasonFolderNone {
 			continue
 		}
 		subEntries, serr := os.ReadDir(full)
@@ -2112,6 +2136,7 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 	}
 
 	targets := []string{cleanPath}
+	explicitShowRootDir := ""
 	var allWarnings []string
 	if !isFile && media.Type == domain.MediaTypeTV {
 		tvTargets, scanWarns, scanErr := collectTVScrapeTargets(cleanPath)
@@ -2122,8 +2147,18 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 		allWarnings = append(allWarnings, scanWarns...)
 		if len(tvTargets) > 0 {
 			targets = tvTargets
+			// 仅当用户显式选中的目录本身不是季目录且透入下级季目录收集到单集时，固定其为剧集根目录
+			if _, selfSeasonKind := metadata.ParseSeasonFolderName(filepath.Base(cleanPath)); selfSeasonKind == metadata.SeasonFolderNone {
+				for _, tp := range tvTargets {
+					if filepath.Dir(tp) != cleanPath {
+						explicitShowRootDir = cleanPath
+						break
+					}
+				}
+			}
 		}
 	}
+	protectedRoots := s.collectScrapeProtectedRoots(ctx, targets...)
 
 	var (
 		writtenFiles []string
@@ -2190,15 +2225,17 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		rep, serr := scraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
-			DestPath:     tp,
-			Media:        media,
-			Parsed:       targetParsed,
-			Season:       season,
-			HasSeason:    hasSeason,
-			Episodes:     episodes,
-			EpisodeGroup: epGroup,
-			Switches:     targetSW,
-			Logger:       logger,
+			DestPath:       tp,
+			ShowRootDir:    explicitShowRootDir,
+			ProtectedRoots: protectedRoots,
+			Media:          media,
+			Parsed:         targetParsed,
+			Season:         season,
+			HasSeason:      hasSeason,
+			Episodes:       episodes,
+			EpisodeGroup:   epGroup,
+			Switches:       targetSW,
+			Logger:         logger,
 		})
 		if serr != nil {
 			scrapeErrs = append(scrapeErrs, fmt.Sprintf("%s: %v", filepath.Base(tp), serr))

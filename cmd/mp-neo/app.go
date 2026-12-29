@@ -585,10 +585,13 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Logger: logMgr.Logger(domain.ScopeTransfer),
 	})
 	transferScraper := &transferScraperAdapter{
-		scraper:  localScraper,
-		database: database,
-		events:   bus,
-		logger:   logMgr.Logger(domain.ScopeTransfer),
+		scraper:          localScraper,
+		database:         database,
+		catMatcher:       catMatcher,
+		defaultLocalRoot: localRoot,
+		defaultStrmRoot:  defaultStrmRoot,
+		events:           bus,
+		logger:           logMgr.Logger(domain.ScopeTransfer),
 	}
 	transferChain := chain.NewTransferChain(chain.TransferChainDeps{
 		Projector: projector,
@@ -795,15 +798,17 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		BetweenSearch:  1500 * time.Millisecond,
 		Logger:         logMgr.Logger(domain.ScopeWorkflow),
 		Media: &workflowMediaGateway{
-			mediaChain:   mediaChain,
-			metaAdapter:  metaAdapter,
-			metaAgg:      metaAgg,
-			database:     database,
-			catMatcher:   catMatcher,
-			libChecker:   libraryChecker,
-			localScraper: localScraper,
-			events:       bus,
-			logger:       logMgr.Logger(domain.ScopeWorkflow),
+			mediaChain:       mediaChain,
+			metaAdapter:      metaAdapter,
+			metaAgg:          metaAgg,
+			database:         database,
+			catMatcher:       catMatcher,
+			defaultLocalRoot: localRoot,
+			defaultStrmRoot:  defaultStrmRoot,
+			libChecker:       libraryChecker,
+			localScraper:     localScraper,
+			events:           bus,
+			logger:           logMgr.Logger(domain.ScopeWorkflow),
 		},
 		Search: &workflowSearchGateway{
 			searchChain: searchChain,
@@ -6514,10 +6519,133 @@ func (g *workflowSubscribeGateway) Add(ctx context.Context, req workflow.Subscri
 }
 
 type transferScraperAdapter struct {
-	scraper  *metadata.LocalScraper
-	database *db.DB
-	events   domain.EventPublisher
-	logger   *slog.Logger
+	scraper          *metadata.LocalScraper
+	database         *db.DB
+	catMatcher       *metainfo.CategoryMatcher
+	defaultLocalRoot string
+	defaultStrmRoot  string
+	events           domain.EventPublisher
+	logger           *slog.Logger
+}
+
+func collectScrapeProtectedRootsForApp(
+	ctx context.Context,
+	database *db.DB,
+	catMatcher *metainfo.CategoryMatcher,
+	extraRoots ...string,
+) []string {
+	var baseRoots []string
+	baseSeen := make(map[string]struct{}, 8)
+	addBase := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || domain.HasDotDotSegment(trimmed) {
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+			return
+		}
+		key := strings.ToLower(filepath.ToSlash(clean))
+		if _, dup := baseSeen[key]; dup {
+			return
+		}
+		baseSeen[key] = struct{}{}
+		baseRoots = append(baseRoots, clean)
+	}
+	for _, r := range extraRoots {
+		addBase(r)
+	}
+
+	typeDirs := []string{"电影", "电视剧", "动漫", "纪录片", "综艺", "Movies", "Movie", "TV", "Shows", "Series", "Anime"}
+	typeSeen := make(map[string]struct{}, len(typeDirs)+4)
+	for _, td := range typeDirs {
+		typeSeen[strings.ToLower(td)] = struct{}{}
+	}
+	catSeen := make(map[string]struct{}, 16)
+	var catDirs []string
+	addCat := func(raw string) {
+		prefixes, ok := domain.CategoryPathPrefixes(raw)
+		if !ok {
+			return
+		}
+		for _, p := range prefixes {
+			key := strings.ToLower(p)
+			if _, dup := catSeen[key]; dup {
+				continue
+			}
+			catSeen[key] = struct{}{}
+			catDirs = append(catDirs, p)
+		}
+	}
+	if catMatcher != nil {
+		cfg := catMatcher.Config()
+		for _, r := range cfg.Movie {
+			addCat(r.Name)
+		}
+		for _, r := range cfg.TV {
+			addCat(r.Name)
+		}
+	}
+	if database != nil {
+		if raw, ok, err := database.GetConfig(ctx, "Directories"); err == nil && ok && raw != nil {
+			if arr, ok := raw.([]any); ok {
+				for _, item := range arr {
+					m, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					for _, k := range []string{"library_path", "dir_dest_path", "download_path", "dir_src_path", "path", "strm_output_dir"} {
+						if v, exists := m[k]; exists && v != nil {
+							s := strings.TrimSpace(fmt.Sprint(v))
+							if s != "" && s != "<nil>" {
+								addBase(s)
+							}
+						}
+					}
+					if mt := strings.TrimSpace(fmt.Sprint(m["media_type"])); mt != "" && mt != "<nil>" && !strings.ContainsAny(mt, `/\`) {
+						if _, dup := typeSeen[strings.ToLower(mt)]; !dup {
+							typeSeen[strings.ToLower(mt)] = struct{}{}
+							typeDirs = append(typeDirs, mt)
+						}
+					}
+					if mc := strings.TrimSpace(fmt.Sprint(m["media_category"])); mc != "" && mc != "<nil>" {
+						addCat(mc)
+					}
+				}
+			}
+		}
+	}
+	if len(baseRoots) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(baseRoots)*(1+len(typeDirs)+len(catDirs)))
+	outSeen := make(map[string]struct{}, len(baseRoots)*4)
+	addOut := func(p string) {
+		clean := filepath.Clean(strings.TrimSpace(p))
+		if clean == "" || clean == "." || clean == "/" || !filepath.IsAbs(clean) {
+			return
+		}
+		key := strings.ToLower(filepath.ToSlash(clean))
+		if _, dup := outSeen[key]; dup {
+			return
+		}
+		outSeen[key] = struct{}{}
+		out = append(out, clean)
+	}
+	for _, root := range baseRoots {
+		addOut(root)
+		for _, td := range typeDirs {
+			typePath := filepath.Join(root, td)
+			addOut(typePath)
+			for _, cd := range catDirs {
+				addOut(filepath.Join(typePath, filepath.FromSlash(cd)))
+			}
+		}
+		for _, cd := range catDirs {
+			addOut(filepath.Join(root, filepath.FromSlash(cd)))
+		}
+	}
+	return out
 }
 
 var _ chain.TransferMetadataScraper = (*transferScraperAdapter)(nil)
@@ -6602,16 +6730,25 @@ func (a *transferScraperAdapter) ScrapeAfterTransfer(ctx context.Context, task c
 		// 目标已存在跳过整理时，仅以 missingOnly 语义补齐缺失 NFO/图片，严禁覆写既有文件
 		switches = switches.WithoutOverwrite()
 	}
+	var extraProtected []string
+	destStor := strings.ToLower(strings.TrimSpace(outcome.DestStorage))
+	if !isCloudStorageLabel(destStor) && strings.TrimSpace(task.DestRoot) != "" {
+		extraProtected = append(extraProtected, task.DestRoot)
+	}
+	extraProtected = append(extraProtected, a.defaultLocalRoot, a.defaultStrmRoot)
+	protectedRoots := collectScrapeProtectedRootsForApp(ctx, a.database, a.catMatcher, extraProtected...)
+
 	report, err := a.scraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
-		DestPath:     targetPath,
-		Media:        task.Media,
-		Parsed:       task.Parsed,
-		Season:       task.Season,
-		HasSeason:    task.HasSeason,
-		Episodes:     task.Episodes,
-		EpisodeGroup: task.EpisodeGroup,
-		Switches:     switches,
-		Logger:       a.logger,
+		DestPath:       targetPath,
+		ProtectedRoots: protectedRoots,
+		Media:          task.Media,
+		Parsed:         task.Parsed,
+		Season:         task.Season,
+		HasSeason:      task.HasSeason,
+		Episodes:       task.Episodes,
+		EpisodeGroup:   task.EpisodeGroup,
+		Switches:       switches,
+		Logger:         a.logger,
 	})
 	if err == nil && report != nil {
 		publishMediaScrapedEvent(ctx, a.events, targetPath, task.Media, task.Season, task.HasSeason, task.Episodes)
@@ -6620,15 +6757,17 @@ func (a *transferScraperAdapter) ScrapeAfterTransfer(ctx context.Context, task c
 }
 
 type workflowMediaGateway struct {
-	mediaChain   *chain.MediaChain
-	metaAdapter  *chain.MetadataAggregatorAdapter
-	metaAgg      *metadata.Aggregator
-	database     *db.DB
-	catMatcher   *metainfo.CategoryMatcher
-	libChecker   *dbAndMediaServerLibraryChecker
-	localScraper *metadata.LocalScraper
-	events       domain.EventPublisher
-	logger       *slog.Logger
+	mediaChain       *chain.MediaChain
+	metaAdapter      *chain.MetadataAggregatorAdapter
+	metaAgg          *metadata.Aggregator
+	database         *db.DB
+	catMatcher       *metainfo.CategoryMatcher
+	defaultLocalRoot string
+	defaultStrmRoot  string
+	libChecker       *dbAndMediaServerLibraryChecker
+	localScraper     *metadata.LocalScraper
+	events           domain.EventPublisher
+	logger           *slog.Logger
 }
 
 var _ workflow.MediaGateway = (*workflowMediaGateway)(nil)
@@ -6670,16 +6809,18 @@ func (g *workflowMediaGateway) ScrapeMetadata(ctx context.Context, file workflow
 	}
 	switches := loadScrapingSwitchesFromDB(ctx, g.database)
 	episodes := extractEpisodesFromParsed(meta)
+	protectedRoots := collectScrapeProtectedRootsForApp(ctx, g.database, g.catMatcher, g.defaultLocalRoot, g.defaultStrmRoot)
 	report, err := g.localScraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
-		DestPath:     file.Path,
-		Media:        media,
-		Parsed:       meta,
-		Season:       season,
-		HasSeason:    hasSeason,
-		Episodes:     episodes,
-		EpisodeGroup: epGroup,
-		Switches:     switches,
-		Logger:       g.logger,
+		DestPath:       file.Path,
+		ProtectedRoots: protectedRoots,
+		Media:          media,
+		Parsed:         meta,
+		Season:         season,
+		HasSeason:      hasSeason,
+		Episodes:       episodes,
+		EpisodeGroup:   epGroup,
+		Switches:       switches,
+		Logger:         g.logger,
 	})
 	if err != nil {
 		if g.logger != nil {
