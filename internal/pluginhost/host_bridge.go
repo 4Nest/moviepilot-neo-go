@@ -167,6 +167,7 @@ func (m *Manager) HostFeatures() []string {
 		return nil
 	}
 	features := []string{
+		pluginsdk.HostFeatureActionMinRole,
 		pluginsdk.HostFeatureCapabilitiesEndpoint,
 		pluginsdk.HostFeatureCrossPluginRPC,
 		pluginsdk.HostFeatureEpisodeRemapHook,

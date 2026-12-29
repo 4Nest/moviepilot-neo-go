@@ -2802,5 +2802,102 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
         useAuthStore.setState({ token: prevToken })
       }
     })
+
+    it('普通成员在 ESM 与社区沙箱 iframe 场景下均可通过 callAction 携带成员 JWT 调用声明为 user 的插件动作', async () => {
+      const origAuthState = useAuthStore.getState()
+      vi.spyOn(useAuthStore, 'getState').mockReturnValue({
+        ...origAuthState,
+        token: 'member-jwt-token',
+        user: {
+          id: 2,
+          name: 'alice',
+          is_active: true,
+          is_superuser: false,
+        } as typeof origAuthState.user,
+      })
+
+      const calls: Array<{ url: string; method: string; auth: string | null }> = []
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input)
+        const headers = new Headers(init?.headers)
+        calls.push({
+          url,
+          method: (init?.method || 'GET').toUpperCase(),
+          auth: headers.get('Authorization'),
+        })
+        return new Response(JSON.stringify({ success: true, data: { actor: 'alice', role: 'user' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      })
+
+      // 1. ESM Shadow DOM 上下文调用 ctx.callAction('/status')
+      const esmManaged = createPluginMountContext({
+        pluginId: 'MemberActionPlug',
+        trustLevel: 'verified',
+        portalRoot: null,
+      })
+      const esmRes = await esmManaged.ctx.callAction<{ success: boolean; data: { actor: string; role: string } }>('/status')
+      expect(esmRes.data).toEqual({ actor: 'alice', role: 'user' })
+      expect(calls[0]).toEqual({
+        url: '/api/v1/plugin/MemberActionPlug/action/status',
+        method: 'GET',
+        auth: 'Bearer member-jwt-token',
+      })
+      esmManaged.dispose()
+
+      // 2. Community 沙箱 iframe postMessage 桥转发 method: 'callAction'
+      const iframe = document.createElement('iframe')
+      const nonce = 'member-action-bridge-nonce'
+      iframe.setAttribute('src', `/api/v1/plugin/assets/MemberActionPlug/ui/index.html#${MP_PLUGIN_BRIDGE_NONCE_PARAM}=${nonce}`)
+      const posted: Array<Record<string, unknown>> = []
+      const fakeWin = { postMessage: (msg: Record<string, unknown>) => posted.push(msg) } as unknown as Window
+      Object.defineProperty(iframe, 'contentWindow', { value: fakeWin, configurable: true })
+
+      const iframeManaged = createPluginMountContext({
+        pluginId: 'MemberActionPlug',
+        trustLevel: 'community',
+        portalRoot: null,
+      })
+      const detach = attachCommunityIframeBridge(iframe, iframeManaged.ctx, { nonce })
+      try {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: fakeWin,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce },
+          }),
+        )
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            origin: 'null',
+            source: fakeWin,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'member-act-1',
+              nonce,
+              method: 'callAction',
+              payload: { action: '/items/list', method: 'POST', body: { page: 1 } },
+            },
+          }),
+        )
+
+        await waitFor(() => {
+          expect(posted.some(m => m.type === 'response' && m.id === 'member-act-1')).toBe(true)
+        })
+        const respMsg = posted.find(m => m.type === 'response' && m.id === 'member-act-1')
+        expect(respMsg?.ok).toBe(true)
+        expect(calls[1]).toEqual({
+          url: '/api/v1/plugin/MemberActionPlug/action/items/list',
+          method: 'POST',
+          auth: 'Bearer member-jwt-token',
+        })
+      } finally {
+        detach()
+        iframeManaged.dispose()
+      }
+    })
   })
 })
