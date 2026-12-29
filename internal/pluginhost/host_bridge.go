@@ -271,7 +271,10 @@ func (m *Manager) HostFeatures() []string {
 		features = append(features, pluginsdk.HostFeatureStorageMove)
 	}
 	if m.caps.MediaRecognize != nil {
-		features = append(features, pluginsdk.HostFeatureMediaRecognize)
+		features = append(features,
+			pluginsdk.HostFeatureMediaRecognize,
+			pluginsdk.HostFeatureMediaRecognizeIdentity,
+		)
 	}
 	if m.caps.MediaSearch != nil {
 		features = append(features, pluginsdk.HostFeatureMetadataSearchIMDB)
@@ -2514,7 +2517,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		res, err := m.caps.MediaRecognize.Recognize(r.Context(), req)
 		if err != nil {
-			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, res)

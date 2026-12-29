@@ -135,6 +135,11 @@ func NewMetadataAggregatorAdapter(agg *metadata.Aggregator, tmdb *metadata.TMDBC
 	return &MetadataAggregatorAdapter{agg: agg, tmdb: tmdb}
 }
 
+// HasMetadataProvider 返回底层聚合器是否至少装配了一个可用元数据提供者。
+func (a *MetadataAggregatorAdapter) HasMetadataProvider() bool {
+	return a != nil && a.agg != nil && a.agg.HasConfiguredProvider()
+}
+
 func (a *MetadataAggregatorAdapter) SearchMedia(ctx context.Context, keyword string, mtype domain.MediaType, page int) ([]domain.MediaInfo, error) {
 	var tmdbErr error
 	if a.tmdb != nil && a.tmdb.IsConfigured() {

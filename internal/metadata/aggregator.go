@@ -109,6 +109,18 @@ func (a *Aggregator) HasTMDB() bool {
 	return a != nil && a.tmdb != nil && a.tmdb.IsConfigured()
 }
 
+// HasConfiguredProvider 返回聚合器是否至少装配了一个可用的元数据提供者。
+func (a *Aggregator) HasConfiguredProvider() bool {
+	if a == nil {
+		return false
+	}
+	return (a.tmdb != nil && a.tmdb.IsConfigured()) ||
+		a.douban != nil ||
+		(a.tvdb != nil && a.tvdb.IsConfigured()) ||
+		a.bangumi != nil ||
+		a.anilist != nil
+}
+
 // TMDB 返回聚合器内部绑定的 TMDB 客户端实例（只读引用，供本地刮削器复用缓存与详情接口）。
 func (a *Aggregator) TMDB() *TMDBClient {
 	if a == nil {
@@ -167,7 +179,7 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 						"remaining_sec", int(rem.Seconds()),
 					)
 				}
-				return nil, fmt.Errorf("缓存命中：未匹配到对应影视条目（负缓存剩余 %s）", remStr)
+				return nil, fmt.Errorf("%w: 缓存命中：未匹配到对应影视条目（负缓存剩余 %s）", ErrNoMetadataResult, remStr)
 			}
 		} else if !isRecognizeCache && a.detailCache != nil {
 			if cached, hit := a.detailCache.get(detailKey); hit && cached != nil {

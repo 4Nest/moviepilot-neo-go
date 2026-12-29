@@ -117,7 +117,10 @@ const (
 	HostFeatureStorageDelete              = "storage.delete.v1"
 	// HostFeatureStorageMove 表示宿主支持 POST /host/v1/storage/move 受控本地文件/目录移动（需独立高危权限 storage:move）。
 	HostFeatureStorageMove                = "storage.move.v1"
-	HostFeatureMediaRecognize       = "media.recognize.v1"
+	HostFeatureMediaRecognize = "media.recognize.v1"
+	// HostFeatureMediaRecognizeIdentity 表示宿主 /host/v1/media/recognize 响应显式区分「元数据识别成功」与「仅本地解析」，
+	// 提供 recognized、规范化 media_source / media_id，以及元数据查询瞬时异常降级信号 degraded / error_code。
+	HostFeatureMediaRecognizeIdentity = "media.recognize.identity.v1"
 	HostFeatureMediaServerRefresh   = "mediaserver.refresh.v1"
 	HostFeatureCrossPluginRPC       = "plugin.call.v1"
 	// HostFeatureActionMinRole 表示宿主支持 manifest.action_routes 动作级 min_role 白名单，
@@ -1153,8 +1156,27 @@ type MediaRecognizeRequest struct {
 	Season    *int     `json:"season,omitempty"`
 }
 
+// MediaRecognize 降级错误码枚举（仅在 Recognized=false 且 Degraded=true 时填充，严禁透出原始 URL/IP/凭据等敏感细节）。
+const (
+	MediaRecognizeErrTimeout       = "timeout"
+	MediaRecognizeErrCanceled      = "canceled"
+	MediaRecognizeErrRateLimited   = "rate_limited"
+	MediaRecognizeErrUpstreamError = "upstream_error"
+	MediaRecognizeErrUnavailable   = "unavailable"
+)
+
 // MediaRecognizeResponse 返回 NeoLex v2 识别后的结构化媒体信息。
+//
+// 识别语义（能力标识 HostFeatureMediaRecognizeIdentity）：
+//   - 元数据命中有效身份：Recognized=true，同时填充规范化 MediaSource 与 MediaID，Degraded=false、ErrorCode=""；
+//   - 仅本地解析且确认无匹配：Recognized=false、Degraded=false、ErrorCode=""，仍返回本地解析字段（Title/Year/Type/Season/Episode 等）；
+//   - 未命中元数据且元数据查询发生瞬时异常或不可用：Recognized=false、Degraded=true，并填充脱敏 ErrorCode 枚举。
 type MediaRecognizeResponse struct {
+	Recognized      bool             `json:"recognized"`
+	MediaSource     string           `json:"media_source,omitempty"`
+	MediaID         string           `json:"media_id,omitempty"`
+	Degraded        bool             `json:"degraded,omitempty"`
+	ErrorCode       string           `json:"error_code,omitempty"`
 	Title           string           `json:"title,omitempty"`
 	EnTitle         string           `json:"en_title,omitempty"`
 	OriginalTitle   string           `json:"original_title,omitempty"`
