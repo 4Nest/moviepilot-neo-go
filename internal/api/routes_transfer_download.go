@@ -969,6 +969,141 @@ func (s *Server) inferSeasonEpisodesFromDownloaderFiles(ctx context.Context, dlN
 	return outSeason, outEp
 }
 
+type downloadInstanceError struct {
+	Downloader string `json:"downloader"`
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+}
+
+func truncateDownloadErrRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+func classifyDownloadListError(dlName string, err error) downloadInstanceError {
+	name := strings.TrimSpace(dlName)
+	if name == "" {
+		name = "默认下载器"
+	}
+	detail := truncateDownloadErrRunes(err.Error(), 240)
+	switch {
+	case errors.Is(err, downloader.ErrDownloaderNotFound):
+		return downloadInstanceError{
+			Downloader: name,
+			Code:       "not_found",
+			Message:    fmt.Sprintf("下载器「%s」不存在或未启用", name),
+		}
+	case errors.Is(err, downloader.ErrResponseTooLarge):
+		return downloadInstanceError{
+			Downloader: name,
+			Code:       "response_too_large",
+			Message:    fmt.Sprintf("下载器「%s」返回任务列表超过大小上限：%s", name, detail),
+		}
+	case errors.Is(err, downloader.ErrResponseDecode):
+		return downloadInstanceError{
+			Downloader: name,
+			Code:       "decode_failed",
+			Message:    fmt.Sprintf("下载器「%s」返回任务列表解析失败：%s", name, detail),
+		}
+	case errors.Is(err, context.DeadlineExceeded):
+		return downloadInstanceError{
+			Downloader: name,
+			Code:       "timeout",
+			Message:    fmt.Sprintf("下载器「%s」查询任务列表超时", name),
+		}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return downloadInstanceError{
+			Downloader: name,
+			Code:       "timeout",
+			Message:    fmt.Sprintf("下载器「%s」连接超时：%s", name, detail),
+		}
+	}
+	var dErr *downloader.DriverError
+	if errors.As(err, &dErr) {
+		low := strings.ToLower(dErr.Message)
+		switch {
+		case dErr.StatusCode == http.StatusUnauthorized || dErr.StatusCode == http.StatusForbidden ||
+			strings.Contains(low, "登录失败") || strings.Contains(low, "认证失败"):
+			return downloadInstanceError{
+				Downloader: name,
+				Code:       "auth_failed",
+				Message:    fmt.Sprintf("下载器「%s」认证失败：%s", name, detail),
+			}
+		case strings.Contains(low, "timeout") || strings.Contains(low, "deadline"):
+			return downloadInstanceError{
+				Downloader: name,
+				Code:       "timeout",
+				Message:    fmt.Sprintf("下载器「%s」请求超时：%s", name, detail),
+			}
+		case strings.Contains(low, "连接失败") || strings.Contains(low, "connection refused") || strings.Contains(low, "no such host"):
+			return downloadInstanceError{
+				Downloader: name,
+				Code:       "connect_failed",
+				Message:    fmt.Sprintf("下载器「%s」连接失败：%s", name, detail),
+			}
+		default:
+			return downloadInstanceError{
+				Downloader: name,
+				Code:       "driver_error",
+				Message:    fmt.Sprintf("下载器「%s」查询失败：%s", name, detail),
+			}
+		}
+	}
+	low := strings.ToLower(detail)
+	if strings.Contains(low, "connection refused") || strings.Contains(low, "connect") || strings.Contains(low, "eof") {
+		return downloadInstanceError{
+			Downloader: name,
+			Code:       "connect_failed",
+			Message:    fmt.Sprintf("下载器「%s」网络异常：%s", name, detail),
+		}
+	}
+	return downloadInstanceError{
+		Downloader: name,
+		Code:       "request_error",
+		Message:    fmt.Sprintf("下载器「%s」查询失败：%s", name, detail),
+	}
+}
+
+// encodeASCIISafeHeaderJSON 将结构体编码为纯 ASCII 合法 JSON（非 ASCII 字符转义为 \uXXXX），
+// 确保满足 RFC 7230 HTTP 响应头字符集约束且前后端可直接 JSON.parse / json.Unmarshal。
+func encodeASCIISafeHeaderJSON(v any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw) + 32)
+	for _, r := range string(raw) {
+		switch {
+		case r == '\r' || r == '\n':
+			b.WriteByte(' ')
+		case r >= 0x20 && r <= 0x7e:
+			b.WriteRune(r)
+		case r <= 0xffff:
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			// 非 BMP 字符按 UTF-16 代理对编码，保持标准 JSON 兼容
+			r1, r2 := encodeSurrogatePair(r)
+			fmt.Fprintf(&b, "\\u%04x\\u%04x", r1, r2)
+		}
+	}
+	return b.String()
+}
+
+func encodeSurrogatePair(r rune) (rune, rune) {
+	r -= 0x10000
+	return 0xd800 + ((r >> 10) & 0x3ff), 0xdc00 + (r & 0x3ff)
+}
+
 func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Downloader == nil {
 		writeJSON(w, http.StatusOK, []any{})
@@ -989,6 +1124,7 @@ func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
 	entries := make([]dlEntry, 0)
 	hashes := make([]string, 0)
 	completedCandidateHashes := make([]string, 0)
+	instanceErrors := make([]downloadInstanceError, 0)
 	for _, n := range names {
 		// 对齐老 Neo GET /api/v1/download/（DownloadChain.downloading）：
 		// 默认仅返回带 TORRENT_TAG 的未完成任务（不混入其他系统如 nesutomediasys 的外部任务）；
@@ -1003,6 +1139,7 @@ func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
 		}
 		items, err := s.deps.Downloader.ListTorrents(r.Context(), n, listFilter)
 		if err != nil {
+			instanceErrors = append(instanceErrors, classifyDownloadListError(n, err))
 			continue
 		}
 		for _, t := range items {
@@ -1026,6 +1163,40 @@ func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
 			if strings.TrimSpace(t.Hash) != "" {
 				hashes = append(hashes, t.Hash)
 			}
+		}
+	}
+
+	// 单实例失败或全部目标实例均失败：不再静默返回 HTTP 200 []，返回明确错误与实例原因
+	if len(names) > 0 && len(instanceErrors) == len(names) {
+		msgs := make([]string, 0, len(instanceErrors))
+		allTimeout := true
+		for _, ie := range instanceErrors {
+			msgs = append(msgs, ie.Message)
+			if ie.Code != "timeout" {
+				allTimeout = false
+			}
+		}
+		statusCode := http.StatusBadGateway
+		if len(instanceErrors) == 1 && instanceErrors[0].Code == "not_found" {
+			statusCode = http.StatusNotFound
+		} else if allTimeout {
+			statusCode = http.StatusGatewayTimeout
+		}
+		summary := strings.Join(msgs, "；")
+		writeJSON(w, statusCode, map[string]any{
+			"success": false,
+			"message": summary,
+			"detail":  summary,
+			"errors":  instanceErrors,
+		})
+		return
+	}
+
+	// 多实例部分失败：保留健康实例任务列表并保持数组 JSON 结构向后兼容，通过响应头透出缺失实例与原因
+	if len(instanceErrors) > 0 {
+		w.Header().Set("X-Download-Partial", "true")
+		if encoded := encodeASCIISafeHeaderJSON(instanceErrors); encoded != "" {
+			w.Header().Set("X-Download-Errors", encoded)
 		}
 	}
 

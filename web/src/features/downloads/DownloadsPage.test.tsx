@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api } from '@/lib/api/client'
+import { api, attachResponseDownloadErrors } from '@/lib/api/client'
 import { useUIStore } from '@/stores/uiStore'
 import DownloadsPage from './DownloadsPage'
 
@@ -444,5 +444,174 @@ describe('DownloadsPage', () => {
     for (const el of [...dlTexts, ...upTexts]) {
       expect(el.className).toContain('tabular-nums')
     }
+  })
+
+  it('Issue #520：单实例失败展示明确错误提示，多实例部分失败保留健康列表并提示缺失实例', async () => {
+    // 1. 单实例超限报错：首屏展示清晰错误原因（不再误判为空态）
+    vi.spyOn(api, 'get').mockImplementation(async path => {
+      if (path === 'download/clients') {
+        return [{ name: 'qB-Oversize', type: 'qbittorrent' }]
+      }
+      if (path === 'download/') {
+        throw new Error('下载器「qB-Oversize」返回任务列表超过大小上限：响应超过大小上限 (16777216 bytes)')
+      }
+      return []
+    })
+
+    const { unmount } = renderDownloads()
+    expect(await screen.findByText('加载下载任务失败')).toBeInTheDocument()
+    expect(screen.getByText(/qB-Oversize/)).toBeInTheDocument()
+    expect(screen.getByText(/超过大小上限/)).toBeInTheDocument()
+    expect(screen.queryByText('暂无活跃下载任务')).not.toBeInTheDocument()
+    unmount()
+
+    // 2. 多实例部分失败：保留健康实例任务卡片，同时顶部展示缺失实例与原因警示条
+    vi.restoreAllMocks()
+    vi.spyOn(api, 'get').mockImplementation(async path => {
+      if (path === 'download/clients') {
+        return [
+          { name: 'qB-Healthy', type: 'qbittorrent' },
+          { name: 'qB-Broken', type: 'qbittorrent' },
+        ]
+      }
+      if (path === 'download/') {
+        const list = [
+          {
+            hash: 'h-healthy',
+            title: '健康实例任务',
+            name: 'Healthy.Task.2026.mkv',
+            progress: 55,
+            state: 'downloading',
+            size: 1024 * 1024 * 500,
+            downloader: 'qB-Healthy',
+            dlspeed: 2048,
+            upspeed: 512,
+          },
+        ]
+        return attachResponseDownloadErrors(list, [
+          {
+            downloader: 'qB-Broken',
+            code: 'response_too_large',
+            message: '下载器「qB-Broken」返回任务列表超过大小上限',
+          },
+        ])
+      }
+      return []
+    })
+
+    renderDownloads()
+    expect(await screen.findByText('健康实例任务')).toBeInTheDocument()
+    const partialBanner = await screen.findByTestId('downloads-partial-error')
+    expect(partialBanner).toHaveTextContent('部分下载器获取失败')
+    expect(partialBanner).toHaveTextContent('qB-Broken')
+    expect(partialBanner).toHaveTextContent('超过大小上限')
+  })
+
+  it('Issue #520：api.get 自动解析 X-Download-Errors 响应头并透传至下载页', async () => {
+    const rawJson = JSON.stringify([
+      {
+        downloader: 'qB-DecodeErr',
+        code: 'decode_failed',
+        message: '下载器「qB-DecodeErr」返回任务列表解析失败',
+      },
+    ])
+    // 对齐后端 encodeASCIISafeHeaderJSON：HTTP 头仅含 ASCII 字符（非 ASCII 转义为 \uXXXX）
+    const encodedHeader = rawJson.replace(/[\u0080-\uffff]/g, ch =>
+      `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`,
+    )
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('download/clients')) {
+        return new Response(
+          JSON.stringify([
+            { name: 'qB-OK', type: 'qbittorrent' },
+            { name: 'qB-DecodeErr', type: 'qbittorrent' },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            hash: 'h-ok-1',
+            title: '实时健康任务',
+            name: 'Live.Healthy.2026.mkv',
+            progress: 33,
+            state: 'downloading',
+            size: 2048,
+            downloader: 'qB-OK',
+            dlspeed: 1024,
+            upspeed: 0,
+          },
+        ]),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Download-Partial': 'true',
+            'X-Download-Errors': encodedHeader,
+          },
+        },
+      )
+    })
+
+    renderDownloads()
+    expect(await screen.findByText('实时健康任务')).toBeInTheDocument()
+    const partialBanner = await screen.findByTestId('downloads-partial-error')
+    expect(partialBanner).toHaveTextContent('qB-DecodeErr')
+    expect(partialBanner).toHaveTextContent('解析失败')
+  })
+
+  it('Issue #520：健康实例连续返回相同空数组时，部分失败告警在 正常 -> 部分失败 -> 恢复正常 间精确同步', async () => {
+    const rawJson = JSON.stringify([
+      {
+        downloader: 'qB-Flaky',
+        code: 'response_too_large',
+        message: '下载器「qB-Flaky」返回任务列表超过大小上限',
+      },
+    ])
+    const encodedHeader = rawJson.replace(/[\u0080-\uffff]/g, ch =>
+      `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`,
+    )
+
+    let pollStep = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('download/clients')) {
+        return new Response(
+          JSON.stringify([
+            { name: 'qB-OK', type: 'qbittorrent' },
+            { name: 'qB-Flaky', type: 'qbittorrent' },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      pollStep += 1
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      // 第 2 轮健康实例仍返回相同空数组 []，但另一实例失败携带 X-Download-Errors；第 1/3 轮全部健康
+      if (pollStep === 2) {
+        headers['X-Download-Partial'] = 'true'
+        headers['X-Download-Errors'] = encodedHeader
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers })
+    })
+
+    renderDownloads()
+
+    // 第 1 轮（正常）：无部分失败告警
+    expect(await screen.findByText('暂无进行中的下载任务')).toBeInTheDocument()
+    expect(screen.queryByTestId('downloads-partial-error')).not.toBeInTheDocument()
+
+    // 第 2 轮（部分失败，数组内容仍为 []）：structuralSharing 不得复用旧引用吞掉告警
+    fireEvent.click(screen.getByRole('button', { name: '刷新下载列表' }))
+    const partialBanner = await screen.findByTestId('downloads-partial-error')
+    expect(partialBanner).toHaveTextContent('qB-Flaky')
+    expect(partialBanner).toHaveTextContent('超过大小上限')
+
+    // 第 3 轮（恢复正常，数组内容仍为 []）：告警必须及时消失，不得卡死残留
+    fireEvent.click(screen.getByRole('button', { name: '刷新下载列表' }))
+    await waitFor(() => {
+      expect(screen.queryByTestId('downloads-partial-error')).not.toBeInTheDocument()
+    })
   })
 })

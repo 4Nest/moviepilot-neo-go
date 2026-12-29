@@ -665,9 +665,11 @@ type SubscribeChain struct {
 
 	createMu *keylock.KeyedMutex
 
-	leaseMu     sync.Mutex
-	leaseSaveMu sync.Mutex
-	leases      map[EpisodeLeaseKey]*InFlightEpisodeLease
+	leaseMu               sync.Mutex
+	leaseSaveMu           sync.Mutex
+	leases                map[EpisodeLeaseKey]*InFlightEpisodeLease
+	leaseVersion          uint64 // 受 leaseMu 保护：每次内存租约变更单调递增
+	leasePersistedVersion uint64 // 受 leaseSaveMu 保护：最近一次成功落盘的版本号
 
 	rssMu         sync.Mutex
 	rssSeenOrder  []rssSeenKey
@@ -6067,8 +6069,9 @@ versionLoop:
 							continue
 						}
 						leaseDownloader := firstNonEmptyStr(strings.TrimSpace(resolvedDownloader), strings.TrimSpace(vp.Downloader))
+						alreadyLeases := make([]InFlightEpisodeLease, 0, len(effectiveEpisodes))
 						for _, ep := range effectiveEpisodes {
-							c.putLease(InFlightEpisodeLease{
+							alreadyLeases = append(alreadyLeases, InFlightEpisodeLease{
 								Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID, Variant: sel.variant},
 								TMDBID:          sub.TMDBID,
 								DownloadHash:    dlHash,
@@ -6081,6 +6084,7 @@ versionLoop:
 								ExpiresAt:       now.Add(DefaultLeaseTTL),
 							})
 						}
+						c.putLeases(alreadyLeases)
 						unlockAlreadyLease()
 						if c.deps.Logger != nil {
 							c.deps.Logger.InfoContext(ctx, "种子已存在于下载器，补建在途租约并跳过重复推送与通知",
@@ -6174,13 +6178,14 @@ versionLoop:
 				continue
 			}
 
-			// 建立在途占坑租约（按版本 + 变体隔离；部分覆盖选文件后仅对实际下载集数建租约，避免已入库集产生孤儿租约）
+			// 建立在途占坑租约（按版本 + 变体隔离；部分覆盖选文件后仅对实际下载集数建租约，单批次写入 + 单次快照持久化）
 			leaseDownloader := firstNonEmptyStr(strings.TrimSpace(resolvedDownloader), strings.TrimSpace(vp.Downloader))
+			newLeases := make([]InFlightEpisodeLease, 0, len(effectiveEpisodes))
 			for _, ep := range effectiveEpisodes {
 				if failedCancelEps[ep] {
 					continue
 				}
-				c.putLease(InFlightEpisodeLease{
+				newLeases = append(newLeases, InFlightEpisodeLease{
 					Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID, Variant: sel.variant},
 					TMDBID:          sub.TMDBID,
 					DownloadHash:    dlHash,
@@ -6193,6 +6198,7 @@ versionLoop:
 					ExpiresAt:       now.Add(DefaultLeaseTTL),
 				})
 			}
+			c.putLeases(newLeases)
 			unlockNewLease()
 
 			// 下载后自动回填与正片集优先级仅由正片触发，防止衍生变体（Pure/Plus/Special）污染正片优先级或回填规则
@@ -6759,8 +6765,9 @@ func (c *SubscribeChain) ForceApproveCandidate(ctx context.Context, subID int64,
 		forcedVariant = c.detectVariantFromText(sub, found.Title, found.Description)
 	}
 	leaseDownloader := firstNonEmptyStr(strings.TrimSpace(resolvedDownloader), strings.TrimSpace(dispatchSub.Downloader))
+	forcedLeases := make([]InFlightEpisodeLease, 0, len(eps))
 	for _, ep := range eps {
-		c.putLease(InFlightEpisodeLease{
+		forcedLeases = append(forcedLeases, InFlightEpisodeLease{
 			Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: forcedVariant},
 			TMDBID:          sub.TMDBID,
 			DownloadHash:    dlHash,
@@ -6773,6 +6780,7 @@ func (c *SubscribeChain) ForceApproveCandidate(ctx context.Context, subID int64,
 			ExpiresAt:       now.Add(DefaultLeaseTTL),
 		})
 	}
+	c.putLeases(forcedLeases)
 
 	forcedCand := *found
 	forcedCand.Outcome = "forced"
@@ -7976,12 +7984,7 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 		// 衍生变体（Pure/Plus/Special 等）入库只记录到 CompletedVariants 并释放对应变体租约，
 		// 绝不扣除正片 MissingEpisodes/LackEpisode，也不触发正片完结归档。
 		if eventVariant := c.resolveIngestEventVariant(sub, payload); eventVariant != "" {
-			if redirectedFromVersionID != "" {
-				for _, ep := range eps {
-					c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: redirectedFromVersionID, Variant: eventVariant})
-				}
-			}
-			c.applyVariantIngestLocked(sub, versionID, eventVariant, eps, isMultiVersion)
+			c.applyVariantIngestWithRedirectLocked(sub, versionID, redirectedFromVersionID, eventVariant, eps, isMultiVersion)
 			_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
 			if c.deps.Logger != nil {
 				c.deps.Logger.InfoContext(ctx, "衍生内容入库记录完成（不扣正片进度）",
@@ -7999,12 +8002,7 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 		}
 
 		if isMultiVersion {
-			if redirectedFromVersionID != "" {
-				for _, ep := range eps {
-					c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: redirectedFromVersionID})
-				}
-			}
-			c.applyMultiVersionIngestLocked(ctx, sub, versionID, seasonKey, eps, payload.MediaRelPath)
+			c.applyMultiVersionIngestWithRedirectLocked(ctx, sub, versionID, redirectedFromVersionID, seasonKey, eps, payload.MediaRelPath)
 		} else {
 			c.applySingleVersionIngestLocked(ctx, sub, versionID, seasonKey, eps, payload.MediaRelPath)
 		}
@@ -8264,9 +8262,11 @@ func (c *SubscribeChain) applySingleVersionIngestLocked(
 	if len(sub.FilterGroups) > 0 {
 		profileName = sub.FilterGroups[0]
 	}
+	releaseKeys := make([]EpisodeLeaseKey, 0, len(eps))
 	for _, ep := range eps {
-		c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID})
+		releaseKeys = append(releaseKeys, EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID})
 	}
+	c.deleteLeases(releaseKeys)
 	validEps := c.filterAndExpandEpisodesForIngestLocked(ctx, sub, seasonKey, eps, true)
 	for _, ep := range validEps {
 		sub.CompletedEpisodes = appendUniqueInt(sub.CompletedEpisodes, ep)
@@ -8310,6 +8310,18 @@ func (c *SubscribeChain) applyMultiVersionIngestLocked(
 	eps []int,
 	mediaRelPath domain.MediaRelPath,
 ) {
+	c.applyMultiVersionIngestWithRedirectLocked(ctx, sub, versionID, "", seasonKey, eps, mediaRelPath)
+}
+
+func (c *SubscribeChain) applyMultiVersionIngestWithRedirectLocked(
+	ctx context.Context,
+	sub *SubscribeRecord,
+	versionID string,
+	redirectedFromVersionID string,
+	seasonKey string,
+	eps []int,
+	mediaRelPath domain.MediaRelPath,
+) {
 	if sub.VersionProgress == nil {
 		sub.VersionProgress = make(map[string]VersionProgress)
 	}
@@ -8330,9 +8342,14 @@ func (c *SubscribeChain) applyMultiVersionIngestLocked(
 		versionBest = rule.resolvedBestVersion() || sub.BestVersion || rule.HoldForBest || sub.HoldForBestVersion
 	}
 
+	releaseKeys := make([]EpisodeLeaseKey, 0, len(eps)*2)
 	for _, ep := range eps {
-		c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID})
+		if redirectedFromVersionID != "" {
+			releaseKeys = append(releaseKeys, EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: redirectedFromVersionID})
+		}
+		releaseKeys = append(releaseKeys, EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID})
 	}
+	c.deleteLeases(releaseKeys)
 	validEps := c.filterAndExpandEpisodesForIngestLocked(ctx, sub, seasonKey, eps, false)
 	for _, ep := range validEps {
 		vp.CompletedEpisodes = appendUniqueInt(vp.CompletedEpisodes, ep)
@@ -8508,11 +8525,12 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 		c.releaseLeasesForSubByHash(sub.ID, dlHash)
 	}
 	if eventVariant != "" {
+		releaseKeys := make([]EpisodeLeaseKey, 0, len(eps))
 		if len(sub.VersionRules) > 0 {
 			if sub.VersionProgress != nil {
 				if vp, ok := sub.VersionProgress[versionID]; ok {
 					for _, ep := range eps {
-						c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: eventVariant})
+						releaseKeys = append(releaseKeys, EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: eventVariant})
 						if vp.CompletedVariants != nil {
 							vp.CompletedVariants[eventVariant] = removeInt(vp.CompletedVariants[eventVariant], ep)
 							if len(vp.CompletedVariants[eventVariant]) == 0 {
@@ -8525,7 +8543,7 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 			}
 		} else {
 			for _, ep := range eps {
-				c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: eventVariant})
+				releaseKeys = append(releaseKeys, EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: eventVariant})
 				if sub.CompletedVariants != nil {
 					sub.CompletedVariants[eventVariant] = removeInt(sub.CompletedVariants[eventVariant], ep)
 					if len(sub.CompletedVariants[eventVariant]) == 0 {
@@ -8534,16 +8552,18 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 				}
 			}
 		}
+		c.deleteLeases(releaseKeys)
 		return c.rebaseAndSaveStateOnlyLocked(opCtx, sub, initSnap)
 	}
 
+	releaseKeys := make([]EpisodeLeaseKey, 0, len(eps))
 	if len(sub.VersionRules) > 0 {
 		if sub.VersionProgress == nil {
 			sub.VersionProgress = make(map[string]VersionProgress)
 		}
 		vp := sub.VersionProgress[versionID]
 		for _, ep := range eps {
-			c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID})
+			releaseKeys = append(releaseKeys, EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID})
 			vp.CompletedEpisodes = removeInt(vp.CompletedEpisodes, ep)
 			if vp.EpisodePriority != nil {
 				delete(vp.EpisodePriority, strconv.Itoa(ep))
@@ -8557,7 +8577,7 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 		reconcileMultiVersionAggregate(sub, seasonKey)
 	} else {
 		for _, ep := range eps {
-			c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID})
+			releaseKeys = append(releaseKeys, EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID})
 			sub.CompletedEpisodes = removeInt(sub.CompletedEpisodes, ep)
 			if sub.EpisodePriority != nil {
 				delete(sub.EpisodePriority, strconv.Itoa(ep))
@@ -8571,6 +8591,7 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 		}
 		sort.Ints(sub.MissingEpisodes[seasonKey])
 	}
+	c.deleteLeases(releaseKeys)
 	cleanEmptyMissingSeasonKeys(sub)
 	sub.LackEpisode = len(getEffectiveMissingEpisodes(sub))
 	if sub.LackEpisode > 0 && sub.Note != nil {
@@ -8813,12 +8834,17 @@ func (c *SubscribeChain) ActiveLeasesSnapshot() []InFlightEpisodeLease {
 	c.leaseMu.Lock()
 	defer c.leaseMu.Unlock()
 	out := make([]InFlightEpisodeLease, 0, len(c.leases))
+	expired := false
 	for k, l := range c.leases {
 		if now.After(l.ExpiresAt) {
 			delete(c.leases, k)
+			expired = true
 			continue
 		}
 		out = append(out, *l)
+	}
+	if expired {
+		c.leaseVersion++
 	}
 	return out
 }
@@ -8846,9 +8872,12 @@ func (c *SubscribeChain) ReleaseLeasesBySubscribeID(subID int64) int {
 			released++
 		}
 	}
+	if released > 0 {
+		c.leaseVersion++
+	}
 	c.leaseMu.Unlock()
 	if released > 0 {
-		c.persistLeases()
+		_ = c.persistLeases()
 	}
 	return released
 }
@@ -9487,6 +9516,7 @@ func (c *SubscribeChain) getActiveLease(key EpisodeLeaseKey, now time.Time) (*In
 	}
 	if now.After(l.ExpiresAt) {
 		delete(c.leases, key)
+		c.leaseVersion++
 		return nil, false
 	}
 	cp := *l
@@ -9502,12 +9532,14 @@ func (c *SubscribeChain) activeInFlightEpisodesForSub(subID int64, subSeason int
 	c.leaseMu.Lock()
 	defer c.leaseMu.Unlock()
 	var (
-		anyVer map[int]bool
-		byVer  map[string]map[int]bool
+		anyVer  map[int]bool
+		byVer   map[string]map[int]bool
+		expired bool
 	)
 	for k, l := range c.leases {
 		if l == nil || now.After(l.ExpiresAt) {
 			delete(c.leases, k)
+			expired = true
 			continue
 		}
 		if k.SubscribeID != subID || k.Episode <= 0 || k.Variant != "" {
@@ -9530,27 +9562,56 @@ func (c *SubscribeChain) activeInFlightEpisodesForSub(subID int64, subSeason int
 			byVer[k.VersionID][k.Episode] = true
 		}
 	}
+	if expired {
+		c.leaseVersion++
+	}
 	return anyVer, byVer
 }
 
 func (c *SubscribeChain) putLease(l InFlightEpisodeLease) {
+	c.putLeases([]InFlightEpisodeLease{l})
+}
+
+// putLeases 在单次临界区内批量写入多条在途租约，并在解锁后仅触发一次全量快照持久化。
+func (c *SubscribeChain) putLeases(leases []InFlightEpisodeLease) {
+	if len(leases) == 0 {
+		return
+	}
 	c.leaseMu.Lock()
-	cp := l
-	c.leases[l.Key] = &cp
+	for _, l := range leases {
+		cp := l
+		c.leases[l.Key] = &cp
+	}
+	c.leaseVersion++
 	c.leaseMu.Unlock()
-	c.persistLeases()
+	_ = c.persistLeases()
 }
 
 func (c *SubscribeChain) deleteLease(key EpisodeLeaseKey) {
+	c.deleteLeases([]EpisodeLeaseKey{key})
+}
+
+// deleteLeases 在单次临界区内批量释放多条在途租约，并在存在实际删除时仅触发一次全量快照持久化。
+func (c *SubscribeChain) deleteLeases(keys []EpisodeLeaseKey) int {
+	if len(keys) == 0 {
+		return 0
+	}
 	c.leaseMu.Lock()
-	_, existed := c.leases[key]
-	if existed {
-		delete(c.leases, key)
+	removed := 0
+	for _, key := range keys {
+		if _, existed := c.leases[key]; existed {
+			delete(c.leases, key)
+			removed++
+		}
+	}
+	if removed > 0 {
+		c.leaseVersion++
 	}
 	c.leaseMu.Unlock()
-	if existed {
-		c.persistLeases()
+	if removed > 0 {
+		_ = c.persistLeases()
 	}
+	return removed
 }
 
 func (c *SubscribeChain) releaseLeasesByHash(hash string) []InFlightEpisodeLease {
@@ -9566,9 +9627,12 @@ func (c *SubscribeChain) releaseLeasesByHash(hash string) []InFlightEpisodeLease
 			delete(c.leases, k)
 		}
 	}
+	if len(removed) > 0 {
+		c.leaseVersion++
+	}
 	c.leaseMu.Unlock()
 	if len(removed) > 0 {
-		c.persistLeases()
+		_ = c.persistLeases()
 	}
 	return removed
 }
@@ -9592,9 +9656,12 @@ func (c *SubscribeChain) releaseLeasesForSubByHash(subID int64, hash string) []I
 			delete(c.leases, k)
 		}
 	}
+	if len(removed) > 0 {
+		c.leaseVersion++
+	}
 	c.leaseMu.Unlock()
 	if len(removed) > 0 {
-		c.persistLeases()
+		_ = c.persistLeases()
 	}
 	return removed
 }
@@ -9604,60 +9671,102 @@ func (c *SubscribeChain) releaseLeasesByHashInScope(subID int64, versionID, vari
 	if norm == "" {
 		return 0
 	}
+	return c.releaseLeasesByHashesAndKeysInScope(subID, versionID, variant, map[string]struct{}{norm: {}}, nil)
+}
+
+func (c *SubscribeChain) releaseLeasesByHashesAndKeysInScope(
+	subID int64,
+	versionID, variant string,
+	hashes map[string]struct{},
+	extraKeys []EpisodeLeaseKey,
+) int {
+	if len(hashes) == 0 && len(extraKeys) == 0 {
+		return 0
+	}
 	c.leaseMu.Lock()
 	removed := 0
-	for k, l := range c.leases {
-		if l == nil {
-			continue
+	if len(hashes) > 0 {
+		for k, l := range c.leases {
+			if l == nil {
+				continue
+			}
+			if subID > 0 && k.SubscribeID != subID {
+				continue
+			}
+			if k.VersionID != versionID || k.Variant != variant {
+				continue
+			}
+			if _, hit := hashes[strings.ToLower(strings.TrimSpace(l.DownloadHash))]; hit {
+				delete(c.leases, k)
+				removed++
+			}
 		}
-		if subID > 0 && k.SubscribeID != subID {
-			continue
-		}
-		if k.VersionID != versionID || k.Variant != variant {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(l.DownloadHash), norm) {
-			delete(c.leases, k)
+	}
+	for _, key := range extraKeys {
+		if _, existed := c.leases[key]; existed {
+			delete(c.leases, key)
 			removed++
 		}
 	}
+	if removed > 0 {
+		c.leaseVersion++
+	}
 	c.leaseMu.Unlock()
 	if removed > 0 {
-		c.persistLeases()
+		_ = c.persistLeases()
 	}
 	return removed
 }
 
 // persistLeases 将当前所有未过期在途租约快照串行持久化至 SubscribeLeaseStore（若已装配）。
-// 严格先持 leaseSaveMu 再短暂持 leaseMu 采集最新快照后放锁写库，确保并发下永不乱序覆盖且不阻塞内存读路径。
-func (c *SubscribeChain) persistLeases() {
+// 严格先持 leaseSaveMu 再短暂持 leaseMu 采集最新快照后放锁写库，并结合单调版本号 leaseVersion/leasePersistedVersion：
+// 1. 确保并发慢写入绝不以旧快照覆盖新状态；
+// 2. 在并发突发时自动合并冗余写库；
+// 3. 保存失败时不推进 leasePersistedVersion，保留内存租约与脏状态，供后续持久化自动补偿落盘保持一致性。
+func (c *SubscribeChain) persistLeases() error {
 	if c == nil || c.deps.Repo == nil {
-		return
+		return nil
 	}
 	store, ok := c.deps.Repo.(SubscribeLeaseStore)
 	if !ok {
-		return
+		return nil
 	}
 	c.leaseSaveMu.Lock()
 	defer c.leaseSaveMu.Unlock()
 
 	now := c.deps.NowFunc().UTC()
 	c.leaseMu.Lock()
-	snap := make([]InFlightEpisodeLease, 0, len(c.leases))
+	expiredRemoved := false
 	for k, l := range c.leases {
 		if l == nil || (!l.ExpiresAt.IsZero() && now.After(l.ExpiresAt)) {
 			delete(c.leases, k)
-			continue
+			expiredRemoved = true
 		}
+	}
+	if expiredRemoved {
+		c.leaseVersion++
+	}
+	snapVer := c.leaseVersion
+	if snapVer == c.leasePersistedVersion {
+		c.leaseMu.Unlock()
+		return nil
+	}
+	snap := make([]InFlightEpisodeLease, 0, len(c.leases))
+	for _, l := range c.leases {
 		snap = append(snap, *l)
 	}
 	c.leaseMu.Unlock()
 
 	saveCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := store.SaveInFlightLeases(saveCtx, snap); err != nil && c.deps.Logger != nil {
-		c.deps.Logger.Warn("持久化订阅在途租约失败", "count", len(snap), "error", err.Error())
+	if err := store.SaveInFlightLeases(saveCtx, snap); err != nil {
+		if c.deps.Logger != nil {
+			c.deps.Logger.Warn("持久化订阅在途租约失败", "count", len(snap), "error", err.Error())
+		}
+		return err
 	}
+	c.leasePersistedVersion = snapVer
+	return nil
 }
 
 // RestoreLeases 在进程启动时恢复在途下载占坑租约，防止重启后对尚未入库的同部作品跨站重复下载：
@@ -9756,7 +9865,10 @@ func (c *SubscribeChain) RestoreLeases(ctx context.Context) int {
 	}
 
 	if dirty {
-		c.persistLeases()
+		c.leaseMu.Lock()
+		c.leaseVersion++
+		c.leaseMu.Unlock()
+		_ = c.persistLeases()
 	}
 
 	c.leaseMu.Lock()
@@ -9939,7 +10051,11 @@ func (c *SubscribeChain) cancelSupersededLeases(
 		upgradeDelta = 10
 	}
 	cancelResult := make(map[string]error)
-	var failedEps map[int]bool
+	var (
+		failedEps       map[int]bool
+		cancelledHashes map[string]struct{}
+		cancelledKeys   []EpisodeLeaseKey
+	)
 	for _, ep := range eps {
 		key := EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: variant}
 		if old, ok := c.getActiveLease(key, c.deps.NowFunc().UTC()); ok && old.DownloadHash != "" {
@@ -9990,11 +10106,16 @@ func (c *SubscribeChain) cancelSupersededLeases(
 				failedEps[ep] = true
 				continue
 			}
-			// 物理下载任务按 DownloadHash 整包撤回成功后，必须释放同一作用域下共享该 lowHash 的全部兄弟租约，
-			// 避免多集包其余未抢占集数遗留 48h 孤儿租约阻塞后续补抓。
-			c.releaseLeasesByHashInScope(sub.ID, versionID, variant, lowHash)
-			c.deleteLease(key)
+			// 物理下载任务按 DownloadHash 整包撤回成功后，收集同作用域下共享该 lowHash 的全部兄弟租约与本集租约，统一批次移除并单次落盘
+			if cancelledHashes == nil {
+				cancelledHashes = make(map[string]struct{})
+			}
+			cancelledHashes[lowHash] = struct{}{}
+			cancelledKeys = append(cancelledKeys, key)
 		}
+	}
+	if len(cancelledHashes) > 0 || len(cancelledKeys) > 0 {
+		c.releaseLeasesByHashesAndKeysInScope(sub.ID, versionID, variant, cancelledHashes, cancelledKeys)
 	}
 	return failedEps
 }
@@ -10795,9 +10916,28 @@ func (c *SubscribeChain) applyVariantIngestLocked(
 	eps []int,
 	isMultiVersion bool,
 ) {
+	c.applyVariantIngestWithRedirectLocked(sub, versionID, "", variantKey, eps, isMultiVersion)
+}
+
+func (c *SubscribeChain) applyVariantIngestWithRedirectLocked(
+	sub *SubscribeRecord,
+	versionID string,
+	redirectedFromVersionID string,
+	variantKey string,
+	eps []int,
+	isMultiVersion bool,
+) {
 	if variantKey == "" {
 		return
 	}
+	releaseKeys := make([]EpisodeLeaseKey, 0, len(eps)*2)
+	for _, ep := range eps {
+		if redirectedFromVersionID != "" {
+			releaseKeys = append(releaseKeys, EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: redirectedFromVersionID, Variant: variantKey})
+		}
+		releaseKeys = append(releaseKeys, EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: variantKey})
+	}
+	c.deleteLeases(releaseKeys)
 	if isMultiVersion {
 		if sub.VersionProgress == nil {
 			sub.VersionProgress = make(map[string]VersionProgress)
@@ -10807,7 +10947,6 @@ func (c *SubscribeChain) applyVariantIngestLocked(
 			vp.CompletedVariants = make(map[string][]int)
 		}
 		for _, ep := range eps {
-			c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: variantKey})
 			vp.CompletedVariants[variantKey] = appendUniqueInt(vp.CompletedVariants[variantKey], ep)
 		}
 		sort.Ints(vp.CompletedVariants[variantKey])
@@ -10818,7 +10957,6 @@ func (c *SubscribeChain) applyVariantIngestLocked(
 		sub.CompletedVariants = make(map[string][]int)
 	}
 	for _, ep := range eps {
-		c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: variantKey})
 		sub.CompletedVariants[variantKey] = appendUniqueInt(sub.CompletedVariants[variantKey], ep)
 	}
 	sort.Ints(sub.CompletedVariants[variantKey])

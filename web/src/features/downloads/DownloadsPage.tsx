@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   ArrowDown,
@@ -58,7 +58,12 @@ import {
   toast,
   useSearchShortcut,
 } from '@/design-system'
-import { api } from '@/lib/api/client'
+import {
+  api,
+  attachResponseDownloadErrors,
+  getResponseDownloadErrors,
+  type DownloadInstanceErrorMeta,
+} from '@/lib/api/client'
 import { invalidateDownloadQueries } from '@/lib/api/queryInvalidation'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import type { DownloadingTask } from '@/lib/api/types'
@@ -125,6 +130,24 @@ function getApiFailureMessage(res: unknown, fallback: string): string | null {
     return typeof msg === 'string' && msg.trim() ? msg.trim() : fallback
   }
   return null
+}
+
+function areDownloadErrorsEqual(
+  a: DownloadInstanceErrorMeta[],
+  b: DownloadInstanceErrorMeta[],
+): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].downloader !== b[i].downloader ||
+      a[i].code !== b[i].code ||
+      a[i].message !== b[i].message
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 function isTaskPaused(state?: string): boolean {
@@ -554,7 +577,7 @@ export default function DownloadsPage() {
 
   const clients = useMemo(() => clientsQ.data || [], [clientsQ.data])
 
-  const tasksQ = useQuery({
+  const tasksQ = useQuery<ExtendedDownloadingTask[]>({
     queryKey: ['download', 'tasks', activeClient],
     queryFn: async () => {
       const res = await api.get<ExtendedDownloadingTask[]>('download/', {
@@ -563,6 +586,21 @@ export default function DownloadsPage() {
       })
       return Array.isArray(res) ? res : []
     },
+    // 与 AppShell / DashboardPage 共享 ACTIVE_DOWNLOADS_QUERY_KEY（必须保持数组结构），
+    // 同时将 WeakMap 上的部分失败元数据纳入 structuralSharing 判定，防止相同数组复用旧引用导致告警漏报/残留，
+    // 并在部分元素变更生成新数组时透传最新错误元数据。
+    structuralSharing: (oldData, newData) => {
+      const prevErrs = getResponseDownloadErrors(oldData)
+      const nextErrs = getResponseDownloadErrors(newData)
+      if (!areDownloadErrorsEqual(prevErrs, nextErrs)) {
+        return newData
+      }
+      const merged = replaceEqualDeep(oldData, newData)
+      if (nextErrs.length > 0 && merged && typeof merged === 'object' && merged !== newData) {
+        attachResponseDownloadErrors(merged as object, nextErrs)
+      }
+      return merged
+    },
     refetchIntervalInBackground: false,
     refetchInterval: query => {
       const list = Array.isArray(query.state.data) ? query.state.data : []
@@ -570,6 +608,11 @@ export default function DownloadsPage() {
       return hasActiveDownloading ? 3000 : 10000
     },
   })
+
+  const partialInstanceErrors = useMemo(
+    () => getResponseDownloadErrors(tasksQ.data),
+    [tasksQ.data],
+  )
 
   const loadHistoryPage = async (targetPage: number, reset = false) => {
     setHistoryLoading(true)
@@ -1056,6 +1099,36 @@ export default function DownloadsPage() {
               下载任务实时同步失败（当前展示最近一次成功快照）：
               {tasksQ.error instanceof Error && tasksQ.error.message ? tasksQ.error.message : '网络请求异常'}
             </span>
+            <Button
+              size="xs"
+              variant="secondary"
+              className="mp-touch-target shrink-0"
+              loading={tasksQ.isFetching}
+              onClick={() => void tasksQ.refetch()}
+            >
+              重试
+            </Button>
+          </div>
+        </InlineNote>
+      )}
+
+      {/* 多实例部分失败：保留健康实例任务列表的同时明确标明缺失实例及原因 */}
+      {!tasksQ.isError && partialInstanceErrors.length > 0 && (
+        <InlineNote tone="warn" data-testid="downloads-partial-error">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="space-y-1 min-w-0 flex-1">
+              <p className="font-medium">
+                部分下载器获取失败（当前仅展示健康实例的任务）：
+              </p>
+              <ul className="space-y-0.5 text-xs">
+                {partialInstanceErrors.map((errItem, idx) => (
+                  <li key={`${errItem.downloader}-${idx}`} className="break-all">
+                    <span className="font-medium mp-privacy">{errItem.downloader}</span>
+                    <span>：{errItem.message}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
             <Button
               size="xs"
               variant="secondary"

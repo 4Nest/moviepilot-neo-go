@@ -9,8 +9,15 @@ export interface ResponseRevisionMeta {
   etag?: string
 }
 
+export interface DownloadInstanceErrorMeta {
+  downloader: string
+  code: string
+  message: string
+}
+
 const responseMetaMap = new WeakMap<object, ResponsePaginationMeta>()
 const responseRevisionMetaMap = new WeakMap<object, ResponseRevisionMeta>()
+const responseDownloadErrorsMap = new WeakMap<object, DownloadInstanceErrorMeta[]>()
 
 function parseNonNegativeIntHeader(
   headers: Pick<Headers, 'get'> | null | undefined,
@@ -116,4 +123,49 @@ export function attachResponseTotalCount<T extends object>(payload: T, total: nu
 
 export function getResponseTotalCount(payload: unknown): number | undefined {
   return getResponsePaginationMeta(payload)?.total
+}
+
+export function parseDownloadErrorsHeader(
+  headers?: Pick<Headers, 'get'> | null,
+): DownloadInstanceErrorMeta[] {
+  if (!headers) return []
+  const raw = headers.get('X-Download-Errors') ?? headers.get('x-download-errors')
+  if (!raw || !raw.trim()) return []
+  try {
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const out: DownloadInstanceErrorMeta[] = []
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue
+      const obj = item as Record<string, unknown>
+      const downloader = typeof obj.downloader === 'string' ? obj.downloader.trim() : ''
+      const message = typeof obj.message === 'string' ? obj.message.trim() : ''
+      const code = typeof obj.code === 'string' ? obj.code.trim() : 'driver_error'
+      if (!downloader && !message) continue
+      out.push({
+        downloader: downloader || '未知下载器',
+        code: code || 'driver_error',
+        message: message || `下载器「${downloader || '未知下载器'}」查询失败`,
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+export function attachResponseDownloadErrors<T extends object>(
+  payload: T,
+  errors: DownloadInstanceErrorMeta[],
+): T {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(errors) || errors.length === 0) {
+    return payload
+  }
+  responseDownloadErrorsMap.set(payload, errors.map(e => ({ ...e })))
+  return payload
+}
+
+export function getResponseDownloadErrors(payload: unknown): DownloadInstanceErrorMeta[] {
+  if (!payload || typeof payload !== 'object') return []
+  return responseDownloadErrorsMap.get(payload) ?? []
 }

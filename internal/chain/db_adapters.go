@@ -1188,20 +1188,21 @@ func (r *DBSubscribeRepository) GetConfig(ctx context.Context, key string) (any,
 }
 
 // LoadInFlightLeases 从 systemconfig.SubscribeInFlightLeases 读取持久化的在途下载占坑租约。
+// 使用 GetConfigRaw 单键直查并直接反序列化原始 JSON，避免经由 any/float64 二次编解码且与常规配置快照完全隔离。
 func (r *DBSubscribeRepository) LoadInFlightLeases(ctx context.Context) ([]InFlightEpisodeLease, error) {
 	if r == nil || r.db == nil {
 		return nil, nil
 	}
-	val, ok, err := r.db.GetConfig(ctx, SubscribeInFlightLeasesConfigKey)
-	if err != nil || !ok || val == nil {
+	raw, ok, err := r.db.GetConfigRaw(ctx, SubscribeInFlightLeasesConfigKey)
+	if err != nil || !ok {
 		return nil, err
 	}
-	raw, err := json.Marshal(val)
-	if err != nil {
-		return nil, err
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
 	}
 	var out []InFlightEpisodeLease
-	if err := json.Unmarshal(raw, &out); err != nil {
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
 		return nil, err
 	}
 	return out, nil

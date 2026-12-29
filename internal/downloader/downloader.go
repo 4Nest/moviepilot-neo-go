@@ -46,6 +46,10 @@ var (
 	ErrTorrentExportUnsupported = errors.New("当前下载器不支持远端导出原始 .torrent 文件")
 	// ErrActionUnsupported 表示当前下载器驱动不支持指定的控制操作。
 	ErrActionUnsupported = errors.New("当前下载器不支持该控制操作")
+	// ErrResponseTooLarge 表示下载器单次响应体超出安全读取上限。
+	ErrResponseTooLarge = errors.New("下载器响应体超过大小上限")
+	// ErrResponseDecode 表示下载器响应体解析失败。
+	ErrResponseDecode = errors.New("下载器响应解析失败")
 )
 
 // progressRatioToPercent 将 [0, 1] 原始下载进度比例转换为 0 ~ 100 百分比（保留两位小数）。
@@ -79,11 +83,12 @@ func progressBytesToPercent(completed, total int64) float64 {
 	return progressRatioToPercent(float64(completed) / float64(total))
 }
 
-// DriverError 表示下载器调用过程中产生的结构化错误（附带可选 HTTP 状态码）。
+// DriverError 表示下载器调用过程中产生的结构化错误（附带可选 HTTP 状态码与底层根因）。
 type DriverError struct {
 	Driver     string
 	Message    string
 	StatusCode int
+	Cause      error
 }
 
 func (e *DriverError) Error() string {
@@ -91,6 +96,13 @@ func (e *DriverError) Error() string {
 		return fmt.Sprintf("[%s] %s", e.Driver, e.Message)
 	}
 	return e.Message
+}
+
+func (e *DriverError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
 }
 
 // PathMapping 定义下载器内部路径与本机宿主路径的前缀映射规则。
@@ -1936,7 +1948,18 @@ func classifyDriverError(err error) (string, int) {
 		return "", 0
 	}
 	var de *DriverError
-	if errors.As(err, &de) {
+	hasDE := errors.As(err, &de)
+	statusCode := 0
+	if hasDE {
+		statusCode = de.StatusCode
+	}
+	if errors.Is(err, ErrResponseTooLarge) {
+		return "response_too_large", statusCode
+	}
+	if errors.Is(err, ErrResponseDecode) {
+		return "decode_failed", statusCode
+	}
+	if hasDE {
 		low := strings.ToLower(de.Message)
 		switch {
 		case de.StatusCode == http.StatusUnauthorized || de.StatusCode == http.StatusForbidden || strings.Contains(low, "登录失败") || strings.Contains(low, "认证失败"):

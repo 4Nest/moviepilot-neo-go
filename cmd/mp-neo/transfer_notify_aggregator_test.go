@@ -660,6 +660,10 @@ func TestDownloaderPendingGroupChecker_MultiDownloaderOrderIndependent(t *testin
 			defer slow.Close()
 
 			fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v2/torrents/info" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
 				healthyHits.Add(1)
 				_, _ = fmt.Fprint(w, `[{"hash":"1234567890123456789012345678901234567890","name":"ActiveShow.S01E02.1080p","state":"downloading","progress":0.2,"dlspeed":600}]`)
 			}))
@@ -729,12 +733,20 @@ func TestDownloaderPendingGroupChecker_PartialFailureDoesNotPolluteAndRecoversPr
 	slowMode.Store(0)
 
 	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/torrents/info" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		fastHits.Add(1)
 		_, _ = fmt.Fprint(w, `[{"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"FastShow","state":"downloading","progress":0.3,"dlspeed":1024}]`)
 	}))
 	defer fast.Close()
 
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/torrents/info" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		slowHits.Add(1)
 		switch slowMode.Load() {
 		case 0:
@@ -920,6 +932,10 @@ func TestDownloaderPendingGroupChecker_ConcurrentCallersAndCompletedHashExclusio
 
 	// 健康实例含 1 个本批次刚完成整理的种子 + 1 个另一集活跃下载种子
 	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/torrents/info" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		fastHits.Add(1)
 		_, _ = fmt.Fprint(w, `[
 			{"hash":"1111111111111111111111111111111111111111","name":"DoneOnlyShow","state":"uploading","progress":1.0,"dlspeed":0},
