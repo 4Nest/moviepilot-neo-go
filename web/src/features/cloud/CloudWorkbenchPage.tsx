@@ -717,6 +717,18 @@ export default function CloudWorkbenchPage() {
     }
   }
 
+  const openConfigureGuangya = () => {
+    const existingIdx = allStorages.findIndex(s => {
+      const t = String(s.type || '').toLowerCase()
+      return t === 'guangya' || t === 'guangyapan' || t === 'uguangya'
+    })
+    if (existingIdx >= 0) {
+      openEditCloudStorage(existingIdx, allStorages[existingIdx])
+    } else {
+      openAddCloudStorage('guangya')
+    }
+  }
+
   const handleSaveCloudStorage = async (next: StorageConf) => {
     const nextList = [...allStorages]
     if (storageModal.index >= 0 && storageModal.index < nextList.length) {
@@ -1967,6 +1979,10 @@ export default function CloudWorkbenchPage() {
       void offlineQ.refetch()
       void credsQ.refetch()
       void cloud139Q.refetch()
+      void cloudGuangyaQ.refetch()
+      if (offlineProvider === 'guangya' && isGuangyaAuthorized) {
+        void guangyaOfflineQ.refetch()
+      }
     }
     if (activeTab === 'strm') {
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
@@ -1981,6 +1997,7 @@ export default function CloudWorkbenchPage() {
     if (activeTab === 'settings') {
       void credsQ.refetch()
       void cloud139Q.refetch()
+      void cloudGuangyaQ.refetch()
       void rateConfigQ.refetch()
       void uploadPolicyQ.refetch()
     }
@@ -2921,6 +2938,207 @@ export default function CloudWorkbenchPage() {
             )
           })()}
 
+          {/* 1c. 光鸭云盘（guangya）概览条（与 115 / 移动云盘共用四列栅格） */}
+          {(() => {
+            const gy = cloudGuangyaQ.data
+            const gyConfigured = Boolean(gy?.configured)
+            const gyHealthy = gyConfigured && gy?.healthy !== false
+            const gyTotal = gy?.total || 0
+            const gyUsed =
+              typeof gy?.used === 'number'
+                ? gy.used
+                : gyTotal > 0 && typeof gy?.available === 'number'
+                  ? Math.max(0, gyTotal - gy.available)
+                  : 0
+            const gyAvail =
+              typeof gy?.available === 'number' && Number.isFinite(gy.available) && gy.available >= 0
+                ? gy.available
+                : Math.max(0, gyTotal - gyUsed)
+            const gyPct = gyTotal > 0 ? Math.min(100, Math.round((gyUsed / gyTotal) * 1000) / 10) : 0
+
+            return (
+              <section className="mp-card overflow-hidden">
+                {cloudGuangyaQ.isLoading ? (
+                  <div className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4" aria-label="正在加载光鸭云盘状态">
+                    <div className="flex items-center gap-3">
+                      <Skeleton className="h-11 w-11 rounded-full shrink-0" />
+                      <div className="space-y-2">
+                        <Skeleton className="h-4 w-28" />
+                        <Skeleton className="h-3.5 w-40" />
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Skeleton className="h-8 w-44" />
+                      <Skeleton className="h-8 w-20" />
+                    </div>
+                  </div>
+                ) : cloudGuangyaQ.isError ? (
+                  <div className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-xs text-[var(--status-err)]">
+                      <ShieldAlert className="h-4 w-4 shrink-0" />
+                      <span>
+                        加载光鸭云盘状态失败：
+                        {cloudGuangyaQ.error instanceof Error ? cloudGuangyaQ.error.message : '请检查服务连接后重试'}
+                      </span>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      className="mp-touch-target"
+                      loading={cloudGuangyaQ.isFetching}
+                      onClick={() => void cloudGuangyaQ.refetch()}
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      重试
+                    </Button>
+                  </div>
+                ) : !gyConfigured ? (
+                  <div className="px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className="mp-illus-box h-10 w-10 rounded-lg">
+                        <FrostCloud color="orange" label="光鸭云盘未配置" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium text-[var(--fg-primary)]">光鸭云盘</div>
+                        <div className="text-[var(--fg-muted)] mt-1 leading-4">
+                          未配置 · App 扫码即可启用 MD5 / GCID 秒传、云添加、302 直链与 STRM
+                        </div>
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="shrink-0"
+                      onClick={openConfigureGuangya}
+                    >
+                      去配置
+                    </Button>
+                  </div>
+                ) : (
+                  <div className={CLOUD_HERO_GRID_CLASS}>
+                    {/* 第 1 列：光鸭云盘身份与账号信息 */}
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="h-11 w-11 rounded-full bg-[var(--tone-amber-soft)] text-[var(--tone-amber)] flex items-center justify-center shrink-0">
+                        <Cloud className="h-5 w-5" />
+                      </div>
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] truncate">
+                            光鸭云盘
+                          </span>
+                          <Badge tone="ok">自动续期</Badge>
+                        </div>
+                        <div className="text-xs tabular-nums text-[var(--fg-muted)] flex items-center gap-2 min-w-0">
+                          <span className="mp-privacy truncate">
+                            {gy?.user_name || gy?.user_id_masked || '光鸭账号'}
+                          </span>
+                          {gy?.user_name && gy?.user_id_masked && (
+                            <>
+                              <span className="opacity-50 shrink-0">·</span>
+                              <span className="font-mono shrink-0 mp-privacy">UID {gy.user_id_masked}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 中段：连接状态与能力遥测 */}
+                    <Well padding="none" className="flex flex-wrap items-center lg:justify-center gap-2 px-3 py-2">
+                      <button
+                        type="button"
+                        onClick={openConfigureGuangya}
+                        title="点击管理光鸭云盘授权与配置"
+                        className={cn(
+                          'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-3 h-6 mp-text-ui font-medium cursor-pointer transition-opacity hover:opacity-85',
+                          gyHealthy
+                            ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
+                            : 'bg-[var(--status-err-soft)] text-[var(--status-err)]',
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'h-1.5 w-1.5 rounded-full shrink-0',
+                            gyHealthy ? 'bg-[var(--status-ok)]' : 'bg-[var(--status-err)]',
+                          )}
+                        />
+                        <span>{gyHealthy ? '通道已连接' : '连接异常'}</span>
+                      </button>
+
+                      <span className="inline-flex items-center gap-1 rounded-full px-3 h-6 mp-text-ui text-[var(--fg-secondary)] bg-[var(--tile-bg)]">
+                        <Zap className="h-3 w-3 text-[var(--accent-text)] shrink-0" />
+                        <span className="hidden sm:inline">MD5 / GCID 秒传 · 云添加 · 302 直链 · STRM</span>
+                        <span className="sm:hidden">秒传 · 云添加 · STRM</span>
+                      </span>
+                    </Well>
+
+                    {/* 第 3 列：空间容量进度条 */}
+                    <div className="min-w-0">
+                      {gyTotal > 0 && (
+                        <div className="w-full space-y-2">
+                          <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
+                            <span className="text-[var(--fg-primary)] font-semibold mp-privacy">
+                              {gy?.used_format || formatBytes(gyUsed)}
+                              <span className="text-[var(--fg-muted)] font-normal">
+                                {' '}
+                                / {gy?.total_format || formatBytes(gyTotal)}
+                              </span>
+                            </span>
+                            <span className="mp-text-ui text-[var(--fg-muted)] shrink-0">
+                              剩 <span className="mp-privacy">{gy?.remain_format || formatBytes(gyAvail)}</span>
+                            </span>
+                          </div>
+                          <ProgressBar value={gyPct} tone={gyPct > 90 ? 'warn' : 'accent'} />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 第 4 列：快捷操作 */}
+                    <div className="flex items-center lg:justify-start gap-2 shrink-0">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="mp-touch-target"
+                        loading={cloudGuangyaQ.isFetching}
+                        onClick={() => void cloudGuangyaQ.refetch()}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        刷新状态
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="mp-touch-target"
+                        onClick={openConfigureGuangya}
+                      >
+                        <Settings className="h-3.5 w-3.5" />
+                        管理配置
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {gyConfigured && !gyHealthy && (
+                  <div className="px-4 sm:px-5 py-2 border-t border-[color-mix(in_srgb,var(--status-err)_22%,transparent)] bg-[var(--status-err-soft)] text-[var(--status-err)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <ShieldAlert className="h-4 w-4 shrink-0" />
+                      <span className="font-medium truncate">
+                        光鸭云盘连接异常：{gy?.error || '令牌校验失败，请重新扫码授权'}
+                      </span>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      className="mp-touch-target shrink-0"
+                      onClick={openConfigureGuangya}
+                    >
+                      重新授权
+                    </Button>
+                  </div>
+                )}
+              </section>
+            )
+          })()}
+
           {/* 2. 主体 5:7 双栏工作台：左 5 列（离线下载 + 分享转存）｜右 7 列（离线任务队列） */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
             {/* 左 5 列：操作提交区 */}
@@ -3370,7 +3588,12 @@ export default function CloudWorkbenchPage() {
                     <EmptyState
                       icon={<Cloud className="h-8 w-8" />}
                       title="光鸭云盘未授权"
-                      description="在上方网盘实例中添加并扫码授权光鸭云盘即可查看云添加任务"
+                      description="在上方光鸭云盘卡片扫码授权后即可提交并追踪云添加任务"
+                      action={
+                        <Button size="sm" variant="primary" onClick={openConfigureGuangya}>
+                          去扫码授权
+                        </Button>
+                      }
                     />
                   </div>
                 ) : guangyaOfflineQ.isLoading ? (
