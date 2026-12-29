@@ -31,6 +31,7 @@ import { copyTextToClipboard } from '@/lib/clipboard'
 import type { SiteAuthStatus, SiteStatisticItem } from '@/lib/api/types'
 import { SiteAuthForm } from './SiteAuthForm'
 import {
+  formatCircuitStatusMeta,
   getApiFailureMessage,
   normalizeSiteAuthStatus,
 } from './siteHelpers'
@@ -126,6 +127,7 @@ export function SiteSettingsTab({
 
   // 健康与熔断保护 & 站点消息推送卡字段
   const [failThreshold, setFailThreshold] = useState(3)
+  const [cooldownMinutes, setCooldownMinutes] = useState(10)
   const [healthAlertEnabled, setHealthAlertEnabled] = useState(true)
   const [siteMessageEnabled, setSiteMessageEnabled] = useState(true)
   const [siteMessageInterval, setSiteMessageInterval] = useState(30)
@@ -152,6 +154,10 @@ export function SiteSettingsTab({
         Number.isFinite(Number(sn.sentinel_fail_threshold)) && Number(sn.sentinel_fail_threshold) > 0
           ? Number(sn.sentinel_fail_threshold)
           : 3,
+      cooldownMinutes:
+        Number.isFinite(Number(sn.sentinel_cooldown_minutes)) && Number(sn.sentinel_cooldown_minutes) >= 1
+          ? Math.min(180, Number(sn.sentinel_cooldown_minutes))
+          : 10,
       healthAlertEnabled:
         typeof sn.site_health_alert_enabled === 'boolean'
           ? sn.site_health_alert_enabled
@@ -180,6 +186,7 @@ export function SiteSettingsTab({
     ccInterval,
     ccOnlyOnInvalid,
     failThreshold,
+    cooldownMinutes,
     healthAlertEnabled,
     siteMessageEnabled,
     siteMessageInterval,
@@ -192,6 +199,7 @@ export function SiteSettingsTab({
     ccInterval,
     ccOnlyOnInvalid,
     failThreshold,
+    cooldownMinutes,
     healthAlertEnabled,
     siteMessageEnabled,
     siteMessageInterval,
@@ -219,6 +227,7 @@ export function SiteSettingsTab({
     const sentinelIsDirty =
       prev !== null &&
       ((cur.failThreshold || 3) !== prev.failThreshold ||
+        (cur.cooldownMinutes || 10) !== prev.cooldownMinutes ||
         cur.healthAlertEnabled !== prev.healthAlertEnabled ||
         cur.siteMessageEnabled !== prev.siteMessageEnabled ||
         (cur.siteMessageInterval || 30) !== prev.siteMessageInterval)
@@ -245,6 +254,7 @@ export function SiteSettingsTab({
 
     if (hasNet && (!sentinelHydratedRef.current || forceSentinel || !sentinelIsDirty)) {
       setFailThreshold(baseline.failThreshold)
+      setCooldownMinutes(baseline.cooldownMinutes)
       setHealthAlertEnabled(baseline.healthAlertEnabled)
       setSiteMessageEnabled(baseline.siteMessageEnabled)
       setSiteMessageInterval(baseline.siteMessageInterval)
@@ -280,6 +290,7 @@ export function SiteSettingsTab({
     if (!dataReady) return 0
     let n = 0
     if ((failThreshold || 3) !== baseline.failThreshold) n += 1
+    if ((cooldownMinutes || 10) !== baseline.cooldownMinutes) n += 1
     if (healthAlertEnabled !== baseline.healthAlertEnabled) n += 1
     if (siteMessageEnabled !== baseline.siteMessageEnabled) n += 1
     if ((siteMessageInterval || 30) !== baseline.siteMessageInterval) n += 1
@@ -287,10 +298,12 @@ export function SiteSettingsTab({
   }, [
     dataReady,
     failThreshold,
+    cooldownMinutes,
     healthAlertEnabled,
     siteMessageEnabled,
     siteMessageInterval,
     baseline.failThreshold,
+    baseline.cooldownMinutes,
     baseline.healthAlertEnabled,
     baseline.siteMessageEnabled,
     baseline.siteMessageInterval,
@@ -316,6 +329,7 @@ export function SiteSettingsTab({
     setCcInterval(baseline.ccInterval)
     setCcOnlyOnInvalid(baseline.ccOnlyOnInvalid)
     setFailThreshold(baseline.failThreshold)
+    setCooldownMinutes(baseline.cooldownMinutes)
     setHealthAlertEnabled(baseline.healthAlertEnabled)
     setSiteMessageEnabled(baseline.siteMessageEnabled)
     setSiteMessageInterval(baseline.siteMessageInterval)
@@ -361,6 +375,7 @@ export function SiteSettingsTab({
       const res = await api.post<unknown>('system/setting/SiteNetwork', {
         ...serverNet,
         sentinel_fail_threshold: Math.max(1, failThreshold || 3),
+        sentinel_cooldown_minutes: Math.min(180, Math.max(1, cooldownMinutes || 10)),
         site_health_alert_enabled: healthAlertEnabled,
         site_message_enabled: siteMessageEnabled,
         site_message_interval: Math.min(1440, Math.max(5, siteMessageInterval || 30)),
@@ -418,6 +433,7 @@ export function SiteSettingsTab({
 
       if (sentinelDirtyCount > 0) {
         nextNet.sentinel_fail_threshold = Math.max(1, failThreshold || 3)
+        nextNet.sentinel_cooldown_minutes = Math.min(180, Math.max(1, cooldownMinutes || 10))
         nextNet.site_health_alert_enabled = healthAlertEnabled
         nextNet.site_message_enabled = siteMessageEnabled
         nextNet.site_message_interval = Math.min(1440, Math.max(5, siteMessageInterval || 30))
@@ -462,7 +478,7 @@ export function SiteSettingsTab({
     onError: err => toast.error(err instanceof Error ? err.message : '解除站点熔断失败，请稍后重试'),
   })
 
-  const circuitSites = stats.filter(s => s.circuit_open || (s.consecutive_fails || 0) > 0)
+  const circuitSites = stats.filter(s => s.circuit_open || s.half_open || (s.consecutive_fails || 0) > 0)
   const savingAny = saveCookieCloudMut.isPending || saveSentinelMut.isPending || saveAllDirtyMut.isPending
 
   return (
@@ -751,7 +767,7 @@ export function SiteSettingsTab({
         </header>
 
         <div className="p-[18px] space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 items-end">
             <div>
               <Label htmlFor={`${formId}-fail-threshold`}>连续失败熔断阈值</Label>
               <NumberInput
@@ -761,6 +777,18 @@ export function SiteSettingsTab({
                 unit="次"
                 value={failThreshold}
                 onValueChange={setFailThreshold}
+              />
+            </div>
+
+            <div>
+              <Label htmlFor={`${formId}-cooldown-min`}>熔断基础冷却（阶梯退避）</Label>
+              <NumberInput
+                id={`${formId}-cooldown-min`}
+                min={1}
+                max={180}
+                unit="分钟"
+                value={cooldownMinutes}
+                onValueChange={setCooldownMinutes}
               />
             </div>
 
@@ -812,31 +840,39 @@ export function SiteSettingsTab({
             </div>
           ) : (
             <div className="mp-well divide-y divide-[var(--mp-hairline)] overflow-hidden max-h-[260px] overflow-y-auto">
-              {circuitSites.map(st => (
-                <div key={st.domain} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-mono font-medium text-[var(--fg-primary)] mp-privacy">{st.domain}</span>
-                      {st.circuit_open && <Badge tone="err">熔断中</Badge>}
-                      <span className="text-[var(--fg-muted)] tabular-nums">连续失败 {st.consecutive_fails ?? 0} 次</span>
-                    </div>
-                    {st.last_error && (
-                      <div className="mt-0.5 text-xs text-[var(--status-err)] truncate mp-privacy">
-                        {st.last_error}
+              {circuitSites.map(st => {
+                const circuitMeta = formatCircuitStatusMeta(st)
+                return (
+                  <div key={st.domain} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-mono font-medium text-[var(--fg-primary)] mp-privacy">{st.domain}</span>
+                        {circuitMeta && <Badge tone={circuitMeta.tone}>{circuitMeta.label}</Badge>}
+                        {(st.trip_count || 0) > 1 && (
+                          <Badge tone="neutral">第 {st.trip_count} 阶退避</Badge>
+                        )}
+                        {(st.consecutive_fails || 0) > 0 && (
+                          <span className="text-[var(--fg-muted)] tabular-nums">连续失败 {st.consecutive_fails} 次</span>
+                        )}
                       </div>
-                    )}
+                      {st.last_error && (
+                        <div className="mt-0.5 text-xs text-[var(--status-err)] truncate mp-privacy">
+                          {st.last_error}
+                        </div>
+                      )}
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      loading={resetCircuitMut.isPending && resetCircuitMut.variables === st.domain}
+                      onClick={() => resetCircuitMut.mutate(st.domain)}
+                      className="mp-touch-target shrink-0"
+                    >
+                      解除
+                    </Button>
                   </div>
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    loading={resetCircuitMut.isPending && resetCircuitMut.variables === st.domain}
-                    onClick={() => resetCircuitMut.mutate(st.domain)}
-                    className="mp-touch-target shrink-0"
-                  >
-                    解除
-                  </Button>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </div>

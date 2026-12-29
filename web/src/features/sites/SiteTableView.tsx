@@ -22,6 +22,7 @@ import type { SiteItem, SiteStatisticItem, SiteUserDataItem } from '@/lib/api/ty
 import { useUIStore } from '@/stores/uiStore'
 import {
   SiteFavicon,
+  formatCircuitStatusMeta,
   formatRatio,
   formatSiteLatency,
   getConnectionStatus,
@@ -345,39 +346,52 @@ export function SiteTableView({
                   <td className="px-3 py-2 align-middle">
                     <div className="inline-flex items-center gap-1.5 mp-text-ui tabular-nums flex-wrap">
                       <span className={cn('h-2 w-2 rounded-full shrink-0', dotCls)} aria-hidden="true" />
-                      {stat?.circuit_open ? (
-                        <>
+                      {(() => {
+                        const circuitMeta = formatCircuitStatusMeta(stat)
+                        if (circuitMeta) {
+                          const textToneCls =
+                            circuitMeta.tone === 'warn'
+                              ? 'text-[var(--status-warn)]'
+                              : circuitMeta.tone === 'info'
+                                ? 'text-[var(--status-info)]'
+                                : 'text-[var(--status-err)]'
+                          return (
+                            <>
+                              <span
+                                className={cn('font-sans font-medium', textToneCls)}
+                                title={privacyMode ? undefined : stat?.last_error || circuitMeta.label}
+                              >
+                                {circuitMeta.shortLabel}
+                              </span>
+                              {onResetCircuit && (
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  loading={resettingCircuitDomain === site.domain}
+                                  onClick={() => onResetCircuit(site)}
+                                  aria-label={`解除 ${site.name} 熔断`}
+                                  className={cn('mp-touch-target h-5 px-1.5 mp-text-ui hover:bg-[var(--status-err-soft)]', textToneCls)}
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  解除
+                                </Button>
+                              )}
+                            </>
+                          )
+                        }
+                        if (conn === 'failed') {
+                          return <span className="text-[var(--status-err)] font-sans">{connLabel}</span>
+                        }
+                        return (
                           <span
-                            className="text-[var(--status-err)] font-sans font-medium"
-                            title={privacyMode ? undefined : stat.last_error || undefined}
+                            className={
+                              conn === 'slow' ? 'text-[var(--status-warn)]' : 'text-[var(--fg-secondary)]'
+                            }
                           >
-                            已熔断
+                            {formatSiteLatency(stat?.seconds) || connLabel}
                           </span>
-                          {onResetCircuit && (
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              loading={resettingCircuitDomain === site.domain}
-                              onClick={() => onResetCircuit(site)}
-                              aria-label={`解除 ${site.name} 熔断`}
-                              className="mp-touch-target h-5 px-1.5 mp-text-ui text-[var(--status-err)] hover:bg-[var(--status-err-soft)]"
-                            >
-                              <RotateCcw className="h-3 w-3" />
-                              解除
-                            </Button>
-                          )}
-                        </>
-                      ) : conn === 'failed' ? (
-                        <span className="text-[var(--status-err)] font-sans">{connLabel}</span>
-                      ) : (
-                        <span
-                          className={
-                            conn === 'slow' ? 'text-[var(--status-warn)]' : 'text-[var(--fg-secondary)]'
-                          }
-                        >
-                          {formatSiteLatency(stat?.seconds) || connLabel}
-                        </span>
-                      )}
+                        )
+                      })()}
                     </div>
                   </td>
                   <td className="px-3 py-2 align-middle text-right tabular-nums text-[var(--fg-primary)] mp-privacy">

@@ -273,6 +273,66 @@ export function getConnectionStatus(stat?: SiteStatisticItem): 'connected' | 'sl
   return 'unknown'
 }
 
+export interface CircuitStatusMeta {
+  active: boolean
+  label: string
+  shortLabel: string
+  tone: 'err' | 'warn' | 'info'
+  remainingText: string
+}
+
+export function formatCircuitRemaining(untilISO?: string | null): string {
+  if (!untilISO) return ''
+  const ts = Date.parse(untilISO)
+  if (!Number.isFinite(ts)) return ''
+  const diffSec = Math.ceil((ts - Date.now()) / 1000)
+  if (diffSec <= 0) return ''
+  if (diffSec < 60) return `剩 ${diffSec}s`
+  const mins = Math.ceil(diffSec / 60)
+  return `剩 ${mins}m`
+}
+
+export function formatCircuitStatusMeta(stat?: SiteStatisticItem): CircuitStatusMeta | null {
+  if (!stat) return null
+  if (!stat.circuit_open && !stat.half_open) return null
+  const rem = formatCircuitRemaining(stat.circuit_until || stat.rate_limited_until)
+  const kind = stat.circuit_kind || (stat.auth_failed ? 'auth' : stat.half_open ? 'half_open' : 'network')
+  switch (kind) {
+    case 'rate_limit':
+      return {
+        active: true,
+        label: rem ? `限流冷却 · ${rem}` : '限流冷却',
+        shortLabel: rem ? `限流 ${rem}` : '限流中',
+        tone: 'warn',
+        remainingText: rem,
+      }
+    case 'auth':
+      return {
+        active: true,
+        label: rem ? `凭据失效 · ${rem}` : '凭据失效',
+        shortLabel: '凭据失效',
+        tone: 'err',
+        remainingText: rem,
+      }
+    case 'half_open':
+      return {
+        active: true,
+        label: '半开试探中',
+        shortLabel: '试探中',
+        tone: 'info',
+        remainingText: '',
+      }
+    default:
+      return {
+        active: true,
+        label: rem ? `已熔断 · ${rem}` : '已熔断',
+        shortLabel: rem ? `熔断 ${rem}` : '已熔断',
+        tone: 'err',
+        remainingText: rem,
+      }
+  }
+}
+
 export function formatRatio(ratio?: number): string {
   if (typeof ratio !== 'number' || !Number.isFinite(ratio)) return '—'
   if (ratio >= 100) return ratio.toFixed(0)

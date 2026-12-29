@@ -36,6 +36,7 @@ import type { SiteItem, SiteStatisticItem, SiteUserDataItem } from '@/lib/api/ty
 import { useUIStore } from '@/stores/uiStore'
 import {
   SiteFavicon,
+  formatCircuitStatusMeta,
   formatRatio,
   formatSiteLatency,
   getConnectionStatus,
@@ -322,40 +323,62 @@ export function SiteCard({
             </div>
 
             {/* 右上角：状态微点 + 延迟/状态胶囊 */}
-            <div
-              className={cn(
-                'inline-flex items-center gap-1.5 h-[22px] px-2 rounded-full mp-text-ui font-medium tabular-nums shrink-0',
-                latencyBadgeCls,
-              )}
-              title={stat?.circuit_open ? '已熔断' : connLabel}
-            >
-              <span className={cn('h-[6px] w-[6px] rounded-full shrink-0', dotCls)} aria-hidden="true" />
-              <span>{stat?.circuit_open ? '已熔断' : latencyText || connLabel}</span>
-            </div>
+            {(() => {
+              const circuitMeta = formatCircuitStatusMeta(stat)
+              return (
+                <div
+                  className={cn(
+                    'inline-flex items-center gap-1.5 h-[22px] px-2 rounded-full mp-text-ui font-medium tabular-nums shrink-0',
+                    circuitMeta?.tone === 'warn'
+                      ? 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'
+                      : circuitMeta?.tone === 'info'
+                        ? 'bg-[var(--status-info-bg)] text-[var(--status-info)]'
+                        : latencyBadgeCls,
+                  )}
+                  title={circuitMeta ? circuitMeta.label : connLabel}
+                >
+                  <span className={cn('h-[6px] w-[6px] rounded-full shrink-0', dotCls)} aria-hidden="true" />
+                  <span>{circuitMeta ? circuitMeta.shortLabel : latencyText || connLabel}</span>
+                </div>
+              )
+            })()}
           </div>
 
-          {/* 熔断单行告警条（含快捷解除熔断入口，报错内容纳入隐私保护） */}
-          {stat?.circuit_open && (
-            <div className="relative z-[2] rounded-lg bg-[var(--status-err-soft)] px-2.5 py-1.5 mp-text-ui text-[var(--status-err)] flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="truncate mp-privacy">{stat.last_error || '连续失败已熔断'}</span>
+          {/* 熔断/限流/半开单行告警条（含快捷解除入口，报错内容纳入隐私保护） */}
+          {(() => {
+            const circuitMeta = formatCircuitStatusMeta(stat)
+            if (!circuitMeta) return null
+            const barToneCls =
+              circuitMeta.tone === 'warn'
+                ? 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'
+                : circuitMeta.tone === 'info'
+                  ? 'bg-[var(--status-info-bg)] text-[var(--status-info)]'
+                  : 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
+            return (
+              <div className={cn('relative z-[2] rounded-lg px-2.5 py-1.5 mp-text-ui flex items-center justify-between gap-2', barToneCls)}>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate mp-privacy">
+                    {circuitMeta.label}
+                    {stat?.last_error ? ` · ${stat.last_error}` : ''}
+                  </span>
+                </div>
+                {onResetCircuit && (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    loading={resettingCircuit}
+                    onClick={onResetCircuit}
+                    aria-label={`解除 ${site.name} 熔断`}
+                    className="mp-touch-target h-5 px-1.5 mp-text-ui text-current hover:bg-black/10 shrink-0"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    解除熔断
+                  </Button>
+                )}
               </div>
-              {onResetCircuit && (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  loading={resettingCircuit}
-                  onClick={onResetCircuit}
-                  aria-label={`解除 ${site.name} 熔断`}
-                  className="mp-touch-target h-5 px-1.5 mp-text-ui text-[var(--status-err)] hover:bg-[var(--status-err)]/15 shrink-0"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  解除熔断
-                </Button>
-              )}
-            </div>
-          )}
+            )
+          })()}
         </div>
 
         {/* 2. 中部核心遥测带：无框 .mp-well 凹槽 */}

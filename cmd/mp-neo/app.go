@@ -243,6 +243,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	}
 	siteSentinel := indexer.NewSiteHealthSentinel(bus)
 	siteSentinel.SetLogger(logMgr.Logger(domain.ScopeSearch))
+	siteSentinel.SetFailureDebounce(indexer.DefaultFailureDebounce)
 	siteStatFlush := newSiteStatFlusher(database, 3*time.Second)
 	siteSentinel.SetPersistHook(func(dom string, ok bool, errMsg string) {
 		siteStatFlush.Record(dom, ok, errMsg)
@@ -3428,14 +3429,19 @@ func buildMetadataHTTPClient(ctx context.Context, cfgMgr *config.Manager, databa
 }
 
 // downloadProxyClientPool 按 PROXY_HOST 热更新缓存直连/代理 http.Transport，
-// 供订阅自动下载与工作流 AddDownloadAction 预拉取站点种子（含 MTorrent genDlToken 换票）复用。
+// 供订阅自动下载与工作流 AddDownloadAction 预拉取站点种子（含 MTorrent genDlToken 换票）复用；
+// 同时轻量监听系统 /etc/hosts 变更（如 CloudflareSpeedTest 插件写入优选 IP），变化时自动清空直连空闲连接池，避免旧 IP Keep-Alive 粘连。
 type downloadProxyClientPool struct {
-	cfgMgr          *config.Manager
-	db              *db.DB
-	mu              sync.Mutex
-	directTransport *http.Transport
-	proxyTransport  *http.Transport
-	proxyTransURL   string
+	cfgMgr             *config.Manager
+	db                 *db.DB
+	mu                 sync.Mutex
+	directTransport    *http.Transport
+	proxyTransport     *http.Transport
+	proxyTransURL      string
+	hostsCheckedAt     time.Time
+	hostsModTime       time.Time
+	hostsSize          int64
+	hostsTracked       bool
 }
 
 func newDownloadProxyClientPool(cfgMgr *config.Manager, database *db.DB) *downloadProxyClientPool {
@@ -3445,16 +3451,34 @@ func newDownloadProxyClientPool(cfgMgr *config.Manager, database *db.DB) *downlo
 	}
 }
 
+func (p *downloadProxyClientPool) ensureDirectTransportLocked() *http.Transport {
+	if p.directTransport == nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConnsPerHost = 16
+		tr.Proxy = nil
+		p.directTransport = tr
+	}
+	now := time.Now()
+	if now.Sub(p.hostsCheckedAt) >= 2*time.Second {
+		p.hostsCheckedAt = now
+		if st, err := os.Stat("/etc/hosts"); err == nil {
+			modTime := st.ModTime()
+			size := st.Size()
+			if p.hostsTracked && (!modTime.Equal(p.hostsModTime) || size != p.hostsSize) {
+				p.directTransport.CloseIdleConnections()
+			}
+			p.hostsModTime = modTime
+			p.hostsSize = size
+			p.hostsTracked = true
+		}
+	}
+	return p.directTransport
+}
+
 func (p *downloadProxyClientPool) transport(ctx context.Context, useProxy bool) *http.Transport {
 	p.mu.Lock()
 	if !useProxy {
-		if p.directTransport == nil {
-			tr := http.DefaultTransport.(*http.Transport).Clone()
-			tr.MaxIdleConnsPerHost = 16
-			tr.Proxy = nil
-			p.directTransport = tr
-		}
-		tr := p.directTransport
+		tr := p.ensureDirectTransportLocked()
 		p.mu.Unlock()
 		return tr
 	}
@@ -3471,13 +3495,7 @@ func (p *downloadProxyClientPool) transport(ctx context.Context, useProxy bool) 
 			p.proxyTransport = nil
 			p.proxyTransURL = ""
 		}
-		if p.directTransport == nil {
-			tr := http.DefaultTransport.(*http.Transport).Clone()
-			tr.MaxIdleConnsPerHost = 16
-			tr.Proxy = nil
-			p.directTransport = tr
-		}
-		return p.directTransport
+		return p.ensureDirectTransportLocked()
 	}
 	if p.proxyTransport != nil && p.proxyTransURL == proxyStr {
 		return p.proxyTransport

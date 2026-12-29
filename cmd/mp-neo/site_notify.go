@@ -28,20 +28,22 @@ const (
 
 // siteNotificationPolicy 表示从 SiteNetwork 系统配置解析出的站点健康告警与站内信巡检策略。
 type siteNotificationPolicy struct {
-	SentinelFailThreshold int
-	HealthAlertEnabled    bool
-	SiteMessageEnabled    bool
-	SiteMessageInterval   int // 单位：分钟（5~1440）
-	AlertCooldownMinutes  int // 同站同类异常告警最小静默窗口（分钟）
+	SentinelFailThreshold   int
+	SentinelCooldownMinutes int // 基础熔断冷却时长（分钟，阶梯退避 1x->2x->4x 最高 60m）
+	HealthAlertEnabled      bool
+	SiteMessageEnabled      bool
+	SiteMessageInterval     int // 单位：分钟（5~1440）
+	AlertCooldownMinutes    int // 同站同类异常告警最小静默窗口（分钟）
 }
 
 func defaultSiteNotificationPolicy() siteNotificationPolicy {
 	return siteNotificationPolicy{
-		SentinelFailThreshold: indexer.DefaultCircuitThreshold,
-		HealthAlertEnabled:    true,
-		SiteMessageEnabled:    true,
-		SiteMessageInterval:   defaultSiteMessageIntervalMinutes,
-		AlertCooldownMinutes:  defaultSiteAlertCooldownMinutes,
+		SentinelFailThreshold:   indexer.DefaultCircuitThreshold,
+		SentinelCooldownMinutes: int(indexer.DefaultSiteCircuitBaseCooldown.Minutes()),
+		HealthAlertEnabled:      true,
+		SiteMessageEnabled:      true,
+		SiteMessageInterval:     defaultSiteMessageIntervalMinutes,
+		AlertCooldownMinutes:    defaultSiteAlertCooldownMinutes,
 	}
 }
 
@@ -55,6 +57,12 @@ func loadSiteNotificationPolicy(ctx context.Context, database *db.DB, cfgMgr *co
 						n = 20
 					}
 					p.SentinelFailThreshold = n
+				}
+				if n, ok2 := parseFlexPositiveInt(m["sentinel_cooldown_minutes"]); ok2 {
+					if n > 180 {
+						n = 180
+					}
+					p.SentinelCooldownMinutes = n
 				}
 				if v, has := m["site_health_alert_enabled"]; has {
 					if b, ok2 := parseFlexBool(v); ok2 {
@@ -193,7 +201,11 @@ func applySiteNetworkConfig(
 ) {
 	policy := loadSiteNotificationPolicy(ctx, database, cfgMgr)
 	if sentinel != nil {
-		sentinel.Configure(true, policy.SentinelFailThreshold, indexer.DefaultCircuitCooldown)
+		cooldown := time.Duration(policy.SentinelCooldownMinutes) * time.Minute
+		if cooldown < time.Minute {
+			cooldown = indexer.DefaultSiteCircuitBaseCooldown
+		}
+		sentinel.Configure(true, policy.SentinelFailThreshold, cooldown)
 	}
 	if sched != nil {
 		var trig scheduler.Trigger
@@ -219,8 +231,9 @@ const (
 )
 
 type siteAlertRecord struct {
-	kind   siteAlertKind
-	sentAt time.Time
+	kind      siteAlertKind
+	sentAt    time.Time
+	recovered bool
 }
 
 // siteAlertCooldownTracker 控制单站异常告警防轰炸冷却与恢复通知闭环：
@@ -258,7 +271,7 @@ func (t *siteAlertCooldownTracker) AllowAlert(domainKey string, kind siteAlertKi
 			return false
 		}
 	}
-	t.records[norm] = siteAlertRecord{kind: kind, sentAt: now}
+	t.records[norm] = siteAlertRecord{kind: kind, sentAt: now, recovered: false}
 	return true
 }
 
@@ -269,10 +282,13 @@ func (t *siteAlertCooldownTracker) ConsumeRecovered(domainKey string) bool {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, exists := t.records[norm]; !exists {
+	rec, exists := t.records[norm]
+	if !exists || rec.recovered {
 		return false
 	}
-	delete(t.records, norm)
+	// 仅标记已发过恢复通知，保留 sentAt 告警静默时间戳，防止抖动站点「熔断 -> 恢复 -> 几分钟后再熔断」乒乓刷屏
+	rec.recovered = true
+	t.records[norm] = rec
 	return true
 }
 
@@ -591,8 +607,12 @@ func buildSiteHealthTrippedNotification(
 	if fails > 0 {
 		lines = append(lines, fmt.Sprintf("失败次数：连续 %d 次", fails))
 	}
-	if reason != "" {
-		lines = append(lines, "原因："+reason)
+	cleanReason := strings.Join(strings.Fields(strings.TrimSpace(reason)), " ")
+	if rs := []rune(cleanReason); len(rs) > 180 {
+		cleanReason = strings.TrimSpace(string(rs[:180])) + "…"
+	}
+	if cleanReason != "" {
+		lines = append(lines, "原因："+cleanReason)
 	}
 	if until != nil && !until.IsZero() {
 		lines = append(lines, fmt.Sprintf("冷却恢复：%s 后自动试探", until.In(time.Local).Format("15:04")))

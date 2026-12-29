@@ -1414,7 +1414,12 @@ type siteStatisticAPIItem struct {
 	db.SiteStatisticRow
 	ConsecutiveFails int        `json:"consecutive_fails,omitempty"`
 	CircuitOpen      bool       `json:"circuit_open,omitempty"`
+	CircuitKind      string     `json:"circuit_kind,omitempty"`
+	HalfOpen         bool       `json:"half_open,omitempty"`
+	TripCount        int        `json:"trip_count,omitempty"`
+	AuthFailed       bool       `json:"auth_failed,omitempty"`
 	CircuitUntil     *time.Time `json:"circuit_until,omitempty"`
+	RateLimitedUntil *time.Time `json:"rate_limited_until,omitempty"`
 	LastError        string     `json:"last_error,omitempty"`
 }
 
@@ -1494,21 +1499,24 @@ func (s *Server) handleSiteStatistics(w http.ResponseWriter, r *http.Request) {
 				item.LastError = strings.TrimSpace(le)
 			}
 		}
-		if st, ok := lookupSentinel(rawDom); ok {
-			item.ConsecutiveFails = st.ConsecutiveFails
-			item.CircuitOpen = st.CircuitOpen
-			item.CircuitUntil = st.CircuitUntil
+		applySentinelToItem := func(dst *siteStatisticAPIItem, st indexer.SentinelStatus) {
+			dst.ConsecutiveFails = st.ConsecutiveFails
+			dst.CircuitOpen = st.CircuitOpen
+			dst.CircuitKind = st.CircuitKind
+			dst.HalfOpen = st.HalfOpen
+			dst.TripCount = st.TripCount
+			dst.AuthFailed = st.AuthFailed
+			dst.CircuitUntil = st.CircuitUntil
+			dst.RateLimitedUntil = st.RateLimitedUntil
 			if st.LastError != "" {
-				item.LastError = st.LastError
+				dst.LastError = st.LastError
 			}
+		}
+		if st, ok := lookupSentinel(rawDom); ok {
+			applySentinelToItem(&item, st)
 		} else if targetDom != rawDom {
 			if st, ok := lookupSentinel(targetDom); ok {
-				item.ConsecutiveFails = st.ConsecutiveFails
-				item.CircuitOpen = st.CircuitOpen
-				item.CircuitUntil = st.CircuitUntil
-				if st.LastError != "" {
-					item.LastError = st.LastError
-				}
+				applySentinelToItem(&item, st)
 			}
 		}
 		if existingItem, exists := byDomain[targetDom]; !exists {
@@ -1518,8 +1526,18 @@ func (s *Server) handleSiteStatistics(w http.ResponseWriter, r *http.Request) {
 			// 同站点合并：保留更高的熔断/错误状态，避免历史重复行覆盖活跃告警
 			if item.CircuitOpen && !existingItem.CircuitOpen {
 				existingItem.CircuitOpen = true
+				existingItem.CircuitKind = item.CircuitKind
+				existingItem.AuthFailed = item.AuthFailed
+				existingItem.TripCount = item.TripCount
 				existingItem.CircuitUntil = item.CircuitUntil
+				existingItem.RateLimitedUntil = item.RateLimitedUntil
 				existingItem.LstState = 1
+			}
+			if item.HalfOpen {
+				existingItem.HalfOpen = true
+				if existingItem.CircuitKind == "" {
+					existingItem.CircuitKind = item.CircuitKind
+				}
 			}
 			if item.ConsecutiveFails > existingItem.ConsecutiveFails {
 				existingItem.ConsecutiveFails = item.ConsecutiveFails
@@ -1533,7 +1551,7 @@ func (s *Server) handleSiteStatistics(w http.ResponseWriter, r *http.Request) {
 
 	// 补齐仅在运行期 Sentinel 发生异常/熔断、尚无 sitestatistic 行的新站点
 	for norm, st := range sentinelSnap {
-		if st.ConsecutiveFails <= 0 && !st.CircuitOpen {
+		if st.ConsecutiveFails <= 0 && !st.CircuitOpen && !st.HalfOpen {
 			continue
 		}
 		targetDom := norm
@@ -1547,8 +1565,18 @@ func (s *Server) handleSiteStatistics(w http.ResponseWriter, r *http.Request) {
 		if existingItem, exists := byDomain[targetDom]; exists {
 			if st.CircuitOpen && !existingItem.CircuitOpen {
 				existingItem.CircuitOpen = true
+				existingItem.CircuitKind = st.CircuitKind
+				existingItem.AuthFailed = st.AuthFailed
+				existingItem.TripCount = st.TripCount
 				existingItem.CircuitUntil = st.CircuitUntil
+				existingItem.RateLimitedUntil = st.RateLimitedUntil
 				existingItem.LstState = 1
+			}
+			if st.HalfOpen {
+				existingItem.HalfOpen = true
+				if existingItem.CircuitKind == "" {
+					existingItem.CircuitKind = st.CircuitKind
+				}
 			}
 			if st.ConsecutiveFails > existingItem.ConsecutiveFails {
 				existingItem.ConsecutiveFails = st.ConsecutiveFails
@@ -1571,7 +1599,12 @@ func (s *Server) handleSiteStatistics(w http.ResponseWriter, r *http.Request) {
 			},
 			ConsecutiveFails: st.ConsecutiveFails,
 			CircuitOpen:      st.CircuitOpen,
+			CircuitKind:      st.CircuitKind,
+			HalfOpen:         st.HalfOpen,
+			TripCount:        st.TripCount,
+			AuthFailed:       st.AuthFailed,
 			CircuitUntil:     st.CircuitUntil,
+			RateLimitedUntil: st.RateLimitedUntil,
 			LastError:        st.LastError,
 		}
 		order = append(order, targetDom)

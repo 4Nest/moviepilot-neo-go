@@ -18,11 +18,15 @@ import (
 )
 
 const (
-	DefaultCircuitThreshold     = 3
-	DefaultCircuitCooldown      = 30 * time.Minute
-	DefaultHalfOpenProbeTimeout = 120 * time.Second
-	DefaultRateLimitCooldown    = 60 * time.Second
-	MaxRateLimitCooldown        = 30 * time.Minute
+	DefaultCircuitThreshold        = 3
+	DefaultCircuitCooldown         = 30 * time.Minute
+	DefaultSiteCircuitBaseCooldown = 10 * time.Minute
+	MaxCircuitCooldown             = 60 * time.Minute
+	DefaultFailureDebounce         = 3 * time.Second
+	DefaultHalfOpenProbeTimeout    = 120 * time.Second
+	DefaultRateLimitCooldown       = 60 * time.Second
+	MaxRateLimitCooldown           = 30 * time.Minute
+	circuitTripDecayWindow         = 2 * time.Hour
 )
 
 // SentinelStatus 对外展示的站点熔断实时状态快照。
@@ -30,15 +34,25 @@ type SentinelStatus struct {
 	Domain           string     `json:"domain"`
 	ConsecutiveFails int        `json:"consecutive_fails"`
 	CircuitOpen      bool       `json:"circuit_open"`
+	CircuitKind      string     `json:"circuit_kind,omitempty"` // rate_limit | auth | network | half_open
+	HalfOpen         bool       `json:"half_open,omitempty"`
+	TripCount        int        `json:"trip_count,omitempty"`
 	CircuitUntil     *time.Time `json:"circuit_until,omitempty"`
 	RateLimitedUntil *time.Time `json:"rate_limited_until,omitempty"`
 	LastError        string     `json:"last_error,omitempty"`
 	AuthFailed       bool       `json:"auth_failed,omitempty"`
 }
 
+type recentTripRecord struct {
+	count         int
+	lastTrippedAt time.Time
+}
+
 type siteHealthState struct {
 	consecutiveFails  int
 	lastFailAt        time.Time
+	lastRawFailAt     time.Time
+	tripCount         int
 	circuitUntil      *time.Time
 	rateLimitedUntil  *time.Time
 	rateLimitHits     int
@@ -68,6 +82,7 @@ type SiteHealthSentinel struct {
 	enabled         bool
 	threshold       int
 	cooldown        time.Duration
+	failDebounce    time.Duration
 	halfOpenTimeout time.Duration
 	nowFunc         func() time.Time
 	events          domain.EventPublisher
@@ -75,6 +90,7 @@ type SiteHealthSentinel struct {
 	persistHook     func(domain string, ok bool, errMsg string)
 	resetHook       func(domain string)
 	states          map[string]*siteHealthState
+	recentTrips     map[string]recentTripRecord
 
 	// 单站滑动窗口限流记录: domain -> 请求时间戳列表
 	rateMu   sync.Mutex
@@ -91,8 +107,22 @@ func NewSiteHealthSentinel(events domain.EventPublisher) *SiteHealthSentinel {
 		nowFunc:         time.Now,
 		events:          events,
 		states:          make(map[string]*siteHealthState),
+		recentTrips:     make(map[string]recentTripRecord),
 		rateLogs:        make(map[string][]time.Time),
 	}
+}
+
+// SetFailureDebounce 配置同站并发非鉴权网络失败防抖合并窗（如 3s 内并发失败合并计 1 次，防止单次瞬断被并发搜索秒熔断）。
+func (s *SiteHealthSentinel) SetFailureDebounce(d time.Duration) {
+	if s == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	s.mu.Lock()
+	s.failDebounce = d
+	s.mu.Unlock()
 }
 
 // Configure 热更新熔断开关、失败阈值与冷却时长；切换启停状态或禁用时重置历史失败计数与告警标记。
@@ -101,6 +131,7 @@ func (s *SiteHealthSentinel) Configure(enabled bool, threshold int, cooldown tim
 	defer s.mu.Unlock()
 	if s.enabled != enabled || !enabled {
 		s.states = make(map[string]*siteHealthState)
+		s.recentTrips = make(map[string]recentTripRecord)
 	}
 	s.enabled = enabled
 	if threshold >= 1 {
@@ -150,6 +181,7 @@ func (s *SiteHealthSentinel) ClearState(domainRaw string) {
 	logger := s.logger
 	resetHook := s.resetHook
 	delete(s.states, norm)
+	delete(s.recentTrips, norm)
 	s.mu.Unlock()
 	if resetHook != nil {
 		resetHook(norm)
@@ -232,7 +264,8 @@ func (s *SiteHealthSentinel) RecordRateLimit(ctx context.Context, domainRaw stri
 		st = &siteHealthState{}
 		s.states[norm] = st
 	}
-	// 15 分钟窗口内连续 429 按 60s -> 2m -> 5m -> 10m 阶梯升级，始终不低于服务端 Retry-After
+	// 15 分钟窗口内连续 429 按 60s -> 2m -> 5m -> 10m -> 15m 阶梯升级，始终不低于服务端 Retry-After；
+	// 429 限流独立走 rateLimitedUntil 退避，不累加常规故障 consecutiveFails，避免被误升级为 30 分钟连接故障熔断。
 	if !st.lastRateLimitAt.IsZero() && now.Sub(st.lastRateLimitAt) > 15*time.Minute {
 		st.rateLimitHits = 0
 	}
@@ -240,7 +273,9 @@ func (s *SiteHealthSentinel) RecordRateLimit(ctx context.Context, domainRaw stri
 	st.lastRateLimitAt = now
 	backoff := DefaultRateLimitCooldown
 	switch {
-	case st.rateLimitHits >= 4:
+	case st.rateLimitHits >= 5:
+		backoff = 15 * time.Minute
+	case st.rateLimitHits == 4:
 		backoff = 10 * time.Minute
 	case st.rateLimitHits == 3:
 		backoff = 5 * time.Minute
@@ -260,15 +295,7 @@ func (s *SiteHealthSentinel) RecordRateLimit(ctx context.Context, domainRaw stri
 	st.halfOpenInFlight = false
 	st.halfOpenStartedAt = nil
 	st.halfOpenPending = false
-	st.consecutiveFails++
-	st.lastFailAt = now
 	st.lastError = reason
-	if st.consecutiveFails >= s.threshold {
-		cUntil := now.Add(s.cooldown)
-		if st.circuitUntil == nil || cUntil.After(*st.circuitUntil) {
-			st.circuitUntil = &cUntil
-		}
-	}
 	logger := s.logger
 	hook := s.persistHook
 	hits := st.rateLimitHits
@@ -343,11 +370,28 @@ func (s *SiteHealthSentinel) RecordFailure(ctx context.Context, domainRaw, reaso
 		st.alerted = false
 		st.authFailed = false
 	}
+
+	// 同站并发非鉴权失败防抖合并：生产启用 failDebounce 时，短窗内并发超时/闪断仅记 1 次有效失败（半开试探失败不防抖）
+	if !authFailed && s.failDebounce > 0 && !st.halfOpenInFlight && st.circuitUntil == nil &&
+		!st.lastRawFailAt.IsZero() && now.Sub(st.lastRawFailAt) < s.failDebounce {
+		if reason != "" {
+			st.lastError = reason
+		}
+		st.lastRawFailAt = now
+		hook := s.persistHook
+		s.mu.Unlock()
+		if hook != nil {
+			hook(norm, false, reason)
+		}
+		return false
+	}
+
 	st.halfOpenInFlight = false
 	st.halfOpenStartedAt = nil
 	st.halfOpenPending = false
 	st.consecutiveFails++
 	st.lastFailAt = now
+	st.lastRawFailAt = now
 	if reason != "" {
 		st.lastError = reason
 	}
@@ -355,8 +399,26 @@ func (s *SiteHealthSentinel) RecordFailure(ctx context.Context, domainRaw, reaso
 		st.authFailed = true
 	}
 
+	effCooldown := s.cooldown
+	tripCount := 0
 	if authFailed || st.consecutiveFails >= s.threshold {
-		until := now.Add(s.cooldown)
+		if authFailed {
+			if effCooldown < DefaultCircuitCooldown {
+				effCooldown = DefaultCircuitCooldown
+			}
+			tripCount = 1
+		} else {
+			prevTrip := s.recentTrips[norm]
+			if !prevTrip.lastTrippedAt.IsZero() && now.Sub(prevTrip.lastTrippedAt) <= circuitTripDecayWindow {
+				tripCount = prevTrip.count + 1
+			} else {
+				tripCount = 1
+			}
+			s.recentTrips[norm] = recentTripRecord{count: tripCount, lastTrippedAt: now}
+			effCooldown = computeBackoffCooldown(s.cooldown, tripCount)
+		}
+		st.tripCount = tripCount
+		until := now.Add(effCooldown)
 		st.circuitUntil = &until
 	}
 
@@ -367,7 +429,10 @@ func (s *SiteHealthSentinel) RecordFailure(ctx context.Context, domainRaw, reaso
 	}
 	untilCopy := st.circuitUntil
 	fails := st.consecutiveFails
-	cooldownMin := int(s.cooldown.Minutes())
+	cooldownMin := int(effCooldown.Minutes())
+	if cooldownMin < 1 {
+		cooldownMin = 1
+	}
 	logger := s.logger
 	hook := s.persistHook
 	s.mu.Unlock()
@@ -377,11 +442,12 @@ func (s *SiteHealthSentinel) RecordFailure(ctx context.Context, domainRaw, reaso
 	}
 
 	if alertDue && logger != nil {
-		logger.WarnContext(ctx, fmt.Sprintf("站点[%s]触发健康熔断（冷却 %d 分钟）", norm, cooldownMin),
+		logger.WarnContext(ctx, fmt.Sprintf("站点[%s]触发健康熔断（第 %d 阶冷却 %d 分钟）", norm, max(1, tripCount), cooldownMin),
 			"site", norm,
 			"reason", reason,
 			"auth_failed", authFailed,
 			"fails", fails,
+			"trip_count", tripCount,
 			"cooldown_min", cooldownMin,
 		)
 	}
@@ -391,11 +457,31 @@ func (s *SiteHealthSentinel) RecordFailure(ctx context.Context, domainRaw, reaso
 			"reason":            reason,
 			"auth_failed":       authFailed,
 			"consecutive_fails": fails,
+			"trip_count":        tripCount,
 			"circuit_until":     untilCopy,
 			"cooldown_minutes":  cooldownMin,
 		})
 	}
 	return alertDue
+}
+
+func computeBackoffCooldown(base time.Duration, tripCount int) time.Duration {
+	if base < time.Minute {
+		base = DefaultSiteCircuitBaseCooldown
+	}
+	maxCap := MaxCircuitCooldown
+	if base > maxCap {
+		maxCap = base
+	}
+	if tripCount <= 1 {
+		return base
+	}
+	mult := 1 << min(tripCount-1, 3) // 2x, 4x, 8x
+	d := base * time.Duration(mult)
+	if d > maxCap {
+		return maxCap
+	}
+	return d
 }
 
 // ReleaseHalfOpen 半开试探未真正发出请求（例如命中站点流控）时释放占位并保留护栏防惊群。
@@ -484,6 +570,50 @@ func (s *SiteHealthSentinel) IsCircuitOpen(domainRaw string, consumeHalfOpen boo
 	return false, nil
 }
 
+// buildSentinelStatusLocked 在持锁状态下构造对外状态快照。
+func (s *SiteHealthSentinel) buildSentinelStatusLocked(norm string, st *siteHealthState, now time.Time) SentinelStatus {
+	rateOpen := s.enabled && st.rateLimitedUntil != nil && now.Before(*st.rateLimitedUntil)
+	circuitOpen := s.enabled && st.circuitUntil != nil && now.Before(*st.circuitUntil)
+	halfOpen := s.enabled && !circuitOpen && !rateOpen && (st.halfOpenInFlight || st.halfOpenPending)
+	open := rateOpen || circuitOpen
+
+	kind := ""
+	switch {
+	case st.authFailed && open:
+		kind = "auth"
+	case rateOpen && !circuitOpen:
+		kind = "rate_limit"
+	case circuitOpen:
+		kind = "network"
+	case halfOpen:
+		kind = "half_open"
+	}
+
+	out := SentinelStatus{
+		Domain:           norm,
+		ConsecutiveFails: st.consecutiveFails,
+		CircuitOpen:      open,
+		CircuitKind:      kind,
+		HalfOpen:         halfOpen,
+		TripCount:        st.tripCount,
+		LastError:        st.lastError,
+		AuthFailed:       st.authFailed,
+	}
+	if circuitOpen {
+		cp := *st.circuitUntil
+		out.CircuitUntil = &cp
+	}
+	if rateOpen {
+		cp := *st.rateLimitedUntil
+		out.RateLimitedUntil = &cp
+		if out.CircuitUntil == nil || cp.After(*out.CircuitUntil) {
+			cp2 := cp
+			out.CircuitUntil = &cp2
+		}
+	}
+	return out
+}
+
 // GetStatus 获取单个站点的熔断快照。
 func (s *SiteHealthSentinel) GetStatus(domainRaw string) SentinelStatus {
 	norm := NormalizeDomain(domainRaw)
@@ -495,27 +625,7 @@ func (s *SiteHealthSentinel) GetStatus(domainRaw string) SentinelStatus {
 	if st == nil || s.isFailCountDecayedLocked(st, now) {
 		return SentinelStatus{Domain: norm}
 	}
-	open := s.enabled && ((st.circuitUntil != nil && now.Before(*st.circuitUntil)) || (st.rateLimitedUntil != nil && now.Before(*st.rateLimitedUntil)))
-	out := SentinelStatus{
-		Domain:           norm,
-		ConsecutiveFails: st.consecutiveFails,
-		CircuitOpen:      open,
-		LastError:        st.lastError,
-		AuthFailed:       st.authFailed,
-	}
-	if st.circuitUntil != nil && now.Before(*st.circuitUntil) {
-		cp := *st.circuitUntil
-		out.CircuitUntil = &cp
-	}
-	if st.rateLimitedUntil != nil && now.Before(*st.rateLimitedUntil) {
-		cp := *st.rateLimitedUntil
-		out.RateLimitedUntil = &cp
-		if out.CircuitUntil == nil || cp.After(*out.CircuitUntil) {
-			cp2 := cp
-			out.CircuitUntil = &cp2
-		}
-	}
-	return out
+	return s.buildSentinelStatusLocked(norm, st, now)
 }
 
 // Snapshot 返回当前所有存在失败或熔断记录的站点状态快照（按规范化域名索引）。
@@ -531,27 +641,7 @@ func (s *SiteHealthSentinel) Snapshot() map[string]SentinelStatus {
 		if st == nil || s.isFailCountDecayedLocked(st, now) {
 			continue
 		}
-		open := s.enabled && ((st.circuitUntil != nil && now.Before(*st.circuitUntil)) || (st.rateLimitedUntil != nil && now.Before(*st.rateLimitedUntil)))
-		item := SentinelStatus{
-			Domain:           norm,
-			ConsecutiveFails: st.consecutiveFails,
-			CircuitOpen:      open,
-			LastError:        st.lastError,
-			AuthFailed:       st.authFailed,
-		}
-		if st.circuitUntil != nil && now.Before(*st.circuitUntil) {
-			cp := *st.circuitUntil
-			item.CircuitUntil = &cp
-		}
-		if st.rateLimitedUntil != nil && now.Before(*st.rateLimitedUntil) {
-			cp := *st.rateLimitedUntil
-			item.RateLimitedUntil = &cp
-			if item.CircuitUntil == nil || cp.After(*item.CircuitUntil) {
-				cp2 := cp
-				item.CircuitUntil = &cp2
-			}
-		}
-		out[norm] = item
+		out[norm] = s.buildSentinelStatusLocked(norm, st, now)
 	}
 	return out
 }
@@ -562,6 +652,7 @@ func (s *SiteHealthSentinel) ResetAll() int {
 	n := len(s.states)
 	resetHook := s.resetHook
 	s.states = make(map[string]*siteHealthState)
+	s.recentTrips = make(map[string]recentTripRecord)
 	s.mu.Unlock()
 	if resetHook != nil {
 		resetHook("")
