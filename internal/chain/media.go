@@ -57,6 +57,11 @@ type MetadataProviderChecker interface {
 	HasMetadataProvider() bool
 }
 
+// MediaDetailSeasonGetter 为 MetadataGateway 的可选扩展接口，支持在获取详情与非 TMDB 投影匹配时透传剧集季号（Season）。
+type MediaDetailSeasonGetter interface {
+	GetMediaDetailWithSeason(ctx context.Context, source string, mediaID string, mtype domain.MediaType, season int) (*domain.MediaInfo, error)
+}
+
 // MediaChain 编排影视识别、刮削、多剧集组检测与发现榜单聚合。
 type MediaChain struct {
 	recognizer  domain.MediaRecognizer
@@ -173,6 +178,11 @@ func (c *MediaChain) BuildEpisodeGroupHint(ctx context.Context, media *domain.Me
 
 // GetDetail 按指定数据源与 ID 获取影视详情（供新建订阅自动补全海报/年份/总集数等基础字段）。
 func (c *MediaChain) GetDetail(ctx context.Context, source, mediaID string, mtype domain.MediaType) (*domain.MediaInfo, error) {
+	return c.GetDetailWithSeason(ctx, source, mediaID, mtype, 0)
+}
+
+// GetDetailWithSeason 按指定数据源、ID 与可选剧集季号获取影视详情（season <= 0 时等价于 GetDetail）。
+func (c *MediaChain) GetDetailWithSeason(ctx context.Context, source, mediaID string, mtype domain.MediaType, season int) (*domain.MediaInfo, error) {
 	normSource := strings.ToLower(strings.TrimSpace(source))
 	if c.metadata == nil {
 		if normSource == metadata.SourceIMDB || normSource == "imdb_id" {
@@ -180,7 +190,19 @@ func (c *MediaChain) GetDetail(ctx context.Context, source, mediaID string, mtyp
 		}
 		return nil, nil
 	}
-	info, err := c.metadata.GetMediaDetail(ctx, normSource, strings.TrimSpace(mediaID), mtype)
+	var (
+		info *domain.MediaInfo
+		err  error
+	)
+	if season > 0 {
+		if sg, ok := c.metadata.(MediaDetailSeasonGetter); ok {
+			info, err = sg.GetMediaDetailWithSeason(ctx, normSource, strings.TrimSpace(mediaID), mtype, season)
+		} else {
+			info, err = c.metadata.GetMediaDetail(ctx, normSource, strings.TrimSpace(mediaID), mtype)
+		}
+	} else {
+		info, err = c.metadata.GetMediaDetail(ctx, normSource, strings.TrimSpace(mediaID), mtype)
+	}
 	if err == nil && info != nil && info.Category == "" && c.categorizer != nil {
 		info.Category = c.categorizer(info)
 	}

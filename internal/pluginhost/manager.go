@@ -312,6 +312,10 @@ type Manager struct {
 	cronWarnCooldown  time.Duration // 非法 Cron 告警去重冷却窗口（默认 30m，测试可覆写）
 	cronInvalidWarned map[string]cronInvalidWarnEntry
 
+	mediaConvertInFlightMu     sync.Mutex
+	mediaConvertInFlight       map[string]int // key: lower(pluginID) 当前正在执行 media.recognize_convert 的并发计数，防自重入死锁
+	mediaConvertSourceInFlight map[string]int // key: lower(pluginID)+"|"+lower(source) 同插件同来源并发计数，精准防丢弃 ctx 重入同源
+
 	safetySnapshots *transferSafetySnapshotStore
 
 	storageMoveMu    sync.Mutex
@@ -353,11 +357,13 @@ func NewManager(cfg Config, caps Capabilities) (*Manager, error) {
 		opLocks:          make(map[string]*sync.Mutex),
 		configStates:     make(map[string]*pluginConfigState),
 		inFlightInstalls: make(map[string]struct{}),
-		cronTickInterval:  30 * time.Second,
-		cronInFlight:      make(map[string]cronFlightEntry),
-		cronWarnCooldown:  defaultCronInvalidWarnCooldown,
-		cronInvalidWarned: make(map[string]cronInvalidWarnEntry),
-		safetySnapshots:  newTransferSafetySnapshotStore(),
+		cronTickInterval:           30 * time.Second,
+		cronInFlight:               make(map[string]cronFlightEntry),
+		cronWarnCooldown:           defaultCronInvalidWarnCooldown,
+		cronInvalidWarned:          make(map[string]cronInvalidWarnEntry),
+		mediaConvertInFlight:       make(map[string]int),
+		mediaConvertSourceInFlight: make(map[string]int),
+		safetySnapshots:            newTransferSafetySnapshotStore(),
 	}
 
 	// 将宿主真实的 ConfigDir 与 PluginsDir 同步给下载器网关，确保自定义插件目录同样受硬底线保护

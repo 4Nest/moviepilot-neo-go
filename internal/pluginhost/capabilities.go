@@ -22,6 +22,18 @@ const DefaultSyncHookTimeout = 3 * time.Second
 // DefaultPluginDataResetHookTimeout 是 plugin.data.reset 前置同步 Hook 的默认严格短超时上限。
 const DefaultPluginDataResetHookTimeout = 5 * time.Second
 
+// DefaultMediaConvertHookTimeout 是 media.recognize_convert 动态来源转换同步 Hook 的默认单插件超时上限。
+const DefaultMediaConvertHookTimeout = 3 * time.Second
+
+// MaxMediaConvertHookTimeout 是 media.recognize_convert 单插件超时的硬上限（避免慢插件拖死调用方）。
+const MaxMediaConvertHookTimeout = 10 * time.Second
+
+// MaxMediaConvertTotalTimeout 是单次动态来源跨源转换遍历所有候选插件的总超时上限。
+const MaxMediaConvertTotalTimeout = 10 * time.Second
+
+// MaxMediaConvertDepth 限制动态媒体来源跨源转换的最大嵌套深度，防止跨插件递归死循环。
+const MaxMediaConvertDepth = 2
+
 // KVStore 封装 plugindata 表的按 plugin_id 隔离读写（由 L4 装配 internal/db 实现）。
 type KVStore interface {
 	GetPluginData(ctx context.Context, pluginID, key string) (any, bool, error)
@@ -166,6 +178,9 @@ var ErrMetadataNotFound = errors.New("未找到对应元数据条目")
 
 // ErrMetadataUnavailable 表示宿主未配置或暂不可用的元数据提供者（Host Bridge 映射为 HTTP 503）。
 var ErrMetadataUnavailable = errors.New("元数据提供者未配置或暂不可用")
+
+// ErrMediaConvertRecursion 表示动态媒体来源转换检测到重入、环路或超过递归深度上限（Host Bridge 映射为 HTTP 429）。
+var ErrMediaConvertRecursion = errors.New("检测到动态媒体来源转换递归或重入，已拦截")
 
 // ErrDownloadContextNotFound 表示指定 download_hash 在下载历史中无匹配记录（Host Bridge 映射为 HTTP 404）。
 var ErrDownloadContextNotFound = errors.New("未找到对应下载上下文记录")
@@ -859,6 +874,7 @@ type Config struct {
 	HookTimeout                time.Duration // 同步拦截 Hook 硬超时上限（默认 800ms）
 	SyncHookTimeout            time.Duration // 同步链式业务 Hook 单插件硬超时上限（默认 3s）
 	PluginDataResetHookTimeout time.Duration // plugin.data.reset 前置同步 Hook 单插件硬超时上限（默认 5s）
+	MediaConvertHookTimeout    time.Duration // media.recognize_convert 单插件硬超时上限（默认 3s，上限 10s）
 	HealthInterval        time.Duration // Watchdog 心跳间隔（默认 10s）
 	ResourceCheckInterval time.Duration // 进程组 RSS 资源看门狗采样间隔（默认 15s）
 	HealthFailThreshold   int           // 连续健康检查失败触发重启次数（默认 3）
@@ -893,6 +909,11 @@ func (c *Config) applyDefaults() {
 	}
 	if c.PluginDataResetHookTimeout <= 0 {
 		c.PluginDataResetHookTimeout = DefaultPluginDataResetHookTimeout
+	}
+	if c.MediaConvertHookTimeout <= 0 {
+		c.MediaConvertHookTimeout = DefaultMediaConvertHookTimeout
+	} else if c.MediaConvertHookTimeout > MaxMediaConvertHookTimeout {
+		c.MediaConvertHookTimeout = MaxMediaConvertHookTimeout
 	}
 	if c.HealthInterval <= 0 {
 		c.HealthInterval = 10 * time.Second

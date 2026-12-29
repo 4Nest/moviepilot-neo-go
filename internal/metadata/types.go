@@ -32,10 +32,25 @@ var (
 	// ErrMetadataProviderUnavailable 表示所需元数据上游未配置或暂不可用。
 	ErrMetadataProviderUnavailable = errors.New("元数据提供者未配置或暂不可用")
 
-	reFourDigitYear = regexp.MustCompile(`\b(19\d{2}|20\d{2}|21\d{2})\b`)
-	reDigitsOnly    = regexp.MustCompile(`^\d+$`)
-	reValidIMDBID   = regexp.MustCompile(`^tt\d{1,12}$`)
+	reFourDigitYear        = regexp.MustCompile(`\b(19\d{2}|20\d{2}|21\d{2})\b`)
+	reDigitsOnly           = regexp.MustCompile(`^\d+$`)
+	reValidIMDBID          = regexp.MustCompile(`^tt\d{1,12}$`)
+	reTrailingSeasonMarker = regexp.MustCompile(`(?i)(?:[\s\-:：·]*第\s*[一二三四五六七八九十百\d]+\s*季|[\s\-:：·]+(?:season\s*\d+|s0?\d+))\s*$`)
 )
+
+// stripTrailingSeasonMarker 剥离豆瓣/Bangumi 等外源续季标题末尾的显式季标识（如 "庆余年 第二季" -> "庆余年"），
+// 若剥离后剩余主标题不足 2 个字符则保留原标题，避免误伤短片名。
+func stripTrailingSeasonMarker(title string) string {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return ""
+	}
+	stripped := strings.TrimSpace(reTrailingSeasonMarker.ReplaceAllString(trimmed, ""))
+	if len([]rune(stripped)) >= 2 {
+		return stripped
+	}
+	return trimmed
+}
 
 // NormalizeIMDBID 规范化并严格校验标准 IMDb ID（如 tt0133093），拒绝路径分隔符、查询串或非数字非法输入。
 func NormalizeIMDBID(raw string) (string, error) {
