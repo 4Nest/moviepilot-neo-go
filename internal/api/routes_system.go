@@ -1707,6 +1707,9 @@ func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 			BackfillCloud139CredentialsToStorages(ctx, s.deps.DB)
 			BackfillCloudGuangyaCredentialsToStorages(ctx, s.deps.DB)
 		}
+		if key == cloudGuangyaCredsConfigKey {
+			SyncCloudGuangyaCredentialsSettingToStorages(ctx, s.deps.DB)
+		}
 		if key == "U115_AUTH_MODE" || key == "Env:U115_AUTH_MODE" {
 			syncU115AuthModeToStrmConfig(ctx, s.deps.DB)
 		}

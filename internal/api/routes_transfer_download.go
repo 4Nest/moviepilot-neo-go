@@ -8476,12 +8476,22 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 					}
 					name := strings.TrimSpace(it.Name)
 					itemPath := ""
-					hasValidPath := parentPathResolved || strings.TrimSpace(it.Path) != ""
-					if hasValidPath {
-						itemPath = cleanCloudDisplayPath(it.Path)
-						if name == "" {
+					// 严禁在父目录路径未可靠解析时把 ListDir 拼凑的根路径写入 cloud_file_cache 或返回给前端
+					if parentPathResolved {
+						if strings.TrimSpace(it.Path) != "" {
+							itemPath = cleanCloudDisplayPath(it.Path)
+						} else if name != "" {
+							if displayPath == "/" {
+								itemPath = "/" + name
+							} else {
+								itemPath = cleanCloudDisplayPath(displayPath + "/" + name)
+							}
+						}
+						if name == "" && itemPath != "" {
 							name = filepath.Base(itemPath)
 						}
+					} else if name == "" && strings.TrimSpace(it.Path) != "" {
+						name = filepath.Base(cleanCloudDisplayPath(it.Path))
 					}
 					ext := ""
 					if !it.IsDir {
@@ -8491,7 +8501,7 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 					if !it.ModifiedAt.IsZero() {
 						modTS = it.ModifiedAt.Unix()
 					}
-					if hasValidPath && itemPath != "" && itemPath != "/" && s.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
+					if parentPathResolved && itemPath != "" && itemPath != "/" && s.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
 						_ = s.deps.DB.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
 							StorageSlug:  "guangya",
 							RemoteFileID: strings.TrimSpace(it.FileID),

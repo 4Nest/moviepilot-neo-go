@@ -297,12 +297,22 @@ func (a *mcpCloudAdapter) listCloudGuangyaFiles(ctx context.Context, rawPath, ra
 				}
 				name := strings.TrimSpace(it.Name)
 				itemPath := ""
-				hasValidPath := parentPathResolved || strings.TrimSpace(it.Path) != ""
-				if hasValidPath {
-					itemPath = cleanCloudDisplayPath(it.Path)
-					if name == "" {
+				// 仅在父目录路径可靠解析时拼装并缓存子项完整路径，严禁将未解析父目录时的根级拼凑路径写入 cloud_file_cache。
+				if parentPathResolved {
+					if strings.TrimSpace(it.Path) != "" {
+						itemPath = cleanCloudDisplayPath(it.Path)
+					} else if name != "" {
+						if displayPath == "/" {
+							itemPath = "/" + name
+						} else {
+							itemPath = cleanCloudDisplayPath(displayPath + "/" + name)
+						}
+					}
+					if name == "" && itemPath != "" {
 						name = filepath.Base(itemPath)
 					}
+				} else if name == "" && strings.TrimSpace(it.Path) != "" {
+					name = filepath.Base(cleanCloudDisplayPath(it.Path))
 				}
 				ext := ""
 				if !it.IsDir {
@@ -312,7 +322,7 @@ func (a *mcpCloudAdapter) listCloudGuangyaFiles(ctx context.Context, rawPath, ra
 				if !it.ModifiedAt.IsZero() {
 					modTS = it.ModifiedAt.Unix()
 				}
-				if hasValidPath && itemPath != "" && itemPath != "/" && a.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
+				if parentPathResolved && itemPath != "" && itemPath != "/" && a.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
 					_ = a.deps.DB.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
 						StorageSlug:  "guangya",
 						RemoteFileID: strings.TrimSpace(it.FileID),
@@ -338,27 +348,72 @@ func (a *mcpCloudAdapter) listCloudGuangyaFiles(ctx context.Context, rawPath, ra
 			}
 			return out, nil
 		}
-		if a.deps.DB != nil {
-			parent := fid
-			if parent == "" {
-				parent = displayPath
-			}
-			if cached, cerr := a.deps.DB.ListCloudFileCacheChildren(ctx, "guangya", parent); cerr == nil && len(cached) > 0 {
-				return mapCachedCloudFiles("guangya", cached, limit), nil
-			}
+		if items, ok := a.listCloudGuangyaCachedChildren(ctx, fid, displayPath, limit); ok && len(items) > 0 {
+			return items, nil
 		}
 		return nil, fmt.Errorf("读取光鸭云盘目录失败: %w", err)
 	}
-	if a.deps.DB != nil {
-		parent := fid
-		if parent == "" {
-			parent = displayPath
-		}
-		if cached, cerr := a.deps.DB.ListCloudFileCacheChildren(ctx, "guangya", parent); cerr == nil {
-			return mapCachedCloudFiles("guangya", cached, limit), nil
-		}
+	if items, ok := a.listCloudGuangyaCachedChildren(ctx, fid, displayPath, limit); ok {
+		return items, nil
 	}
 	return []mcp.CloudFileItem{}, nil
+}
+
+// listCloudGuangyaCachedChildren 在离线或远端异常回退读 cloud_file_cache 时，
+// 若 fid 为空且提供了非根路径，先通过 GetCloudFileCacheByPath 解析真实 RemoteFileID 再查询子项。
+func (a *mcpCloudAdapter) listCloudGuangyaCachedChildren(ctx context.Context, fid, displayPath string, limit int) ([]mcp.CloudFileItem, bool) {
+	if a.deps.DB == nil {
+		return nil, false
+	}
+	if fid != "" {
+		cached, err := a.deps.DB.ListCloudFileCacheChildren(ctx, "guangya", fid)
+		if err != nil {
+			return nil, false
+		}
+		return mapCachedCloudFiles("guangya", cached, limit), true
+	}
+
+	clean := cleanCloudDisplayPath(displayPath)
+	if clean == "/" {
+		rootCandidates := []string{"", "0"}
+		if a.deps.CloudGuangya != nil {
+			if rid := strings.TrimSpace(a.deps.CloudGuangya.SnapshotCredential().RootID); rid != "" && rid != "0" {
+				rootCandidates = append(rootCandidates, rid)
+			}
+		}
+		seen := make(map[string]struct{})
+		merged := make([]db.CloudFileCacheRecord, 0)
+		for _, parent := range rootCandidates {
+			rows, err := a.deps.DB.ListCloudFileCacheChildren(ctx, "guangya", parent)
+			if err != nil {
+				continue
+			}
+			for _, row := range rows {
+				key := strings.TrimSpace(row.RemoteFileID)
+				if key == "" {
+					key = row.CloudPath
+				}
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+				merged = append(merged, row)
+			}
+		}
+		return mapCachedCloudFiles("guangya", merged, limit), true
+	}
+
+	for _, cand := range []string{clean, clean + "/"} {
+		dirNode, err := a.deps.DB.GetCloudFileCacheByPath(ctx, "guangya", cand)
+		if err == nil && dirNode != nil && strings.TrimSpace(dirNode.RemoteFileID) != "" {
+			cached, cerr := a.deps.DB.ListCloudFileCacheChildren(ctx, "guangya", strings.TrimSpace(dirNode.RemoteFileID))
+			if cerr != nil {
+				return nil, false
+			}
+			return mapCachedCloudFiles("guangya", cached, limit), true
+		}
+	}
+	return []mcp.CloudFileItem{}, true
 }
 
 func (a *mcpCloudAdapter) listCloud139Files(ctx context.Context, rawPath, rawFileID string, limit int) ([]mcp.CloudFileItem, error) {
@@ -1055,7 +1110,7 @@ func (a *mcpCloudAdapter) resolveCloudGuangyaDeleteTarget(ctx context.Context, r
 			}
 		}
 		if a.deps.CloudGuangya != nil {
-			if cached, ok := a.deps.CloudGuangya.LookupCachedItemByID(rawFID); ok && cached != nil {
+			if cached, ok := a.deps.CloudGuangya.LookupCachedItemByID(rawFID); ok && isPlausibleGuangyaCachedPath(cached, a.deps.CloudGuangya) {
 				cp := cleanCloudDisplayPath(cached.Path)
 				if cp == "/" && rawPath != "" {
 					cp = cleanCloudDisplayPath(rawPath)
