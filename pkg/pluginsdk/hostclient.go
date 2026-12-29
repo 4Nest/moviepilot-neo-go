@@ -1454,7 +1454,8 @@ func (c *HostClient) SearchMedia(ctx context.Context, req MediaSearchRequest) (*
 	return &out, nil
 }
 
-// NetFetch 委托宿主代发受 SSRF 防护保护的外网 HTTP GET/POST 请求（可选走宿主全局代理，代理凭据永不出宿主，不携带站点 Cookie；需要 net:fetch 权限）。
+// NetFetch 委托宿主代发受 SSRF 防护保护的外网 HTTP GET/POST/PUT 请求（可选走宿主全局代理，代理凭据永不出宿主，不携带站点 Cookie；需要 net:fetch 权限）。
+// 可通过 req.FollowRedirects=false 禁用重定向跟随（能力标识 HostFeatureNetFetchNoRedirect），响应头仅返回安全白名单字段（含 X-Request-Id/X-Trace-Id/CF-Ray）。
 // 当 ctx 未设置 Deadline 时，按 req.TimeoutSeconds（宿主默认 18s、上限 30s）预留 10s 余量并与默认超时取较大值（35s~40s，且不低于 SetTimeout）；
 // 手动/交互调用方如需自定义收紧或放宽，请显式传入带 Deadline 的 ctx。
 func (c *HostClient) NetFetch(ctx context.Context, req NetFetchRequest) (*NetFetchResponse, error) {
