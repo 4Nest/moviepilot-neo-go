@@ -17,11 +17,12 @@ const (
 	CurrentAPIVersion = 1
 	RuntimeBinary     = "binary"
 
-	DefaultProxyMaxBodyMB      = 64
-	MaxProxyMaxBodyMB          = 256
-	DefaultProxyMaxConcurrency = 8
-	MaxProxyMaxConcurrency     = 64
-	DefaultMaxMemoryMB         = 512
+	DefaultProxyMaxBodyMB        = 64
+	MaxProxyMaxBodyMB            = 256
+	DefaultProxyMaxConcurrency   = 8
+	MaxProxyMaxConcurrency       = 64
+	DefaultMaxMemoryMB           = 512
+	MaxActionRouteTimeoutSeconds = 600 // 动作路由声明式超时上限（10 分钟），与宿主 LongActionTimeout 保持一致
 )
 
 // 插件信任等级常量（贯穿源分发、安装审批与前端安全隔离）。
@@ -287,11 +288,14 @@ type HTTPProxyRouteSpec struct {
 	MinRole string `yaml:"min_role" json:"min_role"` // admin | user（默认 admin）
 }
 
-// ActionRouteSpec 描述插件动作（/api/v1/plugin/{id}/action/*）中某个子路径前缀的最低角色访问策略。
-// 未声明或未命中的动作路径一律 Fail-Closed 默认要求 admin；禁止以根路径 "/" 或保留前缀（/_internal、/_proxy）声明 min_role: user。
+// ActionRouteSpec 描述插件动作（/api/v1/plugin/{id}/action/*）中某个子路径前缀的最低角色访问策略与超时声明。
+// 未声明或未命中的动作路径一律 Fail-Closed 默认要求 admin；
+// 禁止以根路径 "/" 或保留前缀（/_internal、/_proxy）声明 min_role: user，亦禁止在根路径 "/" 声明 timeout_seconds > 0。
+// TimeoutSeconds 为 0 表示未显式声明，沿用宿主默认/内置兜底超时规则；合法显式范围为 1..MaxActionRouteTimeoutSeconds（600s）。
 type ActionRouteSpec struct {
-	Prefix  string `yaml:"prefix" json:"prefix"`     // 必须以 "/" 开头，如 "/status"、"/items"
-	MinRole string `yaml:"min_role" json:"min_role"` // admin | user（默认 admin）
+	Prefix         string `yaml:"prefix" json:"prefix"`                                       // 必须以 "/" 开头，如 "/status"、"/cleanup_history"
+	MinRole        string `yaml:"min_role" json:"min_role"`                                   // admin | user（默认 admin）
+	TimeoutSeconds int    `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"` // 可选动作超时秒数（0 表示沿用宿主默认/兜底，上限 600）
 }
 
 // ValidateActionRoutePrefix 严格校验并规范化 action_routes[].prefix。
@@ -740,7 +744,8 @@ func (m *Manifest) Validate() error {
 		}
 	}
 
-	// 插件动作权限白名单校验（Fail-Closed：未声明默认 admin，严禁根路径 "/" 或保留前缀声明 user）
+	// 插件动作路由校验（Fail-Closed：未声明 min_role 默认 admin；严禁根路径 "/" 或保留前缀声明 user；
+	// timeout_seconds 仅允许 0（沿用宿主默认/兜底）或 1..MaxActionRouteTimeoutSeconds，且禁止在根路径 "/" 声明全局超时）
 	for _, rt := range m.ActionRoutes {
 		cleanPrefix, err := ValidateActionRoutePrefix(rt.Prefix)
 		if err != nil {
@@ -755,6 +760,12 @@ func (m *Manifest) Validate() error {
 		}
 		if cleanPrefix == "/" && role == "user" {
 			return fmt.Errorf("插件 %s 的 action_routes 禁止以根路径 '/' 声明 min_role: user", m.ID)
+		}
+		if rt.TimeoutSeconds < 0 || rt.TimeoutSeconds > MaxActionRouteTimeoutSeconds {
+			return fmt.Errorf("插件 %s 的 action_routes.timeout_seconds 超出范围 (0~%d): %d", m.ID, MaxActionRouteTimeoutSeconds, rt.TimeoutSeconds)
+		}
+		if cleanPrefix == "/" && rt.TimeoutSeconds > 0 {
+			return fmt.Errorf("插件 %s 的 action_routes 禁止以根路径 '/' 声明 timeout_seconds（请使用具名路径前缀）", m.ID)
 		}
 	}
 

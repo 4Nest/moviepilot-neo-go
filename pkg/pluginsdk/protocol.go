@@ -105,6 +105,8 @@ const (
 	// HostFeatureActionMinRole 表示宿主支持 manifest.action_routes 动作级 min_role 白名单，
 	// 并在转发至插件 UDS /action/* 时剥离伪造入站头、注入宿主权威的 X-MP-Actor 与 X-MP-Role。
 	HostFeatureActionMinRole        = "plugin.action_min_role.v1"
+	// HostFeatureActionTimeout 表示宿主支持 manifest.action_routes[].timeout_seconds 动作级声明式超时（上限 600s）。
+	HostFeatureActionTimeout        = "plugin.action_timeout.v1"
 	HostFeatureUIESMCSS             = "ui.esm_css.v1"
 	// HostFeatureDashboardWidgets 表示宿主支持插件通过 manifest.ui.dashboard_widget(s) 注册声明式或自定义 ESM 仪表盘组件。
 	HostFeatureDashboardWidgets     = "ui.dashboard_widgets.v1"

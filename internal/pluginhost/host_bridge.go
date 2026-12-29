@@ -168,6 +168,7 @@ func (m *Manager) HostFeatures() []string {
 	}
 	features := []string{
 		pluginsdk.HostFeatureActionMinRole,
+		pluginsdk.HostFeatureActionTimeout,
 		pluginsdk.HostFeatureCapabilitiesEndpoint,
 		pluginsdk.HostFeatureCrossPluginRPC,
 		pluginsdk.HostFeatureEpisodeRemapHook,
