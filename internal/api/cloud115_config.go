@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -17,6 +18,8 @@ import (
 const (
 	cloud115CredsConfigKey      = "Cloud115Credentials"
 	cloud115GuardStateConfigKey = "Cloud115GuardState"
+	// defaultGuangyaRateQPS 对应光鸭云盘生产默认 500ms 间隔（2.0 QPS），用于多云限速清空/设 0 热更新恢复默认。
+	defaultGuangyaRateQPS = 2.0
 )
 
 // cloud115CredsMu 串行化对 systemconfig["Cloud115Credentials"] 与 Storages(u115) 凭据的读改写，避免并发互相覆盖。
@@ -29,7 +32,7 @@ type persistedCloud115Credentials struct {
 
 func isMaskedCloudSecret(s string) bool {
 	trimmed := strings.TrimSpace(s)
-	return trimmed == "" || strings.Contains(trimmed, "******")
+	return trimmed == "" || isMaskedCloudPlaceholder(trimmed)
 }
 
 func cloudStrVal(v any) string {
@@ -181,6 +184,62 @@ func cloudFloatVal(v any) (float64, bool) {
 	return 0, false
 }
 
+func isExplicitZeroFloat(v any) bool {
+	switch x := v.(type) {
+	case float64:
+		return !math.IsNaN(x) && x == 0
+	case float32:
+		return !math.IsNaN(float64(x)) && x == 0
+	case int:
+		return x == 0
+	case int64:
+		return x == 0
+	case json.Number:
+		if f, err := x.Float64(); err == nil && !math.IsNaN(f) && f == 0 {
+			return true
+		}
+	case string:
+		s := strings.TrimSpace(x)
+		if s != "" {
+			if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && f == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// parseCloudRateLimitField 解析 U115StrmConfig 中的 QPS 字段：
+// 正数返回 (val, false)；显式设为 0（如 0 / "0"）返回 (0, true) 表示恢复默认速率且不被旧环境变量劫持。
+func parseCloudRateLimitField(cfg map[string]any, keys ...string) (float64, bool) {
+	for _, k := range keys {
+		raw, exists := cfg[k]
+		if !exists || raw == nil {
+			continue
+		}
+		if f, ok := cloudFloatVal(raw); ok {
+			return f, false
+		}
+		if isExplicitZeroFloat(raw) {
+			return 0, true
+		}
+	}
+	return 0, false
+}
+
+func clampCloudQPS(qps float64) float64 {
+	if math.IsNaN(qps) || qps <= 0 {
+		return 0
+	}
+	if math.IsInf(qps, 1) || qps > 10 {
+		return 10
+	}
+	if qps < 0.5 {
+		return 0.5
+	}
+	return qps
+}
+
 func normalizeCloudChannelPriority(raw string) cloud115.ChannelPriority {
 	return cloud115.NormalizeChannelPriority(raw)
 }
@@ -228,12 +287,14 @@ func LoadCloud115RuntimePolicyFromDB(ctx context.Context, database *db.DB, cli *
 		ctx = context.Background()
 	}
 	var (
-		priority        cloud115.ChannelPriority
-		apiQPS          float64
-		downURLQPS      float64
-		maxCooldown     time.Duration
-		mpPolicy        = cloud115.DefaultMultiPlaybackPolicy()
-		mpPolicyUpdated bool
+		priority            cloud115.ChannelPriority
+		apiQPS              float64
+		downURLQPS          float64
+		explicitAPIZero     bool
+		explicitDownURLZero bool
+		maxCooldown         time.Duration
+		mpPolicy            = cloud115.DefaultMultiPlaybackPolicy()
+		mpPolicyUpdated     bool
 	)
 	if raw, ok, err := database.GetConfig(ctx, "U115StrmConfig"); err == nil && ok && raw != nil {
 		if b, err := json.Marshal(raw); err == nil {
@@ -244,14 +305,8 @@ func LoadCloud115RuntimePolicyFromDB(ctx context.Context, database *db.DB, cli *
 				} else if p := normalizeCloudChannelPriority(cloudStrVal(cfg["u115_channel_priority"])); p != "" {
 					priority = p
 				}
-				if f, ok := cloudFloatVal(cfg["api_qps"]); ok {
-					apiQPS = f
-				} else if f, ok := cloudFloatVal(cfg["u115_api_qps"]); ok {
-					apiQPS = f
-				}
-				if f, ok := cloudFloatVal(cfg["downurl_qps"]); ok {
-					downURLQPS = f
-				}
+				apiQPS, explicitAPIZero = parseCloudRateLimitField(cfg, "api_qps", "u115_api_qps")
+				downURLQPS, explicitDownURLZero = parseCloudRateLimitField(cfg, "downurl_qps")
 				if mins, ok := cloudFloatVal(cfg["cloudguard_cooldown_min"]); ok {
 					if mins < 1 {
 						mins = 1
@@ -308,62 +363,47 @@ func LoadCloud115RuntimePolicyFromDB(ctx context.Context, database *db.DB, cli *
 	if priority == "" {
 		priority = normalizeCloudChannelPriority(readEnvStr("U115_AUTH_MODE"))
 	}
-	if apiQPS <= 0 {
+	if !explicitAPIZero && apiQPS <= 0 {
 		if f, ok := readEnvFloat("U115_QPS_LIMIT"); ok {
 			apiQPS = f
 		}
 	}
-	if downURLQPS <= 0 {
+	if !explicitDownURLZero && downURLQPS <= 0 {
 		if f, ok := readEnvFloat("U115_DOWNURL_QPS"); ok {
 			downURLQPS = f
 		}
 	}
-	// 限幅防异常值
-	if apiQPS > 0 {
-		if apiQPS < 0.5 {
-			apiQPS = 0.5
-		}
-		if apiQPS > 10 {
-			apiQPS = 10
-		}
+	// 限幅防异常值；清空或显式设为 0 时恢复 115 默认速率
+	effAPI := clampCloudQPS(apiQPS)
+	if effAPI <= 0 {
+		effAPI = cloud115.DefaultAPIQPS
 	}
-	if downURLQPS > 0 {
-		if downURLQPS < 0.5 {
-			downURLQPS = 0.5
-		}
-		if downURLQPS > 10 {
-			downURLQPS = 10
-		}
+	effDownURL := clampCloudQPS(downURLQPS)
+	if effDownURL <= 0 {
+		effDownURL = cloud115.DefaultDownURLQPS
 	}
-	if priority != "" || apiQPS > 0 || downURLQPS > 0 || maxCooldown > 0 {
-		cli.UpdateRuntimePolicy(priority, apiQPS, downURLQPS, maxCooldown)
-	}
+	cli.UpdateRuntimePolicy(priority, effAPI, effDownURL, maxCooldown)
 	if mpPolicyUpdated {
 		cli.SetMultiPlaybackPolicy(mpPolicy)
 	}
 }
 
-// LoadMultiCloudRateLimitsFromDB 读取通用云盘请求限速（api_qps 与 downurl_qps），
-// 供 115 / 移动云盘 / 光鸭云盘统一热更新；未配置时返回 0（保持客户端默认速率）。
-func LoadMultiCloudRateLimitsFromDB(ctx context.Context, database *db.DB) (apiQPS, downURLQPS float64) {
+// loadRawMultiCloudRateLimitsFromDB 读取原始多云限速配置（已限幅至 [0.5, 10]），
+// 某维度未配置或显式设为 0 时返回 0，供支持各自默认速率恢复的调用方使用。
+func loadRawMultiCloudRateLimitsFromDB(ctx context.Context, database *db.DB) (apiQPS, downURLQPS float64) {
 	if database == nil {
 		return 0, 0
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var explicitAPIZero, explicitDownURLZero bool
 	if raw, ok, err := database.GetConfig(ctx, "U115StrmConfig"); err == nil && ok && raw != nil {
 		if b, err := json.Marshal(raw); err == nil {
 			var cfg map[string]any
 			if json.Unmarshal(b, &cfg) == nil && cfg != nil {
-				if f, ok := cloudFloatVal(cfg["api_qps"]); ok {
-					apiQPS = f
-				} else if f, ok := cloudFloatVal(cfg["u115_api_qps"]); ok {
-					apiQPS = f
-				}
-				if f, ok := cloudFloatVal(cfg["downurl_qps"]); ok {
-					downURLQPS = f
-				}
+				apiQPS, explicitAPIZero = parseCloudRateLimitField(cfg, "api_qps", "u115_api_qps")
+				downURLQPS, explicitDownURLZero = parseCloudRateLimitField(cfg, "downurl_qps")
 			}
 		}
 	}
@@ -377,31 +417,28 @@ func LoadMultiCloudRateLimitsFromDB(ctx context.Context, database *db.DB) (apiQP
 		}
 		return 0, false
 	}
-	if apiQPS <= 0 {
+	if !explicitAPIZero && apiQPS <= 0 {
 		if f, ok := readEnvFloat("U115_QPS_LIMIT"); ok {
 			apiQPS = f
 		}
 	}
-	if downURLQPS <= 0 {
+	if !explicitDownURLZero && downURLQPS <= 0 {
 		if f, ok := readEnvFloat("U115_DOWNURL_QPS"); ok {
 			downURLQPS = f
 		}
 	}
-	if apiQPS > 0 {
-		if apiQPS < 0.5 {
-			apiQPS = 0.5
-		}
-		if apiQPS > 10 {
-			apiQPS = 10
-		}
+	return clampCloudQPS(apiQPS), clampCloudQPS(downURLQPS)
+}
+
+// LoadMultiCloudRateLimitsFromDB 读取通用云盘请求限速（api_qps 与 downurl_qps），
+// 供光鸭云盘等需要显式正值速率的客户端热更新；未配置或设为 0 的维度回落至默认 2.0 QPS，避免旧自定义限速残留。
+func LoadMultiCloudRateLimitsFromDB(ctx context.Context, database *db.DB) (apiQPS, downURLQPS float64) {
+	apiQPS, downURLQPS = loadRawMultiCloudRateLimitsFromDB(ctx, database)
+	if apiQPS <= 0 {
+		apiQPS = defaultGuangyaRateQPS
 	}
-	if downURLQPS > 0 {
-		if downURLQPS < 0.5 {
-			downURLQPS = 0.5
-		}
-		if downURLQPS > 10 {
-			downURLQPS = 10
-		}
+	if downURLQPS <= 0 {
+		downURLQPS = defaultGuangyaRateQPS
 	}
 	return apiQPS, downURLQPS
 }

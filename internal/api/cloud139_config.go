@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 )
 
@@ -39,7 +40,7 @@ func IsSupportedCloudStorage(raw string) bool {
 }
 
 func isMaskedCloudPlaceholder(s string) bool {
-	return strings.Contains(strings.TrimSpace(s), "******")
+	return config.IsMaskedSecretPlaceholder(s)
 }
 
 // extractCloud139AuthField 按 authorization / auth / token 顺序提取凭据字段，
@@ -254,9 +255,8 @@ func LoadCloud139CredentialsFromDB(ctx context.Context, database *db.DB, cli *cl
 	}
 
 	cli.SyncCredential(stored)
-	if apiQPS, downURLQPS := LoadMultiCloudRateLimitsFromDB(ctx, database); apiQPS > 0 || downURLQPS > 0 {
-		cli.SetRateLimits(apiQPS, downURLQPS)
-	}
+	apiQPS, downURLQPS := loadRawMultiCloudRateLimitsFromDB(ctx, database)
+	cli.SetRateLimits(apiQPS, downURLQPS)
 }
 
 // PersistCloud139CredentialToDB 将续期或探测路由后的移动云盘凭据持久化至 Cloud139Credentials 与 Storages。
