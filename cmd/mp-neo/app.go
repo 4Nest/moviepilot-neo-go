@@ -8386,7 +8386,7 @@ func buildSyncDeleteExecutor(
 
 			if slug == "guangya" {
 				if cloudGuangyaClient == nil {
-					return nil
+					return fmt.Errorf("sync_delete: 光鸭云盘客户端未初始化，Fail-Closed 拒绝删除云端 %q", normTarget)
 				}
 				cItem, err := cloudGuangyaClient.GetItemStrict(delCtx, normTarget)
 				if err != nil {
@@ -8486,31 +8486,168 @@ func buildSyncDeleteExecutor(
 			}
 			return nil
 		}
-		resolveFallbackStorage := func(strmPath, cloudPath string) string {
-			if strmPath != "" {
+		resolveFallbackStorage := func(strmPath, cloudPath string) (string, error) {
+			isSupportedSlug := func(s string) bool {
+				return s == "u115" || s == "u139" || s == "guangya"
+			}
+			// 1. 最高优先级：strm_record 表记录的 storage_slug
+			if strmPath != "" && database != nil {
 				if r, _ := database.GetStrmByPath(delCtx, strmPath); r != nil {
-					if s := normalizeCloudStorageSlug(r.StorageSlug); s != "" {
-						return s
+					if s := normalizeCloudStorageSlug(r.StorageSlug); isSupportedSlug(s) {
+						return s, nil
 					}
 				}
 			}
+			// 2. 次高优先级：本地 .strm 文件首行重定向 URL 显式携带的 storage（/s/<slug>/... 或 ?storage=<slug>）
+			if strmPath != "" {
+				if f, openErr := os.Open(strmPath); openErr == nil {
+					rawBytes, readErr := io.ReadAll(io.LimitReader(f, 8192))
+					_ = f.Close()
+					if readErr == nil {
+						for _, line := range strings.Split(string(rawBytes), "\n") {
+							trimmedLine := strings.TrimSpace(line)
+							if trimmedLine == "" || strings.HasPrefix(trimmedLine, "#") {
+								continue
+							}
+							if parsedURL, uErr := url.Parse(trimmedLine); uErr == nil {
+								q := parsedURL.Query()
+								for _, key := range []string{"storage", "storage_slug"} {
+									if s := normalizeCloudStorageSlug(q.Get(key)); isSupportedSlug(s) {
+										return s, nil
+									}
+								}
+								if segSlug, _, _, _, _, ok := strm.ParseRedirectPathSegments(parsedURL.Path); ok {
+									if s := normalizeCloudStorageSlug(segSlug); isSupportedSlug(s) {
+										return s, nil
+									}
+								}
+							}
+							break
+						}
+					}
+				}
+			}
+
+			exactMapSlugs := make(map[string]struct{})
+			cloudMapSlugs := make(map[string]struct{})
+			cacheSlugs := make(map[string]struct{})
+			normCloud := normalizeAuditCloudPath(cloudPath)
+			cleanStrm := ""
+			if strings.TrimSpace(strmPath) != "" {
+				cleanStrm = filepath.Clean(strings.TrimSpace(strmPath))
+			}
+
 			if cloudPath != "" {
-				if c139, _ := database.GetCloudFileCacheByPath(delCtx, "u139", cloudPath); c139 != nil {
-					return "u139"
+				// 3. 检索全部有效 STRM 映射（检测多云共享路径歧义，绝不只取第一条）
+				rtCfg := api.LoadStrmRuntimeConfig(delCtx, database, defaultStrmRoot, defaultRedirectBaseURL)
+				for _, mp := range rtCfg.EffectiveMappings {
+					if !mp.Enabled {
+						continue
+					}
+					mSlug := normalizeCloudStorageSlug(mp.StorageSlug)
+					if mSlug == "" {
+						mSlug = "u115"
+					}
+					if !isSupportedSlug(mSlug) {
+						continue
+					}
+					if mappedStrm, _, matchedMP, ok := strm.MatchMappingForCloudPath(cloudPath, []strm.SyncMapping{mp}, domain.PathProjector{}); ok && matchedMP != nil {
+						cloudMapSlugs[mSlug] = struct{}{}
+						if cleanStrm != "" && strings.TrimSpace(mappedStrm) != "" && filepath.Clean(mappedStrm) == cleanStrm {
+							exactMapSlugs[mSlug] = struct{}{}
+						}
+					}
 				}
-				if c115, _ := database.GetCloudFileCacheByPath(delCtx, "u115", cloudPath); c115 != nil {
-					return "u115"
-				}
-				if _, _, mp, ok := strm.MatchMappingForCloudPath(cloudPath, api.LoadStrmRuntimeConfig(delCtx, database, defaultStrmRoot, defaultRedirectBaseURL).EffectiveMappings, strmWriter.Projector()); ok && mp != nil {
-					if s := normalizeCloudStorageSlug(mp.StorageSlug); s != "" {
-						return s
+
+				// 4. 全量核查三云（u115 / u139 / guangya）cloud_file_cache
+				if database != nil {
+					for _, candSlug := range []string{"u115", "u139", "guangya"} {
+						hit := false
+						if c, _ := database.GetCloudFileCacheByPath(delCtx, candSlug, cloudPath); c != nil {
+							hit = true
+						} else if normCloud != "" && normCloud != cloudPath {
+							if c, _ := database.GetCloudFileCacheByPath(delCtx, candSlug, normCloud); c != nil {
+								hit = true
+							}
+						}
+						if hit {
+							cacheSlugs[candSlug] = struct{}{}
+						}
 					}
 				}
 			}
-			if cloud139Client != nil && cloud139Client.HasAuth() && (cloudClient == nil || (!cloudClient.HasOpenAPIChannel() && !cloudClient.HasCookieChannel())) {
-				return "u139"
+
+			onlyKey := func(m map[string]struct{}) (string, bool) {
+				if len(m) != 1 {
+					return "", false
+				}
+				for k := range m {
+					return k, true
+				}
+				return "", false
 			}
-			return "u115"
+			intersectKeys := func(a, b map[string]struct{}) map[string]struct{} {
+				out := make(map[string]struct{})
+				for k := range a {
+					if _, ok := b[k]; ok {
+						out[k] = struct{}{}
+					}
+				}
+				return out
+			}
+
+			// 5. 综合缓存与映射结果，存在多云冲突时一律 Fail-Closed
+			if len(cacheSlugs) == 1 {
+				onlyCache, _ := onlyKey(cacheSlugs)
+				if len(exactMapSlugs) == 0 {
+					return onlyCache, nil
+				}
+				if _, ok := exactMapSlugs[onlyCache]; ok {
+					return onlyCache, nil
+				}
+				return "", fmt.Errorf("sync_delete: 云端路径 %q 的缓存归属(%s)与精确 STRM 映射冲突，Fail-Closed 拒绝删除", cloudPath, onlyCache)
+			}
+			if len(cacheSlugs) > 1 {
+				if inter := intersectKeys(cacheSlugs, exactMapSlugs); len(inter) == 1 {
+					s, _ := onlyKey(inter)
+					return s, nil
+				}
+				if inter := intersectKeys(cacheSlugs, cloudMapSlugs); len(inter) == 1 {
+					s, _ := onlyKey(inter)
+					return s, nil
+				}
+				return "", fmt.Errorf("sync_delete: 云端路径 %q 同时命中多个云盘缓存且无法唯一消歧，Fail-Closed 拒绝删除", cloudPath)
+			}
+			if len(exactMapSlugs) == 1 {
+				s, _ := onlyKey(exactMapSlugs)
+				return s, nil
+			}
+			if len(exactMapSlugs) > 1 {
+				return "", fmt.Errorf("sync_delete: 云端路径 %q 命中多个共享 STRM 目录的云盘映射，Fail-Closed 拒绝删除", cloudPath)
+			}
+			if len(cloudMapSlugs) == 1 {
+				s, _ := onlyKey(cloudMapSlugs)
+				return s, nil
+			}
+			if len(cloudMapSlugs) > 1 {
+				return "", fmt.Errorf("sync_delete: 云端路径 %q 命中多个云盘映射且无法唯一确认归属，Fail-Closed 拒绝删除", cloudPath)
+			}
+
+			// 6. 无记录/URL/缓存/映射证据时，仅在系统为纯单云就绪时返回唯一云；多云并存或无就绪云必须 Fail-Closed（严禁默认 u115）
+			var readyClouds []string
+			if cloudClient != nil && (cloudClient.HasOpenAPIChannel() || cloudClient.HasCookieChannel()) {
+				readyClouds = append(readyClouds, "u115")
+			}
+			if cloud139Client != nil && cloud139Client.HasAuth() {
+				readyClouds = append(readyClouds, "u139")
+			}
+			if cloudGuangyaClient != nil && cloudGuangyaClient.HasAuth() {
+				readyClouds = append(readyClouds, "guangya")
+			}
+			if len(readyClouds) == 1 {
+				return readyClouds[0], nil
+			}
+			return "", fmt.Errorf("sync_delete: 无法唯一确认云端路径 %q 的归属存储（就绪云盘=%v），Fail-Closed 拒绝删除", cloudPath, readyClouds)
 		}
 		if len(targets) > 0 {
 			var firstErr error
@@ -8603,7 +8740,10 @@ func buildSyncDeleteExecutor(
 		// 且在单文件兜底删云端前，必须按云端路径与云端实态 FileID 双向核验共享引用（查库报错一律 Fail-Closed）。
 		isDirFallback := effectiveStrmPath != "" && !strings.HasSuffix(strings.ToLower(effectiveStrmPath), ".strm")
 		if deleteCloud && rec.CloudPath != "" && !isDirFallback {
-			fallbackSlug := resolveFallbackStorage(effectiveStrmPath, rec.CloudPath)
+			fallbackSlug, slugErr := resolveFallbackStorage(effectiveStrmPath, rec.CloudPath)
+			if slugErr != nil {
+				return slugErr
+			}
 			pathShared, activeStrmByPath, pathRefErr := hasOtherActiveCloudPathRef(fallbackSlug, effectiveStrmPath, rec.CloudPath, nil)
 			if pathRefErr != nil {
 				return pathRefErr
@@ -8623,25 +8763,40 @@ func buildSyncDeleteExecutor(
 				var probeErr error
 				switch fallbackSlug {
 				case "u139":
-					if cloud139Client != nil {
-						if cItem, err := cloud139Client.GetItemStrict(delCtx, normTarget); err != nil {
-							if !isCloudNotFoundErr(err) {
-								probeErr = err
-							}
-						} else if cItem != nil {
-							actualFID = strings.TrimSpace(cItem.FileID)
+					if cloud139Client == nil {
+						return fmt.Errorf("sync_delete: 移动云盘客户端未初始化，Fail-Closed 拒绝删除云端 %q 与本地 STRM", normTarget)
+					}
+					if cItem, err := cloud139Client.GetItemStrict(delCtx, normTarget); err != nil {
+						if !isCloudNotFoundErr(err) {
+							probeErr = err
 						}
+					} else if cItem != nil {
+						actualFID = strings.TrimSpace(cItem.FileID)
+					}
+				case "guangya":
+					if cloudGuangyaClient == nil {
+						return fmt.Errorf("sync_delete: 光鸭云盘客户端未初始化，Fail-Closed 拒绝删除云端 %q 与本地 STRM", normTarget)
+					}
+					if cItem, err := cloudGuangyaClient.GetItemStrict(delCtx, normTarget); err != nil {
+						if !isCloudNotFoundErr(err) {
+							probeErr = err
+						}
+					} else if cItem != nil {
+						actualFID = strings.TrimSpace(cItem.FileID)
+					}
+				case "u115":
+					if cloudClient == nil {
+						return fmt.Errorf("sync_delete: 115 云盘客户端未初始化，Fail-Closed 拒绝删除云端 %q 与本地 STRM", normTarget)
+					}
+					if cItem, err := cloudClient.GetItemStrict(delCtx, normTarget); err != nil {
+						if !isCloudNotFoundErr(err) {
+							probeErr = err
+						}
+					} else if cItem != nil {
+						actualFID = strings.TrimSpace(cItem.FileID)
 					}
 				default:
-					if cloudClient != nil {
-						if cItem, err := cloudClient.GetItemStrict(delCtx, normTarget); err != nil {
-							if !isCloudNotFoundErr(err) {
-								probeErr = err
-							}
-						} else if cItem != nil {
-							actualFID = strings.TrimSpace(cItem.FileID)
-						}
-					}
+					return fmt.Errorf("sync_delete: 不支持的云端存储标识 %q，Fail-Closed 拒绝删除云端 %q 与本地 STRM", fallbackSlug, normTarget)
 				}
 				if probeErr != nil {
 					return probeErr
@@ -8663,6 +8818,11 @@ func buildSyncDeleteExecutor(
 						)
 					} else if derr := deleteCloudTarget(fallbackSlug, rec.CloudPath, actualFID, false); derr != nil {
 						return derr
+					}
+				} else if database != nil && normTarget != "" && normTarget != "/" {
+					// 云端已确认不存在，顺手按路径匹配清理该存储的残余缓存
+					if cached, cerr := database.GetCloudFileCacheByPath(delCtx, fallbackSlug, normTarget); cerr == nil && cached != nil && strings.TrimSpace(cached.RemoteFileID) != "" {
+						_ = database.DeleteCloudFileCacheIfPathMatches(delCtx, fallbackSlug, cached.RemoteFileID, normTarget)
 					}
 				}
 			}
