@@ -801,6 +801,14 @@ func (c *Client) Rename(ctx context.Context, fileID, newName string) error {
 	if !isSafeSingleName(newName) || fid == "" || fid == "0" {
 		return ErrInvalidPath
 	}
+	if c.cookieWritePreferred() && c.HasHealthyCookieChannel() {
+		if err := c.renameViaCookie(ctx, fid, newName); err == nil {
+			c.invalidateFolderCacheByIDs(true, fid)
+			return nil
+		} else if c.channelPriority() == PriorityCookieOnly {
+			return err
+		}
+	}
 	if c.IsOpenAPIDisabled() {
 		return fmt.Errorf("cloud115 重命名不可用: %w", ErrOpenAPIDisabled)
 	}
@@ -837,6 +845,20 @@ func (c *Client) MoveWithResult(ctx context.Context, fileIDs []string, destCID s
 	cleanIDs, err := sanitizeBatchFileIDs(fileIDs)
 	if err != nil {
 		return nil, err
+	}
+	if c.cookieWritePreferred() && c.HasHealthyCookieChannel() {
+		moved, cerr := c.moveIDsViaCookie(ctx, cleanIDs, destCID)
+		if cerr == nil {
+			c.invalidateFolderCacheByIDs(true, moved...)
+			return moved, nil
+		}
+		if len(moved) > 0 {
+			c.invalidateFolderCacheByIDs(true, moved...)
+			return moved, cerr
+		}
+		if c.channelPriority() == PriorityCookieOnly {
+			return nil, cerr
+		}
 	}
 	if c.IsOpenAPIDisabled() {
 		return nil, fmt.Errorf("cloud115 移动不可用: %w", ErrOpenAPIDisabled)
@@ -924,6 +946,43 @@ func (c *Client) Delete(ctx context.Context, item FileItem) error {
 			return ErrInvalidPath
 		}
 	}
+	if c.cookieWritePreferred() && c.HasHealthyCookieChannel() {
+		fID := strings.TrimSpace(item.FileID)
+		if fID == "" && item.Path != "" {
+			resolved, rerr := c.getItemStrictCookie(ctx, item.Path)
+			if rerr != nil {
+				if c.channelPriority() == PriorityCookieOnly {
+					return rerr
+				}
+			} else if resolved == nil {
+				if c.channelPriority() == PriorityCookieOnly {
+					return ErrNotFound
+				}
+			} else {
+				fID = strings.TrimSpace(resolved.FileID)
+			}
+		}
+		if fID == "" || fID == "0" {
+			if c.channelPriority() == PriorityCookieOnly {
+				return ErrInvalidPath
+			}
+		} else {
+			deleted, derr := c.deleteIDsViaCookie(ctx, []string{fID})
+			if derr == nil && len(deleted) == 1 {
+				if item.Path != "" {
+					c.invalidateFolderCache(item.Path)
+				}
+				c.invalidateFolderCacheByIDs(item.IsDir && item.Path == "", fID)
+				return nil
+			}
+			if derr == nil {
+				derr = errors.New("cloud115 删除未确认成功")
+			}
+			if c.channelPriority() == PriorityCookieOnly {
+				return derr
+			}
+		}
+	}
 	if c.IsOpenAPIDisabled() {
 		return fmt.Errorf("cloud115 删除不可用: %w", ErrOpenAPIDisabled)
 	}
@@ -974,6 +1033,20 @@ func (c *Client) DeleteIDsWithResult(ctx context.Context, fileIDs []string) ([]s
 	cleanIDs, err := sanitizeBatchFileIDs(fileIDs)
 	if err != nil {
 		return nil, err
+	}
+	if c.cookieWritePreferred() && c.HasHealthyCookieChannel() {
+		deleted, derr := c.deleteIDsViaCookie(ctx, cleanIDs)
+		if derr == nil {
+			c.invalidateFolderCacheByIDs(true, deleted...)
+			return deleted, nil
+		}
+		if len(deleted) > 0 {
+			c.invalidateFolderCacheByIDs(true, deleted...)
+			return deleted, derr
+		}
+		if c.channelPriority() == PriorityCookieOnly {
+			return nil, derr
+		}
 	}
 	if c.IsOpenAPIDisabled() {
 		return nil, fmt.Errorf("cloud115 批量删除不可用: %w", ErrOpenAPIDisabled)
@@ -1162,15 +1235,16 @@ func (m *uploadCallbackMeta) UnmarshalJSON(b []byte) error {
 }
 
 type uploadInitData struct {
-	Status    flexInt64          `json:"status"` // 2=秒传成功
-	Code      flexInt64          `json:"code"`   // 700/701=需二次认证
-	FileID    flexString         `json:"file_id"`
-	PickCode  string             `json:"pick_code"`
-	Bucket    string             `json:"bucket"`
-	Object    string             `json:"object"`
-	Callback  uploadCallbackMeta `json:"callback"`
-	SignKey   string             `json:"sign_key"`
-	SignCheck string             `json:"sign_check"`
+	Status       flexInt64          `json:"status"` // 2=秒传成功
+	Code         flexInt64          `json:"code"`   // 700/701=需二次认证
+	FileID       flexString         `json:"file_id"`
+	PickCode     string             `json:"pick_code"`
+	Bucket       string             `json:"bucket"`
+	Object       string             `json:"object"`
+	Callback     uploadCallbackMeta `json:"callback"`
+	SignKey      string             `json:"sign_key"`
+	SignCheck    string             `json:"sign_check"`
+	CookieUpload bool               `json:"-"`
 }
 
 // UploadProgressFunc 用于汇报上传百分比 [0, 100]。
@@ -1208,17 +1282,17 @@ type UploadOutcome struct {
 }
 
 type partProgressReader struct {
-	r           io.Reader
-	baseBytes   int64
-	totalBytes  int64
-	partNum     int
-	totalParts  int
-	startTime   time.Time
-	startBytes  int64
-	lastEmit    time.Time
-	readInPart  int64
-	onEvent     func(UploadProgress)
-	onPercent   UploadProgressFunc
+	r          io.Reader
+	baseBytes  int64
+	totalBytes int64
+	partNum    int
+	totalParts int
+	startTime  time.Time
+	startBytes int64
+	lastEmit   time.Time
+	readInPart int64
+	onEvent    func(UploadProgress)
+	onPercent  UploadProgressFunc
 }
 
 func (pr *partProgressReader) Read(p []byte) (int, error) {
@@ -1289,7 +1363,7 @@ func (c *Client) Upload(ctx context.Context, targetDir FileItem, localPath strin
 // 4. 若 RapidOnly=true 且未命中秒传，零流量消耗立即返回 NeedUpload=true；
 // 5. Step 4~6 纯 Go OSS V1 HMAC-SHA1 分片断点续传（含 ListParts 严格一致性恢复、实时速率上报与孤儿会话清理）。
 func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, localPath string, newName string, opts UploadOptions) (*UploadOutcome, error) {
-	if c.IsOpenAPIDisabled() {
+	if c.IsOpenAPIDisabled() && !c.HasHealthyCookieChannel() {
 		return nil, fmt.Errorf("cloud115 上传/秒传不可用: %w", ErrOpenAPIDisabled)
 	}
 	uploadStart := time.Now()
@@ -1369,7 +1443,16 @@ func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, loca
 	// Step 3: 秒传命中
 	if initData.Status == 2 {
 		_ = c.uploadCache.Delete(rKey)
-		item, confirmErr := c.confirmRapidUpload(ctx, initData.FileID.String(), targetPath, fileSize, targetCID, fileSHA1)
+		var item *FileItem
+		var confirmErr error
+		if initData.CookieUpload {
+			item, confirmErr = c.getItemStrictCookie(ctx, targetPath)
+			if confirmErr == nil && item == nil {
+				confirmErr = fmt.Errorf("cloud115 Cookie 秒传已命中但未能查询到目标文件: %s", targetPath)
+			}
+		} else {
+			item, confirmErr = c.confirmRapidUpload(ctx, initData.FileID.String(), targetPath, fileSize, targetCID, fileSHA1)
+		}
 		if confirmErr != nil {
 			return nil, confirmErr
 		}
@@ -1407,7 +1490,12 @@ func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, loca
 	}
 
 	// Step 4: 获取 OSS STS 临时凭证
-	ossCred, err := c.getUploadToken(ctx)
+	var ossCred OSSCredentials
+	if initData.CookieUpload {
+		ossCred, err = c.getUploadTokenCookie(ctx)
+	} else {
+		ossCred, err = c.getUploadToken(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1429,7 +1517,7 @@ func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, loca
 	// Step 5: 尝试分片断点续传恢复
 	restored := false
 	resumedParts := 0
-	if fileSize > 0 {
+	if fileSize > 0 && !initData.CookieUpload {
 		if rClient, rState, rCb, rParts, ok := c.tryRestoreMultipart(ctx, rKey, identity, fileSHA1, fileSize, targetCID, newName, targetParam, ossCred, partSize); ok {
 			ossClient = rClient
 			bucketName = rState.Bucket
@@ -1450,8 +1538,10 @@ func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, loca
 	}
 
 	if !restored {
-		if cb, ok := c.requestUploadResumeCallback(ctx, fileSize, targetParam, fileSHA1, pickCode); ok {
-			callback = cb
+		if !initData.CookieUpload {
+			if cb, ok := c.requestUploadResumeCallback(ctx, fileSize, targetParam, fileSHA1, pickCode); ok {
+				callback = cb
+			}
 		}
 		ossClient = NewOSSClient(ossCred, bucketName, c.uploadHTTP)
 	}
@@ -1667,7 +1757,15 @@ func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, loca
 			"mode", "oss_multipart", "title", newName, "size", fileSize, "resumed", restored,
 			"resumed_parts", resumedParts, "span_ms", time.Since(uploadStart).Milliseconds())
 	}
-	if item, err := c.GetItem(ctx, targetPath); err == nil && item != nil {
+	var uploadItem *FileItem
+	var uploadItemErr error
+	if initData.CookieUpload {
+		uploadItem, uploadItemErr = c.getItemStrictCookie(ctx, targetPath)
+	} else {
+		uploadItem, uploadItemErr = c.GetItem(ctx, targetPath)
+	}
+	if uploadItemErr == nil && uploadItem != nil {
+		item := uploadItem
 		c.publishCloudUploaded(ctx, item)
 		return &UploadOutcome{
 			Item:     item,
@@ -1767,6 +1865,15 @@ func (c *Client) popPendingInitSession(key string, maxAge time.Duration) (*uploa
 }
 
 func (c *Client) negotiateUploadSession(ctx context.Context, localPath, targetName string, fileSize int64, targetParam, fileSHA1, filePreID string) (*uploadInitData, error) {
+	if c.shouldUseCookieUpload() {
+		data, cerr := c.negotiateCookieUploadSession(ctx, localPath, targetName, fileSize, targetParam, fileSHA1)
+		if cerr == nil {
+			return data, nil
+		}
+		if c.channelPriority() == PriorityCookieOnly {
+			return nil, cerr
+		}
+	}
 	if c.IsOpenAPIDisabled() {
 		return nil, fmt.Errorf("cloud115 上传/秒传初始化不可用: %w", ErrOpenAPIDisabled)
 	}
