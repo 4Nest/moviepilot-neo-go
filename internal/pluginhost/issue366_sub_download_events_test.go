@@ -200,7 +200,7 @@ func TestIssue366_EventConversionAndSanitization(t *testing.T) {
 			t.Fatalf("PrimaryKey 应为 download_hash，实际=%q", ev.PrimaryKey)
 		}
 		raw, _ := json.Marshal(ev.Payload)
-		for _, forbidden := range []string{"cookie", "passkey", "enclosure", "DemoIndexer"} {
+		for _, forbidden := range []string{"cookie", "passkey", "enclosure"} {
 			if strings.Contains(string(raw), forbidden) {
 				t.Fatalf("download.added 载荷泄露非白名单/敏感内容 %q: %s", forbidden, string(raw))
 			}
@@ -211,6 +211,7 @@ func TestIssue366_EventConversionAndSanitization(t *testing.T) {
 		}
 		if dto.DownloadHash != "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2" ||
 			dto.Downloader != "qb" ||
+			dto.SiteName != "DemoIndexer" ||
 			dto.Title != "西虹市首富 (2018)" ||
 			dto.SavePath != "/downloads/movies" ||
 			dto.Size != 4509715660 ||
@@ -424,7 +425,7 @@ func TestIssue366_EndToEndEventDeliveryToPlugin(t *testing.T) {
 	if got[1].Event.Type != pluginsdk.EventDownloadAdded {
 		t.Fatalf("第 2 条事件应为 download.added，实际=%q", got[1].Event.Type)
 	}
-	if strings.Contains(got[1].Raw, "must-not-leak") || strings.Contains(got[1].Raw, "DemoIndexer") {
+	if strings.Contains(got[1].Raw, "must-not-leak") {
 		t.Fatalf("download.added 投递 JSON 泄露敏感或非白名单字段: %s", got[1].Raw)
 	}
 	dlRaw, _ := json.Marshal(got[1].Event.Payload)
@@ -434,6 +435,7 @@ func TestIssue366_EndToEndEventDeliveryToPlugin(t *testing.T) {
 	}
 	if dlDTO.DownloadHash != "0123456789abcdef0123456789abcdef01234567" ||
 		dlDTO.Downloader != "qb" ||
+		dlDTO.SiteName != "DemoIndexer" ||
 		dlDTO.Title != "西虹市首富 (2018)" ||
 		dlDTO.SavePath != "/downloads/movies" ||
 		dlDTO.Size != 3758096384 ||

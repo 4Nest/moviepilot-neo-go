@@ -1086,6 +1086,16 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 				}
 				completed := isPluginTorrentCompleted(t)
 				queueWaiting := isPluginTorrentQueueWaiting(t, completed)
+				rawTrackers := make([]string, 0, len(t.Trackers)+1)
+				rawTrackers = append(rawTrackers, t.Trackers...)
+				if strings.TrimSpace(t.Tracker) != "" {
+					rawTrackers = append(rawTrackers, t.Tracker)
+				}
+				cleanTrackers := pluginhost.SanitizePluginTrackerURLs(rawTrackers)
+				cleanTracker := pluginhost.SanitizePluginTrackerURL(t.Tracker)
+				if cleanTracker == "" && len(cleanTrackers) > 0 {
+					cleanTracker = cleanTrackers[0]
+				}
 				row := map[string]any{
 					"hash":          t.Hash,
 					"name":          t.Name,
@@ -1105,9 +1115,12 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 					"seeding_time":  t.SeedingTime,
 					"upspeed":       t.UploadSpeed,
 					"dlspeed":       t.DownloadSpeed,
-					"tracker":       pluginhost.SanitizePluginTrackerURL(t.Tracker),
+					"tracker":       cleanTracker,
 					"tracker_msg":   trackerMsg,
 					"error_string":  t.ErrorString,
+				}
+				if len(cleanTrackers) > 0 {
+					row["trackers"] = cleanTrackers
 				}
 				if infoHashV1 := downloader.NormalizeHash(t.InfoHashV1); infoHashV1 != "" {
 					row["infohash_v1"] = infoHashV1
@@ -5265,6 +5278,10 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		resTerm     string
 		resEffect   string
 		webSource   string
+		genreIDs    []int
+		doubanID    string
+		bangumiID   int
+		imdbID      string
 	)
 	if a.deps.Recognizer != nil && mediaTitle != "" {
 		if pm, perr := a.deps.Recognizer.Parse(ctx, mediaTitle, description, nil, false); perr == nil && pm != nil {
@@ -5310,6 +5327,18 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			}
 			if med.TMDBID > 0 {
 				tmdbID = med.TMDBID
+			}
+			if len(med.GenreIDs) > 0 {
+				genreIDs = append([]int(nil), med.GenreIDs...)
+			}
+			if strings.TrimSpace(med.DoubanID) != "" {
+				doubanID = strings.TrimSpace(med.DoubanID)
+			}
+			if med.BangumiID > 0 {
+				bangumiID = med.BangumiID
+			}
+			if strings.TrimSpace(med.IMDBID) != "" {
+				imdbID = strings.TrimSpace(med.IMDBID)
 			}
 			posterURL = strings.TrimSpace(med.PosterPath)
 			backdropURL = strings.TrimSpace(med.BackdropPath)
@@ -5645,6 +5674,11 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 				Title:              mediaTitle,
 				Year:               mediaYear,
 				TMDBID:             tmdbID,
+				IMDBID:             imdbID,
+				DoubanID:           doubanID,
+				BangumiID:          bangumiID,
+				MediaSource:        strings.TrimSpace(mediaSource),
+				MediaID:            strings.TrimSpace(mediaID),
 				Seasons:            seasons,
 				Episodes:           episodes,
 				Image:              backdropURL,
@@ -5719,6 +5753,24 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		}
 		if tmdbID > 0 {
 			dlPayload["tmdbid"] = tmdbID
+		}
+		if len(genreIDs) > 0 {
+			dlPayload["genre_ids"] = genreIDs
+		}
+		if doubanID != "" {
+			dlPayload["doubanid"] = doubanID
+		}
+		if bangumiID > 0 {
+			dlPayload["bangumiid"] = bangumiID
+		}
+		if imdbID != "" {
+			dlPayload["imdbid"] = imdbID
+		}
+		if ms := strings.TrimSpace(mediaSource); ms != "" {
+			dlPayload["media_source"] = ms
+		}
+		if mid := strings.TrimSpace(mediaID); mid != "" {
+			dlPayload["media_id"] = mid
 		}
 		a.deps.Bus.Publish(ctx, domain.EventDownloadAdded, dlPayload)
 	}

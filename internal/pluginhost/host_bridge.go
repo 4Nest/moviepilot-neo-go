@@ -173,6 +173,7 @@ func (m *Manager) HostFeatures() []string {
 		pluginsdk.HostFeatureCapabilitiesEndpoint,
 		pluginsdk.HostFeatureCrossPluginRPC,
 		pluginsdk.HostFeatureEpisodeRemapHook,
+		pluginsdk.HostFeatureEventDownloadAddedContext,
 		pluginsdk.HostFeaturePluginCommands,
 		pluginsdk.HostFeaturePluginDataResetHook,
 		pluginsdk.HostFeaturePluginNoticeTypes,
@@ -231,6 +232,11 @@ func (m *Manager) HostFeatures() []string {
 	if m.caps.DownloadHistory != nil || m.caps.TransferHistory != nil || m.caps.Subscribes != nil {
 		features = append(features, pluginsdk.HostFeatureHistoryRead)
 	}
+	if m.caps.DownloadHistory != nil {
+		features = append(features, pluginsdk.HostFeatureHistoryMediaIdentity)
+	} else if _, ok := m.caps.DownloadContext.(DownloadHistoryGateway); ok {
+		features = append(features, pluginsdk.HostFeatureHistoryMediaIdentity)
+	}
 	if m.caps.NetFetch != nil {
 		features = append(features, pluginsdk.HostFeatureNetFetch)
 	}
@@ -258,6 +264,7 @@ func (m *Manager) HostFeatures() []string {
 		features = append(features, pluginsdk.HostFeatureDownloadContext)
 	}
 	if m.caps.Downloader != nil {
+		features = append(features, pluginsdk.HostFeatureDownloaderTrackers)
 		if _, ok := m.caps.Downloader.(DownloaderControlGateway); ok {
 			features = append(features, pluginsdk.HostFeatureDownloaderControl)
 		}
@@ -900,12 +907,15 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		if cleanHash == "" {
 			cleanHash = rawHash
 		}
+		cleanMediaSource, cleanMediaID := ResolvePluginMediaIdentity(ctxResp.MediaSource, ctxResp.MediaID, ctxResp.TMDBID, "", 0, 0, "")
 		writeBridgeJSON(w, http.StatusOK, pluginsdk.DownloadContextResponse{
 			DownloadHash:       cleanHash,
 			Title:              strings.TrimSpace(ctxResp.Title),
 			Year:               strings.TrimSpace(ctxResp.Year),
 			Type:               strings.TrimSpace(ctxResp.Type),
 			TMDBID:             ctxResp.TMDBID,
+			MediaSource:        cleanMediaSource,
+			MediaID:            cleanMediaID,
 			Seasons:            strings.TrimSpace(ctxResp.Seasons),
 			Episodes:           strings.TrimSpace(ctxResp.Episodes),
 			TorrentName:        SanitizeDownloadContextText(ctxResp.TorrentName),
@@ -913,6 +923,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			Date:               cleanDate,
 			CreatedAt:          cleanCreatedAt,
 			MediaCategory:      strings.TrimSpace(ctxResp.MediaCategory),
+			Trackers:           SanitizePluginTrackerURLs(ctxResp.Trackers),
 		})
 	}))
 
@@ -3622,43 +3633,164 @@ func sanitizeDownloaderBridgeError(raw string) string {
 	return sanitizeBridgeErrorText(s)
 }
 
+func isValidTrackerScheme(scheme string) bool {
+	if scheme == "" {
+		return false
+	}
+	for i := 0; i < len(scheme); i++ {
+		c := scheme[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+			continue
+		}
+		if !isLetter && !isDigit && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func formatValidatedTrackerHost(hostname, port string, hasScheme bool) string {
+	h := strings.ToLower(strings.TrimSpace(hostname))
+	if h == "" || strings.ContainsAny(h, " \t\r\n@?/#=*[]\\") {
+		return ""
+	}
+	if port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return ""
+		}
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		if addr.Is6() {
+			if port != "" {
+				return net.JoinHostPort(h, port)
+			}
+			return "[" + h + "]"
+		}
+		if port != "" {
+			return h + ":" + port
+		}
+		return h
+	}
+	if strings.HasPrefix(h, ".") || strings.HasSuffix(h, ".") || strings.Contains(h, "..") {
+		return ""
+	}
+	if !hasScheme && !strings.Contains(h, ".") && h != "localhost" {
+		return ""
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+		if !ok {
+			return ""
+		}
+	}
+	if port != "" {
+		return h + ":" + port
+	}
+	return h
+}
+
 // SanitizePluginTrackerURL 对暴露给低风险 downloader:read 插件的 tracker 地址做安全脱敏：
-// 仅保留 scheme://host[:port]（无 scheme 的裸主机则仅保留 host[:port]），彻底剥离 userinfo、path（可能含内嵌 passkey）、query（passkey/authkey/token 等）与 fragment；
-// 解析失败或无有效主机时 Fail-Closed 返回空字符串，严禁外泄 PT announce 凭据。
+// 仅保留 scheme://host[:port]（无 scheme 的合法裸主机则仅保留 host[:port]），彻底剥离 userinfo、path（可能含内嵌 passkey）、query（passkey/authkey/token 等）与 fragment；
+// 解析失败、无有效主机、端口非法或伪条目（如 ** [DHT]）时 Fail-Closed 返回空字符串，严禁外泄 PT announce 凭据。
 func SanitizePluginTrackerURL(raw string) string {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || strings.HasPrefix(s, "** [") {
 		return ""
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == ' ' || r == '\t' {
+			return ""
+		}
 	}
 	if strings.Contains(s, "://") {
 		u, err := url.Parse(s)
-		if err != nil || strings.TrimSpace(u.Scheme) == "" || strings.TrimSpace(u.Host) == "" {
+		if err != nil {
 			return ""
 		}
-		host := strings.TrimSpace(u.Host)
-		if strings.ContainsAny(host, " \t\r\n@?/#") {
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		if !isValidTrackerScheme(scheme) || strings.TrimSpace(u.Host) == "" {
 			return ""
 		}
-		return strings.ToLower(strings.TrimSpace(u.Scheme)) + "://" + host
+		if strings.ContainsAny(u.Host, " \t\r\n@?/#") {
+			return ""
+		}
+		normHost := formatValidatedTrackerHost(u.Hostname(), u.Port(), true)
+		if normHost == "" {
+			return ""
+		}
+		return scheme + "://" + normHost
 	}
-	// 无 scheme 时按 host[:port][/path][?query] 尝试剥离，仅返回 host[:port]
-	if strings.ContainsAny(s, " \t\r\n") {
+	// 无 scheme 时按 host[:port][/path][?query] 尝试剥离，仅返回合法 host[:port]
+	if strings.HasPrefix(s, ":") {
 		return ""
 	}
 	u, err := url.Parse("http://" + s)
 	if err != nil || strings.TrimSpace(u.Host) == "" {
 		return ""
 	}
-	host := strings.TrimSpace(u.Host)
-	if strings.ContainsAny(host, " \t\r\n@?/#") {
+	if strings.ContainsAny(u.Host, " \t\r\n@?/#") {
 		return ""
 	}
-	return host
+	return formatValidatedTrackerHost(u.Hostname(), u.Port(), false)
+}
+
+// SanitizePluginTrackerURLs 对 tracker URL 列表执行统一严格脱敏、去重并保持原始顺序；
+// 非法或无法解析出有效主机的条目一律丢弃，结果为空时返回 nil（匹配 JSON omitempty）。
+func SanitizePluginTrackerURLs(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		clean := SanitizePluginTrackerURL(item)
+		if clean == "" {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func extractSnapshotRawTrackers(row map[string]any) []string {
+	var raw []string
+	if v, exists := row["trackers"]; exists && v != nil {
+		switch x := v.(type) {
+		case []string:
+			raw = append(raw, x...)
+		case []any:
+			for _, elem := range x {
+				if s, ok := elem.(string); ok {
+					raw = append(raw, s)
+				}
+			}
+		case string:
+			raw = append(raw, x)
+		}
+	}
+	if tr, ok := row["tracker"].(string); ok && strings.TrimSpace(tr) != "" {
+		raw = append(raw, tr)
+	}
+	return raw
 }
 
 // sanitizePluginDownloaderSnapshots 对 /host/v1/downloaders 返回的下载器快照执行出站脱敏，
 // 确保所有路径（含自定义/mock DownloaderGateway）均不会向低风险插件外泄 tracker passkey/authkey/token，
-// 同时完整保留 infohash_v1 / infohash_v2 / raw_state / completed / queue_waiting 等非敏感运行态字段。
+// 同时完整保留 infohash_v1 / infohash_v2 / raw_state / completed / queue_waiting / trackers 等非敏感运行态字段。
 func sanitizePluginDownloaderSnapshots(list []pluginsdk.DownloaderSnapshot) []pluginsdk.DownloaderSnapshot {
 	if len(list) == 0 {
 		return list
@@ -3691,8 +3823,21 @@ func sanitizePluginDownloaderSnapshots(list []pluginsdk.DownloaderSnapshot) []pl
 				if rs, ok := m["raw_state"].(string); ok {
 					m["raw_state"] = strings.TrimSpace(rs)
 				}
+				cleanTrackers := SanitizePluginTrackerURLs(extractSnapshotRawTrackers(m))
+				cleanTracker := ""
 				if tr, ok := m["tracker"].(string); ok {
-					m["tracker"] = SanitizePluginTrackerURL(tr)
+					cleanTracker = SanitizePluginTrackerURL(tr)
+				}
+				if cleanTracker == "" && len(cleanTrackers) > 0 {
+					cleanTracker = cleanTrackers[0]
+				}
+				if _, hadTracker := m["tracker"]; hadTracker || cleanTracker != "" {
+					m["tracker"] = cleanTracker
+				}
+				if len(cleanTrackers) > 0 {
+					m["trackers"] = cleanTrackers
+				} else {
+					delete(m, "trackers")
 				}
 				if msg, ok := m["tracker_msg"].(string); ok && msg != "" {
 					m["tracker_msg"] = sanitizeDownloaderBridgeError(msg)

@@ -1789,6 +1789,17 @@ type downloadMediaInPayload struct {
 	Category     flexJSONString `json:"category"`
 	TMDBID       flexJSONInt    `json:"tmdbid"`
 	TMDBIDAlt    flexJSONInt    `json:"tmdb_id"`
+	DoubanID     flexJSONString `json:"doubanid"`
+	DoubanIDAlt  flexJSONString `json:"douban_id"`
+	BangumiID    flexJSONInt    `json:"bangumiid"`
+	BangumiIDAlt flexJSONInt    `json:"bangumi_id"`
+	AniListID    flexJSONInt    `json:"anilistid"`
+	AniListIDAlt flexJSONInt    `json:"anilist_id"`
+	IMDBID       flexJSONString `json:"imdbid"`
+	IMDBIDAlt    flexJSONString `json:"imdb_id"`
+	MediaSource  flexJSONString `json:"media_source"`
+	MediaID      flexJSONString `json:"media_id"`
+	GenreIDs     []flexJSONInt  `json:"genre_ids"`
 	Season       *flexJSONInt   `json:"season"`
 	Seasons      flexJSONString `json:"seasons"`
 	Episodes     flexJSONString `json:"episodes"`
@@ -2129,6 +2140,13 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	mType := ""
 	mCat := ""
 	tmdbID := 0
+	doubanID := ""
+	bangumiID := 0
+	anilistID := 0
+	imdbID := ""
+	mediaSource := ""
+	mediaID := ""
+	var genreIDs []int
 	seasons := ""
 	episodes := ""
 	posterURL := ""
@@ -2149,6 +2167,26 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		tmdbID = int(req.MediaIn.TMDBID)
 		if tmdbID <= 0 {
 			tmdbID = int(req.MediaIn.TMDBIDAlt)
+		}
+		doubanID = firstNonEmptyAPI(string(req.MediaIn.DoubanID), string(req.MediaIn.DoubanIDAlt))
+		bangumiID = int(req.MediaIn.BangumiID)
+		if bangumiID <= 0 {
+			bangumiID = int(req.MediaIn.BangumiIDAlt)
+		}
+		anilistID = int(req.MediaIn.AniListID)
+		if anilistID <= 0 {
+			anilistID = int(req.MediaIn.AniListIDAlt)
+		}
+		imdbID = firstNonEmptyAPI(string(req.MediaIn.IMDBID), string(req.MediaIn.IMDBIDAlt))
+		mediaSource = strings.TrimSpace(string(req.MediaIn.MediaSource))
+		mediaID = strings.TrimSpace(string(req.MediaIn.MediaID))
+		if len(req.MediaIn.GenreIDs) > 0 {
+			genreIDs = make([]int, 0, len(req.MediaIn.GenreIDs))
+			for _, g := range req.MediaIn.GenreIDs {
+				if int(g) > 0 {
+					genreIDs = append(genreIDs, int(g))
+				}
+			}
 		}
 		seasons = strings.TrimSpace(string(req.MediaIn.Seasons))
 		if seasons == "" && req.MediaIn.Season != nil && int(*req.MediaIn.Season) > 0 {
@@ -2233,6 +2271,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 						if mCat == "" && s.deps.CategoryMatcher != nil {
 							mCat = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(detail))
 						}
+					}
+					if len(genreIDs) == 0 && len(detail.GenreIDs) > 0 {
+						genreIDs = append([]int(nil), detail.GenreIDs...)
 					}
 					if parsedTorrent != nil && domain.NormalizeMediaType(mType) == domain.MediaTypeTV && (seasons == "" || episodes == "") {
 						pS, pE := formatParsedSeasonEpisodes(parsedTorrent)
@@ -2677,6 +2718,12 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				Title:              mediaTitle,
 				Year:               mediaYear,
 				TMDBID:             tmdbID,
+				IMDBID:             imdbID,
+				DoubanID:           doubanID,
+				BangumiID:          bangumiID,
+				AniListID:          anilistID,
+				MediaSource:        mediaSource,
+				MediaID:            mediaID,
 				Seasons:            seasons,
 				Episodes:           episodes,
 				Image:              backdropURL,
@@ -2777,6 +2824,27 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			}
 			if tmdbID > 0 {
 				dlPayload["tmdbid"] = tmdbID
+			}
+			if len(genreIDs) > 0 {
+				dlPayload["genre_ids"] = genreIDs
+			}
+			if doubanID != "" {
+				dlPayload["doubanid"] = doubanID
+			}
+			if bangumiID > 0 {
+				dlPayload["bangumiid"] = bangumiID
+			}
+			if anilistID > 0 {
+				dlPayload["anilistid"] = anilistID
+			}
+			if imdbID != "" {
+				dlPayload["imdbid"] = imdbID
+			}
+			if mediaSource != "" {
+				dlPayload["media_source"] = mediaSource
+			}
+			if mediaID != "" {
+				dlPayload["media_id"] = mediaID
 			}
 			s.deps.Bus.Publish(r.Context(), domain.EventDownloadAdded, dlPayload)
 		}

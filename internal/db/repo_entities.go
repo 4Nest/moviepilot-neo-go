@@ -2140,6 +2140,12 @@ type DownloadHistoryRow struct {
 	Title              string `json:"title"`
 	Year               string `json:"year,omitempty"`
 	TMDBID             int    `json:"tmdbid,omitempty"`
+	IMDBID             string `json:"imdbid,omitempty"`
+	DoubanID           string `json:"doubanid,omitempty"`
+	BangumiID          int    `json:"bangumiid,omitempty"`
+	AniListID          int    `json:"anilistid,omitempty"`
+	MediaSource        string `json:"media_source,omitempty"`
+	MediaID            string `json:"media_id,omitempty"`
 	Seasons            string `json:"seasons,omitempty"`
 	Episodes           string `json:"episodes,omitempty"`
 	Image              string `json:"image,omitempty"`
@@ -2213,6 +2219,8 @@ func (d *DB) GetDownloadHistoryByHash(ctx context.Context, hash string) (*Downlo
 	var subID sql.NullInt64
 	err := d.QueryRow(ctx,
 		`SELECT id, COALESCE(path,''), COALESCE(type,''), COALESCE(title,''), COALESCE(year,''), COALESCE(tmdbid,0),
+		 COALESCE(imdbid,''), COALESCE(doubanid,''), COALESCE(bangumiid,0), COALESCE(anilistid,0),
+		 COALESCE(media_source,''), COALESCE(media_id,''),
 		 COALESCE(seasons,''), COALESCE(episodes,''), COALESCE(image,''), COALESCE(poster,''),
 		 COALESCE(downloader,''), COALESCE(download_hash,''),
 		 COALESCE(torrent_name,''), COALESCE(torrent_description,''), COALESCE(torrent_site,''),
@@ -2224,6 +2232,8 @@ func (d *DB) GetDownloadHistoryByHash(ctx context.Context, hash string) (*Downlo
 		lh,
 	).Scan(
 		&r.ID, &r.Path, &r.Type, &r.Title, &r.Year, &r.TMDBID,
+		&r.IMDBID, &r.DoubanID, &r.BangumiID, &r.AniListID,
+		&r.MediaSource, &r.MediaID,
 		&r.Seasons, &r.Episodes, &r.Image, &r.Poster,
 		&r.Downloader, &r.DownloadHash,
 		&r.TorrentName, &r.TorrentDescription, &r.TorrentSite,
@@ -2368,15 +2378,19 @@ func (d *DB) InsertDownloadHistory(ctx context.Context, r *DownloadHistoryRow) (
 	if v := strings.TrimSpace(r.VersionRuleID); v != "" {
 		verArg = v
 	}
-	const cols = `path, type, title, year, tmdbid, seasons, episodes, image, poster, downloader, download_hash,
+	const cols = `path, type, title, year, tmdbid, imdbid, doubanid, bangumiid, anilistid, media_source, media_id,
+		seasons, episodes, image, poster, downloader, download_hash,
 		torrent_name, torrent_description, torrent_site, username, channel, date, subscribe_id, version_rule_id`
 	args := []any{
-		r.Path, r.Type, r.Title, r.Year, r.TMDBID, r.Seasons, r.Episodes, r.Image, r.Poster, r.Downloader, r.DownloadHash,
+		r.Path, r.Type, r.Title, r.Year, r.TMDBID,
+		strings.TrimSpace(r.IMDBID), strings.TrimSpace(r.DoubanID), r.BangumiID, r.AniListID,
+		strings.TrimSpace(r.MediaSource), strings.TrimSpace(r.MediaID),
+		r.Seasons, r.Episodes, r.Image, r.Poster, r.Downloader, r.DownloadHash,
 		r.TorrentName, r.TorrentDescription, r.TorrentSite, r.Username, r.Channel, r.Date, r.SubscribeID, verArg,
 	}
 	if d.Dialect == DialectPostgres {
 		if err := d.QueryRowWrite(ctx,
-			`INSERT INTO downloadhistory (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			`INSERT INTO downloadhistory (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
 			args...,
 		).Scan(&r.ID); err != nil {
 			return 0, err
@@ -2384,7 +2398,7 @@ func (d *DB) InsertDownloadHistory(ctx context.Context, r *DownloadHistoryRow) (
 		return r.ID, nil
 	}
 	res, err := d.Exec(ctx,
-		`INSERT INTO downloadhistory (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO downloadhistory (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		args...,
 	)
 	if err != nil {

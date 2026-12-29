@@ -117,6 +117,12 @@ const (
 	HostFeatureDownloaderControl    = "downloader.control.v1"
 	// HostFeatureDownloaderDeleteGuard 表示宿主会按 DeleteTorrentRequest.AddedOn 执行删种代际校验（不匹配即拒绝删除）。
 	HostFeatureDownloaderDeleteGuard = "downloader.delete_guard.v1"
+	// HostFeatureDownloaderTrackers 表示下载器快照（及按需单种上下文）暴露严格脱敏的 trackers 列表（仅保留 scheme://host[:port]，去重保序，全量快照零 N+1 放大）。
+	HostFeatureDownloaderTrackers = "downloader.trackers.v1"
+	// HostFeatureEventDownloadAddedContext 表示 download.added 事件携带脱敏站点名、媒体类型、题材 ID 及规范媒体身份上下文（零额外阻塞 IO）。
+	HostFeatureEventDownloadAddedContext = "event.download_added.context.v1"
+	// HostFeatureHistoryMediaIdentity 表示 DownloadHistoryItem 暴露只读规范媒体身份投影（media_source / media_id）。
+	HostFeatureHistoryMediaIdentity = "history.media_identity.v1"
 )
 
 // InitRequest 由宿主在握手后下发给插件，包含当前持久化配置与运行环境上下文。
@@ -336,7 +342,7 @@ type KVEntry struct {
 //     及未完成任务的通用 queued；做种排队 queuedUP/seed_pending 恒为 false）
 //   - save_path (string), content_path (string), tags ([]string), category (string)
 //   - added_on (int64), completion_on (int64), seeding_time (int64), upspeed (int64), dlspeed (int64)
-//   - tracker (string, 已脱敏仅保留协议与主机端口), tracker_msg (string), error_string (string)
+//   - tracker (string, 已脱敏仅保留协议与主机端口), trackers ([]string, 可选, 已脱敏去重保序仅保留协议与主机端口), tracker_msg (string), error_string (string)
 //
 // BEP-52 Hybrid 跨下载器对账：建议使用 DownloaderTorrent.HashCandidates / MatchesHash / MatchesTorrent
 // 或 TorrentMapHashCandidates / TorrentMapMatchesHash 按全部候选（hash、infohash_v1、infohash_v2 及 64->40 截断）比对；
@@ -1163,18 +1169,21 @@ type TMDBTVEpisodesResponse struct {
 // DownloadContextResponse 是 GET /host/v1/download/context?hash=... 的严格脱敏只读下载上下文响应。
 // 仅白名单返回安全上下文，严禁暴露宿主机本地路径、下载器信息、私有站点域名/URL、种子下载链接及任何凭据明文。
 type DownloadContextResponse struct {
-	DownloadHash       string `json:"download_hash"`
-	Title              string `json:"title,omitempty"`
-	Year               string `json:"year,omitempty"`
-	Type               string `json:"type,omitempty"`
-	TMDBID             int    `json:"tmdbid,omitempty"`
-	Seasons            string `json:"seasons,omitempty"`
-	Episodes           string `json:"episodes,omitempty"`
-	TorrentName        string `json:"torrent_name,omitempty"`
-	TorrentDescription string `json:"torrent_description,omitempty"`
-	Date               string `json:"date,omitempty"`
-	CreatedAt          string `json:"created_at,omitempty"`
-	MediaCategory      string `json:"media_category,omitempty"`
+	DownloadHash       string   `json:"download_hash"`
+	Title              string   `json:"title,omitempty"`
+	Year               string   `json:"year,omitempty"`
+	Type               string   `json:"type,omitempty"`
+	TMDBID             int      `json:"tmdbid,omitempty"`
+	MediaSource        string   `json:"media_source,omitempty"`
+	MediaID            string   `json:"media_id,omitempty"`
+	Seasons            string   `json:"seasons,omitempty"`
+	Episodes           string   `json:"episodes,omitempty"`
+	TorrentName        string   `json:"torrent_name,omitempty"`
+	TorrentDescription string   `json:"torrent_description,omitempty"`
+	Date               string   `json:"date,omitempty"`
+	CreatedAt          string   `json:"created_at,omitempty"`
+	MediaCategory      string   `json:"media_category,omitempty"`
+	Trackers           []string `json:"trackers,omitempty"`
 }
 
 // MediaExistsRequest 查询媒体库（Emby/Jellyfin/本地快照/近期整理）是否已存在影片或缺失集数。

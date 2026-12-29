@@ -32,6 +32,7 @@ type DownloaderTorrent struct {
 	UpSpeed      int64    `json:"upspeed,omitempty"`
 	DlSpeed      int64    `json:"dlspeed,omitempty"`
 	Tracker      string   `json:"tracker,omitempty"`
+	Trackers     []string `json:"trackers,omitempty"`
 	TrackerMsg   string   `json:"tracker_msg,omitempty"`
 	ErrorString  string   `json:"error_string,omitempty"`
 }

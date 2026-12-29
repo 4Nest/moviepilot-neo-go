@@ -231,11 +231,14 @@ type trRawTorrent struct {
 	DownloadDir        string   `json:"downloadDir"`
 	Error              int      `json:"error"`
 	ErrorString        string   `json:"errorString"`
-	TrackerStats       []struct {
+	TrackerStats []struct {
 		Announce           string `json:"announce"`
 		Host               string `json:"host"`
 		LastAnnounceResult string `json:"lastAnnounceResult"`
 	} `json:"trackerStats"`
+	Trackers []struct {
+		Announce string `json:"announce"`
+	} `json:"trackers"`
 	PeersGettingFromUs int `json:"peersGettingFromUs"`
 	PeersSendingToUs   int `json:"peersSendingToUs"`
 }
@@ -287,20 +290,35 @@ func (t *TransmissionClient) rawToItem(r trRawTorrent) TorrentItem {
 	}
 
 	trackerURL := ""
+	var trackers []string
+	seenTracker := make(map[string]struct{}, len(r.TrackerStats)+len(r.Trackers))
+	appendTracker := func(raw string) {
+		cand := strings.TrimSpace(raw)
+		if cand == "" {
+			return
+		}
+		if trackerURL == "" {
+			trackerURL = cand
+		}
+		if _, dup := seenTracker[cand]; dup {
+			return
+		}
+		seenTracker[cand] = struct{}{}
+		trackers = append(trackers, cand)
+	}
 	var trackerMsgs []string
 	seenMsg := make(map[string]struct{})
 	for _, ts := range r.TrackerStats {
-		if trackerURL == "" {
-			if cand := strings.TrimSpace(firstNonEmpty(ts.Announce, ts.Host)); cand != "" {
-				trackerURL = cand
-			}
-		}
+		appendTracker(firstNonEmpty(ts.Announce, ts.Host))
 		if msg := strings.TrimSpace(ts.LastAnnounceResult); msg != "" && !strings.EqualFold(msg, "Success") {
 			if _, ok := seenMsg[msg]; !ok {
 				seenMsg[msg] = struct{}{}
 				trackerMsgs = append(trackerMsgs, msg)
 			}
 		}
+	}
+	for _, tr := range r.Trackers {
+		appendTracker(tr.Announce)
 	}
 
 	return TorrentItem{
@@ -323,6 +341,7 @@ func (t *TransmissionClient) rawToItem(r trRawTorrent) TorrentItem {
 		SeedingTime:   max(int64(0), r.SecondsSeeding),
 		LastActivity:  r.ActivityDate,
 		Tracker:       trackerURL,
+		Trackers:      trackers,
 		TrackerMsg:    strings.Join(trackerMsgs, " | "),
 		NumSeeds:      r.PeersSendingToUs,
 		NumLeechs:     r.PeersGettingFromUs,

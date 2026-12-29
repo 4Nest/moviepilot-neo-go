@@ -134,6 +134,118 @@ func sanitizeDownloadHistoryFieldText(raw string, maxRunes int) string {
 	return strings.TrimSpace(s)
 }
 
+// normalizePluginMediaSource 规范化媒体来源标识（如 themoviedb -> tmdb），拒绝非法/敏感字符串。
+func normalizePluginMediaSource(raw string) string {
+	s := strings.ToLower(sanitizePluginEventMeta(raw))
+	if s == "" || strings.Contains(s, "://") {
+		return ""
+	}
+	switch s {
+	case "themoviedb", "tmdb":
+		return "tmdb"
+	case "douban":
+		return "douban"
+	case "bangumi":
+		return "bangumi"
+	case "anilist":
+		return "anilist"
+	case "imdb":
+		return "imdb"
+	case "tvdb":
+		return "tvdb"
+	}
+	if len(s) > 32 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		if !ok {
+			return ""
+		}
+	}
+	return s
+}
+
+func sanitizePluginMediaIDToken(raw string) string {
+	s := sanitizePluginEventMeta(raw)
+	if s == "" || strings.Contains(s, "://") || strings.ContainsAny(s, " \t\r\n/?#&=") {
+		return ""
+	}
+	return truncateRunes(s, 128)
+}
+
+// ResolvePluginMediaIdentity 基于宿主持久化/内存已有媒体字段确定性地投影规范的 (media_source, media_id)：
+//  1. 优先透传显式持久化/传入的 (media_source, media_id)（支持 media_id 携带 "source:id" 前缀，保证非 TMDB 主身份不被辅助 tmdbid 覆盖）；
+//  2. 仅给出显式 media_source 时，尝试提取对应来源的外部 ID；
+//  3. 均未显式提供时，按宿主既有主身份优先级回退：tmdbid > doubanid > bangumiid > anilistid > imdbid。
+func ResolvePluginMediaIdentity(
+	rawSource, rawID string,
+	tmdbID int,
+	doubanID string,
+	bangumiID, anilistID int,
+	imdbID string,
+) (string, string) {
+	source := normalizePluginMediaSource(rawSource)
+	idBody := sanitizePluginMediaIDToken(rawID)
+	if idx := strings.IndexByte(idBody, ':'); idx > 0 {
+		if prefix := normalizePluginMediaSource(idBody[:idx]); prefix != "" {
+			if source == "" {
+				source = prefix
+			}
+			idBody = sanitizePluginMediaIDToken(idBody[idx+1:])
+		}
+	}
+	if source != "" && idBody != "" {
+		return source, idBody
+	}
+
+	cleanDouban := sanitizePluginMediaIDToken(doubanID)
+	cleanIMDB := sanitizePluginMediaIDToken(imdbID)
+
+	if source != "" {
+		switch source {
+		case "tmdb":
+			if tmdbID > 0 {
+				return "tmdb", strconv.Itoa(tmdbID)
+			}
+		case "douban":
+			if cleanDouban != "" {
+				return "douban", cleanDouban
+			}
+		case "bangumi":
+			if bangumiID > 0 {
+				return "bangumi", strconv.Itoa(bangumiID)
+			}
+		case "anilist":
+			if anilistID > 0 {
+				return "anilist", strconv.Itoa(anilistID)
+			}
+		case "imdb":
+			if cleanIMDB != "" {
+				return "imdb", cleanIMDB
+			}
+		}
+	}
+
+	if tmdbID > 0 {
+		return "tmdb", strconv.Itoa(tmdbID)
+	}
+	if cleanDouban != "" {
+		return "douban", cleanDouban
+	}
+	if bangumiID > 0 {
+		return "bangumi", strconv.Itoa(bangumiID)
+	}
+	if anilistID > 0 {
+		return "anilist", strconv.Itoa(anilistID)
+	}
+	if cleanIMDB != "" {
+		return "imdb", cleanIMDB
+	}
+	return "", ""
+}
+
 // SanitizeDownloadHistoryEpisodeGroup 对下载历史 episode_group 字段执行去空白、脱敏与限长清洗。
 func SanitizeDownloadHistoryEpisodeGroup(raw string) string {
 	return sanitizeDownloadHistoryFieldText(raw, maxDownloadMetaRunes)
@@ -614,12 +726,15 @@ func (m *Manager) registerPhase2HostRoutes(
 		for _, it := range res.Items {
 			cleanNote := SanitizeDownloadHistoryNote(it.Note)
 			cleanEpisodeGroup := ResolveDownloadHistoryEpisodeGroup(it.EpisodeGroup, cleanNote)
+			cleanMediaSource, cleanMediaID := ResolvePluginMediaIdentity(it.MediaSource, it.MediaID, it.TMDBID, "", 0, 0, "")
 			cleanItems = append(cleanItems, pluginsdk.DownloadHistoryItem{
 				ID:                 it.ID,
 				Type:               strings.TrimSpace(it.Type),
 				Title:              sanitizePluginReadText(it.Title),
 				Year:               strings.TrimSpace(it.Year),
 				TMDBID:             it.TMDBID,
+				MediaSource:        cleanMediaSource,
+				MediaID:            cleanMediaID,
 				Seasons:            strings.TrimSpace(it.Seasons),
 				Episodes:           strings.TrimSpace(it.Episodes),
 				EpisodeGroup:       cleanEpisodeGroup,
