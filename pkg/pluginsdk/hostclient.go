@@ -1223,23 +1223,39 @@ func (c *HostClient) GetTMDBMetadata(ctx context.Context, mediaType string, tmdb
 // GetTMDBTVEpisodes 查询 TMDB TV 逐集公开元数据（需要 metadata:read 权限）。
 // season 为 nil 时返回全剧各季逐集；非 nil 时仅返回指定季（支持 season=0 特别篇）。
 func (c *HostClient) GetTMDBTVEpisodes(ctx context.Context, tmdbID int, season *int) (*TMDBTVEpisodesResponse, error) {
-	return c.GetTMDBTVEpisodesWithLanguage(ctx, tmdbID, season, "")
+	return c.GetTMDBTVEpisodesWithOptions(ctx, tmdbID, TMDBTVEpisodesOptions{Season: season})
 }
 
 // GetTMDBTVEpisodesWithLanguage 查询 TMDB TV 逐集公开元数据并支持可选语言覆盖（需要 metadata:read 权限）。
 func (c *HostClient) GetTMDBTVEpisodesWithLanguage(ctx context.Context, tmdbID int, season *int, language string) (*TMDBTVEpisodesResponse, error) {
+	return c.GetTMDBTVEpisodesWithOptions(ctx, tmdbID, TMDBTVEpisodesOptions{Season: season, Language: language})
+}
+
+// GetTMDBTVEpisodesWithOptions 查询 TMDB TV 逐集公开元数据并支持可选季、语言与剧集组（episode_group）参数（需要 metadata:read 权限）。
+// 当 opts.EpisodeGroup 非空时，会先探测宿主是否宣告 HostFeatureTMDBEpisodeGroup，避免旧宿主静默忽略 episode_group 返回默认分组导致误判。
+func (c *HostClient) GetTMDBTVEpisodesWithOptions(ctx context.Context, tmdbID int, opts TMDBTVEpisodesOptions) (*TMDBTVEpisodesResponse, error) {
 	if tmdbID <= 0 {
 		return nil, errors.New("tmdb_id 必须为正整数")
 	}
+	cleanGroup, err := ValidateTMDBEpisodeGroup(opts.EpisodeGroup)
+	if err != nil {
+		return nil, err
+	}
 	q := url.Values{}
-	if season != nil {
-		if *season < 0 {
+	if opts.Season != nil {
+		if *opts.Season < 0 {
 			return nil, errors.New("season 必须为非负整数")
 		}
-		q.Set("season", strconv.Itoa(*season))
+		q.Set("season", strconv.Itoa(*opts.Season))
 	}
-	if lang := strings.TrimSpace(language); lang != "" {
+	if lang := strings.TrimSpace(opts.Language); lang != "" {
 		q.Set("language", lang)
+	}
+	if cleanGroup != "" {
+		if err := c.requireHostFeature(ctx, HostFeatureTMDBEpisodeGroup, "TMDB 剧集组查询"); err != nil {
+			return nil, err
+		}
+		q.Set("episode_group", cleanGroup)
 	}
 	path := fmt.Sprintf("/host/v1/metadata/tmdb/tv/%d/episodes", tmdbID)
 	if enc := q.Encode(); enc != "" {

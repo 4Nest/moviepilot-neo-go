@@ -391,6 +391,11 @@ type TMDBEpisodesGateway interface {
 	GetTMDBTVEpisodes(ctx context.Context, tmdbID int, season *int, language string) (*pluginsdk.TMDBTVEpisodesResponse, error)
 }
 
+// TMDBEpisodeGroupGateway 可选元数据扩展接口：在 TMDBEpisodesGateway 基础上支持按可选 episode_group 查询剧集分组重排后的季集公开元数据。
+type TMDBEpisodeGroupGateway interface {
+	GetTMDBTVEpisodesWithGroup(ctx context.Context, tmdbID int, season *int, language, episodeGroup string) (*pluginsdk.TMDBTVEpisodesResponse, error)
+}
+
 // DownloadContextGateway 为插件提供按 download_hash 查询严格脱敏只读下载上下文的能力。
 type DownloadContextGateway interface {
 	GetDownloadContext(ctx context.Context, hash string) (*pluginsdk.DownloadContextResponse, error)

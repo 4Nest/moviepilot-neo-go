@@ -2,6 +2,7 @@ package pluginsdk
 
 import (
 	"encoding/base64"
+	"errors"
 	"strings"
 )
 
@@ -100,6 +101,10 @@ const (
 	HostFeatureTMDBTVEpisodes             = "metadata.tmdb_episodes.v1"
 	// HostFeatureMetadataSearchIMDB 表示宿主 SearchMedia / GetDetail 支持 imdb 源及 imdb_id 字段转换并返回标准化影视详情（含 TMDB ID）。
 	HostFeatureMetadataSearchIMDB         = "metadata.search.imdb.v1"
+	// HostFeatureTMDBEpisodeGroup 表示宿主支持在 GET /host/v1/metadata/tmdb/tv/{id}/episodes 上传入可选 episode_group 参数获取剧集分组季集列表。
+	HostFeatureTMDBEpisodeGroup           = "metadata.tmdb_episode_group.v1"
+	// HostFeatureMetadataReleaseDate 表示宿主在 TMDBMetadataResponse 与 MediaRecognizeResponse 中投影规范化的 release_date（YYYY-MM-DD）字段。
+	HostFeatureMetadataReleaseDate        = "metadata.release_date.v1"
 	HostFeatureDownloadContext            = "download.context.v1"
 	HostFeatureNetFetch                   = "net.fetch.v1"
 	// HostFeatureNetFetchPut 表示宿主 /host/v1/net/fetch 支持 PUT 方法及请求体。
@@ -1098,6 +1103,7 @@ type MediaRecognizeResponse struct {
 	EnTitle         string           `json:"en_title,omitempty"`
 	OriginalTitle   string           `json:"original_title,omitempty"`
 	Year            string           `json:"year,omitempty"`
+	ReleaseDate     string           `json:"release_date,omitempty"`
 	Type            string           `json:"type,omitempty"` // 电影 | 电视剧
 	Season          *int             `json:"season,omitempty"`
 	Episode         *int             `json:"episode,omitempty"`
@@ -1128,6 +1134,7 @@ type TMDBMetadataResponse struct {
 	Title           string           `json:"title"`
 	OriginalTitle   string           `json:"original_title,omitempty"`
 	Year            string           `json:"year,omitempty"`
+	ReleaseDate     string           `json:"release_date,omitempty"`
 	Overview        string           `json:"overview,omitempty"`
 	PosterPath      string           `json:"poster_path,omitempty"`
 	BackdropPath    string           `json:"backdrop_path,omitempty"`
@@ -1164,12 +1171,48 @@ type TMDBSeasonEpisodes struct {
 	Episodes     []TMDBEpisodeItem `json:"episodes"`
 }
 
+// TMDBTVEpisodesOptions 定义 GET /host/v1/metadata/tmdb/tv/{id}/episodes 的可选查询参数。
+type TMDBTVEpisodesOptions struct {
+	Season       *int   `json:"season,omitempty"`
+	Language     string `json:"language,omitempty"`
+	EpisodeGroup string `json:"episode_group,omitempty"`
+}
+
+const maxTMDBEpisodeGroupLen = 64
+
+// ValidateTMDBEpisodeGroup 校验并规范化可选 TMDB episode_group ID：
+// 空串表示未指定分组（沿用默认分组逻辑）；非空仅允许 1..64 位以字母或数字开头的 [A-Za-z0-9_-]，防止路径穿越与注入。
+func ValidateTMDBEpisodeGroup(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if len(s) > maxTMDBEpisodeGroupLen {
+		return "", errors.New("episode_group 长度不能超过 64 字符")
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return "", errors.New("episode_group 仅允许字母或数字开头，且仅包含字母、数字、下划线与连字符")
+			}
+			continue
+		}
+		if !isAlphaNum && ch != '_' && ch != '-' {
+			return "", errors.New("episode_group 包含非法字符，仅允许字母、数字、下划线与连字符")
+		}
+	}
+	return s, nil
+}
+
 // TMDBTVEpisodesResponse 是 GET /host/v1/metadata/tmdb/tv/{id}/episodes 的脱敏只读响应。
 type TMDBTVEpisodesResponse struct {
 	TMDBID        int                  `json:"tmdb_id"`
 	Name          string               `json:"name,omitempty"`
 	OriginalName  string               `json:"original_name,omitempty"`
 	Season        *int                 `json:"season,omitempty"`
+	EpisodeGroup  string               `json:"episode_group,omitempty"`
 	TotalSeasons  int                  `json:"total_seasons,omitempty"`
 	Truncated     bool                 `json:"truncated,omitempty"`
 	Seasons       []TMDBSeasonEpisodes `json:"seasons"`

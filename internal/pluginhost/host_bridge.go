@@ -265,6 +265,12 @@ func (m *Manager) HostFeatures() []string {
 		if _, ok := m.caps.Metadata.(TMDBEpisodesGateway); ok {
 			features = append(features, pluginsdk.HostFeatureTMDBTVEpisodes)
 		}
+		if _, ok := m.caps.Metadata.(TMDBEpisodeGroupGateway); ok {
+			features = append(features, pluginsdk.HostFeatureTMDBEpisodeGroup)
+		}
+	}
+	if m.caps.Metadata != nil || m.caps.MediaRecognize != nil {
+		features = append(features, pluginsdk.HostFeatureMetadataReleaseDate)
 	}
 	if m.caps.DownloadContext != nil {
 		features = append(features, pluginsdk.HostFeatureDownloadContext)
@@ -2361,7 +2367,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		rest := strings.TrimPrefix(r.URL.Path, "/host/v1/metadata/tmdb/")
 		parts := strings.Split(strings.Trim(rest, "/"), "/")
-		// 逐集只读查询：GET /host/v1/metadata/tmdb/tv/{id}/episodes?season=<n>&language=<lang>
+		// 逐集只读查询：GET /host/v1/metadata/tmdb/tv/{id}/episodes?season=<n>&language=<lang>&episode_group=<group>
 		if len(parts) == 3 && strings.EqualFold(strings.TrimSpace(parts[0]), "tv") && strings.EqualFold(strings.TrimSpace(parts[2]), "episodes") {
 			tmdbID, err := strconv.Atoi(strings.TrimSpace(parts[1]))
 			if err != nil || tmdbID <= 0 {
@@ -2377,13 +2383,28 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				}
 				seasonPtr = &s
 			}
-			epGW, ok := m.caps.Metadata.(TMDBEpisodesGateway)
-			if !ok || epGW == nil {
-				writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrMetadataUnavailable.Error()})
+			episodeGroup, egErr := pluginsdk.ValidateTMDBEpisodeGroup(r.URL.Query().Get("episode_group"))
+			if egErr != nil {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: egErr.Error()})
 				return
 			}
 			lang := strings.TrimSpace(r.URL.Query().Get("language"))
-			res, err := epGW.GetTMDBTVEpisodes(r.Context(), tmdbID, seasonPtr, lang)
+			var res *pluginsdk.TMDBTVEpisodesResponse
+			if episodeGroup != "" {
+				egGW, ok := m.caps.Metadata.(TMDBEpisodeGroupGateway)
+				if !ok || egGW == nil {
+					writeBridgeJSON(w, http.StatusNotImplemented, pluginsdk.APIResponse{Success: false, Message: "当前宿主未装配 TMDB 剧集组查询网关"})
+					return
+				}
+				res, err = egGW.GetTMDBTVEpisodesWithGroup(r.Context(), tmdbID, seasonPtr, lang, episodeGroup)
+			} else {
+				epGW, ok := m.caps.Metadata.(TMDBEpisodesGateway)
+				if !ok || epGW == nil {
+					writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrMetadataUnavailable.Error()})
+					return
+				}
+				res, err = epGW.GetTMDBTVEpisodes(r.Context(), tmdbID, seasonPtr, lang)
+			}
 			if err != nil {
 				switch {
 				case errors.Is(err, ErrMetadataNotFound):

@@ -1276,6 +1276,7 @@ func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req plugins
 
 	var parsed *domain.ParsedMedia
 	var mediaInfo *domain.MediaInfo
+	var doubanReleaseDate string
 	var err error
 
 	// 若仅传入 DoubanID，先借助宿主豆瓣客户端回填标题/年份/类型，避免空输入静默返回空结果
@@ -1294,6 +1295,7 @@ func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req plugins
 		if yearHint == "" {
 			yearHint = strings.TrimSpace(dInfo.Year)
 		}
+		doubanReleaseDate = normalizePluginReleaseDate(dInfo.ReleaseDate)
 		if reqMediaType == domain.MediaTypeUnknown && dInfo.Type != domain.MediaTypeUnknown {
 			reqMediaType = dInfo.Type
 		}
@@ -1362,10 +1364,11 @@ func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req plugins
 	}
 
 	res := &pluginsdk.MediaRecognizeResponse{
-		Title:    title,
-		Year:     yearHint,
-		Season:   req.Season,
-		DoubanID: doubanID,
+		Title:       title,
+		Year:        yearHint,
+		ReleaseDate: doubanReleaseDate,
+		Season:      req.Season,
+		DoubanID:    doubanID,
 	}
 	if reqMediaType != domain.MediaTypeUnknown {
 		res.Type = string(reqMediaType)
@@ -1403,6 +1406,9 @@ func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req plugins
 		}
 		if mediaInfo.Year != "" {
 			res.Year = mediaInfo.Year
+		}
+		if rd := normalizePluginReleaseDate(mediaInfo.ReleaseDate); rd != "" {
+			res.ReleaseDate = rd
 		}
 		if mediaInfo.TMDBID > 0 {
 			res.TMDBID = mediaInfo.TMDBID
@@ -1552,6 +1558,27 @@ type pluginMetadataAdapter struct {
 	transports  map[string]*http.Transport
 }
 
+// normalizePluginReleaseDate 将宿主元数据中的上映/首播日期归一化为严格 YYYY-MM-DD 格式。
+// 支持纯 YYYY-MM-DD、ISO-8601 时间戳（如 2024-02-27T00:00:00Z）以及带地区括号后缀的日期（如 2024-02-27(中国大陆)）；
+// 其余纯年份、非法日期或脏值一律返回空串，避免污染插件上映日判断。
+func normalizePluginReleaseDate(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) < 10 {
+		return ""
+	}
+	cand := s[:10]
+	if len(s) > 10 {
+		rest := s[10:]
+		if !strings.HasPrefix(rest, "T") && !strings.HasPrefix(rest, " ") && !strings.HasPrefix(rest, "(") && !strings.HasPrefix(rest, "（") {
+			return ""
+		}
+	}
+	if _, err := time.Parse("2006-01-02", cand); err != nil {
+		return ""
+	}
+	return cand
+}
+
 func buildTMDBMetadataResponse(mtype domain.MediaType, m domain.MediaInfo) *pluginsdk.TMDBMetadataResponse {
 	seasons, posSeasons := formatPluginSeasons(m.Seasons)
 	numSeasons := m.NumberOfSeasons
@@ -1568,6 +1595,7 @@ func buildTMDBMetadataResponse(mtype domain.MediaType, m domain.MediaInfo) *plug
 		Title:           m.Title,
 		OriginalTitle:   m.OriginalTitle,
 		Year:            m.Year,
+		ReleaseDate:     normalizePluginReleaseDate(m.ReleaseDate),
 		Overview:        m.Overview,
 		PosterPath:      m.PosterPath,
 		BackdropPath:    m.BackdropPath,
@@ -1603,7 +1631,10 @@ const (
 	tmdbTVEpisodesFetchConcLimit = 4
 )
 
-var _ pluginhost.TMDBEpisodesGateway = (*pluginMetadataAdapter)(nil)
+var (
+	_ pluginhost.TMDBEpisodesGateway     = (*pluginMetadataAdapter)(nil)
+	_ pluginhost.TMDBEpisodeGroupGateway = (*pluginMetadataAdapter)(nil)
+)
 
 func isTMDBNotFoundErr(err error) bool {
 	if err == nil {
@@ -1654,13 +1685,26 @@ func convertSeasonCalendarToSDK(sc *metadata.SeasonAirCalendar) pluginsdk.TMDBSe
 }
 
 func (a *pluginMetadataAdapter) GetTMDBTVEpisodes(ctx context.Context, tmdbID int, season *int, language string) (*pluginsdk.TMDBTVEpisodesResponse, error) {
+	return a.GetTMDBTVEpisodesWithGroup(ctx, tmdbID, season, language, "")
+}
+
+func (a *pluginMetadataAdapter) GetTMDBTVEpisodesWithGroup(ctx context.Context, tmdbID int, season *int, language, episodeGroup string) (*pluginsdk.TMDBTVEpisodesResponse, error) {
 	if a.tmdb == nil {
 		return nil, fmt.Errorf("%w: TMDB 元数据客户端未初始化", pluginhost.ErrMetadataUnavailable)
 	}
 	if tmdbID <= 0 {
 		return nil, errors.New("TMDB ID 必须为正整数")
 	}
+	cleanGroup, egErr := pluginsdk.ValidateTMDBEpisodeGroup(episodeGroup)
+	if egErr != nil {
+		return nil, egErr
+	}
 	lang := strings.TrimSpace(language)
+
+	// 0. 剧集组模式：通过 TMDB /tv/episode_group/{id} 拉取重排分季与分集（复用 3h LRU 缓存与 singleflight）
+	if cleanGroup != "" {
+		return a.getTMDBTVEpisodesByGroup(ctx, tmdbID, season, lang, cleanGroup)
+	}
 
 	// 1. 单季查询：直接复用宿主 TMDB 单季日历缓存与 singleflight（支持 season=0 特别篇）
 	if season != nil {
@@ -1819,6 +1863,89 @@ func (a *pluginMetadataAdapter) GetTMDBTVEpisodes(ctx context.Context, tmdbID in
 	return resp, nil
 }
 
+func (a *pluginMetadataAdapter) getTMDBTVEpisodesByGroup(ctx context.Context, tmdbID int, season *int, language, episodeGroup string) (*pluginsdk.TMDBTVEpisodesResponse, error) {
+	cal, err := a.tmdb.GetEpisodeGroupCalendarWithLanguage(ctx, episodeGroup, language)
+	if err != nil {
+		if isTMDBUnavailableErr(err) {
+			return nil, fmt.Errorf("%w: %v", pluginhost.ErrMetadataUnavailable, err)
+		}
+		if isTMDBNotFoundErr(err) {
+			return nil, fmt.Errorf("%w: TMDB episode_group %s 不存在", pluginhost.ErrMetadataNotFound, episodeGroup)
+		}
+		return nil, err
+	}
+	if cal == nil {
+		return nil, fmt.Errorf("%w: TMDB episode_group %s 无数据", pluginhost.ErrMetadataNotFound, episodeGroup)
+	}
+	if cal.ShowID > 0 && cal.ShowID != tmdbID {
+		return nil, fmt.Errorf("%w: TMDB episode_group %s 不属于 tv/%d", pluginhost.ErrMetadataNotFound, episodeGroup, tmdbID)
+	}
+
+	sdkSeasons := make([]pluginsdk.TMDBSeasonEpisodes, 0, len(cal.Seasons))
+	for i := range cal.Seasons {
+		sc := cal.Seasons[i]
+		sdkSeasons = append(sdkSeasons, convertSeasonCalendarToSDK(&sc))
+	}
+	sort.SliceStable(sdkSeasons, func(i, j int) bool {
+		return sdkSeasons[i].SeasonNumber < sdkSeasons[j].SeasonNumber
+	})
+
+	if season != nil {
+		targetSeason := *season
+		matched := make([]pluginsdk.TMDBSeasonEpisodes, 0, 1)
+		matchedEps := make([]pluginsdk.TMDBEpisodeItem, 0)
+		for _, s := range sdkSeasons {
+			if s.SeasonNumber == targetSeason {
+				matched = append(matched, s)
+				matchedEps = append(matchedEps, s.Episodes...)
+			}
+		}
+		if len(matched) == 0 {
+			return nil, fmt.Errorf("%w: TMDB tv/%d episode_group %s 不存在 season %d", pluginhost.ErrMetadataNotFound, tmdbID, episodeGroup, targetSeason)
+		}
+		sort.SliceStable(matchedEps, func(i, j int) bool {
+			if matchedEps[i].SeasonNumber != matchedEps[j].SeasonNumber {
+				return matchedEps[i].SeasonNumber < matchedEps[j].SeasonNumber
+			}
+			return matchedEps[i].EpisodeNumber < matchedEps[j].EpisodeNumber
+		})
+		sCopy := targetSeason
+		return &pluginsdk.TMDBTVEpisodesResponse{
+			TMDBID:       tmdbID,
+			Season:       &sCopy,
+			EpisodeGroup: episodeGroup,
+			TotalSeasons: len(matched),
+			Seasons:      matched,
+			Episodes:     matchedEps,
+		}, nil
+	}
+
+	totalSeasons := len(sdkSeasons)
+	truncated := false
+	if len(sdkSeasons) > maxTMDBTVEpisodesSeasons {
+		sdkSeasons = sdkSeasons[:maxTMDBTVEpisodesSeasons]
+		truncated = true
+	}
+	allEps := make([]pluginsdk.TMDBEpisodeItem, 0, len(cal.Episodes))
+	for _, s := range sdkSeasons {
+		allEps = append(allEps, s.Episodes...)
+	}
+	sort.SliceStable(allEps, func(i, j int) bool {
+		if allEps[i].SeasonNumber != allEps[j].SeasonNumber {
+			return allEps[i].SeasonNumber < allEps[j].SeasonNumber
+		}
+		return allEps[i].EpisodeNumber < allEps[j].EpisodeNumber
+	})
+	return &pluginsdk.TMDBTVEpisodesResponse{
+		TMDBID:       tmdbID,
+		EpisodeGroup: episodeGroup,
+		TotalSeasons: totalSeasons,
+		Truncated:    truncated,
+		Seasons:      sdkSeasons,
+		Episodes:     allEps,
+	}, nil
+}
+
 func (a *pluginMetadataAdapter) MatchTMDB(ctx context.Context, req pluginsdk.TMDBMatchRequest) (*pluginsdk.TMDBMetadataResponse, error) {
 	if a.tmdb == nil {
 		return nil, errors.New("TMDB 元数据客户端未初始化")
@@ -1935,6 +2062,7 @@ func (a *pluginMetadataAdapter) MatchTMDB(ctx context.Context, req pluginsdk.TMD
 		Title:         best.Title,
 		OriginalTitle: best.OriginalTitle,
 		Year:          best.Year,
+		ReleaseDate:   normalizePluginReleaseDate(best.ReleaseDate),
 		Overview:      best.Overview,
 		PosterPath:    best.PosterPath,
 		BackdropPath:  best.BackdropPath,

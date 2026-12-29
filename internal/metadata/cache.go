@@ -388,6 +388,28 @@ func cloneSeasonAirCalendar(src *SeasonAirCalendar) *SeasonAirCalendar {
 	return &cp
 }
 
+func cloneEpisodeGroupCalendar(src *EpisodeGroupCalendar) *EpisodeGroupCalendar {
+	if src == nil {
+		return nil
+	}
+	cp := &EpisodeGroupCalendar{
+		ID:          src.ID,
+		Name:        src.Name,
+		Description: src.Description,
+		ShowID:      src.ShowID,
+		Episodes:    cloneEpisodeAirInfos(src.Episodes),
+	}
+	if src.Seasons != nil {
+		cp.Seasons = make([]SeasonAirCalendar, len(src.Seasons))
+		for i := range src.Seasons {
+			sc := src.Seasons[i]
+			sc.Episodes = cloneEpisodeAirInfos(sc.Episodes)
+			cp.Seasons[i] = sc
+		}
+	}
+	return cp
+}
+
 func cloneTMDBDetailResult(src *TMDBDetailResult) *TMDBDetailResult {
 	if src == nil {
 		return nil
