@@ -801,6 +801,9 @@ func (c *Client) Rename(ctx context.Context, fileID, newName string) error {
 	if !isSafeSingleName(newName) || fid == "" || fid == "0" {
 		return ErrInvalidPath
 	}
+	if c.IsOpenAPIDisabled() {
+		return fmt.Errorf("cloud115 重命名不可用: %w", ErrOpenAPIDisabled)
+	}
 	form := url.Values{}
 	form.Set("file_id", fid)
 	form.Set("file_name", newName)
@@ -834,6 +837,9 @@ func (c *Client) MoveWithResult(ctx context.Context, fileIDs []string, destCID s
 	cleanIDs, err := sanitizeBatchFileIDs(fileIDs)
 	if err != nil {
 		return nil, err
+	}
+	if c.IsOpenAPIDisabled() {
+		return nil, fmt.Errorf("cloud115 移动不可用: %w", ErrOpenAPIDisabled)
 	}
 	var moved []string
 	for start := 0; start < len(cleanIDs); start += cloud115BatchOpChunkSize {
@@ -918,6 +924,9 @@ func (c *Client) Delete(ctx context.Context, item FileItem) error {
 			return ErrInvalidPath
 		}
 	}
+	if c.IsOpenAPIDisabled() {
+		return fmt.Errorf("cloud115 删除不可用: %w", ErrOpenAPIDisabled)
+	}
 	fid := strings.TrimSpace(item.FileID)
 	if fid == "" && item.Path != "" {
 		resolved, err := c.GetItem(ctx, item.Path)
@@ -965,6 +974,9 @@ func (c *Client) DeleteIDsWithResult(ctx context.Context, fileIDs []string) ([]s
 	cleanIDs, err := sanitizeBatchFileIDs(fileIDs)
 	if err != nil {
 		return nil, err
+	}
+	if c.IsOpenAPIDisabled() {
+		return nil, fmt.Errorf("cloud115 批量删除不可用: %w", ErrOpenAPIDisabled)
 	}
 	var deleted []string
 	for start := 0; start < len(cleanIDs); start += cloud115BatchOpChunkSize {
@@ -1277,6 +1289,9 @@ func (c *Client) Upload(ctx context.Context, targetDir FileItem, localPath strin
 // 4. 若 RapidOnly=true 且未命中秒传，零流量消耗立即返回 NeedUpload=true；
 // 5. Step 4~6 纯 Go OSS V1 HMAC-SHA1 分片断点续传（含 ListParts 严格一致性恢复、实时速率上报与孤儿会话清理）。
 func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, localPath string, newName string, opts UploadOptions) (*UploadOutcome, error) {
+	if c.IsOpenAPIDisabled() {
+		return nil, fmt.Errorf("cloud115 上传/秒传不可用: %w", ErrOpenAPIDisabled)
+	}
 	uploadStart := time.Now()
 	logger := c.Logger()
 	if newName == "" {
@@ -1752,6 +1767,9 @@ func (c *Client) popPendingInitSession(key string, maxAge time.Duration) (*uploa
 }
 
 func (c *Client) negotiateUploadSession(ctx context.Context, localPath, targetName string, fileSize int64, targetParam, fileSHA1, filePreID string) (*uploadInitData, error) {
+	if c.IsOpenAPIDisabled() {
+		return nil, fmt.Errorf("cloud115 上传/秒传初始化不可用: %w", ErrOpenAPIDisabled)
+	}
 	form := url.Values{}
 	form.Set("file_name", targetName)
 	form.Set("file_size", strconv.FormatInt(fileSize, 10))

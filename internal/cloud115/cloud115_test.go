@@ -930,7 +930,8 @@ func TestOpenAPISteppedCooldownIsolatesHealthyCookieAndAutoRecovers(t *testing.T
 
 	// 1. P1 GetItemStrict 首次命中“已达到当前访问上限”：
 	//    - 有健康 Cookie 通道，绝不触发全局 TripGuard；
-	//    - Tier 1 短冷却自动等待 150ms 后平滑试探重试 1 次并成功，档位归零！
+	//    - Tier 1 短冷却自动等待 150ms 后平滑试探重试 1 次并成功；
+	//    - 单次成功结束冷却但不应立即清零阶梯档位（需稳定成功窗口或静默期后才降档/归零）。
 	item, err := cli.GetItemStrict(context.Background(), "/media/Anime")
 	if err != nil || item == nil || item.FileID != "fid_ok" {
 		t.Fatalf("期望 Tier 1 短退避自动等待并自愈成功，实际 item=%+v err=%v", item, err)
@@ -941,8 +942,8 @@ func TestOpenAPISteppedCooldownIsolatesHealthyCookieAndAutoRecovers(t *testing.T
 	if cli.QoS().IsGlobalGuardActive() {
 		t.Fatalf("存在健康 Cookie 通道时，OpenAPI 限流严禁触发全局 TripGuard 连坐 P0 播放")
 	}
-	if cooling, _, tier, _, _ := cli.QoS().ChannelGuardInfo("openapi"); cooling || tier != 0 {
-		t.Fatalf("恢复成功后 OpenAPI 冷却与档位应归零，实际 cooling=%v tier=%d", cooling, tier)
+	if cooling, _, tier, _, _ := cli.QoS().ChannelGuardInfo("openapi"); cooling || tier != 1 {
+		t.Fatalf("单次重试成功后冷却应已结束且保留 L1 档位防抖，实际 cooling=%v tier=%d", cooling, tier)
 	}
 
 	// 2. 手动模拟 OpenAPI 进入较长冷却（L2），验证 P0 播放直链依然无感走健康 Cookie 成功

@@ -4377,7 +4377,7 @@ export default function CloudWorkbenchPage() {
                 )}
 
                 {/* 通用多云请求限速（同步生效于 115 / 移动云盘 / 光鸭云盘） */}
-                <div className="space-y-2.5">
+                <div className="space-y-3">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-semibold text-[var(--fg-secondary)]">通用云盘请求限速</span>
                     <Badge tone="neutral" className="mp-text-ui">115 · 移动云盘 · 光鸭云盘</Badge>
@@ -4417,7 +4417,7 @@ export default function CloudWorkbenchPage() {
                 </div>
 
                 {/* 115 专属通道、风控与多端分身 */}
-                <div className="pt-3.5 border-t border-[var(--mp-hairline)] space-y-3.5">
+                <div className="pt-4 border-t border-[var(--mp-hairline)] space-y-4">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-semibold text-[var(--fg-secondary)]">115 专属通道与风控</span>
                     <span className="text-xs text-[var(--fg-muted)]">仅 115 网盘具备 Cookie/OpenAPI 双通道与分身机制</span>
@@ -4439,7 +4439,7 @@ export default function CloudWorkbenchPage() {
                         ]}
                       />
                       <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
-                        115 播放获取直链时的首选通道与异常回退顺序
+                        115 直链与目录访问的通道策略；「仅 Cookie」会完全禁用 OpenAPI，上传/秒传/移动/重命名/删除等依赖 OpenAPI 的操作将被拒绝
                       </p>
                     </div>
                     <div>

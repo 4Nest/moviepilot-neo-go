@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ var (
 	ErrOfflineDuplicated  = errors.New("cloud115: 离线任务已存在或已完成转存")
 	ErrInvalidShareLink   = errors.New("cloud115: 无法解析 115 分享链接")
 	ErrChannelUnavailable = errors.New("cloud115: 当前无可用认证通道")
+	ErrOpenAPIDisabled    = errors.New("cloud115: 当前为仅 Cookie 模式（cookie_only），已禁用 OpenAPI 调用")
 )
 
 // OpenAPIError 表示 115 OpenAPI 返回的结构化业务错误（含 code 与 message），便于上游按错误码精准分支处理。
@@ -76,6 +78,22 @@ const (
 	PriorityCookieOnly   ChannelPriority = "cookie_only"
 	PriorityOpenAPIOnly  ChannelPriority = "openapi_only"
 )
+
+// NormalizeChannelPriority 规范化通道优先级字符串，无效值返回空串。
+func NormalizeChannelPriority(raw string) ChannelPriority {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(PriorityCookieFirst):
+		return PriorityCookieFirst
+	case string(PriorityOpenAPIFirst):
+		return PriorityOpenAPIFirst
+	case string(PriorityCookieOnly):
+		return PriorityCookieOnly
+	case string(PriorityOpenAPIOnly):
+		return PriorityOpenAPIOnly
+	default:
+		return ""
+	}
+}
 
 // CookieChannelApp 表示多端扫码登录对应的客户端类型。
 type CookieChannelApp string
@@ -179,7 +197,11 @@ func (c *Config) applyDefaults() {
 		c.OpenAPI.AppID = DefaultOpenAPIAppID
 	}
 	if c.ChannelPriority == "" {
-		c.ChannelPriority = PriorityCookieFirst
+		if envPrio := NormalizeChannelPriority(os.Getenv("U115_AUTH_MODE")); envPrio != "" {
+			c.ChannelPriority = envPrio
+		} else {
+			c.ChannelPriority = PriorityCookieFirst
+		}
 	}
 	if c.APIQPS <= 0 {
 		c.APIQPS = DefaultAPIQPS

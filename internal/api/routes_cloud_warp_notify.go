@@ -814,7 +814,7 @@ func (s *Server) handleCloudOfflineTasks(w http.ResponseWriter, r *http.Request)
 			syncErrMsg = cerr.Error()
 		} else if activeCount == 0 {
 			syncSkippedReason = "no_active_tasks"
-		} else if s.deps.Cloud115 == nil || !s.deps.Cloud115.HasOpenAPIChannel() {
+		} else if s.deps.Cloud115 == nil || !s.deps.Cloud115.HasOpenAPIChannel() || s.deps.Cloud115.IsOpenAPIDisabled() {
 			syncSkippedReason = "openapi_unavailable"
 		} else if cooling, _, _ := s.deps.Cloud115.TransferGuardStatus(); cooling {
 			guardCooling = true
@@ -2934,7 +2934,7 @@ var (
 
 // handleCloud115Avatar 代理并缓存当前 115 账号头像，自动回退公共 DNS 绕过局域网失效 CDN 节点。
 func (s *Server) handleCloud115Avatar(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Cloud115 == nil || !s.deps.Cloud115.HasOpenAPIChannel() {
+	if s.deps.Cloud115 == nil || !s.deps.Cloud115.HasOpenAPIChannel() || s.deps.Cloud115.IsOpenAPIDisabled() {
 		http.NotFound(w, r)
 		return
 	}

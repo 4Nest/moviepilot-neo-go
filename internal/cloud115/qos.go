@@ -140,6 +140,15 @@ type QoSScheduler struct {
 
 	closed chan struct{}
 	once   sync.Once
+
+	nowFn func() time.Time
+}
+
+func (s *QoSScheduler) now() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
 }
 
 // NewQoSScheduler 创建 115 三级 QoS 抢占调度器与 CloudGuard 护盾。
@@ -166,12 +175,26 @@ func NewQoSScheduler(storageSlug string, apiQPS, downURLQPS float64, cooldown ti
 }
 
 type channelGuardRecord struct {
-	until       time.Time
-	tier        int
-	lastTripAt  time.Time
-	lastNotifAt time.Time
-	reason      string
+	until           time.Time
+	tier            int
+	lastTripAt      time.Time
+	lastNotifAt     time.Time
+	reason          string
+	stableSuccesses int
+	stableSince     time.Time
 }
+
+const (
+	// channelQuietResetWindow 通道冷却自然到期后，持续无新限流的最低稳定静默时长；
+	// 衰减严格基于冷却截止时间（until）起算，且不少于当前冷却封顶，避免 L4（30m）到期后立刻归零回 L1。
+	channelQuietResetWindow = 60 * time.Minute
+
+	// channelStableSuccessMinCount 冷却到期后降档/归零所需的最低连续成功次数。
+	channelStableSuccessMinCount = 5
+
+	// channelStableSuccessMinWindow 冷却到期后连续成功需持续跨越的最低稳定时间窗口。
+	channelStableSuccessMinWindow = 5 * time.Minute
+)
 
 // steppedCooldownLadder 定义 115 单通道限流阶梯退避时长（单次偶发 30s 自愈，持续触发逐档升至封顶）。
 var steppedCooldownLadder = []time.Duration{
@@ -180,6 +203,55 @@ var steppedCooldownLadder = []time.Duration{
 	15 * time.Minute,
 	30 * time.Minute,
 	60 * time.Minute,
+}
+
+func (s *QoSScheduler) currentMaxCooldown() time.Duration {
+	if s == nil {
+		return DefaultGuardCooldown
+	}
+	s.guardMu.RLock()
+	cd := s.cooldown
+	s.guardMu.RUnlock()
+	if cd <= 0 {
+		return DefaultGuardCooldown
+	}
+	return cd
+}
+
+func channelQuietResetDuration(maxCooldown time.Duration) time.Duration {
+	if maxCooldown > channelQuietResetWindow {
+		return maxCooldown
+	}
+	return channelQuietResetWindow
+}
+
+func maxTierForCooldown(maxCooldown time.Duration) int {
+	if maxCooldown <= 0 {
+		return len(steppedCooldownLadder)
+	}
+	for i, step := range steppedCooldownLadder {
+		if step >= maxCooldown {
+			return i + 1
+		}
+	}
+	return len(steppedCooldownLadder)
+}
+
+func isChannelQuietlyReset(rec *channelGuardRecord, now time.Time, maxCooldown time.Duration) bool {
+	if rec == nil || rec.tier <= 0 {
+		return false
+	}
+	if now.Before(rec.until) {
+		return false
+	}
+	ref := rec.until
+	if ref.IsZero() {
+		ref = rec.lastTripAt
+	}
+	if ref.IsZero() {
+		return false
+	}
+	return now.Sub(ref) >= channelQuietResetDuration(maxCooldown)
 }
 
 // SetOnGuardChange 注册冷却状态变更持久化回调（由上层写入 systemconfig）。
@@ -327,7 +399,8 @@ func (s *QoSScheduler) emitGuardSnapshot() {
 
 // ExportGuardSnapshot 导出当前未过期的全局与分通道冷却快照（用于重启持久化）。
 func (s *QoSScheduler) ExportGuardSnapshot() PersistedGuardSnapshot {
-	now := time.Now()
+	now := s.now()
+	maxCD := s.currentMaxCooldown()
 	snap := PersistedGuardSnapshot{
 		Channels:  make(map[string]PersistedChannelGuard),
 		UpdatedAt: now.UTC(),
@@ -344,7 +417,7 @@ func (s *QoSScheduler) ExportGuardSnapshot() PersistedGuardSnapshot {
 		if rec == nil {
 			continue
 		}
-		if now.Before(rec.until) || (rec.tier > 0 && now.Sub(rec.lastTripAt) < 30*time.Minute) {
+		if now.Before(rec.until) || (rec.tier > 0 && !isChannelQuietlyReset(rec, now, maxCD)) {
 			snap.Channels[ch] = PersistedChannelGuard{
 				Until:      rec.until.UTC(),
 				Tier:       rec.tier,
@@ -370,7 +443,9 @@ func (s *QoSScheduler) RestoreGuardSnapshot(snap PersistedGuardSnapshot) {
 	if s == nil {
 		return
 	}
-	now := time.Now()
+	now := s.now()
+	maxCD := s.currentMaxCooldown()
+	quietWindow := channelQuietResetDuration(maxCD)
 	s.guardMu.Lock()
 	if snap.GlobalUntil.After(now) {
 		s.guardUntil = snap.GlobalUntil
@@ -392,11 +467,18 @@ func (s *QoSScheduler) RestoreGuardSnapshot(snap PersistedGuardSnapshot) {
 				lastTripAt: rec.LastTripAt,
 				reason:     rec.Reason,
 			}
-		} else if rec.Tier > 0 && !rec.LastTripAt.IsZero() && now.Sub(rec.LastTripAt) < 20*time.Minute {
-			s.channelState[ch] = &channelGuardRecord{
-				tier:       rec.Tier,
-				lastTripAt: rec.LastTripAt,
-				reason:     rec.Reason,
+		} else if rec.Tier > 0 {
+			ref := rec.Until
+			if ref.IsZero() {
+				ref = rec.LastTripAt
+			}
+			if !ref.IsZero() && now.Sub(ref) < quietWindow {
+				s.channelState[ch] = &channelGuardRecord{
+					until:      rec.Until,
+					tier:       rec.Tier,
+					lastTripAt: rec.LastTripAt,
+					reason:     rec.Reason,
+				}
 			}
 		}
 	}
@@ -456,7 +538,7 @@ func (s *QoSScheduler) TransferGuardStatus() (cooling bool, until time.Time, rea
 	if s == nil {
 		return false, time.Time{}, ""
 	}
-	now := time.Now()
+	now := s.now()
 	s.guardMu.RLock()
 	if now.Before(s.guardUntil) {
 		until = s.guardUntil
@@ -515,7 +597,7 @@ func (s *QoSScheduler) scheduleTransferGuardRecovery() {
 		s.recoverTimer.Stop()
 	}
 	s.recoverTarget = target
-	wait := time.Until(target)
+	wait := target.Sub(s.now())
 	if wait < 10*time.Millisecond {
 		wait = 10 * time.Millisecond
 	}
@@ -737,12 +819,13 @@ func (s *QoSScheduler) recordPriority(p domain.QoSPriority) {
 func (s *QoSScheduler) TripGuard(ctx context.Context, reason string, customCooldown time.Duration) {
 	cd := customCooldown
 	if cd <= 0 {
-		cd = s.cooldown
+		cd = s.currentMaxCooldown()
 	}
-	until := time.Now().Add(cd)
+	now := s.now()
+	until := now.Add(cd)
 
 	s.guardMu.Lock()
-	alreadyTripped := time.Now().Before(s.guardUntil)
+	alreadyTripped := now.Before(s.guardUntil)
 	if until.After(s.guardUntil) {
 		s.guardUntil = until
 	}
@@ -824,7 +907,7 @@ func (s *QoSScheduler) ResetGuard() {
 
 // IsGlobalGuardActive 返回当前是否处于全局风控冷却期；冷却期刚自然结束时自动记录一次恢复日志。
 func (s *QoSScheduler) IsGlobalGuardActive() bool {
-	now := time.Now()
+	now := s.now()
 	s.guardMu.RLock()
 	active := now.Before(s.guardUntil)
 	needRecoverLog := !active && s.guardActiveLogged
@@ -832,7 +915,7 @@ func (s *QoSScheduler) IsGlobalGuardActive() bool {
 
 	if needRecoverLog {
 		s.guardMu.Lock()
-		stillRecovered := !time.Now().Before(s.guardUntil) && s.guardActiveLogged
+		stillRecovered := !s.now().Before(s.guardUntil) && s.guardActiveLogged
 		var logger *slog.Logger
 		if stillRecovered {
 			s.guardActiveLogged = false
@@ -851,7 +934,7 @@ func (s *QoSScheduler) IsGlobalGuardActive() bool {
 func (s *QoSScheduler) GuardState() domain.CloudGuardState {
 	s.guardMu.RLock()
 	defer s.guardMu.RUnlock()
-	now := time.Now()
+	now := s.now()
 	if now.Before(s.guardUntil) {
 		end := s.guardUntil
 		return domain.CloudGuardState{
@@ -867,11 +950,9 @@ func (s *QoSScheduler) GuardState() domain.CloudGuardState {
 // CoolChannel 标记单个通道（如 "openapi" 或 "cookie:<id>"）进入独立冷却，支持另一通道热切。
 func (s *QoSScheduler) CoolChannel(channelKey string, d time.Duration) {
 	if d <= 0 {
-		s.guardMu.RLock()
-		d = s.cooldown
-		s.guardMu.RUnlock()
+		d = s.currentMaxCooldown()
 	}
-	now := time.Now()
+	now := s.now()
 	until := now.Add(d)
 	s.channelCoolMu.Lock()
 	wasCooling := now.Before(s.channelCool[channelKey])
@@ -888,6 +969,8 @@ func (s *QoSScheduler) CoolChannel(channelKey string, d time.Duration) {
 		rec.tier = 1
 	}
 	rec.lastTripAt = now
+	rec.stableSuccesses = 0
+	rec.stableSince = time.Time{}
 	s.channelCoolMu.Unlock()
 	if !wasCooling {
 		s.guardMu.RLock()
@@ -908,15 +991,11 @@ func (s *QoSScheduler) CoolChannel(channelKey string, d time.Duration) {
 // 仅在 2 级及以上冷却时发送防抖通知，避免偶发 30s 自愈触发告警噪音。
 func (s *QoSScheduler) RecordChannelRateLimit(ctx context.Context, channelKey, reason string, maxCooldown time.Duration) (tier int, wait time.Duration) {
 	if maxCooldown <= 0 {
-		s.guardMu.RLock()
-		maxCooldown = s.cooldown
-		s.guardMu.RUnlock()
+		maxCooldown = s.currentMaxCooldown()
 	}
-	if maxCooldown <= 0 {
-		maxCooldown = DefaultGuardCooldown
-	}
+	maxTier := maxTierForCooldown(maxCooldown)
 
-	now := time.Now()
+	now := s.now()
 	s.channelCoolMu.Lock()
 	rec := s.channelState[channelKey]
 	if rec == nil {
@@ -926,18 +1005,21 @@ func (s *QoSScheduler) RecordChannelRateLimit(ctx context.Context, channelKey, r
 	// 若当前通道已在冷却窗口内（多并发请求几乎同毫秒收到 429），复用现有档位与截止时间，防止单次突发被并发放大连跳多档
 	if now.Before(rec.until) && now.Sub(rec.lastTripAt) < 5*time.Second {
 		tier = rec.tier
-		wait = time.Until(rec.until)
+		wait = rec.until.Sub(now)
 		if wait < time.Second {
 			wait = time.Second
 		}
 		s.channelCoolMu.Unlock()
 		return tier, wait
 	}
-	// 距离上次限流超过 20 分钟且已自然恢复时，档位归零重新从 L1 起步
-	if !rec.lastTripAt.IsZero() && now.After(rec.until) && now.Sub(rec.lastTripAt) > 20*time.Minute {
+	// 仅当冷却自然到期后又持续经历足够长的无故障静默稳定期时，档位才归零重新从 L1 起步
+	if isChannelQuietlyReset(rec, now, maxCooldown) {
 		rec.tier = 0
 	}
 	rec.tier++
+	if rec.tier > maxTier {
+		rec.tier = maxTier
+	}
 	if rec.tier > len(steppedCooldownLadder) {
 		rec.tier = len(steppedCooldownLadder)
 	}
@@ -951,6 +1033,8 @@ func (s *QoSScheduler) RecordChannelRateLimit(ctx context.Context, channelKey, r
 	rec.until = now.Add(wait)
 	rec.lastTripAt = now
 	rec.reason = reason
+	rec.stableSuccesses = 0
+	rec.stableSince = time.Time{}
 	s.channelCool[channelKey] = rec.until
 	tier = rec.tier
 	shouldNotify := tier >= 2 && (rec.lastNotifAt.IsZero() || now.Sub(rec.lastNotifAt) >= 10*time.Minute)
@@ -987,47 +1071,121 @@ func (s *QoSScheduler) RecordChannelRateLimit(ctx context.Context, channelKey, r
 	return tier, wait
 }
 
-// RecordChannelSuccess 在通道请求成功返回后立即重置阶梯档位，恢复健康态。
+// RecordChannelSuccess 记录通道成功请求，仅在冷却到期且满足稳定成功窗口（或静默衰减期）后逐步降档直至归零。
+// 活跃冷却期内的在途并发收尾成功会被忽略，避免误清冷却或过早归零档位。
 func (s *QoSScheduler) RecordChannelSuccess(channelKey string) {
 	if s == nil || channelKey == "" {
 		return
 	}
+	now := s.now()
+	maxCD := s.currentMaxCooldown()
 	changed := false
+	newTier := 0
+
 	s.channelCoolMu.Lock()
-	if rec, ok := s.channelState[channelKey]; ok && rec != nil && (rec.tier > 0 || !rec.until.IsZero()) {
-		rec.tier = 0
-		rec.until = time.Time{}
-		rec.reason = ""
-		delete(s.channelCool, channelKey)
-		changed = true
-	} else if _, has := s.channelCool[channelKey]; has {
+	rec, ok := s.channelState[channelKey]
+	if ok && rec != nil {
+		// 仍处于活跃冷却期内：严禁因并发在途收尾请求误清冷却或累积稳定成功
+		if now.Before(rec.until) {
+			s.channelCoolMu.Unlock()
+			return
+		}
+		if coolUntil, has := s.channelCool[channelKey]; has && !now.Before(coolUntil) {
+			delete(s.channelCool, channelKey)
+		}
+		if rec.tier > 0 {
+			if isChannelQuietlyReset(rec, now, maxCD) {
+				rec.tier = 0
+				rec.until = time.Time{}
+				rec.reason = ""
+				rec.stableSuccesses = 0
+				rec.stableSince = time.Time{}
+				newTier = 0
+				changed = true
+			} else {
+				if rec.stableSince.IsZero() || (!rec.until.IsZero() && rec.stableSince.Before(rec.until)) {
+					rec.stableSince = now
+					rec.stableSuccesses = 1
+				} else {
+					rec.stableSuccesses++
+				}
+				if rec.stableSuccesses >= channelStableSuccessMinCount && now.Sub(rec.stableSince) >= channelStableSuccessMinWindow {
+					rec.tier--
+					rec.stableSuccesses = 0
+					rec.stableSince = time.Time{}
+					if rec.tier <= 0 {
+						rec.tier = 0
+						rec.until = time.Time{}
+						rec.reason = ""
+					}
+					newTier = rec.tier
+					changed = true
+				}
+			}
+		} else if !rec.until.IsZero() {
+			rec.until = time.Time{}
+			rec.reason = ""
+			rec.stableSuccesses = 0
+			rec.stableSince = time.Time{}
+		}
+	} else if coolUntil, has := s.channelCool[channelKey]; has && !now.Before(coolUntil) {
 		delete(s.channelCool, channelKey)
 		changed = true
 	}
 	s.channelCoolMu.Unlock()
+
 	if changed {
 		s.guardMu.RLock()
 		logger := s.logger
 		s.guardMu.RUnlock()
 		if logger != nil {
-			logger.Info(fmt.Sprintf("115 通道[%s]请求恢复正常，阶梯冷却档位已归零", channelKey),
-				"storage", s.storageSlug, "channel", channelKey, "reason", "channel_recovered")
+			if newTier == 0 {
+				logger.Info(fmt.Sprintf("115 通道[%s]请求持续稳定，阶梯冷却档位已归零", channelKey),
+					"storage", s.storageSlug, "channel", channelKey, "tier", 0, "reason", "channel_recovered")
+			} else {
+				logger.Info(fmt.Sprintf("115 通道[%s]请求持续稳定，阶梯冷却档位已降至 L%d", channelKey, newTier),
+					"storage", s.storageSlug, "channel", channelKey, "tier", newTier, "reason", "channel_tier_degraded")
+			}
 		}
+		s.emitGuardSnapshot()
+	}
+}
+
+// ResetChannelGuard 显式清空单个通道的冷却状态与阶梯档位（供换绑/清除凭据时使用）。
+func (s *QoSScheduler) ResetChannelGuard(channelKey string) {
+	if s == nil || channelKey == "" {
+		return
+	}
+	changed := false
+	s.channelCoolMu.Lock()
+	if _, ok := s.channelState[channelKey]; ok {
+		delete(s.channelState, channelKey)
+		changed = true
+	}
+	if _, has := s.channelCool[channelKey]; has {
+		delete(s.channelCool, channelKey)
+		changed = true
+	}
+	s.channelCoolMu.Unlock()
+	if changed {
 		s.emitGuardSnapshot()
 	}
 }
 
 // ChannelGuardInfo 返回指定通道的实时冷却状态、剩余时长、阶梯档位、截止时间与原因。
 func (s *QoSScheduler) ChannelGuardInfo(channelKey string) (cooling bool, remaining time.Duration, tier int, until time.Time, reason string) {
-	now := time.Now()
+	now := s.now()
+	maxCD := s.currentMaxCooldown()
 	s.channelCoolMu.RLock()
 	rec := s.channelState[channelKey]
 	rawUntil := s.channelCool[channelKey]
 	if rec != nil {
-		tier = rec.tier
-		reason = rec.reason
 		if rec.until.After(rawUntil) {
 			rawUntil = rec.until
+		}
+		if now.Before(rawUntil) || !isChannelQuietlyReset(rec, now, maxCD) {
+			tier = rec.tier
+			reason = rec.reason
 		}
 	}
 	s.channelCoolMu.RUnlock()
@@ -1039,17 +1197,24 @@ func (s *QoSScheduler) ChannelGuardInfo(channelKey string) (cooling bool, remain
 
 // AllChannelGuardStatus 返回全部已记录通道的冷却状态快照（供管理台接口展示）。
 func (s *QoSScheduler) AllChannelGuardStatus() map[string]ChannelGuardStatus {
-	now := time.Now()
+	now := s.now()
+	maxCD := s.currentMaxCooldown()
 	out := make(map[string]ChannelGuardStatus)
 	s.channelCoolMu.RLock()
 	for ch, rec := range s.channelState {
 		if rec == nil {
 			continue
 		}
+		effTier := rec.tier
+		effReason := rec.reason
+		if !now.Before(rec.until) && isChannelQuietlyReset(rec, now, maxCD) {
+			effTier = 0
+			effReason = ""
+		}
 		st := ChannelGuardStatus{
 			Channel: ch,
-			Tier:    rec.tier,
-			Reason:  rec.reason,
+			Tier:    effTier,
+			Reason:  effReason,
 		}
 		if now.Before(rec.until) {
 			u := rec.until
@@ -1078,7 +1243,7 @@ func (s *QoSScheduler) IsChannelCooling(channelKey string) bool {
 	s.channelCoolMu.RLock()
 	until := s.channelCool[channelKey]
 	s.channelCoolMu.RUnlock()
-	return time.Now().Before(until)
+	return s.now().Before(until)
 }
 
 // Stats 返回调度器执行统计。

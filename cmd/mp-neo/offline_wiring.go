@@ -125,10 +125,14 @@ func runCloud115OfflineSyncJob(ctx context.Context, deps offlineSyncJobDeps, _ s
 		})
 		return nil
 	}
-	if deps.Cloud115 == nil || deps.Transfer.DB == nil || !deps.Cloud115.HasOpenAPIChannel() {
+	if deps.Cloud115 == nil || deps.Transfer.DB == nil || !deps.Cloud115.HasOpenAPIChannel() || deps.Cloud115.IsOpenAPIDisabled() {
+		summary := "115 OpenAPI 未就绪，已跳过离线巡检"
+		if deps.Cloud115 != nil && deps.Cloud115.IsOpenAPIDisabled() {
+			summary = "115 当前为仅 Cookie 模式（已禁用 OpenAPI），已跳过离线巡检"
+		}
 		scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
 			Changed: false,
-			Summary: "115 OpenAPI 未就绪，已跳过离线巡检",
+			Summary: summary,
 		})
 		return nil
 	}

@@ -887,3 +887,59 @@ func TestIssue228_StoragesSettingPreservesCookieAppAndMasksSecrets(t *testing.T)
 		t.Fatalf("仅配置 alipaymini 时运行期加载终端必须仅为 [alipaymini]，实际=%v", loadedApps)
 	}
 }
+
+func TestIssue514_U115AuthModeAndChannelPriorityConsistency(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "cloud115_issue514.db")
+	database, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: dbPath})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer database.Close()
+
+	// 1. 仅进程环境变量 U115_AUTH_MODE=cookie_only（DB 未设 channel_priority）时生效
+	t.Run("process_env_fallback", func(t *testing.T) {
+		t.Setenv("U115_AUTH_MODE", "cookie_only")
+		cli := cloud115.NewClient(cloud115.Config{StorageSlug: "u115"})
+		defer cli.Close()
+		LoadCloud115RuntimePolicyFromDB(ctx, database, cli)
+		prio, _, _, _ := cli.RuntimePolicy()
+		if prio != cloud115.PriorityCookieOnly || !cli.IsOpenAPIDisabled() {
+			t.Fatalf("期望进程 env U115_AUTH_MODE=cookie_only 生效，实际 prio=%s disabled=%v", prio, cli.IsOpenAPIDisabled())
+		}
+	})
+
+	// 2. U115StrmConfig.channel_priority=cookie_first 已存在时，单独修改 Env:U115_AUTH_MODE=cookie_only 应同步生效
+	if err := database.SetConfig(ctx, U115StrmConfigKey, map[string]any{
+		"channel_priority": "cookie_first",
+		"api_qps":          2.0,
+	}); err != nil {
+		t.Fatalf("seed U115StrmConfig: %v", err)
+	}
+	cli := cloud115.NewClient(cloud115.Config{StorageSlug: "u115"})
+	defer cli.Close()
+	LoadCloud115RuntimePolicyFromDB(ctx, database, cli)
+	if cli.IsOpenAPIDisabled() {
+		t.Fatal("初始 cookie_first 不应禁用 OpenAPI")
+	}
+
+	if err := database.SetConfig(ctx, "Env:U115_AUTH_MODE", "cookie_only"); err != nil {
+		t.Fatalf("set Env:U115_AUTH_MODE: %v", err)
+	}
+	srv := &Server{deps: Dependencies{DB: database, Cloud115: cli}}
+	srv.reloadPhase2OnConfigChange(ctx, "Env:U115_AUTH_MODE")
+
+	prio, _, _, _ := cli.RuntimePolicy()
+	if prio != cloud115.PriorityCookieOnly || !cli.IsOpenAPIDisabled() {
+		t.Fatalf("修改 Env:U115_AUTH_MODE=cookie_only 后运行期应立即同步禁用 OpenAPI，实际 prio=%s disabled=%v", prio, cli.IsOpenAPIDisabled())
+	}
+
+	rawCfg, ok, err := database.GetConfig(ctx, U115StrmConfigKey)
+	if err != nil || !ok {
+		t.Fatalf("read U115StrmConfig: ok=%v err=%v", ok, err)
+	}
+	b, _ := json.Marshal(rawCfg)
+	if !strings.Contains(string(b), `"channel_priority":"cookie_only"`) {
+		t.Fatalf("U115StrmConfig.channel_priority 应同步更新为 cookie_only，实际=%s", string(b))
+	}
+}
