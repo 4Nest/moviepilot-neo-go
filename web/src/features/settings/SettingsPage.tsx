@@ -105,6 +105,7 @@ import {
   isDirectoryMonitorTrigger,
   newSubscribeCategoryRuleId,
   normalizeSubscribeCategoryRule,
+  normalizeSupportedStorageType,
   serializeSubscribeCategoryRule,
   supportsDirectoryMonitor,
   type CustomFilterRule,
@@ -1972,7 +1973,44 @@ export default function SettingsPage() {
     toast.info('已放弃未保存更改')
   }
 
+  const validateDirectoryRule = useCallback((dir: TransferDirectoryConf): string | null => {
+    const srcStorage = normalizeSupportedStorageType(dir.storage || 'local') || 'local'
+    const dstStorage = normalizeSupportedStorageType(dir.library_storage || 'local') || 'local'
+    const transferTypeNorm = String(dir.transfer_type || 'link').trim().toLowerCase()
+    if (isDirectoryMonitorTrigger(dir.monitor_type) && !supportsDirectoryMonitor(srcStorage)) {
+      return '仅本地存储与 115 云盘支持目录监控，请改选「仅手动整理」或「不整理」'
+    }
+    if (
+      (isCloudStorageType(srcStorage) || isCloudStorageType(dstStorage)) &&
+      (transferTypeNorm === 'link' || transferTypeNorm === 'softlink')
+    ) {
+      return '云盘存储不支持硬链接或软链接，请改选「复制」或「移动」后再保存'
+    }
+    if (Boolean(dir.monitor_type) && isCloudStorageType(srcStorage) && srcStorage !== dstStorage) {
+      return '不支持从云盘源目录直接整理到本地或其他云盘，请将目标存储与源存储保持一致'
+    }
+    return null
+  }, [])
+
+  const invalidateStorageQueries = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
+    void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
+    void queryClient.invalidateQueries({ queryKey: ['storage', 'usage'] })
+    void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'status'] })
+    void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'offline'] })
+    void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+  }, [queryClient])
+
   const handleSaveAllDirty = async () => {
+    if (dirtyDirectoryCount > 0) {
+      for (const draft of Object.values(dirtyDirDrafts)) {
+        const err = validateDirectoryRule(draft)
+        if (err) {
+          toast.error(err)
+          return
+        }
+      }
+    }
     const tasks: Array<Promise<boolean>> = []
     if (dirtyFlags.basic) tasks.push(saveBasicSection(true))
     if (dirtyFlags.tslm) tasks.push(saveTslmSection(true))
@@ -2249,10 +2287,7 @@ export default function SettingsPage() {
     if (ok) {
       setStorages(nextList)
       setStorageModal({ open: false, index: -1, item: null })
-      void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
-      void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
-      void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
-      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+      invalidateStorageQueries()
     }
   }
 
@@ -2264,7 +2299,10 @@ export default function SettingsPage() {
     }
     const nextList = storages.filter((_, i) => i !== idx)
     const ok = await persistSettingKey('Storages', nextList, `已删除存储 ${target?.name || ''}`)
-    if (ok) setStorages(nextList)
+    if (ok) {
+      setStorages(nextList)
+      invalidateStorageQueries()
+    }
     return ok
   }
 
@@ -2289,8 +2327,9 @@ export default function SettingsPage() {
     nextDir: TransferDirectoryConf,
     dirKey?: string,
   ): Promise<boolean> => {
-    if (isDirectoryMonitorTrigger(nextDir.monitor_type) && !supportsDirectoryMonitor(nextDir.storage)) {
-      toast.error('仅本地存储与 115 云盘支持目录监控，请改选「仅手动整理」或「不整理」')
+    const validationError = validateDirectoryRule(nextDir)
+    if (validationError) {
+      toast.error(validationError)
       return false
     }
     const nextList = directories.map((d, i) => sanitizeDirectoryForSave(i === idx ? nextDir : d, i))
@@ -3482,6 +3521,7 @@ export default function SettingsPage() {
                     <DirectoryCard
                       key={dirKey}
                       directory={dir}
+                      initialDraft={dirtyDirDrafts[dirKey]}
                       index={idx}
                       storages={storages}
                       categoryOptionsByType={categoryOptionsByType}
@@ -4669,12 +4709,7 @@ export default function SettingsPage() {
             saving={savingSection === 'storage-modal'}
             onOpenChange={open => setStorageModal(prev => ({ ...prev, open }))}
             onSave={handleSaveStorage}
-            onCloudAuthorized={() => {
-              void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
-              void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
-              void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
-              void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
-            }}
+            onCloudAuthorized={invalidateStorageQueries}
           />
         </Suspense>
       )}

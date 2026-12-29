@@ -122,13 +122,18 @@ describe('workflowAdapter 存量连线修复、无损往返与自动排版', () 
     expect(ordered.map(a => a.id)).toEqual(['step1', 'step2', 'step3'])
   })
 
-  it('summarizeNodeParams 对 ScanFileAction / ScrapeFileAction 正确映射移动云盘 (u139)', () => {
+  it('summarizeNodeParams 对 ScanFileAction 正确映射移动云盘 (u139) 与光鸭云盘 (guangya)，且 ScrapeFileAction 忽略已移除的 storage 死字段', () => {
     const scan139 = summarizeNodeParams('ScanFileAction', { storage: 'u139', directory: '/电影' })
     expect(scan139.chips.some(c => c.label === '移动云盘')).toBe(true)
 
-    const scrape139 = summarizeNodeParams('ScrapeFileAction', { storage: 'u139' })
-    expect(scrape139.chips.some(c => c.label === '移动云盘')).toBe(true)
-    expect(scrape139.chips.some(c => c.label === '本地媒体库')).toBe(false)
+    const scanGy = summarizeNodeParams('ScanFileAction', { storage: 'guangya', directory: '/剧集' })
+    expect(scanGy.chips.some(c => c.label === '光鸭云盘')).toBe(true)
+
+    // GY-70：ScrapeFileAction 对存量旧配置携带 storage 时平滑兼容，不再渲染误导性存储标签
+    const scrapeLegacy = summarizeNodeParams('ScrapeFileAction', { storage: 'guangya' })
+    expect(scrapeLegacy.chips.some(c => c.label === '光鸭云盘')).toBe(false)
+    expect(scrapeLegacy.chips.some(c => c.label === '移动云盘')).toBe(false)
+    expect(scrapeLegacy.chips.some(c => c.label === '按上游队列刮削')).toBe(true)
   })
 
   it('H20-R19-09: backendToReactFlow 在 actions 为空时丢弃所有悬空边', () => {

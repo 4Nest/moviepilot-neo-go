@@ -1408,8 +1408,9 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
       </QueryClientProvider>,
     )
 
-    // 整理方式归一化后在左侧下拉框与右侧整理流向条中均显示「硬链接」（不再空白）
-    expect((await screen.findAllByText('硬链接')).length).toBeGreaterThanOrEqual(2)
+    // GY-39：历史记录目标存储为云盘 (u115) 时，非法 mode='hardlink' 自动纠偏回「自动（按目录规则）」
+    expect((await screen.findAllByText('自动（按目录规则）')).length).toBeGreaterThanOrEqual(2)
+    expect(screen.queryByText('硬链接')).toBeNull()
     // 右侧一体化对比预览：媒体信息、目录面包屑与独立规范文件名（无左侧竖绿条与荧光绿文字）
     const targetNameEl = await screen.findByTestId('reorganize-target-filename')
     expect(targetNameEl.textContent).toBe('信号 - S02E03 - [1080p] HMAX.WEB-DL.H265.DDP2.0-BiVerse@ADWeb.mkv')

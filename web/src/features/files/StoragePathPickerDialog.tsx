@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   AlertTriangle,
@@ -174,6 +174,8 @@ export function StoragePathPickerDialog({
   const [search, setSearch] = useState('')
   const [creatingDir, setCreatingDir] = useState(false)
   const [newDirName, setNewDirName] = useState('')
+  const activeContextRef = useRef({ storage: activeStorage, path: currentPath })
+  activeContextRef.current = { storage: activeStorage, path: currentPath }
   const [focusedIndex, setFocusedIndex] = useState<number | null>(null)
 
   useEffect(() => {
@@ -238,25 +240,36 @@ export function StoragePathPickerDialog({
       return Array.isArray(res) ? res : res?.data || []
     },
     enabled: open && !isUnsupportedLegacyStorage,
-    placeholderData: keepPreviousData,
+    // 仅在同存储内部切换目录时保留上一帧列表零闪烁；跨存储切换立即清空旧列表防止残留错位提交
+    placeholderData: (previousData, previousQuery) => {
+      const prevStorage = Array.isArray(previousQuery?.queryKey) ? previousQuery.queryKey[1] : undefined
+      return prevStorage === activeStorage ? previousData : undefined
+    },
     staleTime: 15_000,
     retry: false,
   })
 
   const mkdirMut = useMutation({
-    mutationFn: async (name: string) =>
+    mutationFn: async (vars: { name: string; storage: string; path: string }) =>
       api.post<{ success?: boolean; message?: string }>('storage/mkdir', {
-        storage: activeStorage,
-        path: currentPath,
-        name,
+        storage: vars.storage,
+        path: vars.path,
+        name: vars.name,
       }),
-    onSuccess: (res, name) => {
+    onSuccess: (res, vars) => {
       if (res && res.success === false) {
         toast.error(res.message || '创建目录失败')
         return
       }
-      const created = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`
-      toast.success(`已创建目录：${name}`)
+      toast.success(`已创建目录：${vars.name}`)
+      // 若创建请求返回时用户已切换存储或目录，禁止用旧上下文覆写当前选区
+      if (
+        activeContextRef.current.storage !== vars.storage ||
+        activeContextRef.current.path !== vars.path
+      ) {
+        return
+      }
+      const created = vars.path === '/' ? `/${vars.name}` : `${vars.path}/${vars.name}`
       setCreatingDir(false)
       setNewDirName('')
       setSelectedPath(created)
@@ -272,6 +285,9 @@ export function StoragePathPickerDialog({
     const onlyDirs: NormalizedDirEntry[] = []
     let files = 0
     for (const item of raw) {
+      if (item.storage && normalizeSupportedStorageType(item.storage) !== activeStorage) {
+        continue
+      }
       if (item.type === 'dir') {
         const normPath = normalizeBrowsePath(item.path)
         const fileId = (item.fileid || '').trim()
@@ -288,7 +304,7 @@ export function StoragePathPickerDialog({
     }
     onlyDirs.sort((a, b) => dirNameCollator.compare(a.name, b.name))
     return { allDirs: onlyDirs, fileCount: files }
-  }, [listQ.data])
+  }, [listQ.data, activeStorage])
 
   const dirs = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -687,7 +703,7 @@ export function StoragePathPickerDialog({
                     toast.error('请输入文件夹名称')
                     return
                   }
-                  mkdirMut.mutate(trimmed)
+                  mkdirMut.mutate({ name: trimmed, storage: activeStorage, path: currentPath })
                 }}
               >
                 <FolderPlus className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />
@@ -865,16 +881,18 @@ export function StoragePathPickerDialog({
               type="button"
               variant="primary"
               size="sm"
-              disabled={isUnsupportedLegacyStorage || (disallowRoot && selectedPath === '/')}
+              disabled={isUnsupportedLegacyStorage || (listQ.isLoading && !listQ.data) || (disallowRoot && selectedPath === '/')}
               title={
                 isUnsupportedLegacyStorage
                   ? '该存储类型暂不支持，请先切换为受支持存储'
-                  : disallowRoot && selectedPath === '/'
-                    ? '不支持选择根目录 /，请选择或进入子目录'
-                    : undefined
+                  : listQ.isLoading && !listQ.data
+                    ? '正在加载目标存储目录列表，请稍候'
+                    : disallowRoot && selectedPath === '/'
+                      ? '不支持选择根目录 /，请选择或进入子目录'
+                      : undefined
               }
               onClick={() => {
-                if (isUnsupportedLegacyStorage || (disallowRoot && selectedPath === '/')) return
+                if (isUnsupportedLegacyStorage || (listQ.isLoading && !listQ.data) || (disallowRoot && selectedPath === '/')) return
                 const res = onSelect({
                   storage: activeStorage,
                   path: selectedPath,

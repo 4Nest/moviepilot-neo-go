@@ -1544,8 +1544,16 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
     setTransferOpen(true)
   }
 
+  const isLocalStorageItem = (item?: FileItem | null) =>
+    (item?.storage || storage || 'local').trim().toLowerCase() === 'local'
+
   const openScrapeDialog = (items: FileItem[], tmdbHint = '', typeHint = '') => {
-    setScrapeItems(items)
+    const localItems = items.filter(isLocalStorageItem)
+    if (localItems.length === 0) {
+      toast.info('当前仅支持本地存储原地刮削')
+      return
+    }
+    setScrapeItems(localItems)
     setScrapeDefaultTmdbId(tmdbHint)
     setScrapeDefaultMediaType(typeHint)
     setScrapeOpen(true)
@@ -1598,7 +1606,32 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
     return acc
   }, [currentPath])
 
+  // 过滤条件或目录列表刷新后立即按当前可见列表剪枝选区，防止批量操作误伤被隐藏或已移除的文件
+  useEffect(() => {
+    const visiblePathSet = new Set(filteredItems.map(i => i.path))
+    setSelectedPaths(prev => {
+      const keys = Object.keys(prev)
+      if (keys.length === 0) return prev
+      let changed = false
+      const next: Record<string, FileItem> = {}
+      for (const key of keys) {
+        if (visiblePathSet.has(key)) {
+          next[key] = prev[key]
+        } else {
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [filteredItems])
+
+  useEffect(() => {
+    lastClickedIdxRef.current = null
+  }, [search, caseSensitive])
+
   const selectedArray = Object.values(selectedPaths)
+  const canBatchScrape = selectedArray.length > 0 && selectedArray.every(isLocalStorageItem)
+  const isCurrentStorageLocal = storage.trim().toLowerCase() === 'local'
   const allFilteredSelected =
     filteredItems.length > 0 && filteredItems.every(item => Boolean(selectedPaths[item.path]))
 
@@ -2041,10 +2074,12 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                 {selectedArray.length > 0 && (
                   <div className="hidden sm:flex flex-wrap items-center gap-1.5">
                     <Badge tone="neutral">已选 {selectedArray.length} 项</Badge>
-                    <Button size="xs" variant="secondary" onClick={() => openScrapeDialog(selectedArray)}>
-                      <Sparkles className="h-3 w-3" />
-                      批量刮削
-                    </Button>
+                    {canBatchScrape && (
+                      <Button size="xs" variant="secondary" onClick={() => openScrapeDialog(selectedArray)}>
+                        <Sparkles className="h-3 w-3" />
+                        批量刮削
+                      </Button>
+                    )}
                     <Button size="xs" variant="primary" onClick={() => openTransferDialog(selectedArray)}>
                       <Wand2 className="h-3 w-3" />
                       批量整理
@@ -2402,8 +2437,8 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                     const filePath = rowEl?.dataset.filePath
                     const ctxItem = filePath ? visibleItemByPath.get(filePath) : undefined
                     if (!ctxItem) return []
-                    const ctxIsLocal =
-                      ctxItem.type === 'file' && (ctxItem.storage || storage || 'local').toLowerCase() === 'local'
+                    const ctxIsLocalStorage = isLocalStorageItem(ctxItem)
+                    const ctxIsLocal = ctxItem.type === 'file' && ctxIsLocalStorage
                     const ctxIsImg = isImageFileItem(ctxItem)
                     const useBatchCtx = multiSelectMode && selectedArray.length > 1 && Boolean(selectedPaths[ctxItem.path])
                     if (useBatchCtx) {
@@ -2413,11 +2448,15 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                           icon: <Wand2 className="h-3.5 w-3.5" />,
                           onSelect: () => openTransferDialog(selectedArray),
                         },
-                        {
-                          label: `批量刮削已选 ${selectedArray.length} 项`,
-                          icon: <Sparkles className="h-3.5 w-3.5" />,
-                          onSelect: () => openScrapeDialog(selectedArray),
-                        },
+                        ...(canBatchScrape
+                          ? [
+                              {
+                                label: `批量刮削已选 ${selectedArray.length} 项`,
+                                icon: <Sparkles className="h-3.5 w-3.5" />,
+                                onSelect: () => openScrapeDialog(selectedArray),
+                              },
+                            ]
+                          : []),
                         {
                           label: `批量移动已选 ${selectedArray.length} 项…`,
                           icon: <FolderInput className="h-3.5 w-3.5" />,
@@ -2479,11 +2518,15 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                         icon: <ScanSearch className="h-3.5 w-3.5" />,
                         onSelect: () => void handleRecognize(ctxItem),
                       },
-                      {
-                        label: '原地刮削',
-                        icon: <Sparkles className="h-3.5 w-3.5" />,
-                        onSelect: () => openScrapeDialog([ctxItem]),
-                      },
+                      ...(ctxIsLocalStorage
+                        ? [
+                            {
+                              label: '原地刮削',
+                              icon: <Sparkles className="h-3.5 w-3.5" />,
+                              onSelect: () => openScrapeDialog([ctxItem]),
+                            },
+                          ]
+                        : []),
                       {
                         label: '重命名',
                         icon: <Pencil className="h-3.5 w-3.5" />,
@@ -2527,7 +2570,8 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                     const checked = Boolean(selectedPaths[item.path])
                     const vis = getFileVisual(item)
                     const isImg = isImageFileItem(item)
-                    const isLocalFile = item.type === 'file' && (item.storage || storage || 'local').toLowerCase() === 'local'
+                    const isLocalStorageRow = isLocalStorageItem(item)
+                    const isLocalFile = item.type === 'file' && isLocalStorageRow
                     const infoActive = infoTarget?.path === item.path
                     const downloading = downloadingPath === item.path
                     const openRowItem = () => {
@@ -2558,7 +2602,9 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                             },
                           ]
                         : []),
-                      { key: 'scrape', label: '原地刮削', icon: <Sparkles />, onSelect: () => openScrapeDialog([item]) },
+                      ...(isLocalStorageRow
+                        ? [{ key: 'scrape', label: '原地刮削', icon: <Sparkles />, onSelect: () => openScrapeDialog([item]) }]
+                        : []),
                     ]
                     const renderActionItems = (actions: RowAction[]) =>
                       actions.map(a => (
@@ -2814,16 +2860,18 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
             已选 {selectedArray.length} 项
           </span>
           <div className="flex items-center gap-1.5 flex-1 justify-end min-w-0">
-            <Button
-              size="sm"
-              variant="secondary"
-              className="h-10 px-2.5"
-              disabled={selectedArray.length === 0}
-              onClick={() => openScrapeDialog(selectedArray)}
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              刮削
-            </Button>
+            {isCurrentStorageLocal && (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="h-10 px-2.5"
+                disabled={!canBatchScrape}
+                onClick={() => openScrapeDialog(selectedArray)}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                刮削
+              </Button>
+            )}
             <Button
               size="sm"
               variant="primary"
@@ -3362,24 +3410,26 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
             </Button>
             {recognizeTarget && (
               <>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    const target = recognizeTarget
-                    const tmdbHint = recognizeData?.media_info?.tmdb_id
-                      ? String(recognizeData.media_info.tmdb_id)
-                      : ''
-                    const typeHint = recognizeData?.media_info?.type || ''
-                    recognizeReqIdRef.current += 1
-                    setRecognizing(false)
-                    setRecognizeTarget(null)
-                    openScrapeDialog([target], tmdbHint, typeHint)
-                  }}
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  原地刮削
-                </Button>
+                {isLocalStorageItem(recognizeTarget) && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      const target = recognizeTarget
+                      const tmdbHint = recognizeData?.media_info?.tmdb_id
+                        ? String(recognizeData.media_info.tmdb_id)
+                        : ''
+                      const typeHint = recognizeData?.media_info?.type || ''
+                      recognizeReqIdRef.current += 1
+                      setRecognizing(false)
+                      setRecognizeTarget(null)
+                      openScrapeDialog([target], tmdbHint, typeHint)
+                    }}
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    原地刮削
+                  </Button>
+                )}
                 <Button
                   variant="primary"
                   size="sm"

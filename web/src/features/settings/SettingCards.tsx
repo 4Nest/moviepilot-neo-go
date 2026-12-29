@@ -50,6 +50,7 @@ import {
   TRANSFER_TYPE_LABELS,
   formatBytes,
   formatSpeed,
+  isCloudStorageType,
   isDirectoryMonitorTrigger,
   isMaskedSecret,
   isSupportedStorageType,
@@ -1130,6 +1131,7 @@ export function CustomRuleCard({
  */
 export function DirectoryCard({
   directory,
+  initialDraft,
   index,
   storages,
   categoryOptionsByType,
@@ -1142,6 +1144,7 @@ export function DirectoryCard({
   onDelete,
 }: {
   directory: TransferDirectoryConf
+  initialDraft?: TransferDirectoryConf
   index: number
   storages: StorageConf[]
   categoryOptionsByType?: Record<'电影' | '电视剧', string[]>
@@ -1156,7 +1159,7 @@ export function DirectoryCard({
   const uid = useId()
   const privacyMode = useUIStore(s => s.privacyMode)
   const [expanded, setExpanded] = useState(defaultExpanded)
-  const [draft, setDraft] = useState<TransferDirectoryConf>(() => structuredClone(directory))
+  const [draft, setDraft] = useState<TransferDirectoryConf>(() => structuredClone(initialDraft ?? directory))
   const [submitting, setSubmitting] = useState(false)
   const [pathPickerField, setPathPickerField] = useState<'download_path' | 'library_path' | 'strm_output_dir' | null>(null)
   const [categoryPickerOpen, setCategoryPickerOpen] = useState(false)
@@ -1189,13 +1192,6 @@ export function DirectoryCard({
   useEffect(() => {
     onDirtyChangeRef.current?.(isDirty, draft)
   }, [isDirty, draft])
-
-  useEffect(() => {
-    return () => {
-      onDirtyChangeRef.current?.(false, directory)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
 
   const supportedStorages = storages.filter(st => isSupportedStorageType(st.type))
   const supportedStorageOptions = (supportedStorages.length > 0
@@ -1251,20 +1247,52 @@ export function DirectoryCard({
     setDraft(prev => ({ ...prev, [key]: value }))
   }
 
+  const updateStorageWithModeGuard = (field: 'storage' | 'library_storage', nextStorageRaw: string) => {
+    setDraft(prev => {
+      const next: TransferDirectoryConf = { ...prev, [field]: nextStorageRaw }
+      const nextSrc = normalizeSupportedStorageType(next.storage || 'local') || 'local'
+      const nextDst = normalizeSupportedStorageType(next.library_storage || 'local') || 'local'
+      const nextMode = String(next.transfer_type || 'link').trim().toLowerCase()
+      if ((isCloudStorageType(nextSrc) || isCloudStorageType(nextDst)) && (nextMode === 'link' || nextMode === 'softlink')) {
+        next.transfer_type = 'copy'
+      }
+      return next
+    })
+  }
+
   // 实时路径与跨存储策略预警
   const normalizePath = (p?: string) => (p || '').trim().replace(/\/+$/, '') || ''
   const srcStorage = normalizeSupportedStorageType(draft.storage || 'local') || 'local'
   const dstStorage = normalizeSupportedStorageType(draft.library_storage || 'local') || 'local'
+  const srcIsCloud = isCloudStorageType(srcStorage)
+  const dstIsCloud = isCloudStorageType(dstStorage)
+  const involvesCloud = srcIsCloud || dstIsCloud
+  const transferTypeNorm = String(draft.transfer_type || 'link').trim().toLowerCase()
   const monitorSupported = supportsDirectoryMonitor(srcStorage)
   const isMonitorSelected = isDirectoryMonitorTrigger(draft.monitor_type)
   const hasUnsupportedMonitorCombo = isMonitorSelected && !monitorSupported
+  const hasUnsupportedCloudTransferMode =
+    involvesCloud && (transferTypeNorm === 'link' || transferTypeNorm === 'softlink')
   const srcPath = normalizePath(draft.download_path)
   const dstPath = normalizePath(draft.library_path)
   const needsOrganize = Boolean(draft.monitor_type)
+  const hasUnsupportedCloudStoragePair = needsOrganize && srcIsCloud && srcStorage !== dstStorage
+  const hasBlockingError =
+    hasUnsupportedMonitorCombo || hasUnsupportedCloudTransferMode || hasUnsupportedCloudStoragePair
   const warnings: string[] = []
   if (hasUnsupportedMonitorCombo) {
     warnings.push(
       `仅本地存储与 115 云盘支持目录监控，当前源存储「${resolveStorageName(draft.storage)}」不支持该模式，请改选「仅手动整理」或「不整理」后再保存。`,
+    )
+  }
+  if (hasUnsupportedCloudTransferMode) {
+    warnings.push(
+      `云盘存储不支持硬链接或软链接，当前整理方式「${transferLabel}」无法保存，请改选「复制」或「移动」。`,
+    )
+  }
+  if (hasUnsupportedCloudStoragePair) {
+    warnings.push(
+      `不支持从云盘「${resolveStorageName(draft.storage)}」直接整理到「${resolveStorageName(draft.library_storage)}」，请将目标存储与源存储保持一致。`,
     )
   }
   if (!srcPath) {
@@ -1280,13 +1308,30 @@ export function DirectoryCard({
       warnings.push('源目录路径与目标媒体库路径互为父子目录，可能引发自循环或覆盖风险。')
     }
   }
-  if (needsOrganize && srcStorage !== dstStorage && (draft.transfer_type === 'link' || draft.transfer_type === 'move')) {
+  if (needsOrganize && srcStorage !== dstStorage && !hasUnsupportedCloudTransferMode && (draft.transfer_type === 'link' || draft.transfer_type === 'move')) {
     warnings.push(
       draft.transfer_type === 'link'
         ? '跨存储（源存储与目标存储不同）不支持硬链接，请改选「复制」或「移动」。'
         : '跨存储选择「移动」会在传输完成后删除源文件，若需继续保种请改选「复制」。',
     )
   }
+
+  const transferTypeOptions = [
+    {
+      value: 'link',
+      label: '硬链接',
+      disabled: involvesCloud,
+      description: involvesCloud ? '云盘存储不支持硬链接，请使用复制或移动' : undefined,
+    },
+    { value: 'move', label: '移动' },
+    { value: 'copy', label: '复制' },
+    {
+      value: 'softlink',
+      label: '软链接',
+      disabled: involvesCloud,
+      description: involvesCloud ? '云盘存储不支持软链接，请使用复制或移动' : undefined,
+    },
+  ]
 
   const monitorTypeOptions = [
     { value: 'downloader', label: '下载器监控' },
@@ -1311,7 +1356,7 @@ export function DirectoryCard({
   ]
 
   const handleSaveClick = async () => {
-    if (saving || submitting || hasUnsupportedMonitorCombo) return
+    if (saving || submitting || hasBlockingError) return
     setSubmitting(true)
     try {
       const normalizedDraft: TransferDirectoryConf = {
@@ -1418,7 +1463,8 @@ export function DirectoryCard({
         <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
           <Badge tone={hasUnsupportedMonitorCombo ? 'warn' : 'neutral'}>{monitorLabel}</Badge>
           {hasUnsupportedMonitorCombo && <Badge tone="warn">目录监控暂不支持</Badge>}
-          {draft.monitor_type && <Badge tone="accent">{transferLabel}</Badge>}
+          {hasUnsupportedCloudTransferMode && <Badge tone="warn">云盘不支持软/硬链</Badge>}
+          {draft.monitor_type && <Badge tone={hasUnsupportedCloudTransferMode ? 'warn' : 'accent'}>{transferLabel}</Badge>}
           {draft.monitor_type && (
             <Badge tone="neutral" title={folderLayoutTitle}>
               {folderLayoutLabel}
@@ -1601,7 +1647,7 @@ export function DirectoryCard({
                   <Select
                     id={`${uid}-storage`}
                     value={draft.storage || 'local'}
-                    onValueChange={v => updateDraft('storage', v)}
+                    onValueChange={v => updateStorageWithModeGuard('storage', v)}
                     options={srcStorageOptions}
                   />
                 </div>
@@ -1654,13 +1700,11 @@ export function DirectoryCard({
                   <Select
                     id={`${uid}-transfer-type`}
                     value={draft.transfer_type || 'link'}
-                    onValueChange={v => updateDraft('transfer_type', v)}
-                    options={[
-                      { value: 'link', label: '硬链接' },
-                      { value: 'move', label: '移动' },
-                      { value: 'copy', label: '复制' },
-                      { value: 'softlink', label: '软链接' },
-                    ]}
+                    onValueChange={v => {
+                      if (involvesCloud && (v === 'link' || v === 'softlink')) return
+                      updateDraft('transfer_type', v)
+                    }}
+                    options={transferTypeOptions}
                   />
                 </div>
                 <div>
@@ -1711,7 +1755,7 @@ export function DirectoryCard({
                   <Select
                     id={`${uid}-library-storage`}
                     value={draft.library_storage || 'local'}
-                    onValueChange={v => updateDraft('library_storage', v)}
+                    onValueChange={v => updateStorageWithModeGuard('library_storage', v)}
                     options={destStorageOptions}
                   />
                 </div>
@@ -1803,16 +1847,28 @@ export function DirectoryCard({
                 {warnings.map((msg, i) => (
                   <div key={i}>{msg}</div>
                 ))}
-                {hasUnsupportedMonitorCombo && (
-                  <div className="pt-1">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => updateDraft('monitor_type', 'manual')}
-                    >
-                      改为仅手动整理
-                    </Button>
+                {(hasUnsupportedMonitorCombo || hasUnsupportedCloudTransferMode) && (
+                  <div className="pt-1 flex flex-wrap items-center gap-2">
+                    {hasUnsupportedMonitorCombo && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => updateDraft('monitor_type', 'manual')}
+                      >
+                        改为仅手动整理
+                      </Button>
+                    )}
+                    {hasUnsupportedCloudTransferMode && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => updateDraft('transfer_type', 'copy')}
+                      >
+                        改为复制
+                      </Button>
+                    )}
                   </div>
                 )}
               </div>
@@ -1835,8 +1891,16 @@ export function DirectoryCard({
               size="sm"
               variant={isDirty ? 'primary' : 'secondary'}
               loading={saving || submitting}
-              disabled={saving || submitting || hasUnsupportedMonitorCombo}
-              title={hasUnsupportedMonitorCombo ? '仅本地存储与 115 云盘支持目录监控，请先切换触发方式' : undefined}
+              disabled={saving || submitting || hasBlockingError}
+              title={
+                hasUnsupportedMonitorCombo
+                  ? '仅本地存储与 115 云盘支持目录监控，请先切换触发方式'
+                  : hasUnsupportedCloudTransferMode
+                    ? '云盘存储不支持硬链接或软链接，请先改选复制或移动'
+                    : hasUnsupportedCloudStoragePair
+                      ? '云盘源目录暂不支持直接整理到本地或其他云盘，请保持目标存储一致'
+                      : undefined
+              }
               onClick={() => void handleSaveClick()}
             >
               <Save className="h-3.5 w-3.5" /> 保存目录
@@ -1885,13 +1949,39 @@ export function DirectoryCard({
           allowClear={false}
           onSelect={({ storage: pickedStorage, path: pickedPath }) => {
             if (pathPickerField === 'download_path') {
-              setDraft(prev => ({ ...prev, storage: pickedStorage || prev.storage, download_path: pickedPath }))
+              setDraft(prev => {
+                const nextStorage = pickedStorage || prev.storage
+                const nextSrc = normalizeSupportedStorageType(nextStorage || 'local') || 'local'
+                const nextDst = normalizeSupportedStorageType(prev.library_storage || 'local') || 'local'
+                const curMode = String(prev.transfer_type || 'link').trim().toLowerCase()
+                return {
+                  ...prev,
+                  storage: nextStorage,
+                  download_path: pickedPath,
+                  transfer_type:
+                    (isCloudStorageType(nextSrc) || isCloudStorageType(nextDst)) &&
+                    (curMode === 'link' || curMode === 'softlink')
+                      ? 'copy'
+                      : prev.transfer_type,
+                }
+              })
             } else if (pathPickerField === 'library_path') {
-              setDraft(prev => ({
-                ...prev,
-                library_storage: pickedStorage || prev.library_storage,
-                library_path: pickedPath,
-              }))
+              setDraft(prev => {
+                const nextLibStorage = pickedStorage || prev.library_storage
+                const nextSrc = normalizeSupportedStorageType(prev.storage || 'local') || 'local'
+                const nextDst = normalizeSupportedStorageType(nextLibStorage || 'local') || 'local'
+                const curMode = String(prev.transfer_type || 'link').trim().toLowerCase()
+                return {
+                  ...prev,
+                  library_storage: nextLibStorage,
+                  library_path: pickedPath,
+                  transfer_type:
+                    (isCloudStorageType(nextSrc) || isCloudStorageType(nextDst)) &&
+                    (curMode === 'link' || curMode === 'softlink')
+                      ? 'copy'
+                      : prev.transfer_type,
+                }
+              })
             } else {
               setDraft(prev => ({ ...prev, strm_output_dir: pickedPath }))
             }

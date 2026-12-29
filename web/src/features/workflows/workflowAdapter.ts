@@ -164,7 +164,7 @@ export const WORKFLOW_ACTION_CATALOG: WorkflowActionCatalogItem[] = [
     name: '刮削文件',
     category: 'action',
     description: '补齐媒体元数据与 NFO/海报',
-    defaultData: { storage: 'local' },
+    defaultData: {},
   },
   {
     type: 'SendMessageAction',
@@ -492,10 +492,7 @@ export function summarizeNodeParams(actionType: string, params?: Record<string, 
       break
     }
     case 'ScrapeFileAction': {
-      const st = String(p.storage || 'local')
-      const stLabel =
-        st === 'u115' ? '115 网盘' : st === 'u139' ? '移动云盘' : st === 'guangya' ? '光鸭云盘' : st === 'local' ? '本地媒体库' : st
-      chips.push({ label: stLabel, tone: 'ok' })
+      chips.push({ label: '按上游队列刮削', tone: 'ok' })
       break
     }
     case 'SendMessageAction': {

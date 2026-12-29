@@ -1747,6 +1747,7 @@ export function StorageModal({
                   onCloudAuthorized?.()
                 }}
                 onCleared={() => {
+                  setCloudAuthedHint(null)
                   setDraft(prev => {
                     if (!prev) return prev
                     const nextCfg = { ...(prev.config || {}) }
@@ -1755,6 +1756,21 @@ export function StorageModal({
                     delete nextCfg.user_id
                     delete nextCfg.user_name
                     return { ...prev, config: nextCfg }
+                  })
+                  setBaselineJson(prevBase => {
+                    if (!prevBase) return prevBase
+                    try {
+                      const parsed = JSON.parse(prevBase) as StorageConf
+                      const nextCfg = { ...(parsed.config || {}) }
+                      delete nextCfg.refresh_token
+                      delete nextCfg.access_token
+                      delete nextCfg.user_id
+                      delete nextCfg.user_name
+                      parsed.config = nextCfg
+                      return JSON.stringify(parsed)
+                    } catch {
+                      return prevBase
+                    }
                   })
                   onCloudAuthorized?.()
                 }}
