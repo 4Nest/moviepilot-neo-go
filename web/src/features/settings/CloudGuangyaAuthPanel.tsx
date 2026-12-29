@@ -32,6 +32,17 @@ interface CloudGuangyaAuthPanelProps {
   onCleared?: () => void
 }
 
+/** 判断表单中的 token 字符串是否为后端脱敏掩码（如 "******" 或 "XX******YY"） */
+function isMaskedSecretValue(raw: unknown): boolean {
+  const val = String(raw || '').trim()
+  if (!val) return false
+  return val.includes('******') || /^\*{4,}$/.test(val)
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && 'name' in err && (err as { name?: unknown }).name === 'AbortError')
+}
+
 export function CloudGuangyaAuthPanel({
   open,
   isNew,
@@ -52,6 +63,17 @@ export function CloudGuangyaAuthPanel({
   const [confirmClear, setConfirmClear] = useState(false)
   const pollTimerRef = useRef<number | null>(null)
   const activeLoginRef = useRef('')
+  const mountedRef = useRef(true)
+  const openRef = useRef(open)
+  const authTabRef = useRef<'qr' | 'manual'>(authTab)
+  const activeRunIdRef = useRef(0)
+  const startAbortRef = useRef<AbortController | null>(null)
+  const pollAbortRef = useRef<AbortController | null>(null)
+  const testAbortRef = useRef<AbortController | null>(null)
+  const testRunIdRef = useRef(0)
+
+  openRef.current = open
+  authTabRef.current = authTab
 
   const statusQ = useQuery({
     queryKey: ['storage', 'usage', 'guangya'],
@@ -67,32 +89,58 @@ export function CloudGuangyaAuthPanel({
     }
   }
 
-  const cancelActiveQR = async (silent = true) => {
+  const abortInFlightQRRequests = () => {
+    startAbortRef.current?.abort()
+    startAbortRef.current = null
+    pollAbortRef.current?.abort()
+    pollAbortRef.current = null
+  }
+
+  const abortInFlightTestRequest = () => {
+    testRunIdRef.current += 1
+    testAbortRef.current?.abort()
+    testAbortRef.current = null
+  }
+
+  const cancelActiveQR = async (silent = true, skipStateUpdate = false) => {
+    activeRunIdRef.current += 1
     clearPollTimer()
+    abortInFlightQRRequests()
     const currentId = activeLoginRef.current
     activeLoginRef.current = ''
-    setQrLoginId('')
-    setQrImageUrl('')
-    setQrCountdown(0)
+    if (!skipStateUpdate && mountedRef.current) {
+      setQrLoginId('')
+      setQrImageUrl('')
+      setQrCountdown(0)
+      if (!silent) {
+        setQrStatus('idle')
+        setQrHint('')
+      }
+    }
     if (currentId) {
       await api.post('cloud/guangya/qr/cancel', { login_id: currentId }).catch(() => null)
     }
-    if (!silent) {
-      setQrStatus('idle')
-      setQrHint('')
-    }
   }
+
+  // 组件卸载时彻底清理定时器、中止在途请求并释放服务端扫码会话
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      abortInFlightTestRequest()
+      void cancelActiveQR(true, true)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   useEffect(() => {
     if (!open) {
+      abortInFlightTestRequest()
       void cancelActiveQR(true)
       setTestedInfo(null)
       setConfirmClear(false)
       setQrStatus('idle')
       setQrHint('')
-    }
-    return () => {
-      clearPollTimer()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
@@ -106,6 +154,8 @@ export function CloudGuangyaAuthPanel({
           setQrStatus('expired')
           setQrHint('二维码已过期，请重新生成')
           clearPollTimer()
+          pollAbortRef.current?.abort()
+          pollAbortRef.current = null
           return 0
         }
         return prev - 1
@@ -114,12 +164,24 @@ export function CloudGuangyaAuthPanel({
     return () => window.clearInterval(t)
   }, [qrStatus, qrCountdown])
 
-  // 自动轮询扫码结果
+  // 自动轮询扫码结果（严格绑定 open、qr Tab、runId 与 AbortController）
   useEffect(() => {
-    if (!open || qrStatus !== 'waiting' || !qrLoginId) return
+    if (!open || authTab !== 'qr' || qrStatus !== 'waiting' || !qrLoginId) return
     let disposed = false
+    const runId = activeRunIdRef.current
+    const isStillCurrent = () =>
+      !disposed &&
+      mountedRef.current &&
+      openRef.current &&
+      authTabRef.current === 'qr' &&
+      activeRunIdRef.current === runId &&
+      activeLoginRef.current === qrLoginId
+
     const poll = async () => {
-      if (disposed || activeLoginRef.current !== qrLoginId) return
+      if (!isStillCurrent()) return
+      pollAbortRef.current?.abort()
+      const controller = new AbortController()
+      pollAbortRef.current = controller
       try {
         const res = await api.get<{
           success?: boolean
@@ -131,8 +193,10 @@ export function CloudGuangyaAuthPanel({
             user_id_masked?: string
             interval?: number
           }
-        }>(`cloud/guangya/qr/poll?login_id=${encodeURIComponent(qrLoginId)}`)
-        if (disposed || activeLoginRef.current !== qrLoginId) return
+        }>(`cloud/guangya/qr/poll?login_id=${encodeURIComponent(qrLoginId)}`, undefined, {
+          signal: controller.signal,
+        })
+        if (controller.signal.aborted || !isStillCurrent()) return
         const st = res?.data?.status || ''
         if (st === 'confirmed') {
           clearPollTimer()
@@ -143,6 +207,7 @@ export function CloudGuangyaAuthPanel({
           toast.success('光鸭云盘扫码授权成功')
           void statusQ.refetch()
           void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'status'] })
+          void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'offline'] })
           void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'guangya'] })
           void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
           void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
@@ -158,10 +223,17 @@ export function CloudGuangyaAuthPanel({
           return
         }
         const nextWait = Math.max(2, Number(res?.data?.interval) || qrIntervalSec) * 1000
-        pollTimerRef.current = window.setTimeout(poll, nextWait)
-      } catch {
-        if (!disposed && activeLoginRef.current === qrLoginId) {
+        if (isStillCurrent()) {
+          pollTimerRef.current = window.setTimeout(poll, nextWait)
+        }
+      } catch (err) {
+        if (controller.signal.aborted || isAbortLikeError(err)) return
+        if (isStillCurrent()) {
           pollTimerRef.current = window.setTimeout(poll, Math.max(3, qrIntervalSec) * 1000)
+        }
+      } finally {
+        if (pollAbortRef.current === controller) {
+          pollAbortRef.current = null
         }
       }
     }
@@ -169,46 +241,95 @@ export function CloudGuangyaAuthPanel({
     return () => {
       disposed = true
       clearPollTimer()
+      pollAbortRef.current?.abort()
+      pollAbortRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, qrStatus, qrLoginId, qrIntervalSec])
+  }, [open, authTab, qrStatus, qrLoginId, qrIntervalSec])
 
   const startQRMut = useMutation({
     mutationFn: async () => {
       await cancelActiveQR(true)
-      const res = await api.post<{
-        success?: boolean
-        message?: string
-        data?: {
-          login_id?: string
-          qr_content?: string
-          verification_url?: string
-          expires_in?: number
-          interval?: number
+      const runId = ++activeRunIdRef.current
+      const controller = new AbortController()
+      startAbortRef.current = controller
+      const isRunStale = () =>
+        !mountedRef.current ||
+        !openRef.current ||
+        authTabRef.current !== 'qr' ||
+        activeRunIdRef.current !== runId ||
+        controller.signal.aborted
+
+      try {
+        const res = await api.post<{
+          success?: boolean
+          message?: string
+          data?: {
+            login_id?: string
+            qr_content?: string
+            verification_url?: string
+            expires_in?: number
+            interval?: number
+          }
+        }>(
+          'cloud/guangya/qr/start',
+          {
+            client_id: String(config?.client_id || '').trim(),
+          },
+          { signal: controller.signal },
+        )
+        const loginId = String(res?.data?.login_id || '').trim()
+        if (isRunStale()) {
+          // 切 Tab / 关闭弹窗 / 并发重生成后迟到的扫码会话必须主动释放，防止孤儿会话与偷跑轮询
+          if (loginId) {
+            void api.post('cloud/guangya/qr/cancel', { login_id: loginId }).catch(() => null)
+          }
+          return { stale: true as const, runId }
         }
-      }>('cloud/guangya/qr/start', {
-        client_id: String(config?.client_id || '').trim(),
-      })
-      if (!res?.success || !res.data?.login_id) {
-        throw new Error(res?.message || '发起光鸭扫码授权失败')
-      }
-      const qrText = String(res.data.qr_content || res.data.verification_url || '').trim()
-      if (!qrText) {
-        throw new Error('后端未返回有效的二维码链接')
-      }
-      const dataUrl = await QRCode.toDataURL(qrText, {
-        width: 184,
-        margin: 1,
-        color: { dark: '#111827', light: '#ffffff' },
-      })
-      return {
-        loginId: res.data.login_id,
-        dataUrl,
-        expiresIn: Number(res.data.expires_in) || 120,
-        interval: Number(res.data.interval) || 3,
+        if (!res?.success || !loginId) {
+          throw new Error(res?.message || '发起光鸭扫码授权失败')
+        }
+        const qrText = String(res.data?.qr_content || res.data?.verification_url || '').trim()
+        if (!qrText) {
+          void api.post('cloud/guangya/qr/cancel', { login_id: loginId }).catch(() => null)
+          throw new Error('后端未返回有效的二维码链接')
+        }
+        const dataUrl = await QRCode.toDataURL(qrText, {
+          width: 184,
+          margin: 1,
+          color: { dark: '#111827', light: '#ffffff' },
+        })
+        if (isRunStale()) {
+          void api.post('cloud/guangya/qr/cancel', { login_id: loginId }).catch(() => null)
+          return { stale: true as const, runId }
+        }
+        return {
+          stale: false as const,
+          runId,
+          loginId,
+          dataUrl,
+          expiresIn: Number(res.data?.expires_in) || 120,
+          interval: Number(res.data?.interval) || 3,
+        }
+      } finally {
+        if (startAbortRef.current === controller) {
+          startAbortRef.current = null
+        }
       }
     },
     onSuccess: data => {
+      if (
+        data.stale ||
+        !mountedRef.current ||
+        !openRef.current ||
+        authTabRef.current !== 'qr' ||
+        activeRunIdRef.current !== data.runId
+      ) {
+        if (!data.stale && data.loginId) {
+          void api.post('cloud/guangya/qr/cancel', { login_id: data.loginId }).catch(() => null)
+        }
+        return
+      }
       activeLoginRef.current = data.loginId
       setQrLoginId(data.loginId)
       setQrImageUrl(data.dataUrl)
@@ -218,6 +339,9 @@ export function CloudGuangyaAuthPanel({
       setQrHint('请打开光鸭云盘 App 扫一扫确认登录')
     },
     onError: err => {
+      if (isAbortLikeError(err) || !mountedRef.current || !openRef.current || authTabRef.current !== 'qr') {
+        return
+      }
       setQrStatus('failed')
       const msg = err instanceof Error ? err.message : '发起光鸭扫码失败'
       setQrHint(msg)
@@ -226,40 +350,81 @@ export function CloudGuangyaAuthPanel({
   })
 
   const testMut = useMutation({
-    mutationFn: () =>
-      api.post<{ success?: boolean; message?: string; data?: CloudGuangyaStatusInfo }>('cloud/guangya/test', {
-        refresh_token: String(config?.refresh_token || '').trim(),
-        access_token: String(config?.access_token || '').trim(),
-        client_id: String(config?.client_id || '').trim(),
-        root_id: String(config?.root_id || '').trim(),
-      }),
-    onSuccess: res => {
-      if (res?.success && res.data) {
-        setTestedInfo(res.data)
+    mutationFn: async () => {
+      abortInFlightTestRequest()
+      const runId = testRunIdRef.current
+      const controller = new AbortController()
+      testAbortRef.current = controller
+      const rawRT = String(config?.refresh_token || '').trim()
+      const rawAT = String(config?.access_token || '').trim()
+      const clientId = String(config?.client_id || '').trim()
+      const rootId = String(config?.root_id || '').trim()
+      // 脱敏掩码（****** 或 XX******YY）不作为明文 token 回传，交由后端继承已存凭据并叠加草稿 client_id / root_id 合并测试
+      const payload: Record<string, string> = {
+        client_id: clientId,
+        root_id: rootId,
+      }
+      if (rawRT && !isMaskedSecretValue(rawRT)) {
+        payload.refresh_token = rawRT
+      }
+      if (rawAT && !isMaskedSecretValue(rawAT)) {
+        payload.access_token = rawAT
+      }
+      try {
+        const res = await api.post<{ success?: boolean; message?: string; data?: CloudGuangyaStatusInfo }>(
+          'cloud/guangya/test',
+          payload,
+          { signal: controller.signal },
+        )
+        return { res, runId }
+      } finally {
+        if (testAbortRef.current === controller) {
+          testAbortRef.current = null
+        }
+      }
+    },
+    onSuccess: ({ res, runId }) => {
+      if (!mountedRef.current || !openRef.current || testRunIdRef.current !== runId) {
+        return
+      }
+      if (res?.success) {
+        if (res.data) {
+          setTestedInfo({ configured: true, healthy: true, ...res.data })
+        }
         toast.success(res.message || '光鸭云盘连接正常')
       } else {
         toast.error(res?.message || '光鸭云盘连接测试失败')
       }
     },
     onError: err => {
+      if (isAbortLikeError(err) || !mountedRef.current || !openRef.current) {
+        return
+      }
       toast.error(err instanceof Error ? err.message : '光鸭云盘连接测试失败')
     },
   })
 
   const clearMut = useMutation({
     mutationFn: () => api.delete<{ success?: boolean; message?: string }>('cloud/guangya/auth'),
+    onMutate: () => {
+      // 清除凭据前立即中止在途测试连接，杜绝慢响应在清除后回写旧账号 testedInfo
+      abortInFlightTestRequest()
+    },
     onSuccess: res => {
       if (res && res.success === false) {
         toast.error(res.message || '清除光鸭云盘凭据失败')
         return
       }
+      abortInFlightTestRequest()
       setConfirmClear(false)
       setTestedInfo(null)
       setQrStatus('idle')
       setQrHint('')
       toast.success(res?.message || '已清除光鸭云盘凭据')
+      queryClient.removeQueries({ queryKey: ['cloud', 'guangya', 'offline'] })
       void statusQ.refetch()
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'status'] })
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'offline'] })
       void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'guangya'] })
       void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
@@ -335,6 +500,7 @@ export function CloudGuangyaAuthPanel({
           size="xs"
           value={authTab}
           onValueChange={v => {
+            authTabRef.current = v
             setAuthTab(v)
             if (v !== 'qr') void cancelActiveQR(true)
           }}

@@ -632,7 +632,11 @@ export function Cloud115Widget({
   account,
   guard,
   cloud139,
+  cloud139Loading = false,
+  cloud139Error,
   cloudGuangya,
+  cloudGuangyaLoading = false,
+  cloudGuangyaError,
   loading,
   error,
   guardError,
@@ -650,7 +654,11 @@ export function Cloud115Widget({
       })
     | null
   cloud139?: Cloud139StatusInfo | null
+  cloud139Loading?: boolean
+  cloud139Error?: unknown
   cloudGuangya?: CloudGuangyaStatusInfo | null
+  cloudGuangyaLoading?: boolean
+  cloudGuangyaError?: unknown
   loading: boolean
   guardError?: unknown
 } & WidgetQueryStateProps) {
@@ -666,7 +674,9 @@ export function Cloud115Widget({
       (!isUnconfigured && (guard?.has_cookie || guard?.has_openapi)),
   )
   const c139Configured = Boolean(cloud139?.configured)
+  const c139HasError = Boolean(cloud139Error)
   const gyConfigured = Boolean(cloudGuangya?.configured)
+  const gyHasError = Boolean(cloudGuangyaError)
 
   const [selectedCloud, setSelectedCloud] = useState<'u115' | 'u139' | 'guangya'>(() => {
     try {
@@ -677,28 +687,35 @@ export function Cloud115Widget({
     }
     return 'u115'
   })
+  // 区分「自动初始兜底」与「用户显式点击切换 Tab」：用户点击后严格遵循其选择，杜绝弹回串显示
+  const [userPickedCloud, setUserPickedCloud] = useState(false)
 
   const availableClouds: Array<'u115' | 'u139' | 'guangya'> = ['u115']
-  if (c139Configured) availableClouds.push('u139')
-  if (gyConfigured) availableClouds.push('guangya')
+  if (c139Configured || c139HasError) availableClouds.push('u139')
+  if (gyConfigured || gyHasError) availableClouds.push('guangya')
 
-  const activeCloud: 'u115' | 'u139' | 'guangya' = availableClouds.includes(selectedCloud)
-    ? selectedCloud === 'u115' && !configured && !error && !guardError
+  const fallbackCloud: 'u115' | 'u139' | 'guangya' = configured
+    ? 'u115'
+    : c139Configured
+      ? 'u139'
+      : gyConfigured
+        ? 'guangya'
+        : c139HasError
+          ? 'u139'
+          : gyHasError
+            ? 'guangya'
+            : 'u115'
+
+  const activeCloud: 'u115' | 'u139' | 'guangya' = !availableClouds.includes(selectedCloud)
+    ? fallbackCloud
+    : !userPickedCloud && selectedCloud === 'u115' && !configured && (c139Configured || gyConfigured)
       ? c139Configured
         ? 'u139'
-        : gyConfigured
-          ? 'guangya'
-          : 'u115'
+        : 'guangya'
       : selectedCloud
-    : configured
-      ? 'u115'
-      : c139Configured
-        ? 'u139'
-        : gyConfigured
-          ? 'guangya'
-          : 'u115'
 
   const switchCloud = (next: 'u115' | 'u139' | 'guangya') => {
+    setUserPickedCloud(true)
     setSelectedCloud(next)
     try {
       localStorage.setItem(DASHBOARD_CLOUD_TAB_KEY, next)
@@ -813,7 +830,7 @@ export function Cloud115Widget({
       ? cloud139.available
       : Math.max(0, c139Total - c139Used)
   const c139Pct = c139Total > 0 ? Math.min(100, Math.max(0, (c139Used / c139Total) * 100)) : 0
-  const c139Healthy = c139Configured && cloud139?.healthy !== false
+  const c139Healthy = c139Configured && cloud139?.healthy !== false && !c139HasError
   const c139Days =
     typeof cloud139?.expires_in_days === 'number' && Number.isFinite(cloud139.expires_in_days)
       ? cloud139.expires_in_days
@@ -826,20 +843,24 @@ export function Cloud115Widget({
     return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('zh-CN')
   })()
   const c139ModeLabel = cloud139?.mode === 'personal_old' ? '旧版个人云' : '新版个人云'
-  const c139DotStatus: 'ok' | 'warn' | 'err' | 'idle' = !c139Configured
-    ? 'idle'
-    : !c139Healthy
-      ? 'err'
-      : c139ExpiringSoon
-        ? 'warn'
-        : 'ok'
-  const c139StatusLabel = !c139Configured
-    ? '未连接'
-    : !c139Healthy
-      ? '异常'
-      : c139ExpiringSoon
-        ? '临期续期'
-        : '正常'
+  const c139DotStatus: 'ok' | 'warn' | 'err' | 'idle' = c139HasError
+    ? 'err'
+    : !c139Configured
+      ? 'idle'
+      : !c139Healthy
+        ? 'err'
+        : c139ExpiringSoon
+          ? 'warn'
+          : 'ok'
+  const c139StatusLabel = c139HasError
+    ? '加载失败'
+    : !c139Configured
+      ? '未连接'
+      : !c139Healthy
+        ? '异常'
+        : c139ExpiringSoon
+          ? '临期续期'
+          : '正常'
 
   const gyTotal = cloudGuangya?.total || 0
   const gyUsed =
@@ -853,12 +874,41 @@ export function Cloud115Widget({
       ? cloudGuangya.available
       : Math.max(0, gyTotal - gyUsed)
   const gyPct = gyTotal > 0 ? Math.min(100, Math.max(0, (gyUsed / gyTotal) * 100)) : 0
-  const gyHealthy = gyConfigured && cloudGuangya?.healthy !== false
-  const gyDotStatus: 'ok' | 'warn' | 'err' | 'idle' = !gyConfigured ? 'idle' : !gyHealthy ? 'err' : 'ok'
-  const gyStatusLabel = !gyConfigured ? '未连接' : !gyHealthy ? '异常' : '正常'
+  const gyHealthy = gyConfigured && cloudGuangya?.healthy !== false && !gyHasError
+  const gyDotStatus: 'ok' | 'warn' | 'err' | 'idle' = gyHasError
+    ? 'err'
+    : !gyConfigured
+      ? 'idle'
+      : !gyHealthy
+        ? 'err'
+        : 'ok'
+  const gyStatusLabel = gyHasError
+    ? '加载失败'
+    : !gyConfigured
+      ? '未连接'
+      : !gyHealthy
+        ? '异常'
+        : '正常'
 
-  // 主账号与风控接口报错且本地无可用账号数据时，展示错误重试态而非误报「尚未连接」
-  const cardError = activeCloud === 'u115' && !configured && (error || guardError) ? error || guardError : null
+  // 按当前选中云独立判定错误态，不让单云报错遮蔽另一健康云盘
+  const cardError =
+    activeCloud === 'u115'
+      ? !configured && (error || guardError)
+        ? error || guardError
+        : null
+      : activeCloud === 'guangya'
+        ? !gyConfigured && cloudGuangyaError
+          ? cloudGuangyaError
+          : null
+        : !c139Configured && cloud139Error
+          ? cloud139Error
+          : null
+  const cardErrorTitle =
+    activeCloud === 'guangya'
+      ? '光鸭云盘状态加载失败'
+      : activeCloud === 'u139'
+        ? '移动云盘状态加载失败'
+        : '115 网盘状态加载失败'
   const activeDotStatus =
     activeCloud === 'u139' ? c139DotStatus : activeCloud === 'guangya' ? gyDotStatus : guardDotStatus
   const activeStatusLabel =
@@ -872,7 +922,7 @@ export function Cloud115Widget({
       title={activeTitle}
       className="h-full min-h-[168px]"
       error={cardError}
-      errorTitle="115 网盘状态加载失败"
+      errorTitle={cardErrorTitle}
       onRetry={onRetry}
       retrying={retrying}
       append={
@@ -895,7 +945,7 @@ export function Cloud115Widget({
                         'h-1.5 w-1.5 rounded-full',
                         guardDotStatus === 'ok'
                           ? 'bg-[var(--status-ok)]'
-                          : guardDotStatus === 'err'
+                          : guardDotStatus === 'err' || (!configured && Boolean(error || guardError))
                             ? 'bg-[var(--status-err)]'
                             : guardDotStatus === 'warn'
                               ? 'bg-[var(--status-warn)]'
@@ -904,7 +954,7 @@ export function Cloud115Widget({
                     />
                   ),
                 },
-                ...(c139Configured
+                ...(c139Configured || c139HasError
                   ? [
                       {
                         value: 'u139' as const,
@@ -927,7 +977,7 @@ export function Cloud115Widget({
                       },
                     ]
                   : []),
-                ...(gyConfigured
+                ...(gyConfigured || gyHasError
                   ? [
                       {
                         value: 'guangya' as const,
@@ -968,6 +1018,26 @@ export function Cloud115Widget({
       }
     >
       {activeCloud === 'guangya' ? (
+        cloudGuangyaLoading && !cloudGuangya ? (
+          <div className="space-y-3 my-auto">
+            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-5 w-40" />
+            <Skeleton className="h-2 w-full" />
+          </div>
+        ) : !gyConfigured ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-2 py-4 text-center">
+            <span className="h-9 w-9 rounded-xl bg-[var(--tone-amber-soft)] text-[var(--tone-amber)] flex items-center justify-center">
+              <Cloud className="h-4 w-4" />
+            </span>
+            <div className="text-xs font-medium text-[var(--fg-secondary)]">尚未连接光鸭云盘</div>
+            <Link
+              to="/cloud"
+              className="mp-touch-target inline-flex items-center text-[12px] font-medium text-[var(--accent-text)] hover:underline"
+            >
+              前往云盘工作台扫码授权
+            </Link>
+          </div>
+        ) : (
         <div className="flex-1 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between gap-2 min-w-0">
             <div className="flex items-center gap-2 min-w-0">
@@ -979,7 +1049,7 @@ export function Cloud115Widget({
                   <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
                     {cloudGuangya?.user_name || cloudGuangya?.user_id_masked || '光鸭云盘'}
                   </span>
-                  <Badge tone="ok">已授权</Badge>
+                  <Badge tone={gyHealthy ? 'ok' : 'err'}>{gyHealthy ? '已授权' : '连接异常'}</Badge>
                 </div>
                 <div className="mt-1 mp-text-ui text-[var(--fg-muted)] tabular-nums">
                   {cloudGuangya?.user_id_masked ? (
@@ -1025,8 +1095,50 @@ export function Cloud115Widget({
               </div>
             </div>
           )}
+          {!gyHealthy && (
+            <div
+              role="alert"
+              className="rounded-[9px] bg-[var(--status-err-soft)] px-2.5 py-2 flex items-center justify-between gap-2 mp-text-ui text-[var(--status-err)]"
+            >
+              <span className="inline-flex items-center gap-1.5 truncate font-medium">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  {cloudGuangya?.error ||
+                    (cloudGuangyaError instanceof Error ? cloudGuangyaError.message : '光鸭云盘连接异常，请检查凭据')}
+                </span>
+              </span>
+              <Link
+                to="/cloud"
+                className="mp-touch-target shrink-0 inline-flex items-center gap-0.5 font-semibold hover:underline whitespace-nowrap"
+              >
+                前往处理
+                <ArrowUpRight className="h-3 w-3" />
+              </Link>
+            </div>
+          )}
         </div>
+        )
       ) : activeCloud === 'u139' ? (
+        cloud139Loading && !cloud139 ? (
+          <div className="space-y-3 my-auto">
+            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-5 w-40" />
+            <Skeleton className="h-2 w-full" />
+          </div>
+        ) : !c139Configured ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-2 py-4 text-center">
+            <span className="h-9 w-9 rounded-xl bg-[var(--tone-cyan-soft)] text-[var(--tone-cyan)] flex items-center justify-center">
+              <Cloud className="h-4 w-4" />
+            </span>
+            <div className="text-xs font-medium text-[var(--fg-secondary)]">尚未连接中国移动云盘</div>
+            <Link
+              to="/cloud"
+              className="mp-touch-target inline-flex items-center text-[12px] font-medium text-[var(--accent-text)] hover:underline"
+            >
+              前往云盘工作台配置
+            </Link>
+          </div>
+        ) : (
         <div className="flex-1 flex flex-col justify-between gap-3">
           {/* 移动云盘账号摘要 */}
           <div className="flex items-center justify-between gap-2 min-w-0">
@@ -1118,6 +1230,7 @@ export function Cloud115Widget({
             </div>
           )}
         </div>
+        )
       ) : loading ? (
         <div className="space-y-3 my-auto">
           <Skeleton className="h-10 w-full" />

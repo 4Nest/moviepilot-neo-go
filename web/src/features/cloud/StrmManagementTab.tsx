@@ -341,6 +341,13 @@ export function StrmManagementTab({
   const strmItems = strmRecordsQ.data?.items || []
   const strmHasMore = Boolean(strmRecordsQ.data?.hasMore)
 
+  // 删光第 ≥2 页记录后自动回退到有效上一页，避免停留在空页死锁
+  useEffect(() => {
+    if (strmRecordsQ.isSuccess && !strmRecordsQ.isFetching && strmItems.length === 0 && strmPage > 0) {
+      setStrmPage(prev => Math.max(0, prev - 1))
+    }
+  }, [strmRecordsQ.isSuccess, strmRecordsQ.isFetching, strmItems.length, strmPage])
+
   const generateMut = useMutation({
     mutationFn: (vars: { mappingId?: string; storageSlug?: string; cloudDir?: string; strmDir?: string; mode: string }) =>
       api.post<ApiWriteResult>('cloud/strm/generate', {
@@ -970,10 +977,25 @@ export function StrmManagementTab({
               onRetry={() => void strmRecordsQ.refetch()}
               className="py-10"
             />
-          ) : strmItems.length === 0 ? (
+          ) : strmItems.length === 0 && strmPage === 0 ? (
             <EmptyState title="暂无 STRM 记录" className="py-10" />
           ) : (
             <>
+              {strmItems.length === 0 ? (
+                <EmptyState
+                  title="当前页暂无 STRM 记录"
+                  className="py-10"
+                  action={
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setStrmPage(prev => Math.max(0, prev - 1))}
+                    >
+                      返回上一页
+                    </Button>
+                  }
+                />
+              ) : (
               <ScrollArea maxHeight={540}>
                 <div className="divide-y divide-[var(--mp-hairline)] pb-1">
                 {strmItems.map(rec => {
@@ -1112,6 +1134,7 @@ export function StrmManagementTab({
                 })}
                 </div>
               </ScrollArea>
+              )}
               <div className="relative z-[1] px-4 py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="text-xs text-[var(--fg-muted)] tabular-nums">
                   第 {strmPage + 1} 页 · 本页 {strmItems.length} 条
