@@ -261,9 +261,25 @@ func TestIssue558_PluginMetadataAdapterGetTMDBAndMatchTMDBErrors(t *testing.T) {
 	}))
 	defer tmdbSrv.Close()
 
+	doubanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/rexxar/subject/404001" || r.URL.Path == "/web/subject/404001/":
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/rexxar/subject/35004031" || r.URL.Path == "/web/subject/35004031/":
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/rexxar/subject/403001" || r.URL.Path == "/web/subject/403001/":
+			w.WriteHeader(http.StatusForbidden)
+		case r.URL.Path == "/rexxar/subject/500001" || r.URL.Path == "/web/subject/500001/":
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer doubanSrv.Close()
+
 	configuredMeta := &pluginMetadataAdapter{
 		tmdb:   metadata.NewTMDBClient(metadata.TMDBConfig{APIKeyOrToken: "test-key", BaseURL: tmdbSrv.URL}),
-		douban: metadata.NewDoubanClient(metadata.DoubanConfig{}),
+		douban: metadata.NewDoubanClient(metadata.DoubanConfig{RexxarBaseURL: doubanSrv.URL + "/rexxar", WebBaseURL: doubanSrv.URL + "/web"}),
 	}
 	if _, err := configuredMeta.GetTMDB(ctx, "movie", 404001, ""); !errors.Is(err, pluginhost.ErrMetadataNotFound) {
 		t.Fatalf("GetTMDB 404 应返回 ErrMetadataNotFound，实际=%v", err)
@@ -273,6 +289,18 @@ func TestIssue558_PluginMetadataAdapterGetTMDBAndMatchTMDBErrors(t *testing.T) {
 	}
 	if _, err := configuredMeta.GetDouban(ctx, "invalid-id", "tv"); !errors.Is(err, pluginhost.ErrMetadataInvalidParam) {
 		t.Fatalf("GetDouban 无效 ID 应返回 ErrMetadataInvalidParam，实际=%v", err)
+	}
+	if _, err := configuredMeta.GetDouban(ctx, "404001", "tv"); !errors.Is(err, pluginhost.ErrMetadataNotFound) {
+		t.Fatalf("GetDouban 404 应返回 ErrMetadataNotFound，实际=%v", err)
+	}
+	if _, err := configuredMeta.GetDouban(ctx, "35004031", "tv"); !errors.Is(err, pluginhost.ErrMetadataNotFound) {
+		t.Fatalf("GetDouban 含 500/403 数字的 404 ID 应返回 ErrMetadataNotFound，实际=%v", err)
+	}
+	if rlRes, err := configuredMeta.GetDouban(ctx, "403001", "tv"); err != nil || rlRes == nil || !rlRes.RateLimited {
+		t.Fatalf("GetDouban 403 限流应保持 RateLimited=true 不回归，实际 res=%+v err=%v", rlRes, err)
+	}
+	if errRes, err := configuredMeta.GetDouban(ctx, "500001", "tv"); err != nil || errRes == nil || errRes.RateLimited || errRes.Error == "" {
+		t.Fatalf("GetDouban 上游 500 应保持原有 DoubanMetadataResponse.Error 语义，实际 res=%+v err=%v", errRes, err)
 	}
 
 	unconfiguredTMDB := &pluginMetadataAdapter{

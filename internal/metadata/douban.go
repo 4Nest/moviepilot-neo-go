@@ -286,27 +286,13 @@ func (c *DoubanClient) GetSubjectWithOptions(ctx context.Context, idOrURL string
 }
 
 // isDoubanNotFoundErr 判断单通道豆瓣错误是否为明确的条目不存在（HTTP 404 或页面不存在），
-// 严格排除限流/封禁（403/429）、5xx 及网络瞬时故障。
+// 严格排除限流/封禁（403/429）、5xx 及网络瞬时故障，且不对裸三位数字做子串误匹配。
 func isDoubanNotFoundErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrDoubanRateLimited) {
-		return false
-	}
 	low := strings.ToLower(err.Error())
-	if strings.Contains(low, "401") ||
-		strings.Contains(low, "403") ||
-		strings.Contains(low, "429") ||
-		strings.Contains(low, "500") ||
-		strings.Contains(low, "502") ||
-		strings.Contains(low, "503") ||
-		strings.Contains(low, "504") ||
-		strings.Contains(low, "timeout") ||
-		strings.Contains(low, "deadline") ||
-		strings.Contains(low, "connection") ||
-		strings.Contains(low, "proxy") ||
-		strings.Contains(low, "canceled") {
+	if hasMetadataNonNotFoundErrorSignal(err, low) {
 		return false
 	}
 	return strings.Contains(low, "http 404") || strings.Contains(low, "豆瓣条目不存在")
@@ -474,7 +460,9 @@ func (c *DoubanClient) fetchWebSubjectFallback(ctx context.Context, subjectID st
 				strings.Contains(lowTitle, "安全验证") ||
 				strings.Contains(lowTitle, "captcha") ||
 				strings.Contains(lowTitle, "forbidden") ||
-				strings.Contains(lowTitle, "403") {
+				lowTitle == "403" ||
+				strings.Contains(lowTitle, "403 ") ||
+				strings.Contains(lowTitle, " 403") {
 				return nil, fmt.Errorf("%w: Web 返回拦截页 (%s)", ErrDoubanRateLimited, title)
 			}
 			if strings.Contains(lowTitle, "页面不存在") || strings.Contains(lowTitle, "404") || strings.Contains(lowTitle, "not found") {

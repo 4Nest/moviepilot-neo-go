@@ -75,6 +75,8 @@ func TestIssue558_MetadataBridgeHTTPStatusMappingForBuiltinSources(t *testing.T)
 				switch doubanID {
 				case "bad":
 					return nil, fmt.Errorf("%w: 无效的豆瓣条目 ID", ErrMetadataInvalidParam)
+				case "404":
+					return nil, fmt.Errorf("%w: 未找到豆瓣条目 404", ErrMetadataNotFound)
 				case "unavail":
 					return nil, fmt.Errorf("%w: 豆瓣客户端未初始化", ErrMetadataUnavailable)
 				default:
@@ -176,6 +178,9 @@ func TestIssue558_MetadataBridgeHTTPStatusMappingForBuiltinSources(t *testing.T)
 	}
 	if rec := getReq("/host/v1/metadata/douban/bad"); rec.Code != http.StatusBadRequest {
 		t.Fatalf("/host/v1/metadata/douban/bad 预期 400，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := getReq("/host/v1/metadata/douban/404"); rec.Code != http.StatusNotFound {
+		t.Fatalf("/host/v1/metadata/douban/404 预期 404，实际 %d: %s", rec.Code, rec.Body.String())
 	}
 	if rec := getReq("/host/v1/metadata/douban/unavail"); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("/host/v1/metadata/douban/unavail 预期 503，实际 %d: %s", rec.Code, rec.Body.String())

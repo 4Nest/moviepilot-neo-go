@@ -18,7 +18,7 @@ func TestIssue558_NonIMDBNotFoundAndNegCacheReturnErrNoMetadataResult(t *testing
 	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/find/999999":
+		case "/find/999999", "/find/30429001":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"movie_results": []any{},
 				"tv_results":    []any{},
@@ -42,6 +42,13 @@ func TestIssue558_NonIMDBNotFoundAndNegCacheReturnErrNoMetadataResult(t *testing
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = w.Write([]byte(`<html><head><title>页面不存在 (豆瓣)</title></head><body>404</body></html>`))
+		case strings.Contains(r.URL.Path, "/subject/35004031"):
+			if strings.HasPrefix(r.URL.Path, "/rexxar/") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><head><title>页面不存在 35004031 (豆瓣)</title></head><body>404</body></html>`))
 		case strings.Contains(r.URL.Path, "/subject/500001"):
 			w.WriteHeader(http.StatusInternalServerError)
 		case strings.Contains(r.URL.Path, "/subject/403404"):
@@ -118,12 +125,17 @@ func TestIssue558_NonIMDBNotFoundAndNegCacheReturnErrNoMetadataResult(t *testing
 	}{
 		{name: "douban-404", q: ScrapeQuery{DoubanID: "404001", MediaType: domain.MediaTypeTV, Lightweight: true}},
 		{name: "douban-web-not-found-page", q: ScrapeQuery{DoubanID: "404002", MediaType: domain.MediaTypeTV, Lightweight: true}},
+		{name: "douban-404-id-contains-500-403", q: ScrapeQuery{DoubanID: "35004031", MediaType: domain.MediaTypeTV, Lightweight: true}},
 		{name: "bangumi-404", q: ScrapeQuery{BangumiID: 404001, MediaType: domain.MediaTypeTV, Lightweight: true}},
+		{name: "bangumi-404-id-contains-500-403", q: ScrapeQuery{BangumiID: 35004031, MediaType: domain.MediaTypeTV, Lightweight: true}},
+		{name: "bangumi-404-id-contains-401", q: ScrapeQuery{BangumiID: 26401999, MediaType: domain.MediaTypeTV, Lightweight: true}},
 		{name: "anilist-404", q: ScrapeQuery{AniListID: 404001, MediaType: domain.MediaTypeTV, Lightweight: true}},
 		{name: "anilist-null", q: ScrapeQuery{AniListID: 404002, MediaType: domain.MediaTypeTV, Lightweight: true}},
 		{name: "anilist-graphql-not-found", q: ScrapeQuery{AniListID: 404003, MediaType: domain.MediaTypeTV, Lightweight: true}},
 		{name: "tvdb-404", q: ScrapeQuery{TVDBID: "999999", MediaType: domain.MediaTypeTV, Lightweight: true}},
+		{name: "tvdb-404-id-contains-429", q: ScrapeQuery{TVDBID: "30429001", MediaType: domain.MediaTypeTV, Lightweight: true}},
 		{name: "tmdb-404", q: ScrapeQuery{TMDBID: 404001, MediaType: domain.MediaTypeMovie, Lightweight: true}},
+		{name: "tmdb-404-id-contains-500-403", q: ScrapeQuery{TMDBID: 35004031, MediaType: domain.MediaTypeMovie, Lightweight: true}},
 	}
 	for _, tc := range notFoundCases {
 		t.Run(tc.name, func(t *testing.T) {

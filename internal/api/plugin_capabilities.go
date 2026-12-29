@@ -2317,13 +2317,19 @@ func (a *pluginMetadataAdapter) GetDouban(ctx context.Context, doubanID string, 
 				Error:       err.Error(),
 			}, nil
 		}
+		if errors.Is(err, metadata.ErrNoMetadataResult) {
+			return nil, fmt.Errorf("%w: 未找到豆瓣条目 %s", pluginhost.ErrMetadataNotFound, id)
+		}
+		if errors.Is(err, metadata.ErrMetadataProviderUnavailable) {
+			return nil, fmt.Errorf("%w: %v", pluginhost.ErrMetadataUnavailable, err)
+		}
 		return &pluginsdk.DoubanMetadataResponse{
 			DoubanID: id,
 			Error:    err.Error(),
 		}, nil
 	}
 	if info == nil {
-		return &pluginsdk.DoubanMetadataResponse{DoubanID: id}, nil
+		return nil, fmt.Errorf("%w: 未找到豆瓣条目 %s", pluginhost.ErrMetadataNotFound, id)
 	}
 	mt := ""
 	switch info.Type {
