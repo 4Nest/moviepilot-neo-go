@@ -266,6 +266,13 @@ func FormatMCPToolName(pluginID, toolName string) string {
 }
 
 // CronJobSpec 描述插件声明的定时巡检任务。
+//
+// 宿主动态 Cron 与 manifest 静态 Cron 均仅支持单一标准 5 段 Vixie Cron 语义（min hour dom mon dow）：
+//   - 星期段（dow）：0 与 7 均代表周日、1=周一…6=周六，支持大小写不敏感英文缩写 sun..sat（含 mon-fri、sat-sun、fri-sun 等范围，禁止名称与数字混用如 mon-5）；
+//   - 月份段（mon）：1..12，支持大小写不敏感英文缩写 jan..dec（单值、逗号列表、范围与合法步长）；
+//   - 日期（dom）与星期（dow）同时为非通配（非 "*"）时遵循标准 Vixie 逻辑或（OR）语义；
+//   - 不支持 APScheduler 3.x 特有语义（0=周一、DOM/DOW AND、last），从 MoviePilot V3 移植插件时需在插件侧完成转换；
+//   - 非法表达式（含空表达式、步长越界或非法范围）在清单校验与动态注册/更新（Init）时会直接返回错误。
 type CronJobSpec struct {
 	ID          string `yaml:"id" json:"id"`
 	Name        string `yaml:"name" json:"name"`
@@ -564,6 +571,15 @@ func (m *Manifest) Normalize() {
 		m.MCPTools[i].Action = act
 	}
 
+	// 规范化静态定时任务声明
+	for i := range m.CronJobs {
+		m.CronJobs[i].ID = strings.TrimSpace(m.CronJobs[i].ID)
+		m.CronJobs[i].Name = strings.TrimSpace(m.CronJobs[i].Name)
+		m.CronJobs[i].Expr = strings.TrimSpace(m.CronJobs[i].Expr)
+		m.CronJobs[i].Action = strings.TrimSpace(m.CronJobs[i].Action)
+		m.CronJobs[i].Description = strings.TrimSpace(m.CronJobs[i].Description)
+	}
+
 	// 去重并规范化列表字段
 	m.Permissions = dedupStrings(m.Permissions)
 	m.Hooks = dedupStrings(m.Hooks)
@@ -803,6 +819,22 @@ func (m *Manifest) Validate() error {
 			return fmt.Errorf("插件 %s 的 MCP 工具完整名称超过 64 字符上限: %q", m.ID, tool.Name)
 		}
 		seenMCP[tool.Name] = struct{}{}
+	}
+
+	// 静态定时任务校验（标准 5 段 Vixie Cron，拒绝空 ID、重复 ID 与非法表达式）
+	seenCron := make(map[string]struct{}, len(m.CronJobs))
+	for i, job := range m.CronJobs {
+		jobID := strings.TrimSpace(job.ID)
+		if jobID == "" {
+			return fmt.Errorf("插件 %s 的 cron_jobs[%d] 缺少 id 字段", m.ID, i)
+		}
+		if _, dup := seenCron[jobID]; dup {
+			return fmt.Errorf("插件 %s 存在重复的 cron_jobs.id: %q", m.ID, jobID)
+		}
+		seenCron[jobID] = struct{}{}
+		if err := ValidateCronExpr(job.Expr); err != nil {
+			return fmt.Errorf("插件 %s 的 cron_jobs[%q] 表达式无效: %w", m.ID, jobID, err)
+		}
 	}
 
 	// 外部二进制依赖名校验

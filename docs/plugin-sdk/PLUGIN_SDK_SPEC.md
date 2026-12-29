@@ -120,7 +120,7 @@ action_routes:
 exports:
   - sync_subtitle
 
-# 声明式定时任务（标准 5 段 Cron）
+# 声明式定时任务（单一标准 5 段 Vixie Cron：分 时 日 月 周，支持 jan..dec / sun..sat，不支持 APScheduler 3.x 特有语义）
 cron_jobs:
   - id: catchup_transfers
     name: 整理历史游标补拉
@@ -485,6 +485,25 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
    - **触发点**：管理员调用 `POST /api/v1/plugin/{id}/reset` 或执行带数据清理的卸载（`purge_data=true`）清空插件配置与 KV 数据之前。
    - **请求 (`PluginDataResetRequest`)**：`plugin_id`、`storage_namespace`、`reset_scope`（`reset` \| `uninstall_purge`）、`reason`。仅向声明该 Hook 且处于运行态的**目标插件自身**发送，默认严格 `5s` 超时。
    - **响应 (`PluginDataResetResponse`)**：`ok`、`message`、`restored_count`。无论插件返回成功、错误还是超时，宿主均记录日志并继续完成数据清空与后续步骤，绝不阻断管理员操作。
+
+### 4.3 声明式与动态定时任务（Cron）语义与校验契约
+
+宿主内置的插件定时调度器（覆盖 `manifest.yaml` 中的静态 `cron_jobs` 与 `/_internal/init`、`/_internal/health` 上报的动态 `cron_jobs`）**仅支持单一标准 5 段 Vixie Cron 语义**（`min hour dom mon dow`）：
+
+| 字段 | 范围 | 支持的英文缩写（大小写不敏感） | 步长上限 | 说明 |
+|---|---|---|---|---|
+| 第 1 段：分钟 (`min`) | `0..59` | 无 | `1..59` | 拒绝 `*/0`、`*/60` 等非法步长 |
+| 第 2 段：小时 (`hour`) | `0..23` | 无 | `1..23` | 拒绝 `*/24` |
+| 第 3 段：日期 (`dom`) | `1..31` | 无 | `1..30` | 拒绝 `last`、`L`、`W`、`?` |
+| 第 4 段：月份 (`mon`) | `1..12` | `jan`..`dec` | `1..11` | 支持单值、逗号列表、范围（如 `jan-mar`）与步长（如 `jan-dec/3`），禁止混用名称与数字（如 `jan-3`） |
+| 第 5 段：星期 (`dow`) | `0..7` | `sun`..`sat` | `1..6` | **`0` 与 `7` 均代表周日**，`1`=周一…`6`=周六；支持 `mon-fri`、`sat-sun`、`fri-sun` 等英文范围（右端 `sun` 折算为 `7`），禁止混用名称与数字（如 `mon-5`） |
+
+- **DOM / DOW 组合语义**：当第 3 段（`dom`）与第 5 段（`dow`）均为非通配（非 `*`）时，严格遵循标准 Vixie Cron **逻辑或（OR）**语义（满足任一条件即触发）。
+- **不支持 APScheduler 3.x 特有语义**：宿主**不提供** APScheduler 3.x 兼容模式，不支持 `0=周一`、`DOM/DOW AND` 与日期关键字 `last`；从 MoviePilot V3 移植插件时，需在插件侧自行转换为标准 5 段 Vixie 表达式（可调用 `pluginsdk.ValidateCronExpr` 预校验）。
+- **注册/更新严格报错与三态约定**：
+  - `InitResponse.CronJobs` / `HealthResponse.CronJobs` 遵循三态语义：`nil` 保留现有调度；`[]CronJobSpec{}` 显式清空动态调度；非空切片覆盖调度。
+  - `manifest.yaml` 静态清单加载/重载，以及 `/_internal/init`（启动与配置热更新）动态注册/更新 `CronJobs` 时，若包含空表达式、空/重复 `id` 或非法 5 段表达式，宿主**立即返回包含 `job_id` 与具体错误原因的错误**（配置热更新自动回滚旧配置），不静默吞错入表。
+  - `/_internal/health` 周期/即时心跳上报非法非空表达式时，宿主拒绝覆盖既有调度表并记录去重告警；调度扫描兜底路径遇解析失败亦会记录去重/限频告警日志（不再静默跳过）。
 
 ---
 
