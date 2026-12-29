@@ -1210,8 +1210,14 @@ func mergeMediaInfo(dst, src *domain.MediaInfo) {
 	if len(src.Genres) > 0 {
 		dst.Genres = dedupeStrings(append(dst.Genres, src.Genres...))
 	}
+	if len(src.Keywords) > 0 {
+		dst.Keywords = dedupeStrings(append(dst.Keywords, src.Keywords...))
+	}
 	if dst.ReleaseDate == "" {
 		dst.ReleaseDate = src.ReleaseDate
+	}
+	if dst.DigitalReleaseDate == "" {
+		dst.DigitalReleaseDate = src.DigitalReleaseDate
 	}
 	if dst.Runtime == 0 && src.Runtime > 0 {
 		dst.Runtime = src.Runtime

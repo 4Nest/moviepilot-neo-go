@@ -331,6 +331,35 @@ describe('CategoryYamlEditor visual interactions', () => {
       )
     })
   })
+
+  it('supports editing TMDB keywords and title regex conditions in visual builder', async () => {
+    const { putSpy } = renderEditor()
+    await waitFor(() => expect(screen.getByText('欧美剧')).toBeTruthy())
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑条件 欧美剧' }))
+
+    const kwInput = screen.getByLabelText('TMDB 关键词条件')
+    fireEvent.change(kwInput, { target: { value: 'tokusatsu' } })
+    fireEvent.keyDown(kwInput, { key: 'Enter' })
+
+    const titleInput = screen.getByLabelText('片名正则条件')
+    fireEvent.change(titleInput, { target: { value: '演唱会|Live' } })
+
+    fireEvent.click(screen.getByRole('button', { name: /保存分类/ }))
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledWith(
+        'media/category/config',
+        expect.objectContaining({
+          tv_rules: expect.arrayContaining([
+            {
+              name: '欧美剧',
+              conditions: { keywords: 'tokusatsu', title: '演唱会|Live' },
+            },
+          ]),
+        }),
+      )
+    })
+  })
 })
 
 describe('DirectoryCard dynamic category selector', () => {

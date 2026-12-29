@@ -122,13 +122,26 @@ function pad2(n: number): string {
 }
 
 /**
- * 将同一部剧在同一天播出的 1 集或多集合并为简洁集号徽标：
+ * 将同一部剧在同一天播出的 1 集或多集合并为简洁集号徽标；
+ * 若为电影发行排期（数字发行 / 院线上映），优先展示发行类型徽标：
+ * - 电影数字发行：数字发行
+ * - 电影院线上映：院线上映
  * - 单集：S01E184
  * - 连续多集：S01E05-E06
  * - 非连续多集：S01E05, E07
  */
-function formatDayEpisodesBadge(fallbackSeason: number | undefined, eps: SubscribeCalendarEpisode[]): string {
+function formatDayEpisodesBadge(
+  fallbackSeason: number | undefined,
+  eps: SubscribeCalendarEpisode[],
+  mediaType?: string,
+): string {
   if (eps.length === 0) return ''
+  const first = eps[0]
+  if (first?.date_type === 'digital') return '数字发行'
+  if (first?.date_type === 'theatrical') return '院线上映'
+  if (mediaType === '电影' && eps.every(e => !e.episode || e.episode <= 0)) {
+    return first?.name?.trim() || '即将发行'
+  }
   const sorted = [...eps].sort((a, b) => a.episode - b.episode)
   const season = sorted[0]?.season ?? fallbackSeason ?? 1
   const sPrefix = season >= 0 ? `S${pad2(season)}` : ''
@@ -145,13 +158,14 @@ function formatDayEpisodesBadge(fallbackSeason: number | undefined, eps: Subscri
 }
 
 /**
- * 提取有意义的单集标题；过滤空串与「第 X 集 / Episode X」等无信息占位名，无则不占空间。
+ * 提取有意义的单集标题；过滤空串、电影发行方式占位与「第 X 集 / Episode X」等无信息占位名，无则不占空间。
  */
 function resolveDayEpisodeTitle(eps: SubscribeCalendarEpisode[]): string | undefined {
   const seen = new Set<string>()
   const names: string[] = []
   const sorted = [...eps].sort((a, b) => a.episode - b.episode)
   for (const ep of sorted) {
+    if (ep.date_type === 'digital' || ep.date_type === 'theatrical') continue
     const cleaned = (ep.name || '').trim()
     if (!cleaned || PLACEHOLDER_EPISODE_TITLE_RE.test(cleaned) || seen.has(cleaned)) continue
     seen.add(cleaned)
@@ -554,13 +568,13 @@ export function BroadcastCalendarPage() {
           name: sub?.name || cal.name,
           season: cal.season ?? sub?.season,
           poster: sub?.poster || cal.poster,
-          episodeBadge: formatDayEpisodesBadge(cal.season ?? sub?.season, dayEps),
+          episodeBadge: formatDayEpisodesBadge(cal.season ?? sub?.season, dayEps, calMeta.type ?? sub?.type),
           episodeTitle: resolveDayEpisodeTitle(dayEps),
           tmdbid: calMeta.tmdbid,
           doubanid: calMeta.doubanid,
           bangumiid: calMeta.bangumiid,
           mediaId: calMeta.media_id,
-          mediaType: calMeta.type,
+          mediaType: calMeta.type ?? sub?.type,
           subscribe: sub,
         })
       }

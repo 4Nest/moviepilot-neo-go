@@ -2280,6 +2280,32 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 	if len(nfoFiles) > 0 {
 		firstNFO = nfoFiles[0]
 	}
+
+	// 手动刮削写入 NFO/图片资产后，自动触发已配置媒体服务器局部路径防抖刷新（失败静默降级不阻断刮削成功返回）
+	mediaServerRefreshed := false
+	var refreshedPaths []string
+	if len(writtenFiles) > 0 && s.deps.MediaServer != nil && len(s.deps.MediaServer.ListNames()) > 0 {
+		refreshSeen := make(map[string]struct{}, len(targets))
+		for _, tp := range targets {
+			p := strings.TrimSpace(tp)
+			if p == "" {
+				continue
+			}
+			if _, ok := refreshSeen[p]; ok {
+				continue
+			}
+			refreshSeen[p] = struct{}{}
+			if rerr := s.deps.MediaServer.ScheduleRefresh(ctx, "", p, media.Type); rerr != nil {
+				if logger != nil {
+					logger.WarnContext(ctx, "手动刮削后触发媒体服务器局部刷新失败（已降级忽略）", "path", p, "error", rerr.Error())
+				}
+				continue
+			}
+			mediaServerRefreshed = true
+			refreshedPaths = append(refreshedPaths, p)
+		}
+	}
+
 	msg := cleanPath + " 刮削完成"
 	if len(allWarnings) > 0 {
 		msg = fmt.Sprintf("%s 刮削完成（%d 条告警）", cleanPath, len(allWarnings))
@@ -2288,17 +2314,19 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 		Success: true,
 		Message: msg,
 		Data: map[string]any{
-			"path":              cleanPath,
-			"nfo_path":          firstNFO,
-			"nfo_files":         nfoFiles,
-			"written_files":     writtenFiles,
-			"skipped_files":     skippedFiles,
-			"warnings":          allWarnings,
-			"poster_path":       posterSavedPath,
-			"poster_downloaded": posterDownloaded,
-			"poster_error":      posterErr,
-			"media_info":        media,
-			"meta_info":         parsed,
+			"path":                   cleanPath,
+			"nfo_path":               firstNFO,
+			"nfo_files":              nfoFiles,
+			"written_files":          writtenFiles,
+			"skipped_files":          skippedFiles,
+			"warnings":               allWarnings,
+			"poster_path":            posterSavedPath,
+			"poster_downloaded":      posterDownloaded,
+			"poster_error":           posterErr,
+			"media_server_refreshed": mediaServerRefreshed,
+			"refreshed_paths":        refreshedPaths,
+			"media_info":             media,
+			"meta_info":              parsed,
 		},
 	})
 }

@@ -2535,22 +2535,22 @@ func (s *Server) handleSubscribeCalendar(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
-	// 电影订阅无需播出日历，仅对剧集/动漫返回未来 days 天真实分集排期（非超管仅含本人订阅）
-	tvList := make([]*chain.SubscribeRecord, 0, len(list))
+	// 剧集/动漫返回分集排期，电影返回未来 days 天数字发行日（优先）/ 院线上映日排期（非超管仅含本人订阅）
+	schedList := make([]*chain.SubscribeRecord, 0, len(list))
 	for _, sub := range list {
-		if sub == nil || sub.Type == domain.MediaTypeMovie {
+		if sub == nil {
 			continue
 		}
 		if !isSuper && !s.canManageSubscribe(r, sub) {
 			continue
 		}
-		tvList = append(tvList, sub)
+		schedList = append(schedList, sub)
 	}
-	out := make([]map[string]any, len(tvList))
-	if len(tvList) > 0 {
+	out := make([]map[string]any, len(schedList))
+	if len(schedList) > 0 {
 		sem := make(chan struct{}, 16)
 		var wg sync.WaitGroup
-		for i, sub := range tvList {
+		for i, sub := range schedList {
 			wg.Add(1)
 			go func(idx int, rec *chain.SubscribeRecord) {
 				defer wg.Done()
@@ -2562,6 +2562,8 @@ func (s *Server) handleSubscribeCalendar(w http.ResponseWriter, r *http.Request)
 				out[idx] = map[string]any{
 					"subscribe_id": rec.ID,
 					"name":         rec.Name,
+					"type":         string(rec.Type),
+					"tmdbid":       rec.TMDBID,
 					"season":       rec.Season,
 					"poster":       rec.Poster,
 					"state":        rec.State,

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/dlclark/regexp2"
 	"gopkg.in/yaml.v3"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -135,6 +136,11 @@ func ValidateAndNormalizeCategoryConfig(cfg CategoryConfig) (CategoryConfig, err
 					cv := strings.TrimSpace(rawV)
 					if cv == "" {
 						continue
+					}
+					if ck == "title" {
+						if _, _, rerr := compileCategoryTitleRegex(cv); rerr != nil {
+							return nil, fmt.Errorf("二级分类 %q 的 title 正则 %q 无效: %w", name, cv, rerr)
+						}
 					}
 					if cleanConds == nil {
 						cleanConds = make(map[string]string, len(r.Conditions))
@@ -274,6 +280,8 @@ func orderedCategoryConditionKeys(conds map[string]string) []string {
 		"production_countries": 3,
 		"original_language":    4,
 		"release_year":         5,
+		"keywords":             6,
+		"title":                7,
 	}
 	keys := make([]string, 0, len(conds))
 	for k := range conds {
@@ -423,7 +431,13 @@ func parseOrderedCategorySectionStrict(section string, node *yaml.Node) ([]Categ
 							}
 						}
 					}
-					rule.Conditions[ck] = formatYAMLValue(cvNode)
+					valStr := formatYAMLValue(cvNode)
+					if ck == "title" && valStr != "" {
+						if _, _, rerr := compileCategoryTitleRegex(valStr); rerr != nil {
+							return nil, fmt.Errorf("二级分类 %q 的 title 正则 %q 无效: %w", name, valStr, rerr)
+						}
+					}
+					rule.Conditions[ck] = valStr
 				}
 			}
 		default:
@@ -613,7 +627,112 @@ func (m *CategoryMatcher) MatchMediaInfo(info *domain.MediaInfo) string {
 	} else if len(info.Genres) > 0 && dict["genre_ids"] == nil {
 		dict["genre_ids"] = info.Genres
 	}
+	if len(info.Keywords) > 0 && dict["keywords"] == nil {
+		dict["keywords"] = info.Keywords
+	}
+	var titles []string
+	for _, t := range []string{info.Title, info.OriginalTitle, info.EnTitle} {
+		if s := strings.TrimSpace(t); s != "" {
+			titles = append(titles, s)
+		}
+	}
+	if len(titles) > 0 && dict["title"] == nil {
+		dict["title"] = titles
+	}
 	return m.Match(info.Type, dict)
+}
+
+func compileCategoryTitleRegex(expr string) (*regexp2.Regexp, bool, error) {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return nil, false, nil
+	}
+	negated := false
+	if strings.HasPrefix(trimmed, "!") {
+		negated = true
+		trimmed = strings.TrimSpace(trimmed[1:])
+	}
+	if trimmed == "" {
+		return nil, negated, fmt.Errorf("标题正则不能为空")
+	}
+	if hasOverlayReDoSRisk(trimmed) {
+		return nil, negated, fmt.Errorf("标题正则存在 ReDoS 回溯风险，请简化量词")
+	}
+	re, err := compileSafeRegexp2(trimmed, regexp2.IgnoreCase)
+	if err != nil {
+		return nil, negated, err
+	}
+	return re, negated, nil
+}
+
+func matchCategoryTitleCondition(condExpr string, info map[string]any) bool {
+	re, negated, err := compileCategoryTitleRegex(condExpr)
+	if err != nil {
+		return false
+	}
+	if re == nil {
+		return true
+	}
+	candidates := extractCategoryTitleCandidates(info)
+	if len(candidates) == 0 {
+		return negated
+	}
+	matched := false
+	for _, cand := range candidates {
+		ok, merr := re.MatchString(cand)
+		if merr == nil && ok {
+			matched = true
+			break
+		}
+	}
+	if negated {
+		return !matched
+	}
+	return matched
+}
+
+func extractCategoryTitleCandidates(info map[string]any) []string {
+	out := make([]string, 0, 4)
+	seen := make(map[string]struct{}, 4)
+	addStr := func(raw any) {
+		if raw == nil {
+			return
+		}
+		switch v := raw.(type) {
+		case string:
+			if s := strings.TrimSpace(v); s != "" {
+				if _, ok := seen[s]; !ok {
+					seen[s] = struct{}{}
+					out = append(out, s)
+				}
+			}
+		case []string:
+			for _, item := range v {
+				if s := strings.TrimSpace(item); s != "" {
+					if _, ok := seen[s]; !ok {
+						seen[s] = struct{}{}
+						out = append(out, s)
+					}
+				}
+			}
+		case []any:
+			for _, item := range v {
+				if item == nil {
+					continue
+				}
+				if s := strings.TrimSpace(fmt.Sprint(item)); s != "" && s != "<nil>" {
+					if _, ok := seen[s]; !ok {
+						seen[s] = struct{}{}
+						out = append(out, s)
+					}
+				}
+			}
+		}
+	}
+	for _, k := range []string{"title", "name", "original_title", "original_name", "en_title"} {
+		addStr(info[k])
+	}
+	return out
 }
 
 func matchCategoryRules(rules []CategoryRule, info map[string]any) string {
@@ -624,6 +743,13 @@ func matchCategoryRules(rules []CategoryRule, info map[string]any) string {
 		}
 		matchedAll := true
 		for attr, condExpr := range rule.Conditions {
+			if attr == "title" {
+				if !matchCategoryTitleCondition(condExpr, info) {
+					matchedAll = false
+					break
+				}
+				continue
+			}
 			includes, excludes := parseCategoryRuleValues(condExpr)
 			actuals := extractCategoryAttrValues(attr, info)
 			if len(actuals) == 0 {
@@ -727,6 +853,9 @@ func extractCategoryAttrValues(attr string, info map[string]any) []string {
 		}
 		return nil
 	}
+	if attr == "keywords" {
+		return extractCategoryKeywordValues(info["keywords"])
+	}
 	raw = info[attr]
 	if raw == nil {
 		return nil
@@ -783,6 +912,53 @@ func extractCategoryAttrValues(attr string, info map[string]any) []string {
 		}
 		return []string{strings.ToUpper(s)}
 	}
+}
+
+func extractCategoryKeywordValues(raw any) []string {
+	if raw == nil {
+		return nil
+	}
+	out := make([]string, 0, 8)
+	addToken := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && s != "<nil>" {
+			out = append(out, strings.ToUpper(s))
+		}
+	}
+	switch v := raw.(type) {
+	case string:
+		for _, p := range strings.Split(v, ",") {
+			addToken(p)
+		}
+	case []string:
+		for _, item := range v {
+			addToken(item)
+		}
+	case []any:
+		for _, item := range v {
+			if item == nil {
+				continue
+			}
+			if mp, ok := item.(map[string]any); ok {
+				if name := strings.TrimSpace(fmt.Sprint(mp["name"])); name != "" && name != "<nil>" {
+					addToken(name)
+				}
+				continue
+			}
+			addToken(fmt.Sprint(item))
+		}
+	case map[string]any:
+		// 兼容原始 TMDB 字典：movie={"keywords":[...]} / tv={"results":[...]}
+		if kws, ok := v["keywords"]; ok {
+			out = append(out, extractCategoryKeywordValues(kws)...)
+		}
+		if res, ok := v["results"]; ok {
+			out = append(out, extractCategoryKeywordValues(res)...)
+		}
+	default:
+		addToken(fmt.Sprint(v))
+	}
+	return out
 }
 
 func containsUpper(list []string, target string) bool {

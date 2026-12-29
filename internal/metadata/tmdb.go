@@ -708,6 +708,7 @@ type tmdbDetailPayload struct {
 	ExternalIDs       *tmdbExternalIDsPayload    `json:"external_ids,omitempty"`
 	ContentRatings    *tmdbContentRatingsPayload `json:"content_ratings,omitempty"`
 	ReleaseDates      *tmdbReleaseDatesPayload   `json:"release_dates,omitempty"`
+	Keywords          *tmdbKeywordsPayload       `json:"keywords,omitempty"`
 	Images            *tmdbImagesPayload         `json:"images,omitempty"`
 	EpisodeGroups     *tmdbEpisodeGroupsPayload  `json:"episode_groups,omitempty"`
 	AlternativeTitles *tmdbAltTitlesPayload      `json:"alternative_titles,omitempty"`
@@ -755,8 +756,20 @@ type tmdbReleaseDatesPayload struct {
 		ISO3166_1    string `json:"iso_3166_1"`
 		ReleaseDates []struct {
 			Certification string `json:"certification"`
+			ReleaseDate   string `json:"release_date"`
+			Type          int    `json:"type"`
 		} `json:"release_dates"`
 	} `json:"results"`
+}
+
+type tmdbKeywordItem struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+type tmdbKeywordsPayload struct {
+	Keywords []tmdbKeywordItem `json:"keywords"` // movie
+	Results  []tmdbKeywordItem `json:"results"`  // tv
 }
 
 type tmdbImageItem struct {
@@ -989,12 +1002,16 @@ func (c *TMDBClient) getDetailWithOptions(
 func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID int, lang string, lite bool, startGen uint64) (*TMDBDetailResult, error) {
 	basePath := fmt.Sprintf("/%s/%d", kind, tmdbID)
 
-	appendFields := "credits,external_ids,release_dates,images,alternative_titles,translations,recommendations"
+	appendFields := "credits,external_ids,release_dates,keywords,images,alternative_titles,translations,recommendations"
 	if kind == "tv" {
-		appendFields = "credits,external_ids,content_ratings,images,episode_groups,alternative_titles,translations,recommendations"
+		appendFields = "credits,external_ids,content_ratings,keywords,images,episode_groups,alternative_titles,translations,recommendations"
 	}
 	if lite {
-		appendFields = "external_ids,alternative_titles,translations"
+		if kind == "movie" {
+			appendFields = "external_ids,release_dates,keywords,alternative_titles,translations"
+		} else {
+			appendFields = "external_ids,keywords,alternative_titles,translations"
+		}
 	}
 
 	var (
@@ -1034,10 +1051,13 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 
 	// 检查 append_to_response 是否已返回内嵌数据；若未返回（如精简 mock 服务器）再按需并发补拉
 	if lite {
-		hasEmbedded := detail.ExternalIDs != nil || detail.AlternativeTitles != nil || detail.Translations != nil
+		hasEmbedded := detail.ExternalIDs != nil || detail.AlternativeTitles != nil || detail.Translations != nil || detail.ReleaseDates != nil || detail.Keywords != nil
 		if hasEmbedded {
 			if detail.ExternalIDs != nil {
 				externalIDs = *detail.ExternalIDs
+			}
+			if detail.ReleaseDates != nil {
+				movieDates = *detail.ReleaseDates
 			}
 			if detail.AlternativeTitles != nil {
 				altTitles = *detail.AlternativeTitles
@@ -1172,6 +1192,11 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 	allNames = dedupeStrings(allNames)
 
 	releaseDate := firstNonEmpty(detail.ReleaseDate, detail.FirstAirDate)
+	digitalReleaseDate := ""
+	if kind == "movie" {
+		digitalReleaseDate = extractTMDBDigitalReleaseDate(movieDates)
+	}
+	keywords := extractTMDBKeywords(detail.Keywords)
 	genres := make([]string, 0, len(detail.Genres))
 	genreIDs := make([]int, 0, len(detail.Genres))
 	for _, g := range detail.Genres {
@@ -1254,11 +1279,13 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 			NumberOfSeasons:  detail.NumberOfSeasons,
 			NumberOfEpisodes: detail.NumberOfEpisodes,
 			Seasons:          seasonsMap,
-			Genres:           genres,
-			GenreIDs:         genreIDs,
-			OriginCountry:    originCountries,
-			ReleaseDate:      releaseDate,
-			Runtime:          runtimeMin,
+			Genres:             genres,
+			GenreIDs:           genreIDs,
+			Keywords:           keywords,
+			OriginCountry:      originCountries,
+			ReleaseDate:        releaseDate,
+			DigitalReleaseDate: digitalReleaseDate,
+			Runtime:            runtimeMin,
 			Extra:            extra,
 		}
 		res := &TMDBDetailResult{
@@ -1394,11 +1421,13 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 		NumberOfSeasons:  detail.NumberOfSeasons,
 		NumberOfEpisodes: detail.NumberOfEpisodes,
 		Seasons:          seasonsMap,
-		Genres:           genres,
-		GenreIDs:         genreIDs,
-		OriginCountry:    originCountries,
-		ReleaseDate:      releaseDate,
-		Runtime:          runtimeMin,
+		Genres:             genres,
+		GenreIDs:           genreIDs,
+		Keywords:           keywords,
+		OriginCountry:      originCountries,
+		ReleaseDate:        releaseDate,
+		DigitalReleaseDate: digitalReleaseDate,
+		Runtime:            runtimeMin,
 		Extra: func() map[string]any {
 			extra := map[string]any{
 				"certification":     certification,
@@ -1453,6 +1482,52 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 		c.detailCache.set(cacheKey, cloneTMDBDetailResult(res), tmdbDetailCacheTTL)
 	}
 	return res, nil
+}
+
+func extractTMDBDigitalReleaseDate(mv tmdbReleaseDatesPayload) string {
+	earliest := ""
+	for _, r := range mv.Results {
+		for _, rd := range r.ReleaseDates {
+			// TMDB Release Type 4 = Digital
+			if rd.Type != 4 {
+				continue
+			}
+			raw := strings.TrimSpace(rd.ReleaseDate)
+			if len(raw) < 10 {
+				continue
+			}
+			dateStr := raw[:10]
+			if _, err := time.Parse("2006-01-02", dateStr); err != nil {
+				continue
+			}
+			if earliest == "" || dateStr < earliest {
+				earliest = dateStr
+			}
+		}
+	}
+	return earliest
+}
+
+func extractTMDBKeywords(payload *tmdbKeywordsPayload) []string {
+	if payload == nil {
+		return nil
+	}
+	total := len(payload.Keywords) + len(payload.Results)
+	if total == 0 {
+		return nil
+	}
+	raw := make([]string, 0, total)
+	for _, it := range payload.Keywords {
+		if name := strings.TrimSpace(it.Name); name != "" {
+			raw = append(raw, name)
+		}
+	}
+	for _, it := range payload.Results {
+		if name := strings.TrimSpace(it.Name); name != "" {
+			raw = append(raw, name)
+		}
+	}
+	return dedupeStrings(raw)
 }
 
 func extractTMDBCertification(kind string, tv tmdbContentRatingsPayload, mv tmdbReleaseDatesPayload) string {

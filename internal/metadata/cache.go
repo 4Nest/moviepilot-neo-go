@@ -352,6 +352,9 @@ func cloneMediaInfo(src domain.MediaInfo) domain.MediaInfo {
 	if src.GenreIDs != nil {
 		cp.GenreIDs = append([]int(nil), src.GenreIDs...)
 	}
+	if src.Keywords != nil {
+		cp.Keywords = append([]string(nil), src.Keywords...)
+	}
 	if src.OriginCountry != nil {
 		cp.OriginCountry = append([]string(nil), src.OriginCountry...)
 	}

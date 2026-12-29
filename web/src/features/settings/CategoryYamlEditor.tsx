@@ -499,8 +499,8 @@ function normalizeConfigApiResponse(rawRes: any): { draft: CategoryConfigDraft; 
 function getStandardKeysForSection(section: 'movie' | 'tv'): Set<string> {
   return new Set(
     section === 'tv'
-      ? ['genre_ids', 'origin_country', 'original_language', 'release_year']
-      : ['genre_ids', 'production_countries', 'original_language', 'release_year'],
+      ? ['genre_ids', 'origin_country', 'original_language', 'release_year', 'keywords', 'title']
+      : ['genre_ids', 'production_countries', 'original_language', 'release_year', 'keywords', 'title'],
   )
 }
 
@@ -534,6 +534,24 @@ function formatRuleSummary(
     const { mode, values } = parseCategoryConditionExpr(conds.release_year)
     if (values.length > 0) {
       parts.push(`${mode === 'exclude' ? '排除年份' : '年份'}：${values.join(', ')}`)
+    }
+  }
+
+  if (conds.keywords?.trim()) {
+    const { mode, values } = parseCategoryConditionExpr(conds.keywords)
+    if (values.length > 0) {
+      const preview = values.slice(0, 3).join('、')
+      const suffix = values.length > 3 ? ` +${values.length - 3}` : ''
+      parts.push(`${mode === 'exclude' ? '排除关键词' : '关键词'}：${preview}${suffix}`)
+    }
+  }
+
+  if (conds.title?.trim()) {
+    const raw = conds.title.trim()
+    const isExclude = raw.startsWith('!')
+    const pat = isExclude ? raw.slice(1).trim() : raw
+    if (pat) {
+      parts.push(`${isExclude ? '排除标题' : '标题正则'}：${pat.length > 24 ? `${pat.slice(0, 24)}…` : pat}`)
     }
   }
 
@@ -717,6 +735,142 @@ function YearConditionInput({
           onChange(formatCategoryConditionExpr(mode, vals))
         }}
         placeholder="支持单年或区间，如 2020-2026 或 1990-1999,2024"
+        className="h-8 text-xs font-mono"
+      />
+    </div>
+  )
+}
+
+function KeywordsConditionInput({
+  expr,
+  onChange,
+}: {
+  expr?: string
+  onChange: (nextExpr: string) => void
+}) {
+  const parsed = parseCategoryConditionExpr(expr)
+  const [preferredMode, setPreferredMode] = useState<'include' | 'exclude'>(parsed.mode)
+  const mode: 'include' | 'exclude' = parsed.values.length > 0 ? parsed.mode : preferredMode
+
+  useEffect(() => {
+    if (parsed.values.length > 0) {
+      setPreferredMode(parsed.mode)
+    }
+  }, [parsed.mode, parsed.values.length])
+
+  return (
+    <div className="border-t border-[var(--border-subtle)] pt-3 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Label className="mp-text-ui mb-0 font-semibold text-[var(--fg-primary)]">
+            TMDB 关键词
+          </Label>
+          <span className="mp-text-ui font-mono text-[var(--fg-muted)]">keywords</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <SegmentedControl
+            size="xs"
+            ariaLabel="关键词匹配模式"
+            value={mode}
+            onValueChange={m => {
+              const nextMode = m as 'include' | 'exclude'
+              setPreferredMode(nextMode)
+              if (parsed.values.length > 0) {
+                onChange(formatCategoryConditionExpr(nextMode, parsed.values))
+              }
+            }}
+            options={[
+              { value: 'include', label: '包含' },
+              { value: 'exclude', label: '排除 (!)' },
+            ]}
+          />
+          {parsed.values.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onChange('')}
+              className="mp-text-ui text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
+            >
+              清空
+            </button>
+          )}
+        </div>
+      </div>
+      <TagInput
+        aria-label="TMDB 关键词条件"
+        value={parsed.values}
+        onChange={nextTags => {
+          const cleaned = nextTags.map(t => t.replace(/^!+/, '').trim()).filter(Boolean)
+          onChange(formatCategoryConditionExpr(mode, cleaned))
+        }}
+        placeholder="输入 TMDB 英文关键词回车添加，如 concert、tokusatsu、miniseries（不区分大小写）"
+        normalize={t => t.replace(/^!+/, '').trim()}
+      />
+    </div>
+  )
+}
+
+function TitleRegexConditionInput({
+  inputId,
+  expr,
+  onChange,
+}: {
+  inputId: string
+  expr?: string
+  onChange: (nextExpr: string) => void
+}) {
+  const raw = String(expr ?? '').trim()
+  const isNeg = raw.startsWith('!')
+  const patternVal = isNeg ? raw.slice(1).trim() : raw
+  const [preferredMode, setPreferredMode] = useState<'include' | 'exclude'>(isNeg ? 'exclude' : 'include')
+  const mode: 'include' | 'exclude' = patternVal ? (isNeg ? 'exclude' : 'include') : preferredMode
+
+  useEffect(() => {
+    if (patternVal) {
+      setPreferredMode(isNeg ? 'exclude' : 'include')
+    }
+  }, [isNeg, patternVal])
+
+  const emit = (nextMode: 'include' | 'exclude', nextPat: string) => {
+    const clean = nextPat.trim()
+    if (!clean) {
+      onChange('')
+      return
+    }
+    onChange(nextMode === 'exclude' ? `!${clean}` : clean)
+  }
+
+  return (
+    <div className="border-t border-[var(--border-subtle)] pt-3 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Label htmlFor={inputId} className="mp-text-ui mb-0 font-semibold text-[var(--fg-primary)]">
+            片名正则
+          </Label>
+          <span className="mp-text-ui font-mono text-[var(--fg-muted)]">title</span>
+        </div>
+        <SegmentedControl
+          size="xs"
+          ariaLabel="片名正则匹配模式"
+          value={mode}
+          onValueChange={m => {
+            const nextMode = m as 'include' | 'exclude'
+            setPreferredMode(nextMode)
+            if (patternVal) {
+              emit(nextMode, patternVal)
+            }
+          }}
+          options={[
+            { value: 'include', label: '命中' },
+            { value: 'exclude', label: '排除 (!)' },
+          ]}
+        />
+      </div>
+      <Input
+        id={inputId}
+        aria-label="片名正则条件"
+        value={patternVal}
+        onChange={e => emit(mode, e.target.value)}
+        placeholder="支持正则表达式，同时匹配中文名/原名/英文名，如 演唱会|Live|特典"
         className="h-8 text-xs font-mono"
       />
     </div>
@@ -1179,6 +1333,16 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
               onAction: () => setTreePreviewOpen(true),
             },
             {
+              id: 'title-keywords',
+              title: '支持片名正则与 TMDB 关键词',
+              description: '展开任意分类条件可按 title（正则）或 keywords（如 concert、tokusatsu、miniseries）细拆演唱会、特摄、短剧等。',
+              action: '展开首条规则',
+              doneLabel: '已展开',
+              onAction: () => {
+                if (activeRules[0]) setExpandedRuleId(activeRules[0].id)
+              },
+            },
+            {
               id: 'import',
               title: '兼容 V2 category.yaml',
               description: '支持直接拖拽旧版 category.yaml 文件导入并保留所有自定义 TMDB 一级字段。',
@@ -1368,6 +1532,17 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
                         inputId={`cat-year-${rule.id}`}
                         expr={rule.conditions.release_year}
                         onChange={v => updateRuleCondition(rule.id, 'release_year', v)}
+                      />
+
+                      <KeywordsConditionInput
+                        expr={rule.conditions.keywords}
+                        onChange={v => updateRuleCondition(rule.id, 'keywords', v)}
+                      />
+
+                      <TitleRegexConditionInput
+                        inputId={`cat-title-${rule.id}`}
+                        expr={rule.conditions.title}
+                        onChange={v => updateRuleCondition(rule.id, 'title', v)}
                       />
                     </div>
 

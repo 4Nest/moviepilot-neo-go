@@ -246,6 +246,10 @@ func fetchTorrentUncached(ctx context.Context, baseClient *http.Client, opts Tor
 
 	var capturedMagnet string
 	parsedTargetURL, _ := url.Parse(targetURL)
+	var sameOriginJar *sameOriginTorrentCookieJar
+	if !exchanged && parsedTargetURL != nil {
+		sameOriginJar = newSameOriginTorrentCookieJar(parsedTargetURL, cookie)
+	}
 	httpCli, closeIdle := cloneHTTPClientWithSSRFGuard(baseClient, 25*time.Second, parsedTargetURL, allowedDialHostPort, func(req *http.Request, via []*http.Request) error {
 		if strings.HasPrefix(strings.ToLower(req.URL.Scheme), "magnet") || strings.HasPrefix(strings.ToLower(req.URL.String()), "magnet:") {
 			capturedMagnet = req.URL.String()
@@ -257,18 +261,15 @@ func fetchTorrentUncached(ctx context.Context, baseClient *http.Client, opts Tor
 		if rerr := validateTorrentRedirectURLWithAllow(req.Context(), req.URL, via, baseClient, allowedDialHostPort); rerr != nil {
 			return rerr
 		}
-		// 始终剥离 x-api-key 与 Authorization，仅在非换票直链且同协议同主机跳转时保留 Cookie
+		// 始终剥离 x-api-key、Authorization 与旧 Cookie；同源/同协议跳转由受限 sameOriginJar 自动合并并携带原始 Cookie 与重定向 Set-Cookie，跨站跳转自动零 Cookie
 		req.Header.Del("x-api-key")
 		req.Header.Del("Authorization")
-		if !exchanged && cookie != "" && len(via) > 0 &&
-			strings.EqualFold(req.URL.Host, via[0].URL.Host) &&
-			strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme) {
-			req.Header.Set("Cookie", cookie)
-		} else {
-			req.Header.Del("Cookie")
-		}
+		req.Header.Del("Cookie")
 		return nil
 	})
+	if sameOriginJar != nil {
+		httpCli.Jar = sameOriginJar
+	}
 	defer closeIdle()
 
 	doFetch := func(reqUA string) (*http.Response, error) {
@@ -277,9 +278,10 @@ func fetchTorrentUncached(ctx context.Context, baseClient *http.Client, opts Tor
 			return nil, fmt.Errorf("种子地址无效: %s", redactSensitiveText(rerr.Error(), apiKey, cookie))
 		}
 		req.Header.Set("User-Agent", reqUA)
-		// 换票后的一次性下载链接自带签名参数，严禁向下载节点附带 x-api-key 或无关 Cookie
+		// 换票后的一次性下载链接自带签名参数，严禁向下载节点附带 x-api-key 或无关 Cookie；
+		// 非换票请求 Cookie 由受限 sameOriginJar 统一注入（确保首跳与同源 302 Set-Cookie 无损合并、跨站严格隔离）。
 		if !exchanged {
-			if cookie != "" {
+			if sameOriginJar == nil && cookie != "" {
 				req.Header.Set("Cookie", cookie)
 			}
 			if referer != "" {
@@ -817,6 +819,105 @@ func validateTorrentHostSSRF(ctx context.Context, rawHost string, baseClient *ht
 		}
 	}
 	return nil
+}
+
+// sameOriginTorrentCookieJar 是专为单次 .torrent 下载与确认页同源跳转设计的受限 CookieJar：
+//   - 合并初始站点 Cookie 与同源重定向响应下发的 Set-Cookie（同名以最新下发为准，MaxAge<0 删除）；
+//   - 严格限制仅在同主机（Host 一致）且未发生 HTTPS->HTTP 协议降级时收发 Cookie，严禁跨站泄露。
+type sameOriginTorrentCookieJar struct {
+	mu         sync.Mutex
+	origScheme string
+	origHost   string
+	order      []string
+	cookies    map[string]*http.Cookie
+}
+
+func newSameOriginTorrentCookieJar(origURL *url.URL, rawCookie string) *sameOriginTorrentCookieJar {
+	jar := &sameOriginTorrentCookieJar{
+		origScheme: strings.ToLower(strings.TrimSpace(origURL.Scheme)),
+		origHost:   strings.ToLower(strings.TrimSpace(origURL.Host)),
+		cookies:    make(map[string]*http.Cookie),
+	}
+	for _, pair := range strings.Split(rawCookie, ";") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		eq := strings.IndexByte(pair, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(pair[:eq])
+		val := strings.TrimSpace(pair[eq+1:])
+		if name == "" {
+			continue
+		}
+		if _, exists := jar.cookies[name]; !exists {
+			jar.order = append(jar.order, name)
+		}
+		jar.cookies[name] = &http.Cookie{Name: name, Value: val}
+	}
+	return jar
+}
+
+func (j *sameOriginTorrentCookieJar) isSameOrigin(u *url.URL) bool {
+	if j == nil || u == nil {
+		return false
+	}
+	targetHost := strings.ToLower(strings.TrimSpace(u.Host))
+	targetScheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if targetHost == "" || targetHost != j.origHost {
+		return false
+	}
+	if j.origScheme == "https" && targetScheme != "https" {
+		return false
+	}
+	return targetScheme == "http" || targetScheme == "https"
+}
+
+func (j *sameOriginTorrentCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
+	if !j.isSameOrigin(u) || len(cookies) == 0 {
+		return
+	}
+	now := time.Now()
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, ck := range cookies {
+		if ck == nil {
+			continue
+		}
+		name := strings.TrimSpace(ck.Name)
+		if name == "" {
+			continue
+		}
+		expired := ck.MaxAge < 0 || (!ck.Expires.IsZero() && ck.Expires.Before(now))
+		if expired {
+			delete(j.cookies, name)
+			continue
+		}
+		if _, exists := j.cookies[name]; !exists {
+			j.order = append(j.order, name)
+		}
+		j.cookies[name] = &http.Cookie{Name: name, Value: ck.Value}
+	}
+}
+
+func (j *sameOriginTorrentCookieJar) Cookies(u *url.URL) []*http.Cookie {
+	if !j.isSameOrigin(u) {
+		return nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if len(j.cookies) == 0 {
+		return nil
+	}
+	out := make([]*http.Cookie, 0, len(j.cookies))
+	for _, name := range j.order {
+		if ck, ok := j.cookies[name]; ok && ck != nil {
+			out = append(out, &http.Cookie{Name: ck.Name, Value: ck.Value})
+		}
+	}
+	return out
 }
 
 func validateTorrentRedirectURL(ctx context.Context, target *url.URL, via []*http.Request, baseClient *http.Client) error {

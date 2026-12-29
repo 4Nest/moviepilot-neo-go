@@ -356,6 +356,7 @@ export interface SubscribeCalendarEpisode {
   season: number
   episode: number
   name?: string
+  date_type?: 'digital' | 'theatrical' | string
 }
 
 export interface SubscribeSearchStatusesResponse {
@@ -367,6 +368,8 @@ export interface SubscribeSearchStatusesResponse {
 export interface SubscribeCalendarItem {
   subscribe_id: number
   name: string
+  type?: string
+  tmdbid?: number
   season?: number
   poster?: string
   state: string
@@ -675,7 +678,12 @@ export interface SiteStatisticItem {
   lst_mod_date?: string
   consecutive_fails?: number
   circuit_open?: boolean
+  circuit_kind?: 'rate_limit' | 'auth' | 'network' | 'half_open' | string
+  half_open?: boolean
+  trip_count?: number
+  auth_failed?: boolean
   circuit_until?: string | null
+  rate_limited_until?: string | null
   last_error?: string | null
 }
 

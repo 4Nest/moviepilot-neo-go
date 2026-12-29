@@ -303,11 +303,13 @@ type MediaInfo struct {
 	Seasons          map[int][]int  `json:"seasons,omitempty"`
 	EpisodeGroup     string         `json:"episode_group,omitempty"`
 	Category         string         `json:"category,omitempty"`
-	Genres           []string       `json:"genres,omitempty"`
-	GenreIDs         []int          `json:"genre_ids,omitempty"`
-	OriginCountry    []string       `json:"origin_country,omitempty"`
-	ReleaseDate      string         `json:"release_date,omitempty"`
-	Runtime          int            `json:"runtime,omitempty"`
+	Genres             []string       `json:"genres,omitempty"`
+	GenreIDs           []int          `json:"genre_ids,omitempty"`
+	Keywords           []string       `json:"keywords,omitempty"`
+	OriginCountry      []string       `json:"origin_country,omitempty"`
+	ReleaseDate        string         `json:"release_date,omitempty"`
+	DigitalReleaseDate string         `json:"digital_release_date,omitempty"`
+	Runtime            int            `json:"runtime,omitempty"`
 	Extra            map[string]any `json:"extra,omitempty"`
 }
 

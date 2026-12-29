@@ -248,4 +248,48 @@ describe('BroadcastCalendarPage', () => {
     fireEvent.click(fallbackDetailLink)
     expect(await screen.findByTestId('media-detail-page')).toBeInTheDocument()
   })
+
+  it('电影订阅在播出日历中展示「数字发行」或「院线上映」徽标并跳转电影详情页', async () => {
+    const now = new Date()
+    const todayKey = formatLocalDateKey(now)
+    const tomorrowKey = formatLocalDateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1))
+    vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url === 'subscribe/') {
+        return [
+          { id: 301, name: '沙丘测试电影', type: '电影', tmdbid: 99001, state: 'R' },
+          { id: 302, name: '院线新片测试', type: '电影', tmdbid: 99002, state: 'R' },
+        ]
+      }
+      if (url === 'subscribe/calendar') {
+        return [
+          {
+            subscribe_id: 301,
+            name: '沙丘测试电影',
+            type: '电影',
+            tmdbid: 99001,
+            season: 0,
+            state: 'R',
+            episodes: [{ date: todayKey, season: 0, episode: 0, name: '数字发行', date_type: 'digital' }],
+          },
+          {
+            subscribe_id: 302,
+            name: '院线新片测试',
+            type: '电影',
+            tmdbid: 99002,
+            season: 0,
+            state: 'R',
+            episodes: [{ date: tomorrowKey, season: 0, episode: 0, name: '院线上映', date_type: 'theatrical' }],
+          },
+        ]
+      }
+      return []
+    })
+
+    renderCalendar()
+
+    expect(await screen.findByText('数字发行')).toBeInTheDocument()
+    expect(screen.getByText('院线上映')).toBeInTheDocument()
+    const movieLink = screen.getByRole('link', { name: '沙丘测试电影' })
+    expect(movieLink.getAttribute('href')).toBe('/media/tmdb:99001?type=%E7%94%B5%E5%BD%B1')
+  })
 })

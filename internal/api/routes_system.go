@@ -94,6 +94,7 @@ func (s *Server) registerSystemRoutes() {
 	s.mux.HandleFunc("POST /api/v1/system/scheduler/{job_id}/enabled", s.RequireInteractiveAdmin(s.handleSetSchedulerJobEnabled))
 	s.mux.HandleFunc("GET /api/v1/system/ruletest", s.RequireAdmin(s.handleRuleTest))
 	s.mux.HandleFunc("POST /api/v1/system/ruletest/pk", s.RequireAdmin(s.handleRuleTestPK))
+	s.mux.HandleFunc("POST /api/v1/system/rules/diagnose", s.RequireAdmin(s.handleDiagnoseFilterRules))
 	s.mux.HandleFunc("POST /api/v1/system/tslm/probe", s.RequireInteractiveAdmin(s.handleTSLMProbe))
 	s.mux.HandleFunc("GET /api/v1/system/tslm/status", s.RequireAdmin(s.handleTSLMStatus))
 	s.mux.HandleFunc("GET /api/v1/system/category", s.RequireAdmin(s.handleGetCategoryYAML))
@@ -2587,6 +2588,56 @@ func (s *Server) handleRuleTest(w http.ResponseWriter, r *http.Request) {
 			"decision":     decision,
 			"filter_trace": decision,
 		},
+	})
+}
+
+func (s *Server) handleDiagnoseFilterRules(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req struct {
+		Profiles    *[]domain.StructuredFilterProfile `json:"profiles,omitempty"`
+		CustomRules *[]domain.CustomFilterRule        `json:"custom_rules,omitempty"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024+1))
+		_ = r.Body.Close()
+		if err != nil {
+			writeDetailError(w, http.StatusBadRequest, "读取体检请求体失败")
+			return
+		}
+		if len(raw) > 2*1024*1024 {
+			writeDetailError(w, http.StatusRequestEntityTooLarge, "规则体检请求体过大")
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeDetailError(w, http.StatusBadRequest, "请求体 JSON 格式错误: "+err.Error())
+				return
+			}
+		}
+	}
+
+	var profiles []domain.StructuredFilterProfile
+	if req.Profiles != nil {
+		profiles = *req.Profiles
+	} else if s.deps.DB != nil {
+		profiles = LoadStructuredFilterProfiles(ctx, s.deps.DB)
+	} else if s.deps.FilterEngine != nil {
+		profiles = s.deps.FilterEngine.ListProfiles()
+	}
+
+	var customRules []domain.CustomFilterRule
+	if req.CustomRules != nil {
+		customRules = *req.CustomRules
+	} else if s.deps.DB != nil {
+		customRules = LoadCustomFilterRules(ctx, s.deps.DB)
+	} else if s.deps.FilterEngine != nil {
+		customRules = s.deps.FilterEngine.ListCustomRules()
+	}
+
+	report := filter.DiagnoseStructuredFilterProfiles(profiles, customRules)
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data:    report,
 	})
 }
 

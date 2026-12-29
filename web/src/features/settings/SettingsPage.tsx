@@ -177,6 +177,9 @@ const LazyCategoryYamlModal = lazy(() =>
 const LazyFilterPkModal = lazy(() =>
   import('./SettingModals').then(m => ({ default: m.FilterPkModal })),
 )
+const LazyFilterRuleDiagnoseModal = lazy(() =>
+  import('./FilterRuleDiagnoseModal').then(m => ({ default: m.FilterRuleDiagnoseModal })),
+)
 const LazyNeoLexSandboxModal = lazy(() =>
   import('./SettingModals').then(m => ({ default: m.NeoLexSandboxModal })),
 )
@@ -741,6 +744,7 @@ export default function SettingsPage() {
   })
   const [categoryModalOpen, setCategoryModalOpen] = useState(false)
   const [filterPkModalOpen, setFilterPkModalOpen] = useState(false)
+  const [filterDiagnoseModalOpen, setFilterDiagnoseModalOpen] = useState(false)
   const [neolexModalOpen, setNeolexModalOpen] = useState(false)
   const [ruleShareModal, setRuleShareModal] = useState<{ open: boolean; mode: 'export' | 'import' }>({
     open: false,
@@ -3606,6 +3610,15 @@ export default function SettingsPage() {
                   <Button
                     size="sm"
                     variant="secondary"
+                    onClick={() => setFilterDiagnoseModalOpen(true)}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" /> 冲突体检
+                  </Button>
+                )}
+                {filterProfiles.length > 0 && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
                     onClick={() =>
                       setFilterModal({
                         open: true,
@@ -4769,6 +4782,22 @@ export default function SettingsPage() {
       {filterPkModalOpen && (
         <Suspense fallback={null}>
           <LazyFilterPkModal open={filterPkModalOpen} ruleGroups={ruleGroupNames} onOpenChange={setFilterPkModalOpen} />
+        </Suspense>
+      )}
+      {filterDiagnoseModalOpen && (
+        <Suspense fallback={null}>
+          <LazyFilterRuleDiagnoseModal
+            open={filterDiagnoseModalOpen}
+            profiles={filterProfiles}
+            customRules={customRules}
+            onOpenChange={setFilterDiagnoseModalOpen}
+            onEditProfile={profileName => {
+              const targetIdx = filterProfiles.findIndex(p => p.name.trim() === profileName.trim())
+              if (targetIdx >= 0) {
+                setFilterModal({ open: true, index: targetIdx, item: filterProfiles[targetIdx] })
+              }
+            }}
+          />
         </Suspense>
       )}
       {neolexModalOpen && (

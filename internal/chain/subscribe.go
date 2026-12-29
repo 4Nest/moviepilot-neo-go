@@ -439,12 +439,13 @@ type SubscribeFormPreset struct {
 	EpisodeGroupHint   EpisodeGroupHint `json:"episode_group_hint"`
 }
 
-// BroadcastScheduleEpisode 描述订阅剧集在未来播出日历中的单集排期信息。
+// BroadcastScheduleEpisode 描述订阅剧集或电影在未来播出日历中的排期信息。
 type BroadcastScheduleEpisode struct {
-	Date    string `json:"date"`           // YYYY-MM-DD（本地时区）
-	Season  int    `json:"season"`
-	Episode int    `json:"episode"`
-	Name    string `json:"name,omitempty"` // 单集标题（TMDB/Bangumi）
+	Date     string `json:"date"`                // YYYY-MM-DD（本地时区）
+	Season   int    `json:"season"`
+	Episode  int    `json:"episode"`
+	Name     string `json:"name,omitempty"`      // 单集标题（TMDB/Bangumi）或电影发行方式
+	DateType string `json:"date_type,omitempty"` // 电影排期类型：digital（数字发行）| theatrical（院线上映）
 }
 
 // SubscribeInFlightLeasesConfigKey 在 systemconfig 中持久化订阅在途下载占坑租约，防止进程重启后跨站重复下载。
@@ -3470,13 +3471,13 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 	return id, nil
 }
 
-// BuildBroadcastSchedule 获取单条剧集订阅未来 days 天（含今日，默认 7 天）的真实分集播出排期。
+// BuildBroadcastSchedule 获取单条订阅未来 days 天（含今日，默认 7 天）的真实排期：
+//   - 剧集/动漫：返回未来 days 天分集播出排期；
+//   - 电影：优先取 TMDB 数字发行日（type==4 Digital），缺失时回退院线上映日，命中窗口则返回 1 条发行排期。
+//
 // 仅用于播出日历展示，完全解耦于订阅启停与搜索调度。
 func (c *SubscribeChain) BuildBroadcastSchedule(ctx context.Context, sub *SubscribeRecord, days int) []BroadcastScheduleEpisode {
-	if c == nil || sub == nil || sub.Type == domain.MediaTypeMovie {
-		return []BroadcastScheduleEpisode{}
-	}
-	if c.deps.MediaChain == nil || (sub.TMDBID <= 0 && sub.BangumiID <= 0) {
+	if c == nil || sub == nil {
 		return []BroadcastScheduleEpisode{}
 	}
 	if days <= 0 {
@@ -3484,6 +3485,12 @@ func (c *SubscribeChain) BuildBroadcastSchedule(ctx context.Context, sub *Subscr
 	}
 	if days > 30 {
 		days = 30
+	}
+	if sub.Type == domain.MediaTypeMovie {
+		return c.buildMovieReleaseSchedule(ctx, sub, days)
+	}
+	if c.deps.MediaChain == nil || (sub.TMDBID <= 0 && sub.BangumiID <= 0) {
+		return []BroadcastScheduleEpisode{}
 	}
 
 	epGroup := ""
@@ -3559,6 +3566,48 @@ func (c *SubscribeChain) BuildBroadcastSchedule(ctx context.Context, sub *Subscr
 		return out[i].Episode < out[j].Episode
 	})
 	return out
+}
+
+func (c *SubscribeChain) buildMovieReleaseSchedule(ctx context.Context, sub *SubscribeRecord, days int) []BroadcastScheduleEpisode {
+	if c.deps.MediaChain == nil || sub == nil || sub.TMDBID <= 0 {
+		return []BroadcastScheduleEpisode{}
+	}
+	detail, err := c.deps.MediaChain.GetDetail(ctx, "tmdb", strconv.Itoa(sub.TMDBID), domain.MediaTypeMovie)
+	if err != nil || detail == nil {
+		return []BroadcastScheduleEpisode{}
+	}
+
+	rawDate := strings.TrimSpace(detail.DigitalReleaseDate)
+	dateType := "digital"
+	label := "数字发行"
+	if rawDate == "" {
+		rawDate = strings.TrimSpace(detail.ReleaseDate)
+		dateType = "theatrical"
+		label = "院线上映"
+	}
+	if len(rawDate) < 10 {
+		return []BroadcastScheduleEpisode{}
+	}
+	rawDate = rawDate[:10]
+
+	loc := c.resolveLocation()
+	nowLocal := c.deps.NowFunc().In(loc)
+	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc)
+	endExclusive := today.AddDate(0, 0, days)
+
+	relTime, perr := time.ParseInLocation("2006-01-02", rawDate, loc)
+	if perr != nil || relTime.Before(today) || !relTime.Before(endExclusive) {
+		return []BroadcastScheduleEpisode{}
+	}
+	return []BroadcastScheduleEpisode{
+		{
+			Date:     relTime.Format("2006-01-02"),
+			Season:   0,
+			Episode:  0,
+			Name:     label,
+			DateType: dateType,
+		},
+	}
 }
 
 // ResolveSeasonEpisodeCount 从元数据分集列表中估算本季最大集号（供缺集重算兜底）。
