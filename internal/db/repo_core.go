@@ -66,6 +66,7 @@ var runtimeStateConfigKeys = []string{
 	"NotificationReadState",
 	"SiteMessageSentState",
 	"MediaServerSyncState",
+	"SubscribeInFlightLeases",
 	"__revoked_jwt_tokens__",
 }
 

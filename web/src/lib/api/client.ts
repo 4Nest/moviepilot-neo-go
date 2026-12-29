@@ -1,27 +1,34 @@
 import { useAuthStore } from '@/stores/authStore'
 import { toast } from '@/design-system'
 import {
+  attachResponseDownloadErrors,
   attachResponsePaginationMeta,
   attachResponseRevisionMeta,
   attachResponseTotalCount,
   getResponseConfigRevision,
+  getResponseDownloadErrors,
   getResponseETag,
   getResponsePaginationMeta,
   getResponseRevisionMeta,
   getResponseTotalCount,
+  parseDownloadErrorsHeader,
   parsePaginationMetaHeaders,
   parseRevisionMetaHeaders,
+  type DownloadInstanceErrorMeta,
 } from './responseMeta'
 
 export {
+  attachResponseDownloadErrors,
   attachResponsePaginationMeta,
   attachResponseRevisionMeta,
   attachResponseTotalCount,
   getResponseConfigRevision,
+  getResponseDownloadErrors,
   getResponseETag,
   getResponsePaginationMeta,
   getResponseRevisionMeta,
   getResponseTotalCount,
+  type DownloadInstanceErrorMeta,
 }
 
 const API_BASE = '/api/v1'
@@ -248,6 +255,10 @@ export async function apiRequest<T = any>(path: string, options: RequestOptions 
     const revMeta = parseRevisionMetaHeaders(res.headers)
     if (revMeta.revision !== undefined || revMeta.etag !== undefined) {
       attachResponseRevisionMeta(payload, revMeta)
+    }
+    const downloadErrors = parseDownloadErrorsHeader(res.headers)
+    if (downloadErrors.length > 0) {
+      attachResponseDownloadErrors(payload, downloadErrors)
     }
   }
 

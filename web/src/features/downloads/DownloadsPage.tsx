@@ -58,7 +58,7 @@ import {
   toast,
   useSearchShortcut,
 } from '@/design-system'
-import { api } from '@/lib/api/client'
+import { api, getResponseDownloadErrors } from '@/lib/api/client'
 import { invalidateDownloadQueries } from '@/lib/api/queryInvalidation'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import type { DownloadingTask } from '@/lib/api/types'
@@ -571,6 +571,11 @@ export default function DownloadsPage() {
     },
   })
 
+  const partialInstanceErrors = useMemo(
+    () => getResponseDownloadErrors(tasksQ.data),
+    [tasksQ.data],
+  )
+
   const loadHistoryPage = async (targetPage: number, reset = false) => {
     setHistoryLoading(true)
     setHistoryError(null)
@@ -1056,6 +1061,36 @@ export default function DownloadsPage() {
               下载任务实时同步失败（当前展示最近一次成功快照）：
               {tasksQ.error instanceof Error && tasksQ.error.message ? tasksQ.error.message : '网络请求异常'}
             </span>
+            <Button
+              size="xs"
+              variant="secondary"
+              className="mp-touch-target shrink-0"
+              loading={tasksQ.isFetching}
+              onClick={() => void tasksQ.refetch()}
+            >
+              重试
+            </Button>
+          </div>
+        </InlineNote>
+      )}
+
+      {/* 多实例部分失败：保留健康实例任务列表的同时明确标明缺失实例及原因 */}
+      {!tasksQ.isError && partialInstanceErrors.length > 0 && (
+        <InlineNote tone="warn" data-testid="downloads-partial-error">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="space-y-1 min-w-0 flex-1">
+              <p className="font-medium">
+                部分下载器获取失败（当前仅展示健康实例的任务）：
+              </p>
+              <ul className="space-y-0.5 text-xs">
+                {partialInstanceErrors.map((errItem, idx) => (
+                  <li key={`${errItem.downloader}-${idx}`} className="break-all">
+                    <span className="font-medium mp-privacy">{errItem.downloader}</span>
+                    <span>：{errItem.message}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
             <Button
               size="xs"
               variant="secondary"

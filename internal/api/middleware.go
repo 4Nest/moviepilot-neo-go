@@ -293,7 +293,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-KEY, X-Trace-ID, Last-Event-ID, If-Match, X-Config-Revision")
-				w.Header().Set("Access-Control-Expose-Headers", "X-Total-Count, X-Page-Limit, X-Max-Offset, ETag, X-Config-Revision")
+				w.Header().Set("Access-Control-Expose-Headers", "X-Total-Count, X-Page-Limit, X-Max-Offset, ETag, X-Config-Revision, X-Download-Errors, X-Download-Partial")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			}
 		}

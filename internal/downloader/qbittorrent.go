@@ -16,10 +16,44 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const qbTagsCacheTTL = 60 * time.Second
+const (
+	qbTagsCacheTTL            = 60 * time.Second
+	defaultQBMaxResponseBytes = int64(16 << 20)
+	defaultQBTorrentsPageSize = 500
+	defaultQBTorrentsMaxPages = 2000
+	qbMaindataTooLargeBackoff = 5 * time.Minute
+	qbSyncCacheIdleTTL        = 10 * time.Minute
+)
+
+var (
+	// qbMaxResponseBytes 控制单次 qB HTTP 响应读取上限（默认 16 MiB，包内原子变量便于单测快速覆写边界）。
+	qbMaxResponseBytes atomic.Int64
+	// qbTorrentsPageSize 控制 /api/v2/torrents/info 有界分页单页条数（默认 500，包内原子变量便于单测覆写）。
+	qbTorrentsPageSize atomic.Int64
+)
+
+func init() {
+	qbMaxResponseBytes.Store(defaultQBMaxResponseBytes)
+	qbTorrentsPageSize.Store(defaultQBTorrentsPageSize)
+}
+
+func maxQBResponseBytes() int64 {
+	if v := qbMaxResponseBytes.Load(); v > 0 {
+		return v
+	}
+	return defaultQBMaxResponseBytes
+}
+
+func effectiveQBTorrentsPageSize() int {
+	if v := qbTorrentsPageSize.Load(); v > 0 {
+		return int(v)
+	}
+	return defaultQBTorrentsPageSize
+}
 
 // qbURLConfirmIntervals 控制通过远程 URL 异步添加种子后短轮询确认任务创建的间隔序列（总计约 3s，包内变量便于单测加速）。
 var qbURLConfirmIntervals = []time.Duration{
@@ -52,19 +86,24 @@ type QBittorrentClient struct {
 	loginEpoch uint64
 
 	// stateMu 仅保护内存中的短期缓存与 API 风格探测结果（微秒级临界区，永不跨网络持锁）。
-	stateMu           sync.RWMutex
-	freeSpaceCached   int64
-	freeSpaceKnown    bool
-	freeSpaceCachedAt time.Time
-	maindataRid       int64
-	maindataEpoch     uint64
-	tagsCached        []string
-	tagsKnown         bool
-	tagsCachedAt      time.Time
-	startStyle        qbControlStyle
-	stopStyle         qbControlStyle
+	stateMu                     sync.RWMutex
+	freeSpaceCached             int64
+	freeSpaceKnown              bool
+	freeSpaceCachedAt           time.Time
+	maindataRid                 int64
+	maindataEpoch               uint64
+	maindataTorrentsUnsupported bool
+	maindataTooLargeUntil       time.Time
+	syncTorrents                map[string]qbRawTorrent
+	syncTorrentsInitialized     bool
+	syncTorrentsUpdatedAt       time.Time
+	tagsCached                  []string
+	tagsKnown                   bool
+	tagsCachedAt                time.Time
+	startStyle                  qbControlStyle
+	stopStyle                   qbControlStyle
 
-	// freeSpaceMu 仅合并并发的 /api/v2/sync/maindata 增量探针，保证 rid 单调推进且不阻塞其它接口。
+	// freeSpaceMu 串行化同会话的 /api/v2/sync/maindata 同步请求，保证 rid 单调推进且绝不阻塞分页回退。
 	freeSpaceMu sync.Mutex
 }
 
@@ -193,6 +232,9 @@ func (q *QBittorrentClient) ensureSession(ctx context.Context, failedEpoch uint6
 	q.stateMu.Lock()
 	q.maindataRid = 0
 	q.maindataEpoch = q.loginEpoch
+	q.syncTorrents = nil
+	q.syncTorrentsInitialized = false
+	q.syncTorrentsUpdatedAt = time.Time{}
 	q.stateMu.Unlock()
 	return q.client, q.loginEpoch, nil
 }
@@ -246,12 +288,28 @@ func (q *QBittorrentClient) requestUnlocked(
 
 		resp, err := client.Do(req)
 		if err != nil {
-			return qbResponse{}, &DriverError{Driver: TypeQBittorrent, Message: "请求失败"}
+			return qbResponse{}, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("请求失败: %v", err), Cause: err}
 		}
-		rawBody, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		maxBytes := maxQBResponseBytes()
+		rawBody, rerr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 		_ = resp.Body.Close()
 		if rerr != nil {
-			return qbResponse{}, &DriverError{Driver: TypeQBittorrent, Message: "读取响应失败"}
+			return qbResponse{}, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("读取响应失败: %v", rerr), Cause: rerr}
+		}
+		exceeded := int64(len(rawBody)) > maxBytes
+		if exceeded && resp.StatusCode < 400 {
+			return qbResponse{}, &DriverError{
+				Driver:     TypeQBittorrent,
+				Message:    fmt.Sprintf("响应超过大小上限 (%d bytes)", maxBytes),
+				StatusCode: resp.StatusCode,
+				Cause:      ErrResponseTooLarge,
+			}
+		}
+		if exceeded {
+			const maxErrPreview = 4096
+			if len(rawBody) > maxErrPreview {
+				rawBody = rawBody[:maxErrPreview]
+			}
 		}
 
 		if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized) && !didRelogin && !q.useAPIKey() && q.hasCredentials() {
@@ -544,7 +602,277 @@ func (q *QBittorrentClient) resolveSingleTagParamUnlocked(ctx context.Context, t
 	return "", false
 }
 
+func qbPageOverlap(pageSize int) int {
+	if pageSize <= 1 {
+		return 0
+	}
+	if pageSize <= 4 {
+		return 1
+	}
+	ov := pageSize / 8
+	if ov < 1 {
+		return 1
+	}
+	if ov > 32 {
+		return 32
+	}
+	return ov
+}
+
+func qbRawTorrentKey(r qbRawTorrent, fallbackIdx int) string {
+	if h := NormalizeHash(r.Hash); h != "" {
+		return h
+	}
+	if h := NormalizeHash(r.InfohashV1); h != "" {
+		return "v1:" + h
+	}
+	if h := NormalizeHash(r.InfohashV2); h != "" {
+		return "v2:" + h
+	}
+	return fmt.Sprintf("anon:%d:%s", fallbackIdx, strings.TrimSpace(r.Name))
+}
+
+func cloneURLValues(in url.Values) url.Values {
+	out := make(url.Values, len(in)+3)
+	for k, vals := range in {
+		out[k] = append([]string(nil), vals...)
+	}
+	return out
+}
+
+func (q *QBittorrentClient) fetchTorrentsPageUnlocked(ctx context.Context, params url.Values) ([]qbRawTorrent, int, error) {
+	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", params, "", nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	var rows []qbRawTorrent
+	if err := json.Unmarshal(resp.body, &rows); err != nil {
+		return nil, len(resp.body), &DriverError{
+			Driver:  TypeQBittorrent,
+			Message: fmt.Sprintf("解析种子列表失败: %v", err),
+			Cause:   ErrResponseDecode,
+		}
+	}
+	return rows, len(resp.body), nil
+}
+
+// fetchRawTorrentsPagedUnlocked 通过 /api/v2/torrents/info 的有界分页（limit/offset + sort=hash + 重叠窗口）
+// 安全拉取全部匹配种子，避免大列表超过单次响应上限时截断，并处理翻页间增删、状态变化与按 hash 去重。
+func (q *QBittorrentClient) fetchRawTorrentsPagedUnlocked(ctx context.Context, baseParams url.Values) ([]qbRawTorrent, error) {
+	pageSize := effectiveQBTorrentsPageSize()
+
+	// 指定 hashes 列表时：小批量直接单次查，大批量按页分片合并，完全兼容单 hash 模拟服务端
+	if rawHashes := strings.TrimSpace(baseParams.Get("hashes")); rawHashes != "" {
+		parts := strings.Split(rawHashes, "|")
+		if len(parts) <= pageSize {
+			rows, _, err := q.fetchTorrentsPageUnlocked(ctx, baseParams)
+			if err != nil {
+				var dErr *DriverError
+				if (baseParams.Has("filter") || baseParams.Has("tag")) && errors.As(err, &dErr) && (dErr.StatusCode == http.StatusBadRequest || dErr.StatusCode == http.StatusNotFound) {
+					fallback := cloneURLValues(baseParams)
+					fallback.Del("filter")
+					fallback.Del("tag")
+					rows, _, err = q.fetchTorrentsPageUnlocked(ctx, fallback)
+				}
+			}
+			return rows, err
+		}
+		ordered := make([]string, 0, len(parts))
+		byKey := make(map[string]qbRawTorrent, len(parts))
+		anonIdx := 0
+		for start := 0; start < len(parts); start += pageSize {
+			end := min(start+pageSize, len(parts))
+			chunkParams := cloneURLValues(baseParams)
+			chunkParams.Set("hashes", strings.Join(parts[start:end], "|"))
+			rows, _, err := q.fetchTorrentsPageUnlocked(ctx, chunkParams)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range rows {
+				anonIdx++
+				k := qbRawTorrentKey(r, anonIdx)
+				if _, exists := byKey[k]; !exists {
+					ordered = append(ordered, k)
+				}
+				byKey[k] = r
+			}
+		}
+		out := make([]qbRawTorrent, 0, len(ordered))
+		for _, k := range ordered {
+			out = append(out, byKey[k])
+		}
+		return out, nil
+	}
+
+	activeBase := cloneURLValues(baseParams)
+	curPageSize := pageSize
+	offset := 0
+	probedSingle := false
+	ordered := make([]string, 0)
+	byKey := make(map[string]qbRawTorrent)
+	var prevPageKeys []string
+	consecutiveNoNewPages := 0
+	anonIdx := 0
+
+	mergeRows := func(rows []qbRawTorrent) (pageKeys []string, newCount int) {
+		pageKeys = make([]string, 0, len(rows))
+		for _, r := range rows {
+			anonIdx++
+			k := qbRawTorrentKey(r, anonIdx)
+			pageKeys = append(pageKeys, k)
+			if _, exists := byKey[k]; !exists {
+				ordered = append(ordered, k)
+				newCount++
+			}
+			// 翻页重叠命中同一 hash 时用最新读取的快照覆盖，反映翻页期间的最新状态
+			byKey[k] = r
+		}
+		return pageKeys, newCount
+	}
+
+	buildResult := func() []qbRawTorrent {
+		out := make([]qbRawTorrent, 0, len(ordered))
+		for _, k := range ordered {
+			out = append(out, byKey[k])
+		}
+		return out
+	}
+
+	for pageNum := 0; pageNum < defaultQBTorrentsMaxPages; pageNum++ {
+		reqParams := cloneURLValues(activeBase)
+		if !reqParams.Has("sort") {
+			reqParams.Set("sort", "hash")
+		}
+		reqParams.Set("limit", strconv.Itoa(curPageSize))
+		reqParams.Set("offset", strconv.Itoa(offset))
+
+		rows, _, err := q.fetchTorrentsPageUnlocked(ctx, reqParams)
+		if err != nil {
+			var dErr *DriverError
+			// 首页 400/404 兼容回退：优先回退 filter/tag，其次回退不带分页参数（旧版 qB）
+			if offset == 0 && errors.As(err, &dErr) && (dErr.StatusCode == http.StatusBadRequest || dErr.StatusCode == http.StatusNotFound) {
+				if activeBase.Has("filter") || activeBase.Has("tag") {
+					activeBase.Del("filter")
+					activeBase.Del("tag")
+					reqParams = cloneURLValues(activeBase)
+					if !reqParams.Has("sort") {
+						reqParams.Set("sort", "hash")
+					}
+					reqParams.Set("limit", strconv.Itoa(curPageSize))
+					reqParams.Set("offset", strconv.Itoa(offset))
+					rows, _, err = q.fetchTorrentsPageUnlocked(ctx, reqParams)
+				}
+				if err != nil && errors.As(err, &dErr) && (dErr.StatusCode == http.StatusBadRequest || dErr.StatusCode == http.StatusNotFound) {
+					// 服务端不支持 limit/offset/sort，降级为无分页单次有界读取（仍受响应上限保护）
+					plainRows, _, plainErr := q.fetchTorrentsPageUnlocked(ctx, activeBase)
+					if plainErr != nil {
+						return nil, plainErr
+					}
+					mergeRows(plainRows)
+					return buildResult(), nil
+				}
+			}
+
+			// 单页响应超限时，自动试探单条大小并自适应收缩 pageSize；若服务端忽略 limit 或单条即超限，显式返回 ErrResponseTooLarge
+			if err != nil && errors.Is(err, ErrResponseTooLarge) {
+				if curPageSize <= 1 {
+					return nil, err
+				}
+				if !probedSingle {
+					probedSingle = true
+					probeParams := cloneURLValues(activeBase)
+					if !probeParams.Has("sort") {
+						probeParams.Set("sort", "hash")
+					}
+					probeParams.Set("limit", "1")
+					probeParams.Set("offset", strconv.Itoa(offset))
+					probeRows, probeBytes, probeErr := q.fetchTorrentsPageUnlocked(ctx, probeParams)
+					if probeErr != nil {
+						return nil, probeErr
+					}
+					if len(probeRows) > 1 {
+						// 服务端忽略了 limit 且此次未超限，已获得全量结果
+						mergeRows(probeRows)
+						return buildResult(), nil
+					}
+					if len(probeRows) == 0 {
+						return buildResult(), nil
+					}
+					mergeRows(probeRows)
+					maxBytes := maxQBResponseBytes()
+					est := int(maxBytes / max(int64(probeBytes)*2, 1))
+					nextSize := min(curPageSize/2, max(1, est))
+					curPageSize = max(1, nextSize)
+					offset++
+					prevPageKeys = nil
+					continue
+				}
+				curPageSize = max(1, curPageSize/2)
+				continue
+			}
+
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		pageKeys, newCount := mergeRows(rows)
+
+		// 服务端返回条数严格大于请求 limit，说明忽略了分页参数并返回全量，直接结束
+		if len(rows) > curPageSize {
+			break
+		}
+		// 末页判定
+		if len(rows) < curPageSize {
+			break
+		}
+		// 兼容忽略 offset 的旧/模拟服务端：本页与上一页完全一致或连续两页零新增时终止
+		if offset > 0 {
+			if sameStringSlice(pageKeys, prevPageKeys) {
+				break
+			}
+			if newCount == 0 {
+				consecutiveNoNewPages++
+				if consecutiveNoNewPages >= 2 {
+					break
+				}
+			} else {
+				consecutiveNoNewPages = 0
+			}
+		}
+		prevPageKeys = pageKeys
+
+		step := curPageSize - qbPageOverlap(curPageSize)
+		if step < 1 {
+			step = 1
+		}
+		offset += step
+	}
+	return buildResult(), nil
+}
+
+func sameStringSlice(a, b []string) bool {
+	if len(a) != len(b) || len(a) == 0 {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (q *QBittorrentClient) fetchRawTorrentsUnlocked(ctx context.Context, filter ListFilter) ([]qbRawTorrent, error) {
+	// 无 hashes / category / status 约束的宽列表查询（如下载页 status=active 高频轮询），
+	// 优先尝试实例级 /api/v2/sync/maindata 增量同步，避免每轮全量重读数千条不变保种任务；
+	// 当服务端不支持 maindata、响应超限或 sync 正在并发进行中时，自动无缝回退至 /api/v2/torrents/info 有界分页。
+	if len(filter.Hashes) == 0 && strings.TrimSpace(filter.Category) == "" && strings.TrimSpace(filter.Status) == "" {
+		if rows, ok := q.tryFetchRawTorrentsViaMaindata(ctx); ok {
+			return rows, nil
+		}
+	}
+
 	params := url.Values{}
 	if len(filter.Hashes) > 0 {
 		norm := make([]string, 0, len(filter.Hashes))
@@ -576,25 +904,7 @@ func (q *QBittorrentClient) fetchRawTorrentsUnlocked(ctx context.Context, filter
 		}
 	}
 
-	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", params, "", nil)
-	if err != nil {
-		var dErr *DriverError
-		// 旧版 qB 不支持部分 filter 或 tag 参数遇到 400/404 时，降级全量拉取后本地内存过滤
-		if (params.Has("filter") || params.Has("tag")) && errors.As(err, &dErr) && (dErr.StatusCode == http.StatusBadRequest || dErr.StatusCode == http.StatusNotFound) {
-			params.Del("filter")
-			params.Del("tag")
-			resp, err = q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", params, "", nil)
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	var rows []qbRawTorrent
-	if err := json.Unmarshal(resp.body, &rows); err != nil {
-		return nil, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("解析种子列表失败: %v", err)}
-	}
-	return rows, nil
+	return q.fetchRawTorrentsPagedUnlocked(ctx, params)
 }
 
 // ListTorrents 查询种子列表并按状态、哈希、标签做本地精确过滤。
@@ -850,12 +1160,8 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 }
 
 func (q *QBittorrentClient) snapshotTorrentHashesUnlocked(ctx context.Context) (map[string]struct{}, bool) {
-	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", nil, "", nil)
+	rows, err := q.fetchRawTorrentsPagedUnlocked(ctx, url.Values{})
 	if err != nil {
-		return nil, false
-	}
-	var rows []qbRawTorrent
-	if json.Unmarshal(resp.body, &rows) != nil {
 		return nil, false
 	}
 	seen := make(map[string]struct{}, len(rows))
@@ -880,12 +1186,8 @@ func (q *QBittorrentClient) confirmURLAddedTorrentUnlocked(ctx context.Context, 
 				return "", "", false
 			}
 		}
-		resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", nil, "", nil)
+		rows, err := q.fetchRawTorrentsPagedUnlocked(ctx, url.Values{})
 		if err != nil {
-			continue
-		}
-		var rows []qbRawTorrent
-		if json.Unmarshal(resp.body, &rows) != nil {
 			continue
 		}
 		var newlyAdded []qbRawTorrent
@@ -1289,7 +1591,7 @@ func (q *QBittorrentClient) GetTransferStats(ctx context.Context) (*TransferStat
 		ConnectionStatus string `json:"connection_status"`
 	}
 	if err := json.Unmarshal(resp.body, &raw); err != nil {
-		return nil, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("解析传输状态失败: %v", err)}
+		return nil, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("解析传输状态失败: %v", err), Cause: ErrResponseDecode}
 	}
 
 	freeSpace, hasFreeSpace := q.fetchFreeSpace(ctx)
@@ -1305,6 +1607,186 @@ func (q *QBittorrentClient) GetTransferStats(ctx context.Context) (*TransferStat
 }
 
 const qbFreeSpaceCacheTTL = 30 * time.Second
+
+type qbMaindataPayload struct {
+	Rid             int64           `json:"rid"`
+	FullUpdate      bool            `json:"full_update"`
+	TorrentsRaw     json.RawMessage `json:"torrents"`
+	TorrentsRemoved []string        `json:"torrents_removed"`
+	ServerState     struct {
+		FreeSpaceOnDisk *int64 `json:"free_space_on_disk"`
+	} `json:"server_state"`
+}
+
+func qbMaindataHasTorrentsObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && trimmed[0] == '{'
+}
+
+func qbApplyMaindataTorrentsDelta(base map[string]qbRawTorrent, fullUpdate bool, rawTorrents json.RawMessage, removed []string) (map[string]qbRawTorrent, error) {
+	var next map[string]qbRawTorrent
+	if fullUpdate || base == nil {
+		next = make(map[string]qbRawTorrent)
+	} else {
+		next = base
+	}
+	if !fullUpdate {
+		for _, h := range removed {
+			if nh := NormalizeHash(h); nh != "" {
+				delete(next, nh)
+			} else if trimmed := strings.TrimSpace(h); trimmed != "" {
+				delete(next, trimmed)
+			}
+		}
+	}
+	if qbMaindataHasTorrentsObject(rawTorrents) {
+		var patches map[string]json.RawMessage
+		if err := json.Unmarshal(rawTorrents, &patches); err != nil {
+			return nil, err
+		}
+		for hashKey, patchRaw := range patches {
+			normKey := NormalizeHash(hashKey)
+			if normKey == "" {
+				normKey = strings.TrimSpace(hashKey)
+			}
+			if normKey == "" {
+				continue
+			}
+			cur := next[normKey]
+			if err := json.Unmarshal(patchRaw, &cur); err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(cur.Hash) == "" {
+				cur.Hash = hashKey
+			}
+			next[normKey] = cur
+		}
+	}
+	return next, nil
+}
+
+// tryFetchRawTorrentsViaMaindata 尝试通过 /api/v2/sync/maindata 增量同步拉取当前实例全部种子快照。
+// 仅在未触发超限退避、服务端支持 torrents 字段且未与正在进行的 maindata 探针冲突时生效；
+// 任意不可恢复条件均返回 (nil, false) 以无缝回退到 /api/v2/torrents/info 有界分页。
+func (q *QBittorrentClient) tryFetchRawTorrentsViaMaindata(ctx context.Context) ([]qbRawTorrent, bool) {
+	now := time.Now()
+	q.stateMu.RLock()
+	unsupported := q.maindataTorrentsUnsupported
+	tooLargeUntil := q.maindataTooLargeUntil
+	q.stateMu.RUnlock()
+	if unsupported || (!tooLargeUntil.IsZero() && now.Before(tooLargeUntil)) {
+		return nil, false
+	}
+
+	// 非阻塞尝试获取同会话 maindata 锁，防止与阻塞中的 GetTransferStats(sync/maindata) 互相阻塞或抢夺 rid
+	if !q.freeSpaceMu.TryLock() {
+		return nil, false
+	}
+	defer q.freeSpaceMu.Unlock()
+
+	now = time.Now()
+	q.stateMu.RLock()
+	if q.maindataTorrentsUnsupported || (!q.maindataTooLargeUntil.IsZero() && now.Before(q.maindataTooLargeUntil)) {
+		q.stateMu.RUnlock()
+		return nil, false
+	}
+	curRid := q.maindataRid
+	initialized := q.syncTorrentsInitialized
+	idleExpired := initialized && !q.syncTorrentsUpdatedAt.IsZero() && now.Sub(q.syncTorrentsUpdatedAt) > qbSyncCacheIdleTTL
+	q.stateMu.RUnlock()
+
+	if !initialized || idleExpired {
+		// 若尚未建立种子基线（或空闲过期），从 rid=0 重新拉取全量快照
+		curRid = 0
+	}
+
+	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/sync/maindata", url.Values{"rid": {strconv.FormatInt(curRid, 10)}}, "", nil)
+	if err != nil {
+		q.stateMu.Lock()
+		q.maindataRid = 0
+		q.syncTorrents = nil
+		q.syncTorrentsInitialized = false
+		q.syncTorrentsUpdatedAt = time.Time{}
+		if errors.Is(err, ErrResponseTooLarge) {
+			q.maindataTooLargeUntil = now.Add(qbMaindataTooLargeBackoff)
+		} else {
+			var dErr *DriverError
+			if errors.As(err, &dErr) && (dErr.StatusCode == http.StatusNotFound || dErr.StatusCode == http.StatusMethodNotAllowed || dErr.StatusCode == http.StatusBadRequest) {
+				q.maindataTorrentsUnsupported = true
+			}
+		}
+		q.stateMu.Unlock()
+		return nil, false
+	}
+
+	var md qbMaindataPayload
+	if err := json.Unmarshal(resp.body, &md); err != nil {
+		q.stateMu.Lock()
+		q.maindataRid = 0
+		q.syncTorrents = nil
+		q.syncTorrentsInitialized = false
+		q.syncTorrentsUpdatedAt = time.Time{}
+		q.stateMu.Unlock()
+		return nil, false
+	}
+
+	isFull := curRid == 0 || md.FullUpdate
+	if isFull && !qbMaindataHasTorrentsObject(md.TorrentsRaw) {
+		// 服务端 /api/v2/sync/maindata 未提供 torrents 字典（例如仅模拟 server_state 的轻量服务端）
+		q.stateMu.Lock()
+		q.maindataTorrentsUnsupported = true
+		q.syncTorrents = nil
+		q.syncTorrentsInitialized = false
+		if md.Rid > 0 && (q.maindataEpoch == 0 || q.maindataEpoch == resp.epoch) {
+			q.maindataRid = md.Rid
+			q.maindataEpoch = resp.epoch
+		}
+		q.stateMu.Unlock()
+		return nil, false
+	}
+
+	// 同步更新磁盘剩余空间缓存，减少后续 GetTransferStats 重复请求
+	q.stateMu.Lock()
+	if q.maindataEpoch != 0 && q.maindataEpoch != resp.epoch {
+		// 会话在本次请求期间已发生重登，丢弃过期会话响应并回退分页，防止污染新会话状态
+		q.stateMu.Unlock()
+		return nil, false
+	}
+	if md.ServerState.FreeSpaceOnDisk != nil && *md.ServerState.FreeSpaceOnDisk >= 0 {
+		q.freeSpaceCached = *md.ServerState.FreeSpaceOnDisk
+		q.freeSpaceKnown = true
+		q.freeSpaceCachedAt = now
+	}
+	nextMap, applyErr := qbApplyMaindataTorrentsDelta(q.syncTorrents, isFull, md.TorrentsRaw, md.TorrentsRemoved)
+	if applyErr != nil {
+		q.maindataRid = 0
+		q.syncTorrents = nil
+		q.syncTorrentsInitialized = false
+		q.syncTorrentsUpdatedAt = time.Time{}
+		q.stateMu.Unlock()
+		return nil, false
+	}
+	q.syncTorrents = nextMap
+	q.syncTorrentsInitialized = true
+	q.syncTorrentsUpdatedAt = now
+	q.maindataTooLargeUntil = time.Time{}
+	if md.Rid > 0 {
+		q.maindataRid = md.Rid
+		q.maindataEpoch = resp.epoch
+	} else if !isFull {
+		// 增量响应缺少有效 rid 时重置基线，防止状态漂移
+		q.maindataRid = 0
+		q.syncTorrents = nil
+		q.syncTorrentsInitialized = false
+		q.syncTorrentsUpdatedAt = time.Time{}
+	}
+	out := make([]qbRawTorrent, 0, len(nextMap))
+	for _, r := range nextMap {
+		out = append(out, r)
+	}
+	q.stateMu.Unlock()
+	return out, true
+}
 
 func (q *QBittorrentClient) fetchFreeSpace(ctx context.Context) (int64, bool) {
 	q.stateMu.RLock()
@@ -1332,29 +1814,32 @@ func (q *QBittorrentClient) fetchFreeSpace(ctx context.Context) (int64, bool) {
 
 	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/sync/maindata", url.Values{"rid": {strconv.FormatInt(curRid, 10)}}, "", nil)
 	if err != nil {
+		q.stateMu.Lock()
 		if curRid > 0 {
-			q.stateMu.Lock()
 			q.maindataRid = 0
-			q.stateMu.Unlock()
 		}
+		q.syncTorrents = nil
+		q.syncTorrentsInitialized = false
+		q.syncTorrentsUpdatedAt = time.Time{}
+		if errors.Is(err, ErrResponseTooLarge) {
+			q.maindataTooLargeUntil = time.Now().Add(qbMaindataTooLargeBackoff)
+		}
+		q.stateMu.Unlock()
 		if prevKnown {
 			return prevSpace, true
 		}
 		return 0, false
 	}
-	var md struct {
-		Rid         int64 `json:"rid"`
-		FullUpdate  bool  `json:"full_update"`
-		ServerState struct {
-			FreeSpaceOnDisk *int64 `json:"free_space_on_disk"`
-		} `json:"server_state"`
-	}
+	var md qbMaindataPayload
 	if err := json.Unmarshal(resp.body, &md); err != nil {
+		q.stateMu.Lock()
 		if curRid > 0 {
-			q.stateMu.Lock()
 			q.maindataRid = 0
-			q.stateMu.Unlock()
 		}
+		q.syncTorrents = nil
+		q.syncTorrentsInitialized = false
+		q.syncTorrentsUpdatedAt = time.Time{}
+		q.stateMu.Unlock()
 		if prevKnown {
 			return prevSpace, true
 		}
@@ -1362,9 +1847,36 @@ func (q *QBittorrentClient) fetchFreeSpace(ctx context.Context) (int64, bool) {
 	}
 
 	now := time.Now()
+	// 同会话 sync/maindata 若携带种子差量/全量，一并保持 syncTorrents 同步，避免与 ListTorrents 竞争 rid 后丢 delta
+	q.stateMu.Lock()
+	if q.maindataEpoch == 0 || q.maindataEpoch == resp.epoch {
+		isFull := curRid == 0 || md.FullUpdate
+		if isFull {
+			if qbMaindataHasTorrentsObject(md.TorrentsRaw) {
+				if nextMap, applyErr := qbApplyMaindataTorrentsDelta(nil, true, md.TorrentsRaw, nil); applyErr == nil {
+					q.syncTorrents = nextMap
+					q.syncTorrentsInitialized = true
+					q.syncTorrentsUpdatedAt = now
+				} else {
+					q.syncTorrents = nil
+					q.syncTorrentsInitialized = false
+				}
+			} else {
+				q.syncTorrents = nil
+				q.syncTorrentsInitialized = false
+			}
+		} else if q.syncTorrentsInitialized {
+			if nextMap, applyErr := qbApplyMaindataTorrentsDelta(q.syncTorrents, false, md.TorrentsRaw, md.TorrentsRemoved); applyErr == nil {
+				q.syncTorrents = nextMap
+				q.syncTorrentsUpdatedAt = now
+			} else {
+				q.syncTorrents = nil
+				q.syncTorrentsInitialized = false
+			}
+		}
+	}
 	if md.ServerState.FreeSpaceOnDisk != nil && *md.ServerState.FreeSpaceOnDisk >= 0 {
 		val := *md.ServerState.FreeSpaceOnDisk
-		q.stateMu.Lock()
 		q.freeSpaceCached = val
 		q.freeSpaceKnown = true
 		q.freeSpaceCachedAt = now
@@ -1377,7 +1889,6 @@ func (q *QBittorrentClient) fetchFreeSpace(ctx context.Context) (int64, bool) {
 	}
 	// 仅在非 full_update 且增量响应省略 free_space_on_disk（而非返回 -1 不可用）时沿用已知剩余空间并推进 rid
 	if curRid > 0 && prevKnown && md.Rid > 0 && !md.FullUpdate && md.ServerState.FreeSpaceOnDisk == nil {
-		q.stateMu.Lock()
 		if q.maindataEpoch == 0 || q.maindataEpoch == resp.epoch {
 			q.maindataRid = md.Rid
 			q.maindataEpoch = resp.epoch
@@ -1387,7 +1898,6 @@ func (q *QBittorrentClient) fetchFreeSpace(ctx context.Context) (int64, bool) {
 		return prevSpace, true
 	}
 	// full_update 缺字段或 free_space_on_disk=-1 时仍推进 rid 并设置短退避，防止下轮反复触发全量 multi-MB dump
-	q.stateMu.Lock()
 	if q.maindataEpoch == 0 || q.maindataEpoch == resp.epoch {
 		if md.Rid > 0 {
 			q.maindataRid = md.Rid
@@ -1426,7 +1936,7 @@ func (q *QBittorrentClient) GetTorrentFiles(ctx context.Context, hash string) ([
 		Priority int     `json:"priority"`
 	}
 	if err := json.Unmarshal(resp.body, &raw); err != nil {
-		return nil, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("解析种子文件列表失败: %v", err)}
+		return nil, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("解析种子文件列表失败: %v", err), Cause: ErrResponseDecode}
 	}
 	out := make([]TorrentFile, 0, len(raw))
 	for i, f := range raw {
