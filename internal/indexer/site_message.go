@@ -66,8 +66,8 @@ type SiteMessageFetchResult struct {
 
 var (
 	rePMQueryID            = regexp.MustCompile(`(?i)[?&](?:id|pmid|convid)=(\d+)`)
-	reHTMLUnreadMarker     = regexp.MustCompile(`(?i)(?:unreadpm|pm_unread|mail_new|new_pm|unread\.(?:gif|png|jpg|svg|webp)|class=["'][^"']*\bunread\b[^"']*["']|(?:title|alt)=["'][^"']*(?:未读|未讀|unread|new\s*message)[^"']*["'])`)
-	reHTMLReadMarker       = regexp.MustCompile(`(?i)(?:readpm|pm_read|\bread\.(?:gif|png|jpg|svg|webp)|(?:title|alt)=["'][^"']*(?:已读|已讀|\bread\b)[^"']*["'])`)
+	reHTMLUnreadMarker     = regexp.MustCompile(`(?i)(?:unreadpm|pm_unread|mail_new|new_pm|unread\.(?:gif|png|jpg|svg|webp)|class=["'][^"']*(?:\bunread\b|\bis-unread\b|--unread\b)[^"']*["']|(?:title|alt)=["'][^"']*(?:未读|未讀|unread|new\s*message)[^"']*["'])`)
+	reHTMLReadMarker       = regexp.MustCompile(`(?i)(?:readpm|pm_read|\bread\.(?:gif|png|jpg|svg|webp)|class=["'][^"']*(?:\bis-read\b|--read\b)[^"']*["']|(?:title|alt)=["'][^"']*(?:已读|已讀|\bread\b)[^"']*["'])`)
 	reHTMLDateTime         = regexp.MustCompile(`\b(20\d{2}[-/]\d{1,2}[-/]\d{1,2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?)?)\b`)
 	reSiteMsgBlockBreak    = regexp.MustCompile(`(?is)</?(?:br|p|div|li|tr|h[1-6]|blockquote|hr)\b[^>]*>`)
 	reLikelyHTMLTag        = regexp.MustCompile(`(?i)</?(?:br|p|div|span|a|b|strong|i|em|u|ul|ol|li|table|thead|tbody|tr|td|th|h[1-6]|blockquote|pre|code|hr|img|font|center|fieldset|legend|section|article|script|style)\b[^>]*>`)
@@ -854,6 +854,23 @@ func parseNexusPHPUnreadMessagesHTMLDecoded(body []byte, baseURL, dom, siteName 
 					}
 					return
 				}
+			} else if isModernMessageListItemNode(n) {
+				// 兼容现代改版站点（如 audiences.me 的 <div class="pm-item-row is-unread"> / <li class="pm-item">）
+				if pr, ok := parseModernMessageItem(n, baseURL, dom, siteName); ok {
+					if pr.hasRead {
+						anyReadMark = true
+					}
+					if pr.hasUnread {
+						anyUnreadMark = true
+					}
+					candidates = append(candidates, parsedRow{
+						msg:        pr.msg,
+						hasUnread:  pr.hasUnread,
+						hasRead:    pr.hasRead,
+						boldAnchor: pr.boldAnchor,
+					})
+				}
+				return
 			}
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
@@ -996,6 +1013,117 @@ func parseNexusPHPMessageRow(tr *xhtml.Node, cells []*xhtml.Node, baseURL, dom, 
 	}, true
 }
 
+func isModernMessageListItemNode(n *xhtml.Node) bool {
+	if n == nil || n.Type != xhtml.ElementNode {
+		return false
+	}
+	tag := strings.ToLower(n.Data)
+	if tag != "div" && tag != "li" && tag != "article" {
+		return false
+	}
+	cls := strings.ToLower(xhtmlAttr(n, "class"))
+	if cls == "" {
+		return false
+	}
+	for _, tok := range strings.Fields(cls) {
+		switch tok {
+		case "pm-item-row", "pm-item", "pm-row", "message-item", "message-row", "msg-item", "msg-row", "mail-item":
+			return true
+		}
+	}
+	return false
+}
+
+func parseModernMessageItem(item *xhtml.Node, baseURL, dom, siteName string) (parsedMessageRowResult, bool) {
+	var (
+		msgID      string
+		title      string
+		href       string
+		sender     string
+		timeStr    string
+		boldAnchor bool
+	)
+
+	var walk func(*xhtml.Node)
+	walk = func(cur *xhtml.Node) {
+		if cur == nil {
+			return
+		}
+		if cur.Type == xhtml.ElementNode {
+			tag := strings.ToLower(cur.Data)
+			cls := strings.ToLower(xhtmlAttr(cur, "class"))
+			if tag == "a" && title == "" {
+				rawHref := decodeMessageHref(xhtmlAttr(cur, "href"))
+				hl := strings.ToLower(rawHref)
+				if strings.Contains(hl, "viewmessage") || strings.Contains(hl, "action=viewconv") {
+					if txt := strings.TrimSpace(renderInlineReadableText(cur)); txt != "" {
+						href = rawHref
+						title = txt
+						boldAnchor = anchorLooksBold(cur)
+						if pm := rePMQueryID.FindStringSubmatch(rawHref); len(pm) > 1 {
+							msgID = pm[1]
+						}
+					}
+				}
+			}
+			if sender == "" && (strings.Contains(cls, "pm-item__user") || strings.Contains(cls, "pm-sender") ||
+				strings.Contains(cls, "msg-sender") || strings.Contains(cls, "message-sender")) {
+				if txt := strings.TrimSpace(renderInlineReadableText(cur)); txt != "" && len([]rune(txt)) <= 40 {
+					sender = txt
+				}
+			}
+			if timeStr == "" && (strings.Contains(cls, "pm-item__time") || strings.Contains(cls, "pm-time") ||
+				strings.Contains(cls, "msg-time") || strings.Contains(cls, "message-time") || tag == "time") {
+				txt := strings.TrimSpace(renderInlineReadableText(cur))
+				if dt := findDateTimeInNode(cur, txt); dt != "" {
+					timeStr = dt
+				}
+			}
+		}
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(item)
+
+	if title == "" {
+		return parsedMessageRowResult{}, false
+	}
+	if msgID == "" {
+		msgID = findCheckboxNumericID(item)
+	}
+	if timeStr == "" {
+		if dt := findDateTimeInNode(item, renderInlineReadableText(item)); dt != "" {
+			timeStr = dt
+		}
+	}
+
+	rowHTML := renderRawNodeHTML(item)
+	rowLower := strings.ToLower(rowHTML)
+	hasUnread := reHTMLUnreadMarker.MatchString(rowHTML)
+	hasRead := !hasUnread && reHTMLReadMarker.MatchString(rowHTML)
+	if !hasUnread && !hasRead && (strings.Contains(rowLower, "font-weight:bold") || strings.Contains(rowLower, "font-weight: bold") || boldAnchor) {
+		hasUnread = true
+	}
+
+	fullURL := resolveSiteMessageHref(baseURL, href)
+	return parsedMessageRowResult{
+		msg: SiteMessage{
+			ID:       msgID,
+			Domain:   NormalizeDomain(dom),
+			SiteName: siteName,
+			Title:    title,
+			Sender:   sender,
+			Time:     timeStr,
+			URL:      SanitizeSiteURL(fullURL),
+			SentAt:   parseSiteMessageTime(timeStr),
+		},
+		hasUnread:  hasUnread,
+		hasRead:    hasRead,
+		boldAnchor: boldAnchor,
+	}, true
+}
+
 // ExtractNexusPHPMessageDetail 从 NexusPHP 站内信详情页 HTML 提取清洗后的纯文本正文。
 // 使用 DOM 树按优先级定位正文容器并严格屏蔽顶部导航栏（含经典 <td id="nav_block" class="text">）、
 // 页眉/页脚/用户信息栏/登录与回复表单，绝不回退抓整页 <body> 文本。
@@ -1063,6 +1191,8 @@ var (
 		"pm-body":         {},
 		"pm_body":         {},
 		"pmbody":          {},
+		"pm-view__body":   {},
+		"pm-detail__body": {},
 		"pm-content":      {},
 		"pm_content":      {},
 		"pmcontent":       {},
@@ -1070,6 +1200,8 @@ var (
 		"pm_text":         {},
 		"msg-body":        {},
 		"msg_body":        {},
+		"msg-view__body":  {},
+		"message-view__body": {},
 		"msg-content":     {},
 		"msg_content":     {},
 		"msg-text":        {},

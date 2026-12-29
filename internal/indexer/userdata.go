@@ -1007,6 +1007,7 @@ var (
 	reLeechingText = regexp.MustCompile(`(?i)(?:当前下载数|當前下載數|当前下载|當前下載|下载数|下載數|下载中|下載中|Torrents\s*leeching|Leeching)\]?\s*[:：]?\s*([\d,]+)`)
 	reUnreadText        = regexp.MustCompile(`(?i)(?:未读消息|未讀消息|新短讯|新短訊|Unread)\]?\s*[:：]?\s*([\d,]+)`)
 	reUnreadInboxNew    = regexp.MustCompile(`(?i)(?:inbox|收件箱)[^()\r\n]{0,40}\(\s*([\d,]+)\s*(?:新|new|未读|未讀)`)
+	reUnreadInboxSlash  = regexp.MustCompile(`(?i)(?:收件箱|收件匣|inbox)\s*[:：]?\s*[\d,]+\s*/\s*([\d,]+)`)
 	reUnreadNoNew       = regexp.MustCompile(`(?i)(?:无新短讯|無新短訊|no\s+new\s+messages?)`)
 	reUnreadInbox       = regexp.MustCompile(`(?i)\binbox\s*[:：]?\s*([\d,]+)`)
 	reTTGArrowSeeding   = regexp.MustCompile(`(?i)<img\b[^>]*src=["']?/pic/arrowup\.gif["']?[^>]*>(?:(?:\s|&nbsp;|<[^>]+>)*?)([\d,]+)`)
@@ -1274,6 +1275,10 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 	}
 	if m := findMetric(reUnreadText); len(m) > 1 {
 		out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+	} else if userbarHTML != "" && reUnreadInboxSlash.MatchString(userbarHTML) {
+		if m := reUnreadInboxSlash.FindStringSubmatch(userbarHTML); len(m) > 1 {
+			out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+		}
 	} else if userbarPlain != "" {
 		if m := reUnreadInboxNew.FindStringSubmatch(userbarPlain); len(m) > 1 {
 			out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
