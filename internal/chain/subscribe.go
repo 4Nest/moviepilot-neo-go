@@ -3012,6 +3012,15 @@ func extractDetailNamesAliases(detail *domain.MediaInfo) []string {
 	return out
 }
 
+func cloneIntSlicePreserveEmptyChain(src []int) []int {
+	if src == nil {
+		return nil
+	}
+	cp := make([]int, len(src))
+	copy(cp, src)
+	return cp
+}
+
 func (c *SubscribeChain) resolveSubscribeSearchMediaContext(
 	ctx context.Context,
 	sub *SubscribeRecord,
@@ -3106,6 +3115,9 @@ func (c *SubscribeChain) resolveSubscribeSearchMediaContext(
 	}
 	if detail.Extra != nil {
 		searchMedia.Extra = detail.Extra
+	}
+	if detail.GenreIDs != nil {
+		searchMedia.GenreIDs = cloneIntSlicePreserveEmptyChain(detail.GenreIDs)
 	}
 	if searchMedia.NumberOfSeasons <= 0 && detail.NumberOfSeasons > 0 {
 		searchMedia.NumberOfSeasons = detail.NumberOfSeasons
@@ -6456,6 +6468,9 @@ versionLoop:
 				}
 				if mid := strings.TrimSpace(sub.MediaID); mid != "" {
 					payload["media_id"] = mid
+				}
+				if searchMedia != nil && searchMedia.GenreIDs != nil {
+					payload["genre_ids"] = cloneIntSlicePreserveEmptyChain(searchMedia.GenreIDs)
 				}
 				c.deps.Events.Publish(ctx, domain.EventDownloadAdded, payload)
 			}

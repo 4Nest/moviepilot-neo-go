@@ -1308,8 +1308,8 @@ func mergeMediaInfo(dst, src *domain.MediaInfo) {
 	if dst.VoteCount == 0 && src.VoteCount > 0 {
 		dst.VoteCount = src.VoteCount
 	}
-	if len(dst.GenreIDs) == 0 && len(src.GenreIDs) > 0 {
-		dst.GenreIDs = append([]int(nil), src.GenreIDs...)
+	if (dst.GenreIDs == nil && src.GenreIDs != nil) || (len(dst.GenreIDs) == 0 && len(src.GenreIDs) > 0) {
+		dst.GenreIDs = cloneIntSlicePreserveEmptyMeta(src.GenreIDs)
 	}
 	if len(dst.OriginCountry) == 0 && len(src.OriginCountry) > 0 {
 		dst.OriginCountry = append([]string(nil), src.OriginCountry...)
@@ -2476,8 +2476,8 @@ func mergeDiscoverItem(dst *DiscoverItem, src DiscoverItem) {
 	if len(dst.Genres) == 0 && len(src.Genres) > 0 {
 		dst.Genres = append([]string(nil), src.Genres...)
 	}
-	if len(dst.GenreIDs) == 0 && len(src.GenreIDs) > 0 {
-		dst.GenreIDs = append([]int(nil), src.GenreIDs...)
+	if (dst.GenreIDs == nil && src.GenreIDs != nil) || (len(dst.GenreIDs) == 0 && len(src.GenreIDs) > 0) {
+		dst.GenreIDs = cloneIntSlicePreserveEmptyMeta(src.GenreIDs)
 	}
 	if len(dst.Actors) == 0 && len(src.Actors) > 0 {
 		dst.Actors = append([]map[string]string(nil), src.Actors...)

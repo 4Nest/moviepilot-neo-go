@@ -118,3 +118,92 @@ func TestIssue537_FeatureConstantsAndDTOSerialization(t *testing.T) {
 		t.Fatalf("decoded DownloadContextResponse mismatch: %+v", decodedCtx)
 	}
 }
+
+func TestIssue561_DownloadAddedGenreIDsTriStateJSON(t *testing.T) {
+	t.Run("nil_omits_genre_ids_and_unmarshals_to_nil", func(t *testing.T) {
+		ev := DownloadAddedEventData{
+			DownloadHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Title:        "未知题材作品",
+		}
+		for _, raw := range [][]byte{
+			mustMarshalJSON(t, ev),
+			mustMarshalJSON(t, &ev),
+		} {
+			if strings.Contains(string(raw), `"genre_ids"`) {
+				t.Fatalf("nil GenreIDs must omit genre_ids key: %s", string(raw))
+			}
+			var decoded DownloadAddedEventData
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal failed: %v", err)
+			}
+			if decoded.GenreIDs != nil {
+				t.Fatalf("omitted genre_ids must unmarshal to nil, got %#v", decoded.GenreIDs)
+			}
+		}
+	})
+
+	t.Run("explicit_empty_slice_marshals_array_and_unmarshals_non_nil_empty", func(t *testing.T) {
+		ev := DownloadAddedEventData{
+			DownloadHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			GenreIDs:     []int{},
+		}
+		for _, raw := range [][]byte{
+			mustMarshalJSON(t, ev),
+			mustMarshalJSON(t, &ev),
+		} {
+			rawStr := string(raw)
+			if !strings.Contains(rawStr, `"genre_ids":[]`) {
+				t.Fatalf("non-nil empty GenreIDs must marshal as \"genre_ids\":[], got: %s", rawStr)
+			}
+			for _, omitted := range []string{`"site_name"`, `"media_type"`, `"media_source"`, `"media_id"`, `"downloader"`} {
+				if strings.Contains(rawStr, omitted) {
+					t.Fatalf("unrelated empty field %s should still be omitted: %s", omitted, rawStr)
+				}
+			}
+			var decoded DownloadAddedEventData
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal failed: %v", err)
+			}
+			if decoded.GenreIDs == nil || len(decoded.GenreIDs) != 0 {
+				t.Fatalf("explicit [] must unmarshal to non-nil empty slice, got %#v", decoded.GenreIDs)
+			}
+		}
+	})
+
+	t.Run("non_empty_slice_round_trip", func(t *testing.T) {
+		ev := DownloadAddedEventData{
+			DownloadHash: "cccccccccccccccccccccccccccccccccccccccc",
+			GenreIDs:     []int{16, 10759},
+		}
+		raw := mustMarshalJSON(t, ev)
+		if !strings.Contains(string(raw), `"genre_ids":[16,10759]`) {
+			t.Fatalf("non-empty GenreIDs marshal mismatch: %s", string(raw))
+		}
+		var decoded DownloadAddedEventData
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("unmarshal failed: %v", err)
+		}
+		if !slices.Equal(decoded.GenreIDs, []int{16, 10759}) {
+			t.Fatalf("decoded GenreIDs = %#v, want [16 10759]", decoded.GenreIDs)
+		}
+	})
+
+	t.Run("explicit_null_unmarshals_to_nil", func(t *testing.T) {
+		var decoded DownloadAddedEventData
+		if err := json.Unmarshal([]byte(`{"download_hash":"dddddddddddddddddddddddddddddddddddddddd","genre_ids":null}`), &decoded); err != nil {
+			t.Fatalf("unmarshal null genre_ids failed: %v", err)
+		}
+		if decoded.GenreIDs != nil {
+			t.Fatalf("null genre_ids must unmarshal to nil, got %#v", decoded.GenreIDs)
+		}
+	})
+}
+
+func mustMarshalJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	return raw
+}

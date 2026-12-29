@@ -827,7 +827,16 @@ rolledBack, err := host.RollbackSubscribeEpisodes(ctx, pluginsdk.RollbackSubscri
   - `template_vars` 由宿主经 `SanitizeTemplateVars` 严格白名单清洗：过滤 `__proto__`/`constructor`/`prototype`/`__class__`/`__globals__`/`__builtins__`/`_...`/`config`/`secret`/`token`/`cookie`/`passkey`/`password` 等保留字与凭据键；最大嵌套深度 `4`、单层最多 `64` 键；仅允许基础 JSON 类型，明确拒绝 `NaN`/`±Inf` 与非法类型。
   - 命中用户在宿主配置表 `NotificationTemplates` 中配置的自定义模板时自动在安全 Jinja2 沙箱渲染；未配置时优雅回退到 `content` 或 `title`/`text`。宿主 `GET /api/v1/system/notification/templates` 与模板编辑/预览页自动聚合已启用插件通知类型并支持变量速查与示例实时预览。
 
-其中 `download.added`（`pluginsdk.DownloadAddedEventData`）按白名单透传脱敏任务与媒体字段：`download_hash`、`downloader`、`title`、`title_year`、`torrent_title`、`season_episode`、`download_episodes`、`tmdbid`、`save_path`、`size`、`subscribe_id`（除 `download_hash` 外均按 `omitempty` 省略空值）；严格过滤并**禁止暴露**私有站点名称（`site_name`/`torrent_site`）、页面链接（`page_url`）、种子描述（`description`）、用户名（`username`）、封面图（`image`）及任何凭据（`cookie`/`passkey`/`enclosure`）。
+其中 `download.added`（`pluginsdk.DownloadAddedEventData`，能力位 `event.download_added.context.v1`）按白名单透传脱敏任务与媒体字段：`download_hash`、`downloader`、`site_name`（仅脱敏展示名，含 `://`、`download.php`、`.torrent` 或凭据键时 Fail-Closed 拦截）、`title`、`title_year`、`media_type`、`genre_ids`、`media_source`、`media_id`、`torrent_title`、`season_episode`、`download_episodes`、`tmdbid`、`save_path`、`size`、`subscribe_id`；严格过滤并**禁止暴露**页面链接（`page_url`）、种子描述（`description`）、用户名（`username`）、封面图（`image`）及任何凭据（`cookie`/`passkey`/`enclosure`）。
+
+- **`genre_ids` 三态语义**（Go SDK 字段保持 `GenreIDs []int`，通过自定义 `MarshalJSON` 零破坏实现，无额外布尔标志字段）：
+  - **字段缺失**（Go `GenreIDs == nil`）：题材未知或上游未提供（含上游未返回题材元数据、或传入非数组/全非法元素脏值被 Fail-Closed 丢弃）；JSON 省略 `"genre_ids"` 键，SDK 反序列化后 `GenreIDs == nil`，消费插件可按需执行 TMDB/识别兜底。
+  - **空数组 `[]`**（Go `GenreIDs != nil && len(GenreIDs) == 0`）：上游已明确判定该媒体无题材列表；JSON 显式输出 `"genre_ids":[]`，SDK 反序列化后 `GenreIDs != nil && len(GenreIDs) == 0`。
+  - **非空正整数数组 `[16, ...]`**：上游已知具体题材 ID（桥接去重保序，上限 32 项）。
+- **各下载路径实际行为（均严禁在事件触发点新增同步外部网络请求）**：
+  - **Web 手动下载（`POST /api/v1/download/add`）**：透传 `media_in.genre_ids`（区分缺失、`[]` 与正整数列表）；若本请求已触发目录补全或封面刮削并拿到媒体详情，则无额外 IO 复用其 `genre_ids`。
+  - **MCP 下载（`download_add`）**：若流程内已通过 `MediaChain.GetDetail` 获取到媒体详情且包含 `genre_ids`（含已知空列表 `[]`），原样透传；否则省略该字段。
+  - **订阅自动下载（定时/手动搜索与 RSS 自动命中）**：无阻塞复用本轮 `resolveSubscribeSearchMediaContext`（`MediaChain.GetDetail`/`RecognizeMedia`，走本地缓存）已取得的 `MediaInfo.GenreIDs` 并按三态透传；当未装配 `MediaChain`、详情拉取失败或纯非 TMDB 来源未关联到题材 ID 时，保持 `"genre_ids"` 字段缺失。
 
 其中 `subscribe.added`、`subscribe.modified`、`subscribe.complete`、`subscribe.deleted` 统一使用标准脱敏白名单 DTO `pluginsdk.SubscribeLifecycleEventData`（宿主输入端兼容顶层 `SubscribeRecord`、嵌套 `subscribe_info`/`subscribe`、`note` 配置子键以及旧键名 `mediaid`，输出端统一序列化为规范字段名 `media_id`；删除前无法读取源记录时降级保留 `subscribe_id`）：
 

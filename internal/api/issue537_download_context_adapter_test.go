@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
+	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -639,4 +640,243 @@ func TestIssue560_ListDownloadersQB51IncludeTrackersAndLegacyFallback(t *testing
 			t.Fatalf("legacy fallback trackers mismatch: tracker=%q trackers=%v", got.Tracker, got.Trackers)
 		}
 	})
+}
+
+type issue561StubMetaGW struct {
+	detail *domain.MediaInfo
+}
+
+func (g *issue561StubMetaGW) SearchMedia(_ context.Context, _ string, _ domain.MediaType, _ int) ([]domain.MediaInfo, error) {
+	return nil, nil
+}
+func (g *issue561StubMetaGW) RecognizeMedia(_ context.Context, _ *domain.ParsedMedia) (*domain.MediaInfo, error) {
+	return g.detail, nil
+}
+func (g *issue561StubMetaGW) GetMediaDetail(_ context.Context, _ string, _ string, _ domain.MediaType) (*domain.MediaInfo, error) {
+	return g.detail, nil
+}
+func (g *issue561StubMetaGW) GetEpisodeAirDates(_ context.Context, _ int, _ int, _ int, _ string) ([]chain.EpisodeAirDate, error) {
+	return nil, nil
+}
+func (g *issue561StubMetaGW) GetEpisodeGroups(_ context.Context, _ int) ([]chain.EpisodeGroupSummary, error) {
+	return nil, nil
+}
+func (g *issue561StubMetaGW) Discover(_ context.Context, _ string, _ string, _ map[string]string) ([]domain.MediaInfo, error) {
+	return nil, nil
+}
+
+func TestIssue561_WebAndMCPDownloadAddGenreIDsTriState(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	const apiKey = "issue561_api_token"
+	boot := &config.BootstrapConfig{
+		ProjectName:                      "MoviePilot",
+		Host:                             "127.0.0.1",
+		Port:                             3899,
+		ConfigDir:                        tmpDir,
+		LogDir:                           filepath.Join(tmpDir, "logs"),
+		DBType:                           "sqlite",
+		DBSQLitePath:                     filepath.Join(tmpDir, "issue561.db"),
+		DBWALEnable:                      true,
+		SecretKey:                        "issue561_secret_001",
+		ResourceSecretKey:                "issue561_res_secret_001",
+		APIToken:                         apiKey,
+		Superuser:                        "admin",
+		SuperuserPassword:                "Admin@2026!",
+		AccessTokenExpireMinutes:         60,
+		ResourceAccessTokenExpireSeconds: 1800,
+	}
+	database, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: boot.DBSQLitePath, WALEnable: true})
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	defer database.Close()
+	if err := database.Migrate(ctx); err != nil {
+		t.Fatalf("database.Migrate failed: %v", err)
+	}
+
+	cfgMgr := config.NewManager(boot, database)
+	logMgr, err := logging.NewManager(logging.Config{LogDir: boot.LogDir, DefaultLevel: "INFO"})
+	if err != nil {
+		t.Fatalf("logging.NewManager failed: %v", err)
+	}
+	defer func() { _ = logMgr.Close(ctx) }()
+
+	authSvc := auth.NewService(boot, database, logMgr, nil, nil)
+	if err := authSvc.EnsureDefaultAdmin(ctx); err != nil {
+		t.Fatalf("EnsureDefaultAdmin failed: %v", err)
+	}
+
+	bus := eventbus.New(32)
+	defer bus.Close()
+
+	var (
+		mu       sync.Mutex
+		payloads []map[string]any
+	)
+	unsub := bus.Subscribe(domain.EventDownloadAdded, func(_ context.Context, ev domain.Event) {
+		if m, ok := ev.Payload.(map[string]any); ok {
+			mu.Lock()
+			payloads = append(payloads, m)
+			mu.Unlock()
+		}
+	})
+	defer unsub()
+
+	waitPayload := func(wantCount int) map[string]any {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(payloads)
+			var last map[string]any
+			if n >= wantCount {
+				last = payloads[wantCount-1]
+			}
+			mu.Unlock()
+			if last != nil {
+				return last
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for EventDownloadAdded #%d", wantCount)
+		return nil
+	}
+
+	drv := &h03ConcurrentQBStubDriver{name: "Issue561QB"}
+	dlMgr := downloader.NewMultiManager(nil)
+	dlMgr.RegisterDriver(downloader.InstanceConfig{
+		Name:    "Issue561QB",
+		Type:    downloader.TypeQBittorrent,
+		Enabled: true,
+		Default: true,
+	}, drv)
+
+	srv := NewServer(Dependencies{
+		Config:     cfgMgr,
+		DB:         database,
+		Auth:       authSvc,
+		Logs:       logMgr,
+		Downloader: dlMgr,
+		Recognizer: metainfo.NewEngine(metainfo.ParseOptions{}),
+		Bus:        bus,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	postWeb := func(hash string, mediaIn map[string]any) {
+		t.Helper()
+		body := map[string]any{
+			"downloader": "Issue561QB",
+			"save_path":  "/downloads/test",
+			"torrent_in": map[string]any{
+				"title":     "Sample.561." + hash[:6],
+				"enclosure": "magnet:?xt=urn:btih:" + hash,
+				"site_name": "ExampleSite",
+			},
+			"media_in": mediaIn,
+		}
+		raw, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/download/add", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-API-KEY", apiKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /api/v1/download/add failed: %v", err)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/v1/download/add status=%d body=%s", resp.StatusCode, string(respBody))
+		}
+	}
+
+	// 1. Web: 显式空数组 genre_ids: [] -> 保留非 nil 空切片
+	postWeb("1111111111111111111111111111111111111561", map[string]any{
+		"title":     "无题材样本",
+		"type":      "电影",
+		"genre_ids": []int{},
+	})
+	p1 := waitPayload(1)
+	if got, ok := p1["genre_ids"].([]int); !ok || got == nil || len(got) != 0 {
+		t.Fatalf("Web empty genre_ids should be non-nil []int{}, got %#v", p1["genre_ids"])
+	}
+
+	// 2. Web: 未传 genre_ids -> 省略该键
+	postWeb("2222222222222222222222222222222222222561", map[string]any{
+		"title": "未知题材样本",
+		"type":  "电影",
+	})
+	p2 := waitPayload(2)
+	if _, exists := p2["genre_ids"]; exists {
+		t.Fatalf("Web omitted genre_ids must not set key, got %#v", p2["genre_ids"])
+	}
+
+	// 3. Web: 全非法非正数 genre_ids -> 不误当已知空列表，省略该键
+	postWeb("3333333333333333333333333333333333333561", map[string]any{
+		"title":     "脏题材样本",
+		"type":      "电影",
+		"genre_ids": []int{0, -5},
+	})
+	p3 := waitPayload(3)
+	if _, exists := p3["genre_ids"]; exists {
+		t.Fatalf("Web invalid-only genre_ids must not set key, got %#v", p3["genre_ids"])
+	}
+
+	// 4. MCP: 有题材、已知空列表、未知三态
+	metaGW := &issue561StubMetaGW{}
+	mcpBackend := NewMCPBackend(Dependencies{
+		Config:     cfgMgr,
+		DB:         database,
+		Logs:       logMgr,
+		Downloader: dlMgr,
+		Recognizer: metainfo.NewEngine(metainfo.ParseOptions{}),
+		MediaChain: chain.NewMediaChain(nil, metaGW),
+		Bus:        bus,
+	})
+
+	metaGW.detail = &domain.MediaInfo{Title: "MCP 动漫", Type: domain.MediaTypeTV, TMDBID: 5611, GenreIDs: []int{16, 18}}
+	if ok, msg, _, err := mcpBackend.Download.Add(ctx, "admin", map[string]any{
+		"enclosure":  "magnet:?xt=urn:btih:4444444444444444444444444444444444444561",
+		"downloader": "Issue561QB",
+		"save_path":  "/downloads/mcp",
+		"title":      "MCP.Anime.S01E01",
+		"tmdbid":     5611,
+	}); !ok || err != nil {
+		t.Fatalf("MCP add (non-empty) failed: ok=%v msg=%s err=%v", ok, msg, err)
+	}
+	p4 := waitPayload(4)
+	if got, ok := p4["genre_ids"].([]int); !ok || !slices.Equal(got, []int{16, 18}) {
+		t.Fatalf("MCP non-empty genre_ids = %#v, want [16 18]", p4["genre_ids"])
+	}
+
+	metaGW.detail = &domain.MediaInfo{Title: "MCP 无题材", Type: domain.MediaTypeMovie, TMDBID: 5612, GenreIDs: []int{}}
+	if ok, msg, _, err := mcpBackend.Download.Add(ctx, "admin", map[string]any{
+		"enclosure":  "magnet:?xt=urn:btih:5555555555555555555555555555555555555561",
+		"downloader": "Issue561QB",
+		"save_path":  "/downloads/mcp",
+		"title":      "MCP.NoGenre.2026",
+		"tmdbid":     5612,
+	}); !ok || err != nil {
+		t.Fatalf("MCP add (empty) failed: ok=%v msg=%s err=%v", ok, msg, err)
+	}
+	p5 := waitPayload(5)
+	if got, ok := p5["genre_ids"].([]int); !ok || got == nil || len(got) != 0 {
+		t.Fatalf("MCP empty genre_ids should be non-nil []int{}, got %#v", p5["genre_ids"])
+	}
+
+	metaGW.detail = &domain.MediaInfo{Title: "MCP 未知题材", Type: domain.MediaTypeMovie, TMDBID: 5613, GenreIDs: nil}
+	if ok, msg, _, err := mcpBackend.Download.Add(ctx, "admin", map[string]any{
+		"enclosure":  "magnet:?xt=urn:btih:6666666666666666666666666666666666666561",
+		"downloader": "Issue561QB",
+		"save_path":  "/downloads/mcp",
+		"title":      "MCP.UnknownGenre.2026",
+		"tmdbid":     5613,
+	}); !ok || err != nil {
+		t.Fatalf("MCP add (unknown) failed: ok=%v msg=%s err=%v", ok, msg, err)
+	}
+	p6 := waitPayload(6)
+	if _, exists := p6["genre_ids"]; exists {
+		t.Fatalf("MCP unknown genre_ids must omit key, got %#v", p6["genre_ids"])
+	}
 }
