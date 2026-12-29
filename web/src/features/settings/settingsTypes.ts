@@ -334,7 +334,8 @@ export const DEFAULT_NOTIFICATION_SCENARIOS: NotificationSwitchItem[] = [
   { mtype: '站点', label: '站点与签到', desc: '站点同步、熔断告警与 Cookie 过期', action: 'admin' },
   { mtype: '115风控', label: '115 风控保护（CloudGuard）', desc: '限流冷却、凭据失效与云端变更同步（LifeEvent）异常', action: 'admin' },
   { mtype: '媒体服务器', label: '媒体服务器', desc: 'Emby 删片二次确认与刷新失败', action: 'admin' },
-  { mtype: '系统', label: '系统与插件', desc: '任务异常、版本更新与定时维护报告', action: 'admin' },
+  { mtype: '插件', label: '插件', desc: '插件主动推送与订阅提醒等扩展通知', action: 'admin' },
+  { mtype: '系统', label: '系统通知', desc: '任务异常、版本更新与定时维护报告', action: 'admin' },
 ]
 
 const DEFAULT_NOTIFICATION_SCOPE_BY_MTYPE: Readonly<Record<string, NotificationSwitchScope>> = Object.freeze(
@@ -403,6 +404,11 @@ export function normalizeNotificationMType(raw: string): string {
     case '插件消息':
     case 'plugin':
       return '插件'
+    case '智能体':
+    case 'agent':
+    case 'aiagent':
+    case 'ai_agent':
+      return '智能体'
     case '系统':
     case '系统通知':
     case '系统与插件':
@@ -469,7 +475,10 @@ export function normalizeNotificationSwitchAction(
   return null
 }
 
-/** 将后端返回的 NotificationSwitchs 列表水合为面板 7 项配置（保持与后端 loadGlobalNotificationScopes 100% 对齐）。 */
+/**
+ * 将后端返回的 NotificationSwitchs 列表水合为面板 8 项配置（保持与后端 loadGlobalNotificationScopes 100% 对齐）。
+ * 历史配置仅含「系统」而未单独保存「插件」时，「插件」自动继承「系统」范围，杜绝 UI 与后端回退语义错位。
+ */
 export function hydrateNotificationSwitches(rawList: unknown): NotificationSwitchItem[] {
   if (!Array.isArray(rawList) || rawList.length === 0) {
     return DEFAULT_NOTIFICATION_SCENARIOS.map(sc => ({ ...sc }))
@@ -483,9 +492,10 @@ export function hydrateNotificationSwitches(rawList: unknown): NotificationSwitc
     const action = normalizeNotificationSwitchAction(item, mtype)
     if (action) switchMap.set(mtype, action)
   }
+  const systemAction = switchMap.get('系统')
   return DEFAULT_NOTIFICATION_SCENARIOS.map(sc => ({
     ...sc,
-    action: switchMap.get(sc.mtype) || sc.action,
+    action: switchMap.get(sc.mtype) || (sc.mtype === '插件' && systemAction ? systemAction : sc.action),
   }))
 }
 

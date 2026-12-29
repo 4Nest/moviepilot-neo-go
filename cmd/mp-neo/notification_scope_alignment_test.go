@@ -46,6 +46,8 @@ func TestLoadGlobalNotificationScopesLegacyEnabledTrueAndScopeAliases(t *testing
 		{"type": "系统", "enabled": false},
 		{"type": "系统", "enabled": true},
 		{"type": "插件", "enabled": true},
+		{"type": "Agent", "enabled": true},
+		{"type": "Manual", "enabled": true},
 	}); err != nil {
 		t.Fatalf("seed NotificationSwitchs: %v", err)
 	}
@@ -56,18 +58,21 @@ func TestLoadGlobalNotificationScopesLegacyEnabledTrueAndScopeAliases(t *testing
 			t.Fatalf("常规用户业务类 %q 旧格式 enabled:true 应恢复 all，实际=%q", cat, scopes[cat])
 		}
 	}
-	for _, cat := range []string{"站点", "115风控", "媒体服务器", "系统", "插件"} {
+	for _, cat := range []string{"站点", "115风控", "媒体服务器", "系统", "插件", "智能体", "手动处理"} {
 		if scopes[cat] != notify.NotificationScopeAdmin {
 			t.Fatalf("运维/系统/插件类 %q 仅有旧格式 enabled:true 时应严守 Fail-Closed admin 基线，实际=%q", cat, scopes[cat])
 		}
 	}
 
-	// 场景 2：显式 action/scope 字段与各类别名（emby/u139/alert）均按显式配置生效
+	// 场景 2：显式 action/scope 字段与各类别名（emby/u139/alert/Plugin/Agent/Manual/Other）均按显式配置生效
 	if err := database.SetConfig(ctx, "NotificationSwitchs", []map[string]any{
 		{"type": "emby", "enabled": false},
 		{"mtype": "u139", "scope": "all"},
 		{"type": "alert", "enabled": false},
 		{"type": "站点", "enabled": true, "scope": "all"},
+		{"mtype": "Plugin", "action": "all"},
+		{"mtype": "Agent", "action": "off"},
+		{"mtype": "Manual", "scope": "all"},
 	}); err != nil {
 		t.Fatalf("seed alias NotificationSwitchs: %v", err)
 	}
@@ -84,6 +89,15 @@ func TestLoadGlobalNotificationScopesLegacyEnabledTrueAndScopeAliases(t *testing
 	}
 	if aliasScopes["站点"] != notify.NotificationScopeAll {
 		t.Fatalf("站点同时带 enabled:true 与显式 scope:all 时应尊重显式 scope=all，实际=%q", aliasScopes["站点"])
+	}
+	if aliasScopes["插件"] != notify.NotificationScopeAll {
+		t.Fatalf("Plugin action:all 应映射为 插件=all，实际=%q", aliasScopes["插件"])
+	}
+	if aliasScopes["智能体"] != notify.NotificationScopeOff {
+		t.Fatalf("Agent action:off 应映射为 智能体=off，实际=%q", aliasScopes["智能体"])
+	}
+	if aliasScopes["手动处理"] != notify.NotificationScopeAll {
+		t.Fatalf("Manual scope:all 应映射为 手动处理=all，实际=%q", aliasScopes["手动处理"])
 	}
 }
 
