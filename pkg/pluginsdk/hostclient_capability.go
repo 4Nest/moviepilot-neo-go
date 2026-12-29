@@ -27,7 +27,8 @@ var capabilityExactEndpoints = map[capabilityEndpointKey]capabilityEndpointMeta{
 	// 能力探测
 	{http.MethodGet, "/host/v1/capabilities"}: {feature: HostFeatureCapabilitiesEndpoint, alwaysWrap404: true},
 
-	// 站点代发与安全抓种
+	// 站点代发、安全抓种与脱敏用户统计
+	{http.MethodGet, "/host/v1/sites/user-data"}:      {feature: HostFeatureSiteUserData, alwaysWrap404: true},
 	{http.MethodPost, "/host/v1/sites/fetch"}:         {feature: HostFeatureSiteFetch},
 	{http.MethodPost, "/host/v1/sites/fetch-torrent"}: {feature: HostFeatureSiteFetchTorrent},
 

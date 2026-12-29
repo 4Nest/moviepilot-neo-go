@@ -352,7 +352,7 @@ describe('Issue #502: 插件配置 GET/PUT revision 与 If-Match CAS 契约', ()
 })
 
 describe('Issue #505: 标准权限中文文案全覆盖与目录新增权限 diff 计算', () => {
-  it('全部 27 项标准静态权限及动态 plugin:call 均具备中文名称与用途说明（无裸权限 key 回退）', () => {
+  it('全部 28 项标准静态权限及动态 plugin:call 均具备中文名称与用途说明（无裸权限 key 回退）', () => {
     const allStandardPerms = [
       'kv:read',
       'kv:write',
@@ -379,6 +379,7 @@ describe('Issue #505: 标准权限中文文案全覆盖与目录新增权限 dif
       'metadata:read',
       'net:fetch',
       'site:read',
+      'site:userdata:read',
       'site:fetch',
       'ui:esm',
     ]
@@ -388,6 +389,13 @@ describe('Issue #505: 标准权限中文文案全覆盖与目录新增权限 dif
       expect(desc.name, `${perm} 不应回退为裸权限 key`).not.toBe(perm)
       expect(desc.description, `${perm} 应具备中文说明`).not.toContain(`授予插件访问宿主能力 ${perm}`)
     }
+
+    const siteUserDataRead = describePermission('site:userdata:read')
+    expect(siteUserDataRead.name).toBe('读取站点用户统计')
+    expect(siteUserDataRead.risk).toBe('low')
+    expect(siteUserDataRead.high_risk).toBe(false)
+    expect(siteUserDataRead.description).toContain('site:read')
+    expect(isHighRiskPermission('site:userdata:read')).toBe(false)
 
     const transferWrite = describePermission('transfer:write')
     expect(transferWrite.name).toBe('删除整理历史记录')

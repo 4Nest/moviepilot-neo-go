@@ -74,6 +74,8 @@ const (
 	HostFeatureSiteFetchAPI         = "site.fetch.api.v1"
 	HostFeatureSiteFetchTorrent     = "site.fetch_torrent.v1"
 	HostFeatureSiteRateLimit        = "site.rate_limit.v1"
+	// HostFeatureSiteUserData 表示宿主支持 GET /host/v1/sites/user-data 脱敏只读每站点最新用户统计接口（需独立只读权限 site:userdata:read）。
+	HostFeatureSiteUserData         = "site.userdata.v1"
 	HostFeatureSubscribeSkipNotify        = "subscribe.skip_notify.v1"
 	HostFeatureSubscribeControl           = "subscribe.control.v1"
 	HostFeatureSubscribeMutation          = "subscribe.mutation.v1"
@@ -1301,6 +1303,38 @@ type SiteSummary struct {
 	LimitInterval int    `json:"limit_interval,omitempty"` // 站点访问频率流控周期（秒，非敏感整数配置）
 	LimitCount    int    `json:"limit_count,omitempty"`    // 站点访问频率单位周期最大请求次数（非敏感整数配置）
 	LimitSeconds  int    `json:"limit_seconds,omitempty"`  // 站点单次请求最小间隔（秒，非敏感整数配置）
+}
+
+// SiteUserDataItem 是脱敏后的单站点最新用户统计快照（强类型白名单投影：
+// 严禁包含 Cookie、Passkey、Token、APIKey、UA、Proxy、URL 凭据、站内信正文或原始错误）。
+// 其中 SiteID 对应当前受管站点主键 site.id，SiteUserID 对应宿主 SiteUserData.UserID（siteuserdata.userid）。
+type SiteUserDataItem struct {
+	SiteID        int64   `json:"site_id"`
+	Name          string  `json:"name"`
+	Domain        string  `json:"domain"`
+	SiteUserID    string  `json:"site_user_id"`
+	Username      string  `json:"username"`
+	UserLevel     string  `json:"user_level"`
+	JoinAt        string  `json:"join_at"`
+	Bonus         float64 `json:"bonus"`
+	Upload        int64   `json:"upload"`
+	Download      int64   `json:"download"`
+	Ratio         float64 `json:"ratio"`
+	Seeding       int     `json:"seeding"`
+	SeedingSize   int64   `json:"seeding_size"`
+	Leeching      int     `json:"leeching"`
+	LeechingSize  int64   `json:"leeching_size"`
+	MessageUnread int     `json:"message_unread"`
+	UpdatedDay    string  `json:"updated_day,omitempty"`
+	UpdatedTime   string  `json:"updated_time,omitempty"`
+	UpdatedAt     string  `json:"updated_at,omitempty"`
+}
+
+// SiteUserDataResponse 是 GET /host/v1/sites/user-data 的只读脱敏响应。
+// 当尚未采集到任何当前受管站点的用户统计时，返回 Ready=false 与空切片 Items=[]（绝不序列化为 null）。
+type SiteUserDataResponse struct {
+	Ready bool               `json:"ready"`
+	Items []SiteUserDataItem `json:"items"`
 }
 
 // SiteFetch 目标通道常量。
