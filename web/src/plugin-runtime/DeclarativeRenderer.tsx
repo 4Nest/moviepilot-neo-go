@@ -28,7 +28,13 @@ import {
   type ButtonProps,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { getResponseRevisionMeta } from '@/lib/api/responseMeta'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
+import {
+  PLUGIN_CONFIG_CONFLICT_MESSAGE,
+  formatConfigIfMatch,
+  isPluginConfigConflictError,
+} from '@/api/plugins'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { resolveDeclarativeActionUrl } from './hostBridge'
 
@@ -206,21 +212,42 @@ function pickSchemaFormValues(
   return next
 }
 
+function extractActionRevision(res: unknown, payload: unknown): string | undefined {
+  const hdr = getResponseRevisionMeta(res)
+  if (hdr?.etag) return hdr.etag
+  if (hdr?.revision) return hdr.revision
+  for (const candidate of [payload, res]) {
+    if (!candidate || typeof candidate !== 'object') continue
+    const obj = candidate as Record<string, unknown>
+    if (typeof obj.etag === 'string' && obj.etag.trim()) return obj.etag.trim()
+    if (typeof obj.config_revision === 'string' || typeof obj.config_revision === 'number') {
+      const rev = String(obj.config_revision).trim()
+      if (rev) return rev
+    }
+  }
+  return undefined
+}
+
 /**
  * 模式 A：零前端构建声明式 JSON UI 渲染器（完整对接 pkg/pluginsdk.UISchema v1.0）。
  */
 export function DeclarativeRenderer({
   pluginId,
   schema,
+  configRevision,
+  configEtag,
   onRefresh,
 }: {
   pluginId: string
   schema: DeclarativeSchema
+  configRevision?: string
+  configEtag?: string
   onRefresh?: () => void
 }) {
   const formUid = useId()
   const pluginIdRef = useRef(pluginId)
   pluginIdRef.current = pluginId
+  const sectionRevisionsRef = useRef<Record<string, string>>({})
   const [formValues, setFormValues] = useState<Record<string, any>>({})
   const [initialFormValues, setInitialFormValues] = useState<Record<string, any>>({})
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
@@ -234,6 +261,9 @@ export function DeclarativeRenderer({
     btn: PluginActionButton
     bodyOverride?: unknown
     onSuccessSnapshot?: Record<string, any>
+    revisionKey?: string
+    ifMatch?: string
+    usedFallbackRevision?: boolean
   } | null>(null)
 
   const allSections = useMemo(
@@ -271,7 +301,8 @@ export function DeclarativeRenderer({
     }
 
     // 每次切换插件或重建 schema 均以当前 schema 声明字段白名单干净初始化，
-    // 并清空瞬态表格/预演/确认态，杜绝跨插件敏感字段泄露或旧态串扰。
+    // 并清空瞬态表格/预演/确认态与本地 revision 缓存，杜绝跨插件敏感字段泄露或旧态串扰。
+    sectionRevisionsRef.current = {}
     setFormValues({ ...defaultFormValues })
     setInitialFormValues({ ...defaultFormValues })
     setFieldErrors({})
@@ -312,6 +343,10 @@ export function DeclarativeRenderer({
           if (!active) return
           assertApiSuccess(res, '加载插件数据失败')
           const payload = res && typeof res === 'object' && 'data' in res ? res.data : res
+          const loadedRevision = extractActionRevision(res, payload)
+          if (loadedRevision) {
+            sectionRevisionsRef.current[act] = loadedRevision
+          }
           const mergedFormPatch: Record<string, any> = {}
           let hasFormPatch = false
           for (const sec of allSections) {
@@ -428,6 +463,11 @@ export function DeclarativeRenderer({
     btn: PluginActionButton,
     bodyOverride?: unknown,
     onSuccessSnapshot?: Record<string, any>,
+    casMeta?: {
+      revisionKey?: string
+      ifMatch?: string
+      usedFallbackRevision?: boolean
+    },
   ) => {
     const capturedPluginId = pluginId
     setBusyAction(btn.id || btn.action)
@@ -435,14 +475,19 @@ export function DeclarativeRenderer({
       const url = buildActionUrl(btn.action)
       const method = (btn.method || 'POST').toUpperCase()
       const scopedBody = bodyOverride ?? btn.payload ?? pickSchemaFormValues(formValues, defaultFormValues)
+      const reqHeaders = casMeta?.ifMatch ? { 'If-Match': casMeta.ifMatch } : undefined
       const res =
         method === 'GET'
           ? await api.get(url)
           : method === 'DELETE'
             ? await api.delete(url)
             : method === 'PUT'
-              ? await api.put(url, scopedBody)
-              : await api.post(url, scopedBody)
+              ? reqHeaders
+                ? await api.put(url, scopedBody, { headers: reqHeaders })
+                : await api.put(url, scopedBody)
+              : reqHeaders
+                ? await api.post(url, scopedBody, { headers: reqHeaders })
+                : await api.post(url, scopedBody)
 
       if (pluginIdRef.current !== capturedPluginId) return
 
@@ -450,6 +495,13 @@ export function DeclarativeRenderer({
         toast.error(res.message || '执行失败')
       } else {
         toast.success((res && res.message) || `${btn.label}完成`)
+        const nextRevision = extractActionRevision(
+          res,
+          res && typeof res === 'object' && 'data' in res ? (res as Record<string, unknown>).data : undefined,
+        )
+        if (nextRevision && casMeta?.revisionKey) {
+          sectionRevisionsRef.current[casMeta.revisionKey] = nextRevision
+        }
         if (onSuccessSnapshot) {
           setInitialFormValues(pickSchemaFormValues(onSuccessSnapshot, defaultFormValues))
         }
@@ -457,11 +509,17 @@ export function DeclarativeRenderer({
           const items = res?.data?.candidates || res?.data?.items || res?.data?.matched || []
           if (Array.isArray(items)) setDryRunRows(items)
         }
-        if (btn.refresh_after) onRefresh?.()
+        if (btn.refresh_after || (casMeta?.usedFallbackRevision && !nextRevision)) {
+          onRefresh?.()
+        }
       }
     } catch (err) {
       if (pluginIdRef.current !== capturedPluginId) return
-      toast.error(err instanceof Error ? err.message : '操作请求失败')
+      if (isPluginConfigConflictError(err)) {
+        toast.error(PLUGIN_CONFIG_CONFLICT_MESSAGE)
+      } else {
+        toast.error(err instanceof Error ? err.message : '操作请求失败')
+      }
     } finally {
       if (pluginIdRef.current === capturedPluginId) {
         setBusyAction(null)
@@ -473,6 +531,11 @@ export function DeclarativeRenderer({
     btn: PluginActionButton,
     bodyOverride?: unknown,
     onSuccessSnapshot?: Record<string, any>,
+    casMeta?: {
+      revisionKey?: string
+      ifMatch?: string
+      usedFallbackRevision?: boolean
+    },
   ) => {
     try {
       buildActionUrl(btn.action)
@@ -481,10 +544,17 @@ export function DeclarativeRenderer({
       return
     }
     if (btn.confirm_message || btn.confirm_title) {
-      setPendingConfirm({ btn, bodyOverride, onSuccessSnapshot })
+      setPendingConfirm({
+        btn,
+        bodyOverride,
+        onSuccessSnapshot,
+        revisionKey: casMeta?.revisionKey,
+        ifMatch: casMeta?.ifMatch,
+        usedFallbackRevision: casMeta?.usedFallbackRevision,
+      })
       return
     }
-    void executeAction(btn, bodyOverride, onSuccessSnapshot)
+    void executeAction(btn, bodyOverride, onSuccessSnapshot, casMeta)
   }
 
   const submitFormSection = (sec: PluginUISection) => {
@@ -492,6 +562,11 @@ export function DeclarativeRenderer({
     if (!validateFormSection(sec)) return
     // 严格按当前 schema 声明字段白名单构造提交载荷，绝不透传非声明键或历史残留键
     const scopedPayload = pickSchemaFormValues(formValues, defaultFormValues)
+    const revisionKey = sec.data_action || sec.id
+    const actionRev = sectionRevisionsRef.current[revisionKey]
+    const fallbackRev = configEtag || configRevision
+    const chosenRev = actionRev || fallbackRev
+    const ifMatch = formatConfigIfMatch(chosenRev)
     invokeAction(
       {
         id: sec.submit_action,
@@ -501,6 +576,13 @@ export function DeclarativeRenderer({
       },
       scopedPayload,
       scopedPayload,
+      ifMatch
+        ? {
+            revisionKey,
+            ifMatch,
+            usedFallbackRevision: !actionRev && Boolean(fallbackRev),
+          }
+        : undefined,
     )
   }
 
@@ -1054,8 +1136,13 @@ export function DeclarativeRenderer({
         )}
         onConfirm={async () => {
           if (!pendingConfirm) return
-          const { btn, bodyOverride, onSuccessSnapshot } = pendingConfirm
-          await executeAction(btn, bodyOverride, onSuccessSnapshot)
+          const { btn, bodyOverride, onSuccessSnapshot, revisionKey, ifMatch, usedFallbackRevision } = pendingConfirm
+          await executeAction(
+            btn,
+            bodyOverride,
+            onSuccessSnapshot,
+            ifMatch ? { revisionKey, ifMatch, usedFallbackRevision } : undefined,
+          )
           setPendingConfirm(null)
         }}
       />

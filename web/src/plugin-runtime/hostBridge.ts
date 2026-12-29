@@ -186,6 +186,7 @@ export interface PluginActionCallInit {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE' | string
   body?: unknown
   query?: Record<string, string | number | boolean | undefined>
+  headers?: Record<string, string>
 }
 
 /**
@@ -676,15 +677,40 @@ export function createScopedPluginActionCaller(
     const scopedPath = resolveDeclarativeActionUrl(pluginId, actionPath)
     const method = (init?.method || 'GET').toUpperCase()
     const cleanParams: Record<string, string | number | boolean | undefined> | undefined = init?.query
+    let cleanHeaders: Record<string, string> | undefined
+    if (init?.headers) {
+      for (const [k, v] of Object.entries(init.headers)) {
+        const lower = k.toLowerCase()
+        if (lower.startsWith('x-mp-') || lower === 'authorization' || lower === 'cookie' || lower === 'x-plugin-token') {
+          continue
+        }
+        if (typeof v === 'string' && v.trim()) {
+          if (!cleanHeaders) cleanHeaders = {}
+          cleanHeaders[k] = v
+        }
+      }
+    }
     let res: T
     if (method === 'GET') {
-      res = await api.get<T>(scopedPath, cleanParams)
+      res = cleanHeaders
+        ? await api.get<T>(scopedPath, cleanParams, { headers: cleanHeaders })
+        : await api.get<T>(scopedPath, cleanParams)
     } else if (method === 'DELETE') {
-      res = await api.delete<T>(scopedPath, cleanParams ? { params: cleanParams } : undefined)
+      res =
+        cleanParams || cleanHeaders
+          ? await api.delete<T>(scopedPath, {
+              ...(cleanParams ? { params: cleanParams } : {}),
+              ...(cleanHeaders ? { headers: cleanHeaders } : {}),
+            })
+          : await api.delete<T>(scopedPath)
     } else if (method === 'PUT') {
-      res = await api.put<T>(scopedPath, init?.body)
+      res = cleanHeaders
+        ? await api.put<T>(scopedPath, init?.body, { headers: cleanHeaders })
+        : await api.put<T>(scopedPath, init?.body)
     } else if (method === 'POST') {
-      res = await api.post<T>(scopedPath, init?.body)
+      res = cleanHeaders
+        ? await api.post<T>(scopedPath, init?.body, { headers: cleanHeaders })
+        : await api.post<T>(scopedPath, init?.body)
     } else {
       throw new Error(`不支持的插件动作 HTTP 方法: ${method}`)
     }

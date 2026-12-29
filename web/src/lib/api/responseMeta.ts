@@ -4,7 +4,13 @@ export interface ResponsePaginationMeta {
   maxOffset?: number
 }
 
+export interface ResponseRevisionMeta {
+  revision?: string
+  etag?: string
+}
+
 const responseMetaMap = new WeakMap<object, ResponsePaginationMeta>()
+const responseRevisionMetaMap = new WeakMap<object, ResponseRevisionMeta>()
 
 function parseNonNegativeIntHeader(
   headers: Pick<Headers, 'get'> | null | undefined,
@@ -35,6 +41,49 @@ export function parsePaginationMetaHeaders(headers?: Pick<Headers, 'get'> | null
     ...(pageLimit !== undefined && pageLimit > 0 ? { pageLimit } : {}),
     ...(maxOffset !== undefined && maxOffset > 0 ? { maxOffset } : {}),
   }
+}
+
+export function parseRevisionMetaHeaders(headers?: Pick<Headers, 'get'> | null): ResponseRevisionMeta {
+  if (!headers) return {}
+  const rawRev = headers.get('X-Config-Revision') ?? headers.get('x-config-revision')
+  const rawEtag = headers.get('ETag') ?? headers.get('etag')
+  const revision = rawRev?.trim() || undefined
+  const etag = rawEtag?.trim() || undefined
+  return {
+    ...(revision ? { revision } : {}),
+    ...(etag ? { etag } : {}),
+  }
+}
+
+export function attachResponseRevisionMeta<T extends object>(payload: T, meta: ResponseRevisionMeta): T {
+  if (!payload || typeof payload !== 'object') return payload
+  const prev = responseRevisionMetaMap.get(payload) ?? {}
+  const next: ResponseRevisionMeta = { ...prev }
+  if (meta.revision?.trim()) {
+    next.revision = meta.revision.trim()
+  }
+  if (meta.etag?.trim()) {
+    next.etag = meta.etag.trim()
+  }
+  if (next.revision || next.etag) {
+    responseRevisionMetaMap.set(payload, next)
+  }
+  return payload
+}
+
+export function getResponseRevisionMeta(payload: unknown): ResponseRevisionMeta | undefined {
+  if (!payload || typeof payload !== 'object') return undefined
+  return responseRevisionMetaMap.get(payload)
+}
+
+export function getResponseConfigRevision(payload: unknown): string | undefined {
+  const meta = getResponseRevisionMeta(payload)
+  return meta?.revision ?? meta?.etag
+}
+
+export function getResponseETag(payload: unknown): string | undefined {
+  const meta = getResponseRevisionMeta(payload)
+  return meta?.etag ?? meta?.revision
 }
 
 export function attachResponsePaginationMeta<T extends object>(payload: T, meta: ResponsePaginationMeta): T {

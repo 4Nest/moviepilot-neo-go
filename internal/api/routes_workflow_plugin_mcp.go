@@ -1962,6 +1962,11 @@ func (s *Server) handleGetPluginDetail(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if s.deps.PluginManager != nil {
 		if d := s.deps.PluginManager.GetPluginDetail(id); d != nil {
+			rev, _ := strconv.ParseUint(strings.TrimSpace(d.ConfigRevision), 10, 64)
+			revStr := strconv.FormatUint(rev, 10)
+			d.ConfigRevision = revStr
+			w.Header().Set("ETag", pluginhost.FormatConfigETag(rev))
+			w.Header().Set("X-Config-Revision", revStr)
 			writeJSON(w, http.StatusOK, d)
 			return
 		}
@@ -1991,11 +1996,42 @@ func (s *Server) handleUpdatePluginConfig(w http.ResponseWriter, r *http.Request
 		writeDetailError(w, http.StatusBadRequest, "插件配置无效")
 		return
 	}
-	if err := s.deps.PluginManager.SavePluginConfig(r.Context(), id, cfg); err != nil {
+	newRev, curRev, err := s.deps.PluginManager.SavePluginConfigWithCondition(
+		r.Context(),
+		id,
+		cfg,
+		r.Header.Get("If-Match"),
+		r.Header.Get("X-Config-Revision"),
+	)
+	if err != nil {
+		if errors.Is(err, pluginhost.ErrConfigRevisionConflict) {
+			etag := pluginhost.FormatConfigETag(curRev)
+			revStr := strconv.FormatUint(curRev, 10)
+			w.Header().Set("ETag", etag)
+			w.Header().Set("X-Config-Revision", revStr)
+			writeJSON(w, http.StatusPreconditionFailed, map[string]any{
+				"success":          false,
+				"message":          err.Error(),
+				"current_revision": revStr,
+				"etag":             etag,
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "插件配置已保存并热生效"})
+	etag := pluginhost.FormatConfigETag(newRev)
+	revStr := strconv.FormatUint(newRev, 10)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("X-Config-Revision", revStr)
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "插件配置已保存并热生效",
+		Data: map[string]any{
+			"config_revision": revStr,
+			"etag":            etag,
+		},
+	})
 }
 
 func (s *Server) handlePluginUISchema(w http.ResponseWriter, r *http.Request) {

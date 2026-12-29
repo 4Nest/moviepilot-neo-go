@@ -450,9 +450,16 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				newRev, curRev, err := m.saveConfigBridge(r.Context(), mp, ns, cfg, cond)
 				if err != nil {
 					if errors.Is(err, ErrConfigRevisionConflict) {
-						w.Header().Set("ETag", formatConfigETag(curRev))
-						w.Header().Set("X-Config-Revision", strconv.FormatUint(curRev, 10))
-						writeBridgeJSON(w, http.StatusPreconditionFailed, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+						etag := FormatConfigETag(curRev)
+						revStr := strconv.FormatUint(curRev, 10)
+						w.Header().Set(pluginsdk.HeaderETag, etag)
+						w.Header().Set(pluginsdk.HeaderConfigRevision, revStr)
+						writeBridgeJSON(w, http.StatusPreconditionFailed, map[string]any{
+							"success":          false,
+							"message":          err.Error(),
+							"current_revision": revStr,
+							"etag":             etag,
+						})
 						return
 					}
 					writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})

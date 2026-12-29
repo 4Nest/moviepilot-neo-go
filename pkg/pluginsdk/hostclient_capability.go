@@ -291,6 +291,30 @@ func parseHostRateLimitPayload(rawResp []byte) (code string, message string, ret
 	return code, message, retryAfter
 }
 
+func parseHostConfigConflictPayload(rawResp []byte) (currentRev string, etag string) {
+	trimmed := bytes.TrimSpace(rawResp)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", ""
+	}
+	var payload struct {
+		CurrentRevision any    `json:"current_revision"`
+		ETag            string `json:"etag"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return "", ""
+	}
+	etag = strings.TrimSpace(payload.ETag)
+	switch v := payload.CurrentRevision.(type) {
+	case string:
+		currentRev = strings.TrimSpace(v)
+	case float64:
+		if v >= 0 && math.Trunc(v) == v {
+			currentRev = strconv.FormatUint(uint64(v), 10)
+		}
+	}
+	return currentRev, etag
+}
+
 func formatHostStatusError(method, path string, resp *http.Response, rawResp []byte) error {
 	statusCode := 0
 	if resp != nil {
@@ -302,6 +326,35 @@ func formatHostStatusError(method, path string, resp *http.Response, rawResp []b
 		msg = strings.TrimSpace(string(rawResp))
 	}
 	stErr := &hostStatusError{statusCode: statusCode, message: msg}
+
+	if statusCode == http.StatusPreconditionFailed {
+		var hdrRev, hdrETag string
+		if resp != nil {
+			hdrRev = strings.TrimSpace(resp.Header.Get(HeaderConfigRevision))
+			hdrETag = strings.TrimSpace(resp.Header.Get(HeaderETag))
+		}
+		bodyRev, bodyETag := parseHostConfigConflictPayload(rawResp)
+		curRev := hdrRev
+		if curRev == "" {
+			curRev = bodyRev
+		}
+		curETag := hdrETag
+		if curETag == "" {
+			curETag = bodyETag
+		}
+		if curRev == "" {
+			curRev = curETag
+		}
+		if stripPathQuery(path) == "/host/v1/config" || curRev != "" || curETag != "" {
+			return &ConfigConflictError{
+				StatusCode:      statusCode,
+				CurrentRevision: curRev,
+				CurrentETag:     curETag,
+				Message:         msg,
+				status:          stErr,
+			}
+		}
+	}
 
 	if statusCode == http.StatusTooManyRequests {
 		code, rlMsg, retryAfter := parseHostRateLimitPayload(rawResp)

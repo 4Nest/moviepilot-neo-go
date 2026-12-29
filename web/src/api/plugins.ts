@@ -1,4 +1,5 @@
-import { api, ApiError } from '@/lib/api/client'
+import { ApiError, api } from '@/lib/api/client'
+import { attachResponseRevisionMeta, getResponseRevisionMeta } from '@/lib/api/responseMeta'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import type { WorkflowItem } from '@/lib/api/types'
 import type { PluginTrustLevel } from '@/plugin-runtime/hostBridge'
@@ -62,6 +63,52 @@ export interface InstalledPlugin {
   last_error?: string
   consecutive_crashes?: number
   workflow_refs?: PluginWorkflowReference[]
+  config_revision?: string
+  config_etag?: string
+}
+
+export const PLUGIN_CONFIG_CONFLICT_MESSAGE = '插件配置已被其他来源更新，请刷新最新配置后再保存'
+
+export interface PluginConfigSaveOptions {
+  revision?: string
+  ifMatch?: string
+}
+
+export interface PluginConfigSaveResult {
+  success: boolean
+  message?: string
+  config_revision?: string
+  etag?: string
+}
+
+/**
+ * 判断错误是否为插件配置 CAS 冲突（HTTP 412 Precondition Failed）。
+ */
+export function isPluginConfigConflictError(err: unknown): err is ApiError {
+  if (typeof ApiError === 'function' && err instanceof ApiError) {
+    return err.status === 412
+  }
+  return Boolean(err && typeof err === 'object' && (err as { status?: unknown }).status === 412)
+}
+
+/**
+ * 将 revision 或 ETag 归一化为标准 HTTP If-Match 头值：
+ * - 纯十进制版本号格式化为 `"cfg-rev-<rev>"` 以符合 RFC 9110；
+ * - 已有双引号 / `W/` 前缀 / `*` 或其他非标准值原样透传，由服务端严格校验。
+ */
+export function formatConfigIfMatch(revisionOrEtag?: string): string | undefined {
+  const raw = (revisionOrEtag || '').trim()
+  if (!raw) return undefined
+  if (raw === '*' || raw.startsWith('"') || /^w\//i.test(raw)) {
+    return raw
+  }
+  if (/^\d+$/.test(raw)) {
+    return `"cfg-rev-${raw}"`
+  }
+  if (/^cfg-rev-\d+$/i.test(raw)) {
+    return `"${raw.toLowerCase()}"`
+  }
+  return raw
 }
 
 export interface PluginRegistrySource {
@@ -543,6 +590,15 @@ export function normalizeInstalledPlugin(raw: Record<string, unknown>): Installe
   const uiEsmBlocked =
     typeof raw.ui_esm_blocked === 'boolean' ? raw.ui_esm_blocked : !uiEsmAuthorized && Boolean(esmEntry || iframeEntry)
 
+  const rawRevMeta = getResponseRevisionMeta(raw)
+  const bodyRev =
+    typeof raw.config_revision === 'string' || typeof raw.config_revision === 'number'
+      ? String(raw.config_revision).trim() || undefined
+      : undefined
+  const bodyEtag = typeof raw.etag === 'string' ? raw.etag.trim() || undefined : undefined
+  const configRevision = rawRevMeta?.revision || bodyRev || rawRevMeta?.etag || bodyEtag
+  const configEtag = rawRevMeta?.etag || bodyEtag
+
   return {
     id,
     name,
@@ -577,6 +633,8 @@ export function normalizeInstalledPlugin(raw: Record<string, unknown>): Installe
     last_error: typeof raw.last_error === 'string' ? raw.last_error : undefined,
     consecutive_crashes: typeof raw.consecutive_crashes === 'number' ? raw.consecutive_crashes : undefined,
     workflow_refs: workflowRefs,
+    config_revision: configRevision,
+    config_etag: configEtag,
   }
 }
 
@@ -759,8 +817,54 @@ export async function listPluginDiscoveryDiagnostics(opts?: {
 
 export async function getInstalledPlugin(pluginId: string): Promise<InstalledPlugin> {
   const res = await api.get<unknown>(`plugin/${encodeURIComponent(pluginId)}`)
-  const data = unwrapData<Record<string, unknown>>(res)
-  return normalizeInstalledPlugin(data || { id: pluginId })
+  const headerMeta = getResponseRevisionMeta(res)
+  const data = unwrapData<Record<string, unknown>>(res) || { id: pluginId }
+  if (headerMeta) {
+    attachResponseRevisionMeta(data, headerMeta)
+  }
+  return normalizeInstalledPlugin(data)
+}
+
+/**
+ * 调用管理员 L4 `PUT /api/v1/plugin/{id}` 保存插件配置：
+ * - 提供 `ifMatch` 或 `revision` 时自动附带标准 `If-Match` 请求头启用 CAS 保护；
+ * - 保存成功返回最新 `config_revision` 与 `etag`（优先响应头，回退响应体）；
+ * - 遇到 HTTP 412 冲突时抛出带有清晰中文提示的 `ApiError`（`status === 412` 且保留最新 `configRevision`/`etag`），绝不静默覆盖。
+ */
+export async function savePluginConfig(
+  pluginId: string,
+  config: Record<string, unknown>,
+  options?: PluginConfigSaveOptions,
+): Promise<PluginConfigSaveResult> {
+  const ifMatch = formatConfigIfMatch(options?.ifMatch ?? options?.revision)
+  const headers = ifMatch ? { 'If-Match': ifMatch } : undefined
+  try {
+    const res = headers
+      ? await api.put<Record<string, unknown>>(`plugin/${encodeURIComponent(pluginId)}`, config, { headers })
+      : await api.put<Record<string, unknown>>(`plugin/${encodeURIComponent(pluginId)}`, config)
+    assertApiSuccess(res, '保存插件配置失败')
+    const headerMeta = getResponseRevisionMeta(res)
+    const data = unwrapData<Record<string, unknown>>(res)
+    const bodyRev =
+      data && (typeof data.config_revision === 'string' || typeof data.config_revision === 'number')
+        ? String(data.config_revision).trim() || undefined
+        : undefined
+    const bodyEtag = data && typeof data.etag === 'string' ? data.etag.trim() || undefined : undefined
+    return {
+      success: true,
+      message: typeof res?.message === 'string' ? res.message : undefined,
+      config_revision: headerMeta?.revision || bodyRev || headerMeta?.etag || bodyEtag,
+      etag: headerMeta?.etag || bodyEtag,
+    }
+  } catch (err) {
+    if (isPluginConfigConflictError(err)) {
+      throw new ApiError(PLUGIN_CONFIG_CONFLICT_MESSAGE, 412, err.payload, {
+        configRevision: err.configRevision,
+        etag: err.etag,
+      })
+    }
+    throw err
+  }
 }
 
 export async function getMemberPluginView(pluginId: string): Promise<InstalledPlugin> {

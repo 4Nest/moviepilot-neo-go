@@ -1,15 +1,21 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api, ApiError } from '@/lib/api/client'
+import { ApiError, api } from '@/lib/api/client'
 import {
+  PLUGIN_CONFIG_CONFLICT_MESSAGE,
   describePermission,
   fetchPluginCatalog,
+  formatConfigIfMatch,
+  getInstalledPlugin,
   isHighRiskPermission,
+  isPluginConfigConflictError,
   listInstalledPlugins,
   listPluginDiscoveryDiagnostics,
+  savePluginConfig,
 } from '@/api/plugins'
 
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 describe('Issue #485: fetchPluginCatalog 过滤空白条目并保留插件源错误信息', () => {
@@ -221,5 +227,125 @@ describe('Issue #504: listPluginDiscoveryDiagnostics 封装与向后兼容契约
     expect(getSpy).toHaveBeenCalledWith('plugin/installed')
     expect(plugins).toHaveLength(1)
     expect(plugins[0].id).toBe('healthy-demo')
+  })
+})
+
+describe('Issue #502: 插件配置 GET/PUT revision 与 If-Match CAS 契约', () => {
+  it('formatConfigIfMatch 正确归一化纯数字 revision 与标准 ETag', () => {
+    expect(formatConfigIfMatch('3')).toBe('"cfg-rev-3"')
+    expect(formatConfigIfMatch('cfg-rev-4')).toBe('"cfg-rev-4"')
+    expect(formatConfigIfMatch('"cfg-rev-5"')).toBe('"cfg-rev-5"')
+    expect(formatConfigIfMatch('W/"cfg-rev-6"')).toBe('W/"cfg-rev-6"')
+    expect(formatConfigIfMatch('   ')).toBeUndefined()
+  })
+
+  it('getInstalledPlugin 通过响应头与响应体稳定提取 config_revision 与 config_etag', async () => {
+    const mockFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            id: 'CasPlugin',
+            name: 'CAS Plugin',
+            version: '1.0.0',
+            config_revision: '2',
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            ETag: '"cfg-rev-2"',
+            'X-Config-Revision': '2',
+          },
+        },
+      ),
+    )
+    vi.stubGlobal('fetch', mockFetch)
+
+    const plugin = await getInstalledPlugin('CasPlugin')
+    expect(plugin.id).toBe('CasPlugin')
+    expect(plugin.config_revision).toBe('2')
+    expect(plugin.config_etag).toBe('"cfg-rev-2"')
+  })
+
+  it('savePluginConfig 附带 If-Match 头并在保存成功后返回推进后的 revision；无 revision 时兼容无条件保存', async () => {
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            success: true,
+            message: '插件配置已保存并热生效',
+            data: { config_revision: '3', etag: '"cfg-rev-3"' },
+          }),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              ETag: '"cfg-rev-3"',
+              'X-Config-Revision': '3',
+            },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: true, message: '插件配置已保存并热生效' }), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            ETag: '"cfg-rev-4"',
+            'X-Config-Revision': '4',
+          },
+        }),
+      )
+    vi.stubGlobal('fetch', mockFetch)
+
+    const res1 = await savePluginConfig('CasPlugin', { enabled: true }, { revision: '2' })
+    expect(res1.success).toBe(true)
+    expect(res1.config_revision).toBe('3')
+    expect(res1.etag).toBe('"cfg-rev-3"')
+    const firstHeaders = new Headers(mockFetch.mock.calls[0][1]?.headers as HeadersInit)
+    expect(firstHeaders.get('If-Match')).toBe('"cfg-rev-2"')
+
+    const res2 = await savePluginConfig('CasPlugin', { enabled: false })
+    expect(res2.config_revision).toBe('4')
+    const secondHeaders = new Headers(mockFetch.mock.calls[1][1]?.headers as HeadersInit)
+    expect(secondHeaders.get('If-Match')).toBeNull()
+  })
+
+  it('savePluginConfig 遇 HTTP 412 返回清晰中文冲突提示并附带服务端最新 revision 与 etag', async () => {
+    const mockFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          success: false,
+          message: '插件配置版本冲突，请重新读取最新配置后再保存 (current_revision=5)',
+          current_revision: '5',
+          etag: '"cfg-rev-5"',
+        }),
+        {
+          status: 412,
+          headers: {
+            'Content-Type': 'application/json',
+            ETag: '"cfg-rev-5"',
+            'X-Config-Revision': '5',
+          },
+        },
+      ),
+    )
+    vi.stubGlobal('fetch', mockFetch)
+
+    let caught: unknown
+    try {
+      await savePluginConfig('CasPlugin', { enabled: true }, { revision: '2' })
+    } catch (err) {
+      caught = err
+    }
+    expect(isPluginConfigConflictError(caught)).toBe(true)
+    expect(caught).toBeInstanceOf(ApiError)
+    const apiErr = caught as ApiError
+    expect(apiErr.status).toBe(412)
+    expect(apiErr.message).toBe(PLUGIN_CONFIG_CONFLICT_MESSAGE)
+    expect(apiErr.configRevision).toBe('5')
+    expect(apiErr.etag).toBe('"cfg-rev-5"')
   })
 })
