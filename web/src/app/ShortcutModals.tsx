@@ -2354,6 +2354,7 @@ function SystemHealthModal({
                 void sysQ.refetch()
                 void guardQ.refetch()
                 void cloud139Q.refetch()
+                void cloudGuangyaQ.refetch()
               }}
             >
               <RefreshCw className="h-3.5 w-3.5" />

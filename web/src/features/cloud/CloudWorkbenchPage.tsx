@@ -97,6 +97,125 @@ import { StoragePathPickerDialog, type PathPickerPreset } from '@/features/files
 const SHARE_TARGET_PATH_STORAGE_KEY = 'mp-neo-cloud115-share-target-path'
 const OFFLINE_SAVE_TARGET_STORAGE_KEY = 'mp-neo-cloud115-offline-save-target'
 
+type GuangyaOfflineTaskState =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'partial'
+  | 'unknown'
+
+type GuangyaOfflineTaskView = GuangyaOfflineTask & {
+  state?: string
+  status_label?: string
+  retryable?: boolean
+}
+
+const VALID_GUANGYA_OFFLINE_STATES = new Set<GuangyaOfflineTaskState>([
+  'queued',
+  'running',
+  'completed',
+  'failed',
+  'cancelled',
+  'partial',
+  'unknown',
+])
+
+function mergeFirstHydration<T extends Record<string, any>>(
+  current: T,
+  prevBaseline: T,
+  serverData: T,
+): T {
+  const merged = { ...serverData }
+  for (const key of Object.keys(serverData) as Array<keyof T>) {
+    if (current[key] !== prevBaseline[key]) {
+      merged[key] = current[key]
+    }
+  }
+  return merged
+}
+
+/**
+ * 统一解析光鸭云添加离线任务状态（对齐后端唯一真源：
+ * 0=queued 排队中, 1=running 下载中, 2=completed 已完成, 3/-1=failed 失败,
+ * 4=cancelled 已取消, 5=partial 部分完成, 未知=unknown；retryable 仅 3/5/-1 为 true）。
+ */
+function resolveGuangyaOfflineTaskStatus(task: GuangyaOfflineTaskView): {
+  state: GuangyaOfflineTaskState
+  label: string
+  retryable: boolean
+  badgeTone: 'ok' | 'err' | 'warn' | 'accent' | 'neutral'
+  barClass: string
+} {
+  const rawState = typeof task.state === 'string' ? task.state.trim().toLowerCase() : ''
+  let state: GuangyaOfflineTaskState
+  if (VALID_GUANGYA_OFFLINE_STATES.has(rawState as GuangyaOfflineTaskState)) {
+    state = rawState as GuangyaOfflineTaskState
+  } else {
+    switch (task.status) {
+      case 0:
+        state = 'queued'
+        break
+      case 1:
+        state = 'running'
+        break
+      case 2:
+        state = 'completed'
+        break
+      case 3:
+      case -1:
+        state = 'failed'
+        break
+      case 4:
+        state = 'cancelled'
+        break
+      case 5:
+        state = 'partial'
+        break
+      default:
+        state = 'unknown'
+        break
+    }
+  }
+
+  const defaultLabelMap: Record<GuangyaOfflineTaskState, string> = {
+    queued: '排队中',
+    running: '下载中',
+    completed: '已完成',
+    failed: '失败',
+    cancelled: '已取消',
+    partial: '部分完成',
+    unknown: `状态 ${task.status}`,
+  }
+  const label =
+    (typeof task.status_label === 'string' && task.status_label.trim()) ||
+    (typeof task.status_text === 'string' && task.status_text.trim()) ||
+    defaultLabelMap[state]
+
+  const retryable =
+    typeof task.retryable === 'boolean'
+      ? task.retryable
+      : state === 'failed' || state === 'partial'
+
+  switch (state) {
+    case 'completed':
+      return { state, label, retryable, badgeTone: 'ok', barClass: 'bg-[var(--status-ok)]' }
+    case 'failed':
+      return { state, label, retryable, badgeTone: 'err', barClass: 'bg-[var(--status-err)]' }
+    case 'partial':
+      return { state, label, retryable, badgeTone: 'warn', barClass: 'bg-[var(--status-warn)]' }
+    case 'cancelled':
+      return { state, label, retryable, badgeTone: 'neutral', barClass: 'bg-[var(--fg-muted)]/50' }
+    case 'queued':
+      return { state, label, retryable, badgeTone: 'neutral', barClass: 'bg-[var(--accent-primary)]/60' }
+    case 'running':
+      return { state, label, retryable, badgeTone: 'accent', barClass: 'bg-[var(--accent-primary)]' }
+    default:
+      return { state, label, retryable, badgeTone: 'neutral', barClass: 'bg-[var(--fg-muted)]/50' }
+  }
+}
+
 interface StoredOfflineSaveTarget {
   path: string
   wpPathId: string
@@ -549,6 +668,9 @@ export default function CloudWorkbenchPage() {
   const [rateBaseline, setRateBaseline] = useState<Cloud115RateForm>(DEFAULT_RATE_FORM)
   const [uploadPolicy, setUploadPolicy] = useState<Cloud115UploadPolicyForm>(DEFAULT_UPLOAD_POLICY)
   const [uploadPolicyBaseline, setUploadPolicyBaseline] = useState<Cloud115UploadPolicyForm>(DEFAULT_UPLOAD_POLICY)
+  const [rateHydrated, setRateHydrated] = useState(false)
+  const [strmHydrated, setStrmHydrated] = useState(false)
+  const [uploadHydrated, setUploadHydrated] = useState(false)
   const [neoWarpForm, setNeoWarpForm] = useState<NeoWarpConfigForm>(DEFAULT_NEOWARP_FORM)
   const [neoWarpBaseline, setNeoWarpBaseline] = useState<NeoWarpConfigForm>(DEFAULT_NEOWARP_FORM)
   const [neoWarpHydrated, setNeoWarpHydrated] = useState(false)
@@ -619,13 +741,15 @@ export default function CloudWorkbenchPage() {
   const storagesQ = useQuery({
     queryKey: ['system', 'setting', 'Storages'],
     queryFn: async () => {
-      const res = await api.get('system/setting/Storages').catch(() => null)
+      const res = await api.get('system/setting/Storages')
       const val = unwrapSettingValue(res)
       return Array.isArray(val) ? (val as StorageConf[]) : []
     },
     staleTime: 15_000,
   })
-  const allStorages = useMemo(() => storagesQ.data || [], [storagesQ.data])
+  const storagesReady =
+    storagesQ.isSuccess && !storagesQ.isPending && !storagesQ.isError && Array.isArray(storagesQ.data)
+  const allStorages = useMemo(() => (storagesReady ? storagesQ.data : []), [storagesReady, storagesQ.data])
   const cloudStorageEntries = useMemo(
     () =>
       allStorages
@@ -697,6 +821,10 @@ export default function CloudWorkbenchPage() {
   }
 
   const openAddCloudStorage = (defaultType: StorageType = 'u115') => {
+    if (!storagesReady) {
+      toast.error(storagesQ.isError ? '网盘存储列表加载失败，请刷新后重试' : '网盘存储列表正在加载，请稍候')
+      return
+    }
     setStorageModal({
       open: true,
       index: -1,
@@ -705,10 +833,18 @@ export default function CloudWorkbenchPage() {
   }
 
   const openEditCloudStorage = (index: number, item: StorageConf) => {
+    if (!storagesReady) {
+      toast.error(storagesQ.isError ? '网盘存储列表加载失败，请刷新后重试' : '网盘存储列表正在加载，请稍候')
+      return
+    }
     setStorageModal({ open: true, index, item })
   }
 
   const openConfigureU139 = () => {
+    if (!storagesReady) {
+      toast.error(storagesQ.isError ? '网盘存储列表加载失败，请刷新后重试' : '网盘存储列表正在加载，请稍候')
+      return
+    }
     const existingIdx = allStorages.findIndex(s => String(s.type || '').toLowerCase() === 'u139')
     if (existingIdx >= 0) {
       openEditCloudStorage(existingIdx, allStorages[existingIdx])
@@ -718,6 +854,10 @@ export default function CloudWorkbenchPage() {
   }
 
   const openConfigureGuangya = () => {
+    if (!storagesReady) {
+      toast.error(storagesQ.isError ? '网盘存储列表加载失败，请刷新后重试' : '网盘存储列表正在加载，请稍候')
+      return
+    }
     const existingIdx = allStorages.findIndex(s => {
       const t = String(s.type || '').toLowerCase()
       return t === 'guangya' || t === 'guangyapan' || t === 'uguangya'
@@ -730,7 +870,11 @@ export default function CloudWorkbenchPage() {
   }
 
   const handleSaveCloudStorage = async (next: StorageConf) => {
-    const nextList = [...allStorages]
+    if (!storagesQ.isSuccess || storagesQ.isPending || storagesQ.isError || !Array.isArray(storagesQ.data)) {
+      toast.error('网盘存储列表尚未加载完成，已阻止覆盖保存')
+      return
+    }
+    const nextList = [...storagesQ.data]
     if (storageModal.index >= 0 && storageModal.index < nextList.length) {
       const prevId = nextList[storageModal.index]?.id
       nextList[storageModal.index] = prevId && !next.id ? { ...next, id: prevId } : next
@@ -745,8 +889,12 @@ export default function CloudWorkbenchPage() {
 
   const handleDeleteCloudStorage = async () => {
     if (!deletingStorage) return
+    if (!storagesQ.isSuccess || storagesQ.isPending || storagesQ.isError || !Array.isArray(storagesQ.data)) {
+      toast.error('网盘存储列表尚未加载完成，已阻止覆盖删除')
+      return
+    }
     const { index, item } = deletingStorage
-    const nextList = allStorages.filter((_, i) => i !== index)
+    const nextList = storagesQ.data.filter((_, i) => i !== index)
     const ok = await persistStoragesList(nextList, `已删除网盘存储 ${item.name}`)
     if (ok) {
       setDeletingStorage(null)
@@ -754,6 +902,10 @@ export default function CloudWorkbenchPage() {
   }
 
   const moveCloudStorage = (fromCloudIdx: number, toCloudIdx: number) => {
+    if (!storagesQ.isSuccess || storagesQ.isPending || storagesQ.isError || !Array.isArray(storagesQ.data)) {
+      toast.error('网盘存储列表尚未加载完成，请稍后重试')
+      return
+    }
     if (
       fromCloudIdx < 0 ||
       toCloudIdx < 0 ||
@@ -763,7 +915,7 @@ export default function CloudWorkbenchPage() {
     ) {
       return
     }
-    const localOnly = allStorages.filter(s => !isCloudStorageType(s.type))
+    const localOnly = storagesQ.data.filter(s => !isCloudStorageType(s.type))
     const reorderedCloud = cloudStorageEntries.map(e => e.st)
     const [moved] = reorderedCloud.splice(fromCloudIdx, 1)
     reorderedCloud.splice(toCloudIdx, 0, moved)
@@ -812,7 +964,15 @@ export default function CloudWorkbenchPage() {
   const guangyaOfflineQ = useQuery({
     queryKey: ['cloud', 'guangya', 'offline'],
     queryFn: async () => {
-      const res = await api.get<{ tasks?: GuangyaOfflineTask[]; total?: number }>('cloud/guangya/offline/tasks')
+      const res = await api.get<{
+        success?: boolean
+        message?: string
+        tasks?: GuangyaOfflineTaskView[]
+        total?: number
+      }>('cloud/guangya/offline/tasks')
+      if (res && res.success === false) {
+        throw new Error(res.message || '加载光鸭云添加任务失败')
+      }
       return Array.isArray(res?.tasks) ? res.tasks : []
     },
     enabled: cloudSuiteEnabled && activeTab === 'cloud115' && offlineProvider === 'guangya' && isGuangyaAuthorized,
@@ -843,8 +1003,10 @@ export default function CloudWorkbenchPage() {
   })
 
   const retryGuangyaOfflineMut = useMutation({
-    mutationFn: async () => {
-      const res = await api.post<ApiWriteResult>('cloud/guangya/offline/retry', {})
+    mutationFn: async (taskIds?: string[]) => {
+      const cleaned = Array.isArray(taskIds) ? taskIds.map(id => id.trim()).filter(Boolean) : []
+      const payload = cleaned.length > 0 ? { task_ids: cleaned } : {}
+      const res = await api.post<ApiWriteResult>('cloud/guangya/offline/retry', payload)
       const errMsg = getApiFailureMessage(res, '重试失败任务失败')
       if (errMsg) throw new Error(errMsg)
       return res
@@ -1026,23 +1188,35 @@ export default function CloudWorkbenchPage() {
   })
 
   useEffect(() => {
+    if (!rateConfigQ.isSuccess) return
     if (rateConfigQ.data?.form) {
-      latestRateServerRef.current = rateConfigQ.data.form
-      if (rateDirtyRef.current === 0) {
-        setRateForm(rateConfigQ.data.form)
-        setRateBaseline(rateConfigQ.data.form)
+      const serverForm = rateConfigQ.data.form
+      latestRateServerRef.current = serverForm
+      if (!rateHydratedRef.current) {
+        // 首次水合绝不被慢网前误触阻断：以服务端真实值建立基线，仅保留已被脚本/误触改动的字段
+        setRateForm(prev => mergeFirstHydration(prev, DEFAULT_RATE_FORM, serverForm))
+        setRateBaseline(serverForm)
         rateHydratedRef.current = true
+        setRateHydrated(true)
+      } else if (rateDirtyRef.current === 0) {
+        setRateForm(serverForm)
+        setRateBaseline(serverForm)
       }
     }
     if (rateConfigQ.data?.strmPolicy) {
-      latestStrmServerRef.current = rateConfigQ.data.strmPolicy
-      if (strmDirtyRef.current === 0) {
-        setStrmPolicy(rateConfigQ.data.strmPolicy)
-        setStrmBaseline(rateConfigQ.data.strmPolicy)
+      const serverStrm = rateConfigQ.data.strmPolicy
+      latestStrmServerRef.current = serverStrm
+      if (!strmHydratedRef.current) {
+        setStrmPolicy(prev => mergeFirstHydration(prev, DEFAULT_STRM_POLICY, serverStrm))
+        setStrmBaseline(serverStrm)
         strmHydratedRef.current = true
+        setStrmHydrated(true)
+      } else if (strmDirtyRef.current === 0) {
+        setStrmPolicy(serverStrm)
+        setStrmBaseline(serverStrm)
       }
     }
-  }, [rateConfigQ.data])
+  }, [rateConfigQ.isSuccess, rateConfigQ.data])
 
   // 读取 Neo-Warp 302 反代参数与上游 Emby/Jellyfin 列表
   const neoWarpConfigQ = useQuery({
@@ -1151,6 +1325,7 @@ export default function CloudWorkbenchPage() {
   })
 
   useEffect(() => {
+    if (!uploadPolicyQ.isSuccess) return
     const d = uploadPolicyQ.data
     if (!d || typeof d !== 'object') return
     const merged: Cloud115UploadPolicyForm = {
@@ -1177,12 +1352,31 @@ export default function CloudWorkbenchPage() {
         typeof d.upload_retry_interval === 'number' ? d.upload_retry_interval : DEFAULT_UPLOAD_POLICY.upload_retry_interval,
     }
     latestUploadServerRef.current = merged
-    if (uploadDirtyRef.current === 0) {
-      setUploadPolicy(merged)
+    if (!uploadHydratedRef.current) {
+      setUploadPolicy(prev => mergeFirstHydration(prev, DEFAULT_UPLOAD_POLICY, merged))
       setUploadPolicyBaseline(merged)
       uploadHydratedRef.current = true
+      setUploadHydrated(true)
+    } else if (uploadDirtyRef.current === 0) {
+      setUploadPolicy(merged)
+      setUploadPolicyBaseline(merged)
     }
-  }, [uploadPolicyQ.data])
+  }, [uploadPolicyQ.isSuccess, uploadPolicyQ.data])
+
+  const rateConfigReady =
+    rateConfigQ.isSuccess &&
+    !rateConfigQ.isPending &&
+    !rateConfigQ.isError &&
+    rateHydrated &&
+    Boolean(rateConfigQ.data?.rawU115StrmConfig)
+  const strmConfigReady =
+    rateConfigQ.isSuccess &&
+    !rateConfigQ.isPending &&
+    !rateConfigQ.isError &&
+    strmHydrated &&
+    Boolean(rateConfigQ.data?.rawU115StrmConfig)
+  const uploadPolicyReady =
+    uploadPolicyQ.isSuccess && !uploadPolicyQ.isPending && !uploadPolicyQ.isError && uploadHydrated
 
   const warpQ = useQuery({
     queryKey: ['mediaproxy', 'metrics'],
@@ -1278,6 +1472,16 @@ export default function CloudWorkbenchPage() {
 
   const saveRateMut = useMutation({
     mutationFn: async () => {
+      const rawConfig = rateConfigQ.data?.rawU115StrmConfig
+      if (
+        !rateConfigQ.isSuccess ||
+        rateConfigQ.isPending ||
+        rateConfigQ.isError ||
+        !rateHydratedRef.current ||
+        !rawConfig
+      ) {
+        throw new Error('速率配置尚未加载完成，请稍后再试')
+      }
       const snapshot: Cloud115RateForm = { ...rateForm }
       const apiQps = Math.max(0.5, Number(snapshot.api_qps) || DEFAULT_RATE_FORM.api_qps)
       const downurlQps = Math.max(0.5, Number(snapshot.downurl_qps) || DEFAULT_RATE_FORM.downurl_qps)
@@ -1289,7 +1493,7 @@ export default function CloudWorkbenchPage() {
       const multiDelay = Math.max(0, Math.min(1440, Math.floor(Number(snapshot.multi_playback_delete_delay) || 0)))
       const [cfgRes, envRes] = await Promise.all([
         api.post<ApiWriteResult>('system/setting/U115StrmConfig', {
-          ...(rateConfigQ.data?.rawU115StrmConfig || {}),
+          ...rawConfig,
           channel_priority: snapshot.channel_priority,
           api_qps: apiQps,
           downurl_qps: downurlQps,
@@ -1324,6 +1528,14 @@ export default function CloudWorkbenchPage() {
 
   const saveUploadPolicyMut = useMutation({
     mutationFn: async () => {
+      if (
+        !uploadPolicyQ.isSuccess ||
+        uploadPolicyQ.isPending ||
+        uploadPolicyQ.isError ||
+        !uploadHydratedRef.current
+      ) {
+        throw new Error('上传策略配置尚未加载完成，请稍后再试')
+      }
       const snapshot: Cloud115UploadPolicyForm = { ...uploadPolicy }
       const res = await api.put<ApiWriteResult>('cloud115/upload-policy', snapshot)
       const errMsg = getApiFailureMessage(res, '保存 115 秒传与上传策略失败')
@@ -1478,6 +1690,14 @@ export default function CloudWorkbenchPage() {
 
   const rewriteStrmMut = useMutation({
     mutationFn: async () => {
+      if (
+        !rateConfigQ.isSuccess ||
+        rateConfigQ.isPending ||
+        rateConfigQ.isError ||
+        !strmHydratedRef.current
+      ) {
+        throw new Error('STRM 策略配置尚未加载完成，请稍后再试')
+      }
       const pubErr = validatePublicBaseUrl(strmPolicy.public_url)
       if (pubErr) throw new Error(pubErr)
       const submittedTemplate = strmPolicy.strm_url_template
@@ -1585,20 +1805,35 @@ export default function CloudWorkbenchPage() {
 
   const saveStrmPolicyMut = useMutation({
     mutationFn: async () => {
+      const rawConfig = rateConfigQ.data?.rawU115StrmConfig
+      if (
+        !rateConfigQ.isSuccess ||
+        rateConfigQ.isPending ||
+        rateConfigQ.isError ||
+        !strmHydratedRef.current ||
+        !rawConfig
+      ) {
+        throw new Error('STRM 策略配置尚未加载完成，请稍后再试')
+      }
       const pubErr = validatePublicBaseUrl(strmPolicy.public_url)
       if (pubErr) throw new Error(pubErr)
       const normalizedPublicUrl = normalizePublicBaseUrl(strmPolicy.public_url)
+      const publicUrlChanged = normalizedPublicUrl !== normalizePublicBaseUrl(strmBaseline.public_url)
       const snapshot: StrmPolicyForm = { ...strmPolicy, public_url: normalizedPublicUrl }
       const interval = Math.max(30, Number(snapshot.lifeevent_interval_sec) || DEFAULT_STRM_POLICY.lifeevent_interval_sec)
-      const res = await api.post<ApiWriteResult>('system/setting/U115StrmConfig', {
-        ...(rateConfigQ.data?.rawU115StrmConfig || {}),
+      const payload: Record<string, unknown> = {
+        ...rawConfig,
         strm_output_dir: snapshot.strm_output_dir.trim() || DEFAULT_STRM_POLICY.strm_output_dir,
-        public_url: normalizedPublicUrl,
         strm_url_template: snapshot.strm_url_template.trim(),
         strm_follow_subtitles: Boolean(snapshot.strm_follow_subtitles),
         lifeevent_interval_sec: interval,
         audit_12libs_cron: snapshot.audit_12libs_cron.trim() || DEFAULT_STRM_POLICY.audit_12libs_cron,
-      })
+      }
+      // 仅在用户显式修改对外地址时才提交 public_url，避免未修改时提交空字符串覆盖后端 MP_PUBLIC_URL
+      if (publicUrlChanged) {
+        payload.public_url = normalizedPublicUrl
+      }
+      const res = await api.post<ApiWriteResult>('system/setting/U115StrmConfig', payload)
       const errMsg = getApiFailureMessage(res, '保存 STRM 与云端变更同步策略失败')
       if (errMsg) throw new Error(errMsg)
       return snapshot
@@ -2076,11 +2311,11 @@ export default function CloudWorkbenchPage() {
     }
   }
 
-  const buildStrmPolicyFields = (policy: StrmPolicyForm = strmPolicy) => {
+  const buildStrmPolicyFields = (policy: StrmPolicyForm = strmPolicy, includePublicUrl = false) => {
     const interval = Math.max(30, Number(policy.lifeevent_interval_sec) || DEFAULT_STRM_POLICY.lifeevent_interval_sec)
     return {
       strm_output_dir: policy.strm_output_dir.trim() || DEFAULT_STRM_POLICY.strm_output_dir,
-      public_url: normalizePublicBaseUrl(policy.public_url),
+      ...(includePublicUrl ? { public_url: normalizePublicBaseUrl(policy.public_url) } : {}),
       strm_url_template: policy.strm_url_template.trim(),
       strm_follow_subtitles: Boolean(policy.strm_follow_subtitles),
       lifeevent_interval_sec: interval,
@@ -2094,6 +2329,14 @@ export default function CloudWorkbenchPage() {
     const needStrm = strmDirtyCount > 0
     const needUpload = uploadDirtyCount > 0
     if (!needRate && !needStrm && !needUpload) return
+    if (
+      (needRate && !rateConfigReady) ||
+      (needStrm && !strmConfigReady) ||
+      (needUpload && !uploadPolicyReady)
+    ) {
+      toast.error('配置尚未加载完成，请等待加载完成后再保存')
+      return
+    }
     if (needStrm) {
       const pubErr = validatePublicBaseUrl(strmPolicy.public_url)
       if (pubErr) {
@@ -2103,17 +2346,24 @@ export default function CloudWorkbenchPage() {
     }
     // 当速率与 STRM 两区均修改时，合并为单次 POST system/setting/U115StrmConfig，彻底消除并发全量覆写丢配置竞态
     if (needRate && needStrm) {
+      const rawConfig = rateConfigQ.data?.rawU115StrmConfig
+      if (!rawConfig) {
+        toast.error('配置尚未加载完成，请等待加载完成后再保存')
+        return
+      }
       const rateSnapshot: Cloud115RateForm = { ...rateForm }
+      const normalizedPublicUrl = normalizePublicBaseUrl(strmPolicy.public_url)
+      const publicUrlChanged = normalizedPublicUrl !== normalizePublicBaseUrl(strmBaseline.public_url)
       const strmSnapshot: StrmPolicyForm = {
         ...strmPolicy,
-        public_url: normalizePublicBaseUrl(strmPolicy.public_url),
+        public_url: normalizedPublicUrl,
       }
       setSavingCombinedSettings(true)
       try {
         const ratePart = buildRateStrmFields(rateSnapshot)
-        const strmPart = buildStrmPolicyFields(strmSnapshot)
+        const strmPart = buildStrmPolicyFields(strmSnapshot, publicUrlChanged)
         const mergedPayload = {
-          ...(rateConfigQ.data?.rawU115StrmConfig || {}),
+          ...rawConfig,
           ...ratePart.patch,
           ...strmPart,
         }
@@ -2194,6 +2444,7 @@ export default function CloudWorkbenchPage() {
             size="sm"
             variant="secondary"
             className="mp-touch-target"
+            disabled={!storagesReady}
             onClick={() => openAddCloudStorage('u115')}
           >
             <Plus className="h-3.5 w-3.5" />
@@ -2235,12 +2486,17 @@ export default function CloudWorkbenchPage() {
               />
             )
           })}
-          {cloudStorageEntries.length === 0 && (
+          {cloudStorageEntries.length === 0 && storagesReady && (
             <AddInstanceCard
               label="添加网盘存储"
               hint="115 网盘 / 中国移动云盘 / 光鸭云盘"
               onClick={() => openAddCloudStorage('u115')}
             />
+          )}
+          {!storagesReady && (
+            <div className="col-span-full py-2 text-xs text-[var(--fg-muted)]">
+              {storagesQ.isError ? '网盘存储列表加载失败，请刷新重试。' : '正在加载网盘存储列表...'}
+            </div>
           )}
         </div>
       </div>
@@ -3009,6 +3265,7 @@ export default function CloudWorkbenchPage() {
                       size="sm"
                       variant="secondary"
                       className="shrink-0"
+                      disabled={!storagesReady}
                       onClick={openConfigureGuangya}
                     >
                       去配置
@@ -3529,13 +3786,13 @@ export default function CloudWorkbenchPage() {
                 </div>
                 {offlineProvider === 'guangya' ? (
                   <div className="flex items-center gap-2">
-                    {(guangyaOfflineQ.data || []).some(t => t.status === 5 || t.status === 6) && (
+                    {(guangyaOfflineQ.data || []).some(t => resolveGuangyaOfflineTaskStatus(t).retryable) && (
                       <Button
                         size="xs"
                         variant="ghost"
                         className="mp-touch-target"
                         loading={retryGuangyaOfflineMut.isPending}
-                        onClick={() => retryGuangyaOfflineMut.mutate()}
+                        onClick={() => retryGuangyaOfflineMut.mutate(undefined)}
                       >
                         <RefreshCw className="h-3 w-3" />
                         重试失败
@@ -3605,6 +3862,17 @@ export default function CloudWorkbenchPage() {
                       </div>
                     ))}
                   </div>
+                ) : guangyaOfflineQ.isError ? (
+                  <div className="flex-1 min-h-[260px] flex items-center justify-center p-4">
+                    <QueryErrorState
+                      framed={false}
+                      title="加载光鸭云添加任务失败"
+                      error={guangyaOfflineQ.error}
+                      retrying={guangyaOfflineQ.isFetching}
+                      onRetry={() => void guangyaOfflineQ.refetch()}
+                      className="py-6"
+                    />
+                  </div>
                 ) : (guangyaOfflineQ.data || []).length === 0 ? (
                   <div className="flex-1 min-h-[260px] flex items-center justify-center p-6">
                     <EmptyState
@@ -3616,12 +3884,7 @@ export default function CloudWorkbenchPage() {
                 ) : (
                   <div className="divide-y divide-[var(--mp-hairline)] max-h-[480px] overflow-y-auto flex-1">
                     {(guangyaOfflineQ.data || []).map(task => {
-                      const badgeTone =
-                        task.status === 4
-                          ? 'ok'
-                          : task.status === 5 || task.status === 6
-                            ? 'err'
-                            : 'accent'
+                      const statusMeta = resolveGuangyaOfflineTaskStatus(task)
                       return (
                         <div key={task.task_id} className="px-4 py-3 space-y-2">
                           <div className="flex items-center justify-between gap-2">
@@ -3630,7 +3893,7 @@ export default function CloudWorkbenchPage() {
                                 {task.file_name || task.task_id}
                               </div>
                               <div className="mt-1 flex items-center gap-2 text-xs text-[var(--fg-muted)] tabular-nums">
-                                <Badge tone={badgeTone}>{task.status_text || '进行中'}</Badge>
+                                <Badge tone={statusMeta.badgeTone}>{statusMeta.label}</Badge>
                                 {task.total_size > 0 && <span>{formatBytes(task.total_size)}</span>}
                               </div>
                             </div>
@@ -3638,6 +3901,18 @@ export default function CloudWorkbenchPage() {
                               <span className="text-xs font-medium text-[var(--fg-secondary)] tabular-nums">
                                 {Math.min(100, Math.max(0, task.progress || 0))}%
                               </span>
+                              {statusMeta.retryable && (
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  aria-label={`重试任务 ${task.file_name || task.task_id}`}
+                                  title="重试该任务"
+                                  loading={retryGuangyaOfflineMut.isPending}
+                                  onClick={() => retryGuangyaOfflineMut.mutate([task.task_id])}
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                                </Button>
+                              )}
                               <Button
                                 size="xs"
                                 variant="ghost"
@@ -3653,11 +3928,7 @@ export default function CloudWorkbenchPage() {
                             <div
                               className={cn(
                                 'h-full rounded-full transition-[width] duration-300',
-                                task.status === 4
-                                  ? 'bg-[var(--status-ok)]'
-                                  : task.status === 5 || task.status === 6
-                                    ? 'bg-[var(--status-err)]'
-                                    : 'bg-[var(--accent-primary)]',
+                                statusMeta.barClass,
                               )}
                               style={{ width: `${Math.min(100, Math.max(0, task.progress || 0))}%` }}
                             />
@@ -4391,6 +4662,7 @@ export default function CloudWorkbenchPage() {
                         max={10}
                         step={0.5}
                         unit="QPS"
+                        disabled={!rateConfigReady}
                         value={rateForm.api_qps}
                         onValueChange={v => setRateForm(prev => ({ ...prev, api_qps: v }))}
                       />
@@ -4406,6 +4678,7 @@ export default function CloudWorkbenchPage() {
                         max={10}
                         step={0.5}
                         unit="QPS"
+                        disabled={!rateConfigReady}
                         value={rateForm.downurl_qps}
                         onValueChange={v => setRateForm(prev => ({ ...prev, downurl_qps: v }))}
                       />
@@ -4427,6 +4700,7 @@ export default function CloudWorkbenchPage() {
                       <Label htmlFor={`${formId}-rate-channel-priority`}>直链通道优先级</Label>
                       <Select
                         id={`${formId}-rate-channel-priority`}
+                        disabled={!rateConfigReady}
                         value={rateForm.channel_priority}
                         onValueChange={v =>
                           setRateForm(prev => ({ ...prev, channel_priority: normalizePriority(v) }))
@@ -4449,6 +4723,7 @@ export default function CloudWorkbenchPage() {
                         min={1}
                         max={240}
                         unit="分钟"
+                        disabled={!rateConfigReady}
                         value={rateForm.cloudguard_cooldown_min}
                         onValueChange={v => setRateForm(prev => ({ ...prev, cloudguard_cooldown_min: v }))}
                       />
@@ -4468,6 +4743,7 @@ export default function CloudWorkbenchPage() {
                         </p>
                       </div>
                       <Switch
+                        disabled={!rateConfigReady}
                         checked={rateForm.multi_playback}
                         onCheckedChange={checked => setRateForm(prev => ({ ...prev, multi_playback: checked }))}
                         aria-label="多端同时播放分身"
@@ -4479,6 +4755,7 @@ export default function CloudWorkbenchPage() {
                           <Label htmlFor={`${formId}-multi-temp-dir`}>分身临时目录（115）</Label>
                           <Input
                             id={`${formId}-multi-temp-dir`}
+                            disabled={!rateConfigReady}
                             value={rateForm.multi_playback_temp_dir}
                             placeholder="/TempStream"
                             className="font-mono text-xs mp-privacy"
@@ -4494,6 +4771,7 @@ export default function CloudWorkbenchPage() {
                             min={0}
                             max={1440}
                             unit="分钟"
+                            disabled={!rateConfigReady}
                             value={rateForm.multi_playback_delete_delay}
                             onValueChange={v =>
                               setRateForm(prev => ({ ...prev, multi_playback_delete_delay: v }))
@@ -4577,6 +4855,7 @@ export default function CloudWorkbenchPage() {
                       <div className="flex items-center gap-1.5">
                         <Input
                           id={`${formId}-strm-output-dir`}
+                          disabled={!strmConfigReady}
                           value={strmPolicy.strm_output_dir}
                           onChange={e => setStrmPolicy(prev => ({ ...prev, strm_output_dir: e.target.value }))}
                           placeholder="/media/strm"
@@ -4586,6 +4865,7 @@ export default function CloudWorkbenchPage() {
                           type="button"
                           size="icon"
                           variant="secondary"
+                          disabled={!strmConfigReady}
                           title="浏览并选择本地 STRM 输出根目录"
                           aria-label="浏览并选择本地 STRM 输出根目录"
                           className="h-8.5 w-8.5 shrink-0"
@@ -4604,6 +4884,7 @@ export default function CloudWorkbenchPage() {
                         id={`${formId}-strm-lifeevent-interval`}
                         min={30}
                         unit="秒"
+                        disabled={!strmConfigReady}
                         value={strmPolicy.lifeevent_interval_sec}
                         onValueChange={v => setStrmPolicy(prev => ({ ...prev, lifeevent_interval_sec: v }))}
                       />
@@ -4615,6 +4896,7 @@ export default function CloudWorkbenchPage() {
                       <Label htmlFor={`${formId}-strm-audit-cron`}>云盘定时巡检</Label>
                       <Input
                         id={`${formId}-strm-audit-cron`}
+                        disabled={!strmConfigReady}
                         value={strmPolicy.audit_12libs_cron}
                         onChange={e => setStrmPolicy(prev => ({ ...prev, audit_12libs_cron: e.target.value }))}
                         placeholder="0 4 * * *"
@@ -4631,6 +4913,7 @@ export default function CloudWorkbenchPage() {
                       上传云盘时伴生外挂字幕同步至 STRM 同目录
                     </span>
                     <Switch
+                      disabled={!strmConfigReady}
                       checked={strmPolicy.strm_follow_subtitles}
                       onCheckedChange={checked => setStrmPolicy(prev => ({ ...prev, strm_follow_subtitles: checked }))}
                     />
@@ -4660,8 +4943,10 @@ export default function CloudWorkbenchPage() {
                       <Button
                         size="sm"
                         variant="secondary"
+                        disabled={!strmConfigReady}
                         className="mp-touch-target"
                         onClick={() => {
+                          if (!strmConfigReady) return
                           if (publicUrlError) {
                             toast.error(publicUrlError)
                             return
@@ -4687,6 +4972,7 @@ export default function CloudWorkbenchPage() {
                     </div>
                     <Input
                       id={`${formId}-strm-public-url`}
+                      disabled={!strmConfigReady}
                       value={strmPolicy.public_url}
                       onChange={e => setStrmPolicy(prev => ({ ...prev, public_url: e.target.value }))}
                       placeholder="https://mp.example.com"
@@ -4733,6 +5019,7 @@ export default function CloudWorkbenchPage() {
                         role="radiogroup"
                         aria-label="STRM URL 模板预设"
                         onKeyDown={e => {
+                          if (!strmConfigReady) return
                           const idx = STRM_TEMPLATE_PRESETS.findIndex(
                             p => strmPolicy.strm_url_template.trim() === p.template,
                           )
@@ -4757,7 +5044,11 @@ export default function CloudWorkbenchPage() {
                               type="button"
                               role="radio"
                               aria-checked={active}
-                              onClick={() => setStrmPolicy(prev => ({ ...prev, strm_url_template: preset.template }))}
+                              disabled={!strmConfigReady}
+                              onClick={() => {
+                                if (!strmConfigReady) return
+                                setStrmPolicy(prev => ({ ...prev, strm_url_template: preset.template }))
+                              }}
                               title={preset.desc}
                               className={cn(
                                 'rounded-[10px] px-3 py-2 text-left transition-colors cursor-pointer border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
@@ -4791,6 +5082,7 @@ export default function CloudWorkbenchPage() {
                         <Input
                           ref={strmTemplateInputRef}
                           id={`${formId}-strm-url-template`}
+                          disabled={!strmConfigReady}
                           value={strmPolicy.strm_url_template}
                           onChange={e => setStrmPolicy(prev => ({ ...prev, strm_url_template: e.target.value }))}
                           placeholder="留空默认极简直链；点击下方变量或选择上方预设快速填充"
@@ -4804,7 +5096,11 @@ export default function CloudWorkbenchPage() {
                           <button
                             key={item.token}
                             type="button"
-                            onClick={() => insertStrmTemplateToken(item.token)}
+                            disabled={!strmConfigReady}
+                            onClick={() => {
+                              if (!strmConfigReady) return
+                              insertStrmTemplateToken(item.token)
+                            }}
                             title={`在光标处插入 ${item.token}（${item.label}）`}
                             className="mp-touch-target h-6 px-2 rounded-md bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] mp-text-ui text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] inline-flex items-center gap-1 cursor-pointer transition-colors"
                           >
@@ -4937,6 +5233,7 @@ export default function CloudWorkbenchPage() {
                     role="radiogroup"
                     aria-label="未命中秒传处理方案"
                     onKeyDown={e => {
+                      if (!uploadPolicyReady) return
                       const order = ['direct', 'delay_then_upload', 'rapid_only'] as const
                       const curIdx = order.indexOf(uploadPolicy.non_rapid_strategy)
                       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
@@ -4969,7 +5266,11 @@ export default function CloudWorkbenchPage() {
                           type="button"
                           role="radio"
                           aria-checked={active}
-                          onClick={() => setUploadPolicy(prev => ({ ...prev, non_rapid_strategy: opt.value }))}
+                          disabled={!uploadPolicyReady}
+                          onClick={() => {
+                            if (!uploadPolicyReady) return
+                            setUploadPolicy(prev => ({ ...prev, non_rapid_strategy: opt.value }))
+                          }}
                           className={cn(
                             'rounded-[10px] px-3.5 py-2.5 text-left transition-colors cursor-pointer border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
                             active
@@ -5007,6 +5308,7 @@ export default function CloudWorkbenchPage() {
                       id={`${formId}-upload-max-tasks`}
                       min={1}
                       max={6}
+                      disabled={!uploadPolicyReady}
                       value={uploadPolicy.max_upload_tasks}
                       onValueChange={v => setUploadPolicy(prev => ({ ...prev, max_upload_tasks: v }))}
                     />
@@ -5016,6 +5318,7 @@ export default function CloudWorkbenchPage() {
                       上传前预校验秒传
                     </span>
                     <Switch
+                      disabled={!uploadPolicyReady}
                       checked={uploadPolicy.check_instant_upload}
                       onCheckedChange={checked =>
                         setUploadPolicy(prev => ({ ...prev, check_instant_upload: checked }))
@@ -5068,9 +5371,12 @@ export default function CloudWorkbenchPage() {
                               id={`${formId}-upload-delay-sec`}
                               min={0}
                               unit="秒"
-                              disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                              disabled={!uploadPolicyReady || uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
                               value={uploadPolicy.delay_upload_seconds}
-                              onValueChange={v => setUploadPolicy(prev => ({ ...prev, delay_upload_seconds: v }))}
+                              onValueChange={v => {
+                                if (!uploadPolicyReady) return
+                                setUploadPolicy(prev => ({ ...prev, delay_upload_seconds: v }))
+                              }}
                             />
                           </div>
                           <div>
@@ -5079,9 +5385,12 @@ export default function CloudWorkbenchPage() {
                               id={`${formId}-upload-instant-interval`}
                               min={10}
                               unit="秒"
-                              disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                              disabled={!uploadPolicyReady || uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
                               value={uploadPolicy.instant_check_interval}
-                              onValueChange={v => setUploadPolicy(prev => ({ ...prev, instant_check_interval: v }))}
+                              onValueChange={v => {
+                                if (!uploadPolicyReady) return
+                                setUploadPolicy(prev => ({ ...prev, instant_check_interval: v }))
+                              }}
                             />
                           </div>
                           <div>
@@ -5091,9 +5400,12 @@ export default function CloudWorkbenchPage() {
                               min={0}
                               max={50}
                               unit="次"
-                              disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                              disabled={!uploadPolicyReady || uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
                               value={uploadPolicy.instant_check_count}
-                              onValueChange={v => setUploadPolicy(prev => ({ ...prev, instant_check_count: v }))}
+                              onValueChange={v => {
+                                if (!uploadPolicyReady) return
+                                setUploadPolicy(prev => ({ ...prev, instant_check_count: v }))
+                              }}
                             />
                           </div>
                           <div>
@@ -5102,9 +5414,12 @@ export default function CloudWorkbenchPage() {
                               id={`${formId}-upload-small-threshold`}
                               min={0}
                               unit="MB"
-                              disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                              disabled={!uploadPolicyReady || uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
                               value={uploadPolicy.small_file_threshold_mb}
-                              onValueChange={v => setUploadPolicy(prev => ({ ...prev, small_file_threshold_mb: v }))}
+                              onValueChange={v => {
+                                if (!uploadPolicyReady) return
+                                setUploadPolicy(prev => ({ ...prev, small_file_threshold_mb: v }))
+                              }}
                             />
                           </div>
                         </div>
@@ -5113,11 +5428,12 @@ export default function CloudWorkbenchPage() {
                             等待上传期间先生成本地 STRM
                           </span>
                           <Switch
-                            disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                            disabled={!uploadPolicyReady || uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
                             checked={uploadPolicy.pre_upload_local_strm}
-                            onCheckedChange={checked =>
+                            onCheckedChange={checked => {
+                              if (!uploadPolicyReady) return
                               setUploadPolicy(prev => ({ ...prev, pre_upload_local_strm: checked }))
-                            }
+                            }}
                           />
                         </label>
                       </div>
@@ -5132,8 +5448,12 @@ export default function CloudWorkbenchPage() {
                               min={0}
                               max={10}
                               unit="次"
+                              disabled={!uploadPolicyReady}
                               value={uploadPolicy.upload_retry_count}
-                              onValueChange={v => setUploadPolicy(prev => ({ ...prev, upload_retry_count: v }))}
+                              onValueChange={v => {
+                                if (!uploadPolicyReady) return
+                                setUploadPolicy(prev => ({ ...prev, upload_retry_count: v }))
+                              }}
                             />
                           </div>
                           <div>
@@ -5142,8 +5462,12 @@ export default function CloudWorkbenchPage() {
                               id={`${formId}-upload-retry-interval`}
                               min={5}
                               unit="秒"
+                              disabled={!uploadPolicyReady}
                               value={uploadPolicy.upload_retry_interval}
-                              onValueChange={v => setUploadPolicy(prev => ({ ...prev, upload_retry_interval: v }))}
+                              onValueChange={v => {
+                                if (!uploadPolicyReady) return
+                                setUploadPolicy(prev => ({ ...prev, upload_retry_interval: v }))
+                              }}
                             />
                           </div>
                         </div>
@@ -5159,7 +5483,13 @@ export default function CloudWorkbenchPage() {
             visible={settingsDirtyCount > 0}
             count={settingsDirtyCount}
             saving={savingCombinedSettings || saveRateMut.isPending || saveStrmPolicyMut.isPending || saveUploadPolicyMut.isPending}
-            saveDisabled={rateConfigQ.isError || uploadPolicyQ.isError}
+            saveDisabled={
+              rateConfigQ.isError ||
+              uploadPolicyQ.isError ||
+              (rateDirtyCount > 0 && !rateConfigReady) ||
+              (strmDirtyCount > 0 && !strmConfigReady) ||
+              (uploadDirtyCount > 0 && !uploadPolicyReady)
+            }
             onSave={saveAllDirtySettings}
             onDiscard={discardActiveTabChanges}
           />
