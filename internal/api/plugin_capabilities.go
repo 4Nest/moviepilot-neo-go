@@ -89,17 +89,22 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 		deps.SubscribeRepo,
 		deps.Notifier,
 	)
+	var dlRootProvider pluginhost.DownloaderLocalRootProvider
 	if dlAdapter, ok := caps.Downloader.(*pluginDownloaderAdapter); ok && dlAdapter != nil {
 		dlAdapter.setConfig(deps.Config)
 		dlAdapter.setDB(deps.DB)
 		if strings.TrimSpace(deps.PluginsDir) != "" {
 			dlAdapter.BindHostPaths("", deps.PluginsDir)
 		}
+		dlRootProvider = dlAdapter
 	}
 	caps.SystemConfig = deps.DB
 	caps.EventBus = deps.Bus
 	caps.Directories = &pluginDirectoryAdapter{
 		db:                     deps.DB,
+		cfg:                    deps.Config,
+		pluginsDir:             deps.PluginsDir,
+		dlRoots:                dlRootProvider,
 		defaultMediaRoot:       deps.DefaultMediaRoot,
 		defaultStrmRoot:        deps.DefaultStrmRoot,
 		defaultRedirectBaseURL: deps.DefaultRedirectBaseURL,
@@ -193,19 +198,166 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 
 type pluginDirectoryAdapter struct {
 	db                     *db.DB
+	cfg                    *config.Manager
+	pluginsDir             string
+	dlRoots                pluginhost.DownloaderLocalRootProvider
 	defaultMediaRoot       string
 	defaultStrmRoot        string
 	defaultRedirectBaseURL string
 }
 
+var pluginDirectoryExtraBlockedSystemPrefixes = []string{
+	"/usr",
+	"/opt",
+	"/system",
+	"/library",
+	"/applications",
+	"/var/tmp",
+	"/private/var/tmp",
+}
+
+func (a *pluginDirectoryAdapter) buildLocalRootGuardOptions() domain.PathGuardOptions {
+	var opts domain.PathGuardOptions
+	if a.cfg != nil && a.cfg.Bootstrap != nil {
+		boot := a.cfg.Bootstrap
+		if cd := strings.TrimSpace(boot.ConfigDir); cd != "" {
+			opts.ProtectedDirs = append(opts.ProtectedDirs, cd)
+		}
+		if dbf := strings.TrimSpace(boot.DBSQLitePath); dbf != "" {
+			opts.ProtectedFiles = append(opts.ProtectedFiles, dbf, dbf+"-wal", dbf+"-shm")
+		}
+	}
+	if pd := strings.TrimSpace(a.pluginsDir); pd != "" {
+		opts.ProtectedDirs = append(opts.ProtectedDirs, pd)
+	}
+	return opts
+}
+
+func isExtraBlockedPluginDirectoryRoot(cleanAbs string) bool {
+	low := strings.ToLower(filepath.ToSlash(filepath.Clean(cleanAbs)))
+	if low == "/" || low == "." || low == "" || low == "/var" || low == "/private/var" {
+		return true
+	}
+	for _, pref := range pluginDirectoryExtraBlockedSystemPrefixes {
+		if low == pref || strings.HasPrefix(low, pref+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizePluginLocalRoot 过滤插件视角下的非法本地目录根（不影响用户原始 Directories 配置存储）：
+// 拒绝空串、控制字符/NUL、".."、非绝对路径、根目录 "/"、系统/配置/数据库/插件敏感目录及符号链接逃逸。
+func (a *pluginDirectoryAdapter) sanitizePluginLocalRoot(raw string, guardOpts domain.PathGuardOptions) (cleanPath, realPath string, ok bool) {
+	p := extractLocalDownloadWhitelistPath(raw, "local")
+	if p == "" || strings.ContainsRune(p, 0) || strings.ContainsAny(p, "\r\n") || domain.HasDotDotSegment(p) {
+		return "", "", false
+	}
+	clean := filepath.Clean(p)
+	if !filepath.IsAbs(clean) || clean == "/" {
+		return "", "", false
+	}
+	if isExtraBlockedPluginDirectoryRoot(clean) || domain.IsBlockedSensitivePath(clean, guardOpts) {
+		return "", "", false
+	}
+	resolved, err := domain.EvalNearestExistingSymlinks(clean)
+	if err != nil {
+		return "", "", false
+	}
+	resolved = filepath.Clean(resolved)
+	if !filepath.IsAbs(resolved) || resolved == "/" {
+		return "", "", false
+	}
+	if isExtraBlockedPluginDirectoryRoot(resolved) || domain.IsBlockedSensitivePath(resolved, guardOpts) {
+		return "", "", false
+	}
+	return clean, resolved, true
+}
+
+func (a *pluginDirectoryAdapter) collectEnabledDownloaderLocalRoots(ctx context.Context) ([]string, error) {
+	if a.dlRoots != nil {
+		return a.dlRoots.ListDownloaderLocalRoots(ctx)
+	}
+	if a.db == nil {
+		return nil, nil
+	}
+	rawDLs, ok, err := a.db.GetConfig(ctx, "Downloaders")
+	if err != nil || !ok || rawDLs == nil {
+		return nil, err
+	}
+	var arr []any
+	switch typed := rawDLs.(type) {
+	case []any:
+		arr = typed
+	default:
+		if b, merr := json.Marshal(rawDLs); merr == nil {
+			_ = json.Unmarshal(b, &arr)
+		}
+	}
+	var roots []string
+	addRoot := func(raw string) {
+		if p := extractLocalDownloadWhitelistPath(raw, "local"); p != "" {
+			roots = append(roots, p)
+		}
+	}
+	addMappings := func(raw any) {
+		var tmp []string
+		appendDownloaderLocalMappingRoots(&tmp, raw)
+		for _, p := range tmp {
+			addRoot(p)
+		}
+	}
+	for _, it := range arr {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		if enabled, exists := m["enabled"].(bool); exists && !enabled {
+			continue
+		}
+		cfgMap, _ := m["config"].(map[string]any)
+		addRoot(firstNonEmptyMapStr(m, "save_path"))
+		addRoot(firstNonEmptyMapStr(m, "bt_save_path"))
+		addRoot(firstNonEmptyMapStr(m, "download_root"))
+		addMappings(m["path_mapping"])
+		addMappings(m["path_mappings"])
+		if cfgMap != nil {
+			addRoot(firstNonEmptyMapStr(cfgMap, "save_path"))
+			addRoot(firstNonEmptyMapStr(cfgMap, "bt_save_path"))
+			addRoot(firstNonEmptyMapStr(cfgMap, "download_root"))
+			addMappings(cfgMap["path_mapping"])
+			addMappings(cfgMap["path_mappings"])
+		}
+	}
+	return roots, nil
+}
+
 func (a *pluginDirectoryAdapter) ListDirectories(ctx context.Context) ([]pluginsdk.DirectoryMapping, error) {
+	guardOpts := a.buildLocalRootGuardOptions()
 	out := make([]pluginsdk.DirectoryMapping, 0)
+	seenLocal := make(map[string]struct{})
+	markLocalSeen := func(cleanPath, realPath string) {
+		if cleanPath != "" {
+			seenLocal[cleanPath] = struct{}{}
+		}
+		if realPath != "" {
+			seenLocal[realPath] = struct{}{}
+		}
+	}
+
 	var defaultStrmDir string
 	if a.db != nil {
 		strmCfg := LoadStrmRuntimeConfig(ctx, a.db, a.defaultStrmRoot, a.defaultRedirectBaseURL)
 		defaultStrmDir = strings.TrimSpace(strmCfg.StrmOutputDir)
 	} else {
 		defaultStrmDir = strings.TrimSpace(a.defaultStrmRoot)
+	}
+	if defaultStrmDir != "" {
+		if cleanStrm, _, ok := a.sanitizePluginLocalRoot(defaultStrmDir, guardOpts); ok {
+			defaultStrmDir = cleanStrm
+		} else {
+			defaultStrmDir = ""
+		}
 	}
 
 	if a.db != nil {
@@ -239,6 +391,35 @@ func (a *pluginDirectoryAdapter) ListDirectories(ctx context.Context) ([]plugins
 				if strmPath == "" && IsSupportedCloudStorage(libStorage) && defaultStrmDir != "" {
 					strmPath = defaultStrmDir
 				}
+
+				if dlStorage == "local" && dlPath != "" {
+					if cleanPath, realPath, valid := a.sanitizePluginLocalRoot(dlPath, guardOpts); valid {
+						dlPath = cleanPath
+						markLocalSeen(cleanPath, realPath)
+					} else {
+						dlPath = ""
+					}
+				}
+				if libStorage == "local" && libPath != "" {
+					if cleanPath, realPath, valid := a.sanitizePluginLocalRoot(libPath, guardOpts); valid {
+						libPath = cleanPath
+						markLocalSeen(cleanPath, realPath)
+					} else {
+						libPath = ""
+					}
+				}
+				if strmPath != "" {
+					if cleanPath, realPath, valid := a.sanitizePluginLocalRoot(strmPath, guardOpts); valid {
+						strmPath = cleanPath
+						markLocalSeen(cleanPath, realPath)
+					} else {
+						strmPath = ""
+					}
+				}
+				if dlPath == "" && libPath == "" && strmPath == "" {
+					continue
+				}
+
 				out = append(out, pluginsdk.DirectoryMapping{
 					Name:           strings.TrimSpace(firstNonEmptyMapStr(m, "name")),
 					Storage:        dlStorage,
@@ -255,13 +436,30 @@ func (a *pluginDirectoryAdapter) ListDirectories(ctx context.Context) ([]plugins
 		}
 	}
 
+	safeDefaultMediaRoot := ""
+	if strings.TrimSpace(a.defaultMediaRoot) != "" {
+		if cleanPath, _, valid := a.sanitizePluginLocalRoot(a.defaultMediaRoot, guardOpts); valid {
+			safeDefaultMediaRoot = cleanPath
+		}
+	}
+
 	// 若用户尚未在 Directories 中显式配置，但存在默认本地媒体库 / STRM 目录，补充只读默认根以便开箱即用
-	if len(out) == 0 && (strings.TrimSpace(a.defaultMediaRoot) != "" || defaultStrmDir != "") {
+	if len(out) == 0 && (safeDefaultMediaRoot != "" || defaultStrmDir != "") {
+		if safeDefaultMediaRoot != "" {
+			if cleanPath, realPath, valid := a.sanitizePluginLocalRoot(safeDefaultMediaRoot, guardOpts); valid {
+				markLocalSeen(cleanPath, realPath)
+			}
+		}
+		if defaultStrmDir != "" {
+			if cleanPath, realPath, valid := a.sanitizePluginLocalRoot(defaultStrmDir, guardOpts); valid {
+				markLocalSeen(cleanPath, realPath)
+			}
+		}
 		out = append(out, pluginsdk.DirectoryMapping{
 			Name:           "default",
 			Storage:        "local",
 			LibraryStorage: "local",
-			LibraryPath:    strings.TrimSpace(a.defaultMediaRoot),
+			LibraryPath:    safeDefaultMediaRoot,
 			StrmPath:       defaultStrmDir,
 		})
 	} else if defaultStrmDir != "" {
@@ -273,6 +471,9 @@ func (a *pluginDirectoryAdapter) ListDirectories(ctx context.Context) ([]plugins
 			}
 		}
 		if !hasStrm {
+			if cleanPath, realPath, valid := a.sanitizePluginLocalRoot(defaultStrmDir, guardOpts); valid {
+				markLocalSeen(cleanPath, realPath)
+			}
 			out = append(out, pluginsdk.DirectoryMapping{
 				Name:           "default-strm",
 				Storage:        "u115",
@@ -280,6 +481,30 @@ func (a *pluginDirectoryAdapter) ListDirectories(ctx context.Context) ([]plugins
 				StrmPath:       defaultStrmDir,
 			})
 		}
+	}
+
+	// 补充暴露经过安全过滤且尚未覆盖的已启用下载器本地保存根（只读下载目录项，不伪造 library_path/strm_path/monitor_type）
+	dlRoots, dlErr := a.collectEnabledDownloaderLocalRoots(ctx)
+	if dlErr != nil {
+		return nil, dlErr
+	}
+	for _, rawRoot := range dlRoots {
+		cleanPath, realPath, valid := a.sanitizePluginLocalRoot(rawRoot, guardOpts)
+		if !valid {
+			continue
+		}
+		if _, dupClean := seenLocal[cleanPath]; dupClean {
+			continue
+		}
+		if _, dupReal := seenLocal[realPath]; dupReal {
+			continue
+		}
+		markLocalSeen(cleanPath, realPath)
+		out = append(out, pluginsdk.DirectoryMapping{
+			Name:         "downloader",
+			Storage:      "local",
+			DownloadPath: cleanPath,
+		})
 	}
 	return out, nil
 }

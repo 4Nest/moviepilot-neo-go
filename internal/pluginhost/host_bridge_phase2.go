@@ -56,7 +56,7 @@ var protectedPluginSubscribeUpdateNoteKeys = map[string]struct{}{
 	"best_version_satisfied_episodes_by_version": {},
 }
 
-// systemSensitiveDeletePrefixes 列出无论目录配置如何都绝对禁止删除的宿主机系统敏感目录前缀。
+// systemSensitiveDeletePrefixes 列出无论目录配置如何都绝对禁止插件访问或操作的宿主机系统敏感目录前缀。
 var systemSensitiveDeletePrefixes = []string{
 	"/etc",
 	"/proc",
@@ -72,6 +72,8 @@ var systemSensitiveDeletePrefixes = []string{
 	"/var",
 	"/run",
 	"/opt",
+	"/app",
+	"/config",
 	"/System",
 	"/Library",
 	"/Applications",
