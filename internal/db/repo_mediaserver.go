@@ -81,7 +81,9 @@ func (d *DB) QueryMediaServerPresence(
 			serverArgs = append(serverArgs, name)
 		}
 		if len(placeholders) > 0 {
-			serverCond = ` AND server IN (` + strings.Join(placeholders, ",") + `)`
+			// 使用 COALESCE(server,'') 避免 SQLite 在无 ANALYZE 统计信息时误选低选择性 ix_mediaserveritem_server_library (server=?) 全扫单服全部条目；
+			// serverArgs 均已过滤空串，与 server IN (...) 语义完全等价。
+			serverCond = ` AND COALESCE(server,'') IN (` + strings.Join(placeholders, ",") + `)`
 		}
 	}
 

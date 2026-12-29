@@ -782,6 +782,20 @@ func assertMediaServerItemPG(t *testing.T, ctx context.Context, d *DB, legacy bo
 		t.Fatalf("mediaserveritem 缺少片名优先复合索引 ix_mediaserveritem_title_year_item_type (legacy=%v): def=%q err=%v", legacy, idxDef, err)
 	}
 
+	var exprIdxDef string
+	if err := d.QueryRow(ctx, `
+		SELECT COALESCE(indexdef, '')
+		FROM pg_indexes
+		WHERE schemaname = current_schema()
+		  AND tablename = 'mediaserveritem'
+		  AND indexname = 'ix_mediaserveritem_title_lower_item_type_year'
+	`).Scan(&exprIdxDef); err != nil ||
+		!strings.Contains(strings.ToLower(exprIdxDef), "lower(coalesce(title") ||
+		!strings.Contains(strings.ToLower(exprIdxDef), "item_type") ||
+		!strings.Contains(strings.ToLower(exprIdxDef), "coalesce(year") {
+		t.Fatalf("mediaserveritem 缺少片名兜底表达式索引 ix_mediaserveritem_title_lower_item_type_year (legacy=%v): def=%q err=%v", legacy, exprIdxDef, err)
+	}
+
 	firstBatch := []MediaServerItemRow{
 		{
 			Server:        "EmbyMain",
@@ -948,10 +962,18 @@ func assertMediaServerItemPG(t *testing.T, ctx context.Context, d *DB, legacy bo
 		t.Fatalf("FreshSchema VARCHAR tvdbid 应保留非数字串，实际=%q", nonNumCand.TVDBID)
 	}
 
-	// 验证剧集季集保留与 Presence 查询
+	// 验证剧集季集保留与 Presence 查询（含 TMDB 主路径及片名+年份兜底路径）
 	pres, err := d.QueryMediaServerPresence(ctx, domain.MediaTypeTV, 550002, "", "Orbital Line", "2025")
 	if err != nil || !pres.HasRows || len(pres.SeasonEpisodes[1]) != 3 {
 		t.Fatalf("QueryMediaServerPresence 剧集季集保护异常: pres=%+v err=%v", pres, err)
+	}
+	fallbackMovie, err := d.QueryMediaServerPresence(ctx, domain.MediaTypeMovie, 0, "", "signal zero", "2024", "EmbyMain")
+	if err != nil || !fallbackMovie.HasRows || !fallbackMovie.MovieExists {
+		t.Fatalf("PG17 片名+年份兜底查重(电影)失败 (legacy=%v): pres=%+v err=%v", legacy, fallbackMovie, err)
+	}
+	fallbackTV, err := d.QueryMediaServerPresence(ctx, domain.MediaTypeTV, 0, "", "ORBITAL LINE", "", "EmbyMain")
+	if err != nil || !fallbackTV.HasRows || len(fallbackTV.SeasonEpisodes[1]) != 3 {
+		t.Fatalf("PG17 仅片名兜底查重(剧集)失败 (legacy=%v): pres=%+v err=%v", legacy, fallbackTV, err)
 	}
 	seriesMap, err := d.QueryMediaServerSeriesSeasons(ctx, "EmbyMain")
 	if err != nil || len(seriesMap["pg-tv-num-tvdb"][1]) != 3 {
