@@ -686,6 +686,55 @@ func (c *HostClient) SetTorrentTags(ctx context.Context, req SetTorrentTagsReque
 	return &out, nil
 }
 
+// ListDownloaderTags 查询指定下载器的全部标签定义清册（仅 qBittorrent 支持，需 downloader:read）。
+// 对不支持该能力的下载器（如 Transmission / rTorrent）或旧版本宿主，返回包装 ErrUnsupportedCapability 的错误。
+func (c *HostClient) ListDownloaderTags(ctx context.Context, downloader string) (*ListDownloaderTagsResponse, error) {
+	q := url.Values{}
+	if dl := strings.TrimSpace(downloader); dl != "" {
+		q.Set("downloader", dl)
+	}
+	path := "/host/v1/downloaders/tags/list"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out ListDownloaderTagsResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// DeleteDownloaderTags 删除指定下载器的标签定义（仅 qBittorrent 支持，需 downloader:write）。
+// 当 req.UnusedOnly 为 true 时，宿主会先核验当前种子占用集合并跳过仍在使用的标签，返回实际删除与跳过清单。
+// 对不支持该能力的下载器（如 Transmission / rTorrent）或旧版本宿主，返回包装 ErrUnsupportedCapability 的错误。
+func (c *HostClient) DeleteDownloaderTags(ctx context.Context, req DeleteDownloaderTagsRequest) (*DeleteDownloaderTagsResponse, error) {
+	var out DeleteDownloaderTagsResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/downloaders/tags/delete", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SyncDownloaderChanges 基于隔离游标增量拉取指定下载器的种子删除与变更摘要（仅 qBittorrent 支持，需 downloader:read）。
+// 返回结果经宿主严格白名单投影，仅包含 next_cursor、full_update、removed_hashes、updated_hashes 与 truncated。
+// 对不支持该能力的下载器（如 Transmission / rTorrent）或旧版本宿主，返回包装 ErrUnsupportedCapability 的错误。
+func (c *HostClient) SyncDownloaderChanges(ctx context.Context, req SyncDownloaderChangesRequest) (*SyncDownloaderChangesResponse, error) {
+	q := url.Values{}
+	if dl := strings.TrimSpace(req.Downloader); dl != "" {
+		q.Set("downloader", dl)
+	}
+	q.Set("cursor", strconv.FormatInt(req.Cursor, 10))
+	if req.Limit != 0 {
+		q.Set("limit", strconv.Itoa(req.Limit))
+	}
+	path := "/host/v1/downloaders/changes?" + q.Encode()
+	var out SyncDownloaderChangesResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // AddTorrent 请求宿主向指定下载器添加种子（torrent_base64 / magnet / url 三选一，需 downloader:write）。
 // 当 ctx 未设置 Deadline 时使用 DefaultLongOperationTimeout（3m）；传入带 Deadline 的 ctx 时以 ctx 为准。
 // 注意：若返回客户端超时（errors.Is(err, context.DeadlineExceeded)），宿主侧加种仍可能在后台成功，调用方应通过下载器状态确认。

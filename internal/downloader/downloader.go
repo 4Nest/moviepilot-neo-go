@@ -1049,6 +1049,108 @@ type TorrentExporter interface {
 	ExportTorrent(ctx context.Context, hash string) ([]byte, error)
 }
 
+// SyncChangesResult 表示下载器增量变更游标拉取的严格脱敏摘要（仅含游标、全量重置标记与规范化小写 hash 列表）。
+type SyncChangesResult struct {
+	NextCursor    int64
+	FullUpdate    bool
+	RemovedHashes []string
+	UpdatedHashes []string
+	Truncated     bool
+}
+
+// TagInventoryManager 可选能力接口：读取与删除下载器全局标签定义（仅 qBittorrent 等具备全局标签清册的驱动实现）。
+type TagInventoryManager interface {
+	ListTags(ctx context.Context) ([]string, error)
+	DeleteTags(ctx context.Context, tags []string) error
+}
+
+// IncrementalChangeSyncer 可选能力接口：基于隔离游标增量拉取下载器种子删除与变更摘要（仅 qBittorrent 实现）。
+type IncrementalChangeSyncer interface {
+	SyncChanges(ctx context.Context, cursor int64, limit int) (*SyncChangesResult, error)
+}
+
+type downloaderUnwrapper interface {
+	Unwrap() Downloader
+}
+
+func unwrapDownloader(drv Downloader) Downloader {
+	for drv != nil {
+		u, ok := drv.(downloaderUnwrapper)
+		if !ok {
+			return drv
+		}
+		inner := u.Unwrap()
+		if inner == nil || inner == drv {
+			return drv
+		}
+		drv = inner
+	}
+	return nil
+}
+
+// SupportsTagInventory 判断底层下载器驱动是否支持全局标签清册查询与删除（穿透日志包装层）。
+func SupportsTagInventory(drv Downloader) bool {
+	if drv == nil {
+		return false
+	}
+	_, ok := unwrapDownloader(drv).(TagInventoryManager)
+	return ok
+}
+
+// SupportsIncrementalChangeSync 判断底层下载器驱动是否支持增量变更游标查询（穿透日志包装层）。
+func SupportsIncrementalChangeSync(drv Downloader) bool {
+	if drv == nil {
+		return false
+	}
+	_, ok := unwrapDownloader(drv).(IncrementalChangeSyncer)
+	return ok
+}
+
+// ListTags 查询下载器全局标签定义清册；若底层驱动不支持则返回 ErrActionUnsupported。
+func ListTags(ctx context.Context, drv Downloader) ([]string, error) {
+	if drv == nil {
+		return nil, ErrDownloaderNotFound
+	}
+	if !SupportsTagInventory(drv) {
+		return nil, fmt.Errorf("%w: %s 不支持标签清册查询", ErrActionUnsupported, drv.Type())
+	}
+	mgr, ok := drv.(TagInventoryManager)
+	if !ok {
+		mgr = unwrapDownloader(drv).(TagInventoryManager)
+	}
+	return mgr.ListTags(ctx)
+}
+
+// DeleteTags 删除下载器全局标签定义；若底层驱动不支持则返回 ErrActionUnsupported。
+func DeleteTags(ctx context.Context, drv Downloader, tags []string) error {
+	if drv == nil {
+		return ErrDownloaderNotFound
+	}
+	if !SupportsTagInventory(drv) {
+		return fmt.Errorf("%w: %s 不支持删除全局标签定义", ErrActionUnsupported, drv.Type())
+	}
+	mgr, ok := drv.(TagInventoryManager)
+	if !ok {
+		mgr = unwrapDownloader(drv).(TagInventoryManager)
+	}
+	return mgr.DeleteTags(ctx, tags)
+}
+
+// SyncChanges 基于隔离游标增量拉取下载器种子删除与变更摘要；若底层驱动不支持则返回 ErrActionUnsupported。
+func SyncChanges(ctx context.Context, drv Downloader, cursor int64, limit int) (*SyncChangesResult, error) {
+	if drv == nil {
+		return nil, ErrDownloaderNotFound
+	}
+	if !SupportsIncrementalChangeSync(drv) {
+		return nil, fmt.Errorf("%w: %s 不支持增量变更同步", ErrActionUnsupported, drv.Type())
+	}
+	syncer, ok := drv.(IncrementalChangeSyncer)
+	if !ok {
+		syncer = unwrapDownloader(drv).(IncrementalChangeSyncer)
+	}
+	return syncer.SyncChanges(ctx, cursor, limit)
+}
+
 // RecheckTorrents 触发指定种子重新校验；若底层驱动不支持则返回 ErrActionUnsupported（绝不静默成功）。
 func RecheckTorrents(ctx context.Context, drv Downloader, hashes []string) error {
 	if drv == nil {
@@ -1936,6 +2038,88 @@ func FetchSingleTorrentTrackers(ctx context.Context, drv Downloader, hash string
 		return res, true, err
 	}
 	return nil, false, nil
+}
+
+func (l *loggedDownloader) Unwrap() Downloader {
+	return l.inner
+}
+
+func (l *loggedDownloader) ListTags(ctx context.Context) ([]string, error) {
+	startAt := time.Now()
+	tags, err := ListTags(ctx, l.inner)
+	elapsedMs := time.Since(startAt).Milliseconds()
+	if err != nil {
+		if errors.Is(err, ErrActionUnsupported) {
+			return nil, err
+		}
+		reason, status := classifyDriverError(err)
+		l.logger.WarnContext(ctx, fmt.Sprintf("下载器[%s]查询标签清册失败：%s", l.inner.Name(), reason),
+			"downloader", l.inner.Name(),
+			"type", l.inner.Type(),
+			"action", "list_tags",
+			"reason", reason,
+			"status", status,
+			"span_ms", elapsedMs,
+			"error", err.Error(),
+		)
+		return nil, err
+	}
+	return tags, nil
+}
+
+func (l *loggedDownloader) DeleteTags(ctx context.Context, tags []string) error {
+	startAt := time.Now()
+	err := DeleteTags(ctx, l.inner, tags)
+	elapsedMs := time.Since(startAt).Milliseconds()
+	if err != nil {
+		if errors.Is(err, ErrActionUnsupported) {
+			return err
+		}
+		reason, status := classifyDriverError(err)
+		l.logger.WarnContext(ctx, fmt.Sprintf("下载器[%s]删除标签定义失败：%s", l.inner.Name(), reason),
+			"downloader", l.inner.Name(),
+			"type", l.inner.Type(),
+			"action", "delete_tags",
+			"count", len(tags),
+			"reason", reason,
+			"status", status,
+			"span_ms", elapsedMs,
+			"error", err.Error(),
+		)
+		return err
+	}
+	l.logger.InfoContext(ctx, fmt.Sprintf("下载器[%s]已删除 %d 个全局标签定义", l.inner.Name(), len(tags)),
+		"downloader", l.inner.Name(),
+		"type", l.inner.Type(),
+		"action", "delete_tags",
+		"count", len(tags),
+		"span_ms", elapsedMs,
+	)
+	return nil
+}
+
+func (l *loggedDownloader) SyncChanges(ctx context.Context, cursor int64, limit int) (*SyncChangesResult, error) {
+	startAt := time.Now()
+	res, err := SyncChanges(ctx, l.inner, cursor, limit)
+	elapsedMs := time.Since(startAt).Milliseconds()
+	if err != nil {
+		if errors.Is(err, ErrActionUnsupported) {
+			return nil, err
+		}
+		reason, status := classifyDriverError(err)
+		l.logger.WarnContext(ctx, fmt.Sprintf("下载器[%s]增量变更同步失败：%s", l.inner.Name(), reason),
+			"downloader", l.inner.Name(),
+			"type", l.inner.Type(),
+			"action", "sync_changes",
+			"cursor", cursor,
+			"reason", reason,
+			"status", status,
+			"span_ms", elapsedMs,
+			"error", err.Error(),
+		)
+		return nil, err
+	}
+	return res, nil
 }
 
 func (l *loggedDownloader) ExportTorrent(ctx context.Context, hash string) ([]byte, error) {

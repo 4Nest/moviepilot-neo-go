@@ -138,6 +138,10 @@ const (
 	HostFeatureEventDownloadAddedContext = "event.download_added.context.v1"
 	// HostFeatureHistoryMediaIdentity 表示 DownloadHistoryItem 暴露只读规范媒体身份投影（media_source / media_id）。
 	HostFeatureHistoryMediaIdentity = "history.media_identity.v1"
+	// HostFeatureDownloaderTagInventory 表示宿主支持受控下载器标签清册查询与标签定义删除（仅 qBittorrent 支持）。
+	HostFeatureDownloaderTagInventory = "downloader.tag_inventory.v1"
+	// HostFeatureDownloaderSyncChanges 表示宿主支持受控下载器删种/增量变更游标查询（仅 qBittorrent 支持，严格脱敏投影）。
+	HostFeatureDownloaderSyncChanges = "downloader.sync_changes.v1"
 )
 
 // InitRequest 由宿主在握手后下发给插件，包含当前持久化配置与运行环境上下文。
@@ -445,6 +449,52 @@ type SetTorrentTagsResponse struct {
 	Downloader string `json:"downloader,omitempty"`
 	Affected   int    `json:"affected"`
 	Message    string `json:"message,omitempty"`
+}
+
+// ListDownloaderTagsResponse 表示 GET /host/v1/downloaders/tags/list 返回的下载器全局标签定义清册。
+type ListDownloaderTagsResponse struct {
+	Downloader string   `json:"downloader"`
+	Type       string   `json:"type,omitempty"`
+	Tags       []string `json:"tags"`
+	Total      int      `json:"total"`
+	Truncated  bool     `json:"truncated,omitempty"`
+}
+
+// DeleteDownloaderTagsRequest 请求宿主删除指定下载器的标签定义（POST /host/v1/downloaders/tags/delete，需 downloader:write）。
+// UnusedOnly 为 true 时，宿主会先核验当前种子占用集合，跳过仍在使用的标签，仅删除真正未被引用的标签定义。
+type DeleteDownloaderTagsRequest struct {
+	Downloader string   `json:"downloader"`
+	Tags       []string `json:"tags"`
+	UnusedOnly bool     `json:"unused_only,omitempty"`
+}
+
+// DeleteDownloaderTagsResponse 是删除下载器标签定义的结果摘要。
+type DeleteDownloaderTagsResponse struct {
+	Success    bool     `json:"success"`
+	Downloader string   `json:"downloader,omitempty"`
+	Deleted    []string `json:"deleted"`
+	Skipped    []string `json:"skipped,omitempty"`
+	Message    string   `json:"message,omitempty"`
+}
+
+// SyncDownloaderChangesRequest 请求宿主基于隔离游标增量拉取指定下载器的种子删除与变更摘要（GET /host/v1/downloaders/changes，需 downloader:read）。
+// Cursor 默认为 0（建立基线并触发 full_update=true），严禁传入负数；Limit 可选，超出宿主上限将被拒绝。
+type SyncDownloaderChangesRequest struct {
+	Downloader string `json:"downloader"`
+	Cursor     int64  `json:"cursor,omitempty"`
+	Limit      int    `json:"limit,omitempty"`
+}
+
+// SyncDownloaderChangesResponse 是受控脱敏后的下载器增量变更摘要。
+// 仅白名单投影游标、全量重置标记及规范化小写种子 hash 列表，严禁包含 server_state、preferences、路径、tracker 或任何凭据。
+type SyncDownloaderChangesResponse struct {
+	Downloader    string   `json:"downloader"`
+	Type          string   `json:"type,omitempty"`
+	NextCursor    int64    `json:"next_cursor"`
+	FullUpdate    bool     `json:"full_update"`
+	RemovedHashes []string `json:"removed_hashes"`
+	UpdatedHashes []string `json:"updated_hashes,omitempty"`
+	Truncated     bool     `json:"truncated,omitempty"`
 }
 
 // AddTorrentRequest 请求宿主向指定下载器添加种子（torrent_base64 / magnet / url 三选一）。

@@ -13,11 +13,13 @@ import (
 	"net/textproto"
 	"net/url"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 const (
@@ -27,6 +29,10 @@ const (
 	defaultQBTorrentsMaxPages = 2000
 	qbMaindataTooLargeBackoff = 5 * time.Minute
 	qbSyncCacheIdleTTL        = 10 * time.Minute
+	maxQBSyncChangelogEntries = 512
+	maxQBSyncChangelogHashes  = 20000
+	defaultQBSyncChangesLimit = 500
+	maxQBSyncChangesLimit     = 2000
 )
 
 var (
@@ -73,6 +79,12 @@ const (
 	qbControlStyleLegacy                 // 旧版 qB: /command/resume & /command/pause
 )
 
+type qbSyncChangeEntry struct {
+	seq     int64
+	removed []string
+	updated []string
+}
+
 // QBittorrentClient 实现兼容 qBittorrent 4.x / 5.x / 旧版 Web API 的原生 Go 驱动。
 type QBittorrentClient struct {
 	cfg     InstanceConfig
@@ -97,6 +109,10 @@ type QBittorrentClient struct {
 	syncTorrents                map[string]qbRawTorrent
 	syncTorrentsInitialized     bool
 	syncTorrentsUpdatedAt       time.Time
+	syncChangeSeq               int64
+	syncFullResetSeq            int64
+	syncChangelog               []qbSyncChangeEntry
+	syncChangelogHashes         int
 	tagsCached                  []string
 	tagsKnown                   bool
 	tagsCachedAt                time.Time
@@ -235,6 +251,7 @@ func (q *QBittorrentClient) ensureSession(ctx context.Context, failedEpoch uint6
 	q.syncTorrents = nil
 	q.syncTorrentsInitialized = false
 	q.syncTorrentsUpdatedAt = time.Time{}
+	q.markSyncFullResetLocked()
 	q.stateMu.Unlock()
 	return q.client, q.loginEpoch, nil
 }
@@ -1540,6 +1557,80 @@ func (q *QBittorrentClient) RemoveTorrentTags(ctx context.Context, hashes []stri
 	return err
 }
 
+// ListTags 实时查询 qBittorrent 全局标签定义清册（/api/v2/torrents/tags），去重并按字典序稳定排序，同时刷新本地标签缓存。
+func (q *QBittorrentClient) ListTags(ctx context.Context) ([]string, error) {
+	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/tags", nil, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	var rawTags []string
+	if err := json.Unmarshal(resp.body, &rawTags); err != nil {
+		return nil, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("解析标签清册失败: %v", err), Cause: ErrResponseDecode}
+	}
+	seen := make(map[string]struct{}, len(rawTags))
+	out := make([]string, 0, len(rawTags))
+	for _, raw := range rawTags {
+		tag := strings.TrimSpace(raw)
+		if tag == "" || hasControlRune(tag) {
+			continue
+		}
+		if _, dup := seen[tag]; dup {
+			continue
+		}
+		seen[tag] = struct{}{}
+		out = append(out, tag)
+	}
+	sort.Strings(out)
+
+	q.stateMu.Lock()
+	q.tagsCached = append([]string(nil), out...)
+	q.tagsKnown = true
+	q.tagsCachedAt = time.Now()
+	q.stateMu.Unlock()
+	return out, nil
+}
+
+// DeleteTags 删除 qBittorrent 全局标签定义（/api/v2/torrents/deleteTags），删除成功后失效本地标签缓存。
+func (q *QBittorrentClient) DeleteTags(ctx context.Context, tags []string) error {
+	if len(tags) == 0 {
+		return &DriverError{Driver: TypeQBittorrent, Message: "tags 不能为空"}
+	}
+	seen := make(map[string]struct{}, len(tags))
+	clean := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		tag := strings.TrimSpace(raw)
+		if tag == "" {
+			return &DriverError{Driver: TypeQBittorrent, Message: "tags 不能包含空标签"}
+		}
+		if strings.Contains(tag, ",") {
+			return &DriverError{Driver: TypeQBittorrent, Message: "标签不能包含逗号"}
+		}
+		if hasControlRune(tag) {
+			return &DriverError{Driver: TypeQBittorrent, Message: "标签包含非法控制字符"}
+		}
+		if _, dup := seen[tag]; dup {
+			continue
+		}
+		seen[tag] = struct{}{}
+		clean = append(clean, tag)
+	}
+	form := url.Values{"tags": {strings.Join(clean, ",")}}
+	_, err := q.requestUnlocked(ctx, http.MethodPost, "/api/v2/torrents/deleteTags", nil, "application/x-www-form-urlencoded", []byte(form.Encode()))
+	if err == nil {
+		q.invalidateTagsCacheUnlocked()
+	}
+	return err
+}
+
+func hasControlRune(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // SetTorrentCategory 设置种子分类（若分类不存在则自动尝试创建后重试）。
 func (q *QBittorrentClient) SetTorrentCategory(ctx context.Context, hashes []string, category string) error {
 	clean := normalizeHashes(hashes)
@@ -1777,6 +1868,8 @@ func (q *QBittorrentClient) tryFetchRawTorrentsViaMaindata(ctx context.Context) 
 	q.syncTorrentsInitialized = true
 	q.syncTorrentsUpdatedAt = now
 	q.maindataTooLargeUntil = time.Time{}
+	respRemoved, respUpdated := extractQBMaindataHashes(md.TorrentsRaw, md.TorrentsRemoved)
+	q.recordMaindataChangesLocked(isFull, respRemoved, respUpdated)
 	if md.Rid > 0 {
 		q.maindataRid = md.Rid
 		q.maindataEpoch = resp.epoch
@@ -1786,6 +1879,7 @@ func (q *QBittorrentClient) tryFetchRawTorrentsViaMaindata(ctx context.Context) 
 		q.syncTorrents = nil
 		q.syncTorrentsInitialized = false
 		q.syncTorrentsUpdatedAt = time.Time{}
+		q.markSyncFullResetLocked()
 	}
 	out := make([]qbRawTorrent, 0, len(nextMap))
 	for _, r := range nextMap {
@@ -1872,7 +1966,8 @@ func (q *QBittorrentClient) fetchFreeSpace(ctx context.Context) (int64, bool) {
 	}
 
 	now = time.Now()
-	// 同会话 sync/maindata 若携带种子差量/全量，一并保持 syncTorrents 同步，避免与 ListTorrents 竞争 rid 后丢 delta
+	// 同会话 sync/maindata 若携带种子差量/全量，一并保持 syncTorrents 与变更账本同步，避免与 ListTorrents 或插件 SyncChanges 竞争 rid 后丢 delta
+	respRemoved, respUpdated := extractQBMaindataHashes(md.TorrentsRaw, md.TorrentsRemoved)
 	q.stateMu.Lock()
 	if q.maindataEpoch == 0 || q.maindataEpoch == resp.epoch {
 		isFull := curRid == 0 || md.FullUpdate
@@ -1899,6 +1994,7 @@ func (q *QBittorrentClient) fetchFreeSpace(ctx context.Context) (int64, bool) {
 				q.syncTorrentsInitialized = false
 			}
 		}
+		q.recordMaindataChangesLocked(isFull, respRemoved, respUpdated)
 	}
 	if md.ServerState.FreeSpaceOnDisk != nil && *md.ServerState.FreeSpaceOnDisk >= 0 {
 		val := *md.ServerState.FreeSpaceOnDisk
@@ -1940,6 +2036,291 @@ func (q *QBittorrentClient) fetchFreeSpace(ctx context.Context) (int64, bool) {
 		return prevSpace, true
 	}
 	return 0, false
+}
+
+func extractQBMaindataHashes(rawTorrents json.RawMessage, removed []string) (removedHashes []string, updatedHashes []string) {
+	if len(removed) > 0 {
+		seenRm := make(map[string]struct{}, len(removed))
+		removedHashes = make([]string, 0, len(removed))
+		for _, h := range removed {
+			nh := NormalizeHash(h)
+			if nh == "" || hasControlRune(nh) {
+				continue
+			}
+			if _, dup := seenRm[nh]; dup {
+				continue
+			}
+			seenRm[nh] = struct{}{}
+			removedHashes = append(removedHashes, nh)
+		}
+		sort.Strings(removedHashes)
+	}
+	if qbMaindataHasTorrentsObject(rawTorrents) {
+		var patches map[string]json.RawMessage
+		if json.Unmarshal(rawTorrents, &patches) == nil && len(patches) > 0 {
+			seenUpd := make(map[string]struct{}, len(patches))
+			updatedHashes = make([]string, 0, len(patches))
+			for k := range patches {
+				nh := NormalizeHash(k)
+				if nh == "" || hasControlRune(nh) {
+					continue
+				}
+				if _, dup := seenUpd[nh]; dup {
+					continue
+				}
+				seenUpd[nh] = struct{}{}
+				updatedHashes = append(updatedHashes, nh)
+			}
+			sort.Strings(updatedHashes)
+		}
+	}
+	return removedHashes, updatedHashes
+}
+
+func (q *QBittorrentClient) markSyncFullResetLocked() {
+	if q.syncChangeSeq > 0 || len(q.syncChangelog) > 0 {
+		q.syncChangeSeq++
+		q.syncFullResetSeq = q.syncChangeSeq
+	}
+	q.syncChangelog = nil
+	q.syncChangelogHashes = 0
+}
+
+func (q *QBittorrentClient) recordMaindataChangesLocked(isFull bool, removed []string, updated []string) {
+	if isFull {
+		q.syncChangeSeq++
+		q.syncFullResetSeq = q.syncChangeSeq
+		q.syncChangelog = nil
+		q.syncChangelogHashes = 0
+		return
+	}
+	if q.syncChangeSeq == 0 {
+		q.syncChangeSeq = 1
+		q.syncFullResetSeq = 1
+	}
+	if len(removed) == 0 && len(updated) == 0 {
+		return
+	}
+	q.syncChangeSeq++
+	entry := qbSyncChangeEntry{
+		seq:     q.syncChangeSeq,
+		removed: removed,
+		updated: updated,
+	}
+	q.syncChangelog = append(q.syncChangelog, entry)
+	q.syncChangelogHashes += len(removed) + len(updated)
+	for len(q.syncChangelog) > maxQBSyncChangelogEntries || (len(q.syncChangelog) > 1 && q.syncChangelogHashes > maxQBSyncChangelogHashes) {
+		evicted := q.syncChangelog[0]
+		q.syncChangelog = q.syncChangelog[1:]
+		q.syncChangelogHashes -= len(evicted.removed) + len(evicted.updated)
+		if q.syncChangelogHashes < 0 {
+			q.syncChangelogHashes = 0
+		}
+		if evicted.seq > q.syncFullResetSeq {
+			q.syncFullResetSeq = evicted.seq
+		}
+	}
+}
+
+// SyncChanges 基于宿主单会话 /api/v2/sync/maindata 增量同步与有界内存变更账本，
+// 为多调用方提供彼此隔离的游标视图（零后台轮询、绝不与宿主 ListTorrents/GetTransferStats 抢夺 rid，
+// 且严格仅投影规范化小写种子 hash，绝不暴露 server_state/preferences/路径/tracker 等敏感字段）。
+func (q *QBittorrentClient) SyncChanges(ctx context.Context, cursor int64, limit int) (*SyncChangesResult, error) {
+	if cursor < 0 {
+		return nil, &DriverError{Driver: TypeQBittorrent, Message: "cursor 不能为负数"}
+	}
+	if limit <= 0 {
+		limit = defaultQBSyncChangesLimit
+	}
+	if limit > maxQBSyncChangesLimit {
+		limit = maxQBSyncChangesLimit
+	}
+
+	q.freeSpaceMu.Lock()
+	defer q.freeSpaceMu.Unlock()
+
+	now := time.Now()
+	q.stateMu.RLock()
+	tooLargeUntil := q.maindataTooLargeUntil
+	curRid := q.maindataRid
+	prevEpoch := q.maindataEpoch
+	q.stateMu.RUnlock()
+
+	if !tooLargeUntil.IsZero() && now.Before(tooLargeUntil) {
+		return nil, &DriverError{
+			Driver:  TypeQBittorrent,
+			Message: "sync/maindata 响应超限退避中，请稍后重试",
+			Cause:   ErrResponseTooLarge,
+		}
+	}
+
+	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/sync/maindata", url.Values{"rid": {strconv.FormatInt(curRid, 10)}}, "", nil)
+	if err != nil {
+		q.stateMu.Lock()
+		if curRid > 0 {
+			q.maindataRid = 0
+		}
+		q.syncTorrents = nil
+		q.syncTorrentsInitialized = false
+		q.syncTorrentsUpdatedAt = time.Time{}
+		q.markSyncFullResetLocked()
+		if errors.Is(err, ErrResponseTooLarge) {
+			q.maindataTooLargeUntil = time.Now().Add(qbMaindataTooLargeBackoff)
+		}
+		q.stateMu.Unlock()
+		return nil, err
+	}
+
+	var md qbMaindataPayload
+	if err := json.Unmarshal(resp.body, &md); err != nil {
+		q.stateMu.Lock()
+		if curRid > 0 {
+			q.maindataRid = 0
+		}
+		q.syncTorrents = nil
+		q.syncTorrentsInitialized = false
+		q.syncTorrentsUpdatedAt = time.Time{}
+		q.markSyncFullResetLocked()
+		q.stateMu.Unlock()
+		return nil, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("解析 sync/maindata 失败: %v", err), Cause: ErrResponseDecode}
+	}
+
+	now = time.Now()
+	relogged := prevEpoch != 0 && prevEpoch != resp.epoch
+	isFull := curRid == 0 || md.FullUpdate || relogged
+	respRemoved, respUpdated := extractQBMaindataHashes(md.TorrentsRaw, md.TorrentsRemoved)
+
+	q.stateMu.Lock()
+	defer q.stateMu.Unlock()
+
+	if md.ServerState.FreeSpaceOnDisk != nil && *md.ServerState.FreeSpaceOnDisk >= 0 {
+		q.freeSpaceCached = *md.ServerState.FreeSpaceOnDisk
+		q.freeSpaceKnown = true
+		q.freeSpaceCachedAt = now
+	}
+	if isFull {
+		if qbMaindataHasTorrentsObject(md.TorrentsRaw) {
+			if nextMap, applyErr := qbApplyMaindataTorrentsDelta(nil, true, md.TorrentsRaw, nil); applyErr == nil {
+				q.syncTorrents = nextMap
+				q.syncTorrentsInitialized = true
+				q.syncTorrentsUpdatedAt = now
+			} else {
+				q.syncTorrents = nil
+				q.syncTorrentsInitialized = false
+			}
+		} else {
+			q.syncTorrents = nil
+			q.syncTorrentsInitialized = false
+		}
+	} else if q.syncTorrentsInitialized {
+		if nextMap, applyErr := qbApplyMaindataTorrentsDelta(q.syncTorrents, false, md.TorrentsRaw, md.TorrentsRemoved); applyErr == nil {
+			q.syncTorrents = nextMap
+			q.syncTorrentsUpdatedAt = now
+		} else {
+			q.syncTorrents = nil
+			q.syncTorrentsInitialized = false
+		}
+	}
+
+	q.maindataTooLargeUntil = time.Time{}
+	if md.Rid > 0 {
+		q.maindataRid = md.Rid
+		q.maindataEpoch = resp.epoch
+	} else if !isFull {
+		q.maindataRid = 0
+		q.syncTorrents = nil
+		q.syncTorrentsInitialized = false
+		q.syncTorrentsUpdatedAt = time.Time{}
+	}
+
+	q.recordMaindataChangesLocked(isFull, respRemoved, respUpdated)
+	if q.syncChangeSeq == 0 {
+		q.syncChangeSeq = 1
+		q.syncFullResetSeq = 1
+	}
+
+	incremental := cursor > 0 && cursor >= q.syncFullResetSeq && cursor <= q.syncChangeSeq
+	if !incremental {
+		var removedOut []string
+		if cursor == 0 && curRid == 0 && len(respRemoved) > 0 {
+			removedOut = append([]string(nil), respRemoved...)
+		} else {
+			removedOut = []string{}
+		}
+		var updatedOut []string
+		if len(q.syncTorrents) > 0 {
+			updatedOut = make([]string, 0, len(q.syncTorrents))
+			for h := range q.syncTorrents {
+				if nh := NormalizeHash(h); nh != "" && !hasControlRune(nh) {
+					updatedOut = append(updatedOut, nh)
+				}
+			}
+			sort.Strings(updatedOut)
+		} else if len(respUpdated) > 0 {
+			updatedOut = append([]string(nil), respUpdated...)
+		}
+		truncated := false
+		if len(removedOut) > limit {
+			removedOut = removedOut[:limit]
+			truncated = true
+		}
+		if len(updatedOut) > limit {
+			updatedOut = updatedOut[:limit]
+			truncated = true
+		}
+		return &SyncChangesResult{
+			NextCursor:    q.syncChangeSeq,
+			FullUpdate:    true,
+			RemovedHashes: removedOut,
+			UpdatedHashes: updatedOut,
+			Truncated:     truncated,
+		}, nil
+	}
+
+	removedSet := make(map[string]struct{})
+	updatedSet := make(map[string]struct{})
+	for _, entry := range q.syncChangelog {
+		if entry.seq <= cursor {
+			continue
+		}
+		for _, h := range entry.removed {
+			removedSet[h] = struct{}{}
+		}
+		for _, h := range entry.updated {
+			updatedSet[h] = struct{}{}
+		}
+	}
+	for h := range removedSet {
+		delete(updatedSet, h)
+	}
+	removedOut := make([]string, 0, len(removedSet))
+	for h := range removedSet {
+		removedOut = append(removedOut, h)
+	}
+	sort.Strings(removedOut)
+
+	updatedOut := make([]string, 0, len(updatedSet))
+	for h := range updatedSet {
+		updatedOut = append(updatedOut, h)
+	}
+	sort.Strings(updatedOut)
+
+	truncated := false
+	if len(removedOut) > limit {
+		removedOut = removedOut[:limit]
+		truncated = true
+	}
+	if len(updatedOut) > limit {
+		updatedOut = updatedOut[:limit]
+		truncated = true
+	}
+	return &SyncChangesResult{
+		NextCursor:    q.syncChangeSeq,
+		FullUpdate:    false,
+		RemovedHashes: removedOut,
+		UpdatedHashes: updatedOut,
+		Truncated:     truncated,
+	}, nil
 }
 
 // GetTorrentFiles 获取单个种子的文件列表。

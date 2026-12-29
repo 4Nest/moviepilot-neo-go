@@ -1240,7 +1240,11 @@ func isPluginTorrentQueueWaiting(t downloader.TorrentItem, completed bool) bool 
 	return false
 }
 
-var _ pluginhost.DownloaderDeleteGuard = (*pluginDownloaderAdapter)(nil)
+var (
+	_ pluginhost.DownloaderDeleteGuard         = (*pluginDownloaderAdapter)(nil)
+	_ pluginhost.DownloaderTagInventoryGateway = (*pluginDownloaderAdapter)(nil)
+	_ pluginhost.DownloaderSyncChangesGateway  = (*pluginDownloaderAdapter)(nil)
+)
 
 // GuardsDeleteByAddedOn 声明 DeleteTorrent 支持 added_on 代际校验（downloader.delete_guard.v1）。
 func (a *pluginDownloaderAdapter) GuardsDeleteByAddedOn() bool { return true }
@@ -1898,6 +1902,134 @@ func (a *pluginDownloaderAdapter) SetTorrentTags(ctx context.Context, req plugin
 		Downloader: dlName,
 		Affected:   len(targetHashes),
 		Message:    "ok",
+	}, nil
+}
+
+func (a *pluginDownloaderAdapter) ListDownloaderTags(ctx context.Context, downloaderName string, limit int) (*pluginsdk.ListDownloaderTagsResponse, error) {
+	if a.dl == nil {
+		return nil, pluginhost.ErrDownloaderUnavailable
+	}
+	dlName := strings.TrimSpace(downloaderName)
+	drv, err := a.dl.Get(dlName)
+	if err != nil || drv == nil {
+		return nil, fmt.Errorf("%w: 下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dlName)
+	}
+	tags, err := downloader.ListTags(ctx, drv)
+	if err != nil {
+		if errors.Is(err, downloader.ErrActionUnsupported) {
+			return nil, fmt.Errorf("%w: %s", pluginhost.ErrDownloaderUnsupported, err.Error())
+		}
+		return nil, err
+	}
+	total := len(tags)
+	truncated := false
+	if limit > 0 && len(tags) > limit {
+		tags = tags[:limit]
+		truncated = true
+	}
+	if tags == nil {
+		tags = []string{}
+	}
+	return &pluginsdk.ListDownloaderTagsResponse{
+		Downloader: dlName,
+		Type:       drv.Type(),
+		Tags:       tags,
+		Total:      total,
+		Truncated:  truncated,
+	}, nil
+}
+
+func (a *pluginDownloaderAdapter) DeleteDownloaderTags(ctx context.Context, req pluginsdk.DeleteDownloaderTagsRequest) (*pluginsdk.DeleteDownloaderTagsResponse, error) {
+	if a.dl == nil {
+		return nil, pluginhost.ErrDownloaderUnavailable
+	}
+	dlName := strings.TrimSpace(req.Downloader)
+	drv, err := a.dl.Get(dlName)
+	if err != nil || drv == nil {
+		return nil, fmt.Errorf("%w: 下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dlName)
+	}
+	if !downloader.SupportsTagInventory(drv) {
+		return nil, fmt.Errorf("%w: %s 不支持删除全局标签定义", pluginhost.ErrDownloaderUnsupported, drv.Type())
+	}
+
+	toDelete := req.Tags
+	var skipped []string
+	if req.UnusedOnly {
+		torrents, lerr := drv.ListTorrents(ctx, downloader.ListFilter{})
+		if lerr != nil {
+			return nil, lerr
+		}
+		used := make(map[string]struct{})
+		for _, item := range torrents {
+			for _, tag := range item.Tags {
+				if norm := strings.ToLower(strings.TrimSpace(tag)); norm != "" {
+					used[norm] = struct{}{}
+				}
+			}
+		}
+		filtered := make([]string, 0, len(req.Tags))
+		for _, tag := range req.Tags {
+			if _, inUse := used[strings.ToLower(strings.TrimSpace(tag))]; inUse {
+				skipped = append(skipped, tag)
+				continue
+			}
+			filtered = append(filtered, tag)
+		}
+		toDelete = filtered
+		if len(toDelete) == 0 {
+			return &pluginsdk.DeleteDownloaderTagsResponse{
+				Success:    true,
+				Downloader: dlName,
+				Deleted:    []string{},
+				Skipped:    skipped,
+				Message:    "无未使用的待删除标签",
+			}, nil
+		}
+	}
+
+	if err := downloader.DeleteTags(ctx, drv, toDelete); err != nil {
+		if errors.Is(err, downloader.ErrActionUnsupported) {
+			return nil, fmt.Errorf("%w: %s", pluginhost.ErrDownloaderUnsupported, err.Error())
+		}
+		return nil, err
+	}
+	return &pluginsdk.DeleteDownloaderTagsResponse{
+		Success:    true,
+		Downloader: dlName,
+		Deleted:    toDelete,
+		Skipped:    skipped,
+		Message:    "ok",
+	}, nil
+}
+
+func (a *pluginDownloaderAdapter) SyncDownloaderChanges(ctx context.Context, req pluginsdk.SyncDownloaderChangesRequest) (*pluginsdk.SyncDownloaderChangesResponse, error) {
+	if a.dl == nil {
+		return nil, pluginhost.ErrDownloaderUnavailable
+	}
+	dlName := strings.TrimSpace(req.Downloader)
+	drv, err := a.dl.Get(dlName)
+	if err != nil || drv == nil {
+		return nil, fmt.Errorf("%w: 下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dlName)
+	}
+	res, err := downloader.SyncChanges(ctx, drv, req.Cursor, req.Limit)
+	if err != nil {
+		if errors.Is(err, downloader.ErrActionUnsupported) {
+			return nil, fmt.Errorf("%w: %s", pluginhost.ErrDownloaderUnsupported, err.Error())
+		}
+		return nil, err
+	}
+	removed := res.RemovedHashes
+	if removed == nil {
+		removed = []string{}
+	}
+	return &pluginsdk.SyncDownloaderChangesResponse{
+		Downloader:    dlName,
+		Type:          drv.Type(),
+		NextCursor:    res.NextCursor,
+		FullUpdate:    res.FullUpdate,
+		RemovedHashes: removed,
+		UpdatedHashes: res.UpdatedHashes,
+		Truncated:     res.Truncated,
 	}, nil
 }
 
