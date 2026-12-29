@@ -3224,9 +3224,11 @@ export default function HistoryPage() {
                 <EmptyState icon={<ListOrdered className="h-7 w-7" />} title="当前整理队列为空" />
               </div>
             ) : (
-              <div className="max-h-[420px] overflow-y-auto">
-                <TransferQueueList items={activeQueueItems} onRequestCancel={setCancelQueueTarget} />
-              </div>
+              <TransferQueueList
+                items={activeQueueItems}
+                maxHeight={420}
+                onRequestCancel={setCancelQueueTarget}
+              />
             )}
           </DialogBody>
           <DialogFooter>

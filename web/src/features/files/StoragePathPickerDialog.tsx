@@ -1,12 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   AlertTriangle,
   ArrowUp,
   Check,
-  ChevronRight,
   Cloud,
-  Folder,
   FolderOpen,
   FolderPlus,
   HardDrive,
@@ -40,7 +39,30 @@ import {
 import { api } from '@/lib/api/client'
 import type { FileItem } from '@/lib/api/types'
 import { STORAGE_TYPE_META, isSupportedStorageType, normalizeSupportedStorageType } from '@/features/settings/settingsTypes'
+import {
+  createFallbackObserveElementRect,
+  createFocusPreservingRangeExtractor,
+  readVirtualViewportRect,
+  safeElementScrollToFn,
+  syncVirtualScrollTop,
+} from '@/lib/virtualViewport'
 import { useUIStore } from '@/stores/uiStore'
+import { StoragePathPickerRow } from './StoragePathPickerRow'
+
+const PICKER_ROW_HEIGHT = 36
+const PICKER_ROW_GAP = 2
+const PICKER_FALLBACK_VIEWPORT_HEIGHT = 310
+const PICKER_OVERSCAN = 6
+const observePickerViewportRect = createFallbackObserveElementRect(PICKER_FALLBACK_VIEWPORT_HEIGHT)
+const dirNameCollator = new Intl.Collator(undefined, { numeric: true })
+
+interface NormalizedDirEntry {
+  key: string
+  name: string
+  lowerName: string
+  normPath: string
+  fileId: string
+}
 
 export interface PathPickerStorageOption {
   value: string
@@ -139,6 +161,11 @@ export function StoragePathPickerDialog({
 
   const privacyMode = useUIStore(s => s.privacyMode)
   const breadcrumbScrollRef = useRef<HTMLDivElement | null>(null)
+  const listViewportRef = useRef<HTMLDivElement | null>(null)
+  const listContainerRef = useRef<HTMLDivElement | null>(null)
+  const scrollHistoryRef = useRef<Map<string, number>>(new Map())
+  const pendingScrollTopRef = useRef<number | null>(null)
+  const pendingFocusIndexRef = useRef<number | null>(null)
   const [activeStorage, setActiveStorage] = useState<string>(resolveInitialStorage)
   const [currentPath, setCurrentPath] = useState<string>('/')
   const [currentFileId, setCurrentFileId] = useState<string>('')
@@ -147,6 +174,7 @@ export function StoragePathPickerDialog({
   const [search, setSearch] = useState('')
   const [creatingDir, setCreatingDir] = useState(false)
   const [newDirName, setNewDirName] = useState('')
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null)
 
   useEffect(() => {
     const el = breadcrumbScrollRef.current
@@ -156,9 +184,18 @@ export function StoragePathPickerDialog({
   }, [open, currentPath, activeStorage])
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      scrollHistoryRef.current.clear()
+      pendingScrollTopRef.current = null
+      pendingFocusIndexRef.current = null
+      setFocusedIndex(null)
+      return
+    }
     const initStorage = resolveInitialStorage()
     const initPath = normalizeBrowsePath(initialPath)
+    scrollHistoryRef.current.clear()
+    pendingScrollTopRef.current = 0
+    pendingFocusIndexRef.current = null
     setActiveStorage(initStorage)
     setCurrentPath(initPath)
     setCurrentFileId('')
@@ -167,6 +204,7 @@ export function StoragePathPickerDialog({
     setSearch('')
     setCreatingDir(false)
     setNewDirName('')
+    setFocusedIndex(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, storage, initialPath])
 
@@ -228,23 +266,76 @@ export function StoragePathPickerDialog({
     onError: err => toast.error(err instanceof Error ? err.message : '创建目录失败'),
   })
 
-  const { dirs, fileCount } = useMemo(() => {
+  // 目录排序仅随接口数据变化重算一次，本地搜索筛选无需重复排序
+  const { allDirs, fileCount } = useMemo(() => {
     const raw = listQ.data || []
-    const q = search.trim().toLowerCase()
-    const onlyDirs: FileItem[] = []
+    const onlyDirs: NormalizedDirEntry[] = []
     let files = 0
     for (const item of raw) {
       if (item.type === 'dir') {
-        if (!q || item.name.toLowerCase().includes(q)) {
-          onlyDirs.push(item)
-        }
+        const normPath = normalizeBrowsePath(item.path)
+        const fileId = (item.fileid || '').trim()
+        onlyDirs.push({
+          key: fileId || normPath,
+          name: item.name,
+          lowerName: item.name.toLowerCase(),
+          normPath,
+          fileId,
+        })
       } else {
         files += 1
       }
     }
-    onlyDirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
-    return { dirs: onlyDirs, fileCount: files }
-  }, [listQ.data, search])
+    onlyDirs.sort((a, b) => dirNameCollator.compare(a.name, b.name))
+    return { allDirs: onlyDirs, fileCount: files }
+  }, [listQ.data])
+
+  const dirs = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    if (!q) return allDirs
+    return allDirs.filter(dir => dir.lowerName.includes(q))
+  }, [allDirs, search])
+
+  const rangeExtractor = useMemo(
+    () => createFocusPreservingRangeExtractor(focusedIndex, dirs.length),
+    [focusedIndex, dirs.length],
+  )
+
+  const getItemKey = useCallback(
+    (index: number) => dirs[index]?.key ?? index,
+    [dirs],
+  )
+
+  const rowVirtualizer = useVirtualizer({
+    count: dirs.length,
+    getScrollElement: () => listViewportRef.current,
+    getItemKey,
+    estimateSize: () => PICKER_ROW_HEIGHT,
+    gap: PICKER_ROW_GAP,
+    overscan: PICKER_OVERSCAN,
+    initialRect: { width: 0, height: PICKER_FALLBACK_VIEWPORT_HEIGHT },
+    observeElementRect: observePickerViewportRect,
+    scrollToFn: safeElementScrollToFn,
+    rangeExtractor,
+    useFlushSync: false,
+  })
+
+  const virtualRows = rowVirtualizer.getVirtualItems()
+  const totalListHeight = rowVirtualizer.getTotalSize()
+
+  // 保存最新状态供稳定回调读取，避免击穿 StoragePathPickerRow 的 React.memo
+  const navContextRef = useRef({
+    activeStorage,
+    currentPath,
+    dirs,
+    isUnsupportedLegacyStorage,
+  })
+  navContextRef.current = {
+    activeStorage,
+    currentPath,
+    dirs,
+    isUnsupportedLegacyStorage,
+  }
 
   const breadcrumbs = useMemo(() => {
     const parts = currentPath.split('/').filter(Boolean)
@@ -266,17 +357,166 @@ export function StoragePathPickerDialog({
     })
   }, [presets, activeStorage])
 
-  const navigateInto = (path: string, fileid?: string) => {
-    const norm = normalizeBrowsePath(path)
-    const cleanFileId = norm === '/' ? '' : (fileid || '').trim()
-    setCurrentPath(norm)
-    setCurrentFileId(cleanFileId)
-    setSelectedPath(norm)
-    setSelectedFileId(cleanFileId)
-    setSearch('')
-  }
+  const navigateInto = useCallback(
+    (path: string, fileid?: string, options?: { restoreSavedScroll?: boolean }) => {
+      const ctx = navContextRef.current
+      const norm = normalizeBrowsePath(path)
+      const cleanFileId = norm === '/' ? '' : (fileid || '').trim()
+
+      // 离开当前目录前记录其滚动位置，供返回上一级或面包屑回退时恢复
+      if (listViewportRef.current) {
+        scrollHistoryRef.current.set(
+          `${ctx.activeStorage}::${ctx.currentPath}`,
+          listViewportRef.current.scrollTop,
+        )
+      }
+
+      const savedTop = options?.restoreSavedScroll
+        ? (scrollHistoryRef.current.get(`${ctx.activeStorage}::${norm}`) ?? 0)
+        : 0
+      pendingScrollTopRef.current = savedTop
+      pendingFocusIndexRef.current = null
+      setFocusedIndex(null)
+
+      if (!options?.restoreSavedScroll) {
+        rowVirtualizer.scrollToOffset(0)
+        syncVirtualScrollTop(listViewportRef.current, 0)
+      }
+
+      setCurrentPath(norm)
+      setCurrentFileId(cleanFileId)
+      setSelectedPath(norm)
+      setSelectedFileId(cleanFileId)
+      setSearch('')
+    },
+    [rowVirtualizer],
+  )
+
+  const handleSelectRow = useCallback((normPath: string, fileId: string) => {
+    setSelectedPath(normPath)
+    setSelectedFileId(fileId)
+  }, [])
+
+  const handleEnterRow = useCallback(
+    (normPath: string, fileId: string) => {
+      navigateInto(normPath, fileId)
+    },
+    [navigateInto],
+  )
+
+  const handleFocusIndex = useCallback((index: number) => {
+    setFocusedIndex(index)
+  }, [])
+
+  const handleRowKeyDown = useCallback(
+    (index: number, normPath: string, fileId: string, e: KeyboardEvent<HTMLButtonElement>) => {
+      const ctx = navContextRef.current
+      const count = ctx.dirs.length
+      if (count === 0) return
+
+      let targetIndex: number | null = null
+      if (e.key === 'ArrowDown') {
+        targetIndex = Math.min(index + 1, count - 1)
+      } else if (e.key === 'ArrowUp') {
+        targetIndex = Math.max(index - 1, 0)
+      } else if (e.key === 'Home') {
+        targetIndex = 0
+      } else if (e.key === 'End') {
+        targetIndex = count - 1
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        navigateInto(normPath, fileId)
+        return
+      } else if (e.key === 'Backspace' && !ctx.isUnsupportedLegacyStorage && ctx.currentPath !== '/') {
+        e.preventDefault()
+        navigateInto(parentDirOf(ctx.currentPath), undefined, { restoreSavedScroll: true })
+        return
+      }
+
+      if (targetIndex !== null) {
+        e.preventDefault()
+        pendingFocusIndexRef.current = targetIndex
+        setFocusedIndex(targetIndex)
+        const viewport = listViewportRef.current
+        if (viewport) {
+          const step = PICKER_ROW_HEIGHT + PICKER_ROW_GAP
+          const itemStart = targetIndex * step
+          const itemEnd = itemStart + PICKER_ROW_HEIGHT
+          const viewportHeight = readVirtualViewportRect(viewport, PICKER_FALLBACK_VIEWPORT_HEIGHT).height
+          const currentTop = viewport.scrollTop
+          let nextTop: number | null = null
+          if (itemStart < currentTop) {
+            nextTop = itemStart
+          } else if (itemEnd > currentTop + viewportHeight) {
+            nextTop = Math.max(0, itemEnd - viewportHeight)
+          }
+          if (nextTop !== null) {
+            rowVirtualizer.scrollToOffset(nextTop)
+            syncVirtualScrollTop(viewport, nextTop)
+          }
+        } else {
+          rowVirtualizer.scrollToIndex(targetIndex, { align: 'auto' })
+        }
+      }
+    },
+    [navigateInto, rowVirtualizer],
+  )
+
+  // 搜索词变更时立即回到顶部并清除旧焦点，避免筛选后列表下方留白
+  const prevSearchRef = useRef(search)
+  useLayoutEffect(() => {
+    if (prevSearchRef.current === search) return
+    prevSearchRef.current = search
+    pendingFocusIndexRef.current = null
+    setFocusedIndex(null)
+    rowVirtualizer.scrollToOffset(0)
+    syncVirtualScrollTop(listViewportRef.current, 0)
+  }, [search, rowVirtualizer])
+
+  // 目录数据就绪后恢复/重置滚动位置，并在结果缩短时校正越界 scrollTop
+  useLayoutEffect(() => {
+    if (!open) return
+    const viewport = listViewportRef.current
+    if (!viewport) return
+
+    const viewportHeight = readVirtualViewportRect(viewport, PICKER_FALLBACK_VIEWPORT_HEIGHT).height
+    const maxScroll = Math.max(0, totalListHeight - viewportHeight)
+
+    if (pendingScrollTopRef.current !== null) {
+      if (listQ.isPlaceholderData) return
+      const targetTop = Math.min(pendingScrollTopRef.current, maxScroll)
+      pendingScrollTopRef.current = null
+      rowVirtualizer.scrollToOffset(targetTop)
+      syncVirtualScrollTop(viewport, targetTop)
+      return
+    }
+
+    if (viewport.scrollTop > maxScroll) {
+      rowVirtualizer.scrollToOffset(maxScroll)
+      syncVirtualScrollTop(viewport, maxScroll)
+    }
+  }, [open, activeStorage, currentPath, listQ.isPlaceholderData, totalListHeight, rowVirtualizer])
+
+  // 键盘跨虚拟窗口跳转（如 ArrowDown / Home / End）后将 DOM 焦点同步到已挂载目标行
+  useLayoutEffect(() => {
+    const targetIdx = pendingFocusIndexRef.current
+    if (targetIdx === null) return
+    const container = listContainerRef.current
+    if (!container) return
+    const btn = container.querySelector<HTMLButtonElement>(`button[data-picker-row-index="${targetIdx}"]`)
+    if (btn) {
+      pendingFocusIndexRef.current = null
+      btn.focus({ preventScroll: true })
+    }
+  }, [virtualRows, focusedIndex])
 
   const handleSwitchStorage = (next: string) => {
+    scrollHistoryRef.current.clear()
+    pendingScrollTopRef.current = 0
+    pendingFocusIndexRef.current = null
+    setFocusedIndex(null)
+    rowVirtualizer.scrollToOffset(0)
+    syncVirtualScrollTop(listViewportRef.current, 0)
     setActiveStorage(next)
     setCurrentPath('/')
     setCurrentFileId('')
@@ -348,11 +588,11 @@ export function StoragePathPickerDialog({
                     {
                       label: activeStorageLabel,
                       icon: <Home className="h-3 w-3 text-[var(--accent-text)]" />,
-                      onClick: () => navigateInto('/'),
+                      onClick: () => navigateInto('/', undefined, { restoreSavedScroll: true }),
                     },
                     ...breadcrumbs.map(crumb => ({
                       label: crumb.label,
-                      onClick: () => navigateInto(crumb.path),
+                      onClick: () => navigateInto(crumb.path, undefined, { restoreSavedScroll: true }),
                     })),
                   ]}
                 />
@@ -367,7 +607,7 @@ export function StoragePathPickerDialog({
                   title="返回上一级"
                   aria-label="返回上一级"
                   disabled={isUnsupportedLegacyStorage || currentPath === '/'}
-                  onClick={() => navigateInto(parentDirOf(currentPath))}
+                  onClick={() => navigateInto(parentDirOf(currentPath), undefined, { restoreSavedScroll: true })}
                 >
                   <ArrowUp className="h-3.5 w-3.5" />
                 </Button>
@@ -478,8 +718,12 @@ export function StoragePathPickerDialog({
               </form>
             )}
 
-            {/* 目录列表主体（keepPreviousData 保证点击进出目录 0 闪烁） */}
-            <ScrollArea maxHeight={310} className="min-h-[250px] p-1.5">
+            {/* 目录列表主体（keepPreviousData 保证点击进出目录 0 闪烁，虚拟滚动仅挂载可见行+缓冲行） */}
+            <ScrollArea
+              maxHeight={PICKER_FALLBACK_VIEWPORT_HEIGHT}
+              viewportRef={listViewportRef}
+              className="min-h-[250px] p-1.5"
+            >
               {isUnsupportedLegacyStorage ? (
                 <EmptyState
                   icon={<AlertTriangle className="h-7 w-7 text-[var(--status-warn)]" />}
@@ -526,51 +770,46 @@ export function StoragePathPickerDialog({
                 </div>
               ) : (
                 <div
+                  ref={listContainerRef}
                   role="list"
                   aria-label="子文件夹列表"
-                  className={cn('space-y-0.5 transition-opacity duration-150', listQ.isPlaceholderData && 'opacity-65')}
+                  onBlur={e => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setFocusedIndex(null)
+                    }
+                  }}
+                  style={{ height: `${totalListHeight}px`, width: '100%', position: 'relative' }}
+                  className={cn('transition-opacity duration-150', listQ.isPlaceholderData && 'opacity-65')}
                 >
-                  {dirs.map(dir => {
-                    const normDir = normalizeBrowsePath(dir.path)
-                    const isSelected = selectedPath === normDir
+                  {virtualRows.map(vRow => {
+                    const dir = dirs[vRow.index]
+                    if (!dir) return null
                     return (
                       <div
-                        key={dir.fileid || normDir}
-                        role="listitem"
-                        className={cn(
-                          'group h-9 px-1.5 rounded-md flex items-center justify-between gap-1 text-xs select-none transition-colors',
-                          isSelected
-                            ? 'bg-[var(--tile-selected-bg)] text-[var(--fg-primary)] font-medium'
-                            : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
-                        )}
+                        key={vRow.key}
+                        data-index={vRow.index}
+                        style={{
+                          position: 'absolute',
+                          top: 0,
+                          left: 0,
+                          width: '100%',
+                          height: `${PICKER_ROW_HEIGHT}px`,
+                          transform: `translateY(${vRow.start}px)`,
+                        }}
                       >
-                        <button
-                          type="button"
-                          aria-label={`选择目录 ${dir.name}`}
-                          aria-pressed={isSelected}
-                          onClick={() => {
-                            setSelectedPath(normDir)
-                            setSelectedFileId((dir.fileid || '').trim())
-                          }}
-                          onDoubleClick={() => navigateInto(normDir, dir.fileid)}
-                          className="flex items-center gap-2 min-w-0 flex-1 h-full px-1 text-left rounded-md cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45"
-                        >
-                          <Folder className="h-4 w-4 text-[var(--status-warn)] shrink-0" />
-                          <span className="truncate mp-privacy">{dir.name}</span>
-                        </button>
-                        <div className="flex items-center gap-1 shrink-0">
-                          {isSelected && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
-                          <button
-                            type="button"
-                            title={privacyMode ? '进入下级目录' : `进入 ${dir.name}`}
-                            aria-label={`进入 ${dir.name}`}
-                            onClick={() => navigateInto(normDir, dir.fileid)}
-                            className="mp-touch-target h-6 px-1.5 rounded-md mp-text-ui text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-surface)] inline-flex items-center gap-0.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45"
-                          >
-                            <span>进入</span>
-                            <ChevronRight className="h-3 w-3" />
-                          </button>
-                        </div>
+                        <StoragePathPickerRow
+                          index={vRow.index}
+                          totalCount={dirs.length}
+                          name={dir.name}
+                          normPath={dir.normPath}
+                          fileId={dir.fileId}
+                          isSelected={selectedPath === dir.normPath}
+                          privacyMode={privacyMode}
+                          onSelect={handleSelectRow}
+                          onEnter={handleEnterRow}
+                          onFocusIndex={handleFocusIndex}
+                          onKeyDown={handleRowKeyDown}
+                        />
                       </div>
                     )
                   })}
