@@ -86,6 +86,13 @@ type PluginDataResetPlugin interface {
 	OnPluginDataReset(ctx context.Context, req PluginDataResetRequest) (PluginDataResetResponse, error)
 }
 
+// MediaRecognizeConvertPlugin 可选实现：同步响应宿主派发的插件动态 MediaSource 跨源身份转换请求（对齐 V3 MediaRecognizeConvert）。
+// 插件在 manifest.yaml 的 hooks 中声明 media.recognize_convert 后，宿主按确定性顺序派发非内置来源转换请求；
+// 宿主内置来源（tmdb/imdb/douban/tvdb/bangumi/anilist 等）严禁被插件覆盖或劫持。
+type MediaRecognizeConvertPlugin interface {
+	OnMediaRecognizeConvert(ctx context.Context, req MediaRecognizeConvertRequest) (MediaRecognizeConvertResponse, error)
+}
+
 // EventPlugin 可选实现：处理宿主派发的异步事件（如 transfer.complete、message.action）。
 type EventPlugin interface {
 	OnEvent(ctx context.Context, ev PluginEvent) error
@@ -573,6 +580,33 @@ func ServeWithOptions(parentCtx context.Context, opts ServeOptions, p Plugin) er
 			return
 		}
 		writeJSON(w, http.StatusOK, PluginDataResetResponse{OK: true})
+	}))
+
+	mux.HandleFunc("/_internal/hook/media-recognize-convert", requireToken(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		var req MediaRecognizeConvertRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		hookCtx := r.Context()
+		trace := ParseMediaConvertTraceHeaders(r.Header.Get(HeaderMediaConvertDepth), r.Header.Get(HeaderMediaConvertTrail))
+		if trace.Depth > 0 || len(trace.VisitedSources) > 0 || len(trace.VisitedPlugins) > 0 {
+			hookCtx = WithMediaConvertTrace(hookCtx, trace)
+		}
+		if hp, ok := p.(MediaRecognizeConvertPlugin); ok {
+			res, err := hp.OnMediaRecognizeConvert(hookCtx, req)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, APIResponse{Success: false, Message: err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		writeJSON(w, http.StatusOK, MediaRecognizeConvertResponse{Matched: false})
 	}))
 
 	mux.HandleFunc("/_internal/event", requireToken(func(w http.ResponseWriter, r *http.Request) {

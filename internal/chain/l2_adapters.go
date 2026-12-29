@@ -245,7 +245,11 @@ func (a *MetadataAggregatorAdapter) RecognizeMedia(ctx context.Context, parsed *
 }
 
 func (a *MetadataAggregatorAdapter) GetMediaDetail(ctx context.Context, source string, mediaID string, mtype domain.MediaType) (*domain.MediaInfo, error) {
-	return a.getMediaDetail(ctx, source, mediaID, mtype, false)
+	return a.getMediaDetail(ctx, source, mediaID, mtype, 0, false)
+}
+
+func (a *MetadataAggregatorAdapter) GetMediaDetailWithSeason(ctx context.Context, source string, mediaID string, mtype domain.MediaType, season int) (*domain.MediaInfo, error) {
+	return a.getMediaDetail(ctx, source, mediaID, mtype, season, false)
 }
 
 func (a *MetadataAggregatorAdapter) RefreshMediaDetail(ctx context.Context, source string, mediaID string, mtype domain.MediaType) (*domain.MediaInfo, error) {
@@ -255,10 +259,10 @@ func (a *MetadataAggregatorAdapter) RefreshMediaDetail(ctx context.Context, sour
 	if strings.EqualFold(strings.TrimSpace(source), metadata.SourceTMDB) && !a.agg.HasTMDB() {
 		return nil, nil
 	}
-	return a.getMediaDetail(ctx, source, mediaID, mtype, true)
+	return a.getMediaDetail(ctx, source, mediaID, mtype, 0, true)
 }
 
-func (a *MetadataAggregatorAdapter) getMediaDetail(ctx context.Context, source string, mediaID string, mtype domain.MediaType, forceRefresh bool) (*domain.MediaInfo, error) {
+func (a *MetadataAggregatorAdapter) getMediaDetail(ctx context.Context, source string, mediaID string, mtype domain.MediaType, season int, forceRefresh bool) (*domain.MediaInfo, error) {
 	normSource := strings.ToLower(strings.TrimSpace(source))
 	normMediaID := strings.TrimSpace(mediaID)
 	isIMDB := normSource == metadata.SourceIMDB || normSource == "imdb_id"
@@ -275,6 +279,9 @@ func (a *MetadataAggregatorAdapter) getMediaDetail(ctx context.Context, source s
 		Lightweight:     true,
 		IncludeCalendar: false,
 		ForceRefresh:    forceRefresh,
+	}
+	if season > 0 {
+		q.Season = season
 	}
 	switch normSource {
 	case metadata.SourceTMDB, "themoviedb", "tmdb_id":

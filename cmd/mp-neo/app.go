@@ -691,6 +691,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			sysLog.WarnContext(ctx, "初始化插件宿主警告", "error", pmErr.Error())
 		} else {
 			pluginMgr = pm
+			api.BindPluginMediaConvertInvoker(pluginCaps, pluginMgr.InvokeMediaRecognizeConvert)
 			authSvc.SetPluginHooks(pluginMgr)
 			searchChain.SetEpisodeRemapHook(pluginMgr)
 			transferChain.SetEpisodeRemapHook(pluginMgr)

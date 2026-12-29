@@ -1523,13 +1523,63 @@ func (c *HostClient) GetMetadataOptions(ctx context.Context) (*MetadataOptionsRe
 	return &out, nil
 }
 
-// SearchMedia 复用宿主元数据聚合器按来源/外部 ID/关键词检索标准化影视信息。
+// SearchMedia 复用宿主元数据聚合器按来源/外部 ID/关键词检索标准化影视信息；
+// 支持传入可选 Season 参与非 TMDB 剧集按季匹配（能力位 HostFeatureMetadataIdentityConvertSeason），
+// 以及携带合法插件动态 MediaSource 触发宿主受控跨源转换（能力位 HostFeatureMetadataIdentityConvertDynamic）。
+// 若处于 media.recognize_convert 同步钩子链路中，会自动沿用入站转换深度与链路头以便宿主防重入递归校验。
 func (c *HostClient) SearchMedia(ctx context.Context, req MediaSearchRequest) (*MediaSearchResponse, error) {
 	var out MediaSearchResponse
+	trace := MediaConvertTraceFromContext(ctx)
+	if trace.Depth > 0 || len(trace.VisitedSources) > 0 || len(trace.VisitedPlugins) > 0 {
+		headers := make(map[string]string, 2)
+		if trace.Depth > 0 {
+			headers[HeaderMediaConvertDepth] = strconv.Itoa(trace.Depth)
+		}
+		if trail := FormatMediaConvertTrailHeader(trace); trail != "" {
+			headers[HeaderMediaConvertTrail] = trail
+		}
+		if err := c.doJSONWithHeaders(ctx, http.MethodPost, "/host/v1/metadata/search", headers, req, &out); err != nil {
+			return nil, err
+		}
+		return &out, nil
+	}
 	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/metadata/search", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
+}
+
+// ConvertMediaIdentity 是 SearchMedia 的轻量跨源身份转换包装，
+// 支持将内置非 TMDB 来源（含可选 Season）或插件动态 MediaSource 转换为标准媒体身份（默认目标 TMDB）。
+func (c *HostClient) ConvertMediaIdentity(ctx context.Context, req MediaIdentityConvertRequest) (*MediaCandidate, error) {
+	if strings.TrimSpace(req.Source) == "" {
+		return nil, errors.New("source 不能为空")
+	}
+	if strings.TrimSpace(req.MediaID) == "" {
+		return nil, errors.New("media_id 不能为空")
+	}
+	if req.Season != nil && *req.Season < 0 {
+		return nil, fmt.Errorf("season 不能为负数 (%d)", *req.Season)
+	}
+	target := strings.ToLower(strings.TrimSpace(req.TargetSource))
+	if target != "" && target != "tmdb" && target != "themoviedb" {
+		return nil, fmt.Errorf("暂不支持目标来源 %q（当前仅支持 tmdb）", req.TargetSource)
+	}
+	res, err := c.SearchMedia(ctx, MediaSearchRequest{
+		Source:  req.Source,
+		MediaID: req.MediaID,
+		Type:    req.Type,
+		Year:    req.Year,
+		Season:  req.Season,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || len(res.Items) == 0 {
+		return nil, nil
+	}
+	cand := res.Items[0]
+	return &cand, nil
 }
 
 // NetFetch 委托宿主代发受 SSRF 防护保护的外网 HTTP GET/POST/PUT 请求（可选走宿主全局代理，代理凭据永不出宿主，不携带站点 Cookie；需要 net:fetch 权限）。

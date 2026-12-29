@@ -939,12 +939,21 @@ func (a *Aggregator) scrapeUncached(
 		}
 		// 豆瓣 Rexxar 常缺 imdb 字段：回退按中文片名 + 原名 + 年份 + 类型 + 季集做高置信度 TMDB 消歧联动
 		if found == nil && primary != nil && (primary.Title != "" || primary.OriginalTitle != "" || primary.EnTitle != "") {
+			linkTitle := primary.Title
+			linkEnTitle := primary.EnTitle
+			linkOrigTitle := primary.OriginalTitle
+			if q.Season >= 2 {
+				linkTitle = stripTrailingSeasonMarker(linkTitle)
+				linkEnTitle = stripTrailingSeasonMarker(linkEnTitle)
+				linkOrigTitle = stripTrailingSeasonMarker(linkOrigTitle)
+			}
+			linkYear := firstNonEmpty(primary.Year, q.Year)
 			linkQ := ScrapeQuery{
-				Title:         primary.Title,
-				CNName:        primary.Title,
-				ENName:        primary.EnTitle,
-				OriginalTitle: primary.OriginalTitle,
-				Year:          primary.Year,
+				Title:         linkTitle,
+				CNName:        linkTitle,
+				ENName:        linkEnTitle,
+				OriginalTitle: linkOrigTitle,
+				Year:          linkYear,
 				MediaType:     primary.Type,
 				Season:        q.Season,
 				Episode:       q.Episode,
@@ -956,15 +965,27 @@ func (a *Aggregator) scrapeUncached(
 				linkQ.MediaType = q.MediaType
 			}
 			if cand, cerr := a.resolveBestTMDBCandidate(ctx, linkQ); cerr == nil && cand != nil && cand.TMDBID > 0 {
-				// 校验年份差防止同名不同年代老片误配
-				wantY, _ := strconv.Atoi(extractYearStr(primary.Year))
+				// 校验年份差防止同名不同年代老片误配；
+				// 续季剧集（Season >= 2）在豆瓣/Bangumi/AniList 上多记录当前季首播年，而 TMDB 记录首季首播年，
+				// 因此对续季剧集放宽至与识别引擎一致的跨季年份护栏（candY <= wantY+1 且 wantY-candY <= max(15, season*2+5)）。
+				wantY, _ := strconv.Atoi(extractYearStr(linkYear))
 				candY, _ := strconv.Atoi(extractYearStr(cand.Year))
-				yearDiff := wantY - candY
-				if yearDiff < 0 {
-					yearDiff = -yearDiff
-				}
-				if wantY == 0 || candY == 0 || yearDiff <= 2 {
+				isSequelTV := q.Season >= 2 && (cand.Type == domain.MediaTypeTV || linkQ.MediaType == domain.MediaTypeTV)
+				if wantY == 0 || candY == 0 {
 					found = cand
+				} else if isSequelTV {
+					maxSpan := max(15, q.Season*2+5)
+					if candY <= wantY+1 && wantY-candY <= maxSpan {
+						found = cand
+					}
+				} else {
+					yearDiff := wantY - candY
+					if yearDiff < 0 {
+						yearDiff = -yearDiff
+					}
+					if yearDiff <= 2 {
+						found = cand
+					}
 				}
 			}
 		}

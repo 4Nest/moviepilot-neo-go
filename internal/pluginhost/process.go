@@ -843,6 +843,10 @@ func (e *pluginHTTPStatusError) Error() string {
 }
 
 func callPluginJSON(ctx context.Context, client *http.Client, token, method, path string, reqBody any, respOut any) error {
+	return callPluginJSONWithHeaders(ctx, client, token, method, path, nil, reqBody, respOut)
+}
+
+func callPluginJSONWithHeaders(ctx context.Context, client *http.Client, token, method, path string, extraHeaders map[string]string, reqBody any, respOut any) error {
 	if client == nil {
 		return errors.New("插件客户端未就绪")
 	}
@@ -860,6 +864,11 @@ func callPluginJSON(ctx context.Context, client *http.Client, token, method, pat
 	}
 	req.Header.Set(pluginsdk.HeaderPluginToken, token)
 	req.Header.Set(pluginsdk.HeaderMPPluginToken, token)
+	for k, v := range extraHeaders {
+		if strings.TrimSpace(k) != "" && v != "" {
+			req.Header.Set(k, v)
+		}
+	}
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

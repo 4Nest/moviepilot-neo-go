@@ -187,6 +187,7 @@ func (m *Manager) HostFeatures() []string {
 		pluginsdk.HostFeatureCrossPluginRPC,
 		pluginsdk.HostFeatureEpisodeRemapHook,
 		pluginsdk.HostFeatureEventDownloadAddedContext,
+		pluginsdk.HostFeatureMetadataIdentityConvertDynamic,
 		pluginsdk.HostFeaturePluginCommands,
 		pluginsdk.HostFeaturePluginDataResetHook,
 		pluginsdk.HostFeaturePluginNoticeTypes,
@@ -277,7 +278,10 @@ func (m *Manager) HostFeatures() []string {
 		)
 	}
 	if m.caps.MediaSearch != nil {
-		features = append(features, pluginsdk.HostFeatureMetadataSearchIMDB)
+		features = append(features,
+			pluginsdk.HostFeatureMetadataSearchIMDB,
+			pluginsdk.HostFeatureMetadataIdentityConvertSeason,
+		)
 	}
 	if m.caps.MediaServerRefresh != nil {
 		features = append(features, pluginsdk.HostFeatureMediaServerRefresh)
@@ -2721,13 +2725,9 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		writeBridgeJSON(w, http.StatusOK, res)
 	}))
 
-	mux.HandleFunc("/host/v1/metadata/search", withAuth(pluginsdk.PermMetadataRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+	mux.HandleFunc("/host/v1/metadata/search", withAuth(pluginsdk.PermMetadataRead, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
 		if r.Method != http.MethodPost {
 			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
-			return
-		}
-		if m.caps.MediaSearch == nil {
-			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "元数据搜索网关未配置"})
 			return
 		}
 		var req pluginsdk.MediaSearchRequest
@@ -2735,11 +2735,76 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
+		if req.Season != nil && *req.Season < 0 {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: fmt.Sprintf("元数据查询参数无效: season 不能为负数 (%d)", *req.Season)})
+			return
+		}
+
+		// 若显式指定了非宿主内置的 source，则按受控动态 MediaSource 路径派发 media.recognize_convert 同步钩子；
+		// 宿主内置来源（tmdb/themoviedb/imdb/douban/tvdb/bangumi/anilist）始终由宿主 MediaSearch 处理，严禁被插件劫持。
+		if req.Source != "" {
+			trimmedSrc := strings.TrimSpace(req.Source)
+			if trimmedSrc == "" {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "元数据查询参数无效: source 不能为空白"})
+				return
+			}
+			if !pluginsdk.IsBuiltinMediaSource(trimmedSrc) {
+				if err := pluginsdk.ValidateDynamicMediaSource(req.Source); err != nil {
+					writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+					return
+				}
+				convCtx := r.Context()
+				trace := pluginsdk.ParseMediaConvertTraceHeaders(
+					r.Header.Get(pluginsdk.HeaderMediaConvertDepth),
+					r.Header.Get(pluginsdk.HeaderMediaConvertTrail),
+				)
+				if trace.Depth > 0 || len(trace.VisitedSources) > 0 || len(trace.VisitedPlugins) > 0 {
+					convCtx = pluginsdk.WithMediaConvertTrace(convCtx, trace)
+				}
+				if mp != nil {
+					convCtx = withMediaConvertCallerPlugin(convCtx, mp.getManifest().ID)
+				}
+				cand, err := m.InvokeMediaRecognizeConvert(convCtx, pluginsdk.MediaRecognizeConvertRequest{
+					Source:       req.Source,
+					MediaID:      req.MediaID,
+					TargetSource: "tmdb",
+					Type:         req.Type,
+					Year:         req.Year,
+					Season:       req.Season,
+				})
+				if err != nil {
+					switch {
+					case errors.Is(err, ErrMetadataInvalidParam):
+						writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+					case errors.Is(err, ErrMediaConvertRecursion):
+						writeBridgeJSON(w, http.StatusTooManyRequests, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+					case errors.Is(err, ErrMetadataNotFound):
+						writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+					case errors.Is(err, ErrMetadataUnavailable):
+						writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+					default:
+						writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+					}
+					return
+				}
+				writeBridgeJSON(w, http.StatusOK, pluginsdk.MediaSearchResponse{
+					Items: []pluginsdk.MediaCandidate{*cand},
+				})
+				return
+			}
+		}
+
+		if m.caps.MediaSearch == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "元数据搜索网关未配置"})
+			return
+		}
 		res, err := m.caps.MediaSearch.SearchMedia(r.Context(), req)
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrMetadataInvalidParam):
 				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+			case errors.Is(err, ErrMediaConvertRecursion):
+				writeBridgeJSON(w, http.StatusTooManyRequests, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
 			case errors.Is(err, ErrMetadataNotFound):
 				writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
 			case errors.Is(err, ErrMetadataUnavailable):

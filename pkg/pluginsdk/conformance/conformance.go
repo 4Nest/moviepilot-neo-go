@@ -161,6 +161,8 @@ func Run(ctx context.Context, pluginDir string, opts Options) (*Report, error) {
 		pluginsdk.HostFeatureMediaRecognizeIdentity,
 		pluginsdk.HostFeatureMediaServerRefresh,
 		pluginsdk.HostFeatureMetadataSearchIMDB,
+		pluginsdk.HostFeatureMetadataIdentityConvertSeason,
+		pluginsdk.HostFeatureMetadataIdentityConvertDynamic,
 		pluginsdk.HostFeatureNetFetch,
 		pluginsdk.HostFeatureNetFetchPut,
 		pluginsdk.HostFeatureNetFetchNoRedirect,

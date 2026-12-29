@@ -95,6 +95,7 @@ const (
 	HookResourceDownload         = "resource.download"
 	HookTransferIntercept        = "transfer.intercept"
 	HookPluginDataReset          = "plugin.data.reset"
+	HookMediaRecognizeConvert    = "media.recognize_convert"
 )
 
 // 前端渲染模式常量。
@@ -171,6 +172,7 @@ var (
 		HookResourceDownload:         {},
 		HookTransferIntercept:        {},
 		HookPluginDataReset:          {},
+		HookMediaRecognizeConvert:    {},
 	}
 )
 

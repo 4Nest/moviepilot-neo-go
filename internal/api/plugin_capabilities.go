@@ -3788,9 +3788,24 @@ func (a *pluginMetadataOptionsAdapter) GetMetadataOptions(ctx context.Context) (
 	return out, nil
 }
 
+// PluginMediaConvertInvoker 是宿主动态 MediaSource 转换派发函数签名（通常绑定至 pluginhost.Manager.InvokeMediaRecognizeConvert）。
+type PluginMediaConvertInvoker func(ctx context.Context, req pluginsdk.MediaRecognizeConvertRequest) (*pluginsdk.MediaCandidate, error)
+
+// BindPluginMediaConvertInvoker 将插件宿主动态媒体来源转换器绑定到 pluginMediaSearchAdapter，
+// 使通过 caps.MediaSearch 直接发起的动态来源请求同样遵循受控转换与安全护栏。
+func BindPluginMediaConvertInvoker(caps pluginhost.Capabilities, invoker PluginMediaConvertInvoker) {
+	if adapter, ok := caps.MediaSearch.(*pluginMediaSearchAdapter); ok && adapter != nil {
+		adapter.mu.Lock()
+		adapter.dynamicConverter = invoker
+		adapter.mu.Unlock()
+	}
+}
+
 type pluginMediaSearchAdapter struct {
-	mediaChain *chain.MediaChain
-	tmdb       *metadata.TMDBClient
+	mu               sync.RWMutex
+	mediaChain       *chain.MediaChain
+	tmdb             *metadata.TMDBClient
+	dynamicConverter PluginMediaConvertInvoker
 }
 
 func mediaInfoToPluginCandidate(m *domain.MediaInfo) pluginsdk.MediaCandidate {
@@ -3822,6 +3837,8 @@ func mediaInfoToPluginCandidate(m *domain.MediaInfo) pluginsdk.MediaCandidate {
 func normalizeMediaSearchSource(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	switch s {
+	case "themoviedb", "tmdb_id":
+		return metadata.SourceTMDB
 	case "imdb", "imdb_id":
 		return metadata.SourceIMDB
 	default:
@@ -3829,7 +3846,90 @@ func normalizeMediaSearchSource(raw string) string {
 	}
 }
 
+func seasonMapInt(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return int(n)
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+func mergeMatchedTMDBIntoDetail(det, matched *domain.MediaInfo) {
+	if det == nil || matched == nil {
+		return
+	}
+	det.TMDBID = matched.TMDBID
+	if det.IMDBID == "" {
+		det.IMDBID = matched.IMDBID
+	}
+	if det.PosterPath == "" {
+		det.PosterPath = matched.PosterPath
+	}
+	if len(det.Seasons) == 0 && len(matched.Seasons) > 0 {
+		det.Seasons = matched.Seasons
+	}
+}
+
 func (a *pluginMediaSearchAdapter) SearchMedia(ctx context.Context, req pluginsdk.MediaSearchRequest) (*pluginsdk.MediaSearchResponse, error) {
+	if req.Season != nil && *req.Season < 0 {
+		return nil, fmt.Errorf("%w: season 不能为负数 (%d)", pluginhost.ErrMetadataInvalidParam, *req.Season)
+	}
+	season := 0
+	if req.Season != nil {
+		season = *req.Season
+	}
+
+	// 动态 MediaSource 拦截与受控分发：
+	// 仅对非宿主内置来源启用动态校验与插件钩子，严禁第三方插件覆盖或劫持任何内置来源。
+	if req.Source != "" {
+		trimmedSrc := strings.TrimSpace(req.Source)
+		if trimmedSrc == "" {
+			return nil, fmt.Errorf("%w: source 不能为空白", pluginhost.ErrMetadataInvalidParam)
+		}
+		if !pluginsdk.IsBuiltinMediaSource(trimmedSrc) {
+			if err := pluginsdk.ValidateDynamicMediaSource(req.Source); err != nil {
+				return nil, fmt.Errorf("%w: %v", pluginhost.ErrMetadataInvalidParam, err)
+			}
+			mid := strings.TrimSpace(req.MediaID)
+			if mid == "" {
+				return nil, fmt.Errorf("%w: 动态来源 %s 必须提供有效的 media_id", pluginhost.ErrMetadataInvalidParam, req.Source)
+			}
+			a.mu.RLock()
+			conv := a.dynamicConverter
+			a.mu.RUnlock()
+			if conv == nil {
+				return nil, fmt.Errorf("%w: 未找到处理动态来源 %s 的已启用转换插件", pluginhost.ErrMetadataNotFound, req.Source)
+			}
+			cand, err := conv(ctx, pluginsdk.MediaRecognizeConvertRequest{
+				Source:       req.Source,
+				MediaID:      mid,
+				TargetSource: "tmdb",
+				Type:         req.Type,
+				Year:         req.Year,
+				Season:       req.Season,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if cand == nil {
+				return nil, fmt.Errorf("%w: 无法通过动态来源 %s 解析媒体 ID %s", pluginhost.ErrMetadataNotFound, req.Source, mid)
+			}
+			return &pluginsdk.MediaSearchResponse{Items: []pluginsdk.MediaCandidate{*cand}}, nil
+		}
+	}
+
 	mtype := domain.NormalizeMediaType(req.Type)
 	src := normalizeMediaSearchSource(req.Source)
 	mid := strings.TrimSpace(req.MediaID)
@@ -3890,7 +3990,7 @@ func (a *pluginMediaSearchAdapter) SearchMedia(ctx context.Context, req pluginsd
 	}
 
 	if src != "" && mid != "" {
-		det, err := a.mediaChain.GetDetail(ctx, src, mid, mtype)
+		det, err := a.mediaChain.GetDetailWithSeason(ctx, src, mid, mtype, season)
 		if err != nil {
 			if imdbRequested {
 				switch {
@@ -3913,22 +4013,74 @@ func (a *pluginMediaSearchAdapter) SearchMedia(ctx context.Context, req pluginsd
 		if imdbRequested && det.TMDBID <= 0 {
 			return nil, fmt.Errorf("%w: IMDB ID %s 未能转换为有效的 TMDB ID", pluginhost.ErrMetadataNotFound, mid)
 		}
-		// 若通过 douban/bangumi 查得详情但尚缺 TMDBID，再按标题+年份尝试对齐 TMDB 以便精确订阅
+		// 若通过 douban/bangumi/anilist/tvdb 等非 TMDB 来源查得详情但尚缺 TMDBID，
+		// 透传 Season 按结构化信息与按季匹配引擎对齐 TMDB，确保续季或同名多季条目精准匹配。
 		if det.TMDBID == 0 && strings.TrimSpace(det.Title) != "" {
-			query := strings.TrimSpace(det.Title)
-			if strings.TrimSpace(det.Year) != "" {
-				query += " " + strings.TrimSpace(det.Year)
+			matchType := det.Type
+			if matchType == "" || matchType == domain.MediaTypeUnknown {
+				matchType = mtype
 			}
-			if _, matched, rerr := a.mediaChain.Recognize(ctx, query, "", nil, false); rerr == nil && matched != nil && matched.TMDBID > 0 {
-				det.TMDBID = matched.TMDBID
-				if det.IMDBID == "" {
-					det.IMDBID = matched.IMDBID
+			matchYear := strings.TrimSpace(det.Year)
+			if matchYear == "" {
+				matchYear = strings.TrimSpace(req.Year)
+			}
+			parsed := &domain.ParsedMedia{
+				Title:        strings.TrimSpace(det.Title),
+				CNName:       strings.TrimSpace(det.Title),
+				ENName:       strings.TrimSpace(det.EnTitle),
+				OriginalName: strings.TrimSpace(det.OriginalTitle),
+				Year:         matchYear,
+				Type:         matchType,
+			}
+			if req.Season != nil {
+				sv := *req.Season
+				parsed.BeginSeason = &sv
+			}
+			if matched, rerr := a.mediaChain.RecognizeMedia(ctx, parsed); rerr == nil && matched != nil && matched.TMDBID > 0 {
+				mergeMatchedTMDBIntoDetail(det, matched)
+			}
+			if det.TMDBID == 0 && a.tmdb != nil {
+				metaAdapter := &pluginMetadataAdapter{tmdb: a.tmdb}
+				if matched, merr := metaAdapter.MatchTMDB(ctx, pluginsdk.TMDBMatchRequest{
+					Name:      strings.TrimSpace(det.Title),
+					Year:      matchYear,
+					MediaType: string(matchType),
+					Season:    req.Season,
+				}); merr == nil && matched != nil && matched.TMDBID > 0 {
+					det.TMDBID = matched.TMDBID
+					if det.IMDBID == "" {
+						det.IMDBID = matched.IMDBID
+					}
+					if det.PosterPath == "" {
+						det.PosterPath = matched.PosterPath
+					}
+					if len(det.Seasons) == 0 && len(matched.Seasons) > 0 {
+						det.Seasons = make(map[int][]int, len(matched.Seasons))
+						for _, s := range matched.Seasons {
+							sn := seasonMapInt(s["season_number"])
+							epCount := seasonMapInt(s["episode_count"])
+							if sn < 0 || epCount <= 0 {
+								continue
+							}
+							eps := make([]int, epCount)
+							for i := 1; i <= epCount; i++ {
+								eps[i-1] = i
+							}
+							det.Seasons[sn] = eps
+						}
+					}
 				}
-				if det.PosterPath == "" {
-					det.PosterPath = matched.PosterPath
+			}
+			if det.TMDBID == 0 {
+				query := strings.TrimSpace(det.Title)
+				if matchYear != "" {
+					query += " " + matchYear
 				}
-				if len(det.Seasons) == 0 && len(matched.Seasons) > 0 {
-					det.Seasons = matched.Seasons
+				if req.Season != nil && *req.Season > 0 {
+					query += fmt.Sprintf(" S%02d", *req.Season)
+				}
+				if _, matched, rerr := a.mediaChain.Recognize(ctx, query, "", nil, false); rerr == nil && matched != nil && matched.TMDBID > 0 {
+					mergeMatchedTMDBIntoDetail(det, matched)
 				}
 			}
 		}

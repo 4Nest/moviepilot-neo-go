@@ -28,9 +28,11 @@ const (
 	HeaderRole          = "X-MP-Role" // admin | user
 	HeaderIsSuperuser   = "X-MP-Is-Superuser"
 	HeaderTraceID       = "X-MP-Trace-ID"
-	HeaderCallerPlugin     = "X-MP-Caller-Plugin"
-	HeaderCallDepth        = "X-MP-Call-Depth"
-	HeaderHostRejectReason = "X-MP-Host-Reject-Reason" // 区分宿主 403 拒绝类型：auth（权限/令牌）| policy（SSRF/安全策略）
+	HeaderCallerPlugin      = "X-MP-Caller-Plugin"
+	HeaderCallDepth         = "X-MP-Call-Depth"
+	HeaderMediaConvertDepth = "X-MP-Media-Convert-Depth" // 动态媒体来源跨源转换递归深度（防重入死循环）
+	HeaderMediaConvertTrail = "X-MP-Media-Convert-Trail" // 动态媒体来源跨源转换已访问来源/插件链路标记
+	HeaderHostRejectReason  = "X-MP-Host-Reject-Reason"  // 区分宿主 403 拒绝类型：auth（权限/令牌）| policy（SSRF/安全策略）
 	HeaderConfigRevision   = "X-Config-Revision"       // 插件配置单调递增修订版本号（十进制无符号整数）
 	HeaderETag             = "ETag"                    // 插件配置乐观锁实体标签（如 "cfg-rev-1"）
 	HeaderIfMatch          = "If-Match"                // 插件配置条件写入乐观锁请求头
@@ -100,11 +102,15 @@ const (
 	HostFeaturePluginDataResetHook          = "hook.plugin_data_reset.v1"
 	HostFeatureTMDBTVEpisodes             = "metadata.tmdb_episodes.v1"
 	// HostFeatureMetadataSearchIMDB 表示宿主 SearchMedia / GetDetail 支持 imdb 源及 imdb_id 字段转换并返回标准化影视详情（含 TMDB ID）。
-	HostFeatureMetadataSearchIMDB         = "metadata.search.imdb.v1"
+	HostFeatureMetadataSearchIMDB = "metadata.search.imdb.v1"
 	// HostFeatureTMDBEpisodeGroup 表示宿主支持在 GET /host/v1/metadata/tmdb/tv/{id}/episodes 上传入可选 episode_group 参数获取剧集分组季集列表。
-	HostFeatureTMDBEpisodeGroup           = "metadata.tmdb_episode_group.v1"
+	HostFeatureTMDBEpisodeGroup = "metadata.tmdb_episode_group.v1"
 	// HostFeatureMetadataReleaseDate 表示宿主在 TMDBMetadataResponse 与 MediaRecognizeResponse 中投影规范化的 release_date（YYYY-MM-DD）字段。
-	HostFeatureMetadataReleaseDate        = "metadata.release_date.v1"
+	HostFeatureMetadataReleaseDate = "metadata.release_date.v1"
+	// HostFeatureMetadataIdentityConvertSeason 表示宿主 SearchMedia 支持可选 Season 参数并在非 TMDB 身份转换与兜底匹配中按季匹配 TMDB 条目。
+	HostFeatureMetadataIdentityConvertSeason = "metadata.identity_convert.season.v1"
+	// HostFeatureMetadataIdentityConvertDynamic 表示宿主支持通过 media.recognize_convert 同步钩子执行受控的插件动态 MediaSource 跨源身份转换。
+	HostFeatureMetadataIdentityConvertDynamic = "metadata.identity_convert.dynamic.v1"
 	HostFeatureDownloadContext            = "download.context.v1"
 	HostFeatureNetFetch                   = "net.fetch.v1"
 	// HostFeatureNetFetchPut 表示宿主 /host/v1/net/fetch 支持 PUT 方法及请求体。
@@ -949,13 +955,16 @@ type MetadataOptionsResponse struct {
 	MediaServerCount int      `json:"media_server_count"`
 }
 
-// MediaSearchRequest 请求宿主复用内置元数据通道搜索或按外部 ID 解析详情。
+// MediaSearchRequest 请求宿主复用内置元数据通道搜索或按外部 ID 解析详情；
+// 当 Source 为合法插件动态来源（^[a-z][a-z0-9._-]{0,63}$ 且非内置源）且提供 MediaID 时，
+// 宿主将按受控安全护栏派发 media.recognize_convert 同步钩子完成跨源转换。
 type MediaSearchRequest struct {
-	Source    string `json:"source,omitempty"` // ""(自动) | tmdb | imdb | douban | tvdb | bangumi | anilist
+	Source    string `json:"source,omitempty"` // ""(自动) | tmdb | imdb | douban | tvdb | bangumi | anilist | 插件动态来源
 	MediaID   string `json:"media_id,omitempty"`
 	Keyword   string `json:"keyword,omitempty"`
 	Type      string `json:"type,omitempty"` // 电影 | 电视剧
 	Year      string `json:"year,omitempty"`
+	Season    *int   `json:"season,omitempty"` // 可选：剧集季号（>= 0），用于非 TMDB 剧集按季匹配 TMDB 条目及动态来源转换
 	TMDBID    int    `json:"tmdb_id,omitempty"`
 	IMDBID    string `json:"imdb_id,omitempty"`
 	DoubanID  string `json:"douban_id,omitempty"`
