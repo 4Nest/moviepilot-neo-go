@@ -209,3 +209,96 @@ func TestIssue502_ManagerAndSDK_ConfigCASEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+// TestIssue502_InvokeActionWithHeaders_StrictWhitelistAndCASPassthrough 验证：
+// InvokeActionWithHeaders 严格按白名单透传 If-Match / X-Config-Revision / If-None-Match / Accept，
+// 拒绝转发 X-API-KEY / Authorization / X-Forwarded-For / X-Real-IP / 伪造 X-MP-*，
+// 并将插件返回的 ETag / X-Config-Revision 与 412 状态码完整回传。
+func TestIssue502_InvokeActionWithHeaders_StrictWhitelistAndCASPassthrough(t *testing.T) {
+	const (
+		pluginID    = "ActionHeaderCAS"
+		pluginToken = "tok-issue502-action-hdr"
+	)
+
+	var gotHeaders http.Header
+	store := newIssue487ConfigStore(nil)
+	mgr, _, _ := newIssue487TestHarness(t, store, pluginID, pluginToken, func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/action/config" {
+			gotHeaders = req.Header.Clone()
+			if req.Header.Get(pluginsdk.HeaderIfMatch) != `"cfg-rev-9"` {
+				resp := issue487JSONResponse(req, http.StatusPreconditionFailed, map[string]any{
+					"success":          false,
+					"message":          "版本冲突",
+					"current_revision": "9",
+				})
+				resp.Header.Set(pluginsdk.HeaderETag, `"cfg-rev-9"`)
+				resp.Header.Set(pluginsdk.HeaderConfigRevision, "9")
+				return resp, nil
+			}
+			resp := issue487JSONResponse(req, http.StatusOK, map[string]any{"success": true})
+			resp.Header.Set(pluginsdk.HeaderETag, `"cfg-rev-10"`)
+			resp.Header.Set(pluginsdk.HeaderConfigRevision, "10")
+			return resp, nil
+		}
+		return issue487JSONResponse(req, http.StatusOK, map[string]any{"ok": true}), nil
+	})
+
+	inHeaders := http.Header{
+		"If-Match":          []string{`"cfg-rev-8"`},
+		"X-Config-Revision": []string{"8"},
+		"If-None-Match":     []string{`"cfg-rev-7"`},
+		"Accept":            []string{"application/json"},
+		"X-Api-Key":         []string{"leaked-secret-key"},
+		"Authorization":     []string{"Bearer leaked-jwt"},
+		"X-Forwarded-For":   []string{"10.0.0.1"},
+		"X-Real-Ip":         []string{"10.0.0.2"},
+		"X-Mp-Role":         []string{"spoofed-super"},
+	}
+	status, _, _, respHdrs, err := mgr.InvokeActionWithHeaders(
+		context.Background(),
+		pluginID,
+		"/config",
+		http.MethodPut,
+		[]byte(`{"enabled":true}`),
+		nil,
+		inHeaders,
+	)
+	if err != nil {
+		t.Fatalf("InvokeActionWithHeaders(412) 不应返回传输错误: %v", err)
+	}
+	if status != http.StatusPreconditionFailed {
+		t.Fatalf("期望透传 412 状态码，实际=%d", status)
+	}
+	if respHdrs.Get(pluginsdk.HeaderETag) != `"cfg-rev-9"` || respHdrs.Get(pluginsdk.HeaderConfigRevision) != "9" {
+		t.Fatalf("期望透传 412 响应头 ETag/X-Config-Revision，实际=%v", respHdrs)
+	}
+	// 校验入站白名单透传与敏感头阻断
+	if gotHeaders.Get("If-Match") != `"cfg-rev-8"` ||
+		gotHeaders.Get("X-Config-Revision") != "8" ||
+		gotHeaders.Get("If-None-Match") != `"cfg-rev-7"` ||
+		gotHeaders.Get("Accept") != "application/json" {
+		t.Fatalf("白名单入站头未正确透传: %v", gotHeaders)
+	}
+	for _, forbidden := range []string{"X-Api-Key", "Authorization", "X-Forwarded-For", "X-Real-Ip", "X-Mp-Role"} {
+		if v := gotHeaders.Get(forbidden); v != "" {
+			t.Fatalf("敏感头 %s 不得透传至插件进程，实际=%q", forbidden, v)
+		}
+	}
+
+	// 携带匹配 If-Match 重试成功并回传新 ETag / X-Config-Revision
+	okStatus, _, _, okRespHdrs, err := mgr.InvokeActionWithHeaders(
+		context.Background(),
+		pluginID,
+		"/config",
+		http.MethodPut,
+		[]byte(`{"enabled":true}`),
+		nil,
+		http.Header{"If-Match": []string{`"cfg-rev-9"`}},
+	)
+	if err != nil || okStatus != http.StatusOK {
+		t.Fatalf("匹配 If-Match 动作调用失败: status=%d err=%v", okStatus, err)
+	}
+	if okRespHdrs.Get(pluginsdk.HeaderETag) != `"cfg-rev-10"` || okRespHdrs.Get(pluginsdk.HeaderConfigRevision) != "10" {
+		t.Fatalf("成功响应头未透传最新 ETag/X-Config-Revision: %v", okRespHdrs)
+	}
+}

@@ -666,6 +666,16 @@ export interface ManagedPluginMountContext {
   dispose: () => void
 }
 
+// 严格限定插件调用同插件动作（/api/v1/plugin/<id>/action/*）允许透传的请求头白名单，
+// 防止插件伪造 X-API-KEY、Authorization、X-MP-*、X-Forwarded-*、X-Real-IP 等敏感头。
+const ALLOWED_PLUGIN_ACTION_REQUEST_HEADERS = new Set([
+  'if-match',
+  'x-config-revision',
+  'if-none-match',
+  'accept',
+  'content-type',
+])
+
 /**
  * 构建受限的同插件动作调用器，严格收敛到 /api/v1/plugin/<id>/action/*。
  */
@@ -680,13 +690,13 @@ export function createScopedPluginActionCaller(
     let cleanHeaders: Record<string, string> | undefined
     if (init?.headers) {
       for (const [k, v] of Object.entries(init.headers)) {
-        const lower = k.toLowerCase()
-        if (lower.startsWith('x-mp-') || lower === 'authorization' || lower === 'cookie' || lower === 'x-plugin-token') {
+        const lower = k.trim().toLowerCase()
+        if (!ALLOWED_PLUGIN_ACTION_REQUEST_HEADERS.has(lower)) {
           continue
         }
-        if (typeof v === 'string' && v.trim()) {
+        if (typeof v === 'string' && v.trim() && !CONTROL_CHAR_PATTERN.test(v)) {
           if (!cleanHeaders) cleanHeaders = {}
-          cleanHeaders[k] = v
+          cleanHeaders[k.trim()] = v.trim()
         }
       }
     }

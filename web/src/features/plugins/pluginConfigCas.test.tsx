@@ -5,6 +5,7 @@ import { toast } from '@/design-system'
 import { ApiError, api, attachResponseRevisionMeta } from '@/lib/api/client'
 import { PLUGIN_CONFIG_CONFLICT_MESSAGE } from '@/api/plugins'
 import { DeclarativeRenderer, type DeclarativeSchema } from '@/plugin-runtime/DeclarativeRenderer'
+import { createScopedPluginActionCaller } from '@/plugin-runtime/hostBridge'
 
 vi.mock('@/lib/api/client', async () => {
   const actual = await vi.importActual<typeof import('@/lib/api/client')>('@/lib/api/client')
@@ -150,5 +151,73 @@ describe('Issue #502: DeclarativeRenderer 配置编辑器 CAS 保护', () => {
     // 412 冲突后未保存更改应保留，避免静默重置用户编辑内容
     expect(screen.getByDisplayValue('https://stale-edit.example.test')).toBeTruthy()
     expect(screen.getAllByText(/有 1 项未保存更改/).length).toBeGreaterThan(0)
+  })
+})
+
+describe('Issue #502: createScopedPluginActionCaller 严格请求头白名单', () => {
+  beforeEach(() => {
+    vi.mocked(api.get).mockReset()
+    vi.mocked(api.post).mockReset()
+    vi.mocked(api.put).mockReset()
+    vi.mocked(api.delete).mockReset()
+  })
+
+  it('仅放行白名单头并丢弃 X-API-KEY / Authorization / X-MP-* / X-Forwarded-* / X-Real-IP 等越权头', async () => {
+    vi.mocked(api.put).mockResolvedValueOnce({ success: true })
+    const callAction = createScopedPluginActionCaller('CasDemo')
+
+    await callAction('/config', {
+      method: 'PUT',
+      body: { enabled: true },
+      headers: {
+        'If-Match': '"cfg-rev-3"',
+        'X-Config-Revision': '3',
+        'If-None-Match': '"cfg-rev-2"',
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'X-API-KEY': 'leaked-token',
+        Authorization: 'Bearer spoofed',
+        Cookie: 'MoviePilot=hijack',
+        'X-MP-Role': 'admin',
+        'X-MP-Is-Superuser': 'true',
+        'X-Forwarded-For': '10.0.0.1',
+        'X-Forwarded-Host': 'evil.example.test',
+        'X-Real-IP': '10.0.0.2',
+        'X-Custom-Header': 'blocked',
+      },
+    })
+
+    expect(api.put).toHaveBeenCalledWith(
+      'plugin/CasDemo/action/config',
+      { enabled: true },
+      {
+        headers: {
+          'If-Match': '"cfg-rev-3"',
+          'X-Config-Revision': '3',
+          'If-None-Match': '"cfg-rev-2"',
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+      },
+    )
+  })
+
+  it('全部传入头均不在白名单内时不附带多余 headers 参数', async () => {
+    vi.mocked(api.post).mockResolvedValueOnce({ success: true })
+    const callAction = createScopedPluginActionCaller('CasDemo')
+
+    await callAction('/run', {
+      method: 'POST',
+      body: { dry_run: true },
+      headers: {
+        'X-API-KEY': 'secret',
+        Authorization: 'Bearer bad',
+        'X-MP-Role': 'admin',
+        'X-Forwarded-For': '10.0.0.1',
+        'X-Real-IP': '10.0.0.2',
+      },
+    })
+
+    expect(api.post).toHaveBeenCalledWith('plugin/CasDemo/action/run', { dry_run: true })
   })
 })

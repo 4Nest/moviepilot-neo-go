@@ -2268,7 +2268,21 @@ func (s *Server) proxyPluginAction(w http.ResponseWriter, r *http.Request, id, a
 			TraceID:     logging.TraceIDFromContext(ctx),
 		})
 	}
-	status, respBody, contentType, err := s.deps.PluginHost.InvokeAction(ctx, id, cleanAction, r.Method, body, query)
+	var (
+		status      int
+		respBody    []byte
+		contentType string
+		respHeaders http.Header
+		err         error
+	)
+	type pluginActionHeaderInvoker interface {
+		InvokeActionWithHeaders(ctx context.Context, pluginID, action string, method string, body []byte, query map[string]string, reqHeaders http.Header) (int, []byte, string, http.Header, error)
+	}
+	if invoker, ok := s.deps.PluginHost.(pluginActionHeaderInvoker); ok {
+		status, respBody, contentType, respHeaders, err = invoker.InvokeActionWithHeaders(ctx, id, cleanAction, r.Method, body, query, r.Header)
+	} else {
+		status, respBody, contentType, err = s.deps.PluginHost.InvokeAction(ctx, id, cleanAction, r.Method, body, query)
+	}
 	if err != nil {
 		errStatus := status
 		if errStatus < 400 {
@@ -2276,6 +2290,14 @@ func (s *Server) proxyPluginAction(w http.ResponseWriter, r *http.Request, id, a
 		}
 		writeDetailError(w, errStatus, err.Error())
 		return
+	}
+	if respHeaders != nil {
+		if etag := strings.TrimSpace(respHeaders.Get("ETag")); etag != "" {
+			w.Header().Set("ETag", etag)
+		}
+		if rev := strings.TrimSpace(respHeaders.Get("X-Config-Revision")); rev != "" {
+			w.Header().Set("X-Config-Revision", rev)
+		}
 	}
 	if contentType == "" {
 		contentType = "application/json; charset=utf-8"

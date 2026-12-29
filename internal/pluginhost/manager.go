@@ -2940,14 +2940,36 @@ func SanitizePluginActionPath(raw string) (string, error) {
 }
 
 // InvokeAction 实现 domain.PluginHostGateway，将 /api/v1/plugin/{id}/action/* 或跨插件 RPC 透传至插件 UDS。
+// allowedPluginActionForwardReqHeaders 严格限定允许从 HTTP 网关透传至插件 UDS /action/* 的入站请求头白名单。
+var allowedPluginActionForwardReqHeaders = []string{
+	pluginsdk.HeaderIfMatch,
+	pluginsdk.HeaderConfigRevision,
+	"If-None-Match",
+	"Accept",
+}
+
+// allowedPluginActionForwardRespHeaders 严格限定允许从插件 UDS /action/* 透传回 HTTP 网关的响应头白名单。
+var allowedPluginActionForwardRespHeaders = []string{
+	pluginsdk.HeaderETag,
+	pluginsdk.HeaderConfigRevision,
+}
+
 func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, method string, body []byte, query map[string]string) (int, []byte, string, error) {
+	status, respBody, ct, _, err := m.InvokeActionWithHeaders(ctx, pluginID, action, method, body, query, nil)
+	return status, respBody, ct, err
+}
+
+// InvokeActionWithHeaders 在保持 InvokeAction 语义与超时策略完全一致的基础上，
+// 按严格白名单透传入站条件/协商头（If-Match / X-Config-Revision / If-None-Match / Accept / Content-Type），
+// 并将插件返回的 ETag / X-Config-Revision 响应头与真实 HTTP 状态码（含 412）完整返回。
+func (m *Manager) InvokeActionWithHeaders(ctx context.Context, pluginID, action string, method string, body []byte, query map[string]string, reqHeaders http.Header) (int, []byte, string, http.Header, error) {
 	cleanAction, aerr := SanitizePluginActionPath(action)
 	if aerr != nil {
-		return http.StatusBadRequest, []byte(`{"success":false,"message":"非法的插件动作路径"}`), "application/json; charset=utf-8", aerr
+		return http.StatusBadRequest, []byte(`{"success":false,"message":"非法的插件动作路径"}`), "application/json; charset=utf-8", nil, aerr
 	}
 	mp := m.findPlugin(pluginID)
 	if mp == nil {
-		return http.StatusNotFound, []byte(`{"success":false,"message":"插件不存在"}`), "application/json; charset=utf-8", fmt.Errorf("插件不存在: %s", pluginID)
+		return http.StatusNotFound, []byte(`{"success":false,"message":"插件不存在"}`), "application/json; charset=utf-8", nil, fmt.Errorf("插件不存在: %s", pluginID)
 	}
 	mp.mu.RLock()
 	rt := mp.runtime
@@ -2957,12 +2979,12 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 	mp.mu.RUnlock()
 
 	if state != StateRunning || rt == nil || rt.Client() == nil {
-		return http.StatusServiceUnavailable, []byte(`{"success":false,"message":"插件未运行"}`), "application/json; charset=utf-8", fmt.Errorf("插件 %s 当前未运行 (%s)", pid, state)
+		return http.StatusServiceUnavailable, []byte(`{"success":false,"message":"插件未运行"}`), "application/json; charset=utf-8", nil, fmt.Errorf("插件 %s 当前未运行 (%s)", pid, state)
 	}
 
 	targetPath := "/action" + cleanAction
 	if cleanedTarget := path.Clean(targetPath); cleanedTarget != "/action" && !strings.HasPrefix(cleanedTarget, "/action/") {
-		return http.StatusBadRequest, []byte(`{"success":false,"message":"非法的插件动作路径"}`), "application/json; charset=utf-8", errors.New("动作路径越界拦截")
+		return http.StatusBadRequest, []byte(`{"success":false,"message":"非法的插件动作路径"}`), "application/json; charset=utf-8", nil, errors.New("动作路径越界拦截")
 	}
 	targetURL := "http://plugin" + targetPath
 	if len(query) > 0 {
@@ -2985,11 +3007,21 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 	}
 	req, err := http.NewRequestWithContext(callCtx, method, targetURL, bodyReader)
 	if err != nil {
-		return http.StatusInternalServerError, nil, "", err
+		return http.StatusInternalServerError, nil, "", nil, err
+	}
+	if reqHeaders != nil {
+		for _, hdr := range allowedPluginActionForwardReqHeaders {
+			if val := strings.TrimSpace(reqHeaders.Get(hdr)); val != "" && !strings.ContainsAny(val, "\r\n\x00") {
+				req.Header.Set(hdr, val)
+			}
+		}
+		if ct := strings.TrimSpace(reqHeaders.Get("Content-Type")); ct != "" && !strings.ContainsAny(ct, "\r\n\x00") {
+			req.Header.Set("Content-Type", ct)
+		}
 	}
 	req.Header.Set(pluginsdk.HeaderPluginToken, rt.Token())
 	req.Header.Set(pluginsdk.HeaderMPPluginToken, rt.Token())
-	if len(body) > 0 {
+	if len(body) > 0 && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	ac := actionContextFrom(ctx)
@@ -3025,26 +3057,35 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 	resp, err := rt.Client().Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
-			return http.StatusGatewayTimeout, []byte(`{"success":false,"message":"插件动作执行超时"}`), "application/json; charset=utf-8", fmt.Errorf("插件 %s 动作 %s 执行超时: %w", pid, cleanAction, err)
+			return http.StatusGatewayTimeout, []byte(`{"success":false,"message":"插件动作执行超时"}`), "application/json; charset=utf-8", nil, fmt.Errorf("插件 %s 动作 %s 执行超时: %w", pid, cleanAction, err)
 		}
-		return http.StatusBadGateway, []byte(`{"success":false,"message":"插件进程通信失败"}`), "application/json; charset=utf-8", err
+		return http.StatusBadGateway, []byte(`{"success":false,"message":"插件进程通信失败"}`), "application/json; charset=utf-8", nil, err
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxActionResponseBytes+1))
 	if err != nil {
-		return http.StatusBadGateway, nil, "", err
+		return http.StatusBadGateway, nil, "", nil, err
 	}
 	if int64(len(respBody)) > MaxActionResponseBytes {
 		limitErr := fmt.Errorf("插件 %s 动作 %s 响应体超过上限 (%d bytes)", pid, cleanAction, MaxActionResponseBytes)
-		return http.StatusBadGateway, []byte(`{"success":false,"message":"插件动作响应体超过 16MiB 上限"}`), "application/json; charset=utf-8", limitErr
+		return http.StatusBadGateway, []byte(`{"success":false,"message":"插件动作响应体超过 16MiB 上限"}`), "application/json; charset=utf-8", nil, limitErr
 	}
 	m.syncPluginRuntimeStatusIfDirty(mp, rt, resp.StatusCode)
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "application/json; charset=utf-8"
 	}
-	return resp.StatusCode, respBody, ct, nil
+	var forwardedRespHeaders http.Header
+	for _, hdr := range allowedPluginActionForwardRespHeaders {
+		if val := strings.TrimSpace(resp.Header.Get(hdr)); val != "" && !strings.ContainsAny(val, "\r\n\x00") {
+			if forwardedRespHeaders == nil {
+				forwardedRespHeaders = make(http.Header, len(allowedPluginActionForwardRespHeaders))
+			}
+			forwardedRespHeaders.Set(hdr, val)
+		}
+	}
+	return resp.StatusCode, respBody, ct, forwardedRespHeaders, nil
 }
 
 // syncPluginRuntimeStatusIfDirty 在响应成功（2xx/3xx）且配置能力桥已置位 runtimeStatusDirty 时，

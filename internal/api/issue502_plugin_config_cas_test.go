@@ -168,6 +168,65 @@ func main() {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"revision": newRev})
 	})
+	mux.HandleFunc("/action/config", func(w http.ResponseWriter, r *http.Request) {
+		if !checkToken(w, r) {
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			cfg, rev, err := host.ConfigGetWithRevision(context.Background())
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": err.Error()})
+				return
+			}
+			w.Header().Set(pluginsdk.HeaderETag, "\"cfg-rev-"+rev+"\"")
+			w.Header().Set(pluginsdk.HeaderConfigRevision, rev)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": cfg})
+		case http.MethodPut:
+			var nextCfg map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&nextCfg); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			cond := strings.TrimSpace(r.Header.Get(pluginsdk.HeaderIfMatch))
+			if cond == "" {
+				cond = strings.TrimSpace(r.Header.Get(pluginsdk.HeaderConfigRevision))
+			}
+			newRev, err := host.ConfigSaveIfMatch(context.Background(), nextCfg, cond)
+			w.Header().Set("Content-Type", "application/json")
+			if err != nil {
+				var conflictErr *pluginsdk.ConfigConflictError
+				if errors.Is(err, pluginsdk.ErrConfigConflict) && errors.As(err, &conflictErr) {
+					w.Header().Set(pluginsdk.HeaderETag, conflictErr.CurrentETag)
+					w.Header().Set(pluginsdk.HeaderConfigRevision, conflictErr.CurrentRevision)
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"success":          false,
+						"message":          conflictErr.Message,
+						"current_revision": conflictErr.CurrentRevision,
+						"etag":             conflictErr.CurrentETag,
+						"leaked_api_key":   r.Header.Get("X-API-KEY"),
+						"leaked_xff":       r.Header.Get("X-Forwarded-For"),
+					})
+					return
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": err.Error()})
+				return
+			}
+			w.Header().Set(pluginsdk.HeaderETag, "\"cfg-rev-"+newRev+"\"")
+			w.Header().Set(pluginsdk.HeaderConfigRevision, newRev)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":        true,
+				"leaked_api_key": r.Header.Get("X-API-KEY"),
+				"leaked_xff":     r.Header.Get("X-Forwarded-For"),
+			})
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
 
 	_ = http.Serve(ln, mux)
 }
@@ -492,7 +551,65 @@ permissions:
 			uncondResp.Header.Get("ETag"), uncondResp.Header.Get("X-Config-Revision"))
 	}
 
-	// 8. 校验 OpenAPI 文档已记录 GET/PUT /api/v1/plugin/{id} 的 CAS 头与 412 响应
+	// 8. 验证 /api/v1/plugin/{id}/action/* 真实链路：透传入站 If-Match / X-Config-Revision、剥离敏感头，
+	//    并将插件返回的 ETag / X-Config-Revision 与 412 状态码完整透传回浏览器（DeclarativeRenderer CAS 闭环）
+	actGetResp, actGetBody := doReq(http.MethodGet, "/api/v1/plugin/CasE2EDemo/action/config", nil, nil)
+	if actGetResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /action/config 失败: status=%d body=%s", actGetResp.StatusCode, string(actGetBody))
+	}
+	if actGetResp.Header.Get("ETag") != `"cfg-rev-3"` || actGetResp.Header.Get("X-Config-Revision") != "3" {
+		t.Fatalf("GET /action/config 响应头未透传 ETag/X-Config-Revision: ETag=%q rev=%q",
+			actGetResp.Header.Get("ETag"), actGetResp.Header.Get("X-Config-Revision"))
+	}
+
+	actStaleResp, actStaleBody := doReq(http.MethodPut, "/api/v1/plugin/CasE2EDemo/action/config", map[string]any{
+		"enabled":     true,
+		"admin_field": "stale-via-action",
+	}, map[string]string{
+		"If-Match":        `"cfg-rev-1"`,
+		"X-API-KEY":       "should-not-leak-to-plugin",
+		"X-Forwarded-For": "10.0.0.9",
+	})
+	if actStaleResp.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("过期 If-Match 调用 /action/config 期望 412，实际 status=%d body=%s", actStaleResp.StatusCode, string(actStaleBody))
+	}
+	if actStaleResp.Header.Get("ETag") != `"cfg-rev-3"` || actStaleResp.Header.Get("X-Config-Revision") != "3" {
+		t.Fatalf("412 /action/config 响应头未透传最新 ETag/X-Config-Revision: ETag=%q rev=%q",
+			actStaleResp.Header.Get("ETag"), actStaleResp.Header.Get("X-Config-Revision"))
+	}
+	var actStalePayload map[string]any
+	if err := json.Unmarshal(actStaleBody, &actStalePayload); err != nil {
+		t.Fatal(err)
+	}
+	if actStalePayload["leaked_api_key"] != "" || actStalePayload["leaked_xff"] != "" {
+		t.Fatalf("/action/config 不得向插件透传 X-API-KEY 或 X-Forwarded-For: %+v", actStalePayload)
+	}
+
+	actOkResp, actOkBody := doReq(http.MethodPut, "/api/v1/plugin/CasE2EDemo/action/config", map[string]any{
+		"enabled":      true,
+		"admin_field":  "updated-via-action-v4",
+		"plugin_field": "merged-by-plugin",
+	}, map[string]string{
+		"If-Match":        `"cfg-rev-3"`,
+		"X-API-KEY":       "should-not-leak-to-plugin",
+		"X-Forwarded-For": "10.0.0.9",
+	})
+	if actOkResp.StatusCode != http.StatusOK {
+		t.Fatalf("匹配 If-Match 调用 /action/config 失败: status=%d body=%s", actOkResp.StatusCode, string(actOkBody))
+	}
+	if actOkResp.Header.Get("ETag") != `"cfg-rev-4"` || actOkResp.Header.Get("X-Config-Revision") != "4" {
+		t.Fatalf("成功 /action/config 响应头期望 rev=4: ETag=%q rev=%q",
+			actOkResp.Header.Get("ETag"), actOkResp.Header.Get("X-Config-Revision"))
+	}
+	var actOkPayload map[string]any
+	if err := json.Unmarshal(actOkBody, &actOkPayload); err != nil {
+		t.Fatal(err)
+	}
+	if actOkPayload["leaked_api_key"] != "" || actOkPayload["leaked_xff"] != "" {
+		t.Fatalf("/action/config 成功路径不得透传敏感头: %+v", actOkPayload)
+	}
+
+	// 9. 校验 OpenAPI 文档已记录 GET/PUT /api/v1/plugin/{id} 的 CAS 头与 412 响应
 	rawDoc, err := json.Marshal(srv.buildOpenAPISpec("test"))
 	if err != nil {
 		t.Fatal(err)
