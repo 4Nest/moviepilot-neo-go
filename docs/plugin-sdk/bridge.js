@@ -2,7 +2,9 @@
   'use strict';
 
   var CHANNEL = 'mp-plugin-bridge';
-  var VERSION = 1;
+  var VERSION_V1 = 1;
+  var VERSION_V2 = 2;
+  var VERSION = VERSION_V2;
   var NONCE_PARAM = 'mp_bridge_nonce';
   var DEFAULT_TIMEOUT_MS = 30000;
   var CSS_TOKEN_NAME_RE = /^--[a-z0-9-]+$/;
@@ -63,13 +65,17 @@
     var resizeObserver = null;
     var destroyed = false;
     var sentUnload = false;
-    // 仅在文档初始化阶段捕获一次 per-document nonce 并保存在闭包中，不暴露到全局对象
+    // 仅在文档初始化阶段捕获一次 per-document nonce 并保存在闭包中，不暴露到全局对象；
+    // 检测到非空 #mp_bridge_nonce 时进入 Bridge v2（nonce + MessageChannel 专属端口隔离）；
+    // 未检测到 #mp_bridge_nonce 时自动进入 Bridge v1 兼容模式（适配 v1.0.16 等旧宿主，经 window.postMessage 通信）。
     var bridgeNonce = extractBridgeNonce(win);
+    var isV2Mode = Boolean(bridgeNonce);
+    var protocolVersion = isV2Mode ? VERSION_V2 : VERSION_V1;
     var bridgePort = null;
     var pendingTransferPort = null;
     var portHandshakeSent = false;
 
-    if (typeof win.MessageChannel === 'function') {
+    if (isV2Mode && typeof win.MessageChannel === 'function') {
       try {
         var ch = new win.MessageChannel();
         if (ch && ch.port1 && ch.port2 && typeof ch.port1.postMessage === 'function') {
@@ -83,7 +89,7 @@
     }
 
     function buildOutbound(msg) {
-      if (!bridgeNonce) {
+      if (!isV2Mode) {
         return msg;
       }
       var outbound = Object.create(null);
@@ -126,10 +132,10 @@
       }
       var readyMsg = buildOutbound({
         channel: CHANNEL,
-        version: VERSION,
+        version: protocolVersion,
         type: 'ready',
       });
-      if (bridgePort && pendingTransferPort) {
+      if (isV2Mode && bridgePort && pendingTransferPort) {
         var portToTransfer = pendingTransferPort;
         pendingTransferPort = null;
         try {
@@ -211,7 +217,7 @@
       lastReportedHeight = h;
       postToHost({
         channel: CHANNEL,
-        version: VERSION,
+        version: protocolVersion,
         type: 'resize',
         height: h,
       });
@@ -358,7 +364,7 @@
         };
         postToHost({
           channel: CHANNEL,
-          version: VERSION,
+          version: protocolVersion,
           type: 'request',
           id: id,
           method: method,
@@ -510,11 +516,11 @@
     }
 
     function handlePageHide() {
-      if (!sentUnload && !destroyed && bridgeNonce) {
+      if (!sentUnload && !destroyed && isV2Mode) {
         sentUnload = true;
         postToHost({
           channel: CHANNEL,
-          version: VERSION,
+          version: protocolVersion,
           type: 'unload',
         });
       }
@@ -532,7 +538,7 @@
 
     return {
       channel: CHANNEL,
-      version: VERSION,
+      version: protocolVersion,
       request: request,
       fetch: bridgeFetch,
       callAction: function (action, init) {
@@ -611,7 +617,8 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       MP_PLUGIN_BRIDGE_CHANNEL: CHANNEL,
-      MP_PLUGIN_BRIDGE_VERSION: VERSION,
+      MP_PLUGIN_BRIDGE_LEGACY_VERSION: VERSION_V1,
+      MP_PLUGIN_BRIDGE_VERSION: VERSION_V2,
       createBridge: createBridge,
     };
   }

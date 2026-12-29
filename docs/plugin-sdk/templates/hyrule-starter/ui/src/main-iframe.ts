@@ -11,4 +11,4 @@ const root = document.getElementById('app')!
 const bridge = createIframeBridge('HyruleSubtitleStarter')
 const app = createApp(App, { bridge })
 app.mount(root)
-observeIframeHeight(root)
+observeIframeHeight(root, bridge)

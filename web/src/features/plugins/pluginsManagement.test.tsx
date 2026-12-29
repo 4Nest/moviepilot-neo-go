@@ -17,7 +17,7 @@ import { PluginUninstallDialog } from '@/features/plugins/PluginUninstallDialog'
 import PluginsPage from '@/features/plugins/PluginsPage'
 import { DeclarativeRenderer, type DeclarativeSchema } from '@/plugin-runtime/DeclarativeRenderer'
 import { EsmPluginMount, type EsmModuleExports } from '@/plugin-runtime/EsmPluginMount'
-import { MP_PLUGIN_BRIDGE_CHANNEL, extractBridgeNonceFromUrl } from '@/plugin-runtime/hostBridge'
+import { MP_PLUGIN_BRIDGE_CHANNEL, MP_PLUGIN_BRIDGE_VERSION, extractBridgeNonceFromUrl } from '@/plugin-runtime/hostBridge'
 import { useUIStore } from '@/stores/uiStore'
 
 function renderWithProviders(ui: React.ReactElement) {
@@ -1256,14 +1256,14 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
       const bridgeNonce = extractBridgeNonceFromUrl(iframe.getAttribute('src'))
       expect(bridgeNonce).toBeTruthy()
 
-      // 先完成带合法 nonce 的文档握手
+      // 先完成带合法 nonce 的 Bridge v2 文档握手
       window.dispatchEvent(
         new MessageEvent('message', {
           origin: 'null',
           source: fakeContentWindow as unknown as Window,
           data: {
             channel: MP_PLUGIN_BRIDGE_CHANNEL,
-            version: 1,
+            version: MP_PLUGIN_BRIDGE_VERSION,
             type: 'ready',
             nonce: bridgeNonce,
           },
@@ -1277,7 +1277,7 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
           source: fakeContentWindow as unknown as Window,
           data: {
             channel: MP_PLUGIN_BRIDGE_CHANNEL,
-            version: 1,
+            version: MP_PLUGIN_BRIDGE_VERSION,
             type: 'request',
             id: 'req-get-1',
             nonce: bridgeNonce,
@@ -1296,7 +1296,7 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
           source: fakeContentWindow as unknown as Window,
           data: {
             channel: MP_PLUGIN_BRIDGE_CHANNEL,
-            version: 1,
+            version: MP_PLUGIN_BRIDGE_VERSION,
             type: 'request',
             id: 'req-post-1',
             nonce: bridgeNonce,

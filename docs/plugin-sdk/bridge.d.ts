@@ -1,5 +1,10 @@
 export const MP_PLUGIN_BRIDGE_CHANNEL = 'mp-plugin-bridge'
-export const MP_PLUGIN_BRIDGE_VERSION = 1
+export const MP_PLUGIN_BRIDGE_LEGACY_VERSION = 1
+export const MP_PLUGIN_BRIDGE_VERSION = 2
+
+export type PluginBridgeProtocolVersion =
+  | typeof MP_PLUGIN_BRIDGE_LEGACY_VERSION
+  | typeof MP_PLUGIN_BRIDGE_VERSION
 
 export type PluginBridgeTheme = 'dark' | 'light'
 
@@ -49,7 +54,8 @@ export interface BridgeToastAPI {
 
 export interface MPPluginBridgeClient {
   readonly channel: typeof MP_PLUGIN_BRIDGE_CHANNEL
-  readonly version: typeof MP_PLUGIN_BRIDGE_VERSION
+  /** 运行时依据宿主是否下发 #mp_bridge_nonce 自动协商的协议版本（2=Bridge v2，1=v1.0.16 兼容模式） */
+  readonly version: PluginBridgeProtocolVersion
   request<T = unknown>(method: PluginBridgeMethod, payload?: Record<string, unknown>, timeoutMs?: number): Promise<T>
   fetch(path: string, init?: BridgeFetchInit): Promise<BridgeFetchResponse>
   callAction<T = unknown>(action: string, init?: BridgeActionInit): Promise<T>
