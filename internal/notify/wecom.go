@@ -432,7 +432,16 @@ func (w *WeComClient) Send(ctx context.Context, msg domain.NotificationMessage) 
 	if strings.TrimSpace(msg.Title) == "" && strings.TrimSpace(msg.Text) == "" {
 		return "", errors.New("企业微信消息标题与正文不能同时为空")
 	}
-	toUser := w.resolveToUser(msg.UserID)
+	var toUser string
+	if msg.AdminOnly {
+		uid := strings.TrimSpace(msg.UserID)
+		if uid == "" || strings.EqualFold(uid, "@all") {
+			return "", nonRetryableNotifyError("仅管理员通知缺少有效企业微信管理员 UserID（Fail-Closed，禁止广播 @all）")
+		}
+		toUser = uid
+	} else {
+		toUser = w.resolveToUser(msg.UserID)
+	}
 
 	switch w.msgType {
 	case "markdown":

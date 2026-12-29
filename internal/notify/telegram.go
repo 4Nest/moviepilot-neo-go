@@ -886,9 +886,21 @@ func (t *TelegramClient) Send(ctx context.Context, msg domain.NotificationMessag
 			msg.RichHTML = rendered.RichHTML
 		}
 	}
-	chatID, err := t.resolveChatID(msg.UserID)
-	if err != nil {
-		return "", err
+	var (
+		chatID string
+		err    error
+	)
+	if msg.AdminOnly {
+		var ok bool
+		chatID, ok = ParsePositiveTelegramUserID(msg.UserID)
+		if !ok {
+			return "", nonRetryableNotifyError("仅管理员通知缺少有效 Telegram 管理员私聊 ID（Fail-Closed，禁止回退默认频道）")
+		}
+	} else {
+		chatID, err = t.resolveChatID(msg.UserID)
+		if err != nil {
+			return "", err
+		}
 	}
 	richButtons := t.sanitizeRichButtons(ActionButtonsToRich(msg.Buttons))
 

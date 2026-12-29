@@ -886,6 +886,7 @@ func TestConfigHotReloadDownloadersAndNotifiers(t *testing.T) {
 			"config": map[string]any{
 				"TELEGRAM_TOKEN":        "123456:TEST_BOT_TOKEN",
 				"TELEGRAM_CHAT_ID":      "999001",
+				"TELEGRAM_ADMINS":       "888001",
 				"TELEGRAM_API_URL":      mockTG.URL,
 				"TELEGRAM_RICH_MESSAGE": "true",
 			},
@@ -941,13 +942,28 @@ func TestConfigHotReloadDownloadersAndNotifiers(t *testing.T) {
 	})
 
 	tgMu.Lock()
-	joined := strings.Join(tgMsgs, "\n")
+	capturedMsgs := append([]string(nil), tgMsgs...)
 	tgMu.Unlock()
+	joined := strings.Join(capturedMsgs, "\n")
 	if !strings.Contains(joined, "黑神话") || !strings.Contains(joined, "S01") {
 		t.Fatalf("推送通知缺少片名或季集信息: %s", joined)
 	}
 	if strings.Contains(joined, "topsecret999") || strings.Contains(joined, "mykey888") {
 		t.Fatalf("推送通知严禁泄漏任何凭据明文: %s", joined)
+	}
+	failSentToAdmin := false
+	for _, raw := range capturedMsgs {
+		if strings.Contains(raw, "整理失败") {
+			if strings.Contains(raw, `"chat_id":"999001"`) || strings.Contains(raw, `"chat_id":999001`) {
+				t.Fatalf("整理失败通知严禁泄露至默认 TELEGRAM_CHAT_ID(999001): %s", raw)
+			}
+			if strings.Contains(raw, `"chat_id":"888001"`) || strings.Contains(raw, `"chat_id":888001`) {
+				failSentToAdmin = true
+			}
+		}
+	}
+	if !failSentToAdmin {
+		t.Fatalf("期望整理失败通知定向投递管理员 888001，实际消息=%v", capturedMsgs)
 	}
 
 	// 5. 热更新 TMDB_API_KEY（切换为 v4 Bearer Token，再清空回退公开 v3 Key）

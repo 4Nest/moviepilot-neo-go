@@ -380,6 +380,9 @@ func (a *AppPushClient) CloseIdleConnections() {
 
 // Send 按配置的 provider 分发到 Bark / Webhook / Gotify / PushPlus，发送前强制通过 SSRF 校验。
 func (a *AppPushClient) Send(ctx context.Context, msg domain.NotificationMessage) (string, error) {
+	if msg.AdminOnly {
+		return "", nonRetryableNotifyError("公共推送渠道不支持仅管理员定向通知（Fail-Closed）")
+	}
 	var rendered *RenderedNotificationContent
 	if msg.Content != nil {
 		msg, rendered = applyStructuredContentToMessage(msg)
