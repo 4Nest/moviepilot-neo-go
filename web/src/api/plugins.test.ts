@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api/client'
 import {
   PLUGIN_CONFIG_CONFLICT_MESSAGE,
+  computeCatalogAddedPermissions,
   describePermission,
   fetchPluginCatalog,
   formatConfigIfMatch,
@@ -347,5 +348,121 @@ describe('Issue #502: 插件配置 GET/PUT revision 与 If-Match CAS 契约', ()
     expect(apiErr.message).toBe(PLUGIN_CONFIG_CONFLICT_MESSAGE)
     expect(apiErr.configRevision).toBe('5')
     expect(apiErr.etag).toBe('"cfg-rev-5"')
+  })
+})
+
+describe('Issue #505: 标准权限中文文案全覆盖与目录新增权限 diff 计算', () => {
+  it('全部 27 项标准静态权限及动态 plugin:call 均具备中文名称与用途说明（无裸权限 key 回退）', () => {
+    const allStandardPerms = [
+      'kv:read',
+      'kv:write',
+      'config:read',
+      'config:write',
+      'downloader:read',
+      'downloader:write',
+      'mediaserver:read',
+      'mediaserver:write',
+      'transfer:read',
+      'transfer:write',
+      'notify:read',
+      'notify:send',
+      'subscribe:read',
+      'subscribe:write',
+      'user:read',
+      'user:write',
+      'event:emit',
+      'storage:read',
+      'storage:write',
+      'storage:delete',
+      'storage:move',
+      'media:recognize',
+      'metadata:read',
+      'net:fetch',
+      'site:read',
+      'site:fetch',
+      'ui:esm',
+    ]
+
+    for (const perm of allStandardPerms) {
+      const desc = describePermission(perm)
+      expect(desc.name, `${perm} 不应回退为裸权限 key`).not.toBe(perm)
+      expect(desc.description, `${perm} 应具备中文说明`).not.toContain(`授予插件访问宿主能力 ${perm}`)
+    }
+
+    const transferWrite = describePermission('transfer:write')
+    expect(transferWrite.name).toBe('删除整理历史记录')
+    expect(transferWrite.risk).toBe('high')
+    expect(transferWrite.high_risk).toBe(true)
+    expect(isHighRiskPermission('transfer:write')).toBe(true)
+
+    const crossCall = describePermission('plugin:call:SeedCleaner')
+    expect(crossCall.name).toContain('SeedCleaner')
+    expect(crossCall.high_risk).toBe(true)
+  })
+
+  it('fetchPluginCatalog 保留 added_permissions / added_risks / current_granted 且 computeCatalogAddedPermissions 精准计算增量', async () => {
+    vi.spyOn(api, 'get').mockResolvedValueOnce({
+      success: true,
+      data: {
+        registries: [],
+        plugins: [
+          {
+            id: 'NetNotifyDemo',
+            name: '网络推送演示',
+            version: '1.2.0',
+            installed: true,
+            installed_version: '1.1.0',
+            upgradable: true,
+            permissions: ['metadata:read', 'net:fetch'],
+            added_permissions: ['net:fetch'],
+            added_risks: [
+              {
+                permission: 'net:fetch',
+                label: '外发公网 HTTP 请求',
+                risk_level: 'medium',
+                high_risk: false,
+                description: '通过宿主受 SSRF 保护的外网代发网关发起公网请求。',
+              },
+            ],
+            current_granted: ['metadata:read'],
+          },
+        ],
+      },
+    })
+
+    const res = await fetchPluginCatalog()
+    expect(res.items).toHaveLength(1)
+    expect(res.items[0].added_permissions).toEqual(['net:fetch'])
+    expect(res.items[0].current_granted).toEqual(['metadata:read'])
+
+    const added = computeCatalogAddedPermissions(res.items[0])
+    expect(added).toHaveLength(1)
+    expect(added[0].permission).toBe('net:fetch')
+    expect(added[0].name).toBe('外发公网 HTTP 请求')
+    expect(added[0].is_new).toBe(true)
+
+    // 当服务端未传 added_permissions 时，依据本地已授予权限快照兜底算出增量；完全覆盖时返回空数组
+    const fallbackAdded = computeCatalogAddedPermissions(
+      {
+        installed: true,
+        permissions: ['metadata:read', 'storage:move'],
+      },
+      {
+        permissions: ['metadata:read'],
+        granted_permissions: ['metadata:read'],
+        grant_status: 'granted',
+      },
+    )
+    expect(fallbackAdded.map(p => p.permission)).toEqual(['storage:move'])
+
+    const noAdded = computeCatalogAddedPermissions(
+      {
+        installed: true,
+        permissions: ['metadata:read'],
+        current_granted: ['metadata:read', 'kv:read'],
+      },
+      null,
+    )
+    expect(noAdded).toEqual([])
   })
 })

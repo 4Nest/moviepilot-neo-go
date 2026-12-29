@@ -605,13 +605,14 @@ func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request) {
 		PluginID             string   `json:"plugin_id"`
 		ConfirmedPermissions []string `json:"confirmed_permissions"`
 		GrantedPermissions   []string `json:"granted_permissions"`
+		AllowPartialGrants   bool     `json:"allow_partial_grants"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "安装请求参数无效")
 		return
 	}
 	perms := req.ConfirmedPermissions
-	if len(perms) == 0 && len(req.GrantedPermissions) > 0 {
+	if perms == nil && req.GrantedPermissions != nil {
 		perms = req.GrantedPermissions
 	}
 	actor := ""
@@ -622,6 +623,7 @@ func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request) {
 		RegistryID:           req.RegistryID,
 		PluginID:             req.PluginID,
 		ConfirmedPermissions: perms,
+		AllowPartialGrants:   req.AllowPartialGrants,
 		Actor:                actor,
 	})
 	if err != nil {
@@ -698,12 +700,13 @@ func (s *Server) handleUploadPluginArchive(w http.ResponseWriter, r *http.Reques
 	if len(perms) == 0 {
 		perms = parsePermissionsFormValue(r.FormValue("granted_permissions"))
 	}
+	allowPartial := parseBoolFlag(r.FormValue("allow_partial_grants")) || parseBoolFlag(r.URL.Query().Get("allow_partial_grants"))
 	p, _ := PrincipalFromContext(r.Context())
 	actor := ""
 	if p != nil && p.User != nil {
 		actor = p.User.Name
 	}
-	detail, err := s.deps.PluginManager.InstallFromArchive(r.Context(), tmpPath, origName, perms, actor)
+	detail, err := s.deps.PluginManager.InstallFromArchiveWithOptions(r.Context(), tmpPath, origName, perms, actor, allowPartial)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, pluginhost.ErrPluginInstallInProgress) {

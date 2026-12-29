@@ -38,15 +38,19 @@ import {
 import {
   addPluginRegistry,
   compareSemver,
+  computeCatalogAddedPermissions,
   deletePluginRegistry,
   fetchPluginCatalog,
+  inspectPluginInstall,
   inspectUploadedPluginArchive,
+  installPlugin,
   listPluginRegistries,
   savePluginDownloadProxy,
   type InstalledPlugin,
   type PluginCatalogEntry,
   type PluginInstallInspectRequest,
   type PluginInstallInspectResult,
+  type PluginPermissionDescriptor,
   type PluginRegistrySource,
 } from '@/api/plugins'
 import type { PluginTrustLevel } from '@/plugin-runtime/hostBridge'
@@ -123,6 +127,7 @@ export function PluginRegistryDrawer({
   const [inspectReq, setInspectReq] = useState<PluginInstallInspectRequest | null>(null)
   const [uploadInspect, setUploadInspect] = useState<PluginInstallInspectResult | null>(null)
   const [uploadPendingFile, setUploadPendingFile] = useState<File | null>(null)
+  const [upgradingKey, setUpgradingKey] = useState<string | null>(null)
 
   const registriesQ = useQuery({
     queryKey: ['plugin', 'registries'],
@@ -164,6 +169,15 @@ export function PluginRegistryDrawer({
       const installedVersion = item.installed_version || local?.version
       const versionRelation = classifyVersionRelation(installed, item.version, installedVersion)
       const upgradable = versionRelation === 'upgrade'
+      const addedPermissions: PluginPermissionDescriptor[] = upgradable
+        ? computeCatalogAddedPermissions(
+            {
+              ...item,
+              installed,
+            },
+            local,
+          )
+        : []
       const sourceLink =
         resolveSafeExternalUrl(item.homepage) ||
         resolveSafeExternalUrl(item.author_url) ||
@@ -174,6 +188,7 @@ export function PluginRegistryDrawer({
         installed_version: installedVersion,
         upgradable,
         versionRelation,
+        addedPermissions,
         sourceLink,
       }
     })
@@ -244,8 +259,8 @@ export function PluginRegistryDrawer({
     onError: err => toast.error(err instanceof Error ? err.message : '插件归档包预检失败'),
   })
 
-  const openCatalogInstall = (entry: PluginCatalogEntry) => {
-    setUploadInspect(null)
+  const openCatalogInstall = (entry: PluginCatalogEntry, preloadedInspect?: PluginInstallInspectResult | null) => {
+    setUploadInspect(preloadedInspect || null)
     setUploadPendingFile(null)
     setInspectReq({
       plugin_id: entry.id,
@@ -254,6 +269,63 @@ export function PluginRegistryDrawer({
       package_url: entry.package_url,
     })
     setPermDialogOpen(true)
+  }
+
+  const directUpgradeMut = useMutation({
+    mutationFn: async (entry: PluginCatalogEntry & { addedPermissions: PluginPermissionDescriptor[] }) => {
+      const key = `${entry.registry_id}:${entry.id}:${entry.version}`
+      setUpgradingKey(key)
+      const inspect = await inspectPluginInstall({
+        plugin_id: entry.id,
+        registry_id: entry.registry_id || undefined,
+        version: entry.version || undefined,
+        package_url: entry.package_url,
+      })
+      const needsApproval =
+        inspect.trust_level === 'community' ||
+        !inspect.is_upgrade ||
+        !inspect.compatible ||
+        !inspect.platform_supported ||
+        inspect.added_permissions.length > 0 ||
+        inspect.missing_binaries.length > 0 ||
+        Boolean(inspect.fetched_via_proxy) ||
+        Boolean(inspect.warnings && inspect.warnings.length > 0)
+
+      if (needsApproval) {
+        return { mode: 'dialog' as const, entry, inspect }
+      }
+
+      await installPlugin({
+        plugin_id: inspect.plugin_id,
+        registry_id: inspect.registry_id || entry.registry_id || undefined,
+        version: inspect.version || entry.version || undefined,
+        confirmed_permissions: inspect.declared_permissions,
+        granted_permissions: inspect.declared_permissions,
+        upload_token: inspect.upload_token,
+      })
+      return { mode: 'upgraded' as const, entry, inspect }
+    },
+    onSuccess: result => {
+      if (result.mode === 'dialog') {
+        openCatalogInstall(result.entry, result.inspect)
+        return
+      }
+      toast.success(`已升级插件 ${result.inspect.name || result.entry.name} 至 v${result.inspect.version || result.entry.version}`)
+      void queryClient.invalidateQueries({ queryKey: ['plugin'] })
+      onInstalledChange?.()
+    },
+    onError: err => {
+      toast.error(err instanceof Error ? err.message : '升级插件失败，请检查网络或插件包后重试')
+    },
+    onSettled: () => setUpgradingKey(null),
+  })
+
+  const handleUpgradeClick = (entry: PluginCatalogEntry & { addedPermissions: PluginPermissionDescriptor[] }) => {
+    if (entry.trust_level === 'community' || entry.addedPermissions.length > 0) {
+      openCatalogInstall(entry)
+      return
+    }
+    directUpgradeMut.mutate(entry)
   }
 
   const handleFileChange = (file?: File | null) => {
@@ -399,9 +471,11 @@ export function PluginRegistryDrawer({
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {filteredCatalog.map(entry => {
+                      const entryKey = `${entry.registry_id}:${entry.id}:${entry.version}`
+                      const isDirectUpgrading = upgradingKey === entryKey
                       return (
                         <div
-                          key={`${entry.registry_id}:${entry.id}:${entry.version}`}
+                          key={entryKey}
                           className="mp-card p-4 flex flex-col justify-between gap-2"
                         >
                           <div className="space-y-2 min-w-0">
@@ -426,7 +500,13 @@ export function PluginRegistryDrawer({
                                     {!entry.platform_supported ? '架构不符' : '不兼容'}
                                   </Button>
                                 ) : entry.versionRelation === 'upgrade' ? (
-                                  <Button size="xs" variant="primary" onClick={() => openCatalogInstall(entry)}>
+                                  <Button
+                                    size="xs"
+                                    variant="primary"
+                                    loading={isDirectUpgrading}
+                                    disabled={Boolean(upgradingKey && !isDirectUpgrading)}
+                                    onClick={() => handleUpgradeClick(entry)}
+                                  >
                                     <ArrowUpCircle className="h-3.5 w-3.5" />
                                     升级
                                   </Button>
@@ -488,6 +568,16 @@ export function PluginRegistryDrawer({
                               {entry.versionRelation === 'upgrade' && entry.installed_version && (
                                 <Badge tone="accent">
                                   可升级 v{entry.installed_version} → v{entry.version}
+                                </Badge>
+                              )}
+                              {entry.versionRelation === 'upgrade' && entry.addedPermissions.length > 0 && (
+                                <Badge
+                                  tone="warn"
+                                  title={entry.addedPermissions
+                                    .map(p => `${p.name}（${p.permission}）`)
+                                    .join('、')}
+                                >
+                                  新增 {entry.addedPermissions.length} 项权限
                                 </Badge>
                               )}
                               {entry.versionRelation === 'switch' && entry.installed_version && (
