@@ -4,6 +4,7 @@ package metadata
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 
 const (
 	SourceTMDB         = "tmdb"
+	SourceIMDB         = "imdb"
 	SourceTVDB         = "tvdb"
 	SourceDouban       = "douban"
 	SourceBangumi      = "bangumi"
@@ -25,9 +27,25 @@ const (
 )
 
 var (
+	// ErrInvalidIMDBID 表示调用方提供的 IMDB ID 格式不合法（期望标准 tt+数字 格式）。
+	ErrInvalidIMDBID = errors.New("无效的 IMDB ID")
+	// ErrMetadataProviderUnavailable 表示所需元数据上游未配置或暂不可用。
+	ErrMetadataProviderUnavailable = errors.New("元数据提供者未配置或暂不可用")
+
 	reFourDigitYear = regexp.MustCompile(`\b(19\d{2}|20\d{2}|21\d{2})\b`)
 	reDigitsOnly    = regexp.MustCompile(`^\d+$`)
+	reValidIMDBID   = regexp.MustCompile(`^tt\d{1,12}$`)
 )
+
+// NormalizeIMDBID 规范化并严格校验标准 IMDb ID（如 tt0133093），拒绝路径分隔符、查询串或非数字非法输入。
+func NormalizeIMDBID(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	norm := strings.ToLower(trimmed)
+	if !reValidIMDBID.MatchString(norm) {
+		return "", fmt.Errorf("%w: %q（期望格式如 tt0133093）", ErrInvalidIMDBID, trimmed)
+	}
+	return norm, nil
+}
 
 // EpisodeAirInfo 表示单集播出日历元数据（供订阅追更与日历视图共用）。
 type EpisodeAirInfo struct {

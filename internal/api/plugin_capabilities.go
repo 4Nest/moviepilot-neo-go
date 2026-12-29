@@ -3241,33 +3241,99 @@ func mediaInfoToPluginCandidate(m *domain.MediaInfo) pluginsdk.MediaCandidate {
 	}
 }
 
-func (a *pluginMediaSearchAdapter) SearchMedia(ctx context.Context, req pluginsdk.MediaSearchRequest) (*pluginsdk.MediaSearchResponse, error) {
-	if a.mediaChain == nil {
-		return &pluginsdk.MediaSearchResponse{Items: []pluginsdk.MediaCandidate{}}, nil
+func normalizeMediaSearchSource(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "imdb", "imdb_id":
+		return metadata.SourceIMDB
+	default:
+		return s
 	}
+}
+
+func (a *pluginMediaSearchAdapter) SearchMedia(ctx context.Context, req pluginsdk.MediaSearchRequest) (*pluginsdk.MediaSearchResponse, error) {
 	mtype := domain.NormalizeMediaType(req.Type)
-	src := strings.ToLower(strings.TrimSpace(req.Source))
+	src := normalizeMediaSearchSource(req.Source)
 	mid := strings.TrimSpace(req.MediaID)
+	rawIMDB := strings.TrimSpace(req.IMDBID)
+
+	imdbRequested := src == metadata.SourceIMDB
 	if mid == "" {
 		switch {
-		case req.TMDBID > 0:
-			src = "tmdb"
+		case src == metadata.SourceIMDB:
+			mid = rawIMDB
+		case src == metadata.SourceTMDB && req.TMDBID > 0:
 			mid = strconv.Itoa(req.TMDBID)
+		case src == metadata.SourceDouban && strings.TrimSpace(req.DoubanID) != "":
+			mid = strings.TrimSpace(req.DoubanID)
+		case src == metadata.SourceBangumi && req.BangumiID > 0:
+			mid = strconv.Itoa(req.BangumiID)
+		case req.TMDBID > 0:
+			src = metadata.SourceTMDB
+			mid = strconv.Itoa(req.TMDBID)
+		case rawIMDB != "":
+			src = metadata.SourceIMDB
+			mid = rawIMDB
+			imdbRequested = true
 		case strings.TrimSpace(req.DoubanID) != "":
-			src = "douban"
+			src = metadata.SourceDouban
 			mid = strings.TrimSpace(req.DoubanID)
 		case req.BangumiID > 0:
-			src = "bangumi"
+			src = metadata.SourceBangumi
 			mid = strconv.Itoa(req.BangumiID)
 		}
 	}
+
+	if imdbRequested {
+		if mid == "" {
+			return nil, fmt.Errorf("%w: source=imdb 必须提供有效的 media_id 或 imdb_id", pluginhost.ErrMetadataInvalidParam)
+		}
+		normMid, err := metadata.NormalizeIMDBID(mid)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", pluginhost.ErrMetadataInvalidParam, err)
+		}
+		if rawIMDB != "" {
+			normField, ferr := metadata.NormalizeIMDBID(rawIMDB)
+			if ferr != nil {
+				return nil, fmt.Errorf("%w: %v", pluginhost.ErrMetadataInvalidParam, ferr)
+			}
+			if normField != normMid {
+				return nil, fmt.Errorf("%w: media_id(%s) 与 imdb_id(%s) 不一致", pluginhost.ErrMetadataInvalidParam, normMid, normField)
+			}
+		}
+		mid = normMid
+	}
+
+	if a.mediaChain == nil {
+		if imdbRequested {
+			return nil, fmt.Errorf("%w: 元数据检索链未初始化", pluginhost.ErrMetadataUnavailable)
+		}
+		return &pluginsdk.MediaSearchResponse{Items: []pluginsdk.MediaCandidate{}}, nil
+	}
+
 	if src != "" && mid != "" {
 		det, err := a.mediaChain.GetDetail(ctx, src, mid, mtype)
 		if err != nil {
+			if imdbRequested {
+				switch {
+				case errors.Is(err, metadata.ErrInvalidIMDBID):
+					return nil, fmt.Errorf("%w: %v", pluginhost.ErrMetadataInvalidParam, err)
+				case errors.Is(err, metadata.ErrMetadataProviderUnavailable):
+					return nil, fmt.Errorf("%w: %v", pluginhost.ErrMetadataUnavailable, err)
+				case errors.Is(err, metadata.ErrNoMetadataResult):
+					return nil, fmt.Errorf("%w: 无法通过 IMDB ID %s 匹配到影视条目", pluginhost.ErrMetadataNotFound, mid)
+				}
+			}
 			return nil, err
 		}
 		if det == nil {
+			if imdbRequested {
+				return nil, fmt.Errorf("%w: 无法通过 IMDB ID %s 匹配到影视条目", pluginhost.ErrMetadataNotFound, mid)
+			}
 			return &pluginsdk.MediaSearchResponse{Items: []pluginsdk.MediaCandidate{}}, nil
+		}
+		if imdbRequested && det.TMDBID <= 0 {
+			return nil, fmt.Errorf("%w: IMDB ID %s 未能转换为有效的 TMDB ID", pluginhost.ErrMetadataNotFound, mid)
 		}
 		// 若通过 douban/bangumi 查得详情但尚缺 TMDBID，再按标题+年份尝试对齐 TMDB 以便精确订阅
 		if det.TMDBID == 0 && strings.TrimSpace(det.Title) != "" {
@@ -3288,7 +3354,11 @@ func (a *pluginMediaSearchAdapter) SearchMedia(ctx context.Context, req pluginsd
 				}
 			}
 		}
-		return &pluginsdk.MediaSearchResponse{Items: []pluginsdk.MediaCandidate{mediaInfoToPluginCandidate(det)}}, nil
+		cand := mediaInfoToPluginCandidate(det)
+		if imdbRequested && strings.TrimSpace(cand.IMDBID) == "" {
+			cand.IMDBID = mid
+		}
+		return &pluginsdk.MediaSearchResponse{Items: []pluginsdk.MediaCandidate{cand}}, nil
 	}
 
 	kw := strings.TrimSpace(req.Keyword)

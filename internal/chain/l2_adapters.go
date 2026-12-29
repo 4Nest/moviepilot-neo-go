@@ -254,7 +254,13 @@ func (a *MetadataAggregatorAdapter) RefreshMediaDetail(ctx context.Context, sour
 }
 
 func (a *MetadataAggregatorAdapter) getMediaDetail(ctx context.Context, source string, mediaID string, mtype domain.MediaType, forceRefresh bool) (*domain.MediaInfo, error) {
+	normSource := strings.ToLower(strings.TrimSpace(source))
+	normMediaID := strings.TrimSpace(mediaID)
+	isIMDB := normSource == metadata.SourceIMDB || normSource == "imdb_id"
 	if a.agg == nil {
+		if isIMDB {
+			return nil, fmt.Errorf("%w: 元数据聚合器未初始化", metadata.ErrMetadataProviderUnavailable)
+		}
 		return nil, nil
 	}
 	// GetMediaDetail/RefreshMediaDetail 仅返回 MediaInfo（丢弃 Calendar），启用 Lightweight 且关闭日历拉取，
@@ -265,21 +271,39 @@ func (a *MetadataAggregatorAdapter) getMediaDetail(ctx context.Context, source s
 		IncludeCalendar: false,
 		ForceRefresh:    forceRefresh,
 	}
-	switch strings.ToLower(strings.TrimSpace(source)) {
+	switch normSource {
 	case metadata.SourceTMDB, "themoviedb", "tmdb_id":
-		q.TMDBID, _ = strconv.Atoi(mediaID)
+		q.TMDBID, _ = strconv.Atoi(normMediaID)
+	case metadata.SourceIMDB, "imdb_id":
+		normIMDB, err := metadata.NormalizeIMDBID(normMediaID)
+		if err != nil {
+			return nil, err
+		}
+		if !a.agg.HasTMDB() {
+			return nil, fmt.Errorf("%w: TMDB 未配置，无法将 IMDB ID %s 转换为 TMDB 详情", metadata.ErrMetadataProviderUnavailable, normIMDB)
+		}
+		q.IMDBID = normIMDB
 	case metadata.SourceDouban:
-		q.DoubanID = mediaID
+		q.DoubanID = normMediaID
 	case metadata.SourceTVDB:
-		q.TVDBID = mediaID
+		q.TVDBID = normMediaID
 	case metadata.SourceBangumi:
-		q.BangumiID, _ = strconv.Atoi(mediaID)
+		q.BangumiID, _ = strconv.Atoi(normMediaID)
 	case metadata.SourceAniList:
-		q.AniListID, _ = strconv.Atoi(mediaID)
+		q.AniListID, _ = strconv.Atoi(normMediaID)
 	}
 	res, err := a.agg.Scrape(ctx, q)
-	if err != nil || res == nil {
+	if err != nil {
 		return nil, err
+	}
+	if res == nil || res.Media == nil {
+		if isIMDB {
+			return nil, fmt.Errorf("%w: 未找到 IMDB ID %s 对应的影视详情", metadata.ErrNoMetadataResult, q.IMDBID)
+		}
+		return nil, nil
+	}
+	if isIMDB && res.Media.TMDBID <= 0 {
+		return nil, fmt.Errorf("%w: 无法将 IMDB ID %s 转换为有效的 TMDB ID", metadata.ErrNoMetadataResult, q.IMDBID)
 	}
 	return res.Media, nil
 }

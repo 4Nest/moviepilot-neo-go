@@ -561,21 +561,32 @@ func (a *Aggregator) scrapeUncached(
 	}
 
 	// 阶段 1：若缺少 TMDBID 但提供了 IMDBID / TVDBID，先利用 TMDB /find 完成外部 ID 互查
-	if a.tmdb != nil && a.tmdb.IsConfigured() && q.TMDBID <= 0 {
-		if strings.TrimSpace(q.IMDBID) != "" {
-			if found, err := a.tmdb.FindByExternalID(ctx, q.IMDBID, "imdb_id"); err == nil && found != nil && found.TMDBID > 0 {
-				q.TMDBID = found.TMDBID
-				if q.MediaType == "" || q.MediaType == domain.MediaTypeUnknown {
-					q.MediaType = found.Type
+	var imdbFindErr error
+	if q.TMDBID <= 0 {
+		if rawIMDB := strings.TrimSpace(q.IMDBID); rawIMDB != "" {
+			if !tmdbConfigured {
+				imdbFindErr = fmt.Errorf("%w: TMDB 未配置，无法转换 IMDB ID %s", ErrMetadataProviderUnavailable, rawIMDB)
+				recordErr("tmdb_find_imdb", imdbFindErr)
+			} else if normIMDB, normErr := NormalizeIMDBID(rawIMDB); normErr != nil {
+				imdbFindErr = normErr
+				recordErr("tmdb_find_imdb", normErr)
+			} else {
+				q.IMDBID = normIMDB
+				if found, err := a.tmdb.FindByExternalIDWithType(ctx, normIMDB, "imdb_id", q.MediaType); err == nil && found != nil && found.TMDBID > 0 {
+					q.TMDBID = found.TMDBID
+					if found.Type != "" && found.Type != domain.MediaTypeUnknown {
+						q.MediaType = found.Type
+					}
+				} else if err != nil {
+					imdbFindErr = err
+					recordErr("tmdb_find_imdb", err)
 				}
-			} else if err != nil {
-				recordErr("tmdb_find_imdb", err)
 			}
 		}
-		if q.TMDBID <= 0 && strings.TrimSpace(q.TVDBID) != "" {
-			if found, err := a.tmdb.FindByExternalID(ctx, q.TVDBID, "tvdb_id"); err == nil && found != nil && found.TMDBID > 0 {
+		if tmdbConfigured && q.TMDBID <= 0 && strings.TrimSpace(q.TVDBID) != "" {
+			if found, err := a.tmdb.FindByExternalIDWithType(ctx, q.TVDBID, "tvdb_id", q.MediaType); err == nil && found != nil && found.TMDBID > 0 {
 				q.TMDBID = found.TMDBID
-				if q.MediaType == "" || q.MediaType == domain.MediaTypeUnknown {
+				if found.Type != "" && found.Type != domain.MediaTypeUnknown {
 					q.MediaType = found.Type
 				}
 			} else if err != nil {
@@ -660,8 +671,10 @@ func (a *Aggregator) scrapeUncached(
 	if q.TMDBID <= 0 && strings.TrimSpace(q.DoubanID) == "" && strings.TrimSpace(q.TVDBID) == "" && q.BangumiID <= 0 && q.AniListID <= 0 {
 		kw := firstNonEmpty(q.CNName, q.SubtitleCNName, q.Title, q.ENName, q.OriginalTitle)
 		if kw == "" {
-			return nil, errors.New("刮削查询至少需要提供 ID 或片名")
-		}
+			if strings.TrimSpace(q.IMDBID) == "" {
+				return nil, errors.New("刮削查询至少需要提供 ID 或片名")
+			}
+		} else {
 		bangumiBridgeKW := ""
 		if a.tmdb != nil && a.tmdb.IsConfigured() {
 			best, bgmKW, err := a.resolveBestTMDBCandidateWithMeta(ctx, q)
@@ -746,6 +759,7 @@ func (a *Aggregator) scrapeUncached(
 					}
 				}
 			}
+		}
 		}
 	}
 
@@ -995,6 +1009,9 @@ func (a *Aggregator) scrapeUncached(
 		if len(errs) == 0 {
 			return nil, ErrNoMetadataResult
 		}
+		if imdbFindErr != nil && len(errs) == 1 && errs["tmdb_find_imdb"] != "" {
+			return nil, fmt.Errorf("IMDB 外部 ID 转换失败: %w", imdbFindErr)
+		}
 		return nil, fmt.Errorf("所有元数据来源均未返回结果: %v", errs)
 	}
 
@@ -1028,6 +1045,11 @@ func (a *Aggregator) scrapeUncached(
 	}
 	if len(usedSources) > 0 {
 		merged.Source = usedSources[0]
+	}
+	if merged.IMDBID == "" && strings.TrimSpace(q.IMDBID) != "" && bySource[SourceTMDB] != nil {
+		if normIMDB, err := NormalizeIMDBID(q.IMDBID); err == nil {
+			merged.IMDBID = normIMDB
+		}
 	}
 	if isLite {
 		pruneHeavyMediaExtra(merged.Extra)

@@ -145,6 +145,9 @@ type MediaLibraryExistsGateway interface {
 // ErrLibraryPolicyDenied 表示插件媒体库或封面解析请求触发宿主安全策略拦截（如 SSRF/非法外链/越权路径）。
 var ErrLibraryPolicyDenied = errors.New("媒体库安全策略拒绝访问")
 
+// ErrMetadataInvalidParam 表示元数据查询参数非法（如无效 IMDB ID，Host Bridge 映射为 HTTP 400）。
+var ErrMetadataInvalidParam = errors.New("元数据查询参数无效")
+
 // ErrMetadataNotFound 表示请求的 TMDB 剧集或指定季不存在（Host Bridge 映射为 HTTP 404）。
 var ErrMetadataNotFound = errors.New("未找到对应元数据条目")
 
@@ -290,7 +293,7 @@ type MetadataOptionsGateway interface {
 	GetMetadataOptions(ctx context.Context) (*pluginsdk.MetadataOptionsResponse, error)
 }
 
-// MediaSearchGateway 复用宿主聚合元数据通道（TMDB/Douban/Bangumi）进行外部 ID 解析或关键词检索。
+// MediaSearchGateway 复用宿主聚合元数据通道（TMDB/IMDB/Douban/TVDB/Bangumi/AniList）进行外部 ID 解析或关键词检索。
 type MediaSearchGateway interface {
 	SearchMedia(ctx context.Context, req pluginsdk.MediaSearchRequest) (*pluginsdk.MediaSearchResponse, error)
 }

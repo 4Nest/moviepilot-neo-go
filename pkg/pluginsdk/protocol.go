@@ -96,6 +96,8 @@ const (
 	HostFeatureTransferInterceptHook        = "hook.transfer_intercept.v1"
 	HostFeaturePluginDataResetHook          = "hook.plugin_data_reset.v1"
 	HostFeatureTMDBTVEpisodes             = "metadata.tmdb_episodes.v1"
+	// HostFeatureMetadataSearchIMDB 表示宿主 SearchMedia / GetDetail 支持 imdb 源及 imdb_id 字段转换并返回标准化影视详情（含 TMDB ID）。
+	HostFeatureMetadataSearchIMDB         = "metadata.search.imdb.v1"
 	HostFeatureDownloadContext            = "download.context.v1"
 	HostFeatureNetFetch                   = "net.fetch.v1"
 	HostFeatureStorageBridge              = "storage.bridge.v1"
@@ -877,12 +879,13 @@ type MetadataOptionsResponse struct {
 
 // MediaSearchRequest 请求宿主复用内置元数据通道搜索或按外部 ID 解析详情。
 type MediaSearchRequest struct {
-	Source    string `json:"source,omitempty"` // ""(自动) | tmdb | douban | bangumi
+	Source    string `json:"source,omitempty"` // ""(自动) | tmdb | imdb | douban | tvdb | bangumi | anilist
 	MediaID   string `json:"media_id,omitempty"`
 	Keyword   string `json:"keyword,omitempty"`
 	Type      string `json:"type,omitempty"` // 电影 | 电视剧
 	Year      string `json:"year,omitempty"`
 	TMDBID    int    `json:"tmdb_id,omitempty"`
+	IMDBID    string `json:"imdb_id,omitempty"`
 	DoubanID  string `json:"douban_id,omitempty"`
 	BangumiID int    `json:"bangumi_id,omitempty"`
 	Limit     int    `json:"limit,omitempty"`
