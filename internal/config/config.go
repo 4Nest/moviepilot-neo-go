@@ -121,7 +121,7 @@ var deprecatedExactKeys = map[string]bool{
 	"PYTHONPATH":                    true,
 	"DOH_ENABLE":                    true,
 	"DOH_RESOLVERS":                 true,
-	"ANIME_GENREIDS":                true,
+	"ANIME_GENREIDS":                true, // Neo 固定采用 TMDB 默认动漫类型 ID [16]，不提供覆写配置亦不向插件暴露
 	"AUTO_DOWNLOAD_USER":            true,
 	"DOWNLOAD_SUBTITLE":             true,
 	"MEDIA_RECOGNIZE_SHARE":         true,
