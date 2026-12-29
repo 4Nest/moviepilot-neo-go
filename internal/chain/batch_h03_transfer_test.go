@@ -514,8 +514,20 @@ func TestBatchH03_Loop6_04_CloudStrmFailurePreservesOldFileAndHistory(t *testing
 		if err == nil || out.Status {
 			t.Fatalf("上传后 STRM 写盘失败时 Execute 应返回失败: out=%+v err=%v", out, err)
 		}
-		if len(cloud.deletedFIDs) != 0 {
-			t.Fatalf("STRM 写盘失败时绝不能删除旧云端文件 fid-old-up，实际 deleted=%v", cloud.deletedFIDs)
+		for _, fid := range cloud.deletedFIDs {
+			if fid == "fid-old-up" {
+				t.Fatalf("STRM 写盘失败时绝不能删除旧云端文件 fid-old-up，实际 deleted=%v", cloud.deletedFIDs)
+			}
+		}
+		restoredOld := false
+		for _, act := range cloud.actions {
+			if act == "rename:fid-old-up->Test (2026).mkv" {
+				restoredOld = true
+				break
+			}
+		}
+		if !restoredOld {
+			t.Fatalf("STRM 写盘失败回滚应将旧备份 fid-old-up 还原回原名，实际 actions=%v", cloud.actions)
 		}
 		if len(hist.deletedIDs) != 0 {
 			t.Fatalf("STRM 写盘失败时绝不能删除旧历史 [88]，实际 deletedIDs=%v", hist.deletedIDs)

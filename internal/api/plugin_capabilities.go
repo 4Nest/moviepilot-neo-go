@@ -595,9 +595,26 @@ func isCloud115Slug(storage string) bool {
 	return s == "u115" || s == "115" || s == "cloud115"
 }
 
+func normalizePluginStorageSlug(storage string) string {
+	s := strings.ToLower(strings.TrimSpace(storage))
+	switch s {
+	case "", "local":
+		return "local"
+	case "u115", "115", "cloud115":
+		return "u115"
+	case "u139", "139", "139yun", "cloud139", "mobile139":
+		return "u139"
+	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
+		return "guangya"
+	default:
+		return s
+	}
+}
+
 func (a *pluginStorageAdapter) ListFiles(ctx context.Context, storage, dirPath string) ([]pluginsdk.StorageEntry, error) {
-	storage = strings.ToLower(strings.TrimSpace(storage))
-	if storage == "" || storage == "local" {
+	normStorage := normalizePluginStorageSlug(storage)
+	switch normStorage {
+	case "local":
 		entries, err := os.ReadDir(dirPath)
 		if err != nil {
 			return nil, err
@@ -622,9 +639,8 @@ func (a *pluginStorageAdapter) ListFiles(ctx context.Context, storage, dirPath s
 			})
 		}
 		return out, nil
-	}
 
-	if isCloud115Slug(storage) {
+	case "u115":
 		if a.cloud115 == nil {
 			return nil, errors.New("115 网盘客户端未配置")
 		}
@@ -661,14 +677,98 @@ func (a *pluginStorageAdapter) ListFiles(ctx context.Context, storage, dirPath s
 			})
 		}
 		return out, nil
-	}
 
-	return nil, fmt.Errorf("不支持的存储类型: %s", storage)
+	case "guangya":
+		if a.cloudGuangya == nil {
+			return nil, errors.New("光鸭云盘客户端未配置")
+		}
+		cleanDir := path.Clean("/" + strings.TrimSpace(dirPath))
+		parentID := a.cloudGuangya.SnapshotCredential().RootID
+		if cleanDir != "/" {
+			item, err := a.cloudGuangya.GetItemStrict(ctx, cleanDir)
+			if err != nil {
+				return nil, fmt.Errorf("定位光鸭目录 %s 失败: %w", cleanDir, err)
+			}
+			if item == nil {
+				return nil, fmt.Errorf("光鸭目录不存在: %s", cleanDir)
+			}
+			if !item.IsDir {
+				return nil, fmt.Errorf("光鸭路径不是目录: %s", cleanDir)
+			}
+			parentID = item.FileID
+		}
+		items, err := a.cloudGuangya.ListDir(ctx, parentID, cleanDir)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]pluginsdk.StorageEntry, 0, len(items))
+		for _, it := range items {
+			var modTime int64
+			if !it.ModifiedAt.IsZero() {
+				modTime = it.ModifiedAt.Unix()
+			}
+			itemPath := strings.TrimSpace(it.Path)
+			if itemPath == "" && strings.TrimSpace(it.Name) != "" {
+				itemPath = path.Join(cleanDir, it.Name)
+			}
+			out = append(out, pluginsdk.StorageEntry{
+				Name:    it.Name,
+				Path:    itemPath,
+				IsDir:   it.IsDir,
+				Size:    it.Size,
+				ModTime: modTime,
+				Storage: "guangya",
+				FileID:  it.FileID,
+			})
+		}
+		return out, nil
+
+	case "u139":
+		if a.cloud139 == nil {
+			return nil, errors.New("移动云盘客户端未配置")
+		}
+		cleanDir := path.Clean("/" + strings.TrimSpace(dirPath))
+		item, err := a.cloud139.GetItemStrict(ctx, cleanDir)
+		if err != nil {
+			return nil, fmt.Errorf("定位移动云盘目录 %s 失败: %w", cleanDir, err)
+		}
+		if item == nil {
+			return nil, fmt.Errorf("移动云盘目录不存在: %s", cleanDir)
+		}
+		if !item.IsDir {
+			return nil, fmt.Errorf("移动云盘路径不是目录: %s", cleanDir)
+		}
+		items, err := a.cloud139.ListDir(ctx, item.FileID, cleanDir)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]pluginsdk.StorageEntry, 0, len(items))
+		for _, it := range items {
+			itemPath := strings.TrimSpace(it.Path)
+			if itemPath == "" && strings.TrimSpace(it.Name) != "" {
+				itemPath = path.Join(cleanDir, it.Name)
+			}
+			out = append(out, pluginsdk.StorageEntry{
+				Name:    it.Name,
+				Path:    itemPath,
+				IsDir:   it.IsDir,
+				Size:    it.Size,
+				ModTime: it.ModifyTime,
+				Storage: "u139",
+				FileID:  it.FileID,
+			})
+		}
+		return out, nil
+
+	default:
+		return nil, fmt.Errorf("不支持的存储类型: %s", storage)
+	}
 }
 
 func (a *pluginStorageAdapter) OpenRead(ctx context.Context, req pluginhost.StorageReadRequest) (*pluginhost.StorageReadResult, error) {
-	storage := strings.ToLower(strings.TrimSpace(req.Storage))
-	if storage == "" || storage == "local" {
+	normStorage := normalizePluginStorageSlug(req.Storage)
+	switch normStorage {
+	case "local":
 		f, err := os.Open(req.Path)
 		if err != nil {
 			return nil, err
@@ -688,86 +788,155 @@ func (a *pluginStorageAdapter) OpenRead(ctx context.Context, req pluginhost.Stor
 			Size:    st.Size(),
 			ModTime: st.ModTime(),
 		}, nil
-	}
 
-	if !isCloud115Slug(storage) {
-		return nil, fmt.Errorf("不支持的存储读取类型: %s", storage)
-	}
-	if a.cloud115 == nil {
-		return nil, errors.New("115 网盘客户端未配置")
-	}
+	case "u115":
+		if a.cloud115 == nil {
+			return nil, errors.New("115 网盘客户端未配置")
+		}
 
-	pickCode := strings.TrimSpace(req.PickCode)
-	cloudPath := strings.TrimSpace(req.Path)
-	var fileName string
-	var fileSize int64
+		pickCode := strings.TrimSpace(req.PickCode)
+		cloudPath := strings.TrimSpace(req.Path)
+		var fileName string
+		var fileSize int64
 
-	if pickCode == "" && cloudPath != "" {
-		// 先查本地 strm_record 索引加速定位 pick_code，未命中再实时查 115 目录树
-		if a.db != nil {
-			if rec, _ := a.db.GetStrmByPath(ctx, cloudPath); rec != nil && rec.PickCode != "" {
-				pickCode = rec.PickCode
-				fileSize = rec.FileSize
-				if rec.CloudPath != "" {
-					cloudPath = rec.CloudPath
-				}
-			} else if rec, _ := a.db.GetStrmByRelPath(ctx, strings.TrimPrefix(cloudPath, "/")); rec != nil && rec.PickCode != "" {
-				pickCode = rec.PickCode
-				fileSize = rec.FileSize
-				if rec.CloudPath != "" {
-					cloudPath = rec.CloudPath
+		if pickCode == "" && cloudPath != "" {
+			// 先查本地 strm_record 索引加速定位 pick_code，未命中再实时查 115 目录树
+			if a.db != nil {
+				if rec, _ := a.db.GetStrmByPath(ctx, cloudPath); rec != nil && rec.PickCode != "" && normalizePluginStorageSlug(rec.StorageSlug) == "u115" {
+					pickCode = rec.PickCode
+					fileSize = rec.FileSize
+					if rec.CloudPath != "" {
+						cloudPath = rec.CloudPath
+					}
+				} else if rec, _ := a.db.GetStrmByRelPath(ctx, strings.TrimPrefix(cloudPath, "/")); rec != nil && rec.PickCode != "" && normalizePluginStorageSlug(rec.StorageSlug) == "u115" {
+					pickCode = rec.PickCode
+					fileSize = rec.FileSize
+					if rec.CloudPath != "" {
+						cloudPath = rec.CloudPath
+					}
 				}
 			}
+			if pickCode == "" {
+				item, err := a.cloud115.GetItemStrict(ctx, cloudPath)
+				if err != nil {
+					return nil, fmt.Errorf("定位 115 文件失败: %w", err)
+				}
+				if item == nil || item.IsDir {
+					return nil, fmt.Errorf("115 文件不存在或为目录: %s", cloudPath)
+				}
+				pickCode = item.PickCode
+				fileName = item.Name
+				fileSize = item.Size
+			}
+		}
+		if fileName == "" && cloudPath != "" {
+			fileName = path.Base(cloudPath)
 		}
 		if pickCode == "" {
-			item, err := a.cloud115.GetItemStrict(ctx, cloudPath)
+			return nil, errors.New("115 存储读取缺少有效的 pick_code 或可定位路径")
+		}
+
+		// mode=url：签发 5 分钟短时 Range 流 URL（经宿主/Neo-Warp 转发，不含 115 Cookie/Token）
+		if strings.EqualFold(strings.TrimSpace(req.Mode), "url") {
+			tok, exp, err := SignPluginStorageStreamToken(a.signSecret, "u115", pickCode, cloudPath, fileName, pluginStorageStreamTTL)
 			if err != nil {
-				return nil, fmt.Errorf("定位 115 文件失败: %w", err)
+				return nil, err
 			}
-			if item == nil || item.IsDir {
-				return nil, fmt.Errorf("115 文件不存在或为目录: %s", cloudPath)
-			}
-			pickCode = item.PickCode
-			fileName = item.Name
-			fileSize = item.Size
+			origin := a.resolveStreamOrigin(ctx)
+			streamURL := fmt.Sprintf("%s/api/v1/plugin/storage-stream?token=%s", origin, url.QueryEscape(tok))
+			return &pluginhost.StorageReadResult{
+				ShortURL: &pluginsdk.StorageReadURLResponse{
+					URL:       streamURL,
+					ExpiresAt: exp,
+					Size:      fileSize,
+					Storage:   "u115",
+				},
+			}, nil
 		}
-	}
-	if fileName == "" && cloudPath != "" {
-		fileName = path.Base(cloudPath)
-	}
-	if pickCode == "" {
-		return nil, errors.New("115 存储读取缺少有效的 pick_code 或可定位路径")
-	}
 
-	// mode=url：签发 5 分钟短时 Range 流 URL（经宿主/Neo-Warp 转发，不含 115 Cookie/Token）
-	if strings.EqualFold(strings.TrimSpace(req.Mode), "url") {
-		tok, exp, err := SignPluginStorageStreamToken(a.signSecret, "u115", pickCode, cloudPath, fileName, pluginStorageStreamTTL)
+		// mode=stream：宿主内部代请求 115 直链并流式透传（透传 Range 请求头，115 Cookie 永不出宿主）
+		link, err := a.cloud115.ResolveDirectLink(ctx, domain.CloudLinkRequest{
+			StorageSlug: "u115",
+			PickCode:    pickCode,
+			CloudPath:   cloudPath,
+			Priority:    domain.QoSP1Transfer,
+		})
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("解析 115 读取直链失败: %w", err)
 		}
-		origin := a.resolveStreamOrigin(ctx)
-		streamURL := fmt.Sprintf("%s/api/v1/plugin/storage-stream?token=%s", origin, url.QueryEscape(tok))
-		return &pluginhost.StorageReadResult{
-			ShortURL: &pluginsdk.StorageReadURLResponse{
-				URL:       streamURL,
-				ExpiresAt: exp,
-				Size:      fileSize,
-				Storage:   "u115",
-			},
-		}, nil
-	}
+		return proxyCloudDirectLinkStream(ctx, a.httpClient, link, req.RangeHeader, fileName)
 
-	// mode=stream：宿主内部代请求 115 直链并流式透传（透传 Range 请求头，115 Cookie 永不出宿主）
-	link, err := a.cloud115.ResolveDirectLink(ctx, domain.CloudLinkRequest{
-		StorageSlug: "u115",
-		PickCode:    pickCode,
-		CloudPath:   cloudPath,
-		Priority:    domain.QoSP1Transfer,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("解析 115 读取直链失败: %w", err)
+	case "guangya":
+		if a.cloudGuangya == nil {
+			return nil, errors.New("光鸭云盘客户端未配置")
+		}
+		if strings.EqualFold(strings.TrimSpace(req.Mode), "url") {
+			return nil, errors.New("光鸭云盘暂不支持 mode=url 短时流地址，请使用 mode=stream")
+		}
+		rawPath := strings.TrimSpace(req.Path)
+		if rawPath == "" {
+			return nil, errors.New("光鸭存储读取缺少有效路径")
+		}
+		cloudPath := path.Clean("/" + rawPath)
+		item, err := a.cloudGuangya.GetItemStrict(ctx, cloudPath)
+		if err != nil {
+			return nil, fmt.Errorf("定位光鸭文件失败: %w", err)
+		}
+		if item == nil || item.IsDir {
+			return nil, fmt.Errorf("光鸭文件不存在或为目录: %s", cloudPath)
+		}
+		fileName := strings.TrimSpace(item.Name)
+		if fileName == "" {
+			fileName = path.Base(cloudPath)
+		}
+		link, err := a.cloudGuangya.ResolveDirectLink(ctx, domain.CloudLinkRequest{
+			StorageSlug:  "guangya",
+			RemoteFileID: item.FileID,
+			CloudPath:    cloudPath,
+			Priority:     domain.QoSP1Transfer,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("解析光鸭读取直链失败: %w", err)
+		}
+		return proxyCloudDirectLinkStream(ctx, a.httpClient, link, req.RangeHeader, fileName)
+
+	case "u139":
+		if a.cloud139 == nil {
+			return nil, errors.New("移动云盘客户端未配置")
+		}
+		if strings.EqualFold(strings.TrimSpace(req.Mode), "url") {
+			return nil, errors.New("移动云盘暂不支持 mode=url 短时流地址，请使用 mode=stream")
+		}
+		rawPath := strings.TrimSpace(req.Path)
+		if rawPath == "" {
+			return nil, errors.New("移动云盘存储读取缺少有效路径")
+		}
+		cloudPath := path.Clean("/" + rawPath)
+		item, err := a.cloud139.GetItemStrict(ctx, cloudPath)
+		if err != nil {
+			return nil, fmt.Errorf("定位移动云盘文件失败: %w", err)
+		}
+		if item == nil || item.IsDir {
+			return nil, fmt.Errorf("移动云盘文件不存在或为目录: %s", cloudPath)
+		}
+		fileName := strings.TrimSpace(item.Name)
+		if fileName == "" {
+			fileName = path.Base(cloudPath)
+		}
+		link, err := a.cloud139.ResolveDirectLink(ctx, domain.CloudLinkRequest{
+			StorageSlug:  "u139",
+			RemoteFileID: item.FileID,
+			CloudPath:    cloudPath,
+			Priority:     domain.QoSP1Transfer,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("解析移动云盘读取直链失败: %w", err)
+		}
+		return proxyCloudDirectLinkStream(ctx, a.httpClient, link, req.RangeHeader, fileName)
+
+	default:
+		return nil, fmt.Errorf("不支持的存储读取类型: %s", req.Storage)
 	}
-	return proxyCloudDirectLinkStream(ctx, a.httpClient, link, req.RangeHeader, fileName)
 }
 
 func (a *pluginStorageAdapter) resolveStreamOrigin(ctx context.Context) string {
@@ -867,60 +1036,176 @@ func (a *pluginStorageAdapter) WriteFile(ctx context.Context, req pluginhost.Sto
 		}, nil
 
 	case pluginsdk.StorageWriteTargetCloud:
-		if a.cloud115 == nil {
-			return nil, errors.New("115 云端上传网关未配置")
-		}
 		cleanCloudPath := path.Clean("/" + strings.TrimSpace(req.Path))
 		cloudDir := path.Dir(cleanCloudPath)
 		fileName := path.Base(cleanCloudPath)
 		if fileName == "" || fileName == "." || fileName == "/" {
 			return nil, errors.New("无效的云端目标文件名")
 		}
-		if !req.Overwrite {
-			if existing, err := a.cloud115.GetItemStrict(ctx, cleanCloudPath); err == nil && existing != nil {
-				return nil, fmt.Errorf("115 云端文件已存在且未开启 overwrite: %s", cleanCloudPath)
+		// 严格按归一化 req.Storage 路由，显式空值兼容历史 115 默认；严禁非 u115 存储落入 a.cloud115。
+		cloudStorage := "u115"
+		if strings.TrimSpace(req.Storage) != "" {
+			cloudStorage = normalizePluginStorageSlug(req.Storage)
+		}
+
+		switch cloudStorage {
+		case "u115":
+			if a.cloud115 == nil {
+				return nil, errors.New("115 云端上传网关未配置")
 			}
-		}
-		tmpF, err := os.CreateTemp("", "mp-plugin-cloud-up-*")
-		if err != nil {
-			return nil, err
-		}
-		tmpPath := tmpF.Name()
-		defer os.Remove(tmpPath)
-		n, copyErr := io.Copy(tmpF, content)
-		closeErr := tmpF.Close()
-		if copyErr != nil || closeErr != nil {
-			if copyErr != nil {
-				return nil, copyErr
+			if !req.Overwrite {
+				if existing, err := a.cloud115.GetItemStrict(ctx, cleanCloudPath); err == nil && existing != nil {
+					return nil, fmt.Errorf("115 云端文件已存在且未开启 overwrite: %s", cleanCloudPath)
+				}
 			}
-			return nil, closeErr
-		}
-		targetDir, err := a.cloud115.EnsureFolder(ctx, cloudDir)
-		if err != nil {
-			return nil, fmt.Errorf("准备 115 目标目录 %s 失败: %w", cloudDir, err)
-		}
-		// 若开启 overwrite 且目标已存在，先删除旧文件再走 115 限速队列上传
-		if req.Overwrite {
-			if existing, err := a.cloud115.GetItemStrict(ctx, cleanCloudPath); err == nil && existing != nil {
-				_ = a.cloud115.Delete(ctx, *existing)
+			tmpF, err := os.CreateTemp("", "mp-plugin-cloud-up-*")
+			if err != nil {
+				return nil, err
 			}
+			tmpPath := tmpF.Name()
+			defer os.Remove(tmpPath)
+			n, copyErr := io.Copy(tmpF, content)
+			closeErr := tmpF.Close()
+			if copyErr != nil || closeErr != nil {
+				if copyErr != nil {
+					return nil, copyErr
+				}
+				return nil, closeErr
+			}
+			targetDir, err := a.cloud115.EnsureFolder(ctx, cloudDir)
+			if err != nil {
+				return nil, fmt.Errorf("准备 115 目标目录 %s 失败: %w", cloudDir, err)
+			}
+			// 若开启 overwrite 且目标已存在，先删除旧文件再走 115 限速队列上传
+			if req.Overwrite {
+				if existing, err := a.cloud115.GetItemStrict(ctx, cleanCloudPath); err == nil && existing != nil {
+					if existing.IsDir {
+						return nil, fmt.Errorf("115 目标路径为目录，禁止覆盖写入: %s", cleanCloudPath)
+					}
+					_ = a.cloud115.Delete(ctx, *existing)
+				}
+			}
+			// 走 115 客户端内置 QoS 限速队列与秒传/分片上传
+			outcome, err := a.cloud115.UploadWithOptions(ctx, *targetDir, tmpPath, fileName, cloud115.UploadOptions{})
+			if err != nil {
+				return nil, fmt.Errorf("上传文件至 115 失败: %w", err)
+			}
+			finalPath := cleanCloudPath
+			if outcome != nil && outcome.Item != nil && outcome.Item.Path != "" {
+				finalPath = outcome.Item.Path
+			}
+			return &pluginsdk.StorageWriteResponse{
+				Success: true,
+				Path:    finalPath,
+				Target:  req.Target,
+				Size:    n,
+				Message: "已通过 115 限速队列写入云端",
+			}, nil
+
+		case "guangya":
+			if a.cloudGuangya == nil {
+				return nil, errors.New("光鸭云盘上传网关未配置")
+			}
+			if !req.Overwrite {
+				if existing, err := a.cloudGuangya.GetItemStrict(ctx, cleanCloudPath); err == nil && existing != nil {
+					return nil, fmt.Errorf("光鸭云端文件已存在且未开启 overwrite: %s", cleanCloudPath)
+				}
+			}
+			tmpF, err := os.CreateTemp("", "mp-plugin-cloud-up-*")
+			if err != nil {
+				return nil, err
+			}
+			tmpPath := tmpF.Name()
+			defer os.Remove(tmpPath)
+			n, copyErr := io.Copy(tmpF, content)
+			closeErr := tmpF.Close()
+			if copyErr != nil || closeErr != nil {
+				if copyErr != nil {
+					return nil, copyErr
+				}
+				return nil, closeErr
+			}
+			targetDir, err := a.cloudGuangya.EnsureFolder(ctx, cloudDir)
+			if err != nil {
+				return nil, fmt.Errorf("准备光鸭目标目录 %s 失败: %w", cloudDir, err)
+			}
+			if req.Overwrite {
+				if existing, err := a.cloudGuangya.GetItemStrict(ctx, cleanCloudPath); err == nil && existing != nil {
+					if existing.IsDir {
+						return nil, fmt.Errorf("光鸭目标路径为目录，禁止覆盖写入: %s", cleanCloudPath)
+					}
+					if strings.TrimSpace(existing.FileID) != "" {
+						_ = a.cloudGuangya.Delete(ctx, []string{existing.FileID})
+					}
+				}
+			}
+			if _, err := a.cloudGuangya.UploadWithOptions(ctx, *targetDir, tmpPath, fileName, cloudguangya.UploadOptions{}); err != nil {
+				return nil, fmt.Errorf("上传文件至光鸭云盘失败: %w", err)
+			}
+			return &pluginsdk.StorageWriteResponse{
+				Success: true,
+				Path:    cleanCloudPath,
+				Target:  req.Target,
+				Size:    n,
+				Message: "已写入光鸭云盘",
+			}, nil
+
+		case "u139":
+			if a.cloud139 == nil {
+				return nil, errors.New("移动云盘上传网关未配置")
+			}
+			if !req.Overwrite {
+				if existing, err := a.cloud139.GetItemStrict(ctx, cleanCloudPath); err == nil && existing != nil {
+					return nil, fmt.Errorf("移动云盘文件已存在且未开启 overwrite: %s", cleanCloudPath)
+				}
+			}
+			tmpF, err := os.CreateTemp("", "mp-plugin-cloud-up-*")
+			if err != nil {
+				return nil, err
+			}
+			tmpPath := tmpF.Name()
+			defer os.Remove(tmpPath)
+			n, copyErr := io.Copy(tmpF, content)
+			closeErr := tmpF.Close()
+			if copyErr != nil || closeErr != nil {
+				if copyErr != nil {
+					return nil, copyErr
+				}
+				return nil, closeErr
+			}
+			targetDir, err := a.cloud139.EnsureFolder(ctx, cloudDir)
+			if err != nil {
+				return nil, fmt.Errorf("准备移动云盘目标目录 %s 失败: %w", cloudDir, err)
+			}
+			if req.Overwrite {
+				if existing, err := a.cloud139.GetItemStrict(ctx, cleanCloudPath); err == nil && existing != nil {
+					if existing.IsDir {
+						return nil, fmt.Errorf("移动云盘目标路径为目录，禁止覆盖写入: %s", cleanCloudPath)
+					}
+					if strings.TrimSpace(existing.FileID) != "" {
+						_ = a.cloud139.Trash(ctx, []string{existing.FileID}, false)
+					}
+				}
+			}
+			outcome, err := a.cloud139.UploadWithOptions(ctx, *targetDir, tmpPath, fileName, cloud139.UploadOptions{})
+			if err != nil {
+				return nil, fmt.Errorf("上传文件至移动云盘失败: %w", err)
+			}
+			finalPath := cleanCloudPath
+			if outcome != nil && outcome.Item != nil && strings.TrimSpace(outcome.Item.Path) != "" {
+				finalPath = outcome.Item.Path
+			}
+			return &pluginsdk.StorageWriteResponse{
+				Success: true,
+				Path:    finalPath,
+				Target:  req.Target,
+				Size:    n,
+				Message: "已写入移动云盘",
+			}, nil
+
+		default:
+			return nil, fmt.Errorf("不支持的云端写入存储类型: %s", req.Storage)
 		}
-		// 走 115 客户端内置 QoS 限速队列与秒传/分片上传
-		outcome, err := a.cloud115.UploadWithOptions(ctx, *targetDir, tmpPath, fileName, cloud115.UploadOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("上传文件至 115 失败: %w", err)
-		}
-		finalPath := cleanCloudPath
-		if outcome != nil && outcome.Item != nil && outcome.Item.Path != "" {
-			finalPath = outcome.Item.Path
-		}
-		return &pluginsdk.StorageWriteResponse{
-			Success: true,
-			Path:    finalPath,
-			Target:  req.Target,
-			Size:    n,
-			Message: "已通过 115 限速队列写入云端",
-		}, nil
 
 	default:
 		return nil, fmt.Errorf("不支持的写入目标: %s", req.Target)

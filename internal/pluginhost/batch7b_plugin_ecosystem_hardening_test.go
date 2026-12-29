@@ -212,7 +212,7 @@ func TestBatch7B_R2702_CloudStorageRootIsolation(t *testing.T) {
 
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	if len(rec.listedPaths) != 1 || rec.listedPaths[0] != "115:/Media/Movies/Sub" {
+	if len(rec.listedPaths) != 1 || rec.listedPaths[0] != "u115:/Media/Movies/Sub" {
 		t.Fatalf("unexpected allowed listedPaths: %v", rec.listedPaths)
 	}
 	if len(rec.readReqs) != 1 || rec.readReqs[0].Path != "/Media/Movies/a.mkv" {

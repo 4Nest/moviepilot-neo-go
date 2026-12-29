@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
@@ -14,7 +15,7 @@ import (
 func normalizeCloudStorageSlug(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	switch s {
-	case "115", "u115":
+	case "115", "u115", "cloud115":
 		return "u115"
 	case "139", "u139", "139yun", "cloud139", "mobile139":
 		return "u139"
@@ -50,11 +51,14 @@ func (r *multiCloudLinkResolver) ResolveDirectLink(ctx context.Context, req doma
 			return nil, errors.New("光鸭云盘客户端未初始化")
 		}
 		return r.cGuangya.ResolveDirectLink(ctx, req)
-	default:
+	case "", "u115":
+		// 显式空 slug 兼容历史未填 storage_slug 的 115 调用；未知或非云存储一律 Fail-Closed 拒绝。
 		if r.c115 == nil {
 			return nil, errors.New("115 客户端未初始化")
 		}
 		return r.c115.ResolveDirectLink(ctx, req)
+	default:
+		return nil, fmt.Errorf("不支持的云盘存储类型: %s", strings.TrimSpace(req.StorageSlug))
 	}
 }
 
@@ -73,11 +77,13 @@ func (r *multiCloudLinkResolver) PrewarmDirectLink(ctx context.Context, req doma
 			return errors.New("光鸭云盘客户端未初始化")
 		}
 		return r.cGuangya.PrewarmDirectLink(ctx, req)
-	default:
+	case "", "u115":
 		if r.c115 == nil {
 			return errors.New("115 客户端未初始化")
 		}
 		return r.c115.PrewarmDirectLink(ctx, req)
+	default:
+		return fmt.Errorf("不支持的云盘存储类型: %s", strings.TrimSpace(req.StorageSlug))
 	}
 }
 
@@ -96,10 +102,12 @@ func (r *multiCloudLinkResolver) GuardState(ctx context.Context, storageSlug str
 			return r.cGuangya.GuardState(ctx, storageSlug)
 		}
 		return domain.CloudGuardState{}
-	default:
+	case "", "u115":
 		if r.c115 != nil {
 			return r.c115.GuardState(ctx, storageSlug)
 		}
+		return domain.CloudGuardState{}
+	default:
 		return domain.CloudGuardState{}
 	}
 }
