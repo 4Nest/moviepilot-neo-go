@@ -553,12 +553,12 @@ export function SectionHeader({
   className?: string
 }) {
   return (
-    <div className={cn('flex items-center justify-between gap-3', className)}>
+    <div className={cn('flex flex-wrap items-center justify-between gap-x-3 gap-y-2', className)}>
       <div className="min-w-0">
         <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">{title}</h2>
         {description && <p className="mt-0.5 text-xs text-[var(--fg-muted)] truncate">{description}</p>}
       </div>
-      {actions && <div className="flex items-center gap-2 shrink-0">{actions}</div>}
+      {actions && <div className="flex flex-wrap items-center gap-2 max-w-full">{actions}</div>}
     </div>
   )
 }
