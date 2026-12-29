@@ -425,10 +425,20 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsWithSeasons(ctx context.Context) (
 	return c.ListAllMediaItemsIncremental(ctx, nil, true)
 }
 
+const (
+	// maxLibraryEpisodesBatchConcurrency 单台媒体服务器内跨媒体库批量拉取剧集的最大并发度（克制限流防打爆远端 DB）。
+	maxLibraryEpisodesBatchConcurrency = 2
+	// directSeriesFetchMinLibrarySize 单个媒体库达到该剧集规模且增量变更极少时，直接逐剧查询避免整库几十万集扫描。
+	directSeriesFetchMinLibrarySize = 200
+	// directSeriesFetchMaxCount 触发大库小增量逐剧直查的最多变更剧集数上限。
+	directSeriesFetchMaxCount = 16
+)
+
 // ListAllMediaItemsIncremental 增量拉取 Emby/Jellyfin 全库条目与剧集季集映射：
 // 1. 剧集变更指纹与本地快照一致且未强制全量校准时，直接复用本地 SeasonInfo，跳过 Episodes 请求；
-// 2. 需要刷新的剧集优先按媒体库批量拉取 IncludeItemTypes=Episode 并按 SeriesId 聚合，消除 N+1 逐剧请求；
-// 3. 若批量接口不可用或被忽略，优雅降级为 12 路有界并发逐剧拉取，并保留失败中止保护。
+// 2. 增量模式下若大库（>=200 部剧）仅少量剧集（<=16 部）发生变更，直接逐剧查询避免全库几十万集扫描；
+// 3. 其余需要刷新的剧集库按媒体库有界并发（上限 2）批量拉取 IncludeItemTypes=Episode 并按 SeriesId 聚合，消除 N+1 逐剧请求；
+// 4. 若批量接口不可用或被忽略，优雅降级为 12 路有界并发逐剧拉取，并保留失败中止保护。
 func (c *EmbyJellyfinClient) ListAllMediaItemsIncremental(
 	ctx context.Context,
 	knownSeries map[string]MediaSeriesSnapshot,
@@ -442,7 +452,9 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsIncremental(
 
 	var all []MediaItem
 	var needFetchIndices []int
-	seriesLibIDs := make(map[int]string)
+	totalSeriesByLib := make(map[string]int)
+	needIndicesByLib := make(map[string][]int)
+	var needLibOrder []string
 	seen := make(map[string]struct{})
 	for _, lib := range libs {
 		const pageSize = 200
@@ -465,6 +477,7 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsIncremental(
 				}
 				if strings.EqualFold(it.ItemType, "Series") || it.ItemType == "电视剧" {
 					it.ItemType = string(domain.MediaTypeTV)
+					totalSeriesByLib[lib.ID]++
 					idx := len(all)
 					if !forceFullReconcile && it.SyncFingerprint != "" && len(knownSeries) > 0 {
 						if snap, ok := knownSeries[it.ItemID]; ok && snap.Fingerprint != "" && snap.Fingerprint == it.SyncFingerprint && len(snap.SeasonInfo) > 0 {
@@ -473,7 +486,10 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsIncremental(
 							continue
 						}
 					}
-					seriesLibIDs[idx] = lib.ID
+					if _, exists := needIndicesByLib[lib.ID]; !exists {
+						needLibOrder = append(needLibOrder, lib.ID)
+					}
+					needIndicesByLib[lib.ID] = append(needIndicesByLib[lib.ID], idx)
 					needFetchIndices = append(needFetchIndices, idx)
 				} else {
 					it.ItemType = string(domain.MediaTypeMovie)
@@ -490,35 +506,99 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsIncremental(
 	}
 
 	if len(needFetchIndices) > 0 {
-		// 按媒体库优先尝试批量拉取 IncludeItemTypes=Episode，消除 N+1 逐剧请求
-		batchByLib := make(map[string]map[string]map[int][]int)
-		batchSupported := make(map[string]bool)
-		var fallbackIndices []int
-		for _, idx := range needFetchIndices {
-			libID := seriesLibIDs[idx]
-			if _, checked := batchSupported[libID]; !checked {
+		var (
+			batchLibIDs     []string
+			fallbackIndices []int
+		)
+		for _, libID := range needLibOrder {
+			libNeed := needIndicesByLib[libID]
+			if !forceFullReconcile &&
+				totalSeriesByLib[libID] >= directSeriesFetchMinLibrarySize &&
+				len(libNeed) <= directSeriesFetchMaxCount {
+				// 大库仅极少数剧集变更时直接逐剧拉取，避免重拉整个媒体库数万集
+				fallbackIndices = append(fallbackIndices, libNeed...)
+				continue
+			}
+			batchLibIDs = append(batchLibIDs, libID)
+		}
+
+		// 按媒体库有界并发（上限 2）批量拉取 IncludeItemTypes=Episode，单库出错或取消立即中止同批请求
+		if len(batchLibIDs) > 0 {
+			type libBatchResult struct {
+				bySeries  map[string]map[int][]int
+				supported bool
+				err       error
+			}
+			results := make([]libBatchResult, len(batchLibIDs))
+			if len(batchLibIDs) == 1 {
 				if cerr := ctx.Err(); cerr != nil {
 					return all, cerr
 				}
-				bySeries, supported, berr := c.getLibraryEpisodesBatch(ctx, libID)
+				bySeries, supported, berr := c.getLibraryEpisodesBatch(ctx, batchLibIDs[0])
 				if berr != nil {
 					return all, berr
 				}
-				batchSupported[libID] = supported
-				if supported {
-					batchByLib[libID] = bySeries
+				results[0] = libBatchResult{bySeries: bySeries, supported: supported}
+			} else {
+				batchCtx, batchCancel := context.WithCancel(ctx)
+				defer batchCancel()
+
+				workers := maxLibraryEpisodesBatchConcurrency
+				if len(batchLibIDs) < workers {
+					workers = len(batchLibIDs)
+				}
+				jobs := make(chan int, len(batchLibIDs))
+				for i := range batchLibIDs {
+					jobs <- i
+				}
+				close(jobs)
+
+				var wg sync.WaitGroup
+				for w := 0; w < workers; w++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for i := range jobs {
+							if cerr := batchCtx.Err(); cerr != nil {
+								results[i].err = cerr
+								return
+							}
+							bySeries, supported, berr := c.getLibraryEpisodesBatch(batchCtx, batchLibIDs[i])
+							results[i] = libBatchResult{
+								bySeries:  bySeries,
+								supported: supported,
+								err:       berr,
+							}
+							if berr != nil {
+								batchCancel()
+								return
+							}
+						}
+					}()
+				}
+				wg.Wait()
+				for _, r := range results {
+					if r.err != nil {
+						return all, r.err
+					}
 				}
 			}
-			if batchSupported[libID] {
-				if eps, ok := batchByLib[libID][all[idx].ItemID]; ok {
-					all[idx].SeasonInfo = eps
+
+			for i, libID := range batchLibIDs {
+				res := results[i]
+				if res.supported {
+					for _, idx := range needIndicesByLib[libID] {
+						if eps, ok := res.bySeries[all[idx].ItemID]; ok {
+							all[idx].SeasonInfo = eps
+						}
+					}
+					continue
 				}
-				continue
+				fallbackIndices = append(fallbackIndices, needIndicesByLib[libID]...)
 			}
-			fallbackIndices = append(fallbackIndices, idx)
 		}
 
-		// 批量不可用的库优雅降级为 12 路有界并发逐剧拉取剧集季集信息
+		// 批量不可用或大库小增量直查的剧集，通过 12 路有界并发逐剧拉取剧集季集信息
 		if len(fallbackIndices) > 0 {
 			workers := 12
 			if len(fallbackIndices) < workers {
@@ -569,6 +649,7 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsIncremental(
 }
 
 // getLibraryEpisodesBatch 尝试按库分页批量拉取全部 Episode 并按 SeriesId 聚合季集映射。
+// 保留 Fields=Path,MediaSources 以完整兼容多版本合并剧集的衍生变体过滤，同时显式关闭无用的 Images 与 UserData 字段。
 // 若服务端不支持或忽略 IncludeItemTypes=Episode，返回 supported=false 以便上层降级。
 func (c *EmbyJellyfinClient) getLibraryEpisodesBatch(ctx context.Context, parentID string) (map[string]map[int][]int, bool, error) {
 	uid, err := c.ensureUserID(ctx)
@@ -590,6 +671,8 @@ func (c *EmbyJellyfinClient) getLibraryEpisodesBatch(ctx context.Context, parent
 		q.Set("IncludeItemTypes", "Episode")
 		q.Set("IsMissing", "false")
 		q.Set("IsVirtualUnaired", "false")
+		q.Set("EnableImages", "false")
+		q.Set("EnableUserData", "false")
 		q.Set("Fields", "Path,MediaSources")
 		q.Set("StartIndex", strconv.Itoa(start))
 		q.Set("Limit", strconv.Itoa(batchPageSize))

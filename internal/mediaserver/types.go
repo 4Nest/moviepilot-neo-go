@@ -397,10 +397,10 @@ const (
 	maxMediaItemNoteBackdropTags  = 2
 )
 
-// BuildMediaItemNoteJSON 将 MediaItem 的轻量元数据（裁剪后简介、评分与图片标签）序列化为紧凑 JSON，
-// 供 mediaserveritem.note 持久化，兼顾查询体验与低存储膨胀；无任何有效字段时返回空串。
+// BuildMediaItemNoteJSON 将 MediaItem 的轻量元数据（裁剪后简介、评分、图片标签与剧集同步指纹）序列化为紧凑 JSON，
+// 供 mediaserveritem.note 持久化，兼顾查询体验、重启增量基线重建与低存储膨胀；无任何有效字段时返回空串。
 func BuildMediaItemNoteJSON(item MediaItem) string {
-	note := make(map[string]any, 4)
+	note := make(map[string]any, 5)
 	if ov := trimMediaItemOverview(item.Overview, maxMediaItemNoteOverviewRunes); ov != "" {
 		note["overview"] = ov
 	}
@@ -424,6 +424,11 @@ func BuildMediaItemNoteJSON(item MediaItem) string {
 			note["backdrop_image_tags"] = cleanTags
 		}
 	}
+	if isSeriesMediaItemType(item.ItemType) {
+		if fp := strings.TrimSpace(item.SyncFingerprint); fp != "" {
+			note["sync_fp"] = fp
+		}
+	}
 	if len(note) == 0 {
 		return ""
 	}
@@ -432,6 +437,11 @@ func BuildMediaItemNoteJSON(item MediaItem) string {
 		return ""
 	}
 	return string(raw)
+}
+
+func isSeriesMediaItemType(itemType string) bool {
+	t := strings.TrimSpace(itemType)
+	return strings.EqualFold(t, "Series") || t == string(domain.MediaTypeTV) || strings.EqualFold(t, "TV") || strings.EqualFold(t, "show")
 }
 
 func trimMediaItemOverview(raw string, maxRunes int) string {
