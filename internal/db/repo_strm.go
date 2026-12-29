@@ -162,9 +162,16 @@ func (d *DB) ListStrmByPathPrefix(ctx context.Context, pathPrefix string) ([]dom
 	return out, rows.Err()
 }
 
-// normalizeStorageSlug 统一将云盘存储标识规范为小写去空白形式，确保写入与查询直接命中 (storage_slug, ...) 联合索引。
+// normalizeStorageSlug 统一将云盘存储标识规范为小写去空白形式，并将光鸭云盘常见别名统一收敛为 "guangya"，
+// 确保写入与查询直接命中 (storage_slug, ...) 联合索引并避免多别名分裂。
 func normalizeStorageSlug(raw string) string {
-	return strings.ToLower(strings.TrimSpace(raw))
+	low := strings.ToLower(strings.TrimSpace(raw))
+	switch low {
+	case "guangya", "guangyapan", "uguangya", "cloudguangya", "gyp", "gy", "光鸭", "光鸭云盘":
+		return "guangya"
+	default:
+		return low
+	}
 }
 
 // expandCloudStorageSlugAliases 将云盘存储标识展开为历史兼容别名列表（用于多云精准查询隔离）。
@@ -177,11 +184,29 @@ func expandCloudStorageSlugAliases(storageSlug string) []string {
 		return []string{"u115", "115", "cloud115"}
 	case "u139", "139", "139yun", "cloud139", "mobile139":
 		return []string{"u139", "139", "139yun", "cloud139", "mobile139"}
-	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
-		return []string{"guangya", "guangyapan", "uguangya", "gyp", "gy"}
+	case "guangya":
+		return []string{"guangya", "guangyapan", "uguangya", "cloudguangya", "gyp", "gy", "光鸭", "光鸭云盘"}
 	default:
 		return []string{low}
 	}
+}
+
+// parseMediaKeyIdentity 从 strm_mediainfo_cache.media_key 提取精确远端文件身份：
+// - "file:<remote_file_id>" -> ("", remoteFileID)
+// - "share:<share_code>:<remote_file_id>" -> (shareCode, remoteFileID)
+// 其余键（如 pick_code 或 path_<sha256>）返回空串。
+func parseMediaKeyIdentity(mediaKey string) (shareCode, remoteFileID string) {
+	mk := strings.TrimSpace(mediaKey)
+	if strings.HasPrefix(mk, "file:") {
+		return "", strings.TrimSpace(strings.TrimPrefix(mk, "file:"))
+	}
+	if strings.HasPrefix(mk, "share:") {
+		rest := strings.TrimPrefix(mk, "share:")
+		if idx := strings.IndexByte(rest, ':'); idx > 0 && idx+1 < len(rest) {
+			return strings.TrimSpace(rest[:idx]), strings.TrimSpace(rest[idx+1:])
+		}
+	}
+	return "", ""
 }
 
 // ListStrmByCloudPathPrefix 按 (storage_slug, cloud_path 前缀) 查询精确匹配或该云端目录下全部 STRM 记录。
@@ -412,7 +437,7 @@ const upsertStrmRecordSQL = `
 			SELECT c.probe_status FROM strm_mediainfo_cache c
 			WHERE c.storage_slug = ?
 			  AND (
-			      (c.media_rel_path = ? AND ? != '' AND (? = '' OR c.pick_code = '' OR c.pick_code = ?))
+			      (c.media_rel_path = ? AND ? != '' AND (? = '' OR c.pick_code = '' OR c.pick_code = ?) AND c.media_key NOT LIKE 'file:%' AND c.media_key NOT LIKE 'share:%')
 			      OR (? != '' AND c.media_key = ?)
 			      OR (? != '' AND c.media_key = ?)
 			      OR (? != '' AND c.media_key = ?)
@@ -567,6 +592,12 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 
 	mk1, mk2, mk3, mk4 := strmMediaKeyCandidates(rec)
 	nonEmptyKeys := nonEmptyStrmMediaKeyCandidates(rec)
+	// GY-51：无 pick_code 但拥有稳定 remote_file_id 的记录（如光鸭/u139/分享）仅允许按精确 media_key 匹配，
+	// 严禁按裸 media_rel_path 继承兄弟文件的 ready/failed 状态。
+	relPathFallback := ""
+	if strings.TrimSpace(rec.PickCode) != "" || strings.TrimSpace(rec.RemoteFileID) == "" {
+		relPathFallback = rec.MediaRelPath
+	}
 
 	needConverge := strings.TrimSpace(rec.RemoteFileID) != "" && strings.TrimSpace(rec.ShareCode) == ""
 	if !needConverge {
@@ -574,7 +605,7 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 			rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
 			rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
 			rec.Source, tid, rec.CloudUploaded,
-			rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+			rec.StorageSlug, relPathFallback, relPathFallback, rec.PickCode, rec.PickCode,
 			mk1, mk1, mk2, mk2, mk3, mk3, mk4, mk4,
 			now,
 		)
@@ -599,7 +630,7 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 				rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
 				rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
 				rec.Source, tid, rec.CloudUploaded,
-				rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+				rec.StorageSlug, relPathFallback, relPathFallback, rec.PickCode, rec.PickCode,
 				mk1, mk1, mk2, mk2, mk3, mk3, mk4, mk4,
 				now,
 			); err != nil {
@@ -726,11 +757,15 @@ func (d *DB) UpsertStrmRecordsBatchReturningEvicted(ctx context.Context, recs []
 						}
 					}
 					mk1, mk2, mk3, mk4 := strmMediaKeyCandidates(rec)
+					relPathFallback := ""
+					if strings.TrimSpace(rec.PickCode) != "" || strings.TrimSpace(rec.RemoteFileID) == "" {
+						relPathFallback = rec.MediaRelPath
+					}
 					if _, err := stmt.ExecContext(ctx,
 						rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
 						rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
 						rec.Source, tid, rec.CloudUploaded,
-						rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+						rec.StorageSlug, relPathFallback, relPathFallback, rec.PickCode, rec.PickCode,
 						mk1, mk1, mk2, mk2, mk3, mk3, mk4, mk4,
 						now,
 					); err != nil {
@@ -978,16 +1013,26 @@ func (d *DB) UpsertStrmMediaInfo(ctx context.Context, info *domain.StrmMediaInfo
 		info.Container, info.RuntimeTicks, info.VideoRange, info.DVProfile, compressed,
 		info.ProbedSource, info.ProbeStatus, info.LastError, now,
 	)
-	if err == nil && strings.TrimSpace(info.MediaRelPath) != "" {
-		// 按 storage_slug 多云隔离并按 pick_code 精确对齐同步更新 strm_record.mediainfo_status（防止旧版本探测覆盖洗版新文件，且禁止把 ready 降级回 pending）
+	if err == nil {
+		// 按 storage_slug 多云隔离并按 pick_code / remote_file_id 精确对齐同步更新 strm_record.mediainfo_status
+		//（防止旧版本探测覆盖洗版新文件、同 relPath 光鸭兄弟文件互污染，且禁止把 ready 降级回 pending）
 		statusGuard := ""
 		if info.ProbeStatus == "pending" {
 			statusGuard = ` AND mediainfo_status != 'ready'`
 		}
-		if strings.TrimSpace(info.PickCode) != "" {
-			_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE storage_slug = ? AND media_rel_path = ? AND (pick_code = '' OR pick_code = ?)`+statusGuard, info.ProbeStatus, info.StorageSlug, info.MediaRelPath, info.PickCode)
-		} else {
-			_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE storage_slug = ? AND media_rel_path = ?`+statusGuard, info.ProbeStatus, info.StorageSlug, info.MediaRelPath)
+		pc := strings.TrimSpace(info.PickCode)
+		sc, fid := parseMediaKeyIdentity(info.MediaKey)
+		switch {
+		case pc != "":
+			if strings.TrimSpace(info.MediaRelPath) != "" {
+				_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE storage_slug = ? AND media_rel_path = ? AND (pick_code = '' OR pick_code = ?)`+statusGuard, info.ProbeStatus, info.StorageSlug, info.MediaRelPath, pc)
+			}
+		case sc != "" && fid != "":
+			_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE storage_slug = ? AND remote_file_id = ? AND share_code = ?`+statusGuard, info.ProbeStatus, info.StorageSlug, fid, sc)
+		case fid != "":
+			_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE storage_slug = ? AND remote_file_id = ? AND (share_code IS NULL OR share_code = '')`+statusGuard, info.ProbeStatus, info.StorageSlug, fid)
+		case strings.TrimSpace(info.MediaRelPath) != "":
+			_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE storage_slug = ? AND media_rel_path = ? AND (pick_code IS NULL OR pick_code = '') AND (remote_file_id IS NULL OR remote_file_id = '')`+statusGuard, info.ProbeStatus, info.StorageSlug, info.MediaRelPath)
 		}
 	}
 	return err
@@ -1035,7 +1080,7 @@ func (d *DB) EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domai
 		      OR (strm_mediainfo_cache.probe_status != 'failed' AND strm_mediainfo_cache.probed_source IS DISTINCT FROM excluded.probed_source)
 		  )
 	`
-	const qSyncStatus = `
+	const qSyncStatusByPick = `
 		UPDATE strm_record
 		SET mediainfo_status = COALESCE((
 			SELECT c.probe_status FROM strm_mediainfo_cache c
@@ -1044,7 +1089,59 @@ func (d *DB) EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domai
 		), 'pending')
 		WHERE storage_slug = ?
 		  AND media_rel_path = ?
-		  AND (? = '' OR pick_code = '' OR pick_code = ?)
+		  AND (pick_code = '' OR pick_code = ?)
+		  AND mediainfo_status != 'ready'
+		  AND mediainfo_status IS DISTINCT FROM COALESCE((
+			SELECT c.probe_status FROM strm_mediainfo_cache c
+			WHERE c.storage_slug = ? AND c.media_key = ?
+			LIMIT 1
+		), 'pending')
+	`
+	const qSyncStatusByShare = `
+		UPDATE strm_record
+		SET mediainfo_status = COALESCE((
+			SELECT c.probe_status FROM strm_mediainfo_cache c
+			WHERE c.storage_slug = ? AND c.media_key = ?
+			LIMIT 1
+		), 'pending')
+		WHERE storage_slug = ?
+		  AND remote_file_id = ?
+		  AND share_code = ?
+		  AND mediainfo_status != 'ready'
+		  AND mediainfo_status IS DISTINCT FROM COALESCE((
+			SELECT c.probe_status FROM strm_mediainfo_cache c
+			WHERE c.storage_slug = ? AND c.media_key = ?
+			LIMIT 1
+		), 'pending')
+	`
+	const qSyncStatusByRemoteFile = `
+		UPDATE strm_record
+		SET mediainfo_status = COALESCE((
+			SELECT c.probe_status FROM strm_mediainfo_cache c
+			WHERE c.storage_slug = ? AND c.media_key = ?
+			LIMIT 1
+		), 'pending')
+		WHERE storage_slug = ?
+		  AND remote_file_id = ?
+		  AND (share_code IS NULL OR share_code = '')
+		  AND mediainfo_status != 'ready'
+		  AND mediainfo_status IS DISTINCT FROM COALESCE((
+			SELECT c.probe_status FROM strm_mediainfo_cache c
+			WHERE c.storage_slug = ? AND c.media_key = ?
+			LIMIT 1
+		), 'pending')
+	`
+	const qSyncStatusByRelFallback = `
+		UPDATE strm_record
+		SET mediainfo_status = COALESCE((
+			SELECT c.probe_status FROM strm_mediainfo_cache c
+			WHERE c.storage_slug = ? AND c.media_key = ?
+			LIMIT 1
+		), 'pending')
+		WHERE storage_slug = ?
+		  AND media_rel_path = ?
+		  AND (pick_code IS NULL OR pick_code = '')
+		  AND (remote_file_id IS NULL OR remote_file_id = '')
 		  AND mediainfo_status != 'ready'
 		  AND mediainfo_status IS DISTINCT FROM COALESCE((
 			SELECT c.probe_status FROM strm_mediainfo_cache c
@@ -1065,11 +1162,26 @@ func (d *DB) EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domai
 				return err
 			}
 			defer stmt.Close()
-			syncStmt, err := tx.raw.PrepareContext(ctx, d.Rebind(qSyncStatus))
+			syncPickStmt, err := tx.raw.PrepareContext(ctx, d.Rebind(qSyncStatusByPick))
 			if err != nil {
 				return err
 			}
-			defer syncStmt.Close()
+			defer syncPickStmt.Close()
+			syncShareStmt, err := tx.raw.PrepareContext(ctx, d.Rebind(qSyncStatusByShare))
+			if err != nil {
+				return err
+			}
+			defer syncShareStmt.Close()
+			syncRFStmt, err := tx.raw.PrepareContext(ctx, d.Rebind(qSyncStatusByRemoteFile))
+			if err != nil {
+				return err
+			}
+			defer syncRFStmt.Close()
+			syncRelStmt, err := tx.raw.PrepareContext(ctx, d.Rebind(qSyncStatusByRelFallback))
+			if err != nil {
+				return err
+			}
+			defer syncRelStmt.Close()
 			for _, info := range batch {
 				if info == nil {
 					continue
@@ -1088,10 +1200,33 @@ func (d *DB) EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domai
 				); err != nil {
 					return err
 				}
-				if strings.TrimSpace(info.MediaRelPath) != "" {
-					_, _ = syncStmt.ExecContext(ctx,
+				pc := strings.TrimSpace(info.PickCode)
+				sc, fid := parseMediaKeyIdentity(info.MediaKey)
+				switch {
+				case pc != "":
+					if strings.TrimSpace(info.MediaRelPath) != "" {
+						_, _ = syncPickStmt.ExecContext(ctx,
+							info.StorageSlug, info.MediaKey,
+							info.StorageSlug, info.MediaRelPath, pc,
+							info.StorageSlug, info.MediaKey,
+						)
+					}
+				case sc != "" && fid != "":
+					_, _ = syncShareStmt.ExecContext(ctx,
 						info.StorageSlug, info.MediaKey,
-						info.StorageSlug, info.MediaRelPath, info.PickCode, info.PickCode,
+						info.StorageSlug, fid, sc,
+						info.StorageSlug, info.MediaKey,
+					)
+				case fid != "":
+					_, _ = syncRFStmt.ExecContext(ctx,
+						info.StorageSlug, info.MediaKey,
+						info.StorageSlug, fid,
+						info.StorageSlug, info.MediaKey,
+					)
+				case strings.TrimSpace(info.MediaRelPath) != "":
+					_, _ = syncRelStmt.ExecContext(ctx,
+						info.StorageSlug, info.MediaKey,
+						info.StorageSlug, info.MediaRelPath,
 						info.StorageSlug, info.MediaKey,
 					)
 				}
@@ -1174,7 +1309,7 @@ func (d *DB) ListMediaInfoBackfillStrmsForStorages(ctx context.Context, allowedS
 	placeholders := make([]string, 0, len(allowedSlugs))
 	args := make([]any, 0, len(allowedSlugs)+1)
 	for _, raw := range allowedSlugs {
-		slug := strings.ToLower(strings.TrimSpace(raw))
+		slug := normalizeStorageSlug(raw)
 		if slug == "" {
 			continue
 		}

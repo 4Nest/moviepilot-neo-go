@@ -182,7 +182,7 @@ func (p *MediaInfoProber) ProbeLocalAndPersist(ctx context.Context, localVideoPa
 		return nil, nil, err
 	}
 	if rec != nil {
-		info.StorageSlug = rec.StorageSlug
+		info.StorageSlug = normalizeRedirectStorageSlug(rec.StorageSlug)
 		if info.StorageSlug == "" {
 			info.StorageSlug = "u115"
 		}
@@ -463,23 +463,23 @@ func ParseFFprobeJSON(raw []byte, filePath string, fileSize int64) (*domain.Strm
 			Size       string `json:"size"`
 		} `json:"format"`
 		Streams []struct {
-			Index          int               `json:"index"`
-			CodecType      string            `json:"codec_type"`
-			CodecName      string            `json:"codec_name"`
-			Profile        string            `json:"profile"`
+			Index            int               `json:"index"`
+			CodecType        string            `json:"codec_type"`
+			CodecName        string            `json:"codec_name"`
+			Profile          string            `json:"profile"`
 			Width            int               `json:"width"`
 			Height           int               `json:"height"`
 			BitRate          string            `json:"bit_rate"`
 			PixFmt           string            `json:"pix_fmt"`
 			BitsPerRawSample string            `json:"bits_per_raw_sample"`
 			Channels         int               `json:"channels"`
-			ChannelLayout  string            `json:"channel_layout"`
-			SampleRate     string            `json:"sample_rate"`
-			ColorTransfer  string            `json:"color_transfer"`
-			ColorPrimaries string            `json:"color_primaries"`
-			Tags           map[string]string `json:"tags"`
-			Disposition    map[string]int    `json:"disposition"`
-			SideDataList   []map[string]any  `json:"side_data_list"`
+			ChannelLayout    string            `json:"channel_layout"`
+			SampleRate       string            `json:"sample_rate"`
+			ColorTransfer    string            `json:"color_transfer"`
+			ColorPrimaries   string            `json:"color_primaries"`
+			Tags             map[string]string `json:"tags"`
+			Disposition      map[string]int    `json:"disposition"`
+			SideDataList     []map[string]any  `json:"side_data_list"`
 		} `json:"streams"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -1046,7 +1046,10 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 	if err != nil {
 		return failWithDiag("probe_file", fmt.Errorf("%w [%s]", err, diag.summary()), &diag)
 	}
-	info.StorageSlug = rec.StorageSlug
+	info.StorageSlug = normalizeRedirectStorageSlug(rec.StorageSlug)
+	if info.StorageSlug == "" {
+		info.StorageSlug = "u115"
+	}
 	info.MediaKey = MediaKeyForRecord(rec)
 	info.MediaRelPath = rec.MediaRelPath
 	info.PickCode = rec.PickCode
@@ -1088,7 +1091,7 @@ func (p *MediaInfoProber) backoffKey(rec *domain.StrmRecord) string {
 	if mk == "" {
 		return ""
 	}
-	return strings.ToLower(strings.TrimSpace(rec.StorageSlug)) + ":" + mk
+	return normalizeRedirectStorageSlug(rec.StorageSlug) + ":" + mk
 }
 
 // IsInProbeBackoff 判断指定 STRM 记录是否正处于瞬时错误内存退避冷却窗口内，避免同轮死循环狂扫上游。
@@ -1245,11 +1248,16 @@ func (p *MediaInfoProber) recordProbeFailure(ctx context.Context, rec *domain.St
 	} else {
 		p.clearProbeBackoff(rec)
 	}
+	normSlug := normalizeRedirectStorageSlug(rec.StorageSlug)
+	if normSlug == "" {
+		normSlug = "u115"
+	}
 	// H20-R06-09：若条目已存在 ready 且流信息完整的 MediaInfo 缓存，瞬时失败（如 502/超时/403）严禁清空已有流或降级状态。
 	if transient {
-		if existing, gerr := p.Store.GetStrmMediaInfo(ctx, rec.StorageSlug, mediaKey); gerr == nil &&
+		if existing, gerr := p.Store.GetStrmMediaInfo(ctx, normSlug, mediaKey); gerr == nil &&
 			existing != nil && existing.ProbeStatus == "ready" && len(existing.Streams) > 0 {
 			preserved := *existing
+			preserved.StorageSlug = normSlug
 			preserved.Streams = append([]domain.MediaStream(nil), existing.Streams...)
 			preserved.LastError = err.Error()
 			preserved.UpdatedAt = time.Now()
@@ -1258,7 +1266,7 @@ func (p *MediaInfoProber) recordProbeFailure(ctx context.Context, rec *domain.St
 		}
 	}
 	_ = p.Store.UpsertStrmMediaInfo(ctx, &domain.StrmMediaInfo{
-		StorageSlug:  rec.StorageSlug,
+		StorageSlug:  normSlug,
 		MediaKey:     mediaKey,
 		MediaRelPath: rec.MediaRelPath,
 		PickCode:     rec.PickCode,

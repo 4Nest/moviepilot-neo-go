@@ -212,11 +212,11 @@ func IsProtectedCompanionPath(p string) bool {
 
 // WriterConfig 配置原子 .strm 写入器。
 type WriterConfig struct {
-	Projector        domain.PathProjector
-	RedirectBaseURL  string   // 完整可达 HTTP 基址，如 "http://192.168.2.110:3801/redirect"
-	URLTemplate      string   // 可选自定义 STRM URL 模板（支持 {{filename}}/{{pick_code}}/{{path}}/{{storage}}/{{sig}}）
-	SigningSecret    string   // 可选 HMAC 签名密钥，留空不附加 sig
-	ServerName       string   // 可选默认刷新媒体服名称
+	Projector             domain.PathProjector
+	RedirectBaseURL       string   // 完整可达 HTTP 基址，如 "http://192.168.2.110:3801/redirect"
+	URLTemplate           string   // 可选自定义 STRM URL 模板（支持 {{filename}}/{{pick_code}}/{{path}}/{{storage}}/{{sig}}）
+	SigningSecret         string   // 可选 HMAC 签名密钥，留空不附加 sig
+	ServerName            string   // 可选默认刷新媒体服名称
 	AllowedStrmRoots      []string // 允许写入与删除的合法 STRM 根目录列表（除 Projector.StrmRoot 外的映射目录）
 	ProtectedBoundaryDirs []string // 额外受保护的空目录回收停止边界（如共享二级分类目录）
 	ProtectedDirs         []string // 额外受保护敏感目录（如 Bootstrap.ConfigDir）
@@ -294,11 +294,28 @@ func (w *Writer) WithCommitLock(fn func()) {
 	fn()
 }
 
+// canonicalWriterPathKey 将 STRM 路径通过最近已存在祖先目录解引用符号链接后归一化，
+// 确保 Docker/NAS/macOS 软链接别名路径与真实路径共享同一路径锁与 pendingCommit 保护键。
+func canonicalWriterPathKey(strmPath string) string {
+	trimmed := strings.TrimSpace(strmPath)
+	if trimmed == "" {
+		return ""
+	}
+	cleanPath := filepath.Clean(trimmed)
+	if cleanPath == "" || cleanPath == "." {
+		return cleanPath
+	}
+	if resolved, err := domain.EvalNearestExistingSymlinks(cleanPath); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return cleanPath
+}
+
 func (w *Writer) lockPath(strmPath string) func() {
 	if w == nil {
 		return func() {}
 	}
-	cleanPath := filepath.Clean(strings.TrimSpace(strmPath))
+	cleanPath := canonicalWriterPathKey(strmPath)
 	w.pathLocksMu.Lock()
 	if w.pathLocks == nil {
 		w.pathLocks = make(map[string]*pathLockEntry)
@@ -328,7 +345,7 @@ func (w *Writer) MarkPendingCommit(strmPath string) {
 	if w == nil {
 		return
 	}
-	cleanPath := filepath.Clean(strings.TrimSpace(strmPath))
+	cleanPath := canonicalWriterPathKey(strmPath)
 	if cleanPath == "" || cleanPath == "." {
 		return
 	}
@@ -345,7 +362,7 @@ func (w *Writer) UnmarkPendingCommit(strmPath string) {
 	if w == nil {
 		return
 	}
-	cleanPath := filepath.Clean(strings.TrimSpace(strmPath))
+	cleanPath := canonicalWriterPathKey(strmPath)
 	if cleanPath == "" || cleanPath == "." {
 		return
 	}
@@ -363,7 +380,7 @@ func (w *Writer) IsPendingCommit(strmPath string) bool {
 	if w == nil {
 		return false
 	}
-	cleanPath := filepath.Clean(strings.TrimSpace(strmPath))
+	cleanPath := canonicalWriterPathKey(strmPath)
 	if cleanPath == "" || cleanPath == "." {
 		return false
 	}
@@ -734,7 +751,7 @@ func escapeReadablePathSegments(relPath string) string {
 }
 
 // escapeQueryPercent20 按 RFC 3986 编码查询参数值：仅保留 unreserved 字符，空格编码为 %20 而非 '+'
-//（'+' 编码为 %2B、'&' 编码为 %26），防止 full_compat 等模板在 Query 中将空格转为 '+' 后与 PathUnescape 候选签名错位。
+// （'+' 编码为 %2B、'&' 编码为 %26），防止 full_compat 等模板在 Query 中将空格转为 '+' 后与 PathUnescape 候选签名错位。
 func escapeQueryPercent20(s string) string {
 	return escapeStrmPathSegment(s)
 }
@@ -764,7 +781,7 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 		base = "/redirect"
 	}
 	base = stripControlChars(base)
-	slug := stripControlChars(strings.TrimSpace(in.StorageSlug))
+	slug := normalizeRedirectStorageSlug(stripControlChars(strings.TrimSpace(in.StorageSlug)))
 	if slug == "" {
 		slug = "u115"
 	}
@@ -859,23 +876,28 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 				}
 			}
 
-			// BUG-086：兼容 explicit_minimal / full_compat 等仅含 {{pick_code}} 的预设在 u139 等无 pick_code 云盘下的播放与验签：
-			// 当 pick_code 为空且存在 RemoteFileID，而模板未显式输出 {{file_id}}（或非 u115 未输出 {{storage}}）时自动补全必要标识。
+			// BUG-086 & GY-29：
+			// 1. 兼容 explicit_minimal / full_compat 等仅含 {{pick_code}} 的预设在无 pick_code 云盘（u139/guangya）下自动补齐 file_id；
+			// 2. 任意非默认 u115 存储渲染自定义模板后，若 URL 未显式携带可被 RedirectHandler 识别的存储标识（?storage= 或 /s/<slug>/），
+			//    一律自动补齐 storage=<slug>，防止自定义 {{file_id}}/{{path}} 模板跨云错路由至 u115。
 			if in.PickCode == "" && in.RemoteFileID != "" && (strings.Contains(tpl, "{{pick_code}}") || strings.Contains(tpl, "{{pickcode}}")) {
 				if !rewrotePickPathToFileID && !strings.Contains(tpl, "{{file_id}}") {
 					out = appendQueryParam(out, "file_id", escapeQueryPercent20(in.RemoteFileID))
 				}
-				if slug != "u115" && !strings.Contains(tpl, "{{storage}}") {
+			}
+			if slug != "u115" {
+				parsedWithoutDefault := parseRedirectFieldsFromRawURL(out, "")
+				if parsedWithoutDefault.storage == "" {
 					out = appendQueryParam(out, "storage", escapeQueryPercent20(slug))
 				}
 			}
 
-			// BUG-086 & BUG-180 & STRM-05 & H20-R06-02：复用 RedirectHandler 同一套 URL 参数提取逻辑计算签名；
-			// 仅当模板显式包含 {{path}}/{{cloud_path}} 或缺少任何结构化 ID 时才将路径纳入签名，
+			// BUG-086 & BUG-180 & STRM-05 & H20-R06-02 & GY-29：复用 RedirectHandler 同一套 URL 参数提取逻辑计算签名；
+			// 默认存储传入当前规范 slug（严禁硬编码 "u115"），仅当模板显式包含 {{path}}/{{cloud_path}} 或缺少任何结构化 ID 时才将路径纳入签名，
 			// 严禁把路径段中的 {{sig}} 哨兵或自定义静态路径段误当 relPath 签入 HMAC 导致 403。
 			sig := ""
 			if secret != "" {
-				parsed := parseRedirectFieldsFromRawURL(out, "u115")
+				parsed := parseRedirectFieldsFromRawURL(out, slug)
 				var rawQueryStr string
 				if parsedOut, perr := url.Parse(strings.TrimSpace(out)); perr == nil {
 					rawQueryStr = parsedOut.RawQuery
