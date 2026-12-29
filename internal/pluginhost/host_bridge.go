@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -1905,7 +1906,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 
 	// ==================== 9. 阶段 B：目录与存储受控读写 ====================
 	mux.HandleFunc("/host/v1/directories", withAuth(pluginsdk.PermStorageRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
-		dirs, err := m.listConfiguredDirectories(r.Context())
+		dirs, err := m.listReadablePluginDirectories(r.Context())
 		if err != nil {
 			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
@@ -1918,34 +1919,40 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		if storage == "" {
 			storage = "local"
 		}
-		reqPath := strings.TrimSpace(r.URL.Query().Get("path"))
-		if err := rejectUnsafePath(reqPath); err != nil {
-			writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+		if storage == "strm" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
+				Success: false,
+				Message: "不支持 storage=strm，本地 STRM 目录已纳入 storage=local 范围",
+			})
 			return
 		}
+		reqPath := strings.TrimSpace(r.URL.Query().Get("path"))
 
 		if storage == "local" {
-			roots, err := m.collectAllowedRoots(r.Context(), "")
+			realPath, err := m.validateLocalStorageReadPath(r.Context(), reqPath, true)
 			if err != nil {
-				writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
-				return
-			}
-			realPath, err := validatePathInAllowedRoots(reqPath, roots, true)
-			if err != nil {
-				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+				writeLocalStorageReadError(w, err)
 				return
 			}
 			if m.caps.Storage != nil {
 				entries, sErr := m.caps.Storage.ListFiles(r.Context(), storage, realPath)
 				if sErr != nil {
+					if os.IsNotExist(sErr) {
+						writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: "目标目录不存在"})
+						return
+					}
 					writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sErr.Error()})
 					return
 				}
-				writeBridgeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+				writeBridgeJSON(w, http.StatusOK, map[string]any{"entries": m.filterSafeLocalStorageEntries(entries)})
 				return
 			}
-			entries, lErr := listLocalDirectorySafe(realPath)
+			entries, lErr := m.listLocalDirectorySafe(realPath)
 			if lErr != nil {
+				if os.IsNotExist(lErr) {
+					writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: "目标目录不存在"})
+					return
+				}
 				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: lErr.Error()})
 				return
 			}
@@ -1953,6 +1960,10 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			return
 		}
 
+		if err := validateRequestPathSyntax(reqPath); err != nil {
+			writeLocalStorageReadError(w, err)
+			return
+		}
 		if m.caps.Storage == nil {
 			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "存储网关未配置"})
 			return
@@ -1964,7 +1975,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		cleanCloudPath, err := validateCloudPathInAllowedRoots(reqPath, cloudRoots)
 		if err != nil {
-			writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			writeBridgePolicyDenied(w, err.Error())
 			return
 		}
 		entries, err := m.caps.Storage.ListFiles(r.Context(), storage, cleanCloudPath)
@@ -1980,39 +1991,39 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		if storage == "" {
 			storage = "local"
 		}
+		if storage == "strm" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
+				Success: false,
+				Message: "不支持 storage=strm，本地 STRM 目录已纳入 storage=local 范围",
+			})
+			return
+		}
 		reqPath := strings.TrimSpace(r.URL.Query().Get("path"))
 		pickCode := strings.TrimSpace(r.URL.Query().Get("pick_code"))
 		mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
 		if mode == "" {
 			mode = "stream"
 		}
-		if reqPath != "" {
-			if err := rejectUnsafePath(reqPath); err != nil {
-				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: err.Error()})
-				return
-			}
-		}
 
 		if storage == "local" {
-			roots, err := m.collectAllowedRoots(r.Context(), "")
+			realPath, err := m.validateLocalStorageReadPath(r.Context(), reqPath, false)
 			if err != nil {
-				writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
-				return
-			}
-			realPath, err := validatePathInAllowedRoots(reqPath, roots, true)
-			if err != nil {
-				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+				writeLocalStorageReadError(w, err)
 				return
 			}
 			if m.caps.Storage == nil {
 				f, oErr := os.Open(realPath)
 				if oErr != nil {
-					writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: oErr.Error()})
+					if os.IsNotExist(oErr) {
+						writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: "目标文件不存在"})
+						return
+					}
+					writeBridgePolicyDenied(w, oErr.Error())
 					return
 				}
 				defer f.Close()
 				st, sErr := f.Stat()
-				if sErr != nil || st.IsDir() {
+				if sErr != nil || !st.Mode().IsRegular() {
 					writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "目标不是普通文件"})
 					return
 				}
@@ -2027,12 +2038,16 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				return
 			}
 			if reqPath == "" {
-				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: "安全拦截：读取云盘文件必须提供已授权媒体库根目录内的路径"})
+				writeBridgePolicyDenied(w, "安全拦截：读取云盘文件必须提供已授权媒体库根目录内的路径")
+				return
+			}
+			if err := validateRequestPathSyntax(reqPath); err != nil {
+				writeLocalStorageReadError(w, err)
 				return
 			}
 			cleanCloudPath, err := validateCloudPathInAllowedRoots(reqPath, cloudRoots)
 			if err != nil {
-				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+				writeBridgePolicyDenied(w, err.Error())
 				return
 			}
 			reqPath = cleanCloudPath
@@ -2050,6 +2065,10 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			RangeHeader: r.Header.Get("Range"),
 		})
 		if err != nil {
+			if os.IsNotExist(err) {
+				writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: "目标文件不存在"})
+				return
+			}
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
@@ -3041,7 +3060,8 @@ func (m *Manager) listConfiguredDirectories(ctx context.Context) ([]pluginsdk.Di
 	return dirs, nil
 }
 
-// collectAllowedRoots 按用途收集宿主已配置的本地根目录白名单（target="" 表示所有本地可读目录；library_local/strm_dir 严格限定对应根）。
+// collectAllowedRoots 按用途收集宿主已配置的本地根目录白名单（供 storage/write 的 library_local / strm_dir
+// 及既有删除路径边界使用，保持写目标专用根目录边界不变，同时拒绝根目录 "/" 与不安全路径）。
 func (m *Manager) collectAllowedRoots(ctx context.Context, target string) ([]string, error) {
 	dirs, err := m.listConfiguredDirectories(ctx)
 	if err != nil {
@@ -3054,8 +3074,11 @@ func (m *Manager) collectAllowedRoots(ctx context.Context, target string) ([]str
 		if p == "" {
 			return
 		}
+		if err := rejectUnsafePath(p); err != nil {
+			return
+		}
 		clean := filepath.Clean(p)
-		if !filepath.IsAbs(clean) {
+		if !filepath.IsAbs(clean) || clean == "/" {
 			return
 		}
 		if _, dup := seen[clean]; !dup {
@@ -3226,6 +3249,125 @@ func validatePathInAllowedRoots(targetPath string, allowedRoots []string, mustEx
 	return "", fmt.Errorf("安全拦截：目标路径 %q 不在已配置的媒体库根目录范围之内", targetPath)
 }
 
+var errStorageReadBadRequest = errors.New("存储读取请求参数无效")
+
+func validateRequestPathSyntax(rawPath string) error {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return fmt.Errorf("%w: 路径不能为空", errStorageReadBadRequest)
+	}
+	if strings.ContainsRune(trimmed, 0) || strings.ContainsAny(trimmed, "\r\n") {
+		return fmt.Errorf("%w: 路径包含非法字符", errStorageReadBadRequest)
+	}
+	slash := strings.ReplaceAll(trimmed, "\\", "/")
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%w: 路径禁止包含 '..'", ErrStoragePolicyDenied)
+		}
+	}
+	return nil
+}
+
+func writeLocalStorageReadError(w http.ResponseWriter, err error) {
+	cleanMsg := sanitizePluginReadText(sanitizeBridgeErrorText(err.Error()))
+	switch {
+	case errors.Is(err, errStorageReadBadRequest):
+		writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	case errors.Is(err, ErrStorageNotFound):
+		writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	case errors.Is(err, ErrStoragePolicyDenied):
+		writeBridgePolicyDenied(w, cleanMsg)
+	default:
+		writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	}
+}
+
+// validateLocalStorageReadPath 对 /host/v1/storage/list 与 /host/v1/storage/read 的本地路径执行统一安全校验：
+// 1) 无效/空/含控制字符或非绝对路径返回 400 (errStorageReadBadRequest)；
+// 2) 路径穿越、空 allowlist（fail-closed）、根目录 "/"、系统/配置/数据库/插件敏感路径、白名单外路径及符号链接逃逸均返回 403 (ErrStoragePolicyDenied)；
+// 3) 严格先判白名单与敏感路径、后判磁盘存在性，确保白名单外不存在路径仍返回 403（防 404 存在性探测），白名单内不存在路径返回 404 (ErrStorageNotFound)；
+// 4) 存在后复核 EvalSymlinks 真实路径及目录/普通文件类型。
+func (m *Manager) validateLocalStorageReadPath(ctx context.Context, rawPath string, expectDir bool) (string, error) {
+	if err := validateRequestPathSyntax(rawPath); err != nil {
+		return "", err
+	}
+	cleanTarget := filepath.Clean(strings.TrimSpace(rawPath))
+	if !filepath.IsAbs(cleanTarget) {
+		return "", fmt.Errorf("%w: 必须提供绝对路径", errStorageReadBadRequest)
+	}
+	if err := m.isForbiddenLocalStoragePath(cleanTarget); err != nil {
+		return "", err
+	}
+
+	roots, err := m.collectReadableLocalAllowedRoots(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(roots) == 0 {
+		return "", fmt.Errorf("%w: 宿主未配置允许访问的本地目录根目录（fail-closed）", ErrStoragePolicyDenied)
+	}
+
+	// 先按最近已存在祖先/符号链接展开并校验白名单与敏感路径，防止通过 404/403 差异探测白名单外路径是否存在
+	preResolved, preErr := resolvePathForRootCheck(cleanTarget, false)
+	if preErr != nil {
+		return "", fmt.Errorf("%w: 解析路径真实位置失败: %v", ErrStoragePolicyDenied, preErr)
+	}
+	preResolved = filepath.Clean(preResolved)
+	if err := m.isForbiddenLocalStoragePath(preResolved); err != nil {
+		return "", err
+	}
+	if !isPathSameOrUnderAnyRoot(preResolved, roots) {
+		return "", fmt.Errorf("%w: 目标路径 %q 不在宿主已授权本地根目录范围之内", ErrStoragePolicyDenied, rawPath)
+	}
+
+	info, statErr := os.Stat(cleanTarget)
+	if statErr != nil {
+		if os.IsNotExist(statErr) || errors.Is(statErr, syscall.ENOTDIR) {
+			return "", fmt.Errorf("%w: 目标路径不存在", ErrStorageNotFound)
+		}
+		return "", fmt.Errorf("%w: 无法访问目标路径: %v", ErrStoragePolicyDenied, statErr)
+	}
+
+	realPath, evalErr := filepath.EvalSymlinks(cleanTarget)
+	if evalErr != nil {
+		if os.IsNotExist(evalErr) {
+			return "", fmt.Errorf("%w: 目标路径不存在", ErrStorageNotFound)
+		}
+		return "", fmt.Errorf("%w: 解析真实路径失败: %v", ErrStoragePolicyDenied, evalErr)
+	}
+	realPath = filepath.Clean(realPath)
+	if err := m.isForbiddenLocalStoragePath(realPath); err != nil {
+		return "", err
+	}
+	if !isPathSameOrUnderAnyRoot(realPath, roots) {
+		return "", fmt.Errorf("%w: 目标路径 %q 逃逸出已授权本地根目录范围", ErrStoragePolicyDenied, rawPath)
+	}
+
+	if expectDir && !info.IsDir() {
+		return "", fmt.Errorf("%w: 目标路径不是目录", errStorageReadBadRequest)
+	}
+	if !expectDir && !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: 目标不是普通文件", errStorageReadBadRequest)
+	}
+	return realPath, nil
+}
+
+func (m *Manager) filterSafeLocalStorageEntries(entries []pluginsdk.StorageEntry) []pluginsdk.StorageEntry {
+	if len(entries) == 0 {
+		return entries
+	}
+	out := make([]pluginsdk.StorageEntry, 0, len(entries))
+	for _, e := range entries {
+		if strings.TrimSpace(e.Path) != "" {
+			if err := m.isForbiddenLocalStoragePath(e.Path); err != nil {
+				continue
+			}
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 func resolvePathForRootCheck(p string, mustExist bool) (string, error) {
 	clean := filepath.Clean(p)
 	if realPath, err := filepath.EvalSymlinks(clean); err == nil {
@@ -3233,24 +3375,11 @@ func resolvePathForRootCheck(p string, mustExist bool) (string, error) {
 	} else if mustExist {
 		return "", fmt.Errorf("目标路径不存在或不可访问: %w", err)
 	}
-	// 文件或其多级子目录尚不存在：向上寻找最近已存在的祖先目录解析符号链接，再拼回后缀
-	var tail []string
-	cur := clean
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return clean, nil
-		}
-		tail = append([]string{filepath.Base(cur)}, tail...)
-		cur = parent
-		if realAnc, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := append([]string{realAnc}, tail...)
-			return filepath.Join(parts...), nil
-		}
-	}
+	// 文件或其多级子目录尚不存在（含悬空符号链接）：沿最近已存在祖先及符号链接展开真实目标，遇循环或超跳 fail-closed 返回错误
+	return domain.EvalNearestExistingSymlinks(clean)
 }
 
-func listLocalDirectorySafe(dirPath string) ([]pluginsdk.StorageEntry, error) {
+func (m *Manager) listLocalDirectorySafe(dirPath string) ([]pluginsdk.StorageEntry, error) {
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
 		return nil, err
@@ -3265,9 +3394,13 @@ func listLocalDirectorySafe(dirPath string) ([]pluginsdk.StorageEntry, error) {
 		if info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
+		childPath := filepath.Join(dirPath, e.Name())
+		if m != nil && m.isForbiddenLocalStoragePath(childPath) != nil {
+			continue
+		}
 		out = append(out, pluginsdk.StorageEntry{
 			Name:    e.Name(),
-			Path:    filepath.Join(dirPath, e.Name()),
+			Path:    childPath,
 			IsDir:   e.IsDir(),
 			Size:    info.Size(),
 			ModTime: info.ModTime().Unix(),

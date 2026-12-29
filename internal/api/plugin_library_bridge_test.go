@@ -496,16 +496,16 @@ func TestPluginArtworkResolveAndSandboxSignedProxySecurity(t *testing.T) {
 	}
 	if _, err := database.Exec(ctx, `
 		INSERT INTO mediaserveritem (server, library, item_id, item_type, title, year, tmdbid, imdbid, path, note, lst_mod_date)
-		VALUES ('TestEmby', 'Movies', 'emby_item_77', '电影', '媒体服电影', '2025', 88001, 'tt88001', '/lib/movies/Film.mkv', '{"primary_image_tag":"tag_ok_77"}', '2026-12-10 12:00:00')
+		VALUES ('TestEmby', 'Movies', 'emby_item_77', '电影', '媒体服电影', '2025', 88001, 'tt88001', '/media-lib/movies/Film.mkv', '{"primary_image_tag":"tag_ok_77"}', '2026-12-10 12:00:00')
 	`); err != nil {
 		t.Fatalf("写入 mediaserveritem 失败: %v", err)
 	}
 	if err := database.SetConfig(ctx, "Directories", []map[string]any{
-		{"name": "电影库", "storage": "local", "library_storage": "local", "library_path": "/lib/movies", "media_type": "电影", "enabled": true},
+		{"name": "电影库", "storage": "local", "library_storage": "local", "library_path": "/media-lib/movies", "media_type": "电影", "enabled": true},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	insertTransferHistoryRow(t, database, "/lib/movies/Film.mkv", "local", "电影", "媒体服电影", "2025", 88001, "", "", "", "2026-12-10 12:00:00", 2048, "")
+	insertTransferHistoryRow(t, database, "/media-lib/movies/Film.mkv", "local", "电影", "媒体服电影", "2025", 88001, "", "", "", "2026-12-10 12:00:00", 2048, "")
 
 	dirs, err := dirAdapter.ListDirectories(ctx)
 	if err != nil {

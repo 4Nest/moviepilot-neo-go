@@ -109,14 +109,16 @@ func hasStorageMoveSensitiveSegmentOrName(cleanAbs string) bool {
 	return false
 }
 
-// isForbiddenStorageMovePath 校验路径是否命中根目录、系统敏感目录、宿主配置/数据库目录、插件工作/数据目录或敏感文件名。
-func (m *Manager) isForbiddenStorageMovePath(cleanAbs string) error {
+// isForbiddenLocalStoragePath 校验本地存储路径是否命中根目录、系统敏感目录、宿主配置/数据库目录、插件工作/数据目录或敏感文件名。
+func (m *Manager) isForbiddenLocalStoragePath(cleanAbs string) error {
 	slash := filepath.ToSlash(filepath.Clean(cleanAbs))
 	if slash == "/" || slash == "." || slash == "" {
 		return fmt.Errorf("%w: 禁止操作根目录", ErrStoragePolicyDenied)
 	}
+	lowSlash := strings.ToLower(slash)
 	for _, pref := range systemSensitiveDeletePrefixes {
-		if slash == pref || strings.HasPrefix(slash, pref+"/") {
+		lowPref := strings.ToLower(pref)
+		if lowSlash == lowPref || strings.HasPrefix(lowSlash, lowPref+"/") {
 			return fmt.Errorf("%w: 禁止访问系统敏感目录路径 %s", ErrStoragePolicyDenied, slash)
 		}
 	}
@@ -136,18 +138,23 @@ func (m *Manager) isForbiddenStorageMovePath(cleanAbs string) error {
 		protectedDirs = append(protectedDirs, rd)
 	}
 	for _, rawDir := range protectedDirs {
-		cleanDir := filepath.ToSlash(filepath.Clean(rawDir))
-		if cleanDir != "/" && cleanDir != "." && (slash == cleanDir || strings.HasPrefix(slash, cleanDir+"/")) {
+		cleanDir := strings.ToLower(filepath.ToSlash(filepath.Clean(rawDir)))
+		if cleanDir != "/" && cleanDir != "." && (lowSlash == cleanDir || strings.HasPrefix(lowSlash, cleanDir+"/")) {
 			return fmt.Errorf("%w: 禁止访问宿主配置、数据库或插件目录内路径", ErrStoragePolicyDenied)
 		}
 		if realDir, err := filepath.EvalSymlinks(rawDir); err == nil {
-			realSlash := filepath.ToSlash(filepath.Clean(realDir))
-			if realSlash != "/" && realSlash != "." && (slash == realSlash || strings.HasPrefix(slash, realSlash+"/")) {
+			realSlash := strings.ToLower(filepath.ToSlash(filepath.Clean(realDir)))
+			if realSlash != "/" && realSlash != "." && (lowSlash == realSlash || strings.HasPrefix(lowSlash, realSlash+"/")) {
 				return fmt.Errorf("%w: 禁止访问宿主配置、数据库或插件目录内路径", ErrStoragePolicyDenied)
 			}
 		}
 	}
 	return nil
+}
+
+// isForbiddenStorageMovePath 保留给 storage/move 路径守卫的兼容别名，统一复用 isForbiddenLocalStoragePath。
+func (m *Manager) isForbiddenStorageMovePath(cleanAbs string) error {
+	return m.isForbiddenLocalStoragePath(cleanAbs)
 }
 
 func stripStorageMoveLocalPrefix(raw string) string {
@@ -165,38 +172,62 @@ func stripStorageMoveLocalPrefix(raw string) string {
 	return trimmed
 }
 
-// collectStorageMoveAllowedRoots 收集宿主已配置的本地白名单根目录：
-// 1) Directories 配置中的本地下载/监控源目录（DownloadPath）、本地整理目标/媒体库目录（LibraryPath）与 STRM 目录（StrmPath）；
-// 2) 宿主已启用下载器的本地下载根目录（优先通过 DownloaderLocalRootProvider，否则回退读取 SystemConfig["Downloaders"]）。
-// 任何候选根都必须通过非根目录、非系统/配置/插件目录的安全过滤；若最终结果为空则 fail-closed 拒绝。
-func (m *Manager) collectStorageMoveAllowedRoots(ctx context.Context) ([]string, error) {
+// normalizeAllowedLocalRoot 对单个本地白名单候选根目录执行安全过滤：
+// 剥离 local: 前缀，拒绝空路径/控制字符/NUL/..、相对路径、根目录 "/"、系统/配置/数据库/插件敏感路径及符号链接逃逸。
+func (m *Manager) normalizeAllowedLocalRoot(raw string) (realRoot, cleanRoot string, ok bool) {
+	p := stripStorageMoveLocalPrefix(raw)
+	if p == "" {
+		return "", "", false
+	}
+	if strings.ContainsAny(p, "\r\n") {
+		return "", "", false
+	}
+	if err := rejectUnsafePath(p); err != nil {
+		return "", "", false
+	}
+	clean := filepath.Clean(p)
+	if !filepath.IsAbs(clean) || clean == "/" {
+		return "", "", false
+	}
+	if err := m.isForbiddenLocalStoragePath(clean); err != nil {
+		return "", "", false
+	}
+	resolved, err := resolvePathForRootCheck(clean, false)
+	if err != nil {
+		return "", "", false
+	}
+	resolved = filepath.Clean(resolved)
+	if !filepath.IsAbs(resolved) || resolved == "/" {
+		return "", "", false
+	}
+	if err := m.isForbiddenLocalStoragePath(resolved); err != nil {
+		return "", "", false
+	}
+	return resolved, clean, true
+}
+
+// collectDownloaderLocalRoots 收集宿主已启用下载器配置的宿主机本地根路径（优先通过 DownloaderLocalRootProvider，回退 SystemConfig["Downloaders"]）。
+func (m *Manager) collectDownloaderLocalRoots(ctx context.Context) ([]string, error) {
+	if provider, ok := m.caps.Downloader.(DownloaderLocalRootProvider); ok && provider != nil {
+		return provider.ListDownloaderLocalRoots(ctx)
+	}
+	if m.caps.SystemConfig != nil {
+		return extractDownloadersConfigLocalRoots(ctx, m.caps.SystemConfig), nil
+	}
+	return nil, nil
+}
+
+// collectReadableLocalAllowedRoots 共享收集宿主本地可读根目录白名单（供 /host/v1/storage/list、/host/v1/storage/read 与 /host/v1/storage/move 共用）：
+// 1) Directories 配置中的已启用本地下载/监控源目录（DownloadPath）、本地整理目标/媒体库目录（LibraryPath）与 STRM 目录（StrmPath）；
+// 2) 宿主已启用下载器的本地下载根目录（复用 DownloaderLocalRootProvider / extractDownloadersConfigLocalRoots）。
+// 任何候选根在构造阶段即执行非根目录、非系统/配置/数据库/插件目录及 realpath 安全过滤；若结果为空，调用方必须 fail-closed 拒绝。
+func (m *Manager) collectReadableLocalAllowedRoots(ctx context.Context) ([]string, error) {
 	seen := make(map[string]struct{})
 	var roots []string
 
 	addCandidateRoot := func(raw string) {
-		p := stripStorageMoveLocalPrefix(raw)
-		if p == "" {
-			return
-		}
-		if err := rejectUnsafePath(p); err != nil {
-			return
-		}
-		clean := filepath.Clean(p)
-		if !filepath.IsAbs(clean) || clean == "/" {
-			return
-		}
-		if err := m.isForbiddenStorageMovePath(clean); err != nil {
-			return
-		}
-		realRoot, err := resolvePathForRootCheck(clean, false)
-		if err != nil {
-			return
-		}
-		realRoot = filepath.Clean(realRoot)
-		if !filepath.IsAbs(realRoot) || realRoot == "/" {
-			return
-		}
-		if err := m.isForbiddenStorageMovePath(realRoot); err != nil {
+		realRoot, _, ok := m.normalizeAllowedLocalRoot(raw)
+		if !ok {
 			return
 		}
 		if _, dup := seen[realRoot]; !dup {
@@ -221,21 +252,100 @@ func (m *Manager) collectStorageMoveAllowedRoots(ctx context.Context) ([]string,
 	}
 
 	// 2. 宿主已启用下载器配置的本地下载根目录
-	if provider, ok := m.caps.Downloader.(DownloaderLocalRootProvider); ok && provider != nil {
-		dlRoots, dlErr := provider.ListDownloaderLocalRoots(ctx)
-		if dlErr != nil {
-			return nil, dlErr
-		}
-		for _, r := range dlRoots {
-			addCandidateRoot(r)
-		}
-	} else if m.caps.SystemConfig != nil {
-		for _, r := range extractDownloadersConfigLocalRoots(ctx, m.caps.SystemConfig) {
-			addCandidateRoot(r)
-		}
+	dlRoots, dlErr := m.collectDownloaderLocalRoots(ctx)
+	if dlErr != nil {
+		return nil, dlErr
+	}
+	for _, r := range dlRoots {
+		addCandidateRoot(r)
 	}
 
 	return roots, nil
+}
+
+// collectStorageMoveAllowedRoots 复用共享的本地可读根目录白名单构造助手。
+func (m *Manager) collectStorageMoveAllowedRoots(ctx context.Context) ([]string, error) {
+	return m.collectReadableLocalAllowedRoots(ctx)
+}
+
+// listReadablePluginDirectories 返回插件视角的受控目录列表（供 GET /host/v1/directories 使用）：
+// 1) 对 Directories 中的本地根路径执行严格过滤（剔除 "/" 与系统/配置/数据库/插件敏感根，不修改原始配置）；
+// 2) 补充暴露经安全过滤且尚未被覆盖的已启用下载器本地 save_path 为只读下载目录项（不伪造 library_path/strm_path/monitor_type）。
+func (m *Manager) listReadablePluginDirectories(ctx context.Context) ([]pluginsdk.DirectoryMapping, error) {
+	dirs, err := m.listConfiguredDirectories(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seenLocal := make(map[string]struct{}, len(dirs)*2)
+	markLocalSeen := func(cleanRoot, realRoot string) {
+		if cleanRoot != "" {
+			seenLocal[cleanRoot] = struct{}{}
+		}
+		if realRoot != "" {
+			seenLocal[realRoot] = struct{}{}
+		}
+	}
+
+	out := make([]pluginsdk.DirectoryMapping, 0, len(dirs))
+	for _, d := range dirs {
+		item := d
+		if item.Storage == "" || strings.EqualFold(strings.TrimSpace(item.Storage), "local") {
+			if strings.TrimSpace(item.DownloadPath) != "" {
+				if realRoot, cleanRoot, ok := m.normalizeAllowedLocalRoot(item.DownloadPath); ok {
+					item.DownloadPath = cleanRoot
+					markLocalSeen(cleanRoot, realRoot)
+				} else {
+					item.DownloadPath = ""
+				}
+			}
+		}
+		if item.LibraryStorage == "" || strings.EqualFold(strings.TrimSpace(item.LibraryStorage), "local") {
+			if strings.TrimSpace(item.LibraryPath) != "" {
+				if realRoot, cleanRoot, ok := m.normalizeAllowedLocalRoot(item.LibraryPath); ok {
+					item.LibraryPath = cleanRoot
+					markLocalSeen(cleanRoot, realRoot)
+				} else {
+					item.LibraryPath = ""
+				}
+			}
+		}
+		if strings.TrimSpace(item.StrmPath) != "" {
+			if realRoot, cleanRoot, ok := m.normalizeAllowedLocalRoot(item.StrmPath); ok {
+				item.StrmPath = cleanRoot
+				markLocalSeen(cleanRoot, realRoot)
+			} else {
+				item.StrmPath = ""
+			}
+		}
+		if strings.TrimSpace(item.DownloadPath) == "" && strings.TrimSpace(item.LibraryPath) == "" && strings.TrimSpace(item.StrmPath) == "" {
+			continue
+		}
+		out = append(out, item)
+	}
+
+	dlRoots, dlErr := m.collectDownloaderLocalRoots(ctx)
+	if dlErr != nil {
+		return nil, dlErr
+	}
+	for _, raw := range dlRoots {
+		realRoot, cleanRoot, ok := m.normalizeAllowedLocalRoot(raw)
+		if !ok {
+			continue
+		}
+		if _, dupClean := seenLocal[cleanRoot]; dupClean {
+			continue
+		}
+		if _, dupReal := seenLocal[realRoot]; dupReal {
+			continue
+		}
+		markLocalSeen(cleanRoot, realRoot)
+		out = append(out, pluginsdk.DirectoryMapping{
+			Name:         "downloader",
+			Storage:      "local",
+			DownloadPath: cleanRoot,
+		})
+	}
+	return out, nil
 }
 
 func extractDownloadersConfigLocalRoots(ctx context.Context, sysCfg interface {
