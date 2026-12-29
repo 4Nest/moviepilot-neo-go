@@ -56,7 +56,11 @@ import {
   getMediaIdLabel,
   type MediaDataSource,
 } from '@/features/search/MediaIdSelector'
-import { isSupportedStorageType, normalizeSupportedStorageType } from '@/features/settings/settingsTypes'
+import {
+  isCloudStorageType,
+  isSupportedStorageType,
+  normalizeSupportedStorageType,
+} from '@/features/settings/settingsTypes'
 import { StoragePathPickerDialog } from './StoragePathPickerDialog'
 
 export interface ReorganizeSourceItem {
@@ -148,7 +152,6 @@ const TRANSFER_TYPE_OPTIONS = [
   { value: 'copy', label: '复制' },
   { value: 'softlink', label: '软链接' },
   { value: 'link', label: '硬链接' },
-  { value: 'strm', label: '生成 STRM' },
 ]
 
 function normalizeTransferType(raw?: string): string {
@@ -171,11 +174,14 @@ function normalizeTransferType(raw?: string): string {
     case 'symlink':
     case '软链接':
       return 'softlink'
-    case 'strm':
-      return 'strm'
     default:
       return ''
   }
+}
+
+function isLocalOnlyTransferType(mode?: string): boolean {
+  const norm = normalizeTransferType(mode)
+  return norm === 'link' || norm === 'softlink'
 }
 
 function getTransferTypeLabel(val: string): string {
@@ -479,6 +485,14 @@ export function ReorganizeDialog({
       return normalizeSupportedStorageType(clean)
     }
 
+    const sanitizeTransferModeForStorages = (mode: string, destSt: string) => {
+      const hasCloudSrc = effectiveItems.some(it => isCloudStorageType(it.storage))
+      if ((hasCloudSrc || isCloudStorageType(destSt)) && isLocalOnlyTransferType(mode)) {
+        return ''
+      }
+      return mode
+    }
+
     if (isFromHistory && firstHistory) {
       if (isBatchHistory) {
         // 批量重新整理禁止沿用首条记录的旧 TMDB ID / 季号 / 指定集数，避免误识别旧 ID 或单集号覆盖整批任务
@@ -487,9 +501,11 @@ export function ReorganizeDialog({
         )
         const uniqModes = new Set(historyItems.map(h => normalizeTransferType(h.mode)).filter(Boolean))
         const uniqTypes = new Set(historyItems.map(h => normalizeMediaTypeValue(h.type)).filter(Boolean))
-        setTargetStorage(uniqStorages.size === 1 ? Array.from(uniqStorages)[0] : '')
+        const resolvedStorage = uniqStorages.size === 1 ? Array.from(uniqStorages)[0] : ''
+        const resolvedMode = uniqModes.size === 1 ? Array.from(uniqModes)[0] : ''
+        setTargetStorage(resolvedStorage)
         setTargetPath(defaultTargetPath || '')
-        setTransferType(uniqModes.size === 1 ? Array.from(uniqModes)[0] : '')
+        setTransferType(sanitizeTransferModeForStorages(resolvedMode, resolvedStorage))
         setMediaType(uniqTypes.size === 1 ? Array.from(uniqTypes)[0] : normalizeMediaTypeValue(defaultMediaType))
         setMediaSource('themoviedb')
         setMediaId(defaultTmdbId || '')
@@ -497,9 +513,10 @@ export function ReorganizeDialog({
         setSeason('')
         setEpisodeDetail('')
       } else {
-        setTargetStorage(normalizeTargetStorageOrAuto(firstHistory.dest_storage))
+        const resolvedStorage = normalizeTargetStorageOrAuto(firstHistory.dest_storage)
+        setTargetStorage(resolvedStorage)
         setTargetPath(defaultTargetPath || '')
-        setTransferType(normalizeTransferType(firstHistory.mode))
+        setTransferType(sanitizeTransferModeForStorages(normalizeTransferType(firstHistory.mode), resolvedStorage))
         setMediaType(normalizeMediaTypeValue(firstHistory.type || defaultMediaType))
         setMediaSource('themoviedb')
         setMediaId(
@@ -574,6 +591,15 @@ export function ReorganizeDialog({
     staleTime: 60_000,
   })
 
+  const normalizedSrcStorage = normalizeSupportedStorageType(firstItem?.storage || 'local') || 'local'
+  const hasCloudSource = useMemo(
+    () => effectiveItems.some(it => isCloudStorageType(it.storage)),
+    [effectiveItems],
+  )
+  const targetIsCloud = isCloudStorageType(targetStorage)
+  const involvesCloud = hasCloudSource || targetIsCloud
+  const showNonRapidStrategy = targetIsCloud && normalizedSrcStorage !== normalizeSupportedStorageType(targetStorage)
+
   const storageSelectOptions = useMemo(() => {
     const byType = new Map<string, string>([
       ['', '自动（按目录规则）'],
@@ -597,8 +623,52 @@ export function ReorganizeDialog({
         byType.set(normTarget, formatStorageDisplayName(normTarget))
       }
     }
-    return Array.from(byType.entries()).map(([value, label]) => ({ value, label }))
-  }, [storagesQ.data, targetStorage])
+    return Array.from(byType.entries()).map(([value, label]) => {
+      // 云盘源仅支持自动规则或同源云盘内整理，禁用本地或其他异构云盘目标
+      const incompatibleWithCloudSrc =
+        hasCloudSource &&
+        isCloudStorageType(normalizedSrcStorage) &&
+        Boolean(value) &&
+        value !== normalizedSrcStorage
+      return {
+        value,
+        label,
+        disabled: incompatibleWithCloudSrc,
+        description: incompatibleWithCloudSrc ? '云盘源文件仅支持同盘整理' : undefined,
+      }
+    })
+  }, [storagesQ.data, targetStorage, hasCloudSource, normalizedSrcStorage])
+
+  const transferTypeOptions = useMemo(
+    () =>
+      TRANSFER_TYPE_OPTIONS.map(opt => {
+        const disabled = involvesCloud && isLocalOnlyTransferType(opt.value)
+        return {
+          ...opt,
+          disabled,
+          description: disabled ? '云盘存储不支持硬链接或软链接' : undefined,
+        }
+      }),
+    [involvesCloud],
+  )
+
+  const handleTargetStorageChange = (nextRaw: string, opts?: { keepPath?: boolean }) => {
+    const next = nextRaw ? normalizeSupportedStorageType(nextRaw) : ''
+    if (hasCloudSource && isCloudStorageType(normalizedSrcStorage) && next && next !== normalizedSrcStorage) {
+      return
+    }
+    const storageChanged = next !== targetStorage
+    setTargetStorage(next)
+    if (storageChanged) {
+      if (!opts?.keepPath) {
+        setTargetPath('')
+      }
+      setNonRapidStrategy('')
+    }
+    if ((isCloudStorageType(next) || hasCloudSource) && isLocalOnlyTransferType(transferType)) {
+      setTransferType('')
+    }
+  }
 
   const directories = useMemo(() => extractTargetDirectoryCandidates(directoriesQ.data), [directoriesQ.data])
   const isBatchOrDirMode = effectiveItems.length > 1 || firstItem?.type === 'dir'
@@ -751,8 +821,24 @@ export function ReorganizeDialog({
 
   const applyDirectoryPreset = (dir: DirectoryCandidate) => {
     setTargetPath(dir.value)
-    if (dir.storage) setTargetStorage(dir.storage.toLowerCase())
-    if (dir.transferType) setTransferType(normalizeTransferType(dir.transferType))
+    const nextStorage = dir.storage ? normalizeSupportedStorageType(dir.storage) : targetStorage
+    const canApplyStorage =
+      !dir.storage ||
+      !(hasCloudSource && isCloudStorageType(normalizedSrcStorage) && nextStorage && nextStorage !== normalizedSrcStorage)
+    const resolvedStorage = canApplyStorage && dir.storage ? nextStorage : targetStorage
+    if (canApplyStorage && dir.storage) {
+      if (resolvedStorage !== targetStorage) {
+        setNonRapidStrategy('')
+      }
+      setTargetStorage(resolvedStorage)
+    }
+    const nextInvolvesCloud = hasCloudSource || isCloudStorageType(resolvedStorage)
+    if (dir.transferType) {
+      const normType = normalizeTransferType(dir.transferType)
+      setTransferType(nextInvolvesCloud && isLocalOnlyTransferType(normType) ? '' : normType)
+    } else if (nextInvolvesCloud && isLocalOnlyTransferType(transferType)) {
+      setTransferType('')
+    }
     if (typeof dir.scraping === 'boolean') setScrapeEnabled(dir.scraping)
     if (typeof dir.libraryTypeFolder === 'boolean') setLibraryTypeFolder(dir.libraryTypeFolder)
     if (typeof dir.libraryCategoryFolder === 'boolean') setLibraryCategoryFolder(dir.libraryCategoryFolder)
@@ -784,7 +870,11 @@ export function ReorganizeDialog({
         cleanMediaId && /^\d+$/.test(cleanMediaId) && Number(cleanMediaId) > 0 ? Number(cleanMediaId) : undefined
       const bangumiVal = mediaSource === 'bangumi' ? parsedPositiveMediaNum : undefined
       const anilistVal = mediaSource === 'anilist' ? parsedPositiveMediaNum : undefined
-      const normalizedTransferType = normalizeTransferType(transferType) || undefined
+      const normalizedTransferTypeRaw = normalizeTransferType(transferType)
+      const normalizedTransferType =
+        normalizedTransferTypeRaw && !(involvesCloud && isLocalOnlyTransferType(normalizedTransferTypeRaw))
+          ? normalizedTransferTypeRaw
+          : undefined
 
       // 严格不传 target_path（只传 dest_root），确保后端保留自动模板重命名并兼容全量契约
       const payload: Record<string, unknown> = {
@@ -812,7 +902,7 @@ export function ReorganizeDialog({
         min_filesize: Number.isFinite(parsedMinSize) && parsedMinSize > 0 ? parsedMinSize : 0,
         library_type_folder: folderFlagsTouched ? libraryTypeFolder : undefined,
         library_category_folder: folderFlagsTouched ? libraryCategoryFolder : undefined,
-        non_rapid_strategy: nonRapidStrategy || undefined,
+        non_rapid_strategy: showNonRapidStrategy && nonRapidStrategy ? nonRapidStrategy : undefined,
         scrape: scrapeEnabled,
         from_history: fromHistory,
         reorganize: isFromHistory,
@@ -1013,13 +1103,7 @@ export function ReorganizeDialog({
                     <Select
                       id={`${idPrefix}-target-storage`}
                       value={targetStorage}
-                      onValueChange={v => {
-                        setTargetStorage(v)
-                        // 切换到 115 等云存储时，若原方式是本地专属硬/软链接则平滑切回自动规则，避免非法组合或误删源文件
-                        if ((v === 'u115' || v === 'u139' || v === 'guangya') && (transferType === 'link' || transferType === 'softlink')) {
-                          setTransferType('')
-                        }
-                      }}
+                      onValueChange={v => handleTargetStorageChange(v)}
                       options={storageSelectOptions}
                     />
                   </div>
@@ -1028,8 +1112,11 @@ export function ReorganizeDialog({
                     <Select
                       id={`${idPrefix}-transfer-type`}
                       value={transferType}
-                      onValueChange={setTransferType}
-                      options={TRANSFER_TYPE_OPTIONS}
+                      onValueChange={v => {
+                        if (involvesCloud && isLocalOnlyTransferType(v)) return
+                        setTransferType(v)
+                      }}
+                      options={transferTypeOptions}
                     />
                   </div>
 
@@ -1168,7 +1255,7 @@ export function ReorganizeDialog({
                     </div>
                   </div>
 
-                  {(targetStorage === 'u115' || targetStorage === 'u139' || targetStorage === 'guangya') && (firstItem?.storage || 'local') !== targetStorage && (
+                  {showNonRapidStrategy && (
                     <div className="sm:col-span-2">
                       <Label htmlFor={`${idPrefix}-non-rapid`}>
                         {targetStorage === 'u139'
@@ -2006,16 +2093,13 @@ export function ReorganizeDialog({
         onOpenChange={setPathPickerOpen}
         storage={targetStorage}
         initialPath={targetPath || '/'}
-        storageOptions={storageSelectOptions}
+        storageOptions={storageSelectOptions.filter(o => !o.disabled && Boolean(o.value))}
         presets={directories.map(d => ({ value: d.value, label: d.label, storage: d.storage }))}
         onSelect={({ storage: pickedStorage, path: pickedPath }) => {
-          setTargetPath(pickedPath)
           if (pickedStorage) {
-            setTargetStorage(pickedStorage)
-            if ((pickedStorage === 'u115' || pickedStorage === 'u139' || pickedStorage === 'guangya') && (transferType === 'link' || transferType === 'softlink')) {
-              setTransferType('')
-            }
+            handleTargetStorageChange(pickedStorage, { keepPath: true })
           }
+          setTargetPath(pickedPath)
         }}
       />
     </>

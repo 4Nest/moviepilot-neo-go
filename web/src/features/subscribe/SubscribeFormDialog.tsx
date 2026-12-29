@@ -1904,6 +1904,12 @@ export function SubscribeFormDialog({
     return Array.from(byType.entries()).map(([value, label]) => ({ value, label }))
   }, [storagesQuery.data])
 
+  const versionPickerStorageOptions = useMemo(() => {
+    const locked = (targetStorage || 'local').trim().toLowerCase() || 'local'
+    const matched = pickerStorageOptions.find(o => o.value === locked)
+    return matched ? [matched] : [{ value: locked, label: locked }]
+  }, [pickerStorageOptions, targetStorage])
+
   const targetStorageOptions = useMemo(
     () =>
       appendCustomOption(
@@ -3963,17 +3969,27 @@ export function SubscribeFormDialog({
             ? versionRules[versionPathPickerIndex]?.save_path || savePath || '/'
             : savePath || '/'
         }
-        storageOptions={pickerStorageOptions}
+        storageOptions={versionPathPickerIndex !== null ? versionPickerStorageOptions : pickerStorageOptions}
         presets={directoryOptions.map(d => ({
           value: d.value,
           label: d.label,
           storage: d.storage || 'local',
         }))}
         title={versionPathPickerIndex !== null ? '选择版本独立保存路径' : '选择保存路径'}
-        description="浏览本地存储或云盘目录，单击选中文件夹，双击进入下级目录。"
+        description={
+          versionPathPickerIndex !== null
+            ? '版本独立路径与订阅目标存储保持一致，仅浏览当前存储下的目录。'
+            : '浏览本地存储或云盘目录，单击选中文件夹，双击进入下级目录。'
+        }
         allowClear
         onSelect={({ storage: pickedStorage, path: pickedPath }) => {
           if (versionPathPickerIndex !== null) {
+            const lockedStorage = (targetStorage || 'local').trim().toLowerCase() || 'local'
+            const cleanPickedStorage = (pickedStorage || '').trim().toLowerCase()
+            if (pickedPath.trim() && cleanPickedStorage && cleanPickedStorage !== lockedStorage) {
+              toast.error('版本独立路径必须与订阅目标存储一致')
+              return false
+            }
             updateVersionRule(versionPathPickerIndex, { save_path: pickedPath.trim() || null })
             setVersionPathPickerIndex(null)
             return

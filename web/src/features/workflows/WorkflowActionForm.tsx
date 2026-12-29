@@ -1258,30 +1258,14 @@ export function WorkflowActionForm({
         )
       }
 
-      case 'ScrapeFileAction': {
-        const storageOptions = storagesQ.data || [
-          { value: 'local', label: '本地存储' },
-          { value: 'u115', label: '115 网盘' },
-          { value: 'u139', label: '移动云盘' },
-          { value: 'guangya', label: '光鸭云盘' },
-        ]
+      case 'ScrapeFileAction':
         return (
           <div className="space-y-3">
-            <div>
-              <Label htmlFor={`${idPrefix}-scrape-storage`}>默认存储域</Label>
-              <Select
-                id={`${idPrefix}-scrape-storage`}
-                value={String(params?.storage || 'local')}
-                onValueChange={v => patch('storage', v)}
-                options={storageOptions}
-              />
-            </div>
             <div className="mp-well px-3 py-2 text-xs text-[var(--fg-secondary)] leading-5">
-              对上游扫描或整理产出的文件队列补齐 NFO、海报与背景图元数据。
+              对上游扫描或整理产出的文件队列按其所属存储自动补齐 NFO、海报与背景图元数据，无需额外指定存储域。
             </div>
           </div>
         )
-      }
 
       case 'TransferFileAction':
         return (

@@ -59,6 +59,7 @@ import { registerAuthSessionCleanup, useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
 import { SiteAuthForm } from '@/features/sites/SiteAuthForm'
 import { normalizeSiteAuthStatus, type NormalizedSiteAuthStatus } from '@/features/sites/siteHelpers'
+import { isCloudStorageType, normalizeSupportedStorageType } from '@/features/settings/settingsTypes'
 
 export const SETUP_DRAFT_KEY = 'mp-neo-setup-wizard-draft'
 const FORM_PROBE_KEY = '__form__'
@@ -858,6 +859,25 @@ export default function SetupWizardPage() {
             addErr('dirLibraryPath', 'wizard-dir-dest', '请同时填写目标媒体库目录（或切换为「跳过」）')
           } else if (!hasSrc && hasDest) {
             addErr('dirDownloadPath', 'wizard-dir-src', '请同时填写下载源目录（或切换为「跳过」）')
+          } else if (hasSrc && hasDest) {
+            const normSrc = normalizeSupportedStorageType(dirStorage || 'local') || 'local'
+            const normDst = normalizeSupportedStorageType(dirLibraryStorage || 'local') || 'local'
+            const normTransfer = String(dirTransferType || 'link').trim().toLowerCase()
+            const involvesCloud = isCloudStorageType(normSrc) || isCloudStorageType(normDst)
+            if (isCloudStorageType(normSrc) && normSrc !== normDst) {
+              addErr(
+                'dirLibraryStorage',
+                `${uid}-dir-library-storage`,
+                '云盘源目录暂不支持直接整理到本地或其他云盘，请保持目标存储一致',
+              )
+            }
+            if (involvesCloud && (normTransfer === 'link' || normTransfer === 'softlink')) {
+              addErr(
+                'dirTransferType',
+                `${uid}-dir-transfer-type`,
+                '云盘存储不支持硬链接或软链接，请改选「复制」或「移动」',
+              )
+            }
           }
         }
       }
@@ -894,8 +914,12 @@ export default function SetupWizardPage() {
       dlPassword,
       dlApiKey,
       dirMode,
+      dirStorage,
+      dirLibraryStorage,
+      dirTransferType,
       dirDownloadPath,
       dirLibraryPath,
+      uid,
       msMode,
       msName,
       msHost,
@@ -2039,14 +2063,38 @@ export default function SetupWizardPage() {
                       </Well>
                     )}
 
-                    {dirMode === 'edit' && (
+                    {dirMode === 'edit' && (() => {
+                      const normDirSrc = normalizeSupportedStorageType(dirStorage || 'local') || 'local'
+                      const normDirDst = normalizeSupportedStorageType(dirLibraryStorage || 'local') || 'local'
+                      const dirInvolvesCloud = isCloudStorageType(normDirSrc) || isCloudStorageType(normDirDst)
+                      const handleDirStorageChange = (nextVal: string) => {
+                        setDirStorage(nextVal)
+                        clearFieldError('dirLibraryStorage')
+                        clearFieldError('dirTransferType')
+                        const nextSrc = normalizeSupportedStorageType(nextVal || 'local') || 'local'
+                        const nextTransfer = String(dirTransferType || 'link').trim().toLowerCase()
+                        if ((isCloudStorageType(nextSrc) || isCloudStorageType(normDirDst)) && (nextTransfer === 'link' || nextTransfer === 'softlink')) {
+                          setDirTransferType('copy')
+                        }
+                      }
+                      const handleDirLibraryStorageChange = (nextVal: string) => {
+                        setDirLibraryStorage(nextVal)
+                        clearFieldError('dirLibraryStorage')
+                        clearFieldError('dirTransferType')
+                        const nextDst = normalizeSupportedStorageType(nextVal || 'local') || 'local'
+                        const nextTransfer = String(dirTransferType || 'link').trim().toLowerCase()
+                        if ((isCloudStorageType(normDirSrc) || isCloudStorageType(nextDst)) && (nextTransfer === 'link' || nextTransfer === 'softlink')) {
+                          setDirTransferType('copy')
+                        }
+                      }
+                      return (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                           <Label htmlFor={`${uid}-dir-storage`}>源存储类型</Label>
                           <Select
                             id={`${uid}-dir-storage`}
                             value={dirStorage}
-                            onValueChange={setDirStorage}
+                            onValueChange={handleDirStorageChange}
                             options={[
                               { value: 'local', label: '本地存储' },
                               { value: 'u115', label: '115 网盘' },
@@ -2082,7 +2130,7 @@ export default function SetupWizardPage() {
                           <Select
                             id={`${uid}-dir-library-storage`}
                             value={dirLibraryStorage}
-                            onValueChange={setDirLibraryStorage}
+                            onValueChange={handleDirLibraryStorageChange}
                             options={[
                               { value: 'local', label: '本地存储' },
                               { value: 'u115', label: '115 网盘' },
@@ -2090,6 +2138,7 @@ export default function SetupWizardPage() {
                               { value: 'guangya', label: '光鸭云盘' },
                             ]}
                           />
+                          <FieldError message={fieldErrors.dirLibraryStorage} />
                         </div>
                         <div>
                           <Label htmlFor="wizard-dir-dest">目标媒体库目录（可选）</Label>
@@ -2118,16 +2167,27 @@ export default function SetupWizardPage() {
                           <Select
                             id={`${uid}-dir-transfer-type`}
                             value={dirTransferType}
-                            onValueChange={setDirTransferType}
+                            onValueChange={v => {
+                              if (dirInvolvesCloud && (v === 'link' || v === 'softlink')) return
+                              setDirTransferType(v)
+                              clearFieldError('dirTransferType')
+                            }}
                             options={[
-                              { value: 'link', label: '硬链接（本地保种推荐）' },
+                              {
+                                value: 'link',
+                                label: '硬链接（本地保种推荐）',
+                                disabled: dirInvolvesCloud,
+                                description: dirInvolvesCloud ? '云盘存储不支持硬链接，请改选复制或移动' : undefined,
+                              },
                               { value: 'move', label: '移动' },
                               { value: 'copy', label: '复制' },
                             ]}
                           />
+                          <FieldError message={fieldErrors.dirTransferType} />
                         </div>
                       </div>
-                    )}
+                      )
+                    })()}
                   </div>
                 </div>
               )}

@@ -160,8 +160,6 @@ function normalizeRetryTransferType(raw?: string): string | undefined {
       return 'rclone_copy'
     case 'rclone_move':
       return 'rclone_move'
-    case 'strm':
-      return 'strm'
     default:
       return undefined
   }
@@ -912,6 +910,34 @@ export default function HistoryPage() {
     setSearchSuggestOpen(false)
     setActiveSuggestIdx(-1)
   }
+
+  // 筛选条件、搜索词、日期或翻页变化后立即清空选区，防止批量操作误删当前不可见的历史记录及远端媒体文件
+  const filterDateKey = filterDate ? formatLocalIsoDate(filterDate) : ''
+  useEffect(() => {
+    setSelectedIds({})
+    lastSelectedIdRef.current = null
+  }, [statusFilter, debouncedSearch, filterDateKey, page, pageSize])
+
+  // 当非占位列表刷新后，按当前可见行剪枝已选项，避免已被删除或不再匹配的记录残留
+  useEffect(() => {
+    if (!historyQ.data || historyQ.isPlaceholderData) return
+    const visibleIdSet = new Set(rows.map(r => r.id))
+    setSelectedIds(prev => {
+      const keys = Object.keys(prev)
+      if (keys.length === 0) return prev
+      let changed = false
+      const next: Record<number, TransferHistoryItem> = {}
+      for (const k of keys) {
+        const id = Number(k)
+        if (visibleIdSet.has(id)) {
+          next[id] = prev[id]
+        } else {
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [historyQ.data, historyQ.isPlaceholderData, rows])
 
   const selectedArray = useMemo(() => Object.values(selectedIds), [selectedIds])
   const currentPageIdSet = useMemo(() => new Set(rows.map(r => r.id)), [rows])
