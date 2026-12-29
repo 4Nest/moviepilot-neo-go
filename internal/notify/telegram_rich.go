@@ -467,15 +467,68 @@ func tryRenderStructuredKVHTML(text, torrentLink string) (string, bool) {
 		detailRows  []kvPair
 		footerLines []string
 		otherLines  int
+		lastBucket  string // "kv" | "summary" | "detail"
+		lastIdx     = -1
 	)
+
+	appendContinuation := func(line string) bool {
+		if lastIdx < 0 {
+			return false
+		}
+		var target *kvPair
+		switch lastBucket {
+		case "kv":
+			if lastIdx < len(kvRows) {
+				target = &kvRows[lastIdx]
+			}
+		case "summary":
+			if lastIdx < len(summaryRows) {
+				target = &summaryRows[lastIdx]
+			}
+		case "detail":
+			if lastIdx < len(detailRows) {
+				target = &detailRows[lastIdx]
+			}
+		}
+		if target == nil {
+			return false
+		}
+		hint := normalizeKeyHint(target.key)
+		isMultilineField := strings.TrimSpace(target.val) == "" ||
+			strings.Contains(hint, "内容") ||
+			strings.Contains(hint, "评论") ||
+			strings.Contains(hint, "評論") ||
+			strings.Contains(hint, "原因") ||
+			strings.Contains(hint, "错误") ||
+			strings.Contains(hint, "异常") ||
+			strings.Contains(hint, "简介") ||
+			strings.Contains(hint, "描述") ||
+			strings.Contains(hint, "备注") ||
+			strings.Contains(hint, "详情") ||
+			strings.Contains(hint, "消息")
+		if !isMultilineField {
+			return false
+		}
+		if strings.TrimSpace(target.val) == "" {
+			target.val = line
+		} else {
+			target.val += "\n" + line
+		}
+		return true
+	}
 
 	for _, l := range nonEmpty {
 		if rePagerFooter.MatchString(l) {
 			footerLines = append(footerLines, l)
+			lastBucket = ""
+			lastIdx = -1
 			continue
 		}
 		m := reKVLine.FindStringSubmatch(l)
 		if len(m) < 3 || !isValidKVKey(m[1]) {
+			if appendContinuation(l) {
+				continue
+			}
 			otherLines++
 			continue
 		}
@@ -486,23 +539,37 @@ func tryRenderStructuredKVHTML(text, torrentLink string) (string, bool) {
 		switch {
 		case (hint == "时间" || hint == "日期" || hint == "time" || hint == "date") && len([]rune(v)) <= 36:
 			footerLines = append(footerLines, k+"："+v)
+			lastBucket = ""
+			lastIdx = -1
 		case strings.Contains(hint, "错误") || strings.Contains(hint, "异常") || strings.Contains(hint, "原因") || strings.Contains(hint, "error") || (strings.Contains(hint, "失败") && !strings.Contains(hint, "次数") && !strings.Contains(hint, "数")):
 			// 失败原因/错误信息默认直接外显，避免通知卡片需要手动点开折叠块才能看到原因；仅超长堆栈日志折进 details。
 			if len([]rune(v)) > 360 {
 				detailRows = append(detailRows, kvPair{key: k, val: v})
+				lastBucket = "detail"
+				lastIdx = len(detailRows) - 1
 			} else {
 				summaryRows = append(summaryRows, kvPair{key: k, val: v})
+				lastBucket = "summary"
+				lastIdx = len(summaryRows) - 1
 			}
 		case (strings.Contains(hint, "路径") || strings.Contains(hint, "目录") || strings.Contains(hint, "path")) && len([]rune(v)) >= 36:
 			detailRows = append(detailRows, kvPair{key: k, val: v})
+			lastBucket = "detail"
+			lastIdx = len(detailRows) - 1
 		case strings.Contains(hint, "简介") || strings.Contains(hint, "剧情") || strings.Contains(hint, "描述") || strings.Contains(hint, "副标题") || strings.Contains(hint, "overview"):
 			if len([]rune(v)) > 360 {
 				detailRows = append(detailRows, kvPair{key: k, val: v})
+				lastBucket = "detail"
+				lastIdx = len(detailRows) - 1
 			} else {
 				summaryRows = append(summaryRows, kvPair{key: k, val: v})
+				lastBucket = "summary"
+				lastIdx = len(summaryRows) - 1
 			}
 		default:
 			kvRows = append(kvRows, kvPair{key: k, val: v})
+			lastBucket = "kv"
+			lastIdx = len(kvRows) - 1
 		}
 	}
 
@@ -537,7 +604,25 @@ func tryRenderStructuredKVHTML(text, torrentLink string) (string, bool) {
 }
 
 func formatKVValueHTML(key, val string) string {
-	clean := reMultiInlineSpace.ReplaceAllString(strings.TrimSpace(val), " ")
+	rawTrimmed := strings.TrimSpace(val)
+	if rawTrimmed == "" {
+		return "-"
+	}
+	if strings.Contains(rawTrimmed, "\n") {
+		rawLines := strings.Split(rawTrimmed, "\n")
+		rendered := make([]string, 0, len(rawLines))
+		for _, ln := range rawLines {
+			cleanLn := reMultiInlineSpace.ReplaceAllString(strings.TrimSpace(ln), " ")
+			if cleanLn != "" {
+				rendered = append(rendered, inlineMarkdownToRichHTML(cleanLn))
+			}
+		}
+		if len(rendered) == 0 {
+			return "-"
+		}
+		return strings.Join(rendered, "<br>")
+	}
+	clean := reMultiInlineSpace.ReplaceAllString(rawTrimmed, " ")
 	if clean == "" {
 		return "-"
 	}

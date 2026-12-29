@@ -2934,7 +2934,7 @@ func (e *UserDataEngine) enrichCommentNotificationDetail(
 		b.WriteString(author)
 		b.WriteString("\n")
 	}
-	b.WriteString("评论内容：\n")
+	b.WriteString("评论内容：")
 	b.WriteString(strings.TrimSpace(comment.Content))
 	return sanitizeMessageContent(b.String())
 }

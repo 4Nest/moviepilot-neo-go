@@ -156,7 +156,7 @@ func TestFetchMessageDetailEnrichesCommentContent(t *testing.T) {
 	for _, want := range []string{
 		"你发布的种子收到了新评论 Signal S02 2026 1080p AMZN WEB-DL H264 DDP2.0-BiVerse@ADWeb.",
 		"评论者：匿名",
-		"评论内容：\n神速，感谢~",
+		"评论内容：神速，感谢~",
 	} {
 		if !strings.Contains(commentDetail, want) {
 			t.Fatalf("commentDetail missing %q:\n%s", want, commentDetail)
