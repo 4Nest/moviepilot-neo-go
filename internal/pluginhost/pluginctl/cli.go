@@ -150,9 +150,9 @@ func renderValidateReport(w io.Writer, report *conformance.Report) {
 		if m.MinCoreVersion != "" || m.MaxCoreVersion != "" {
 			_, _ = fmt.Fprintf(w, "兼容核心版本: min=%s max=%s\n", nonEmptyDash(m.MinCoreVersion), nonEmptyDash(m.MaxCoreVersion))
 		}
-		if m.HTTPProxy.Enabled {
-			_, _ = fmt.Fprintf(w, "透明代理: enabled (max_body=%dMB, max_concurrency=%d, routes=%d)\n",
-				m.EffectiveMaxBodyBytes()/(1024*1024), m.EffectiveMaxConcurrency(), len(m.HTTPProxy.Routes))
+		if m.HTTPProxy.Enabled || len(m.HTTPProxy.PublicRoutes) > 0 {
+			_, _ = fmt.Fprintf(w, "透明代理: enabled=%v (max_body=%dMB, max_concurrency=%d, routes=%d, public_routes=%d)\n",
+				m.HTTPProxy.Enabled, m.EffectiveMaxBodyBytes()/(1024*1024), m.EffectiveMaxConcurrency(), len(m.HTTPProxy.Routes), len(m.HTTPProxy.PublicRoutes))
 		}
 		if len(m.WorkflowActions) > 0 || len(m.MCPTools) > 0 || len(m.Exports) > 0 {
 			_, _ = fmt.Fprintf(w, "生态挂点: workflow_actions=%d mcp_tools=%d exports=%d events=%d\n",

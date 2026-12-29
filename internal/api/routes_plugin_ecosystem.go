@@ -28,6 +28,12 @@ func (s *Server) registerPluginEcosystemRoutes() {
 		s.mux.HandleFunc(m+" /api/v1/plugin/proxy/{id}/{rest...}", s.handlePluginProxy)
 	}
 
+	// Issue #532：Opt-In 公开 Webhook 回调路由（默认关闭，需插件声明 http_proxy.public_routes 且获管理员授予 public:route 高危权限；
+	// 注册全部常见方法确保非白名单方法进入本处理器并被精准拦截返回 405，绝不落入深层动作/资产路由）
+	for _, m := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
+		s.mux.HandleFunc(m+" /api/v1/plugin/public/{id}/{rest...}", s.handlePluginPublicRoute)
+	}
+
 	// Stage B：115 5 分钟短时 Range 流代理端点（GET 自动涵盖 HEAD；仅校验 HMAC 短时令牌，115 Cookie 永不出宿主）
 	s.mux.HandleFunc("GET /api/v1/plugin/storage-stream", s.handlePluginStorageStream)
 
@@ -319,6 +325,42 @@ func (s *Server) handlePluginProxy(w http.ResponseWriter, r *http.Request) {
 		IsSuperuser: isSuper,
 		TraceID:     traceID,
 	})
+}
+
+// ==================== Issue #532：Opt-In 公开 Webhook 回调路由 ====================
+
+func (s *Server) handlePluginPublicRoute(w http.ResponseWriter, r *http.Request) {
+	if s.deps.PluginManager == nil {
+		writeDetailError(w, http.StatusServiceUnavailable, "插件宿主未启用")
+		return
+	}
+	pluginID := strings.TrimSpace(r.PathValue("id"))
+	rawRest := r.PathValue("rest")
+
+	// 优先基于未折叠的原始路径段提取 rest，防止 %2e%2e / %2f / %5c 等百分号编码穿越绕过 ServeMux 归一化
+	if r.URL != nil {
+		rawTarget := r.URL.RawPath
+		if rawTarget == "" {
+			rawTarget = r.URL.EscapedPath()
+		}
+		rawPrefix := "/api/v1/plugin/public/" + pluginID + "/"
+		escapedPrefix := "/api/v1/plugin/public/" + url.PathEscape(pluginID) + "/"
+		switch {
+		case strings.HasPrefix(rawTarget, rawPrefix):
+			rawRest = strings.TrimPrefix(rawTarget, rawPrefix)
+		case strings.HasPrefix(rawTarget, escapedPrefix):
+			rawRest = strings.TrimPrefix(rawTarget, escapedPrefix)
+		default:
+			if strings.Contains(rawTarget, "%") {
+				writeDetailError(w, http.StatusBadRequest, "非法的公开回调路径编码")
+				return
+			}
+		}
+	}
+
+	clientIP := s.clientIPFromRequest(r)
+	traceID := logging.TraceIDFromContext(r.Context())
+	s.deps.PluginManager.ServePublicRoute(w, r, pluginID, rawRest, clientIP, traceID)
 }
 
 // ==================== Stage B：115 5 分钟短时 Range 流转发端点 ====================

@@ -403,11 +403,17 @@ const BUILTIN_PERMISSION_CATALOG: Record<
     risk: 'high',
     high_risk: true,
   },
+  'public:route': {
+    name: '开放公开回调路由',
+    description: '高危：允许外部系统免登录访问插件在 http_proxy.public_routes 中声明的公开 Webhook 回调路由（插件须自行校验自定义鉴权头或签名，宿主强制执行敏感头剥离、请求体上限与限流护栏；独立高危权限，绝不默认授予）。',
+    risk: 'high',
+    high_risk: true,
+  },
 }
 
 /**
  * 按计划 C4 与 pkg/pluginsdk 判定是否为高危权限：
- * storage:write、storage:delete、storage:move、downloader:write、plugin:call:*、ui:esm、user:write、site:fetch 或后端 high_risk/risk_level=high。
+ * storage:write、storage:delete、storage:move、downloader:write、plugin:call:*、ui:esm、public:route、user:write、site:fetch 或后端 high_risk/risk_level=high。
  */
 export function isHighRiskPermission(
   permission: string,
@@ -425,6 +431,7 @@ export function isHighRiskPermission(
     p === 'downloader:write' ||
     p === 'transfer:write' ||
     p === 'ui:esm' ||
+    p === 'public:route' ||
     p === 'user:write' ||
     p === 'site:fetch'
   ) {

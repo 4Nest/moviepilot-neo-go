@@ -162,6 +162,19 @@ describe('Issue #469: storage:move 独立高危权限目录与边界一致性', 
   })
 })
 
+describe('Issue #532: public:route 独立高危权限目录与风险分级一致性', () => {
+  it('public:route 在前端权限目录中定级为 high 且标记为高危', () => {
+    const desc = describePermission('public:route')
+    expect(desc.permission).toBe('public:route')
+    expect(desc.name).toBe('开放公开回调路由')
+    expect(desc.risk).toBe('high')
+    expect(desc.high_risk).toBe(true)
+    expect(desc.description).toContain('http_proxy.public_routes')
+    expect(desc.description).toContain('Webhook')
+    expect(isHighRiskPermission('public:route')).toBe(true)
+  })
+})
+
 describe('Issue #504: listPluginDiscoveryDiagnostics 封装与向后兼容契约', () => {
   it('解析 /api/v1/plugin/diagnostics 标准响应并支持透传 refresh=true', async () => {
     const getSpy = vi.spyOn(api, 'get').mockResolvedValueOnce({

@@ -199,6 +199,27 @@ func (m *Manager) HasUIESMAccess(pluginID string) bool {
 	return m.hasUIESMAccess(m.findPlugin(pluginID))
 }
 
+// hasPublicRouteAccess 严格执行高危权限 public:route 的 A4 交集校验（manifest.Permissions ∩ PluginGrants:<id>.Granted），
+// 仅当插件在 manifest.yaml 显式声明 public:route 且当前已获管理员授权时返回 true（Fail-Closed）。
+func (m *Manager) hasPublicRouteAccess(mp *managedPlugin) bool {
+	if mp == nil {
+		return false
+	}
+	mp.mu.RLock()
+	manifest := mp.manifest
+	grants := mp.grants
+	mp.mu.RUnlock()
+	return manifest.HasPermission(pluginsdk.PermPublicRoute) && isPermissionInRecord(grants, pluginsdk.PermPublicRoute)
+}
+
+// HasPublicRouteAccess 返回指定插件当前是否已声明并获授高危权限 public:route（未找到插件或未授权一律返回 false）。
+func (m *Manager) HasPublicRouteAccess(pluginID string) bool {
+	if m == nil {
+		return false
+	}
+	return m.hasPublicRouteAccess(m.findPlugin(pluginID))
+}
+
 // computeGrantState 计算单个插件的授权状态（granted | pending_grant）、已授权列表与待授权差异列表。
 func computeGrantState(manifest pluginsdk.Manifest, rec *PluginGrantRecord) (status string, granted []string, pending []string) {
 	grantedSet := make(map[string]struct{})

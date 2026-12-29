@@ -2113,6 +2113,10 @@ func (s *Server) handlePluginDeepRoute(w http.ResponseWriter, r *http.Request) {
 	seg1 := strings.TrimSpace(r.PathValue("seg1"))
 	seg2 := strings.TrimSpace(r.PathValue("seg2"))
 	rest := strings.TrimSpace(r.PathValue("rest"))
+	if strings.EqualFold(seg1, "public") {
+		writeDetailError(w, http.StatusNotFound, "未声明的公开回调路由")
+		return
+	}
 	if seg1 == "assets" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		// BUG-210 & H10-R25-03：插件静态 ESM 资产必须鉴权（支持 API_TOKEN、Bearer JWT 与前端动态 import() 携带的 HttpOnly resource Cookie），
 		// 拒绝匿名访问，并对普通成员强制校验插件成员可见性（GetPluginMemberView），禁止读取管理员专属插件资产。
