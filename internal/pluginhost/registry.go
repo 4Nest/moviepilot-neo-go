@@ -70,6 +70,9 @@ type CatalogPluginItem struct {
 	InstalledVersion string                         `json:"installed_version,omitempty"`
 	Upgradable       bool                           `json:"upgradable"`
 	PermissionRisks  []pluginsdk.PermissionRiskInfo `json:"permission_risks,omitempty"`
+	AddedPermissions []string                       `json:"added_permissions,omitempty"`
+	AddedRisks       []pluginsdk.PermissionRiskInfo `json:"added_risks,omitempty"`
+	CurrentGranted   []string                       `json:"current_granted,omitempty"`
 }
 
 // RegistryFetchStatus 汇报每个源的拉取状态与是否降级走了加速代理。
@@ -142,6 +145,7 @@ type InstallRequest struct {
 	RegistryID           string   `json:"registry_id"`
 	PluginID             string   `json:"plugin_id"`
 	ConfirmedPermissions []string `json:"confirmed_permissions"`
+	AllowPartialGrants   bool     `json:"allow_partial_grants,omitempty"`
 	Actor                string   `json:"actor,omitempty"`
 }
 
@@ -1321,6 +1325,15 @@ func (m *Manager) FetchCatalogWithOptions(ctx context.Context, opts FetchCatalog
 					upgradable = true
 				}
 			}
+			var (
+				addedPerms []string
+				addedRisks []pluginsdk.PermissionRiskInfo
+				curGranted []string
+			)
+			if hasInst {
+				addedPerms, _, curGranted = m.ComputePermissionDiff(ctx, inst.ID, rp.Permissions)
+				addedRisks = pluginsdk.DescribePermissions(addedPerms)
+			}
 			resp.Plugins = append(resp.Plugins, CatalogPluginItem{
 				RegistryPlugin:    rp,
 				RegistryID:        src.ID,
@@ -1335,6 +1348,9 @@ func (m *Manager) FetchCatalogWithOptions(ctx context.Context, opts FetchCatalog
 				InstalledVersion:  instVer,
 				Upgradable:        upgradable,
 				PermissionRisks:   pluginsdk.DescribePermissions(rp.Permissions),
+				AddedPermissions:  addedPerms,
+				AddedRisks:        addedRisks,
+				CurrentGranted:    curGranted,
 			})
 		}
 	}
@@ -1559,7 +1575,10 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*PluginDetai
 	if !ok || strings.TrimSpace(art.URL) == "" {
 		return nil, fmt.Errorf("插件 %s 未提供当前平台 %s 的安装包", rp.ID, platformKey)
 	}
-	if err := ensurePermissionsCovered(rp.Permissions, req.ConfirmedPermissions); err != nil {
+	// 下载前仅校验客户端提交权限标识均合法，且非部分授权模式覆盖目录已知权限；
+	// 严禁按可能滞后的目录索引 rp.Permissions 拒绝真实归档新增的合法权限，
+	// 最终合法性与防越权声明校验在解包后以包内真实 manifest.yaml 为唯一权威来源执行。
+	if err := precheckConfirmedPermissions(rp.Permissions, req.ConfirmedPermissions, req.AllowPartialGrants); err != nil {
 		return nil, err
 	}
 
@@ -1589,11 +1608,16 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*PluginDetai
 		InstalledAt:     time.Now().UTC().Format(time.RFC3339),
 		InstalledBy:     nonEmptyStr(req.Actor, m.cfg.Superuser),
 	}
-	return m.installExtractedArchive(ctx, tmpArchive, art.URL, rp.ID, rp.Version, req.ConfirmedPermissions, meta, true)
+	return m.installExtractedArchive(ctx, tmpArchive, art.URL, rp.ID, rp.Version, req.ConfirmedPermissions, req.AllowPartialGrants, meta, true)
 }
 
-// InstallFromArchive 从本地上传的 .tar.gz / .zip 归档安装插件（信任等级固定为 community）。
+// InstallFromArchive 从本地上传的 .tar.gz / .zip 归档安装插件（信任等级固定为 community，默认要求确认全部声明权限）。
 func (m *Manager) InstallFromArchive(ctx context.Context, archivePath, origFilename string, confirmedPerms []string, actor string) (*PluginDetail, error) {
+	return m.InstallFromArchiveWithOptions(ctx, archivePath, origFilename, confirmedPerms, actor, false)
+}
+
+// InstallFromArchiveWithOptions 从本地上传的 .tar.gz / .zip 归档安装或升级插件，支持按需显式允许仅授予勾选子集权限。
+func (m *Manager) InstallFromArchiveWithOptions(ctx context.Context, archivePath, origFilename string, confirmedPerms []string, actor string, allowPartialGrants bool) (*PluginDetail, error) {
 	if err := m.beginLifecycleOp(); err != nil {
 		return nil, err
 	}
@@ -1608,7 +1632,7 @@ func (m *Manager) InstallFromArchive(ctx context.Context, archivePath, origFilen
 		InstalledAt: time.Now().UTC().Format(time.RFC3339),
 		InstalledBy: nonEmptyStr(actor, m.cfg.Superuser),
 	}
-	return m.installExtractedArchive(ctx, archivePath, origFilename, "", "", confirmedPerms, meta, false)
+	return m.installExtractedArchive(ctx, archivePath, origFilename, "", "", confirmedPerms, allowPartialGrants, meta, false)
 }
 
 func (m *Manager) downloadArtifactToTemp(ctx context.Context, primaryURL, fallbackURL string) (string, error) {
@@ -1669,6 +1693,7 @@ func (m *Manager) installExtractedArchive(
 	archivePath, origName string,
 	expectedID, expectedVersion string,
 	confirmedPerms []string,
+	allowPartialGrants bool,
 	meta InstalledPluginMeta,
 	flightPreAcquired bool,
 ) (*PluginDetail, error) {
@@ -1708,8 +1733,10 @@ func (m *Manager) installExtractedArchive(
 	if ok, reason := pluginsdk.IsCoreVersionCompatible(m.cfg.CoreVersion, manifest.MinCoreVersion, manifest.MaxCoreVersion); !ok {
 		return nil, fmt.Errorf("插件核心版本不兼容: %s", reason)
 	}
-	// 用户确认的权限集合必须完整覆盖包内真实 manifest.yaml 声明的全部权限
-	if err := ensurePermissionsCovered(manifest.Permissions, confirmedPerms); err != nil {
+	// 严格校验用户确认的权限集合：仅允许授予目标 manifest.yaml 合法声明的权限（禁止越权或非法标识），
+	// 默认模式要求完整覆盖全部声明权限；仅在显式 allowPartialGrants 时允许写入经校验的勾选子集。
+	cleanGranted, err := validateConfirmedPermissions(manifest.Permissions, confirmedPerms, allowPartialGrants)
+	if err != nil {
 		return nil, err
 	}
 
@@ -1971,11 +1998,11 @@ func (m *Manager) installExtractedArchive(
 	cleanupStage = false
 	dirSwapped = true
 
-	// 5. 写入新授权快照与信任元数据（任一失败均自动事务补偿）
+	// 5. 写入新授权快照与信任元数据（任一失败均自动事务补偿；cleanGranted 为非 nil 切片，确保 PG17/SQLite JSON 数组稳定）
 	newGrant := &PluginGrantRecord{
 		PluginID:  manifest.ID,
 		Version:   manifest.Version,
-		Granted:   append([]string(nil), manifest.Permissions...),
+		Granted:   append([]string{}, cleanGranted...),
 		GrantedAt: time.Now().UTC().Format(time.RFC3339),
 		GrantedBy: meta.InstalledBy,
 	}
@@ -2589,24 +2616,90 @@ func copyDirRecursive(src, dst string) error {
 	})
 }
 
-func ensurePermissionsCovered(required, confirmed []string) error {
-	if len(required) == 0 {
-		return nil
+// precheckConfirmedPermissions 用于下载归档包前的快速预校验：
+// 1. 拒绝任意非法权限标识或通配符（避免无意义下载）；
+// 2. allowPartial=false 时校验目录已知权限 catalogRequired 是否已被覆盖；
+// 3. 允许包含目录索引滞后尚未同步的合法权限，最终是否真实声明于 manifest.yaml 交由解包后权威校验裁决。
+func precheckConfirmedPermissions(catalogRequired, confirmed []string, allowPartial bool) error {
+	seen := make(map[string]struct{}, len(confirmed))
+	for _, raw := range confirmed {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if !pluginsdk.IsValidPermission(p) {
+			return fmt.Errorf("包含非法权限标识: %q", p)
+		}
+		seen[p] = struct{}{}
 	}
-	set := make(map[string]struct{}, len(confirmed))
-	for _, p := range confirmed {
-		set[strings.TrimSpace(p)] = struct{}{}
-	}
-	var missing []string
-	for _, req := range required {
-		if _, ok := set[req]; !ok {
-			missing = append(missing, req)
+	if !allowPartial && len(catalogRequired) > 0 {
+		var missing []string
+		for _, raw := range catalogRequired {
+			p := strings.TrimSpace(raw)
+			if p == "" {
+				continue
+			}
+			if _, ok := seen[p]; !ok {
+				missing = append(missing, p)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("用户未完整确认插件声明的全部权限，缺少: %s", strings.Join(missing, ", "))
 		}
 	}
-	if len(missing) > 0 {
-		return fmt.Errorf("用户未完整确认插件声明的全部权限，缺少: %s", strings.Join(missing, ", "))
-	}
 	return nil
+}
+
+// validateConfirmedPermissions 严格校验安装/升级提交的权限确认列表：
+// 1. 每一项必须为合法的标准权限标识（IsValidPermission），严禁非法值或通配符；
+// 2. 每一项必须实际存在于目标 manifest 声明的 required 集合中，严禁越权授予未声明权限；
+// 3. allowPartial=false 时必须完整覆盖 required 全部权限；allowPartial=true 时允许仅授予经校验的子集（如升级时暂不授予新增权限）。
+func validateConfirmedPermissions(required, confirmed []string, allowPartial bool) ([]string, error) {
+	declaredSet := make(map[string]struct{}, len(required))
+	for _, raw := range required {
+		if p := strings.TrimSpace(raw); p != "" {
+			declaredSet[p] = struct{}{}
+		}
+	}
+
+	seen := make(map[string]struct{}, len(confirmed))
+	cleanGranted := make([]string, 0, len(confirmed))
+	for _, raw := range confirmed {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if !pluginsdk.IsValidPermission(p) {
+			return nil, fmt.Errorf("包含非法权限标识: %q", p)
+		}
+		if _, ok := declaredSet[p]; !ok {
+			return nil, fmt.Errorf("权限 %q 未在插件 manifest.yaml 中声明，禁止授予", p)
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		cleanGranted = append(cleanGranted, p)
+	}
+
+	if !allowPartial && len(declaredSet) > 0 {
+		var missing []string
+		for _, raw := range required {
+			p := strings.TrimSpace(raw)
+			if p == "" {
+				continue
+			}
+			if _, ok := seen[p]; !ok {
+				missing = append(missing, p)
+			}
+		}
+		if len(missing) > 0 {
+			return nil, fmt.Errorf("用户未完整确认插件声明的全部权限，缺少: %s", strings.Join(missing, ", "))
+		}
+	}
+
+	sort.Strings(cleanGranted)
+	return cleanGranted, nil
 }
 
 func nonEmptyStr(vals ...string) string {

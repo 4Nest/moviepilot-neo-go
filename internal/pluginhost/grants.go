@@ -340,18 +340,48 @@ func (m *Manager) UpdatePluginGrants(ctx context.Context, pluginID string, grant
 
 // ComputePermissionDiff 计算升级或重新安装时的新增与移除权限差异（基于当前已授权快照）。
 func (m *Manager) ComputePermissionDiff(ctx context.Context, pluginID string, nextPerms []string) (added []string, removed []string, currentGranted []string) {
-	rec, found, _ := m.loadGrantRecord(ctx, pluginID)
+	canonicalID := strings.TrimSpace(pluginID)
+	var memGrants *PluginGrantRecord
+	if mp := m.findPlugin(canonicalID); mp != nil {
+		mp.mu.RLock()
+		if mp.manifest.ID != "" {
+			canonicalID = mp.manifest.ID
+		}
+		if mp.grants != nil {
+			cp := *mp.grants
+			cp.Granted = append([]string(nil), mp.grants.Granted...)
+			memGrants = &cp
+		}
+		mp.mu.RUnlock()
+	}
+
+	rec, found, _ := m.loadGrantRecord(ctx, canonicalID)
+	if (!found || rec == nil) && memGrants != nil {
+		rec = memGrants
+		found = true
+	}
+
 	curSet := make(map[string]struct{})
 	if found && rec != nil {
-		currentGranted = append([]string(nil), rec.Granted...)
-		for _, p := range rec.Granted {
+		for _, raw := range rec.Granted {
+			p := strings.TrimSpace(raw)
+			if p == "" {
+				continue
+			}
+			if _, dup := curSet[p]; dup {
+				continue
+			}
 			curSet[p] = struct{}{}
+			currentGranted = append(currentGranted, p)
 		}
 	}
 	nextSet := make(map[string]struct{}, len(nextPerms))
-	for _, p := range nextPerms {
-		p = strings.TrimSpace(p)
+	for _, raw := range nextPerms {
+		p := strings.TrimSpace(raw)
 		if p == "" {
+			continue
+		}
+		if _, dup := nextSet[p]; dup {
 			continue
 		}
 		nextSet[p] = struct{}{}

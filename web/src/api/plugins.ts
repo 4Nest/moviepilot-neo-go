@@ -164,6 +164,10 @@ export interface PluginCatalogEntry {
   installed_version?: string
   upgradable: boolean
   permissions: string[]
+  permission_risks?: PluginPermissionDescriptor[]
+  added_permissions?: string[]
+  added_risks?: PluginPermissionDescriptor[]
+  current_granted?: string[]
   requires_binaries?: string[]
   package_url?: string
   sha256?: string
@@ -240,6 +244,7 @@ export interface PluginInstallRequest {
   version?: string
   confirmed_permissions: string[]
   granted_permissions?: string[]
+  allow_partial_grants?: boolean
   upload_token?: string
 }
 
@@ -295,6 +300,12 @@ const BUILTIN_PERMISSION_CATALOG: Record<
     name: '读取整理历史与安全索引',
     description: '按游标读取媒体整理历史记录及 115 上云安全锁状态。',
     risk: 'low',
+  },
+  'transfer:write': {
+    name: '删除整理历史记录',
+    description: '高危：可删除整理历史记录；如需联动删除源或目标文件，还必须同时获得 storage:delete 权限。',
+    risk: 'high',
+    high_risk: true,
   },
   'notify:read': {
     name: '读取系统通知事件',
@@ -407,6 +418,7 @@ export function isHighRiskPermission(
     p === 'storage:delete' ||
     p === 'storage:move' ||
     p === 'downloader:write' ||
+    p === 'transfer:write' ||
     p === 'ui:esm' ||
     p === 'user:write' ||
     p === 'site:fetch'
@@ -1050,6 +1062,104 @@ function isValidCatalogEntry(entry: PluginCatalogEntry): boolean {
   return Boolean(entry.id.trim() && entry.version.trim())
 }
 
+function normalizePermissionDescriptorList(
+  rawList: unknown,
+  extra?: Partial<PluginPermissionDescriptor>,
+): PluginPermissionDescriptor[] {
+  if (!Array.isArray(rawList)) return []
+  const out: PluginPermissionDescriptor[] = []
+  const seen = new Set<string>()
+  for (const item of rawList) {
+    if (typeof item === 'string') {
+      const p = item.trim()
+      if (!p || seen.has(p)) continue
+      seen.add(p)
+      out.push(describePermission(p, extra))
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>
+      const p = String(obj.permission || obj.id || obj.key || '').trim()
+      if (!p || seen.has(p)) continue
+      seen.add(p)
+      const riskStr =
+        typeof obj.risk_level === 'string'
+          ? obj.risk_level
+          : typeof obj.risk === 'string'
+            ? obj.risk
+            : undefined
+      out.push(
+        describePermission(p, {
+          name: typeof obj.label === 'string' ? obj.label : typeof obj.name === 'string' ? obj.name : undefined,
+          description: typeof obj.description === 'string' ? obj.description : undefined,
+          risk: riskStr as PluginPermissionRiskLevel | undefined,
+          high_risk: typeof obj.high_risk === 'boolean' ? obj.high_risk : undefined,
+          ...extra,
+        }),
+      )
+    }
+  }
+  return out
+}
+
+/**
+ * 计算目录中待更新插件的新增权限列表（优先信任服务端 diff，缺省时结合本地已授予权限快照兜底计算）。
+ */
+export function computeCatalogAddedPermissions(
+  entry: Pick<
+    PluginCatalogEntry,
+    'installed' | 'permissions' | 'permission_risks' | 'added_permissions' | 'added_risks' | 'current_granted'
+  >,
+  localPlugin?: Pick<InstalledPlugin, 'permissions' | 'granted_permissions' | 'grant_status'> | null,
+): PluginPermissionDescriptor[] {
+  if (!entry.installed && !localPlugin) return []
+
+  const riskByPerm = new Map<string, PluginPermissionDescriptor>()
+  for (const r of entry.permission_risks || []) {
+    riskByPerm.set(r.permission, r)
+  }
+  for (const r of entry.added_risks || []) {
+    riskByPerm.set(r.permission, r)
+  }
+
+  const toDescriptor = (perm: string): PluginPermissionDescriptor => {
+    const existingDesc = riskByPerm.get(perm)
+    return describePermission(perm, {
+      ...existingDesc,
+      is_new: true,
+      granted: false,
+    })
+  }
+
+  const dedupDescriptors = (perms: string[]): PluginPermissionDescriptor[] => {
+    const seen = new Set<string>()
+    const out: PluginPermissionDescriptor[] = []
+    for (const raw of perms) {
+      const p = raw.trim()
+      if (!p || seen.has(p)) continue
+      seen.add(p)
+      out.push(toDescriptor(p))
+    }
+    return out
+  }
+
+  if (Array.isArray(entry.added_risks) && entry.added_risks.length > 0) {
+    return dedupDescriptors(entry.added_risks.map(r => r.permission))
+  }
+  if (Array.isArray(entry.added_permissions) && entry.added_permissions.length > 0) {
+    return dedupDescriptors(entry.added_permissions)
+  }
+  if (Array.isArray(entry.current_granted)) {
+    const curSet = new Set(entry.current_granted)
+    return dedupDescriptors(entry.permissions.filter(p => !curSet.has(p)))
+  }
+  if (localPlugin && (localPlugin.granted_permissions.length > 0 || localPlugin.grant_status === 'granted')) {
+    const curGranted =
+      localPlugin.granted_permissions.length > 0 ? localPlugin.granted_permissions : localPlugin.permissions
+    const curSet = new Set(curGranted)
+    return dedupDescriptors(entry.permissions.filter(p => !curSet.has(p)))
+  }
+  return []
+}
+
 function normalizeCatalogEntry(rawVal: unknown): PluginCatalogEntry {
   const raw = (rawVal || {}) as Record<string, unknown>
   const id = String(raw.id || raw.plugin_id || '').trim()
@@ -1070,6 +1180,19 @@ function normalizeCatalogEntry(rawVal: unknown): PluginCatalogEntry {
 
   const requiresObj = raw.requires && typeof raw.requires === 'object' ? (raw.requires as Record<string, unknown>) : undefined
   const requiresBinaries = asStringArray(raw.requires_binaries || requiresObj?.binaries)
+  const permissionRisks = normalizePermissionDescriptorList(raw.permission_risks)
+  const addedPermissions =
+    raw.added_permissions !== undefined || raw.new_permissions !== undefined
+      ? asStringArray(raw.added_permissions ?? raw.new_permissions)
+      : undefined
+  const addedRisks =
+    raw.added_risks !== undefined
+      ? normalizePermissionDescriptorList(raw.added_risks, { is_new: true, granted: false })
+      : addedPermissions && addedPermissions.length > 0
+        ? addedPermissions.map(p => describePermission(p, { is_new: true, granted: false }))
+        : undefined
+  const currentGranted =
+    raw.current_granted !== undefined ? asStringArray(raw.current_granted) : undefined
 
   return {
     id,
@@ -1099,6 +1222,10 @@ function normalizeCatalogEntry(rawVal: unknown): PluginCatalogEntry {
     installed_version: installedVersion,
     upgradable,
     permissions: asStringArray(raw.permissions),
+    permission_risks: permissionRisks.length > 0 ? permissionRisks : undefined,
+    added_permissions: addedPermissions,
+    added_risks: addedRisks && addedRisks.length > 0 ? addedRisks : undefined,
+    current_granted: currentGranted,
     requires_binaries: requiresBinaries,
     package_url: typeof raw.package_url === 'string' ? raw.package_url : typeof raw.download_url === 'string' ? raw.download_url : undefined,
     sha256: typeof raw.sha256 === 'string' ? raw.sha256 : undefined,
@@ -1230,11 +1357,17 @@ export async function inspectPluginInstall(req: PluginInstallInspectRequest): Pr
 
 export async function installPlugin(req: PluginInstallRequest): Promise<unknown> {
   // 同时携带 confirmed_permissions（对齐 pluginhost.InstallRequest）与 granted_permissions 兼容字段
-  const res = await api.post('plugin/install', {
+  const payload: Record<string, unknown> = {
     ...req,
     confirmed_permissions: req.confirmed_permissions,
     granted_permissions: req.granted_permissions || req.confirmed_permissions,
-  })
+  }
+  if (req.allow_partial_grants) {
+    payload.allow_partial_grants = true
+  } else {
+    delete payload.allow_partial_grants
+  }
+  const res = await api.post('plugin/install', payload)
   return assertApiSuccess(res, '安装插件失败')
 }
 
@@ -1252,11 +1385,18 @@ export async function inspectUploadedPluginArchive(file: File): Promise<PluginIn
   }
 }
 
-export async function installUploadedPluginArchive(file: File, confirmedPermissions: string[]): Promise<unknown> {
+export async function installUploadedPluginArchive(
+  file: File,
+  confirmedPermissions: string[],
+  opts?: { allowPartialGrants?: boolean },
+): Promise<unknown> {
   const form = new FormData()
   form.append('file', file)
   form.append('confirmed_permissions', JSON.stringify(confirmedPermissions))
   form.append('granted_permissions', JSON.stringify(confirmedPermissions))
+  if (opts?.allowPartialGrants) {
+    form.append('allow_partial_grants', 'true')
+  }
   const res = await api.post('plugin/install/upload', form)
   return assertApiSuccess(res, '安装本地插件包失败')
 }

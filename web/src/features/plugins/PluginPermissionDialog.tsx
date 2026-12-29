@@ -38,7 +38,7 @@ export interface PluginPermissionDialogProps {
   onOpenChange: (open: boolean) => void
   /** 模式 1：从插件源安装或升级（弹窗打开时自动调用 POST /api/v1/plugin/install/inspect） */
   inspectRequest?: PluginInstallInspectRequest | null
-  /** 模式 2：本地归档上传后已拿到的预检结果 */
+  /** 模式 2：本地归档上传或预检直通复用时已拿到的预检结果 */
   initialInspect?: PluginInstallInspectResult | null
   /** 模式 2 关联的本地归档文件 */
   uploadFile?: File | null
@@ -101,7 +101,7 @@ export function PluginPermissionDialog({
 }: PluginPermissionDialogProps) {
   const isGrantMode = Boolean(grantPlugin)
   const isUploadMode = Boolean(uploadFile && initialInspect)
-  const shouldFetchInspect = open && !isGrantMode && !isUploadMode && Boolean(inspectRequest)
+  const shouldFetchInspect = open && !isGrantMode && !initialInspect && Boolean(inspectRequest)
 
   const inspectQ = useQuery({
     queryKey: ['plugin', 'install', 'inspect', inspectRequest],
@@ -136,16 +136,22 @@ export function PluginPermissionDialog({
     }
     const next: Record<string, boolean> = {}
     const isCommunityLevel = inspectData.trust_level === 'community'
+    const isOfficialUpgrade = Boolean(inspectData.is_upgrade) && !isGrantMode && !isCommunityLevel
     for (const item of inspectData.permissions) {
       const highRisk = isHighRiskPermission(item.permission, item.risk, item.high_risk)
-      if (item.granted === true) {
-        // 已授权限忠实回显为已勾选状态
+      // 1) 已明确授予的权限（含既有已授高危权限）始终忠实回显为勾选；
+      // 2) 非社区升级场景下，即使响应仅提供 added_permissions 而省略 current_granted，
+      //    未标记为新增（!item.is_new）的既有权限也默认勾选，避免弱化区既有高危项阻断升级或「仅更新，暂不授权」。
+      const isPreservedExisting =
+        item.granted === true ||
+        (isOfficialUpgrade && !item.is_new && inspectData.existing_permissions.length === 0)
+      if (isPreservedExisting) {
         next[item.permission] = true
       } else if (isCommunityLevel) {
         // community 级未授权限强制逐项勾选确认
         next[item.permission] = false
       } else {
-        // official/verified 仅未授权的高危项要求显式勾选
+        // official/verified 仅未授权的新增/安装高危项要求显式勾选
         next[item.permission] = !highRisk
       }
     }
@@ -163,16 +169,44 @@ export function PluginPermissionDialog({
     return [...inspectData.permissions].sort((a, b) => weight(a) - weight(b))
   }, [inspectData])
 
+  const addedPermissions = useMemo(
+    () => sortedPermissions.filter(p => Boolean(p.is_new)),
+    [sortedPermissions],
+  )
+  const existingPermissions = useMemo(
+    () => sortedPermissions.filter(p => !p.is_new),
+    [sortedPermissions],
+  )
+
   const isCommunity = inspectData?.trust_level === 'community'
+  const isOfficialUpgradeWithAdded = Boolean(
+    inspectData &&
+      inspectData.is_upgrade &&
+      !isGrantMode &&
+      !isCommunity &&
+      !isAuditMode &&
+      addedPermissions.length > 0,
+  )
+
+  const selectedAddedCount = useMemo(
+    () => addedPermissions.filter(p => Boolean(checkedPerms[p.permission])).length,
+    [addedPermissions, checkedPerms],
+  )
+
   const requiredPermKeys = useMemo(() => {
     if (!inspectData || isAuditMode) return []
     if (isCommunity) {
       return inspectData.permissions.map(p => p.permission)
     }
+    if (isOfficialUpgradeWithAdded) {
+      return existingPermissions
+        .filter(p => isHighRiskPermission(p.permission, p.risk, p.high_risk))
+        .map(p => p.permission)
+    }
     return inspectData.permissions
       .filter(p => isHighRiskPermission(p.permission, p.risk, p.high_risk))
       .map(p => p.permission)
-  }, [inspectData, isCommunity, isAuditMode])
+  }, [inspectData, isCommunity, isAuditMode, isOfficialUpgradeWithAdded, existingPermissions])
 
   const allRequiredChecked = useMemo(
     () => requiredPermKeys.every(k => Boolean(checkedPerms[k])),
@@ -184,33 +218,82 @@ export function PluginPermissionDialog({
     if (!inspectData.compatible || !inspectData.platform_supported) return false
     if (!allRequiredChecked) return false
     if (isCommunity && !communityRiskAck) return false
+    if (isOfficialUpgradeWithAdded && selectedAddedCount === 0) return false
     return true
-  }, [inspectData, isAuditMode, allRequiredChecked, isCommunity, communityRiskAck])
+  }, [
+    inspectData,
+    isAuditMode,
+    allRequiredChecked,
+    isCommunity,
+    communityRiskAck,
+    isOfficialUpgradeWithAdded,
+    selectedAddedCount,
+  ])
+
+  const canDeferAddedUpgrade = useMemo(() => {
+    if (!isOfficialUpgradeWithAdded || !inspectData) return false
+    return Boolean(inspectData.compatible && inspectData.platform_supported && allRequiredChecked)
+  }, [isOfficialUpgradeWithAdded, inspectData, allRequiredChecked])
 
   const submitMut = useMutation({
-    mutationFn: async () => {
-      if (!inspectData) return
-      const grantedList = inspectData.permissions.map(p => p.permission)
+    mutationFn: async (opts?: { deferAddedGrants?: boolean }) => {
+      if (!inspectData) return { deferredCount: 0 }
+      const deferAdded = Boolean(opts?.deferAddedGrants)
+      let grantedList: string[]
+      let allowPartialGrants = false
+
+      if (deferAdded && isOfficialUpgradeWithAdded) {
+        const existingSet = new Set(inspectData.existing_permissions)
+        const hasExplicitExisting =
+          existingSet.size > 0 || inspectData.permissions.some(p => p.granted === true)
+        grantedList = inspectData.permissions
+          .filter(p => !p.is_new && (!hasExplicitExisting || p.granted || existingSet.has(p.permission)))
+          .map(p => p.permission)
+        allowPartialGrants = grantedList.length < inspectData.permissions.length
+      } else if (isOfficialUpgradeWithAdded) {
+        grantedList = inspectData.permissions
+          .filter(p => {
+            const highRisk = isHighRiskPermission(p.permission, p.risk, p.high_risk)
+            const selectable = highRisk || Boolean(p.is_new)
+            return selectable ? Boolean(checkedPerms[p.permission]) : true
+          })
+          .map(p => p.permission)
+        allowPartialGrants = grantedList.length < inspectData.permissions.length
+      } else {
+        grantedList = inspectData.permissions.map(p => p.permission)
+      }
+
       if (isGrantMode && grantPlugin) {
-        return updatePluginGrants(grantPlugin.id, grantedList)
+        await updatePluginGrants(grantPlugin.id, grantedList)
+        return { deferredCount: 0 }
       }
       if (isUploadMode && uploadFile) {
-        return installUploadedPluginArchive(uploadFile, grantedList)
+        await installUploadedPluginArchive(uploadFile, grantedList, { allowPartialGrants })
+        return { deferredCount: Math.max(0, inspectData.permissions.length - grantedList.length) }
       }
-      return installPlugin({
+      await installPlugin({
         plugin_id: inspectData.plugin_id,
         registry_id: inspectData.registry_id || inspectRequest?.registry_id,
         version: inspectData.version || inspectRequest?.version,
         confirmed_permissions: grantedList,
         granted_permissions: grantedList,
+        allow_partial_grants: allowPartialGrants || undefined,
         upload_token: inspectData.upload_token,
       })
+      return { deferredCount: Math.max(0, inspectData.permissions.length - grantedList.length) }
     },
-    onSuccess: () => {
+    onSuccess: result => {
+      const deferredCount = result?.deferredCount ?? 0
       if (isGrantMode) {
         toast.success(`已更新 ${inspectData?.name || grantPlugin?.id} 权限授权`)
       } else if (inspectData?.is_upgrade) {
-        toast.success(`已升级插件 ${inspectData.name} 至 v${inspectData.version}`)
+        if (deferredCount > 0) {
+          toast.success(
+            `已升级插件 ${inspectData.name} 至 v${inspectData.version}（${deferredCount} 项新增权限暂未授权）`,
+          )
+        } else {
+          toast.success(`已升级插件 ${inspectData.name} 至 v${inspectData.version}`)
+        }
       } else {
         toast.success(`已安装插件 ${inspectData?.name || inspectData?.plugin_id}`)
       }
@@ -231,8 +314,21 @@ export function PluginPermissionDialog({
     setCheckedPerms(prev => ({ ...prev, [perm]: checked }))
   }
 
+  const toggleAllAdded = (checked: boolean) => {
+    setCheckedPerms(prev => {
+      const next = { ...prev }
+      for (const item of addedPermissions) {
+        next[item.permission] = checked
+      }
+      return next
+    })
+  }
+
   const highRiskCount = sortedPermissions.filter(p => isHighRiskPermission(p.permission, p.risk, p.high_risk)).length
-  const addedCount = sortedPermissions.filter(p => p.is_new).length
+  const addedCount = addedPermissions.length
+  const showSplitSections = Boolean(
+    inspectData && (inspectData.is_upgrade || isGrantMode) && !isAuditMode && addedCount > 0,
+  )
 
   const actionTitle = isAuditMode
     ? '已授权限审计'
@@ -245,7 +341,9 @@ export function PluginPermissionDialog({
   const submitLabel = isGrantMode
     ? '确认授权'
     : inspectData?.is_upgrade
-      ? '同意并升级'
+      ? isOfficialUpgradeWithAdded && selectedAddedCount > 0 && selectedAddedCount < addedCount
+        ? `更新并授予已选（${selectedAddedCount}/${addedCount}）`
+        : '同意并升级'
       : '同意并安装'
 
   // 合并次级注意事项到单一提示块，避免多条警告条垂直堆叠引发警报疲劳
@@ -397,122 +495,173 @@ export function PluginPermissionDialog({
                 </InlineNote>
               )}
 
-              {/* 4. 权限清单：统一无边框 Well 凹槽 + 发丝分隔，消除卡片套娃与徽章堆砌 */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-xs font-medium text-[var(--fg-secondary)] tabular-nums">
-                    {isAuditMode
-                      ? `已授予的宿主权限（${sortedPermissions.length}）`
-                      : `申请的宿主权限（${sortedPermissions.length}）`}
-                  </h3>
-                  <div className="flex items-center gap-1.5">
-                    {highRiskCount > 0 && <Badge tone="err">高危 {highRiskCount}</Badge>}
-                    {addedCount > 0 && <Badge tone="warn">新增 {addedCount}</Badge>}
-                  </div>
-                </div>
+              {/* 4. 权限清单：升级存在新增权限时清晰分区（新增权限置顶高亮 + 已有权限弱化区分），其余维持单列表 */}
+              {(() => {
+                const renderPermissionRow = (item: PluginPermissionDescriptor) => {
+                  const highRisk = isHighRiskPermission(item.permission, item.risk, item.high_risk)
+                  const needsCheck =
+                    !isAuditMode &&
+                    (isCommunity || highRisk || (Boolean(inspectData.is_upgrade) && !isGrantMode && Boolean(item.is_new)))
+                  const checked = Boolean(checkedPerms[item.permission])
 
-                {sortedPermissions.length === 0 ? (
-                  <Well padding="sm" className="flex items-center gap-2 text-xs text-[var(--fg-secondary)]">
-                    <ShieldCheck className="h-4 w-4 text-[var(--status-ok)] shrink-0" />
-                    该插件未声明任何宿主敏感权限。
-                  </Well>
-                ) : (
-                  <Well padding="none" className="overflow-hidden divide-y divide-[var(--border-subtle)]">
-                    {sortedPermissions.map(item => {
-                      const highRisk = isHighRiskPermission(item.permission, item.risk, item.high_risk)
-                      const needsCheck = !isAuditMode && (isCommunity || highRisk)
-                      const checked = Boolean(checkedPerms[item.permission])
+                  const rowClassName = cn(
+                    'flex items-start gap-3 px-3.5 py-2.5 transition-colors',
+                    needsCheck && 'cursor-pointer hover:bg-[var(--tile-hover-bg)]/60',
+                    !isAuditMode && highRisk && 'bg-[var(--status-err-soft)]/45',
+                    !isAuditMode && !highRisk && item.is_new && 'bg-[var(--status-warn-soft)]/40',
+                  )
 
-                      const rowClassName = cn(
-                        'flex items-start gap-3 px-3.5 py-2.5 transition-colors',
-                        needsCheck && 'cursor-pointer hover:bg-[var(--tile-hover-bg)]/60',
-                        !isAuditMode && highRisk && 'bg-[var(--status-err-soft)]/45',
-                        !isAuditMode && !highRisk && item.is_new && 'bg-[var(--status-warn-soft)]/40',
-                      )
+                  const rowContent = (
+                    <>
+                      <div className="pt-0.5 shrink-0">
+                        {needsCheck ? (
+                          <Checkbox
+                            aria-label={`确认权限 ${item.permission}`}
+                            checked={checked}
+                            onCheckedChange={val => togglePerm(item.permission, val === true)}
+                          />
+                        ) : (
+                          <CheckCircle2 className="h-4 w-4 text-[var(--status-ok)]" aria-hidden="true" />
+                        )}
+                      </div>
 
-                      const rowContent = (
-                        <>
-                          <div className="pt-0.5 shrink-0">
-                            {needsCheck ? (
-                              <Checkbox
-                                aria-label={`确认权限 ${item.permission}`}
-                                checked={checked}
-                                onCheckedChange={val => togglePerm(item.permission, val === true)}
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+                            {highRisk && (
+                              <ShieldAlert
+                                className="h-3.5 w-3.5 text-[var(--status-err)] shrink-0"
+                                aria-hidden="true"
                               />
-                            ) : (
-                              <CheckCircle2 className="h-4 w-4 text-[var(--status-ok)]" aria-hidden="true" />
+                            )}
+                            <span
+                              className={cn(
+                                'text-[13px] font-medium leading-5',
+                                highRisk && !isAuditMode
+                                  ? 'text-[var(--status-err)]'
+                                  : 'text-[var(--fg-primary)]',
+                              )}
+                            >
+                              {item.name}
+                            </span>
+                            <code className="font-mono mp-text-ui text-[var(--fg-muted)] break-all">
+                              {item.permission}
+                            </code>
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0 flex-wrap">
+                            {highRisk && <Badge tone="err">高危</Badge>}
+                            {!highRisk && item.risk === 'medium' && <Badge tone="warn">中危</Badge>}
+                            {!isAuditMode && item.granted && !item.is_new && (
+                              <Badge tone="ok">已授权</Badge>
+                            )}
+                            {!isAuditMode && item.is_new && (
+                              <Badge tone="accent">{isGrantMode ? '待授权' : '新增'}</Badge>
                             )}
                           </div>
-
-                          <div className="min-w-0 flex-1 space-y-0.5">
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
-                                {highRisk && (
-                                  <ShieldAlert
-                                    className="h-3.5 w-3.5 text-[var(--status-err)] shrink-0"
-                                    aria-hidden="true"
-                                  />
-                                )}
-                                <span
-                                  className={cn(
-                                    'text-[13px] font-medium leading-5',
-                                    highRisk && !isAuditMode
-                                      ? 'text-[var(--status-err)]'
-                                      : 'text-[var(--fg-primary)]',
-                                  )}
-                                >
-                                  {item.name}
-                                </span>
-                                <code className="font-mono mp-text-ui text-[var(--fg-muted)]">
-                                  {item.permission}
-                                </code>
-                              </div>
-
-                              <div className="flex items-center gap-1 shrink-0">
-                                {highRisk && <Badge tone="err">高危</Badge>}
-                                {!highRisk && item.risk === 'medium' && <Badge tone="warn">中危</Badge>}
-                                {!isAuditMode && item.granted && !item.is_new && (
-                                  <Badge tone="ok">已授权</Badge>
-                                )}
-                                {!isAuditMode && item.is_new && (
-                                  <Badge tone="accent">{isGrantMode ? '待授权' : '新增权限'}</Badge>
-                                )}
-                              </div>
-                            </div>
-                            <p className="text-xs text-[var(--fg-muted)] leading-relaxed">{item.description}</p>
-                          </div>
-                        </>
-                      )
-
-                      if (needsCheck) {
-                        return (
-                          <label
-                            key={item.permission}
-                            data-permission-item={item.permission}
-                            data-high-risk={highRisk ? 'true' : 'false'}
-                            data-added={item.is_new ? 'true' : 'false'}
-                            className={rowClassName}
-                          >
-                            {rowContent}
-                          </label>
-                        )
-                      }
-
-                      return (
-                        <div
-                          key={item.permission}
-                          data-permission-item={item.permission}
-                          data-high-risk={highRisk ? 'true' : 'false'}
-                          data-added={item.is_new ? 'true' : 'false'}
-                          className={rowClassName}
-                        >
-                          {rowContent}
                         </div>
-                      )
-                    })}
-                  </Well>
-                )}
-              </div>
+                        <p className="text-xs text-[var(--fg-muted)] leading-relaxed">{item.description}</p>
+                      </div>
+                    </>
+                  )
+
+                  if (needsCheck) {
+                    return (
+                      <label
+                        key={item.permission}
+                        data-permission-item={item.permission}
+                        data-high-risk={highRisk ? 'true' : 'false'}
+                        data-added={item.is_new ? 'true' : 'false'}
+                        className={rowClassName}
+                      >
+                        {rowContent}
+                      </label>
+                    )
+                  }
+
+                  return (
+                    <div
+                      key={item.permission}
+                      data-permission-item={item.permission}
+                      data-high-risk={highRisk ? 'true' : 'false'}
+                      data-added={item.is_new ? 'true' : 'false'}
+                      className={rowClassName}
+                    >
+                      {rowContent}
+                    </div>
+                  )
+                }
+
+                if (showSplitSections) {
+                  return (
+                    <div className="space-y-3">
+                      <div className="space-y-2" data-permission-section="added">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <h3 className="text-xs font-semibold text-[var(--fg-primary)] tabular-nums">
+                            {isGrantMode
+                              ? `待授权权限（${addedPermissions.length}）`
+                              : `本次新增权限（${addedPermissions.length}）`}
+                          </h3>
+                          <div className="flex items-center gap-1.5">
+                            {isOfficialUpgradeWithAdded && (
+                              <button
+                                type="button"
+                                onClick={() => toggleAllAdded(selectedAddedCount < addedPermissions.length)}
+                                className="mp-text-ui font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                              >
+                                {selectedAddedCount < addedPermissions.length ? '全选新增' : '取消全选'}
+                              </button>
+                            )}
+                            {highRiskCount > 0 && <Badge tone="err">高危 {highRiskCount}</Badge>}
+                            <Badge tone="warn">新增 {addedCount}</Badge>
+                          </div>
+                        </div>
+                        <Well padding="none" className="overflow-hidden divide-y divide-[var(--border-subtle)]">
+                          {addedPermissions.map(renderPermissionRow)}
+                        </Well>
+                      </div>
+
+                      {existingPermissions.length > 0 && (
+                        <div className="space-y-2" data-permission-section="existing">
+                          <h3 className="text-xs font-medium text-[var(--fg-muted)] tabular-nums">
+                            已有权限（{existingPermissions.length}）
+                          </h3>
+                          <Well padding="none" className="overflow-hidden divide-y divide-[var(--border-subtle)] opacity-90">
+                            {existingPermissions.map(renderPermissionRow)}
+                          </Well>
+                        </div>
+                      )}
+                    </div>
+                  )
+                }
+
+                return (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-medium text-[var(--fg-secondary)] tabular-nums">
+                        {isAuditMode
+                          ? `已授予的宿主权限（${sortedPermissions.length}）`
+                          : `申请的宿主权限（${sortedPermissions.length}）`}
+                      </h3>
+                      <div className="flex items-center gap-1.5">
+                        {highRiskCount > 0 && <Badge tone="err">高危 {highRiskCount}</Badge>}
+                        {addedCount > 0 && <Badge tone="warn">新增 {addedCount}</Badge>}
+                      </div>
+                    </div>
+
+                    {sortedPermissions.length === 0 ? (
+                      <Well padding="sm" className="flex items-center gap-2 text-xs text-[var(--fg-secondary)]">
+                        <ShieldCheck className="h-4 w-4 text-[var(--status-ok)] shrink-0" />
+                        该插件未声明任何宿主敏感权限。
+                      </Well>
+                    ) : (
+                      <Well padding="none" className="overflow-hidden divide-y divide-[var(--border-subtle)]">
+                        {sortedPermissions.map(renderPermissionRow)}
+                      </Well>
+                    )}
+                  </div>
+                )
+              })()}
 
               {/* 5. community 审批模式强制风险总确认（统一 Well 柔和底色，无硬描边套娃） */}
               {isCommunity && !isAuditMode && (
@@ -531,13 +680,15 @@ export function PluginPermissionDialog({
                 </Well>
               )}
 
-              {!isAuditMode && !allRequiredChecked && requiredPermKeys.length > 0 && (
+              {!isAuditMode && (!allRequiredChecked && requiredPermKeys.length > 0 || (isOfficialUpgradeWithAdded && selectedAddedCount === 0)) && (
                 <div className="flex items-center gap-1.5 text-xs text-[var(--fg-muted)] tabular-nums">
                   <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>
-                    {isCommunity
-                      ? `请先逐项勾选确认全部 ${requiredPermKeys.length} 项权限及风险提示后再提交`
-                      : `请先勾选确认全部 ${requiredPermKeys.length} 项高危权限后再提交`}
+                    {isOfficialUpgradeWithAdded && selectedAddedCount === 0
+                      ? '请勾选需要随更新授予的新增权限，或选择「仅更新，暂不授权」'
+                      : isCommunity
+                        ? `请先逐项勾选确认全部 ${requiredPermKeys.length} 项权限及风险提示后再提交`
+                        : `请先勾选确认全部 ${requiredPermKeys.length} 项高危权限后再提交`}
                   </span>
                 </div>
               )}
@@ -545,7 +696,7 @@ export function PluginPermissionDialog({
           ) : null}
         </DialogBody>
 
-        <DialogFooter>
+        <DialogFooter className="flex-wrap">
           {isAuditMode ? (
             <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
               关闭
@@ -555,12 +706,22 @@ export function PluginPermissionDialog({
               <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)} disabled={submitMut.isPending}>
                 取消
               </Button>
+              {canDeferAddedUpgrade && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={submitMut.isPending || inspectQ.isLoading}
+                  onClick={() => submitMut.mutate({ deferAddedGrants: true })}
+                >
+                  仅更新，暂不授权
+                </Button>
+              )}
               <Button
                 variant={isCommunity ? 'danger' : 'primary'}
                 size="sm"
                 disabled={!canSubmit || inspectQ.isLoading}
                 loading={submitMut.isPending}
-                onClick={() => submitMut.mutate()}
+                onClick={() => submitMut.mutate({ deferAddedGrants: false })}
               >
                 {submitLabel}
               </Button>

@@ -1585,5 +1585,515 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
       expect(await screen.findByText(/源「非标准外部源」拉取异常：.*Neo-Go Registry Schema/)).toBeInTheDocument()
       expect(screen.queryByText('不该出现的空白卡片')).toBeNull()
     })
+
+    it('Issue #505：待更新插件存在新增权限（如 net:fetch）时，目录提示新增权限、更新确认页分区高亮展示并随更新授权', async () => {
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/registries') {
+          return { registries: [], download_proxy: '' }
+        }
+        if (path === 'plugin/registries/catalog') {
+          return {
+            registries: [],
+            plugins: [
+              {
+                id: 'SignInHelper',
+                name: '签到助手',
+                version: '1.2.6',
+                author: 'Official',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: true,
+                platform_supported: true,
+                installed: true,
+                installed_version: '1.2.5',
+                upgradable: true,
+                permissions: ['metadata:read', 'net:fetch'],
+                added_permissions: ['net:fetch'],
+                current_granted: ['metadata:read'],
+              },
+            ],
+          }
+        }
+        return []
+      })
+
+      const postSpy = vi.spyOn(api, 'post').mockImplementation(async (path: string) => {
+        if (path === 'plugin/install/inspect') {
+          return {
+            plugin_id: 'SignInHelper',
+            name: '签到助手',
+            version: '1.2.6',
+            installed_version: '1.2.5',
+            is_upgrade: true,
+            trust_level: 'official',
+            registry_id: 'official',
+            compatible: true,
+            platform_supported: true,
+            permissions: ['metadata:read', 'net:fetch'],
+            added_permissions: ['net:fetch'],
+            current_granted: ['metadata:read'],
+          }
+        }
+        if (path === 'plugin/install') {
+          return { success: true }
+        }
+        return {}
+      })
+
+      const { PluginRegistryDrawer } = await import('@/features/plugins/PluginRegistryDrawer')
+      renderWithProviders(
+        <PluginRegistryDrawer
+          open
+          onOpenChange={() => {}}
+          installedPlugins={[
+            {
+              ...basePlugin,
+              id: 'SignInHelper',
+              name: '签到助手',
+              version: '1.2.5',
+              permissions: ['metadata:read'],
+              granted_permissions: ['metadata:read'],
+              pending_permissions: [],
+            },
+          ]}
+        />,
+      )
+
+      // 1. 目录卡片明确提示新增 1 项权限
+      expect(await screen.findByText('新增 1 项权限')).toBeInTheDocument()
+
+      // 2. 点击「升级」打开更新确认弹窗，分区高亮展示「本次新增权限（1）」与「已有权限（1）」
+      fireEvent.click(screen.getByRole('button', { name: '升级' }))
+      expect(await screen.findByText('升级插件与新增权限审批')).toBeInTheDocument()
+      expect(screen.getByText('本次新增权限（1）')).toBeInTheDocument()
+      expect(screen.getByText('已有权限（1）')).toBeInTheDocument()
+      expect(screen.getByText('外发公网 HTTP 请求')).toBeInTheDocument()
+      expect(screen.getByText(/受 SSRF 保护的外网代发网关/)).toBeInTheDocument()
+
+      const netFetchRow = document.querySelector('[data-permission-item="net:fetch"]')
+      expect(netFetchRow?.getAttribute('data-added')).toBe('true')
+      expect(screen.getByRole('checkbox', { name: '确认权限 net:fetch' })).toHaveAttribute('data-state', 'checked')
+
+      // 3. 点击「同意并升级」，随更新一并提交确认授予的新增权限 net:fetch
+      fireEvent.click(screen.getByRole('button', { name: '同意并升级' }))
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith(
+          'plugin/install',
+          expect.objectContaining({
+            plugin_id: 'SignInHelper',
+            version: '1.2.6',
+            confirmed_permissions: expect.arrayContaining(['metadata:read', 'net:fetch']),
+          }),
+        )
+      })
+    })
+
+    it('Issue #505：待更新插件新增高危权限 storage:move 时默认未勾选，支持「仅更新，暂不授权」及勾选后「同意并升级」', async () => {
+      const postSpy = vi.spyOn(api, 'post').mockImplementation(async (path: string) => {
+        if (path === 'plugin/install/inspect') {
+          return {
+            plugin_id: 'StorageMover',
+            name: '整理移动助手',
+            version: '2.0.0',
+            installed_version: '1.9.0',
+            is_upgrade: true,
+            trust_level: 'official',
+            registry_id: 'official',
+            compatible: true,
+            platform_supported: true,
+            permissions: ['storage:read', 'storage:move'],
+            added_permissions: ['storage:move'],
+            current_granted: ['storage:read'],
+          }
+        }
+        if (path === 'plugin/install') {
+          return { success: true }
+        }
+        return {}
+      })
+
+      renderWithProviders(
+        <PluginPermissionDialog
+          open
+          onOpenChange={() => {}}
+          inspectRequest={{ plugin_id: 'StorageMover', registry_id: 'official', version: '2.0.0' }}
+        />,
+      )
+
+      expect(await screen.findByText('本次新增权限（1）')).toBeInTheDocument()
+      expect(screen.getByText('受控移动本地存储文件与目录')).toBeInTheDocument()
+      const moveBox = screen.getByRole('checkbox', { name: '确认权限 storage:move' })
+      expect(moveBox).toHaveAttribute('data-state', 'unchecked')
+      expect(screen.getByRole('button', { name: '同意并升级' })).toBeDisabled()
+
+      // 可点击「仅更新，暂不授权」仅携带既有已授予权限并传递 allow_partial_grants: true
+      fireEvent.click(screen.getByRole('button', { name: '仅更新，暂不授权' }))
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith(
+          'plugin/install',
+          expect.objectContaining({
+            plugin_id: 'StorageMover',
+            confirmed_permissions: ['storage:read'],
+            allow_partial_grants: true,
+          }),
+        )
+      })
+    })
+
+    it('Issue #505：待更新插件无新增权限时，不展示新增权限占位且点击升级直接完成更新无冗余弹窗', async () => {
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/registries') {
+          return { registries: [], download_proxy: '' }
+        }
+        if (path === 'plugin/registries/catalog') {
+          return {
+            registries: [],
+            plugins: [
+              {
+                id: 'SilentUpdater',
+                name: '静默更新插件',
+                version: '1.0.2',
+                author: 'Official',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: true,
+                platform_supported: true,
+                installed: true,
+                installed_version: '1.0.1',
+                upgradable: true,
+                permissions: ['metadata:read'],
+                current_granted: ['metadata:read'],
+              },
+            ],
+          }
+        }
+        return []
+      })
+
+      const postSpy = vi.spyOn(api, 'post').mockImplementation(async (path: string) => {
+        if (path === 'plugin/install/inspect') {
+          return {
+            plugin_id: 'SilentUpdater',
+            name: '静默更新插件',
+            version: '1.0.2',
+            installed_version: '1.0.1',
+            is_upgrade: true,
+            trust_level: 'official',
+            registry_id: 'official',
+            compatible: true,
+            platform_supported: true,
+            permissions: ['metadata:read'],
+            added_permissions: [],
+            current_granted: ['metadata:read'],
+          }
+        }
+        if (path === 'plugin/install') {
+          return { success: true }
+        }
+        return {}
+      })
+
+      const onInstalledChange = vi.fn()
+      const { PluginRegistryDrawer } = await import('@/features/plugins/PluginRegistryDrawer')
+      renderWithProviders(
+        <PluginRegistryDrawer
+          open
+          onOpenChange={() => {}}
+          installedPlugins={[
+            {
+              ...basePlugin,
+              id: 'SilentUpdater',
+              name: '静默更新插件',
+              version: '1.0.1',
+              permissions: ['metadata:read'],
+              granted_permissions: ['metadata:read'],
+              pending_permissions: [],
+            },
+          ]}
+          onInstalledChange={onInstalledChange}
+        />,
+      )
+
+      expect(await screen.findByText('静默更新插件')).toBeInTheDocument()
+      expect(screen.queryByText(/新增 \d+ 项权限/)).toBeNull()
+
+      fireEvent.click(screen.getByRole('button', { name: '升级' }))
+
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith(
+          'plugin/install',
+          expect.objectContaining({
+            plugin_id: 'SilentUpdater',
+            version: '1.0.2',
+            confirmed_permissions: ['metadata:read'],
+          }),
+        )
+      })
+      // 全程不弹出冗余的权限审批弹窗
+      expect(screen.queryByText('升级插件与新增权限审批')).toBeNull()
+      expect(onInstalledChange).toHaveBeenCalledTimes(1)
+    })
+
+    it('Issue #505：目录缓存无新增权限但实时 inspect 检出新增权限时，自动降级打开审批弹窗（仅一次 inspect）', async () => {
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/registries') {
+          return { registries: [], download_proxy: '' }
+        }
+        if (path === 'plugin/registries/catalog') {
+          return {
+            registries: [],
+            plugins: [
+              {
+                id: 'StaleCachePlugin',
+                name: '缓存滞后插件',
+                version: '1.3.0',
+                author: 'Official',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: true,
+                platform_supported: true,
+                installed: true,
+                installed_version: '1.2.0',
+                upgradable: true,
+                permissions: ['metadata:read'],
+                current_granted: ['metadata:read'],
+              },
+            ],
+          }
+        }
+        return []
+      })
+
+      let inspectCalls = 0
+      const postSpy = vi.spyOn(api, 'post').mockImplementation(async (path: string) => {
+        if (path === 'plugin/install/inspect') {
+          inspectCalls += 1
+          return {
+            plugin_id: 'StaleCachePlugin',
+            name: '缓存滞后插件',
+            version: '1.3.0',
+            installed_version: '1.2.0',
+            is_upgrade: true,
+            trust_level: 'official',
+            registry_id: 'official',
+            compatible: true,
+            platform_supported: true,
+            permissions: ['metadata:read', 'net:fetch'],
+            added_permissions: ['net:fetch'],
+            current_granted: ['metadata:read'],
+          }
+        }
+        return { success: true }
+      })
+
+      const { PluginRegistryDrawer } = await import('@/features/plugins/PluginRegistryDrawer')
+      renderWithProviders(
+        <PluginRegistryDrawer
+          open
+          onOpenChange={() => {}}
+          installedPlugins={[
+            {
+              ...basePlugin,
+              id: 'StaleCachePlugin',
+              name: '缓存滞后插件',
+              version: '1.2.0',
+              permissions: ['metadata:read'],
+              granted_permissions: ['metadata:read'],
+              pending_permissions: [],
+            },
+          ]}
+        />,
+      )
+
+      expect(await screen.findByText('缓存滞后插件')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '升级' }))
+
+      expect(await screen.findByText('升级插件与新增权限审批')).toBeInTheDocument()
+      expect(screen.getByText('外发公网 HTTP 请求')).toBeInTheDocument()
+      expect(inspectCalls).toBe(1)
+      expect(postSpy).not.toHaveBeenCalledWith('plugin/install', expect.anything())
+    })
+
+    it('Issue #505：社区插件无新增权限点击升级时必须打开风险确认弹窗，禁止直通调用 plugin/install', async () => {
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/registries') {
+          return { registries: [], download_proxy: '' }
+        }
+        if (path === 'plugin/registries/catalog') {
+          return {
+            registries: [],
+            plugins: [
+              {
+                id: 'CommunityHelper',
+                name: '社区增强插件',
+                version: '1.2.0',
+                author: 'ThirdPartyAuthor',
+                registry_id: 'community-src',
+                registry_name: '社区源',
+                trust_level: 'community',
+                compatible: true,
+                platform_supported: true,
+                installed: true,
+                installed_version: '1.1.0',
+                upgradable: true,
+                permissions: ['metadata:read'],
+                added_permissions: [],
+                current_granted: ['metadata:read'],
+              },
+            ],
+          }
+        }
+        return []
+      })
+
+      const postSpy = vi.spyOn(api, 'post').mockImplementation(async (path: string) => {
+        if (path === 'plugin/install/inspect') {
+          return {
+            plugin_id: 'CommunityHelper',
+            name: '社区增强插件',
+            version: '1.2.0',
+            installed_version: '1.1.0',
+            is_upgrade: true,
+            trust_level: 'community',
+            registry_id: 'community-src',
+            compatible: true,
+            platform_supported: true,
+            permissions: ['metadata:read'],
+            added_permissions: [],
+            current_granted: ['metadata:read'],
+          }
+        }
+        return { success: true }
+      })
+
+      const { PluginRegistryDrawer } = await import('@/features/plugins/PluginRegistryDrawer')
+      renderWithProviders(
+        <PluginRegistryDrawer
+          open
+          onOpenChange={() => {}}
+          installedPlugins={[
+            {
+              ...basePlugin,
+              id: 'CommunityHelper',
+              name: '社区增强插件',
+              version: '1.1.0',
+              trust_level: 'community',
+              permissions: ['metadata:read'],
+              granted_permissions: ['metadata:read'],
+              pending_permissions: [],
+            },
+          ]}
+        />,
+      )
+
+      expect(await screen.findByText('社区增强插件')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '升级' }))
+
+      expect(await screen.findByText('升级插件与新增权限审批')).toBeInTheDocument()
+      expect(screen.getByText(/高风险提示：社区来源 \/ 本地导入插件未经官方签名验证/)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '同意并升级' })).toBeDisabled()
+      expect(postSpy).not.toHaveBeenCalledWith('plugin/install', expect.anything())
+    })
+
+    it('Issue #505：待更新插件已有已授高危权限且仅新增非高危权限 net:fetch 时，既有高危默认勾选且不阻断升级或仅更新暂不授权', async () => {
+      // 场景 A：后端返回 current_granted（明确 granted=true）
+      const postSpy = vi.spyOn(api, 'post').mockImplementation(async (path: string) => {
+        if (path === 'plugin/install/inspect') {
+          return {
+            plugin_id: 'SubOrganizer',
+            name: '字幕归档助手',
+            version: '1.5.0',
+            installed_version: '1.4.0',
+            is_upgrade: true,
+            trust_level: 'official',
+            registry_id: 'official',
+            compatible: true,
+            platform_supported: true,
+            permissions: ['storage:write', 'net:fetch'],
+            added_permissions: ['net:fetch'],
+            current_granted: ['storage:write'],
+          }
+        }
+        return { success: true }
+      })
+
+      const { unmount } = renderWithProviders(
+        <PluginPermissionDialog
+          open
+          onOpenChange={() => {}}
+          inspectRequest={{ plugin_id: 'SubOrganizer', registry_id: 'official', version: '1.5.0' }}
+        />,
+      )
+
+      expect(await screen.findByText('本次新增权限（1）')).toBeInTheDocument()
+      expect(screen.getByText('已有权限（1）')).toBeInTheDocument()
+      expect(screen.getByRole('checkbox', { name: '确认权限 storage:write' })).toHaveAttribute('data-state', 'checked')
+      expect(screen.getByRole('checkbox', { name: '确认权限 net:fetch' })).toHaveAttribute('data-state', 'checked')
+
+      const approveBtn = screen.getByRole('button', { name: '同意并升级' })
+      const deferBtn = screen.getByRole('button', { name: '仅更新，暂不授权' })
+      expect(approveBtn).not.toBeDisabled()
+      expect(deferBtn).not.toBeDisabled()
+
+      fireEvent.click(approveBtn)
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith(
+          'plugin/install',
+          expect.objectContaining({
+            plugin_id: 'SubOrganizer',
+            confirmed_permissions: expect.arrayContaining(['storage:write', 'net:fetch']),
+          }),
+        )
+      })
+      unmount()
+
+      // 场景 B：兼容响应仅提供 added_permissions 而省略 current_granted，既有高危同样默认勾选且支持「仅更新，暂不授权」
+      postSpy.mockClear()
+      postSpy.mockImplementation(async (path: string) => {
+        if (path === 'plugin/install/inspect') {
+          return {
+            plugin_id: 'SubOrganizerCompat',
+            name: '字幕归档兼容版',
+            version: '1.6.0',
+            installed_version: '1.5.0',
+            is_upgrade: true,
+            trust_level: 'official',
+            registry_id: 'official',
+            compatible: true,
+            platform_supported: true,
+            permissions: ['storage:write', 'net:fetch'],
+            added_permissions: ['net:fetch'],
+          }
+        }
+        return { success: true }
+      })
+
+      renderWithProviders(
+        <PluginPermissionDialog
+          open
+          onOpenChange={() => {}}
+          inspectRequest={{ plugin_id: 'SubOrganizerCompat', registry_id: 'official', version: '1.6.0' }}
+        />,
+      )
+
+      expect(await screen.findByText('本次新增权限（1）')).toBeInTheDocument()
+      expect(screen.getByRole('checkbox', { name: '确认权限 storage:write' })).toHaveAttribute('data-state', 'checked')
+      expect(screen.getByRole('button', { name: '同意并升级' })).not.toBeDisabled()
+
+      fireEvent.click(screen.getByRole('button', { name: '仅更新，暂不授权' }))
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith(
+          'plugin/install',
+          expect.objectContaining({
+            plugin_id: 'SubOrganizerCompat',
+            confirmed_permissions: ['storage:write'],
+            allow_partial_grants: true,
+          }),
+        )
+      })
+    })
   })
 })
