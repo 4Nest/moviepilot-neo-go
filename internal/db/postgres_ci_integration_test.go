@@ -140,6 +140,105 @@ func createIsolatedPostgresDatabase(t *testing.T, ctx context.Context, adminCfg 
 	return isoCfg
 }
 
+func matchesPGMediaServerTitleFallbackIndexDef(indexDef string) bool {
+	// PG17 对 COALESCE(title, ''::character varying)::text 会外包类型转换括号，
+	// 实际输出形如 lower((COALESCE(title, ''::character varying))::text)，需同时兼容单/双括号。
+	low := strings.ToLower(strings.TrimSpace(indexDef))
+	compact := strings.NewReplacer(" ", "", "\t", "", "\n", "").Replace(low)
+	return strings.Contains(compact, "lower(") &&
+		strings.Contains(compact, "coalesce(title,") &&
+		strings.Contains(compact, "item_type") &&
+		strings.Contains(compact, "coalesce(year,") &&
+		(strings.Contains(compact, "lower(coalesce(title,") || strings.Contains(compact, "lower((coalesce(title,"))
+}
+
+func assertPGMediaServerTitleFallbackExplainUsesIndex(t *testing.T, ctx context.Context, d *DB, legacy bool) {
+	t.Helper()
+
+	tx, err := d.ReadPool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("开启 PG17 EXPLAIN 只读事务失败 (legacy=%v): %v", legacy, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+		t.Fatalf("设置 SET LOCAL enable_seqscan = off 失败 (legacy=%v): %v", legacy, err)
+	}
+
+	cases := []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{
+			name: "movie_title_with_year",
+			query: `EXPLAIN SELECT COALESCE(item_type,''), COALESCE(CAST(seasoninfo AS TEXT),'')
+				FROM mediaserveritem
+				WHERE item_type IN ('电影','Movie','movie')
+				  AND COALESCE(server,'') IN (?)
+				  AND LOWER(COALESCE(title,'')) = LOWER(?)
+				  AND COALESCE(year,'') = ?`,
+			args: []any{"EmbyMain", "Signal Zero", "2024"},
+		},
+		{
+			name: "tv_title_without_year",
+			query: `EXPLAIN SELECT COALESCE(item_type,''), COALESCE(CAST(seasoninfo AS TEXT),'')
+				FROM mediaserveritem
+				WHERE item_type IN ('电视剧','Series','TV','tv','show')
+				  AND COALESCE(server,'') IN (?)
+				  AND LOWER(COALESCE(title,'')) = LOWER(?)`,
+			args: []any{"EmbyMain", "Orbital Line"},
+		},
+	}
+
+	for _, tc := range cases {
+		rows, qerr := tx.QueryContext(ctx, d.Rebind(tc.query), tc.args...)
+		if qerr != nil {
+			t.Fatalf("PG17 EXPLAIN %s 失败 (legacy=%v): %v", tc.name, legacy, qerr)
+		}
+		var planLines []string
+		for rows.Next() {
+			var line string
+			if serr := rows.Scan(&line); serr != nil {
+				_ = rows.Close()
+				t.Fatalf("读取 PG17 EXPLAIN %s 输出失败 (legacy=%v): %v", tc.name, legacy, serr)
+			}
+			planLines = append(planLines, line)
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			t.Fatalf("遍历 PG17 EXPLAIN %s 失败 (legacy=%v): %v", tc.name, legacy, rowsErr)
+		}
+		plan := strings.Join(planLines, "\n")
+		if !strings.Contains(plan, "ix_mediaserveritem_title_lower_item_type_year") {
+			t.Fatalf("PG17 EXPLAIN %s 未命中索引 ix_mediaserveritem_title_lower_item_type_year (legacy=%v):\n%s", tc.name, legacy, plan)
+		}
+	}
+}
+
+// TestPGMediaServerTitleFallbackIndexDefMatcher 无需外部数据库，验证 PG17 实际 indexdef 输出匹配逻辑。
+func TestPGMediaServerTitleFallbackIndexDefMatcher(t *testing.T) {
+	t.Parallel()
+
+	pg17Actual := `CREATE INDEX ix_mediaserveritem_title_lower_item_type_year ON public.mediaserveritem USING btree (lower((COALESCE(title, ''::character varying))::text), item_type, COALESCE(year, ''::character varying))`
+	if !matchesPGMediaServerTitleFallbackIndexDef(pg17Actual) {
+		t.Fatalf("应匹配 PG17 实际 indexdef: %s", pg17Actual)
+	}
+	simpleDef := `CREATE INDEX ix_mediaserveritem_title_lower_item_type_year ON mediaserveritem (LOWER(COALESCE(title, '')), item_type, COALESCE(year, ''))`
+	if !matchesPGMediaServerTitleFallbackIndexDef(simpleDef) {
+		t.Fatalf("应匹配精简形式 indexdef: %s", simpleDef)
+	}
+	badMissingYear := `CREATE INDEX ix_mediaserveritem_title_lower_item_type_year ON public.mediaserveritem USING btree (lower((COALESCE(title, ''::character varying))::text), item_type)`
+	if matchesPGMediaServerTitleFallbackIndexDef(badMissingYear) {
+		t.Fatalf("缺少 year 表达式时不应匹配: %s", badMissingYear)
+	}
+	badPlainTitle := `CREATE INDEX ix_mediaserveritem_title_year_item_type ON public.mediaserveritem USING btree (title, year, item_type)`
+	if matchesPGMediaServerTitleFallbackIndexDef(badPlainTitle) {
+		t.Fatalf("普通列索引不应误匹配表达式索引校验: %s", badPlainTitle)
+	}
+}
+
 // TestPostgresIntegrationGateEnvGuard 无需外部数据库，锁定 CI 门禁防漏跑契约：
 // 未设 DSN 且开启 MP_TEST_REQUIRE_PG=1 必须硬失败；未开启时平滑跳过。
 func TestPostgresIntegrationGateEnvGuard(t *testing.T) {
@@ -782,6 +881,17 @@ func assertMediaServerItemPG(t *testing.T, ctx context.Context, d *DB, legacy bo
 		t.Fatalf("mediaserveritem 缺少片名优先复合索引 ix_mediaserveritem_title_year_item_type (legacy=%v): def=%q err=%v", legacy, idxDef, err)
 	}
 
+	var exprIdxDef string
+	if err := d.QueryRow(ctx, `
+		SELECT COALESCE(indexdef, '')
+		FROM pg_indexes
+		WHERE schemaname = current_schema()
+		  AND tablename = 'mediaserveritem'
+		  AND indexname = 'ix_mediaserveritem_title_lower_item_type_year'
+	`).Scan(&exprIdxDef); err != nil || !matchesPGMediaServerTitleFallbackIndexDef(exprIdxDef) {
+		t.Fatalf("mediaserveritem 缺少片名兜底表达式索引 ix_mediaserveritem_title_lower_item_type_year (legacy=%v): def=%q err=%v", legacy, exprIdxDef, err)
+	}
+
 	firstBatch := []MediaServerItemRow{
 		{
 			Server:        "EmbyMain",
@@ -948,11 +1058,20 @@ func assertMediaServerItemPG(t *testing.T, ctx context.Context, d *DB, legacy bo
 		t.Fatalf("FreshSchema VARCHAR tvdbid 应保留非数字串，实际=%q", nonNumCand.TVDBID)
 	}
 
-	// 验证剧集季集保留与 Presence 查询
+	// 验证剧集季集保留与 Presence 查询（含 TMDB 主路径及片名+年份兜底路径）
 	pres, err := d.QueryMediaServerPresence(ctx, domain.MediaTypeTV, 550002, "", "Orbital Line", "2025")
 	if err != nil || !pres.HasRows || len(pres.SeasonEpisodes[1]) != 3 {
 		t.Fatalf("QueryMediaServerPresence 剧集季集保护异常: pres=%+v err=%v", pres, err)
 	}
+	fallbackMovie, err := d.QueryMediaServerPresence(ctx, domain.MediaTypeMovie, 0, "", "signal zero", "2024", "EmbyMain")
+	if err != nil || !fallbackMovie.HasRows || !fallbackMovie.MovieExists {
+		t.Fatalf("PG17 片名+年份兜底查重(电影)失败 (legacy=%v): pres=%+v err=%v", legacy, fallbackMovie, err)
+	}
+	fallbackTV, err := d.QueryMediaServerPresence(ctx, domain.MediaTypeTV, 0, "", "ORBITAL LINE", "", "EmbyMain")
+	if err != nil || !fallbackTV.HasRows || len(fallbackTV.SeasonEpisodes[1]) != 3 {
+		t.Fatalf("PG17 仅片名兜底查重(剧集)失败 (legacy=%v): pres=%+v err=%v", legacy, fallbackTV, err)
+	}
+	assertPGMediaServerTitleFallbackExplainUsesIndex(t, ctx, d, legacy)
 	seriesMap, err := d.QueryMediaServerSeriesSeasons(ctx, "EmbyMain")
 	if err != nil || len(seriesMap["pg-tv-num-tvdb"][1]) != 3 {
 		t.Fatalf("QueryMediaServerSeriesSeasons 异常: map=%+v err=%v", seriesMap, err)

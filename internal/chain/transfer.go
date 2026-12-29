@@ -585,14 +585,16 @@ type activeTaskControl struct {
 
 // TransferChain 统一本地上传、115 秒传/延迟秒传调度与云端先改名后秒移整理状态机。
 type TransferChain struct {
-	mu            sync.RWMutex
-	deps          TransferChainDeps
-	policy        domain.Cloud115UploadPolicy
-	active        map[string]ActiveTransferTask
-	controls      map[string]*activeTaskControl
-	asyncPaths    map[string]string // 异步/延迟秒传任务按 MediaRelPath 轻量去重表（避免长持 PathMutex）
-	activeTokens  map[string]uint64 // 每个活跃 key 的所有权代际令牌，杜绝前序任务延迟清理误删同路径后继任务
-	trackSeq      atomic.Uint64
+	mu               sync.RWMutex
+	deps             TransferChainDeps
+	policy           domain.Cloud115UploadPolicy
+	active           map[string]ActiveTransferTask
+	activeHashCounts map[string]int // 活跃任务规范化 download_hash 引用计数表（锁内维护，O(1) 查重，归零即删键）
+	activeSrcCounts  map[string]int // 活跃任务规范化 src 路径引用计数表（锁内维护，O(1) 查重，归零即删键）
+	controls         map[string]*activeTaskControl
+	asyncPaths       map[string]string // 异步/延迟秒传任务按 MediaRelPath 轻量去重表（避免长持 PathMutex）
+	activeTokens     map[string]uint64 // 每个活跃 key 的所有权代际令牌，杜绝前序任务延迟清理误删同路径后继任务
+	trackSeq         atomic.Uint64
 	batchDepth    int
 	srcMutex      *keylock.KeyedMutex // 源路径与待删本地目标细粒度互斥锁（固定锁序：uploadSlot -> PathMutex -> srcMutex(字典序)）
 	uploadSem     *keylock.DynamicSemaphore
@@ -617,18 +619,20 @@ func NewTransferChain(deps TransferChainDeps) *TransferChain {
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &TransferChain{
-		deps:         deps,
-		policy:       pol,
-		active:       make(map[string]ActiveTransferTask),
-		controls:     make(map[string]*activeTaskControl),
-		asyncPaths:   make(map[string]string),
-		activeTokens: make(map[string]uint64),
-		srcMutex:     keylock.NewKeyedMutex(),
-		uploadSem:    keylock.NewDynamicSemaphore(pol.MaxUploadTasks),
-		bgCtx:        bgCtx,
-		bgCancel:     bgCancel,
-		drainCh:      make(chan struct{}),
-		graceTimeout: deps.ShutdownGraceTimeout,
+		deps:             deps,
+		policy:           pol,
+		active:           make(map[string]ActiveTransferTask),
+		activeHashCounts: make(map[string]int),
+		activeSrcCounts:  make(map[string]int),
+		controls:         make(map[string]*activeTaskControl),
+		asyncPaths:       make(map[string]string),
+		activeTokens:     make(map[string]uint64),
+		srcMutex:         keylock.NewKeyedMutex(),
+		uploadSem:        keylock.NewDynamicSemaphore(pol.MaxUploadTasks),
+		bgCtx:            bgCtx,
+		bgCancel:         bgCancel,
+		drainCh:          make(chan struct{}),
+		graceTimeout:     deps.ShutdownGraceTimeout,
 	}
 }
 
@@ -1095,6 +1099,70 @@ func (c *TransferChain) BackgroundContext() context.Context {
 	return c.bgCtx
 }
 
+func normalizeActiveDownloadHash(hash string) string {
+	return strings.ToLower(strings.TrimSpace(hash))
+}
+
+func normalizeActiveSrcPath(srcPath string) string {
+	return strings.TrimSpace(srcPath)
+}
+
+func (c *TransferChain) adjustActiveRefCountLocked(counts *map[string]int, key string, delta int) {
+	if key == "" || delta == 0 {
+		return
+	}
+	if delta > 0 {
+		if *counts == nil {
+			*counts = make(map[string]int)
+		}
+		(*counts)[key] += delta
+		return
+	}
+	if *counts == nil {
+		return
+	}
+	next := (*counts)[key] + delta
+	if next <= 0 {
+		delete(*counts, key)
+	} else {
+		(*counts)[key] = next
+	}
+}
+
+func (c *TransferChain) setActiveTaskLocked(key string, next ActiveTransferTask) {
+	if c.active == nil {
+		c.active = make(map[string]ActiveTransferTask)
+	}
+	if prev, exists := c.active[key]; exists {
+		prevHash := normalizeActiveDownloadHash(prev.DownloadHash)
+		nextHash := normalizeActiveDownloadHash(next.DownloadHash)
+		if prevHash != nextHash {
+			c.adjustActiveRefCountLocked(&c.activeHashCounts, prevHash, -1)
+			c.adjustActiveRefCountLocked(&c.activeHashCounts, nextHash, 1)
+		}
+		prevSrc := normalizeActiveSrcPath(prev.Src)
+		nextSrc := normalizeActiveSrcPath(next.Src)
+		if prevSrc != nextSrc {
+			c.adjustActiveRefCountLocked(&c.activeSrcCounts, prevSrc, -1)
+			c.adjustActiveRefCountLocked(&c.activeSrcCounts, nextSrc, 1)
+		}
+	} else {
+		c.adjustActiveRefCountLocked(&c.activeHashCounts, normalizeActiveDownloadHash(next.DownloadHash), 1)
+		c.adjustActiveRefCountLocked(&c.activeSrcCounts, normalizeActiveSrcPath(next.Src), 1)
+	}
+	c.active[key] = next
+}
+
+func (c *TransferChain) deleteActiveTaskLocked(key string) {
+	prev, exists := c.active[key]
+	if !exists {
+		return
+	}
+	c.adjustActiveRefCountLocked(&c.activeHashCounts, normalizeActiveDownloadHash(prev.DownloadHash), -1)
+	c.adjustActiveRefCountLocked(&c.activeSrcCounts, normalizeActiveSrcPath(prev.Src), -1)
+	delete(c.active, key)
+}
+
 // EnqueuePendingTask 将尚未进入 Execute 阶段的后台整理项预先注册到活跃整理队列中，便于前端实时展示排队状态并支持取消。
 func (c *TransferChain) EnqueuePendingTask(key string, task ActiveTransferTask, cancel context.CancelFunc) {
 	if c == nil || strings.TrimSpace(key) == "" {
@@ -1110,14 +1178,16 @@ func (c *TransferChain) EnqueuePendingTask(key string, task ActiveTransferTask, 
 	if strings.TrimSpace(task.StartedAt) == "" {
 		task.StartedAt = time.Now().Format("2006-01-02 15:04:05")
 	}
+	token := c.trackSeq.Add(1)
 	c.mu.Lock()
-	if c.active == nil {
-		c.active = make(map[string]ActiveTransferTask)
-	}
 	if c.controls == nil {
 		c.controls = make(map[string]*activeTaskControl)
 	}
-	c.active[key] = task
+	if c.activeTokens == nil {
+		c.activeTokens = make(map[string]uint64)
+	}
+	c.setActiveTaskLocked(key, task)
+	c.activeTokens[key] = token
 	if cancel != nil {
 		c.controls[key] = &activeTaskControl{cancel: cancel}
 	}
@@ -1165,18 +1235,13 @@ func (c *TransferChain) HasActiveDownloadHash(hash string) bool {
 	if c == nil {
 		return false
 	}
-	want := strings.ToLower(strings.TrimSpace(hash))
+	want := normalizeActiveDownloadHash(hash)
 	if want == "" {
 		return false
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	for _, t := range c.active {
-		if strings.ToLower(strings.TrimSpace(t.DownloadHash)) == want {
-			return true
-		}
-	}
-	return false
+	return c.activeHashCounts[want] > 0
 }
 
 // HasActiveSrcPath 返回指定源文件路径是否已在活跃整理/延迟秒传队列中。
@@ -1184,18 +1249,13 @@ func (c *TransferChain) HasActiveSrcPath(srcPath string) bool {
 	if c == nil {
 		return false
 	}
-	want := strings.TrimSpace(srcPath)
+	want := normalizeActiveSrcPath(srcPath)
 	if want == "" {
 		return false
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	for _, t := range c.active {
-		if strings.TrimSpace(t.Src) == want {
-			return true
-		}
-	}
-	return false
+	return c.activeSrcCounts[want] > 0
 }
 
 func (c *TransferChain) trackStart(key string, task TransferTask) uint64 {
@@ -1238,13 +1298,10 @@ func (c *TransferChain) trackStart(key string, task TransferTask) uint64 {
 	}
 	token := c.trackSeq.Add(1)
 	c.mu.Lock()
-	if c.active == nil {
-		c.active = make(map[string]ActiveTransferTask)
-	}
 	if c.activeTokens == nil {
 		c.activeTokens = make(map[string]uint64)
 	}
-	c.active[key] = ActiveTransferTask{
+	c.setActiveTaskLocked(key, ActiveTransferTask{
 		Key:          key,
 		Title:        title,
 		Src:          task.SrcPath,
@@ -1264,8 +1321,8 @@ func (c *TransferChain) trackStart(key string, task TransferTask) uint64 {
 		DestStorage:  task.DestStorage,
 		TMDBID:       tmdbID,
 		SeasonNum:    task.Season,
-		DownloadHash: strings.ToLower(strings.TrimSpace(task.DownloadHash)),
-	}
+		DownloadHash: normalizeActiveDownloadHash(task.DownloadHash),
+	})
 	c.activeTokens[key] = token
 	c.mu.Unlock()
 	return token
@@ -1352,7 +1409,7 @@ func (c *TransferChain) updateActive(key string, fn func(*ActiveTransferTask)) {
 	c.mu.Lock()
 	if cur, ok := c.active[key]; ok {
 		fn(&cur)
-		c.active[key] = cur
+		c.setActiveTaskLocked(key, cur)
 	}
 	c.mu.Unlock()
 }
@@ -1361,7 +1418,7 @@ func (c *TransferChain) updateActiveToken(key string, token uint64, fn func(*Act
 	c.mu.Lock()
 	if cur, ok := c.active[key]; ok && (token == 0 || c.activeTokens[key] == token) {
 		fn(&cur)
-		c.active[key] = cur
+		c.setActiveTaskLocked(key, cur)
 	}
 	c.mu.Unlock()
 }
@@ -1383,7 +1440,7 @@ func (c *TransferChain) publishAsyncQueuedState(key string, token uint64, srcPat
 		}
 		if cur, ok := c.active[key]; ok && fn != nil {
 			fn(&cur)
-			c.active[key] = cur
+			c.setActiveTaskLocked(key, cur)
 		}
 		c.asyncPaths[key] = srcPath
 	}
@@ -1392,7 +1449,7 @@ func (c *TransferChain) publishAsyncQueuedState(key string, token uint64, srcPat
 
 func (c *TransferChain) trackEnd(key string) {
 	c.mu.Lock()
-	delete(c.active, key)
+	c.deleteActiveTaskLocked(key)
 	delete(c.controls, key)
 	delete(c.asyncPaths, key)
 	delete(c.activeTokens, key)
@@ -1402,7 +1459,7 @@ func (c *TransferChain) trackEnd(key string) {
 func (c *TransferChain) trackEndToken(key string, token uint64) {
 	c.mu.Lock()
 	if token == 0 || c.activeTokens[key] == token {
-		delete(c.active, key)
+		c.deleteActiveTaskLocked(key)
 		delete(c.controls, key)
 		delete(c.asyncPaths, key)
 		delete(c.activeTokens, key)

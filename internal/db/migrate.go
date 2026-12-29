@@ -10,6 +10,9 @@ import (
 	"strings"
 )
 
+// idxMediaServerItemTitleLowerItemTypeYearDDL 为 QueryMediaServerPresence 按片名与可选年份兜底查重提供双引擎（SQLite & PG17）表达式复合索引。
+const idxMediaServerItemTitleLowerItemTypeYearDDL = `CREATE INDEX IF NOT EXISTS ix_mediaserveritem_title_lower_item_type_year ON mediaserveritem (LOWER(COALESCE(title, '')), item_type, COALESCE(year, ''))`
+
 // Migrate 幂等初始化全量 Schema：
 // 1. 存量 21 表仅执行 CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT EXISTS，
 //    严禁对既有表执行 ALTER TABLE 改写列类型与语义，100% 保障随时无损切回 Python 后端。
@@ -472,6 +475,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_imdbid ON mediaserveritem (imdbid)`,
 		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_imdbid_lower_item_type ON mediaserveritem (LOWER(COALESCE(imdbid, '')), item_type)`,
 		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_title_year_item_type ON mediaserveritem (title, year, item_type)`,
+		idxMediaServerItemTitleLowerItemTypeYearDDL,
 		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_server_library ON mediaserveritem (server, library)`,
 
 		// 18. message
