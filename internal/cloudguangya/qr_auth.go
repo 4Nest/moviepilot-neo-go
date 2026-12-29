@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
 type qrSessionState struct {
+	pollMu     sync.Mutex // per-loginID 串行轮询互斥锁，防止并发重复消费同一 device_code
 	loginID    string
 	deviceCode string
 	deviceID   string
@@ -19,6 +21,7 @@ type qrSessionState struct {
 	expiresAt  time.Time
 	interval   int
 	status     string // waiting | confirmed | expired | cancelled | failed
+	finalRes   *QRPollResult
 }
 
 func randomLoginID() string {
@@ -142,26 +145,46 @@ func (c *Client) PollQRLogin(ctx context.Context, loginID string) (*QRPollResult
 		return &QRPollResult{Status: "expired", Message: "扫码会话已失效，请重新获取二维码"}, nil
 	}
 	if sess.status != "waiting" {
-		st := sess.status
+		res := terminalQRPollResultLocked(sess)
 		c.qrMu.Unlock()
-		return &QRPollResult{Status: st}, nil
+		return res, nil
+	}
+	c.qrMu.Unlock()
+
+	// per-loginID 串行轮询互斥锁：防止并发请求同时消费同一 device_code 引发 invalid_grant 覆写终态。
+	sess.pollMu.Lock()
+	defer sess.pollMu.Unlock()
+
+	c.qrMu.Lock()
+	cur, ok := c.qrSessions[id]
+	if !ok {
+		c.qrMu.Unlock()
+		return &QRPollResult{Status: "expired", Message: "扫码会话已失效，请重新获取二维码"}, nil
+	}
+	if cur.status != "waiting" {
+		res := terminalQRPollResultLocked(cur)
+		c.qrMu.Unlock()
+		return res, nil
 	}
 	now := time.Now()
-	if !now.Before(sess.expiresAt) {
-		sess.status = "expired"
+	if !now.Before(cur.expiresAt) {
+		cur.status = "expired"
 		c.qrMu.Unlock()
 		return &QRPollResult{Status: "expired", Message: "二维码已过期，请重新获取"}, nil
 	}
-	remSec := int(sess.expiresAt.Sub(now).Seconds())
+	remSec := int(cur.expiresAt.Sub(now).Seconds())
 	if remSec < 0 {
 		remSec = 0
 	}
-	snapSess := *sess
+	snapClientID := cur.clientID
+	snapDeviceID := cur.deviceID
+	snapDeviceCode := cur.deviceCode
+	snapInterval := cur.interval
 	c.qrMu.Unlock()
 
 	tempCred := Credential{
-		ClientID: snapSess.clientID,
-		DeviceID: snapSess.deviceID,
+		ClientID: snapClientID,
+		DeviceID: snapDeviceID,
 	}
 
 	var tokenOut struct {
@@ -172,16 +195,20 @@ func (c *Client) PollQRLogin(ctx context.Context, loginID string) (*QRPollResult
 		ErrorDescription string `json:"error_description"`
 	}
 	status, rawResp, err := c.accountRequest(ctx, http.MethodPost, "/v1/auth/token", tempCred, map[string]any{
-		"client_id":   snapSess.clientID,
+		"client_id":   snapClientID,
 		"grant_type":  "urn:ietf:params:oauth:grant-type:device_code",
-		"device_code": snapSess.deviceCode,
+		"device_code": snapDeviceCode,
 	}, &tokenOut)
 	if err != nil {
+		// 若在途请求期间会话已被取消/终结，返回真实终态而非 waiting
+		if term := c.peekTerminalQRResult(id); term != nil {
+			return term, nil
+		}
 		return &QRPollResult{
 			Status:    "waiting",
 			Message:   "正在等待扫码确认",
 			ExpiresIn: remSec,
-			Interval:  snapSess.interval,
+			Interval:  snapInterval,
 		}, nil
 	}
 
@@ -189,30 +216,45 @@ func (c *Client) PollQRLogin(ctx context.Context, loginID string) (*QRPollResult
 		normErr := normalizeQRStatusText(firstNonEmpty(tokenOut.Error, tokenOut.ErrorDescription, string(rawResp)))
 		switch {
 		case strings.Contains(normErr, "authorizationpending"), strings.Contains(normErr, "slowdown"), strings.Contains(normErr, "等待"):
+			if term := c.peekTerminalQRResult(id); term != nil {
+				return term, nil
+			}
 			return &QRPollResult{
 				Status:    "waiting",
 				Message:   "请使用光鸭云盘 App 扫码并确认登录",
 				ExpiresIn: remSec,
-				Interval:  snapSess.interval,
+				Interval:  snapInterval,
 			}, nil
 		case strings.Contains(normErr, "expiredtoken"), strings.Contains(normErr, "已过期"):
-			c.markQRStatus(id, "expired")
-			return &QRPollResult{Status: "expired", Message: "二维码已过期，请重新获取"}, nil
+			actual, term := c.markQRStatus(id, "expired")
+			if actual != "expired" && term != nil {
+				return term, nil
+			}
+			return &QRPollResult{Status: actual, Message: "二维码已过期，请重新获取"}, nil
 		case strings.Contains(normErr, "accessdenied"), strings.Contains(normErr, "取消授权"), strings.Contains(normErr, "拒绝授权"):
-			c.markQRStatus(id, "cancelled")
-			return &QRPollResult{Status: "cancelled", Message: "用户已取消扫码登录"}, nil
+			actual, term := c.markQRStatus(id, "cancelled")
+			if actual != "cancelled" && term != nil {
+				return term, nil
+			}
+			return &QRPollResult{Status: actual, Message: "用户已取消扫码登录"}, nil
 		default:
 			if status >= 500 {
+				if term := c.peekTerminalQRResult(id); term != nil {
+					return term, nil
+				}
 				return &QRPollResult{
 					Status:    "waiting",
 					Message:   "正在等待扫码确认",
 					ExpiresIn: remSec,
-					Interval:  snapSess.interval,
+					Interval:  snapInterval,
 				}, nil
 			}
-			c.markQRStatus(id, "failed")
+			actual, term := c.markQRStatus(id, "failed")
+			if actual != "failed" && term != nil {
+				return term, nil
+			}
 			return &QRPollResult{
-				Status:  "failed",
+				Status:  actual,
 				Message: firstNonEmpty(tokenOut.ErrorDescription, tokenOut.Error, "扫码登录失败"),
 			}, nil
 		}
@@ -222,8 +264,8 @@ func (c *Client) PollQRLogin(ctx context.Context, loginID string) (*QRPollResult
 	newCred := Credential{
 		AccessToken:  strings.TrimSpace(tokenOut.AccessToken),
 		RefreshToken: strings.TrimSpace(tokenOut.RefreshToken),
-		ClientID:     snapSess.clientID,
-		DeviceID:     snapSess.deviceID,
+		ClientID:     snapClientID,
+		DeviceID:     snapDeviceID,
 		RootPath:     prev.RootPath,
 		RootID:       prev.RootID,
 		UserID:       strings.TrimSpace(tokenOut.Sub),
@@ -233,19 +275,24 @@ func (c *Client) PollQRLogin(ctx context.Context, loginID string) (*QRPollResult
 	if sub, verr := c.ValidateUser(ctx, newCred); verr == nil && sub != "" {
 		newCred.UserID = sub
 	} else if verr != nil && newCred.UserID == "" {
-		c.markQRStatus(id, "failed")
-		return &QRPollResult{Status: "failed", Message: "扫码获取令牌校验失败: " + verr.Error()}, nil
+		actual, term := c.markQRStatus(id, "failed")
+		if actual != "failed" && term != nil {
+			return term, nil
+		}
+		return &QRPollResult{Status: actual, Message: "扫码获取令牌校验失败: " + verr.Error()}, nil
 	}
 
-	// 再次检查会话是否已被取消，防止竞态覆盖
+	// 再次检查会话是否已被取消，防止竞态覆盖终态
 	c.qrMu.Lock()
 	if cur, exists := c.qrSessions[id]; !exists || cur.status != "waiting" {
-		st := "cancelled"
+		var res *QRPollResult
 		if exists {
-			st = cur.status
+			res = terminalQRPollResultLocked(cur)
+		} else {
+			res = &QRPollResult{Status: "cancelled"}
 		}
 		c.qrMu.Unlock()
-		return &QRPollResult{Status: st}, nil
+		return res, nil
 	}
 	c.qrSessions[id].status = "confirmed"
 	c.qrMu.Unlock()
@@ -256,21 +303,57 @@ func (c *Client) PollQRLogin(ctx context.Context, loginID string) (*QRPollResult
 	}
 
 	quota, _ := c.Quota(ctx)
-	return &QRPollResult{
+	confirmedRes := &QRPollResult{
 		Status:   "confirmed",
 		Message:  "光鸭云盘扫码登录成功",
 		UserID:   MaskUserID(newCred.UserID),
 		UserName: MaskUserID(newCred.UserID),
 		Quota:    quota,
-	}, nil
-}
-
-func (c *Client) markQRStatus(loginID, status string) {
+	}
 	c.qrMu.Lock()
-	if s, ok := c.qrSessions[loginID]; ok {
-		s.status = status
+	if cur, exists := c.qrSessions[id]; exists && cur.status == "confirmed" {
+		cp := *confirmedRes
+		cur.finalRes = &cp
 	}
 	c.qrMu.Unlock()
+
+	return confirmedRes, nil
+}
+
+func terminalQRPollResultLocked(s *qrSessionState) *QRPollResult {
+	if s.finalRes != nil {
+		cp := *s.finalRes
+		return &cp
+	}
+	return &QRPollResult{Status: s.status}
+}
+
+func (c *Client) peekTerminalQRResult(loginID string) *QRPollResult {
+	c.qrMu.Lock()
+	defer c.qrMu.Unlock()
+	s, ok := c.qrSessions[loginID]
+	if !ok {
+		return &QRPollResult{Status: "expired", Message: "扫码会话已失效，请重新获取二维码"}
+	}
+	if s.status == "waiting" {
+		return nil
+	}
+	return terminalQRPollResultLocked(s)
+}
+
+// markQRStatus 仅在会话处于 waiting 态时迁移到目标终态（终态不可逆守卫），返回会话真实状态。
+func (c *Client) markQRStatus(loginID, status string) (string, *QRPollResult) {
+	c.qrMu.Lock()
+	defer c.qrMu.Unlock()
+	s, ok := c.qrSessions[loginID]
+	if !ok {
+		return status, nil
+	}
+	if s.status != "waiting" {
+		return s.status, terminalQRPollResultLocked(s)
+	}
+	s.status = status
+	return s.status, nil
 }
 
 func normalizeQRStatusText(raw string) string {

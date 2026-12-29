@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -199,22 +201,63 @@ func (s *Server) handleCloudGuangyaTest(w http.ResponseWriter, r *http.Request) 
 	rootID := strings.TrimSpace(req.RootID)
 	hasPlainAT := at != "" && !isMaskedCloudSecret(at)
 	hasPlainRT := rt != "" && !isMaskedCloudSecret(rt)
-	if hasPlainAT || hasPlainRT || cid != "" || rootID != "" {
-		override = &cloudguangya.Credential{
-			ClientID: cid,
-			RootID:   rootID,
+
+	snap := s.deps.CloudGuangya.SnapshotCredential()
+	effectiveRootID := snap.RootID
+	effectiveClientID := snap.EffectiveClientID()
+
+	switch {
+	case hasPlainAT || hasPlainRT:
+		// 明文 token 测试：只使用本次提交的明文凭据（不混用旧账号 token 防止串号），并尊重本次草稿 client_id / root_id。
+		draft := cloudguangya.Credential{
+			ClientID:   cid,
+			RootID:     rootID,
+			DeviceID:   snap.DeviceID,
+			DeviceSign: snap.DeviceSign,
+		}
+		if draft.ClientID == "" {
+			draft.ClientID = snap.ClientID
 		}
 		if hasPlainAT {
-			override.AccessToken = at
+			draft.AccessToken = at
 		}
 		if hasPlainRT {
-			override.RefreshToken = rt
+			draft.RefreshToken = rt
+		}
+		if (hasPlainAT && at == snap.AccessToken) || (hasPlainRT && rt == snap.RefreshToken) {
+			draft.UserID = snap.UserID
+			draft.UserName = snap.UserName
+		}
+		override = &draft
+		effectiveRootID = draft.RootID
+		effectiveClientID = draft.EffectiveClientID()
+	case cid != "" || rootID != "":
+		// 令牌为空或掩码 ****** 但提交了草稿 client_id / root_id：继承已存有效认证凭据并叠加本次草稿字段。
+		if snap.HasAuth() {
+			merged := snap
+			if cid != "" {
+				merged.ClientID = cid
+			}
+			if rootID != "" {
+				merged.RootID = rootID
+			}
+			override = &merged
+			effectiveRootID = merged.RootID
+			effectiveClientID = merged.EffectiveClientID()
 		}
 	}
 
 	tCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	info, err := s.deps.CloudGuangya.TestConnection(tCtx, override)
+	// 若继承已存 AT 测试遇到过期（401）且持有已存 RT，自动清掉旧 AT 让 TestConnection 通过 RT 换新 AT 重试一次。
+	if err != nil && override != nil && !hasPlainAT && !hasPlainRT &&
+		errors.Is(err, cloudguangya.ErrAuthExpired) &&
+		strings.TrimSpace(override.AccessToken) != "" && strings.TrimSpace(override.RefreshToken) != "" {
+		retryCred := *override
+		retryCred.AccessToken = ""
+		info, err = s.deps.CloudGuangya.TestConnection(tCtx, &retryCred)
+	}
 	if err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeCloud115).WarnContext(r.Context(), "光鸭云盘连通测试失败", "error", err.Error())
@@ -222,7 +265,6 @@ func (s *Server) handleCloudGuangyaTest(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
-	snap := s.deps.CloudGuangya.SnapshotCredential()
 	remainFmt := formatGuangyaBytes(info.FreeBytes)
 	totalFmt := formatGuangyaBytes(info.TotalBytes)
 	usedFmt := formatGuangyaBytes(info.UsedBytes)
@@ -243,7 +285,8 @@ func (s *Server) handleCloudGuangyaTest(w http.ResponseWriter, r *http.Request) 
 			"total_format":   totalFmt,
 			"used_format":    usedFmt,
 			"remain_format":  remainFmt,
-			"root_id":        snap.RootID,
+			"root_id":        effectiveRootID,
+			"client_id":      effectiveClientID,
 		},
 	})
 }
@@ -295,9 +338,9 @@ func (s *Server) handleCloudGuangyaOfflineResolve(w http.ResponseWriter, r *http
 		writeDetailError(w, http.StatusBadRequest, "无效的请求体")
 		return
 	}
-	rawURL := strings.TrimSpace(req.URL)
-	if rawURL == "" {
-		writeDetailError(w, http.StatusBadRequest, "链接不能为空")
+	rawURL, err := cloudguangya.ValidateOfflineURL(req.URL)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	rCtx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -354,6 +397,31 @@ func (s *Server) handleCloudGuangyaOfflineSubmit(w http.ResponseWriter, r *http.
 		writeDetailError(w, http.StatusBadRequest, "请提供至少一条磁力/ed2k/HTTP 链接")
 		return
 	}
+	if len(links) > cloudguangya.MaxOfflineBatchSize {
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("单次最多提交 %d 条离线链接", cloudguangya.MaxOfflineBatchSize))
+		return
+	}
+
+	validLinks := make([]string, 0, len(links))
+	failed := make([]map[string]any, 0)
+	for _, link := range links {
+		normalized, verr := cloudguangya.ValidateOfflineURL(link)
+		if verr != nil {
+			failed = append(failed, map[string]any{"url": link, "reason": verr.Error()})
+			continue
+		}
+		validLinks = append(validLinks, normalized)
+	}
+	if len(validLinks) == 0 {
+		reason := "未包含支持的离线链接协议（仅支持 magnet / ed2k / http / https / thunder）"
+		if len(failed) > 0 {
+			if rMsg, ok := failed[0]["reason"].(string); ok && rMsg != "" {
+				reason = rMsg
+			}
+		}
+		writeDetailError(w, http.StatusBadRequest, reason)
+		return
+	}
 
 	parentID := strings.TrimSpace(req.ParentID)
 	savePath := strings.TrimSpace(req.SavePath)
@@ -370,14 +438,23 @@ func (s *Server) handleCloudGuangyaOfflineSubmit(w http.ResponseWriter, r *http.
 		}
 	}
 
-	submitted := make([]map[string]any, 0, len(links))
-	failed := make([]map[string]any, 0)
-	for _, link := range links {
+	submitted := make([]map[string]any, 0, len(validLinks))
+	aborted := false
+	for _, link := range validLinks {
+		if err := r.Context().Err(); err != nil {
+			aborted = true
+			failed = append(failed, map[string]any{"url": link, "reason": "请求已取消或超时: " + err.Error()})
+			break
+		}
 		cCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		task, cerr := s.deps.CloudGuangya.CreateOfflineTask(cCtx, link, parentID, strings.TrimSpace(req.Name))
 		cancel()
 		if cerr != nil {
 			failed = append(failed, map[string]any{"url": link, "reason": cerr.Error()})
+			if r.Context().Err() != nil {
+				aborted = true
+				break
+			}
 			continue
 		}
 		item := map[string]any{"url": link}
@@ -390,7 +467,9 @@ func (s *Server) handleCloudGuangyaOfflineSubmit(w http.ResponseWriter, r *http.
 	}
 
 	msg := fmt.Sprintf("已提交 %d 条光鸭云添加任务", len(submitted))
-	if len(failed) > 0 {
+	if aborted {
+		msg = fmt.Sprintf("请求已中断：提交成功 %d 条，失败/未提交 %d 条", len(submitted), len(failed))
+	} else if len(failed) > 0 {
 		msg = fmt.Sprintf("提交成功 %d 条，失败 %d 条", len(submitted), len(failed))
 	}
 	writeJSON(w, http.StatusOK, APIResponse{
@@ -401,6 +480,13 @@ func (s *Server) handleCloudGuangyaOfflineSubmit(w http.ResponseWriter, r *http.
 			"failed":    failed,
 		},
 	})
+}
+
+type guangyaOfflineTaskResponse struct {
+	cloudguangya.OfflineTask
+	State       string `json:"state"`
+	StatusLabel string `json:"status_label"`
+	Retryable   bool   `json:"retryable"`
 }
 
 func (s *Server) handleCloudGuangyaOfflineTasks(w http.ResponseWriter, r *http.Request) {
@@ -423,7 +509,8 @@ func (s *Server) handleCloudGuangyaOfflineTasks(w http.ResponseWriter, r *http.R
 	}
 	tCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	tasks, total, err := s.deps.CloudGuangya.ListOfflineTasks(tCtx, page, size, nil)
+	// 上游 /cloudcollection/v1/list_task 采用 0-based 分页，HTTP 入口 1-based page 需转换为 page-1。
+	tasks, total, err := s.deps.CloudGuangya.ListOfflineTasks(tCtx, page-1, size, nil)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success":    false,
@@ -434,13 +521,21 @@ func (s *Server) handleCloudGuangyaOfflineTasks(w http.ResponseWriter, r *http.R
 		})
 		return
 	}
-	if tasks == nil {
-		tasks = []cloudguangya.OfflineTask{}
+	respTasks := make([]guangyaOfflineTaskResponse, 0, len(tasks))
+	for _, task := range tasks {
+		label := cloudguangya.OfflineStatusLabel(task.Status)
+		task.StatusText = label
+		respTasks = append(respTasks, guangyaOfflineTaskResponse{
+			OfflineTask: task,
+			State:       cloudguangya.OfflineStatusState(task.Status),
+			StatusLabel: label,
+			Retryable:   cloudguangya.OfflineStatusRetryable(task.Status),
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success":    true,
 		"configured": true,
-		"tasks":      tasks,
+		"tasks":      respTasks,
 		"total":      total,
 		"page":       page,
 		"size":       size,
@@ -453,16 +548,66 @@ func (s *Server) handleCloudGuangyaOfflineRetry(w http.ResponseWriter, r *http.R
 		return
 	}
 	var req struct {
-		Statuses []int `json:"statuses"`
+		TaskIDs  []string `json:"task_ids"`
+		TaskID   string   `json:"task_id"`
+		Statuses []int    `json:"statuses"`
 	}
-	_ = decodeJSONBody(r, &req)
+	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeDetailError(w, http.StatusBadRequest, "无效的请求体")
+		return
+	}
+
+	seen := make(map[string]struct{}, len(req.TaskIDs)+1)
+	ids := make([]string, 0, len(req.TaskIDs)+1)
+	addID := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, id := range req.TaskIDs {
+		addID(id)
+	}
+	addID(req.TaskID)
+
 	tCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := s.deps.CloudGuangya.RetryOfflineTasks(tCtx, req.Statuses); err != nil {
+	if len(ids) > 0 {
+		if err := s.deps.CloudGuangya.RetryOfflineTasks(tCtx, ids); err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Message: fmt.Sprintf("已重新发起 %d 条光鸭云添加任务", len(ids)),
+			Data:    map[string]any{"retried": len(ids), "task_ids": ids},
+		})
+		return
+	}
+
+	retried, err := s.deps.CloudGuangya.RetryOfflineTasksByStatuses(tCtx, req.Statuses)
+	if err != nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已重新发起失败的光鸭云添加任务"})
+	if retried == 0 {
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Message: "当前没有可重试的失败光鸭云添加任务",
+			Data:    map[string]any{"retried": 0},
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: fmt.Sprintf("已重新发起 %d 条失败的光鸭云添加任务", retried),
+		Data:    map[string]any{"retried": retried},
+	})
 }
 
 func (s *Server) handleCloudGuangyaOfflineDelete(w http.ResponseWriter, r *http.Request) {
