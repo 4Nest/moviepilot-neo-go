@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -15,6 +19,8 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
+	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
+	"github.com/4Nest/moviepilot-neo-go/internal/notify"
 )
 
 func TestTransferNotifyAggregator_MergesFullSeasonAndWaitsForPendingUploads(t *testing.T) {
@@ -196,6 +202,12 @@ func TestTransferFailNotifyAggregator_CoalescesAndUnfoldsReason(t *testing.T) {
 	}
 
 	msg := buildTransferFailedNotification(emitted[0], time.Date(2026, 12, 13, 15, 30, 0, 0, time.UTC))
+	if msg.MType != "整理入库" {
+		t.Fatalf("整理失败通知应复用 MType=整理入库，实际=%q", msg.MType)
+	}
+	if !msg.AdminOnly {
+		t.Fatalf("整理失败通知必须标记 AdminOnly=true 以防止泄露到公开频道")
+	}
 	if !strings.Contains(msg.Title, "与你相恋到生命尽头") || !strings.Contains(msg.Title, "S01E01-E13") || !strings.Contains(msg.Title, "共 13 个文件") {
 		t.Fatalf("汇总失败标题不符合预期: %s", msg.Title)
 	}
@@ -1231,4 +1243,269 @@ func TestTransferNotifyAggregator_PreservesResourceEffect(t *testing.T) {
 	if emitted[0].ResourceEffect != "DV" || emitted[0].ResourceTerm != "2160p WEB-DL H265 DV DDP 5.1" {
 		t.Fatalf("入库聚合未回填 ResourceEffect/ResourceTerm: eff=%q term=%q", emitted[0].ResourceEffect, emitted[0].ResourceTerm)
 	}
+}
+
+type syncLogBuf571 struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuf571) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuf571) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestIssue571_TransferFailAdminOnlyAndSuccessPublicChannelEndToEnd(t *testing.T) {
+	type capturedTG struct {
+		ChatID string
+		Text   string
+		HasBtn bool
+	}
+	var (
+		mu          sync.Mutex
+		tgCalls     []capturedTG
+		webhookHits int
+		observed    []domain.NotificationMessage
+		logBuf      syncLogBuf571
+	)
+
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		chatID := strings.TrimSpace(fmt.Sprint(body["chat_id"]))
+		text := strings.TrimSpace(fmt.Sprint(body["text"]))
+		_, hasMarkup := body["reply_markup"]
+		mu.Lock()
+		tgCalls = append(tgCalls, capturedTG{
+			ChatID: chatID,
+			Text:   text,
+			HasBtn: hasMarkup,
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":9001}}`))
+	}))
+	defer tgSrv.Close()
+
+	webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		webhookHits++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"wh-9001"}`))
+	}))
+	defer webhookSrv.Close()
+
+	reset := func() {
+		mu.Lock()
+		tgCalls = nil
+		webhookHits = 0
+		observed = nil
+		mu.Unlock()
+	}
+
+	const publicChannelID = "-100999888777"
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	disp := notify.NewDispatcher(notify.QueueOptions{
+		Capacity:       32,
+		MaxRetries:     0,
+		BaseRetryDelay: time.Millisecond,
+		DrainTimeout:   time.Second,
+		Logger:         logger,
+		OnDispatch: func(msg domain.NotificationMessage) {
+			mu.Lock()
+			observed = append(observed, msg)
+			mu.Unlock()
+		},
+	})
+	tgCli := notify.NewTelegramClient(notify.TelegramConfig{
+		Name:               "tg-public",
+		BotToken:           "123456:TEST_TOKEN",
+		DefaultChatID:      publicChannelID,
+		AdminUserIDs:       []string{"10001"},
+		APIBaseURL:         tgSrv.URL,
+		RichMessageEnabled: false,
+		HTTPClient:         tgSrv.Client(),
+		Logger:             logger,
+	})
+	webhookCli := notify.NewAppPushClient(notify.AppPushConfig{
+		Name:                "webhook-public",
+		Provider:            notify.AppPushProviderWebhook,
+		ServerURL:           webhookSrv.URL,
+		AllowPrivateNetwork: true,
+		HTTPClient:          webhookSrv.Client(),
+	})
+
+	disp.ReplaceAllWithScopes([]notify.ChannelRegistration{
+		{Driver: tgCli, Type: "telegram", Switches: []string{"整理入库"}},
+		{Driver: webhookCli, Type: "webhook", Switches: []string{"整理入库"}},
+	}, notify.DefaultGlobalNotificationScopes()) // 默认 整理入库 = all
+	disp.SetAdminRecipientsResolver(func(context.Context) notify.AdminRecipients {
+		return notify.AdminRecipients{TelegramUserIDs: []string{"10002"}}
+	})
+	disp.Start(context.Background())
+	defer func() { _ = disp.Close(context.Background()) }()
+
+	// 1. 真实 bindNotificationEvents 链路：同一 整理入库=all 下同时发布整理成功与整理失败事件
+	bus := eventbus.New(4)
+	unbind := bindNotificationEvents(bus, nil, disp, nil, nil, nil, nil, nil)
+	bus.Publish(context.Background(), domain.EventTransferComplete, chain.TransferCompleteEventPayload{
+		TMDBID:        57101,
+		Title:         "入库成功影片",
+		Year:          "2026",
+		MediaType:     domain.MediaTypeMovie,
+		MediaRelPath:  domain.MediaRelPath("Movies/入库成功影片 (2026)/入库成功影片.mkv"),
+		CloudUploaded: true,
+	})
+	bus.Publish(context.Background(), domain.EventTransferFailed, chain.TransferFailedEventPayload{
+		TransferID: 57188,
+		TMDBID:     57102,
+		Title:      "风控失败剧集",
+		MediaType:  domain.MediaTypeTV,
+		Season:     1,
+		Episodes:   []int{1},
+		SrcPath:    "/media/Raw/FailShow.S01E01.mkv",
+		Reason:     "115 接口触发限流或风控冷却中",
+	})
+	// 立即等待事件总线消费完毕再关闭聚合器刷出两批通知，零延迟且零竞态
+	if err := bus.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("等待事件总线空闲失败: %v", err)
+	}
+	unbind()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		ready := len(tgCalls) >= 3 && webhookHits >= 1
+		mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	mu.Lock()
+	var (
+		publicTexts []string
+		adminChats  []string
+		adminBtnCnt int
+	)
+	for _, c := range tgCalls {
+		switch c.ChatID {
+		case publicChannelID:
+			publicTexts = append(publicTexts, c.Text)
+		default:
+			adminChats = append(adminChats, c.ChatID)
+			if c.HasBtn {
+				adminBtnCnt++
+			}
+			if !strings.Contains(c.Text, "整理失败") || !strings.Contains(c.Text, "风控失败剧集") {
+				t.Fatalf("管理员私聊收到非预期消息: %+v", c)
+			}
+		}
+	}
+	gotWH := webhookHits
+	gotObs := len(observed)
+	mu.Unlock()
+
+	if len(publicTexts) != 1 || !strings.Contains(publicTexts[0], "入库成功影片") || strings.Contains(publicTexts[0], "整理失败") || strings.Contains(publicTexts[0], "风控失败剧集") {
+		t.Fatalf("公开频道 %s 应仅收到 1 条整理成功通知且严禁出现整理失败告警，实际=%+v", publicChannelID, publicTexts)
+	}
+	if !reflect.DeepEqual(adminChats, []string{"10001", "10002"}) || adminBtnCnt != 2 {
+		t.Fatalf("整理失败通知（含重试按钮）应仅定向投递管理员 [10001 10002]，实际 chats=%v btnCnt=%d", adminChats, adminBtnCnt)
+	}
+	if gotWH != 1 || gotObs != 1 {
+		t.Fatalf("整理成功应触发 1 次 Webhook 与 1 次 OnDispatch，失败不得触发，实际 webhook=%d obs=%d", gotWH, gotObs)
+	}
+
+	// 2. 无有效管理员目标时（仍为 整理入库=all）：整理失败必须 Fail-Closed 跳过，绝不回退公开频道
+	reset()
+	tgNoAdmin := notify.NewTelegramClient(notify.TelegramConfig{
+		Name:               "tg-public-noadmin",
+		BotToken:           "123456:TEST_TOKEN",
+		DefaultChatID:      publicChannelID,
+		AdminUserIDs:       []string{"-100111222", "@public_only"},
+		APIBaseURL:         tgSrv.URL,
+		RichMessageEnabled: false,
+		HTTPClient:         tgSrv.Client(),
+		Logger:             logger,
+	})
+	disp.ReplaceAllWithScopes([]notify.ChannelRegistration{
+		{Driver: tgNoAdmin, Type: "telegram", Switches: []string{"整理入库"}},
+		{Driver: webhookCli, Type: "webhook", Switches: []string{"整理入库"}},
+	}, map[string]notify.NotificationScope{
+		"整理入库": notify.NotificationScopeAll,
+	})
+	disp.SetAdminRecipientsResolver(func(context.Context) notify.AdminRecipients {
+		return notify.AdminRecipients{}
+	})
+
+	unbind2 := bindNotificationEvents(bus, nil, disp, nil, nil, nil, nil, nil)
+	bus.Publish(context.Background(), domain.EventTransferFailed, chain.TransferFailedEventPayload{
+		TransferID: 57189,
+		TMDBID:     57103,
+		Title:      "无管理员失败剧集",
+		MediaType:  domain.MediaTypeTV,
+		Season:     1,
+		Episodes:   []int{2},
+		SrcPath:    "/media/Raw/NoAdmin.S01E02.mkv",
+		Reason:     "目标路径非法",
+	})
+	if err := bus.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("等待事件总线空闲失败: %v", err)
+	}
+	unbind2()
+	time.Sleep(60 * time.Millisecond)
+
+	mu.Lock()
+	if len(tgCalls) != 0 || webhookHits != 0 || len(observed) != 0 {
+		t.Fatalf("无有效管理员目标时整理失败严禁泄露公开频道或公共渠道: tg=%+v wh=%d obs=%d", tgCalls, webhookHits, len(observed))
+	}
+	mu.Unlock()
+	if !strings.Contains(logBuf.String(), "admin_only_no_valid_recipients") {
+		t.Fatalf("期望记录 admin_only_no_valid_recipients 日志，实际=%s", logBuf.String())
+	}
+
+	// 3. 整理入库=off 时：即便配置了有效管理员，整理失败同样遵守全局关闭开关不发送
+	reset()
+	disp.ReplaceAllWithScopes([]notify.ChannelRegistration{
+		{Driver: tgCli, Type: "telegram", Switches: []string{"整理入库"}},
+	}, map[string]notify.NotificationScope{
+		"整理入库": notify.NotificationScopeOff,
+	})
+	disp.SetAdminRecipientsResolver(func(context.Context) notify.AdminRecipients {
+		return notify.AdminRecipients{TelegramUserIDs: []string{"10002"}}
+	})
+
+	unbind3 := bindNotificationEvents(bus, nil, disp, nil, nil, nil, nil, nil)
+	bus.Publish(context.Background(), domain.EventTransferFailed, chain.TransferFailedEventPayload{
+		TransferID: 57190,
+		TMDBID:     57104,
+		Title:      "关闭分类失败剧集",
+		MediaType:  domain.MediaTypeTV,
+		Season:     1,
+		Episodes:   []int{3},
+		SrcPath:    "/media/Raw/OffCat.S01E03.mkv",
+		Reason:     "手动整理拦截",
+	})
+	if err := bus.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("等待事件总线空闲失败: %v", err)
+	}
+	unbind3()
+	time.Sleep(60 * time.Millisecond)
+
+	mu.Lock()
+	if len(tgCalls) != 0 || len(observed) != 0 {
+		t.Fatalf("整理入库=off 时整理失败应遵守开关不发送，实际 tg=%+v obs=%d", tgCalls, len(observed))
+	}
+	mu.Unlock()
 }

@@ -42,6 +42,11 @@ var (
 	ErrChannelNotFound = errors.New("通知渠道未注册")
 )
 
+type nonRetryableNotifyError string
+
+func (e nonRetryableNotifyError) Error() string      { return string(e) }
+func (e nonRetryableNotifyError) NonRetryable() bool { return true }
+
 // HTTPStatusError 表示通知上游返回非 2xx HTTP 状态码（供队列精确区分 4xx/429/5xx 重试策略）。
 type HTTPStatusError struct {
 	Channel    string
@@ -398,7 +403,7 @@ func (d *Dispatcher) SetOnDispatch(fn func(msg domain.NotificationMessage)) {
 }
 
 // EmitDispatch 在未配置主通知渠道但存在观察者（如 WeChatForward 插件）时，按全局分类开关安全广播通知事件。
-// 命中全局关闭（off）或仅管理员（admin）分类时按 Fail-Closed 策略跳过广播，防止泄露至外部公共转发插件。
+// 命中全局关闭（off）、仅管理员（admin）分类或消息级 AdminOnly 时按 Fail-Closed 策略跳过广播，防止泄露至外部公共转发插件。
 func (d *Dispatcher) EmitDispatch(msg domain.NotificationMessage) {
 	if d == nil || msg.SkipDispatchHook {
 		return
@@ -409,14 +414,15 @@ func (d *Dispatcher) EmitDispatch(msg domain.NotificationMessage) {
 		return
 	}
 	normCat := normalizeNotificationCategory(msg.MType)
-	scope := d.resolveGlobalScopeLocked(normCat)
+	scope := effectiveNotificationScope(d.resolveGlobalScopeLocked(normCat), msg.AdminOnly)
 	if scope == NotificationScopeOff || scope == NotificationScopeAdmin {
 		logger := d.opts.Logger
 		d.mu.RUnlock()
 		if scope == NotificationScopeAdmin && logger != nil {
-			logger.Warn("仅管理员分类通知跳过外部事件广播（Fail-Closed）",
+			logger.Warn("仅管理员通知跳过外部事件广播（Fail-Closed）",
 				"mtype", msg.MType,
 				"category", normCat,
+				"admin_only", msg.AdminOnly,
 				"title", msg.Title,
 				"reason", "admin_only_dispatch_hook_blocked",
 			)
@@ -983,8 +989,18 @@ func (d *Dispatcher) prepareDispatchMsgLocked(msg domain.NotificationMessage) do
 	return msg
 }
 
+func effectiveNotificationScope(globalScope NotificationScope, adminOnly bool) NotificationScope {
+	if globalScope == NotificationScopeOff {
+		return NotificationScopeOff
+	}
+	if adminOnly {
+		return NotificationScopeAdmin
+	}
+	return globalScope
+}
+
 func shouldDispatchNotice(msg domain.NotificationMessage, resolveErr error, scope NotificationScope) bool {
-	if msg.SkipDispatchHook || scope == NotificationScopeOff || scope == NotificationScopeAdmin {
+	if msg.SkipDispatchHook || msg.AdminOnly || scope == NotificationScopeOff || scope == NotificationScopeAdmin {
 		return false
 	}
 	if resolveErr == nil {
@@ -1015,9 +1031,10 @@ func resolveAdminMessagesForDriver(
 	targeted, ok := drv.(AdminTargetedDriver)
 	if !ok {
 		if logger != nil {
-			logger.Warn("仅管理员分类通知已跳过不支持管理员定向的公共推送渠道（Fail-Closed）",
+			logger.Warn("仅管理员通知已跳过不支持管理员定向的公共推送渠道（Fail-Closed）",
 				"channel", drv.Name(),
 				"mtype", msg.MType,
+				"admin_only", msg.AdminOnly,
 				"title", msg.Title,
 				"reason", "admin_only_channel_unsupported",
 			)
@@ -1027,9 +1044,10 @@ func resolveAdminMessagesForDriver(
 	adminTargets := targeted.ResolveAdminTargets(extra)
 	if len(adminTargets) == 0 {
 		if logger != nil {
-			logger.Warn("仅管理员分类通知已跳过：未找到有效管理员私聊/定向目标（Fail-Closed，严禁回退公开群组/频道）",
+			logger.Warn("仅管理员通知已跳过：未找到有效管理员私聊/定向目标（Fail-Closed，严禁回退公开群组/频道）",
 				"channel", drv.Name(),
 				"mtype", msg.MType,
+				"admin_only", msg.AdminOnly,
 				"title", msg.Title,
 				"reason", "admin_only_no_valid_recipients",
 			)
@@ -1056,9 +1074,10 @@ func resolveAdminMessagesForDriver(
 		}
 		if !matched {
 			if logger != nil {
-				logger.Warn("仅管理员分类通知已拦截非管理员定向目标（Fail-Closed）",
+				logger.Warn("仅管理员通知已拦截非管理员定向目标（Fail-Closed）",
 					"channel", drv.Name(),
 					"mtype", msg.MType,
+					"admin_only", msg.AdminOnly,
 					"title", msg.Title,
 					"reason", "admin_only_non_admin_target",
 				)
@@ -1124,7 +1143,7 @@ func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 	onError = d.opts.OnError
 	logger = d.opts.Logger
 	resolver = d.adminResolver
-	targetKeys, scope, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType)
+	targetKeys, scope, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType, msg.AdminOnly)
 	dispatchMsg = d.prepareDispatchMsgLocked(msg)
 	fireDispatch = onDispatch != nil && shouldDispatchNotice(dispatchMsg, err, scope)
 	if err != nil {
@@ -1254,7 +1273,7 @@ func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationM
 	onError := d.opts.OnError
 	logger := d.opts.Logger
 	resolver := d.adminResolver
-	targetKeys, scope, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType)
+	targetKeys, scope, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType, msg.AdminOnly)
 	dispatchMsg := d.prepareDispatchMsgLocked(msg)
 	fireDispatch := onDispatch != nil && shouldDispatchNotice(dispatchMsg, err, scope)
 	var plans []channelDeliveryPlan
@@ -1368,9 +1387,9 @@ func (d *Dispatcher) Edit(ctx context.Context, msg domain.NotificationMessage) e
 	return firstErr
 }
 
-func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string) ([]string, NotificationScope, error) {
+func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string, adminOnly bool) ([]string, NotificationScope, error) {
 	normCat := normalizeNotificationCategory(mtype)
-	scope := d.resolveGlobalScopeLocked(normCat)
+	scope := effectiveNotificationScope(d.resolveGlobalScopeLocked(normCat), adminOnly)
 	if scope == NotificationScopeOff {
 		return nil, NotificationScopeOff, nil
 	}
@@ -1428,7 +1447,7 @@ func (d *Dispatcher) resolveTargetsForMessage(channel, mtype string) ([]ChannelD
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	keys, _, err := d.resolveTargetKeysLocked(channel, mtype)
+	keys, _, err := d.resolveTargetKeysLocked(channel, mtype, false)
 	if err != nil || len(keys) == 0 {
 		return nil, err
 	}

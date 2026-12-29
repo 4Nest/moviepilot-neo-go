@@ -257,6 +257,7 @@ type NotificationMessage struct {
 	RichMarkdown string               `json:"rich_markdown,omitempty"` // 可选：Telegram Bot API 10.1+ 自定义 Rich Markdown
 	ForcePlain       bool             `json:"force_plain,omitempty"`   // 为 true 时跳过 sendRichMessage 直接走传统渠道
 	ForceRich        bool             `json:"force_rich,omitempty"`    // 为 true 时优先走 sendRichMessage（用于未保存草稿测试）
+	AdminOnly        bool             `json:"admin_only,omitempty"`    // 为 true 时强制仅管理员定向投递（Fail-Closed，绝不回退默认频道/群组）
 	SkipDispatchHook bool             `json:"-"`                       // 内部防环/测试标记：为 true 时不触发 OnDispatch 通知观察回调
 }
 

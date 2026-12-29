@@ -789,11 +789,12 @@ func buildTransferFailedNotification(batch *aggregatedTransferFailBatch, now tim
 	htmlBlocks = append(htmlBlocks, "<footer>时间："+notify.EscapeRichHTML(ts)+"</footer>")
 
 	return domain.NotificationMessage{
-		MType:    "整理入库",
-		Title:    title,
-		Text:     strings.Join(textLines, "\n"),
-		RichHTML: strings.Join(htmlBlocks, "\n"),
-		Buttons:  buildTransferFailedRetryButtons(batch.TransferIDs),
+		MType:     "整理入库",
+		Title:     title,
+		Text:      strings.Join(textLines, "\n"),
+		RichHTML:  strings.Join(htmlBlocks, "\n"),
+		Buttons:   buildTransferFailedRetryButtons(batch.TransferIDs),
+		AdminOnly: true,
 	}
 }
 
