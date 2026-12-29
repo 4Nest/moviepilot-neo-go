@@ -21,12 +21,15 @@ const (
 	// DefaultUserAgent 模拟主流桌面浏览器 UA。
 	DefaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
 
-	defaultPageSize        = 100
-	defaultAPIRateInterval = 500 * time.Millisecond
-	defaultDirCacheTTL     = 60 * time.Second
-	defaultIDIndexTTL      = 60 * time.Second
-	defaultLinkCacheTTL    = 20 * time.Minute
-	defaultQRLifetime      = 120 * time.Second
+	defaultPageSize            = 100
+	defaultAPIRateInterval     = 500 * time.Millisecond
+	defaultDirCacheTTL         = 60 * time.Second
+	defaultIDIndexTTL          = 60 * time.Second
+	defaultDirCacheMaxEntries  = 256
+	defaultIDIndexMaxEntries   = 20000
+	defaultLinkCacheTTL        = 20 * time.Minute
+	defaultLinkCacheMaxEntries = 2048
+	defaultQRLifetime          = 120 * time.Second
 )
 
 var (

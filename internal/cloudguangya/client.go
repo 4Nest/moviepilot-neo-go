@@ -13,11 +13,14 @@ import (
 	"net/http"
 	"net/url"
 	stdpath "path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -35,19 +38,26 @@ type Config struct {
 }
 
 type dirCacheEntry struct {
-	parentID   string
-	parentPath string
-	items      []FileItem
-	expiresAt  time.Time
+	parentID     string
+	parentPath   string
+	items        []FileItem
+	expiresAt    time.Time
+	lastUsedNano atomic.Int64
+	seq          uint64
+	credGen      uint64
 }
 
 type idIndexEntry struct {
 	item      FileItem
+	dirKey    string
+	dirSeq    uint64
+	credGen   uint64
 	expiresAt time.Time
 }
 
 type linkCacheEntry struct {
 	link      *domain.CloudDirectLink
+	credGen   uint64
 	expiresAt time.Time
 }
 
@@ -80,7 +90,7 @@ type Client struct {
 	onCredentialUpdate     func(cred Credential)
 
 	credMu  sync.RWMutex
-	credGen uint64
+	credGen atomic.Uint64
 	cred    Credential
 
 	refreshMu      sync.Mutex
@@ -89,11 +99,20 @@ type Client struct {
 	rateMu     sync.Mutex
 	endpointTs map[string]time.Time
 
-	cacheGen  atomic.Uint64
-	cacheMu   sync.RWMutex
-	dirCache  map[string]dirCacheEntry // normPath -> items
-	idIndex   map[string]idIndexEntry  // fileID -> FileItem (带 TTL)
-	linkCache map[string]linkCacheEntry
+	cacheGen            atomic.Uint64
+	cacheMu             sync.RWMutex
+	cacheSeq            uint64
+	lastPruneAt         time.Time
+	dirCacheTTL         time.Duration
+	idIndexTTL          time.Duration
+	dirCacheMaxEntries  int
+	idIndexMaxEntries   int
+	linkCacheMaxEntries int
+	nowFn               func() time.Time
+	dirCache            map[string]*dirCacheEntry // cacheKey -> dir snapshot
+	idIndex             map[string]idIndexEntry   // fileID -> FileItem (带目录归属与 TTL)
+	linkCache           map[string]linkCacheEntry
+	dirSF               singleflight.Group
 
 	linkFlightMu sync.Mutex
 	linkFlights  map[string]*linkFlight
@@ -139,7 +158,12 @@ func NewClient(cfg Config) *Client {
 		onCredentialUpdate:     cfg.OnCredentialUpdate,
 		refreshFlights:         make(map[uint64]*refreshFlight),
 		endpointTs:             make(map[string]time.Time),
-		dirCache:               make(map[string]dirCacheEntry),
+		dirCacheTTL:            defaultDirCacheTTL,
+		idIndexTTL:             defaultIDIndexTTL,
+		dirCacheMaxEntries:     defaultDirCacheMaxEntries,
+		idIndexMaxEntries:      defaultIDIndexMaxEntries,
+		linkCacheMaxEntries:    defaultLinkCacheMaxEntries,
+		dirCache:               make(map[string]*dirCacheEntry),
 		idIndex:                make(map[string]idIndexEntry),
 		linkCache:              make(map[string]linkCacheEntry),
 		linkFlights:            make(map[string]*linkFlight),
@@ -174,7 +198,10 @@ func (c *Client) SyncCredential(cred Credential) {
 		c.cred.ClientID != cred.ClientID
 	c.cred = cred
 	if changed {
-		c.credGen++
+		// 仅在 credMu 内无锁递增原子代际，避免 credMu -> cacheMu 锁嵌套；
+		// 读缓存端无锁比对 credGen，确保解锁到 InvalidateCache() 期间亦零串号窗口。
+		c.credGen.Add(1)
+		c.cacheGen.Add(1)
 	}
 	c.credMu.Unlock()
 
@@ -189,7 +216,7 @@ func (c *Client) snapshotCredentialWithGen() (Credential, uint64) {
 	}
 	c.credMu.RLock()
 	defer c.credMu.RUnlock()
-	return c.cred, c.credGen
+	return c.cred, c.credGen.Load()
 }
 
 // SnapshotCredential 返回当前凭据只读副本。
@@ -203,6 +230,13 @@ func (c *Client) HasAuth() bool {
 	return c.SnapshotCredential().HasAuth()
 }
 
+func (c *Client) now() time.Time {
+	if c != nil && c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
 // InvalidateCache 递增代际并清空全部目录、节点索引与直链缓存。
 func (c *Client) InvalidateCache() {
 	if c == nil {
@@ -210,9 +244,10 @@ func (c *Client) InvalidateCache() {
 	}
 	c.cacheGen.Add(1)
 	c.cacheMu.Lock()
-	c.dirCache = make(map[string]dirCacheEntry)
+	c.dirCache = make(map[string]*dirCacheEntry)
 	c.idIndex = make(map[string]idIndexEntry)
 	c.linkCache = make(map[string]linkCacheEntry)
+	c.lastPruneAt = time.Time{}
 	c.cacheMu.Unlock()
 }
 
@@ -230,12 +265,16 @@ func (c *Client) invalidatePathPrefix(cloudPath string) {
 	c.cacheGen.Add(1)
 	c.cacheMu.Lock()
 	for k, ent := range c.dirCache {
+		if ent == nil {
+			delete(c.dirCache, k)
+			continue
+		}
 		ep := ent.parentPath
 		if ep == "" {
 			ep = k
 		}
 		if ep == norm || ep == parent || strings.HasPrefix(ep, prefix) {
-			delete(c.dirCache, k)
+			c.removeDirEntryLocked(k, ent, false)
 		}
 	}
 	for id, ent := range c.idIndex {
@@ -244,6 +283,7 @@ func (c *Client) invalidatePathPrefix(cloudPath string) {
 			delete(c.linkCache, id)
 		}
 	}
+	c.compactEmptyCacheMapsLocked()
 	c.cacheMu.Unlock()
 }
 
@@ -267,17 +307,23 @@ func (c *Client) invalidateParentCache(parentID, parentPath string) {
 	c.cacheGen.Add(1)
 	c.cacheMu.Lock()
 	if norm == "" && pid != "" {
-		if ent, ok := c.dirCache["id:"+pid]; ok && ent.parentPath != "" {
+		if ent, ok := c.dirCache["id:"+pid]; ok && ent != nil && ent.parentPath != "" {
 			norm = normalizeCloudPath(ent.parentPath)
 		} else if idxEnt, ok := c.idIndex[pid]; ok && idxEnt.item.Path != "" {
 			norm = normalizeCloudPath(idxEnt.item.Path)
 		}
 	}
 	if pid != "" {
-		delete(c.dirCache, "id:"+pid)
+		if ent, ok := c.dirCache["id:"+pid]; ok {
+			c.removeDirEntryLocked("id:"+pid, ent, true)
+		}
 		for k, ent := range c.dirCache {
-			if ent.parentID == pid {
+			if ent == nil {
 				delete(c.dirCache, k)
+				continue
+			}
+			if ent.parentID == pid {
+				c.removeDirEntryLocked(k, ent, true)
 			}
 		}
 		for id, ent := range c.idIndex {
@@ -289,19 +335,24 @@ func (c *Client) invalidateParentCache(parentID, parentPath string) {
 	}
 	if norm != "" {
 		if norm == "/" {
-			c.dirCache = make(map[string]dirCacheEntry)
+			c.dirCache = make(map[string]*dirCacheEntry)
 			c.idIndex = make(map[string]idIndexEntry)
 			c.linkCache = make(map[string]linkCacheEntry)
+			c.lastPruneAt = time.Time{}
 		} else {
 			parent := normalizeCloudPath(stdpath.Dir(norm))
 			prefix := norm + "/"
 			for k, ent := range c.dirCache {
+				if ent == nil {
+					delete(c.dirCache, k)
+					continue
+				}
 				ep := ent.parentPath
 				if ep == "" {
 					ep = k
 				}
 				if ep == norm || ep == parent || strings.HasPrefix(ep, prefix) {
-					delete(c.dirCache, k)
+					c.removeDirEntryLocked(k, ent, false)
 				}
 			}
 			for id, ent := range c.idIndex {
@@ -312,6 +363,7 @@ func (c *Client) invalidateParentCache(parentID, parentPath string) {
 			}
 		}
 	}
+	c.compactEmptyCacheMapsLocked()
 	c.cacheMu.Unlock()
 }
 
@@ -571,7 +623,7 @@ func (c *Client) refreshAccessTokenForGen(ctx context.Context, failedToken strin
 
 		var finalCred Credential
 		c.credMu.Lock()
-		stale := c.credGen != startGen || c.cred.RefreshToken != startRT
+		stale := c.credGen.Load() != startGen || c.cred.RefreshToken != startRT
 		if !stale {
 			updated := c.cred
 			updated.AccessToken = newAT
@@ -793,11 +845,16 @@ func dirCacheKey(parentID, normPath string) string {
 // 对齐 cloud139 parentPathKnown 语义：
 //  1. ListDir("", "/") 严格使用配置的 RootID；
 //  2. parentID 为空且 parentPath 非根时，先严格解析目标目录 FileID；
-//  3. 非根 parentID 缺少有效非根路径且缓存索引亦无法还原时，不伪造根级路径 "/<name>"，也不污染 dirCache/idIndex。
+//  3. 非根 parentID 缺少有效非根路径且缓存索引亦无法还原时，不伪造根级路径 "/<name>"，也不污染 dirCache/idIndex；
+//  4. 同目录并发冷查询按 (credGen, cacheGen) 隔离合并为单次上游请求，单个调用方 ctx 取消不中断其他等待者。
 func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]FileItem, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rawTrimPath := strings.TrimSpace(parentPath)
 	pid := strings.TrimSpace(parentID)
-	rootID := strings.TrimSpace(c.SnapshotCredential().RootID)
+	cred, startCredGen := c.snapshotCredentialWithGen()
+	rootID := strings.TrimSpace(cred.RootID)
 
 	var normPath string
 	var parentPathKnown bool
@@ -853,17 +910,49 @@ func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]Fi
 		if cached, ok := c.getCachedDir(cacheKey, normPath); ok {
 			return cached, nil
 		}
+	} else {
+		cacheKey = "unknown:" + pid
 	}
 
-	gen := c.cacheGen.Load()
-	items, err := c.listDirRemote(ctx, pid, normPath, parentPathKnown)
-	if err != nil {
-		return nil, err
+	// 若 GetItemStrict 期间凭据已刷新，重新对齐当前 credGen 与 cacheGen
+	startCredGen = c.credGen.Load()
+	startCacheGen := c.cacheGen.Load()
+	sfKey := fmt.Sprintf("%d:%d:%s:%s:%t", startCredGen, startCacheGen, cacheKey, normPath, parentPathKnown)
+	sfTimeout := 60 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > sfTimeout && rem <= 5*time.Minute {
+			sfTimeout = rem
+		}
 	}
-	if parentPathKnown && normPath != "" {
-		c.putCachedDir(cacheKey, pid, normPath, items, gen)
+
+	ch := c.dirSF.DoChan(sfKey, func() (any, error) {
+		if parentPathKnown {
+			if cached, ok := c.getCachedDir(cacheKey, normPath); ok {
+				return cached, nil
+			}
+		}
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sfTimeout)
+		defer cancel()
+		items, err := c.listDirRemote(sfCtx, pid, normPath, parentPathKnown)
+		if err != nil {
+			return nil, err
+		}
+		if parentPathKnown && normPath != "" {
+			c.putCachedDir(cacheKey, pid, normPath, items, startCredGen, startCacheGen)
+		}
+		return items, nil
+	})
+
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		items, _ := res.Val.([]FileItem)
+		return append([]FileItem(nil), items...), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	return append([]FileItem(nil), items...), nil
 }
 
 // listDirRemote 绕过 dirCache 实时回源分页拉取目录条目，内置 seenIDs 去重与重复页/死循环/越界保护。
@@ -980,117 +1069,286 @@ func (c *Client) listDirRemote(ctx context.Context, pid, normPath string, parent
 }
 
 func (c *Client) getCachedDir(cacheKey, expectedPath string) ([]FileItem, bool) {
+	now := c.now()
+	curCredGen := c.credGen.Load()
 	c.cacheMu.RLock()
 	ent, ok := c.dirCache[cacheKey]
+	if !ok || ent == nil {
+		c.cacheMu.RUnlock()
+		return nil, false
+	}
+	if ent.credGen == curCredGen && !now.After(ent.expiresAt) {
+		if expectedPath != "" && ent.parentPath != "" && ent.parentPath != expectedPath {
+			c.cacheMu.RUnlock()
+			return nil, false
+		}
+		ent.lastUsedNano.Store(now.UnixNano())
+		out := append([]FileItem(nil), ent.items...)
+		c.cacheMu.RUnlock()
+		return out, true
+	}
+	staleSeq := ent.seq
 	c.cacheMu.RUnlock()
-	if !ok || time.Now().After(ent.expiresAt) {
-		return nil, false
+
+	c.cacheMu.Lock()
+	if cur, exists := c.dirCache[cacheKey]; exists && cur != nil && cur.seq == staleSeq && (cur.credGen != c.credGen.Load() || now.After(cur.expiresAt)) {
+		c.removeDirEntryLocked(cacheKey, cur, false)
+		c.compactEmptyCacheMapsLocked()
 	}
-	if expectedPath != "" && ent.parentPath != "" && ent.parentPath != expectedPath {
-		return nil, false
-	}
-	return append([]FileItem(nil), ent.items...), true
+	c.cacheMu.Unlock()
+	return nil, false
 }
 
-func (c *Client) putCachedDir(cacheKey, parentID, normPath string, items []FileItem, expectedGen uint64) {
-	if normPath == "" || c.cacheGen.Load() != expectedGen {
+func (c *Client) putCachedDir(cacheKey, parentID, normPath string, items []FileItem, expectedCredGen, expectedGen uint64) {
+	if normPath == "" || c.credGen.Load() != expectedCredGen || c.cacheGen.Load() != expectedGen {
 		return
 	}
 	cp := append([]FileItem(nil), items...)
-	now := time.Now()
-	dirExp := now.Add(defaultDirCacheTTL)
-	idxExp := now.Add(defaultIDIndexTTL)
-
-	liveIDs := make(map[string]struct{}, len(cp))
-	for _, it := range cp {
-		if it.FileID != "" {
-			liveIDs[it.FileID] = struct{}{}
-		}
+	now := c.now()
+	dirTTL := c.dirCacheTTL
+	if dirTTL <= 0 {
+		dirTTL = defaultDirCacheTTL
 	}
+	idxTTL := c.idIndexTTL
+	if idxTTL <= 0 {
+		idxTTL = defaultIDIndexTTL
+	}
+	dirExp := now.Add(dirTTL)
+	idxExp := now.Add(idxTTL)
 
 	c.cacheMu.Lock()
-	if c.cacheGen.Load() == expectedGen {
-		c.dirCache[cacheKey] = dirCacheEntry{
-			parentID:   parentID,
-			parentPath: normPath,
-			items:      cp,
-			expiresAt:  dirExp,
-		}
-		for _, it := range cp {
-			if it.FileID != "" {
-				c.idIndex[it.FileID] = idIndexEntry{
-					item:      it,
-					expiresAt: idxExp,
-				}
+	defer c.cacheMu.Unlock()
+	if c.credGen.Load() != expectedCredGen || c.cacheGen.Load() != expectedGen {
+		return
+	}
+
+	pruned := false
+	needPrune := (!c.lastPruneAt.IsZero() && now.Sub(c.lastPruneAt) >= dirTTL/2) ||
+		(c.dirCacheMaxEntries > 0 && len(c.dirCache) >= c.dirCacheMaxEntries) ||
+		(c.idIndexMaxEntries > 0 && len(c.idIndex)+len(cp) > c.idIndexMaxEntries)
+	if needPrune {
+		c.pruneExpiredLocked(now)
+		pruned = true
+	} else if c.lastPruneAt.IsZero() {
+		c.lastPruneAt = now
+	}
+
+	oldEnt := c.dirCache[cacheKey]
+	c.cacheSeq++
+	newEnt := &dirCacheEntry{
+		parentID:   parentID,
+		parentPath: normPath,
+		items:      cp,
+		expiresAt:  dirExp,
+		seq:        c.cacheSeq,
+		credGen:    expectedCredGen,
+	}
+	newEnt.lastUsedNano.Store(now.UnixNano())
+	c.dirCache[cacheKey] = newEnt
+
+	indexLimit := len(cp)
+	if c.idIndexMaxEntries > 0 && indexLimit > c.idIndexMaxEntries {
+		indexLimit = c.idIndexMaxEntries
+	}
+	for i := 0; i < indexLimit; i++ {
+		it := cp[i]
+		if it.FileID != "" {
+			c.idIndex[it.FileID] = idIndexEntry{
+				item:      it,
+				dirKey:    cacheKey,
+				dirSeq:    newEnt.seq,
+				credGen:   expectedCredGen,
+				expiresAt: idxExp,
 			}
 		}
+	}
 
-		// 同步清理该父目录下已消失的旧 idIndex / linkCache 子项以及已过期条目，防止幽灵节点残留
-		var removedDirPrefixes []string
-		var removedDirIDs []string
-		for id, oldEnt := range c.idIndex {
-			if _, alive := liveIDs[id]; alive {
+	// 精准清理旧快照中不再归属本目录的旧 ID 与关联 linkCache；
+	// 仅清理仍归属 (cacheKey, oldEnt.seq) 的记录，严禁误删已移动到其他目录的新映射。
+	var removedDirIDs []string
+	var removedDirPrefixes []string
+	if oldEnt != nil {
+		for _, it := range oldEnt.items {
+			if it.FileID == "" {
 				continue
 			}
-			expired := now.After(oldEnt.expiresAt)
-			sameParentID := parentID != "" && oldEnt.item.ParentID == parentID
-			sameParentPath := oldEnt.item.Path != "" &&
-				oldEnt.item.Path != normPath &&
-				normalizeCloudPath(stdpath.Dir(oldEnt.item.Path)) == normPath
-			if expired || sameParentID || sameParentPath {
-				if oldEnt.item.IsDir {
-					removedDirIDs = append(removedDirIDs, id)
-					if oldEnt.item.Path != "" && oldEnt.item.Path != "/" {
-						removedDirPrefixes = append(removedDirPrefixes, normalizeCloudPath(oldEnt.item.Path)+"/")
+			if cur, ok := c.idIndex[it.FileID]; ok && cur.dirKey == cacheKey && cur.dirSeq == oldEnt.seq {
+				if cur.item.IsDir {
+					removedDirIDs = append(removedDirIDs, it.FileID)
+					if cur.item.Path != "" && cur.item.Path != "/" {
+						removedDirPrefixes = append(removedDirPrefixes, normalizeCloudPath(cur.item.Path)+"/")
 					}
 				}
-				delete(c.idIndex, id)
-				delete(c.linkCache, id)
+				delete(c.idIndex, it.FileID)
+				delete(c.linkCache, it.FileID)
 			}
 		}
-		for _, dirID := range removedDirIDs {
-			delete(c.dirCache, "id:"+dirID)
+		oldEnt.items = nil
+	}
+	for _, dirID := range removedDirIDs {
+		if subEnt, ok := c.dirCache["id:"+dirID]; ok {
+			c.removeDirEntryLocked("id:"+dirID, subEnt, true)
 		}
-		if len(removedDirPrefixes) > 0 {
-			for k, ent := range c.dirCache {
-				ep := ent.parentPath
-				if ep == "" {
-					ep = k
-				}
-				for _, pfx := range removedDirPrefixes {
-					if strings.HasPrefix(ep, pfx) || ep+"/" == pfx {
-						delete(c.dirCache, k)
-						break
-					}
-				}
+	}
+	if len(removedDirPrefixes) > 0 {
+		for k, ent := range c.dirCache {
+			if k == cacheKey || ent == nil {
+				continue
 			}
-			for id, ent := range c.idIndex {
-				for _, pfx := range removedDirPrefixes {
-					if strings.HasPrefix(ent.item.Path, pfx) {
-						delete(c.idIndex, id)
-						delete(c.linkCache, id)
-						break
-					}
+			ep := ent.parentPath
+			if ep == "" {
+				ep = k
+			}
+			for _, pfx := range removedDirPrefixes {
+				if strings.HasPrefix(ep, pfx) || ep+"/" == pfx {
+					c.removeDirEntryLocked(k, ent, true)
+					break
 				}
 			}
 		}
 	}
-	c.cacheMu.Unlock()
+
+	c.evictCacheLocked(cacheKey, now, pruned)
 }
 
-// LookupCachedItemByID 从本地内存索引反查节点元数据（受 TTL 保护，过期即失效）。
+func (c *Client) removeDirEntryLocked(cacheKey string, ent *dirCacheEntry, clearLinks bool) {
+	delete(c.dirCache, cacheKey)
+	if ent == nil {
+		return
+	}
+	for _, it := range ent.items {
+		if it.FileID == "" {
+			continue
+		}
+		if cur, ok := c.idIndex[it.FileID]; ok && cur.dirKey == cacheKey && cur.dirSeq == ent.seq {
+			delete(c.idIndex, it.FileID)
+			if clearLinks {
+				delete(c.linkCache, it.FileID)
+			}
+		}
+	}
+	ent.items = nil
+}
+
+func (c *Client) pruneExpiredLocked(now time.Time) {
+	curCredGen := c.credGen.Load()
+	for k, ent := range c.dirCache {
+		if ent == nil || ent.credGen != curCredGen || now.After(ent.expiresAt) {
+			c.removeDirEntryLocked(k, ent, false)
+		}
+	}
+	for id, ent := range c.idIndex {
+		dirEnt, dirOK := c.dirCache[ent.dirKey]
+		if ent.credGen != curCredGen || now.After(ent.expiresAt) || !dirOK || dirEnt == nil || dirEnt.seq != ent.dirSeq || now.After(dirEnt.expiresAt) {
+			delete(c.idIndex, id)
+		}
+	}
+	c.lastPruneAt = now
+	c.compactEmptyCacheMapsLocked()
+}
+
+func (c *Client) evictCacheLocked(keepKey string, now time.Time, alreadyPruned bool) {
+	overDir := c.dirCacheMaxEntries > 0 && len(c.dirCache) > c.dirCacheMaxEntries
+	overID := c.idIndexMaxEntries > 0 && len(c.idIndex) > c.idIndexMaxEntries
+	if !overDir && !overID {
+		return
+	}
+	if !alreadyPruned {
+		c.pruneExpiredLocked(now)
+		overDir = c.dirCacheMaxEntries > 0 && len(c.dirCache) > c.dirCacheMaxEntries
+		overID = c.idIndexMaxEntries > 0 && len(c.idIndex) > c.idIndexMaxEntries
+		if !overDir && !overID {
+			return
+		}
+	}
+
+	type candidate struct {
+		key      string
+		ent      *dirCacheEntry
+		lastUsed int64
+	}
+	cands := make([]candidate, 0, len(c.dirCache))
+	for k, ent := range c.dirCache {
+		if k == keepKey {
+			continue
+		}
+		var ts int64
+		if ent != nil {
+			ts = ent.lastUsedNano.Load()
+		}
+		cands = append(cands, candidate{key: k, ent: ent, lastUsed: ts})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].lastUsed != cands[j].lastUsed {
+			return cands[i].lastUsed < cands[j].lastUsed
+		}
+		if cands[i].ent != nil && cands[j].ent != nil {
+			return cands[i].ent.seq < cands[j].ent.seq
+		}
+		return cands[i].key < cands[j].key
+	})
+	for _, cand := range cands {
+		overDir = c.dirCacheMaxEntries > 0 && len(c.dirCache) > c.dirCacheMaxEntries
+		overID = c.idIndexMaxEntries > 0 && len(c.idIndex) > c.idIndexMaxEntries
+		if !overDir && !overID {
+			break
+		}
+		c.removeDirEntryLocked(cand.key, cand.ent, false)
+	}
+	c.compactEmptyCacheMapsLocked()
+}
+
+func (c *Client) compactEmptyCacheMapsLocked() {
+	if len(c.dirCache) == 0 {
+		c.dirCache = make(map[string]*dirCacheEntry)
+	}
+	if len(c.idIndex) == 0 {
+		c.idIndex = make(map[string]idIndexEntry)
+	}
+}
+
+// LookupCachedItemByID 从本地内存索引反查有效未过期的节点元数据（受 TTL、归属目录与 credGen 保护）。
 func (c *Client) LookupCachedItemByID(fileID string) (*FileItem, bool) {
-	if c == nil || strings.TrimSpace(fileID) == "" {
+	if c == nil {
 		return nil, false
 	}
+	fid := strings.TrimSpace(fileID)
+	if fid == "" {
+		return nil, false
+	}
+	now := c.now()
+	curCredGen := c.credGen.Load()
 	c.cacheMu.RLock()
-	ent, ok := c.idIndex[strings.TrimSpace(fileID)]
-	c.cacheMu.RUnlock()
-	if !ok || time.Now().After(ent.expiresAt) {
+	ent, ok := c.idIndex[fid]
+	if !ok {
+		c.cacheMu.RUnlock()
 		return nil, false
 	}
-	cp := ent.item
-	return &cp, true
+	dirEnt, dirOK := c.dirCache[ent.dirKey]
+	if ent.credGen == curCredGen && !now.After(ent.expiresAt) && dirOK && dirEnt != nil && dirEnt.credGen == curCredGen && dirEnt.seq == ent.dirSeq && !now.After(dirEnt.expiresAt) {
+		dirEnt.lastUsedNano.Store(now.UnixNano())
+		cp := ent.item
+		c.cacheMu.RUnlock()
+		return &cp, true
+	}
+	c.cacheMu.RUnlock()
+
+	c.cacheMu.Lock()
+	latestCredGen := c.credGen.Load()
+	if cur, exists := c.idIndex[fid]; exists {
+		if curDir, curDirOK := c.dirCache[cur.dirKey]; curDirOK && curDir != nil && (curDir.credGen != latestCredGen || now.After(curDir.expiresAt)) {
+			c.removeDirEntryLocked(cur.dirKey, curDir, false)
+		}
+		if cur2, still := c.idIndex[fid]; still {
+			d2, d2OK := c.dirCache[cur2.dirKey]
+			if cur2.credGen != latestCredGen || now.After(cur2.expiresAt) || !d2OK || d2 == nil || d2.credGen != latestCredGen || d2.seq != cur2.dirSeq || now.After(d2.expiresAt) {
+				delete(c.idIndex, fid)
+			}
+		}
+		c.compactEmptyCacheMapsLocked()
+	}
+	c.cacheMu.Unlock()
+	return nil, false
 }
 
 // GetItemStrict 按绝对云端路径逐级实时回源严格查找文件或目录（旁路 60s dirCache），不存在返回 ErrNotFound。
@@ -1110,12 +1368,13 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 	parts := strings.Split(strings.TrimPrefix(norm, "/"), "/")
 	var matched *FileItem
 	for i, seg := range parts {
+		credGen := c.credGen.Load()
 		gen := c.cacheGen.Load()
 		entries, err := c.listDirRemote(ctx, curID, curPath, true)
 		if err != nil {
 			return nil, err
 		}
-		c.putCachedDir(dirCacheKey(curID, curPath), curID, curPath, entries, gen)
+		c.putCachedDir(dirCacheKey(curID, curPath), curID, curPath, entries, credGen, gen)
 		found := false
 		for _, it := range entries {
 			if it.Name == seg {
@@ -1453,13 +1712,22 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 	}
 
 	if !req.ForceRefresh {
+		now := c.now()
+		curCredGen := c.credGen.Load()
 		c.cacheMu.RLock()
 		ent, ok := c.linkCache[fileID]
 		c.cacheMu.RUnlock()
-		if ok && ent.link != nil && time.Now().Before(ent.expiresAt) {
+		if ok && ent.link != nil && ent.credGen == curCredGen && now.Before(ent.expiresAt) {
 			cp := *ent.link
 			cp.FromCache = true
 			return &cp, nil
+		}
+		if ok && (ent.credGen != curCredGen || !now.Before(ent.expiresAt)) {
+			c.cacheMu.Lock()
+			if cur, exists := c.linkCache[fileID]; exists && (cur.credGen != c.credGen.Load() || !now.Before(cur.expiresAt)) {
+				delete(c.linkCache, fileID)
+			}
+			c.cacheMu.Unlock()
 		}
 	}
 
@@ -1472,10 +1740,12 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 
 	c.linkFlightMu.Lock()
 	if !req.ForceRefresh {
+		now := c.now()
+		curCredGen := c.credGen.Load()
 		c.cacheMu.RLock()
 		ent, ok := c.linkCache[fileID]
 		c.cacheMu.RUnlock()
-		if ok && ent.link != nil && time.Now().Before(ent.expiresAt) {
+		if ok && ent.link != nil && ent.credGen == curCredGen && now.Before(ent.expiresAt) {
 			c.linkFlightMu.Unlock()
 			cp := *ent.link
 			cp.FromCache = true
@@ -1565,10 +1835,30 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 		}
 
 		if expiresAt.After(now) {
-			_, curCredGen := c.snapshotCredentialWithGen()
 			c.cacheMu.Lock()
-			if curCredGen == startCredGen && c.cacheGen.Load() == startCacheGen {
-				c.linkCache[fileID] = linkCacheEntry{link: link, expiresAt: expiresAt}
+			if c.credGen.Load() == startCredGen && c.cacheGen.Load() == startCacheGen {
+				if c.linkCacheMaxEntries > 0 && len(c.linkCache) >= c.linkCacheMaxEntries {
+					for k, ent := range c.linkCache {
+						if ent.credGen != startCredGen || !now.Before(ent.expiresAt) {
+							delete(c.linkCache, k)
+						}
+					}
+					for len(c.linkCache) >= c.linkCacheMaxEntries {
+						var oldestKey string
+						var oldestExp time.Time
+						for k, ent := range c.linkCache {
+							if oldestKey == "" || ent.expiresAt.Before(oldestExp) {
+								oldestKey = k
+								oldestExp = ent.expiresAt
+							}
+						}
+						if oldestKey == "" {
+							break
+						}
+						delete(c.linkCache, oldestKey)
+					}
+				}
+				c.linkCache[fileID] = linkCacheEntry{link: link, credGen: startCredGen, expiresAt: expiresAt}
 			}
 			c.cacheMu.Unlock()
 		}

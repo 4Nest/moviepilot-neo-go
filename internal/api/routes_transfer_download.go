@@ -8404,6 +8404,18 @@ type localStorageListItem struct {
 	BrokenSymlink bool   `json:"broken_symlink,omitempty"`
 }
 
+func (s *Server) flushCloudFileCacheBatch(ctx context.Context, storage string, recs []db.CloudFileCacheRecord) {
+	if s == nil || s.deps.DB == nil || len(recs) == 0 || ctx.Err() != nil {
+		return
+	}
+	if err := s.deps.DB.UpsertCloudFileCacheBatch(ctx, recs); err != nil {
+		if s.deps.Logs != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			s.deps.Logs.Logger(domain.ScopeCloud115).WarnContext(ctx, "批量回写云盘目录缓存失败",
+				"storage", storage, "count", len(recs), "error", err.Error())
+		}
+	}
+}
+
 func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 	var req storageListRequest
 	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
@@ -8426,7 +8438,11 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			if err == nil {
 				items := make([]map[string]any, 0, len(remoteItems))
-				now := time.Now()
+				var cacheRecs []db.CloudFileCacheRecord
+				if s.deps.DB != nil && len(remoteItems) > 0 {
+					cacheRecs = make([]db.CloudFileCacheRecord, 0, len(remoteItems))
+				}
+				now := time.Now().UTC()
 				for _, it := range remoteItems {
 					kind := "file"
 					if it.IsDir {
@@ -8445,17 +8461,19 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 					if !it.IsDir && ext == "" {
 						ext = strings.TrimPrefix(filepath.Ext(name), ".")
 					}
-					if hasValidPath && itemPath != "" && itemPath != "/" && s.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
-						_ = s.deps.DB.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
-							StorageSlug:  "u139",
-							RemoteFileID: strings.TrimSpace(it.FileID),
-							ParentCID:    it.ParentID,
-							CloudPath:    itemPath,
-							SHA1:         strings.TrimSpace(it.SHA256),
-							FileSize:     it.Size,
-							IsDir:        it.IsDir,
-							UpdatedAt:    now,
-						})
+					if hasValidPath && itemPath != "" && itemPath != "/" && s.deps.DB != nil {
+						if fileID := strings.TrimSpace(it.FileID); fileID != "" {
+							cacheRecs = append(cacheRecs, db.CloudFileCacheRecord{
+								StorageSlug:  "u139",
+								RemoteFileID: fileID,
+								ParentCID:    it.ParentID,
+								CloudPath:    itemPath,
+								SHA1:         strings.TrimSpace(it.SHA256),
+								FileSize:     it.Size,
+								IsDir:        it.IsDir,
+								UpdatedAt:    now,
+							})
+						}
 					}
 					items = append(items, map[string]any{
 						"storage":     "u139",
@@ -8469,6 +8487,7 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 						"modify_time": it.ModifyTime,
 					})
 				}
+				s.flushCloudFileCacheBatch(ctx, "u139", cacheRecs)
 				writeJSON(w, http.StatusOK, items)
 				return
 			}
@@ -8511,7 +8530,11 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			if err == nil {
 				items := make([]map[string]any, 0, len(remoteItems))
-				now := time.Now()
+				var cacheRecs []db.CloudFileCacheRecord
+				if s.deps.DB != nil && len(remoteItems) > 0 {
+					cacheRecs = make([]db.CloudFileCacheRecord, 0, len(remoteItems))
+				}
+				now := time.Now().UTC()
 				for _, it := range remoteItems {
 					kind := "file"
 					if it.IsDir {
@@ -8544,16 +8567,18 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 					if !it.ModifiedAt.IsZero() {
 						modTS = it.ModifiedAt.Unix()
 					}
-					if parentPathResolved && itemPath != "" && itemPath != "/" && s.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
-						_ = s.deps.DB.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
-							StorageSlug:  "guangya",
-							RemoteFileID: strings.TrimSpace(it.FileID),
-							ParentCID:    it.ParentID,
-							CloudPath:    itemPath,
-							FileSize:     it.Size,
-							IsDir:        it.IsDir,
-							UpdatedAt:    now,
-						})
+					if parentPathResolved && itemPath != "" && itemPath != "/" && s.deps.DB != nil {
+						if fileID := strings.TrimSpace(it.FileID); fileID != "" {
+							cacheRecs = append(cacheRecs, db.CloudFileCacheRecord{
+								StorageSlug:  "guangya",
+								RemoteFileID: fileID,
+								ParentCID:    it.ParentID,
+								CloudPath:    itemPath,
+								FileSize:     it.Size,
+								IsDir:        it.IsDir,
+								UpdatedAt:    now,
+							})
+						}
 					}
 					items = append(items, map[string]any{
 						"storage":     "guangya",
@@ -8567,6 +8592,7 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 						"modify_time": modTS,
 					})
 				}
+				s.flushCloudFileCacheBatch(ctx, "guangya", cacheRecs)
 				writeJSON(w, http.StatusOK, items)
 				return
 			}
@@ -8666,7 +8692,11 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			if err == nil {
 				items := make([]map[string]any, 0, len(remoteItems))
-				now := time.Now()
+				var cacheRecs []db.CloudFileCacheRecord
+				if parentPathResolved && s.deps.DB != nil && len(remoteItems) > 0 {
+					cacheRecs = make([]db.CloudFileCacheRecord, 0, len(remoteItems))
+				}
+				now := time.Now().UTC()
 				for _, it := range remoteItems {
 					kind := "file"
 					if it.IsDir {
@@ -8686,18 +8716,20 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 					if !it.IsDir && ext == "" {
 						ext = strings.TrimPrefix(filepath.Ext(name), ".")
 					}
-					if parentPathResolved && s.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
-						_ = s.deps.DB.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
-							StorageSlug:  "u115",
-							RemoteFileID: strings.TrimSpace(it.FileID),
-							ParentCID:    cid,
-							PickCode:     strings.TrimSpace(it.PickCode),
-							CloudPath:    itemPath,
-							SHA1:         strings.TrimSpace(it.SHA1),
-							FileSize:     it.Size,
-							IsDir:        it.IsDir,
-							UpdatedAt:    now,
-						})
+					if parentPathResolved && itemPath != "" && itemPath != "/" && s.deps.DB != nil {
+						if fileID := strings.TrimSpace(it.FileID); fileID != "" {
+							cacheRecs = append(cacheRecs, db.CloudFileCacheRecord{
+								StorageSlug:  "u115",
+								RemoteFileID: fileID,
+								ParentCID:    cid,
+								PickCode:     strings.TrimSpace(it.PickCode),
+								CloudPath:    itemPath,
+								SHA1:         strings.TrimSpace(it.SHA1),
+								FileSize:     it.Size,
+								IsDir:        it.IsDir,
+								UpdatedAt:    now,
+							})
+						}
 					}
 					items = append(items, map[string]any{
 						"storage":     "u115",
@@ -8712,6 +8744,7 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 						"modify_time": it.ModifyTime,
 					})
 				}
+				s.flushCloudFileCacheBatch(ctx, "u115", cacheRecs)
 				writeJSON(w, http.StatusOK, items)
 				return
 			}
