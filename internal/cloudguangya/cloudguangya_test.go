@@ -47,7 +47,9 @@ func TestCloudGuangya_QRLogin_AutoRefresh_FileOps_DualRapidUpload_OSS_Offline(t 
 		case r.Method == http.MethodPost && strings.Contains(r.URL.RawQuery, "uploadId="):
 			_, _ = io.Copy(io.Discard, r.Body)
 			ossCompleted.Store(true)
+			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `<CompleteMultipartUploadResult><Bucket>gy-bucket</Bucket><Key>u/demo.mkv</Key><ETag>"etag-complete"</ETag></CompleteMultipartUploadResult>`)
 		default:
 			w.WriteHeader(http.StatusOK)
 		}

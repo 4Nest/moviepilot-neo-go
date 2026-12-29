@@ -155,13 +155,14 @@ func (c *Client) requestUploadToken(ctx context.Context, parentID, fileName stri
 		return nil, 0, err
 	}
 	msg := strings.TrimSpace(resp.Msg)
-	if !isSuccessMsg(msg) && !isUploadAlreadyDoneMsg(msg) && resp.Code != 156 {
+	alreadyDone := resp.Code == 156 || (resp.Code == 0 && isUploadAlreadyDoneMsg(msg))
+	if !alreadyDone && !isBizSuccess(resp.Code, msg) {
 		return nil, resp.Code, fmt.Errorf("申请光鸭上传令牌失败 (code=%d): %s", resp.Code, msg)
 	}
 	if strings.TrimSpace(resp.Data.TaskID) == "" {
 		return nil, resp.Code, errors.New("光鸭上传令牌缺少 taskId")
 	}
-	if resp.Code == 156 || isUploadAlreadyDoneMsg(msg) {
+	if alreadyDone {
 		resp.Data.AlreadyDone = true
 	}
 	if resp.Data.AccessKeyID == "" {
@@ -180,9 +181,10 @@ func (c *Client) requestUploadToken(ctx context.Context, parentID, fileName stri
 }
 
 // checkCanFlashUpload 调用 /userres/v1/check_can_flash_upload 执行迅雷系 GCID + CID 二次秒传探测。
-func (c *Client) checkCanFlashUpload(ctx context.Context, taskID, gcid, cid string) (hit bool, fileID string) {
+// 仅在业务成功且 canFlashUpload == true 且返回非空 fileId 时判秒传命中；网络/鉴权/取消/服务端错误原样向上透传。
+func (c *Client) checkCanFlashUpload(ctx context.Context, taskID, gcid, cid string) (hit bool, fileID string, err error) {
 	if taskID == "" || gcid == "" || cid == "" {
-		return false, ""
+		return false, "", nil
 	}
 	var resp struct {
 		Code int    `json:"code"`
@@ -200,16 +202,21 @@ func (c *Client) checkCanFlashUpload(ctx context.Context, taskID, gcid, cid stri
 		"gcid":   gcid,
 		"cid":    cid,
 	}, &resp); err != nil {
-		return false, ""
+		return false, "", err
+	}
+	msg := strings.TrimSpace(resp.Msg)
+	bizOK := resp.Code == 156 || isBizSuccess(resp.Code, msg) || (resp.Code == 0 && isUploadAlreadyDoneMsg(msg))
+	if !bizOK {
+		return false, "", nil
 	}
 	fid := strings.TrimSpace(resp.Data.FileID)
 	if fid == "" && resp.Data.FileInfo != nil {
 		fid = strings.TrimSpace(resp.Data.FileInfo.FileID)
 	}
-	if resp.Code == 156 || resp.Data.CanFlashUpload || fid != "" || isUploadAlreadyDoneMsg(resp.Msg) {
-		return true, fid
+	if resp.Data.CanFlashUpload && fid != "" {
+		return true, fid, nil
 	}
-	return false, ""
+	return false, "", nil
 }
 
 func (c *Client) waitUploadTaskFileID(ctx context.Context, taskID string) (string, error) {
@@ -237,16 +244,15 @@ func (c *Client) waitUploadTaskFileID(ctx context.Context, taskID string) (strin
 		if fid == "" && resp.Data.FileInfo != nil {
 			fid = strings.TrimSpace(resp.Data.FileInfo.FileID)
 		}
-		if fid != "" {
-			return fid, nil
-		}
 		switch resp.Code {
-		case 0, 145, 146, 147, 155, 163:
+		case 0, 156:
+			if fid != "" && (isSuccessMsg(resp.Msg) || isUploadAlreadyDoneMsg(resp.Msg)) {
+				return fid, nil
+			}
+		case 145, 146, 147, 155, 163:
 			// 上传/校验/落盘处理中
 		default:
-			if msg := strings.TrimSpace(resp.Msg); msg != "" {
-				return "", fmt.Errorf("光鸭上传入库失败 (code=%d): %s", resp.Code, msg)
-			}
+			return "", fmt.Errorf("光鸭上传入库失败 (code=%d): %s", resp.Code, strings.TrimSpace(resp.Msg))
 		}
 		if i == maxTry-1 {
 			break
@@ -262,21 +268,49 @@ func (c *Client) waitUploadTaskFileID(ctx context.Context, taskID string) (strin
 	return "", fmt.Errorf("光鸭上传任务 %s 等待入库超时", taskID)
 }
 
+const (
+	ossMaxParts                  = 10000
+	ossTargetParts               = 9500
+	ossMaxPartSize               = int64(5) * 1024 * 1024 * 1024 // 5 GiB
+	defaultAbortMultipartTimeout = 15 * time.Second
+)
+
 func calcUploadPartSize(size int64) int64 {
 	const (
 		mb = int64(1024 * 1024)
 		gb = int64(1024 * 1024 * 1024)
 	)
+	var base int64
 	switch {
 	case size <= 100*mb:
-		return 1 * mb
+		base = 1 * mb
 	case size <= 16*gb:
-		return 2 * mb
-	case size <= 160*gb:
-		return 4 * mb
+		base = 2 * mb
+	case size <= 32*gb:
+		base = 4 * mb
 	default:
-		return 8 * mb
+		base = 8 * mb
 	}
+	if size <= 0 {
+		return base
+	}
+	// 动态按 <=9500 片留余量放大并向上对齐 MiB，确保严格不超过阿里云 OSS 10,000 分片硬上限，且单片 <=5 GiB
+	minForTarget := (size + ossTargetParts - 1) / ossTargetParts
+	minForTarget = ((minForTarget + mb - 1) / mb) * mb
+	partSize := base
+	if minForTarget > partSize {
+		partSize = minForTarget
+	}
+	if partSize > ossMaxPartSize {
+		partSize = ossMaxPartSize
+	}
+	return partSize
+}
+
+func abortMultipartWithTimeout(oc *ossClient, objectKey, uploadID string) {
+	abortCtx, cancel := context.WithTimeout(context.Background(), defaultAbortMultipartTimeout)
+	defer cancel()
+	oc.abortMultipart(abortCtx, objectKey, uploadID)
 }
 
 // UploadWithOptions 将本地文件上传至光鸭云盘目标目录：
@@ -312,7 +346,7 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 		if opts.OnProgress != nil {
 			opts.OnProgress(fileSize, fileSize)
 		}
-		c.invalidatePathPrefix(parent.Path)
+		c.invalidateParentCache(parent.FileID, parent.Path)
 		return &UploadResult{
 			FileID:   fid,
 			FileName: cleanName,
@@ -329,7 +363,14 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 		if g, gerr := CalculateGCID(localPath); gerr == nil && g != "" {
 			gcid = g
 			if cid, cerr := CalculateCID(localPath); cerr == nil && cid != "" {
-				if hit, immediateFID := c.checkCanFlashUpload(ctx, taskID, gcid, cid); hit {
+				hit, immediateFID, ferr := c.checkCanFlashUpload(ctx, taskID, gcid, cid)
+				if ferr != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return nil, ferr
+				}
+				if hit {
 					fid := immediateFID
 					if fid == "" {
 						var werr error
@@ -341,7 +382,7 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 					if opts.OnProgress != nil {
 						opts.OnProgress(fileSize, fileSize)
 					}
-					c.invalidatePathPrefix(parent.Path)
+					c.invalidateParentCache(parent.FileID, parent.Path)
 					return &UploadResult{
 						FileID:   fid,
 						FileName: cleanName,
@@ -395,7 +436,7 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 	if opts.OnProgress != nil {
 		opts.OnProgress(fileSize, fileSize)
 	}
-	c.invalidatePathPrefix(parent.Path)
+	c.invalidateParentCache(parent.FileID, parent.Path)
 	return &UploadResult{
 		FileID:   fid,
 		FileName: cleanName,
@@ -413,6 +454,13 @@ func (c *Client) multipartUploadLocalFile(
 	totalSize int64,
 	onProgress func(uploaded, total int64),
 ) error {
+	partSize := calcUploadPartSize(totalSize)
+	partCount64 := (totalSize + partSize - 1) / partSize
+	if partCount64 > ossMaxParts {
+		return fmt.Errorf("文件体积 %d 字节超出光鸭 OSS 最大分片数限制 (%d)", totalSize, ossMaxParts)
+	}
+	partCount := int(partCount64)
+
 	f, err := os.Open(localPath)
 	if err != nil {
 		return err
@@ -424,14 +472,12 @@ func (c *Client) multipartUploadLocalFile(
 		return fmt.Errorf("初始化光鸭 OSS 分片上传失败: %w", err)
 	}
 
-	partSize := calcUploadPartSize(totalSize)
-	partCount := int((totalSize + partSize - 1) / partSize)
 	parts := make([]ossPart, 0, partCount)
 	var uploaded int64
 
 	for i := 0; i < partCount; i++ {
 		if err := ctx.Err(); err != nil {
-			oc.abortMultipart(context.Background(), objectKey, uploadID)
+			abortMultipartWithTimeout(oc, objectKey, uploadID)
 			return err
 		}
 		offset := int64(i) * partSize
@@ -451,18 +497,23 @@ func (c *Client) multipartUploadLocalFile(
 			if ctx.Err() != nil {
 				break
 			}
+			var oe *ossError
+			if errors.As(partErr, &oe) && oe.Status >= 400 && oe.Status < 500 &&
+				oe.Status != 408 && oe.Status != 429 {
+				break
+			}
 			backoff := time.Duration(attempt+1) * time.Second
 			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				oc.abortMultipart(context.Background(), objectKey, uploadID)
+				abortMultipartWithTimeout(oc, objectKey, uploadID)
 				return ctx.Err()
 			case <-timer.C:
 			}
 		}
 		if partErr != nil {
-			oc.abortMultipart(context.Background(), objectKey, uploadID)
+			abortMultipartWithTimeout(oc, objectKey, uploadID)
 			return fmt.Errorf("上传光鸭 OSS 分片 %d/%d 失败: %w", i+1, partCount, partErr)
 		}
 		parts = append(parts, part)
@@ -473,7 +524,7 @@ func (c *Client) multipartUploadLocalFile(
 	}
 
 	if err := oc.completeMultipart(ctx, objectKey, uploadID, parts); err != nil {
-		oc.abortMultipart(context.Background(), objectKey, uploadID)
+		abortMultipartWithTimeout(oc, objectKey, uploadID)
 		return fmt.Errorf("完成光鸭 OSS 分片合并失败: %w", err)
 	}
 	return nil

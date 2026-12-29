@@ -53,6 +53,22 @@ type ossClient struct {
 	baseHost   string
 }
 
+func noRedirectCheck(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func cloneNoRedirectHTTPClient(hc *http.Client, defaultTimeout time.Duration) *http.Client {
+	if hc == nil {
+		return &http.Client{
+			Timeout:       defaultTimeout,
+			CheckRedirect: noRedirectCheck,
+		}
+	}
+	cp := *hc
+	cp.CheckRedirect = noRedirectCheck
+	return &cp
+}
+
 func newOSSClient(cred ossCredentials, hc *http.Client, allowAnyHost bool) (*ossClient, error) {
 	ep := normalizeOSSEndpoint(cred.Endpoint, cred.Bucket)
 	u, err := url.Parse(ep)
@@ -70,9 +86,8 @@ func newOSSClient(cred ossCredentials, hc *http.Client, allowAnyHost bool) (*oss
 			return nil, fmt.Errorf("OSS 上传域名不在安全白名单中: %s", hostOnly)
 		}
 	}
-	if hc == nil {
-		hc = &http.Client{Timeout: 10 * time.Minute}
-	}
+	// 强制禁止 OSS 上传客户端跟随重定向，封堵跨源 302 泄露 x-oss-security-token 与绕过白名单
+	hc = cloneNoRedirectHTTPClient(hc, 10*time.Minute)
 	return &ossClient{
 		cred:       cred,
 		httpClient: hc,
@@ -311,9 +326,29 @@ func (c *ossClient) completeMultipart(ctx context.Context, objectKey, uploadID s
 		return err
 	}
 	defer resp.Body.Close()
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if rerr != nil {
+		return fmt.Errorf("读取 OSS CompleteMultipartUpload 响应失败: %w", rerr)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return parseOSSError(resp.StatusCode, b)
+		return parseOSSError(resp.StatusCode, body)
+	}
+	// 阿里云 OSS CompleteMultipartUpload 可能返回 HTTP 200 + <Error> XML，必须校验根元素为 CompleteMultipartUploadResult
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return errors.New("OSS CompleteMultipartUpload 返回空响应体")
+	}
+	var root struct {
+		XMLName xml.Name
+	}
+	if err := xml.Unmarshal(trimmed, &root); err != nil {
+		return fmt.Errorf("解析 OSS CompleteMultipartUpload 响应 XML 失败: %w", err)
+	}
+	if strings.EqualFold(root.XMLName.Local, "Error") {
+		return parseOSSError(resp.StatusCode, trimmed)
+	}
+	if root.XMLName.Local != "CompleteMultipartUploadResult" {
+		return fmt.Errorf("OSS CompleteMultipartUpload 返回非预期 XML 根元素 <%s>: %s", root.XMLName.Local, truncateResp(trimmed))
 	}
 	return nil
 }
