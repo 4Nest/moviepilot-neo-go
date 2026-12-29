@@ -24,6 +24,8 @@ export interface HyruleBridge {
   pluginId: string
   proxyBaseUrl: string
   portalRoot: HTMLElement | string
+  /** iframe 模式下当前协商的协议版本（2=Bridge v2，1=v1.0.16 兼容模式） */
+  bridgeVersion?: 1 | 2
   getTheme: () => ThemeMode
   onThemeChange: (cb: (theme: ThemeMode) => void) => () => void
   fetchJSON: <T = any>(subPath: string, init?: { method?: string; body?: unknown }) => Promise<T>
@@ -31,10 +33,14 @@ export interface HyruleBridge {
   signUrl: (subPath: string) => Promise<string>
   toast: (kind: 'success' | 'error' | 'info', msg: string) => void
   navigate: (to: string) => void
+  reportHeight?: (height: number) => void
 }
 
 const BRIDGE_CHANNEL = 'mp-plugin-bridge'
-const BRIDGE_VERSION = 1
+const BRIDGE_VERSION_V1 = 1 as const
+const BRIDGE_VERSION_V2 = 2 as const
+
+let activeIframeHeightReporter: ((height: number) => void) | null = null
 
 function encodeBytesToBase64(bytes: Uint8Array): string {
   let bin = ''
@@ -154,12 +160,18 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
   const listeners = new Set<(theme: ThemeMode) => void>()
   const pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }>()
   const extractNonce = () => {
-    const raw = (window.location.hash || '').replace(/^#/, '')
-    const m = /(?:^|&)mp_bridge_nonce=([^&]+)/.exec(raw)
-    return m && m[1] ? decodeURIComponent(m[1]).trim() : ''
+    try {
+      const raw = (window.location.hash || '').replace(/^#/, '')
+      const m = /(?:^|&)mp_bridge_nonce=([^&]+)/.exec(raw)
+      return m && m[1] ? decodeURIComponent(m[1]).trim() : ''
+    } catch {
+      return ''
+    }
   }
   const bridgeNonce = extractNonce()
-  const withNonce = (msg: Record<string, unknown>) => (bridgeNonce ? { ...msg, nonce: bridgeNonce } : msg)
+  const isV2Mode = Boolean(bridgeNonce)
+  const protocolVersion: 1 | 2 = isV2Mode ? BRIDGE_VERSION_V2 : BRIDGE_VERSION_V1
+  const withNonce = (msg: Record<string, unknown>) => (isV2Mode ? { ...msg, nonce: bridgeNonce } : msg)
   let bridgePort: MessagePort | null = null
 
   const handleHostPayload = (msg: any) => {
@@ -181,21 +193,26 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
     }
   }
 
-  // 通知宿主 iframe 已就绪并优先通过 MessageChannel 绑定文档专属双向端口
-  if (typeof MessageChannel === 'function') {
+  const handleWindowMessage = (ev: MessageEvent) => {
+    if (ev.source !== window.parent) return
+    if (bridgePort) return
+    handleHostPayload(ev.data)
+  }
+
+  // 自动协议协商：
+  // - 检测到非空 #mp_bridge_nonce 时进入 Bridge v2（version: 2 + nonce + MessageChannel 专属端口）；
+  // - 未检测到 #mp_bridge_nonce 时自动进入 Bridge v1 兼容模式（version: 1，不转移端口，经 window.postMessage 兼容 v1.0.16 宿主）。
+  if (isV2Mode && typeof MessageChannel === 'function') {
     const ch = new MessageChannel()
     bridgePort = ch.port1
     bridgePort.onmessage = ev => handleHostPayload(ev.data)
     bridgePort.start?.()
-    window.parent.postMessage(withNonce({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'ready' }), '*', [
+    window.parent.postMessage(withNonce({ channel: BRIDGE_CHANNEL, version: protocolVersion, type: 'ready' }), '*', [
       ch.port2,
     ])
   } else {
-    window.addEventListener('message', (ev: MessageEvent) => {
-      if (ev.source !== window.parent) return
-      handleHostPayload(ev.data)
-    })
-    window.parent.postMessage(withNonce({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'ready' }), '*')
+    window.addEventListener('message', handleWindowMessage)
+    window.parent.postMessage(withNonce({ channel: BRIDGE_CHANNEL, version: protocolVersion, type: 'ready' }), '*')
   }
 
   const postToHost = (msg: Record<string, unknown>) => {
@@ -207,13 +224,23 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
     window.parent.postMessage(outbound, '*')
   }
 
+  const reportHeight = (height: number) => {
+    postToHost({
+      channel: BRIDGE_CHANNEL,
+      version: protocolVersion,
+      type: 'resize',
+      height,
+    })
+  }
+  activeIframeHeightReporter = reportHeight
+
   const callHost = (method: string, payload?: Record<string, unknown>) =>
     new Promise<any>((resolve, reject) => {
       const id = `req-${Date.now()}-${reqSeq++}`
       pending.set(id, { resolve, reject })
       postToHost({
         channel: BRIDGE_CHANNEL,
-        version: BRIDGE_VERSION,
+        version: protocolVersion,
         type: 'request',
         id,
         method,
@@ -222,9 +249,13 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
     })
 
   window.addEventListener('pagehide', () => {
-    if (bridgeNonce) {
-      postToHost({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'unload' })
+    if (isV2Mode) {
+      postToHost({ channel: BRIDGE_CHANNEL, version: protocolVersion, type: 'unload' })
     }
+    if (activeIframeHeightReporter === reportHeight) {
+      activeIframeHeightReporter = null
+    }
+    window.removeEventListener('message', handleWindowMessage)
     if (bridgePort) {
       bridgePort.onmessage = null
       bridgePort.close()
@@ -255,6 +286,7 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
     pluginId,
     proxyBaseUrl,
     portalRoot: 'body',
+    bridgeVersion: protocolVersion,
     getTheme: () => currentTheme,
     onThemeChange: cb => {
       listeners.add(cb)
@@ -290,13 +322,22 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
     navigate: to => {
       void callHost('navigate', { to }).catch(() => {})
     },
+    reportHeight,
   }
 }
 
-export function observeIframeHeight(rootEl: HTMLElement): () => void {
+export function observeIframeHeight(rootEl: HTMLElement, bridge?: Pick<HyruleBridge, 'reportHeight'>): () => void {
   const report = () => {
     const height = Math.max(240, Math.ceil(rootEl.scrollHeight + 16))
-    window.parent.postMessage({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, type: 'resize', height }, '*')
+    if (bridge?.reportHeight) {
+      bridge.reportHeight(height)
+      return
+    }
+    if (activeIframeHeightReporter) {
+      activeIframeHeightReporter(height)
+      return
+    }
+    window.parent.postMessage({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION_V1, type: 'resize', height }, '*')
   }
   const ro = new ResizeObserver(report)
   ro.observe(rootEl)

@@ -20,6 +20,7 @@ import {
   generateCommunityBridgeNonce,
   initHostPluginSDK,
   type MPPluginSDK,
+  type PluginBridgeDiagnostic,
   type PluginMountContext,
   type PluginTrustLevel,
 } from './hostBridge'
@@ -93,6 +94,7 @@ function RouterNavigateBridge({ children }: { children: (nav: (to: string) => vo
 }
 
 const IFRAME_LOAD_TIMEOUT_MS = 12_000
+export const IFRAME_BRIDGE_HANDSHAKE_TIMEOUT_MS = 7_000
 
 function openPluginLogs(pluginId: string) {
   useUIStore.getState().openLogModal({ scope: `plugin:${pluginId}` })
@@ -673,6 +675,21 @@ function CommunityIframeMount({
   const [reloadNonce, setReloadNonce] = useState(0)
   const [iframeLoaded, setIframeLoaded] = useState(false)
   const [loadTimedOut, setLoadTimedOut] = useState(false)
+  const [bridgeDiagnostic, setBridgeDiagnostic] = useState<PluginBridgeDiagnostic | null>(null)
+  const [revokedReason, setRevokedReason] = useState<'navigation' | 'unload' | null>(null)
+
+  const bridgeReadyRef = useRef(false)
+  const bridgeDiagnosticRef = useRef<PluginBridgeDiagnostic | null>(null)
+  const revokedReasonRef = useRef<'navigation' | 'unload' | null>(null)
+  const handshakeTimerRef = useRef<number | null>(null)
+  const initialLoadHandledRef = useRef(false)
+
+  const clearHandshakeTimer = useCallback(() => {
+    if (handshakeTimerRef.current !== null) {
+      window.clearTimeout(handshakeTimerRef.current)
+      handshakeTimerRef.current = null
+    }
+  }, [])
 
   const effectiveSrc = useMemo(() => {
     if (reloadNonce === 0) return iframeSrc
@@ -737,6 +754,14 @@ function CommunityIframeMount({
   // 使用 useLayoutEffect 在 DOM commit 同步阶段即绑定 load/message 监听，
   // 彻底消除浏览器命中缓存导致首次 load 早于异步 useEffect 注册的竞态。
   useLayoutEffect(() => {
+    clearHandshakeTimer()
+    initialLoadHandledRef.current = false
+    bridgeReadyRef.current = false
+    bridgeDiagnosticRef.current = null
+    revokedReasonRef.current = null
+    setBridgeDiagnostic(null)
+    setRevokedReason(null)
+
     const iframe = iframeRef.current
     if (!iframe || !bridgeSession) return
 
@@ -754,34 +779,168 @@ function CommunityIframeMount({
     const detach = attachCommunityIframeBridge(iframe, managed.ctx, {
       nonce: bridgeSession.nonce,
       onReady: () => {
+        clearHandshakeTimer()
+        bridgeReadyRef.current = true
+        bridgeDiagnosticRef.current = null
         setIframeLoaded(true)
         setLoadTimedOut(false)
+        setBridgeDiagnostic(null)
       },
       onResize: nextHeight => {
         setHeight(nextHeight)
         setIframeLoaded(true)
         setLoadTimedOut(false)
       },
+      onRevoked: reason => {
+        if (reason === 'dispose') {
+          return
+        }
+        clearHandshakeTimer()
+        revokedReasonRef.current = reason
+        setRevokedReason(reason)
+        setLoadTimedOut(false)
+      },
+      onDiagnostic: diagnostic => {
+        clearHandshakeTimer()
+        if (revokedReasonRef.current) {
+          return
+        }
+        bridgeDiagnosticRef.current = diagnostic
+        setBridgeDiagnostic(diagnostic)
+        setLoadTimedOut(false)
+      },
     })
 
     return () => {
+      clearHandshakeTimer()
       detach()
       if (managedRef.current === managed) {
         managedRef.current = null
       }
       managed.dispose()
     }
-  }, [pluginId, bridgeSession, surface, widgetId, hasNavigate])
+  }, [pluginId, bridgeSession, surface, widgetId, hasNavigate, clearHandshakeTimer])
 
   const handleReload = () => {
+    clearHandshakeTimer()
+    initialLoadHandledRef.current = false
+    bridgeReadyRef.current = false
+    bridgeDiagnosticRef.current = null
+    revokedReasonRef.current = null
     setIframeLoaded(false)
     setLoadTimedOut(false)
+    setBridgeDiagnostic(null)
+    setRevokedReason(null)
     setReloadNonce(n => n + 1)
   }
 
+  const handleIframeLoad = () => {
+    if (!bridgeSession) return
+    setIframeLoaded(true)
+    setLoadTimedOut(false)
+
+    // 仅针对首次文档加载启动 Bridge v2 握手超时监测；
+    // 二次及以上 load 已由 hostBridge 触发 onRevoked('navigation')，不得再次启动定时器
+    if (
+      initialLoadHandledRef.current ||
+      bridgeReadyRef.current ||
+      revokedReasonRef.current ||
+      bridgeDiagnosticRef.current
+    ) {
+      return
+    }
+    initialLoadHandledRef.current = true
+    clearHandshakeTimer()
+    handshakeTimerRef.current = window.setTimeout(() => {
+      handshakeTimerRef.current = null
+      if (bridgeReadyRef.current || revokedReasonRef.current || bridgeDiagnosticRef.current) {
+        return
+      }
+      console.warn(
+        `[PluginBridge] 插件 ${pluginId} 沙箱页面已加载，但 ${IFRAME_BRIDGE_HANDSHAKE_TIMEOUT_MS}ms 内未完成 Bridge v2 握手，可能是旧版未升级插件或桥接初始化异常。`,
+      )
+      const timeoutDiag: PluginBridgeDiagnostic = {
+        code: 'handshake_timeout',
+        message: '插件页面已加载，但 Bridge v2 桥接握手超时，建议升级至支持 Bridge v2 的插件版本或重新加载。',
+        generation: 1,
+      }
+      bridgeDiagnosticRef.current = timeoutDiag
+      setBridgeDiagnostic(timeoutDiag)
+    }, IFRAME_BRIDGE_HANDSHAKE_TIMEOUT_MS)
+  }
+
+  const diagnosticBannerText = useMemo(() => {
+    if (!bridgeDiagnostic) return null
+    switch (bridgeDiagnostic.code) {
+      case 'legacy_v1':
+        return '该插件使用旧版 Bridge v1 协议，与当前宿主 Bridge v2 安全策略不兼容，请升级插件至支持 Bridge v2 的版本。'
+      case 'missing_nonce':
+        return '插件 Bridge v2 握手认证失败（缺少安全凭据），相关能力调用已被拒绝，请检查或升级插件。'
+      case 'invalid_nonce':
+        return '插件 Bridge v2 握手认证失败（安全凭据无效），相关能力调用已被拒绝，请重新加载或升级插件。'
+      case 'handshake_timeout':
+        return '插件页面已加载，但 Bridge v2 桥接握手超时，建议升级至支持 Bridge v2 的插件版本或重新加载。'
+    }
+  }, [bridgeDiagnostic])
+
+  const isAuthDiagnostic =
+    bridgeDiagnostic?.code === 'missing_nonce' || bridgeDiagnostic?.code === 'invalid_nonce'
+
   return (
     <div className="w-full min-w-0 space-y-3">
-      {loadTimedOut && !iframeLoaded && (
+      {revokedReason ? (
+        <InlineNote
+          tone="err"
+          icon={<ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />}
+          data-testid="community-bridge-revoked-banner"
+          data-revoked-reason={revokedReason}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+            <span>
+              {revokedReason === 'navigation'
+                ? '插件页面上下文已变更（检测到非授权导航），安全桥接已断开，请重新加载恢复视图。'
+                : '插件页面上下文已变更或卸载，安全桥接已断开，请重新加载恢复视图。'}
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button size="xs" variant="primary" onClick={handleReload}>
+                <RefreshCw className="h-3 w-3" />
+                重新加载
+              </Button>
+              <Button size="xs" variant="secondary" onClick={() => openPluginLogs(pluginId)}>
+                <ScrollText className="h-3 w-3" />
+                查看插件日志
+              </Button>
+            </div>
+          </div>
+        </InlineNote>
+      ) : bridgeDiagnostic && diagnosticBannerText ? (
+        <InlineNote
+          tone={isAuthDiagnostic ? 'err' : 'warn'}
+          icon={
+            isAuthDiagnostic ? (
+              <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            )
+          }
+          data-testid="community-bridge-diagnostic-banner"
+          data-diagnostic-code={bridgeDiagnostic.code}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+            <span>{diagnosticBannerText}</span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button size="xs" variant="primary" onClick={handleReload}>
+                <RefreshCw className="h-3 w-3" />
+                重新加载
+              </Button>
+              <Button size="xs" variant="secondary" onClick={() => openPluginLogs(pluginId)}>
+                <ScrollText className="h-3 w-3" />
+                查看插件日志
+              </Button>
+            </div>
+          </div>
+        </InlineNote>
+      ) : loadTimedOut && !iframeLoaded ? (
         <InlineNote tone="warn" icon={<AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />}>
           <div className="flex flex-wrap items-center justify-between gap-2 w-full">
             <span>沙箱插件面板加载超时，可能前端资源缺失或插件初始化阻塞。</span>
@@ -797,7 +956,7 @@ function CommunityIframeMount({
             </div>
           </div>
         </InlineNote>
-      )}
+      ) : null}
 
       <div
         className={
@@ -825,11 +984,7 @@ function CommunityIframeMount({
           sandbox="allow-scripts allow-forms"
           referrerPolicy="no-referrer"
           data-plugin-iframe={pluginId}
-          onLoad={() => {
-            if (!bridgeSession) return
-            setIframeLoaded(true)
-            setLoadTimedOut(false)
-          }}
+          onLoad={handleIframeLoad}
           style={{ width: '100%', height: `${height}px`, border: 0, display: 'block' }}
         />
       </div>

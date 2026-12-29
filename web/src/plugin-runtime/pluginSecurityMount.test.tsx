@@ -1,12 +1,18 @@
 import React from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { api } from '@/lib/api/client'
-import { EsmPluginMount, type EsmModuleExports } from '@/plugin-runtime/EsmPluginMount'
+import {
+  EsmPluginMount,
+  IFRAME_BRIDGE_HANDSHAKE_TIMEOUT_MS,
+  type EsmModuleExports,
+} from '@/plugin-runtime/EsmPluginMount'
 import {
   MP_PLUGIN_BRIDGE_CHANNEL,
+  MP_PLUGIN_BRIDGE_LEGACY_VERSION,
   MP_PLUGIN_BRIDGE_NONCE_PARAM,
+  MP_PLUGIN_BRIDGE_VERSION,
   appendBridgeNonceToIframeSrc,
   attachCommunityIframeBridge,
   createPluginMountContext,
@@ -15,6 +21,7 @@ import {
   initHostPluginSDK,
   pluginIconRegistry,
   resolveScopedProxyUrl,
+  type PluginBridgeDiagnostic,
 } from '@/plugin-runtime/hostBridge'
 import {
   collectHostDesignTokens,
@@ -307,13 +314,13 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
         configurable: true,
       })
 
-      // 0) 完成带匹配 nonce 的 ready 握手
+      // 0) 完成带匹配 nonce 的 Bridge v2 ready 握手
       act(() => {
         window.dispatchEvent(
           new MessageEvent('message', {
             origin: 'null',
             source: fakeContentWindow,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce: bridgeNonce },
           }),
         )
       })
@@ -324,7 +331,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           new MessageEvent('message', {
             origin: 'null',
             source: fakeContentWindow,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'resize', height: 680, nonce: bridgeNonce },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'resize', height: 680, nonce: bridgeNonce },
           }),
         )
       })
@@ -338,7 +345,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: fakeContentWindow,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'req-1',
               nonce: bridgeNonce,
@@ -353,6 +360,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
         expect(postedToIframe).toContainEqual(
           expect.objectContaining({
             channel: MP_PLUGIN_BRIDGE_CHANNEL,
+            version: MP_PLUGIN_BRIDGE_VERSION,
             type: 'response',
             id: 'req-1',
             ok: true,
@@ -381,7 +389,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: fakeContentWindow,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'req-evil',
               nonce: bridgeNonce,
@@ -804,7 +812,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           new MessageEvent('message', {
             origin: 'null',
             source: fakeContentWindow,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce: bridgeNonce },
           }),
         )
       })
@@ -847,7 +855,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: fakeContentWindow,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'req-tokens-1',
               nonce: bridgeNonce,
@@ -1483,7 +1491,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           new MessageEvent('message', {
             origin: 'null',
             source: fakeWin as unknown as Window,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: signedNonce },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce: signedNonce },
           }),
         )
         await waitFor(() => {
@@ -1815,7 +1823,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: fakeContentWindow,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'pre-handshake-1',
               method: 'fetch',
@@ -1829,7 +1837,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: fakeContentWindow,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'pre-handshake-2',
               nonce: bridgeNonce,
@@ -1844,7 +1852,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: fakeContentWindow,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'resize',
               height: 999,
               nonce: bridgeNonce,
@@ -1856,21 +1864,21 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           new MessageEvent('message', {
             origin: 'null',
             source: fakeContentWindow,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready' },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready' },
           }),
         )
         window.dispatchEvent(
           new MessageEvent('message', {
             origin: 'null',
             source: fakeContentWindow,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: 'forged-nonce' },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce: 'forged-nonce' },
           }),
         )
         window.dispatchEvent(
           new MessageEvent('message', {
             origin: 'https://attacker.example',
             source: fakeContentWindow,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce: bridgeNonce },
           }),
         )
       })
@@ -1886,7 +1894,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           new MessageEvent('message', {
             origin: 'null',
             source: fakeContentWindow,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce: bridgeNonce },
           }),
         )
       })
@@ -1901,7 +1909,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: fakeContentWindow,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'ok-fetch-1',
               nonce: bridgeNonce,
@@ -1916,7 +1924,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: fakeContentWindow,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'ok-sign-1',
               nonce: bridgeNonce,
@@ -2006,7 +2014,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           new MessageEvent('message', {
             origin: 'null',
             source: sharedWindowProxy,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce: bridgeNonce },
           }),
         )
       })
@@ -2024,21 +2032,21 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           new MessageEvent('message', {
             origin: 'null',
             source: sharedWindowProxy,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready' },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready' },
           }),
         )
         window.dispatchEvent(
           new MessageEvent('message', {
             origin: 'null',
             source: sharedWindowProxy,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: 'attacker-nonce' },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce: 'attacker-nonce' },
           }),
         )
         window.dispatchEvent(
           new MessageEvent('message', {
             origin: 'null',
             source: sharedWindowProxy,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce: bridgeNonce },
           }),
         )
         window.dispatchEvent(
@@ -2047,7 +2055,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: sharedWindowProxy,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'attacker-1',
               method: 'fetch',
@@ -2061,7 +2069,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: sharedWindowProxy,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'attacker-2',
               nonce: bridgeNonce,
@@ -2076,7 +2084,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: sharedWindowProxy,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'attacker-3',
               nonce: bridgeNonce,
@@ -2146,7 +2154,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           new MessageEvent('message', {
             origin: 'null',
             source: sharedWindowProxy,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: bridgeNonce },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce: bridgeNonce },
           }),
         )
       })
@@ -2158,7 +2166,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: sharedWindowProxy,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'pending-secret-fetch',
               nonce: bridgeNonce,
@@ -2173,7 +2181,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: sharedWindowProxy,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'pending-secret-sign',
               nonce: bridgeNonce,
@@ -2302,7 +2310,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
         new MessageEvent('message', {
           origin: 'null',
           source: sharedWindowProxy,
-          data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce },
+          data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce },
         }),
       )
       expect(postedToIframe).toHaveLength(0)
@@ -2363,7 +2371,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           new MessageEvent('message', {
             origin: 'null',
             source: win1,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: nonce1 },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce: nonce1 },
           }),
         )
         window.dispatchEvent(
@@ -2372,7 +2380,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: win1,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'first-pending',
               nonce: nonce1,
@@ -2413,7 +2421,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           new MessageEvent('message', {
             origin: 'null',
             source: win2,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce: nonce2 },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce: nonce2 },
           }),
         )
         window.dispatchEvent(
@@ -2422,7 +2430,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: win2,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'second-ok',
               nonce: nonce2,
@@ -2485,7 +2493,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             new MessageEvent('message', {
               origin: 'null',
               source: fakeWin,
-              data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce },
+              data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce },
             }),
           )
         })
@@ -2500,7 +2508,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
               source: fakeWin,
               data: {
                 channel: MP_PLUGIN_BRIDGE_CHANNEL,
-                version: 1,
+                version: MP_PLUGIN_BRIDGE_VERSION,
                 type: 'request',
                 id: 'req-no-nonce-leak',
                 nonce,
@@ -2677,7 +2685,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           source: sharedWindowProxy,
           data: {
             channel: MP_PLUGIN_BRIDGE_CHANNEL,
-            version: 1,
+            version: MP_PLUGIN_BRIDGE_VERSION,
             type: 'request',
             id: 'bypass-port-req',
             nonce,
@@ -2702,7 +2710,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       // 导航后经由端口（或强行回调）再发请求均被拒绝
       clientPort.postMessage({
         channel: MP_PLUGIN_BRIDGE_CHANNEL,
-        version: 1,
+        version: MP_PLUGIN_BRIDGE_VERSION,
         type: 'request',
         id: 'after-nav-port-req',
         nonce,
@@ -2766,7 +2774,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             new MessageEvent('message', {
               origin: 'null',
               source: sharedWin,
-              data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce },
+              data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce },
             }),
           )
         })
@@ -2785,7 +2793,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
               source: sharedWin,
               data: {
                 channel: MP_PLUGIN_BRIDGE_CHANNEL,
-                version: 1,
+                version: MP_PLUGIN_BRIDGE_VERSION,
                 type: 'request',
                 id: 'after-cached-nav',
                 nonce,
@@ -2865,7 +2873,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
           new MessageEvent('message', {
             origin: 'null',
             source: fakeWin,
-            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready', nonce },
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready', nonce },
           }),
         )
         window.dispatchEvent(
@@ -2874,7 +2882,7 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
             source: fakeWin,
             data: {
               channel: MP_PLUGIN_BRIDGE_CHANNEL,
-              version: 1,
+              version: MP_PLUGIN_BRIDGE_VERSION,
               type: 'request',
               id: 'member-act-1',
               nonce,
@@ -2897,6 +2905,689 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       } finally {
         detach()
         iframeManaged.dispose()
+      }
+    })
+  })
+
+  describe('Issue #501: Bridge v2 协议升版、bridge.js v1/v2 自动兼容、限频诊断与宿主 UI 提示', () => {
+    it('v2 宿主严格拒绝 version: 1、缺失 nonce 与错误 nonce 消息，输出限频 console.warn（绝不泄露 nonce）并触发 onDiagnostic', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      )
+
+      const iframe = document.createElement('iframe')
+      iframe.setAttribute('sandbox', 'allow-scripts allow-forms')
+      const expectedNonce = 'super-secret-expected-nonce-0123456789abcdef'
+      const wrongNonce = 'attacker-wrong-nonce-fedcba9876543210'
+      iframe.setAttribute(
+        'src',
+        appendBridgeNonceToIframeSrc('/api/v1/plugin/assets/DiagPlug/ui/index.html', expectedNonce),
+      )
+
+      const posted: Array<Record<string, unknown>> = []
+      const fakeWin = { postMessage: (msg: Record<string, unknown>) => posted.push(msg) } as unknown as Window
+      Object.defineProperty(iframe, 'contentWindow', { value: fakeWin, configurable: true })
+
+      const diagnostics: PluginBridgeDiagnostic[] = []
+      const managed = createPluginMountContext({
+        pluginId: 'DiagPlug',
+        trustLevel: 'community',
+        portalRoot: null,
+      })
+      const detach = attachCommunityIframeBridge(iframe, managed.ctx, {
+        nonce: expectedNonce,
+        onDiagnostic: d => diagnostics.push(d),
+      })
+
+      try {
+        expect(MP_PLUGIN_BRIDGE_VERSION).toBe(2)
+        expect(MP_PLUGIN_BRIDGE_LEGACY_VERSION).toBe(1)
+
+        // 1) 连续发送多次 version: 1（即使携带正确 nonce 也拒绝），仅触发 1 次 legacy_v1 告警与回调
+        for (let i = 0; i < 3; i += 1) {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: fakeWin,
+              data: {
+                channel: MP_PLUGIN_BRIDGE_CHANNEL,
+                version: MP_PLUGIN_BRIDGE_LEGACY_VERSION,
+                type: i === 0 ? 'ready' : 'request',
+                id: `v1-req-${i}`,
+                nonce: expectedNonce,
+                method: 'fetch',
+                payload: { path: '/status' },
+              },
+            }),
+          )
+        }
+        expect(diagnostics.map(d => d.code)).toEqual(['legacy_v1'])
+        expect(warnSpy).toHaveBeenCalledTimes(1)
+
+        // 2) 连续发送多次 version: 2 但缺少 nonce，仅触发 1 次 missing_nonce 告警与回调
+        for (let i = 0; i < 2; i += 1) {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: fakeWin,
+              data: {
+                channel: MP_PLUGIN_BRIDGE_CHANNEL,
+                version: MP_PLUGIN_BRIDGE_VERSION,
+                type: 'ready',
+              },
+            }),
+          )
+        }
+        expect(diagnostics.map(d => d.code)).toEqual(['legacy_v1', 'missing_nonce'])
+        expect(warnSpy).toHaveBeenCalledTimes(2)
+
+        // 3) 连续发送多次 version: 2 但 nonce 错误，仅触发 1 次 invalid_nonce 告警与回调
+        for (let i = 0; i < 2; i += 1) {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: fakeWin,
+              data: {
+                channel: MP_PLUGIN_BRIDGE_CHANNEL,
+                version: MP_PLUGIN_BRIDGE_VERSION,
+                type: 'ready',
+                nonce: wrongNonce,
+              },
+            }),
+          )
+        }
+        expect(diagnostics.map(d => d.code)).toEqual(['legacy_v1', 'missing_nonce', 'invalid_nonce'])
+        expect(warnSpy).toHaveBeenCalledTimes(3)
+
+        // 安全红线：任何业务请求均未放行，且所有 warn 日志与诊断对象绝不泄露 expectedNonce 或 wrongNonce
+        expect(fetchSpy).not.toHaveBeenCalled()
+        expect(posted).toHaveLength(0)
+        for (const call of warnSpy.mock.calls) {
+          const joined = call.map(String).join(' ')
+          expect(joined).not.toContain(expectedNonce)
+          expect(joined).not.toContain(wrongNonce)
+        }
+        for (const diag of diagnostics) {
+          expect(JSON.stringify(diag)).not.toContain(expectedNonce)
+          expect(JSON.stringify(diag)).not.toContain(wrongNonce)
+        }
+      } finally {
+        detach()
+        managed.dispose()
+      }
+    })
+
+    it('EsmPluginMount 展示 legacy_v1 协议不兼容提示、missing/invalid_nonce 提示，且不与握手超时冲突', async () => {
+      vi.useFakeTimers()
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const prevToken = useAuthStore.getState().token
+      vi.restoreAllMocks()
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      useAuthStore.setState({ token: null })
+
+      try {
+        // 1) legacy_v1 协议不兼容提示
+        const viewV1 = render(
+          <EsmPluginMount
+            pluginId="LegacyV1Plug"
+            trustLevel="community"
+            iframeUrl="/api/v1/plugin/assets/LegacyV1Plug/ui/index.html"
+            assetsVersion="1.0.0"
+          />,
+        )
+        const iframe1 = viewV1.container.querySelector('iframe[data-plugin-iframe="LegacyV1Plug"]') as HTMLIFrameElement
+        const win1 = { postMessage: vi.fn() } as unknown as Window
+        Object.defineProperty(iframe1, 'contentWindow', { value: win1, configurable: true })
+
+        act(() => {
+          fireEvent.load(iframe1)
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: win1,
+              data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready' },
+            }),
+          )
+        })
+
+        const legacyBanner = screen.getByTestId('community-bridge-diagnostic-banner')
+        expect(legacyBanner.getAttribute('data-diagnostic-code')).toBe('legacy_v1')
+        expect(legacyBanner.textContent).toContain('Bridge v1')
+        expect(legacyBanner.textContent).toContain('Bridge v2')
+
+        // 推进超过握手超时时间，仍保持精准的 legacy_v1 提示而不被 handshake_timeout 覆盖
+        act(() => {
+          vi.advanceTimersByTime(IFRAME_BRIDGE_HANDSHAKE_TIMEOUT_MS + 1000)
+        })
+        expect(screen.getByTestId('community-bridge-diagnostic-banner').getAttribute('data-diagnostic-code')).toBe(
+          'legacy_v1',
+        )
+        viewV1.unmount()
+
+        // 2) missing_nonce 与 invalid_nonce 握手认证失败提示
+        const viewAuth = render(
+          <EsmPluginMount
+            pluginId="BadNoncePlug"
+            trustLevel="community"
+            iframeUrl="/api/v1/plugin/assets/BadNoncePlug/ui/index.html"
+            assetsVersion="1.0.0"
+          />,
+        )
+        const iframe2 = viewAuth.container.querySelector('iframe[data-plugin-iframe="BadNoncePlug"]') as HTMLIFrameElement
+        const win2 = { postMessage: vi.fn() } as unknown as Window
+        Object.defineProperty(iframe2, 'contentWindow', { value: win2, configurable: true })
+
+        act(() => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: win2,
+              data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: MP_PLUGIN_BRIDGE_VERSION, type: 'ready' },
+            }),
+          )
+        })
+        expect(screen.getByTestId('community-bridge-diagnostic-banner').getAttribute('data-diagnostic-code')).toBe(
+          'missing_nonce',
+        )
+
+        act(() => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: win2,
+              data: {
+                channel: MP_PLUGIN_BRIDGE_CHANNEL,
+                version: MP_PLUGIN_BRIDGE_VERSION,
+                type: 'ready',
+                nonce: 'wrong-credential',
+              },
+            }),
+          )
+        })
+        expect(screen.getByTestId('community-bridge-diagnostic-banner').getAttribute('data-diagnostic-code')).toBe(
+          'invalid_nonce',
+        )
+        expect(screen.getByTestId('community-bridge-diagnostic-banner').textContent).toContain('安全凭据无效')
+        viewAuth.unmount()
+      } finally {
+        warnSpy.mockRestore()
+        useAuthStore.setState({ token: prevToken })
+        vi.useRealTimers()
+      }
+    })
+
+    it('EsmPluginMount 在 iframe onLoad 后若超时未完成 v2 ready 握手展示握手超时提示，正常 v2 握手后零告警', () => {
+      vi.useFakeTimers()
+      const prevToken = useAuthStore.getState().token
+      vi.restoreAllMocks()
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      useAuthStore.setState({ token: null })
+
+      try {
+        // 1) 加载完成但从不发送 ready → 超过 IFRAME_BRIDGE_HANDSHAKE_TIMEOUT_MS 后输出 warn 并展示非阻塞横幅
+        const timedOutView = render(
+          <EsmPluginMount
+            pluginId="SilentLegacyPlug"
+            trustLevel="community"
+            iframeUrl="/api/v1/plugin/assets/SilentLegacyPlug/ui/index.html"
+            assetsVersion="1.0.0"
+          />,
+        )
+        const iframe1 = timedOutView.container.querySelector(
+          'iframe[data-plugin-iframe="SilentLegacyPlug"]',
+        ) as HTMLIFrameElement
+
+        act(() => {
+          fireEvent.load(iframe1)
+        })
+        expect(screen.queryByTestId('community-bridge-diagnostic-banner')).toBeNull()
+
+        act(() => {
+          vi.advanceTimersByTime(IFRAME_BRIDGE_HANDSHAKE_TIMEOUT_MS)
+        })
+        const timeoutBanner = screen.getByTestId('community-bridge-diagnostic-banner')
+        expect(timeoutBanner.getAttribute('data-diagnostic-code')).toBe('handshake_timeout')
+        expect(timeoutBanner.textContent).toContain('握手超时')
+        expect(timeoutBanner.textContent).toContain('Bridge v2')
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('SilentLegacyPlug'))
+        timedOutView.unmount()
+
+        // 2) 正常完成 Bridge v2 ready 握手后，立即清除定时器，推进超时时间仍保持零告警
+        warnSpy.mockClear()
+        const okView = render(
+          <EsmPluginMount
+            pluginId="HealthyV2Plug"
+            trustLevel="community"
+            iframeUrl="/api/v1/plugin/assets/HealthyV2Plug/ui/index.html"
+            assetsVersion="1.0.0"
+          />,
+        )
+        const iframe2 = okView.container.querySelector(
+          'iframe[data-plugin-iframe="HealthyV2Plug"]',
+        ) as HTMLIFrameElement
+        const nonce2 = extractBridgeNonceFromUrl(iframe2.getAttribute('src'))
+        expect(nonce2).toBeTruthy()
+        const win2 = { postMessage: vi.fn() } as unknown as Window
+        Object.defineProperty(iframe2, 'contentWindow', { value: win2, configurable: true })
+
+        act(() => {
+          fireEvent.load(iframe2)
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: win2,
+              data: {
+                channel: MP_PLUGIN_BRIDGE_CHANNEL,
+                version: MP_PLUGIN_BRIDGE_VERSION,
+                type: 'ready',
+                nonce: nonce2,
+              },
+            }),
+          )
+        })
+        act(() => {
+          vi.advanceTimersByTime(IFRAME_BRIDGE_HANDSHAKE_TIMEOUT_MS + 5000)
+        })
+        expect(screen.queryByTestId('community-bridge-diagnostic-banner')).toBeNull()
+        expect(screen.queryByTestId('community-bridge-revoked-banner')).toBeNull()
+        expect(warnSpy).not.toHaveBeenCalled()
+        okView.unmount()
+      } finally {
+        warnSpy.mockRestore()
+        useAuthStore.setState({ token: prevToken })
+        vi.useRealTimers()
+      }
+    })
+
+    it('EsmPluginMount 接入 onRevoked 到 UI 展示安全断开告警，点击「重新加载」签发全新 nonce 并恢复正常握手', () => {
+      const prevToken = useAuthStore.getState().token
+      vi.restoreAllMocks()
+      useAuthStore.setState({ token: null })
+
+      try {
+        const { container } = render(
+          <EsmPluginMount
+            pluginId="RevokeUiPlug"
+            trustLevel="community"
+            iframeUrl="/api/v1/plugin/assets/RevokeUiPlug/ui/index.html"
+            assetsVersion="1.0.0"
+          />,
+        )
+        const iframe1 = container.querySelector('iframe[data-plugin-iframe="RevokeUiPlug"]') as HTMLIFrameElement
+        const nonce1 = extractBridgeNonceFromUrl(iframe1.getAttribute('src'))
+        expect(nonce1).toBeTruthy()
+
+        const posted1: Array<Record<string, unknown>> = []
+        const win1 = { postMessage: (msg: Record<string, unknown>) => posted1.push(msg) } as unknown as Window
+        Object.defineProperty(iframe1, 'contentWindow', { value: win1, configurable: true })
+
+        // 首次 load + 正常 v2 ready 握手
+        act(() => {
+          iframe1.dispatchEvent(new Event('load'))
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: win1,
+              data: {
+                channel: MP_PLUGIN_BRIDGE_CHANNEL,
+                version: MP_PLUGIN_BRIDGE_VERSION,
+                type: 'ready',
+                nonce: nonce1,
+              },
+            }),
+          )
+        })
+        expect(screen.queryByTestId('community-bridge-revoked-banner')).toBeNull()
+
+        // 模拟跨文档导航触发二次 load → UI 立即展示安全断开告警并提供「重新加载」按钮
+        act(() => {
+          iframe1.dispatchEvent(new Event('load'))
+        })
+        const revokedBanner = screen.getByTestId('community-bridge-revoked-banner')
+        expect(revokedBanner.getAttribute('data-revoked-reason')).toBe('navigation')
+        expect(revokedBanner.textContent).toContain('安全桥接已断开')
+
+        // 点击「重新加载」：清除告警、重挂 iframe、签发全新 nonce，并恢复正常 v2 握手
+        const reloadBtn = screen.getByRole('button', { name: /重新加载/ })
+        act(() => {
+          fireEvent.click(reloadBtn)
+        })
+        expect(screen.queryByTestId('community-bridge-revoked-banner')).toBeNull()
+
+        const iframe2 = container.querySelector('iframe[data-plugin-iframe="RevokeUiPlug"]') as HTMLIFrameElement
+        const nonce2 = extractBridgeNonceFromUrl(iframe2.getAttribute('src'))
+        expect(nonce2).toBeTruthy()
+        expect(nonce2).not.toBe(nonce1)
+
+        const posted2: Array<Record<string, unknown>> = []
+        const win2 = { postMessage: (msg: Record<string, unknown>) => posted2.push(msg) } as unknown as Window
+        Object.defineProperty(iframe2, 'contentWindow', { value: win2, configurable: true })
+
+        act(() => {
+          iframe2.dispatchEvent(new Event('load'))
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'null',
+              source: win2,
+              data: {
+                channel: MP_PLUGIN_BRIDGE_CHANNEL,
+                version: MP_PLUGIN_BRIDGE_VERSION,
+                type: 'ready',
+                nonce: nonce2,
+              },
+            }),
+          )
+        })
+        expect(posted2.some(m => m.type === 'theme' && m.version === MP_PLUGIN_BRIDGE_VERSION)).toBe(true)
+        expect(screen.queryByTestId('community-bridge-revoked-banner')).toBeNull()
+        expect(screen.queryByTestId('community-bridge-diagnostic-banner')).toBeNull()
+      } finally {
+        useAuthStore.setState({ token: prevToken })
+      }
+    })
+
+    it('新版 bridge.js 在模拟 v1.0.16 旧宿主（无 #mp_bridge_nonce、忽略 event.ports、经 window 回复 v1）下全流程兼容，不创建也不转移 MessagePort', async () => {
+      const bridgeMod = await import('../../../docs/plugin-sdk/bridge.js')
+      expect(bridgeMod.MP_PLUGIN_BRIDGE_VERSION).toBe(2)
+      expect(bridgeMod.MP_PLUGIN_BRIDGE_LEGACY_VERSION).toBe(1)
+
+      const sandboxDoc = document.implementation.createHTMLDocument('sandbox-legacy-v1016')
+      Object.defineProperty(sandboxDoc, 'readyState', { value: 'complete', configurable: true })
+
+      // 即使浏览器支持 MessageChannel，在无 #mp_bridge_nonce 时严禁实例化或转移端口
+      const messageChannelCtor = vi.fn()
+      const listeners = new Map<string, Set<(e: unknown) => void>>()
+      const hostReceived: Array<{ msg: Record<string, unknown>; transfer?: unknown[] }> = []
+
+      const dispatchToIframe = (data: unknown) => {
+        for (const fn of listeners.get('message') ?? []) {
+          fn({ source: legacyV1016Parent, data })
+        }
+      }
+
+      // 模拟 v1.0.16 宿主行为：完全忽略 event.ports，经 window.postMessage 回复 version: 1
+      const legacyV1016Parent = {
+        postMessage: (msg: Record<string, unknown>, _targetOrigin?: string, transfer?: unknown[]) => {
+          hostReceived.push({ msg, transfer })
+          if (msg.channel !== MP_PLUGIN_BRIDGE_CHANNEL) return
+          if (msg.type === 'ready') {
+            dispatchToIframe({
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'theme',
+              theme: 'light',
+              colorScheme: 'light',
+              tokens: { '--bg-canvas': '#f3f4f8', '--fg-primary': '#181A22' },
+            })
+            return
+          }
+          if (msg.type === 'request' && msg.method === 'fetch') {
+            dispatchToIframe({
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'response',
+              id: msg.id,
+              ok: true,
+              data: {
+                status: 200,
+                statusText: 'OK',
+                ok: true,
+                headers: { 'content-type': 'application/json' },
+                body: '{"compat":"v1.0.16"}',
+                bodyEncoding: 'text',
+              },
+            })
+            return
+          }
+          if (msg.type === 'request' && msg.method === 'getTheme') {
+            dispatchToIframe({
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'response',
+              id: msg.id,
+              ok: true,
+              data: { theme: 'light', colorScheme: 'light' },
+            })
+          }
+        },
+      }
+
+      const fakeLegacyWin = {
+        parent: legacyV1016Parent,
+        location: { hash: '' },
+        MessageChannel: messageChannelCtor,
+        btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+        atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
+        addEventListener: (type: string, fn: (e: unknown) => void) => {
+          if (!listeners.has(type)) listeners.set(type, new Set())
+          listeners.get(type)!.add(fn)
+        },
+        removeEventListener: (type: string, fn: (e: unknown) => void) => {
+          listeners.get(type)?.delete(fn)
+        },
+      }
+
+      const client = bridgeMod.createBridge(fakeLegacyWin, sandboxDoc)
+      expect(client.version).toBe(1)
+      expect(messageChannelCtor).not.toHaveBeenCalled()
+
+      // 1) 所有出站消息均为 version: 1、不含 nonce、不携带 transfer list
+      expect(hostReceived.some(r => r.msg.type === 'ready' && r.msg.version === 1)).toBe(true)
+      for (const rec of hostReceived) {
+        expect(rec.msg.version).toBe(1)
+        expect(rec.msg.nonce).toBeUndefined()
+        expect(rec.transfer).toBeUndefined()
+      }
+
+      // 2) 初始主题推送、fetch、getTheme 与 refresh 经 window.postMessage 全流程正常工作
+      expect(sandboxDoc.documentElement.dataset.theme).toBe('light')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-canvas')).toBe('#f3f4f8')
+
+      const fetchRes = await client.fetch('/status')
+      expect(fetchRes.ok).toBe(true)
+      expect(await fetchRes.json()).toEqual({ compat: 'v1.0.16' })
+      expect(await client.getTheme()).toBe('light')
+
+      const refreshHits: Array<string | undefined> = []
+      client.onRefresh((wid?: string) => refreshHits.push(wid))
+      dispatchToIframe({
+        channel: MP_PLUGIN_BRIDGE_CHANNEL,
+        version: 1,
+        type: 'refresh',
+        widgetId: 'w-legacy',
+      })
+      expect(refreshHits).toEqual(['w-legacy'])
+
+      client.destroy()
+    })
+
+    it('hyrule-starter bridge.ts 在模拟 v1.0.16 旧宿主与 v2 新宿主下均自动协商并全流程工作正常', async () => {
+      const hyruleMod = await import('../../../docs/plugin-sdk/templates/hyrule-starter/ui/src/bridge')
+
+      const origParent = Object.getOwnPropertyDescriptor(window, 'parent')
+      const origMessageChannel = Object.getOwnPropertyDescriptor(globalThis, 'MessageChannel')
+      const origResizeObserver = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver')
+      const origHash = window.location.hash
+
+      class InstantResizeObserver {
+        cb: () => void
+        constructor(cb: () => void) {
+          this.cb = cb
+        }
+        observe() {}
+        disconnect() {}
+      }
+      Object.defineProperty(globalThis, 'ResizeObserver', {
+        configurable: true,
+        writable: true,
+        value: InstantResizeObserver,
+      })
+
+      try {
+        // --- 场景 A：v1.0.16 旧宿主（无 #mp_bridge_nonce，即使存在 MessageChannel 也不转移端口） ---
+        window.location.hash = ''
+        const mcSpy = vi.fn()
+        Object.defineProperty(globalThis, 'MessageChannel', {
+          configurable: true,
+          writable: true,
+          value: mcSpy,
+        })
+
+        const v1Sent: Array<{ msg: Record<string, unknown>; transfer?: unknown[] }> = []
+        const v1Parent = {
+          postMessage: (msg: Record<string, unknown>, _origin?: string, transfer?: unknown[]) => {
+            v1Sent.push({ msg, transfer })
+            if (msg.type === 'ready') {
+              window.dispatchEvent(
+                new MessageEvent('message', {
+                  source: v1Parent as unknown as Window,
+                  data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'theme', theme: 'light' },
+                }),
+              )
+            } else if (msg.type === 'request' && msg.method === 'fetch') {
+              window.dispatchEvent(
+                new MessageEvent('message', {
+                  source: v1Parent as unknown as Window,
+                  data: {
+                    channel: MP_PLUGIN_BRIDGE_CHANNEL,
+                    version: 1,
+                    type: 'response',
+                    id: msg.id,
+                    ok: true,
+                    data: { ok: true, status: 200, body: '{"mode":"v1"}' },
+                  },
+                }),
+              )
+            }
+          },
+        }
+        Object.defineProperty(window, 'parent', { configurable: true, value: v1Parent })
+
+        const v1Bridge = hyruleMod.createIframeBridge('HyruleSubtitleStarter')
+        expect(v1Bridge.bridgeVersion).toBe(1)
+        expect(mcSpy).not.toHaveBeenCalled()
+        expect(v1Bridge.getTheme()).toBe('light')
+
+        const rootEl = document.createElement('div')
+        const stopV1Resize = hyruleMod.observeIframeHeight(rootEl, v1Bridge)
+        expect(await v1Bridge.fetchJSON('/status')).toEqual({ mode: 'v1' })
+        expect(v1Sent.some(s => s.msg.type === 'ready' && s.msg.version === 1)).toBe(true)
+        expect(v1Sent.some(s => s.msg.type === 'resize' && s.msg.version === 1)).toBe(true)
+        for (const rec of v1Sent) {
+          expect(rec.msg.version).toBe(1)
+          expect(rec.msg.nonce).toBeUndefined()
+          expect(rec.transfer).toBeUndefined()
+        }
+        stopV1Resize()
+        window.dispatchEvent(new Event('pagehide'))
+
+        // --- 场景 B：v2 新宿主（带 #mp_bridge_nonce，严格 version: 2 + nonce + MessageChannel 专属端口） ---
+        const v2Nonce = 'hyrule-v2-nonce-0123456789abcdef'
+        window.location.hash = `#${MP_PLUGIN_BRIDGE_NONCE_PARAM}=${v2Nonce}`
+
+        interface SimplePort {
+          onmessage: ((ev: { data: unknown }) => void) | null
+          postMessage: (data: unknown) => void
+          start: () => void
+          close: () => void
+          sent: Array<Record<string, unknown>>
+          closed: boolean
+        }
+        const channels: Array<{ port1: SimplePort; port2: SimplePort }> = []
+        class MockMC {
+          port1: SimplePort
+          port2: SimplePort
+          constructor() {
+            const make = (): SimplePort => ({
+              onmessage: null,
+              postMessage: () => {},
+              start: () => {},
+              close() {
+                this.closed = true
+              },
+              sent: [],
+              closed: false,
+            })
+            this.port1 = make()
+            this.port2 = make()
+            this.port1.postMessage = data => {
+              if (this.port1.closed || this.port2.closed) return
+              this.port1.sent.push(data as Record<string, unknown>)
+              this.port2.onmessage?.({ data })
+            }
+            this.port2.postMessage = data => {
+              if (this.port1.closed || this.port2.closed) return
+              this.port2.sent.push(data as Record<string, unknown>)
+              this.port1.onmessage?.({ data })
+            }
+            channels.push({ port1: this.port1, port2: this.port2 })
+          }
+        }
+        Object.defineProperty(globalThis, 'MessageChannel', {
+          configurable: true,
+          writable: true,
+          value: MockMC,
+        })
+
+        const v2WindowSent: Array<{ msg: Record<string, unknown>; transfer?: unknown[] }> = []
+        const v2Parent = {
+          postMessage: (msg: Record<string, unknown>, _origin?: string, transfer?: unknown[]) => {
+            v2WindowSent.push({ msg, transfer })
+            if (msg.type === 'ready' && transfer && transfer[0]) {
+              const hostPort = transfer[0] as SimplePort
+              hostPort.onmessage = ev => {
+                const req = ev.data as Record<string, unknown>
+                if (req.type === 'request' && req.method === 'fetch') {
+                  hostPort.postMessage({
+                    channel: MP_PLUGIN_BRIDGE_CHANNEL,
+                    version: 2,
+                    type: 'response',
+                    id: req.id,
+                    ok: true,
+                    data: { ok: true, status: 200, body: '{"mode":"v2"}' },
+                  })
+                }
+              }
+              hostPort.postMessage({
+                channel: MP_PLUGIN_BRIDGE_CHANNEL,
+                version: 2,
+                type: 'theme',
+                theme: 'dark',
+              })
+            }
+          },
+        }
+        Object.defineProperty(window, 'parent', { configurable: true, value: v2Parent })
+
+        const v2Bridge = hyruleMod.createIframeBridge('HyruleSubtitleStarter')
+        expect(v2Bridge.bridgeVersion).toBe(2)
+        expect(channels).toHaveLength(1)
+        expect(v2WindowSent).toHaveLength(1)
+        expect(v2WindowSent[0].msg).toEqual({
+          channel: MP_PLUGIN_BRIDGE_CHANNEL,
+          version: 2,
+          type: 'ready',
+          nonce: v2Nonce,
+        })
+        expect(v2WindowSent[0].transfer).toHaveLength(1)
+
+        const stopV2Resize = hyruleMod.observeIframeHeight(rootEl, v2Bridge)
+        expect(await v2Bridge.fetchJSON('/status')).toEqual({ mode: 'v2' })
+        // resize 与 request 均通过专属 MessagePort 携带 version: 2 + nonce 发出，不走 window.parent.postMessage
+        expect(v2WindowSent).toHaveLength(1)
+        expect(channels[0].port1.sent.some(m => m.type === 'resize' && m.version === 2 && m.nonce === v2Nonce)).toBe(true)
+        expect(channels[0].port1.sent.some(m => m.type === 'request' && m.version === 2 && m.nonce === v2Nonce)).toBe(true)
+
+        stopV2Resize()
+        window.dispatchEvent(new Event('pagehide'))
+        expect(channels[0].port1.sent.some(m => m.type === 'unload' && m.version === 2 && m.nonce === v2Nonce)).toBe(true)
+        expect(channels[0].port1.closed).toBe(true)
+      } finally {
+        window.location.hash = origHash
+        if (origParent) Object.defineProperty(window, 'parent', origParent)
+        if (origMessageChannel) Object.defineProperty(globalThis, 'MessageChannel', origMessageChannel)
+        if (origResizeObserver) Object.defineProperty(globalThis, 'ResizeObserver', origResizeObserver)
       }
     })
   })

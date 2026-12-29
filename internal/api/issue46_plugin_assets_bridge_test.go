@@ -191,9 +191,24 @@ ui:
 	if !strings.Contains(bridgeBody, "mpPluginBridge") || !strings.Contains(bridgeBody, "ResizeObserver") {
 		t.Fatalf("bridge.js 内容缺少 mpPluginBridge 或 ResizeObserver")
 	}
-	for _, token := range []string{"getTokens", "setProperty", "removeProperty", "colorScheme", "isSafeCssTokenName", "mp_bridge_nonce", "MessageChannel", "pagehide", "unload"} {
+	for _, token := range []string{
+		"getTokens",
+		"setProperty",
+		"removeProperty",
+		"colorScheme",
+		"isSafeCssTokenName",
+		"mp_bridge_nonce",
+		"MessageChannel",
+		"pagehide",
+		"unload",
+		"VERSION_V1",
+		"VERSION_V2",
+		"MP_PLUGIN_BRIDGE_LEGACY_VERSION",
+		"isV2Mode",
+		"protocolVersion",
+	} {
 		if !strings.Contains(bridgeBody, token) {
-			t.Fatalf("bridge.js 缺少设计令牌或文档导航隔离实现标识: %s", token)
+			t.Fatalf("bridge.js 缺少设计令牌、文档导航隔离或 v1/v2 自动协商实现标识: %s", token)
 		}
 	}
 	if strings.Contains(bridgeBody, "innerHTML") || strings.Contains(strings.ToLower(bridgeBody), "<style") {

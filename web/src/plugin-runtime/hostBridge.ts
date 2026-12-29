@@ -216,8 +216,23 @@ export interface PluginMountContext {
 }
 
 export const MP_PLUGIN_BRIDGE_CHANNEL = 'mp-plugin-bridge'
-export const MP_PLUGIN_BRIDGE_VERSION = 1
+export const MP_PLUGIN_BRIDGE_LEGACY_VERSION = 1
+export const MP_PLUGIN_BRIDGE_VERSION = 2
 export const MP_PLUGIN_BRIDGE_NONCE_PARAM = 'mp_bridge_nonce'
+
+export type PluginBridgeDiagnosticCode =
+  | 'legacy_v1'
+  | 'missing_nonce'
+  | 'invalid_nonce'
+  | 'handshake_timeout'
+
+export interface PluginBridgeDiagnostic {
+  code: PluginBridgeDiagnosticCode
+  message: string
+  generation: number
+  receivedVersion?: unknown
+  messageType?: string
+}
 
 export type PluginBridgeMethod =
   | 'fetch'
@@ -946,12 +961,15 @@ export interface AttachCommunityIframeBridgeOptions {
   onReady?: () => void
   onResize?: (height: number) => void
   onRevoked?: (reason: 'navigation' | 'unload' | 'dispose') => void
+  /** 协议版本不兼容或握手凭据异常时的限频结构化诊断回调（按文档代际 + 错误类型去重） */
+  onDiagnostic?: (diagnostic: PluginBridgeDiagnostic) => void
 }
 
 /**
- * 为 community 级沙箱 iframe 挂载 postMessage 受限能力桥。
- * 严格绑定文档代际（generation）、活跃 source WindowProxy、per-document 随机 nonce 与可选 MessageChannel 专属端口：
- * - 受信任文档必须先使用匹配的 nonce 完成 ready 握手，才允许调用 fetch/signUrl 等桥接方法；
+ * 为 community 级沙箱 iframe 挂载 postMessage 受限能力桥（Bridge v2）。
+ * 严格绑定协议版本（version === 2）、文档代际（generation）、活跃 source WindowProxy、per-document 随机 nonce 与可选 MessageChannel 专属端口：
+ * - 宿主绝不降级接受旧版 v1 请求；收到 version === 1、缺失 nonce 或 nonce 不匹配消息时严格拒绝，按文档代际/错误类型限频输出 console.warn（绝不打印任何 nonce 原值）并通知 onDiagnostic；
+ * - 受信任文档必须先使用 version === 2 与匹配的 nonce 完成 ready 握手，才允许调用 fetch/signUrl 等桥接方法；
  * - 若客户端在 ready 握手中转交 MessagePort，则后续所有双向通信物理隔离至该专属端口，不再经由 WindowProxy postMessage('*', ...)；
  * - 宿主绝不在任何出站消息（response/theme/refresh）中回传入站认证 nonce；
  * - 一旦检测到非宿主授权的文档导航（二次 load）、文档卸载（unload）或宿主重挂载/清理，
@@ -975,6 +993,29 @@ export function attachCommunityIframeBridge(
   let initialLoadObserved = false
   let revoked = false
   let disposed = false
+  const reportedDiagnostics = new Set<string>()
+
+  const reportDiagnostic = (
+    code: Exclude<PluginBridgeDiagnosticCode, 'handshake_timeout'>,
+    message: string,
+    receivedVersion?: unknown,
+    messageType?: string,
+  ) => {
+    const dedupeKey = `${generation}:${code}`
+    if (reportedDiagnostics.has(dedupeKey)) {
+      return
+    }
+    reportedDiagnostics.add(dedupeKey)
+    // 安全硬约束：告警日志严禁包含任何 expectedNonce 或客户端传入的 nonce 原值
+    console.warn(`[PluginBridge] ${message}`)
+    options.onDiagnostic?.({
+      code,
+      message,
+      generation,
+      receivedVersion,
+      messageType,
+    })
+  }
 
   const closeBoundPort = () => {
     const portToClose = boundPort
@@ -1124,7 +1165,48 @@ export function attachCommunityIframeBridge(
       | PluginBridgeReadyMessage
       | PluginBridgeUnloadMessage
 
-    if (typeof msg.nonce !== 'string' || !msg.nonce || !timingSafeEqualString(msg.nonce, expectedNonce)) {
+    const receivedVersion = (msg as { version?: unknown }).version
+    const messageType = typeof msg.type === 'string' ? msg.type : undefined
+
+    // 协议版本硬门禁：仅接受 Bridge v2，绝不降级执行 v1 或未知版本消息
+    if (receivedVersion !== MP_PLUGIN_BRIDGE_VERSION) {
+      if (receivedVersion === MP_PLUGIN_BRIDGE_LEGACY_VERSION || receivedVersion === undefined) {
+        reportDiagnostic(
+          'legacy_v1',
+          `插件 ${ctx.pluginId} 使用旧版 Bridge v1 协议（当前宿主强制要求 Bridge v2），已拒绝执行，请升级插件。`,
+          receivedVersion,
+          messageType,
+        )
+      } else {
+        const dedupeKey = `${generation}:unsupported_version:${String(receivedVersion)}`
+        if (!reportedDiagnostics.has(dedupeKey)) {
+          reportedDiagnostics.add(dedupeKey)
+          console.warn(
+            `[PluginBridge] 插件 ${ctx.pluginId} 发送了不支持的 Bridge 协议版本（收到 ${String(receivedVersion)}，期望 ${MP_PLUGIN_BRIDGE_VERSION}），已拒绝执行。`,
+          )
+        }
+      }
+      return
+    }
+
+    // 握手凭据硬门禁：v2 消息必须携带合法且常量时间比对一致的 per-document nonce
+    if (typeof msg.nonce !== 'string' || !msg.nonce.trim()) {
+      reportDiagnostic(
+        'missing_nonce',
+        `插件 ${ctx.pluginId} 的 Bridge v2 消息缺少握手凭据，已拒绝执行，请升级或检查插件桥接实现。`,
+        receivedVersion,
+        messageType,
+      )
+      return
+    }
+
+    if (!timingSafeEqualString(msg.nonce, expectedNonce)) {
+      reportDiagnostic(
+        'invalid_nonce',
+        `插件 ${ctx.pluginId} 的 Bridge v2 握手凭据校验失败，已拒绝执行。`,
+        receivedVersion,
+        messageType,
+      )
       return
     }
 

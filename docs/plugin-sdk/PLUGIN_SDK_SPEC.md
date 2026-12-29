@@ -919,13 +919,34 @@ export interface PluginMountContext {
   - 客户端 `bridge.js` 对变量名（仅限 `--[a-z0-9-]+`）与样式值执行严格白名单校验后，直接通过 `document.documentElement.style.setProperty(...)` 写入根节点并同步更新 `document.documentElement.dataset.theme` 与 `document.documentElement.style.colorScheme`（严禁注入 `<style>` HTML 或放宽 `sandbox`），社区插件**零改动**即可直接使用 `var(--bg-surface)`、`var(--fg-primary)`、`var(--border-hairline)` 等主站语义令牌；Canvas/图表类插件亦可调用 `bridge.getTokens()` 同步获取当前生效令牌的浅拷贝。
   - **面板可用高度**：宿主通过同一通道下发 `--mp-panel-available-height`（像素值），表示从 iframe 顶部到页面内容区底部的剩余高度，随窗口和布局变化更新。需要铺满内容区的插件可在内容根节点使用 `min-block-size: var(--mp-panel-available-height, 0px)`，允许详情按内容继续展开。若需从长详情缩回列表，使用 `ResizeObserver` 观察内容根节点并通过 `bridge.reportHeight` 上报实测高度，避免把 iframe 自身高度作为内容下限。
   - **兼容旧版宿主建议**：若插件需向下兼容尚未下发 `tokens` 或未暴露 `getTheme` / `getTokens` 的旧版宿主，建议对方法做特性探测（`typeof bridge?.getTheme === 'function'`、`typeof bridge?.getTokens === 'function'`）并为异步调用附加 `.catch(...)` 兜底，同时在插件 CSS 中保留基础回退色值（如 `color: var(--fg-primary, #181a22)`）。
-- **`postMessage` 协议**（双向 `mp-plugin-bridge` v1 通道，绑定 per-document `nonce`、文档代际与 `MessageChannel` 专属端口物理隔离）：
-  - **文档握手凭据与专属端口**：宿主在渲染受信任沙箱 iframe 时通过 URL fragment `#mp_bridge_nonce=<nonce>` 下发不可预测的随机凭据（不经 HTTP 发送、不进入 Referer、302 跳转自动保留，跨文档导航至外部页面后失效）。官方 `/api/v1/plugin/bridge.js` 自动读取该 `nonce` 并在首次 `ready` 握手时通过 `MessageChannel` 将 `port2` 转移给宿主；此后全部 `request`/`response`/`theme`/`refresh`/`resize`/`unload` 均经由该文档专属 `MessagePort` 物理隔离通信，宿主**绝不在出站消息中回传入站认证 `nonce`**。未完成匹配握手或文档发生自导航/卸载后，宿主立即递增代际、关闭专属端口并永久作废旧会话，丢弃在途 pending 响应并拒绝后续所有调用。
-  - iframe -> 宿主请求：`{ channel: 'mp-plugin-bridge', version: 1, type: 'request', id, nonce, method: 'fetch' | 'callAction' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'getTokens' | 'openLogModal', payload }`（其中 `callAction` 严格限定至本插件 `/api/v1/plugin/<id>/action/*`，member-view 普通成员场景遵循 `manifest.action_routes` `min_role: user` 白名单）
-  - 宿主 -> iframe 响应：`{ channel: 'mp-plugin-bridge', version: 1, type: 'response', id, ok: true, data }` 或 `{ ..., ok: false, error }`（不含 `nonce`）
-  - iframe -> 宿主就绪/高度/卸载：`{ channel: 'mp-plugin-bridge', version: 1, type: 'ready', nonce }`（附带转移 `MessagePort`）、`{ channel: 'mp-plugin-bridge', version: 1, type: 'resize', height, nonce }`、`{ channel: 'mp-plugin-bridge', version: 1, type: 'unload', nonce }`
-  - 宿主 -> iframe 主题与设计令牌推送：`{ channel: 'mp-plugin-bridge', version: 1, type: 'theme', theme: 'dark' | 'light', colorScheme: 'dark' | 'light', tokens: Record<string, string> }`（不含 `nonce`）
+- **`postMessage` 协议（Bridge v2）**：双向 `mp-plugin-bridge` **v2**（`version: 2`）通道，强制绑定 per-document `nonce`、单调文档代际与 `MessageChannel` 专属端口物理隔离：
+  - **文档握手凭据与专属端口**：宿主在渲染受信任沙箱 iframe 时通过 URL fragment `#mp_bridge_nonce=<nonce>` 下发不可预测的 128-bit 随机凭据（不经 HTTP 发送、不进入 Referer、302 跳转自动保留，跨文档导航至外部页面后失效）。官方 `/api/v1/plugin/bridge.js` 会自动探测 `#mp_bridge_nonce`：检测到非空 `nonce` 时进入 **Bridge v2 模式**，在首次 `ready` 握手时发送 `version: 2` + `nonce` 并通过 `MessageChannel` 将 `port2` 转移给宿主；此后全部 `request`/`response`/`theme`/`refresh`/`resize`/`unload` 均经由该文档专属 `MessagePort` 物理隔离通信，宿主**绝不在出站消息中回传入站认证 `nonce`**。
+  - **导航/卸载自动吊销与宿主演示诊断**：宿主仅接受 `version: 2` 且 `nonce` 常量时间比对通过的消息（绝不降级接受无 `nonce` 的 v1 请求）。一旦收到 `version: 1`、缺失/无效 `nonce`、或 `iframe` 加载完成但超过握手超时未收到有效 v2 `ready`，宿主会输出限频控制台告警（绝不打印 `nonce` 原值）并在插件界面展示非阻塞中文诊断横幅；当文档触发二次 `load`（非授权导航）或 `pagehide`/`unload` 时，宿主立即递增代际、关闭专属端口并永久作废旧会话、丢弃在途 pending 响应，同时在宿主 UI 展示安全断开告警并提供「重新加载」恢复入口。
+  - iframe -> 宿主请求：`{ channel: 'mp-plugin-bridge', version: 2, type: 'request', id, nonce, method: 'fetch' | 'callAction' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'getTokens' | 'openLogModal', payload }`（其中 `callAction` 严格限定至本插件 `/api/v1/plugin/<id>/action/*`，member-view 普通成员场景遵循 `manifest.action_routes` `min_role: user` 白名单）
+  - 宿主 -> iframe 响应：`{ channel: 'mp-plugin-bridge', version: 2, type: 'response', id, ok: true, data }` 或 `{ ..., ok: false, error }`（不含 `nonce`）
+  - iframe -> 宿主就绪/高度/卸载：`{ channel: 'mp-plugin-bridge', version: 2, type: 'ready', nonce }`（附带转移 `MessagePort`）、`{ channel: 'mp-plugin-bridge', version: 2, type: 'resize', height, nonce }`、`{ channel: 'mp-plugin-bridge', version: 2, type: 'unload', nonce }`
+  - 宿主 -> iframe 主题与设计令牌推送：`{ channel: 'mp-plugin-bridge', version: 2, type: 'theme', theme: 'dark' | 'light', colorScheme: 'dark' | 'light', tokens: Record<string, string> }`（不含 `nonce`）
   - 文件上传：`fetch` payload 支持 `headers: { 'Content-Type': 'multipart/form-data; boundary=...' }` + `body: '<base64>'` + `bodyEncoding: 'base64'`，由宿主还原二进制 `ArrayBuffer` 代发至 `/api/v1/plugin/proxy/<id>/...`，返回 `{ status, statusText, ok, headers, body, bodyEncoding: 'text' | 'base64' }`。
+
+#### 8.2.1 Breaking Change 与迁移指南（Bridge v1 → v2）
+
+> **Breaking Change**：MoviePilot-Neo-Go `v1.0.16` 宿主使用 **Bridge v1**（无 `#mp_bridge_nonce`、忽略 `event.ports`、经 `window.postMessage` 回复 `version: 1`）。自下一正式版（`v1.0.17`）起，宿主强制启用 **Bridge v2**，**绝不降级接受无 `nonce` 的 v1 请求**；未升级的旧版 inline iframe 插件在新宿主上将被拒绝并在宿主界面提示协议不兼容，请按下方顺序平滑迁移。
+
+1. **推荐零中断迁移顺序（先升插件，再升宿主）**：
+   - **第一步（升级插件）**：将社区 / 混合模式插件的客户端脚本更新至新版官方 `bridge.js`（直接引用宿主 `/api/v1/plugin/bridge.js` 或随包同步新版 `docs/plugin-sdk/bridge.js`）。新版 `bridge.js` 启动时自动探测 `window.location.hash` 中的 `#mp_bridge_nonce`：
+     - 在 `v1.0.16` 等旧版宿主（无 `#mp_bridge_nonce`）下，自动进入 **v1 兼容模式**：所有出站消息发送 `version: 1` 且不附带 `nonce`，**不创建也不转移 `MessagePort`**，持续经 `window.postMessage` 完成握手与全部收发；
+     - 在 `v1.0.17+` 新宿主（带非空 `#mp_bridge_nonce`）下，自动启用 **v2 模式**：发送 `version: 2` + `nonce` 并在 `ready` 时经 `MessageChannel` 转移 `port2` 进入专属端口物理隔离。
+   - **第二步（升级宿主）**：确认插件已完成更新后升级主程序至 `v1.0.17+`，全程零中断切换至 Bridge v2。
+2. **自研 inline iframe 插件迁移要求**（未使用官方 `bridge.js`，自行编写 `postMessage` 的插件）：
+   - 在文档初始化阶段解析 `window.location.hash` 中的 `#mp_bridge_nonce=<nonce>`，仅保存在闭包变量中（严禁挂载到 `window` 全局对象或打印到日志）；
+   - 按是否提取到非空 `nonce` 自动协商协议：
+     - **v2 模式（存在非空 `nonce`）**：所有出站消息使用 `version: 2` 并附带 `nonce`；在支持 `MessageChannel` 时创建通道并在 `ready` 中经 `parent.postMessage(..., '*', [port2])` 转移端口，后续仅经专属端口收发；
+     - **v1 兼容模式（无 `nonce`）**：所有出站消息使用 `version: 1`、不附带 `nonce`、不转移 `MessagePort`，持续经 `window.postMessage` 通信；
+   - 严格先发 `ready` 握手再发 `resize` / `request`，不假设宿主出站消息中包含 `nonce`；
+   - 监听 `window` 的 `pagehide` 事件：v2 模式下发送 `{ channel: 'mp-plugin-bridge', version: 2, type: 'unload', nonce }` 并立即关闭 `MessagePort`。
+3. **`min_core_version` 版本声明建议**：
+   - 采用新版官方 `bridge.js` 或已实现 v1/v2 自动协商的插件，可同时兼容 `v1.0.16` 与 `v1.0.17+`，**无需**为 Bridge v2 抬高 `min_core_version`；
+   - 若插件仅支持 Bridge v2（不提供 v1 兼容模式），沿用标准 SemVer 规则：预发布测试期（对应 `v1.0.17-dev.<sha>` / `v1.0.17-beta.<sha>` 构建）可声明 `min_core_version: "1.0.17-0"`，待正式版发布后再对齐为 `min_core_version: "1.0.17"`。
 
 最小可用社区插件 `ui/panel.html` 示例（约 35 行，直接复用宿主自动注入的设计令牌并兼容旧版宿主）：
 
