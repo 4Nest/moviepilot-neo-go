@@ -28,8 +28,10 @@ COLLAPSE_AFTER_LENGTH = 1200
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 _MD_BOLD_RE = re.compile(r"\*\*([^*\n]+)\*\*")
-_HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
-_SKIP_SECTION_KEYWORDS = ("docker 镜像", "镜像更新", "镜像地址", "docker image")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_SKIP_SECTION_KEYWORDS = ("docker 镜像", "镜像更新", "镜像地址", "docker image", "镜像拉取")
+_WRAPPER_HEADING_KEYWORDS = ("重点更新", "更新日志", "更新内容", "changelog", "what's changed")
+_PINNED_SECTION_KEYWORDS = ("核心亮点", "版本亮点", "highlights", "breaking", "升级提示", "升级顺序", "重要提示")
 
 
 def _text_length(text: str) -> int:
@@ -44,12 +46,41 @@ def _clean_markdown_line(text: str) -> str:
     return cleaned.strip()
 
 
-def _parse_release_lines(notes: str) -> list[str]:
-    """解析 Release Notes，同时兼容纯 `- ` 列表与带标题/代码块的 GitHub Release Markdown。"""
-    bullet_items: list[str] = []
-    paragraph_items: list[str] = []
+def _is_wrapper_heading(title: str) -> bool:
+    """识别纯外层包装标题（如版本号大标题、'重点更新'），避免渲染为空分节。"""
+    low = title.strip().lower()
+    if any(kw in low for kw in _WRAPPER_HEADING_KEYWORDS):
+        return True
+    if low.startswith("moviepilot") or re.fullmatch(r"v?\d+\.\d+\.\d+(?:[-+][\w.]+)?", low):
+        return True
+    return False
+
+
+def _is_pinned_section(title: str) -> bool:
+    """识别需要始终置顶默认展开的亮点或升级提示章节。"""
+    low = title.strip().lower()
+    return any(kw in low for kw in _PINNED_SECTION_KEYWORDS)
+
+
+def _parse_release_sections(notes: str) -> list[tuple[str, list[str]]]:
+    """解析 Release Notes 为按章节分组的结构 `[(section_title, [items...])]`，跳过 Docker 镜像块。"""
+    sections: list[tuple[str, list[str]]] = []
+    cur_title = ""
+    cur_bullets: list[str] = []
+    cur_paras: list[str] = []
     in_code_fence = False
     skip_section = False
+
+    def flush() -> None:
+        nonlocal cur_bullets, cur_paras
+        picked = cur_bullets if cur_bullets else cur_paras
+        if picked:
+            if sections and sections[-1][0] == cur_title:
+                sections[-1][1].extend(picked)
+            else:
+                sections.append((cur_title, list(picked)))
+        cur_bullets = []
+        cur_paras = []
 
     for raw_line in notes.splitlines():
         stripped = raw_line.strip()
@@ -61,8 +92,14 @@ def _parse_release_lines(notes: str) -> list[str]:
 
         heading_match = _HEADING_RE.match(stripped)
         if heading_match:
-            heading_text = heading_match.group(1).strip().lower()
-            skip_section = any(keyword in heading_text for keyword in _SKIP_SECTION_KEYWORDS)
+            flush()
+            heading_text = _clean_markdown_line(heading_match.group(2))
+            low = heading_text.lower()
+            skip_section = any(keyword in low for keyword in _SKIP_SECTION_KEYWORDS)
+            if skip_section or _is_wrapper_heading(heading_text):
+                cur_title = ""
+            else:
+                cur_title = heading_text
             continue
 
         if skip_section or stripped in {"---", "***", "___"}:
@@ -71,16 +108,21 @@ def _parse_release_lines(notes: str) -> list[str]:
         if stripped.startswith("- ") or stripped.startswith("* "):
             item = _clean_markdown_line(stripped[2:])
             if item:
-                bullet_items.append(item)
+                cur_bullets.append(item)
         else:
             item = _clean_markdown_line(stripped)
             if item:
-                paragraph_items.append(item)
+                cur_paras.append(item)
 
-    items = bullet_items if bullet_items else paragraph_items
-    if not items:
+    flush()
+    if not sections:
         raise ValueError("发布说明不能为空，请至少提供一条有效更新内容")
-    return items
+    return sections
+
+
+def _parse_release_lines(notes: str) -> list[str]:
+    """解析 Release Notes 为扁平条目列表（兼容旧调用方）。"""
+    return [item for _, items in _parse_release_sections(notes) for item in items]
 
 
 def _format_rich_inline(text: str) -> str:
@@ -99,9 +141,31 @@ def _format_rich_note_item(item: str) -> str:
     return f"<li>{_format_rich_inline(item)}</li>"
 
 
+def _render_rich_sections_html(sections: list[tuple[str, list[str]]], truncated: bool = False) -> str:
+    """将分节变更列表渲染为结构化 HTML（保留小节标题与列表层级）。"""
+    blocks: list[str] = []
+    has_named = any(title for title, _ in sections)
+    for idx, (title, items) in enumerate(sections):
+        if not items:
+            continue
+        li_html = [_format_rich_note_item(item) for item in items]
+        if truncated and idx == len(sections) - 1:
+            li_html.append("<li>…更多改动请查看完整更新日志。</li>")
+        ul_html = f"<ul>{''.join(li_html)}</ul>"
+        if title:
+            blocks.append(f"<p><b>{_format_rich_inline(title)}</b></p>\n{ul_html}")
+        elif has_named:
+            blocks.append(f"<p><b>其他更新</b></p>\n{ul_html}")
+        else:
+            blocks.append(ul_html)
+    if truncated and not blocks:
+        blocks.append("<ul><li>…更多改动请查看完整更新日志。</li></ul>")
+    return "\n".join(blocks)
+
+
 def _render_rich_html(
     version: str,
-    selected_items: list[str],
+    selected_sections: list[tuple[str, list[str]]],
     total_count: int,
     collapsed: bool,
     repository_url: str,
@@ -109,25 +173,46 @@ def _render_rich_html(
     ghcr_image: str,
     truncated: bool = False,
 ) -> str:
-    """组装符合 Telegram Bot API 10.1+ 规范的正式版 Rich HTML 卡片。"""
+    """组装符合 Telegram Bot API 10.1+ 规范的正式版 Rich HTML 卡片（支持核心亮点直展 + 分节明细清晰排版）。"""
     escaped_version = html.escape(version, quote=True)
     release_url = f"{repository_url}/releases/tag/{quote(version, safe='')}"
     docker_hub_url = f"https://hub.docker.com/r/{docker_hub_image}"
     docker_hub_pull = f"docker pull {docker_hub_image}:latest"
     ghcr_pull = f"docker pull {ghcr_image}:latest"
 
-    list_items = [_format_rich_note_item(item) for item in selected_items]
-    if truncated:
-        list_items.append("<li>…更多改动请查看完整更新日志。</li>")
-    notes_list_html = f"<ul>{''.join(list_items)}</ul>"
+    pinned_sections = [(t, items) for t, items in selected_sections if t and _is_pinned_section(t) and items]
+    detail_sections = [(t, items) for t, items in selected_sections if not (t and _is_pinned_section(t)) and items]
 
-    if collapsed:
-        notes_section = (
-            f"<details><summary>✨ 更新内容（共 {total_count} 项）</summary>"
-            f"{notes_list_html}</details>"
-        )
+    parts: list[str] = []
+    if pinned_sections:
+        parts.append(_render_rich_sections_html(pinned_sections, truncated=truncated and not detail_sections))
+        if detail_sections:
+            detail_count = sum(len(items) for _, items in detail_sections)
+            named_detail_count = sum(1 for t, _ in detail_sections if t)
+            detail_html = _render_rich_sections_html(detail_sections, truncated=truncated)
+            if collapsed:
+                summary_label = (
+                    f"📋 完整更新清单（{named_detail_count} 个模块 · 共 {detail_count} 项）"
+                    if named_detail_count >= 2
+                    else f"📋 完整更新清单（共 {detail_count} 项）"
+                )
+                parts.append(f"<details><summary>{summary_label}</summary>{detail_html}</details>")
+            else:
+                parts.append(detail_html)
     else:
-        notes_section = f"<p><b>✨ 更新内容</b></p>\n{notes_list_html}"
+        body_html = _render_rich_sections_html(selected_sections, truncated=truncated)
+        if collapsed:
+            parts.append(
+                f"<details><summary>✨ 更新内容（共 {total_count} 项）</summary>{body_html}</details>"
+            )
+        else:
+            has_named = any(title for title, _ in selected_sections)
+            if has_named:
+                parts.append(body_html)
+            else:
+                parts.append(f"<p><b>✨ 更新内容</b></p>\n{body_html}")
+
+    notes_section = "\n".join(parts)
 
     meta_table = (
         "<table bordered striped compact>"
@@ -173,6 +258,20 @@ def _render_rich_html(
     )
 
 
+def _trim_sections_to_count(sections: list[tuple[str, list[str]]], limit: int) -> list[tuple[str, list[str]]]:
+    """按条目上限依次保留各分节前缀。"""
+    out: list[tuple[str, list[str]]] = []
+    remain = limit
+    for title, items in sections:
+        if remain <= 0:
+            break
+        take = items[:remain]
+        if take:
+            out.append((title, take))
+            remain -= len(take)
+    return out
+
+
 def build_rich_release_payload(
     version: str,
     notes: str,
@@ -182,18 +281,19 @@ def build_rich_release_payload(
     ghcr_image: str = GHCR_IMAGE,
 ) -> dict[str, Any]:
     """生成 Telegram Bot API 10.1+ `sendRichMessage` 正式版公告载荷，超长自动按条裁剪不截断文本。"""
-    items = _parse_release_lines(notes)
+    sections = _parse_release_sections(notes)
+    all_items = [item for _, items in sections for item in items]
     repository_url = f"https://github.com/{quote(repository, safe='/')}"
     if _text_length(version) > 128:
         raise ValueError("版本号过长")
 
-    plain_body_len = _text_length("\n\n".join(items))
-    collapsed = len(items) > COLLAPSE_AFTER_ITEMS or plain_body_len > COLLAPSE_AFTER_LENGTH
+    plain_body_len = _text_length("\n\n".join(all_items))
+    collapsed = len(all_items) > COLLAPSE_AFTER_ITEMS or plain_body_len > COLLAPSE_AFTER_LENGTH
 
     rich_html = _render_rich_html(
         version=version,
-        selected_items=items,
-        total_count=len(items),
+        selected_sections=sections,
+        total_count=len(all_items),
         collapsed=collapsed,
         repository_url=repository_url,
         docker_hub_image=docker_hub_image,
@@ -201,12 +301,12 @@ def build_rich_release_payload(
         truncated=False,
     )
     if len(rich_html) > RICH_SAFE_HTML_LENGTH:
-        selected: list[str] = []
-        for item in items:
+        kept_count = 0
+        for count in range(1, len(all_items) + 1):
             candidate = _render_rich_html(
                 version=version,
-                selected_items=[*selected, item],
-                total_count=len(items),
+                selected_sections=_trim_sections_to_count(sections, count),
+                total_count=len(all_items),
                 collapsed=True,
                 repository_url=repository_url,
                 docker_hub_image=docker_hub_image,
@@ -215,11 +315,11 @@ def build_rich_release_payload(
             )
             if len(candidate) > RICH_SAFE_HTML_LENGTH:
                 break
-            selected.append(item)
+            kept_count = count
         rich_html = _render_rich_html(
             version=version,
-            selected_items=selected,
-            total_count=len(items),
+            selected_sections=_trim_sections_to_count(sections, kept_count),
+            total_count=len(all_items),
             collapsed=True,
             repository_url=repository_url,
             docker_hub_image=docker_hub_image,
@@ -237,6 +337,49 @@ def build_rich_release_payload(
     }
 
 
+def _format_legacy_line_html(item: str) -> str:
+    """格式化经典 HTML 单条要点（加粗中文冒号主题前缀并安全转义）。"""
+    sep_index = item.find("：")
+    if 0 < sep_index <= 64:
+        topic = html.escape(item[:sep_index])
+        detail = html.escape(item[sep_index + 1:])
+        return f"• <b>{topic}</b>：{detail}"
+    return f"• {html.escape(item)}"
+
+
+def _render_legacy_sections(
+    sections: list[tuple[str, list[str]]],
+    truncated: bool = False,
+) -> tuple[str, str]:
+    """同时生成经典 HTML 所需的 (plain_text, html_text)，保留分节层级与安全转义。"""
+    plain_blocks: list[str] = []
+    html_blocks: list[str] = []
+    has_named = any(title for title, _ in sections)
+    for idx, (title, items) in enumerate(sections):
+        if not items:
+            continue
+        p_lines: list[str] = []
+        h_lines: list[str] = []
+        if title:
+            p_lines.append(f"▸ {title}")
+            h_lines.append(f"<b>▸ {html.escape(title)}</b>")
+        elif has_named:
+            p_lines.append("▸ 其他更新")
+            h_lines.append("<b>▸ 其他更新</b>")
+        for item in items:
+            p_lines.append(f"• {item}")
+            h_lines.append(_format_legacy_line_html(item))
+        if truncated and idx == len(sections) - 1:
+            p_lines.append("…更多改动请查看完整更新日志。")
+            h_lines.append("…更多改动请查看完整更新日志。")
+        plain_blocks.append("\n".join(p_lines))
+        html_blocks.append("\n".join(h_lines))
+    if truncated and not plain_blocks:
+        plain_blocks.append("…更多改动请查看完整更新日志。")
+        html_blocks.append("…更多改动请查看完整更新日志。")
+    return "\n\n".join(plain_blocks), "\n\n".join(html_blocks)
+
+
 def build_release_payload(
     version: str,
     notes: str,
@@ -245,38 +388,54 @@ def build_release_payload(
     docker_hub_image: str = DOCKER_HUB_IMAGE,
     ghcr_image: str = GHCR_IMAGE,
 ) -> dict[str, Any]:
-    """生成经典 `sendMessage`（HTML）公告载荷，用于向下兼容自动降级；安全保留改动文本与完整条目。"""
-    items = _parse_release_lines(notes)
-    entries = [f"• {item}" for item in items]
+    """生成经典 `sendMessage`（HTML）公告载荷，用于向下兼容自动降级；保留分节结构并安全裁剪。"""
+    sections = _parse_release_sections(notes)
+    all_items = [item for _, items in sections for item in items]
     image_tag = version
-    header = f"🎬 MoviePilot-Neo-Go {version}\n正式版发布"
+    header = f"🎬 MoviePilot-Neo-Go {version}\n正式版发布\n\n✨ 更新内容"
     footer = (
         f"\n\n🐳 镜像更新\n"
         f"docker pull {docker_hub_image}:latest\n"
         f"docker pull {ghcr_image}:latest\n\n"
         f"🏷 标签 latest · {image_tag} · {SUPPORTED_PLATFORMS_LABEL}"
     )
-    summary = "…更多改动请查看完整更新日志。"
-    selected = entries
-    # Telegram 限制的是解析格式后的文本长度，不能将 HTML 标签或转义字符重复计数。
-    if _text_length(header + "\n\n" + "\n\n".join(entries) + footer) > MAX_MESSAGE_LENGTH:
-        selected = []
-        for entry in entries:
-            candidate = header + "\n\n" + "\n\n".join([*selected, entry, summary]) + footer
-            if _text_length(candidate) > MAX_MESSAGE_LENGTH:
+
+    selected_sections = sections
+    truncated = False
+    plain_body, html_body = _render_legacy_sections(selected_sections, truncated=False)
+    if _text_length(header + "\n" + plain_body + footer) > MAX_MESSAGE_LENGTH:
+        kept_count = 0
+        for count in range(1, len(all_items) + 1):
+            cand_plain, _ = _render_legacy_sections(_trim_sections_to_count(sections, count), truncated=True)
+            if _text_length(header + "\n" + cand_plain + footer) > MAX_MESSAGE_LENGTH:
                 break
-            selected.append(entry)
-        selected.append(summary)
-    body = "\n\n".join(selected)
-    if _text_length(header + "\n\n" + body + footer) > MAX_MESSAGE_LENGTH:
+            kept_count = count
+        selected_sections = _trim_sections_to_count(sections, kept_count)
+        truncated = True
+        plain_body, html_body = _render_legacy_sections(selected_sections, truncated=True)
+
+    if _text_length(header + "\n" + plain_body + footer) > MAX_MESSAGE_LENGTH:
         raise ValueError("版本号过长")
-    formatted_body = html.escape(body)
-    if len(selected) > COLLAPSE_AFTER_ITEMS or _text_length(body) > COLLAPSE_AFTER_LENGTH:
-        formatted_body = f"<blockquote expandable>{formatted_body}</blockquote>"
+
+    pinned_sections = [(t, items) for t, items in selected_sections if t and _is_pinned_section(t) and items]
+    detail_sections = [(t, items) for t, items in selected_sections if not (t and _is_pinned_section(t)) and items]
+    should_collapse = len(all_items) > COLLAPSE_AFTER_ITEMS or _text_length(plain_body) > COLLAPSE_AFTER_LENGTH
+
+    if pinned_sections and detail_sections and should_collapse:
+        _, pinned_html = _render_legacy_sections(pinned_sections, truncated=False)
+        _, detail_html = _render_legacy_sections(detail_sections, truncated=truncated)
+        formatted_body = f"{pinned_html}\n\n<blockquote expandable>{detail_html}</blockquote>"
+    elif should_collapse:
+        formatted_body = f"<blockquote expandable>{html_body}</blockquote>"
+    else:
+        formatted_body = html_body
+
+    has_pinned_heading = bool(pinned_sections)
+    notes_title_line = "" if has_pinned_heading else "<b>✨ 更新内容</b>\n"
     text = (
         f"🎬 <b>MoviePilot-Neo-Go</b> <code>{html.escape(version)}</code>\n"
         f"<b>正式版发布</b>\n\n"
-        f"<b>✨ 更新内容</b>\n{formatted_body}\n\n"
+        f"{notes_title_line}{formatted_body}\n\n"
         f"<b>🐳 镜像更新</b>\n"
         f"<code>docker pull {html.escape(docker_hub_image)}:latest</code>\n"
         f"<code>docker pull {html.escape(ghcr_image)}:latest</code>\n\n"

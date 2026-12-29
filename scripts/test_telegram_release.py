@@ -134,6 +134,34 @@ class TelegramReleaseTests(unittest.TestCase):
             self.assertIn("rich_message", json.loads(rich_out.read_text(encoding="utf-8")))
             self.assertIn("text", json.loads(legacy_out.read_text(encoding="utf-8")))
 
+    def test_pinned_highlights_stay_expanded_with_grouped_details(self) -> None:
+        notes = (
+            "## ✨ 核心亮点\n"
+            "- **原生接入光鸭云盘**：扫码授权、MD5/GCID 秒传与 302 直链全栈贯通\n"
+            "- **115 Cookie 全链路操作**：支持 Cookie 通道上传、秒传、重命名与移动\n\n"
+            "## ☁️ 云盘与 STRM\n"
+            "- **多云通用限速**：目录与直链 QPS 同步热生效\n"
+            "- **光鸭目录缓存修复**：按路径浏览不再串写根目录缓存\n\n"
+            "## 🔎 站点、识别与订阅\n"
+            "- **站点熔断升级**：支持阶梯退避与 `/etc/hosts` 热切\n"
+            "- **大词表试跑修复**：改走 POST 请求体彻底消除 414\n"
+            "- **观众站适配**：支持新版卡片式站内信与评论正文补抓\n"
+        )
+        rich = build_rich_release_payload("v1.0.17", notes, "4Nest/moviepilot-neo-go")
+        rich_html = rich["rich_message"]["html"]
+        self.assertIn("<p><b>✨ 核心亮点</b></p>", rich_html)
+        self.assertIn("<details><summary>📋 完整更新清单（2 个模块 · 共 5 项）</summary>", rich_html)
+        self.assertIn("<p><b>☁️ 云盘与 STRM</b></p>", rich_html)
+        self.assertIn("<p><b>🔎 站点、识别与订阅</b></p>", rich_html)
+        # 核心亮点必须位于 details 折叠块之前（始终默认展开可见）
+        self.assertLess(rich_html.index("✨ 核心亮点"), rich_html.index("<details>"))
+
+        legacy = build_release_payload("v1.0.17", notes, "4Nest/moviepilot-neo-go")
+        legacy_text = legacy["text"]
+        self.assertIn("<b>▸ ✨ 核心亮点</b>", legacy_text)
+        self.assertIn("<blockquote expandable>", legacy_text)
+        self.assertLess(legacy_text.index("✨ 核心亮点"), legacy_text.index("<blockquote expandable>"))
+
 
 if __name__ == "__main__":
     unittest.main()
