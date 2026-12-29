@@ -445,6 +445,12 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 		}
 		return nil, fmt.Errorf("插件 %s 初始化被拒绝: %s", manifest.ID, msg)
 	}
+	if initResp.CronJobs != nil {
+		if err := validateCronJobs(initResp.CronJobs, false); err != nil {
+			cleanupFailedLaunch()
+			return nil, fmt.Errorf("插件 %s 初始化返回的定时任务无效: %w", manifest.ID, err)
+		}
+	}
 
 	rt := &binaryRuntime{
 		cmd:        cmd,
@@ -488,9 +494,12 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 		mp.sidebarNav = initResp.SidebarNav
 	}
 	if initResp.CronJobs != nil {
-		mp.cronJobs = initResp.CronJobs
+		mp.cronJobs = append([]pluginsdk.CronJobSpec(nil), initResp.CronJobs...)
 	}
 	mp.mu.Unlock()
+	if initResp.CronJobs != nil {
+		m.clearPluginCronInvalidWarns(manifest.ID)
+	}
 	// 若启动握手期间无更新的配置提交，清理已被本次 Init 覆盖的旧脏标记；否则保留给后续同步。
 	if m.configRevision(manifest.StorageNamespace) == startCfgRev {
 		mp.clearRuntimeStatusDirtyUpTo(startCfgRev)
@@ -697,7 +706,12 @@ func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialW
 					continue
 				}
 				healthFails = 0
+				var invalidCronErr error
+				if hResp.CronJobs != nil {
+					invalidCronErr = validateCronJobs(hResp.CronJobs, true)
+				}
 				curRev := m.configRevision(ns)
+				cronUpdated := false
 				mp.mu.Lock()
 				// 仅当实例代际一致且心跳飞行期间配置版本未推进时，才写回运行态字段，防止旧心跳快照覆写新 Init 结果。
 				if mp.runtime == rt && mp.runtimeGen == gen && mp.state == StateRunning && curRev == preRev && curRev >= mp.runtimeStatusRev {
@@ -705,8 +719,9 @@ func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialW
 					if hResp.SidebarNav != nil {
 						mp.sidebarNav = hResp.SidebarNav
 					}
-					if hResp.CronJobs != nil {
-						mp.cronJobs = hResp.CronJobs
+					if hResp.CronJobs != nil && invalidCronErr == nil {
+						mp.cronJobs = append([]pluginsdk.CronJobSpec(nil), hResp.CronJobs...)
+						cronUpdated = true
 					}
 					mp.runtimeStatusRev = curRev
 				}
@@ -714,6 +729,11 @@ func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialW
 					mp.consecutiveCrashes = 0
 				}
 				mp.mu.Unlock()
+				if invalidCronErr != nil {
+					m.warnInvalidCron("health", pid, "", "", invalidCronErr, time.Now())
+				} else if cronUpdated {
+					m.clearPluginCronInvalidWarns(pid)
+				}
 			}
 		}
 	}

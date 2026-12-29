@@ -302,12 +302,15 @@ type Manager struct {
 	eventSeq      atomic.Uint64
 	eventBusUnsub func()
 
-	cronCancel       context.CancelFunc
-	cronDone         chan struct{}
-	cronTickInterval time.Duration // 默认 30s，测试可覆写
-	cronInFlightMu   sync.Mutex
-	cronInFlightSeq  uint64
-	cronInFlight     map[string]cronFlightEntry // key: lower(pluginID)+":"+jobID 单飞表（BUG-256 / LOOP1-06）
+	cronCancel        context.CancelFunc
+	cronDone          chan struct{}
+	cronTickInterval  time.Duration // 默认 30s，测试可覆写
+	cronInFlightMu    sync.Mutex
+	cronInFlightSeq   uint64
+	cronInFlight      map[string]cronFlightEntry // key: lower(pluginID)+":"+jobID 单飞表（BUG-256 / LOOP1-06）
+	cronWarnMu        sync.Mutex
+	cronWarnCooldown  time.Duration // 非法 Cron 告警去重冷却窗口（默认 30m，测试可覆写）
+	cronInvalidWarned map[string]cronInvalidWarnEntry
 
 	safetySnapshots *transferSafetySnapshotStore
 
@@ -350,8 +353,10 @@ func NewManager(cfg Config, caps Capabilities) (*Manager, error) {
 		opLocks:          make(map[string]*sync.Mutex),
 		configStates:     make(map[string]*pluginConfigState),
 		inFlightInstalls: make(map[string]struct{}),
-		cronTickInterval: 30 * time.Second,
-		cronInFlight:     make(map[string]cronFlightEntry),
+		cronTickInterval:  30 * time.Second,
+		cronInFlight:      make(map[string]cronFlightEntry),
+		cronWarnCooldown:  defaultCronInvalidWarnCooldown,
+		cronInvalidWarned: make(map[string]cronInvalidWarnEntry),
 		safetySnapshots:  newTransferSafetySnapshotStore(),
 	}
 
@@ -979,6 +984,9 @@ func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
 }
 
 func (m *Manager) registerOrUpdateManagedPlugin(dir string, manifest pluginsdk.Manifest, grantRec *PluginGrantRecord, meta InstalledPluginMeta) (*managedPlugin, error) {
+	if err := validateCronJobs(manifest.CronJobs, false); err != nil {
+		return nil, fmt.Errorf("插件 %s 清单定时任务无效: %w", manifest.ID, err)
+	}
 	lowerID := normalizePluginIDKey(manifest.ID)
 	m.mu.Lock()
 	existingKey, existing := m.findPluginByLowerKeyLocked(manifest.ID)
@@ -3124,6 +3132,11 @@ func (m *Manager) syncPluginRuntimeStatus(ctx context.Context, mp *managedPlugin
 		return
 	}
 
+	var invalidCronErr error
+	if hResp.CronJobs != nil {
+		invalidCronErr = validateCronJobs(hResp.CronJobs, true)
+	}
+
 	st := m.configState(ns)
 	st.mu.Lock()
 	curRev := st.rev
@@ -3136,6 +3149,7 @@ func (m *Manager) syncPluginRuntimeStatus(ctx context.Context, mp *managedPlugin
 		return
 	}
 	var changed bool
+	var cronUpdated bool
 	mp.mu.Lock()
 	if !mp.uninstalled && mp.runtime == rt && mp.runtimeGen == gen && mp.state == StateRunning && curRev >= mp.runtimeStatusRev {
 		changed = mp.enabled != hResp.Enabled
@@ -3143,13 +3157,19 @@ func (m *Manager) syncPluginRuntimeStatus(ctx context.Context, mp *managedPlugin
 		if hResp.SidebarNav != nil {
 			mp.sidebarNav = hResp.SidebarNav
 		}
-		if hResp.CronJobs != nil {
-			mp.cronJobs = hResp.CronJobs
+		if hResp.CronJobs != nil && invalidCronErr == nil {
+			mp.cronJobs = append([]pluginsdk.CronJobSpec(nil), hResp.CronJobs...)
+			cronUpdated = true
 		}
 		mp.runtimeStatusRev = curRev
 	}
 	mp.mu.Unlock()
 	st.mu.Unlock()
+	if invalidCronErr != nil {
+		m.warnInvalidCron("health", pid, "", "", invalidCronErr, time.Now())
+	} else if cronUpdated {
+		m.clearPluginCronInvalidWarns(pid)
+	}
 	if changed {
 		m.notifyLifecycle(pid, "config_updated")
 	}
@@ -3332,6 +3352,7 @@ func (m *Manager) releaseCronFlight(key string, token uint64) {
 }
 
 func (m *Manager) clearPluginCronInFlight(pluginID string) {
+	m.clearPluginCronInvalidWarns(pluginID)
 	prefix := strings.ToLower(strings.TrimSpace(pluginID)) + ":"
 	if prefix == ":" {
 		return
@@ -3350,6 +3371,86 @@ func (m *Manager) clearPluginCronInFlight(pluginID string) {
 	for _, c := range cancels {
 		c()
 	}
+}
+
+const defaultCronInvalidWarnCooldown = 30 * time.Minute
+
+type cronInvalidWarnEntry struct {
+	expr       string
+	errMsg     string
+	lastLogged time.Time
+}
+
+func (m *Manager) warnInvalidCron(source, pluginID, jobID, expr string, err error, now time.Time) {
+	if err == nil {
+		return
+	}
+	var ve *cronJobValidationError
+	if errors.As(err, &ve) {
+		if jobID == "" {
+			jobID = ve.JobID
+		}
+		if expr == "" {
+			expr = ve.Expr
+		}
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	normPID := strings.ToLower(strings.TrimSpace(pluginID))
+	key := source + ":" + normPID + ":" + strings.TrimSpace(jobID)
+	errMsg := err.Error()
+
+	m.cronWarnMu.Lock()
+	if m.cronInvalidWarned == nil {
+		m.cronInvalidWarned = make(map[string]cronInvalidWarnEntry)
+	}
+	cooldown := m.cronWarnCooldown
+	if cooldown <= 0 {
+		cooldown = defaultCronInvalidWarnCooldown
+	}
+	if prev, ok := m.cronInvalidWarned[key]; ok && prev.expr == expr && prev.errMsg == errMsg && now.Sub(prev.lastLogged) < cooldown {
+		m.cronWarnMu.Unlock()
+		return
+	}
+	m.cronInvalidWarned[key] = cronInvalidWarnEntry{
+		expr:       expr,
+		errMsg:     errMsg,
+		lastLogged: now,
+	}
+	m.cronWarnMu.Unlock()
+
+	msg := "定时任务 Cron 表达式无效，已跳过调度"
+	if source == "health" {
+		msg = "插件心跳上报的定时任务 Cron 表达式无效，已拒绝覆盖现有调度"
+	}
+	m.logHost("WARN", "plugin:"+pluginID, msg, map[string]any{
+		"source": source,
+		"job_id": jobID,
+		"expr":   expr,
+		"error":  errMsg,
+	})
+}
+
+func (m *Manager) clearCronInvalidWarn(source, pluginID, jobID string) {
+	key := source + ":" + strings.ToLower(strings.TrimSpace(pluginID)) + ":" + strings.TrimSpace(jobID)
+	m.cronWarnMu.Lock()
+	delete(m.cronInvalidWarned, key)
+	m.cronWarnMu.Unlock()
+}
+
+func (m *Manager) clearPluginCronInvalidWarns(pluginID string) {
+	needle := ":" + strings.ToLower(strings.TrimSpace(pluginID)) + ":"
+	if needle == "::" {
+		return
+	}
+	m.cronWarnMu.Lock()
+	for k := range m.cronInvalidWarned {
+		if strings.Contains(k, needle) {
+			delete(m.cronInvalidWarned, k)
+		}
+	}
+	m.cronWarnMu.Unlock()
 }
 
 // TriggerCron 立即触发指定插件的某个定时任务（按 pluginID+jobID 单飞互斥，运行中跳过重入）。
@@ -3415,11 +3516,17 @@ func (m *Manager) tickCronOnce(ctx context.Context, now time.Time, lastFiredMinu
 			continue
 		}
 		for _, job := range s.cronJobs {
-			if strings.TrimSpace(job.Expr) == "" {
+			trimmedExpr := strings.TrimSpace(job.Expr)
+			if trimmedExpr == "" {
 				continue
 			}
-			sched, err := parseCronExpr(job.Expr)
-			if err != nil || !sched.Matches(now) {
+			sched, err := parseCronExpr(trimmedExpr)
+			if err != nil {
+				m.warnInvalidCron("tick", s.id, job.ID, job.Expr, err, now)
+				continue
+			}
+			m.clearCronInvalidWarn("tick", s.id, job.ID)
+			if !sched.Matches(now) {
 				continue
 			}
 			fireKey := s.id + ":" + job.ID
@@ -3595,6 +3702,11 @@ func (m *Manager) SavePluginConfigWithCondition(ctx context.Context, pluginID st
 				}
 				return resp, fmt.Errorf("插件 %s 配置热更新被拒绝: %s", manifest.ID, msg)
 			}
+			if resp.CronJobs != nil {
+				if err := validateCronJobs(resp.CronJobs, false); err != nil {
+					return resp, fmt.Errorf("插件 %s 配置热更新返回的定时任务无效: %w", manifest.ID, err)
+				}
+			}
 			return resp, nil
 		}
 
@@ -3750,6 +3862,7 @@ func (m *Manager) SavePluginConfigWithCondition(ctx context.Context, pluginID st
 
 // commitRuntimeInitStateLocked 假定调用方已持有对应 namespace 的 configState.mu（锁序：opLock -> configState.mu -> mp.mu）。
 func (m *Manager) commitRuntimeInitStateLocked(mp *managedPlugin, rt pluginRuntime, gen uint64, appliedRev uint64, initResp pluginsdk.InitResponse, clearDirty bool) bool {
+	var updatedPluginID string
 	mp.mu.Lock()
 	sameRuntime := !mp.uninstalled && mp.runtime == rt && mp.runtimeGen == gen && mp.state == StateRunning
 	if sameRuntime && appliedRev >= mp.runtimeStatusRev {
@@ -3758,11 +3871,15 @@ func (m *Manager) commitRuntimeInitStateLocked(mp *managedPlugin, rt pluginRunti
 			mp.sidebarNav = initResp.SidebarNav
 		}
 		if initResp.CronJobs != nil {
-			mp.cronJobs = initResp.CronJobs
+			mp.cronJobs = append([]pluginsdk.CronJobSpec(nil), initResp.CronJobs...)
+			updatedPluginID = mp.manifest.ID
 		}
 		mp.runtimeStatusRev = appliedRev
 	}
 	mp.mu.Unlock()
+	if updatedPluginID != "" {
+		m.clearPluginCronInvalidWarns(updatedPluginID)
+	}
 	if sameRuntime && clearDirty {
 		mp.clearRuntimeStatusDirtyUpTo(appliedRev)
 	}

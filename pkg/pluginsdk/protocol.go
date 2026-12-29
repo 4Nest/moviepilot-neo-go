@@ -191,7 +191,7 @@ func containsFeature(features []string, target string) bool {
 //   - OK=false 表示初始化失败（宿主将中止启动并清理进程，或回滚热更新配置），Message 用于说明失败原因；
 //   - OK=true 且 Enabled=false 表示初始化成功但插件处于合法禁用态（不执行自动 Hook/事件/Cron，保留配置管理接口以便重新启用）；
 //   - CronJobs 支持三态语义：nil（或旧插件缺省 cron_jobs 字段）保留宿主现有/manifest 动态 cron；
-//     非 nil 空切片 []CronJobSpec{} 显式清空动态 cron；非空切片正常覆盖。
+//     非 nil 空切片 []CronJobSpec{} 显式清空动态 cron；非空切片正常覆盖（宿主按标准 5 段 Vixie Cron 严格校验，包含空/非法表达式时直接返回错误并拒绝覆盖）。
 type InitResponse struct {
 	OK         bool             `json:"ok"`
 	Enabled    bool             `json:"enabled"`
@@ -202,7 +202,7 @@ type InitResponse struct {
 
 // HealthResponse 是插件健康心跳响应。
 // CronJobs 支持与 InitResponse 一致的三态语义：nil（或旧插件缺省 cron_jobs 字段）不覆盖宿主现有动态 cron；
-// 非 nil 空切片 []CronJobSpec{} 显式清空动态 cron；非空切片正常覆盖。
+// 非 nil 空切片 []CronJobSpec{} 显式清空动态 cron；非空切片经标准 5 段 Vixie Cron 校验通过后覆盖（包含非法非空表达式时宿主拒绝覆盖并记录去重告警）。
 type HealthResponse struct {
 	OK         bool             `json:"ok"`
 	PluginID   string           `json:"plugin_id"`
