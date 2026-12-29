@@ -52,6 +52,11 @@ type MediaDetailRefresher interface {
 	RefreshMediaDetail(ctx context.Context, source string, mediaID string, mtype domain.MediaType) (*domain.MediaInfo, error)
 }
 
+// MetadataProviderChecker 为 MetadataGateway 的可选扩展接口，用于判断底层是否至少装配了一个可用元数据来源。
+type MetadataProviderChecker interface {
+	HasMetadataProvider() bool
+}
+
 // MediaChain 编排影视识别、刮削、多剧集组检测与发现榜单聚合。
 type MediaChain struct {
 	recognizer  domain.MediaRecognizer
@@ -72,6 +77,17 @@ func (c *MediaChain) SetCategorizer(fn func(*domain.MediaInfo) string) {
 	if c != nil {
 		c.categorizer = fn
 	}
+}
+
+// HasMetadata 返回 MediaChain 是否已装配可用的元数据网关。
+func (c *MediaChain) HasMetadata() bool {
+	if c == nil || c.metadata == nil {
+		return false
+	}
+	if checker, ok := c.metadata.(MetadataProviderChecker); ok {
+		return checker.HasMetadataProvider()
+	}
+	return true
 }
 
 // Recognize 根据文件名/种子主副标题执行 NeoLex v2 识别并联动元数据刮削。

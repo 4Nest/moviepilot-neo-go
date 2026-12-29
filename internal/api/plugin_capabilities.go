@@ -1246,6 +1246,154 @@ func formatPluginSeasons(sm map[int][]int) ([]map[string]any, int) {
 	return seasons, posCount
 }
 
+func normalizeRecognizedMediaSource(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "themoviedb", metadata.SourceTMDB:
+		return metadata.SourceTMDB
+	case metadata.SourceDouban:
+		return metadata.SourceDouban
+	case metadata.SourceBangumi:
+		return metadata.SourceBangumi
+	case metadata.SourceIMDB, "imdb_id":
+		return metadata.SourceIMDB
+	case metadata.SourceTVDB:
+		return metadata.SourceTVDB
+	case metadata.SourceAniList:
+		return metadata.SourceAniList
+	default:
+		return ""
+	}
+}
+
+func extractMediaAniListID(m *domain.MediaInfo) int {
+	if m == nil || len(m.Extra) == 0 {
+		return 0
+	}
+	switch v := m.Extra["anilist_id"].(type) {
+	case int:
+		if v > 0 {
+			return v
+		}
+	case int64:
+		if v > 0 {
+			return int(v)
+		}
+	case float64:
+		if v > 0 {
+			return int(v)
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// resolveRecognizedMediaIdentity 从真实命中的 domain.MediaInfo 中提取规范化的 (media_source, media_id)。
+// 仅当存在至少一个有效权威外部身份时返回非空对，杜绝无身份空壳或请求参数回显被误判为已识别。
+func resolveRecognizedMediaIdentity(m *domain.MediaInfo) (string, string) {
+	if m == nil {
+		return "", ""
+	}
+	tmdbID := ""
+	if m.TMDBID > 0 {
+		tmdbID = strconv.Itoa(m.TMDBID)
+	}
+	doubanID := metadata.ExtractDoubanID(m.DoubanID)
+	bangumiID := ""
+	if m.BangumiID > 0 {
+		bangumiID = strconv.Itoa(m.BangumiID)
+	}
+	imdbID := ""
+	if norm, err := metadata.NormalizeIMDBID(m.IMDBID); err == nil {
+		imdbID = norm
+	}
+	tvdbID := strings.TrimSpace(m.TVDBID)
+	anilistID := ""
+	if aid := extractMediaAniListID(m); aid > 0 {
+		anilistID = strconv.Itoa(aid)
+	}
+
+	switch normalizeRecognizedMediaSource(m.Source) {
+	case metadata.SourceTMDB:
+		if tmdbID != "" {
+			return metadata.SourceTMDB, tmdbID
+		}
+	case metadata.SourceDouban:
+		if doubanID != "" {
+			return metadata.SourceDouban, doubanID
+		}
+	case metadata.SourceBangumi:
+		if bangumiID != "" {
+			return metadata.SourceBangumi, bangumiID
+		}
+	case metadata.SourceIMDB:
+		if imdbID != "" {
+			return metadata.SourceIMDB, imdbID
+		}
+	case metadata.SourceTVDB:
+		if tvdbID != "" {
+			return metadata.SourceTVDB, tvdbID
+		}
+	case metadata.SourceAniList:
+		if anilistID != "" {
+			return metadata.SourceAniList, anilistID
+		}
+	}
+
+	switch {
+	case tmdbID != "":
+		return metadata.SourceTMDB, tmdbID
+	case doubanID != "":
+		return metadata.SourceDouban, doubanID
+	case bangumiID != "":
+		return metadata.SourceBangumi, bangumiID
+	case imdbID != "":
+		return metadata.SourceIMDB, imdbID
+	case tvdbID != "":
+		return metadata.SourceTVDB, tvdbID
+	case anilistID != "":
+		return metadata.SourceAniList, anilistID
+	default:
+		return "", ""
+	}
+}
+
+// classifyRecognizeErrorCode 将元数据查询异常归类为短小脱敏枚举码，严禁透出原始 URL、IP、凭据或内部错误堆栈。
+func classifyRecognizeErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return pluginsdk.MediaRecognizeErrTimeout
+	case errors.Is(err, context.Canceled):
+		return pluginsdk.MediaRecognizeErrCanceled
+	case errors.Is(err, metadata.ErrMetadataProviderUnavailable), errors.Is(err, pluginhost.ErrMetadataUnavailable):
+		return pluginsdk.MediaRecognizeErrUnavailable
+	case metadata.IsTMDBRateLimitError(err), errors.Is(err, metadata.ErrDoubanRateLimited):
+		return pluginsdk.MediaRecognizeErrRateLimited
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return pluginsdk.MediaRecognizeErrTimeout
+	}
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "context canceled") || strings.Contains(low, "operation was canceled"):
+		return pluginsdk.MediaRecognizeErrCanceled
+	case strings.Contains(low, "deadline exceeded") || strings.Contains(low, "timeout") || strings.Contains(low, "timed out"):
+		return pluginsdk.MediaRecognizeErrTimeout
+	case strings.Contains(low, "429") || strings.Contains(low, "too many requests") || strings.Contains(low, "rate limit") || strings.Contains(low, "限流"):
+		return pluginsdk.MediaRecognizeErrRateLimited
+	case isTMDBUnavailableErr(err) || strings.Contains(low, "未配置") || strings.Contains(low, "未装配") || strings.Contains(low, "不可用"):
+		return pluginsdk.MediaRecognizeErrUnavailable
+	default:
+		return pluginsdk.MediaRecognizeErrUpstreamError
+	}
+}
+
 func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req pluginsdk.MediaRecognizeRequest) (*pluginsdk.MediaRecognizeResponse, error) {
 	if a.recognizer == nil && a.mediaChain == nil && a.tmdb == nil && a.douban == nil {
 		return nil, errors.New("媒体识别引擎未初始化")
@@ -1278,7 +1426,11 @@ func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req plugins
 	var parsed *domain.ParsedMedia
 	var mediaInfo *domain.MediaInfo
 	var doubanReleaseDate string
+	var doubanInfo *domain.MediaInfo
 	var err error
+	var tmdbDetailErr error
+	var metaErr error
+	var metadataUnavailable bool
 
 	// 若仅传入 DoubanID，先借助宿主豆瓣客户端回填标题/年份/类型，避免空输入静默返回空结果
 	if title == "" && req.TMDBID <= 0 && doubanID != "" {
@@ -1292,6 +1444,7 @@ func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req plugins
 		if dInfo == nil || strings.TrimSpace(dInfo.Title) == "" {
 			return nil, fmt.Errorf("未找到豆瓣条目: %s", doubanID)
 		}
+		doubanInfo = dInfo
 		title = strings.TrimSpace(dInfo.Title)
 		if yearHint == "" {
 			yearHint = strings.TrimSpace(dInfo.Year)
@@ -1303,59 +1456,87 @@ func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req plugins
 	}
 
 	// 若调用方显式指定了 TMDBID，直接查 TMDB 详情（未指定类型时优先电影、失败回退剧集），仅此时预先 Parse 保留季号
-	if req.TMDBID > 0 && a.tmdb != nil {
-		if title != "" && a.recognizer != nil {
-			parsed, _ = a.recognizer.Parse(ctx, title, req.Subtitle, dirChain, isFile)
-		}
-		mt := reqMediaType
-		if mt == domain.MediaTypeUnknown && parsed != nil {
-			mt = parsed.Type
-		}
-		var mi *domain.MediaInfo
-		var derr error
-		if mt == domain.MediaTypeUnknown {
-			detail, err1 := a.tmdb.GetDetail(ctx, domain.MediaTypeMovie, req.TMDBID, 0, "")
-			if err1 == nil && detail != nil {
-				m := detail.Media
-				mi = &m
+	tmdbQueried := false
+	if req.TMDBID > 0 {
+		if a.tmdb != nil {
+			tmdbQueried = true
+			if title != "" && a.recognizer != nil {
+				parsed, _ = a.recognizer.Parse(ctx, title, req.Subtitle, dirChain, isFile)
+			}
+			mt := reqMediaType
+			if mt == domain.MediaTypeUnknown && parsed != nil {
+				mt = parsed.Type
+			}
+			var mi *domain.MediaInfo
+			var derr error
+			if mt == domain.MediaTypeUnknown {
+				detail, err1 := a.tmdb.GetDetail(ctx, domain.MediaTypeMovie, req.TMDBID, 0, "")
+				if err1 == nil && detail != nil {
+					m := detail.Media
+					mi = &m
+				} else {
+					tvDetail, err2 := a.tmdb.GetDetail(ctx, domain.MediaTypeTV, req.TMDBID, 0, "")
+					if err2 == nil && tvDetail != nil {
+						m := tvDetail.Media
+						mi = &m
+					} else if err1 != nil && !isTMDBNotFoundErr(err1) {
+						derr = err1
+					} else if err2 != nil && !isTMDBNotFoundErr(err2) {
+						derr = err2
+					} else if err1 != nil {
+						derr = err1
+					} else {
+						derr = err2
+					}
+				}
 			} else {
-				tvDetail, err2 := a.tmdb.GetDetail(ctx, domain.MediaTypeTV, req.TMDBID, 0, "")
-				if err2 == nil && tvDetail != nil {
-					m := tvDetail.Media
+				detail, err1 := a.tmdb.GetDetail(ctx, mt, req.TMDBID, 0, "")
+				if err1 == nil && detail != nil {
+					m := detail.Media
 					mi = &m
 				} else {
 					derr = err1
 				}
 			}
-		} else {
-			detail, err1 := a.tmdb.GetDetail(ctx, mt, req.TMDBID, 0, "")
-			if err1 == nil && detail != nil {
-				m := detail.Media
-				mi = &m
+			if mi != nil {
+				mediaInfo = mi
 			} else {
-				derr = err1
+				tmdbDetailErr = derr
+				if title == "" && derr != nil {
+					err = derr
+				}
 			}
-		}
-		if mi != nil {
-			mediaInfo = mi
-		} else if title == "" && derr != nil {
-			err = derr
+		} else if title == "" {
+			metadataUnavailable = true
 		}
 	}
 
-	if mediaInfo == nil && a.mediaChain != nil && title != "" {
-		recTitle := title
-		if yearHint != "" && !strings.Contains(recTitle, yearHint) {
-			recTitle = recTitle + " (" + yearHint + ")"
+	if mediaInfo == nil && title != "" {
+		if a.mediaChain != nil {
+			if !a.mediaChain.HasMetadata() {
+				metadataUnavailable = true
+			}
+			recTitle := title
+			if yearHint != "" && !strings.Contains(recTitle, yearHint) {
+				recTitle = recTitle + " (" + yearHint + ")"
+			}
+			rCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			p2, mi2, rerr := a.mediaChain.Recognize(rCtx, recTitle, req.Subtitle, dirChain, isFile)
+			cancel()
+			if p2 != nil {
+				parsed = p2
+			}
+			mediaInfo = mi2
+			err = rerr
+			if rerr != nil && !errors.Is(rerr, metadata.ErrNoMetadataResult) {
+				metaErr = rerr
+			}
+		} else if !tmdbQueried {
+			metadataUnavailable = true
 		}
-		rCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		p2, mi2, rerr := a.mediaChain.Recognize(rCtx, recTitle, req.Subtitle, dirChain, isFile)
-		cancel()
-		if p2 != nil {
-			parsed = p2
-		}
-		mediaInfo = mi2
-		err = rerr
+	}
+	if mediaInfo == nil && doubanInfo != nil {
+		mediaInfo = doubanInfo
 	}
 	if parsed == nil && a.recognizer != nil && title != "" {
 		parsed, err = a.recognizer.Parse(ctx, title, req.Subtitle, dirChain, isFile)
@@ -1436,6 +1617,24 @@ func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req plugins
 			res.NumberOfSeasons = mediaInfo.NumberOfSeasons
 		} else {
 			res.NumberOfSeasons = posSeasons
+		}
+		if mediaSource, mediaID := resolveRecognizedMediaIdentity(mediaInfo); mediaSource != "" && mediaID != "" {
+			res.Recognized = true
+			res.MediaSource = mediaSource
+			res.MediaID = mediaID
+		}
+	}
+	if !res.Recognized {
+		switch {
+		case metaErr != nil:
+			res.Degraded = true
+			res.ErrorCode = classifyRecognizeErrorCode(metaErr)
+		case tmdbDetailErr != nil && !isTMDBNotFoundErr(tmdbDetailErr):
+			res.Degraded = true
+			res.ErrorCode = classifyRecognizeErrorCode(tmdbDetailErr)
+		case metadataUnavailable:
+			res.Degraded = true
+			res.ErrorCode = pluginsdk.MediaRecognizeErrUnavailable
 		}
 	}
 	return res, nil

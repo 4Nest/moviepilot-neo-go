@@ -158,6 +158,7 @@ func Run(ctx context.Context, pluginDir string, opts Options) (*Report, error) {
 		pluginsdk.HostFeatureCrossPluginRPC,
 		pluginsdk.HostFeatureLibraryLite,
 		pluginsdk.HostFeatureMediaRecognize,
+		pluginsdk.HostFeatureMediaRecognizeIdentity,
 		pluginsdk.HostFeatureMediaServerRefresh,
 		pluginsdk.HostFeatureMetadataSearchIMDB,
 		pluginsdk.HostFeatureNetFetch,

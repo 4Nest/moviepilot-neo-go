@@ -379,7 +379,8 @@ type StorageGateway interface {
 	WriteFile(ctx context.Context, req StorageWriteFileRequest, content io.Reader) (*pluginsdk.StorageWriteResponse, error)
 }
 
-// MediaRecognizeGateway 封装 NeoLex v2 媒体名称识别能力。
+// MediaRecognizeGateway 封装 NeoLex v2 媒体名称识别与元数据身份识别能力（能力标识 media.recognize.v1、media.recognize.identity.v1）。
+// 响应通过 Recognized、MediaSource/MediaID 与 Degraded/ErrorCode 严格区分「元数据识别成功」、「仅本地解析无匹配」与「元数据瞬时查询异常」。
 type MediaRecognizeGateway interface {
 	Recognize(ctx context.Context, req pluginsdk.MediaRecognizeRequest) (*pluginsdk.MediaRecognizeResponse, error)
 }
