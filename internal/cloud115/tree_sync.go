@@ -331,7 +331,7 @@ func (s *TreeSynchronizer) syncIncremental(ctx context.Context, force bool) (*Sy
 	logger := s.activeLogger()
 	if s.client.HasCookieChannel() {
 		if !force && s.client.IsCookieAuthInBackoff() {
-			if !s.client.HasOpenAPIChannel() {
+			if !s.client.canUseOpenAPI() {
 				if logger != nil {
 					logger.DebugContext(ctx, "115 LifeEvent 目录树增量同步因 Cookie 会话已过期处于退避窗口而跳过",
 						"mode", "life_event", "reason", "cookie_auth_expired_backoff")
@@ -364,7 +364,7 @@ func (s *TreeSynchronizer) syncIncremental(ctx context.Context, force bool) (*Sy
 				var authErr *cookieAuthExpiredError
 				if errors.As(err, &authErr) {
 					firstTransition := s.client.RecordCookieAuthExpired(ctx, authErr.Code, authErr.Message)
-					if !s.client.HasOpenAPIChannel() {
+					if !s.client.canUseOpenAPI() {
 						if logger != nil {
 							if firstTransition {
 								logger.WarnContext(ctx, "115 Cookie 会话已失效，已暂停自动 LifeEvent 轮询并进入退避，请重新登录 115 Cookie",
@@ -389,8 +389,8 @@ func (s *TreeSynchronizer) syncIncremental(ctx context.Context, force bool) (*Sy
 						}
 					}
 				} else {
-					// 若为风控冻结或本地缓存持久化失败直接返回，否则若存在 OpenAPI 则降级巡检
-					if !s.client.HasOpenAPIChannel() || errorsIsGuard(err) || errors.Is(err, errTreeStorePersist) {
+					// 若为风控冻结或本地缓存持久化失败直接返回，否则若允许使用 OpenAPI 则降级巡检
+					if !s.client.canUseOpenAPI() || errorsIsGuard(err) || errors.Is(err, errTreeStorePersist) {
 						if logger != nil {
 							if errorsIsGuard(err) {
 								logger.DebugContext(ctx, "115 目录树增量同步因 CloudGuard 冷却暂停", "mode", "life_event", "reason", "guard_frozen")
@@ -1744,6 +1744,9 @@ func renameTreeSubtree(ctx context.Context, store CloudTreeStore, slug, fid, old
 // syncViaOpenAPIPoll 纯 OpenAPI 模式降级：仅对用户指定的监控目录执行低频 P2 巡检 diff。
 // 单根错误隔离：任一监控根已删除或单次失败时跳过该根（保持 Fail-Closed 绝不回退 CID 0），继续巡检其余健康根目录。
 func (s *TreeSynchronizer) syncViaOpenAPIPoll(ctx context.Context) (*SyncResult, error) {
+	if s.client.IsOpenAPIDisabled() {
+		return nil, ErrOpenAPIDisabled
+	}
 	roots := s.WatchRoots()
 	var allChanges []TreeChangeEvent
 	var firstErr error

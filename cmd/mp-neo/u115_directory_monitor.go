@@ -3204,7 +3204,7 @@ func runU115DirectoryMonitorTick(ctx context.Context, deps transferJobDeps, manu
 	if has115Creds && deps.TreeSync != nil {
 		mergeU115MonitorWatchRoots(ctx, deps.DB, deps.TreeSync, plan)
 		cooling, _, _ := checkTransferCloudGuard(deps)
-		has115OpenAPI := deps.Cloud115 != nil && deps.Cloud115.HasOpenAPIChannel()
+		has115OpenAPI := deps.Cloud115 != nil && deps.Cloud115.HasOpenAPIChannel() && !deps.Cloud115.IsOpenAPIDisabled()
 		has115Cookie := deps.Cloud115 != nil && deps.Cloud115.HasCookieChannel()
 		cookieInBackoff := deps.Cloud115 != nil && deps.Cloud115.IsCookieAuthInBackoff()
 		skipBackoff := !manual && !has115OpenAPI && has115Cookie && cookieInBackoff

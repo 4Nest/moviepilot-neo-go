@@ -473,6 +473,15 @@ func (c *Client) channelPriority() ChannelPriority {
 	return p
 }
 
+// IsOpenAPIDisabled 返回当前通道策略是否处于仅 Cookie 模式（严格禁止发起任何 OpenAPI 调用）。
+func (c *Client) IsOpenAPIDisabled() bool {
+	return c != nil && c.channelPriority() == PriorityCookieOnly
+}
+
+func (c *Client) canUseOpenAPI() bool {
+	return c != nil && !c.IsOpenAPIDisabled() && c.HasOpenAPIChannel()
+}
+
 func (c *Client) maxGuardCooldown() time.Duration {
 	c.policyMu.RLock()
 	cd := c.cfg.GuardCooldown
@@ -1550,7 +1559,7 @@ func (c *Client) exchangeCookieFromQR(ctx context.Context, sess *CookieQRSession
 	onCookieUpdate := c.cfg.OnCookieUpdate
 	c.credMu.Unlock()
 	if c.qos != nil && slotID != "" {
-		c.qos.RecordChannelSuccess("cookie:" + slotID)
+		c.qos.ResetChannelGuard("cookie:" + slotID)
 	}
 	c.ResetCookieAuthState()
 	c.invalidateCredentialDependentCaches()
@@ -1889,7 +1898,7 @@ func (c *Client) SetManualCookie(ctx context.Context, app CookieChannelApp, rawC
 	c.credMu.Unlock()
 
 	if c.qos != nil && slotID != "" {
-		c.qos.RecordChannelSuccess("cookie:" + slotID)
+		c.qos.ResetChannelGuard("cookie:" + slotID)
 	}
 	c.ResetCookieAuthState()
 	c.invalidateCredentialDependentCaches()
@@ -1952,7 +1961,7 @@ func (c *Client) ClearCookie(app CookieChannelApp) ([]CookieChannelApp, error) {
 
 	if c.qos != nil {
 		for _, slotID := range removedSlotIDs {
-			c.qos.RecordChannelSuccess("cookie:" + slotID)
+			c.qos.ResetChannelGuard("cookie:" + slotID)
 		}
 	}
 	c.ResetCookieAuthState()
@@ -2338,7 +2347,7 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 		}
 		return nil, errors.New(joined)
 	}
-	if lastErr == nil && c.HasCookieChannel() && c.IsCookieAuthExpired() && !c.HasOpenAPIChannel() {
+	if lastErr == nil && c.HasCookieChannel() && c.IsCookieAuthExpired() && !c.canUseOpenAPI() {
 		return nil, ErrCookieAuthExpired
 	}
 	if logger != nil {
@@ -2350,7 +2359,7 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 
 func (c *Client) tripCookieDownURLGuard(ctx context.Context, ck *CookieCredential, reason string) {
 	_, cd := c.qos.RecordChannelRateLimit(ctx, "cookie:"+ck.ID, reason, c.maxGuardCooldown())
-	if (!c.HasOpenAPIChannel() || c.qos.IsChannelCooling("openapi")) && !c.hasAnyHealthyCookie() {
+	if (!c.canUseOpenAPI() || c.qos.IsChannelCooling("openapi")) && !c.hasAnyHealthyCookie() {
 		c.qos.TripGuard(ctx, reason, cd)
 	}
 }
@@ -2810,6 +2819,12 @@ func (c *Client) doOpenAPIRequestInternal(
 	retriesLeft int,
 	rateLimitWaited bool,
 ) ([]byte, error) {
+	// 仅 Cookie 模式（cookie_only）底层兜底 Fail-Closed：严禁发起任何 OpenAPI HTTP 请求，
+	// 严禁刷新令牌、消耗 QoS 令牌或污染 OpenAPI 冷却状态。
+	if c.IsOpenAPIDisabled() {
+		return nil, ErrOpenAPIDisabled
+	}
+
 	// OpenAPI 独立冷却前置检查：
 	// - L1 短冷却（≤ 35s）期间，P1 整理请求自动延后等待冷却结束再发包，避免整批整理瞬间连环失败；
 	// - L2+ 长冷却或 P2 后台巡检直接快速失败保号，绝不堆积或撞接口。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -181,18 +182,41 @@ func cloudFloatVal(v any) (float64, bool) {
 }
 
 func normalizeCloudChannelPriority(raw string) cloud115.ChannelPriority {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "openapi_first":
-		return cloud115.PriorityOpenAPIFirst
-	case "cookie_only":
-		return cloud115.PriorityCookieOnly
-	case "openapi_only":
-		return cloud115.PriorityOpenAPIOnly
-	case "cookie_first":
-		return cloud115.PriorityCookieFirst
-	default:
-		return ""
+	return cloud115.NormalizeChannelPriority(raw)
+}
+
+// syncU115AuthModeToStrmConfig 在 U115_AUTH_MODE 单独更新时将其同步回 U115StrmConfig.channel_priority，
+// 确保两种配置入口在运行期与重启后保持严格一致。
+func syncU115AuthModeToStrmConfig(ctx context.Context, database *db.DB) {
+	if database == nil {
+		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var mode cloud115.ChannelPriority
+	for _, k := range []string{"Env:U115_AUTH_MODE", "U115_AUTH_MODE"} {
+		if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+			if p := normalizeCloudChannelPriority(cloudStrVal(raw)); p != "" {
+				mode = p
+				break
+			}
+		}
+	}
+	if mode == "" {
+		return
+	}
+	cfg := make(map[string]any)
+	if raw, ok, err := database.GetConfig(ctx, U115StrmConfigKey); err == nil && ok && raw != nil {
+		if b, err := json.Marshal(raw); err == nil {
+			_ = json.Unmarshal(b, &cfg)
+		}
+	}
+	if normalizeCloudChannelPriority(cloudStrVal(cfg["channel_priority"])) == mode {
+		return
+	}
+	cfg["channel_priority"] = string(mode)
+	_ = database.SetConfig(ctx, U115StrmConfigKey, sanitizeU115StrmConfigMap(cfg))
 }
 
 // LoadCloud115RuntimePolicyFromDB 从 U115StrmConfig 与环境变量同步加载 115 通道优先级、QPS 限流与风控最大冷却上限并热生效。
@@ -216,6 +240,8 @@ func LoadCloud115RuntimePolicyFromDB(ctx context.Context, database *db.DB, cli *
 			var cfg map[string]any
 			if json.Unmarshal(b, &cfg) == nil && cfg != nil {
 				if p := normalizeCloudChannelPriority(cloudStrVal(cfg["channel_priority"])); p != "" {
+					priority = p
+				} else if p := normalizeCloudChannelPriority(cloudStrVal(cfg["u115_channel_priority"])); p != "" {
 					priority = p
 				}
 				if f, ok := cloudFloatVal(cfg["api_qps"]); ok {
@@ -258,7 +284,7 @@ func LoadCloud115RuntimePolicyFromDB(ctx context.Context, database *db.DB, cli *
 			}
 		}
 	}
-	// 环境变量兜底（当 U115StrmConfig 未显式配置时）
+	// 环境变量兜底（当 U115StrmConfig 未显式配置时，依次读取 DB Env:<KEY>/<KEY> 与进程环境变量）
 	readEnvStr := func(key string) string {
 		for _, k := range []string{"Env:" + key, key} {
 			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
@@ -267,7 +293,7 @@ func LoadCloud115RuntimePolicyFromDB(ctx context.Context, database *db.DB, cli *
 				}
 			}
 		}
-		return ""
+		return strings.TrimSpace(os.Getenv(key))
 	}
 	readEnvFloat := func(key string) (float64, bool) {
 		for _, k := range []string{"Env:" + key, key} {
