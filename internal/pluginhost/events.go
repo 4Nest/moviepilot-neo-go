@@ -1002,7 +1002,10 @@ func sanitizePluginDownloadSiteName(raw string) string {
 	return truncateRunes(s, maxDownloadMetaRunes)
 }
 
-// sanitizeGenreIDs 提取并清洗正整数题材 ID 切片（去重保序，上限 32 项），空时返回 nil（触发 JSON omitempty）。
+// sanitizeGenreIDs 提取并清洗正整数题材 ID 切片（去重保序，上限 32 项），并严格保留三态语义：
+//   - 键缺失 / nil / typed-nil 切片 / 非数组脏值 / 非空但全为非法元素的数组：返回 nil（序列化省略 "genre_ids" 键）；
+//   - 显式传入的非 nil 空数组（[]int{} / []int64{} / []any{}）：返回非 nil 空切片 []int{}（序列化输出 "genre_ids":[]）；
+//   - 包含有效正整数的数组：返回去重保序后的正整数切片。
 func sanitizeGenreIDs(v any) []int {
 	if v == nil {
 		return nil
@@ -1022,21 +1025,41 @@ func sanitizeGenreIDs(v any) []int {
 	}
 	switch x := v.(type) {
 	case []int:
+		if x == nil {
+			return nil
+		}
+		if len(x) == 0 {
+			return []int{}
+		}
 		for _, id := range x {
 			add(id)
 		}
 	case []int64:
+		if x == nil {
+			return nil
+		}
+		if len(x) == 0 {
+			return []int{}
+		}
 		for _, id := range x {
 			if id > 0 && id <= math.MaxInt32 {
 				add(int(id))
 			}
 		}
 	case []any:
+		if x == nil {
+			return nil
+		}
+		if len(x) == 0 {
+			return []int{}
+		}
 		for _, elem := range x {
 			if iv := anyToInt64(elem); iv > 0 && iv <= math.MaxInt32 {
 				add(int(iv))
 			}
 		}
+	default:
+		return nil
 	}
 	if len(out) == 0 {
 		return nil

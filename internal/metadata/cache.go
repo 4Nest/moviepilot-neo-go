@@ -305,13 +305,22 @@ func cloneExtraValue(v any) any {
 	}
 }
 
+func cloneIntSlicePreserveEmptyMeta(src []int) []int {
+	if src == nil {
+		return nil
+	}
+	cp := make([]int, len(src))
+	copy(cp, src)
+	return cp
+}
+
 func cloneDiscoverItem(d DiscoverItem) DiscoverItem {
 	cp := d
 	if d.AltTitles != nil {
 		cp.AltTitles = append([]string(nil), d.AltTitles...)
 	}
 	if d.GenreIDs != nil {
-		cp.GenreIDs = append([]int(nil), d.GenreIDs...)
+		cp.GenreIDs = cloneIntSlicePreserveEmptyMeta(d.GenreIDs)
 	}
 	if d.Genres != nil {
 		cp.Genres = append([]string(nil), d.Genres...)
@@ -350,7 +359,7 @@ func cloneMediaInfo(src domain.MediaInfo) domain.MediaInfo {
 		cp.Genres = append([]string(nil), src.Genres...)
 	}
 	if src.GenreIDs != nil {
-		cp.GenreIDs = append([]int(nil), src.GenreIDs...)
+		cp.GenreIDs = cloneIntSlicePreserveEmptyMeta(src.GenreIDs)
 	}
 	if src.Keywords != nil {
 		cp.Keywords = append([]string(nil), src.Keywords...)

@@ -1783,6 +1783,15 @@ type downloadTorrentInPayload struct {
 	TorrentContent flexJSONString      `json:"torrent_content"`
 }
 
+func cloneIntSlicePreserveEmptyAPI(src []int) []int {
+	if src == nil {
+		return nil
+	}
+	cp := make([]int, len(src))
+	copy(cp, src)
+	return cp
+}
+
 type downloadMediaInPayload struct {
 	Title        flexJSONString `json:"title"`
 	Year         flexJSONString `json:"year"`
@@ -2181,11 +2190,18 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		imdbID = firstNonEmptyAPI(string(req.MediaIn.IMDBID), string(req.MediaIn.IMDBIDAlt))
 		mediaSource = strings.TrimSpace(string(req.MediaIn.MediaSource))
 		mediaID = strings.TrimSpace(string(req.MediaIn.MediaID))
-		if len(req.MediaIn.GenreIDs) > 0 {
-			genreIDs = make([]int, 0, len(req.MediaIn.GenreIDs))
-			for _, g := range req.MediaIn.GenreIDs {
-				if int(g) > 0 {
-					genreIDs = append(genreIDs, int(g))
+		if req.MediaIn.GenreIDs != nil {
+			if len(req.MediaIn.GenreIDs) == 0 {
+				genreIDs = []int{}
+			} else {
+				filtered := make([]int, 0, len(req.MediaIn.GenreIDs))
+				for _, g := range req.MediaIn.GenreIDs {
+					if int(g) > 0 {
+						filtered = append(filtered, int(g))
+					}
+				}
+				if len(filtered) > 0 {
+					genreIDs = filtered
 				}
 			}
 		}
@@ -2273,8 +2289,8 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 							mCat = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(detail))
 						}
 					}
-					if len(genreIDs) == 0 && len(detail.GenreIDs) > 0 {
-						genreIDs = append([]int(nil), detail.GenreIDs...)
+					if (genreIDs == nil && detail.GenreIDs != nil) || (len(genreIDs) == 0 && len(detail.GenreIDs) > 0) {
+						genreIDs = cloneIntSlicePreserveEmptyAPI(detail.GenreIDs)
 					}
 					if parsedTorrent != nil && domain.NormalizeMediaType(mType) == domain.MediaTypeTV && (seasons == "" || episodes == "") {
 						pS, pE := formatParsedSeasonEpisodes(parsedTorrent)
@@ -2666,6 +2682,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				if backdropURL == "" {
 					backdropURL = strings.TrimSpace(mRes.Media.BackdropPath)
 				}
+				if (genreIDs == nil && mRes.Media.GenreIDs != nil) || (len(genreIDs) == 0 && len(mRes.Media.GenreIDs) > 0) {
+					genreIDs = cloneIntSlicePreserveEmptyAPI(mRes.Media.GenreIDs)
+				}
 			}
 			cancel()
 		}
@@ -2826,7 +2845,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			if tmdbID > 0 {
 				dlPayload["tmdbid"] = tmdbID
 			}
-			if len(genreIDs) > 0 {
+			if genreIDs != nil {
 				dlPayload["genre_ids"] = genreIDs
 			}
 			if doubanID != "" {

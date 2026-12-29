@@ -163,7 +163,7 @@ func (d DiscoverItem) ToMediaInfo() domain.MediaInfo {
 		VoteAverage:   d.VoteAverage,
 		VoteCount:     d.VoteCount,
 		Genres:        append([]string(nil), d.Genres...),
-		GenreIDs:      append([]int(nil), d.GenreIDs...),
+		GenreIDs:      cloneIntSlicePreserveEmptyMeta(d.GenreIDs),
 		ReleaseDate:   d.ReleaseDate,
 		Extra:         extra,
 	}

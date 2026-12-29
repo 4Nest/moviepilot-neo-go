@@ -281,13 +281,12 @@ func TestIssue537_DownloadAddedContextSanitizeAndIdentityProjection(t *testing.T
 		}
 	})
 
-	t.Run("media_type_precedence_url_site_name_blocked_and_empty_omitted", func(t *testing.T) {
+	t.Run("media_type_precedence_url_site_name_blocked_and_missing_omitted", func(t *testing.T) {
 		clean, _ := sanitizeEventPayload(pluginsdk.EventDownloadAdded, map[string]any{
 			"download_hash": "2222222222222222222222222222222222222222",
 			"site_name":     "https://pt.example.test/announce?passkey=LEAK_SITE",
 			"media_type":    "电影",
 			"type":          "电视剧",
-			"genre_ids":     []int{},
 		})
 		raw, _ := json.Marshal(clean)
 		rawStr := string(raw)
@@ -296,7 +295,7 @@ func TestIssue537_DownloadAddedContextSanitizeAndIdentityProjection(t *testing.T
 		}
 		for _, omitted := range []string{`"genre_ids"`, `"media_source"`, `"media_id"`} {
 			if strings.Contains(rawStr, omitted) {
-				t.Fatalf("empty field %s should be omitted: %s", omitted, rawStr)
+				t.Fatalf("missing field %s should be omitted: %s", omitted, rawStr)
 			}
 		}
 		var dto pluginsdk.DownloadAddedEventData
@@ -305,6 +304,83 @@ func TestIssue537_DownloadAddedContextSanitizeAndIdentityProjection(t *testing.T
 		}
 		if dto.MediaType != "电影" {
 			t.Fatalf("media_type should take precedence over type, got %q", dto.MediaType)
+		}
+		if dto.GenreIDs != nil {
+			t.Fatalf("missing genre_ids should unmarshal to nil, got %#v", dto.GenreIDs)
+		}
+	})
+
+	t.Run("genre_ids_tristate_explicit_empty_vs_missing_and_invalid_values", func(t *testing.T) {
+		// 1. 合法显式空数组：必须输出 "genre_ids":[]，SDK Unmarshal 得非 nil 空切片
+		for _, tc := range []struct {
+			name string
+			val  any
+		}{
+			{"empty_int_slice", []int{}},
+			{"empty_int64_slice", []int64{}},
+			{"empty_any_slice", []any{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clean, _ := sanitizeEventPayload(pluginsdk.EventDownloadAdded, map[string]any{
+					"download_hash": "3333333333333333333333333333333333333333",
+					"genre_ids":     tc.val,
+				})
+				raw, err := json.Marshal(clean)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(raw), `"genre_ids":[]`) {
+					t.Fatalf("%s must serialize \"genre_ids\":[], got: %s", tc.name, string(raw))
+				}
+				var dto pluginsdk.DownloadAddedEventData
+				if err := json.Unmarshal(raw, &dto); err != nil {
+					t.Fatal(err)
+				}
+				if dto.GenreIDs == nil || len(dto.GenreIDs) != 0 {
+					t.Fatalf("%s must unmarshal to non-nil empty slice, got %#v", tc.name, dto.GenreIDs)
+				}
+			})
+		}
+
+		// 2. nil / typed-nil / 非数组脏值 / 全非法元素数组：必须 Fail-Closed 省略 "genre_ids"，绝不误当已知空列表
+		var nilIntSlice []int
+		var nilInt64Slice []int64
+		var nilAnySlice []any
+		for _, tc := range []struct {
+			name string
+			val  any
+		}{
+			{"untyped_nil", nil},
+			{"typed_nil_int", nilIntSlice},
+			{"typed_nil_int64", nilInt64Slice},
+			{"typed_nil_any", nilAnySlice},
+			{"dirty_string", "[]"},
+			{"dirty_number", 16},
+			{"dirty_map", map[string]any{"id": 16}},
+			{"dirty_bool", true},
+			{"all_invalid_int_elements", []int{0, -1, -99}},
+			{"all_invalid_any_elements", []any{"not_an_id", -1, 0, "passkey=SECRET"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clean, _ := sanitizeEventPayload(pluginsdk.EventDownloadAdded, map[string]any{
+					"download_hash": "4444444444444444444444444444444444444444",
+					"genre_ids":     tc.val,
+				})
+				raw, err := json.Marshal(clean)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(raw), `"genre_ids"`) {
+					t.Fatalf("%s must omit genre_ids, got: %s", tc.name, string(raw))
+				}
+				var dto pluginsdk.DownloadAddedEventData
+				if err := json.Unmarshal(raw, &dto); err != nil {
+					t.Fatal(err)
+				}
+				if dto.GenreIDs != nil {
+					t.Fatalf("%s must unmarshal to nil, got %#v", tc.name, dto.GenreIDs)
+				}
+			})
 		}
 	})
 

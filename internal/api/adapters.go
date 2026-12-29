@@ -5460,8 +5460,8 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			if med.TMDBID > 0 {
 				tmdbID = med.TMDBID
 			}
-			if len(med.GenreIDs) > 0 {
-				genreIDs = append([]int(nil), med.GenreIDs...)
+			if med.GenreIDs != nil {
+				genreIDs = cloneIntSlicePreserveEmptyAPI(med.GenreIDs)
 			}
 			if strings.TrimSpace(med.DoubanID) != "" {
 				doubanID = strings.TrimSpace(med.DoubanID)
@@ -5886,7 +5886,7 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		if tmdbID > 0 {
 			dlPayload["tmdbid"] = tmdbID
 		}
-		if len(genreIDs) > 0 {
+		if genreIDs != nil {
 			dlPayload["genre_ids"] = genreIDs
 		}
 		if doubanID != "" {
