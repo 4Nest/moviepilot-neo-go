@@ -671,3 +671,94 @@ func TestGY1A_GY56_CloudMoveRejectsMismatchedSrcRemoteFileID(t *testing.T) {
 		t.Fatalf("文件 A 与无关文件 B 均应保持原位，实际 A=%s B=%s", pathA, pathB)
 	}
 }
+
+// TestGY1A_GY01_CloudUploadModesRejectLocalOrUnknownDestStorage 验证：
+// 1) normalizeCloudTransferMode 面对 "local" 或未知非云标识时绝不静默降级为 upload_115；
+// 2) SrcStorage="local" 搭配 DestStorage="local" / "unknown_cloud" 或 StorageSlug="local"/"unknown_cloud"
+//    执行 upload_guangya / rapid_guangya 时，在 normalizeCloudTransferMode 之前即 Fail-Closed 拒绝，
+//    绝不调用 CloudExec/LocalExec，且绝不写入 mode=upload_115 的脏历史。
+func TestGY1A_GY01_CloudUploadModesRejectLocalOrUnknownDestStorage(t *testing.T) {
+	// 1. 单元测试 normalizeCloudTransferMode 绝不对非云 slug 降级为 upload_115
+	for _, nonCloud := range []string{"", "local", "LOCAL", "unknown_cloud", "webdav"} {
+		if got := normalizeCloudTransferMode(TransferModeLocalUploadGuangya, nonCloud); got != TransferModeLocalUploadGuangya {
+			t.Fatalf("normalizeCloudTransferMode(upload_guangya, %q) 不应降级，实际=%s", nonCloud, got)
+		}
+		if got := normalizeCloudTransferMode(TransferModeLocalRapidGuangya, nonCloud); got != TransferModeLocalRapidGuangya {
+			t.Fatalf("normalizeCloudTransferMode(rapid_guangya, %q) 不应降级，实际=%s", nonCloud, got)
+		}
+	}
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "downloads", "Dune.2024.mkv")
+	if err := os.MkdirAll(filepath.Dir(srcFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcFile, []byte("payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rel, err := domain.NewMediaRelPath("Dune (2024)/Dune (2024).mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cloud := newGY1ACloudExec()
+	localExec := &gy1aLocalExec{}
+	hist := &gy1aHistoryStore{}
+
+	tc := NewTransferChain(TransferChainDeps{
+		Projector: domain.PathProjector{
+			LocalRoot: filepath.Join(tmpDir, "local_lib"),
+			CloudRoot: "/media",
+			StrmRoot:  filepath.Join(tmpDir, "strm"),
+		},
+		LocalExec:    localExec,
+		CloudExec:    cloud,
+		StrmWriter:   &gy1aStrmWriter{},
+		StrmStore:    &gy1aStrmStore{},
+		HistoryStore: hist,
+	})
+	defer tc.Close()
+
+	badCases := []struct {
+		name        string
+		destStorage string
+		storageSlug string
+		mode        TransferMode
+	}{
+		{name: "local_dest_empty_slug_upload_guangya", destStorage: "local", storageSlug: "", mode: TransferModeLocalUploadGuangya},
+		{name: "local_dest_u115_slug_upload_guangya", destStorage: "local", storageSlug: "u115", mode: TransferModeLocalUploadGuangya},
+		{name: "local_dest_empty_slug_rapid_guangya", destStorage: "local", storageSlug: "", mode: TransferModeLocalRapidGuangya},
+		{name: "unknown_dest_upload_guangya", destStorage: "unknown_cloud", storageSlug: "", mode: TransferModeLocalUploadGuangya},
+		{name: "empty_dest_unknown_slug_upload_guangya", destStorage: "", storageSlug: "unknown_cloud", mode: TransferModeLocalUploadGuangya},
+		{name: "empty_dest_local_slug_upload_guangya", destStorage: "", storageSlug: "local", mode: TransferModeLocalUploadGuangya},
+	}
+
+	for _, bc := range badCases {
+		t.Run(bc.name, func(t *testing.T) {
+			out, execErr := tc.Execute(ctx, TransferTask{
+				SrcStorage:   "local",
+				SrcPath:      srcFile,
+				DestStorage:  bc.destStorage,
+				StorageSlug:  bc.storageSlug,
+				Mode:         bc.mode,
+				MediaRelPath: rel,
+			})
+			if execErr == nil || (out != nil && out.Status) {
+				t.Fatalf("期望 Fail-Closed 拒绝 (%+v)，实际 out=%+v err=%v", bc, out, execErr)
+			}
+		})
+	}
+
+	if cloud.uploadCalls != 0 {
+		t.Fatalf("非法目标存储组合不得调用 CloudExec，实际 uploadCalls=%d", cloud.uploadCalls)
+	}
+	if len(localExec.calls) != 0 {
+		t.Fatalf("非法目标存储组合不得调用 LocalExec，实际 calls=%v", localExec.calls)
+	}
+	for _, rec := range hist.records {
+		if rec.Mode == string(TransferModeLocalUpload115) || rec.Mode == string(TransferModeLocalRapid115) {
+			t.Fatalf("失败历史不得被静默改写为 upload_115/rapid_115，实际=%+v", rec)
+		}
+	}
+}

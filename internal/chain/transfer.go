@@ -78,14 +78,36 @@ func IsSupportedTransferStorage(raw string) bool {
 	return isCloudStorageName(s)
 }
 
-func cloudUploadModesForStorage(storageSlug string) (uploadMode, rapidMode TransferMode) {
+func cloudUploadModesForStorageStrict(storageSlug string) (uploadMode, rapidMode TransferMode, ok bool) {
 	switch normalizeCloudStorageName(storageSlug) {
+	case "u115":
+		return TransferModeLocalUpload115, TransferModeLocalRapid115, true
 	case "u139":
-		return TransferModeLocalUpload139, TransferModeLocalRapid139
+		return TransferModeLocalUpload139, TransferModeLocalRapid139, true
 	case "guangya":
-		return TransferModeLocalUploadGuangya, TransferModeLocalRapidGuangya
+		return TransferModeLocalUploadGuangya, TransferModeLocalRapidGuangya, true
 	default:
-		return TransferModeLocalUpload115, TransferModeLocalRapid115
+		return "", "", false
+	}
+}
+
+func cloudUploadModesForStorage(storageSlug string) (uploadMode, rapidMode TransferMode) {
+	if up, rapid, ok := cloudUploadModesForStorageStrict(storageSlug); ok {
+		return up, rapid
+	}
+	return TransferModeLocalUpload115, TransferModeLocalRapid115
+}
+
+func cloudStorageForUploadMode(mode TransferMode) string {
+	switch mode {
+	case TransferModeLocalUpload115, TransferModeLocalRapid115:
+		return "u115"
+	case TransferModeLocalUpload139, TransferModeLocalRapid139:
+		return "u139"
+	case TransferModeLocalUploadGuangya, TransferModeLocalRapidGuangya:
+		return "guangya"
+	default:
+		return ""
 	}
 }
 
@@ -113,7 +135,12 @@ func normalizeCloudTransferMode(mode TransferMode, storageSlug string) TransferM
 	if !isCloudUploadOrRapidMode(mode) {
 		return mode
 	}
-	upMode, rapidMode := cloudUploadModesForStorage(storageSlug)
+	// 仅对明确识别的云盘存储标识（u115/u139/guangya）做模式对齐；
+	// 对 local 或未知非云标识严禁静默降级为 upload_115。
+	upMode, rapidMode, ok := cloudUploadModesForStorageStrict(storageSlug)
+	if !ok {
+		return mode
+	}
 	if isCloudRapidMode(mode) {
 		return rapidMode
 	}
@@ -1502,7 +1529,10 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 	// Phase 3 #4：在获取 PathMutex/srcMutex 之前（完全无锁态）触发 transfer.intercept 同步钩子，
 	// 既可由插件拦截本次整理，也允许插件放行前经 HostClient 安全清理旧目标文件而绝不触发自死锁。
 	if interceptHook := c.TransferInterceptHook(); interceptHook != nil {
-		preStorageSlug := normalizeCloudStorageName(firstNonEmptyStr(task.StorageSlug, task.DestStorage, "u115"))
+		preStorageSlug := normalizeCloudStorageName(firstNonEmptyStr(task.DestStorage, task.StorageSlug))
+		if !isCloudStorageName(preStorageSlug) {
+			preStorageSlug = normalizeCloudStorageName(firstNonEmptyStr(task.StorageSlug, task.DestStorage))
+		}
 		preMode := normalizeCloudTransferMode(task.Mode, preStorageSlug)
 		preProj := c.Projector()
 		isCloudDest := isCloudStorageName(task.DestStorage) || isCloudUploadOrRapidMode(preMode) || preMode == TransferModeCloud115Move
@@ -1632,8 +1662,56 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 	}()
 
 	outcome := &TransferOutcome{MediaRelPath: rel, DestStorage: firstNonEmptyStr(task.DestStorage, "local")}
-	storageSlug := normalizeCloudStorageName(firstNonEmptyStr(task.StorageSlug, task.DestStorage, "u115"))
-	if normalizedMode := normalizeCloudTransferMode(task.Mode, storageSlug); normalizedMode != task.Mode {
+	srcIsLocal := strings.EqualFold(firstNonEmptyStr(task.SrcStorage, "local"), "local")
+	srcIsStrm := srcIsLocal && IsStrmExt(filepath.Ext(strings.TrimSpace(task.SrcPath)))
+	isBlurayDir := srcIsLocal && IsLocalBlurayDir(task.SrcPath)
+
+	// 底线护栏：在 normalizeCloudTransferMode 之前严格校验「源存储 × 目标存储 × 整理模式」合法矩阵，
+	// 防止 DestStorage=local/非云存储搭配云上传模式被静默改写为 upload_115 或伪造云盘源落入 LocalExec。
+	if srcIsStrm && (IsCloudTransferMode(task.Mode) || isCloudStorageName(task.DestStorage)) {
+		return c.failTask(ctx, task, outcome, fmt.Errorf("本地 .strm 索引文件仅支持本地整理，禁止上传云盘或二次生成 .strm: %s", task.SrcPath), startedAt)
+	}
+	switch {
+	case task.Mode == TransferModeLocalCopy || task.Mode == TransferModeLocalMove || task.Mode == TransferModeLocalLink || task.Mode == TransferModeLocalSoftlink:
+		if !srcIsLocal {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("本地整理模式(%s)仅允许 local 源存储，禁止将云盘存储(%s)路径当作本地文件处理", task.Mode, task.SrcStorage), startedAt)
+		}
+		if isCloudStorageName(task.DestStorage) {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("本地整理模式(%s)不支持云盘目标存储(%s)", task.Mode, task.DestStorage), startedAt)
+		}
+	case isCloudUploadOrRapidMode(task.Mode):
+		if !srcIsLocal {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("云盘上传模式(%s)要求源存储为 local，暂不支持云盘到云盘直传(%s -> %s)", task.Mode, task.SrcStorage, firstNonEmptyStr(task.DestStorage, task.StorageSlug)), startedAt)
+		}
+		destCandidate := strings.TrimSpace(firstNonEmptyStr(task.DestStorage, task.StorageSlug))
+		if destCandidate != "" && !isCloudStorageName(destCandidate) {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("云盘上传模式(%s)要求目标存储为云盘，不支持目标存储: %s", task.Mode, destCandidate), startedAt)
+		}
+		if rawSlug := strings.TrimSpace(task.StorageSlug); strings.EqualFold(rawSlug, "local") {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("云盘上传模式(%s)要求目标存储为云盘，不支持目标存储: %s", task.Mode, rawSlug), startedAt)
+		}
+	case task.Mode == TransferModeCloud115Move:
+		if rawSrc := strings.TrimSpace(task.SrcStorage); rawSrc != "" && !isCloudStorageName(rawSrc) {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名移动模式仅支持云盘源存储，当前源存储为 %s", rawSrc), startedAt)
+		}
+		if rawDest := strings.TrimSpace(task.DestStorage); rawDest != "" && !isCloudStorageName(rawDest) {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名移动模式仅支持云盘目标存储，当前目标存储为 %s", rawDest), startedAt)
+		}
+		if rawSrc, rawDest := strings.TrimSpace(task.SrcStorage), strings.TrimSpace(task.DestStorage); rawSrc != "" && rawDest != "" {
+			if normalizeCloudStorageName(rawSrc) != normalizeCloudStorageName(rawDest) {
+				return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名移动模式不支持跨云盘整理(%s -> %s)", rawSrc, rawDest), startedAt)
+			}
+		}
+	default:
+		return c.failTask(ctx, task, outcome, fmt.Errorf("不支持的整理模式: %s", task.Mode), startedAt)
+	}
+
+	storageSlug := normalizeCloudStorageName(firstNonEmptyStr(task.StorageSlug, task.DestStorage, cloudStorageForUploadMode(task.Mode), "u115"))
+	modeAlignStorage := storageSlug
+	if !isCloudStorageName(modeAlignStorage) && isCloudStorageName(task.DestStorage) {
+		modeAlignStorage = normalizeCloudStorageName(task.DestStorage)
+	}
+	if normalizedMode := normalizeCloudTransferMode(task.Mode, modeAlignStorage); normalizedMode != task.Mode {
 		task.Mode = normalizedMode
 		c.updateActiveToken(trackKey, trackToken, func(at *ActiveTransferTask) {
 			at.Mode = string(normalizedMode)
@@ -1665,42 +1743,6 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			"dest_storage", firstNonEmptyStr(task.DestStorage, "local"),
 			"rel_path", rel.String(),
 		)
-	}
-
-	srcIsLocal := strings.EqualFold(firstNonEmptyStr(task.SrcStorage, "local"), "local")
-	srcIsStrm := srcIsLocal && IsStrmExt(filepath.Ext(strings.TrimSpace(task.SrcPath)))
-	isBlurayDir := srcIsLocal && IsLocalBlurayDir(task.SrcPath)
-	// 底线护栏：本地 .strm 索引文件仅支持本地整理（copy/move/link/softlink），严禁触发上传云盘或二次生成 .strm
-	if srcIsStrm && (IsCloudTransferMode(task.Mode) || isCloudStorageName(task.DestStorage)) {
-		return c.failTask(ctx, task, outcome, fmt.Errorf("本地 .strm 索引文件仅支持本地整理，禁止上传云盘或二次生成 .strm: %s", task.SrcPath), startedAt)
-	}
-	// 严格校验「源存储 × 目标存储 × 整理模式」合法矩阵，防止伪造云盘 src_storage 落入本地 LocalExec 或跨云误走本地上传
-	switch {
-	case task.Mode == TransferModeLocalCopy || task.Mode == TransferModeLocalMove || task.Mode == TransferModeLocalLink || task.Mode == TransferModeLocalSoftlink:
-		if !srcIsLocal {
-			return c.failTask(ctx, task, outcome, fmt.Errorf("本地整理模式(%s)仅允许 local 源存储，禁止将云盘存储(%s)路径当作本地文件处理", task.Mode, task.SrcStorage), startedAt)
-		}
-		if isCloudStorageName(task.DestStorage) {
-			return c.failTask(ctx, task, outcome, fmt.Errorf("本地整理模式(%s)不支持云盘目标存储(%s)", task.Mode, task.DestStorage), startedAt)
-		}
-	case isCloudUploadOrRapidMode(task.Mode):
-		if !srcIsLocal {
-			return c.failTask(ctx, task, outcome, fmt.Errorf("云盘上传模式(%s)要求源存储为 local，暂不支持云盘到云盘直传(%s -> %s)", task.Mode, task.SrcStorage, firstNonEmptyStr(task.DestStorage, storageSlug)), startedAt)
-		}
-	case task.Mode == TransferModeCloud115Move:
-		if rawSrc := strings.TrimSpace(task.SrcStorage); rawSrc != "" && !isCloudStorageName(rawSrc) {
-			return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名移动模式仅支持云盘源存储，当前源存储为 %s", rawSrc), startedAt)
-		}
-		if rawDest := strings.TrimSpace(task.DestStorage); rawDest != "" && !isCloudStorageName(rawDest) {
-			return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名移动模式仅支持云盘目标存储，当前目标存储为 %s", rawDest), startedAt)
-		}
-		if rawSrc, rawDest := strings.TrimSpace(task.SrcStorage), strings.TrimSpace(task.DestStorage); rawSrc != "" && rawDest != "" {
-			if normalizeCloudStorageName(rawSrc) != normalizeCloudStorageName(rawDest) {
-				return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名移动模式不支持跨云盘整理(%s -> %s)", rawSrc, rawDest), startedAt)
-			}
-		}
-	default:
-		return c.failTask(ctx, task, outcome, fmt.Errorf("不支持的整理模式: %s", task.Mode), startedAt)
 	}
 	// 底线护栏：本地普通文件夹（非 BDMV 蓝光原盘）严禁按单文件执行整理/上传，防止目录被当成 .mkv 重命名或移动失败
 	if srcIsLocal && !isBlurayDir && strings.TrimSpace(task.SrcPath) != "" {
