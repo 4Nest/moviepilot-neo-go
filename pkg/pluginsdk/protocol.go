@@ -100,7 +100,13 @@ const (
 	HostFeatureMetadataSearchIMDB         = "metadata.search.imdb.v1"
 	HostFeatureDownloadContext            = "download.context.v1"
 	HostFeatureNetFetch                   = "net.fetch.v1"
-	HostFeatureStorageBridge              = "storage.bridge.v1"
+	// HostFeatureNetFetchPut 表示宿主 /host/v1/net/fetch 支持 PUT 方法及请求体。
+	HostFeatureNetFetchPut = "net.fetch.put.v1"
+	// HostFeatureNetFetchNoRedirect 表示宿主 /host/v1/net/fetch 支持 NetFetchRequest.FollowRedirects=false 禁用重定向跟随。
+	HostFeatureNetFetchNoRedirect = "net.fetch.no_redirect.v1"
+	// HostFeatureNetFetchResponseHeaders 表示宿主 /host/v1/net/fetch 响应头白名单包含安全诊断头（X-Request-Id、X-Trace-Id、CF-Ray）。
+	HostFeatureNetFetchResponseHeaders = "net.fetch.response_headers.v1"
+	HostFeatureStorageBridge           = "storage.bridge.v1"
 	HostFeatureStorageDelete              = "storage.delete.v1"
 	// HostFeatureStorageMove 表示宿主支持 POST /host/v1/storage/move 受控本地文件/目录移动（需独立高危权限 storage:move）。
 	HostFeatureStorageMove                = "storage.move.v1"
@@ -917,12 +923,18 @@ type MediaSearchResponse struct {
 
 // NetFetchRequest 请求宿主代发受控外网 HTTP 请求（SSRF 护栏，可选复用宿主全局代理，不携带站点 Cookie，需 net:fetch 权限）。
 type NetFetchRequest struct {
-	Method         string            `json:"method,omitempty"` // GET | POST
-	URL            string            `json:"url"`
-	Headers        map[string]string `json:"headers,omitempty"`
-	Body           string            `json:"body,omitempty"`
-	UseProxy       bool              `json:"use_proxy,omitempty"`
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
+	Method          string            `json:"method,omitempty"` // GET | POST | PUT（缺省为 GET）
+	URL             string            `json:"url"`
+	Headers         map[string]string `json:"headers,omitempty"`
+	Body            string            `json:"body,omitempty"`
+	UseProxy        bool              `json:"use_proxy,omitempty"`
+	TimeoutSeconds  int               `json:"timeout_seconds,omitempty"`
+	FollowRedirects *bool             `json:"follow_redirects,omitempty"` // nil 或 true 时跟随最多 5 次重定向；false 时不跟随并直接返回 3xx 响应
+}
+
+// ShouldFollowRedirects 返回本次外网代发请求是否跟随 HTTP 重定向（缺省或显式为 true 时跟随）。
+func (r NetFetchRequest) ShouldFollowRedirects() bool {
+	return r.FollowRedirects == nil || *r.FollowRedirects
 }
 
 // NetFetchResponse 返回外网代发响应。

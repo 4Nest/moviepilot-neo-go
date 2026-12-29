@@ -3404,13 +3404,25 @@ type pluginNetFetchAdapter struct {
 	allowPrivateForTest bool // 仅用于包内单测连接本地 httptest 服务，生产路径恒为 false
 }
 
+// netFetchResponseHeaderWhitelist 为 /host/v1/net/fetch 严格受控的响应头返回白名单。
+// 仅保留基础元信息与安全诊断头，严禁放开 Set-Cookie、Authorization、Location 等非白名单头。
+var netFetchResponseHeaderWhitelist = []string{
+	"Content-Type",
+	"ETag",
+	"Last-Modified",
+	"Retry-After",
+	"X-Request-Id",
+	"X-Trace-Id",
+	"CF-Ray",
+}
+
 func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetFetchRequest) (*pluginsdk.NetFetchResponse, error) {
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	if method == "" {
 		method = http.MethodGet
 	}
-	if method != http.MethodGet && method != http.MethodPost {
-		return nil, fmt.Errorf("仅支持 GET/POST 方法，拒绝 %s", method)
+	if method != http.MethodGet && method != http.MethodPost && method != http.MethodPut {
+		return nil, fmt.Errorf("仅支持 GET/POST/PUT 方法，拒绝 %s", method)
 	}
 	timeout := time.Duration(req.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
@@ -3422,6 +3434,17 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 
 	if err := notify.ValidateExternalURL(ctx, req.URL, a.allowPrivateForTest); err != nil {
 		return nil, err
+	}
+
+	followRedirects := req.ShouldFollowRedirects()
+	checkRedirect := func(r *http.Request, via []*http.Request) error {
+		if !followRedirects {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 5 {
+			return errors.New("重定向次数过多")
+		}
+		return notify.ValidateExternalURL(r.Context(), r.URL.String(), a.allowPrivateForTest)
 	}
 
 	var cli *http.Client
@@ -3444,20 +3467,16 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 				ResponseHeaderTimeout: timeout,
 			}
 			cli = &http.Client{
-				Transport: tr,
-				Timeout:   timeout,
-				CheckRedirect: func(r *http.Request, via []*http.Request) error {
-					if len(via) >= 5 {
-						return errors.New("重定向次数过多")
-					}
-					return notify.ValidateExternalURL(r.Context(), r.URL.String(), a.allowPrivateForTest)
-				},
+				Transport:     tr,
+				Timeout:       timeout,
+				CheckRedirect: checkRedirect,
 			}
 			closeIdle = tr.CloseIdleConnections
 		}
 	}
 	if cli == nil {
 		cli = notify.NewSSRFSafeHTTPClient(timeout, a.allowPrivateForTest)
+		cli.CheckRedirect = checkRedirect
 		if tr, ok := cli.Transport.(*http.Transport); ok && tr != nil {
 			closeIdle = tr.CloseIdleConnections
 		}
@@ -3502,7 +3521,7 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 		return nil, netFetchResponseTooLargeError{limitBytes: maxNetFetchResponseBytes}
 	}
 	outHeaders := make(map[string]string)
-	for _, k := range []string{"Content-Type", "ETag", "Last-Modified", "Retry-After"} {
+	for _, k := range netFetchResponseHeaderWhitelist {
 		if v := resp.Header.Get(k); v != "" {
 			outHeaders[k] = v
 		}

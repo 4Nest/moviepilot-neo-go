@@ -232,7 +232,12 @@ func (m *Manager) HostFeatures() []string {
 		features = append(features, pluginsdk.HostFeatureHistoryRead)
 	}
 	if m.caps.NetFetch != nil {
-		features = append(features, pluginsdk.HostFeatureNetFetch)
+		features = append(features,
+			pluginsdk.HostFeatureNetFetch,
+			pluginsdk.HostFeatureNetFetchPut,
+			pluginsdk.HostFeatureNetFetchNoRedirect,
+			pluginsdk.HostFeatureNetFetchResponseHeaders,
+		)
 	}
 	if m.caps.Storage != nil {
 		features = append(features, pluginsdk.HostFeatureStorageBridge)
