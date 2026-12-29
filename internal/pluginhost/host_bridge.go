@@ -1915,10 +1915,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 	}))
 
 	mux.HandleFunc("/host/v1/storage/list", withAuth(pluginsdk.PermStorageRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
-		storage := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("storage")))
-		if storage == "" {
-			storage = "local"
-		}
+		storage := normalizeStorageSlug(r.URL.Query().Get("storage"))
 		if storage == "strm" {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
 				Success: false,
@@ -1987,10 +1984,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 	}))
 
 	mux.HandleFunc("/host/v1/storage/read", withAuth(pluginsdk.PermStorageRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
-		storage := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("storage")))
-		if storage == "" {
-			storage = "local"
-		}
+		storage := normalizeStorageSlug(r.URL.Query().Get("storage"))
 		if storage == "strm" {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
 				Success: false,
@@ -2182,6 +2176,12 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		} else if target == pluginsdk.StorageWriteTargetCloud {
 			if strings.TrimSpace(storage) == "" {
 				storage = "u115"
+			} else {
+				storage = normalizeStorageSlug(storage)
+			}
+			if storage == "local" {
+				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: "安全拦截：target=cloud 不允许指定 storage=local"})
+				return
 			}
 			cloudRoots, rErr := m.collectAllowedCloudRoots(r.Context(), storage, target)
 			if rErr != nil {
@@ -3108,7 +3108,7 @@ func (m *Manager) collectAllowedRoots(ctx context.Context, target string) ([]str
 	return roots, nil
 }
 
-// normalizeStorageSlug 归一化存储类型标识，消除 u115/115/cloud115 与 u139/139/cloud139 等别名差异。
+// normalizeStorageSlug 归一化存储类型标识，消除 u115/115/cloud115、u139/139/cloud139 与 guangya/guangyapan/gy 等别名差异。
 func normalizeStorageSlug(storage string) string {
 	s := strings.ToLower(strings.TrimSpace(storage))
 	switch s {
@@ -3116,7 +3116,7 @@ func normalizeStorageSlug(storage string) string {
 		return "local"
 	case "u115", "115", "cloud115":
 		return "u115"
-	case "u139", "139", "cloud139":
+	case "u139", "139", "139yun", "cloud139", "mobile139":
 		return "u139"
 	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
 		return "guangya"

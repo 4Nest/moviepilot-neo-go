@@ -2919,12 +2919,19 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	}
 	// BUG-067：严格校验整理模式枚举，禁止非法值静默降级为 copy；
 	// H10-R30-05：历史失败记录曾写入伪模式 "organize"，重整理入口将其规范化为空由目录策略推导真实模式，其余非法值仍严格返回 400。
+	var (
+		parsedReqMode    chain.TransferMode
+		hasParsedReqMode bool
+	)
 	if rawTT := strings.TrimSpace(req.TransferType); rawTT != "" {
 		if strings.EqualFold(rawTT, "organize") {
 			req.TransferType = ""
-		} else if _, ok := chain.ParseTransferMode(rawTT); !ok {
+		} else if pm, ok := chain.ParseTransferMode(rawTT); !ok {
 			writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的整理模式: %s", rawTT))
 			return
+		} else {
+			parsedReqMode = pm
+			hasParsedReqMode = true
 		}
 	}
 	// BUG-209：校验手动整理透传的非秒传策略枚举
@@ -2958,6 +2965,11 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	explicitTargetStorage, okTargetStorage := s.resolveAllowedStorageSlug(ctx, req.TargetStorage, true)
 	if !okTargetStorage {
 		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的目标存储类型: %s", strings.TrimSpace(req.TargetStorage)))
+		return
+	}
+	// GY-01：显式 target_storage=local 不得搭配任意云盘上传/秒传/云内移动模式，前置 400 Fail-Closed
+	if hasParsedReqMode && chain.IsCloudTransferMode(parsedReqMode) && explicitTargetStorage == "local" {
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("云盘整理模式（%s）不支持本地目标存储（local）", parsedReqMode))
 		return
 	}
 	if _, okSrcStorage := s.resolveAllowedStorageSlug(ctx, req.SrcStorage, true); !okSrcStorage {
@@ -3048,6 +3060,10 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			}
 			if IsSupportedCloudStorage(explicitTargetStorage) && NormalizeCloudStorageSlug(explicitTargetStorage) != NormalizeCloudStorageSlug(stName) {
 				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("暂不支持跨云盘整理（%s -> %s）", stName, explicitTargetStorage))
+				return
+			}
+			if hasParsedReqMode && chain.IsCloudTransferMode(parsedReqMode) && parsedReqMode != chain.TransferModeCloud115Move {
+				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("云盘上传/秒传模式（%s）仅支持本地源存储（local），不支持云盘源存储（%s）", parsedReqMode, stName))
 				return
 			}
 		}
@@ -3653,6 +3669,26 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// GY-01：当请求显式指定云盘整理模式但未指定 target_storage（空默认推导为 local 且无云盘目录策略命中）时，
+	// 前置返回 HTTP 400 Fail-Closed，禁止进入 TransferChain 或写入错误 transferhistory。
+	if hasParsedReqMode && chain.IsCloudTransferMode(parsedReqMode) && explicitTargetStorage == "" {
+		reqHintType := domain.NormalizeMediaType(req.MediaType)
+		for idx, it := range items {
+			_, itemSnaps := resolveItemOldLogIDsAndSnaps(idx, it.Path)
+			var primarySnap *transferHistoryDestSnapshot
+			if len(itemSnaps) > 0 {
+				primarySnap = itemSnaps[0]
+			}
+			destSt, _, _ := s.resolveManualItemTransferPolicy(
+				ctx, it.Path, reqHintType, "", explicitTargetStorage, explicitDestRoot, primarySnap,
+			)
+			if !IsSupportedCloudStorage(destSt) {
+				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("云盘整理模式（%s）要求云盘目标存储，不支持本地目标存储（%s）", parsedReqMode, firstNonEmptyString(destSt, "local")))
+				return
+			}
+		}
+	}
+
 	if req.DryRun {
 		previewItems := make([]map[string]any, 0, len(items))
 		usedPreviewTargets := make(map[string]int, len(items))
@@ -3980,6 +4016,13 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					failedMsgs = append(failedMsgs, fmt.Sprintf("%s: 暂不支持跨云盘整理（%s -> %s）", filepath.Base(effectiveSrcPath), srcStorage, itemDestStorage))
 					continue
 				}
+			}
+			if parsedItemMode, okMode := chain.ParseTransferMode(rawMode); okMode && chain.IsCloudTransferMode(parsedItemMode) && !IsSupportedCloudStorage(itemDestStorage) {
+				if qKey != "" && s.deps.TransferChain != nil {
+					s.deps.TransferChain.RemovePendingTask(qKey)
+				}
+				failedMsgs = append(failedMsgs, fmt.Sprintf("%s: 云盘整理模式（%s）不支持本地目标存储（%s）", filepath.Base(effectiveSrcPath), parsedItemMode, firstNonEmptyString(itemDestStorage, "local")))
+				continue
 			}
 			mode := resolveManualTransferMode(srcStorage, itemDestStorage, rawMode)
 			deleteSource := rawMode == "move" && srcStorage == "local" && IsSupportedCloudStorage(itemDestStorage)
@@ -4433,7 +4476,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			asyncUpload := !isBlurayDir && isManualCloudUploadOrRapidMode(mode)
 			execStorageSlug := NormalizeCloudStorageSlug(itemDestStorage)
 			if !IsSupportedCloudStorage(execStorageSlug) {
-				execStorageSlug = "u115"
+				execStorageSlug = ""
 			}
 			execSourceRoot := ""
 			if !adoptedLocalOldDest {

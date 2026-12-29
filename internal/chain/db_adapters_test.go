@@ -673,7 +673,7 @@ func (s *cloudMoveStatStub) MoveCloudFile(_ context.Context, _, fid, targetDir s
 	}, nil
 }
 func (s *cloudMoveStatStub) StatCloudPath(_ context.Context, _, _ string) (*CloudFileStat, error) {
-	return &CloudFileStat{RemoteFileID: "fid-1", Size: s.statSize}, nil
+	return &CloudFileStat{RemoteFileID: "fid-src-1", Size: s.statSize}, nil
 }
 func (s *cloudMoveStatStub) DeleteCloudFile(_ context.Context, _, _, _ string, _ bool) error {
 	return nil
