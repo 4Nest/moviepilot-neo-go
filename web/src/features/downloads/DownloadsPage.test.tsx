@@ -561,4 +561,57 @@ describe('DownloadsPage', () => {
     expect(partialBanner).toHaveTextContent('qB-DecodeErr')
     expect(partialBanner).toHaveTextContent('解析失败')
   })
+
+  it('Issue #520：健康实例连续返回相同空数组时，部分失败告警在 正常 -> 部分失败 -> 恢复正常 间精确同步', async () => {
+    const rawJson = JSON.stringify([
+      {
+        downloader: 'qB-Flaky',
+        code: 'response_too_large',
+        message: '下载器「qB-Flaky」返回任务列表超过大小上限',
+      },
+    ])
+    const encodedHeader = rawJson.replace(/[\u0080-\uffff]/g, ch =>
+      `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`,
+    )
+
+    let pollStep = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('download/clients')) {
+        return new Response(
+          JSON.stringify([
+            { name: 'qB-OK', type: 'qbittorrent' },
+            { name: 'qB-Flaky', type: 'qbittorrent' },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      pollStep += 1
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      // 第 2 轮健康实例仍返回相同空数组 []，但另一实例失败携带 X-Download-Errors；第 1/3 轮全部健康
+      if (pollStep === 2) {
+        headers['X-Download-Partial'] = 'true'
+        headers['X-Download-Errors'] = encodedHeader
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers })
+    })
+
+    renderDownloads()
+
+    // 第 1 轮（正常）：无部分失败告警
+    expect(await screen.findByText('暂无进行中的下载任务')).toBeInTheDocument()
+    expect(screen.queryByTestId('downloads-partial-error')).not.toBeInTheDocument()
+
+    // 第 2 轮（部分失败，数组内容仍为 []）：structuralSharing 不得复用旧引用吞掉告警
+    fireEvent.click(screen.getByRole('button', { name: '刷新下载列表' }))
+    const partialBanner = await screen.findByTestId('downloads-partial-error')
+    expect(partialBanner).toHaveTextContent('qB-Flaky')
+    expect(partialBanner).toHaveTextContent('超过大小上限')
+
+    // 第 3 轮（恢复正常，数组内容仍为 []）：告警必须及时消失，不得卡死残留
+    fireEvent.click(screen.getByRole('button', { name: '刷新下载列表' }))
+    await waitFor(() => {
+      expect(screen.queryByTestId('downloads-partial-error')).not.toBeInTheDocument()
+    })
+  })
 })

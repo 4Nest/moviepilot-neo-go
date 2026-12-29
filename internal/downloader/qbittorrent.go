@@ -1789,23 +1789,41 @@ func (q *QBittorrentClient) tryFetchRawTorrentsViaMaindata(ctx context.Context) 
 }
 
 func (q *QBittorrentClient) fetchFreeSpace(ctx context.Context) (int64, bool) {
+	now := time.Now()
 	q.stateMu.RLock()
-	if q.freeSpaceKnown && time.Since(q.freeSpaceCachedAt) < qbFreeSpaceCacheTTL {
+	if q.freeSpaceKnown && now.Sub(q.freeSpaceCachedAt) < qbFreeSpaceCacheTTL {
 		v := q.freeSpaceCached
 		q.stateMu.RUnlock()
 		return v, true
+	}
+	if !q.maindataTooLargeUntil.IsZero() && now.Before(q.maindataTooLargeUntil) {
+		v, ok := q.freeSpaceCached, q.freeSpaceKnown
+		q.stateMu.RUnlock()
+		if ok {
+			return v, true
+		}
+		return 0, false
 	}
 	q.stateMu.RUnlock()
 
 	q.freeSpaceMu.Lock()
 	defer q.freeSpaceMu.Unlock()
 
-	// 二次检查，合并并发 GetTransferStats 的探针请求
+	// 二次检查，合并并发 GetTransferStats 的探针请求并遵守 maindata 超限退避期
+	now = time.Now()
 	q.stateMu.RLock()
-	if q.freeSpaceKnown && time.Since(q.freeSpaceCachedAt) < qbFreeSpaceCacheTTL {
+	if q.freeSpaceKnown && now.Sub(q.freeSpaceCachedAt) < qbFreeSpaceCacheTTL {
 		v := q.freeSpaceCached
 		q.stateMu.RUnlock()
 		return v, true
+	}
+	if !q.maindataTooLargeUntil.IsZero() && now.Before(q.maindataTooLargeUntil) {
+		v, ok := q.freeSpaceCached, q.freeSpaceKnown
+		q.stateMu.RUnlock()
+		if ok {
+			return v, true
+		}
+		return 0, false
 	}
 	curRid := q.maindataRid
 	prevSpace := q.freeSpaceCached
@@ -1846,7 +1864,7 @@ func (q *QBittorrentClient) fetchFreeSpace(ctx context.Context) (int64, bool) {
 		return 0, false
 	}
 
-	now := time.Now()
+	now = time.Now()
 	// 同会话 sync/maindata 若携带种子差量/全量，一并保持 syncTorrents 同步，避免与 ListTorrents 竞争 rid 后丢 delta
 	q.stateMu.Lock()
 	if q.maindataEpoch == 0 || q.maindataEpoch == resp.epoch {

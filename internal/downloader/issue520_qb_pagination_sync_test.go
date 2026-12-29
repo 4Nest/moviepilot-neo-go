@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func setQBTestLimits(t *testing.T, maxRespBytes int64, pageSize int64) {
@@ -480,6 +481,12 @@ func TestIssue520_QBMaindataIncrementalSyncFallbackAndIsolation(t *testing.T) {
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
+				case "/api/v2/transfer/info":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"dl_info_speed":     1024,
+						"up_info_speed":     2048,
+						"connection_status": "connected",
+					})
 				case "/api/v2/sync/maindata":
 					maindataHits.Add(1)
 					_ = json.NewEncoder(w).Encode(map[string]any{
@@ -582,6 +589,36 @@ func TestIssue520_QBMaindataIncrementalSyncFallbackAndIsolation(t *testing.T) {
 		}
 		if infoA.Load() == 0 || mdB.Load() == 0 {
 			t.Fatalf("期望回退分页与 maindata 探测均已执行: infoA=%d mdB=%d", infoA.Load(), mdB.Load())
+		}
+
+		// 退避期内调用 GetTransferStats（fetchFreeSpace）也不得反复请求必然超限的 /api/v2/sync/maindata
+		statsNoCache, err := qbA.GetTransferStats(ctx)
+		if err != nil {
+			t.Fatalf("退避期内 GetTransferStats 失败: %v", err)
+		}
+		if statsNoCache.HasFreeSpace || statsNoCache.DownloadSpeed != 1024 {
+			t.Fatalf("无磁盘空间缓存时应返回 HasFreeSpace=false 并保留传输速率，实际=%+v", statsNoCache)
+		}
+		if mdA.Load() != mdBefore {
+			t.Fatalf("退避期内 fetchFreeSpace 不应请求 /api/v2/sync/maindata: before=%d after=%d", mdBefore, mdA.Load())
+		}
+
+		// 若此前存在已知磁盘空间缓存且已过 30s TTL，在退避期内应沿用旧缓存且仍不请求 maindata
+		qbA.stateMu.Lock()
+		qbA.freeSpaceKnown = true
+		qbA.freeSpaceCached = 888_000_000
+		qbA.freeSpaceCachedAt = qbA.maindataTooLargeUntil.Add(-time.Hour)
+		qbA.stateMu.Unlock()
+
+		statsWithCache, err := qbA.GetTransferStats(ctx)
+		if err != nil {
+			t.Fatalf("退避期内带旧缓存 GetTransferStats 失败: %v", err)
+		}
+		if !statsWithCache.HasFreeSpace || statsWithCache.FreeSpace != 888_000_000 {
+			t.Fatalf("退避期内应沿用已知 freeSpace 缓存，实际=%+v", statsWithCache)
+		}
+		if mdA.Load() != mdBefore {
+			t.Fatalf("退避期内带过期缓存的 fetchFreeSpace 仍不应请求 maindata: before=%d after=%d", mdBefore, mdA.Load())
 		}
 	})
 }

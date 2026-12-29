@@ -58,7 +58,7 @@ import {
   toast,
   useSearchShortcut,
 } from '@/design-system'
-import { api, getResponseDownloadErrors } from '@/lib/api/client'
+import { api, getResponseDownloadErrors, type DownloadInstanceErrorMeta } from '@/lib/api/client'
 import { invalidateDownloadQueries } from '@/lib/api/queryInvalidation'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import type { DownloadingTask } from '@/lib/api/types'
@@ -554,26 +554,32 @@ export default function DownloadsPage() {
 
   const clients = useMemo(() => clientsQ.data || [], [clientsQ.data])
 
-  const tasksQ = useQuery({
+  const tasksQ = useQuery<{
+    tasks: ExtendedDownloadingTask[]
+    partialErrors: DownloadInstanceErrorMeta[]
+  }>({
     queryKey: ['download', 'tasks', activeClient],
     queryFn: async () => {
       const res = await api.get<ExtendedDownloadingTask[]>('download/', {
         name: activeClient || undefined,
         status: 'active',
       })
-      return Array.isArray(res) ? res : []
+      const tasks = Array.isArray(res) ? res : []
+      // 将响应头中的部分失败实例列表显式纳入查询结果对象，避免 TanStack Query structuralSharing 复用旧数组引用导致 WeakMap 元数据陈旧
+      const partialErrors = getResponseDownloadErrors(res)
+      return { tasks, partialErrors }
     },
     refetchIntervalInBackground: false,
     refetchInterval: query => {
-      const list = Array.isArray(query.state.data) ? query.state.data : []
+      const list = Array.isArray(query.state.data?.tasks) ? query.state.data.tasks : []
       const hasActiveDownloading = list.some(t => getTaskBucket(t) === 'downloading')
       return hasActiveDownloading ? 3000 : 10000
     },
   })
 
   const partialInstanceErrors = useMemo(
-    () => getResponseDownloadErrors(tasksQ.data),
-    [tasksQ.data],
+    () => tasksQ.data?.partialErrors ?? [],
+    [tasksQ.data?.partialErrors],
   )
 
   const loadHistoryPage = async (targetPage: number, reset = false) => {
@@ -809,14 +815,14 @@ export default function DownloadsPage() {
   })
 
   const rawTasks = useMemo(() => {
-    const list = Array.isArray(tasksQ.data) ? tasksQ.data : []
+    const list = Array.isArray(tasksQ.data?.tasks) ? tasksQ.data.tasks : []
     const now = Date.now()
     return list.filter(t => {
       const removedAt = optimisticRemoved[t.hash]
       // 防 3s 轮询旧快照回弹（保留 6 秒乐观窗口）
       return !removedAt || now - removedAt > 6000
     })
-  }, [tasksQ.data, optimisticRemoved])
+  }, [tasksQ.data?.tasks, optimisticRemoved])
 
   const counts = useMemo(() => {
     let downloading = 0
