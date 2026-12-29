@@ -27,6 +27,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
@@ -37,6 +39,16 @@ const (
 	MaxStorageWriteBytes = 20 << 20
 	// MaxDownloaderControlHashes 限制单次下载器批量控制或标签更新请求的种子数量上限。
 	MaxDownloaderControlHashes = 200
+	// MaxDownloaderTagInventory 限制单次 /host/v1/downloaders/tags/list 返回的标签定义条数上限。
+	MaxDownloaderTagInventory = 2000
+	// MaxDownloaderDeleteTags 限制单次 /host/v1/downloaders/tags/delete 允许删除的标签数量上限。
+	MaxDownloaderDeleteTags = 500
+	// MaxDownloaderTagLength 限制单个标签定义的最大字符数（Unicode rune 数）。
+	MaxDownloaderTagLength = 128
+	// DefaultDownloaderSyncChangesLimit 为 /host/v1/downloaders/changes 单次返回 hash 列表的默认条数上限。
+	DefaultDownloaderSyncChangesLimit = 500
+	// MaxDownloaderSyncChangesLimit 为 /host/v1/downloaders/changes 单次返回 hash 列表的最大条数上限。
+	MaxDownloaderSyncChangesLimit = 2000
 	// MaxPluginTorrentBytes 限制插件通过 /host/v1/downloaders/add 传入或宿主拉取的单份 .torrent 解码体积上限（10 MB）。
 	MaxPluginTorrentBytes = 10 << 20
 	// MaxPluginMagnetBytes 限制单条磁力链接的最大字节长度（64 KB）。
@@ -288,6 +300,12 @@ func (m *Manager) HostFeatures() []string {
 		}
 		if m.downloaderGuardsDelete() {
 			features = append(features, pluginsdk.HostFeatureDownloaderDeleteGuard)
+		}
+		if _, ok := m.caps.Downloader.(DownloaderTagInventoryGateway); ok {
+			features = append(features, pluginsdk.HostFeatureDownloaderTagInventory)
+		}
+		if _, ok := m.caps.Downloader.(DownloaderSyncChangesGateway); ok {
+			features = append(features, pluginsdk.HostFeatureDownloaderSyncChanges)
 		}
 	}
 	if m.caps.AnnualStats != nil {
@@ -677,6 +695,215 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			}
 		}
 		writeBridgeJSON(w, http.StatusOK, resp)
+	}))
+
+	// 下载器全局标签定义清册查询（仅 qBittorrent 支持，复用 downloader:read 权限）
+	mux.HandleFunc("/host/v1/downloaders/tags/list", withAuth(pluginsdk.PermDownloaderRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodGet {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		if m.caps.Downloader == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrDownloaderUnavailable.Error()})
+			return
+		}
+		inv, ok := m.caps.Downloader.(DownloaderTagInventoryGateway)
+		if !ok || inv == nil {
+			writeDownloaderBridgeError(w, ErrDownloaderUnsupported)
+			return
+		}
+		dlName := strings.TrimSpace(r.URL.Query().Get("downloader"))
+		if dlName == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "downloader 参数必填"})
+			return
+		}
+		limit := MaxDownloaderTagInventory
+		if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+			parsed, err := strconv.Atoi(rawLimit)
+			if err != nil || parsed <= 0 || parsed > MaxDownloaderTagInventory {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
+					Success: false,
+					Message: fmt.Sprintf("limit 必须为 1~%d 之间的整数", MaxDownloaderTagInventory),
+				})
+				return
+			}
+			limit = parsed
+		}
+		resp, err := inv.ListDownloaderTags(r.Context(), dlName, limit)
+		if err != nil {
+			writeDownloaderBridgeError(w, err)
+			return
+		}
+		if resp == nil {
+			resp = &pluginsdk.ListDownloaderTagsResponse{Downloader: dlName, Tags: []string{}}
+		}
+		cleanTags := sanitizeDownloaderTagInventoryList(resp.Tags)
+		total := resp.Total
+		if total < len(cleanTags) {
+			total = len(cleanTags)
+		}
+		truncated := resp.Truncated
+		if len(cleanTags) > limit {
+			cleanTags = cleanTags[:limit]
+			truncated = true
+		}
+		if cleanTags == nil {
+			cleanTags = []string{}
+		}
+		dlOut := strings.TrimSpace(resp.Downloader)
+		if dlOut == "" {
+			dlOut = dlName
+		}
+		writeBridgeJSON(w, http.StatusOK, pluginsdk.ListDownloaderTagsResponse{
+			Downloader: dlOut,
+			Type:       strings.TrimSpace(resp.Type),
+			Tags:       cleanTags,
+			Total:      total,
+			Truncated:  truncated,
+		})
+	}))
+
+	// 下载器全局标签定义删除（仅 qBittorrent 支持，复用 downloader:write 权限，支持 unused_only 保护）
+	mux.HandleFunc("/host/v1/downloaders/tags/delete", withAuth(pluginsdk.PermDownloaderWrite, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		if m.caps.Downloader == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrDownloaderUnavailable.Error()})
+			return
+		}
+		inv, ok := m.caps.Downloader.(DownloaderTagInventoryGateway)
+		if !ok || inv == nil {
+			writeDownloaderBridgeError(w, ErrDownloaderUnsupported)
+			return
+		}
+		var req pluginsdk.DeleteDownloaderTagsRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "请求体解析失败: " + err.Error()})
+			return
+		}
+		req.Downloader = strings.TrimSpace(req.Downloader)
+		if req.Downloader == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "downloader 参数必填"})
+			return
+		}
+		cleanTags, terr := validateDownloaderDeleteTags(req.Tags)
+		if terr != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: terr.Error()})
+			return
+		}
+		req.Tags = cleanTags
+		resp, err := inv.DeleteDownloaderTags(r.Context(), req)
+		if err != nil {
+			writeDownloaderBridgeError(w, err)
+			return
+		}
+		if resp == nil {
+			resp = &pluginsdk.DeleteDownloaderTagsResponse{
+				Success:    true,
+				Downloader: req.Downloader,
+				Deleted:    cleanTags,
+				Message:    "ok",
+			}
+		}
+		deleted := resp.Deleted
+		if deleted == nil {
+			deleted = []string{}
+		}
+		dlOut := strings.TrimSpace(resp.Downloader)
+		if dlOut == "" {
+			dlOut = req.Downloader
+		}
+		writeBridgeJSON(w, http.StatusOK, pluginsdk.DeleteDownloaderTagsResponse{
+			Success:    resp.Success,
+			Downloader: dlOut,
+			Deleted:    deleted,
+			Skipped:    resp.Skipped,
+			Message:    sanitizeDownloaderBridgeError(resp.Message),
+		})
+	}))
+
+	// 下载器删种与增量变更游标查询（仅 qBittorrent 支持，复用 downloader:read 权限，严格脱敏白名单投影）
+	mux.HandleFunc("/host/v1/downloaders/changes", withAuth(pluginsdk.PermDownloaderRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodGet {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		if m.caps.Downloader == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrDownloaderUnavailable.Error()})
+			return
+		}
+		syncer, ok := m.caps.Downloader.(DownloaderSyncChangesGateway)
+		if !ok || syncer == nil {
+			writeDownloaderBridgeError(w, ErrDownloaderUnsupported)
+			return
+		}
+		q := r.URL.Query()
+		dlName := strings.TrimSpace(q.Get("downloader"))
+		if dlName == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "downloader 参数必填"})
+			return
+		}
+		var cursor int64
+		if rawCursor := strings.TrimSpace(q.Get("cursor")); rawCursor != "" {
+			parsed, err := strconv.ParseInt(rawCursor, 10, 64)
+			if err != nil || parsed < 0 {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "cursor 必须为非负整数"})
+				return
+			}
+			cursor = parsed
+		}
+		limit := DefaultDownloaderSyncChangesLimit
+		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+			parsed, err := strconv.Atoi(rawLimit)
+			if err != nil || parsed <= 0 || parsed > MaxDownloaderSyncChangesLimit {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
+					Success: false,
+					Message: fmt.Sprintf("limit 必须为 1~%d 之间的整数", MaxDownloaderSyncChangesLimit),
+				})
+				return
+			}
+			limit = parsed
+		}
+		resp, err := syncer.SyncDownloaderChanges(r.Context(), pluginsdk.SyncDownloaderChangesRequest{
+			Downloader: dlName,
+			Cursor:     cursor,
+			Limit:      limit,
+		})
+		if err != nil {
+			writeDownloaderBridgeError(w, err)
+			return
+		}
+		if resp == nil {
+			resp = &pluginsdk.SyncDownloaderChangesResponse{
+				Downloader:    dlName,
+				NextCursor:    cursor,
+				RemovedHashes: []string{},
+			}
+		}
+		removed, rmTrunc := sanitizeSyncChangeHashList(resp.RemovedHashes, limit)
+		updated, updTrunc := sanitizeSyncChangeHashList(resp.UpdatedHashes, limit)
+		if removed == nil {
+			removed = []string{}
+		}
+		dlOut := strings.TrimSpace(resp.Downloader)
+		if dlOut == "" {
+			dlOut = dlName
+		}
+		nextCursor := resp.NextCursor
+		if nextCursor < 0 {
+			nextCursor = 0
+		}
+		writeBridgeJSON(w, http.StatusOK, pluginsdk.SyncDownloaderChangesResponse{
+			Downloader:    dlOut,
+			Type:          strings.TrimSpace(resp.Type),
+			NextCursor:    nextCursor,
+			FullUpdate:    resp.FullUpdate,
+			RemovedHashes: removed,
+			UpdatedHashes: updated,
+			Truncated:     resp.Truncated || rmTrunc || updTrunc,
+		})
 	}))
 
 	// 下载器安全加种（torrent_base64 / magnet / url 三选一；url 经宿主 SSRF 护栏代拉限体 10MB，save_path 经路径安全校验），复用 downloader:write 权限
@@ -3977,6 +4204,97 @@ func sanitizeDownloaderTags(raw []string) []string {
 		}
 	}
 	return out
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeDownloaderTagInventoryList(raw []string) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		tag := strings.TrimSpace(item)
+		if tag == "" || hasControlChar(tag) {
+			continue
+		}
+		if _, dup := seen[tag]; dup {
+			continue
+		}
+		seen[tag] = struct{}{}
+		out = append(out, tag)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func validateDownloaderDeleteTags(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("tags 不能为空")
+	}
+	if len(raw) > MaxDownloaderDeleteTags {
+		return nil, fmt.Errorf("单次删除标签数量超过上限 (%d)", MaxDownloaderDeleteTags)
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if hasControlChar(item) {
+			return nil, errors.New("标签包含非法控制字符")
+		}
+		tag := strings.TrimSpace(item)
+		if tag == "" {
+			return nil, errors.New("tags 不能包含空标签")
+		}
+		if strings.Contains(tag, ",") {
+			return nil, errors.New("标签不能包含逗号")
+		}
+		if utf8.RuneCountInString(tag) > MaxDownloaderTagLength {
+			return nil, fmt.Errorf("单个标签长度超过上限 (%d)", MaxDownloaderTagLength)
+		}
+		if _, dup := seen[tag]; dup {
+			continue
+		}
+		seen[tag] = struct{}{}
+		out = append(out, tag)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("tags 不能为空")
+	}
+	return out, nil
+}
+
+func sanitizeSyncChangeHashList(raw []string, limit int) ([]string, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		h := strings.ToLower(strings.TrimSpace(item))
+		if h == "" || hasControlChar(h) || !validTorrentHashRe.MatchString(h) {
+			continue
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	truncated := false
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+		truncated = true
+	}
+	return out, truncated
 }
 
 func sanitizeTorrentFileName(raw string) string {

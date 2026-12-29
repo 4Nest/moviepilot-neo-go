@@ -55,12 +55,15 @@ var capabilityExactEndpoints = map[capabilityEndpointKey]capabilityEndpointMeta{
 	{http.MethodGet, "/host/v1/download/history"}:         {feature: HostFeatureHistoryRead},
 	{http.MethodGet, "/host/v1/transfer/history"}:         {feature: HostFeatureHistoryRead},
 
-	// 下载器高级控制与下载上下文
-	{http.MethodPost, "/host/v1/downloaders/control"}:  {feature: HostFeatureDownloaderControl},
-	{http.MethodPost, "/host/v1/downloaders/tags"}:     {feature: HostFeatureDownloaderControl},
-	{http.MethodPost, "/host/v1/downloaders/add"}:      {feature: HostFeatureDownloaderControl},
-	{http.MethodPost, "/host/v1/downloaders/transfer"}: {feature: HostFeatureDownloaderControl},
-	{http.MethodGet, "/host/v1/download/context"}:      {feature: HostFeatureDownloadContext},
+	// 下载器高级控制、标签清册、增量变更与下载上下文
+	{http.MethodPost, "/host/v1/downloaders/control"}:     {feature: HostFeatureDownloaderControl},
+	{http.MethodPost, "/host/v1/downloaders/tags"}:        {feature: HostFeatureDownloaderControl},
+	{http.MethodGet, "/host/v1/downloaders/tags/list"}:    {feature: HostFeatureDownloaderTagInventory},
+	{http.MethodPost, "/host/v1/downloaders/tags/delete"}: {feature: HostFeatureDownloaderTagInventory},
+	{http.MethodGet, "/host/v1/downloaders/changes"}:      {feature: HostFeatureDownloaderSyncChanges},
+	{http.MethodPost, "/host/v1/downloaders/add"}:         {feature: HostFeatureDownloaderControl},
+	{http.MethodPost, "/host/v1/downloaders/transfer"}:    {feature: HostFeatureDownloaderControl},
+	{http.MethodGet, "/host/v1/download/context"}:         {feature: HostFeatureDownloadContext},
 
 	// 外网代发 / 存储桥 / 受控存储删除
 	{http.MethodPost, "/host/v1/net/fetch"}:           {feature: HostFeatureNetFetch},

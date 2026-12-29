@@ -59,6 +59,19 @@ type DownloaderControlGateway interface {
 	TransferTorrent(ctx context.Context, req pluginsdk.TransferTorrentRequest) (*pluginsdk.TransferTorrentResponse, error)
 }
 
+// DownloaderTagInventoryGateway 为 DownloaderGateway 的可选扩展子接口，
+// 提供下载器全局标签清册查询与标签定义删除能力（仅 qBittorrent 支持，不支持的下载器返回 ErrDownloaderUnsupported）。
+type DownloaderTagInventoryGateway interface {
+	ListDownloaderTags(ctx context.Context, downloader string, limit int) (*pluginsdk.ListDownloaderTagsResponse, error)
+	DeleteDownloaderTags(ctx context.Context, req pluginsdk.DeleteDownloaderTagsRequest) (*pluginsdk.DeleteDownloaderTagsResponse, error)
+}
+
+// DownloaderSyncChangesGateway 为 DownloaderGateway 的可选扩展子接口，
+// 提供下载器删种与增量变更的受控脱敏游标拉取能力（仅 qBittorrent 支持，不支持的下载器返回 ErrDownloaderUnsupported）。
+type DownloaderSyncChangesGateway interface {
+	SyncDownloaderChanges(ctx context.Context, req pluginsdk.SyncDownloaderChangesRequest) (*pluginsdk.SyncDownloaderChangesResponse, error)
+}
+
 // DownloaderAwareSavePathValidator 为 DownloaderControlGateway 的可选标记接口：
 // 表示该实现内部自行承担下载器感知 save_path 完整校验（硬底线 + 默认 PathGuard + 白名单豁免），
 // Host Bridge 入口仅做基础词法与硬底线校验后交由实现结合下载器配置与快照裁决；
