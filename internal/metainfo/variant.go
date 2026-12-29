@@ -152,13 +152,13 @@ var (
 	reMultiWordCamel = regexp.MustCompile(`^[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+$`)
 	reTitleCaseWord  = regexp.MustCompile(`^[A-Z][a-z]{2,31}(?:-[A-Z][a-z]{1,31})*$`)
 	reNonASCIIBracketNoise = regexp.MustCompile(
-		`^(?:(?:简|簡|繁)(?:体|體|中|日|英|繁)?|中日|中英|简英|繁英|简日|繁日|双语|雙語|多语|多語|` +
-			`字幕|中字|无字|無字|内封|內封|内嵌|內嵌|外挂|外掛|官译|官譯|特效|` +
+		`^(?:(?:简|簡|繁)(?:体|體|中|日|英|繁)?|中日|中英|简英|繁英|简日|繁日|日英|双语|雙語|多语|多語|` +
+			`字幕|中字|无字|無字|内封|內封|内嵌|內嵌|内挂|內掛|外挂|外掛|官译|官譯|官中|特效|硬字幕|软字幕|軟字幕|` +
 			`中文|日文|英文|韩文|韓文|日语|日語|英语|英語|韩语|韓語|粤语|粵語|国语|國語|国粤|國粵|国英|國英|` +
-			`国配|國配|台配|粤配|粵配|日配|音轨|音軌|原声|原聲|生肉|熟肉|` +
+			`国配|國配|台配|粤配|粵配|日配|(?:双|雙|多)?音(?:轨|軌)|原声|原聲|生肉|熟肉|` +
 			`正片|完结|完結|全集|合集|连载|連載|连载中|更新中|高码|高碼|高码率|高碼率|无水印|無水印|` +
 			`蓝光|藍光|原盘|原盤|杜比|全景声|全景聲|无损|無損|压制|壓制|重制|重製|修复|修復|` +
-			`未删减|未刪減|删减|刪減|国版|國版|港版|台版|日版|美版|英版|欧版|歐版|韩版|韓版|[\s/&+_·\-])+$|` +
+			`未删减|未刪減|删减|刪減|国版|國版|港版|台版|日版|美版|英版|欧版|歐版|韩版|韓版|[\s/&+_·\-.,，、|｜＋／()（）])+$|` +
 			`(?:字幕组|字幕組|字幕社|压制组|壓制組|汉化组|漢化組|制作组|製作組|手抄部|奶茶屋|烤肉架)$|` +
 			`^[第全共]\s*[0-9一二三四五六七八九十百零两兩〇]+\s*[季集话話期幕]$`,
 	)
@@ -829,16 +829,10 @@ func matchRenamedBracketTail(text string) string {
 		return ""
 	}
 	low := strings.ToLower(token)
-	if _, excluded := renamedSlotExcludedGroups[low]; excluded {
-		return ""
-	}
 	if _, excluded := renamedEpTitleExcluded[low]; excluded {
 		return ""
 	}
-	if _, excluded := slotExcludedTokens[low]; excluded {
-		return ""
-	}
-	if reSlotTechToken.MatchString(token) {
+	if isBracketTechWord(low) {
 		return ""
 	}
 	if reNonASCIIBracketNoise.MatchString(token) {
@@ -856,8 +850,142 @@ func matchRenamedBracketTail(text string) string {
 		}
 		return ""
 	}
-	// 中文自定义变体标签（如 [未播]）：保留原标签或映射
+	// 中文自定义变体标签（如 [未播]、[会员Plus版]）：
+	// 若整段夹带英文技术元数据，或剥离 ASCII 后中文部分全为字幕/音轨/画质噪声，
+	// 说明这是原始发布名的方括号技术段被误当作模板 [Variant] 尾段，不得采纳。
+	if bracketTokenHasTechOrNoise(token) {
+		return ""
+	}
 	return token
+}
+
+func isBracketASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-'
+}
+
+func hasASCIIAlphaNum(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if isASCIIAlphaNum(s[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBracketTechWord 判断单个小写 ASCII token 是否属于技术词、媒体/字幕后缀、已知制作组或非歧义流媒体平台。
+func isBracketTechWord(low string) bool {
+	if low == "" {
+		return false
+	}
+	if _, ok := slotExcludedTokens[low]; ok {
+		return true
+	}
+	if _, ok := mediaOrSubExtSet[low]; ok {
+		return true
+	}
+	if _, ok := renamedSlotExcludedGroups[low]; ok {
+		return true
+	}
+	if _, ok := streamingPlatformMap[low]; ok {
+		if _, upperOnly := uppercaseOnlyPlatformTokens[strings.ToUpper(low)]; !upperOnly {
+			return true
+		}
+	}
+	return reSlotTechToken.MatchString(low)
+}
+
+// isBracketTechSegment 检查单个连续 ASCII 词段（可含内部 '.' / '-'）是否包含技术元数据。
+func isBracketTechSegment(seg string) bool {
+	low := strings.Trim(strings.ToLower(seg), ".-")
+	if low == "" {
+		return false
+	}
+	if isBracketTechWord(low) {
+		return true
+	}
+	if strings.ContainsAny(low, "-.") {
+		for _, part := range strings.Split(low, "-") {
+			if part == "" || part == low {
+				continue
+			}
+			if isBracketTechSegment(part) {
+				return true
+			}
+		}
+		if strings.ContainsRune(low, '.') {
+			for _, part := range strings.Split(low, ".") {
+				if part == "" || part == low {
+					continue
+				}
+				if isBracketTechWord(part) {
+					return true
+				}
+			}
+		}
+	}
+	// 处理字母+数字粘连技术词（如 hevc10bit / ddp5.1 / aac2.0 / srtx2 / assx2）
+	alphaEnd := 0
+	for alphaEnd < len(low) && low[alphaEnd] >= 'a' && low[alphaEnd] <= 'z' {
+		alphaEnd++
+	}
+	if alphaEnd > 0 && alphaEnd < len(low) {
+		prefix := low[:alphaEnd]
+		suffix := low[alphaEnd:]
+		if isBracketTechWord(prefix) && isBracketTechWord(suffix) {
+			return true
+		}
+		if alphaEnd > 1 && low[alphaEnd-1] == 'x' && isAllASCIIDigits(suffix) && len(suffix) <= 2 {
+			if _, isExt := mediaOrSubExtSet[low[:alphaEnd-1]]; isExt {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// bracketTokenHasTechOrNoise 判断含中文的方括号 token 是否夹带英文技术元数据，
+// 或剥离 ASCII 后中文部分全部为字幕/音轨/画质噪声。
+func bracketTokenHasTechOrNoise(token string) bool {
+	var nonASCII strings.Builder
+	hasASCII := false
+	for i := 0; i < len(token); {
+		b := token[i]
+		if b < 0x80 {
+			if isBracketASCIIWordByte(b) {
+				start := i
+				for i < len(token) && token[i] < 0x80 && isBracketASCIIWordByte(token[i]) {
+					i++
+				}
+				seg := token[start:i]
+				if hasASCIIAlphaNum(seg) {
+					hasASCII = true
+					if isBracketTechSegment(seg) {
+						return true
+					}
+					nonASCII.WriteByte(' ')
+				} else {
+					nonASCII.WriteString(seg)
+				}
+				continue
+			}
+			nonASCII.WriteByte(b)
+			i++
+			continue
+		}
+		_, sz := utf8.DecodeRuneInString(token[i:])
+		if sz <= 0 {
+			i++
+			continue
+		}
+		nonASCII.WriteString(token[i : i+sz])
+		i += sz
+	}
+	if hasASCII {
+		if cnOnly := strings.TrimSpace(nonASCII.String()); cnOnly != "" && reNonASCIIBracketNoise.MatchString(cnOnly) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchRenamedZHSlot(text string) string {
