@@ -360,6 +360,11 @@ var specialRouteAuthPolicies = map[string]specialRouteAuthPolicy{
 		},
 		Notes: "插件透明 HTTP 代理端点：支持短时签名 ?sig= 验签放行，或按插件声明的最低角色校验 Bearer JWT / API_TOKEN（默认要求管理员权限）。",
 	},
+	"/api/v1/plugin/public/{id}/{rest}": {
+		AuthLevel: authLevelSignedOrWebhook,
+		Security:  []map[string][]string{},
+		Notes:     "插件 opt-in 公开 Webhook 回调路由（默认关闭）：需插件在 manifest.http_proxy.public_routes 显式声明精确路径并获管理员授予 public:route 高危权限；宿主强制执行路径与方法白名单、敏感头剥离、请求体上限（413）与边缘限流（429），自定义鉴权头与查询参数交由插件 UDS 自行校验。",
+	},
 	"/api/v1/plugin/{seg1}/{seg2}/{rest}": {
 		AuthLevel: authLevelSignedOrWebhook,
 		Security: []map[string][]string{

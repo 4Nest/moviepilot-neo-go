@@ -95,6 +95,7 @@ resources:
   max_memory_mb: 512              # 默认 512
 
 # HTTP 透明代理（/api/v1/plugin/proxy/{id}/{rest...} -> 插件 UDS /_proxy/{rest}）
+# 与 opt-in 公开 Webhook 回调路由（/api/v1/plugin/public/{id}{path} -> 插件 UDS /_public{path}）
 http_proxy:
   enabled: true
   max_body_mb: 64                 # 默认 64，硬上限 256
@@ -102,6 +103,16 @@ http_proxy:
   routes:
     - prefix: /public/            # 默认全路由要求 admin；可按前缀放宽到 user
       min_role: user              # admin | user
+  public_routes:                  # opt-in 默认关闭：必须同时在 permissions 声明并获管理员授予 public:route
+    - path: /webhook              # 精确相对路径（禁通配符、尾斜杠、..、保留管理首段）
+      methods: [POST]             # 默认仅 POST；允许 POST / GET / HEAD
+      max_body_bytes: 65536       # 默认 64 KiB，宿主硬上限 1 MiB（1048576）
+      rate_limit:                 # 宿主边缘限流（不可关闭，按插件+路由+客户端 IP）
+        requests_per_minute: 60   # 默认 60，硬上限 300
+        burst: 10                 # 默认 10，硬上限 60
+      allowed_headers:            # 可选：自定义鉴权/签名头白名单（严禁敏感/内部头）
+        - X-Webhook-Token
+        - X-Signature
 
 # 插件动作路由策略（/api/v1/plugin/{id}/action/{path...} -> 插件 UDS /action/{path...}）
 # 1. min_role 未声明或未命中时一律 Fail-Closed 默认要求 admin；禁止以 "/" 或 "/_internal"、"/_proxy" 声明 min_role: user
@@ -220,6 +231,7 @@ ui:
 | `notify:send` | 发送通知消息 | medium | 经宿主向 Telegram/微信/Webhook 发信与编辑消息 |
 | `event:emit` | 发送系统事件 | medium | 向宿主 EventBus 广播自定义/业务事件 |
 | `ui:esm` | 加载自定义前端 | **high** | 加载插件自定义前端界面（`official`/`verified` 走 Shadow DOM，`community` 走 sandbox iframe） |
+| `public:route` | 开放公开回调路由 | **high** | **独立高危权限**：允许外部系统免登录访问插件在 `http_proxy.public_routes` 中声明的公开 Webhook 回调路由（须自行校验自定义鉴权头或签名，绝不默认授予） |
 | `plugin:call:<TargetID>` | 跨插件调用 | **high** | 调用指定目标插件的已导出 RPC 动作（**严禁通配符 `*`**） |
 
 > **授权快照机制**：宿主将用户批准的权限持久化在 `systemconfig` 的 `PluginGrants:<id>`（含 `version`、`granted[]`、`granted_at`、`granted_by`）。运行期宿主能力桥校验「`manifest.yaml` 声明 ∩ 用户授权快照」。插件升级后若新增未授权权限，对应端点立即返回 `403`，插件列表呈现 `grant_status: "pending_grant"`（待授权），待管理员重新确认后自动生效。
@@ -296,6 +308,7 @@ ui:
 | `POST /action/{export_action}` | 声明 `exports` 时必需。跨插件 RPC 入口（经 `HandleAction` 路由），请求头含 `X-MP-Caller-Plugin` 与 `X-MP-Call-Depth` |
 | `ANY /action/{path...}` | JSON Action 路由（由 `/api/v1/plugin/{id}/action/{path...}` 转发）；默认仅限管理员且常规超时 60s，可通过 `manifest.action_routes` 按路径前缀显式放宽 `min_role: user` 或声明 `timeout_seconds`（1~600s，详见 7.3 节），宿主剥离入站伪造头后注入 `X-MP-Actor`、`X-MP-Role` 与 `X-MP-Is-Superuser` |
 | `ANY /_proxy/{rest...}` | `http_proxy.enabled: true` 时的透明流式反代入口（支持 `multipart/form-data`、Range、文件下载等） |
+| `POST/GET/HEAD /_public{path}` | `http_proxy.public_routes` 的公开 Webhook 回调入口（与 `/_proxy/*` 和 `/action/*` 彻底路径隔离；Go SDK 实现 `PublicRoutePlugin` 接口即可接入，详见 7.4 节） |
 
 ### 4.1 同步 Hook 契约：`episode.remap`（`POST /_internal/hook/episode-remap`）
 
@@ -515,7 +528,7 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 
 | 端点 | Go SDK 方法 | 所需权限 | 说明 |
 |---|---|---|---|
-| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`downloader.delete_guard.v1`、`downloader.tag_inventory.v1`、`downloader.sync_changes.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`hook.subscribe_completion_check.v1`、`hook.subscribe_episodes_refresh.v1`、`hook.resource_pipeline.v1`、`hook.transfer_intercept.v1`、`hook.plugin_data_reset.v1`、`media.recognize.v1`、`media.recognize.identity.v1`、`metadata.tmdb_episodes.v1`、`metadata.tmdb_episode_group.v1`、`metadata.release_date.v1`、`metadata.search.imdb.v1`、`download.context.v1`、`net.fetch.v1`、`net.fetch.put.v1`、`net.fetch.no_redirect.v1`、`net.fetch.response_headers.v1`、`site.fetch.api.v1`、`site.userdata.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.rollback_episodes.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`storage.move.v1`、`transfer.history_delete.v1`、`transfer.history_delete_guard.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`、`plugin.action_min_role.v1`、`plugin.action_timeout.v1`、`plugin.commands.v1`、`notify.structured.v1`、`notify.plugin_types.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
+| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `downloader.control.v1`、`downloader.delete_guard.v1`、`downloader.tag_inventory.v1`、`downloader.sync_changes.v1`、`hook.episode_remap.v1`、`hook.transfer_rename.v1`、`hook.subscribe_completion_check.v1`、`hook.subscribe_episodes_refresh.v1`、`hook.resource_pipeline.v1`、`hook.transfer_intercept.v1`、`hook.plugin_data_reset.v1`、`media.recognize.v1`、`media.recognize.identity.v1`、`metadata.tmdb_episodes.v1`、`metadata.tmdb_episode_group.v1`、`metadata.release_date.v1`、`metadata.search.imdb.v1`、`download.context.v1`、`net.fetch.v1`、`net.fetch.put.v1`、`net.fetch.no_redirect.v1`、`net.fetch.response_headers.v1`、`site.fetch.api.v1`、`site.userdata.v1`、`subscribe.skip_notify.v1`、`subscribe.mutation.v1`、`subscribe.rollback_episodes.v1`、`subscribe.resolve_missing.v1`、`subscribe.crud.v1`、`subscribe.candidate_evidence.v1`、`storage.delete.v1`、`storage.move.v1`、`transfer.history_delete.v1`、`transfer.history_delete_guard.v1`、`history.read.v1`、`library.lite.v1`、`ui.esm_css.v1`、`plugin.action_min_role.v1`、`plugin.action_timeout.v1`、`plugin.public_routes.v1`、`plugin.commands.v1`、`notify.structured.v1`、`notify.plugin_types.v1`）、本插件当前已获授权的 `granted_permissions` 以及公开回调路径前缀 `public_route_prefix`（`"/api/v1/plugin/public/"`）。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
 
 > **旧宿主不支持端点判定契约（`ErrUnsupportedCapability`）**：`HostClient` 中所有受控能力型方法（包括 `/host/v1/subscribes/*` 动作/CRUD/查询端点、`/host/v1/downloaders/{control,tags,add,transfer}`、`/host/v1/download/*`、`/host/v1/storage/delete-*`、`/host/v1/storage/move`、`/host/v1/transfer/*`、`/host/v1/sites/fetch*`、`/host/v1/library/*` 等）在遇到旧宿主不支持该能力端点（HTTP `405 Method Not Allowed`、`501 Not Implemented`、非宿主标准 JSON `APIResponse` 的路由级 `404`，或旧前缀兜底路由返回的未匹配路径 `404`）时，统一返回包装了 `pluginsdk.ErrUnsupportedCapability` 的错误链；调用方应直接使用 `errors.Is(err, pluginsdk.ErrUnsupportedCapability)`（或 `pluginsdk.IsUnsupportedCapability(err)`）判定并优雅降级（无需字符串匹配），亦可配合 `pluginsdk.IsHostStatus(err, ...)` 区分具体 HTTP 状态码。相反，宿主业务实体不存在返回的 JSON `404`（例如 `{"success":false,"message":"订阅不存在"}`）绝不会被误包装为 `ErrUnsupportedCapability`。
 
@@ -894,6 +907,62 @@ action_routes:
     - `X-MP-Is-Superuser`：`true` 或 `false`（Go SDK 映射到 `ActionRequest.IsSuperuser`）
     - `X-MP-Trace-ID`：链路追踪 ID（Go SDK 映射到 `ActionRequest.TraceID`）
   - 插件后端在 `HandleAction` 中可直接依据 `req.Role` / `req.Actor` / `req.IsSuperuser` 区分普通成员与管理员，杜绝客户端提权伪造。
+
+### 7.4 公开 Webhook 回调路由（`http_proxy.public_routes`，Opt-In 默认关闭）
+
+面向需要接收外部系统异步通知回连（如第三方论坛通知、外部 Webhook 回调等无法持有 MoviePilot 登录会话）的社区插件，宿主提供 **opt-in（默认关闭）** 的公开回调路由能力，通过 `InitRequest.HostFeatures` 与 `GET /host/v1/capabilities` 宣告能力位 `plugin.public_routes.v1`（Go SDK 常量 `pluginsdk.HostFeaturePublicRoutes`）及公开路径前缀 `public_route_prefix: "/api/v1/plugin/public/"`（`pluginsdk.PublicRoutePathPrefix`）。
+
+#### 1. Manifest 契约与默认关闭门控
+
+```yaml
+permissions:
+  - public:route                  # 独立高危权限，安装或升级时须经管理员显式勾选授权（绝不默认授予）
+
+http_proxy:
+  # 可独立于 http_proxy.enabled 声明，无需为公开回调而被迫开放受保护代理命名空间
+  public_routes:
+    - path: /webhook              # 精确静态相对路径（1~6 段，仅允许 [A-Za-z0-9._-]）
+      methods: [POST]             # 可选，默认 ["POST"]；白名单仅允许 POST / GET / HEAD
+      max_body_bytes: 65536       # 可选，默认 65536 (64 KiB)，宿主硬上限 1048576 (1 MiB)
+      rate_limit:                 # 可选，不可关闭；按「插件 + 路由 + 客户端 IP」维度强制执行
+        requests_per_minute: 120  # 默认 60，宿主硬上限 300
+        burst: 20                 # 默认 10，宿主硬上限 60
+      allowed_headers:            # 可选，最多 16 项：允许透传的自定义鉴权/签名头白名单
+        - X-Webhook-Token
+        - X-Signature
+```
+
+- **默认关闭与多重 Fail-Closed 守卫**：
+  - 既有插件未声明 `public_routes` 时 100% 向后兼容且不开放任何公开入口；
+  - 仅当插件**同时满足**「已安装且未卸载 + `manifest.permissions` 声明 `public:route` + 管理员在 `PluginGrants:<id>` 显式授予 `public:route` + 插件已启用 + 进程运行就绪 + 精确命中已声明 `path` 与 `methods`」时宿主才放行转发；任一条件不满足即按 `403`/`404`/`405`/`503` Fail-Closed 拦截，绝不降级放行至管理员或登录用户路由；管理员随时撤销 `public:route` 权限立即生效。
+- **路径与字段严格校验**：
+  - `path` 必须以 `/` 开头、非根路径 `/`、无尾斜杠 `/`、无重复斜杠 `//`、无控制字符/空白/百分号编码/`..`/通配符（`*`/`?`/`{}`/`:`），且禁止与宿主保留或管理首段混淆（`_internal`、`_proxy`、`_public`、`action`、`assets`、`assets-signed`、`proxy`、`proxy-sign`、`public`、`admin`、`config`、`grants`、`install`、`rollback`、`start`、`stop`、`reset`、`reload`）；单插件最多 16 条公开路由，禁止重复路径；
+  - `methods` 严格白名单（仅 `POST` / `GET` / `HEAD`），精确匹配，不隐式放宽；
+  - `max_body_bytes` 与 `rate_limit` 超出宿主硬上限或为负数时 Manifest 校验直接拒绝加载，且不允许关闭限流。
+
+#### 2. 公开 URL 约定与运行时探测
+
+- 外部公开回调路径格式：`https://<MoviePilot 公网地址>/api/v1/plugin/public/{plugin_id}{route.path}`（可由 `manifest.PublicRouteURLPath(routePath)` 或拼接 `capabilities.public_route_prefix + pluginID + routePath` 生成）。
+- 插件可在启动后调用 `GET /host/v1/capabilities` 检查 `caps.HasFeature(pluginsdk.HostFeaturePublicRoutes)` 与 `caps.HasGrantedPermission(pluginsdk.PermPublicRoute)`，若宿主不支持或管理员尚未授权则自动降级提示。
+
+#### 3. Header 白名单隔离、宿主边缘护栏与 UDS 转发
+
+- **UDS 隔离路径**：宿主将校验通过的请求转发至插件 UDS `POST/GET/HEAD /_public{route.path}`（完整保留并转发查询参数如 `?instance=...`），与 `/_proxy/*` 和 `/action/*` 彻底路径隔离；Go SDK 插件只需实现可选接口 `pluginsdk.PublicRoutePlugin`（`ServePublicHTTP(w http.ResponseWriter, r *http.Request)`）即可接收剥离 `/_public` 前缀后的请求。
+- **严格白名单入站头重建**：
+  - 宿主转发前**彻底清空**客户端原始请求头，严禁透传 `Authorization`、`Cookie`、`Set-Cookie`、`Proxy-Authorization`、`X-Api-Key`、`X-Auth-*`、`X-User-*`、`X-Plugin-*`、`X-MP-*`、`Host`、`X-Forwarded-*`、`X-Real-IP`、`Proxy-*`、`Sec-*` 及逐跳头（Manifest `allowed_headers` 若试图声明上述任一敏感或内部头将在校验阶段直接拒绝）；
+  - 仅透传必要基础头（`Content-Type`、`Content-Length`、`User-Agent`、`Accept`、`X-Request-Id`）以及该路由 `allowed_headers` 显式允许的自定义鉴权/签名头；
+  - 宿主强制覆盖写入内部令牌与来源元信息头：`X-Plugin-Token`、`X-MP-Plugin-Token`、`X-MP-Public-Route: true`、`X-MP-Client-IP`（经 `TRUSTED_PROXIES` 可信代理剥离解析的真实来源 IP）、`X-MP-Plugin-ID` 与 `X-MP-Trace-ID`；SDK 提供 `pluginsdk.IsPublicRouteRequest(r)` 与 `pluginsdk.PublicRouteClientIP(r)` 辅助读取。
+- **宿主边缘防滥用与响应加固**：
+  - 请求体大小由 `Content-Length` 预检 + `http.MaxBytesReader` 双重强制限制，超限直接返回 `413 Request Entity Too Large` 且绝不向 UDS 注入超长负载；
+  - 宿主边缘令牌桶限流器按「插件 + 路由 + 客户端 IP」并发安全执行（自动清理过期桶防止内存泄漏），超限直接返回 `429 Too Many Requests` 与 `Retry-After` 秒数头；
+  - 单次转发强制 15s 超时（超时返回 `504`）；响应头剥离 `Set-Cookie` 与内部令牌头，并附加 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: sandbox`（`text/html` 转附件下载），同时如实透传插件返回的 `2xx`/`400`/`401`/`403`/`429` 等业务鉴权结果；
+  - 宿主仅记录精简脱敏审计日志（`plugin_id`、规范化 `route`、`method`、`client_ip`、`status`、`duration_ms`、`outcome`），严禁记录任何鉴权 Header、查询参数或请求体内容。
+
+#### 4. 插件侧安全建议
+
+- 公开路由暴露在公网边缘，插件在 `ServePublicHTTP` 中**必须**独立完成强鉴权：推荐使用 HMAC-SHA256 签名或高熵随机令牌，并使用 `crypto/subtle.ConstantTimeCompare` 常时间比对；
+- 对携带时间戳与事件 ID 的回调，建议在插件私有 KV 中做时间窗防重放与事件 ID 幂等去重；
+- 鉴权失败返回 `401 Unauthorized` 或 `403 Forbidden`，切勿在错误响应中回显预期密钥、内部路径或堆栈信息。
 
 ---
 

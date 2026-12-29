@@ -24,10 +24,13 @@ const (
 const (
 	HeaderPluginToken   = "X-Plugin-Token"
 	HeaderMPPluginToken = "X-MP-Plugin-Token"
-	HeaderActor         = "X-MP-Actor"
-	HeaderRole          = "X-MP-Role" // admin | user
-	HeaderIsSuperuser   = "X-MP-Is-Superuser"
-	HeaderTraceID       = "X-MP-Trace-ID"
+	HeaderActor             = "X-MP-Actor"
+	HeaderRole              = "X-MP-Role" // admin | user
+	HeaderIsSuperuser       = "X-MP-Is-Superuser"
+	HeaderTraceID           = "X-MP-Trace-ID"
+	HeaderPublicRoute       = "X-MP-Public-Route" // 公开回调路由来源标记（宿主强制覆写为 "true"）
+	HeaderClientIP          = "X-MP-Client-IP"    // 公开回调路由经宿主可信代理解析后的客户端真实 IP
+	HeaderPluginID          = "X-MP-Plugin-ID"    // 公开回调路由命中的规范插件 ID
 	HeaderCallerPlugin      = "X-MP-Caller-Plugin"
 	HeaderCallDepth         = "X-MP-Call-Depth"
 	HeaderMediaConvertDepth = "X-MP-Media-Convert-Depth" // 动态媒体来源跨源转换递归深度（防重入死循环）
@@ -134,6 +137,8 @@ const (
 	HostFeatureActionMinRole        = "plugin.action_min_role.v1"
 	// HostFeatureActionTimeout 表示宿主支持 manifest.action_routes[].timeout_seconds 动作级声明式超时（上限 600s）。
 	HostFeatureActionTimeout        = "plugin.action_timeout.v1"
+	// HostFeaturePublicRoutes 表示宿主支持 manifest.http_proxy.public_routes（需 public:route 高危权限授权）的公开 Webhook 回调路由。
+	HostFeaturePublicRoutes         = "plugin.public_routes.v1"
 	HostFeatureUIESMCSS             = "ui.esm_css.v1"
 	// HostFeatureDashboardWidgets 表示宿主支持插件通过 manifest.ui.dashboard_widget(s) 注册声明式或自定义 ESM 仪表盘组件。
 	HostFeatureDashboardWidgets     = "ui.dashboard_widgets.v1"
@@ -176,6 +181,7 @@ type HostCapabilitiesResponse struct {
 	APIVersion         int      `json:"api_version"`
 	Features           []string `json:"features"`
 	GrantedPermissions []string `json:"granted_permissions,omitempty"`
+	PublicRoutePrefix  string   `json:"public_route_prefix,omitempty"`
 }
 
 // HasFeature 判断当前宿主是否支持指定能力特性（大小写不敏感）。
@@ -184,6 +190,23 @@ func (c *HostCapabilitiesResponse) HasFeature(feature string) bool {
 		return false
 	}
 	return containsFeature(c.Features, feature)
+}
+
+// HasGrantedPermission 判断当前插件是否已获得指定权限授权。
+func (c *HostCapabilitiesResponse) HasGrantedPermission(perm string) bool {
+	if c == nil {
+		return false
+	}
+	want := strings.TrimSpace(perm)
+	if want == "" {
+		return false
+	}
+	for _, p := range c.GrantedPermissions {
+		if strings.TrimSpace(p) == want {
+			return true
+		}
+	}
+	return false
 }
 
 func containsFeature(features []string, target string) bool {

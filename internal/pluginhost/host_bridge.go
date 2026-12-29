@@ -191,6 +191,7 @@ func (m *Manager) HostFeatures() []string {
 		pluginsdk.HostFeaturePluginCommands,
 		pluginsdk.HostFeaturePluginDataResetHook,
 		pluginsdk.HostFeaturePluginNoticeTypes,
+		pluginsdk.HostFeaturePublicRoutes,
 		pluginsdk.HostFeatureResourcePipelineHooks,
 		pluginsdk.HostFeatureStructuredNotify,
 		pluginsdk.HostFeatureSubscribeCompletionCheckHook,
@@ -403,6 +404,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			APIVersion:         pluginsdk.CurrentAPIVersion,
 			Features:           m.HostFeatures(),
 			GrantedPermissions: granted,
+			PublicRoutePrefix:  pluginsdk.PublicRoutePathPrefix,
 		})
 	}))
 

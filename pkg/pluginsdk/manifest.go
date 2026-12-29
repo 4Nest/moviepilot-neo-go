@@ -2,6 +2,8 @@ package pluginsdk
 
 import (
 	"fmt"
+	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path"
@@ -23,6 +25,17 @@ const (
 	MaxProxyMaxConcurrency       = 64
 	DefaultMaxMemoryMB           = 512
 	MaxActionRouteTimeoutSeconds = 600 // 动作路由声明式超时上限（10 分钟），与宿主 LongActionTimeout 保持一致
+
+	// 公开 Webhook 回调路由（http_proxy.public_routes）路径约定、默认值与宿主不可突破硬上限。
+	PublicRoutePathPrefix           = "/api/v1/plugin/public/"
+	DefaultPublicRouteMaxBodyBytes  = int64(64 * 1024)   // 默认单次请求体上限：64 KiB
+	MaxPublicRouteMaxBodyBytes      = int64(1024 * 1024) // 宿主不可突破硬上限：1 MiB
+	DefaultPublicRouteRatePerMinute = 60                 // 默认每分钟限流：60 次/分钟（按插件+路由+客户端 IP）
+	MaxPublicRouteRatePerMinute     = 300                // 宿主不可突破硬上限：300 次/分钟
+	DefaultPublicRouteRateBurst     = 10                 // 默认突发令牌上限：10
+	MaxPublicRouteRateBurst         = 60                 // 宿主不可突破突发上限：60
+	MaxPublicRoutesPerPlugin        = 16                 // 单插件最多声明的公开路由数
+	MaxPublicRouteAllowedHeaders    = 16                 // 单条公开路由最多允许的自定义头数量
 )
 
 // 插件信任等级常量（贯穿源分发、安装审批与前端安全隔离）。
@@ -71,6 +84,7 @@ const (
 	PermSiteUserDataRead = "site:userdata:read"
 	PermSiteFetch        = "site:fetch"
 	PermUIESM            = "ui:esm"
+	PermPublicRoute      = "public:route"
 
 	// 动态跨插件调用权限前缀：仅允许精确目标 ID（plugin:call:<TargetID>），严禁通配符！
 	PermPluginCallPrefix = "plugin:call:"
@@ -122,12 +136,14 @@ type PermissionRiskInfo struct {
 }
 
 var (
-	validPluginIDRe       = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{1,63}$`)
-	validIdentifierRe     = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-	validExportActionRe   = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,64}$`)
-	validBinaryDepNameRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-	validMCPToolNameRe    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,48}$`)
-	nonMCPCharRe          = regexp.MustCompile(`[^A-Za-z0-9_-]`)
+	validPluginIDRe           = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{1,63}$`)
+	validIdentifierRe         = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	validExportActionRe       = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,64}$`)
+	validBinaryDepNameRe      = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	validMCPToolNameRe        = regexp.MustCompile(`^[A-Za-z0-9_-]{1,48}$`)
+	validPublicRouteSegmentRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	validHTTPHeaderTokenRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,62}[A-Za-z0-9]$|^[A-Za-z0-9]$`)
+	nonMCPCharRe              = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 	knownStaticPermRisks  = []PermissionRiskInfo{
 		{Permission: PermKVRead, Label: "读取插件私有键值", RiskLevel: RiskLevelLow, Description: "读取插件自身隔离命名空间内的键值数据。"},
 		{Permission: PermKVWrite, Label: "写入插件私有键值", RiskLevel: RiskLevelLow, Description: "写入或删除插件自身隔离命名空间内的键值数据。"},
@@ -157,6 +173,7 @@ var (
 		{Permission: PermSiteUserDataRead, Label: "读取站点用户统计", RiskLevel: RiskLevelLow, Description: "读取当前受管站点脱敏后的最新用户统计快照（含用户名、UID、等级、上传下载量、分享率、积分、保种/下载数及体积、未读消息计数与更新时间，严禁包含 Cookie、Passkey、Token、API Key、代理、站内信正文或原始错误；独立只读权限，不由 site:read 隐式包含）。"},
 		{Permission: PermSiteFetch, Label: "代表站点发起受控请求", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：允许宿主代为向已配置站点域名或可信站点 API 发起 HTTP 请求并自动注入站点 Cookie/API Key 与代理（凭据永不出宿主，严格限制同源与 SSRF 防护）。"},
 		{Permission: PermUIESM, Label: "加载自定义前端界面", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：在插件页加载自定义前端代码（official/verified 走 Shadow DOM，community 走无同源权限 sandbox iframe）。"},
+		{Permission: PermPublicRoute, Label: "开放公开回调路由", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：允许外部系统免登录访问插件在 http_proxy.public_routes 中声明的公开 Webhook 回调路由（插件须自行校验自定义鉴权头或签名，宿主强制执行敏感头剥离、请求体上限与限流护栏；独立高危权限，绝不默认授予）。"},
 	}
 	knownPerms      map[string]PermissionRiskInfo
 	knownHooks = map[string]struct{}{
@@ -299,6 +316,240 @@ type HTTPProxyRouteSpec struct {
 	MinRole string `yaml:"min_role" json:"min_role"` // admin | user（默认 admin）
 }
 
+// PublicRouteRateLimitSpec 描述单条公开回调路由的宿主边缘限流策略（按插件 + 路由 + 客户端 IP 维度强制执行，不允许关闭）。
+type PublicRouteRateLimitSpec struct {
+	RequestsPerMinute int `yaml:"requests_per_minute,omitempty" json:"requests_per_minute,omitempty"` // 默认 60，硬上限 300
+	Burst             int `yaml:"burst,omitempty" json:"burst,omitempty"`                             // 默认 10，硬上限 60
+}
+
+// PublicRouteSpec 描述插件显式声明的一条 opt-in 公开 Webhook 回调路由。
+// 仅当插件同时声明并获管理员授予高危权限 public:route，且插件处于已启用并运行状态时才会被宿主开放。
+type PublicRouteSpec struct {
+	Path           string                    `yaml:"path" json:"path"`                                           // 精确相对路径，如 "/webhook"、"/events/notify"
+	Methods        []string                  `yaml:"methods,omitempty" json:"methods,omitempty"`                 // 方法白名单，默认 ["POST"]；仅允许 POST / GET / HEAD
+	MaxBodyBytes   int64                     `yaml:"max_body_bytes,omitempty" json:"max_body_bytes,omitempty"`   // 请求体上限，默认 64 KiB，硬上限 1 MiB
+	RateLimit      *PublicRouteRateLimitSpec `yaml:"rate_limit,omitempty" json:"rate_limit,omitempty"`           // 宿主边缘限流（省略或 0 使用安全默认值，不可关闭）
+	AllowedHeaders []string                  `yaml:"allowed_headers,omitempty" json:"allowed_headers,omitempty"` // 显式允许透传的自定义鉴权/签名头白名单（禁止敏感/内部头）
+}
+
+// EffectiveMaxBodyBytes 返回单条公开路由生效的请求体字节上限（严格钳制在 1..MaxPublicRouteMaxBodyBytes）。
+func (r PublicRouteSpec) EffectiveMaxBodyBytes() int64 {
+	n := r.MaxBodyBytes
+	if n <= 0 {
+		n = DefaultPublicRouteMaxBodyBytes
+	}
+	if n > MaxPublicRouteMaxBodyBytes {
+		n = MaxPublicRouteMaxBodyBytes
+	}
+	return n
+}
+
+// EffectiveRateLimit 返回单条公开路由生效的每分钟限流与突发值（严格钳制在宿主硬上限内，绝不允许关闭限流）。
+func (r PublicRouteSpec) EffectiveRateLimit() (rpm int, burst int) {
+	rpm = DefaultPublicRouteRatePerMinute
+	burst = DefaultPublicRouteRateBurst
+	if r.RateLimit != nil {
+		if r.RateLimit.RequestsPerMinute > 0 {
+			rpm = r.RateLimit.RequestsPerMinute
+		}
+		if r.RateLimit.Burst > 0 {
+			burst = r.RateLimit.Burst
+		} else if rpm < burst {
+			burst = rpm
+		}
+	}
+	if rpm > MaxPublicRouteRatePerMinute {
+		rpm = MaxPublicRouteRatePerMinute
+	}
+	if burst > MaxPublicRouteRateBurst {
+		burst = MaxPublicRouteRateBurst
+	}
+	if burst <= 0 {
+		burst = 1
+	}
+	return rpm, burst
+}
+
+// EffectiveMethods 返回单条公开路由生效的 HTTP 方法白名单（默认仅 POST）。
+func (r PublicRouteSpec) EffectiveMethods() []string {
+	if len(r.Methods) == 0 {
+		return []string{http.MethodPost}
+	}
+	out := make([]string, 0, len(r.Methods))
+	for _, m := range r.Methods {
+		if norm, err := ValidatePublicRouteMethod(m); err == nil {
+			out = append(out, norm)
+		}
+	}
+	if len(out) == 0 {
+		return []string{http.MethodPost}
+	}
+	return out
+}
+
+// AllowsMethod 判断给定 HTTP 方法是否在公开路由的方法白名单内（精确匹配，不隐式放宽）。
+func (r PublicRouteSpec) AllowsMethod(method string) bool {
+	want := strings.ToUpper(strings.TrimSpace(method))
+	if want == "" {
+		return false
+	}
+	for _, m := range r.EffectiveMethods() {
+		if m == want {
+			return true
+		}
+	}
+	return false
+}
+
+var reservedPublicRouteFirstSegments = map[string]struct{}{
+	"_internal":     {},
+	"_proxy":        {},
+	"_public":       {},
+	"action":        {},
+	"assets":        {},
+	"assets-signed": {},
+	"proxy":         {},
+	"proxy-sign":    {},
+	"public":        {},
+	"admin":         {},
+	"config":        {},
+	"grants":        {},
+	"install":       {},
+	"rollback":      {},
+	"start":         {},
+	"stop":          {},
+	"reset":         {},
+	"reload":        {},
+}
+
+var forbiddenPublicRouteExactHeaders = map[string]struct{}{
+	"authorization":       {},
+	"proxy-authorization": {},
+	"cookie":              {},
+	"set-cookie":          {},
+	"cookie2":             {},
+	"host":                {},
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-connection":    {},
+	"te":                  {},
+	"trailer":             {},
+	"transfer-encoding":   {},
+	"upgrade":             {},
+	"forwarded":           {},
+	"x-real-ip":           {},
+	"true-client-ip":      {},
+	"cf-connecting-ip":    {},
+	"x-api-key":           {},
+	"x-apikey":            {},
+	"api-key":             {},
+	"apikey":              {},
+	"x-csrf-token":        {},
+	"x-xsrf-token":        {},
+	"content-length":      {},
+	"content-type":        {},
+	"origin":              {},
+	"referer":             {},
+}
+
+var forbiddenPublicRouteHeaderPrefixes = []string{
+	"x-auth-",
+	"x-user-",
+	"x-plugin-",
+	"x-mp-",
+	"x-forwarded-",
+	"proxy-",
+	"sec-",
+}
+
+// ValidatePublicRoutePath 严格校验公开 Webhook 回调路由的静态相对路径（Fail-Closed）。
+// 要求以 "/" 开头、非根路径、无尾斜杠、无重复斜杠、无通配符/编码字符/控制字符/路径穿越，
+// 且禁止与宿主内部或受保护管理路径首段混淆。
+func ValidatePublicRoutePath(raw string) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("http_proxy.public_routes.path 不能为空")
+	}
+	if raw != strings.TrimSpace(raw) {
+		return "", fmt.Errorf("http_proxy.public_routes.path 禁止包含首尾空白字符: %q", raw)
+	}
+	if len(raw) > 128 {
+		return "", fmt.Errorf("http_proxy.public_routes.path 长度超过 128 字符上限: %q", raw)
+	}
+	if !strings.HasPrefix(raw, "/") || raw == "/" {
+		return "", fmt.Errorf("http_proxy.public_routes.path 必须以 '/' 开头且不能为根路径 '/': %q", raw)
+	}
+	if strings.HasSuffix(raw, "/") {
+		return "", fmt.Errorf("http_proxy.public_routes.path 禁止以尾斜杠 '/' 结尾: %q", raw)
+	}
+	if strings.Contains(raw, "//") {
+		return "", fmt.Errorf("http_proxy.public_routes.path 禁止包含重复斜杠 '//': %q", raw)
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c >= 0x7f {
+			return "", fmt.Errorf("http_proxy.public_routes.path 包含空白或控制/非 ASCII 字符: %q", raw)
+		}
+	}
+	if strings.ContainsAny(raw, `\*?{}%#:`) {
+		return "", fmt.Errorf("http_proxy.public_routes.path 禁止通配符、参数占位符或编码/保留字符: %q", raw)
+	}
+	segs := strings.Split(strings.TrimPrefix(raw, "/"), "/")
+	if len(segs) == 0 || len(segs) > 6 {
+		return "", fmt.Errorf("http_proxy.public_routes.path 路径段数超出允许范围 (1~6): %q", raw)
+	}
+	for i, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") {
+			return "", fmt.Errorf("http_proxy.public_routes.path 禁止路径穿越段: %q", raw)
+		}
+		if !validPublicRouteSegmentRe.MatchString(seg) {
+			return "", fmt.Errorf("http_proxy.public_routes.path 包含非法路径段 %q（仅允许 [A-Za-z0-9._-]）: %q", seg, raw)
+		}
+		if i == 0 {
+			if _, reserved := reservedPublicRouteFirstSegments[strings.ToLower(seg)]; reserved {
+				return "", fmt.Errorf("http_proxy.public_routes.path 禁止使用宿主保留或管理混淆首段 %q: %q", seg, raw)
+			}
+		}
+	}
+	clean := path.Clean(raw)
+	if clean != raw {
+		return "", fmt.Errorf("http_proxy.public_routes.path 必须为规范化路径: %q", raw)
+	}
+	return clean, nil
+}
+
+// ValidatePublicRouteMethod 严格校验公开路由 HTTP 方法白名单（仅允许 POST / GET / HEAD）。
+func ValidatePublicRouteMethod(raw string) (string, error) {
+	m := strings.ToUpper(strings.TrimSpace(raw))
+	switch m {
+	case http.MethodPost, http.MethodGet, http.MethodHead:
+		return m, nil
+	default:
+		return "", fmt.Errorf("http_proxy.public_routes.methods 不支持的 HTTP 方法 %q（仅允许 POST、GET、HEAD）", raw)
+	}
+}
+
+// ValidatePublicRouteAllowedHeader 严格校验公开路由 allowed_headers 白名单项，
+// 拒绝畸形头名与全部敏感/鉴权/宿主内部/代理/逐跳请求头。
+func ValidatePublicRouteAllowedHeader(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 64 {
+		return "", fmt.Errorf("http_proxy.public_routes.allowed_headers 包含空或超长请求头名: %q", raw)
+	}
+	if !validHTTPHeaderTokenRe.MatchString(trimmed) {
+		return "", fmt.Errorf("http_proxy.public_routes.allowed_headers 包含非法请求头名: %q", raw)
+	}
+	low := strings.ToLower(trimmed)
+	if _, forbidden := forbiddenPublicRouteExactHeaders[low]; forbidden {
+		return "", fmt.Errorf("http_proxy.public_routes.allowed_headers 禁止透传敏感或受保护请求头: %q", raw)
+	}
+	for _, pref := range forbiddenPublicRouteHeaderPrefixes {
+		if strings.HasPrefix(low, pref) {
+			return "", fmt.Errorf("http_proxy.public_routes.allowed_headers 禁止透传保留前缀请求头 %q（匹配 %s*）", raw, pref)
+		}
+	}
+	return textproto.CanonicalMIMEHeaderKey(trimmed), nil
+}
+
 // ActionRouteSpec 描述插件动作（/api/v1/plugin/{id}/action/*）中某个子路径前缀的最低角色访问策略与超时声明。
 // 未声明或未命中的动作路径一律 Fail-Closed 默认要求 admin；
 // 禁止以根路径 "/" 或保留前缀（/_internal、/_proxy）声明 min_role: user，亦禁止在根路径 "/" 声明 timeout_seconds > 0。
@@ -367,12 +618,13 @@ func ValidateActionRoutePrefix(raw string) (string, error) {
 	return clean, nil
 }
 
-// HTTPProxySpec 描述插件是否开启 UDS HTTP 透明代理（支持 Multipart 流式上传与大响应转发）。
+// HTTPProxySpec 描述插件是否开启 UDS HTTP 透明代理（支持 Multipart 流式上传与大响应转发）及 opt-in 公开回调路由。
 type HTTPProxySpec struct {
 	Enabled        bool                 `yaml:"enabled" json:"enabled"`
 	MaxBodyMB      int                  `yaml:"max_body_mb,omitempty" json:"max_body_mb,omitempty"`         // 默认 64，上限 256
 	MaxConcurrency int                  `yaml:"max_concurrency,omitempty" json:"max_concurrency,omitempty"` // 默认 8，上限 64
 	Routes         []HTTPProxyRouteSpec `yaml:"routes,omitempty" json:"routes,omitempty"`
+	PublicRoutes   []PublicRouteSpec    `yaml:"public_routes,omitempty" json:"public_routes,omitempty"`
 }
 
 // WorkflowActionSpec 描述插件向 L3 工作流引擎注册的自定义动作节点（类型名：plugin.<ID>.<ActionID>）。
@@ -528,6 +780,65 @@ func (m *Manifest) Normalize() {
 			role = "admin"
 		}
 		m.HTTPProxy.Routes[i].MinRole = role
+	}
+
+	// 公开回调路由默认值规范化（仅在零值时填充安全默认，负数与非法值留给 Validate 严格拒绝）
+	for i := range m.HTTPProxy.PublicRoutes {
+		rt := &m.HTTPProxy.PublicRoutes[i]
+		if len(rt.Methods) == 0 {
+			rt.Methods = []string{http.MethodPost}
+		} else {
+			normMethods := make([]string, 0, len(rt.Methods))
+			seenMethod := make(map[string]struct{}, len(rt.Methods))
+			for _, rawM := range rt.Methods {
+				up := strings.ToUpper(strings.TrimSpace(rawM))
+				if _, dup := seenMethod[up]; dup {
+					continue
+				}
+				seenMethod[up] = struct{}{}
+				normMethods = append(normMethods, up)
+			}
+			rt.Methods = normMethods
+		}
+		if rt.MaxBodyBytes == 0 {
+			rt.MaxBodyBytes = DefaultPublicRouteMaxBodyBytes
+		}
+		if rt.RateLimit == nil {
+			rt.RateLimit = &PublicRouteRateLimitSpec{
+				RequestsPerMinute: DefaultPublicRouteRatePerMinute,
+				Burst:             DefaultPublicRouteRateBurst,
+			}
+		} else {
+			if rt.RateLimit.RequestsPerMinute == 0 {
+				rt.RateLimit.RequestsPerMinute = DefaultPublicRouteRatePerMinute
+			}
+			if rt.RateLimit.Burst == 0 {
+				defBurst := DefaultPublicRouteRateBurst
+				if rt.RateLimit.RequestsPerMinute > 0 && rt.RateLimit.RequestsPerMinute < defBurst {
+					defBurst = rt.RateLimit.RequestsPerMinute
+				}
+				rt.RateLimit.Burst = defBurst
+			}
+		}
+		if len(rt.AllowedHeaders) > 0 {
+			normHdrs := make([]string, 0, len(rt.AllowedHeaders))
+			seenHdr := make(map[string]struct{}, len(rt.AllowedHeaders))
+			for _, rawH := range rt.AllowedHeaders {
+				trimmed := strings.TrimSpace(rawH)
+				key := strings.ToLower(trimmed)
+				if _, dup := seenHdr[key]; dup {
+					continue
+				}
+				seenHdr[key] = struct{}{}
+				if trimmed != "" && validHTTPHeaderTokenRe.MatchString(trimmed) {
+					normHdrs = append(normHdrs, textproto.CanonicalMIMEHeaderKey(trimmed))
+				} else {
+					// 保留非法原值以便 Validate 给出精确错误
+					normHdrs = append(normHdrs, rawH)
+				}
+			}
+			rt.AllowedHeaders = normHdrs
+		}
 	}
 
 	// 插件动作权限白名单规范化（保留原始 Prefix 留给 Validate 严格校验，缺省 min_role 归一为 admin）
@@ -764,6 +1075,54 @@ func (m *Manifest) Validate() error {
 		}
 	}
 
+	// 公开 Webhook 回调路由声明严格校验（Fail-Closed）
+	if len(m.HTTPProxy.PublicRoutes) > MaxPublicRoutesPerPlugin {
+		return fmt.Errorf("插件 %s 的 http_proxy.public_routes 数量超过上限 (%d): %d", m.ID, MaxPublicRoutesPerPlugin, len(m.HTTPProxy.PublicRoutes))
+	}
+	seenPublicPaths := make(map[string]struct{}, len(m.HTTPProxy.PublicRoutes))
+	for _, rt := range m.HTTPProxy.PublicRoutes {
+		cleanPath, err := ValidatePublicRoutePath(rt.Path)
+		if err != nil {
+			return fmt.Errorf("插件 %s 的 %v", m.ID, err)
+		}
+		dupKey := strings.ToLower(cleanPath)
+		if _, dup := seenPublicPaths[dupKey]; dup {
+			return fmt.Errorf("插件 %s 的 http_proxy.public_routes 存在重复路径: %q", m.ID, cleanPath)
+		}
+		seenPublicPaths[dupKey] = struct{}{}
+
+		if len(rt.Methods) == 0 {
+			return fmt.Errorf("插件 %s 的 http_proxy.public_routes[%s] 缺少合法的 methods 声明", m.ID, cleanPath)
+		}
+		for _, method := range rt.Methods {
+			if _, mErr := ValidatePublicRouteMethod(method); mErr != nil {
+				return fmt.Errorf("插件 %s 的公开路由 %s: %v", m.ID, cleanPath, mErr)
+			}
+		}
+
+		if rt.MaxBodyBytes < 0 || rt.MaxBodyBytes > MaxPublicRouteMaxBodyBytes {
+			return fmt.Errorf("插件 %s 的公开路由 %s 的 max_body_bytes 超出范围 (1~%d): %d", m.ID, cleanPath, MaxPublicRouteMaxBodyBytes, rt.MaxBodyBytes)
+		}
+
+		if rt.RateLimit != nil {
+			if rt.RateLimit.RequestsPerMinute < 0 || rt.RateLimit.RequestsPerMinute > MaxPublicRouteRatePerMinute {
+				return fmt.Errorf("插件 %s 的公开路由 %s 的 rate_limit.requests_per_minute 超出范围 (1~%d): %d", m.ID, cleanPath, MaxPublicRouteRatePerMinute, rt.RateLimit.RequestsPerMinute)
+			}
+			if rt.RateLimit.Burst < 0 || rt.RateLimit.Burst > MaxPublicRouteRateBurst {
+				return fmt.Errorf("插件 %s 的公开路由 %s 的 rate_limit.burst 超出范围 (1~%d): %d", m.ID, cleanPath, MaxPublicRouteRateBurst, rt.RateLimit.Burst)
+			}
+		}
+
+		if len(rt.AllowedHeaders) > MaxPublicRouteAllowedHeaders {
+			return fmt.Errorf("插件 %s 的公开路由 %s 的 allowed_headers 数量超过上限 (%d): %d", m.ID, cleanPath, MaxPublicRouteAllowedHeaders, len(rt.AllowedHeaders))
+		}
+		for _, hdr := range rt.AllowedHeaders {
+			if _, hErr := ValidatePublicRouteAllowedHeader(hdr); hErr != nil {
+				return fmt.Errorf("插件 %s 的公开路由 %s: %v", m.ID, cleanPath, hErr)
+			}
+		}
+	}
+
 	// 插件动作路由校验（Fail-Closed：未声明 min_role 默认 admin；严禁根路径 "/" 或保留前缀声明 user；
 	// timeout_seconds 仅允许 0（沿用宿主默认/兜底）或 1..MaxActionRouteTimeoutSeconds，且禁止在根路径 "/" 声明全局超时）
 	for _, rt := range m.ActionRoutes {
@@ -970,6 +1329,35 @@ func (m *Manifest) EffectiveMaxMemoryMB() int {
 		return DefaultMaxMemoryMB
 	}
 	return m.Resources.MaxMemoryMB
+}
+
+// FindPublicRoute 按精确路径查找插件已声明的公开回调路由（不做前缀通配匹配）。
+func (m *Manifest) FindPublicRoute(routePath string) (PublicRouteSpec, bool) {
+	if m == nil {
+		return PublicRouteSpec{}, false
+	}
+	cleanTarget, err := ValidatePublicRoutePath(routePath)
+	if err != nil {
+		return PublicRouteSpec{}, false
+	}
+	for _, rt := range m.HTTPProxy.PublicRoutes {
+		if cleanDecl, dErr := ValidatePublicRoutePath(rt.Path); dErr == nil && cleanDecl == cleanTarget {
+			return rt, true
+		}
+	}
+	return PublicRouteSpec{}, false
+}
+
+// PublicRouteURLPath 返回插件指定公开路由在宿主上的相对回调路径（如 "/api/v1/plugin/public/<id>/webhook"）。
+func (m *Manifest) PublicRouteURLPath(routePath string) string {
+	if m == nil || m.ID == "" {
+		return ""
+	}
+	cleanPath, err := ValidatePublicRoutePath(routePath)
+	if err != nil {
+		return ""
+	}
+	return PublicRoutePathPrefix + url.PathEscape(m.ID) + cleanPath
 }
 
 func dedupStrings(in []string) []string {

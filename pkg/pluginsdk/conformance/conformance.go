@@ -176,6 +176,7 @@ func Run(ctx context.Context, pluginDir string, opts Options) (*Report, error) {
 		pluginsdk.HostFeatureSubscribeRollbackEpisodes,
 		pluginsdk.HostFeatureSubscribeSkipNotify,
 		pluginsdk.HostFeatureEpisodeRemapHook,
+		pluginsdk.HostFeaturePublicRoutes,
 		pluginsdk.HostFeatureTransferRenameHook,
 		pluginsdk.HostFeatureTransferSafetyPaging,
 		pluginsdk.HostFeatureUIESMCSS,
@@ -450,6 +451,7 @@ func newMockHostBridgeHandler(token, coreVersion string, grantedPerms, hostFeatu
 				APIVersion:         pluginsdk.CurrentAPIVersion,
 				Features:           append([]string(nil), hostFeatures...),
 				GrantedPermissions: append([]string(nil), grantedPerms...),
+				PublicRoutePrefix:  pluginsdk.PublicRoutePathPrefix,
 			})
 		case strings.HasPrefix(r.URL.Path, "/host/v1/kv/"):
 			if r.Method == http.MethodGet {
