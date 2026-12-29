@@ -121,6 +121,41 @@ type TMDBDetailResult struct {
 	PartialErrors   map[string]string  `json:"partial_errors,omitempty"`
 }
 
+// EpisodeGroupCalendar 表示 TMDB 剧集组（episode_group）解析后的完整分季与重排分集日历。
+type EpisodeGroupCalendar struct {
+	ID          string              `json:"id"`
+	Name        string              `json:"name,omitempty"`
+	Description string              `json:"description,omitempty"`
+	ShowID      int                 `json:"show_id,omitempty"`
+	Seasons     []SeasonAirCalendar `json:"seasons"`
+	Episodes    []EpisodeAirInfo    `json:"episodes"`
+}
+
+// ValidateTMDBEpisodeGroupID 严格校验 TMDB 剧集组 ID（仅允许 1..64 位字母/数字开头且由 [A-Za-z0-9_-] 组成），防止路径穿越与非法注入。
+func ValidateTMDBEpisodeGroupID(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("剧集组 ID 不能为空")
+	}
+	if len(s) > 64 {
+		return "", errors.New("剧集组 ID 长度不能超过 64 字符")
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return "", errors.New("剧集组 ID 必须以字母或数字开头")
+			}
+			continue
+		}
+		if !isAlphaNum && ch != '_' && ch != '-' {
+			return "", errors.New("剧集组 ID 包含非法字符")
+		}
+	}
+	return s, nil
+}
+
 // TMDBClient 实现 TMDB v3/v4 自动识别、6 路并发刮削与有界 LRU+singleflight 缓存客户端。
 type TMDBClient struct {
 	mu              sync.RWMutex
@@ -138,12 +173,12 @@ type TMDBClient struct {
 
 	detailCache    *ttlLRUCache[*TMDBDetailResult]
 	calendarCache  *ttlLRUCache[*SeasonAirCalendar]
-	epGroupCache   *ttlLRUCache[[]EpisodeAirInfo]
+	epGroupCache   *ttlLRUCache[*EpisodeGroupCalendar]
 	altTitlesCache *ttlLRUCache[[]string]
 	searchCache    *ttlLRUCache[[]DiscoverItem]
 	detailSF       *singleflightGroup[*TMDBDetailResult]
 	calendarSF     *singleflightGroup[*SeasonAirCalendar]
-	epGroupSF      *singleflightGroup[[]EpisodeAirInfo]
+	epGroupSF      *singleflightGroup[*EpisodeGroupCalendar]
 	altTitlesSF    *singleflightGroup[[]string]
 	findSF         *singleflightGroup[*DiscoverItem]
 	searchSF       *singleflightGroup[[]DiscoverItem]
@@ -182,12 +217,12 @@ func NewTMDBClient(cfg TMDBConfig) *TMDBClient {
 		default429Backoff: tmdb429DefaultBackoff,
 		detailCache:       newTTLLRUCache[*TMDBDetailResult](tmdbDetailCacheMax),
 		calendarCache:   newTTLLRUCache[*SeasonAirCalendar](tmdbCalendarCacheMax),
-		epGroupCache:    newTTLLRUCache[[]EpisodeAirInfo](1024),
+		epGroupCache:    newTTLLRUCache[*EpisodeGroupCalendar](1024),
 		altTitlesCache:  newTTLLRUCache[[]string](tmdbDetailCacheMax),
 		searchCache:     newTTLLRUCache[[]DiscoverItem](512),
 		detailSF:        newSingleflightGroup[*TMDBDetailResult](),
 		calendarSF:      newSingleflightGroup[*SeasonAirCalendar](),
-		epGroupSF:       newSingleflightGroup[[]EpisodeAirInfo](),
+		epGroupSF:       newSingleflightGroup[*EpisodeGroupCalendar](),
 		altTitlesSF:     newSingleflightGroup[[]string](),
 		findSF:          newSingleflightGroup[*DiscoverItem](),
 		searchSF:        newSingleflightGroup[[]DiscoverItem](),
@@ -1679,24 +1714,44 @@ func (c *TMDBClient) GetEpisodeGroupCalendar(ctx context.Context, groupID string
 	return c.getEpisodeGroupCalendar(ctx, groupID, false)
 }
 
+// GetEpisodeGroupCalendarWithLanguage 拉取指定剧集组（episode_group）的完整分季与重排分集日历，支持可选语言覆盖（留空时回退客户端默认语言）。
+func (c *TMDBClient) GetEpisodeGroupCalendarWithLanguage(ctx context.Context, groupID string, language string) (*EpisodeGroupCalendar, error) {
+	return c.getEpisodeGroupCalendarWithLang(ctx, groupID, language, false)
+}
+
 func (c *TMDBClient) getEpisodeGroupCalendar(ctx context.Context, groupID string, forceRefresh bool) ([]EpisodeAirInfo, error) {
-	trimmedID := strings.TrimSpace(groupID)
-	if trimmedID == "" {
-		return nil, errors.New("剧集组 ID 不能为空")
+	cal, err := c.getEpisodeGroupCalendarWithLang(ctx, groupID, "", forceRefresh)
+	if err != nil {
+		return nil, err
+	}
+	if cal == nil {
+		return nil, nil
+	}
+	return cloneEpisodeAirInfos(cal.Episodes), nil
+}
+
+func (c *TMDBClient) getEpisodeGroupCalendarWithLang(ctx context.Context, groupID string, language string, forceRefresh bool) (*EpisodeGroupCalendar, error) {
+	trimmedID, err := ValidateTMDBEpisodeGroupID(groupID)
+	if err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	lang := c.languageSnapshot()
+	lang := strings.TrimSpace(language)
+	if lang == "" {
+		lang = c.languageSnapshot()
+	}
 	cacheKey := fmt.Sprintf("epgroup:%s:%s", trimmedID, lang)
 	if !forceRefresh && c.epGroupCache != nil {
-		if cached, ok := c.epGroupCache.get(cacheKey); ok {
-			return cloneEpisodeAirInfos(cached), nil
+		if cached, ok := c.epGroupCache.get(cacheKey); ok && cached != nil {
+			return cloneEpisodeGroupCalendar(cached), nil
 		}
 	}
-	fetch := func(callCtx context.Context) ([]EpisodeAirInfo, error) {
+	fetch := func(callCtx context.Context) (*EpisodeGroupCalendar, error) {
 		type epGroupEpisode struct {
 			ID            int     `json:"id"`
+			ShowID        int     `json:"show_id"`
 			Order         int     `json:"order"`
 			SeasonNumber  int     `json:"season_number"`
 			EpisodeNumber int     `json:"episode_number"`
@@ -1713,7 +1768,10 @@ func (c *TMDBClient) getEpisodeGroupCalendar(ctx context.Context, groupID string
 			Episodes []epGroupEpisode `json:"episodes"`
 		}
 		var raw struct {
-			Groups []epGroupBucket `json:"groups"`
+			ID          string          `json:"id"`
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			Groups      []epGroupBucket `json:"groups"`
 		}
 		path := fmt.Sprintf("/tv/episode_group/%s", url.PathEscape(trimmedID))
 		if err := c.getJSON(callCtx, path, map[string]string{"language": lang}, &raw); err != nil {
@@ -1723,12 +1781,16 @@ func (c *TMDBClient) getEpisodeGroupCalendar(ctx context.Context, groupID string
 		slices.SortStableFunc(raw.Groups, func(a, b epGroupBucket) int {
 			return cmp.Compare(a.Order, b.Order)
 		})
-		var out []EpisodeAirInfo
+		out := make([]EpisodeAirInfo, 0)
+		seasons := make([]SeasonAirCalendar, 0, len(raw.Groups))
+		showID := 0
 		absIdx := 0
 		for _, grp := range raw.Groups {
 			slices.SortStableFunc(grp.Episodes, func(a, b epGroupEpisode) int {
 				return cmp.Compare(a.Order, b.Order)
 			})
+			grpEps := make([]EpisodeAirInfo, 0, len(grp.Episodes))
+			grpAirDate := ""
 			// 同一 group 内可能存在多个 TMDB 分集共享同一逻辑 order（如双集联播拆条），按 order 分桶合并后再连续编号 1..N
 			logicalIdx := 0
 			for i := 0; i < len(grp.Episodes); {
@@ -1751,6 +1813,9 @@ func (c *TMDBClient) getEpisodeGroupCalendar(ctx context.Context, groupID string
 				stillPath := ""
 				voteAvg := 0.0
 				for _, ep := range bucket {
+					if showID == 0 && ep.ShowID > 0 {
+						showID = ep.ShowID
+					}
 					if tmdbID == 0 && ep.ID > 0 {
 						tmdbID = ep.ID
 					}
@@ -1777,7 +1842,10 @@ func (c *TMDBClient) getEpisodeGroupCalendar(ctx context.Context, groupID string
 						voteAvg = ep.VoteAverage
 					}
 				}
-				out = append(out, EpisodeAirInfo{
+				if airDate != "" && (grpAirDate == "" || airDate < grpAirDate) {
+					grpAirDate = airDate
+				}
+				item := EpisodeAirInfo{
 					TMDBID:        tmdbID,
 					Season:        grp.Order,
 					Episode:       logicalIdx,
@@ -1789,28 +1857,48 @@ func (c *TMDBClient) getEpisodeGroupCalendar(ctx context.Context, groupID string
 					StillPath:     stillPath,
 					VoteAverage:   voteAvg,
 					Source:        SourceTMDB,
-				})
+				}
+				grpEps = append(grpEps, item)
+				out = append(out, item)
 				i = j
 			}
+			seasons = append(seasons, SeasonAirCalendar{
+				Season:       grp.Order,
+				Name:         strings.TrimSpace(grp.Name),
+				AirDate:      grpAirDate,
+				EpisodeCount: len(grpEps),
+				Episodes:     grpEps,
+			})
+		}
+		resID := strings.TrimSpace(raw.ID)
+		if resID == "" {
+			resID = trimmedID
+		}
+		cal := &EpisodeGroupCalendar{
+			ID:          resID,
+			Name:        strings.TrimSpace(raw.Name),
+			Description: SanitizePlainTextOverview(raw.Description),
+			ShowID:      showID,
+			Seasons:     seasons,
+			Episodes:    out,
 		}
 		if c.epGroupCache != nil {
-			c.epGroupCache.set(cacheKey, cloneEpisodeAirInfos(out), tmdbCalendarCacheTTL)
+			c.epGroupCache.set(cacheKey, cloneEpisodeGroupCalendar(cal), tmdbCalendarCacheTTL)
 		}
-		return out, nil
+		return cal, nil
 	}
 	var (
-		out []EpisodeAirInfo
-		err error
+		cal *EpisodeGroupCalendar
 	)
 	if !forceRefresh && c.epGroupSF != nil {
-		out, err = c.epGroupSF.Do(ctx, cacheKey, fetch)
+		cal, err = c.epGroupSF.Do(ctx, cacheKey, fetch)
 	} else {
-		out, err = fetch(ctx)
+		cal, err = fetch(ctx)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return cloneEpisodeAirInfos(out), nil
+	return cloneEpisodeGroupCalendar(cal), nil
 }
 
 // FindByExternalID 通过外部 ID（imdb_id / tvdb_id）反查 TMDB 条目。
