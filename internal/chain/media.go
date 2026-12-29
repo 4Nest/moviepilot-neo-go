@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 )
 
@@ -156,10 +157,14 @@ func (c *MediaChain) BuildEpisodeGroupHint(ctx context.Context, media *domain.Me
 
 // GetDetail 按指定数据源与 ID 获取影视详情（供新建订阅自动补全海报/年份/总集数等基础字段）。
 func (c *MediaChain) GetDetail(ctx context.Context, source, mediaID string, mtype domain.MediaType) (*domain.MediaInfo, error) {
+	normSource := strings.ToLower(strings.TrimSpace(source))
 	if c.metadata == nil {
+		if normSource == metadata.SourceIMDB || normSource == "imdb_id" {
+			return nil, fmt.Errorf("%w: 元数据网关未初始化", metadata.ErrMetadataProviderUnavailable)
+		}
 		return nil, nil
 	}
-	info, err := c.metadata.GetMediaDetail(ctx, strings.TrimSpace(source), strings.TrimSpace(mediaID), mtype)
+	info, err := c.metadata.GetMediaDetail(ctx, normSource, strings.TrimSpace(mediaID), mtype)
 	if err == nil && info != nil && info.Category == "" && c.categorizer != nil {
 		info.Category = c.categorizer(info)
 	}
@@ -168,7 +173,11 @@ func (c *MediaChain) GetDetail(ctx context.Context, source, mediaID string, mtyp
 
 // RefreshDetail 绕过本地缓存强制拉取最新影视详情（供订阅完结/归档判定前核验最新季集数与连载状态）。
 func (c *MediaChain) RefreshDetail(ctx context.Context, source, mediaID string, mtype domain.MediaType) (*domain.MediaInfo, error) {
+	normSource := strings.ToLower(strings.TrimSpace(source))
 	if c.metadata == nil {
+		if normSource == metadata.SourceIMDB || normSource == "imdb_id" {
+			return nil, fmt.Errorf("%w: 元数据网关未初始化", metadata.ErrMetadataProviderUnavailable)
+		}
 		return nil, nil
 	}
 	var (
@@ -176,9 +185,9 @@ func (c *MediaChain) RefreshDetail(ctx context.Context, source, mediaID string, 
 		err  error
 	)
 	if refresher, ok := c.metadata.(MediaDetailRefresher); ok {
-		info, err = refresher.RefreshMediaDetail(ctx, strings.TrimSpace(source), strings.TrimSpace(mediaID), mtype)
+		info, err = refresher.RefreshMediaDetail(ctx, normSource, strings.TrimSpace(mediaID), mtype)
 	} else {
-		info, err = c.metadata.GetMediaDetail(ctx, strings.TrimSpace(source), strings.TrimSpace(mediaID), mtype)
+		info, err = c.metadata.GetMediaDetail(ctx, normSource, strings.TrimSpace(mediaID), mtype)
 	}
 	if err == nil && info != nil && info.Category == "" && c.categorizer != nil {
 		info.Category = c.categorizer(info)

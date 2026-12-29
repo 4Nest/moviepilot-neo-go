@@ -1815,16 +1815,28 @@ func (c *TMDBClient) getEpisodeGroupCalendar(ctx context.Context, groupID string
 
 // FindByExternalID 通过外部 ID（imdb_id / tvdb_id）反查 TMDB 条目。
 func (c *TMDBClient) FindByExternalID(ctx context.Context, externalID, externalSource string) (*DiscoverItem, error) {
+	return c.FindByExternalIDWithType(ctx, externalID, externalSource, domain.MediaTypeUnknown)
+}
+
+// FindByExternalIDWithType 通过外部 ID（imdb_id / tvdb_id）反查 TMDB 条目，并在多类型同时命中时优先匹配 preferType。
+func (c *TMDBClient) FindByExternalIDWithType(ctx context.Context, externalID, externalSource string, preferType domain.MediaType) (*DiscoverItem, error) {
 	extID := strings.TrimSpace(externalID)
-	extSrc := strings.TrimSpace(externalSource)
+	extSrc := strings.ToLower(strings.TrimSpace(externalSource))
 	if extID == "" || extSrc == "" {
 		return nil, errors.New("缺少 external_id 或 external_source")
+	}
+	if extSrc == "imdb_id" {
+		normIMDB, err := NormalizeIMDBID(extID)
+		if err != nil {
+			return nil, err
+		}
+		extID = normIMDB
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	lang := c.languageSnapshot()
-	sfKey := fmt.Sprintf("%s:%s:%s", extSrc, extID, lang)
+	sfKey := fmt.Sprintf("%s:%s:%s:%s", extSrc, extID, lang, preferType)
 	fetch := func(callCtx context.Context) (*DiscoverItem, error) {
 		type tmdbFindSeasonItem struct {
 			ID           int    `json:"id"`
@@ -1858,13 +1870,23 @@ func (c *TMDBClient) FindByExternalID(ctx context.Context, externalID, externalS
 		}, &raw); err != nil {
 			return nil, err
 		}
+		attachExternalID := func(item *DiscoverItem) *DiscoverItem {
+			if item != nil && extSrc == "imdb_id" && item.IMDBID == "" {
+				item.IMDBID = extID
+			}
+			return item
+		}
+		if preferType == domain.MediaTypeMovie && len(raw.MovieResults) > 0 {
+			item := c.listItemToDiscover(raw.MovieResults[0], domain.MediaTypeMovie, "find")
+			return attachExternalID(&item), nil
+		}
 		if len(raw.TVResults) > 0 {
 			item := c.listItemToDiscover(raw.TVResults[0], domain.MediaTypeTV, "find")
-			return &item, nil
+			return attachExternalID(&item), nil
 		}
 		if len(raw.MovieResults) > 0 {
 			item := c.listItemToDiscover(raw.MovieResults[0], domain.MediaTypeMovie, "find")
-			return &item, nil
+			return attachExternalID(&item), nil
 		}
 		// 单季 / 单集级外部 ID（如某季独立 IMDb/TVDB 编号）回退提取所属主剧 show_id
 		for _, s := range raw.TVSeasonResults {
@@ -1882,7 +1904,7 @@ func (c *TMDBClient) FindByExternalID(ctx context.Context, externalID, externalS
 					Year:        extractYearStr(s.AirDate),
 					PosterPath:  c.fullPosterURL(s.PosterPath),
 				}
-				return &item, nil
+				return attachExternalID(&item), nil
 			}
 		}
 		for _, ep := range raw.TVEpisodeResults {
@@ -1901,7 +1923,7 @@ func (c *TMDBClient) FindByExternalID(ctx context.Context, externalID, externalS
 					PosterPath:  c.fullPosterURL(ep.StillPath),
 					VoteAverage: ep.VoteAverage,
 				}
-				return &item, nil
+				return attachExternalID(&item), nil
 			}
 		}
 		return nil, nil

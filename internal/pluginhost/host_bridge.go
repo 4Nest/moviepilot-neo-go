@@ -246,6 +246,9 @@ func (m *Manager) HostFeatures() []string {
 	if m.caps.MediaRecognize != nil {
 		features = append(features, pluginsdk.HostFeatureMediaRecognize)
 	}
+	if m.caps.MediaSearch != nil {
+		features = append(features, pluginsdk.HostFeatureMetadataSearchIMDB)
+	}
 	if m.caps.MediaServerRefresh != nil {
 		features = append(features, pluginsdk.HostFeatureMediaServerRefresh)
 	}
@@ -2463,7 +2466,16 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		res, err := m.caps.MediaSearch.SearchMedia(r.Context(), req)
 		if err != nil {
-			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			switch {
+			case errors.Is(err, ErrMetadataInvalidParam):
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+			case errors.Is(err, ErrMetadataNotFound):
+				writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+			case errors.Is(err, ErrMetadataUnavailable):
+				writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+			default:
+				writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+			}
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, res)

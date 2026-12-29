@@ -159,6 +159,7 @@ func Run(ctx context.Context, pluginDir string, opts Options) (*Report, error) {
 		pluginsdk.HostFeatureLibraryLite,
 		pluginsdk.HostFeatureMediaRecognize,
 		pluginsdk.HostFeatureMediaServerRefresh,
+		pluginsdk.HostFeatureMetadataSearchIMDB,
 		pluginsdk.HostFeatureNetFetch,
 		pluginsdk.HostFeatureSiteFetch,
 		pluginsdk.HostFeatureSiteFetchAPI,
