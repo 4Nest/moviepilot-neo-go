@@ -455,6 +455,7 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		CloudDir    string `json:"cloud_dir"`
 		StrmDir     string `json:"strm_dir"`
 		StorageSlug string `json:"storage_slug"`
+		Storage     string `json:"storage"`
 		Mode        string `json:"mode"` // incremental | overwrite | sync_clean
 		Sync        bool   `json:"sync"` // 可选同步执行（单测/小目录）
 	}
@@ -485,11 +486,14 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		rawSlug := strings.TrimSpace(req.StorageSlug)
+		if rawSlug == "" {
+			rawSlug = strings.TrimSpace(req.Storage)
+		}
 		slug := "u115"
 		if rawSlug != "" {
 			slug = NormalizeCloudStorageSlug(rawSlug)
 			if !IsSupportedCloudStorage(slug) {
-				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的云盘存储标识: %s（仅支持 u115 / u139）", rawSlug))
+				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的云盘存储标识: %s（仅支持 u115 / u139 / guangya）", rawSlug))
 				return
 			}
 		}

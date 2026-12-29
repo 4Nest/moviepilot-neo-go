@@ -3002,7 +3002,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			Warn:       true,
 			Reason:     "api_token_local_forbidden",
 		})
-		writeDetailError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139），禁止通过手动整理对本地存储执行读写或移动操作")
+		writeDetailError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya），禁止通过手动整理对本地存储执行读写或移动操作")
 		return
 	}
 
@@ -3025,7 +3025,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					Warn:       true,
 					Reason:     "api_token_local_forbidden",
 				})
-				writeDetailError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139），禁止通过手动整理对本地存储执行读写或移动操作")
+				writeDetailError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya），禁止通过手动整理对本地存储执行读写或移动操作")
 				return
 			}
 			// 非 dry_run 且非重新整理（无 2A 旧历史接管）时直接强制源文件真实存在；
@@ -3962,7 +3962,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					Warn:       true,
 					Reason:     "api_token_local_forbidden",
 				})
-				failedMsgs = append(failedMsgs, filepath.Base(effectiveSrcPath)+": 出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139），禁止对本地存储执行整理操作")
+				failedMsgs = append(failedMsgs, filepath.Base(effectiveSrcPath)+": 出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya），禁止对本地存储执行整理操作")
 				continue
 			}
 			if IsSupportedCloudStorage(srcStorage) {
@@ -8401,6 +8401,24 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 		displayPath, parentPathResolved := resolveCloudGuangyaListParentPath(ctx, s.deps.DB, s.deps.CloudGuangya, req.Path, fid)
 		if s.deps.CloudGuangya != nil && s.deps.CloudGuangya.HasAuth() {
 			listCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			if fid == "" && displayPath != "" && displayPath != "/" {
+				if dirItem, rerr := s.deps.CloudGuangya.GetItemStrict(listCtx, displayPath); rerr != nil {
+					cancel()
+					if s.deps.Logs != nil {
+						s.deps.Logs.Logger(domain.ScopeCloud115).WarnContext(ctx, "解析光鸭云盘目录失败",
+							"path", displayPath, "error", rerr.Error())
+					}
+					writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "读取光鸭云盘目录失败: " + rerr.Error(), Data: []any{}})
+					return
+				} else if dirItem != nil {
+					if !dirItem.IsDir {
+						cancel()
+						writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "读取光鸭云盘目录失败: 目标不是文件夹", Data: []any{}})
+						return
+					}
+					fid = strings.TrimSpace(dirItem.FileID)
+				}
+			}
 			remoteItems, err := s.deps.CloudGuangya.ListDir(listCtx, fid, displayPath)
 			cancel()
 			if err == nil {
@@ -8889,7 +8907,7 @@ func (s *Server) handleStorageMkdir(w http.ResponseWriter, r *http.Request) {
 			Warn:       true,
 			Reason:     "api_token_local_forbidden",
 		})
-		writeStorageOpError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139），禁止对本地存储执行创建目录操作")
+		writeStorageOpError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya），禁止对本地存储执行创建目录操作")
 		return
 	}
 	safeTarget, status, msg := s.validateSafeLocalStoragePath(target, false, false)

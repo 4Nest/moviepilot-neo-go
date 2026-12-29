@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -353,4 +354,38 @@ func TestCloudGuangyaAPI_StatusQRStrmOfflineAndStorageOps(t *testing.T) {
 		t.Fatalf("unexpected offline call counts: created=%v deleted=%v", createdOffURLs, offlineDeleted)
 	}
 	mu.Unlock()
+}
+
+func TestMultiCloudRateLimitsSyncToCloud139AndGuangya(t *testing.T) {
+	ctx := context.Background()
+	database, err := db.Open(ctx, db.Config{
+		Type:       "sqlite",
+		SQLitePath: filepath.Join(t.TempDir(), "rate_sync.db"),
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	if err := database.SetConfig(ctx, "U115StrmConfig", map[string]any{
+		"api_qps":     3.5,
+		"downurl_qps": 1.5,
+	}); err != nil {
+		t.Fatalf("set U115StrmConfig: %v", err)
+	}
+
+	c139 := cloud139.NewClient(cloud139.Config{StorageSlug: "u139"})
+	cGy := cloudguangya.NewClient(cloudguangya.Config{})
+
+	LoadCloud139CredentialsFromDB(ctx, database, c139)
+	LoadCloudGuangyaCredentialsFromDB(ctx, database, cGy)
+
+	api139, dl139 := c139.RateLimits()
+	if api139 < 3.4 || api139 > 3.6 || dl139 < 1.4 || dl139 > 1.6 {
+		t.Fatalf("cloud139 rate limits not synced: api=%.2f downurl=%.2f", api139, dl139)
+	}
+	apiGy, dlGy := cGy.RateLimits()
+	if apiGy < 3.4 || apiGy > 3.6 || dlGy < 1.4 || dlGy > 1.6 {
+		t.Fatalf("cloudguangya rate limits not synced: api=%.2f downurl=%.2f", apiGy, dlGy)
+	}
 }

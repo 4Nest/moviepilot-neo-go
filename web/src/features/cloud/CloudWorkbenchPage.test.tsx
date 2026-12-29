@@ -383,8 +383,8 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
 
     renderCloud('/cloud?tab=settings')
 
-    // 0. 校验三个手风琴分区默认展开/折叠态（仅「115 播放与请求限速」默认展开），以及去工程行话标签与设置直达入口
-    const rateAccordion = await screen.findByRole('button', { name: /115 播放与请求限速/ })
+    // 0. 校验三个手风琴分区默认展开/折叠态（仅「云盘播放与请求限速」默认展开），以及去工程行话标签与设置直达入口
+    const rateAccordion = await screen.findByRole('button', { name: /云盘播放与请求限速/ })
     const strmAccordion = screen.getByRole('button', { name: /STRM 生成与路径模板/ })
     const uploadAccordion = screen.getByRole('button', { name: /云端上传与秒传策略/ })
     expect(rateAccordion.getAttribute('aria-expanded')).toBe('true')

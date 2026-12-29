@@ -40,6 +40,7 @@ type Client struct {
 	uploadHTTPClient   *http.Client
 	logger             *slog.Logger
 	minRequestInterval time.Duration
+	downURLInterval    time.Duration
 	onCredentialUpdate func(Credential)
 
 	authRefreshURL string
@@ -54,7 +55,8 @@ type Client struct {
 	lastRefreshAt    time.Time
 	refreshFailUntil time.Time
 	lastRequestAt    time.Time
-	throttleMu     sync.Mutex
+	lastDownURLAt    time.Time
+	throttleMu       sync.Mutex
 	readySF        singleflight.Group
 
 	cacheMu   sync.RWMutex
@@ -124,6 +126,7 @@ func NewClient(cfg Config) *Client {
 		uploadHTTPClient:   uploadCli,
 		logger:             cfg.Logger,
 		minRequestInterval: interval,
+		downURLInterval:    interval,
 		onCredentialUpdate: cfg.OnCredentialUpdate,
 		authRefreshURL:     authURL,
 		routePolicyURL:     routeURL,
@@ -278,18 +281,70 @@ func (c *Client) invalidateMissingSubtree(cloudPath string) {
 	}
 }
 
-func (c *Client) waitThrottle(ctx context.Context) error {
-	if c.minRequestInterval <= 0 {
-		return nil
+// SetRateLimits 动态更新移动云盘目录浏览（apiQPS）与直链签发（downURLQPS）速率上限（线程安全，热生效）。
+func (c *Client) SetRateLimits(apiQPS, downURLQPS float64) {
+	if c == nil {
+		return
 	}
 	c.throttleMu.Lock()
-	wait := time.Until(c.lastRequestAt.Add(c.minRequestInterval))
-	if wait <= 0 {
-		c.lastRequestAt = time.Now()
+	defer c.throttleMu.Unlock()
+	if apiQPS > 0 {
+		if apiQPS < 0.5 {
+			apiQPS = 0.5
+		}
+		if apiQPS > 10 {
+			apiQPS = 10
+		}
+		c.minRequestInterval = time.Duration(float64(time.Second) / apiQPS)
+	}
+	if downURLQPS > 0 {
+		if downURLQPS < 0.5 {
+			downURLQPS = 0.5
+		}
+		if downURLQPS > 10 {
+			downURLQPS = 10
+		}
+		c.downURLInterval = time.Duration(float64(time.Second) / downURLQPS)
+	}
+}
+
+// RateLimits 返回当前生效的目录浏览与直链签发速率上限（QPS）。
+func (c *Client) RateLimits() (apiQPS, downURLQPS float64) {
+	if c == nil {
+		return 0, 0
+	}
+	c.throttleMu.Lock()
+	apiInt := c.minRequestInterval
+	dlInt := c.downURLInterval
+	c.throttleMu.Unlock()
+	if apiInt > 0 {
+		apiQPS = float64(time.Second) / float64(apiInt)
+	}
+	if dlInt > 0 {
+		downURLQPS = float64(time.Second) / float64(dlInt)
+	}
+	return apiQPS, downURLQPS
+}
+
+func (c *Client) waitThrottleFor(ctx context.Context, isDownURL bool) error {
+	c.throttleMu.Lock()
+	interval := c.minRequestInterval
+	lastPtr := &c.lastRequestAt
+	if isDownURL {
+		interval = c.downURLInterval
+		lastPtr = &c.lastDownURLAt
+	}
+	if interval <= 0 {
 		c.throttleMu.Unlock()
 		return nil
 	}
-	c.lastRequestAt = c.lastRequestAt.Add(c.minRequestInterval)
+	wait := time.Until(lastPtr.Add(interval))
+	if wait <= 0 {
+		*lastPtr = time.Now()
+		c.throttleMu.Unlock()
+		return nil
+	}
+	*lastPtr = lastPtr.Add(interval)
 	c.throttleMu.Unlock()
 
 	timer := time.NewTimer(wait)
@@ -300,6 +355,10 @@ func (c *Client) waitThrottle(ctx context.Context) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+func (c *Client) waitThrottle(ctx context.Context) error {
+	return c.waitThrottleFor(ctx, false)
 }
 
 func (c *Client) snapshotCredentialWithGen() (Credential, uint64) {
@@ -591,7 +650,8 @@ func (c *Client) mobileDoOnce(ctx context.Context, authBase64, rawURL string, ra
 	if _, err := ValidateAPIHost(rawURL, c.allowAnyHost); err != nil {
 		return nil, &CloudError{Kind: "configuration", Code: "untrusted_host", Message: err.Error(), Cause: err}
 	}
-	if err := c.waitThrottle(ctx); err != nil {
+	isDownURL := strings.Contains(rawURL, "getDownloadUrl") || strings.Contains(rawURL, "downloadRequest")
+	if err := c.waitThrottleFor(ctx, isDownURL); err != nil {
 		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(rawBody))

@@ -152,6 +152,9 @@ func LoadCloudGuangyaCredentialsFromDB(ctx context.Context, database *db.DB, cli
 	}
 
 	cli.SyncCredential(stored)
+	if apiQPS, downURLQPS := LoadMultiCloudRateLimitsFromDB(ctx, database); apiQPS > 0 || downURLQPS > 0 {
+		cli.SetRateLimits(apiQPS, downURLQPS)
+	}
 }
 
 // PersistCloudGuangyaCredentialToDB 将扫码登录或自动续期后的光鸭云盘凭据持久化至 GuangyaCredentials 与 Storages。

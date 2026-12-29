@@ -254,6 +254,9 @@ func LoadCloud139CredentialsFromDB(ctx context.Context, database *db.DB, cli *cl
 	}
 
 	cli.SyncCredential(stored)
+	if apiQPS, downURLQPS := LoadMultiCloudRateLimitsFromDB(ctx, database); apiQPS > 0 || downURLQPS > 0 {
+		cli.SetRateLimits(apiQPS, downURLQPS)
+	}
 }
 
 // PersistCloud139CredentialToDB 将续期或探测路由后的移动云盘凭据持久化至 Cloud139Credentials 与 Storages。

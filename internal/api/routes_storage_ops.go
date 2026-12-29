@@ -1676,7 +1676,7 @@ func (s *Server) handleStorageMove(w http.ResponseWriter, r *http.Request) {
 			Warn:       true,
 			Reason:     "api_token_local_forbidden",
 		})
-		writeStorageOpError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139），禁止对本地存储执行移动操作")
+		writeStorageOpError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya），禁止对本地存储执行移动操作")
 		return
 	}
 
@@ -2316,7 +2316,7 @@ func (s *Server) handleStorageDeleteOps(w http.ResponseWriter, r *http.Request) 
 			Warn:    true,
 			Reason:  "api_token_local_forbidden",
 		})
-		writeStorageOpError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139），禁止对本地存储执行删除操作")
+		writeStorageOpError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya），禁止对本地存储执行删除操作")
 		return
 	}
 
@@ -2790,7 +2790,7 @@ func (s *Server) handleStorageRenameOps(w http.ResponseWriter, r *http.Request) 
 			Warn:       true,
 			Reason:     "api_token_local_forbidden",
 		})
-		writeStorageOpError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139），禁止对本地存储执行重命名操作")
+		writeStorageOpError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya），禁止对本地存储执行重命名操作")
 		return
 	}
 

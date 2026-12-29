@@ -362,7 +362,7 @@ const STRM_TEMPLATE_TOKENS = [
   { token: '{{filename}}', label: '可读文件名' },
   { token: '{{raw_filename}}', label: '原始文件名' },
   { token: '{{pick_code}}', label: '提取码' },
-  { token: '{{file_id}}', label: '文件ID(139)' },
+  { token: '{{file_id}}', label: '文件ID(139/光鸭)' },
   { token: '{{sig}}', label: 'HMAC签名' },
   { token: '{{storage}}', label: '存储标识' },
   { token: '{{path}}', label: '相对路径' },
@@ -557,7 +557,7 @@ export default function CloudWorkbenchPage() {
   const [strmOutputPickerOpen, setStrmOutputPickerOpen] = useState(false)
   const [rewriteConfirmOpen, setRewriteConfirmOpen] = useState(false)
   const [uploadAdvancedOpen, setUploadAdvancedOpen] = useState(false)
-  // 参数设置 Tab 三个手风琴分区的展开态：仅「115 播放与请求限速」默认展开，其余两区默认折叠
+  // 参数设置 Tab 三个手风琴分区的展开态：仅「云盘播放与请求限速」默认展开，其余两区默认折叠
   const [settingsOpenSections, setSettingsOpenSections] = useState<{
     rate: boolean
     strm: boolean
@@ -4314,7 +4314,7 @@ export default function CloudWorkbenchPage() {
             </div>
           </section>
 
-          {/* 分区 1（默认展开）：115 播放与请求限速 */}
+          {/* 分区 1（默认展开）：云盘播放与请求限速（多云通用限速 + 115 专属通道/分身） */}
           <section className="mp-setting-card overflow-hidden">
             <header className="flex items-center justify-between gap-2 px-4 sm:px-[18px] py-3">
               <button
@@ -4329,13 +4329,16 @@ export default function CloudWorkbenchPage() {
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
-                        115 播放与请求限速
+                        云盘播放与请求限速
                       </h2>
+                      <Badge tone="neutral" className="tabular-nums">
+                        多云通用 · 直链 {rateForm.downurl_qps} QPS · 目录 {rateForm.api_qps} QPS
+                      </Badge>
                       <Badge tone={guardTripped ? 'err' : hasOpenAPI || hasCookie ? 'info' : 'neutral'}>
-                        {guardTripped ? '限流冷却中' : formatActiveChannelBadge(guard?.active_channel)}
+                        {guardTripped ? '115 限流冷却中' : `115 ${formatActiveChannelBadge(guard?.active_channel)}`}
                       </Badge>
                       <Badge tone="neutral" className="tabular-nums">
-                        直链 {rateForm.downurl_qps} QPS · 目录 {rateForm.api_qps} QPS · {rateForm.multi_playback ? '多端分身已开' : '单端直链'}
+                        {rateForm.multi_playback ? '115 多端分身已开' : '单端直链'}
                       </Badge>
                       {rateDirtyCount > 0 && (
                         <Badge tone="warn" className="tabular-nums">
@@ -4344,7 +4347,7 @@ export default function CloudWorkbenchPage() {
                       )}
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
-                      管理直链通道优先级、请求限流阈值与多设备同时播放分身目录
+                      统一控制 115 / 移动云盘 / 光鸭云盘的目录与直链请求速率，以及 115 专属播放通道与多端分身
                     </p>
                   </div>
                 </div>
@@ -4367,122 +4370,139 @@ export default function CloudWorkbenchPage() {
                   <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--mp-hairline)] text-xs text-[var(--status-err)]">
                     <span className="inline-flex items-center gap-1.5 min-w-0">
                       <StatusDot status="err" pulse />
-                      <span className="truncate">{guard?.reason || '当前处于限流冷却保护中'}</span>
+                      <span className="truncate">{guard?.reason || '115 当前处于限流冷却保护中'}</span>
                     </span>
                     {guardCooldownText && <span className="tabular-nums mp-text-ui shrink-0">冷却至 {guardCooldownText}</span>}
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                  <div>
-                    <Label htmlFor={`${formId}-rate-channel-priority`}>直链通道优先级</Label>
-                    <Select
-                      id={`${formId}-rate-channel-priority`}
-                      value={rateForm.channel_priority}
-                      onValueChange={v =>
-                        setRateForm(prev => ({ ...prev, channel_priority: normalizePriority(v) }))
-                      }
-                      options={[
-                        { value: 'cookie_first', label: 'Cookie 优先，OpenAPI 兜底' },
-                        { value: 'openapi_first', label: 'OpenAPI 优先，Cookie 兜底' },
-                        { value: 'openapi_only', label: '仅 OpenAPI' },
-                        { value: 'cookie_only', label: '仅 Cookie' },
-                      ]}
-                    />
-                    <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
-                      播放获取直链时的首选通道与异常回退顺序
-                    </p>
+                {/* 通用多云请求限速（同步生效于 115 / 移动云盘 / 光鸭云盘） */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-semibold text-[var(--fg-secondary)]">通用云盘请求限速</span>
+                    <Badge tone="neutral" className="mp-text-ui">115 · 移动云盘 · 光鸭云盘</Badge>
                   </div>
-                  <div>
-                    <Label htmlFor={`${formId}-rate-cooldown`}>触发限流冷却上限</Label>
-                    <NumberInput
-                      id={`${formId}-rate-cooldown`}
-                      min={1}
-                      max={240}
-                      unit="分钟"
-                      value={rateForm.cloudguard_cooldown_min}
-                      onValueChange={v => setRateForm(prev => ({ ...prev, cloudguard_cooldown_min: v }))}
-                    />
-                    <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
-                      遇到 115 频率风控时的阶梯冷却封顶时长
-                    </p>
-                  </div>
-                  <div>
-                    <Label htmlFor={`${formId}-rate-api-qps`}>目录浏览速率上限</Label>
-                    <NumberInput
-                      id={`${formId}-rate-api-qps`}
-                      min={0.5}
-                      max={10}
-                      step={0.5}
-                      unit="QPS"
-                      value={rateForm.api_qps}
-                      onValueChange={v => setRateForm(prev => ({ ...prev, api_qps: v }))}
-                    />
-                    <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
-                      每秒目录列表请求上限（平滑单发，建议 2–3 QPS）
-                    </p>
-                  </div>
-                  <div>
-                    <Label htmlFor={`${formId}-rate-downurl-qps`}>直链请求速率上限</Label>
-                    <NumberInput
-                      id={`${formId}-rate-downurl-qps`}
-                      min={0.5}
-                      max={10}
-                      step={0.5}
-                      unit="QPS"
-                      value={rateForm.downurl_qps}
-                      onValueChange={v => setRateForm(prev => ({ ...prev, downurl_qps: v }))}
-                    />
-                    <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
-                      每秒获取播放直链上限（原 downurl QPS）
-                    </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <Label htmlFor={`${formId}-rate-api-qps`}>目录浏览速率上限</Label>
+                      <NumberInput
+                        id={`${formId}-rate-api-qps`}
+                        min={0.5}
+                        max={10}
+                        step={0.5}
+                        unit="QPS"
+                        value={rateForm.api_qps}
+                        onValueChange={v => setRateForm(prev => ({ ...prev, api_qps: v }))}
+                      />
+                      <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
+                        所有已配置云盘的每秒目录浏览/元数据接口上限（平滑单发，建议 2–3 QPS）
+                      </p>
+                    </div>
+                    <div>
+                      <Label htmlFor={`${formId}-rate-downurl-qps`}>直链请求速率上限</Label>
+                      <NumberInput
+                        id={`${formId}-rate-downurl-qps`}
+                        min={0.5}
+                        max={10}
+                        step={0.5}
+                        unit="QPS"
+                        value={rateForm.downurl_qps}
+                        onValueChange={v => setRateForm(prev => ({ ...prev, downurl_qps: v }))}
+                      />
+                      <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
+                        所有已配置云盘的每秒 302 播放直链签发上限（原 downurl QPS）
+                      </p>
+                    </div>
                   </div>
                 </div>
 
-                {/* 多端播放独立直链（分身播放） */}
-                <div className="pt-3.5 border-t border-[var(--mp-hairline)] space-y-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="text-[13px] font-medium text-[var(--fg-primary)]">多端同时播放分身</div>
-                      <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
-                        多台设备同时播同一文件时，自动在 115 临时目录秒复制副本签发独立直链并定时清理
+                {/* 115 专属通道、风控与多端分身 */}
+                <div className="pt-3.5 border-t border-[var(--mp-hairline)] space-y-3.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-semibold text-[var(--fg-secondary)]">115 专属通道与风控</span>
+                    <span className="text-xs text-[var(--fg-muted)]">仅 115 网盘具备 Cookie/OpenAPI 双通道与分身机制</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <Label htmlFor={`${formId}-rate-channel-priority`}>直链通道优先级</Label>
+                      <Select
+                        id={`${formId}-rate-channel-priority`}
+                        value={rateForm.channel_priority}
+                        onValueChange={v =>
+                          setRateForm(prev => ({ ...prev, channel_priority: normalizePriority(v) }))
+                        }
+                        options={[
+                          { value: 'cookie_first', label: 'Cookie 优先，OpenAPI 兜底' },
+                          { value: 'openapi_first', label: 'OpenAPI 优先，Cookie 兜底' },
+                          { value: 'openapi_only', label: '仅 OpenAPI' },
+                          { value: 'cookie_only', label: '仅 Cookie' },
+                        ]}
+                      />
+                      <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
+                        115 播放获取直链时的首选通道与异常回退顺序
                       </p>
                     </div>
-                    <Switch
-                      checked={rateForm.multi_playback}
-                      onCheckedChange={checked => setRateForm(prev => ({ ...prev, multi_playback: checked }))}
-                      aria-label="多端同时播放分身"
-                    />
-                  </div>
-                  {rateForm.multi_playback && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div>
-                        <Label htmlFor={`${formId}-multi-temp-dir`}>分身临时目录（115）</Label>
-                        <Input
-                          id={`${formId}-multi-temp-dir`}
-                          value={rateForm.multi_playback_temp_dir}
-                          placeholder="/TempStream"
-                          className="font-mono text-xs mp-privacy"
-                          onChange={e =>
-                            setRateForm(prev => ({ ...prev, multi_playback_temp_dir: e.target.value }))
-                          }
-                        />
-                      </div>
-                      <div>
-                        <Label htmlFor={`${formId}-multi-delete-delay`}>副本清理延迟（填 0 表示 60 秒后自动清理）</Label>
-                        <NumberInput
-                          id={`${formId}-multi-delete-delay`}
-                          min={0}
-                          max={1440}
-                          unit="分钟"
-                          value={rateForm.multi_playback_delete_delay}
-                          onValueChange={v =>
-                            setRateForm(prev => ({ ...prev, multi_playback_delete_delay: v }))
-                          }
-                        />
-                      </div>
+                    <div>
+                      <Label htmlFor={`${formId}-rate-cooldown`}>触发限流冷却上限</Label>
+                      <NumberInput
+                        id={`${formId}-rate-cooldown`}
+                        min={1}
+                        max={240}
+                        unit="分钟"
+                        value={rateForm.cloudguard_cooldown_min}
+                        onValueChange={v => setRateForm(prev => ({ ...prev, cloudguard_cooldown_min: v }))}
+                      />
+                      <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
+                        遇到 115 频率风控时的阶梯冷却封顶时长
+                      </p>
                     </div>
-                  )}
+                  </div>
+
+                  {/* 多端播放独立直链（分身播放） */}
+                  <div className="pt-3 border-t border-[var(--mp-hairline)] space-y-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium text-[var(--fg-primary)]">多端同时播放分身（115）</div>
+                        <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
+                          多台设备同时播同一 115 文件时，自动在临时目录秒复制副本签发独立直链并定时清理
+                        </p>
+                      </div>
+                      <Switch
+                        checked={rateForm.multi_playback}
+                        onCheckedChange={checked => setRateForm(prev => ({ ...prev, multi_playback: checked }))}
+                        aria-label="多端同时播放分身"
+                      />
+                    </div>
+                    {rateForm.multi_playback && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <Label htmlFor={`${formId}-multi-temp-dir`}>分身临时目录（115）</Label>
+                          <Input
+                            id={`${formId}-multi-temp-dir`}
+                            value={rateForm.multi_playback_temp_dir}
+                            placeholder="/TempStream"
+                            className="font-mono text-xs mp-privacy"
+                            onChange={e =>
+                              setRateForm(prev => ({ ...prev, multi_playback_temp_dir: e.target.value }))
+                            }
+                          />
+                        </div>
+                        <div>
+                          <Label htmlFor={`${formId}-multi-delete-delay`}>副本清理延迟（填 0 表示 60 秒后自动清理）</Label>
+                          <NumberInput
+                            id={`${formId}-multi-delete-delay`}
+                            min={0}
+                            max={1440}
+                            unit="分钟"
+                            value={rateForm.multi_playback_delete_delay}
+                            onValueChange={v =>
+                              setRateForm(prev => ({ ...prev, multi_playback_delete_delay: v }))
+                            }
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             </Collapsible>
@@ -4588,7 +4608,7 @@ export default function CloudWorkbenchPage() {
                         onValueChange={v => setStrmPolicy(prev => ({ ...prev, lifeevent_interval_sec: v }))}
                       />
                       <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
-                        按间隔拉取云盘新增与删改记录（LifeEvent 监听机制）
+                        按间隔拉取 115 云盘新增与删改记录（LifeEvent 实时监听）
                       </p>
                     </div>
                     <div className="lg:col-span-3">
@@ -4891,7 +4911,7 @@ export default function CloudWorkbenchPage() {
                       )}
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
-                      控制未命中秒传时的处理策略、分片上传并发数与失败重试机制
+                      统一控制 115 / 移动云盘 / 光鸭云盘未命中秒传时的处理策略、分片并发数与失败重试机制
                     </p>
                   </div>
                 </div>

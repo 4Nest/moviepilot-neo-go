@@ -4416,9 +4416,9 @@ func bindNotificationEvents(
 			}
 			switch {
 			case batch.HasCloud && batch.HasLocal:
-				lines = append(lines, "目标存储：本地媒体库 + 115 云端")
+				lines = append(lines, "目标存储：本地媒体库 + 云盘")
 			case batch.HasCloud:
-				lines = append(lines, "目标存储：115 云端 + STRM")
+				lines = append(lines, "目标存储：云盘 + STRM")
 			default:
 				lines = append(lines, "目标存储：本地媒体库")
 			}

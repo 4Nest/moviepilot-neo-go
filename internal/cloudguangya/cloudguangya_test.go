@@ -349,3 +349,73 @@ func TestCloudGuangya_QRLogin_AutoRefresh_FileOps_DualRapidUpload_OSS_Offline(t 
 		t.Fatalf("DeleteOfflineTasks failed: %v", err)
 	}
 }
+
+func TestListDirWithEmptyParentIDResolvesPathAndNeverPoisonsCache(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/userres/v1/file/get_file_list" {
+			http.NotFound(w, r)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		pid, _ := req["parentId"].(string)
+		switch pid {
+		case "":
+			_, _ = w.Write([]byte(`{"code":0,"msg":"success","data":{"total":2,"list":[{"fileId":"dir-sub","parentId":"","fileName":"SubFolder","resType":2},{"fileId":"dir-vault","parentId":"","fileName":"保险箱","resType":2}]}}`))
+		case "dir-sub":
+			_, _ = w.Write([]byte(`{"code":0,"msg":"success","data":{"total":1,"list":[{"fileId":"file-in-sub","parentId":"dir-sub","fileName":"video.mp4","fileSize":1234,"resType":1}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":0,"msg":"success","data":{"total":0,"list":[]}}`))
+		}
+	}))
+	defer upstream.Close()
+
+	cli := NewClient(Config{
+		APIBaseURL:   upstream.URL,
+		HTTPClient:   upstream.Client(),
+		AllowAnyHost: true,
+	})
+	cli.SyncCredential(Credential{AccessToken: "tok", RefreshToken: "rt"})
+
+	// 1. 仅传 path="/SubFolder" 且 parentID="" 时，必须解析出 dir-sub 并返回子目录真实文件，绝不返回根目录
+	items, err := cli.ListDir(context.Background(), "", "/SubFolder")
+	if err != nil {
+		t.Fatalf("ListDir empty parentID failed: %v", err)
+	}
+	if len(items) != 1 || items[0].FileID != "file-in-sub" || items[0].Path != "/SubFolder/video.mp4" {
+		t.Fatalf("expected child file in /SubFolder, got %+v", items)
+	}
+
+	// 2. 再次带 fileid="dir-sub" 查询，不得命中污染缓存
+	items2, err := cli.ListDir(context.Background(), "dir-sub", "/SubFolder")
+	if err != nil || len(items2) != 1 || items2[0].FileID != "file-in-sub" {
+		t.Fatalf("second ListDir with fileid failed: err=%v items=%+v", err, items2)
+	}
+
+	// 3. 不存在的子目录应返回 ErrNotFound 而不是返回根目录
+	if _, err := cli.ListDir(context.Background(), "", "/NotExistDir"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing dir, got %v", err)
+	}
+}
+
+func TestSetRateLimitsAndAllowedOSSHosts(t *testing.T) {
+	cli := NewClient(Config{AllowAnyHost: true})
+	cli.SetRateLimits(4.0, 2.0)
+	apiQPS, dlQPS := cli.RateLimits()
+	if apiQPS < 3.9 || apiQPS > 4.1 || dlQPS < 1.9 || dlQPS > 2.1 {
+		t.Fatalf("unexpected rate limits: api=%.2f downurl=%.2f", apiQPS, dlQPS)
+	}
+	for _, host := range []string{
+		"oss-cn-shanghai.aliyuncs.com",
+		"sh03-httpdown.guangyacdn.com",
+		"upload.guangyapan.com",
+	} {
+		if !isAllowedOSSHost(host) {
+			t.Fatalf("expected OSS host allowed: %s", host)
+		}
+	}
+	if isAllowedOSSHost("evil.example.com") {
+		t.Fatalf("unexpectedly allowed untrusted OSS host")
+	}
+}

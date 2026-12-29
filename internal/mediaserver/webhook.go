@@ -1293,7 +1293,7 @@ func (p *WebhookProcessor) runAutoDelete(execCtx context.Context, rec DeleteConf
 		rec.LastError = ""
 		modeLabel := "自动仅删本地 STRM"
 		if deleteCloud {
-			modeLabel = "自动同步删 STRM + 115 云端"
+			modeLabel = "自动同步删 STRM + 云端文件"
 		}
 		if p.Logger != nil {
 			p.Logger.InfoContext(execCtx, fmt.Sprintf("Emby 同步删除已自动执行：%s（%s）", rec.ItemName, modeLabel),

@@ -34,8 +34,10 @@ type Config struct {
 }
 
 type dirCacheEntry struct {
-	items     []FileItem
-	expiresAt time.Time
+	parentID   string
+	parentPath string
+	items      []FileItem
+	expiresAt  time.Time
 }
 
 type linkCacheEntry struct {
@@ -58,6 +60,7 @@ type Client struct {
 	logger             *slog.Logger
 	allowAnyHost       bool
 	rateInterval       time.Duration
+	downURLInterval    time.Duration
 	onCredentialUpdate func(cred Credential)
 
 	credMu sync.RWMutex
@@ -113,6 +116,7 @@ func NewClient(cfg Config) *Client {
 		logger:             cfg.Logger,
 		allowAnyHost:       cfg.AllowAnyHost,
 		rateInterval:       ri,
+		downURLInterval:    ri,
 		onCredentialUpdate: cfg.OnCredentialUpdate,
 		endpointTs:         make(map[string]time.Time),
 		dirCache:           make(map[string]dirCacheEntry),
@@ -189,8 +193,12 @@ func (c *Client) invalidatePathPrefix(cloudPath string) {
 	parent := normalizeCloudPath(stdpath.Dir(norm))
 	c.cacheGen.Add(1)
 	c.cacheMu.Lock()
-	for k := range c.dirCache {
-		if k == norm || k == parent || strings.HasPrefix(k, norm+"/") {
+	for k, ent := range c.dirCache {
+		ep := ent.parentPath
+		if ep == "" {
+			ep = k
+		}
+		if ep == norm || ep == parent || strings.HasPrefix(ep, norm+"/") {
 			delete(c.dirCache, k)
 		}
 	}
@@ -203,17 +211,67 @@ func (c *Client) invalidatePathPrefix(cloudPath string) {
 	c.cacheMu.Unlock()
 }
 
-func (c *Client) waitEndpointRate(ctx context.Context, endpoint string) error {
-	if c.rateInterval <= 0 {
-		return nil
+// SetRateLimits 动态更新光鸭云盘目录浏览（apiQPS）与直链签发（downURLQPS）速率上限（线程安全，热生效）。
+func (c *Client) SetRateLimits(apiQPS, downURLQPS float64) {
+	if c == nil {
+		return
 	}
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	if apiQPS > 0 {
+		if apiQPS < 0.5 {
+			apiQPS = 0.5
+		}
+		if apiQPS > 10 {
+			apiQPS = 10
+		}
+		c.rateInterval = time.Duration(float64(time.Second) / apiQPS)
+	}
+	if downURLQPS > 0 {
+		if downURLQPS < 0.5 {
+			downURLQPS = 0.5
+		}
+		if downURLQPS > 10 {
+			downURLQPS = 10
+		}
+		c.downURLInterval = time.Duration(float64(time.Second) / downURLQPS)
+	}
+}
+
+// RateLimits 返回当前生效的目录浏览与直链签发速率上限（QPS）。
+func (c *Client) RateLimits() (apiQPS, downURLQPS float64) {
+	if c == nil {
+		return 0, 0
+	}
+	c.rateMu.Lock()
+	apiInt := c.rateInterval
+	dlInt := c.downURLInterval
+	c.rateMu.Unlock()
+	if apiInt > 0 {
+		apiQPS = float64(time.Second) / float64(apiInt)
+	}
+	if dlInt > 0 {
+		downURLQPS = float64(time.Second) / float64(dlInt)
+	}
+	return apiQPS, downURLQPS
+}
+
+func (c *Client) waitEndpointRate(ctx context.Context, endpoint string) error {
 	for {
 		c.rateMu.Lock()
+		interval := c.rateInterval
+		if strings.Contains(endpoint, "get_res_download_url") {
+			interval = c.downURLInterval
+		}
+		if interval <= 0 {
+			c.rateMu.Unlock()
+			return nil
+		}
 		last := c.endpointTs[endpoint]
 		now := time.Now()
 		wait := time.Duration(0)
 		if !last.IsZero() {
-			if next := last.Add(c.rateInterval); next.After(now) {
+			if next := last.Add(interval); next.After(now) {
 				wait = next.Sub(now)
 			}
 		}
@@ -549,10 +607,34 @@ func (c *Client) fetchQuota(ctx context.Context, override *Credential) (*QuotaIn
 	}, nil
 }
 
+func dirCacheKey(parentID, normPath string) string {
+	pid := strings.TrimSpace(parentID)
+	if pid == "" {
+		return "root:" + normPath
+	}
+	return "id:" + pid
+}
+
 // ListDir 列举指定目录 ID 下的全部子项（自动分页并写入 TTL 缓存与 ID 索引）。
+// 当 parentID 为空且 parentPath 非根目录时，先严格解析目标目录 FileID，杜绝拿根目录结果污染非根路径缓存。
 func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]FileItem, error) {
 	normPath := normalizeCloudPath(parentPath)
-	if cached, ok := c.getCachedDir(normPath); ok && (parentID != "" || normPath == "/") {
+	pid := strings.TrimSpace(parentID)
+	if pid == "" && normPath != "/" {
+		item, err := c.GetItemStrict(ctx, normPath)
+		if err != nil {
+			return nil, err
+		}
+		if item == nil || !item.IsDir {
+			return nil, fmt.Errorf("光鸭云盘目标不是有效目录: %s", normPath)
+		}
+		pid = strings.TrimSpace(item.FileID)
+		if pid == "" {
+			return nil, fmt.Errorf("光鸭云盘目录缺少有效 file_id: %s", normPath)
+		}
+	}
+	cacheKey := dirCacheKey(pid, normPath)
+	if cached, ok := c.getCachedDir(cacheKey, normPath); ok {
 		return cached, nil
 	}
 
@@ -577,7 +659,7 @@ func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]Fi
 			} `json:"data"`
 		}
 		err := c.postAPI(ctx, "/userres/v1/file/get_file_list", map[string]any{
-			"parentId": parentID,
+			"parentId": pid,
 			"page":     page,
 			"pageSize": defaultPageSize,
 			"orderBy":  3,
@@ -593,7 +675,7 @@ func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]Fi
 			childPath := joinCloudPath(normPath, raw.FileName)
 			items = append(items, FileItem{
 				FileID:     strings.TrimSpace(raw.FileID),
-				ParentID:   firstNonEmpty(strings.TrimSpace(raw.ParentID), parentID),
+				ParentID:   firstNonEmpty(strings.TrimSpace(raw.ParentID), pid),
 				Name:       raw.FileName,
 				Path:       childPath,
 				IsDir:      raw.ResType == 2,
@@ -610,30 +692,35 @@ func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]Fi
 		}
 	}
 
-	c.putCachedDir(normPath, items, gen)
+	c.putCachedDir(cacheKey, pid, normPath, items, gen)
 	return append([]FileItem(nil), items...), nil
 }
 
-func (c *Client) getCachedDir(normPath string) ([]FileItem, bool) {
+func (c *Client) getCachedDir(cacheKey, expectedPath string) ([]FileItem, bool) {
 	c.cacheMu.RLock()
-	ent, ok := c.dirCache[normPath]
+	ent, ok := c.dirCache[cacheKey]
 	c.cacheMu.RUnlock()
 	if !ok || time.Now().After(ent.expiresAt) {
+		return nil, false
+	}
+	if expectedPath != "" && ent.parentPath != "" && ent.parentPath != expectedPath {
 		return nil, false
 	}
 	return append([]FileItem(nil), ent.items...), true
 }
 
-func (c *Client) putCachedDir(normPath string, items []FileItem, expectedGen uint64) {
+func (c *Client) putCachedDir(cacheKey, parentID, normPath string, items []FileItem, expectedGen uint64) {
 	if c.cacheGen.Load() != expectedGen {
 		return
 	}
 	cp := append([]FileItem(nil), items...)
 	c.cacheMu.Lock()
 	if c.cacheGen.Load() == expectedGen {
-		c.dirCache[normPath] = dirCacheEntry{
-			items:     cp,
-			expiresAt: time.Now().Add(defaultDirCacheTTL),
+		c.dirCache[cacheKey] = dirCacheEntry{
+			parentID:   parentID,
+			parentPath: normPath,
+			items:      cp,
+			expiresAt:  time.Now().Add(defaultDirCacheTTL),
 		}
 		for _, it := range cp {
 			if it.FileID != "" {

@@ -90,8 +90,11 @@ func isAllowedOSSHost(host string) bool {
 	for _, suffix := range []string{
 		".aliyuncs.com",
 		".guangyapan.com",
+		".guangyacdn.com",
 		".xunlei.com",
 		".sandai.net",
+		".xycdn.com",
+		".volces.com",
 		".myqcloud.com",
 		".myhuaweicloud.com",
 	} {

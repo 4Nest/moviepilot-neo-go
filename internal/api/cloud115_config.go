@@ -317,6 +317,69 @@ func LoadCloud115RuntimePolicyFromDB(ctx context.Context, database *db.DB, cli *
 	}
 }
 
+// LoadMultiCloudRateLimitsFromDB 读取通用云盘请求限速（api_qps 与 downurl_qps），
+// 供 115 / 移动云盘 / 光鸭云盘统一热更新；未配置时返回 0（保持客户端默认速率）。
+func LoadMultiCloudRateLimitsFromDB(ctx context.Context, database *db.DB) (apiQPS, downURLQPS float64) {
+	if database == nil {
+		return 0, 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if raw, ok, err := database.GetConfig(ctx, "U115StrmConfig"); err == nil && ok && raw != nil {
+		if b, err := json.Marshal(raw); err == nil {
+			var cfg map[string]any
+			if json.Unmarshal(b, &cfg) == nil && cfg != nil {
+				if f, ok := cloudFloatVal(cfg["api_qps"]); ok {
+					apiQPS = f
+				} else if f, ok := cloudFloatVal(cfg["u115_api_qps"]); ok {
+					apiQPS = f
+				}
+				if f, ok := cloudFloatVal(cfg["downurl_qps"]); ok {
+					downURLQPS = f
+				}
+			}
+		}
+	}
+	readEnvFloat := func(key string) (float64, bool) {
+		for _, k := range []string{"Env:" + key, key} {
+			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+				if f, good := cloudFloatVal(raw); good {
+					return f, true
+				}
+			}
+		}
+		return 0, false
+	}
+	if apiQPS <= 0 {
+		if f, ok := readEnvFloat("U115_QPS_LIMIT"); ok {
+			apiQPS = f
+		}
+	}
+	if downURLQPS <= 0 {
+		if f, ok := readEnvFloat("U115_DOWNURL_QPS"); ok {
+			downURLQPS = f
+		}
+	}
+	if apiQPS > 0 {
+		if apiQPS < 0.5 {
+			apiQPS = 0.5
+		}
+		if apiQPS > 10 {
+			apiQPS = 10
+		}
+	}
+	if downURLQPS > 0 {
+		if downURLQPS < 0.5 {
+			downURLQPS = 0.5
+		}
+		if downURLQPS > 10 {
+			downURLQPS = 10
+		}
+	}
+	return apiQPS, downURLQPS
+}
+
 // LoadCloud115GuardStateFromDB 启动时从 systemconfig 恢复尚未过期的 115 冷却状态，防止重启后清零立刻撞风控。
 func LoadCloud115GuardStateFromDB(ctx context.Context, database *db.DB, cli *cloud115.Client) {
 	if database == nil || cli == nil || cli.QoS() == nil {
