@@ -211,6 +211,15 @@ func TestIssue514_CookieOnlyBlocksAllOpenAPICallsWithoutQoSPollution(t *testing.
 			case "/files/add":
 				cookieReadCalls.Add(1)
 				_, _ = w.Write([]byte(`{"state":true,"cid":"dir_new"}`))
+			case "/files/uploadinfo":
+				cookieReadCalls.Add(1)
+				_, _ = w.Write([]byte(`{"state":true,"user_id":"80009434","userkey":"test-userkey"}`))
+			case "/4.0/initupload.php":
+				cookieReadCalls.Add(1)
+				_, _ = w.Write([]byte(`{"status":2,"statuscode":0,"file_id":"f_1","pick_code":"pc_demo","bucket":"b","object":"o"}`))
+			case "/files/batch_rename", "/files/move", "/rb/delete":
+				cookieReadCalls.Add(1)
+				_, _ = w.Write([]byte(`{"state":true}`))
 			case "/files/download":
 				cookieReadCalls.Add(1)
 				exp := time.Now().Add(30 * time.Minute).Unix()
@@ -278,23 +287,33 @@ func TestIssue514_CookieOnlyBlocksAllOpenAPICallsWithoutQoSPollution(t *testing.
 			}
 		}
 
-		// 1. 上传/秒传/协商初始化/写操作/底层 doOpenAPIRequest 全部 fail-closed
-		_, err := cli.UploadWithOptions(ctx, targetDir, tmpFile, "sample.mkv", UploadOptions{RapidOnly: true})
-		assertBlocked("UploadWithOptions(RapidOnly)", err)
+		// 1. cookie_only 下写路径已改走 Cookie 通道（仍零 OpenAPI 请求）；未实现 Cookie 版的仍 fail-closed
+		if _, uerr := cli.UploadWithOptions(ctx, targetDir, tmpFile, "sample.mkv", UploadOptions{RapidOnly: true}); uerr != nil {
+			t.Fatalf("[%s] UploadWithOptions(RapidOnly) cookie path err=%v", name, uerr)
+		}
+		if _, uerr := cli.UploadWithOptions(ctx, targetDir, tmpFile, "sample.mkv", UploadOptions{RapidOnly: false}); uerr != nil {
+			t.Fatalf("[%s] UploadWithOptions(Full) cookie path err=%v", name, uerr)
+		}
+		if d, nerr := cli.negotiateUploadSession(ctx, tmpFile, "sample.mkv", 23, "U_1_dir_100", strings.Repeat("a", 40), strings.Repeat("b", 40)); nerr != nil || d == nil || d.Status != 2 || !d.CookieUpload {
+			t.Fatalf("[%s] negotiateUploadSession cookie path: data=%+v err=%v", name, d, nerr)
+		}
+		if err := cli.Rename(ctx, "f_1", "renamed.mkv"); err != nil {
+			t.Fatalf("[%s] Rename cookie path err=%v", name, err)
+		}
+		if err := cli.Move(ctx, []string{"f_1"}, "dir_200"); err != nil {
+			t.Fatalf("[%s] Move cookie path err=%v", name, err)
+		}
+		if err := cli.CloudRenameAndMove(ctx, FileItem{FileID: "f_1", Name: "a.mkv"}, nil, "b.mkv", "dir_200"); err != nil {
+			t.Fatalf("[%s] CloudRenameAndMove cookie path err=%v", name, err)
+		}
+		if err := cli.Delete(ctx, FileItem{FileID: "f_1", Path: "/Movies/demo.mkv"}); err != nil {
+			t.Fatalf("[%s] Delete cookie path err=%v", name, err)
+		}
+		if err := cli.DeleteIDs(ctx, []string{"f_1", "f_2"}); err != nil {
+			t.Fatalf("[%s] DeleteIDs cookie path err=%v", name, err)
+		}
 
-		_, err = cli.UploadWithOptions(ctx, targetDir, tmpFile, "sample.mkv", UploadOptions{RapidOnly: false})
-		assertBlocked("UploadWithOptions(Full)", err)
-
-		_, err = cli.negotiateUploadSession(ctx, tmpFile, "sample.mkv", 23, "U_1_dir_100", strings.Repeat("a", 40), strings.Repeat("b", 40))
-		assertBlocked("negotiateUploadSession", err)
-
-		assertBlocked("Rename", cli.Rename(ctx, "f_1", "renamed.mkv"))
-		assertBlocked("Move", cli.Move(ctx, []string{"f_1"}, "dir_200"))
-		assertBlocked("CloudRenameAndMove", cli.CloudRenameAndMove(ctx, FileItem{FileID: "f_1", Name: "a.mkv"}, nil, "b.mkv", "dir_200"))
-		assertBlocked("Delete", cli.Delete(ctx, FileItem{FileID: "f_1", Path: "/Movies/demo.mkv"}))
-		assertBlocked("DeleteIDs", cli.DeleteIDs(ctx, []string{"f_1", "f_2"}))
-
-		_, err = cli.AccountInfo(ctx)
+		_, err := cli.AccountInfo(ctx)
 		assertBlocked("AccountInfo", err)
 
 		_, err = cli.GetOfflineQuota(ctx)
