@@ -206,6 +206,8 @@ ui:
 		"MP_PLUGIN_BRIDGE_LEGACY_VERSION",
 		"isV2Mode",
 		"protocolVersion",
+		"pickDirectory",
+		"configured_roots",
 	} {
 		if !strings.Contains(bridgeBody, token) {
 			t.Fatalf("bridge.js 缺少设计令牌、文档导航隔离或 v1/v2 自动协商实现标识: %s", token)

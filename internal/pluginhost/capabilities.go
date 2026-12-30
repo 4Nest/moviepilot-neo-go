@@ -255,6 +255,16 @@ var ErrStoragePolicyDenied = errors.New("存储安全策略拒绝访问")
 // ErrStorageNotFound 表示目标存储文件或目录不存在（Host Bridge 映射为 HTTP 404）。
 var ErrStorageNotFound = errors.New("目标存储文件或目录不存在")
 
+// 社区插件目录选择器（Bridge v2 pickDirectory）哨兵错误（均保持脱敏，不泄露凭据或宿主内部路径）。
+var (
+	ErrDirectoryPickerBadRequest       = errors.New("目录选择器请求参数无效")
+	ErrDirectoryPickerPluginNotFound   = errors.New("目标插件不存在")
+	ErrDirectoryPickerPermissionDenied = errors.New("插件未获授权 storage:read 权限")
+	ErrDirectoryPickerPolicyDenied     = errors.New("目录选择器安全策略拒绝访问")
+	ErrDirectoryPickerNotFound         = errors.New("目标目录不存在")
+	ErrDirectoryPickerUnavailable      = errors.New("目标存储网关未配置或不可用")
+)
+
 // ErrTransferNotFound 表示目标整理历史记录不存在（Host Bridge 映射为 HTTP 404）。
 var ErrTransferNotFound = errors.New("整理历史记录不存在")
 

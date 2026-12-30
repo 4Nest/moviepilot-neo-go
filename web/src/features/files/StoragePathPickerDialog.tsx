@@ -87,7 +87,15 @@ export interface StoragePathPickerDialogProps {
   allowClear?: boolean
   /** 禁止选择根目录 /（如 115 分享转存必须选择子目录） */
   disallowRoot?: boolean
-  onSelect: (result: { storage: string; path: string; fileid?: string }) => boolean | void
+  /** 只读目录选择模式：隐藏新建目录按钮与表单，严禁创建/删除目录（供社区插件受限选择器复用） */
+  readOnly?: boolean
+  /** 仅允许浏览和选择白名单根目录及其子目录，禁止向上越出授权根或提交白名单外路径 */
+  restrictedRoots?: string[]
+  /** 自定义查询键前缀（隔离受限选择器与管理员全局存储浏览缓存） */
+  queryKeyPrefix?: string
+  /** 自定义只读目录列表拉取器（未传入时默认调用管理员 POST /api/v1/storage/list） */
+  customListDirectories?: (params: { storage: string; path: string; fileid?: string }) => Promise<FileItem[]>
+  onSelect: (result: { storage: string; path: string; fileid?: string }) => boolean | void | Promise<boolean | void>
 }
 
 function normalizeBrowsePath(p?: string): string {
@@ -97,9 +105,36 @@ function normalizeBrowsePath(p?: string): string {
   return prefixed.replace(/\/+$/, '') || '/'
 }
 
-function parentDirOf(p: string): string {
+function findMatchingRestrictedRoot(targetPath: string, roots: string[]): string | null {
+  const norm = normalizeBrowsePath(targetPath)
+  if (norm === '/' || roots.length === 0) return null
+  let best: string | null = null
+  for (const root of roots) {
+    if (norm === root || norm.startsWith(`${root}/`)) {
+      if (!best || root.length > best.length) {
+        best = root
+      }
+    }
+  }
+  return best
+}
+
+function isPathWithinRestrictedRoots(targetPath: string, roots: string[]): boolean {
+  return findMatchingRestrictedRoot(targetPath, roots) !== null
+}
+
+function parentDirOf(p: string, restrictedRoots?: string[]): string {
   const norm = normalizeBrowsePath(p)
   if (norm === '/') return '/'
+  if (restrictedRoots !== undefined) {
+    const matchedRoot = findMatchingRestrictedRoot(norm, restrictedRoots)
+    if (!matchedRoot || norm === matchedRoot) {
+      return '/'
+    }
+    const idx = norm.lastIndexOf('/')
+    const parent = idx <= 0 ? '/' : norm.slice(0, idx)
+    return isPathWithinRestrictedRoots(parent, restrictedRoots) ? parent : '/'
+  }
   const idx = norm.lastIndexOf('/')
   return idx <= 0 ? '/' : norm.slice(0, idx)
 }
@@ -128,8 +163,25 @@ export function StoragePathPickerDialog({
   description = '浏览本地存储或云盘目录，单击选中文件夹，双击进入下级目录。',
   allowClear = true,
   disallowRoot = false,
+  readOnly = false,
+  restrictedRoots,
+  queryKeyPrefix = 'storage-picker',
+  customListDirectories,
   onSelect,
 }: StoragePathPickerDialogProps) {
+  const hasRestrictedRoots = restrictedRoots !== undefined
+  const normalizedRestrictedRoots = useMemo(() => {
+    if (restrictedRoots === undefined) return undefined
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const r of restrictedRoots) {
+      const norm = normalizeBrowsePath(r)
+      if (!norm || norm === '/' || seen.has(norm)) continue
+      seen.add(norm)
+      out.push(norm)
+    }
+    return out
+  }, [restrictedRoots])
   const selectableStorages = useMemo(() => {
     const seen = new Set<string>()
     const list: PathPickerStorageOption[] = []
@@ -174,6 +226,7 @@ export function StoragePathPickerDialog({
   const [search, setSearch] = useState('')
   const [creatingDir, setCreatingDir] = useState(false)
   const [newDirName, setNewDirName] = useState('')
+  const [confirming, setConfirming] = useState(false)
   const activeContextRef = useRef({ storage: activeStorage, path: currentPath })
   activeContextRef.current = { storage: activeStorage, path: currentPath }
   const [focusedIndex, setFocusedIndex] = useState<number | null>(null)
@@ -206,6 +259,7 @@ export function StoragePathPickerDialog({
     setSearch('')
     setCreatingDir(false)
     setNewDirName('')
+    setConfirming(false)
     setFocusedIndex(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, storage, initialPath])
@@ -219,9 +273,16 @@ export function StoragePathPickerDialog({
   }, [isUnsupportedLegacyStorage, activeStorage, selectableStorages])
 
   const listQ = useQuery({
-    queryKey: ['storage-picker', activeStorage, currentPath, currentFileId],
+    queryKey: [queryKeyPrefix, activeStorage, currentPath, currentFileId],
     queryFn: async () => {
       if (!isSupportedStorageType(activeStorage)) return []
+      if (customListDirectories) {
+        return customListDirectories({
+          storage: activeStorage,
+          path: currentPath,
+          fileid: currentFileId || undefined,
+        })
+      }
       const payload: Record<string, unknown> = {
         storage: activeStorage,
         type: 'dir',
@@ -245,7 +306,7 @@ export function StoragePathPickerDialog({
       const prevStorage = Array.isArray(previousQuery?.queryKey) ? previousQuery.queryKey[1] : undefined
       return prevStorage === activeStorage ? previousData : undefined
     },
-    staleTime: 15_000,
+    staleTime: customListDirectories ? 0 : 15_000,
     retry: false,
   })
 
@@ -345,15 +406,32 @@ export function StoragePathPickerDialog({
     currentPath,
     dirs,
     isUnsupportedLegacyStorage,
+    normalizedRestrictedRoots,
   })
   navContextRef.current = {
     activeStorage,
     currentPath,
     dirs,
     isUnsupportedLegacyStorage,
+    normalizedRestrictedRoots,
   }
 
   const breadcrumbs = useMemo(() => {
+    if (normalizedRestrictedRoots !== undefined) {
+      if (currentPath === '/') return []
+      const matchedRoot = findMatchingRestrictedRoot(currentPath, normalizedRestrictedRoots)
+      if (!matchedRoot) return []
+      const out: Array<{ label: string; path: string }> = [{ label: matchedRoot, path: matchedRoot }]
+      const rel = currentPath.slice(matchedRoot.length).replace(/^\/+/, '')
+      if (rel) {
+        let acc = matchedRoot
+        for (const part of rel.split('/').filter(Boolean)) {
+          acc += `/${part}`
+          out.push({ label: part, path: acc })
+        }
+      }
+      return out
+    }
     const parts = currentPath.split('/').filter(Boolean)
     const out: Array<{ label: string; path: string }> = []
     let acc = ''
@@ -362,7 +440,7 @@ export function StoragePathPickerDialog({
       out.push({ label: part, path: acc })
     }
     return out
-  }, [currentPath])
+  }, [currentPath, normalizedRestrictedRoots])
 
   // 严格按当前存储过滤快捷目录，绝不把本地路径混入 115 网盘视图
   const matchedPresets = useMemo(() => {
@@ -445,7 +523,7 @@ export function StoragePathPickerDialog({
         return
       } else if (e.key === 'Backspace' && !ctx.isUnsupportedLegacyStorage && ctx.currentPath !== '/') {
         e.preventDefault()
-        navigateInto(parentDirOf(ctx.currentPath), undefined, { restoreSavedScroll: true })
+        navigateInto(parentDirOf(ctx.currentPath, ctx.normalizedRestrictedRoots), undefined, { restoreSavedScroll: true })
         return
       }
 
@@ -602,7 +680,7 @@ export function StoragePathPickerDialog({
                   className={cn('w-full min-w-0 text-xs', breadcrumbs.length > 0 && 'mp-privacy')}
                   items={[
                     {
-                      label: activeStorageLabel,
+                      label: hasRestrictedRoots ? '已授权目录根' : activeStorageLabel,
                       icon: <Home className="h-3 w-3 text-[var(--accent-text)]" />,
                       onClick: () => navigateInto('/', undefined, { restoreSavedScroll: true }),
                     },
@@ -623,22 +701,24 @@ export function StoragePathPickerDialog({
                   title="返回上一级"
                   aria-label="返回上一级"
                   disabled={isUnsupportedLegacyStorage || currentPath === '/'}
-                  onClick={() => navigateInto(parentDirOf(currentPath), undefined, { restoreSavedScroll: true })}
+                  onClick={() => navigateInto(parentDirOf(currentPath, normalizedRestrictedRoots), undefined, { restoreSavedScroll: true })}
                 >
                   <ArrowUp className="h-3.5 w-3.5" />
                 </Button>
-                <Button
-                  type="button"
-                  size="icon"
-                  variant={creatingDir ? 'tonal' : 'ghost'}
-                  className="h-8 w-8"
-                  title="新建文件夹"
-                  aria-label="新建文件夹"
-                  disabled={isUnsupportedLegacyStorage}
-                  onClick={() => setCreatingDir(prev => !prev)}
-                >
-                  <FolderPlus className="h-3.5 w-3.5" />
-                </Button>
+                {!readOnly && (
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant={creatingDir ? 'tonal' : 'ghost'}
+                    className="h-8 w-8"
+                    title="新建文件夹"
+                    aria-label="新建文件夹"
+                    disabled={isUnsupportedLegacyStorage}
+                    onClick={() => setCreatingDir(prev => !prev)}
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" />
+                  </Button>
+                )}
                 <Button
                   type="button"
                   size="icon"
@@ -693,7 +773,7 @@ export function StoragePathPickerDialog({
               </span>
             </div>
 
-            {creatingDir && (
+            {!readOnly && creatingDir && (
               <form
                 className="px-3 py-2 border-b border-[var(--mp-hairline)] flex items-center gap-2 bg-[var(--bg-surface)]/55"
                 onSubmit={e => {
@@ -776,12 +856,20 @@ export function StoragePathPickerDialog({
                 <div className="h-[235px] flex flex-col items-center justify-center text-center px-4 gap-2">
                   <SideFolder className="w-[116px] shrink-0" label="空文件夹" />
                   <div className="text-xs font-medium text-[var(--fg-secondary)]">
-                    {search.trim() ? '无匹配子文件夹' : '当前目录下无子文件夹'}
+                    {search.trim()
+                      ? '无匹配子文件夹'
+                      : hasRestrictedRoots && currentPath === '/'
+                        ? '暂无已授权可浏览目录'
+                        : '当前目录下无子文件夹'}
                   </div>
                   <div className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
                     {fileCount > 0
                       ? `含 ${fileCount} 个文件`
-                      : '可直接选择当前目录，或点击上方新建文件夹'}
+                      : hasRestrictedRoots && currentPath === '/'
+                        ? '请先在系统设置中配置目录或已启用下载器保存目录'
+                        : readOnly
+                          ? '可直接选择当前目录'
+                          : '可直接选择当前目录，或点击上方新建文件夹'}
                   </div>
                 </div>
               ) : (
@@ -881,7 +969,15 @@ export function StoragePathPickerDialog({
               type="button"
               variant="primary"
               size="sm"
-              disabled={isUnsupportedLegacyStorage || (listQ.isLoading && !listQ.data) || (disallowRoot && selectedPath === '/')}
+              loading={confirming}
+              disabled={
+                confirming ||
+                isUnsupportedLegacyStorage ||
+                (listQ.isLoading && !listQ.data) ||
+                (disallowRoot && selectedPath === '/') ||
+                (normalizedRestrictedRoots !== undefined &&
+                  !isPathWithinRestrictedRoots(selectedPath, normalizedRestrictedRoots))
+              }
               title={
                 isUnsupportedLegacyStorage
                   ? '该存储类型暂不支持，请先切换为受支持存储'
@@ -889,15 +985,40 @@ export function StoragePathPickerDialog({
                     ? '正在加载目标存储目录列表，请稍候'
                     : disallowRoot && selectedPath === '/'
                       ? '不支持选择根目录 /，请选择或进入子目录'
-                      : undefined
+                      : normalizedRestrictedRoots !== undefined &&
+                          !isPathWithinRestrictedRoots(selectedPath, normalizedRestrictedRoots)
+                        ? '仅允许选择宿主已授权白名单根目录或其子目录'
+                        : undefined
               }
               onClick={() => {
-                if (isUnsupportedLegacyStorage || (listQ.isLoading && !listQ.data) || (disallowRoot && selectedPath === '/')) return
+                if (
+                  confirming ||
+                  isUnsupportedLegacyStorage ||
+                  (listQ.isLoading && !listQ.data) ||
+                  (disallowRoot && selectedPath === '/') ||
+                  (normalizedRestrictedRoots !== undefined &&
+                    !isPathWithinRestrictedRoots(selectedPath, normalizedRestrictedRoots))
+                ) {
+                  return
+                }
                 const res = onSelect({
                   storage: activeStorage,
                   path: selectedPath,
                   fileid: selectedFileId || undefined,
                 })
+                if (res && typeof (res as Promise<boolean | void>).then === 'function') {
+                  setConfirming(true)
+                  void (res as Promise<boolean | void>)
+                    .then(resolved => {
+                      if (resolved !== false) {
+                        onOpenChange(false)
+                      }
+                    })
+                    .finally(() => {
+                      setConfirming(false)
+                    })
+                  return
+                }
                 if (res !== false) {
                   onOpenChange(false)
                 }

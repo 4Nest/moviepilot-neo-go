@@ -201,6 +201,7 @@ func (m *Manager) HostFeatures() []string {
 		pluginsdk.HostFeatureTransferInterceptHook,
 		pluginsdk.HostFeatureTransferRenameHook,
 		pluginsdk.HostFeatureUIESMCSS,
+		pluginsdk.HostFeatureUIDirectoryPicker,
 		pluginsdk.HostFeatureDashboardWidgets,
 	}
 	if m.caps.Sites != nil {

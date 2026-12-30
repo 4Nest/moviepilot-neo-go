@@ -317,7 +317,9 @@
         var entry = pending[data.id];
         if (!entry) return;
         delete pending[data.id];
-        clearTimeout(entry.timer);
+        if (entry.timer) {
+          clearTimeout(entry.timer);
+        }
         if (data.ok) {
           entry.resolve(data.data);
         } else {
@@ -349,14 +351,17 @@
         return Promise.reject(new Error('mpPluginBridge has been destroyed'));
       }
       var id = 'mpb_' + (++seq) + '_' + Math.random().toString(36).slice(2, 8);
-      var ms = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
+      var ms = typeof timeoutMs === 'number' && timeoutMs >= 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
       return new Promise(function (resolve, reject) {
-        var timer = setTimeout(function () {
-          if (pending[id]) {
-            delete pending[id];
-            reject(new Error('Bridge request timeout (' + method + ')'));
-          }
-        }, ms);
+        var timer =
+          ms > 0
+            ? setTimeout(function () {
+                if (pending[id]) {
+                  delete pending[id];
+                  reject(new Error('Bridge request timeout (' + method + ')'));
+                }
+              }, ms)
+            : null;
         pending[id] = {
           resolve: resolve,
           reject: reject,
@@ -509,7 +514,9 @@
       var ids = Object.keys(pending);
       for (var i = 0; i < ids.length; i++) {
         var item = pending[ids[i]];
-        clearTimeout(item.timer);
+        if (item.timer) {
+          clearTimeout(item.timer);
+        }
         item.reject(new Error('mpPluginBridge destroyed'));
         delete pending[ids[i]];
       }
@@ -576,6 +583,19 @@
       },
       openLogModal: function (opts) {
         return request('openLogModal', opts || {});
+      },
+      pickDirectory: function (opts) {
+        opts = opts || {};
+        var payload = {
+          storage: typeof opts.storage === 'string' && opts.storage.trim() ? opts.storage.trim() : 'local',
+          initialPath: typeof opts.initialPath === 'string' && opts.initialPath.trim() ? opts.initialPath.trim() : '/',
+          scope: typeof opts.scope === 'string' && opts.scope.trim() ? opts.scope.trim() : 'configured_roots',
+        };
+        if (typeof opts.title === 'string' && opts.title.trim()) {
+          payload.title = opts.title.trim();
+        }
+        var timeoutMs = typeof opts.timeoutMs === 'number' && opts.timeoutMs >= 0 ? opts.timeoutMs : 0;
+        return request('pickDirectory', payload, timeoutMs);
       },
       onThemeChange: function (listener) {
         if (typeof listener !== 'function') {
