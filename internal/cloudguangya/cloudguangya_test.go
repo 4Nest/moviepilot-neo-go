@@ -410,14 +410,66 @@ func TestSetRateLimitsAndAllowedOSSHosts(t *testing.T) {
 	}
 	for _, host := range []string{
 		"oss-cn-shanghai.aliyuncs.com",
+		"aliyuncs.com",
 		"sh03-httpdown.guangyacdn.com",
+		"guangyacdn.com",
 		"upload.guangyapan.com",
+		"guangyapan.com",
+		"guangyapan.com.",
 	} {
 		if !isAllowedOSSHost(host) {
 			t.Fatalf("expected OSS host allowed: %s", host)
 		}
 	}
-	if isAllowedOSSHost("evil.example.com") {
-		t.Fatalf("unexpectedly allowed untrusted OSS host")
+	for _, badHost := range []string{
+		"evil.example.com",
+		"fakeguangyapan.com",
+		"evil.com@guangyapan.com",
+	} {
+		if isAllowedOSSHost(badHost) {
+			t.Fatalf("unexpectedly allowed untrusted OSS host: %s", badHost)
+		}
+	}
+	// 验证 <bucket>.guangyapan.com 经 normalizeOSSEndpoint 剥离前缀得到裸域 guangyapan.com 时不再被误拦截，且能还原出完整上传 URL
+	for _, tc := range []struct {
+		endpoint string
+		bucket   string
+		wantURL  string
+	}{
+		{
+			endpoint: "https://gy-upload.guangyapan.com",
+			bucket:   "gy-upload",
+			wantURL:  "https://gy-upload.guangyapan.com/obj/demo.mkv",
+		},
+		{
+			endpoint: "https://guangyapan.com",
+			bucket:   "gy-upload",
+			wantURL:  "https://gy-upload.guangyapan.com/obj/demo.mkv",
+		},
+		{
+			endpoint: "https://gy-bucket.oss-cn-shanghai.aliyuncs.com",
+			bucket:   "gy-bucket",
+			wantURL:  "https://gy-bucket.oss-cn-shanghai.aliyuncs.com/obj/demo.mkv",
+		},
+	} {
+		oc, err := newOSSClient(ossCredentials{
+			Endpoint:        tc.endpoint,
+			Bucket:          tc.bucket,
+			AccessKeyID:     "ak",
+			AccessKeySecret: "sk",
+		}, nil, false)
+		if err != nil {
+			t.Fatalf("newOSSClient(%q, %q) failed: %v", tc.endpoint, tc.bucket, err)
+		}
+		if got := oc.buildURL("obj/demo.mkv", ""); got != tc.wantURL {
+			t.Fatalf("buildURL mismatch for %q: got=%q want=%q", tc.endpoint, got, tc.wantURL)
+		}
+	}
+	// 恶意 bucket 注入必须被拒绝
+	if _, err := newOSSClient(ossCredentials{
+		Endpoint: "https://guangyapan.com",
+		Bucket:   "evil.com@",
+	}, nil, false); err == nil {
+		t.Fatal("expected malicious bucket with '@' rejected")
 	}
 }

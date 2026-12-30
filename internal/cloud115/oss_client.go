@@ -52,10 +52,21 @@ type OSSClient struct {
 	usePath    bool // 兼容 httptest 本地 IP / localhost 路径风格端点
 }
 
-// NewOSSClient 构建轻量 OSS V1 客户端；自动识别 localhost/IP 使用路径风格以便 httptest 联调。
+// NewOSSClient 构建轻量 OSS V1 客户端；自动识别 localhost/IP 使用路径风格以便 httptest 联调，并禁用跨源 302 跟随防止泄露 STS 令牌。
 func NewOSSClient(cred OSSCredentials, bucket string, hc *http.Client) *OSSClient {
 	if hc == nil {
-		hc = &http.Client{Timeout: 10 * time.Minute}
+		hc = &http.Client{
+			Timeout: 10 * time.Minute,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	} else {
+		cp := *hc
+		cp.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		hc = &cp
 	}
 	usePath := false
 	if u, err := url.Parse(normalizeOSSEndpoint(cred.Endpoint)); err == nil {
@@ -93,7 +104,10 @@ func (c *OSSClient) buildURL(objectKey string, query url.Values) (string, error)
 		u.Path = "/" + c.bucket + "/" + escapedObj
 		u.RawPath = "/" + c.bucket + "/" + escapedObj
 	} else {
-		u.Host = c.bucket + "." + u.Host
+		// 兼容 endpoint 已自带 <bucket>. 前缀的场景，避免拼出 <bucket>.<bucket>.<host>
+		if b := strings.TrimSpace(c.bucket); b != "" && !strings.HasPrefix(strings.ToLower(u.Host), strings.ToLower(b)+".") {
+			u.Host = b + "." + u.Host
+		}
 		u.Path = "/" + escapedObj
 		u.RawPath = "/" + escapedObj
 	}

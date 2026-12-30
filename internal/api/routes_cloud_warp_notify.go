@@ -3069,8 +3069,10 @@ func (s *Server) fetchCloud115AvatarBytes(ctx context.Context, rawURL string) ([
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return nil, "", http.ErrNotSupported
 	}
-	host := strings.ToLower(parsed.Hostname())
-	if !strings.HasSuffix(host, ".115.com") && host != "115.com" && !strings.HasSuffix(host, ".115cdn.net") {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), "."))
+	if host != "115.com" && !strings.HasSuffix(host, ".115.com") &&
+		host != "115cdn.net" && !strings.HasSuffix(host, ".115cdn.net") &&
+		host != "115cdn.com" && !strings.HasSuffix(host, ".115cdn.com") {
 		return nil, "", http.ErrNotSupported
 	}
 

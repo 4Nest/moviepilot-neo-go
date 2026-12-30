@@ -69,14 +69,25 @@ func cloneNoRedirectHTTPClient(hc *http.Client, defaultTimeout time.Duration) *h
 	return &cp
 }
 
+func isValidOSSBucketName(bucket string) bool {
+	b := strings.TrimSpace(bucket)
+	if b == "" || strings.ContainsAny(b, " \t\r\n/\\@?#:") {
+		return false
+	}
+	return true
+}
+
 func newOSSClient(cred ossCredentials, hc *http.Client, allowAnyHost bool) (*ossClient, error) {
+	if !isValidOSSBucketName(cred.Bucket) {
+		return nil, fmt.Errorf("无效的 OSS Bucket 名称: %q", cred.Bucket)
+	}
 	ep := normalizeOSSEndpoint(cred.Endpoint, cred.Bucket)
 	u, err := url.Parse(ep)
 	if err != nil || u == nil || strings.TrimSpace(u.Host) == "" {
 		return nil, fmt.Errorf("无效的 OSS 端点地址: %q", cred.Endpoint)
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-	hostOnly := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	hostOnly := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
 	isLoopback := hostOnly == "localhost" || hostOnly == "127.0.0.1" || hostOnly == "::1" || net.ParseIP(hostOnly) != nil
 	if !allowAnyHost {
 		if scheme != "https" {
@@ -84,6 +95,13 @@ func newOSSClient(cred ossCredentials, hc *http.Client, allowAnyHost bool) (*oss
 		}
 		if !isAllowedOSSHost(hostOnly) {
 			return nil, fmt.Errorf("OSS 上传域名不在安全白名单中: %s", hostOnly)
+		}
+		// 同步校验最终实际发起请求的 virtual-host 域名（<bucket>.<host>），防 Bucket 注入绕过白名单
+		if !isLoopback {
+			effectiveHost := strings.ToLower(strings.TrimSpace(cred.Bucket)) + "." + hostOnly
+			if !isAllowedOSSHost(effectiveHost) {
+				return nil, fmt.Errorf("OSS 上传目标域名不在安全白名单中: %s", effectiveHost)
+			}
 		}
 	}
 	// 强制禁止 OSS 上传客户端跟随重定向，封堵跨源 302 泄露 x-oss-security-token 与绕过白名单
@@ -99,21 +117,24 @@ func newOSSClient(cred ossCredentials, hc *http.Client, allowAnyHost bool) (*oss
 
 func isAllowedOSSHost(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "" {
+	if h == "" || strings.ContainsAny(h, " \t\r\n/\\@?#:") {
 		return false
 	}
-	for _, suffix := range []string{
-		".aliyuncs.com",
-		".guangyapan.com",
-		".guangyacdn.com",
-		".xunlei.com",
-		".sandai.net",
-		".xycdn.com",
-		".volces.com",
-		".myqcloud.com",
-		".myhuaweicloud.com",
+	for _, root := range []string{
+		"aliyuncs.com",
+		"alicdn.com",
+		"guangyapan.com",
+		"guangyacdn.com",
+		"xunlei.com",
+		"sandai.net",
+		"xycdn.com",
+		"volces.com",
+		"volccdn.com",
+		"myqcloud.com",
+		"myhuaweicloud.com",
 	} {
-		if strings.HasSuffix(h, suffix) {
+		// 同时允许受信任根域本身（如剥离 <bucket>. 前缀后得到 guangyapan.com）及其合法子域
+		if h == root || strings.HasSuffix(h, "."+root) {
 			return true
 		}
 	}
@@ -134,7 +155,9 @@ func normalizeOSSEndpoint(endpoint, bucket string) string {
 	}
 	host := u.Host
 	if prefix := strings.TrimSpace(bucket); prefix != "" && strings.HasPrefix(strings.ToLower(host), strings.ToLower(prefix)+".") {
-		host = host[len(prefix)+1:]
+		if stripped := host[len(prefix)+1:]; stripped != "" {
+			host = stripped
+		}
 	}
 	u.Host = host
 	return u.String()

@@ -145,7 +145,7 @@ func ValidateAPIHost(rawURL string, allowAny bool) (string, error) {
 	if u.Scheme != "https" {
 		return "", fmt.Errorf("cloud139: 个人云路由必须为 HTTPS 地址")
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
 	if host == "139.com" || strings.HasSuffix(host, ".139.com") ||
 		host == "10086.cn" || strings.HasSuffix(host, ".10086.cn") {
 		return trimmed, nil
@@ -155,6 +155,7 @@ func ValidateAPIHost(rawURL string, allowAny bool) (string, error) {
 
 var trustedUploadHostSuffixes = []string{
 	"139.com",
+	"139cdn.com",
 	"10086.cn",
 	"migu.cn",
 	"cmcc.com",
@@ -177,7 +178,7 @@ func ValidateUploadURL(rawURL string, allowAny bool) error {
 	if u.Scheme != "https" {
 		return fmt.Errorf("cloud139: 分片上传地址必须为 HTTPS 地址")
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
 	for _, sfx := range trustedUploadHostSuffixes {
 		if host == sfx || strings.HasSuffix(host, "."+sfx) {
 			return nil

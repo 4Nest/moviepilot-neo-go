@@ -349,4 +349,18 @@ func TestCloud115_AuditRegressions_CK02_CK04_CK08_CK12(t *testing.T) {
 		}
 		_ = errors.New
 	}
+
+	// OSSClient buildURL 兼容 endpoint 已自带 <bucket>. 前缀，不产生双前缀
+	{
+		oc := NewOSSClient(OSSCredentials{Endpoint: "https://fhnfile.oss-cn-shenzhen.aliyuncs.com"}, "fhnfile", nil)
+		got, err := oc.buildURL("u/demo.mkv", nil)
+		if err != nil || got != "https://fhnfile.oss-cn-shenzhen.aliyuncs.com/u/demo.mkv" {
+			t.Fatalf("115 OSS buildURL should not duplicate bucket prefix, got=%q err=%v", got, err)
+		}
+		oc2 := NewOSSClient(OSSCredentials{Endpoint: "https://oss-cn-shenzhen.aliyuncs.com"}, "fhnfile", nil)
+		got2, err := oc2.buildURL("u/demo.mkv", nil)
+		if err != nil || got2 != "https://fhnfile.oss-cn-shenzhen.aliyuncs.com/u/demo.mkv" {
+			t.Fatalf("115 OSS buildURL standard endpoint mismatch, got=%q err=%v", got2, err)
+		}
+	}
 }
