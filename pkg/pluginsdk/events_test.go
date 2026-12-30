@@ -23,6 +23,7 @@ func TestKnownPluginEventsIncludesIssue387Phase1(t *testing.T) {
 		pluginsdk.EventMessageAction,
 		pluginsdk.EventPluginAction,
 		pluginsdk.EventNoticeMessage,
+		pluginsdk.EventSiteUserDataRefreshed,
 	}
 
 	known := pluginsdk.KnownPluginEvents()

@@ -9,6 +9,7 @@ import (
 	"html"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -96,10 +97,11 @@ type SiteUserData struct {
 	Upload         int64       `json:"upload"`
 	Download       int64       `json:"download"`
 	Ratio          float64     `json:"ratio"`
-	Seeding        int         `json:"seeding"`
-	Leeching       int         `json:"leeching"`
-	SeedingSize    int64       `json:"seeding_size"`
-	LeechingSize   int64       `json:"leeching_size"`
+	Seeding               int         `json:"seeding"`
+	Leeching              int         `json:"leeching"`
+	SeedingSize           int64       `json:"seeding_size"`
+	SeedingSizeUnknown    bool        `json:"seeding_size_unknown,omitempty"`
+	LeechingSize          int64       `json:"leeching_size"`
 	SeedingInfo           [][]float64 `json:"seeding_info"` // API 投影二维数组 [[seeders, size], ...]
 	MessageUnread         int         `json:"message_unread"`
 	MessageUnreadContents [][]string  `json:"message_unread_contents,omitempty"` // 存量表契约 [[title, date, content], ...]
@@ -514,6 +516,11 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 	if enrich && strings.EqualFold(schema, "mtorrent") && ud != nil && !ud.AuthFailed {
 		e.enrichMTorrentSeedingData(ctx, cli, site, headers, ud)
 	}
+	// NexusPHP 等 HTML 站点首页（/index.php）通常不含注册日期（join_at）与做种总体积（seeding_size），
+	// 完整刷新模式下按需以最小补充请求补齐 userdetails.php 与 getusertorrentlistajax.php，测活探针（enrich=false）跳过。
+	if enrich && ud != nil && !ud.AuthFailed && !strings.HasPrefix(strings.TrimSpace(string(body)), "{") && e.isNexusPHPHTMLFamily(schema, body) {
+		e.enrichNexusPHPUserData(ctx, cli, site, schema, targetURL, headers, ud)
+	}
 	if l := e.getLogger(); l != nil && ud != nil {
 		l.DebugContext(ctx, fmt.Sprintf("站点[%s]用户数据刷新成功", siteName),
 			"site", siteName, "domain", site.Def.Domain, "schema", schema,
@@ -755,7 +762,499 @@ func (e *UserDataEngine) enrichMTorrentSeedingData(ctx context.Context, cli *htt
 	if completed && (totalSize > 0 || len(seedingInfo) > 0) {
 		ud.SeedingSize = totalSize
 		ud.SeedingInfo = seedingInfo
+		ud.SeedingSizeUnknown = false
+	} else if !completed && ud.Seeding > 0 && ud.SeedingSize == 0 {
+		ud.SeedingSizeUnknown = true
 	}
+}
+
+const (
+	nexusPHPMaxSeedingPages = 10
+)
+
+var (
+	nexusPHPSeedingPageDelay = 200 * time.Millisecond
+)
+
+// isNexusPHPHTMLFamily 基于通用协议架构与解析器路由判断站点是否适用 NexusPHP HTML 辅助补全，
+// 严禁硬编码私有站点名：排除已知非 NexusPHP/纯 API 通用架构后，放行标准 Nexus*、空 schema、通用 HTML 解析路径及含 userdetails.php 的页面。
+func (e *UserDataEngine) isNexusPHPHTMLFamily(schema string, body []byte) bool {
+	low := strings.ToLower(strings.TrimSpace(schema))
+	if strings.HasSuffix(low, "_api") || strings.HasSuffix(low, "-api") {
+		return false
+	}
+	switch low {
+	case "mtorrent", "unit3d", "gazelle", "torznab", "tnode",
+		"discuzx", "iptorrents", "torrentleech", "filelist", "filelists":
+		return false
+	}
+	if low == "" || strings.HasPrefix(low, "nexus") {
+		return true
+	}
+	if e != nil && len(e.parsers) > 0 {
+		if p, ok := e.parsers[low]; ok {
+			if _, isHTML := p.(*htmlUserDataParser); isHTML {
+				return true
+			}
+		} else {
+			// 未在注册表显式声明的未知自定义 HTML 变体默认回退至通用 NexusPHP 解析
+			return true
+		}
+	}
+	// 对兼容型解析器（如 JSON/HTML 双模站点实际返回 HTML 页），按 NexusPHP 标准用户详情链接特征识别
+	return reUserIDHref.Match(body)
+}
+
+func isPrivateOrLoopbackHostIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	// RFC 6598 CGNAT 100.64.0.0/10
+	if len(ip) == 4 && ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 {
+		return true
+	}
+	return false
+}
+
+// buildSameOriginAuxClient 构造用于站点内部辅助页面请求的同源安全 HTTP 客户端，
+// 防止恶意重定向把 Cookie 泄露到第三方主机、降级协议或跳入内网 SSRF 地址。
+func buildSameOriginAuxClient(baseCli *http.Client, primaryURL *url.URL) *http.Client {
+	if baseCli == nil {
+		baseCli = &http.Client{}
+	}
+	primaryIsLoopback := false
+	if primaryURL != nil {
+		h := strings.ToLower(strings.TrimSpace(primaryURL.Hostname()))
+		if h == "localhost" {
+			primaryIsLoopback = true
+		} else if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+			primaryIsLoopback = true
+		}
+	}
+	cp := *baseCli
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return fmt.Errorf("辅助页面重定向次数超限")
+		}
+		if req == nil || req.URL == nil || primaryURL == nil {
+			return fmt.Errorf("辅助页面重定向地址非法")
+		}
+		if req.URL.User != nil {
+			return fmt.Errorf("辅助页面禁止携带 userinfo")
+		}
+		scheme := strings.ToLower(req.URL.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return fmt.Errorf("辅助页面禁止非 http(s) 协议")
+		}
+		if strings.EqualFold(primaryURL.Scheme, "https") && scheme != "https" {
+			return fmt.Errorf("辅助页面禁止 HTTPS 降级重定向")
+		}
+		if !strings.EqualFold(req.URL.Host, primaryURL.Host) {
+			return fmt.Errorf("辅助页面禁止跨域重定向")
+		}
+		if !primaryIsLoopback {
+			if ip := net.ParseIP(req.URL.Hostname()); ip != nil && isPrivateOrLoopbackHostIP(ip) {
+				return fmt.Errorf("辅助页面禁止重定向至受限地址")
+			}
+		}
+		return nil
+	}
+	return &cp
+}
+
+func validateSameOriginAuxURL(rawURL string, primaryURL *url.URL) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil || u.Host == "" || u.User != nil {
+		return nil, fmt.Errorf("辅助请求 URL 非法")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("辅助请求协议不受支持")
+	}
+	if primaryURL != nil {
+		if !strings.EqualFold(u.Scheme, primaryURL.Scheme) || !strings.EqualFold(u.Host, primaryURL.Host) {
+			return nil, fmt.Errorf("辅助请求必须与站点主地址严格同源")
+		}
+	}
+	return u, nil
+}
+
+func (e *UserDataEngine) fetchSameOriginHTML(ctx context.Context, auxCli *http.Client, site *ResolvedSite, primaryURL *url.URL, rawURL string, headers map[string]string) ([]byte, error) {
+	if _, err := validateSameOriginAuxURL(rawURL, primaryURL); err != nil {
+		return nil, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, SiteRequestTimeout(site))
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		if strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	resp, err := auxCli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	finalURL := resp.Request.URL
+	statusCode := resp.StatusCode
+	contentType := resp.Header.Get("Content-Type")
+	respHeaders := resp.Header
+	_ = resp.Body.Close()
+	if rerr != nil {
+		return nil, rerr
+	}
+	if statusCode != http.StatusOK {
+		return nil, &HTTPStatusError{StatusCode: statusCode, Message: fmt.Sprintf("HTTP %d", statusCode)}
+	}
+	body = decodeHTMLBytesToUTF8(body, contentType, site.Def.Encoding)
+	bodyStr := string(body)
+	if IsLoginRedirectURL(finalURL) || looksLikeLoginRedirect(bodyStr) || IsUnderChallengeHTML(statusCode, respHeaders, bodyStr) {
+		return nil, fmt.Errorf("辅助页面返回登录页或人机质询")
+	}
+	return body, nil
+}
+
+// enrichNexusPHPUserData 按需为 NexusPHP HTML 站点补齐 join_at、user_level 与 seeding_size：
+//  1. 仅当缺少 join_at、user_level 或做种体积未知且存在有效 UserID 时才请求 userdetails.php?id=<uid>；
+//  2. 若 userdetails.php 仍未包含总做种体积且 ud.Seeding > 0，再分页抓取 getusertorrentlistajax.php?userid=<uid>&type=seeding；
+//  3. 遇到分页截断（超过 nexusPHPMaxSeedingPages）或中途请求失败时严禁将半截累加值写入 SeedingSize，而是标记 SeedingSizeUnknown=true。
+func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.Client, site *ResolvedSite, schema, primaryRawURL string, headers map[string]string, ud *SiteUserData) {
+	if ud == nil || cli == nil || ctx.Err() != nil {
+		return
+	}
+	uid := strings.TrimSpace(ud.UserID)
+	if uid == "" {
+		if ud.Seeding > 0 && ud.SeedingSize == 0 {
+			ud.SeedingSizeUnknown = true
+		}
+		return
+	}
+	primaryURL, err := url.Parse(strings.TrimSpace(primaryRawURL))
+	if err != nil || primaryURL == nil || primaryURL.Host == "" {
+		if ud.Seeding > 0 && ud.SeedingSize == 0 {
+			ud.SeedingSizeUnknown = true
+		}
+		return
+	}
+	dom := firstNonEmpty(site.Def.Domain, site.Runtime.Domain)
+	base := normalizeSiteBaseURL(firstNonEmpty(site.Runtime.URL, site.Def.URL), dom)
+	if base == "" {
+		base = primaryURL.Scheme + "://" + primaryURL.Host
+	}
+	// 若 base 与 primaryURL 不同源（例如单测或自定义镜像），以 primaryURL 的 origin 为准保证同源校验通过
+	if bu, berr := url.Parse(base); berr != nil || !strings.EqualFold(bu.Scheme, primaryURL.Scheme) || !strings.EqualFold(bu.Host, primaryURL.Host) {
+		base = primaryURL.Scheme + "://" + primaryURL.Host
+	}
+	auxCli := buildSameOriginAuxClient(cli, primaryURL)
+
+	needJoinAt := strings.TrimSpace(ud.JoinAt) == ""
+	needLevel := strings.TrimSpace(ud.UserLevel) == "" || isNumericString(ud.UserLevel)
+	needSeedingSize := ud.Seeding > 0 && ud.SeedingSize == 0
+
+	// 1. 仅在缺少任一字段且当前主页面不是 userdetails.php 时请求 userdetails.php?id=<uid>
+	if (needJoinAt || needLevel || needSeedingSize) && !strings.Contains(strings.ToLower(primaryURL.Path), "userdetails.php") {
+		detailURL := base + "/userdetails.php?id=" + url.QueryEscape(uid)
+		if detailBody, derr := e.fetchSameOriginHTML(ctx, auxCli, site, primaryURL, detailURL, headers); derr == nil && len(detailBody) > 0 {
+			if extra, perr := e.ParsePayload(schema, detailBody, site); perr == nil && extra != nil {
+				if strings.TrimSpace(ud.JoinAt) == "" && strings.TrimSpace(extra.JoinAt) != "" {
+					ud.JoinAt = extra.JoinAt
+				}
+				if extra.UserLevel != "" && (strings.TrimSpace(ud.UserLevel) == "" || isNumericString(ud.UserLevel)) {
+					ud.UserLevel = extra.UserLevel
+				}
+				if ud.Seeding == 0 && extra.Seeding > 0 {
+					ud.Seeding = extra.Seeding
+				}
+				if ud.Leeching == 0 && extra.Leeching > 0 {
+					ud.Leeching = extra.Leeching
+				}
+				if ud.SeedingSize == 0 && extra.SeedingSize > 0 {
+					ud.SeedingSize = extra.SeedingSize
+					ud.SeedingSizeUnknown = false
+				}
+				if len(ud.SeedingInfo) == 0 && len(extra.SeedingInfo) > 0 {
+					ud.SeedingInfo = extra.SeedingInfo
+				}
+			}
+		}
+	}
+
+	// 若明确 0 做种，无需请求做种列表接口，明确标记 SeedingSizeKnown（即 SeedingSizeUnknown=false）
+	if ud.Seeding <= 0 {
+		ud.SeedingSizeUnknown = false
+		return
+	}
+	if ud.SeedingSize > 0 {
+		ud.SeedingSizeUnknown = false
+		return
+	}
+
+	// 2. 分页拉取 getusertorrentlistajax.php?userid=<uid>&type=seeding 汇总真实做种体积
+	totalSize, seedingInfo, ok := e.fetchNexusPHPSeedingSize(ctx, auxCli, site, primaryURL, base, uid, headers)
+	if !ok {
+		// 分页截断或中途失败：严禁写入半截累加值，保持 0 并显式标记未知
+		ud.SeedingSize = 0
+		ud.SeedingSizeUnknown = true
+		return
+	}
+	if totalSize == 0 && ud.Seeding > 0 && len(seedingInfo) == 0 {
+		// 站点声明在做种但 ajax 返回空/无法识别结构，避免伪造为 0
+		ud.SeedingSize = 0
+		ud.SeedingSizeUnknown = true
+		return
+	}
+	ud.SeedingSize = totalSize
+	ud.SeedingSizeUnknown = false
+	if len(seedingInfo) > 0 {
+		ud.SeedingInfo = seedingInfo
+	}
+}
+
+func (e *UserDataEngine) fetchNexusPHPSeedingSize(
+	ctx context.Context,
+	auxCli *http.Client,
+	site *ResolvedSite,
+	primaryURL *url.URL,
+	base, uid string,
+	headers map[string]string,
+) (int64, [][]float64, bool) {
+	var (
+		totalSize   int64
+		seedingInfo = make([][]float64, 0, 32)
+		parsedAny   bool
+		curPage     = 0
+		visitedPage = make(map[int]bool)
+	)
+
+	for pageCount := 1; pageCount <= nexusPHPMaxSeedingPages; pageCount++ {
+		if pageCount > 1 && !sleepWithContext(ctx, nexusPHPSeedingPageDelay) {
+			return 0, nil, false
+		}
+		visitedPage[curPage] = true
+
+		ajaxURL := base + "/getusertorrentlistajax.php?userid=" + url.QueryEscape(uid) + "&type=seeding"
+		if curPage > 0 {
+			ajaxURL += "&page=" + strconv.Itoa(curPage)
+		}
+		body, err := e.fetchSameOriginHTML(ctx, auxCli, site, primaryURL, ajaxURL, headers)
+		if err != nil {
+			if l := e.getLogger(); l != nil {
+				l.DebugContext(ctx, fmt.Sprintf("站点[%s]补全 NexusPHP 做种列表第 %d 页失败: %v",
+					firstNonEmpty(site.Runtime.Name, site.Def.Domain), pageCount, err),
+					"domain", site.Def.Domain, "page", curPage)
+			}
+			return 0, nil, false
+		}
+
+		// 若站点直接给出做种总体积汇总文本（常见于魔改 NexusPHP ajax 顶部汇总行），直接采信
+		if pageCount == 1 {
+			if sumBytes, ok := extractSeedingSizeSummaryFromHTML(string(body)); ok && sumBytes > 0 {
+				return sumBytes, nil, true
+			}
+		}
+
+		pageSize, pageRows, pageInfo, emptyConfirmed := parseNexusPHPSeedingTableHTML(string(body))
+		if pageRows > 0 {
+			parsedAny = true
+			totalSize += pageSize
+			seedingInfo = append(seedingInfo, pageInfo...)
+		} else if pageCount == 1 && emptyConfirmed {
+			return 0, [][]float64{}, true
+		} else if pageCount == 1 {
+			// 首页既无汇总、无种子行也无明确空列表提示，判定为无法解析结构
+			return 0, nil, false
+		}
+
+		nextPage, hasNext := detectNexusPHPNextSeedingPage(string(body), curPage, visitedPage)
+		if !hasNext {
+			return totalSize, seedingInfo, parsedAny
+		}
+		if pageCount == nexusPHPMaxSeedingPages {
+			// 达到最大分页上限但仍存在未读取的后续页：发生截断，严禁写入半截累加值！
+			return 0, nil, false
+		}
+		curPage = nextPage
+	}
+	return 0, nil, false
+}
+
+var (
+	reNexusTableBlock   = regexp.MustCompile(`(?is)<table\b[^>]*>.*?</table>`)
+	reNexusTableRow     = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
+	reNexusTableCell    = regexp.MustCompile(`(?is)<t([hd])\b[^>]*>(.*?)</t[hd]>`)
+	reNexusPureSizeCell = regexp.MustCompile(`(?i)^\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))\s*$`)
+	reNexusAnySizeText  = regexp.MustCompile(`(?i)([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
+	reNexusAjaxPageParam = regexp.MustCompile(`(?i)(?:getusertorrentlistajax\.php[^"'<>\s]*|[?&])page=(\d+)`)
+	reNexusEmptySeeding  = regexp.MustCompile(`(?i)(?:没有记录|沒有記錄|暂无记录|暫無記錄|无做种|無做種|nothing\s+found|no\s+(?:seeding|torrents?)|共\s*0\s*条)`)
+	reSeedingSizeSummary = regexp.MustCompile(`(?i)(?:当前做种体积|當前做種體積|当前做种大小|當前做種大小|做种总体积|做種總體積|做种总大小|做種總大小|做种体积|做種體積|保种体积|保種體積|做种大小|做種大小|总做种体积|總做種體積|Total\s*Seeding\s*Size|Seeding\s*Size)\]?\s*[:：]?\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
+)
+
+func extractSeedingSizeSummaryFromHTML(rawHTML string) (int64, bool) {
+	cleaned := reScriptStyle.ReplaceAllString(rawHTML, " ")
+	// 优先匹配表格行 <tr><td>做种体积</td><td>1.23 TB</td></tr>
+	for _, rm := range reNexusTableRow.FindAllStringSubmatch(cleaned, -1) {
+		cells := reNexusTableCell.FindAllStringSubmatch(rm[1], -1)
+		if len(cells) < 2 {
+			continue
+		}
+		label := strings.TrimSpace(htmlToReadablePlain(cells[0][2]))
+		if isSeedingSizeLabel(label) {
+			valText := htmlToReadablePlain(cells[1][2])
+			if sm := reNexusAnySizeText.FindStringSubmatch(valText); len(sm) > 1 {
+				if sz := ParseFileSizeBytes(sm[1]); sz > 0 {
+					return sz, true
+				}
+			}
+		}
+	}
+	plain := htmlToReadablePlain(cleaned)
+	if m := reSeedingSizeSummary.FindStringSubmatch(plain); len(m) > 1 {
+		if sz := ParseFileSizeBytes(m[1]); sz > 0 {
+			return sz, true
+		}
+	}
+	return 0, false
+}
+
+func isSeedingSizeLabel(label string) bool {
+	low := strings.ToLower(strings.TrimSpace(label))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"做种体积", "做種體積", "保种体积", "保種體積", "做种大小", "做種大小",
+		"做种总体积", "做種總體積", "做种总大小", "做種總大小",
+		"seeding size", "total seeding size",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseNexusPHPSeedingTableHTML(rawHTML string) (totalBytes int64, rowCount int, seedingInfo [][]float64, emptyConfirmed bool) {
+	cleaned := reScriptStyle.ReplaceAllString(rawHTML, " ")
+	tables := reNexusTableBlock.FindAllString(cleaned, -1)
+	if len(tables) == 0 {
+		// 兼容无外层 <table> 包裹的裸 <tr> 片段
+		if reNexusTableRow.MatchString(cleaned) {
+			tables = []string{cleaned}
+		}
+	}
+	for _, tbl := range tables {
+		rows := reNexusTableRow.FindAllStringSubmatch(tbl, -1)
+		if len(rows) == 0 {
+			continue
+		}
+		sizeCol := -1
+		seedersCol := -1
+		var tblBytes int64
+		var tblRows int
+		var tblInfo [][]float64
+
+		for rIdx, rm := range rows {
+			cells := reNexusTableCell.FindAllStringSubmatch(rm[1], -1)
+			if len(cells) < 2 {
+				continue
+			}
+			// 检测表头行（优先定位「大小 / Size」与「做种 / Seeders」列）
+			isHeaderRow := false
+			headerSizeCol := -1
+			headerSeedersCol := -1
+			for cIdx, cm := range cells {
+				tag := strings.ToLower(cm[1])
+				cellText := strings.ToLower(strings.TrimSpace(htmlToReadablePlain(cm[2])))
+				if tag == "h" {
+					isHeaderRow = true
+				}
+				if cellText == "大小" || cellText == "体积" || cellText == "體積" || cellText == "size" || strings.Contains(cellText, "种子大小") || strings.Contains(cellText, "種子大小") {
+					headerSizeCol = cIdx
+					isHeaderRow = true
+				}
+				if cellText == "做种" || cellText == "做種" || cellText == "做种数" || cellText == "做種數" || cellText == "seeders" || cellText == "seeds" {
+					headerSeedersCol = cIdx
+				}
+			}
+			if isHeaderRow && headerSizeCol >= 0 {
+				sizeCol = headerSizeCol
+				seedersCol = headerSeedersCol
+				continue
+			}
+			if isHeaderRow && rIdx == 0 {
+				continue
+			}
+
+			var sz int64
+			if sizeCol >= 0 && sizeCol < len(cells) {
+				cellText := htmlToReadablePlain(cells[sizeCol][2])
+				if sm := reNexusAnySizeText.FindStringSubmatch(cellText); len(sm) > 1 {
+					sz = ParseFileSizeBytes(sm[1])
+				}
+			} else {
+				// 无明确表头时，仅在独立纯文件大小单元格中匹配（取首个纯大小单元格，避免把后面上传/下载量误算）
+				for _, cm := range cells {
+					cellText := htmlToReadablePlain(cm[2])
+					if sm := reNexusPureSizeCell.FindStringSubmatch(cellText); len(sm) > 1 {
+						sz = ParseFileSizeBytes(sm[1])
+						if sz > 0 {
+							break
+						}
+					}
+				}
+			}
+			if sz <= 0 {
+				continue
+			}
+			var seeders int
+			if seedersCol >= 0 && seedersCol < len(cells) {
+				seedStr := strings.ReplaceAll(strings.TrimSpace(htmlToReadablePlain(cells[seedersCol][2])), ",", "")
+				seeders, _ = strconv.Atoi(seedStr)
+			}
+			tblBytes += sz
+			tblRows++
+			tblInfo = append(tblInfo, []float64{float64(seeders), float64(sz)})
+		}
+		if tblRows > 0 {
+			return tblBytes, tblRows, tblInfo, false
+		}
+	}
+	plain := htmlToReadablePlain(cleaned)
+	if reNexusEmptySeeding.MatchString(plain) {
+		return 0, 0, nil, true
+	}
+	return 0, 0, nil, false
+}
+
+func detectNexusPHPNextSeedingPage(rawHTML string, curPage int, visited map[int]bool) (int, bool) {
+	matches := reNexusAjaxPageParam.FindAllStringSubmatch(rawHTML, -1)
+	nextPage := -1
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		p, err := strconv.Atoi(m[1])
+		if err != nil || p <= curPage || visited[p] {
+			continue
+		}
+		if nextPage < 0 || p < nextPage {
+			nextPage = p
+		}
+	}
+	if nextPage >= 0 {
+		return nextPage, true
+	}
+	return 0, false
 }
 
 // IsEmptyUserData 判断解析出的站点用户数据是否完全为空（无用户标识且无任何流量/魔力/做种指标）。
@@ -897,6 +1396,13 @@ func (e *UserDataEngine) enrichUserDataFromDetailsPage(ctx context.Context, cli 
 	if dst.Leeching == 0 && extra.Leeching > 0 {
 		dst.Leeching = extra.Leeching
 	}
+	if dst.JoinAt == "" && extra.JoinAt != "" {
+		dst.JoinAt = extra.JoinAt
+	}
+	if dst.SeedingSize == 0 && extra.SeedingSize > 0 {
+		dst.SeedingSize = extra.SeedingSize
+		dst.SeedingSizeUnknown = false
+	}
 	if extra.UserLevel != "" && (dst.UserLevel == "" || isNumericString(dst.UserLevel)) {
 		dst.UserLevel = extra.UserLevel
 	}
@@ -1012,7 +1518,12 @@ var (
 	reUnreadInbox       = regexp.MustCompile(`(?i)\binbox\s*[:：]?\s*([\d,]+)`)
 	reTTGArrowSeeding   = regexp.MustCompile(`(?i)<img\b[^>]*src=["']?/pic/arrowup\.gif["']?[^>]*>(?:(?:\s|&nbsp;|<[^>]+>)*?)([\d,]+)`)
 	reTTGArrowLeeching  = regexp.MustCompile(`(?i)<img\b[^>]*src=["']?/pic/arrowdown\.gif["']?[^>]*>(?:(?:\s|&nbsp;|<[^>]+>)*?)([\d,]+)`)
-	reLevelText         = regexp.MustCompile(`(?i)(?:等级|等級|用户组|用戶組|Class|Level)\]?\s*[:：]?\s*\[?([A-Za-z0-9_\-\s\p{Han}]{2,24})`)
+	reLevelText         = regexp.MustCompile(`(?i)(?:用户等级|用戶等級|等级|等級|用户组|用戶組|级别|級別|User\s*Class|Class|Rank|Level)\]?\s*[:：]?\s*\[?([A-Za-z0-9_+\-\.\s\p{Han}]{1,40})`)
+	reLevelStopKeywords = regexp.MustCompile(`(?i)(?:\s+(?:上传量|上傳量|上传|上傳|下载量|下載量|下载|下載|分享率|比率|魔力值?|积分|積分|爆米花|胡萝卜|憨豆|当前做种|當前做種|做种|做種|当前|當前|邀请|邀請|加入日期|注册日期|註冊日期|入站|消息|短讯|短訊)|\s+(?:Uploaded|Downloaded|Ratio|Bonus|Karma|Seeding|Leeching|Join|Joined|Registered|UID|ID)(?:\b|[:：\s])).*$`)
+	reUserLinkClassA    = regexp.MustCompile(`(?i)<a\b[^>]*href=["'][^"']*userdetails\.php\?id=\d+[^"']*["'][^>]*class=["']([^"']+)["']`)
+	reUserLinkClassB    = regexp.MustCompile(`(?i)<a\b[^>]*class=["']([^"']+)["'][^>]*href=["'][^"']*userdetails\.php\?id=\d+[^"']*["']`)
+	reJoinAtText        = regexp.MustCompile(`(?i)(?:加入日期|注册日期|注册时间|註冊日期|註冊時間|入站日期|入站时间|Join\s*date|Joined|Registered|Member\s*since)\]?\s*[:：]?\s*(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}(?:[日\sT]+\d{1,2}:\d{2}(?::\d{2})?)?)`)
+	reDateTimeExtract   = regexp.MustCompile(`(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?`)
 	reUsernameHTML = regexp.MustCompile(`userdetails\.php\?id=\d+(?:["']|\s)[^>]*>(?:<[^>]+>)*([^<]{1,40})`)
 	reScriptStyle  = regexp.MustCompile(`(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>`)
 	reImgAltTitle  = regexp.MustCompile(`(?i)<img\b[^>]*?\b(?:title|alt)="([^"]{1,32})"[^>]*>`)
@@ -1289,11 +1800,215 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 		}
 	}
 	if out.UserLevel == "" {
-		if m := findMetric(reLevelText); len(m) > 1 {
-			out.UserLevel = strings.TrimSpace(m[1])
+		out.UserLevel = extractHTMLUserLevel(userbarHTML, rawHTML, userbarPlain, fullPlain)
+	}
+	if out.JoinAt == "" {
+		out.JoinAt = extractHTMLJoinAt(rawHTML, fullPlain)
+	}
+	if out.SeedingSize == 0 {
+		if sz, ok := extractSeedingSizeSummaryFromHTML(rawHTML); ok && sz > 0 {
+			out.SeedingSize = sz
 		}
 	}
 	return out, nil
+}
+
+var nexusPHPClassCSSMap = map[string]string{
+	"peasant_name":       "Peasant",
+	"user_name":          "User",
+	"poweruser_name":     "Power User",
+	"eliteuser_name":     "Elite User",
+	"crazyuser_name":     "Crazy User",
+	"insaneuser_name":    "Insane User",
+	"veteranuser_name":   "Veteran User",
+	"extremeuser_name":   "Extreme User",
+	"ultimateuser_name":  "Ultimate User",
+	"nexusmaster_name":   "Nexus Master",
+	"vip_name":           "VIP",
+	"retiree_name":       "Retiree",
+	"uploader_name":      "Uploader",
+	"moderator_name":     "Moderator",
+	"administrator_name": "Administrator",
+	"sysop_name":         "SysOp",
+	"staffleader_name":   "Staff Leader",
+}
+
+func isUserLevelLabel(label string) bool {
+	low := strings.ToLower(strings.TrimSpace(label))
+	low = strings.TrimRight(low, ":：")
+	switch low {
+	case "等级", "等級", "用户组", "用戶組", "用户等级", "用戶等級", "级别", "級別",
+		"class", "rank", "user class", "level", "user level", "会员等级", "會員等級":
+		return true
+	}
+	return false
+}
+
+func isJoinAtLabel(label string) bool {
+	low := strings.ToLower(strings.TrimSpace(label))
+	low = strings.TrimRight(low, ":：")
+	switch low {
+	case "加入日期", "注册日期", "注册时间", "註冊日期", "註冊時間", "入站日期", "入站时间",
+		"join date", "joined", "registered", "member since", "加入时间", "加入時間":
+		return true
+	}
+	return false
+}
+
+func cleanExtractedUserLevel(raw string) string {
+	s := strings.TrimSpace(html.UnescapeString(raw))
+	if s == "" {
+		return ""
+	}
+	// 在明显非等级分隔符或后续统计指标关键词处截断，防止吞并相邻字段
+	s = reLevelStopKeywords.ReplaceAllString(s, "")
+	if idx := strings.IndexAny(s, "|/·•;,]"); idx >= 0 {
+		s = s[:idx]
+	}
+	// 去除首尾包裹括号与多余标点，保留中间合法符号（如 "Power User" / "User+" / "神兽"）
+	s = strings.TrimSpace(s)
+	s = strings.Trim(s, "[]():：- ")
+	s = strings.Join(strings.Fields(s), " ")
+	// 排除误匹配到的纯标签词或通用占位图标 alt
+	switch strings.ToLower(s) {
+	case "", "class", "level", "rank", "icon", "img", "image", "avatar", "star", "badge", "未知", "无", "無", "none", "n/a":
+		return ""
+	}
+	return s
+}
+
+func extractUserLevelFromTable(rawHTML string) string {
+	for _, rm := range reNexusTableRow.FindAllStringSubmatch(rawHTML, -1) {
+		cells := reNexusTableCell.FindAllStringSubmatch(rm[1], -1)
+		if len(cells) < 2 {
+			continue
+		}
+		label := strings.TrimSpace(htmlToReadablePlain(cells[0][2]))
+		if !isUserLevelLabel(label) {
+			continue
+		}
+		valHTML := cells[1][2]
+		// 1) 优先提取等级徽章图片的 alt/title（许多 NexusPHP 站点等级列仅有 <img alt="Power User" title="Power User">）
+		for _, im := range reImgAltTitle.FindAllStringSubmatch(valHTML, 4) {
+			if lvl := cleanExtractedUserLevel(im[1]); lvl != "" {
+				return lvl
+			}
+		}
+		// 2) 提取单元格内可读文本（兼容 <b><span>Elite User</span></b> 等嵌套标签）
+		valPlain := htmlToReadablePlain(valHTML)
+		// 表格单元格若带括号附加说明（如 "Power User (进阶会员)"），先尝试去掉括号附注若主名有效
+		if paren := strings.IndexAny(valPlain, "(（"); paren > 0 {
+			if lvl := cleanExtractedUserLevel(valPlain[:paren]); lvl != "" {
+				return lvl
+			}
+		}
+		if lvl := cleanExtractedUserLevel(valPlain); lvl != "" {
+			return lvl
+		}
+	}
+	return ""
+}
+
+func extractUserLevelFromLinkClass(snippet string) string {
+	if snippet == "" {
+		return ""
+	}
+	for _, re := range []*regexp.Regexp{reUserLinkClassA, reUserLinkClassB} {
+		for _, m := range re.FindAllStringSubmatch(snippet, 8) {
+			if len(m) < 2 {
+				continue
+			}
+			for _, cls := range strings.Fields(m[1]) {
+				if mapped, ok := nexusPHPClassCSSMap[strings.ToLower(strings.TrimSpace(cls))]; ok {
+					return mapped
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractHTMLUserLevel(userbarHTML, rawHTML, userbarPlain, fullPlain string) string {
+	// 1. 优先从 userdetails.php 标准等级表格行提取
+	if lvl := extractUserLevelFromTable(rawHTML); lvl != "" {
+		return lvl
+	}
+	// 2. 优先从顶部用户栏的用户名链接 class="PowerUser_Name" 提取
+	if lvl := extractUserLevelFromLinkClass(userbarHTML); lvl != "" {
+		return lvl
+	}
+	// 3. 顶部用户栏文本标签匹配
+	if userbarPlain != "" {
+		if m := reLevelText.FindStringSubmatch(userbarPlain); len(m) > 1 {
+			if lvl := cleanExtractedUserLevel(m[1]); lvl != "" {
+				return lvl
+			}
+		}
+	}
+	// 4. 整页用户名链接 class 回退
+	if lvl := extractUserLevelFromLinkClass(rawHTML); lvl != "" {
+		return lvl
+	}
+	// 5. 整页文本标签回退
+	if m := reLevelText.FindStringSubmatch(fullPlain); len(m) > 1 {
+		if lvl := cleanExtractedUserLevel(m[1]); lvl != "" {
+			return lvl
+		}
+	}
+	return ""
+}
+
+func normalizeJoinAtString(raw string) string {
+	m := reDateTimeExtract.FindStringSubmatch(strings.TrimSpace(raw))
+	if len(m) < 4 {
+		return ""
+	}
+	year, errY := strconv.Atoi(m[1])
+	month, errM := strconv.Atoi(m[2])
+	day, errD := strconv.Atoi(m[3])
+	if errY != nil || errM != nil || errD != nil || year < 1995 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31 {
+		return ""
+	}
+	if len(m) >= 6 && m[4] != "" && m[5] != "" {
+		hour, errH := strconv.Atoi(m[4])
+		min, errMi := strconv.Atoi(m[5])
+		sec := 0
+		if len(m) >= 7 && m[6] != "" {
+			var errS error
+			sec, errS = strconv.Atoi(m[6])
+			if errS != nil || sec < 0 || sec > 59 {
+				return fmt.Sprintf("%04d-%02d-%02d", year, month, day)
+			}
+		}
+		if errH == nil && errMi == nil && hour >= 0 && hour <= 23 && min >= 0 && min <= 59 {
+			return fmt.Sprintf("%04d-%02d-%02d %02d:%02d:%02d", year, month, day, hour, min, sec)
+		}
+	}
+	return fmt.Sprintf("%04d-%02d-%02d", year, month, day)
+}
+
+func extractHTMLJoinAt(rawHTML, fullPlain string) string {
+	// 1. 优先从 userdetails.php 表格行 <tr><td>加入日期</td><td>2021-05-03 08:09:10 (...)</td></tr> 提取
+	for _, rm := range reNexusTableRow.FindAllStringSubmatch(rawHTML, -1) {
+		cells := reNexusTableCell.FindAllStringSubmatch(rm[1], -1)
+		if len(cells) < 2 {
+			continue
+		}
+		label := strings.TrimSpace(htmlToReadablePlain(cells[0][2]))
+		if !isJoinAtLabel(label) {
+			continue
+		}
+		if norm := normalizeJoinAtString(htmlToReadablePlain(cells[1][2])); norm != "" {
+			return norm
+		}
+	}
+	// 2. 回退整页文本匹配
+	if m := reJoinAtText.FindStringSubmatch(fullPlain); len(m) > 1 {
+		if norm := normalizeJoinAtString(m[1]); norm != "" {
+			return norm
+		}
+	}
+	return ""
 }
 
 type jsonOrHTMLUserDataParser struct {

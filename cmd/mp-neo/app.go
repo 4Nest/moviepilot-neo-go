@@ -678,6 +678,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			Douban:                 doubanCli,
 			SiteRegistry:           siteReg,
 			SiteSentinel:           siteSentinel,
+			SiteChain:              siteChain,
 			DefaultMediaRoot:       defaultMediaRoot,
 			DefaultStrmRoot:        defaultStrmRoot,
 			DefaultRedirectBaseURL: defaultRedirectBaseURL,
@@ -1722,7 +1723,7 @@ func registerBuiltinSchedulerJobs(
 			if siteChain == nil {
 				return nil
 			}
-			res, err := siteChain.RefreshAllUserData(ctx, 4)
+			res, err := siteChain.RefreshAllUserData(chain.WithSiteUserDataRefreshTrigger(ctx, chain.SiteUserDataRefreshTriggerScheduler), 4)
 			if err != nil {
 				return err
 			}

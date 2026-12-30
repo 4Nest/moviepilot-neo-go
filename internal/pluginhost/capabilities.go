@@ -500,6 +500,23 @@ type SiteUserDataProvider interface {
 	ListSiteUserData(ctx context.Context) ([]pluginsdk.SiteUserDataItem, error)
 }
 
+// SiteUserDataRefreshValidationError 表示 POST /host/v1/sites/user-data/refresh 入参业务校验失败（应返回 HTTP 400）。
+type SiteUserDataRefreshValidationError struct {
+	Message string
+}
+
+func (e *SiteUserDataRefreshValidationError) Error() string {
+	if e == nil || strings.TrimSpace(e.Message) == "" {
+		return "无效的站点刷新请求参数"
+	}
+	return e.Message
+}
+
+// SiteUserDataRefresher 为 SiteGateway 的可选扩展接口，供宿主能力桥受控触发指定或全部已启用非公开站点的用户统计刷新。
+type SiteUserDataRefresher interface {
+	RefreshSiteUserData(ctx context.Context, siteIDs []int64) (*pluginsdk.SiteUserDataRefreshResponse, error)
+}
+
 // SiteFetchProfile 描述宿主内部用于站点代发的站点配置与凭据（严禁序列化或暴露给插件）。
 type SiteFetchProfile struct {
 	ID            int64

@@ -575,6 +575,55 @@ func SanitizeAPIURLHost(raw string) string {
 	return host
 }
 
+// SanitizeSiteSummaryURL 对站点原始 URL 执行严格脱敏规范化：
+//   - 仅允许 http / https 协议；
+//   - 严格剥离 userinfo（账号密码）、query（可能含 passkey/token/authkey）与 fragment；
+//   - 仅保留干净的 scheme://host[:port][path]；非法或空值 Fail-Closed 返回空字符串。
+func SanitizeSiteSummaryURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || u == nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	host := normalizeSiteHost(u.Hostname())
+	if host == "" || strings.ContainsAny(host, " \t\r\n@?/#\\") {
+		return ""
+	}
+	hostPort := host
+	if port := strings.TrimSpace(u.Port()); port != "" {
+		pNum, pErr := strconv.Atoi(port)
+		if pErr != nil || pNum < 1 || pNum > 65535 {
+			return ""
+		}
+		hostPort = net.JoinHostPort(host, strconv.Itoa(pNum))
+	} else if strings.Contains(host, ":") {
+		// IPv6 字面量地址需保留方括号
+		hostPort = "[" + host + "]"
+	}
+	cleanPath := u.EscapedPath()
+	if strings.ContainsAny(cleanPath, "?#\\") {
+		return ""
+	}
+	clean := &url.URL{
+		Scheme: scheme,
+		Host:   hostPort,
+		Path:   u.Path,
+	}
+	return clean.String()
+}
+
 func resolveSiteAPIAuth(profile *SiteFetchProfile) (headerName string, headerValue string, err *siteFetchError) {
 	missingAPIKeyErr := func() *siteFetchError {
 		return &siteFetchError{status: http.StatusBadRequest, msg: "站点未配置 API Key，请在站点设置中填写"}

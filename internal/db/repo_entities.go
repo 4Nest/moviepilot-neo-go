@@ -840,6 +840,53 @@ func (d *DB) ListLatestSiteUserData(ctx context.Context) ([]SiteUserDataRow, err
 	return out, rows.Err()
 }
 
+// SiteUserDataAttemptRow 表示 siteuserdata 表中某站点最新一次刷新尝试（成功或失败）的轻量脱敏源行。
+type SiteUserDataAttemptRow struct {
+	ID          int64
+	Domain      string
+	Name        string
+	ErrMsg      string
+	UpdatedDay  string
+	UpdatedTime string
+}
+
+const listLatestSiteUserDataAttemptsSQL = `
+		SELECT u.id, COALESCE(u.domain,''), COALESCE(u.name,''), COALESCE(u.err_msg,''),
+		       COALESCE(CAST(u.updated_day AS TEXT),''), COALESCE(CAST(u.updated_time AS TEXT),'')
+		FROM siteuserdata u
+		INNER JOIN (
+			SELECT domain, MAX(updated_day) AS latest_day
+			FROM siteuserdata
+			WHERE domain IS NOT NULL AND domain != ''
+			GROUP BY domain
+		) sub ON u.domain = sub.domain AND u.updated_day = sub.latest_day
+		ORDER BY u.updated_time DESC, u.id DESC
+	`
+
+// ListLatestSiteUserDataAttempts 获取各站点最新一次刷新尝试记录（包含成功与失败行），
+// 双引擎兼容 SQLite 与 PostgreSQL 17（显式 CAST 日期/时间列为 TEXT），复用 (domain, updated_day, updated_time) 复合索引。
+func (d *DB) ListLatestSiteUserDataAttempts(ctx context.Context) ([]SiteUserDataAttemptRow, error) {
+	rows, err := d.Query(ctx, listLatestSiteUserDataAttemptsSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := make(map[string]bool)
+	out := make([]SiteUserDataAttemptRow, 0)
+	for rows.Next() {
+		var r SiteUserDataAttemptRow
+		if err := rows.Scan(&r.ID, &r.Domain, &r.Name, &r.ErrMsg, &r.UpdatedDay, &r.UpdatedTime); err != nil {
+			return nil, err
+		}
+		if seen[r.Domain] {
+			continue
+		}
+		seen[r.Domain] = true
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // projectSeedingInfoMatrix 按契约将数据库中的 seeding_info ({} / list) 统一投影为二维数组 [[seeders, size], ...]。
 func projectSeedingInfoMatrix(v any) [][]any {
 	out := make([][]any, 0)

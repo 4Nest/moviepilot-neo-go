@@ -267,6 +267,31 @@ func (r *DBSiteRepository) SaveSiteUserData(ctx context.Context, data *indexer.S
 	return err
 }
 
+// SaveSiteUserDataFailure 记录单次站点用户数据刷新失败尝试（仅写带 err_msg 的失败行，不覆盖历史成功快照）。
+func (r *DBSiteRepository) SaveSiteUserDataFailure(ctx context.Context, domain, siteName, errMsg string, at time.Time) error {
+	if r == nil || r.db == nil || strings.TrimSpace(domain) == "" {
+		return nil
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	msg := strings.TrimSpace(errMsg)
+	if msg == "" {
+		msg = "刷新站点用户数据失败"
+	}
+	userIDArg := r.db.SiteUserDataUserIDArg(ctx, "")
+	_, err := r.db.Exec(ctx, `
+		INSERT INTO siteuserdata (
+			domain, name, username, userid, user_level, join_at, bonus,
+			upload, download, ratio, seeding, leeching, seeding_size, leeching_size,
+			seeding_info, message_unread, message_unread_contents, err_msg, updated_day, updated_time
+		) VALUES (?, ?, '', ?, '', '', 0, 0, 0, 0, 0, 0, 0, 0, '{}', 0, NULL, ?, ?, ?)`,
+		strings.TrimSpace(domain), strings.TrimSpace(siteName), userIDArg, msg,
+		at.Format("2006-01-02"), at.Format("15:04:05"),
+	)
+	return err
+}
+
 const siteMessageStateConfigKey = "SiteMessageSentState"
 
 // LoadSiteMessageState 从 systemconfig 读取持久化的站点站内信去重基线状态。

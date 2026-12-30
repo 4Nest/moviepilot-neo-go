@@ -92,6 +92,7 @@ func isHostReservedEvent(evType string) bool {
 		strings.ToLower(string(domain.EventSubscribeModified)),
 		strings.ToLower(string(domain.EventSubscribeComplete)),
 		strings.ToLower(string(domain.EventSubscribeDeleted)),
+		strings.ToLower(string(domain.EventSiteUserDataRefreshed)),
 		strings.ToLower(string(domain.EventWebhookReceived)):
 		return true
 	}
@@ -241,10 +242,14 @@ func sanitizeEmitValue(v any, depth int) any {
 }
 
 func requiredPermissionForEvent(evType string) string {
-	if evType == pluginsdk.EventNoticeMessage {
+	switch evType {
+	case pluginsdk.EventNoticeMessage:
 		return pluginsdk.PermNotifyRead
+	case pluginsdk.EventSiteUserDataRefreshed:
+		return pluginsdk.PermSiteUserDataRead
+	default:
+		return ""
 	}
-	return ""
 }
 
 func truncateRunes(s string, maxRunes int) string {
@@ -665,6 +670,9 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 
 	case pluginsdk.EventDownloadFileDeleted:
 		return sanitizeDownloadFileDeletedPayload(in)
+
+	case pluginsdk.EventSiteUserDataRefreshed:
+		return sanitizeSiteUserDataRefreshedPayload(in)
 
 	case pluginsdk.EventMediaScraped:
 		episodes := anyToIntSlice(in["episodes"])
@@ -2483,4 +2491,103 @@ func anyToBoolDefault(v any, def bool) bool {
 	default:
 		return def
 	}
+}
+
+func sanitizeSiteUserDataRefreshedPayload(in map[string]any) (map[string]any, string) {
+	scope := strings.ToLower(strings.TrimSpace(anyToString(in["scope"])))
+	switch scope {
+	case "all", "site", "sites":
+	default:
+		scope = "all"
+	}
+
+	siteID := anyToInt64(in["site_id"])
+	if siteID < 0 {
+		siteID = 0
+	}
+
+	var siteIDs []int64
+	if rawList, ok := in["site_ids"]; ok && rawList != nil {
+		seen := make(map[int64]struct{})
+		appendID := func(v any) {
+			if len(siteIDs) >= 500 {
+				return
+			}
+			id := anyToInt64(v)
+			if id <= 0 {
+				return
+			}
+			if _, exists := seen[id]; exists {
+				return
+			}
+			seen[id] = struct{}{}
+			siteIDs = append(siteIDs, id)
+		}
+		switch arr := rawList.(type) {
+		case []int64:
+			for _, v := range arr {
+				appendID(v)
+			}
+		case []int:
+			for _, v := range arr {
+				appendID(v)
+			}
+		case []any:
+			for _, v := range arr {
+				appendID(v)
+			}
+		}
+		sort.Slice(siteIDs, func(i, j int) bool { return siteIDs[i] < siteIDs[j] })
+	}
+
+	if scope == "site" && siteID == 0 && len(siteIDs) == 1 {
+		siteID = siteIDs[0]
+		siteIDs = nil
+	}
+	if scope != "site" {
+		siteID = 0
+	}
+
+	succeeded := int(anyToInt64(in["succeeded_count"]))
+	if succeeded < 0 {
+		succeeded = 0
+	}
+	failed := int(anyToInt64(in["failed_count"]))
+	if failed < 0 {
+		failed = 0
+	}
+
+	trigger := strings.ToLower(strings.TrimSpace(anyToString(in["trigger"])))
+	switch trigger {
+	case "scheduler", "manual", "plugin":
+	default:
+		trigger = "manual"
+	}
+
+	refreshedAt := strings.TrimSpace(anyToString(in["refreshed_at"]))
+	if refreshedAt != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, refreshedAt); err == nil {
+			refreshedAt = ts.UTC().Format(time.RFC3339)
+		} else {
+			refreshedAt = ""
+		}
+	}
+	if refreshedAt == "" {
+		refreshedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	dto := pluginsdk.SiteUserDataRefreshedEventData{
+		Scope:          scope,
+		SiteID:         siteID,
+		SiteIDs:        siteIDs,
+		SucceededCount: succeeded,
+		FailedCount:    failed,
+		Trigger:        trigger,
+		RefreshedAt:    refreshedAt,
+	}
+	pk := scope
+	if scope == "site" && siteID > 0 {
+		pk = strconv.FormatInt(siteID, 10)
+	}
+	return toPayloadMap(dto), pk
 }

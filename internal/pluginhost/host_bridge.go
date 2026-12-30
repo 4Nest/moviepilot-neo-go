@@ -204,6 +204,7 @@ func (m *Manager) HostFeatures() []string {
 		pluginsdk.HostFeatureDashboardWidgets,
 	}
 	if m.caps.Sites != nil {
+		features = append(features, pluginsdk.HostFeatureSiteSummaryURL)
 		if _, ok := m.caps.Sites.(SiteProfileProvider); ok {
 			features = append(features, pluginsdk.HostFeatureSiteFetch, pluginsdk.HostFeatureSiteFetchAPI, pluginsdk.HostFeatureSiteFetchTorrent)
 			if _, hasRL := m.caps.Sites.(SiteRateLimiter); hasRL {
@@ -211,7 +212,10 @@ func (m *Manager) HostFeatures() []string {
 			}
 		}
 		if _, ok := m.caps.Sites.(SiteUserDataProvider); ok {
-			features = append(features, pluginsdk.HostFeatureSiteUserData)
+			features = append(features, pluginsdk.HostFeatureSiteUserData, pluginsdk.HostFeatureSiteUserDataStatus)
+		}
+		if _, ok := m.caps.Sites.(SiteUserDataRefresher); ok {
+			features = append(features, pluginsdk.HostFeatureSiteUserDataRefresh)
 		}
 	}
 	if m.caps.Subscribes != nil {
@@ -3024,6 +3028,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				ID:            s.ID,
 				Name:          s.Name,
 				Domain:        s.Domain,
+				URL:           SanitizeSiteSummaryURL(s.URL),
 				Enabled:       s.Enabled,
 				Public:        s.Public,
 				RSS:           s.RSS,
@@ -3060,6 +3065,61 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			Ready: len(clean) > 0,
 			Items: clean,
 		})
+	}))
+
+	mux.HandleFunc("/host/v1/sites/user-data/refresh", withAuth(pluginsdk.PermSiteUserDataRefresh, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		refresher, ok := m.caps.Sites.(SiteUserDataRefresher)
+		if !ok || refresher == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "站点用户统计刷新网关未配置"})
+			return
+		}
+		var req pluginsdk.SiteUserDataRefreshRequest
+		if r.Body != nil {
+			rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+			if readErr != nil {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "读取刷新请求体失败"})
+				return
+			}
+			if trimmed := bytes.TrimSpace(rawBody); len(trimmed) > 0 {
+				if err := json.Unmarshal(trimmed, &req); err != nil {
+					writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "无效的 JSON 请求体"})
+					return
+				}
+			}
+		}
+		normSiteIDs, valErr := normalizeRefreshSiteIDs(req.SiteIDs)
+		if valErr != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: valErr.Error()})
+			return
+		}
+		guard := m.ensureSiteUserDataRefreshGuard()
+		res, retryAfterSec, err := guard.Do(r.Context(), normSiteIDs, func(execCtx context.Context) (*pluginsdk.SiteUserDataRefreshResponse, error) {
+			return refresher.RefreshSiteUserData(execCtx, normSiteIDs)
+		})
+		if retryAfterSec > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+			writeBridgeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"success":     false,
+				"code":        pluginsdk.HostErrorCodeRateLimited,
+				"message":     fmt.Sprintf("站点用户数据刷新过于频繁，请在 %d 秒后重试", retryAfterSec),
+				"retry_after": retryAfterSec,
+			})
+			return
+		}
+		if err != nil {
+			var vErr *SiteUserDataRefreshValidationError
+			if errors.As(err, &vErr) {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(vErr.Error())})
+				return
+			}
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, sanitizeSiteUserDataRefreshResponse(res, normSiteIDs))
 	}))
 
 	mux.HandleFunc("/host/v1/sites/fetch", withAuth(pluginsdk.PermSiteFetch, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
@@ -5209,6 +5269,28 @@ func sanitizeAndDedupeSiteUserData(rawItems []pluginsdk.SiteUserDataItem) []plug
 	if len(rawItems) == 0 {
 		return []pluginsdk.SiteUserDataItem{}
 	}
+	copyBoolPtr := func(p *bool) *bool {
+		if p == nil {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	sanitizeRefreshTime := func(raw string) string {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return ""
+		}
+		for _, r := range s {
+			if r < 0x20 || r == 0x7f {
+				return ""
+			}
+		}
+		if len(s) > 40 {
+			return s[:40]
+		}
+		return s
+	}
 	bySiteID := make(map[int64]pluginsdk.SiteUserDataItem, len(rawItems))
 	for _, it := range rawItems {
 		if it.SiteID <= 0 {
@@ -5219,26 +5301,47 @@ func sanitizeAndDedupeSiteUserData(rawItems []pluginsdk.SiteUserDataItem) []plug
 			continue
 		}
 		day, tm, updatedAt := normalizeBridgeSiteUserDataTimestamps(it.UpdatedDay, it.UpdatedTime, it.UpdatedAt)
+		lastOK := copyBoolPtr(it.LastRefreshOK)
+		lastAt := sanitizeRefreshTime(it.LastRefreshAt)
+		lastErrCode := ""
+		if lastOK == nil || !*lastOK {
+			if code := strings.ToLower(strings.TrimSpace(it.LastErrorCode)); code != "" {
+				if pluginsdk.IsKnownSiteUserDataErrorCode(code) {
+					lastErrCode = code
+				} else {
+					lastErrCode = pluginsdk.SiteUserDataErrorUnknown
+				}
+			}
+		}
+		seedingSizeKnown := copyBoolPtr(it.SeedingSizeKnown)
+		seedingSize := max(int64(0), it.SeedingSize)
+		if seedingSizeKnown != nil && !*seedingSizeKnown {
+			seedingSize = 0
+		}
 		cleanItem := pluginsdk.SiteUserDataItem{
-			SiteID:        it.SiteID,
-			Name:          strings.TrimSpace(it.Name),
-			Domain:        dom,
-			SiteUserID:    strings.TrimSpace(it.SiteUserID),
-			Username:      strings.TrimSpace(it.Username),
-			UserLevel:     strings.TrimSpace(it.UserLevel),
-			JoinAt:        strings.TrimSpace(it.JoinAt),
-			Bonus:         sanitizeBridgeFiniteFloat(it.Bonus),
-			Upload:        max(int64(0), it.Upload),
-			Download:      max(int64(0), it.Download),
-			Ratio:         sanitizeBridgeFiniteFloat(it.Ratio),
-			Seeding:       max(0, it.Seeding),
-			SeedingSize:   max(int64(0), it.SeedingSize),
-			Leeching:      max(0, it.Leeching),
-			LeechingSize:  max(int64(0), it.LeechingSize),
-			MessageUnread: max(0, it.MessageUnread),
-			UpdatedDay:    day,
-			UpdatedTime:   tm,
-			UpdatedAt:     updatedAt,
+			SiteID:           it.SiteID,
+			Name:             strings.TrimSpace(it.Name),
+			Domain:           dom,
+			SiteUserID:       strings.TrimSpace(it.SiteUserID),
+			Username:         strings.TrimSpace(it.Username),
+			UserLevel:        strings.TrimSpace(it.UserLevel),
+			JoinAt:           strings.TrimSpace(it.JoinAt),
+			Bonus:            sanitizeBridgeFiniteFloat(it.Bonus),
+			Upload:           max(int64(0), it.Upload),
+			Download:         max(int64(0), it.Download),
+			Ratio:            sanitizeBridgeFiniteFloat(it.Ratio),
+			Seeding:          max(0, it.Seeding),
+			SeedingSize:      seedingSize,
+			SeedingSizeKnown: seedingSizeKnown,
+			Leeching:         max(0, it.Leeching),
+			LeechingSize:     max(int64(0), it.LeechingSize),
+			MessageUnread:    max(0, it.MessageUnread),
+			UpdatedDay:       day,
+			UpdatedTime:      tm,
+			UpdatedAt:        updatedAt,
+			LastRefreshOK:    lastOK,
+			LastRefreshAt:    lastAt,
+			LastErrorCode:    lastErrCode,
 		}
 		if prev, exists := bySiteID[cleanItem.SiteID]; exists {
 			replace := false
@@ -5249,6 +5352,8 @@ func sanitizeAndDedupeSiteUserData(rawItems []pluginsdk.SiteUserDataItem) []plug
 				replace = cleanItem.UpdatedTime > prev.UpdatedTime
 			case cleanItem.UpdatedAt != prev.UpdatedAt:
 				replace = cleanItem.UpdatedAt > prev.UpdatedAt
+			case cleanItem.LastRefreshAt != prev.LastRefreshAt:
+				replace = cleanItem.LastRefreshAt > prev.LastRefreshAt
 			}
 			if !replace {
 				continue
@@ -5263,5 +5368,262 @@ func sanitizeAndDedupeSiteUserData(rawItems []pluginsdk.SiteUserDataItem) []plug
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].SiteID < out[j].SiteID
 	})
+	return out
+}
+
+const (
+	maxSiteUserDataRefreshBatchIDs        = 50
+	defaultSiteUserDataRefreshAllCooldown = 5 * time.Minute
+	defaultSiteUserDataRefreshCooldown    = 60 * time.Second
+	defaultSiteUserDataRefreshTimeout     = 90 * time.Second
+)
+
+type siteUserDataRefreshFlight struct {
+	done chan struct{}
+	res  *pluginsdk.SiteUserDataRefreshResponse
+	err  error
+}
+
+type siteUserDataRefreshGuard struct {
+	mu           sync.Mutex
+	allCooldown  time.Duration
+	siteCooldown time.Duration
+	timeout      time.Duration
+	nowFunc      func() time.Time
+	lastAllAt    time.Time
+	lastSiteAt   map[int64]time.Time
+	inFlight     map[string]*siteUserDataRefreshFlight
+}
+
+func newSiteUserDataRefreshGuard() *siteUserDataRefreshGuard {
+	return &siteUserDataRefreshGuard{
+		allCooldown:  defaultSiteUserDataRefreshAllCooldown,
+		siteCooldown: defaultSiteUserDataRefreshCooldown,
+		timeout:      defaultSiteUserDataRefreshTimeout,
+		nowFunc:      time.Now,
+		lastSiteAt:   make(map[int64]time.Time),
+		inFlight:     make(map[string]*siteUserDataRefreshFlight),
+	}
+}
+
+func (m *Manager) ensureSiteUserDataRefreshGuard() *siteUserDataRefreshGuard {
+	m.siteUserDataRefreshGuardOnce.Do(func() {
+		if m.siteUserDataRefreshGuard == nil {
+			m.siteUserDataRefreshGuard = newSiteUserDataRefreshGuard()
+		}
+	})
+	return m.siteUserDataRefreshGuard
+}
+
+func normalizeRefreshSiteIDs(raw []int64) ([]int64, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > maxSiteUserDataRefreshBatchIDs {
+		return nil, fmt.Errorf("单次最多指定 %d 个站点 ID", maxSiteUserDataRefreshBatchIDs)
+	}
+	seen := make(map[int64]struct{}, len(raw))
+	out := make([]int64, 0, len(raw))
+	for _, id := range raw {
+		if id <= 0 {
+			return nil, fmt.Errorf("site_ids 必须全部为正整数")
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, nil
+}
+
+func refreshFlightKey(siteIDs []int64) string {
+	if len(siteIDs) == 0 {
+		return "all"
+	}
+	var b strings.Builder
+	b.WriteString("sites:")
+	for i, id := range siteIDs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(id, 10))
+	}
+	return b.String()
+}
+
+func cloneSiteUserDataRefreshResponse(src *pluginsdk.SiteUserDataRefreshResponse, coalesced bool) *pluginsdk.SiteUserDataRefreshResponse {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if coalesced {
+		cp.Coalesced = true
+	}
+	cp.Results = append([]pluginsdk.SiteUserDataRefreshSiteResult(nil), src.Results...)
+	return &cp
+}
+
+func (g *siteUserDataRefreshGuard) now() time.Time {
+	if g != nil && g.nowFunc != nil {
+		return g.nowFunc()
+	}
+	return time.Now()
+}
+
+func (g *siteUserDataRefreshGuard) Do(
+	ctx context.Context,
+	siteIDs []int64,
+	fn func(execCtx context.Context) (*pluginsdk.SiteUserDataRefreshResponse, error),
+) (*pluginsdk.SiteUserDataRefreshResponse, int, error) {
+	key := refreshFlightKey(siteIDs)
+	g.mu.Lock()
+	if existing, ok := g.inFlight[key]; ok {
+		g.mu.Unlock()
+		select {
+		case <-existing.done:
+			return cloneSiteUserDataRefreshResponse(existing.res, true), 0, existing.err
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+	}
+
+	now := g.now()
+	var maxRemaining time.Duration
+	if len(siteIDs) == 0 {
+		if g.allCooldown > 0 && !g.lastAllAt.IsZero() {
+			if rem := g.allCooldown - now.Sub(g.lastAllAt); rem > maxRemaining {
+				maxRemaining = rem
+			}
+		}
+	} else {
+		if g.siteCooldown > 0 {
+			for _, id := range siteIDs {
+				if last, ok := g.lastSiteAt[id]; ok && !last.IsZero() {
+					if rem := g.siteCooldown - now.Sub(last); rem > maxRemaining {
+						maxRemaining = rem
+					}
+				}
+			}
+		}
+	}
+	if maxRemaining > 0 {
+		g.mu.Unlock()
+		return nil, retryAfterSeconds(maxRemaining), nil
+	}
+
+	flight := &siteUserDataRefreshFlight{done: make(chan struct{})}
+	g.inFlight[key] = flight
+	timeout := g.timeout
+	if timeout <= 0 {
+		timeout = defaultSiteUserDataRefreshTimeout
+	}
+	g.mu.Unlock()
+
+	execCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	go func() {
+		defer cancel()
+		res, err := fn(execCtx)
+		doneAt := g.now()
+
+		g.mu.Lock()
+		if g.inFlight[key] == flight {
+			delete(g.inFlight, key)
+		}
+		var vErr *SiteUserDataRefreshValidationError
+		if err == nil || !errors.As(err, &vErr) {
+			// 仅在非 400 参数校验错误时计入冷却窗口，避免非法输入污染冷却时间
+			if len(siteIDs) == 0 {
+				g.lastAllAt = doneAt
+				if res != nil {
+					for _, item := range res.Results {
+						if item.SiteID > 0 {
+							g.lastSiteAt[item.SiteID] = doneAt
+						}
+					}
+				}
+			} else {
+				for _, id := range siteIDs {
+					if id > 0 {
+						g.lastSiteAt[id] = doneAt
+					}
+				}
+			}
+		}
+		flight.res = res
+		flight.err = err
+		g.mu.Unlock()
+		close(flight.done)
+	}()
+
+	select {
+	case <-flight.done:
+		return cloneSiteUserDataRefreshResponse(flight.res, false), 0, flight.err
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
+	}
+}
+
+func sanitizeSiteUserDataRefreshResponse(res *pluginsdk.SiteUserDataRefreshResponse, reqSiteIDs []int64) pluginsdk.SiteUserDataRefreshResponse {
+	defaultScope := "all"
+	if len(reqSiteIDs) == 1 {
+		defaultScope = "site"
+	} else if len(reqSiteIDs) > 1 {
+		defaultScope = "sites"
+	}
+	out := pluginsdk.SiteUserDataRefreshResponse{
+		Scope:       defaultScope,
+		RefreshedAt: time.Now().UTC().Format(time.RFC3339),
+		Results:     []pluginsdk.SiteUserDataRefreshSiteResult{},
+	}
+	if res == nil {
+		return out
+	}
+	switch strings.ToLower(strings.TrimSpace(res.Scope)) {
+	case "all", "site", "sites":
+		out.Scope = strings.ToLower(strings.TrimSpace(res.Scope))
+	}
+	out.RequestedCount = max(0, res.RequestedCount)
+	out.SucceededCount = max(0, res.SucceededCount)
+	out.FailedCount = max(0, res.FailedCount)
+	out.SkippedCount = max(0, res.SkippedCount)
+	out.Coalesced = res.Coalesced
+	if ts := strings.TrimSpace(res.RefreshedAt); ts != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+			out.RefreshedAt = parsed.UTC().Format(time.RFC3339)
+		}
+	}
+	if len(res.Results) > 0 {
+		seen := make(map[int64]struct{}, len(res.Results))
+		cleanResults := make([]pluginsdk.SiteUserDataRefreshSiteResult, 0, len(res.Results))
+		for _, item := range res.Results {
+			if item.SiteID <= 0 {
+				continue
+			}
+			if _, ok := seen[item.SiteID]; ok {
+				continue
+			}
+			seen[item.SiteID] = struct{}{}
+			errCode := ""
+			if !item.OK {
+				code := strings.ToLower(strings.TrimSpace(item.ErrorCode))
+				if pluginsdk.IsKnownSiteUserDataErrorCode(code) {
+					errCode = code
+				} else {
+					errCode = pluginsdk.SiteUserDataErrorUnknown
+				}
+			}
+			cleanResults = append(cleanResults, pluginsdk.SiteUserDataRefreshSiteResult{
+				SiteID:    item.SiteID,
+				OK:        item.OK,
+				ErrorCode: errCode,
+			})
+		}
+		sort.Slice(cleanResults, func(i, j int) bool {
+			return cleanResults[i].SiteID < cleanResults[j].SiteID
+		})
+		out.Results = cleanResults
+	}
 	return out
 }

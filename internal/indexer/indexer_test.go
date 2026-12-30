@@ -1318,8 +1318,13 @@ func TestTJUPTv2RedirectAndTTGSeedingUserbarParsing(t *testing.T) {
 	if tjuUD.Username != "北洋测试员" || tjuUD.UserID != "136295" || tjuUD.UserLevel != "横扫群雄" || tjuUD.Bonus != 888897.6 || tjuUD.Seeding != 7 || tjuUD.Leeching != 1 || tjuUD.Upload != ParseFileSizeBytes("21.511 TiB") {
 		t.Fatalf("TJUPT 字段解析异常: %+v", tjuUD)
 	}
-	if len(hits) != 1 || hits[0] != "/torrents.php" {
+	if len(hits) == 0 || hits[0] != "/torrents.php" {
 		t.Fatalf("TJUPT 应直连 /torrents.php 跳过 /v2/ SPA，实际请求序=%v", hits)
+	}
+	for _, h := range hits {
+		if h == "/index.php" || h == "/v2/" {
+			t.Fatalf("TJUPT 不应请求 /index.php 或 /v2/ SPA，实际请求序=%v", hits)
+		}
 	}
 
 	// 2b. 任意其它站点若把 /index.php 改为 /v2/ SPA 空壳，自动回退 /torrents.php 仍成功

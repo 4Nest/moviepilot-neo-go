@@ -393,6 +393,7 @@ describe('Issue #505: 标准权限中文文案全覆盖与目录新增权限 dif
       'net:fetch',
       'site:read',
       'site:userdata:read',
+      'site:userdata:refresh',
       'site:fetch',
       'ui:esm',
     ]
@@ -409,6 +410,13 @@ describe('Issue #505: 标准权限中文文案全覆盖与目录新增权限 dif
     expect(siteUserDataRead.high_risk).toBe(false)
     expect(siteUserDataRead.description).toContain('site:read')
     expect(isHighRiskPermission('site:userdata:read')).toBe(false)
+
+    const siteUserDataRefresh = describePermission('site:userdata:refresh')
+    expect(siteUserDataRefresh.name).toBe('触发刷新站点用户统计')
+    expect(siteUserDataRefresh.risk).toBe('high')
+    expect(siteUserDataRefresh.high_risk).toBe(true)
+    expect(siteUserDataRefresh.description).toContain('site:userdata:read')
+    expect(isHighRiskPermission('site:userdata:refresh')).toBe(true)
 
     const transferWrite = describePermission('transfer:write')
     expect(transferWrite.name).toBe('删除整理历史记录')

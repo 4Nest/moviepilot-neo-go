@@ -27,10 +27,11 @@ var capabilityExactEndpoints = map[capabilityEndpointKey]capabilityEndpointMeta{
 	// 能力探测
 	{http.MethodGet, "/host/v1/capabilities"}: {feature: HostFeatureCapabilitiesEndpoint, alwaysWrap404: true},
 
-	// 站点代发、安全抓种与脱敏用户统计
-	{http.MethodGet, "/host/v1/sites/user-data"}:      {feature: HostFeatureSiteUserData, alwaysWrap404: true},
-	{http.MethodPost, "/host/v1/sites/fetch"}:         {feature: HostFeatureSiteFetch},
-	{http.MethodPost, "/host/v1/sites/fetch-torrent"}: {feature: HostFeatureSiteFetchTorrent},
+	// 站点代发、安全抓种、脱敏用户统计与受控刷新
+	{http.MethodGet, "/host/v1/sites/user-data"}:         {feature: HostFeatureSiteUserData, alwaysWrap404: true},
+	{http.MethodPost, "/host/v1/sites/user-data/refresh"}: {feature: HostFeatureSiteUserDataRefresh, alwaysWrap404: true},
+	{http.MethodPost, "/host/v1/sites/fetch"}:            {feature: HostFeatureSiteFetch},
+	{http.MethodPost, "/host/v1/sites/fetch-torrent"}:    {feature: HostFeatureSiteFetchTorrent},
 
 	// 订阅受控控制 / 进度重算 / 回填 / 回退 / 洗版 / 缺集 / CRUD / 最近搜索
 	{http.MethodPost, "/host/v1/subscribes/state"}:             {feature: HostFeatureSubscribeControl},

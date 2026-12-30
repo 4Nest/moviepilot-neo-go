@@ -17,7 +17,82 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
+	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
+
+// SiteUserDataRefreshTrigger 枚举常量（用于 site.userdata.refreshed 脱敏事件载荷）。
+const (
+	SiteUserDataRefreshTriggerScheduler = "scheduler"
+	SiteUserDataRefreshTriggerManual    = "manual"
+	SiteUserDataRefreshTriggerPlugin    = "plugin"
+)
+
+type siteUserDataRefreshTriggerCtxKey struct{}
+
+// WithSiteUserDataRefreshTrigger 在上下文中注入站点用户数据刷新触发来源枚举（scheduler / manual / plugin）。
+func WithSiteUserDataRefreshTrigger(ctx context.Context, trigger string) context.Context {
+	norm := normalizeSiteUserDataRefreshTrigger(trigger)
+	return context.WithValue(ctx, siteUserDataRefreshTriggerCtxKey{}, norm)
+}
+
+func normalizeSiteUserDataRefreshTrigger(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case SiteUserDataRefreshTriggerScheduler:
+		return SiteUserDataRefreshTriggerScheduler
+	case SiteUserDataRefreshTriggerPlugin:
+		return SiteUserDataRefreshTriggerPlugin
+	default:
+		return SiteUserDataRefreshTriggerManual
+	}
+}
+
+func siteUserDataRefreshTriggerFromContext(ctx context.Context) string {
+	if ctx != nil {
+		if v, ok := ctx.Value(siteUserDataRefreshTriggerCtxKey{}).(string); ok && strings.TrimSpace(v) != "" {
+			return normalizeSiteUserDataRefreshTrigger(v)
+		}
+	}
+	return SiteUserDataRefreshTriggerManual
+}
+
+// SiteUserDataFailureRepository 为 SiteRepository 的可选扩展接口：
+// 记录站点用户数据刷新失败尝试（写入带 err_msg 的失败记录行，绝不覆盖历史成功快照）。
+type SiteUserDataFailureRepository interface {
+	SaveSiteUserDataFailure(ctx context.Context, domain, siteName, errMsg string, at time.Time) error
+}
+
+// SiteUserDataRefreshItemResult 描述单站点本次刷新尝试的严格脱敏结果摘要。
+type SiteUserDataRefreshItemResult struct {
+	SiteID    int64
+	OK        bool
+	ErrorCode string
+}
+
+// SiteUserDataBatchRefreshResult 汇总一次受控站点用户数据批量刷新的脱敏统计与单站结果。
+type SiteUserDataBatchRefreshResult struct {
+	Scope          string
+	RequestedCount int
+	SucceededCount int
+	FailedCount    int
+	SkippedCount   int
+	Coalesced      bool
+	RefreshedAt    time.Time
+	Results        []SiteUserDataRefreshItemResult
+}
+
+type siteUserDataAllFlight struct {
+	done  chan struct{}
+	res   []*indexer.SiteUserData
+	batch *SiteUserDataBatchRefreshResult
+	err   error
+}
+
+type siteUserDataSingleFlight struct {
+	done    chan struct{}
+	ud      *indexer.SiteUserData
+	err     error
+	errCode string
+}
 
 // SiteRepository 抽象站点配置与用户数据的持久化读写（由 L4 绑定 internal/db）。
 type SiteRepository interface {
@@ -53,6 +128,9 @@ type SiteChain struct {
 	logger          *slog.Logger
 	ccSyncMu        sync.Mutex
 	msgCheckMu      sync.Mutex
+	udRefreshMu     sync.Mutex
+	udRefreshAllFly *siteUserDataAllFlight
+	udRefreshSite   map[int64]*siteUserDataSingleFlight
 	proxyPoolMu     sync.Mutex
 	directTransport *http.Transport
 	proxyTransport  *http.Transport
@@ -1856,23 +1934,202 @@ func sanitizeLivenessDetail(raw string, secrets ...string) string {
 	return s
 }
 
-// RefreshAllUserData 并发刷新所有已激活站点的用户数据并维护熔断哨兵状态。
+func (c *SiteChain) recordSiteUserDataFailure(ctx context.Context, site *indexer.ResolvedSite, errMsg string) {
+	if c == nil || c.repo == nil || site == nil {
+		return
+	}
+	failRepo, ok := c.repo.(SiteUserDataFailureRepository)
+	if !ok || failRepo == nil {
+		return
+	}
+	dom := firstNonEmptyStr(site.Def.Domain, site.Runtime.Domain)
+	name := firstNonEmptyStr(site.Runtime.Name, site.Def.Name, dom)
+	cleanErr := sanitizeLivenessDetail(errMsg, site.Runtime.Cookie, site.Runtime.APIKey, site.Runtime.Token, site.Runtime.Passkey)
+	if cleanErr == "" {
+		cleanErr = "刷新站点用户数据失败"
+	}
+	_ = failRepo.SaveSiteUserDataFailure(ctx, dom, name, cleanErr, time.Now())
+}
+
+func (c *SiteChain) publishSiteUserDataRefreshed(
+	ctx context.Context,
+	scope string,
+	singleSiteID int64,
+	siteIDs []int64,
+	succeededCount int,
+	failedCount int,
+	refreshedAt time.Time,
+) {
+	if c == nil || c.events == nil {
+		return
+	}
+	if refreshedAt.IsZero() {
+		refreshedAt = time.Now().UTC()
+	}
+	payload := pluginsdk.SiteUserDataRefreshedEventData{
+		Scope:          scope,
+		SucceededCount: max(0, succeededCount),
+		FailedCount:    max(0, failedCount),
+		Trigger:        siteUserDataRefreshTriggerFromContext(ctx),
+		RefreshedAt:    refreshedAt.UTC().Format(time.RFC3339),
+	}
+	if scope == "site" && singleSiteID > 0 {
+		payload.SiteID = singleSiteID
+	} else if len(siteIDs) > 0 {
+		seen := make(map[int64]struct{}, len(siteIDs))
+		dedup := make([]int64, 0, len(siteIDs))
+		for _, id := range siteIDs {
+			if id <= 0 {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			dedup = append(dedup, id)
+		}
+		sort.Slice(dedup, func(i, j int) bool { return dedup[i] < dedup[j] })
+		payload.SiteIDs = dedup
+	}
+	c.events.Publish(ctx, domain.EventSiteUserDataRefreshed, payload)
+}
+
+func (c *SiteChain) refreshSingleResolvedSiteOnce(ctx context.Context, site *indexer.ResolvedSite, proxyCli *http.Client) (*indexer.SiteUserData, string, error) {
+	if site == nil {
+		return nil, pluginsdk.SiteUserDataErrorUnknown, fmt.Errorf("站点配置为空")
+	}
+	siteID := site.Runtime.ID
+	if siteID > 0 {
+		c.udRefreshMu.Lock()
+		if c.udRefreshSite == nil {
+			c.udRefreshSite = make(map[int64]*siteUserDataSingleFlight)
+		}
+		if existing, ok := c.udRefreshSite[siteID]; ok {
+			c.udRefreshMu.Unlock()
+			select {
+			case <-existing.done:
+				return existing.ud, existing.errCode, existing.err
+			case <-ctx.Done():
+				return nil, pluginsdk.SiteUserDataErrorTimeout, ctx.Err()
+			}
+		}
+		flight := &siteUserDataSingleFlight{done: make(chan struct{})}
+		c.udRefreshSite[siteID] = flight
+		c.udRefreshMu.Unlock()
+
+		defer func() {
+			c.udRefreshMu.Lock()
+			if c.udRefreshSite[siteID] == flight {
+				delete(c.udRefreshSite, siteID)
+			}
+			c.udRefreshMu.Unlock()
+			close(flight.done)
+		}()
+
+		ud, errCode, uerr := c.executeSingleSiteUserDataRefresh(ctx, site, proxyCli)
+		flight.ud = ud
+		flight.errCode = errCode
+		flight.err = uerr
+		return ud, errCode, uerr
+	}
+	return c.executeSingleSiteUserDataRefresh(ctx, site, proxyCli)
+}
+
+func (c *SiteChain) executeSingleSiteUserDataRefresh(ctx context.Context, site *indexer.ResolvedSite, proxyCli *http.Client) (*indexer.SiteUserData, string, error) {
+	startAt := time.Now()
+	siteLabel := firstNonEmptyStr(site.Runtime.Name, site.Def.Name, site.Def.Domain)
+	cli := c.selectSiteClient(site, proxyCli)
+	ud, uerr := c.userdata.FetchAndParseWithClient(ctx, cli, site)
+	if uerr == nil && ud != nil && (ud.AuthFailed || strings.TrimSpace(ud.ErrMsg) != "") {
+		msg := strings.TrimSpace(ud.ErrMsg)
+		if msg == "" {
+			msg = "站点鉴权失效"
+		}
+		uerr = errors.New(msg)
+	}
+	if uerr == nil && indexer.IsEmptyUserData(ud) {
+		uerr = errors.New("站点返回异常页面，未提取到有效用户信息")
+	}
+	if uerr != nil {
+		authFailed := (ud != nil && ud.AuthFailed) || indexer.IsAuthFailedError(uerr)
+		if c.sentinel != nil {
+			c.sentinel.RecordFailure(ctx, site.Def.Domain, redactErrorQueryParams(uerr.Error()), authFailed)
+		}
+		c.recordSiteUserDataFailure(ctx, site, uerr.Error())
+		if c.logger != nil && !c.userdata.HasLogger() {
+			c.logger.WarnContext(ctx, fmt.Sprintf("刷新站点[%s]用户数据失败", siteLabel),
+				"site", siteLabel, "domain", site.Def.Domain, "span_ms", time.Since(startAt).Milliseconds(), "error", uerr.Error())
+		}
+		errCode := pluginsdk.ClassifySiteUserDataErrorCode(uerr.Error())
+		if authFailed && errCode == pluginsdk.SiteUserDataErrorUnknown {
+			errCode = pluginsdk.SiteUserDataErrorAuthFailed
+		}
+		return nil, errCode, uerr
+	}
+	if c.sentinel != nil {
+		c.sentinel.RecordSuccess(site.Def.Domain)
+	}
+	if c.repo != nil && ud != nil {
+		_ = c.repo.SaveSiteUserData(ctx, ud)
+	}
+	return ud, "", nil
+}
+
+// RefreshAllUserData 并发刷新所有已激活站点的用户数据并维护熔断哨兵状态（带全量并发合并，并在完成后发布一条汇总脱敏事件）。
 func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) ([]*indexer.SiteUserData, error) {
+	res, _, err := c.refreshAllUserDataInternal(ctx, maxConcurrency)
+	return res, err
+}
+
+func (c *SiteChain) refreshAllUserDataInternal(ctx context.Context, maxConcurrency int) ([]*indexer.SiteUserData, *SiteUserDataBatchRefreshResult, error) {
 	if maxConcurrency <= 0 {
 		maxConcurrency = 4
 	}
+	if c.userdata == nil {
+		return nil, nil, fmt.Errorf("UserDataEngine 未装配")
+	}
+
+	c.udRefreshMu.Lock()
+	if existing := c.udRefreshAllFly; existing != nil {
+		c.udRefreshMu.Unlock()
+		select {
+		case <-existing.done:
+			if existing.batch != nil {
+				cp := *existing.batch
+				cp.Coalesced = true
+				cp.Results = append([]SiteUserDataRefreshItemResult(nil), existing.batch.Results...)
+				return existing.res, &cp, existing.err
+			}
+			return existing.res, nil, existing.err
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+	flight := &siteUserDataAllFlight{done: make(chan struct{})}
+	c.udRefreshAllFly = flight
+	c.udRefreshMu.Unlock()
+
+	defer func() {
+		c.udRefreshMu.Lock()
+		if c.udRefreshAllFly == flight {
+			c.udRefreshAllFly = nil
+		}
+		c.udRefreshMu.Unlock()
+		close(flight.done)
+	}()
+
 	sites, err := c.ResolveActiveSites(ctx, nil)
 	if err != nil {
-		return nil, err
-	}
-	if c.userdata == nil {
-		return nil, fmt.Errorf("UserDataEngine 未装配")
+		flight.err = err
+		return nil, nil, err
 	}
 
 	startAt := time.Now()
 	var (
 		mu             sync.Mutex
 		results        []*indexer.SiteUserData
+		itemResults    []SiteUserDataRefreshItemResult
+		targetSiteIDs  []int64
 		failedCount    int
 		failedNames    []string
 		circuitSkipped []string
@@ -1887,10 +2144,22 @@ func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) 
 		if st.Def.Public {
 			continue
 		}
+		if st.Runtime.ID > 0 {
+			targetSiteIDs = append(targetSiteIDs, st.Runtime.ID)
+		}
 		siteLabel := firstNonEmptyStr(st.Runtime.Name, st.Def.Name, st.Def.Domain)
 		if c.sentinel != nil {
 			if open, _ := c.sentinel.IsCircuitOpen(st.Def.Domain, true); open {
 				circuitSkipped = append(circuitSkipped, siteLabel)
+				if st.Runtime.ID > 0 {
+					mu.Lock()
+					itemResults = append(itemResults, SiteUserDataRefreshItemResult{
+						SiteID:    st.Runtime.ID,
+						OK:        false,
+						ErrorCode: pluginsdk.SiteUserDataErrorRateLimited,
+					})
+					mu.Unlock()
+				}
 				continue
 			}
 		}
@@ -1903,45 +2172,40 @@ func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) 
 			case <-ctx.Done():
 				return
 			}
-			cli := c.selectSiteClient(site, proxyCli)
-			ud, uerr := c.userdata.FetchAndParseWithClient(ctx, cli, site)
-			if uerr == nil && ud != nil && (ud.AuthFailed || strings.TrimSpace(ud.ErrMsg) != "") {
-				msg := strings.TrimSpace(ud.ErrMsg)
-				if msg == "" {
-					msg = "站点鉴权失效"
-				}
-				uerr = errors.New(msg)
-			}
-			if uerr == nil && indexer.IsEmptyUserData(ud) {
-				uerr = errors.New("站点返回异常页面，未提取到有效用户信息")
-			}
+			ud, errCode, uerr := c.refreshSingleResolvedSiteOnce(ctx, site, proxyCli)
 			if uerr != nil {
-				if c.sentinel != nil {
-					authFailed := (ud != nil && ud.AuthFailed) || indexer.IsAuthFailedError(uerr)
-					c.sentinel.RecordFailure(ctx, site.Def.Domain, redactErrorQueryParams(uerr.Error()), authFailed)
-				}
-				if c.logger != nil && !c.userdata.HasLogger() {
-					c.logger.WarnContext(ctx, fmt.Sprintf("刷新站点[%s]用户数据失败", label),
-						"site", label, "domain", site.Def.Domain, "error", uerr.Error())
-				}
 				mu.Lock()
 				failedCount++
 				failedNames = append(failedNames, label)
+				if site.Runtime.ID > 0 {
+					itemResults = append(itemResults, SiteUserDataRefreshItemResult{
+						SiteID:    site.Runtime.ID,
+						OK:        false,
+						ErrorCode: errCode,
+					})
+				}
 				mu.Unlock()
 				return
 			}
-			if c.sentinel != nil {
-				c.sentinel.RecordSuccess(site.Def.Domain)
-			}
-			if c.repo != nil && ud != nil {
-				_ = c.repo.SaveSiteUserData(ctx, ud)
-			}
 			mu.Lock()
 			results = append(results, ud)
+			if site.Runtime.ID > 0 {
+				itemResults = append(itemResults, SiteUserDataRefreshItemResult{
+					SiteID: site.Runtime.ID,
+					OK:     true,
+				})
+			}
 			mu.Unlock()
 		}(st, siteLabel)
 	}
 	wg.Wait()
+	sort.Slice(itemResults, func(i, j int) bool {
+		return itemResults[i].SiteID < itemResults[j].SiteID
+	})
+	refreshedAt := time.Now().UTC()
+	if len(targetSiteIDs) > 0 || len(results) > 0 || failedCount > 0 {
+		c.publishSiteUserDataRefreshed(ctx, "all", 0, targetSiteIDs, len(results), failedCount, refreshedAt)
+	}
 	if c.logger != nil && (len(results) > 0 || failedCount > 0 || len(circuitSkipped) > 0) {
 		sort.Strings(failedNames)
 		sort.Strings(circuitSkipped)
@@ -1969,7 +2233,180 @@ func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) 
 			c.logger.InfoContext(ctx, msg, attrs...)
 		}
 	}
-	return results, nil
+	batch := &SiteUserDataBatchRefreshResult{
+		Scope:          "all",
+		RequestedCount: len(targetSiteIDs),
+		SucceededCount: len(results),
+		FailedCount:    failedCount,
+		SkippedCount:   len(circuitSkipped),
+		RefreshedAt:    refreshedAt,
+		Results:        itemResults,
+	}
+	flight.res = results
+	flight.batch = batch
+	return results, batch, nil
+}
+
+// RefreshSitesUserData 按指定受管站点 ID 列表（空列表表示全量）受控并发刷新站点用户数据，
+// 共享全量/单站并发合并，并在完成后仅发布一条汇总脱敏 site.userdata.refreshed 事件。
+func (c *SiteChain) RefreshSitesUserData(ctx context.Context, siteIDs []int64, maxConcurrency int) (*SiteUserDataBatchRefreshResult, error) {
+	if maxConcurrency <= 0 {
+		maxConcurrency = 3
+	}
+	if maxConcurrency > 4 {
+		maxConcurrency = 4
+	}
+	if c.userdata == nil {
+		return nil, fmt.Errorf("UserDataEngine 未装配")
+	}
+	if len(siteIDs) == 0 {
+		_, batch, err := c.refreshAllUserDataInternal(ctx, maxConcurrency)
+		return batch, err
+	}
+
+	// 去重并升序排列目标站点 ID
+	seen := make(map[int64]struct{}, len(siteIDs))
+	normIDs := make([]int64, 0, len(siteIDs))
+	for _, id := range siteIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		normIDs = append(normIDs, id)
+	}
+	sort.Slice(normIDs, func(i, j int) bool { return normIDs[i] < normIDs[j] })
+	if len(normIDs) == 0 {
+		_, batch, err := c.refreshAllUserDataInternal(ctx, maxConcurrency)
+		return batch, err
+	}
+
+	resolvedSites, err := c.ResolveActiveSites(ctx, normIDs)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[int64]*indexer.ResolvedSite, len(resolvedSites))
+	for _, st := range resolvedSites {
+		if st != nil && st.Runtime.ID > 0 {
+			byID[st.Runtime.ID] = st
+		}
+	}
+
+	var (
+		mu             sync.Mutex
+		itemResults    = make([]SiteUserDataRefreshItemResult, 0, len(normIDs))
+		succeededCount int
+		failedCount    int
+		skippedCount   int
+		sem            = make(chan struct{}, maxConcurrency)
+		wg             sync.WaitGroup
+	)
+	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 0)
+	if closeProxy != nil {
+		defer closeProxy()
+	}
+
+	type runnableSite struct {
+		site *indexer.ResolvedSite
+		id   int64
+	}
+	runnable := make([]runnableSite, 0, len(normIDs))
+	// 先序独立完成预过滤与跳过汇总，避免在并发 goroutine 写入 itemResults 期间于主循环无锁追加产生 DATA RACE
+	for _, id := range normIDs {
+		st, ok := byID[id]
+		if !ok || st == nil {
+			skippedCount++
+			itemResults = append(itemResults, SiteUserDataRefreshItemResult{
+				SiteID:    id,
+				OK:        false,
+				ErrorCode: pluginsdk.SiteUserDataErrorSiteDisabled,
+			})
+			continue
+		}
+		if st.Def.Public {
+			skippedCount++
+			itemResults = append(itemResults, SiteUserDataRefreshItemResult{
+				SiteID:    id,
+				OK:        false,
+				ErrorCode: pluginsdk.SiteUserDataErrorUnsupported,
+			})
+			continue
+		}
+		if c.sentinel != nil {
+			if open, _ := c.sentinel.IsCircuitOpen(st.Def.Domain, true); open {
+				skippedCount++
+				itemResults = append(itemResults, SiteUserDataRefreshItemResult{
+					SiteID:    id,
+					OK:        false,
+					ErrorCode: pluginsdk.SiteUserDataErrorRateLimited,
+				})
+				continue
+			}
+		}
+		runnable = append(runnable, runnableSite{site: st, id: id})
+	}
+
+	for _, target := range runnable {
+		wg.Add(1)
+		go func(site *indexer.ResolvedSite, sid int64) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				mu.Lock()
+				failedCount++
+				itemResults = append(itemResults, SiteUserDataRefreshItemResult{
+					SiteID:    sid,
+					OK:        false,
+					ErrorCode: pluginsdk.SiteUserDataErrorTimeout,
+				})
+				mu.Unlock()
+				return
+			}
+			_, errCode, uerr := c.refreshSingleResolvedSiteOnce(ctx, site, proxyCli)
+			mu.Lock()
+			if uerr != nil {
+				failedCount++
+				itemResults = append(itemResults, SiteUserDataRefreshItemResult{
+					SiteID:    sid,
+					OK:        false,
+					ErrorCode: errCode,
+				})
+			} else {
+				succeededCount++
+				itemResults = append(itemResults, SiteUserDataRefreshItemResult{
+					SiteID: sid,
+					OK:     true,
+				})
+			}
+			mu.Unlock()
+		}(target.site, target.id)
+	}
+	wg.Wait()
+
+	sort.Slice(itemResults, func(i, j int) bool {
+		return itemResults[i].SiteID < itemResults[j].SiteID
+	})
+	scope := "sites"
+	var singleID int64
+	if len(normIDs) == 1 {
+		scope = "site"
+		singleID = normIDs[0]
+	}
+	refreshedAt := time.Now().UTC()
+	c.publishSiteUserDataRefreshed(ctx, scope, singleID, normIDs, succeededCount, failedCount, refreshedAt)
+	return &SiteUserDataBatchRefreshResult{
+		Scope:          scope,
+		RequestedCount: len(normIDs),
+		SucceededCount: succeededCount,
+		FailedCount:    failedCount,
+		SkippedCount:   skippedCount,
+		RefreshedAt:    refreshedAt,
+		Results:        itemResults,
+	}, nil
 }
 
 // RefreshSingleUserData 按站点域名或 ID 刷新单个站点的用户数据并持久化至 siteuserdata。
@@ -2010,34 +2447,13 @@ func (c *SiteChain) RefreshSingleUserData(ctx context.Context, domainOrID string
 	if closeProxy != nil {
 		defer closeProxy()
 	}
-	ud, uerr := c.userdata.FetchAndParseWithClient(ctx, c.selectSiteClient(matched, proxyCli), matched)
-	if uerr == nil && ud != nil && (ud.AuthFailed || strings.TrimSpace(ud.ErrMsg) != "") {
-		msg := strings.TrimSpace(ud.ErrMsg)
-		if msg == "" {
-			msg = "站点鉴权失效"
-		}
-		uerr = errors.New(msg)
-	}
-	if uerr == nil && indexer.IsEmptyUserData(ud) {
-		uerr = errors.New("站点返回异常页面，未提取到有效用户信息")
-	}
+	ud, _, uerr := c.refreshSingleResolvedSiteOnce(ctx, matched, proxyCli)
+	refreshedAt := time.Now().UTC()
 	if uerr != nil {
-		if c.sentinel != nil {
-			authFailed := (ud != nil && ud.AuthFailed) || indexer.IsAuthFailedError(uerr)
-			c.sentinel.RecordFailure(ctx, matched.Def.Domain, redactErrorQueryParams(uerr.Error()), authFailed)
-		}
-		if c.logger != nil && !c.userdata.HasLogger() {
-			c.logger.WarnContext(ctx, fmt.Sprintf("刷新站点[%s]用户数据失败", siteLabel),
-				"site", siteLabel, "domain", matched.Def.Domain, "span_ms", time.Since(startAt).Milliseconds(), "error", uerr.Error())
-		}
+		c.publishSiteUserDataRefreshed(ctx, "site", matched.Runtime.ID, nil, 0, 1, refreshedAt)
 		return nil, uerr
 	}
-	if c.sentinel != nil {
-		c.sentinel.RecordSuccess(matched.Def.Domain)
-	}
-	if c.repo != nil && ud != nil {
-		_ = c.repo.SaveSiteUserData(ctx, ud)
-	}
+	c.publishSiteUserDataRefreshed(ctx, "site", matched.Runtime.ID, nil, 1, 0, refreshedAt)
 	if c.logger != nil && ud != nil {
 		c.logger.InfoContext(ctx, fmt.Sprintf("刷新站点[%s]用户数据成功", siteLabel),
 			"site", siteLabel, "domain", matched.Def.Domain, "schema", ud.Schema,

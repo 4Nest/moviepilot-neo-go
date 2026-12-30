@@ -18,26 +18,28 @@ const (
 	EventSubscribeDeleted    = "subscribe.deleted"
 	EventDownloadAdded       = "download.added"
 	EventDownloadFileDeleted = "download.file_deleted"
-	EventMediaScraped        = "media.scraped"
-	EventMessageAction       = "message.action"
-	EventPluginAction        = "plugin.action"
-	EventNoticeMessage       = "notice.message"
+	EventMediaScraped          = "media.scraped"
+	EventMessageAction         = "message.action"
+	EventPluginAction          = "plugin.action"
+	EventNoticeMessage         = "notice.message"
+	EventSiteUserDataRefreshed = "site.userdata.refreshed"
 )
 
 var knownPluginEvents = map[string]struct{}{
-	EventTransferComplete:    {},
-	EventTransferFailed:      {},
-	EventSubscribeAdded:      {},
-	EventSubscribeMatched:    {},
-	EventSubscribeModified:   {},
-	EventSubscribeComplete:   {},
-	EventSubscribeDeleted:    {},
-	EventDownloadAdded:       {},
-	EventDownloadFileDeleted: {},
-	EventMediaScraped:        {},
-	EventMessageAction:       {},
-	EventPluginAction:        {},
-	EventNoticeMessage:       {},
+	EventTransferComplete:      {},
+	EventTransferFailed:        {},
+	EventSubscribeAdded:        {},
+	EventSubscribeMatched:      {},
+	EventSubscribeModified:     {},
+	EventSubscribeComplete:     {},
+	EventSubscribeDeleted:      {},
+	EventDownloadAdded:         {},
+	EventDownloadFileDeleted:   {},
+	EventMediaScraped:          {},
+	EventMessageAction:         {},
+	EventPluginAction:          {},
+	EventNoticeMessage:         {},
+	EventSiteUserDataRefreshed: {},
 }
 
 // IsKnownPluginEvent 判断事件名是否属于 Plugin API v1 标准可订阅事件。
@@ -62,6 +64,7 @@ func KnownPluginEvents() []string {
 		EventMessageAction,
 		EventPluginAction,
 		EventNoticeMessage,
+		EventSiteUserDataRefreshed,
 	}
 }
 
@@ -295,4 +298,18 @@ type DownloadFileDeletedEventData struct {
 	DownloadHistoryID int64  `json:"download_history_id,omitempty"`
 	TorrentsDeleted   int    `json:"torrents_deleted,omitempty"`
 	RemovedFiles      int64  `json:"removed_files,omitempty"`
+}
+
+// SiteUserDataRefreshedEventData 是 site.userdata.refreshed 事件的标准脱敏载荷 DTO。
+// 仅包含刷新范围、受管站点数字 ID、脱敏计数、触发源枚举与 RFC3339 时间戳；
+// 严禁包含站点域名、URL、Cookie、Passkey、API Key 或原始错误文本。
+// 订阅该事件需同时在 manifest 中声明并获授 site:userdata:read 权限（Fail-Closed）。
+type SiteUserDataRefreshedEventData struct {
+	Scope          string  `json:"scope"`                 // "all" | "site" | "sites"
+	SiteID         int64   `json:"site_id,omitempty"`     // 单站刷新时的受管站点 ID
+	SiteIDs        []int64 `json:"site_ids,omitempty"`    // 多站或全量刷新涉及的受管站点 ID 列表（升序去重）
+	SucceededCount int     `json:"succeeded_count"`       // 本次刷新成功站点数
+	FailedCount    int     `json:"failed_count"`          // 本次刷新失败站点数
+	Trigger        string  `json:"trigger"`               // "scheduler" | "manual" | "plugin"
+	RefreshedAt    string  `json:"refreshed_at"`          // RFC3339 时间戳
 }

@@ -222,20 +222,22 @@ func TestSiteProxySelector_SpiderRegistryHTMLSpiderAndUserData(t *testing.T) {
 		t.Fatalf("HTMLSpider Proxy=true 应命中 proxyB 第 3 次，实际=%d", proxyBHits.Load())
 	}
 
-	// 4. UserDataEngine.FetchAndParse：Proxy=true 命中 proxyB，Proxy=false 直连
+	// 4. UserDataEngine.FetchAndParse：Proxy=true 命中 proxyB（含主请求及按需 NexusPHP 详情补全），Proxy=false 全程直连
+	beforeUDProxy := proxyBHits.Load()
 	udProxy, err := udEng.FetchAndParse(ctx, htmlSite(true))
 	if err != nil || udProxy == nil || udProxy.Username != "tester" {
 		t.Fatalf("UserDataEngine 代理拉取失败: err=%v ud=%+v", err, udProxy)
 	}
-	if proxyBHits.Load() != 4 {
-		t.Fatalf("UserDataEngine Proxy=true 应命中 proxyB 第 4 次，实际=%d", proxyBHits.Load())
+	afterUDProxy := proxyBHits.Load()
+	if afterUDProxy <= beforeUDProxy {
+		t.Fatalf("UserDataEngine Proxy=true 应命中 proxyB，before=%d after=%d", beforeUDProxy, afterUDProxy)
 	}
 	udDirect, err := udEng.FetchAndParse(ctx, htmlSite(false))
 	if err != nil || udDirect == nil || udDirect.Username != "tester" {
 		t.Fatalf("UserDataEngine 直连拉取失败: err=%v ud=%+v", err, udDirect)
 	}
-	if proxyBHits.Load() != 4 {
-		t.Fatalf("UserDataEngine Proxy=false 必须直连不经过代理，实际 proxyB=%d", proxyBHits.Load())
+	if proxyBHits.Load() != afterUDProxy {
+		t.Fatalf("UserDataEngine Proxy=false 必须直连不经过代理，期望 proxyB=%d，实际=%d", afterUDProxy, proxyBHits.Load())
 	}
 	if targetHits.Load() < 7 {
 		t.Fatalf("目标站总命中次数异常: %d", targetHits.Load())
