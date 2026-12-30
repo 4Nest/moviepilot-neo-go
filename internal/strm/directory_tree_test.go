@@ -49,3 +49,27 @@ func TestGeneratorDirectoryTreeModeWritesAndSkipsUnchanged(t *testing.T) {
 		t.Fatalf("second run want unchanged=2: err=%v st=%+v", err, st2)
 	}
 }
+
+func TestResolveExportDirTreeRelPath(t *testing.T) {
+	const root = "/媒体库/已整理/动漫原创"
+	cases := []struct {
+		raw     string
+		want    string
+		matched bool
+	}{
+		{"动漫原创", "", true},                // 根目录自身节点：跳过，不是 unmatched
+		{"已整理", "", true},                 // cloudRoot 祖先节点：跳过
+		{"已整理/动漫原创", "", true},            // 含祖先前缀的根节点：跳过
+		{"已整理/动漫原创/A.mkv", "A.mkv", true}, // 导出自更上层根
+		{"动漫原创/Sub/B.mkv", "Sub/B.mkv", true},
+		{"媒体库/已整理/动漫原创/A.mkv", "A.mkv", true},
+		{"其他目录/A.mkv", "", false},
+		{"动漫原创/../../etc/passwd", "", false},
+	}
+	for _, tc := range cases {
+		got, matched := ResolveExportDirTreeRelPath(tc.raw, root)
+		if got != tc.want || matched != tc.matched {
+			t.Errorf("ResolveExportDirTreeRelPath(%q)=%q,%v want=%q,%v", tc.raw, got, matched, tc.want, tc.matched)
+		}
+	}
+}

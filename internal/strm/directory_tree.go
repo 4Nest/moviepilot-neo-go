@@ -16,6 +16,72 @@ const GenerateModeDirectoryTree GenerateMode = "directory_tree"
 // 与 CloudDirLister 的逐目录列举不同，它一次返回整棵树（已由 L4 按 cloud_file_cache 补全元数据）。
 type CloudTreeLister func(ctx context.Context, storageSlug, cid, cloudRoot string) ([]CloudEntry, error)
 
+// ResolveExportDirTreeRelPath 把 115 export_dir 导出的一条路径解析成相对 cloudRoot 的路径。
+// matched=false 表示无法归属到该根（调用方应计入异常）；
+// matched=true 且 rel=="" 表示该条目是根目录自身或其祖先目录节点，应直接跳过（不是异常）。
+func ResolveExportDirTreeRelPath(raw, cloudRoot string) (rel string, matched bool) {
+	cleanRaw := path.Clean(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
+	if cleanRaw == "" || cleanRaw == "." || cleanRaw == "/" {
+		return "", true
+	}
+	root := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(cloudRoot), "/"))
+	if root == "/" || root == "." {
+		return strings.Trim(cleanRaw, "/"), true
+	}
+	rootTrim := strings.Trim(root, "/")
+	rawTrim := strings.Trim(cleanRaw, "/")
+	if rawTrim == rootTrim {
+		return "", true
+	}
+	if strings.HasPrefix(rawTrim, rootTrim+"/") {
+		return safeExportDirRel(strings.TrimPrefix(rawTrim, rootTrim+"/"))
+	}
+	rs := strings.Split(rawTrim, "/")
+	cs := strings.Split(rootTrim, "/")
+	rootName := cs[len(cs)-1]
+	for i, seg := range rs {
+		if seg != rootName {
+			continue
+		}
+		if i == len(rs)-1 {
+			return "", true
+		}
+		return safeExportDirRel(strings.Join(rs[i+1:], "/"))
+	}
+	// 导出树可能从 cloudRoot 的祖先开始（例如「已整理」「已整理/动画电影」），这些节点应跳过而不是算异常。
+	if isExportDirAncestorSegments(rs, cs) {
+		return "", true
+	}
+	return "", false
+}
+
+func safeExportDirRel(rel string) (string, bool) {
+	clean := path.Clean(rel)
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") || strings.ContainsRune(clean, 0) {
+		return "", false
+	}
+	return clean, true
+}
+
+func isExportDirAncestorSegments(raw, root []string) bool {
+	if len(raw) == 0 || len(raw) >= len(root) {
+		return false
+	}
+	for start := 0; start+len(raw) <= len(root); start++ {
+		ok := true
+		for i := range raw {
+			if raw[i] != root[start+i] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
 // SetTreeLister 注入目录树导出器（nil 时 directory_tree 模式报错，不影响原三种模式）。
 func (g *Generator) SetTreeLister(fn CloudTreeLister) {
 	if g == nil {

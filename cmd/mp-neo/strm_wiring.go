@@ -734,8 +734,6 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 			logger.InfoContext(ctx, fmt.Sprintf("115 export_dir 路径过滤开始：paths=%d cloudRoot=%s", len(paths), cloudRoot),
 				"paths", len(paths), "cloud_root", cloudRoot)
 		}
-		rootName := path.Base(path.Clean(cloudRoot))
-		rootPrefix := strings.Trim(strings.TrimLeft(strings.TrimSpace(cloudRoot), "/"), "/")
 		type expCandidate struct {
 			name string
 			full string
@@ -744,39 +742,12 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 		seen := make(map[string]struct{}, len(paths))
 		unmatched := 0
 		for _, raw := range paths {
-			cleanRaw := path.Clean(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
-			if cleanRaw == "." || cleanRaw == "" || cleanRaw == "/" {
+			rel, matched := strm.ResolveExportDirTreeRelPath(raw, cloudRoot)
+			if !matched {
+				unmatched++
 				continue
-			}
-			rel := ""
-			if rootName != "" && rootName != "/" && rootName != "." {
-				segs := strings.Split(strings.TrimLeft(cleanRaw, "/"), "/")
-				for si, seg := range segs {
-					if seg != rootName {
-						continue
-					}
-					if si < len(segs)-1 {
-						rel = strings.Join(segs[si+1:], "/")
-					}
-					break
-				}
-			}
-			if rel == "" && rootPrefix != "" {
-				trimmed := strings.TrimLeft(cleanRaw, "/")
-				if strings.HasPrefix(trimmed, rootPrefix+"/") {
-					rel = strings.TrimPrefix(trimmed, rootPrefix+"/")
-				}
-			}
-			if rel == "" && rootPrefix == "" {
-				rel = strings.TrimLeft(cleanRaw, "/")
 			}
 			if rel == "" {
-				unmatched++
-				continue
-			}
-			rel = path.Clean(rel)
-			if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") {
-				unmatched++
 				continue
 			}
 			name := path.Base(rel)
@@ -790,7 +761,6 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 			seen[full] = struct{}{}
 			candidates = append(candidates, expCandidate{name: name, full: full})
 		}
-
 		cacheByPath := map[string]db.CloudFileCacheRecord{}
 		if database != nil && len(candidates) > 0 {
 			allPaths := make([]string, 0, len(candidates))

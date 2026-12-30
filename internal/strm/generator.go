@@ -78,7 +78,7 @@ type GenerateRequest struct {
 	StagingPrefixes []string             `json:"staging_prefixes,omitempty"`
 	Filter          StrmFilterConfig     `json:"filter,omitempty"`
 	DeleteFuse      StrmDeleteFuseConfig `json:"delete_fuse,omitempty"`
-	NumThreads      int                  `json:"num_threads,omitempty"` // 目录树模式写入并发（SA num_threads=8；0 = 串行）
+	NumThreads      int                  `json:"num_threads,omitempty"` // 目录树模式写入并发（0 = 串行）
 }
 
 // GenerateStatus 描述当前/最近一次 STRM 生成任务的实时进度快照。

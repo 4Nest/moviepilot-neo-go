@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// StrmDeleteFuseConfig 是 STRM sync_clean 的“删除熔断保护”配置：
+// StrmDeleteFuseConfig 是 STRM 删除熔断保护配置：
 // 单轮待删除文件数 / 比例超过阈值时，整轮停止删除并等待人工确认，防止网盘异常/掉盘导致误清本地媒体库。
 type StrmDeleteFuseConfig struct {
 	Enabled    bool    `json:"delete_fuse_enabled"`
@@ -60,7 +60,7 @@ func (c StrmDeleteFuseConfig) ShouldTrip(deleting, total int) bool {
 		return false
 	}
 	countHit := c.MaxCount > 0 && deleting > c.MaxCount
-	percentHit := total > 0 && float64(deleting)*100/float64(total) > c.MaxPercent
+	percentHit := deleting > 0 && (total <= 0 || float64(deleting)*100/float64(total) > c.MaxPercent)
 	switch mode {
 	case "count":
 		return countHit
@@ -74,10 +74,10 @@ func (c StrmDeleteFuseConfig) ShouldTrip(deleting, total int) bool {
 }
 
 func (c StrmDeleteFuseConfig) TripMessage(deleting, total int) string {
-	pct := 0.0
+	pct := 100.0
 	if total > 0 {
 		pct = float64(deleting) * 100 / float64(total)
 	}
-	return fmt.Sprintf("STRM sync_clean 删除熔断触发：本轮待删除 %d / 共 %d 个 .strm（%.2f%%），超过阈值（max_count=%d, max_percent=%.1f%%, mode=%s），已跳过删除等待人工确认",
+	return fmt.Sprintf("STRM 删除熔断触发：本轮待删除 %d / 共 %d 个 .strm（%.2f%%），超过阈值（max_count=%d, max_percent=%.1f%%, mode=%s），已跳过删除等待人工确认",
 		deleting, total, pct, c.MaxCount, c.MaxPercent, c.Mode)
 }

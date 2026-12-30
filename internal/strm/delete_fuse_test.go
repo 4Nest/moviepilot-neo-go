@@ -52,3 +52,14 @@ func TestStrmDeleteFuseOffModeAndPercentValidation(t *testing.T) {
 		t.Fatal("MaxPercent > 100 应校验报错")
 	}
 }
+
+func TestStrmDeleteFuseZeroTotalCountsAsFullPercent(t *testing.T) {
+	c := DefaultStrmDeleteFuseConfig()
+	c.Mode = "percent"
+	if !c.ShouldTrip(1, 0) {
+		t.Fatal("total==0 且 deleting>0 应视作 100% 命中")
+	}
+	if c.ShouldTrip(0, 0) {
+		t.Fatal("deleting==0 不应熔断")
+	}
+}

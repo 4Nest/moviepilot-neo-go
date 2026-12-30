@@ -409,6 +409,7 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 		run        func() (bool, error)
 	}
 	var pendingDeletes []deferredAuditDelete
+	diskMissingCount := 0
 	fuseArmed := !dryRun && deleteFuse.Enabled && strings.ToLower(strings.TrimSpace(deleteFuse.Mode)) != "off"
 
 	if factoryEx != nil {
@@ -958,6 +959,8 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 							CloudPath: entry.CloudPath,
 							Reason:    "disk_missing",
 						}
+						// disk_missing 没有本地 .strm 可计，单独累计并纳入熔断分母，避免掉盘空卷 TotalStrm==0 时绕过删除熔断。
+						diskMissingCount++
 						if fuseArmed {
 							report.TotalDead++
 							report.Partitions[pIdx].DeadLinks++
@@ -1252,6 +1255,7 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 		err = fmt.Errorf("STRM 审计存在 %d 处索引或文件校验异常: %w", report.TotalErrors, firstCheckErr)
 	}
 	if fuseArmed && len(pendingDeletes) > 0 {
+		fuseTotal := report.TotalStrm + diskMissingCount
 		switch {
 		case err != nil:
 			// Fail-Closed：本轮审计存在错误时绝不放行任何候选删除（旧预检的 perr != nil 曾静默放行）。
@@ -1261,12 +1265,12 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 				logger.WarnContext(ctx, report.DeleteFuseMessage,
 					"reason", "delete_fuse_error", "candidates", len(pendingDeletes), "error", err.Error())
 			}
-		case deleteFuse.ShouldTrip(len(pendingDeletes), report.TotalStrm):
+		case deleteFuse.ShouldTrip(len(pendingDeletes), fuseTotal):
 			report.DeleteFuseTripped = true
-			report.DeleteFuseMessage = deleteFuse.TripMessage(len(pendingDeletes), report.TotalStrm)
+			report.DeleteFuseMessage = deleteFuse.TripMessage(len(pendingDeletes), fuseTotal)
 			if logger != nil {
 				logger.WarnContext(ctx, report.DeleteFuseMessage,
-					"reason", "delete_fuse_tripped", "dead", len(pendingDeletes), "total", report.TotalStrm)
+					"reason", "delete_fuse_tripped", "dead", len(pendingDeletes), "total", fuseTotal)
 			}
 		default:
 			for _, d := range pendingDeletes {
