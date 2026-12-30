@@ -192,6 +192,7 @@ interface PendingGenerateRequest {
   storageSlug?: string
   cloudDir?: string
   strmDir?: string
+  embyServer?: string
   mode: 'overwrite' | 'sync_clean'
 }
 
@@ -371,13 +372,13 @@ export function StrmManagementTab({
   }, [strmRecordsQ.isSuccess, strmRecordsQ.isFetching, strmItems.length, strmPage])
 
   const generateMut = useMutation({
-    mutationFn: (vars: { mappingId?: string; storageSlug?: string; cloudDir?: string; strmDir?: string; mode: string }) =>
+    mutationFn: (vars: { mappingId?: string; storageSlug?: string; cloudDir?: string; strmDir?: string; embyServer?: string; mode: string }) =>
       api.post<ApiWriteResult>('cloud/strm/generate', {
         storage_slug: vars.storageSlug || undefined,
         cloud_dir: vars.cloudDir || undefined,
         strm_dir: vars.strmDir || undefined,
         mode: vars.mode,
-        server: strmServer || undefined,
+        server: vars.embyServer || strmServer || undefined,
       }),
     onMutate: vars => setGeneratingMappingId(vars.mappingId || '__all__'),
     onSuccess: res => {
@@ -543,6 +544,7 @@ export function StrmManagementTab({
         storageSlug: target?.storage_slug,
         cloudDir: target?.cloud_dir,
         strmDir: target?.strm_dir,
+        embyServer: target?.emby_server,
         mode: genMode,
       })
       return
@@ -553,6 +555,7 @@ export function StrmManagementTab({
       storageSlug: target?.storage_slug,
       cloudDir: target?.cloud_dir,
       strmDir: target?.strm_dir,
+      embyServer: target?.emby_server,
       mode: genMode,
     })
   }
@@ -1397,6 +1400,7 @@ export function StrmManagementTab({
             storageSlug: pendingGenerate.storageSlug,
             cloudDir: pendingGenerate.cloudDir,
             strmDir: pendingGenerate.strmDir,
+            embyServer: pendingGenerate.embyServer,
             mode: pendingGenerate.mode,
           })
         }}

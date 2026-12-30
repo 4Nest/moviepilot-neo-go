@@ -39,19 +39,19 @@ func TestBroadcastRefreshSkipsStrmOnlyButExplicitServerAllowed(t *testing.T) {
 	}
 	mgr.debouncer.mu.Lock()
 	_, hasEmby := mgr.debouncer.pending["Emby"]
-	_, hasPorn := mgr.debouncer.pending["Emby2"]
+	_, hasEmby2 := mgr.debouncer.pending["Emby2"]
 	mgr.debouncer.mu.Unlock()
-	if !hasEmby || hasPorn {
-		t.Fatalf("广播刷新应包含普通实例且跳过 strm_only：hasEmby=%v hasPorn=%v", hasEmby, hasPorn)
+	if !hasEmby || hasEmby2 {
+		t.Fatalf("广播刷新应包含普通实例且跳过 strm_only：hasEmby=%v hasEmby2=%v", hasEmby, hasEmby2)
 	}
 
 	if err := mgr.ScheduleRefresh(context.Background(), "Emby2", "/downloads6/strm2/ShowA/b.strm", domain.MediaTypeMovie); err != nil {
 		t.Fatal(err)
 	}
 	mgr.debouncer.mu.Lock()
-	_, hasPorn = mgr.debouncer.pending["Emby2"]
+	_, hasEmby2 = mgr.debouncer.pending["Emby2"]
 	mgr.debouncer.mu.Unlock()
-	if !hasPorn {
+	if !hasEmby2 {
 		t.Fatalf("显式 server_name 仍应能调度 strm_only 实例刷新")
 	}
 }

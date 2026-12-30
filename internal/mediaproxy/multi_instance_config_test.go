@@ -20,7 +20,7 @@ func multiInstanceBaseConfig() Config {
 				UpstreamURL: "http://127.0.0.1:8096",
 			},
 			{
-				ID:          "porn",
+				ID:          "secondary",
 				Name:        "Emby2",
 				ListenAddr:  "127.0.0.1:8909",
 				ServerName:  "Emby2",
@@ -176,5 +176,32 @@ func TestValidateConfigMultiInstance(t *testing.T) {
 	cfg.Instances[0].Enabled = &disabled
 	if err := ValidateConfig(cfg, true, false); err == nil || !strings.Contains(err.Error(), "至少需要启用一个反代实例") {
 		t.Fatalf("全部停用时应拒绝，got=%v", err)
+	}
+}
+
+func TestForInstanceDoesNotLeakTopLevelTLSOrServerName(t *testing.T) {
+	cfg := Config{
+		Enabled:                    true,
+		ServerName:                 "Outer",
+		UpstreamInsecureSkipVerify: true,
+		Instances: []InstanceConfig{
+			{ID: "a", ListenAddr: ":1", ServerName: "", ServerType: "emby", UpstreamURL: "http://127.0.0.1:9", UpstreamInsecureSkipVerify: false},
+			{ID: "b", ListenAddr: ":2", ServerName: "Emby2", ServerType: "emby", UpstreamURL: "http://127.0.0.1:10", UpstreamInsecureSkipVerify: true},
+		},
+	}
+	eff := cfg.EffectiveInstances()
+	if eff[0].ServerName != "" {
+		t.Fatalf("显式子实例 ServerName 为空时不得继承顶层: %q", eff[0].ServerName)
+	}
+	a := cfg.ForInstance(eff[0])
+	if a.ServerName != "" {
+		t.Fatalf("ForInstance 不得继承顶层 ServerName: %q", a.ServerName)
+	}
+	if a.UpstreamInsecureSkipVerify {
+		t.Fatalf("顶层 UpstreamInsecureSkipVerify=true 不得传染未开启的子实例")
+	}
+	b := cfg.ForInstance(eff[1])
+	if !b.UpstreamInsecureSkipVerify {
+		t.Fatalf("子实例自己的 UpstreamInsecureSkipVerify=true 应生效")
 	}
 }

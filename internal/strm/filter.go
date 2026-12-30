@@ -7,6 +7,7 @@ import (
 )
 
 const maxStrmFilterRules = 200
+const maxStrmFilterSizeMB = int64(1<<43 - 1)
 
 // StrmFilterConfig 控制 STRM 扫描生成时的文件名/路径与体积过滤。
 // 语义：exclude_words 为不区分大小写的子串；blacklist/whitelist 为正则（空 whitelist 表示不启用白名单）；
@@ -58,6 +59,9 @@ func NormalizeStrmFilterConfig(in StrmFilterConfig) (StrmFilterConfig, error) {
 	if out.MaxSizeMB > 0 && out.MinSizeMB > 0 && out.MaxSizeMB < out.MinSizeMB {
 		return StrmFilterConfig{}, fmt.Errorf("strm_filter.max_size_mb 不能小于 min_size_mb")
 	}
+	if out.MinSizeMB > maxStrmFilterSizeMB || out.MaxSizeMB > maxStrmFilterSizeMB {
+		return StrmFilterConfig{}, fmt.Errorf("strm_filter 体积上限过大（最大 %d MB）", maxStrmFilterSizeMB)
+	}
 	for _, p := range append(append([]string(nil), out.Blacklist...), out.Whitelist...) {
 		if _, err := regexp.Compile(p); err != nil {
 			return StrmFilterConfig{}, fmt.Errorf("strm_filter 正则无效 %q: %w", p, err)
@@ -88,14 +92,14 @@ func newCompiledStrmFilter(cfg StrmFilterConfig) (*compiledStrmFilter, error) {
 		out.excludeWords = append(out.excludeWords, strings.ToLower(w))
 	}
 	for _, p := range norm.Blacklist {
-		re, err := regexp.Compile(p)
+		re, err := regexp.Compile("(?i)" + p)
 		if err != nil {
 			return nil, fmt.Errorf("strm_filter 黑名单正则无效 %q: %w", p, err)
 		}
 		out.blacklist = append(out.blacklist, re)
 	}
 	for _, p := range norm.Whitelist {
-		re, err := regexp.Compile(p)
+		re, err := regexp.Compile("(?i)" + p)
 		if err != nil {
 			return nil, fmt.Errorf("strm_filter 白名单正则无效 %q: %w", p, err)
 		}
@@ -117,14 +121,14 @@ func (f *compiledStrmFilter) allow(name, cloudPath string, size int64) bool {
 		}
 	}
 	for _, re := range f.blacklist {
-		if re.MatchString(lowName) || re.MatchString(lowPath) {
+		if re.MatchString(name) || re.MatchString(cloudPath) {
 			return false
 		}
 	}
 	if len(f.whitelist) > 0 {
 		matched := false
 		for _, re := range f.whitelist {
-			if re.MatchString(lowName) || re.MatchString(lowPath) {
+			if re.MatchString(name) || re.MatchString(cloudPath) {
 				matched = true
 				break
 			}

@@ -1050,20 +1050,25 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 				delete(cfgMap, "public_url")
 			}
 			if rawSF, hasSF := cfgMap["strm_filter"]; hasSF && rawSF != nil {
-				if b, merr := json.Marshal(rawSF); merr == nil {
-					var sf strm.StrmFilterConfig
-					if json.Unmarshal(b, &sf) == nil {
-						norm, ferr := strm.NormalizeStrmFilterConfig(sf)
-						if ferr != nil {
-							writeDetailError(w, http.StatusBadRequest, ferr.Error())
-							return
-						}
-						if b2, merr2 := json.Marshal(norm); merr2 == nil {
-							var anyNorm any
-							if json.Unmarshal(b2, &anyNorm) == nil {
-								cfgMap["strm_filter"] = anyNorm
-							}
-						}
+				b, merr := json.Marshal(rawSF)
+				if merr != nil {
+					writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("strm_filter 参数无效: %v", merr))
+					return
+				}
+				var sf strm.StrmFilterConfig
+				if uerr := json.Unmarshal(b, &sf); uerr != nil {
+					writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("strm_filter 参数无效: %v", uerr))
+					return
+				}
+				norm, ferr := strm.NormalizeStrmFilterConfig(sf)
+				if ferr != nil {
+					writeDetailError(w, http.StatusBadRequest, ferr.Error())
+					return
+				}
+				if b2, merr2 := json.Marshal(norm); merr2 == nil {
+					var anyNorm any
+					if json.Unmarshal(b2, &anyNorm) == nil {
+						cfgMap["strm_filter"] = anyNorm
 					}
 				}
 			}

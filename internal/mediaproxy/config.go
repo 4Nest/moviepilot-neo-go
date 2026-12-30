@@ -212,14 +212,12 @@ func (c Config) ForInstance(inst InstanceConfig) Config {
 	out.Instances = nil
 	out.Enabled = inst.IsEnabled()
 	out.ListenAddr = inst.ListenAddr
-	if strings.TrimSpace(inst.ServerName) != "" {
-		out.ServerName = inst.ServerName
-	}
+	out.ServerName = inst.ServerName
 	if strings.TrimSpace(inst.ServerType) != "" {
 		out.ServerType = inst.ServerType
 	}
 	out.UpstreamURL = inst.UpstreamURL
-	out.UpstreamInsecureSkipVerify = c.UpstreamInsecureSkipVerify || inst.UpstreamInsecureSkipVerify
+	out.UpstreamInsecureSkipVerify = inst.UpstreamInsecureSkipVerify
 	return out
 }
 

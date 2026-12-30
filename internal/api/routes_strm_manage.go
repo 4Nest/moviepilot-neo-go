@@ -536,15 +536,15 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		}
 		strmDir := strings.TrimSpace(req.StrmDir)
 		embyServer := strings.TrimSpace(req.Server)
-		if strmDir == "" {
-			for _, m := range strm.FilterSyncMappingsByStorage(scopeMappings, slug) {
-				if strings.EqualFold(normalizeCloudDir(m.CloudDir), cDir) && strings.TrimSpace(m.StrmDir) != "" {
+		for _, m := range strm.FilterSyncMappingsByStorage(scopeMappings, slug) {
+			if strings.EqualFold(normalizeCloudDir(m.CloudDir), cDir) {
+				if strmDir == "" && strings.TrimSpace(m.StrmDir) != "" {
 					strmDir = m.StrmDir
-					if embyServer == "" {
-						embyServer = strings.TrimSpace(m.EmbyServer)
-					}
-					break
 				}
+				if embyServer == "" {
+					embyServer = strings.TrimSpace(m.EmbyServer)
+				}
+				break
 			}
 		}
 		if strmDir == "" {

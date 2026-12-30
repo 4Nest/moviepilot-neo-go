@@ -18,6 +18,9 @@ func TestNormalizeStrmFilterConfigValidation(t *testing.T) {
 	if _, err := NormalizeStrmFilterConfig(StrmFilterConfig{MinSizeMB: 10, MaxSizeMB: 5}); err == nil {
 		t.Fatalf("max_size_mb < min_size_mb 应返回错误")
 	}
+	if _, err := NormalizeStrmFilterConfig(StrmFilterConfig{MinSizeMB: 1 << 60}); err == nil {
+		t.Fatalf("体积过大应返回错误（防 MB→bytes 乘 1<<20 溢出）")
+	}
 	norm, err := NormalizeStrmFilterConfig(StrmFilterConfig{
 		ExcludeWords: []string{" Sample ", "sample", ""},
 		Blacklist:    []string{"^trailer"},
@@ -94,5 +97,21 @@ func TestGeneratorFilterSkipsAndCounts(t *testing.T) {
 	}
 	if _, err := writer.ValidateTargetPath(filepath.Join(strmRoot, "Good.Movie.strm")); err != nil {
 		t.Fatalf("未过滤文件应生成 STRM: %v", err)
+	}
+}
+
+func TestCompiledStrmFilterUppercaseRegex(t *testing.T) {
+	f, err := newCompiledStrmFilter(StrmFilterConfig{Blacklist: []string{"SAMPLE"}, Whitelist: []string{"1080P"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f.allow("Movie.1080P.mkv", "/media/Movie.1080P.mkv", 100<<20) {
+		t.Fatalf("含大写白名单 1080P 应能命中")
+	}
+	if f.allow("Movie.1080P.SAMPLE.mkv", "/media/Movie.1080P.SAMPLE.mkv", 100<<20) {
+		t.Fatalf("含大写黑名单 SAMPLE 应能命中并跳过")
+	}
+	if f.allow("Movie.720p.mkv", "/media/Movie.720p.mkv", 100<<20) {
+		t.Fatalf("白名单 1080P 未命中的文件应跳过")
 	}
 }
