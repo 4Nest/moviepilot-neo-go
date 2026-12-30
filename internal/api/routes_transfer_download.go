@@ -12062,7 +12062,14 @@ func (s *Server) resolveDirectoryFolderFlagsForItem(
 	if reqType != nil && reqCat != nil {
 		return *reqType, *reqCat
 	}
-	if chosen := s.matchDirectoryRuleEntryForManualWithStorage(ctx, srcPath, srcStorage, mediaType, mediaCategory, destStorage, destRoot); chosen != nil {
+	chosen := s.matchDirectoryRuleEntryForManualWithStorage(ctx, srcPath, srcStorage, mediaType, mediaCategory, destStorage, destRoot)
+	// 当目标为云盘存储且未在 Directories 中配置同目标存储专属规则时，
+	// 与 resolveManualItemTransferPolicyForStorage 保持同源一致：放宽 destStorage="" 跨存储回退匹配源目录/媒体规则，
+	// 继承其 library_type_folder / library_category_folder 开关，避免跨云手动/重新整理丢失一级类型目录。
+	if chosen == nil && IsSupportedCloudStorage(normalizeManualStorageSlug(destStorage)) {
+		chosen = s.matchDirectoryRuleEntryForManualWithStorage(ctx, srcPath, srcStorage, mediaType, mediaCategory, "", destRoot)
+	}
+	if chosen != nil {
 		useTypeFolder = false
 		useCategoryFolder = true
 		if v, exists := chosen["library_type_folder"]; exists {
