@@ -3860,9 +3860,29 @@ func (a *pluginSiteAdapterWithRefresh) RefreshSiteUserData(ctx context.Context, 
 
 // ==================== 7. MediaServer 刷新适配器（by_path / item / library / scheduled_task） ====================
 
+type mediaServerRefreshStore interface {
+	ListNames() []string
+	GetClient(serverName string) (mediaserver.ServerClient, error)
+	ScheduleRefresh(ctx context.Context, serverName string, targetPath string, mediaType domain.MediaType) error
+}
+
 type pluginMediaServerRefreshAdapter struct {
-	ms *mediaserver.Manager
-	db *db.DB
+	ms    *mediaserver.Manager
+	db    *db.DB
+	store mediaServerRefreshStore
+}
+
+func (a *pluginMediaServerRefreshAdapter) refreshStore() mediaServerRefreshStore {
+	if a == nil {
+		return nil
+	}
+	if a.store != nil {
+		return a.store
+	}
+	if a.ms != nil {
+		return a.ms
+	}
+	return nil
 }
 
 func (a *pluginMediaServerRefreshAdapter) Refresh(ctx context.Context, req pluginsdk.MediaServerRefreshRequest) (*pluginsdk.MediaServerRefreshResponse, error) {
@@ -3889,56 +3909,126 @@ func (a *pluginMediaServerRefreshAdapter) Refresh(ctx context.Context, req plugi
 		if p == "" {
 			return nil, errors.New("by_path 模式必须提供 path")
 		}
-		if a.ms == nil {
+		store := a.refreshStore()
+		if store == nil {
 			return nil, errors.New("媒体服务器管理器未初始化")
 		}
-		names := a.resolveTargetServers(targetServer)
-		if len(names) == 0 {
-			return nil, errors.New("当前没有已启用的媒体服务器")
+		names, err := a.resolveTargetServersOrError(targetServer)
+		if err != nil {
+			return nil, err
 		}
 		mtype := domain.NormalizeMediaType(req.MediaType)
-		var firstErr error
+		var (
+			firstErr         error
+			refreshedServers []string
+		)
 		for _, n := range names {
-			if err := a.ms.ScheduleRefresh(ctx, n, p, mtype); err != nil && firstErr == nil {
-				firstErr = err
+			if err := store.ScheduleRefresh(ctx, n, p, mtype); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
 			}
+			refreshedServers = append(refreshedServers, n)
 		}
 		if firstErr != nil {
 			return nil, firstErr
 		}
+		if len(refreshedServers) == 0 {
+			if targetServer != "" {
+				return nil, fmt.Errorf("未找到指定媒体服务器 %q（未执行刷新）", targetServer)
+			}
+			return nil, errors.New("未能刷新任何已启用的媒体服务器")
+		}
 		return &pluginsdk.MediaServerRefreshResponse{
 			Success: true,
-			Server:  strings.Join(names, ","),
+			Server:  strings.Join(refreshedServers, ","),
 			Mode:    mode,
 			Message: fmt.Sprintf("已提交局部路径刷新: %s", p),
 		}, nil
 
 	case pluginsdk.RefreshModeLibrary:
-		if a.ms == nil {
+		for _, r := range req.LibraryID {
+			if r < 0x20 || r == 0x7f {
+				return nil, fmt.Errorf("非法的 library_id: %w", mediaserver.ErrInvalidItemID)
+			}
+		}
+		libraryID := strings.TrimSpace(req.LibraryID)
+		if libraryID != "" {
+			safeLibID, err := mediaserver.SanitizeLibraryID(libraryID)
+			if err != nil {
+				return nil, fmt.Errorf("非法的 library_id: %w", err)
+			}
+			libraryID = safeLibID
+		}
+		store := a.refreshStore()
+		if store == nil {
 			return nil, errors.New("媒体服务器管理器未初始化")
 		}
-		names := a.resolveTargetServers(targetServer)
-		if len(names) == 0 {
-			return nil, errors.New("当前没有已启用的媒体服务器")
+		names, err := a.resolveTargetServersOrError(targetServer)
+		if err != nil {
+			return nil, err
 		}
-		var firstErr error
+		var (
+			firstErr         error
+			refreshedServers []string
+		)
 		for _, n := range names {
-			cli, err := a.ms.GetClient(n)
-			if err != nil || cli == nil {
+			cli, err := store.GetClient(n)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("获取媒体服务器 %q 客户端失败: %w", n, err)
+				}
 				continue
 			}
-			if err := cli.RefreshRoot(ctx); err != nil && firstErr == nil {
-				firstErr = err
+			if cli == nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("未找到指定媒体服务器 %q（客户端为空）", n)
+				}
+				continue
 			}
+			if libraryID != "" {
+				refresher, ok := cli.(mediaserver.MediaLibraryRefresher)
+				if !ok {
+					if firstErr == nil {
+						firstErr = fmt.Errorf("媒体服务器 %q (%s) 不支持按 library_id 刷新", n, cli.Config().Type)
+					}
+					continue
+				}
+				if err := refresher.RefreshLibrary(ctx, libraryID); err != nil {
+					if firstErr == nil {
+						firstErr = fmt.Errorf("媒体服务器 %q 刷新媒体库 %q 失败: %w", n, libraryID, err)
+					}
+					continue
+				}
+			} else {
+				if err := cli.RefreshRoot(ctx); err != nil {
+					if firstErr == nil {
+						firstErr = fmt.Errorf("媒体服务器 %q 刷新根库失败: %w", n, err)
+					}
+					continue
+				}
+			}
+			refreshedServers = append(refreshedServers, n)
 		}
 		if firstErr != nil {
 			return nil, firstErr
 		}
+		if len(refreshedServers) == 0 {
+			if targetServer != "" {
+				return nil, fmt.Errorf("未找到指定媒体服务器 %q（未执行刷新）", targetServer)
+			}
+			return nil, errors.New("未能刷新任何已启用的媒体服务器")
+		}
+		msg := "已触发媒体库刷新"
+		if libraryID != "" {
+			msg = fmt.Sprintf("已触发媒体库 %s 刷新", libraryID)
+		}
 		return &pluginsdk.MediaServerRefreshResponse{
 			Success: true,
-			Server:  strings.Join(names, ","),
+			Server:  strings.Join(refreshedServers, ","),
 			Mode:    mode,
-			Message: "已触发媒体库刷新",
+			Message: msg,
 		}, nil
 
 	case pluginsdk.RefreshModeItem:
@@ -4005,17 +4095,31 @@ func (a *pluginMediaServerRefreshAdapter) Refresh(ctx context.Context, req plugi
 	}
 }
 
+func (a *pluginMediaServerRefreshAdapter) resolveTargetServersOrError(targetServer string) ([]string, error) {
+	names := a.resolveTargetServers(targetServer)
+	if len(names) == 0 {
+		if targetServer != "" {
+			return nil, fmt.Errorf("未找到指定媒体服务器 %q（未注册或未启用）", targetServer)
+		}
+		return nil, errors.New("当前没有已启用的媒体服务器")
+	}
+	return names, nil
+}
+
 func (a *pluginMediaServerRefreshAdapter) resolveTargetServers(server string) []string {
-	if a.ms == nil {
+	store := a.refreshStore()
+	if store == nil {
 		return nil
 	}
 	if server != "" {
-		if _, err := a.ms.GetClient(server); err == nil {
+		if cli, err := store.GetClient(server); err == nil && cli != nil {
 			return []string{server}
 		}
 		return nil
 	}
-	return a.ms.ListNames()
+	names := store.ListNames()
+	sort.Strings(names)
+	return names
 }
 
 // ==================== 8. 工作流引用检测适配器（卸载前预警） ====================

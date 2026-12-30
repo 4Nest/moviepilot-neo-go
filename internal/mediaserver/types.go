@@ -381,6 +381,11 @@ type ServerClient interface {
 	RefreshRoot(ctx context.Context) error
 }
 
+// MediaLibraryRefresher 定义媒体服务器按媒体库 ID 精准刷新单个媒体库的能力。
+type MediaLibraryRefresher interface {
+	RefreshLibrary(ctx context.Context, libraryID string) error
+}
+
 // MediaPresenceFinder 定义媒体服务器实时查重能力（Emby / Jellyfin / Plex 统一实现）。
 type MediaPresenceFinder interface {
 	FindMediaPresence(ctx context.Context, mtype domain.MediaType, tmdbID int, imdbID, title, year string) (MediaPresence, error)
@@ -420,6 +425,16 @@ func SanitizeItemID(raw string) (string, error) {
 		return "", ErrInvalidItemID
 	}
 	return url.PathEscape(s), nil
+}
+
+// SanitizeLibraryID 校验单段媒体库 ID，拒绝控制字符、路径穿越与查询/片段注入，并对路径段做 PathEscape。
+func SanitizeLibraryID(raw string) (string, error) {
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return "", ErrInvalidItemID
+		}
+	}
+	return SanitizeItemID(raw)
 }
 
 // SanitizeImageTag 校验媒体服图片 tag 参数，阻断路径穿越与查询参数注入；空串视为未传 tag。

@@ -27,6 +27,8 @@ type PlexSection struct {
 	Locations []string `json:"locations"`
 }
 
+var _ MediaLibraryRefresher = (*PlexClient)(nil)
+
 // PlexClient 是纯 Go Plex REST 客户端：仅提供媒体库查询与最长前缀匹配精准局部刷新，严禁提供任何反代能力！
 type PlexClient struct {
 	cfg        ServerConfig
@@ -646,6 +648,18 @@ func (c *PlexClient) RefreshByPaths(ctx context.Context, paths []string) error {
 		}
 	}
 	return firstErr
+}
+
+// RefreshLibrary 按分区 ID 精准触发单个 Plex 媒体库刷新，绝不降级为全库刷新。
+func (c *PlexClient) RefreshLibrary(ctx context.Context, libraryID string) error {
+	safeID, err := SanitizeLibraryID(libraryID)
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(safeID, "all") {
+		return fmt.Errorf("plex 不允许使用 all 作为单个媒体库 ID: %w", ErrInvalidItemID)
+	}
+	return c.doRequest(ctx, http.MethodGet, "/library/sections/"+safeID+"/refresh", nil)
 }
 
 // RefreshRoot 兜底刷新所有 Plex 媒体库。
