@@ -328,6 +328,39 @@ func loadStrmEmbyServers(ctx context.Context, database *db.DB) ([]StrmEmbyServer
 	return out, defaultServer
 }
 
+// StrmOnlyMappingRoots 返回显式归属 strm_only 媒体服务器的 STRM 映射根目录（已规范化去重）。
+func StrmOnlyMappingRoots(cfg StrmRuntimeConfig) []string {
+	only := make(map[string]struct{})
+	for _, s := range cfg.EmbyServers {
+		if s.StrmOnly && strings.TrimSpace(s.Name) != "" {
+			only[strings.ToLower(strings.TrimSpace(s.Name))] = struct{}{}
+		}
+	}
+	if len(only) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, m := range cfg.EffectiveMappings {
+		if !m.Enabled {
+			continue
+		}
+		if _, ok := only[strings.ToLower(strings.TrimSpace(m.EmbyServer))]; !ok {
+			continue
+		}
+		dir := strings.TrimRight(strings.TrimSpace(m.StrmDir), "/")
+		if dir == "" {
+			continue
+		}
+		if _, dup := seen[dir]; dup {
+			continue
+		}
+		seen[dir] = struct{}{}
+		out = append(out, dir)
+	}
+	return out
+}
+
 // ValidatePublicBaseURL 校验对外访问基址 URL（仅允许合法 http:// 或 https://，拒绝控制字符、空白、userinfo 凭据与 query/fragment），返回去除尾随斜杠的规范基址。
 func ValidatePublicBaseURL(raw string) (string, error) {
 	if strm.HasControlChars(raw) {

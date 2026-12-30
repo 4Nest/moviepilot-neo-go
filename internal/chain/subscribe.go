@@ -566,6 +566,9 @@ type SubscribeChainDeps struct {
 	Location         *time.Location // 播出日历所用本地时区（默认 time.Local，消除 UTC 8 小时错位）
 	NowFunc          func() time.Time
 	Logger           *slog.Logger
+	// StrmOnlyRootsProvider 返回 strm_only 媒体服务器的 STRM 根目录；
+	// 这些目录下的 STRM 事件仅用于 302/STRM 播放，不参与订阅回消与外部入库元数据识别。
+	StrmOnlyRootsProvider func(ctx context.Context) []string
 }
 
 type rawCandidateURL struct {
@@ -1361,6 +1364,25 @@ func extractExternalIngestEpisodes(parsed *domain.ParsedMedia) []int {
 	return nil
 }
 
+// isStrmOnlyRootPath 判断路径是否位于 strm_only 媒体服务器的 STRM 根目录下。
+func (c *SubscribeChain) isStrmOnlyRootPath(ctx context.Context, strmPath string) bool {
+	clean := strings.TrimSpace(strmPath)
+	if c == nil || clean == "" || c.deps.StrmOnlyRootsProvider == nil {
+		return false
+	}
+	clean = path.Clean(clean)
+	for _, root := range c.deps.StrmOnlyRootsProvider(ctx) {
+		r := strings.TrimRight(strings.TrimSpace(root), "/")
+		if r == "" || r == "/" || !strings.HasPrefix(r, "/") {
+			continue
+		}
+		if clean == r || strings.HasPrefix(clean, r+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *SubscribeChain) handleExternalPathIngest(
 	ctx context.Context,
 	evType domain.EventType,
@@ -1373,6 +1395,9 @@ func (c *SubscribeChain) handleExternalPathIngest(
 	}
 	normPath := strings.TrimSpace(strings.ReplaceAll(extPath, `\`, "/"))
 	if normPath == "" {
+		return
+	}
+	if c.isStrmOnlyRootPath(ctx, strmPath) || c.isStrmOnlyRootPath(ctx, normPath) {
 		return
 	}
 	upperPath := strings.ToUpper(normPath)

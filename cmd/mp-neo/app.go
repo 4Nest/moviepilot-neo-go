@@ -784,6 +784,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		BackfillFieldsProvider: func(c context.Context) []string {
 			return loadSubscribeDownloadBackfillFromDB(c, database)
 		},
+		StrmOnlyRootsProvider: func(c context.Context) []string {
+			return api.StrmOnlyMappingRoots(api.LoadStrmRuntimeConfig(c, database, defaultStrmRoot, defaultRedirectBaseURL))
+		},
 	})
 	api.BindPluginSubscribeChain(pluginCaps, subChain)
 	api.BindPluginLibraryChecker(pluginCaps, libraryChecker)
