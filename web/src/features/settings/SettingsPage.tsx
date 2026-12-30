@@ -4311,6 +4311,9 @@ export default function SettingsPage() {
                   </div>
                 )}
               </div>
+              <p className="mt-2.5 text-xs leading-relaxed text-[var(--fg-muted)]">
+                测试通知仅验证当前原生通知渠道连通性，不触发插件转发（notice.message）；验证插件转发请使用对应插件自带的测试功能。
+              </p>
             </SettingSectionCard>
 
             <SettingSectionCard
