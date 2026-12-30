@@ -51,7 +51,7 @@ func (c *Client) exportDirRequest(ctx context.Context, priority domain.QoSPriori
 	if !ok {
 		return nil, ErrChannelUnavailable
 	}
-	if err := c.qos.Acquire(ctx, priority, BucketAPI); err != nil {
+	if err := c.qos.Acquire(ctx, priority, BucketCookieAPI); err != nil {
 		return nil, err
 	}
 	base := strings.TrimRight(strings.TrimSpace(c.cfg.WebAPIBaseURL), "/")

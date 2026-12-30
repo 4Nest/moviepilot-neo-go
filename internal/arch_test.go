@@ -30,6 +30,7 @@ var internalPackageLayer = map[string]int{
 	"eventbus": 1,
 	"logging":  1,
 	"keylock":  1,
+	"cloudkit": 1,
 
 	// L2
 	"auth":        2,

@@ -23,6 +23,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudkit"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
@@ -57,16 +58,19 @@ type Client struct {
 	credGen          uint64
 	lastRefreshAt    time.Time
 	refreshFailUntil time.Time
-	lastRequestAt    time.Time
-	lastDownURLAt    time.Time
-	throttleMu       sync.Mutex
-	throttleNotify   chan struct{}
+	limiter          *cloudkit.AdaptiveLimiter
 	readySF          singleflight.Group
 
-	cacheMu   sync.RWMutex
-	cacheGen  uint64
-	pathIndex map[string]FileItem
-	dirCache  map[string]dirCacheEntry
+	cacheMu     sync.RWMutex
+	cacheGen    uint64
+	pathIndex   map[string]FileItem
+	idIndex     map[string]FileItem
+	dirCache    map[string]dirCacheEntry
+	dirSF       singleflight.Group
+	linkCache   *cloudkit.LinkCache
+	linkSF      singleflight.Group
+	quotaCache  *cloudkit.QuotaCache[*QuotaInfo]
+	digestCache *cloudkit.FileDigestCache
 }
 
 var _ domain.CloudLinkResolver = (*Client)(nil)
@@ -124,6 +128,13 @@ func NewClient(cfg Config) *Client {
 	if legacyBase == "" {
 		legacyBase = DefaultLegacyBaseURL
 	}
+	defQPS := 0.0
+	if interval > 0 {
+		defQPS = float64(time.Second) / float64(interval)
+	}
+	lim := cloudkit.NewAdaptiveLimiter(defQPS, 1)
+	lim.SetBucketRate("api", defQPS, 1)
+	lim.SetBucketRate("downurl", defQPS, 1)
 	return &Client{
 		storageSlug:        slug,
 		httpClient:         httpCli,
@@ -140,9 +151,13 @@ func NewClient(cfg Config) *Client {
 		legacyBaseURL:      legacyBase,
 		allowAnyHost:       cfg.AllowAnyHost,
 		cred:               Credential{Mode: ModePersonalNew, RootID: RootIDPersonalNew},
-		throttleNotify:     make(chan struct{}),
+		limiter:            lim,
 		pathIndex:          make(map[string]FileItem),
+		idIndex:            make(map[string]FileItem),
 		dirCache:           make(map[string]dirCacheEntry),
+		linkCache:          cloudkit.NewLinkCache(2048, 30*time.Second),
+		quotaCache:         cloudkit.NewQuotaCache[*QuotaInfo](60 * time.Second),
+		digestCache:        cloudkit.NewFileDigestCache(256),
 	}
 }
 
@@ -231,7 +246,7 @@ func (c *Client) HasAuth() bool {
 	return strings.TrimSpace(c.cred.Authorization) != ""
 }
 
-// InvalidateCache 清空内存目录与路径索引缓存，并递增 cacheGen 阻止在途旧快照回填。
+// InvalidateCache 清空内存目录、路径索引、直链与配额缓存，并递增 cacheGen 阻止在途旧快照回填。
 func (c *Client) InvalidateCache() {
 	if c == nil {
 		return
@@ -239,8 +254,73 @@ func (c *Client) InvalidateCache() {
 	c.cacheMu.Lock()
 	c.cacheGen++
 	c.pathIndex = make(map[string]FileItem)
+	c.idIndex = make(map[string]FileItem)
 	c.dirCache = make(map[string]dirCacheEntry)
 	c.cacheMu.Unlock()
+	c.linkCache.Clear()
+	c.quotaCache.Invalidate()
+}
+
+// invalidateAffectedIDs 对 Move/Trash/Rename 精确失效受影响节点及其父目录缓存，保留无关目录与正在播放的其他直链缓存。
+// 若存在未知路径的 fileID，则回退目录级清理但仍仅精准删除受影响 fileID 的 linkCache。
+func (c *Client) invalidateAffectedIDs(fileIDs []string, extraDirIDs ...string) {
+	if c == nil {
+		return
+	}
+	c.linkCache.Delete(fileIDs...)
+	c.quotaCache.Invalidate()
+
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	c.cacheGen++
+
+	affectedPaths := make([]string, 0, len(fileIDs)+len(extraDirIDs))
+	allKnown := true
+	for _, fid := range fileIDs {
+		it, ok := c.idIndex[fid]
+		if !ok || strings.TrimSpace(it.Path) == "" {
+			allKnown = false
+			continue
+		}
+		affectedPaths = append(affectedPaths, normalizeCloudPath(it.Path))
+		delete(c.idIndex, fid)
+	}
+	for _, did := range extraDirIDs {
+		did = strings.TrimSpace(did)
+		if did == "" {
+			continue
+		}
+		if did == "/" || did == RootIDPersonalNew || did == RootIDPersonalOld || did == "0" {
+			affectedPaths = append(affectedPaths, "/")
+			continue
+		}
+		if it, ok := c.idIndex[did]; ok && strings.TrimSpace(it.Path) != "" {
+			affectedPaths = append(affectedPaths, normalizeCloudPath(it.Path))
+		} else {
+			allKnown = false
+		}
+	}
+	if !allKnown {
+		// 存在未知父目录路径时保守清理目录缓存，确保一致性，同时保留无关文件的 linkCache
+		c.pathIndex = make(map[string]FileItem)
+		c.idIndex = make(map[string]FileItem)
+		c.dirCache = make(map[string]dirCacheEntry)
+		return
+	}
+	for _, norm := range affectedPaths {
+		parent := path.Dir(norm)
+		for k := range c.dirCache {
+			if k == norm || k == parent || (norm != "/" && strings.HasPrefix(k, norm+"/")) {
+				delete(c.dirCache, k)
+			}
+		}
+		for k, it := range c.pathIndex {
+			if k == norm || (norm != "/" && strings.HasPrefix(k, norm+"/")) {
+				delete(c.pathIndex, k)
+				delete(c.idIndex, it.FileID)
+			}
+		}
+	}
 }
 
 func (c *Client) snapshotCacheGen() uint64 {
@@ -264,9 +344,10 @@ func (c *Client) invalidatePathPrefix(cloudPath string) {
 			delete(c.dirCache, k)
 		}
 	}
-	for k := range c.pathIndex {
+	for k, it := range c.pathIndex {
 		if k == norm || strings.HasPrefix(k, norm+"/") {
 			delete(c.pathIndex, k)
+			delete(c.idIndex, it.FileID)
 		}
 	}
 }
@@ -281,9 +362,10 @@ func (c *Client) invalidateMissingSubtree(cloudPath string) {
 			delete(c.dirCache, k)
 		}
 	}
-	for k := range c.pathIndex {
+	for k, it := range c.pathIndex {
 		if k == norm || strings.HasPrefix(k, norm+"/") {
 			delete(c.pathIndex, k)
+			delete(c.idIndex, it.FileID)
 		}
 	}
 }
@@ -311,93 +393,45 @@ func clampRateIntervalOrDefault(qps float64, def time.Duration) time.Duration {
 }
 
 // SetRateLimits 动态更新移动云盘目录浏览（apiQPS）与直链签发（downURLQPS）速率上限（线程安全，热生效）。
-// 参数 <= 0 时将对应维度恢复为构造时的默认速率；热更新时同步钳位过远的未来时间锚点并唤醒等待者。
+// 参数 <= 0 时将对应维度恢复为构造时的默认速率；热更新时即时唤醒等待者并保持零槽位债务。
 func (c *Client) SetRateLimits(apiQPS, downURLQPS float64) {
 	if c == nil {
 		return
 	}
 	defInt := c.defaultRateInterval()
-	c.throttleMu.Lock()
-	c.minRequestInterval = clampRateIntervalOrDefault(apiQPS, defInt)
-	c.downURLInterval = clampRateIntervalOrDefault(downURLQPS, defInt)
-	now := time.Now()
-	if c.lastRequestAt.After(now) {
-		c.lastRequestAt = now
+	apiInt := clampRateIntervalOrDefault(apiQPS, defInt)
+	dlInt := clampRateIntervalOrDefault(downURLQPS, defInt)
+	var aQPS, dQPS float64
+	if apiInt > 0 {
+		aQPS = float64(time.Second) / float64(apiInt)
 	}
-	if c.lastDownURLAt.After(now) {
-		c.lastDownURLAt = now
+	if dlInt > 0 {
+		dQPS = float64(time.Second) / float64(dlInt)
 	}
-	if c.throttleNotify != nil {
-		close(c.throttleNotify)
+	if c.limiter == nil {
+		c.limiter = cloudkit.NewAdaptiveLimiter(aQPS, 1)
 	}
-	c.throttleNotify = make(chan struct{})
-	c.throttleMu.Unlock()
+	c.limiter.SetBucketRate("api", aQPS, 1)
+	c.limiter.SetBucketRate("downurl", dQPS, 1)
 }
 
 // RateLimits 返回当前生效的目录浏览与直链签发速率上限（QPS）。
 func (c *Client) RateLimits() (apiQPS, downURLQPS float64) {
-	if c == nil {
+	if c == nil || c.limiter == nil {
 		return 0, 0
 	}
-	c.throttleMu.Lock()
-	apiInt := c.minRequestInterval
-	dlInt := c.downURLInterval
-	c.throttleMu.Unlock()
-	if apiInt > 0 {
-		apiQPS = float64(time.Second) / float64(apiInt)
-	}
-	if dlInt > 0 {
-		downURLQPS = float64(time.Second) / float64(dlInt)
-	}
-	return apiQPS, downURLQPS
+	return c.limiter.BucketTargetQPS("api"), c.limiter.BucketTargetQPS("downurl")
 }
 
 func (c *Client) waitThrottleFor(ctx context.Context, isDownURL bool) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	if c == nil || c.limiter == nil {
+		return ctx.Err()
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		c.throttleMu.Lock()
-		interval := c.minRequestInterval
-		lastPtr := &c.lastRequestAt
-		if isDownURL {
-			interval = c.downURLInterval
-			lastPtr = &c.lastDownURLAt
-		}
-		if interval <= 0 {
-			c.throttleMu.Unlock()
-			return nil
-		}
-		now := time.Now()
-		var wait time.Duration
-		if !lastPtr.IsZero() {
-			if next := lastPtr.Add(interval); next.After(now) {
-				wait = next.Sub(now)
-			}
-		}
-		if wait <= 0 {
-			// 仅在真正放行瞬间推进时间锚点，确保已取消/超时请求零槽位债务
-			*lastPtr = now
-			c.throttleMu.Unlock()
-			return nil
-		}
-		notifyCh := c.throttleNotify
-		c.throttleMu.Unlock()
-
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-notifyCh:
-			// 速率被热更新时立刻中断旧等待并按新速率重新评估
-			timer.Stop()
-		case <-timer.C:
-		}
+	bucket := "api"
+	if isDownURL {
+		bucket = "downurl"
 	}
+	return c.limiter.Wait(ctx, bucket)
 }
 
 func (c *Client) waitThrottle(ctx context.Context) error {
@@ -710,7 +744,22 @@ func (c *Client) mobileDoOnce(ctx context.Context, authBase64, rawURL string, ra
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, httpStatusError(resp.StatusCode, resp.Header.Get("Retry-After"))
+		ce := httpStatusError(resp.StatusCode, resp.Header.Get("Retry-After"))
+		if resp.StatusCode == http.StatusTooManyRequests && c.limiter != nil {
+			bucket := "api"
+			if isDownURL {
+				bucket = "downurl"
+			}
+			c.limiter.RecordThrottle(bucket, ce.RetryAfter)
+		}
+		return nil, ce
+	}
+	if c.limiter != nil {
+		bucket := "api"
+		if isDownURL {
+			bucket = "downurl"
+		}
+		c.limiter.RecordSuccess(bucket)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
 	if err != nil {
@@ -822,7 +871,7 @@ func (c *Client) TestConnection(ctx context.Context, override *Credential) (*Quo
 	return info, nil
 }
 
-// Quota 查询当前移动云盘账号状态与存储配额。
+// Quota 查询当前移动云盘账号状态与存储配额（内置 60s TTL + singleflight 缓存，防前端轮询穿透）。
 func (c *Client) Quota(ctx context.Context) (*QuotaInfo, error) {
 	if !c.HasAuth() {
 		return &QuotaInfo{Configured: false, Mode: ModePersonalNew}, nil
@@ -831,7 +880,15 @@ func (c *Client) Quota(ctx context.Context) (*QuotaInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.fetchQuotaWithCred(ctx, cred)
+	_, gen := c.snapshotCredentialWithGen()
+	info, err := c.quotaCache.GetOrFetch(ctx, gen, func(sfCtx context.Context) (*QuotaInfo, error) {
+		return c.fetchQuotaWithCred(sfCtx, cred)
+	})
+	if err != nil || info == nil {
+		return info, err
+	}
+	cp := *info
+	return &cp, nil
 }
 
 func (c *Client) fetchQuotaWithCred(ctx context.Context, cred Credential) (*QuotaInfo, error) {
@@ -924,15 +981,24 @@ func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]Fi
 		}
 	}
 
+	_, credGen := c.snapshotCredentialWithGen()
 	gen := c.snapshotCacheGen()
-	items, err := c.listDirWithCred(ctx, cred, pid, normPath, 0)
+	sfKey := fmt.Sprintf("%d:%d:%s:%s:%s:%t", credGen, gen, cred.RootID, pid, normPath, parentPathKnown)
+	v, err := cloudkit.DoSingleflightDetached(ctx, &c.dirSF, sfKey, 60*time.Second, func(sfCtx context.Context) (any, error) {
+		items, lerr := c.listDirWithCred(sfCtx, cred, pid, normPath, 0)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if parentPathKnown && normPath != "" {
+			c.cacheDirListingIfGenForRoot(cred.RootID, normPath, items, gen)
+		}
+		return items, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if parentPathKnown && normPath != "" {
-		c.cacheDirListingIfGenForRoot(cred.RootID, normPath, items, gen)
-	}
-	return items, nil
+	items, _ := v.([]FileItem)
+	return append([]FileItem(nil), items...), nil
 }
 
 func optionalJSONAnySlice(m object, key string) ([]any, bool) {
@@ -1014,7 +1080,7 @@ func (c *Client) listDirWithCred(ctx context.Context, cred Credential, parentID,
 		} else {
 			cursorBased = true
 			r, err = c.mobileDo(ctx, cred.Authorization, cred.APIHost+"/file/list", object{
-				"imageThumbnailStyleList": []string{"Small"},
+				"imageThumbnailStyleList": []string{},
 				"orderBy":                 "updated_at",
 				"orderDirection":          "DESC",
 				"pageInfo": object{
@@ -1179,14 +1245,22 @@ func (c *Client) cacheDirListingIfGenForRoot(rootID, dirPath string, items []Fil
 		p := normalizeCloudPath(it.Path)
 		livePaths[p] = struct{}{}
 		c.pathIndex[p] = it
+		if strings.TrimSpace(it.FileID) != "" {
+			c.idIndex[it.FileID] = it
+		}
 	}
-	// 同步清理该父目录下已不在最新远端列表中的直属旧 pathIndex 条目，防止删除后残留陈旧索引
-	for k := range c.pathIndex {
+	// 同步清理该父目录下已不在最新远端列表中的直属旧 pathIndex/idIndex 条目，防止删除后残留陈旧索引
+	for k, oldItem := range c.pathIndex {
 		if k != norm && strings.HasPrefix(k, prefix) {
 			rest := strings.TrimPrefix(k, prefix)
 			if !strings.Contains(rest, "/") {
 				if _, ok := livePaths[k]; !ok {
 					delete(c.pathIndex, k)
+					if oldItem.FileID != "" {
+						if cur, ok := c.idIndex[oldItem.FileID]; ok && normalizeCloudPath(cur.Path) == k {
+							delete(c.idIndex, oldItem.FileID)
+						}
+					}
 				}
 			}
 		}
@@ -1213,7 +1287,7 @@ func (c *Client) cachedDirItemsForRoot(rootID, dirPath string) ([]FileItem, bool
 	return out, true
 }
 
-// LookupCachedItemByID 从客户端内存目录/路径缓存中按 fileID 检索节点信息（含真实 IsDir 标记）。
+// LookupCachedItemByID 从客户端内存倒排索引 O(1) 检索节点信息（含真实 IsDir 标记）。
 func (c *Client) LookupCachedItemByID(fileID string) (*FileItem, bool) {
 	if c == nil {
 		return nil, false
@@ -1224,11 +1298,9 @@ func (c *Client) LookupCachedItemByID(fileID string) (*FileItem, bool) {
 	}
 	c.cacheMu.RLock()
 	defer c.cacheMu.RUnlock()
-	for _, it := range c.pathIndex {
-		if it.FileID == fid {
-			cp := it
-			return &cp, true
-		}
+	if it, ok := c.idIndex[fid]; ok {
+		cp := it
+		return &cp, true
 	}
 	for _, entry := range c.dirCache {
 		for _, it := range entry.items {
@@ -1595,7 +1667,7 @@ func (c *Client) Rename(ctx context.Context, fileID, newName string, isDir bool)
 		}, false)
 	}
 	if err == nil {
-		c.InvalidateCache()
+		c.invalidateAffectedIDs([]string{fid})
 	}
 	return err
 }
@@ -1638,13 +1710,13 @@ func (c *Client) MoveWithResult(ctx context.Context, fileIDs []string, targetDir
 			"toParentFileId": destID,
 		}, false); err != nil {
 			if len(moved) > 0 {
-				c.InvalidateCache()
+				c.invalidateAffectedIDs(moved, destID)
 			}
 			return moved, err
 		}
 		moved = append(moved, chunk...)
 	}
-	c.InvalidateCache()
+	c.invalidateAffectedIDs(moved, destID)
 	return moved, nil
 }
 
@@ -1707,22 +1779,26 @@ func (c *Client) TrashWithResult(ctx context.Context, fileIDs []string, isDir bo
 		}
 		if err != nil {
 			if len(trashed) > 0 {
-				c.InvalidateCache()
+				c.invalidateAffectedIDs(trashed)
 			}
 			return trashed, err
 		}
 		trashed = append(trashed, chunk...)
 	}
-	c.InvalidateCache()
+	c.invalidateAffectedIDs(trashed)
 	return trashed, nil
 }
 
 // ResolveDirectLink 实现 domain.CloudLinkResolver，签发移动云盘原文件 302 直链。
+// 复用 cloudkit.LinkCache（按 credGen 隔离、提前 30s 刷新）与 DetachedSingleflight 并发折叠，
+// 避免播放器多次 Range/HEAD 请求重复撞上游签发接口。
 func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequest) (*domain.CloudDirectLink, error) {
 	cred, err := c.ensureReady(ctx)
 	if err != nil {
 		return nil, err
 	}
+	_, startCredGen := c.snapshotCredentialWithGen()
+
 	fid := strings.TrimSpace(req.RemoteFileID)
 	if fid == "" {
 		fid = strings.TrimSpace(req.PickCode)
@@ -1740,54 +1816,84 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 		return nil, errors.New("cloud139: 缺少 file_id 或有效云端路径，无法解析直链")
 	}
 
-	var dlURL string
-	if cred.Mode == ModePersonalOld {
-		res, derr := c.mobileDo(ctx, cred.Authorization, c.legacyBaseURL+"/orchestration/personalCloud/uploadAndDownload/v1.0/downloadRequest", object{
-			"appName":   "",
-			"contentID": fid,
-			"commonAccountInfo": object{
-				"account":     cred.Phone,
-				"accountType": 1,
-			},
-		}, true)
-		if derr != nil {
-			return nil, derr
+	if !req.ForceRefresh {
+		if hit, ok := c.linkCache.Get(fid, startCredGen, false); ok {
+			return hit, nil
 		}
-		dlURL = strVal(objVal(res["data"])["downloadURL"])
-	} else {
-		res, derr := c.mobileDo(ctx, cred.Authorization, cred.APIHost+"/file/getDownloadUrl", object{
-			"fileId": fid,
-		}, true)
-		if derr != nil {
-			return nil, derr
-		}
-		d := objVal(res["data"])
-		dlURL = strVal(d["url"])
-		if cdnSwitch, ok := d["cdnSwitch"].(bool); ok && cdnSwitch {
-			if cdnURL := strVal(d["cdnUrl"]); cdnURL != "" {
-				dlURL = cdnURL
+	}
+
+	sfKey := fmt.Sprintf("%d:%s:%t", startCredGen, fid, req.ForceRefresh)
+	v, err := cloudkit.DoSingleflightDetached(ctx, &c.linkSF, sfKey, 30*time.Second, func(sfCtx context.Context) (any, error) {
+		if !req.ForceRefresh {
+			if hit, ok := c.linkCache.Get(fid, startCredGen, false); ok {
+				return hit, nil
 			}
 		}
-	}
+		var dlURL string
+		if cred.Mode == ModePersonalOld {
+			res, derr := c.mobileDo(sfCtx, cred.Authorization, c.legacyBaseURL+"/orchestration/personalCloud/uploadAndDownload/v1.0/downloadRequest", object{
+				"appName":   "",
+				"contentID": fid,
+				"commonAccountInfo": object{
+					"account":     cred.Phone,
+					"accountType": 1,
+				},
+			}, true)
+			if derr != nil {
+				return nil, derr
+			}
+			dlURL = strVal(objVal(res["data"])["downloadURL"])
+		} else {
+			res, derr := c.mobileDo(sfCtx, cred.Authorization, cred.APIHost+"/file/getDownloadUrl", object{
+				"fileId": fid,
+			}, true)
+			if derr != nil {
+				return nil, derr
+			}
+			d := objVal(res["data"])
+			dlURL = strVal(d["url"])
+			if cdnSwitch, ok := d["cdnSwitch"].(bool); ok && cdnSwitch {
+				if cdnURL := strVal(d["cdnUrl"]); cdnURL != "" {
+					dlURL = cdnURL
+				}
+			}
+		}
 
-	parsed, perr := url.Parse(strings.TrimSpace(dlURL))
-	if perr != nil || parsed.Host == "" || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return nil, &CloudError{Kind: "protocol", Code: "invalid_download_url", Message: "移动云盘未返回有效的原文件下载地址"}
-	}
+		parsed, perr := url.Parse(strings.TrimSpace(dlURL))
+		if perr != nil || parsed.Host == "" || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return nil, &CloudError{Kind: "protocol", Code: "invalid_download_url", Message: "移动云盘未返回有效的原文件下载地址"}
+		}
 
-	now := time.Now()
-	expiresAt := inferDownloadURLExpiry(parsed, now)
-	link := &domain.CloudDirectLink{
-		URL:        parsed.String(),
-		ExpiresAt:  expiresAt,
-		Channel:    "cloud139_" + string(cred.Mode),
-		ResolvedAt: now,
+		now := time.Now()
+		expiresAt := cloudkit.InferSignedURLExpiry(parsed.String(), now, 15*time.Minute, 90*time.Minute)
+		link := &domain.CloudDirectLink{
+			URL:        parsed.String(),
+			ExpiresAt:  expiresAt,
+			Channel:    "cloud139_" + string(cred.Mode),
+			ResolvedAt: now,
+		}
+		if resolvedItem != nil {
+			link.FileName = resolvedItem.Name
+			link.FileSize = resolvedItem.Size
+		} else if cached, ok := c.LookupCachedItemByID(fid); ok && cached != nil {
+			link.FileName = cached.Name
+			link.FileSize = cached.Size
+		}
+		if _, curGen := c.snapshotCredentialWithGen(); curGen == startCredGen {
+			c.linkCache.Put(fid, startCredGen, *link)
+		}
+		return link, nil
+	})
+	if err != nil {
+		if req.Priority == domain.QoSP0Realtime {
+			if hit, ok := c.linkCache.Get(fid, startCredGen, true); ok {
+				return hit, nil
+			}
+		}
+		return nil, err
 	}
-	if resolvedItem != nil {
-		link.FileName = resolvedItem.Name
-		link.FileSize = resolvedItem.Size
-	}
-	return link, nil
+	res := *(v.(*domain.CloudDirectLink))
+	return &res, nil
 }
 
 // PrewarmDirectLink 预热移动云盘直链。

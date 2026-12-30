@@ -2486,7 +2486,7 @@ func (c *Client) resolveViaCookieChrome(ctx context.Context, ck *CookieCredentia
 }
 
 func (c *Client) resolveViaCookie(ctx context.Context, ck *CookieCredential, req domain.CloudLinkRequest) (*domain.CloudDirectLink, error) {
-	if err := c.qos.Acquire(ctx, req.Priority, BucketDownURL); err != nil {
+	if err := c.qos.Acquire(ctx, req.Priority, BucketCookieDownURL); err != nil {
 		return nil, err
 	}
 	ua := strings.TrimSpace(req.UserAgent)
@@ -2637,7 +2637,7 @@ func (c *Client) resolveShareDirectLink(ctx context.Context, req domain.CloudLin
 	if !ok {
 		return nil, ErrChannelUnavailable
 	}
-	if err := c.qos.Acquire(ctx, req.Priority, BucketDownURL); err != nil {
+	if err := c.qos.Acquire(ctx, req.Priority, BucketCookieDownURL); err != nil {
 		return nil, err
 	}
 	ua := strings.TrimSpace(req.UserAgent)

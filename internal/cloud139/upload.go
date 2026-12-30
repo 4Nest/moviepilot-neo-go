@@ -11,7 +11,11 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudkit"
 )
 
 const (
@@ -45,10 +49,32 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 		targetName = fi.Name()
 	}
 
-	// 1. 流式计算全文件 SHA256（用于秒传校验与最终 complete 核验）
-	fileSHA256, err := hashFileSHA256(ctx, localPath, totalSize, opts.OnProgressEvent)
-	if err != nil {
-		return nil, err
+	// 1. 流式计算全文件 SHA256（优先命中 FileDigestCache，消除重试/二次整理重复扫盘）
+	var fileSHA256 string
+	if c.digestCache != nil {
+		dig, derr := c.digestCache.GetOrCompute(ctx, localPath, cloudkit.DigestSHA256, func(done, total int64) {
+			if opts.OnProgressEvent != nil {
+				pct := 0.0
+				if total > 0 {
+					pct = float64(done) * 100 / float64(total)
+				}
+				emitProgress(opts.OnProgressEvent, UploadProgress{
+					Stage:         "hashing",
+					UploadedBytes: done,
+					TotalBytes:    total,
+					Percent:       pct,
+				})
+			}
+		})
+		if derr != nil {
+			return nil, fmt.Errorf("cloud139: 计算源文件 SHA256 失败: %w", derr)
+		}
+		fileSHA256 = dig.SHA256
+	} else {
+		fileSHA256, err = hashFileSHA256(ctx, localPath, totalSize, opts.OnProgressEvent)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	partSize := choosePartSize(totalSize)
@@ -167,7 +193,8 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 	defer f.Close()
 
 	uploadStart := time.Now()
-	var uploadedTotal int64
+	var uploadedTotal atomic.Int64
+	var progMu sync.Mutex
 	var lastEmit time.Time
 
 	for start := 1; start <= totalParts; start += partBatchSize {
@@ -195,28 +222,73 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 			}
 		}
 
+		// 批内预检所有分片 URL 合法性后，启用最多 4 并发 Worker 推片，显著拉升大文件上行吞吐
+		batchCount := end - start + 1
 		for n := start; n <= end; n++ {
-			if err := ctx.Err(); err != nil {
+			if err := ValidateUploadURL(batchURLs[n], c.allowAnyHost); err != nil {
 				return nil, err
 			}
-			partURL := batchURLs[n]
-			if err := ValidateUploadURL(partURL, c.allowAnyHost); err != nil {
-				return nil, err
-			}
-			off, sz := partOffsetAndSize(n, totalSize, partSize)
-			if err := c.putPartWithRetry(ctx, partURL, f, off, sz, func(delta int64) {
-				uploadedTotal += delta
-				if opts.OnProgressEvent != nil && (time.Since(lastEmit) >= 500*time.Millisecond || uploadedTotal >= totalSize) {
-					lastEmit = time.Now()
-					emitUploadByteProgress(opts.OnProgressEvent, uploadedTotal, totalSize, uploadStart, n, totalParts)
+		}
+		workers := min(4, batchCount)
+		batchCtx, batchCancel := context.WithCancel(ctx)
+		jobs := make(chan int, batchCount)
+		for n := start; n <= end; n++ {
+			jobs <- n
+		}
+		close(jobs)
+
+		var (
+			wg        sync.WaitGroup
+			errMu     sync.Mutex
+			firstErr  error
+			doneParts atomic.Int64
+		)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for n := range jobs {
+					if batchCtx.Err() != nil {
+						return
+					}
+					off, sz := partOffsetAndSize(n, totalSize, partSize)
+					perr := c.putPartWithRetry(batchCtx, batchURLs[n], f, off, sz, func(delta int64) {
+						cur := uploadedTotal.Add(delta)
+						if opts.OnProgressEvent != nil {
+							progMu.Lock()
+							should := time.Since(lastEmit) >= 300*time.Millisecond || cur >= totalSize
+							if should {
+								lastEmit = time.Now()
+							}
+							progMu.Unlock()
+							if should {
+								emitUploadByteProgress(opts.OnProgressEvent, cur, totalSize, uploadStart, int(doneParts.Load())+start-1, totalParts)
+							}
+						}
+					})
+					if perr != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = perr
+							batchCancel()
+						}
+						errMu.Unlock()
+						return
+					}
+					completed := int(doneParts.Add(1)) + start - 1
+					if opts.OnProgressEvent != nil {
+						progMu.Lock()
+						lastEmit = time.Now()
+						progMu.Unlock()
+						emitUploadByteProgress(opts.OnProgressEvent, uploadedTotal.Load(), totalSize, uploadStart, completed, totalParts)
+					}
 				}
-			}); err != nil {
-				return nil, err
-			}
-			if opts.OnProgressEvent != nil {
-				lastEmit = time.Now()
-				emitUploadByteProgress(opts.OnProgressEvent, uploadedTotal, totalSize, uploadStart, n, totalParts)
-			}
+			}()
+		}
+		wg.Wait()
+		batchCancel()
+		if firstErr != nil {
+			return nil, firstErr
 		}
 	}
 
@@ -235,6 +307,7 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 	}
 
 	c.invalidatePathPrefix(parentPath)
+	c.quotaCache.Invalidate()
 	emitProgress(opts.OnProgressEvent, UploadProgress{
 		Stage:         "complete",
 		UploadedBytes: totalSize,

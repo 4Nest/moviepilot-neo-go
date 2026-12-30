@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
 const (
@@ -22,12 +24,13 @@ const (
 	DefaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
 
 	defaultPageSize            = 100
+	exportPageSize             = 500
 	defaultAPIRateInterval     = 500 * time.Millisecond
 	defaultDirCacheTTL         = 60 * time.Second
 	defaultIDIndexTTL          = 60 * time.Second
 	defaultDirCacheMaxEntries  = 256
 	defaultIDIndexMaxEntries   = 20000
-	defaultLinkCacheTTL        = 20 * time.Minute
+	defaultLinkCacheTTL        = 60 * time.Minute
 	defaultLinkCacheMaxEntries = 2048
 	defaultQRLifetime          = 120 * time.Second
 )
@@ -221,14 +224,9 @@ type OfflineTask struct {
 	CreateTime int64  `json:"create_time,omitempty"`
 }
 
-// NormalizeStorageSlug 归一化光鸭云盘的各类别名。
+// NormalizeStorageSlug 归一化光鸭云盘的各类别名（委托 L0 唯一真源）。
 func NormalizeStorageSlug(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
-		return StorageSlug
-	default:
-		return strings.ToLower(strings.TrimSpace(raw))
-	}
+	return domain.NormalizeCloudStorageSlug(raw)
 }
 
 // MaskUserID 对用户标识做脱敏以便安全展示在状态接口中。

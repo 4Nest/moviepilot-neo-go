@@ -1,7 +1,6 @@
 package cloud139
 
 import (
-	"context"
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
@@ -16,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudkit"
 )
 
 var (
@@ -246,54 +247,32 @@ func isRestrictedCloud139IP(ip net.IP) bool {
 }
 
 // newSafeCloud139Transport 构造默认 HTTP Transport：
-// 生产模式（allowAnyHost=false）在拨号层复检解析 IP（防 DNS Rebinding / 私网 / 回环 / 元数据 SSRF）且不继承宿主机代理；
+// 生产模式（allowAnyHost=false）复用 cloudkit HTTP/2 + 3 分钟 DNS 缓存 + TLS Session 复用连接池，
+// 并在拨号层复检解析 IP（防 DNS Rebinding / 私网 / 回环 / 元数据 SSRF）且不继承宿主机代理；
 // 单测模式（allowAnyHost=true）放行本地 httptest 回环地址。
 func newSafeCloud139Transport(allowAnyHost bool) *http.Transport {
 	if allowAnyHost {
-		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-			return base.Clone()
-		}
-		return &http.Transport{}
+		return cloudkit.NewHTTP2Transport(cloudkit.TransportOptions{
+			MaxIdleConns:        128,
+			MaxIdleConnsPerHost: 32,
+			IdleConnTimeout:     90 * time.Second,
+		})
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	return &http.Transport{
-		Proxy:                 nil,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
+	return cloudkit.NewHTTP2Transport(cloudkit.TransportOptions{
+		DialTimeout:         10 * time.Second,
+		KeepAlive:           30 * time.Second,
+		DNSTTL:              3 * time.Minute,
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     90 * time.Second,
+		DisableProxy:        true,
+		CheckIP: func(ip net.IP) error {
+			if isRestrictedCloud139IP(ip) {
+				return fmt.Errorf("%w: 拒绝连接受限 IP %s", ErrSSRFBlocked, ip.String())
 			}
-			if ip := net.ParseIP(host); ip != nil {
-				if isRestrictedCloud139IP(ip) {
-					return nil, fmt.Errorf("%w: 拒绝连接受限 IP %s", ErrSSRFBlocked, ip.String())
-				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			var safeIP net.IP
-			for _, item := range ips {
-				if isRestrictedCloud139IP(item.IP) {
-					return nil, fmt.Errorf("%w: 域名 %q 解析包含受限 IP", ErrSSRFBlocked, host)
-				}
-				if safeIP == nil {
-					safeIP = item.IP
-				}
-			}
-			if safeIP == nil {
-				return nil, fmt.Errorf("%w: 域名 %q 无可用公网 IP", ErrSSRFBlocked, host)
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
+			return nil
 		},
-	}
+	})
 }
 
 // NormalizeRootIDForMode 规范化指定模式下的 RootID，自动丢弃跨模式不兼容的默认根常量。

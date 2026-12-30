@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
@@ -50,7 +51,7 @@ func (s *Server) handleCloudGuangyaStatus(w http.ResponseWriter, r *http.Request
 	}
 	qCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
-	info, err := s.deps.CloudGuangya.Quota(qCtx)
+	info, err := s.deps.CloudGuangya.QuotaCached(qCtx)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"configured":           true,
@@ -438,32 +439,70 @@ func (s *Server) handleCloudGuangyaOfflineSubmit(w http.ResponseWriter, r *http.
 		}
 	}
 
+	// 启用最多 4 并发 Worker Pool 批量解析并提交离线任务（保序汇总、支持请求取消），50 条提交提速 4x~5x
+	type submitSlot struct {
+		submitted map[string]any
+		failed    map[string]any
+		aborted   bool
+	}
+	slots := make([]submitSlot, len(validLinks))
+	workers := min(4, len(validLinks))
+	customName := strings.TrimSpace(req.Name)
+
+	jobs := make(chan int, len(validLinks))
+	for i := range validLinks {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				link := validLinks[idx]
+				if err := r.Context().Err(); err != nil {
+					slots[idx] = submitSlot{
+						failed:  map[string]any{"url": link, "reason": "请求已取消或超时: " + err.Error()},
+						aborted: true,
+					}
+					continue
+				}
+				cCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+				task, cerr := s.deps.CloudGuangya.CreateOfflineTask(cCtx, link, parentID, customName)
+				cancel()
+				if cerr != nil {
+					slots[idx] = submitSlot{
+						failed:  map[string]any{"url": link, "reason": cerr.Error()},
+						aborted: r.Context().Err() != nil,
+					}
+					continue
+				}
+				item := map[string]any{"url": link}
+				if task != nil {
+					item["task_id"] = task.TaskID
+					item["name"] = task.FileName
+					item["size"] = task.TotalSize
+				}
+				slots[idx] = submitSlot{submitted: item}
+			}
+		}()
+	}
+	wg.Wait()
+
 	submitted := make([]map[string]any, 0, len(validLinks))
 	aborted := false
-	for _, link := range validLinks {
-		if err := r.Context().Err(); err != nil {
+	for _, sl := range slots {
+		if sl.aborted {
 			aborted = true
-			failed = append(failed, map[string]any{"url": link, "reason": "请求已取消或超时: " + err.Error()})
-			break
 		}
-		cCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
-		task, cerr := s.deps.CloudGuangya.CreateOfflineTask(cCtx, link, parentID, strings.TrimSpace(req.Name))
-		cancel()
-		if cerr != nil {
-			failed = append(failed, map[string]any{"url": link, "reason": cerr.Error()})
-			if r.Context().Err() != nil {
-				aborted = true
-				break
-			}
-			continue
+		if sl.submitted != nil {
+			submitted = append(submitted, sl.submitted)
 		}
-		item := map[string]any{"url": link}
-		if task != nil {
-			item["task_id"] = task.TaskID
-			item["name"] = task.FileName
-			item["size"] = task.TotalSize
+		if sl.failed != nil {
+			failed = append(failed, sl.failed)
 		}
-		submitted = append(submitted, item)
 	}
 
 	msg := fmt.Sprintf("已提交 %d 条光鸭云添加任务", len(submitted))

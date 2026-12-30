@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/api"
@@ -308,13 +310,36 @@ func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, c
 			return strm.CloudExistenceResult{Exists: true}, nil
 		}
 
-		// 光鸭云盘 guangya 存在性核验
+		// 光鸭云盘 guangya 存在性核验：优先按 fileId O(1) 调 GetFileDetail，缺失或路径漂移时再回退 GetItemStrict
 		if slug == "guangya" {
 			if cloudGuangyaClient == nil || !cloudGuangyaClient.HasAuth() {
 				if driftedInCache {
 					return strm.CloudExistenceResult{Exists: false, Reason: "stale_moved"}, nil
 				}
 				return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, nil
+			}
+			if rec.RemoteFileID != "" {
+				if det, derr := cloudGuangyaClient.GetFileDetail(ctx, rec.RemoteFileID); derr == nil && det != nil && !det.IsDir {
+					realPath := normalizeAuditCloudPath(det.Path)
+					if wantPath == "" || realPath == "" || realPath == wantPath {
+						if database != nil && rec.CloudPath != "" {
+							_ = database.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
+								StorageSlug:  "guangya",
+								RemoteFileID: det.FileID,
+								ParentCID:    strings.TrimSpace(det.ParentID),
+								CloudPath:    rec.CloudPath,
+								IsDir:        false,
+								FileSize:     det.Size,
+							})
+						}
+						return strm.CloudExistenceResult{
+							Exists:          true,
+							NewRemoteFileID: det.FileID,
+						}, nil
+					}
+					// 云端实时详情证实该 remote_file_id 已迁至新路径，继续按旧路径核验确认旧路径是否失效或被覆写
+					driftedInCache = true
+				}
 			}
 			if rec.CloudPath != "" {
 				item, err := cloudGuangyaClient.GetItemStrict(ctx, rec.CloudPath)
@@ -721,10 +746,55 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 		}
 		_ = database.UpsertCloudFileCacheBatch(ctx, recs)
 	})
-	// 目录树同步：115 官方 export_dir 一次取整棵树，再按 cloud_file_cache 回填元数据。
+	// 目录树同步：支持 115 官方 export_dir 与光鸭 parentId="*" 并发全盘目录树导出（实现 domain.CloudTreeExporter）。
 	gen.SetTreeLister(func(ctx context.Context, storageSlug, cid, cloudRoot string) ([]strm.CloudEntry, error) {
-		if normalizeCloudStorageSlug(storageSlug) != "u115" || cloudClient == nil {
-			return nil, fmt.Errorf("目录树同步仅支持 115 云盘")
+		normSlug := normalizeCloudStorageSlug(storageSlug)
+		if normSlug == domain.CloudSlugGuangya {
+			if cloudGuangyaClient == nil || !cloudGuangyaClient.HasAuth() {
+				return nil, fmt.Errorf("光鸭云盘客户端未初始化或未授权")
+			}
+			items, err := cloudGuangyaClient.ExportCloudTree(ctx, cid, cloudRoot)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]strm.CloudEntry, 0, len(items))
+			cacheRecs := make([]db.CloudFileCacheRecord, 0, len(items))
+			for _, it := range items {
+				out = append(out, strm.CloudEntry{
+					FileID:     it.FileID,
+					ParentCID:  it.ParentID,
+					Name:       it.Name,
+					Path:       it.Path,
+					Size:       it.Size,
+					IsDir:      it.IsDir,
+					ModifyTime: it.ModifyTime,
+				})
+				if it.FileID != "" && it.Path != "" {
+					cacheRecs = append(cacheRecs, db.CloudFileCacheRecord{
+						StorageSlug:  domain.CloudSlugGuangya,
+						RemoteFileID: it.FileID,
+						ParentCID:    it.ParentID,
+						CloudPath:    it.Path,
+						IsDir:        it.IsDir,
+						FileSize:     it.Size,
+					})
+				}
+			}
+			if database != nil && len(cacheRecs) > 0 {
+				const batchChunk = 500
+				for start := 0; start < len(cacheRecs); start += batchChunk {
+					end := min(start+batchChunk, len(cacheRecs))
+					_ = database.UpsertCloudFileCacheBatch(ctx, cacheRecs[start:end])
+				}
+			}
+			if logger != nil {
+				logger.InfoContext(ctx, fmt.Sprintf("光鸭云盘目录树导出完成：items=%d cloudRoot=%s", len(out), cloudRoot),
+					"items", len(out), "cloud_root", cloudRoot)
+			}
+			return out, nil
+		}
+		if normSlug != domain.CloudSlug115 || cloudClient == nil {
+			return nil, fmt.Errorf("目录树同步当前仅支持 115 与光鸭云盘")
 		}
 		paths, err := cloudClient.ExportDirTree(ctx, cid)
 		if err != nil {
@@ -1616,33 +1686,82 @@ func runPendingMediaInfoBackfill(
 	if err != nil || len(pending) == 0 {
 		return 0, 0
 	}
+
+	// 按云盘分池并发探测：115 保持单并发严格护风控，移动云盘(139)与光鸭云盘各启用最多 4 并发满速补全，三云互不阻塞
+	bySlug := make(map[string][]domain.StrmRecord, 3)
 	for i := range pending {
-		if ctx.Err() != nil {
-			break
-		}
 		rec := pending[i]
 		slug := normalizeCloudStorageSlug(rec.StorageSlug)
-		if slug == "u139" {
-			if !has139 || cloud139Client.GuardState(ctx, "u139").Tripped {
-				continue
-			}
-		} else if slug == "guangya" {
-			if !hasGuangya || cloudGuangyaClient.GuardState(ctx, "guangya").Tripped {
-				continue
-			}
-		} else {
-			if !has115 || cloudClient.GuardState(ctx, "u115").Tripped {
-				continue
-			}
+		if slug == "" {
+			slug = domain.CloudSlug115
 		}
-		if _, perr := prober.BackfillCloudMediaInfo(ctx, &rec); perr != nil {
-			failed++
+		bySlug[slug] = append(bySlug[slug], rec)
+	}
+
+	var (
+		probedCnt atomic.Int64
+		failedCnt atomic.Int64
+		poolWG    sync.WaitGroup
+	)
+	for slug, recs := range bySlug {
+		if len(recs) == 0 {
 			continue
 		}
-		probed++
+		workers := 4
+		if slug == domain.CloudSlug115 {
+			workers = 1
+		}
+		if workers > len(recs) {
+			workers = len(recs)
+		}
+		poolWG.Add(1)
+		go func(s string, list []domain.StrmRecord, conc int) {
+			defer poolWG.Done()
+			jobs := make(chan domain.StrmRecord, len(list))
+			for _, item := range list {
+				jobs <- item
+			}
+			close(jobs)
+
+			var wg sync.WaitGroup
+			for w := 0; w < conc; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for rec := range jobs {
+						if ctx.Err() != nil {
+							return
+						}
+						switch s {
+						case domain.CloudSlug139:
+							if !has139 || cloud139Client.GuardState(ctx, domain.CloudSlug139).Tripped {
+								return
+							}
+						case domain.CloudSlugGuangya:
+							if !hasGuangya || cloudGuangyaClient.GuardState(ctx, domain.CloudSlugGuangya).Tripped {
+								return
+							}
+						default:
+							if !has115 || cloudClient.GuardState(ctx, domain.CloudSlug115).Tripped {
+								return
+							}
+						}
+						if _, perr := prober.BackfillCloudMediaInfo(ctx, &rec); perr != nil {
+							failedCnt.Add(1)
+							continue
+						}
+						probedCnt.Add(1)
+					}
+				}()
+			}
+			wg.Wait()
+		}(slug, recs, workers)
 	}
+	poolWG.Wait()
+	probed = int(probedCnt.Load())
+	failed = int(failedCnt.Load())
 	if (probed > 0 || failed > 0) && logger != nil {
-		logger.InfoContext(ctx, fmt.Sprintf("P2 云端 MediaInfo 后台补全完成：成功 %d 条 / 失败 %d 条", probed, failed),
+		logger.InfoContext(ctx, fmt.Sprintf("P2 云端 MediaInfo 分池并发补全完成：成功 %d 条 / 失败 %d 条", probed, failed),
 			"probed", probed, "failed", failed)
 	}
 	return probed, failed

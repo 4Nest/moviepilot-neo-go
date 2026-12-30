@@ -12,12 +12,16 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
-// RateBucketKind 区分 115 目录/通用 API (3 QPS) 与直链 downurl (1 QPS) 两套独立限流桶。
+// RateBucketKind 区分 115 OpenAPI 与 Cookie 通道各自独立的目录/通用 API 与直链 downurl 限流桶，
+// 单通道严格守卫各自 QPS 红线，双通道并行工作时互不挤占排队。
 type RateBucketKind int
 
 const (
 	BucketAPI RateBucketKind = iota
 	BucketDownURL
+	BucketCookieAPI
+	BucketCookieDownURL
+	rateBucketCount
 )
 
 type qosWaiter struct {
@@ -102,9 +106,9 @@ type QoSScheduler struct {
 	logger      *slog.Logger
 
 	mu        sync.Mutex
-	queues    [2][3][]*qosWaiter // [bucket][priority]
-	buckets   [2]*tokenBucket
-	dispatchW [2]bool
+	queues    [rateBucketCount][3][]*qosWaiter // [bucket][priority]
+	buckets   [rateBucketCount]*tokenBucket
+	dispatchW [rateBucketCount]bool
 
 	// CloudGuard 全局熔断与分通道阶梯冷却状态
 	guardMu           sync.RWMutex
@@ -163,9 +167,11 @@ func NewQoSScheduler(storageSlug string, apiQPS, downURLQPS float64, cooldown ti
 		cooldown:    cooldown,
 		publisher:   pub,
 		notifier:    notifier,
-		buckets: [2]*tokenBucket{
-			BucketAPI:     newTokenBucket(apiQPS),
-			BucketDownURL: newTokenBucket(downURLQPS),
+		buckets: [rateBucketCount]*tokenBucket{
+			BucketAPI:           newTokenBucket(apiQPS),
+			BucketDownURL:       newTokenBucket(downURLQPS),
+			BucketCookieAPI:     newTokenBucket(apiQPS),
+			BucketCookieDownURL: newTokenBucket(downURLQPS),
 		},
 		channelCool:  make(map[string]time.Time),
 		channelState: make(map[string]*channelGuardRecord),
@@ -273,9 +279,11 @@ func (s *QoSScheduler) UpdatePolicy(apiQPS, downURLQPS float64, maxCooldown time
 	}
 	if apiQPS > 0 {
 		s.buckets[BucketAPI].setRate(apiQPS)
+		s.buckets[BucketCookieAPI].setRate(apiQPS)
 	}
 	if downURLQPS > 0 {
 		s.buckets[BucketDownURL].setRate(downURLQPS)
+		s.buckets[BucketCookieDownURL].setRate(downURLQPS)
 	}
 	if maxCooldown > 0 {
 		s.guardMu.Lock()
@@ -689,7 +697,7 @@ func (s *QoSScheduler) Acquire(ctx context.Context, priority domain.QoSPriority,
 	if priority > domain.QoSP2Backfill {
 		priority = domain.QoSP2Backfill
 	}
-	if bucket != BucketAPI && bucket != BucketDownURL {
+	if bucket < 0 || bucket >= rateBucketCount {
 		bucket = BucketAPI
 	}
 

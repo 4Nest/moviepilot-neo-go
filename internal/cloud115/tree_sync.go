@@ -639,7 +639,7 @@ func (s *TreeSynchronizer) recordSeenAtCursor(ts int64, ids []string) {
 }
 
 func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCredential) (*SyncResult, error) {
-	if err := s.client.qos.Acquire(ctx, domain.QoSP2Backfill, BucketAPI); err != nil {
+	if err := s.client.qos.Acquire(ctx, domain.QoSP2Backfill, BucketCookieAPI); err != nil {
 		return nil, err
 	}
 	slug := s.client.cfg.StorageSlug
@@ -754,7 +754,7 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 
 	for page := 0; page < lifeEventMaxPages; page++ {
 		if page > 0 {
-			if err := s.client.qos.Acquire(ctx, domain.QoSP2Backfill, BucketAPI); err != nil {
+			if err := s.client.qos.Acquire(ctx, domain.QoSP2Backfill, BucketCookieAPI); err != nil {
 				return nil, err
 			}
 		}

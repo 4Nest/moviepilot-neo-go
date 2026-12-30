@@ -1449,7 +1449,11 @@ func (a *cloudExecAdapter) MoveCloudFile(ctx context.Context, storageSlug, remot
 			RemoteFileID: remoteFileID,
 		}
 		var matchedItem *cloudguangya.FileItem
-		if entries, lerr := a.cGuangya.ListDir(ctx, dirID, normDir); lerr == nil {
+		// 优先按 remoteFileID O(1) 调 GetFileDetail 回查，避免对大目标目录执行整目录 ListDir 分页扫描
+		if det, derr := a.cGuangya.GetFileDetail(ctx, remoteFileID); derr == nil && det != nil && strings.TrimSpace(det.FileID) != "" {
+			cp := det.FileItem
+			matchedItem = &cp
+		} else if entries, lerr := a.cGuangya.ListDir(ctx, dirID, normDir); lerr == nil {
 			for i := range entries {
 				if strings.TrimSpace(entries[i].FileID) == strings.TrimSpace(remoteFileID) {
 					matchedItem = &entries[i]
@@ -1621,6 +1625,16 @@ func (a *cloudExecAdapter) calcCloud139DirStat(ctx context.Context, dirID, dirPa
 }
 
 func (a *cloudExecAdapter) calcCloudGuangyaDirStat(ctx context.Context, dirID, dirPath string, fallbackMod int64) (int64, int64) {
+	// 优先 O(1) 调 GetFileDetail 读取服务端汇总的 sizeInfo，避免整棵子树 BFS ListDir
+	if strings.TrimSpace(dirID) != "" {
+		if det, err := a.cGuangya.GetFileDetail(ctx, dirID); err == nil && det != nil && det.SubtreeSize > 0 {
+			mod := fallbackMod
+			if !det.ModifiedAt.IsZero() && det.ModifiedAt.Unix() > mod {
+				mod = det.ModifiedAt.Unix()
+			}
+			return det.SubtreeSize, mod
+		}
+	}
 	var totalSize int64
 	latestMod := fallbackMod
 	type dirNode struct {

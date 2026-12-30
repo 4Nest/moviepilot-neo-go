@@ -14,7 +14,6 @@ import (
 	"net/url"
 	stdpath "path"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +21,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudkit"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
@@ -96,8 +96,8 @@ type Client struct {
 	refreshMu      sync.Mutex
 	refreshFlights map[uint64]*refreshFlight
 
-	rateMu     sync.Mutex
-	endpointTs map[string]time.Time
+	rateMu  sync.Mutex
+	limiter *cloudkit.AdaptiveLimiter
 
 	cacheGen            atomic.Uint64
 	cacheMu             sync.RWMutex
@@ -113,6 +113,8 @@ type Client struct {
 	idIndex             map[string]idIndexEntry   // fileID -> FileItem (带目录归属与 TTL)
 	linkCache           map[string]linkCacheEntry
 	dirSF               singleflight.Group
+	quotaCache          *cloudkit.QuotaCache[*QuotaInfo]
+	digestCache         *cloudkit.FileDigestCache
 
 	linkFlightMu sync.Mutex
 	linkFlights  map[string]*linkFlight
@@ -135,15 +137,42 @@ func NewClient(cfg Config) *Client {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 30 * time.Second}
+		hc = &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: cloudkit.NewHTTP2Transport(cloudkit.TransportOptions{
+				MaxIdleConns:        128,
+				MaxIdleConnsPerHost: 32,
+				IdleConnTimeout:     90 * time.Second,
+			}),
+		}
 	}
-	uhc := cloneNoRedirectHTTPClient(cfg.UploadHTTPClient, 10*time.Minute)
+	var uhc *http.Client
+	if cfg.UploadHTTPClient == nil {
+		uhc = &http.Client{
+			Timeout: 10 * time.Minute,
+			Transport: cloudkit.NewHTTP2Transport(cloudkit.TransportOptions{
+				MaxIdleConns:        64,
+				MaxIdleConnsPerHost: 16,
+				IdleConnTimeout:     90 * time.Second,
+			}),
+			CheckRedirect: noRedirectCheck,
+		}
+	} else {
+		uhc = cloneNoRedirectHTTPClient(cfg.UploadHTTPClient, 10*time.Minute)
+	}
 	ri := cfg.RateInterval
 	if ri < 0 {
 		ri = 0
 	} else if ri == 0 && !cfg.AllowAnyHost {
 		ri = defaultAPIRateInterval
 	}
+	defQPS := 0.0
+	if ri > 0 {
+		defQPS = float64(time.Second) / float64(ri)
+	}
+	lim := cloudkit.NewAdaptiveLimiter(defQPS, 3)
+	lim.SetBucketRate("api", defQPS, 3)
+	lim.SetBucketRate("downurl", defQPS, 3)
 	return &Client{
 		accountBaseURL:         accURL,
 		apiBaseURL:             apiURL,
@@ -157,7 +186,7 @@ func NewClient(cfg Config) *Client {
 		downURLInterval:        ri,
 		onCredentialUpdate:     cfg.OnCredentialUpdate,
 		refreshFlights:         make(map[uint64]*refreshFlight),
-		endpointTs:             make(map[string]time.Time),
+		limiter:                lim,
 		dirCacheTTL:            defaultDirCacheTTL,
 		idIndexTTL:             defaultIDIndexTTL,
 		dirCacheMaxEntries:     defaultDirCacheMaxEntries,
@@ -166,6 +195,8 @@ func NewClient(cfg Config) *Client {
 		dirCache:               make(map[string]*dirCacheEntry),
 		idIndex:                make(map[string]idIndexEntry),
 		linkCache:              make(map[string]linkCacheEntry),
+		quotaCache:             cloudkit.NewQuotaCache[*QuotaInfo](60 * time.Second),
+		digestCache:            cloudkit.NewFileDigestCache(256),
 		linkFlights:            make(map[string]*linkFlight),
 		qrSessions:             make(map[string]*qrSessionState),
 	}
@@ -237,7 +268,7 @@ func (c *Client) now() time.Time {
 	return time.Now()
 }
 
-// InvalidateCache 递增代际并清空全部目录、节点索引与直链缓存。
+// InvalidateCache 递增代际并清空全部目录、节点索引、直链与配额缓存。
 func (c *Client) InvalidateCache() {
 	if c == nil {
 		return
@@ -249,6 +280,111 @@ func (c *Client) InvalidateCache() {
 	c.linkCache = make(map[string]linkCacheEntry)
 	c.lastPruneAt = time.Time{}
 	c.cacheMu.Unlock()
+	c.quotaCache.Invalidate()
+}
+
+// invalidateAffectedFiles 对 Move/Copy/Delete/Rename 执行精细化缓存失效：
+// 仅失效受影响节点及其父目录/目标目录的目录快照与对应 fileID 的直链缓存，避免整理期间砸空无关目录和播放中的直链。
+func (c *Client) invalidateAffectedFiles(fileIDs []string, extraParentIDs ...string) {
+	if c == nil {
+		return
+	}
+	c.quotaCache.Invalidate()
+	c.cacheGen.Add(1)
+
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+
+	for _, id := range fileIDs {
+		delete(c.linkCache, id)
+	}
+
+	parentIDs := make(map[string]struct{}, len(fileIDs)+len(extraParentIDs))
+	paths := make([]string, 0, len(fileIDs)+len(extraParentIDs))
+	allKnown := true
+
+	for _, id := range fileIDs {
+		ent, ok := c.idIndex[id]
+		if !ok {
+			allKnown = false
+			continue
+		}
+		if ent.item.ParentID != "" {
+			parentIDs[ent.item.ParentID] = struct{}{}
+		}
+		if ent.item.Path != "" {
+			paths = append(paths, normalizeCloudPath(ent.item.Path))
+		}
+		delete(c.idIndex, id)
+	}
+	for _, pid := range extraParentIDs {
+		pid = strings.TrimSpace(pid)
+		if pid == "" {
+			continue
+		}
+		if c.isRootFileID(pid) {
+			paths = append(paths, "/")
+			parentIDs[pid] = struct{}{}
+			continue
+		}
+		parentIDs[pid] = struct{}{}
+		if ent, ok := c.idIndex[pid]; ok && ent.item.Path != "" {
+			paths = append(paths, normalizeCloudPath(ent.item.Path))
+		} else if dent, ok := c.dirCache["id:"+pid]; ok && dent != nil && dent.parentPath != "" {
+			paths = append(paths, normalizeCloudPath(dent.parentPath))
+		} else {
+			allKnown = false
+		}
+	}
+
+	if !allKnown {
+		// 存在未知路径节点时保守清理目录缓存，但仍保留无关文件的 linkCache
+		c.dirCache = make(map[string]*dirCacheEntry)
+		c.idIndex = make(map[string]idIndexEntry)
+		c.lastPruneAt = time.Time{}
+		return
+	}
+
+	for pid := range parentIDs {
+		if dent, ok := c.dirCache["id:"+pid]; ok {
+			c.removeDirEntryLocked("id:"+pid, dent, false)
+		}
+		for k, dent := range c.dirCache {
+			if dent != nil && dent.parentID == pid {
+				c.removeDirEntryLocked(k, dent, false)
+			}
+		}
+	}
+	for _, norm := range paths {
+		if norm == "/" {
+			if dent, ok := c.dirCache["root:/"]; ok {
+				c.removeDirEntryLocked("root:/", dent, false)
+			}
+			continue
+		}
+		parent := normalizeCloudPath(stdpath.Dir(norm))
+		prefix := norm + "/"
+		for k, dent := range c.dirCache {
+			if dent == nil {
+				delete(c.dirCache, k)
+				continue
+			}
+			ep := dent.parentPath
+			if ep == "" {
+				ep = k
+			}
+			if ep == norm || ep == parent || strings.HasPrefix(ep, prefix) {
+				c.removeDirEntryLocked(k, dent, false)
+			}
+		}
+		for id, ent := range c.idIndex {
+			if ent.item.Path == norm || strings.HasPrefix(ent.item.Path, prefix) {
+				delete(c.idIndex, id)
+				delete(c.linkCache, id)
+			}
+		}
+	}
+	c.compactEmptyCacheMapsLocked()
 }
 
 func (c *Client) invalidatePathPrefix(cloudPath string) {
@@ -374,7 +510,6 @@ func (c *Client) SetRateLimits(apiQPS, downURLQPS float64) {
 		return
 	}
 	c.rateMu.Lock()
-	defer c.rateMu.Unlock()
 	if apiQPS > 0 {
 		if apiQPS < 0.5 {
 			apiQPS = 0.5
@@ -397,6 +532,19 @@ func (c *Client) SetRateLimits(apiQPS, downURLQPS float64) {
 	} else {
 		c.downURLInterval = c.defaultDownURLInterval
 	}
+	var aQPS, dQPS float64
+	if c.rateInterval > 0 {
+		aQPS = float64(time.Second) / float64(c.rateInterval)
+	}
+	if c.downURLInterval > 0 {
+		dQPS = float64(time.Second) / float64(c.downURLInterval)
+	}
+	lim := c.limiter
+	c.rateMu.Unlock()
+	if lim != nil {
+		lim.SetBucketRate("api", aQPS, 3)
+		lim.SetBucketRate("downurl", dQPS, 3)
+	}
 }
 
 // RateLimits 返回当前生效的目录浏览与直链签发速率上限（QPS）。
@@ -417,40 +565,18 @@ func (c *Client) RateLimits() (apiQPS, downURLQPS float64) {
 	return apiQPS, downURLQPS
 }
 
-func (c *Client) waitEndpointRate(ctx context.Context, endpoint string) error {
-	for {
-		c.rateMu.Lock()
-		interval := c.rateInterval
-		if strings.Contains(endpoint, "get_res_download_url") {
-			interval = c.downURLInterval
-		}
-		if interval <= 0 {
-			c.rateMu.Unlock()
-			return nil
-		}
-		last := c.endpointTs[endpoint]
-		now := time.Now()
-		wait := time.Duration(0)
-		if !last.IsZero() {
-			if next := last.Add(interval); next.After(now) {
-				wait = next.Sub(now)
-			}
-		}
-		if wait <= 0 {
-			c.endpointTs[endpoint] = now
-			c.rateMu.Unlock()
-			return nil
-		}
-		c.rateMu.Unlock()
-
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
+func (c *Client) endpointBucket(endpoint string) string {
+	if strings.Contains(endpoint, "get_res_download_url") || strings.Contains(endpoint, "get_vod_download_url") {
+		return "downurl"
 	}
+	return "api"
+}
+
+func (c *Client) waitEndpointRate(ctx context.Context, endpoint string) error {
+	if c == nil || c.limiter == nil {
+		return ctx.Err()
+	}
+	return c.limiter.Wait(ctx, c.endpointBucket(endpoint))
 }
 
 func (c *Client) setAccountHeaders(req *http.Request, cred Credential) {
@@ -759,8 +885,14 @@ func (c *Client) postAPIWithCred(ctx context.Context, reqPath string, body any, 
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		return fmt.Errorf("%w (HTTP %d)", ErrAuthExpired, status)
 	}
+	if status == http.StatusTooManyRequests && c.limiter != nil {
+		c.limiter.RecordThrottle(c.endpointBucket(reqPath), 2*time.Second)
+	}
 	if status < 200 || status >= 300 {
 		return fmt.Errorf("光鸭 API %s 请求失败 (HTTP %d): %s", reqPath, status, truncateResp(rawResp))
+	}
+	if c.limiter != nil {
+		c.limiter.RecordSuccess(c.endpointBucket(reqPath))
 	}
 	if out != nil && len(bytes.TrimSpace(rawResp)) > 0 {
 		if uerr := json.Unmarshal(rawResp, out); uerr != nil {
@@ -790,9 +922,25 @@ func (c *Client) ValidateUser(ctx context.Context, cred Credential) (string, err
 	return strings.TrimSpace(out.Sub), nil
 }
 
-// Quota 获取光鸭云盘空间配额信息。
+// Quota 实时获取光鸭云盘空间配额信息，并同步刷新 60s 配额缓存。
 func (c *Client) Quota(ctx context.Context) (*QuotaInfo, error) {
 	return c.fetchQuota(ctx, nil)
+}
+
+// QuotaCached 获取光鸭云盘空间配额信息（内置 60s TTL + singleflight 缓存，供仪表盘与状态接口高频调用防穿透）。
+func (c *Client) QuotaCached(ctx context.Context) (*QuotaInfo, error) {
+	if c == nil || !c.HasAuth() {
+		return nil, ErrNotConfigured
+	}
+	_, gen := c.snapshotCredentialWithGen()
+	info, err := c.quotaCache.GetOrFetch(ctx, gen, func(sfCtx context.Context) (*QuotaInfo, error) {
+		return c.fetchQuota(sfCtx, nil)
+	})
+	if err != nil || info == nil {
+		return info, err
+	}
+	cp := *info
+	return &cp, nil
 }
 
 // TestConnection 校验当前或指定临时凭据连通性并返回空间配额。
@@ -1477,10 +1625,24 @@ func (c *Client) createSingleFolder(ctx context.Context, parentID, parentPath, d
 		} `json:"data"`
 	}
 	if err := c.postAPI(ctx, "/nd.bizuserres.s/v1/file/create_dir", map[string]any{
-		"parentId": parentID,
-		"dirName":  name,
+		"parentId":        parentID,
+		"dirName":         name,
+		"failIfNameExist": true,
 	}, &resp); err != nil {
 		return nil, err
+	}
+	// 光鸭 code=159（文件夹名称重复）时响应中直接附带已存在目录的 fileId，可直接幂等复用免去额外 ListDir
+	if resp.Code == 159 && strings.TrimSpace(resp.Data.FileID) != "" {
+		fid := strings.TrimSpace(resp.Data.FileID)
+		return &FileItem{
+			FileID:     fid,
+			ParentID:   parentID,
+			Name:       firstNonEmpty(resp.Data.FileName, name),
+			Path:       joinCloudPath(parentPath, name),
+			IsDir:      true,
+			CreatedAt:  unixOrZero(resp.Data.CTime),
+			ModifiedAt: unixOrZero(resp.Data.UTime),
+		}, nil
 	}
 	if !isBizSuccess(resp.Code, resp.Msg) {
 		return nil, fmt.Errorf("创建光鸭目录 %q 失败: code=%d msg=%s", name, resp.Code, strings.TrimSpace(resp.Msg))
@@ -1536,7 +1698,7 @@ func (c *Client) Rename(ctx context.Context, fileID, newName string) error {
 	if !isBizSuccess(resp.Code, resp.Msg) {
 		return fmt.Errorf("光鸭重命名失败: code=%d msg=%s", resp.Code, strings.TrimSpace(resp.Msg))
 	}
-	c.InvalidateCache()
+	c.invalidateAffectedFiles([]string{fid})
 	return nil
 }
 
@@ -1558,16 +1720,17 @@ func (c *Client) Move(ctx context.Context, fileIDs []string, targetParentID stri
 			TaskID string `json:"taskId"`
 		} `json:"data"`
 	}
+	destID := strings.TrimSpace(targetParentID)
 	if err := c.postAPI(ctx, "/nd.bizuserres.s/v1/file/move_file", map[string]any{
 		"fileIds":  cleanIDs,
-		"parentId": strings.TrimSpace(targetParentID),
+		"parentId": destID,
 	}, &resp); err != nil {
 		return err
 	}
 	if !isBizSuccess(resp.Code, resp.Msg) {
 		return fmt.Errorf("光鸭移动失败: code=%d msg=%s", resp.Code, strings.TrimSpace(resp.Msg))
 	}
-	defer c.InvalidateCache()
+	defer c.invalidateAffectedFiles(cleanIDs, destID)
 	if taskID := strings.TrimSpace(resp.Data.TaskID); taskID != "" {
 		if err := c.waitTaskDone(ctx, taskID); err != nil {
 			return err
@@ -1589,16 +1752,17 @@ func (c *Client) Copy(ctx context.Context, fileIDs []string, targetParentID stri
 			TaskID string `json:"taskId"`
 		} `json:"data"`
 	}
+	destID := strings.TrimSpace(targetParentID)
 	if err := c.postAPI(ctx, "/nd.bizuserres.s/v1/file/copy_file", map[string]any{
 		"fileIds":  cleanIDs,
-		"parentId": strings.TrimSpace(targetParentID),
+		"parentId": destID,
 	}, &resp); err != nil {
 		return err
 	}
 	if !isBizSuccess(resp.Code, resp.Msg) {
 		return fmt.Errorf("光鸭复制失败: code=%d msg=%s", resp.Code, strings.TrimSpace(resp.Msg))
 	}
-	defer c.InvalidateCache()
+	defer c.invalidateAffectedFiles(nil, destID)
 	if taskID := strings.TrimSpace(resp.Data.TaskID); taskID != "" {
 		if err := c.waitTaskDone(ctx, taskID); err != nil {
 			return err
@@ -1633,7 +1797,7 @@ func (c *Client) Delete(ctx context.Context, fileIDs []string) error {
 	if !isBizSuccess(resp.Code, resp.Msg) {
 		return fmt.Errorf("光鸭删除失败: code=%d msg=%s", resp.Code, strings.TrimSpace(resp.Msg))
 	}
-	defer c.InvalidateCache()
+	defer c.invalidateAffectedFiles(cleanIDs)
 	if taskID := strings.TrimSpace(resp.Data.TaskID); taskID != "" {
 		if err := c.waitTaskDone(ctx, taskID); err != nil {
 			return err
@@ -1643,11 +1807,12 @@ func (c *Client) Delete(ctx context.Context, fileIDs []string) error {
 }
 
 func (c *Client) waitTaskDone(ctx context.Context, taskID string) error {
-	const (
-		maxTry   = 40
-		interval = 300 * time.Millisecond
-	)
-	for i := 0; i < maxTry; i++ {
+	_, err := cloudkit.PollBackoff(ctx, cloudkit.PollConfig{
+		MaxAttempts: 40,
+		InitialWait: 150 * time.Millisecond,
+		MaxWait:     1200 * time.Millisecond,
+		Factor:      1.5,
+	}, func(pCtx context.Context, _ int) (bool, struct{}, error) {
 		var resp struct {
 			Code int    `json:"code"`
 			Msg  string `json:"msg"`
@@ -1655,32 +1820,27 @@ func (c *Client) waitTaskDone(ctx context.Context, taskID string) error {
 				Status int `json:"status"`
 			} `json:"data"`
 		}
-		if err := c.postAPI(ctx, "/nd.bizuserres.s/v1/get_task_status", map[string]any{
+		if err := c.postAPI(pCtx, "/nd.bizuserres.s/v1/get_task_status", map[string]any{
 			"taskId": taskID,
 		}, &resp); err != nil {
-			return err
+			return false, struct{}{}, err
 		}
 		if !isBizSuccess(resp.Code, resp.Msg) {
-			return fmt.Errorf("查询光鸭任务 %s 状态失败: code=%d msg=%s", taskID, resp.Code, strings.TrimSpace(resp.Msg))
+			return false, struct{}{}, fmt.Errorf("查询光鸭任务 %s 状态失败: code=%d msg=%s", taskID, resp.Code, strings.TrimSpace(resp.Msg))
 		}
 		switch resp.Data.Status {
 		case 2:
-			return nil
+			return true, struct{}{}, nil
 		case -1, 3:
-			return fmt.Errorf("光鸭异步任务 %s 执行失败 (status=%d)", taskID, resp.Data.Status)
+			return false, struct{}{}, fmt.Errorf("光鸭异步任务 %s 执行失败 (status=%d)", taskID, resp.Data.Status)
+		default:
+			return false, struct{}{}, nil
 		}
-		if i == maxTry-1 {
-			break
-		}
-		timer := time.NewTimer(interval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
+	})
+	if errors.Is(err, cloudkit.ErrPollTimeout) {
+		return fmt.Errorf("光鸭异步任务 %s 超时", taskID)
 	}
-	return fmt.Errorf("光鸭异步任务 %s 超时", taskID)
+	return err
 }
 
 // ResolveDirectLink 实现 domain.CloudLinkResolver，通过 /nd.bizuserres.s/v1/get_res_download_url 签发 302 播放直链。
@@ -1796,11 +1956,22 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 			fl.err = err
 			return
 		}
-		if !isBizSuccess(resp.Code, resp.Msg) {
-			fl.err = fmt.Errorf("签发光鸭直链失败: code=%d msg=%s", resp.Code, strings.TrimSpace(resp.Msg))
-			return
+		var dlURL string
+		if resp.Code == 254 {
+			// 非 VIP Web 大文件受限（code=254）时自动通过 get_file_detail 取 gcid 降级签发 VOD 播放直链
+			if vodURL, vodErr := c.resolveVodFallbackURL(fetchCtx, fileID); vodErr == nil && vodURL != "" {
+				dlURL = vodURL
+			} else {
+				fl.err = fmt.Errorf("签发光鸭直链失败: code=%d msg=%s", resp.Code, strings.TrimSpace(resp.Msg))
+				return
+			}
+		} else {
+			if !isBizSuccess(resp.Code, resp.Msg) {
+				fl.err = fmt.Errorf("签发光鸭直链失败: code=%d msg=%s", resp.Code, strings.TrimSpace(resp.Msg))
+				return
+			}
+			dlURL = firstNonEmpty(resp.Data.SignedURL, resp.Data.DownloadURL)
 		}
-		dlURL := firstNonEmpty(resp.Data.SignedURL, resp.Data.DownloadURL)
 		if dlURL == "" {
 			fl.err = errors.New("光鸭直链接口返回空下载地址")
 			return
@@ -1878,79 +2049,7 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 }
 
 func inferDirectLinkExpiry(rawURL string, now time.Time, maxTTL time.Duration) time.Time {
-	maxExp := now.Add(maxTTL)
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u == nil {
-		return maxExp
-	}
-	q := u.Query()
-	var ossDate time.Time
-	for k, vals := range q {
-		if strings.EqualFold(k, "x-oss-date") && len(vals) > 0 {
-			if parsed, perr := time.Parse("20060102T150405Z", strings.TrimSpace(vals[0])); perr == nil {
-				ossDate = parsed
-				break
-			}
-		}
-	}
-
-	var matchedExp time.Time
-	found := false
-	for _, targetKey := range []string{"x-oss-expires", "expires", "e", "t"} {
-		for k, vals := range q {
-			if !strings.EqualFold(k, targetKey) || len(vals) == 0 {
-				continue
-			}
-			raw := strings.TrimSpace(vals[0])
-			if raw == "" {
-				continue
-			}
-			n, perr := strconv.ParseInt(raw, 10, 64)
-			if perr != nil || n <= 0 {
-				continue
-			}
-			if n > 1e12 {
-				n /= 1000
-			}
-			if n > 1_000_000_000 && n < 4_102_444_800 {
-				matchedExp = time.Unix(n, 0)
-				found = true
-				break
-			}
-			if strings.EqualFold(targetKey, "x-oss-expires") && n <= 7*24*3600 {
-				base := now
-				if !ossDate.IsZero() {
-					base = ossDate
-				}
-				matchedExp = base.Add(time.Duration(n) * time.Second)
-				found = true
-				break
-			}
-		}
-		if found {
-			break
-		}
-	}
-	if !found {
-		return maxExp
-	}
-
-	rem := matchedExp.Sub(now)
-	var effective time.Time
-	switch {
-	case rem <= 0:
-		effective = matchedExp
-	case rem > 2*time.Minute:
-		effective = matchedExp.Add(-30 * time.Second)
-	case rem > 10*time.Second:
-		effective = matchedExp.Add(-2 * time.Second)
-	default:
-		effective = matchedExp
-	}
-	if effective.After(maxExp) {
-		return maxExp
-	}
-	return effective
+	return cloudkit.InferSignedURLExpiry(rawURL, now, maxTTL, maxTTL)
 }
 
 // PrewarmDirectLink 预热直链缓存，忽略非致命错误。

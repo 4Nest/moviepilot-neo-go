@@ -82,7 +82,7 @@ type cookieFileEntry struct {
 }
 
 func (c *Client) fetchCookieDirPage(ctx context.Context, priority domain.QoSPriority, ck *CookieCredential, endpoint string, q url.Values) (*cookieFilesResp, error) {
-	if err := c.qos.Acquire(ctx, priority, BucketAPI); err != nil {
+	if err := c.qos.Acquire(ctx, priority, BucketCookieAPI); err != nil {
 		return nil, err
 	}
 	reqURL := endpoint
@@ -142,7 +142,7 @@ func (c *Client) listDirCookieUncached(ctx context.Context, priority domain.QoSP
 	var all []FileItem
 	offset := 0
 	for {
-		pageLimit := 1000
+		pageLimit := 1150
 		if maxItems > 0 {
 			remain := maxItems - len(all)
 			if remain <= 0 {
@@ -168,7 +168,7 @@ func (c *Client) listDirCookieUncached(ctx context.Context, priority domain.QoSP
 			q.Set("show_dir", "1")
 			q.Set("limit", strconv.Itoa(pageLimit))
 			q.Set("snap", "0")
-			q.Set("record_open_time", "1")
+			q.Set("record_open_time", "0")
 			q.Set("format", "json")
 			q.Set("fc_mix", "0")
 			return q
@@ -295,7 +295,7 @@ func (c *Client) getItemStrictCookie(ctx context.Context, norm string) (*FileIte
 	if base == "" {
 		base = DefaultWebAPIBaseURL
 	}
-	if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketAPI); err != nil {
+	if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketCookieAPI); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrStorageQuery, err)
 	}
 	q := url.Values{}
@@ -416,7 +416,7 @@ func (c *Client) createFolderViaCookie(ctx context.Context, parentCID, parentPat
 	if !ok {
 		return nil, c.cookieChannelUnavailableErr()
 	}
-	if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketAPI); err != nil {
+	if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketCookieAPI); err != nil {
 		return nil, err
 	}
 	base := strings.TrimRight(strings.TrimSpace(c.cfg.WebAPIBaseURL), "/")
@@ -586,7 +586,7 @@ func (c *Client) getInfoByIDCookie(ctx context.Context, priority domain.QoSPrior
 	}
 
 	// 1. 优先尝试 /category/get?aid=1&cid=<fileID>
-	if err := c.qos.Acquire(ctx, priority, BucketAPI); err != nil {
+	if err := c.qos.Acquire(ctx, priority, BucketCookieAPI); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrStorageQuery, err)
 	}
 	q := url.Values{}
@@ -738,7 +738,7 @@ func (c *Client) getInfoByIDCookie(ctx context.Context, priority domain.QoSPrior
 	}
 
 	fetchPathFromFiles := func(endpoint string, fq url.Values) (*folderInfoData, int64, string, bool, error) {
-		if err := c.qos.Acquire(ctx, priority, BucketAPI); err != nil {
+		if err := c.qos.Acquire(ctx, priority, BucketCookieAPI); err != nil {
 			return nil, 0, "", false, fmt.Errorf("%w: %w", ErrStorageQuery, err)
 		}
 		fReq, ferr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+fq.Encode(), nil)

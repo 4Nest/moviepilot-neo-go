@@ -9,6 +9,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
 const cloud139CredsConfigKey = "Cloud139Credentials"
@@ -18,25 +19,14 @@ var cloud139StoragesMu sync.Mutex
 
 var cloud139AuthFieldAliases = []string{"authorization", "auth", "token"}
 
-// NormalizeCloudStorageSlug 将云盘别名统一规范化为标准存储标识（u115 / u139 / guangya / 其他保持小写）。
+// NormalizeCloudStorageSlug 将云盘别名统一规范化为标准存储标识（委托 L0 domain 唯一真源）。
 func NormalizeCloudStorageSlug(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	switch s {
-	case "115", "u115":
-		return "u115"
-	case "139", "u139", "139yun", "cloud139", "mobile139":
-		return "u139"
-	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
-		return "guangya"
-	default:
-		return s
-	}
+	return domain.NormalizeCloudStorageSlug(raw)
 }
 
 // IsSupportedCloudStorage 判断存储标识是否属于已接入的直链/整理云盘。
 func IsSupportedCloudStorage(raw string) bool {
-	s := NormalizeCloudStorageSlug(raw)
-	return s == "u115" || s == "u139" || s == "guangya"
+	return domain.IsCloudStorageSlug(raw)
 }
 
 func isMaskedCloudPlaceholder(s string) bool {

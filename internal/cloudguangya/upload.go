@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudkit"
 )
 
 // CalculateFileMD5 流式计算本地文件 MD5（小写十六进制）。
@@ -220,11 +222,12 @@ func (c *Client) checkCanFlashUpload(ctx context.Context, taskID, gcid, cid stri
 }
 
 func (c *Client) waitUploadTaskFileID(ctx context.Context, taskID string) (string, error) {
-	const (
-		maxTry   = 300
-		interval = 1 * time.Second
-	)
-	for i := 0; i < maxTry; i++ {
+	fid, err := cloudkit.PollBackoff(ctx, cloudkit.PollConfig{
+		MaxAttempts: 300,
+		InitialWait: 150 * time.Millisecond,
+		MaxWait:     1000 * time.Millisecond,
+		Factor:      1.5,
+	}, func(pCtx context.Context, _ int) (bool, string, error) {
 		var resp struct {
 			Code int    `json:"code"`
 			Msg  string `json:"msg"`
@@ -235,10 +238,10 @@ func (c *Client) waitUploadTaskFileID(ctx context.Context, taskID string) (strin
 				} `json:"fileInfo"`
 			} `json:"data"`
 		}
-		if err := c.postAPI(ctx, "/nd.bizuserres.s/v1/file/get_info_by_task_id", map[string]any{
+		if err := c.postAPI(pCtx, "/nd.bizuserres.s/v1/file/get_info_by_task_id", map[string]any{
 			"taskId": taskID,
 		}, &resp); err != nil {
-			return "", err
+			return false, "", err
 		}
 		fid := strings.TrimSpace(resp.Data.FileID)
 		if fid == "" && resp.Data.FileInfo != nil {
@@ -247,25 +250,19 @@ func (c *Client) waitUploadTaskFileID(ctx context.Context, taskID string) (strin
 		switch resp.Code {
 		case 0, 156:
 			if fid != "" && (isSuccessMsg(resp.Msg) || isUploadAlreadyDoneMsg(resp.Msg)) {
-				return fid, nil
+				return true, fid, nil
 			}
+			return false, "", nil
 		case 145, 146, 147, 155, 163:
-			// 上传/校验/落盘处理中
+			return false, "", nil
 		default:
-			return "", fmt.Errorf("光鸭上传入库失败 (code=%d): %s", resp.Code, strings.TrimSpace(resp.Msg))
+			return false, "", fmt.Errorf("光鸭上传入库失败 (code=%d): %s", resp.Code, strings.TrimSpace(resp.Msg))
 		}
-		if i == maxTry-1 {
-			break
-		}
-		timer := time.NewTimer(interval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return "", ctx.Err()
-		case <-timer.C:
-		}
+	})
+	if errors.Is(err, cloudkit.ErrPollTimeout) {
+		return "", fmt.Errorf("光鸭上传任务 %s 等待入库超时", taskID)
 	}
-	return "", fmt.Errorf("光鸭上传任务 %s 等待入库超时", taskID)
+	return fid, err
 }
 
 const (
@@ -283,13 +280,13 @@ func calcUploadPartSize(size int64) int64 {
 	var base int64
 	switch {
 	case size <= 100*mb:
-		base = 1 * mb
-	case size <= 16*gb:
-		base = 2 * mb
-	case size <= 32*gb:
 		base = 4 * mb
-	default:
+	case size <= 4*gb:
 		base = 8 * mb
+	case size <= 32*gb:
+		base = 16 * mb
+	default:
+		base = 32 * mb
 	}
 	if size <= 0 {
 		return base
@@ -326,10 +323,13 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 		cleanName = filepath.Base(localPath)
 	}
 
-	md5sum, fileSize, err := CalculateFileMD5(localPath)
+	// 单次顺序扫描同时计算 MD5 + GCID + CID 并写入 FileDigestCache，省去二次全盘重读 I/O
+	digests, err := c.digestCache.GetOrCompute(ctx, localPath, cloudkit.DigestMD5|cloudkit.DigestGCID|cloudkit.DigestCID, nil)
 	if err != nil {
-		return nil, fmt.Errorf("计算本地文件 MD5 失败: %w", err)
+		return nil, fmt.Errorf("计算本地文件指纹失败: %w", err)
 	}
+	md5sum := digests.MD5
+	fileSize := digests.Size
 
 	tokenData, code, err := c.requestUploadToken(ctx, parent.FileID, cleanName, fileSize, md5sum)
 	if err != nil {
@@ -347,53 +347,51 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 			opts.OnProgress(fileSize, fileSize)
 		}
 		c.invalidateParentCache(parent.FileID, parent.Path)
+		c.quotaCache.Invalidate()
 		return &UploadResult{
 			FileID:   fid,
 			FileName: cleanName,
 			Size:     fileSize,
 			MD5:      md5sum,
+			GCID:     digests.GCID,
 			Rapid:    true,
 			RapidBy:  "md5",
 		}, nil
 	}
 
-	// 2. 迅雷 GCID + CID 二次秒传探测（非空文件）
-	var gcid string
-	if fileSize > 0 {
-		if g, gerr := CalculateGCID(localPath); gerr == nil && g != "" {
-			gcid = g
-			if cid, cerr := CalculateCID(localPath); cerr == nil && cid != "" {
-				hit, immediateFID, ferr := c.checkCanFlashUpload(ctx, taskID, gcid, cid)
-				if ferr != nil {
-					if ctx.Err() != nil {
-						return nil, ctx.Err()
-					}
-					return nil, ferr
-				}
-				if hit {
-					fid := immediateFID
-					if fid == "" {
-						var werr error
-						fid, werr = c.waitUploadTaskFileID(ctx, taskID)
-						if werr != nil {
-							return nil, werr
-						}
-					}
-					if opts.OnProgress != nil {
-						opts.OnProgress(fileSize, fileSize)
-					}
-					c.invalidateParentCache(parent.FileID, parent.Path)
-					return &UploadResult{
-						FileID:   fid,
-						FileName: cleanName,
-						Size:     fileSize,
-						MD5:      md5sum,
-						GCID:     gcid,
-						Rapid:    true,
-						RapidBy:  "gcid",
-					}, nil
+	// 2. 迅雷 GCID + CID 二次秒传探测（直接复用单次扫描已算好的 GCID/CID，零重复读盘）
+	gcid := digests.GCID
+	if fileSize > 0 && gcid != "" && digests.CID != "" {
+		hit, immediateFID, ferr := c.checkCanFlashUpload(ctx, taskID, gcid, digests.CID)
+		if ferr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, ferr
+		}
+		if hit {
+			fid := immediateFID
+			if fid == "" {
+				var werr error
+				fid, werr = c.waitUploadTaskFileID(ctx, taskID)
+				if werr != nil {
+					return nil, werr
 				}
 			}
+			if opts.OnProgress != nil {
+				opts.OnProgress(fileSize, fileSize)
+			}
+			c.invalidateParentCache(parent.FileID, parent.Path)
+			c.quotaCache.Invalidate()
+			return &UploadResult{
+				FileID:   fid,
+				FileName: cleanName,
+				Size:     fileSize,
+				MD5:      md5sum,
+				GCID:     gcid,
+				Rapid:    true,
+				RapidBy:  "gcid",
+			}, nil
 		}
 	}
 
@@ -437,6 +435,7 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 		opts.OnProgress(fileSize, fileSize)
 	}
 	c.invalidateParentCache(parent.FileID, parent.Path)
+	c.quotaCache.Invalidate()
 	return &UploadResult{
 		FileID:   fid,
 		FileName: cleanName,
@@ -459,70 +458,43 @@ func (c *Client) multipartUploadLocalFile(
 	if partCount64 > ossMaxParts {
 		return fmt.Errorf("文件体积 %d 字节超出光鸭 OSS 最大分片数限制 (%d)", totalSize, ossMaxParts)
 	}
-	partCount := int(partCount64)
-
-	f, err := os.Open(localPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
 
 	uploadID, err := oc.initiateMultipart(ctx, objectKey)
 	if err != nil {
 		return fmt.Errorf("初始化光鸭 OSS 分片上传失败: %w", err)
 	}
 
-	parts := make([]ossPart, 0, partCount)
-	var uploaded int64
-
-	for i := 0; i < partCount; i++ {
-		if err := ctx.Err(); err != nil {
-			abortMultipartWithTimeout(oc, objectKey, uploadID)
-			return err
-		}
-		offset := int64(i) * partSize
-		length := partSize
-		if remain := totalSize - offset; length > remain {
-			length = remain
-		}
-
-		var part ossPart
-		var partErr error
-		for attempt := 0; attempt < 3; attempt++ {
-			sr := io.NewSectionReader(f, offset, length)
-			part, partErr = oc.uploadPart(ctx, objectKey, uploadID, i+1, sr, length)
-			if partErr == nil {
-				break
-			}
-			if ctx.Err() != nil {
-				break
-			}
+	uploadedParts, err := cloudkit.UploadPartsConcurrent(ctx, cloudkit.ConcurrentUploadConfig{
+		LocalPath:   localPath,
+		TotalSize:   totalSize,
+		PartSize:    partSize,
+		Concurrency: 4,
+		MaxRetries:  3,
+		ShouldRetry: func(perr error) bool {
 			var oe *ossError
-			if errors.As(partErr, &oe) && oe.Status >= 400 && oe.Status < 500 &&
+			if errors.As(perr, &oe) && oe.Status >= 400 && oe.Status < 500 &&
 				oe.Status != 408 && oe.Status != 429 {
-				break
+				return false
 			}
-			backoff := time.Duration(attempt+1) * time.Second
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				abortMultipartWithTimeout(oc, objectKey, uploadID)
-				return ctx.Err()
-			case <-timer.C:
-			}
+			return true
+		},
+		OnProgress: onProgress,
+	}, func(pCtx context.Context, partNumber int, body io.Reader, size int64) (string, error) {
+		part, perr := oc.uploadPart(pCtx, objectKey, uploadID, partNumber, body, size)
+		if perr != nil {
+			return "", perr
 		}
-		if partErr != nil {
-			abortMultipartWithTimeout(oc, objectKey, uploadID)
-			return fmt.Errorf("上传光鸭 OSS 分片 %d/%d 失败: %w", i+1, partCount, partErr)
-		}
-		parts = append(parts, part)
-		uploaded += length
-		if onProgress != nil {
-			onProgress(uploaded, totalSize)
-		}
+		return part.ETag, nil
+	})
+	if err != nil {
+		abortMultipartWithTimeout(oc, objectKey, uploadID)
+		return fmt.Errorf("上传光鸭 OSS 分片失败: %w", err)
 	}
 
+	parts := make([]ossPart, len(uploadedParts))
+	for i, p := range uploadedParts {
+		parts[i] = ossPart{PartNumber: p.PartNumber, ETag: p.ETag}
+	}
 	if err := oc.completeMultipart(ctx, objectKey, uploadID, parts); err != nil {
 		abortMultipartWithTimeout(oc, objectKey, uploadID)
 		return fmt.Errorf("完成光鸭 OSS 分片合并失败: %w", err)
