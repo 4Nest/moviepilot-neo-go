@@ -331,6 +331,7 @@ func (s *Server) handleSubscribeRefresh(w http.ResponseWriter, r *http.Request) 
 	reaped := []string{}
 	rssFetched := 0
 	rssMatched := 0
+	timeoutArchived := 0
 	skippedPrivate := 0
 	hasActiveSubs := false
 	subMode := s.resolveSubscribeMode(r.Context())
@@ -371,6 +372,9 @@ func (s *Server) handleSubscribeRefresh(w http.ResponseWriter, r *http.Request) 
 			skippedPrivate = s.deps.SiteChain.CountAuthSkippedSites(r.Context(), nil, subMode != "spider")
 		}
 	}
+	if s.deps.SubscribeChain != nil {
+		timeoutArchived = s.deps.SubscribeChain.ArchiveTimedOutBestVersionSubscribes(r.Context())
+	}
 	s.invalidateSubscribeCalendarCache()
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(r.Context(), "手动触发订阅刷新完成",
@@ -378,6 +382,7 @@ func (s *Server) handleSubscribeRefresh(w http.ResponseWriter, r *http.Request) 
 			"reaped_count", len(reaped),
 			"rss_fetched", rssFetched,
 			"rss_matched", rssMatched,
+			"timeout_archived", timeoutArchived,
 			"site_authenticated", siteAuthenticated,
 			"skipped_private_sites", skippedPrivate,
 		)
@@ -389,6 +394,7 @@ func (s *Server) handleSubscribeRefresh(w http.ResponseWriter, r *http.Request) 
 		"reaped_hashes":         reaped,
 		"rss_fetched":           rssFetched,
 		"rss_matched":           rssMatched,
+		"timeout_archived":      timeoutArchived,
 		"site_authenticated":    siteAuthenticated,
 		"skipped_private_sites": skippedPrivate,
 	}
@@ -853,6 +859,7 @@ var protectedSubscribeUpdateTopFields = map[string]struct{}{
 	"search_status":                   {},
 	"best_version_satisfied":          {},
 	"best_version_satisfied_episodes": {},
+	"archive_reason":                  {},
 	"date":                            {},
 }
 
@@ -870,6 +877,11 @@ var protectedSubscribeUpdateNoteKeys = map[string]struct{}{
 	"backfill_fields":                            {},
 	"best_version_satisfied_episodes":            {},
 	"best_version_satisfied_episodes_by_version": {},
+	"best_version_started_at":                    {},
+	"best_version_last_upgrade_at":               {},
+	"best_version_elapsed_seconds":               {},
+	"best_version_paused_at":                     {},
+	"archive_reason":                             {},
 }
 
 func collectRejectedSubscribeUpdateFields(raw map[string]any) []string {
@@ -944,6 +956,39 @@ func decodeSubscribeRecordWithMaskAndRejected(r *http.Request) (chain.SubscribeR
 
 	var manualTotalEp *bool
 	var skipNotify bool
+	var bestVersionTimeoutDays *int
+	hasBestVersionTimeoutDays := false
+	if rawBVT, hasBVT := raw["best_version_timeout_days"]; hasBVT {
+		hasBestVersionTimeoutDays = true
+		delete(raw, "best_version_timeout_days")
+		if rawBVT != nil {
+			switch bv := rawBVT.(type) {
+			case string:
+				trimmed := strings.TrimSpace(bv)
+				if trimmed != "" {
+					n, convErr := strconv.Atoi(trimmed)
+					if convErr != nil || n < 0 {
+						return chain.SubscribeRecord{}, nil, nil, errors.New("洗版时限 (best_version_timeout_days) 必须为非负整数或留空")
+					}
+					bestVersionTimeoutDays = &n
+				}
+			case float64:
+				if math.IsNaN(bv) || math.IsInf(bv, 0) || math.Trunc(bv) != bv || bv < 0 || bv > float64(math.MaxInt32) {
+					return chain.SubscribeRecord{}, nil, nil, errors.New("洗版时限 (best_version_timeout_days) 必须为非负整数或留空")
+				}
+				n := int(bv)
+				bestVersionTimeoutDays = &n
+			case int:
+				if bv < 0 {
+					return chain.SubscribeRecord{}, nil, nil, errors.New("洗版时限 (best_version_timeout_days) 必须为非负整数或留空")
+				}
+				n := bv
+				bestVersionTimeoutDays = &n
+			default:
+				return chain.SubscribeRecord{}, nil, nil, errors.New("洗版时限 (best_version_timeout_days) 必须为非负整数或留空")
+			}
+		}
+	}
 	if rawSN, hasSN := raw["skip_notify"]; hasSN {
 		b, ok := coerceFlexBool(rawSN)
 		if !ok {
@@ -1076,6 +1121,9 @@ func decodeSubscribeRecordWithMaskAndRejected(r *http.Request) (chain.SubscribeR
 			rec.Note = map[string]any{}
 		}
 		rec.Note["manual_total_episode"] = *manualTotalEp
+	}
+	if hasBestVersionTimeoutDays {
+		rec.BestVersionTimeoutDays = bestVersionTimeoutDays
 	}
 	rec.SkipNotify = skipNotify
 	return rec, present, rejected, nil
@@ -1269,6 +1317,9 @@ func (s *Server) validateSubscribeRelationsAndBounds(ctx context.Context, rec *c
 	}
 	if rec.UpgradeMinDelta < 0 {
 		return http.StatusBadRequest, "升级最小分差 (upgrade_min_delta) 不能为负数"
+	}
+	if rec.BestVersionTimeoutDays != nil && *rec.BestVersionTimeoutDays < 0 {
+		return http.StatusBadRequest, "洗版时限 (best_version_timeout_days) 不能为负数"
 	}
 	normMode, merr := chain.ValidateVersionMode(rec.VersionMode)
 	if merr != nil {
@@ -1864,6 +1915,9 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	if present["best_version_full"] {
 		merged.BestVersionFull = rec.BestVersionFull
 	}
+	if present["best_version_timeout_days"] {
+		merged.BestVersionTimeoutDays = chain.CloneIntPtr(rec.BestVersionTimeoutDays)
+	}
 	if present["hold_for_best_version"] {
 		merged.HoldForBestVersion = rec.HoldForBestVersion
 	}
@@ -2122,6 +2176,7 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 			s.deps.SubscribeChain.RebuildSubscribeProgress(r.Context(), &merged, true)
 			s.deps.SubscribeChain.ReleaseLeasesBySubscribeID(merged.ID)
 		}
+		chain.ClearBestVersionTimer(&merged)
 	} else if (episodeBoundsChanged || versionConfigChanged) && s.deps.SubscribeChain != nil {
 		s.deps.SubscribeChain.RebuildSubscribeProgress(r.Context(), &merged, false)
 	}
@@ -2130,6 +2185,7 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	if !mediaSwitched && unlockedManualTotal && merged.TotalEpisode > 0 && s.deps.SubscribeChain != nil {
 		_ = s.deps.SubscribeChain.ApplyLiveTVSeasonTotalRefresh(r.Context(), &merged)
 	}
+	chain.SyncBestVersionTimerOnStateChange(&merged, existing.State, merged.State, time.Now().UTC())
 
 	exitedHold := existing.State == chain.SubscribeStateHold && merged.State != chain.SubscribeStateHold
 	var saveErr error
@@ -2351,7 +2407,20 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 		writeDetailError(w, http.StatusForbidden, "无权修改他人订阅状态")
 		return
 	}
-	updated, err := s.deps.DB.UpdateSubscribeStateChecked(ctx, id, state)
+	var updated bool
+	if s.deps.SubscribeRepo != nil && updatedSub != nil {
+		updatedSub.State = state
+		timerChanged := chain.SyncBestVersionTimerOnStateChange(updatedSub, prevState, state, time.Now().UTC())
+		if timerChanged {
+			updatedSub.LastUpdate = time.Now().Format("2006-01-02 15:04:05")
+			err = s.saveSubscribeWithoutDecision(ctx, updatedSub)
+			updated = err == nil
+		} else {
+			updated, err = s.deps.DB.UpdateSubscribeStateChecked(ctx, id, state)
+		}
+	} else {
+		updated, err = s.deps.DB.UpdateSubscribeStateChecked(ctx, id, state)
+	}
 	if err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(ctx, "切换订阅状态失败",

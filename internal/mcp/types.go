@@ -310,9 +310,10 @@ type SubscribeRecord struct {
 	TotalEpisode        int      `json:"total_episode"`
 	StartEpisode        int      `json:"start_episode"`
 	LackEpisode         int      `json:"lack_episode"`
-	BestVersion         int      `json:"best_version"`
-	BestVersionFull     int      `json:"best_version_full,omitempty"`
-	UpgradeMinDelta     int      `json:"upgrade_min_delta,omitempty"`
+	BestVersion            int      `json:"best_version"`
+	BestVersionFull        int      `json:"best_version_full,omitempty"`
+	BestVersionTimeoutDays *int     `json:"best_version_timeout_days,omitempty"`
+	UpgradeMinDelta        int      `json:"upgrade_min_delta,omitempty"`
 	SkipLibraryCheck    int      `json:"skip_library_check,omitempty"`
 	IncludeVariants     int      `json:"include_variants,omitempty"`
 	IncludeVariantTypes []string `json:"include_variant_types,omitempty"`

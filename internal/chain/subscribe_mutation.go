@@ -1771,6 +1771,9 @@ func (c *SubscribeChain) RollbackSubscribeEpisodes(
 
 	changed, removedEpisodes := c.rollbackCompletedEpisodesLocked(sub, vid, episodes)
 	if changed {
+		if sub.LackEpisode > 0 || (sub.Type == domain.MediaTypeMovie && len(sub.CompletedEpisodes) == 0) {
+			ClearBestVersionTimer(sub)
+		}
 		if sub.State == SubscribeStateHold {
 			allCollected, wantHold, _, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
 			if !allCollected || !wantHold || topTierReached || sub.BestVersion {

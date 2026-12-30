@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -2803,6 +2804,7 @@ func (a *pluginSubscribeAdapter) toPluginSubscribeItem(ctx context.Context, s *c
 		UpgradeMinDelta:              s.UpgradeMinDelta,
 		BestVersion:                  s.BestVersion,
 		BestVersionFull:              s.BestVersionFull,
+		BestVersionTimeoutDays:       chain.CloneIntPtr(s.BestVersionTimeoutDays),
 		BestVersionSatisfied:         bestSatisfied,
 		BestVersionSatisfiedEpisodes: satEpsCopy,
 		CurrentPriority:              curPri,
@@ -3101,9 +3103,10 @@ func buildSubscribeRecordFromPluginRequest(req pluginsdk.AddSubscribeRequest, sa
 		Exclude:             strings.TrimSpace(req.Exclude),
 		CustomWords:         strings.TrimSpace(req.CustomWords),
 		UpgradeMinDelta:     req.UpgradeMinDelta,
-		BestVersion:         req.BestVersion != 0,
-		BestVersionFull:     req.BestVersionFull,
-		HoldForBestVersion:  req.HoldForBestVersion,
+		BestVersion:            req.BestVersion != 0,
+		BestVersionFull:        req.BestVersionFull,
+		BestVersionTimeoutDays: chain.CloneIntPtr(req.BestVersionTimeoutDays),
+		HoldForBestVersion:     req.HoldForBestVersion,
 		ReplaceOldOnUpgrade: req.ReplaceOldOnUpgrade,
 		SearchIMDBID:        req.SearchIMDBID,
 		SkipLibraryCheck:    req.SkipLibraryCheck,
@@ -3186,6 +3189,9 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 	)
 	if verr != nil {
 		return &pluginsdk.AddSubscribeResponse{Success: false, Message: verr.Error()}, nil
+	}
+	if req.BestVersionTimeoutDays != nil && *req.BestVersionTimeoutDays < 0 {
+		return &pluginsdk.AddSubscribeResponse{Success: false, Message: "洗版时限 (best_version_timeout_days) 不能为负数"}, nil
 	}
 	rec := buildSubscribeRecordFromPluginRequest(req, safeSavePath)
 	rec.UpgradeMinDelta = normDelta
@@ -3280,7 +3286,9 @@ func (a *pluginSubscribeAdapter) SetSubscribeState(ctx context.Context, req plug
 			res.FailedIDs[id] = "订阅不存在"
 			continue
 		}
+		prevState := sub.State
 		sub.State = targetState
+		chain.SyncBestVersionTimerOnStateChange(sub, prevState, targetState, time.Now().UTC())
 		if err := a.repo.SaveSubscribe(ctx, sub); err != nil {
 			unlock()
 			if res.FailedIDs == nil {
@@ -3600,7 +3608,8 @@ func (a *pluginSubscribeAdapter) ListSubscribeHistory(ctx context.Context, limit
 	rows, err := a.db.Query(
 		ctx,
 		`SELECT id, COALESCE(name,''), COALESCE(year,''), COALESCE(type,''), COALESCE(tmdbid,0), COALESCE(season,0),
-		 COALESCE(poster,''), COALESCE(backdrop,''), COALESCE(date,''), COALESCE(username,''), COALESCE(episode_group,''), COALESCE(total_episode,0)
+		 COALESCE(poster,''), COALESCE(backdrop,''), COALESCE(date,''), COALESCE(username,''), COALESCE(episode_group,''), COALESCE(total_episode,0),
+		 best_version_timeout_days, COALESCE(archive_reason,'')
 		 FROM subscribehistory ORDER BY id DESC LIMIT ?`,
 		limit,
 	)
@@ -3610,12 +3619,20 @@ func (a *pluginSubscribeAdapter) ListSubscribeHistory(ctx context.Context, limit
 	defer rows.Close()
 	out := make([]pluginsdk.SubscribeHistoryItem, 0, 32)
 	for rows.Next() {
-		var it pluginsdk.SubscribeHistoryItem
+		var (
+			it         pluginsdk.SubscribeHistoryItem
+			timeoutRaw sql.NullInt64
+		)
 		if err := rows.Scan(
 			&it.ID, &it.Name, &it.Year, &it.Type, &it.TMDBID, &it.Season,
 			&it.Poster, &it.Backdrop, &it.Date, &it.Username, &it.EpisodeGroup, &it.TotalEpisode,
+			&timeoutRaw, &it.ArchiveReason,
 		); err != nil {
 			return nil, err
+		}
+		if timeoutRaw.Valid {
+			v := int(timeoutRaw.Int64)
+			it.BestVersionTimeoutDays = &v
 		}
 		out = append(out, it)
 	}
@@ -4764,6 +4781,13 @@ func (a *mcpSubscribeAdapter) Add(ctx context.Context, username string, args map
 		}
 		rec.BestVersionFull = b
 	}
+	if rawBVT, exists := args["best_version_timeout_days"]; exists && rawBVT != nil {
+		n, ok := mcpArgInt(rawBVT)
+		if !ok || n < 0 {
+			return 0, "best_version_timeout_days 必须为非负整数", errors.New("best_version_timeout_days 必须为非负整数")
+		}
+		rec.BestVersionTimeoutDays = &n
+	}
 	if rawIV, exists := args["include_variants"]; exists && rawIV != nil {
 		b, ok := mcpArgBool(rawIV)
 		if !ok {
@@ -4843,6 +4867,7 @@ func (a *mcpSubscribeAdapter) Update(ctx context.Context, id int64, safePatch ma
 		return nil, errors.New("订阅不存在")
 	}
 
+	prevState := s.State
 	for k, val := range safePatch {
 		switch k {
 		case "state":
@@ -4880,6 +4905,16 @@ func (a *mcpSubscribeAdapter) Update(ctx context.Context, id int64, safePatch ma
 				return nil, errors.New("best_version_full 必须为布尔值或 0/1")
 			}
 			s.BestVersionFull = b
+		case "best_version_timeout_days":
+			if val == nil {
+				s.BestVersionTimeoutDays = nil
+			} else {
+				n, ok := mcpArgInt(val)
+				if !ok || n < 0 {
+					return nil, errors.New("best_version_timeout_days 必须为非负整数或 null")
+				}
+				s.BestVersionTimeoutDays = &n
+			}
 		case "include_variants":
 			b, ok := mcpArgBool(val)
 			if !ok {
@@ -4990,6 +5025,7 @@ func (a *mcpSubscribeAdapter) Update(ctx context.Context, id int64, safePatch ma
 		}
 	}
 
+	chain.SyncBestVersionTimerOnStateChange(s, prevState, s.State, time.Now().UTC())
 	if err := a.deps.SubscribeRepo.SaveSubscribe(ctx, s); err != nil {
 		return nil, err
 	}
@@ -5135,9 +5171,10 @@ func toMCPSubscribe(s *chain.SubscribeRecord) mcp.SubscribeRecord {
 		TotalEpisode:        s.TotalEpisode,
 		StartEpisode:        s.StartEpisode,
 		LackEpisode:         s.LackEpisode,
-		BestVersion:         bv,
-		BestVersionFull:     bvf,
-		UpgradeMinDelta:     s.UpgradeMinDelta,
+		BestVersion:            bv,
+		BestVersionFull:        bvf,
+		BestVersionTimeoutDays: chain.CloneIntPtr(s.BestVersionTimeoutDays),
+		UpgradeMinDelta:        s.UpgradeMinDelta,
 		SkipLibraryCheck:    skipLib,
 		IncludeVariants:     iv,
 		IncludeVariantTypes: s.IncludeVariantTypes,

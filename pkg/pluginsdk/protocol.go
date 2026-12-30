@@ -802,6 +802,7 @@ type SubscribeItem struct {
 	UpgradeMinDelta              int      `json:"upgrade_min_delta,omitempty"`
 	BestVersion                  bool     `json:"best_version,omitempty"`
 	BestVersionFull              bool     `json:"best_version_full,omitempty"`
+	BestVersionTimeoutDays       *int     `json:"best_version_timeout_days,omitempty"`
 	BestVersionSatisfied         bool     `json:"best_version_satisfied"`
 	BestVersionSatisfiedEpisodes []int    `json:"best_version_satisfied_episodes,omitempty"`
 	// 以下 3 个运行态字段为只读投影（对齐 REST GET /api/v1/subscribe），写入须经宿主受控 mutation 接口。
@@ -824,18 +825,20 @@ type SubscribeItem struct {
 
 // SubscribeHistoryItem 表示已归档完成的订阅历史摘要（含海报/背景图与订阅用户）。
 type SubscribeHistoryItem struct {
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	Year         string `json:"year,omitempty"`
-	Type         string `json:"type"`
-	TMDBID       int    `json:"tmdbid,omitempty"`
-	Season       int    `json:"season,omitempty"`
-	Poster       string `json:"poster,omitempty"`
-	Backdrop     string `json:"backdrop,omitempty"`
-	Date         string `json:"date,omitempty"`
-	Username     string `json:"username,omitempty"`
-	EpisodeGroup string `json:"episode_group,omitempty"`
-	TotalEpisode int    `json:"total_episode,omitempty"`
+	ID                     int64  `json:"id"`
+	Name                   string `json:"name"`
+	Year                   string `json:"year,omitempty"`
+	Type                   string `json:"type"`
+	TMDBID                 int    `json:"tmdbid,omitempty"`
+	Season                 int    `json:"season,omitempty"`
+	Poster                 string `json:"poster,omitempty"`
+	Backdrop               string `json:"backdrop,omitempty"`
+	Date                   string `json:"date,omitempty"`
+	Username               string `json:"username,omitempty"`
+	EpisodeGroup           string `json:"episode_group,omitempty"`
+	TotalEpisode           int    `json:"total_episode,omitempty"`
+	BestVersionTimeoutDays *int   `json:"best_version_timeout_days,omitempty"`
+	ArchiveReason          string `json:"archive_reason,omitempty"`
 }
 
 // SubscribeExistsRequest 校验用户是否已存在同媒体订阅。
@@ -891,9 +894,10 @@ type AddSubscribeRequest struct {
 	Exclude             string   `json:"exclude,omitempty"`
 	CustomWords         string   `json:"custom_words,omitempty"`
 	UpgradeMinDelta     int      `json:"upgrade_min_delta,omitempty"`
-	BestVersion         int      `json:"best_version,omitempty"`
-	BestVersionFull     bool     `json:"best_version_full,omitempty"`
-	HoldForBestVersion  bool     `json:"hold_for_best_version,omitempty"`
+	BestVersion            int      `json:"best_version,omitempty"`
+	BestVersionFull        bool     `json:"best_version_full,omitempty"`
+	BestVersionTimeoutDays *int     `json:"best_version_timeout_days,omitempty"`
+	HoldForBestVersion     bool     `json:"hold_for_best_version,omitempty"`
 	ReplaceOldOnUpgrade bool     `json:"replace_old_on_upgrade,omitempty"`
 	SearchIMDBID        bool     `json:"search_imdbid,omitempty"`
 	SkipLibraryCheck    bool     `json:"skip_library_check,omitempty"`

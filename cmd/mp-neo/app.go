@@ -1777,11 +1777,20 @@ func registerBuiltinSchedulerJobs(
 			if subChain == nil {
 				return nil
 			}
-			// 后台定时触发且未配置任何可用下载器时直接跳过外网扫站，避免无下载器调试/副本实例死循环消耗 PT 站配额
+			// 后台定时触发且未配置任何可用下载器时跳过外网扫站，避免无下载器调试/副本实例死循环消耗 PT 站配额；
+			// 但仍执行本地洗版超时归档评估，确保超时策略不因无下载器而失效。
 			if !scheduler.IsManualTrigger(ctx) && tfDeps.Downloader != nil && len(tfDeps.Downloader.ListNames()) == 0 {
+				timeoutArchived := subChain.ArchiveTimedOutBestVersionSubscribes(ctx)
+				summary := "未配置可用下载器，跳过定时订阅 RSS/Spider 抓取"
+				if timeoutArchived > 0 {
+					summary = fmt.Sprintf("未配置可用下载器，跳过扫站；洗版超时自动归档 %d 个订阅", timeoutArchived)
+				}
 				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
-					Changed: false,
-					Summary: "未配置可用下载器，跳过定时订阅 RSS/Spider 抓取",
+					Changed: timeoutArchived > 0,
+					Summary: summary,
+					Metrics: map[string]any{
+						"timeout_archived": timeoutArchived,
+					},
 				})
 				return nil
 			}
@@ -1837,20 +1846,23 @@ func registerBuiltinSchedulerJobs(
 					}
 				}
 			}
-			changed := len(reaped) > 0 || dispatched > 0
+			// 3. 评估开启洗版的活跃订阅是否超过有效洗版时限（在途保护 + 剧集完结确认 + 复用 ArchiveSubscribe 归档）
+			timeoutArchived := subChain.ArchiveTimedOutBestVersionSubscribes(ctx)
+			changed := len(reaped) > 0 || dispatched > 0 || timeoutArchived > 0
 			summary := fmt.Sprintf("扫描 %d 个订阅 / %d 条 %s，无新增命中", activeSubs, rssFetched, modeLabel)
 			if changed {
-				summary = fmt.Sprintf("%s 推送 %d 个，回收死种 %d 个（抓源 %d 条）", modeLabel, dispatched, len(reaped), rssFetched)
+				summary = fmt.Sprintf("%s 推送 %d 个，回收死种 %d 个，洗版超时归档 %d 个（抓源 %d 条）", modeLabel, dispatched, len(reaped), timeoutArchived, rssFetched)
 			}
 			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
 				Changed: changed,
 				Summary: summary,
 				Metrics: map[string]any{
-					"mode":        subMode,
-					"active_subs": activeSubs,
-					"rss_count":   rssFetched,
-					"selected":    dispatched,
-					"reaped":      len(reaped),
+					"mode":             subMode,
+					"active_subs":      activeSubs,
+					"rss_count":        rssFetched,
+					"selected":         dispatched,
+					"reaped":           len(reaped),
+					"timeout_archived": timeoutArchived,
 				},
 			})
 			return reapErr
@@ -4658,13 +4670,25 @@ func bindNotificationEvents(
 				seasonFmt = fmt.Sprintf("S%02d", sub.Season)
 			}
 			category := resolveNotifyCategory(ctx, mediaChain, catMatcher, sub.MediaCategory, sub.Type, sub.TMDBID)
+			archiveReason := strings.TrimSpace(sub.ArchiveReason)
+			if archiveReason == "" && sub.Note != nil {
+				if rawReason, ok := sub.Note[chain.NoteKeyArchiveReason].(string); ok {
+					archiveReason = strings.TrimSpace(rawReason)
+				}
+			}
+			isTimeoutArchive := archiveReason == chain.ArchiveReasonBestVersionTimeout
 			fallbackTitle := fmt.Sprintf("✅ 订阅完成：%s", titleYear)
 			var lines []string
 			lines = append(lines, fmt.Sprintf("类型：%s", sub.Type))
 			if seasonFmt != "" {
 				lines = append(lines, fmt.Sprintf("季号：%s", seasonFmt))
 			}
-			if len(sub.CompletedEpisodes) > 0 {
+			archiveReasonText := ""
+			if isTimeoutArchive {
+				fallbackTitle = fmt.Sprintf("⏱️ 订阅洗版超时归档：%s", titleYear)
+				archiveReasonText = "洗版超过有效时限未检测到更高版本升级，已自动归档至订阅历史"
+				lines = append(lines, "原因："+archiveReasonText)
+			} else if len(sub.CompletedEpisodes) > 0 {
 				lines = append(lines, fmt.Sprintf("已集齐：%d 集，已自动归档完成", len(sub.CompletedEpisodes)))
 			} else {
 				lines = append(lines, "状态：已入库并归档完成")
@@ -4688,6 +4712,12 @@ func bindNotificationEvents(
 			}
 			tplVars := buildSubscribeNotifyContext(ctx, database, sub, titleYear, seasonFmt, category, img, tmdbURL)
 			tplVars["msgstr"] = "订阅"
+			if archiveReason != "" {
+				tplVars["archive_reason"] = archiveReason
+			}
+			if archiveReasonText != "" {
+				tplVars["archive_reason_text"] = archiveReasonText
+			}
 			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeSubscribeComplete, tplVars, &msg)
 			enqueue(msg)
 		}),

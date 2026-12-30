@@ -487,6 +487,8 @@ export interface SubscribeItem {
   sites?: number[]
   best_version?: boolean | number
   best_version_full?: boolean | number
+  best_version_timeout_days?: number | null
+  archive_reason?: string
   best_version_satisfied?: boolean
   best_version_satisfied_episodes?: number[]
   hold_for_best_version?: boolean

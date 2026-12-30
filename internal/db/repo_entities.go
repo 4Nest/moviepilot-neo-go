@@ -4191,7 +4191,7 @@ func (d *DB) ListSubscribeHistoryForUser(ctx context.Context, mtype, username st
 		COALESCE(poster,''), COALESCE(backdrop,''), vote, COALESCE(description,''),
 		COALESCE(include,''), COALESCE(exclude,''), COALESCE(quality,''), COALESCE(resolution,''), COALESCE(effect,''),
 		COALESCE(total_episode,0), COALESCE(start_episode,0), COALESCE(date,''), COALESCE(username,''),
-		sites, best_version, best_version_full, COALESCE(save_path,''), search_imdbid,
+		sites, best_version, best_version_full, best_version_timeout_days, COALESCE(archive_reason,''), COALESCE(save_path,''), search_imdbid,
 		COALESCE(custom_words,''), COALESCE(media_category,''), filter_groups, COALESCE(episode_group,'')
 		FROM subscribehistory`
 	conds := make([]string, 0, 2)
@@ -4221,10 +4221,11 @@ func (d *DB) ListSubscribeHistoryForUser(ctx context.Context, mtype, username st
 			tmdbid, bangumiid, season, totalEp, startEp                     int
 			name, year, tp, keyword, imdbid, doubanid, mediaSource, mediaID string
 			poster, backdrop, desc, inc, exc, quality, resolution, effect   string
-			dt, uname, savePath, customWords, mediaCategory, eg             string
-			vote                                                            sql.NullFloat64
-			sitesRaw, filterGroupsRaw                                       sql.NullString
-			bestVerRaw, bestVerFullRaw, searchIMDBRaw                       any
+			dt, uname, savePath, customWords, mediaCategory, eg, archiveReason string
+			vote                                                               sql.NullFloat64
+			sitesRaw, filterGroupsRaw                                          sql.NullString
+			bestVerRaw, bestVerFullRaw, searchIMDBRaw                          any
+			bestVerTimeoutRaw                                                  sql.NullInt64
 		)
 		if err := rows.Scan(
 			&id, &name, &year, &tp, &keyword,
@@ -4233,12 +4234,12 @@ func (d *DB) ListSubscribeHistoryForUser(ctx context.Context, mtype, username st
 			&poster, &backdrop, &vote, &desc,
 			&inc, &exc, &quality, &resolution, &effect,
 			&totalEp, &startEp, &dt, &uname,
-			&sitesRaw, &bestVerRaw, &bestVerFullRaw, &savePath, &searchIMDBRaw,
+			&sitesRaw, &bestVerRaw, &bestVerFullRaw, &bestVerTimeoutRaw, &archiveReason, &savePath, &searchIMDBRaw,
 			&customWords, &mediaCategory, &filterGroupsRaw, &eg,
 		); err != nil {
 			return nil, err
 		}
-		out = append(out, map[string]any{
+		item := map[string]any{
 			"id": id, "name": name, "year": year, "type": tp, "keyword": keyword,
 			"tmdbid": tmdbid, "imdbid": imdbid, "doubanid": doubanid, "bangumiid": bangumiid,
 			"media_source": mediaSource, "media_id": mediaID, "season": season,
@@ -4251,7 +4252,14 @@ func (d *DB) ListSubscribeHistoryForUser(ctx context.Context, mtype, username st
 			"custom_words": customWords, "media_category": mediaCategory,
 			"filter_groups": parseJSONStringSlice(filterGroupsRaw),
 			"episode_group": eg,
-		})
+		}
+		if bestVerTimeoutRaw.Valid {
+			item["best_version_timeout_days"] = int(bestVerTimeoutRaw.Int64)
+		}
+		if archiveReason != "" {
+			item["archive_reason"] = archiveReason
+		}
+		out = append(out, item)
 	}
 	return out, rows.Err()
 }

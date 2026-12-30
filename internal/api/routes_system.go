@@ -1719,6 +1719,37 @@ func validateSubscribeAutofillSetting(key string, val any) string {
 		return ""
 	}
 	switch normalizeSettingKey(key) {
+	case "DEFAULTMOVIESUBSCRIBECONFIG", "DEFAULTTVSUBSCRIBECONFIG":
+		m, ok := val.(map[string]any)
+		if !ok {
+			return "默认订阅配置必须是对象格式"
+		}
+		if rawBVT, exists := m["best_version_timeout_days"]; exists && rawBVT != nil {
+			switch bv := rawBVT.(type) {
+			case float64:
+				if math.IsNaN(bv) || math.IsInf(bv, 0) || math.Trunc(bv) != bv || bv < 0 || bv > float64(math.MaxInt32) {
+					return "默认洗版时限 (best_version_timeout_days) 必须为非负整数"
+				}
+			case int:
+				if bv < 0 {
+					return "默认洗版时限 (best_version_timeout_days) 必须为非负整数"
+				}
+			case int64:
+				if bv < 0 || bv > math.MaxInt32 {
+					return "默认洗版时限 (best_version_timeout_days) 必须为非负整数"
+				}
+			case string:
+				trimmed := strings.TrimSpace(bv)
+				if trimmed != "" {
+					n, err := strconv.Atoi(trimmed)
+					if err != nil || n < 0 {
+						return "默认洗版时限 (best_version_timeout_days) 必须为非负整数"
+					}
+				}
+			default:
+				return "默认洗版时限 (best_version_timeout_days) 必须为非负整数"
+			}
+		}
 	case "SUBSCRIBEDOWNLOADBACKFILL":
 		arr, ok := val.([]any)
 		if !ok {

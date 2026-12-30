@@ -221,6 +221,9 @@ func (a *pluginSubscribeAdapter) CreateSubscribe(
 	); verr != nil {
 		return nil, mapSubscribeMutationError(verr)
 	}
+	if req.BestVersionTimeoutDays != nil && *req.BestVersionTimeoutDays < 0 {
+		return nil, fmt.Errorf("%w: 洗版时限 (best_version_timeout_days) 不能为负数", pluginhost.ErrSubscribeBadRequest)
+	}
 	addRes, err := a.AddSubscribe(ctx, req)
 	if err != nil {
 		return nil, mapSubscribeMutationError(err)
@@ -293,6 +296,9 @@ func (a *pluginSubscribeAdapter) UpdateSubscribe(
 	}
 	if req.UpgradeMinDelta != nil && *req.UpgradeMinDelta < 0 {
 		return nil, fmt.Errorf("%w: 升级最小分差 (upgrade_min_delta) 不能为负数", pluginhost.ErrSubscribeBadRequest)
+	}
+	if req.BestVersionTimeoutDays != nil && *req.BestVersionTimeoutDays < 0 {
+		return nil, fmt.Errorf("%w: 洗版时限 (best_version_timeout_days) 不能为负数", pluginhost.ErrSubscribeBadRequest)
 	}
 	var normalizedVersionMode *string
 	if req.VersionMode != nil {
@@ -439,6 +445,9 @@ func (a *pluginSubscribeAdapter) UpdateSubscribe(
 	if req.BestVersionFull != nil {
 		merged.BestVersionFull = *req.BestVersionFull
 	}
+	if req.BestVersionTimeoutDaysSet || req.BestVersionTimeoutDays != nil {
+		merged.BestVersionTimeoutDays = chain.CloneIntPtr(req.BestVersionTimeoutDays)
+	}
 	if req.HoldForBestVersion != nil {
 		merged.HoldForBestVersion = *req.HoldForBestVersion
 	}
@@ -541,6 +550,7 @@ func (a *pluginSubscribeAdapter) UpdateSubscribe(
 		}
 	}
 
+	chain.SyncBestVersionTimerOnStateChange(&merged, existing.State, merged.State, time.Now().UTC())
 	if err := a.repo.SaveSubscribeWithoutDecision(ctx, &merged); err != nil {
 		unlock()
 		return nil, err
@@ -773,7 +783,8 @@ func (a *pluginSubscribeAdapter) ListSubscribeHistoryPage(
 	rows, err := a.db.Query(
 		ctx,
 		`SELECT id, COALESCE(name,''), COALESCE(year,''), COALESCE(type,''), COALESCE(tmdbid,0), COALESCE(season,0),
-		 COALESCE(poster,''), COALESCE(backdrop,''), COALESCE(date,''), COALESCE(username,''), COALESCE(episode_group,''), COALESCE(total_episode,0)
+		 COALESCE(poster,''), COALESCE(backdrop,''), COALESCE(date,''), COALESCE(username,''), COALESCE(episode_group,''), COALESCE(total_episode,0),
+		 best_version_timeout_days, COALESCE(archive_reason,'')
 		 FROM subscribehistory`+whereSQL+` ORDER BY id DESC LIMIT ? OFFSET ?`,
 		queryArgs...,
 	)
@@ -784,12 +795,20 @@ func (a *pluginSubscribeAdapter) ListSubscribeHistoryPage(
 
 	items := make([]pluginsdk.SubscribeHistoryItem, 0, min(count, total-offset))
 	for rows.Next() {
-		var it pluginsdk.SubscribeHistoryItem
+		var (
+			it         pluginsdk.SubscribeHistoryItem
+			timeoutRaw sql.NullInt64
+		)
 		if err := rows.Scan(
 			&it.ID, &it.Name, &it.Year, &it.Type, &it.TMDBID, &it.Season,
 			&it.Poster, &it.Backdrop, &it.Date, &it.Username, &it.EpisodeGroup, &it.TotalEpisode,
+			&timeoutRaw, &it.ArchiveReason,
 		); err != nil {
 			return nil, err
+		}
+		if timeoutRaw.Valid {
+			v := int(timeoutRaw.Int64)
+			it.BestVersionTimeoutDays = &v
 		}
 		items = append(items, it)
 	}

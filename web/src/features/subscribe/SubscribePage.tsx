@@ -119,6 +119,8 @@ interface SubscribeHistoryItem {
   username?: string
   episode_group?: string
   total_episode?: number
+  best_version_timeout_days?: number | null
+  archive_reason?: string
 }
 
 const STATE_FILTER_OPTIONS: Array<{ value: SubscribeStateFilter; label: string; title?: string }> = [
@@ -2383,6 +2385,9 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                           ) : null}
                           {item.total_episode && item.total_episode > 0 ? (
                             <Badge tone="neutral">共 {item.total_episode} 集</Badge>
+                          ) : null}
+                          {item.archive_reason === 'best_version_timeout' ? (
+                            <Badge tone="warn">洗版超时</Badge>
                           ) : null}
                         </div>
                         <div className="flex items-center gap-2 mp-text-ui text-[var(--fg-muted)] tabular-nums">
