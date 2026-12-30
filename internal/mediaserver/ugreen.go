@@ -1284,13 +1284,43 @@ func (c *UgreenClient) FindMediaPresence(
 	title string,
 	year string,
 ) (MediaPresence, error) {
+	return c.FindMediaPresenceWithQuery(ctx, MediaPresenceQuery{
+		Type:   mtype,
+		TMDBID: tmdbID,
+		IMDBID: imdbID,
+		Title:  title,
+		Year:   year,
+	})
+}
+
+// FindMediaPresenceWithQuery 实时查重：支持通用外部身份与防串台校验。
+func (c *UgreenClient) FindMediaPresenceWithQuery(
+	ctx context.Context,
+	req MediaPresenceQuery,
+) (MediaPresence, error) {
 	if err := c.ensureAuthenticated(ctx, false); err != nil {
 		return MediaPresence{}, err
 	}
-	if c.ActiveMode() == UgreenModeMediaService {
-		return c.findMediaServicePresence(ctx, mtype, tmdbID, imdbID, title, year)
+	tmdbID := req.TMDBID
+	imdbID := strings.TrimSpace(req.IMDBID)
+	extSource, extID := normalizeExternalMediaID(req.ExternalID)
+	if extSource == "tmdb" && extID != "" {
+		if tmdbID <= 0 {
+			if parsed, perr := strconv.Atoi(extID); perr == nil && parsed > 0 {
+				tmdbID = parsed
+			}
+		}
+		extSource, extID = "", ""
+	} else if extSource == "imdb" && extID != "" {
+		if imdbID == "" {
+			imdbID = extID
+		}
+		extSource, extID = "", ""
 	}
-	return c.findInternalPresence(ctx, mtype, tmdbID, imdbID, title, year)
+	if c.ActiveMode() == UgreenModeMediaService {
+		return c.findMediaServicePresence(ctx, req.Type, tmdbID, imdbID, extSource, extID, req.Title, req.Year)
+	}
+	return c.findInternalPresence(ctx, req.Type, tmdbID, imdbID, extSource, extID, req.Title, req.Year)
 }
 
 func (c *UgreenClient) findMediaServicePresence(
@@ -1298,6 +1328,8 @@ func (c *UgreenClient) findMediaServicePresence(
 	mtype domain.MediaType,
 	tmdbID int,
 	imdbID string,
+	extSource string,
+	extID string,
 	title string,
 	year string,
 ) (MediaPresence, error) {
@@ -1315,7 +1347,11 @@ func (c *UgreenClient) findMediaServicePresence(
 		q.Set("Recursive", "true")
 		q.Set("IncludeItemTypes", includeType)
 		q.Set("Fields", "ProviderIds,OriginalTitle,ProductionYear,Path,ParentId")
-		q.Set("Limit", "20")
+		limit := presenceProviderQueryLimit
+		if searchTerm != "" {
+			limit = presenceTitleSearchLimit
+		}
+		q.Set("Limit", strconv.Itoa(limit))
 		if providerFilter != "" {
 			q.Set("AnyProviderIdEquals", providerFilter)
 		}
@@ -1359,6 +1395,7 @@ func (c *UgreenClient) findMediaServicePresence(
 				IMDBID:        lookupProviderID(it.ProviderIds, "Imdb"),
 				TVDBID:        lookupProviderID(it.ProviderIds, "Tvdb"),
 				Path:          it.Path,
+				ProviderIDs:   cloneStringMap(it.ProviderIds),
 			})
 		}
 		return out, nil
@@ -1374,14 +1411,45 @@ func (c *UgreenClient) findMediaServicePresence(
 			}
 		}
 	}
+	if len(matched) == 0 && strings.TrimSpace(imdbID) != "" {
+		iid := strings.TrimSpace(imdbID)
+		if items, err := queryItems("imdb."+iid, ""); err == nil {
+			for _, it := range items {
+				if strings.EqualFold(it.IMDBID, iid) {
+					matched = append(matched, it)
+				}
+			}
+		}
+	}
+	if len(matched) == 0 && extSource != "" && extID != "" {
+		if items, err := queryItems(extSource+"."+extID, ""); err == nil {
+			for _, it := range items {
+				if mediaItemMatchesExternalID(it, extSource, extID) {
+					matched = append(matched, it)
+				}
+			}
+		}
+	}
 	if len(matched) == 0 && strings.TrimSpace(title) != "" {
 		items, err := queryItems("", strings.TrimSpace(title))
-		if err != nil && tmdbID <= 0 {
+		if err != nil && tmdbID <= 0 && strings.TrimSpace(imdbID) == "" && extID == "" {
 			return MediaPresence{}, err
 		}
-		for _, it := range items {
-			if matchesUgreenCandidate(it.Title, it.OriginalTitle, it.Year, it.TMDBID, it.IMDBID, title, year, tmdbID, imdbID) {
-				matched = append(matched, it)
+		if extSource != "" && extID != "" {
+			for _, it := range items {
+				if mediaItemMatchesExternalID(it, extSource, extID) {
+					matched = append(matched, it)
+				}
+			}
+		}
+		if len(matched) == 0 {
+			for _, it := range items {
+				if mediaItemHasConflictingIdentity(it, tmdbID, imdbID, extSource, extID) {
+					continue
+				}
+				if matchesUgreenCandidate(it.Title, it.OriginalTitle, it.Year, it.TMDBID, it.IMDBID, title, year, tmdbID, imdbID) {
+					matched = append(matched, it)
+				}
 			}
 		}
 	}
@@ -1458,6 +1526,8 @@ func (c *UgreenClient) findInternalPresence(
 	mtype domain.MediaType,
 	tmdbID int,
 	imdbID string,
+	extSource string,
+	extID string,
 	title string,
 	year string,
 ) (MediaPresence, error) {
@@ -1502,6 +1572,9 @@ func (c *UgreenClient) findInternalPresence(
 	for _, vi := range candidates {
 		item := c.buildInternalMediaItem(vi, mtype)
 		if item.ItemID == "" {
+			continue
+		}
+		if mediaItemHasConflictingIdentity(item, tmdbID, imdbID, extSource, extID) {
 			continue
 		}
 		if !matchesUgreenCandidate(item.Title, item.OriginalTitle, item.Year, item.TMDBID, item.IMDBID, title, year, tmdbID, imdbID) {

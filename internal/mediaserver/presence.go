@@ -245,6 +245,11 @@ func cloneSeasonEpisodesMap(src map[int][]int) map[int][]int {
 	return cp
 }
 
+const (
+	presenceProviderQueryLimit = 20
+	presenceTitleSearchLimit   = 100
+)
+
 // FindMediaPresence 按 TMDBID / IMDbID（无外部 ID 时回退精确标题+年份）实时探测 Emby/Jellyfin 媒体库存在状态。
 func (c *EmbyJellyfinClient) FindMediaPresence(
 	ctx context.Context,
@@ -254,21 +259,60 @@ func (c *EmbyJellyfinClient) FindMediaPresence(
 	title string,
 	year string,
 ) (MediaPresence, error) {
+	return c.FindMediaPresenceWithQuery(ctx, MediaPresenceQuery{
+		Type:   mtype,
+		TMDBID: tmdbID,
+		IMDBID: imdbID,
+		Title:  title,
+		Year:   year,
+	})
+}
+
+// FindMediaPresenceWithQuery 按 TMDBID / IMDbID / 通用外部 ProviderId（douban/bangumi/anilist/tvdb 等）
+// 及带防串台保护的标题+年份兜底，实时探测 Emby/Jellyfin 媒体库存在状态。
+func (c *EmbyJellyfinClient) FindMediaPresenceWithQuery(
+	ctx context.Context,
+	req MediaPresenceQuery,
+) (MediaPresence, error) {
 	uid, err := c.ensureUserID(ctx)
 	if err != nil {
 		return MediaPresence{}, err
 	}
+	mtype := req.Type
 	includeType := "Movie"
 	if mtype == domain.MediaTypeTV {
 		includeType = "Series"
 	}
+
+	tmdbID := req.TMDBID
+	imdbID := strings.TrimSpace(req.IMDBID)
+	extSource, extID := normalizeExternalMediaID(req.ExternalID)
+	if extSource == "tmdb" && extID != "" {
+		if tmdbID <= 0 {
+			if parsed, perr := strconv.Atoi(extID); perr == nil && parsed > 0 {
+				tmdbID = parsed
+			}
+		}
+		extSource, extID = "", ""
+	} else if extSource == "imdb" && extID != "" {
+		if imdbID == "" {
+			imdbID = extID
+		}
+		extSource, extID = "", ""
+	}
+	title := strings.TrimSpace(req.Title)
+	year := strings.TrimSpace(req.Year)
 
 	queryItems := func(providerFilter, searchTerm string) ([]MediaItem, error) {
 		q := url.Values{}
 		q.Set("Recursive", "true")
 		q.Set("IncludeItemTypes", includeType)
 		q.Set("Fields", "ProviderIds,OriginalTitle,ProductionYear,Path,ParentId")
-		q.Set("Limit", "20")
+		limit := presenceProviderQueryLimit
+		if searchTerm != "" {
+			limit = presenceTitleSearchLimit
+		}
+		q.Set("Limit", strconv.Itoa(limit))
 		if providerFilter != "" {
 			q.Set("AnyProviderIdEquals", providerFilter)
 		}
@@ -314,6 +358,7 @@ func (c *EmbyJellyfinClient) FindMediaPresence(
 				IMDBID:        iid,
 				TVDBID:        tvid,
 				Path:          it.Path,
+				ProviderIDs:   cloneStringMap(it.ProviderIds),
 			})
 		}
 		return items, nil
@@ -331,63 +376,80 @@ func (c *EmbyJellyfinClient) FindMediaPresence(
 			}
 		}
 	}
-	if len(matched) == 0 && strings.TrimSpace(imdbID) != "" {
-		iid := strings.TrimSpace(imdbID)
-		items, qerr := queryItems("imdb."+iid, "")
+	if len(matched) == 0 && imdbID != "" {
+		items, qerr := queryItems("imdb."+imdbID, "")
 		if qerr != nil {
 			return MediaPresence{}, qerr
 		}
 		for _, it := range items {
-			if strings.EqualFold(it.IMDBID, iid) {
+			if strings.EqualFold(it.IMDBID, imdbID) {
 				matched = append(matched, it)
 			}
 		}
 	}
-	if len(matched) == 0 && strings.TrimSpace(title) != "" {
-		items, qerr := queryItems("", strings.TrimSpace(title))
+	if len(matched) == 0 && extSource != "" && extID != "" {
+		items, qerr := queryItems(extSource+"."+extID, "")
 		if qerr != nil {
 			return MediaPresence{}, qerr
 		}
-		wantBaseTitle, wantExtractedYear := splitTrailingYearFromTitle(title)
-		wantYear := strings.TrimSpace(year)
-		if len(wantYear) > 4 {
-			wantYear = wantYear[:4]
-		}
-		if wantYear == "" {
-			wantYear = wantExtractedYear
-		}
-		wantIMDB := strings.TrimSpace(imdbID)
 		for _, it := range items {
-			// 防止同名异片串台：若媒体服条目自身已刮削出明确的 ProviderIds 且与当前请求不一致，直接跳过
-			if tmdbID > 0 && it.TMDBID > 0 && it.TMDBID != tmdbID {
-				continue
+			if mediaItemMatchesExternalID(it, extSource, extID) {
+				matched = append(matched, it)
 			}
-			if wantIMDB != "" && strings.TrimSpace(it.IMDBID) != "" && !strings.EqualFold(strings.TrimSpace(it.IMDBID), wantIMDB) {
-				continue
-			}
-			itTitleBase, itTitleYear := splitTrailingYearFromTitle(it.Title)
-			itOrigBase, itOrigYear := splitTrailingYearFromTitle(it.OriginalTitle)
-			titleMatched := (wantBaseTitle != "" && (strings.EqualFold(itTitleBase, wantBaseTitle) || strings.EqualFold(itOrigBase, wantBaseTitle))) ||
-				strings.EqualFold(strings.TrimSpace(it.Title), strings.TrimSpace(title)) ||
-				strings.EqualFold(strings.TrimSpace(it.OriginalTitle), strings.TrimSpace(title))
-			if !titleMatched {
-				continue
-			}
-			itemYear := strings.TrimSpace(it.Year)
-			if len(itemYear) > 4 {
-				itemYear = itemYear[:4]
-			}
-			if itemYear == "" {
-				if itTitleYear != "" {
-					itemYear = itTitleYear
-				} else {
-					itemYear = itOrigYear
+		}
+	}
+	if len(matched) == 0 && title != "" {
+		items, qerr := queryItems("", title)
+		if qerr != nil {
+			return MediaPresence{}, qerr
+		}
+		// 若媒体服因第三方 ProviderIds 别名键（如 Bgm/DoubanId）未命中 AnyProviderIdEquals，
+		// 先在标题候选的 ProviderIds 中尝试精确外部 ID 匹配，直接返回权威命中结果。
+		if extSource != "" && extID != "" {
+			for _, it := range items {
+				if mediaItemMatchesExternalID(it, extSource, extID) {
+					matched = append(matched, it)
 				}
 			}
-			if wantYear != "" && itemYear != "" && itemYear != wantYear {
-				continue
+		}
+		if len(matched) == 0 {
+			wantBaseTitle, wantExtractedYear := splitTrailingYearFromTitle(title)
+			wantYear := year
+			if len(wantYear) > 4 {
+				wantYear = wantYear[:4]
 			}
-			matched = append(matched, it)
+			if wantYear == "" {
+				wantYear = wantExtractedYear
+			}
+			for _, it := range items {
+				// 防止同名异片串台：校验 TMDB / IMDb / 通用外部身份，未精确命中外部身份时拒绝带有其他权威 ID 的候选条目
+				if mediaItemHasConflictingIdentity(it, tmdbID, imdbID, extSource, extID) {
+					continue
+				}
+				itTitleBase, itTitleYear := splitTrailingYearFromTitle(it.Title)
+				itOrigBase, itOrigYear := splitTrailingYearFromTitle(it.OriginalTitle)
+				titleMatched := (wantBaseTitle != "" && (strings.EqualFold(itTitleBase, wantBaseTitle) || strings.EqualFold(itOrigBase, wantBaseTitle))) ||
+					strings.EqualFold(strings.TrimSpace(it.Title), title) ||
+					strings.EqualFold(strings.TrimSpace(it.OriginalTitle), title)
+				if !titleMatched {
+					continue
+				}
+				itemYear := strings.TrimSpace(it.Year)
+				if len(itemYear) > 4 {
+					itemYear = itemYear[:4]
+				}
+				if itemYear == "" {
+					if itTitleYear != "" {
+						itemYear = itTitleYear
+					} else {
+						itemYear = itOrigYear
+					}
+				}
+				if wantYear != "" && itemYear != "" && itemYear != wantYear {
+					continue
+				}
+				matched = append(matched, it)
+			}
 		}
 	}
 
@@ -800,17 +862,35 @@ func (m *Manager) InvalidatePresenceCache() {
 	m.presenceFlightMu.Unlock()
 }
 
-func buildPresenceCacheKey(cfgVer uint64, mtype domain.MediaType, tmdbID int, imdbID, title, year string) string {
-	normYear := strings.TrimSpace(year)
+func buildPresenceCacheKey(cfgVer uint64, q MediaPresenceQuery) string {
+	normYear := strings.TrimSpace(q.Year)
 	if len(normYear) > 4 {
 		normYear = normYear[:4]
 	}
-	return fmt.Sprintf("%d|%s|%d|%s|%s|%s",
+	extSource, extID := normalizeExternalMediaID(q.ExternalID)
+	tmdbID := q.TMDBID
+	imdbID := strings.TrimSpace(q.IMDBID)
+	if extSource == "tmdb" && extID != "" {
+		if tmdbID <= 0 {
+			if parsed, err := strconv.Atoi(extID); err == nil && parsed > 0 {
+				tmdbID = parsed
+			}
+		}
+		extSource, extID = "", ""
+	} else if extSource == "imdb" && extID != "" {
+		if imdbID == "" {
+			imdbID = extID
+		}
+		extSource, extID = "", ""
+	}
+	return fmt.Sprintf("%d|%s|%d|%s|%s|%s|%s|%s",
 		cfgVer,
-		mtype,
+		q.Type,
 		tmdbID,
-		strings.ToLower(strings.TrimSpace(imdbID)),
-		strings.ToLower(strings.TrimSpace(title)),
+		strings.ToLower(imdbID),
+		extSource,
+		strings.ToLower(extID),
+		strings.ToLower(strings.TrimSpace(q.Title)),
 		normYear,
 	)
 }
@@ -834,6 +914,7 @@ func cloneMediaPresence(src MediaPresence) MediaPresence {
 			if len(it.BackdropImageTags) > 0 {
 				itCopy.BackdropImageTags = append([]string(nil), it.BackdropImageTags...)
 			}
+			itCopy.ProviderIDs = cloneStringMap(it.ProviderIDs)
 			cp.MatchedItems[i] = itCopy
 		}
 	}
@@ -855,6 +936,20 @@ func (m *Manager) FindMediaPresence(
 	title string,
 	year string,
 ) MediaPresence {
+	return m.FindMediaPresenceWithQuery(ctx, MediaPresenceQuery{
+		Type:   mtype,
+		TMDBID: tmdbID,
+		IMDBID: imdbID,
+		Title:  title,
+		Year:   year,
+	})
+}
+
+// FindMediaPresenceWithQuery 并发查询所有已启用的媒体服务器实例，支持携带通用外部身份（douban/bangumi/anilist/tvdb 等）。
+func (m *Manager) FindMediaPresenceWithQuery(
+	ctx context.Context,
+	q MediaPresenceQuery,
+) MediaPresence {
 	out := MediaPresence{
 		SeasonEpisodes: make(map[int][]int),
 	}
@@ -873,21 +968,23 @@ func (m *Manager) FindMediaPresence(
 	if len(clients) == 0 {
 		return out
 	}
-	finders := make([]struct {
-		finder MediaPresenceFinder
-		name   string
-	}, 0, len(clients))
+	type finderTarget struct {
+		queryFinder MediaPresenceQueryFinder
+		finder      MediaPresenceFinder
+		name        string
+	}
+	finders := make([]finderTarget, 0, len(clients))
 	for _, cli := range clients {
 		if cli == nil {
 			continue
 		}
-		if finder, ok := cli.(MediaPresenceFinder); ok {
-			finders = append(finders, struct {
-				finder MediaPresenceFinder
-				name   string
-			}{
-				finder: finder,
-				name:   strings.TrimSpace(cli.Config().Name),
+		qf, hasQF := cli.(MediaPresenceQueryFinder)
+		f, hasF := cli.(MediaPresenceFinder)
+		if hasQF || hasF {
+			finders = append(finders, finderTarget{
+				queryFinder: qf,
+				finder:      f,
+				name:        strings.TrimSpace(cli.Config().Name),
 			})
 		}
 	}
@@ -896,7 +993,7 @@ func (m *Manager) FindMediaPresence(
 	}
 
 	fresh := isFreshPresenceCheck(ctx)
-	key := buildPresenceCacheKey(startCfgVer, mtype, tmdbID, imdbID, title, year)
+	key := buildPresenceCacheKey(startCfgVer, q)
 	now := time.Now()
 
 	// 1. 非强制新鲜核验时，优先命中明确未收录短时负缓存
@@ -997,14 +1094,22 @@ func (m *Manager) FindMediaPresence(
 		)
 		for _, target := range finders {
 			wg.Add(1)
-			go func(f MediaPresenceFinder, name string) {
+			go func(t finderTarget) {
 				defer wg.Done()
-				p, err := f.FindMediaPresence(flightCtx, mtype, tmdbID, imdbID, title, year)
+				var (
+					p   MediaPresence
+					err error
+				)
+				if t.queryFinder != nil {
+					p, err = t.queryFinder.FindMediaPresenceWithQuery(flightCtx, q)
+				} else {
+					p, err = t.finder.FindMediaPresence(flightCtx, q.Type, q.TMDBID, q.IMDBID, q.Title, q.Year)
+				}
 				if err != nil {
 					mu.Lock()
 					failedCount++
-					if name != "" {
-						failedSet[name] = struct{}{}
+					if t.name != "" {
+						failedSet[t.name] = struct{}{}
 					}
 					mu.Unlock()
 					return
@@ -1022,7 +1127,7 @@ func (m *Manager) FindMediaPresence(
 				mergeSeasonEpisodesMap(res.SeasonEpisodes, p.SeasonEpisodes)
 				res.MatchedItems = append(res.MatchedItems, p.MatchedItems...)
 				mu.Unlock()
-			}(target.finder, target.name)
+			}(target)
 		}
 		wg.Wait()
 		if len(failedSet) > 0 {

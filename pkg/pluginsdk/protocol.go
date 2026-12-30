@@ -1483,6 +1483,9 @@ type MediaExistsLocation struct {
 }
 
 // MediaExistsRequest 查询媒体库（Emby/Jellyfin/本地快照/近期整理）是否已存在影片或缺失集数，并可选返回 Emby/Jellyfin 脱敏媒体库定位信息。
+// 支持传入 tmdb_id、imdb_id 或归一化外部身份 media_source + media_id（兼容 tmdb/imdb/douban/bangumi/anilist/tvdb 等，media_id 支持 "source:id" 前缀）：
+// 宿主优先按精确外部 ProviderId 查询媒体服务器，未命中时按需经宿主元数据映射换算标准 ID；
+// 当请求携带明确外部身份且未精确命中时，标题兜底会启用防串台保护，跳过已绑定其他外部身份的同名异作品。
 type MediaExistsRequest struct {
 	Type                string `json:"type,omitempty"`       // 电影 | 电视剧 | movie | tv
 	MediaType           string `json:"media_type,omitempty"` // 可选别名：type 为空时回退读取
@@ -1490,8 +1493,8 @@ type MediaExistsRequest struct {
 	Year                string `json:"year,omitempty"`
 	TMDBID              int    `json:"tmdb_id,omitempty"`
 	IMDBID              string `json:"imdb_id,omitempty"`
-	MediaSource         string `json:"media_source,omitempty"`
-	MediaID             string `json:"media_id,omitempty"`
+	MediaSource         string `json:"media_source,omitempty"` // 外部身份来源（tmdb/imdb/douban/bangumi/anilist/tvdb 等）
+	MediaID             string `json:"media_id,omitempty"`     // 外部身份 ID（支持携带 "source:id" 前缀）
 	Season              *int   `json:"season,omitempty"`
 	RaiseOnQueryFailure bool   `json:"raise_on_query_failure,omitempty"` // 为 true 且媒体库查询失败时由宿主返回明确 502/503 错误
 }

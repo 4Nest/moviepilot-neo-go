@@ -1115,17 +1115,48 @@ func (c *PlexClient) FindMediaPresence(
 	title string,
 	year string,
 ) (MediaPresence, error) {
+	return c.FindMediaPresenceWithQuery(ctx, MediaPresenceQuery{
+		Type:   mtype,
+		TMDBID: tmdbID,
+		IMDBID: imdbID,
+		Title:  title,
+		Year:   year,
+	})
+}
+
+// FindMediaPresenceWithQuery 按 TMDBID / IMDbID / 通用外部身份及带防串台保护的标题+年份兜底实时查询 Plex 媒体库存在状态。
+func (c *PlexClient) FindMediaPresenceWithQuery(
+	ctx context.Context,
+	req MediaPresenceQuery,
+) (MediaPresence, error) {
 	secs, err := c.getSectionsCached(ctx)
 	if err != nil {
 		return MediaPresence{}, err
 	}
+	mtype := req.Type
 	wantSecType := "movie"
 	if mtype == domain.MediaTypeTV {
 		wantSecType = "show"
 	}
-	wantIMDB := strings.ToLower(strings.TrimSpace(imdbID))
-	wantTitle := strings.ToLower(strings.TrimSpace(title))
-	wantYear := strings.TrimSpace(year)
+	tmdbID := req.TMDBID
+	imdbID := strings.TrimSpace(req.IMDBID)
+	extSource, extID := normalizeExternalMediaID(req.ExternalID)
+	if extSource == "tmdb" && extID != "" {
+		if tmdbID <= 0 {
+			if parsed, perr := strconv.Atoi(extID); perr == nil && parsed > 0 {
+				tmdbID = parsed
+			}
+		}
+		extSource, extID = "", ""
+	} else if extSource == "imdb" && extID != "" {
+		if imdbID == "" {
+			imdbID = extID
+		}
+		extSource, extID = "", ""
+	}
+	wantIMDB := strings.ToLower(imdbID)
+	wantTitle := strings.ToLower(strings.TrimSpace(req.Title))
+	wantYear := strings.TrimSpace(req.Year)
 	if len(wantYear) > 4 {
 		wantYear = wantYear[:4]
 	}
@@ -1159,18 +1190,32 @@ func (c *PlexClient) FindMediaPresence(
 			continue
 		}
 		// 优先使用 O(1) TMDB / IMDb 倒排索引，避免对整库切片深拷贝与线性扫描
+		sectionMatched := false
 		if tmdbID > 0 {
 			for _, idx := range ent.byTMDB[tmdbID] {
 				addMatch(ent.items[idx])
+				sectionMatched = true
 			}
 		}
 		if wantIMDB != "" {
 			for _, idx := range ent.byIMDB[wantIMDB] {
 				addMatch(ent.items[idx])
+				sectionMatched = true
 			}
 		}
-		if tmdbID <= 0 && wantTitle != "" {
+		if !sectionMatched && extSource != "" && extID != "" {
 			for _, it := range ent.items {
+				if mediaItemMatchesExternalID(it, extSource, extID) {
+					addMatch(it)
+					sectionMatched = true
+				}
+			}
+		}
+		if !sectionMatched && tmdbID <= 0 && wantTitle != "" {
+			for _, it := range ent.items {
+				if mediaItemHasConflictingIdentity(it, tmdbID, imdbID, extSource, extID) {
+					continue
+				}
 				if (strings.EqualFold(strings.TrimSpace(it.Title), wantTitle) ||
 					strings.EqualFold(strings.TrimSpace(it.OriginalTitle), wantTitle)) &&
 					(wantYear == "" || it.Year == "" || it.Year == wantYear) {
