@@ -94,6 +94,7 @@ import {
   type NormalizedDecisionCandidate,
 } from './normalizeSubscribe'
 import {
+  buildSubscribeResourceSearchHref,
   filterAndSortSubscribes,
   formatSeasonBadge,
   resolveSubscribeMediaRoute,
@@ -1534,10 +1535,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                     链路排障追踪
                   </DropdownMenuItem>
                   <DropdownMenuItem
-                    onSelect={() => {
-                      const qs = new URLSearchParams({ keyword: sub.name, area: 'title' })
-                      navigate(`/resource?${qs.toString()}`)
-                    }}
+                    onSelect={() => navigate(buildSubscribeResourceSearchHref(sub))}
                   >
                     <Search className="h-3.5 w-3.5" />
                     站点搜索资源
@@ -1961,10 +1959,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               <Button
                 size="xs"
                 variant="ghost"
-                onClick={() => {
-                  const qs = new URLSearchParams({ keyword: pSub.name, area: 'title' })
-                  navigate(`/resource?${qs.toString()}`)
-                }}
+                onClick={() => navigate(buildSubscribeResourceSearchHref(pSub))}
               >
                 <Search className="h-3 w-3" />
                 站点搜种

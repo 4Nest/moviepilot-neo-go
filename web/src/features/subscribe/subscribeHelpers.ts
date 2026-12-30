@@ -140,6 +140,45 @@ export function resolveSubscribeMediaRoute(sub: SubscribeItem): string {
 }
 
 /**
+ * 构造订阅记录的「站点搜索资源」链接：优先用订阅自带的媒体身份走 search/media/{mediaid}/stream，
+ * 这样后端会带上 ExpectedMedia 做片名相关度过滤；只有完全拿不到身份时才退回 keyword 直搜。
+ */
+export function buildSubscribeResourceSearchHref(sub: SubscribeItem): string {
+  let mediaid = ''
+  if (sub.tmdbid) mediaid = `tmdb:${sub.tmdbid}`
+  else if (sub.doubanid) mediaid = `douban:${sub.doubanid}`
+  else if (sub.bangumiid) mediaid = `bangumi:${sub.bangumiid}`
+  else if (sub.media_id) {
+    const rawId = String(sub.media_id).trim()
+    if (rawId.includes(':')) mediaid = rawId
+    else {
+      const source = String(sub.media_source || '').trim().toLowerCase()
+      mediaid = source === 'themoviedb' ? `tmdb:${rawId}` : source ? `${source}:${rawId}` : rawId
+    }
+  }
+
+  const params = new URLSearchParams()
+  if (mediaid) {
+    params.set('mediaid', mediaid)
+    if (sub.type) params.set('type', sub.type)
+    if (sub.name) params.set('title', sub.name)
+    if (sub.year) params.set('year', String(sub.year))
+    if (typeof sub.season === 'number' && Number.isFinite(sub.season) && sub.season >= 0) {
+      params.set('season', String(sub.season))
+    }
+    if (Array.isArray(sub.sites) && sub.sites.length > 0) params.set('sites', sub.sites.join(','))
+    if (Array.isArray(sub.filter_groups) && sub.filter_groups.length > 0) {
+      params.set('rule_groups', sub.filter_groups.join(','))
+    }
+    return `/resource?${params.toString()}`
+  }
+
+  params.set('keyword', sub.name || '')
+  params.set('area', 'title')
+  return `/resource?${params.toString()}`
+}
+
+/**
  * 订阅列表多维筛选（媒体类型 / 5 态 + 已完成 / 关键词）与 3 维排序（更新时间 / 添加时间 / 缺集数）。
  */
 export function filterAndSortSubscribes(
