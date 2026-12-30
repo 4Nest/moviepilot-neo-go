@@ -4257,8 +4257,8 @@ var (
 	reURLUserInfoInText = regexp.MustCompile(`(?i)(https?|socks5h?)://[^/\s@]+@`)
 	// reInlineDownloadURLInText 匹配可能夹带站点私有下载链接（download.php / .torrent / 含敏感查询参数）的 URL。
 	reInlineDownloadURLInText = regexp.MustCompile(`(?i)https?://[^\s"'<>()\[\]{}]+`)
-	// reTrackerURLInText 匹配错误文本中可能残留的 http/https/udp tracker/announce URL。
-	reTrackerURLInText = regexp.MustCompile(`(?i)(?:https?|udp)://[^\s"'<>()\[\]{}]+`)
+	// reDownloaderBridgeURL 匹配下载器桥接错误与警告中的 URL（含 IPv6 字面量主机），避免外泄下载器端点、tracker 或凭据。
+	reDownloaderBridgeURL = regexp.MustCompile(`(?i)(?:https?|udp|ftp|socks5h?)://(?:[^\s"'<>()\[\]{}@，。；：、]+@)?(?:\[[0-9a-f:.]+\]|[^\s"'<>()\[\]{}，。；：、]+)[^\s"'<>()\[\]{}，。；：、]*`)
 )
 
 // SanitizeDownloadContextText 对下载上下文中的种子标题/副标题文本执行安全脱敏：
@@ -4403,25 +4403,28 @@ func sanitizeMediaExistsResponse(in *pluginsdk.MediaExistsResponse) *pluginsdk.M
 	return out
 }
 
-// sanitizeDownloaderBridgeError 对下载器桥响应与错误文本做增强脱敏，
-// 额外清除 tracker/announce URL、.torrent 链接及 passkey/token/userinfo，防止凭据外泄。
-func sanitizeDownloaderBridgeError(raw string) string {
-	s := strings.TrimSpace(raw)
+// SanitizeDownloaderBridgeError 对下载器桥响应与错误文本做增强脱敏，
+// 剥离原始堆栈并清除 URL（含下载器端点/tracker/announce/.torrent）、内网/本机 IP、敏感路径及 Cookie/Authorization/passkey/token/userinfo，防止凭据与内网拓扑外泄。
+func SanitizeDownloaderBridgeError(raw string) string {
+	s := stripTransferErrorStackTrace(raw)
 	if s == "" {
 		return ""
 	}
-	s = reTrackerURLInText.ReplaceAllStringFunc(s, func(match string) string {
-		low := strings.ToLower(match)
-		if strings.Contains(low, "announce") ||
-			strings.Contains(low, "download.php") ||
-			strings.Contains(low, ".torrent") ||
-			reSensitiveKVInText.MatchString(match) ||
-			strings.Contains(match, "@") {
-			return "[redacted-url]"
-		}
-		return match
-	})
-	return sanitizeBridgeErrorText(s)
+	s = reTransferReasonCookie.ReplaceAllString(s, "${1}${2} ******")
+	s = reAuthHeaderSchemeForBridge.ReplaceAllString(s, "${1}******")
+	s = reBearerTokenForBridge.ReplaceAllString(s, "Bearer ******")
+	s = reTransferReasonBasic.ReplaceAllString(s, "Basic ******")
+	s = reDownloaderBridgeURL.ReplaceAllString(s, "[redacted-url]")
+	s = sanitizeBridgeErrorText(s)
+	s = rePrivateIPForBridge.ReplaceAllString(s, "[redacted-ip]")
+	s = reSubscribeExtraLocalIP.ReplaceAllString(s, "[redacted-ip]")
+	s = reTransferReasonSensitivePath.ReplaceAllString(s, "[redacted-path]")
+	s = strings.Join(strings.Fields(s), " ")
+	return strings.TrimSpace(s)
+}
+
+func sanitizeDownloaderBridgeError(raw string) string {
+	return SanitizeDownloaderBridgeError(raw)
 }
 
 func isValidTrackerScheme(scheme string) bool {

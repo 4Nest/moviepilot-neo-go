@@ -14,21 +14,23 @@ import (
 	"testing"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
-	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
 // issue425NoRecheckStub 仅实现基础 Downloader（加源端 ExportTorrent），刻意不实现 TorrentRechecker。
 type issue425NoRecheckStub struct {
 	downloader.Downloader
-	mu         sync.Mutex
-	name       string
-	typ        string
-	hash       string
-	addWarning string
-	stopped    []string
-	started    []string
-	addedCount int
+	mu            sync.Mutex
+	name          string
+	typ           string
+	hash          string
+	addHash       string
+	addName       string
+	alreadyExists bool
+	addWarning    string
+	stopped       []string
+	started       []string
+	addedCount    int
 }
 
 func (s *issue425NoRecheckStub) Name() string { return s.name }
@@ -60,10 +62,19 @@ func (s *issue425NoRecheckStub) AddTorrent(_ context.Context, _ downloader.AddOp
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.addedCount++
+	outHash := s.hash
+	if s.addHash != "" {
+		outHash = s.addHash
+	}
+	outName := "Sample.Movie.2026"
+	if s.addName != "" {
+		outName = s.addName
+	}
 	return &downloader.AddResult{
-		Hash:    s.hash,
-		Name:    "Sample.Movie.2026",
-		Warning: s.addWarning,
+		Hash:          outHash,
+		Name:          outName,
+		AlreadyExists: s.alreadyExists,
+		Warning:       s.addWarning,
 	}, nil
 }
 
@@ -277,7 +288,7 @@ func TestIssue425_TransferTorrentRecheckDegradationAndSuccess(t *testing.T) {
 		}
 	})
 
-	t.Run("real_recheck_error_is_still_returned", func(t *testing.T) {
+	t.Run("real_recheck_error_returns_partial_success_with_target_hash", func(t *testing.T) {
 		injectedErr := errors.New("rpc connection reset")
 		src := &issue425NoRecheckStub{name: "src-qb", typ: downloader.TypeQBittorrent, hash: sampleHash}
 		dst := &issue425RecheckableStub{
@@ -296,17 +307,134 @@ func TestIssue425_TransferTorrentRecheckDegradationAndSuccess(t *testing.T) {
 			Hash:             sampleHash,
 			Recheck:          true,
 		})
-		if err == nil || resp != nil {
-			t.Fatalf("expected error for real recheck failure, got resp=%+v err=%v", resp, err)
+		if err != nil {
+			t.Fatalf("expected structured partial success on recheck error, got err=%v", err)
 		}
-		if errors.Is(err, pluginhost.ErrDownloaderUnsupported) {
-			t.Fatalf("real recheck failure must not wrap ErrDownloaderUnsupported: %v", err)
+		if resp == nil || !resp.Success {
+			t.Fatalf("expected Success=true response, got %+v", resp)
 		}
-		if !errors.Is(err, injectedErr) {
-			t.Fatalf("expected error to wrap injectedErr, got %v", err)
+		if resp.SourceHash != sampleHash || resp.Hash != sampleHash {
+			t.Fatalf("expected SourceHash=%s and Hash=%s, got %+v", sampleHash, sampleHash, resp)
 		}
-		if !strings.Contains(err.Error(), "触发 recheck 失败") {
-			t.Fatalf("expected descriptive recheck failure message, got %v", err)
+		if resp.Rechecked {
+			t.Fatalf("expected Rechecked=false on recheck failure, got %+v", resp)
+		}
+		if !strings.Contains(resp.Message, "种子已添加至目标下载器 dst-qb，但触发 recheck 失败") || !strings.Contains(resp.Message, "rpc connection reset") {
+			t.Fatalf("expected descriptive recheck failure warning in Message, got %q", resp.Message)
+		}
+		if !slices.Equal(dst.recheckHashes, []string{sampleHash}) {
+			t.Fatalf("expected RecheckTorrents called with [%s], got %v", sampleHash, dst.recheckHashes)
 		}
 	})
+}
+
+func TestIssue609_TransferTorrentRecheckFailurePartialSuccessHybridAndSanitize(t *testing.T) {
+	ctx := context.Background()
+	const (
+		srcV1Hash         = "1111111111222222222233333333334444444444"
+		dstHybridV2Short  = "abcdef0123456789abcdef0123456789abcdef01"
+		dstTorrentName    = "Hybrid.Release.2026"
+		addWarningMessage = "种子已添加但补写标签失败"
+	)
+
+	// 模拟包含凭据、下载器内网 URL、内网 IP 与认证头的真实 RPC 错误，确保脱敏后不外泄任何敏感信息。
+	leakyErr := errors.New(
+		`Post "http://admin:fake-pass-609@10.0.0.8:8080/api/v2/torrents/recheck?passkey=fake-pk-609&token=fake-tok-609": ` +
+			`dial tcp 10.0.0.8:8080: connect: connection refused; Cookie: SID=fake-sid-609; Authorization: Bearer fake-jwt-609`,
+	)
+
+	for _, alreadyExists := range []bool{false, true} {
+		name := "new_torrent"
+		if alreadyExists {
+			name = "already_exists"
+		}
+		t.Run(name, func(t *testing.T) {
+			src := &issue425NoRecheckStub{
+				name: "src-qb4",
+				typ:  downloader.TypeQBittorrent,
+				hash: srcV1Hash,
+			}
+			dst := &issue425RecheckableStub{
+				issue425NoRecheckStub: &issue425NoRecheckStub{
+					name:          "dst-qb5",
+					typ:           downloader.TypeQBittorrent,
+					hash:          srcV1Hash,
+					addHash:       strings.ToUpper(dstHybridV2Short),
+					addName:       dstTorrentName,
+					alreadyExists: alreadyExists,
+					addWarning:    addWarningMessage,
+				},
+				recheckErr: leakyErr,
+			}
+
+			mm := downloader.NewMultiManager(nil)
+			mm.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+			mm.RegisterDriver(downloader.InstanceConfig{Name: "src-qb4", Type: downloader.TypeQBittorrent}, src)
+			mm.RegisterDriver(downloader.InstanceConfig{Name: "dst-qb5", Type: downloader.TypeQBittorrent}, dst)
+
+			adapter := &pluginDownloaderAdapter{dl: mm}
+			resp, err := adapter.TransferTorrent(ctx, pluginsdk.TransferTorrentRequest{
+				SourceDownloader: "src-qb4",
+				TargetDownloader: "dst-qb5",
+				Hash:             srcV1Hash,
+				Recheck:          true,
+				StopSource:       true,
+			})
+			if err != nil {
+				t.Fatalf("expected partial success (err=nil) when AddTorrent succeeded and Recheck failed, got err=%v", err)
+			}
+			if resp == nil || !resp.Success {
+				t.Fatalf("expected non-nil Success=true response, got %+v", resp)
+			}
+			if resp.SourceDownloader != "src-qb4" || resp.TargetDownloader != "dst-qb5" {
+				t.Fatalf("unexpected downloader names in response: %+v", resp)
+			}
+			if resp.SourceHash != srcV1Hash {
+				t.Fatalf("expected SourceHash=%s, got %s", srcV1Hash, resp.SourceHash)
+			}
+			if resp.Hash != dstHybridV2Short {
+				t.Fatalf("expected normalized targetHash=%s, got %s", dstHybridV2Short, resp.Hash)
+			}
+			if resp.Name != dstTorrentName {
+				t.Fatalf("expected Name=%q, got %q", dstTorrentName, resp.Name)
+			}
+			if resp.AlreadyExists != alreadyExists {
+				t.Fatalf("expected AlreadyExists=%v, got %v", alreadyExists, resp.AlreadyExists)
+			}
+			if !resp.SourceStopped {
+				t.Fatalf("expected SourceStopped=true, got %+v", resp)
+			}
+			if resp.Rechecked {
+				t.Fatalf("expected Rechecked=false, got %+v", resp)
+			}
+			if !slices.Equal(dst.recheckHashes, []string{dstHybridV2Short}) {
+				t.Fatalf("expected RecheckTorrents called with targetHash [%s], got %v", dstHybridV2Short, dst.recheckHashes)
+			}
+			if len(src.started) != 0 {
+				t.Fatalf("source must not be resumed after successful target add, got started=%v", src.started)
+			}
+
+			// 校验 Message 保留两段告警且已完整脱敏
+			wantPrefix := addWarningMessage + "；种子已添加至目标下载器 dst-qb5，但触发 recheck 失败:"
+			if !strings.Contains(resp.Message, wantPrefix) {
+				t.Fatalf("expected Message to contain %q, got %q", wantPrefix, resp.Message)
+			}
+			if !strings.Contains(resp.Message, "connection refused") || !strings.Contains(resp.Message, "[redacted-url]") || !strings.Contains(resp.Message, "[redacted-ip]") {
+				t.Fatalf("expected sanitized summary with placeholders in Message, got %q", resp.Message)
+			}
+			for _, leaked := range []string{
+				"fake-pass-609",
+				"10.0.0.8",
+				"fake-pk-609",
+				"fake-tok-609",
+				"fake-sid-609",
+				"fake-jwt-609",
+				"/api/v2/torrents/recheck",
+			} {
+				if strings.Contains(resp.Message, leaked) {
+					t.Fatalf("Message leaked sensitive fragment %q: %q", leaked, resp.Message)
+				}
+			}
+		})
+	}
 }
