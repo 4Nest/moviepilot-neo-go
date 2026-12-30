@@ -703,3 +703,147 @@ func TestTransferChainExecute_EmptyDestRootUsesCloudDestRootResolverNotFirstMapp
 		t.Fatalf("Movie 留空 DestRoot 应通过 CloudDestRootResolver 落入 /media/Movie，实际=%q", outMovie.CloudPath)
 	}
 }
+
+func TestCloudManualReorganize_InheritsTypeFolderFromCrossStorageAutoRule(t *testing.T) {
+	ctx := context.Background()
+	env := setupCloudDestRootParityEnv(t, "local", false)
+	defer env.ts.Close()
+	defer env.db.Close()
+
+	// 覆盖为“全自动单条规则”：local dlDir -> local /media，启用按类型目录 + 按二级分类目录
+	if err := env.db.SetConfig(ctx, "Directories", []any{
+		map[string]any{
+			"name":                    "媒体库",
+			"storage":                 "local",
+			"download_path":           env.dlDir,
+			"media_type":              "",
+			"library_storage":         "local",
+			"library_path":            "/media",
+			"library_type_folder":     true,
+			"library_category_folder": true,
+			"enabled":                 true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 仅配置 115 同步目录 /media -> /strm（故意不配光鸭同步目录）
+	if err := env.db.SetConfig(ctx, api.U115StrmConfigKey, map[string]any{
+		"strm_output_dir": filepath.Join(env.tmpDir, "strm"),
+		"custom_mappings": []any{
+			map[string]any{
+				"id":           "u115-media",
+				"name":         "media",
+				"storage_slug": "u115",
+				"cloud_dir":    "/media",
+				"strm_dir":     filepath.Join(env.tmpDir, "strm"),
+				"enabled":      true,
+				"auto_sync":    true,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 预览目标存储=guangya（无光鸭目录规则/无光鸭同步目录）：应跨存储继承 library_type_folder=true 并补齐 电视剧/ 一级目录
+	reqGY, _ := http.NewRequest(http.MethodGet,
+		env.ts.URL+"/api/v1/transfer/name?filename="+url.QueryEscape(env.tvSrcFile)+"&src_storage=local&target_storage=guangya",
+		nil)
+	reqGY.Header.Set("Authorization", "Bearer "+env.token)
+	respGY, err := http.DefaultClient.Do(reqGY)
+	if err != nil {
+		t.Fatalf("preview guangya request failed: %v", err)
+	}
+	defer respGY.Body.Close()
+	var gyOut struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Name                  string `json:"name"`
+			DestRoot              string `json:"dest_root"`
+			LibraryTypeFolder     bool   `json:"library_type_folder"`
+			LibraryCategoryFolder bool   `json:"library_category_folder"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(respGY.Body).Decode(&gyOut); err != nil {
+		t.Fatalf("decode guangya preview: %v", err)
+	}
+	if !gyOut.Success || !gyOut.Data.LibraryTypeFolder || !gyOut.Data.LibraryCategoryFolder {
+		t.Fatalf("expected cross-storage inherited library_type_folder=true & library_category_folder=true for guangya, got=%+v", gyOut)
+	}
+	if !strings.HasPrefix(gyOut.Data.Name, "电视剧/日韩剧/") {
+		t.Fatalf("expected guangya preview path prefixed with 电视剧/日韩剧/, got=%q", gyOut.Data.Name)
+	}
+
+	// 2. 预览目标存储=u115（有 115 同步目录 /media，无 115 目录规则）：自动补全 dest_root=/media 且继承 library_type_folder=true
+	req115, _ := http.NewRequest(http.MethodGet,
+		env.ts.URL+"/api/v1/transfer/name?filename="+url.QueryEscape(env.tvSrcFile)+"&src_storage=local&target_storage=u115",
+		nil)
+	req115.Header.Set("Authorization", "Bearer "+env.token)
+	resp115, err := http.DefaultClient.Do(req115)
+	if err != nil {
+		t.Fatalf("preview u115 request failed: %v", err)
+	}
+	defer resp115.Body.Close()
+	var u115Out struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Name              string `json:"name"`
+			DestRoot          string `json:"dest_root"`
+			LibraryTypeFolder bool   `json:"library_type_folder"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp115.Body).Decode(&u115Out); err != nil {
+		t.Fatalf("decode u115 preview: %v", err)
+	}
+	if !u115Out.Success || u115Out.Data.DestRoot != "/media" || !u115Out.Data.LibraryTypeFolder || !strings.HasPrefix(u115Out.Data.Name, "电视剧/日韩剧/") {
+		t.Fatalf("expected u115 preview dest_root=/media & 电视剧/日韩剧/..., got=%+v", u115Out)
+	}
+
+	// 3. 手动显式传 library_type_folder=false 时仍严格尊重关闭开关
+	reqOff, _ := http.NewRequest(http.MethodGet,
+		env.ts.URL+"/api/v1/transfer/name?filename="+url.QueryEscape(env.tvSrcFile)+"&src_storage=local&target_storage=guangya&library_type_folder=false",
+		nil)
+	reqOff.Header.Set("Authorization", "Bearer "+env.token)
+	respOff, err := http.DefaultClient.Do(reqOff)
+	if err != nil {
+		t.Fatalf("preview explicit false request failed: %v", err)
+	}
+	defer respOff.Body.Close()
+	var offOut struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Name              string `json:"name"`
+			LibraryTypeFolder bool   `json:"library_type_folder"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(respOff.Body).Decode(&offOut); err != nil {
+		t.Fatalf("decode explicit false preview: %v", err)
+	}
+	if !offOut.Success || offOut.Data.LibraryTypeFolder || strings.HasPrefix(offOut.Data.Name, "电视剧/") {
+		t.Fatalf("explicit library_type_folder=false must be respected, got=%+v", offOut)
+	}
+
+	// 4. 手动执行整理到 u115（不传 library_type_folder）：上传路径应为 /media/电视剧/日韩剧/...
+	manualBody, _ := json.Marshal(map[string]any{
+		"src":            env.tvSrcFile,
+		"src_storage":    "local",
+		"target_storage": "u115",
+		"fileitems": []map[string]any{
+			{"storage": "local", "path": env.tvSrcFile, "name": filepath.Base(env.tvSrcFile)},
+		},
+	})
+	reqMan, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/transfer/manual", strings.NewReader(string(manualBody)))
+	reqMan.Header.Set("Authorization", "Bearer "+env.token)
+	reqMan.Header.Set("Content-Type", "application/json")
+	respMan, err := http.DefaultClient.Do(reqMan)
+	if err != nil {
+		t.Fatalf("manual transfer request failed: %v", err)
+	}
+	defer respMan.Body.Close()
+	if respMan.StatusCode != http.StatusOK {
+		t.Fatalf("manual transfer status=%d", respMan.StatusCode)
+	}
+	slug, cloudPath := env.cloudExec.lastUpload()
+	if slug != "u115" || !strings.HasPrefix(cloudPath, "/media/电视剧/日韩剧/") {
+		t.Fatalf("expected manual cloud upload path /media/电视剧/日韩剧/..., got slug=%q path=%q", slug, cloudPath)
+	}
+}

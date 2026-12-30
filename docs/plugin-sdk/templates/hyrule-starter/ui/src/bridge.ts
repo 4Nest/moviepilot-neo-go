@@ -1,5 +1,18 @@
 export type ThemeMode = 'dark' | 'light'
 
+export type DirectoryPickerScope = 'configured_roots'
+
+export interface PickDirectoryOptions {
+  storage?: string
+  initialPath?: string
+  scope?: DirectoryPickerScope
+  title?: string
+}
+
+export type PickDirectoryResult =
+  | { cancelled: true }
+  | { cancelled: false; storage: string; path: string }
+
 export interface HostMountContext {
   pluginId: string
   trustLevel?: 'official' | 'verified' | 'community'
@@ -17,6 +30,7 @@ export interface HostMountContext {
     warning?: (title: string, description?: string) => void
   }
   navigate?: (to: string) => void
+  pickDirectory?: (opts?: PickDirectoryOptions) => Promise<PickDirectoryResult>
 }
 
 export interface HyruleBridge {
@@ -33,6 +47,7 @@ export interface HyruleBridge {
   signUrl: (subPath: string) => Promise<string>
   toast: (kind: 'success' | 'error' | 'info', msg: string) => void
   navigate: (to: string) => void
+  pickDirectory?: (opts?: PickDirectoryOptions) => Promise<PickDirectoryResult>
   reportHeight?: (height: number) => void
 }
 
@@ -150,6 +165,7 @@ export function createShadowBridge(ctx: HostMountContext): HyruleBridge {
     navigate: to => {
       ctx.navigate?.(to)
     },
+    ...(ctx.pickDirectory ? { pickDirectory: opts => ctx.pickDirectory!(opts) } : {}),
   }
 }
 
@@ -322,6 +338,13 @@ export function createIframeBridge(pluginId = 'HyruleSubtitleStarter'): HyruleBr
     navigate: to => {
       void callHost('navigate', { to }).catch(() => {})
     },
+    pickDirectory: opts =>
+      callHost('pickDirectory', {
+        storage: opts?.storage || 'local',
+        initialPath: opts?.initialPath || '/',
+        scope: opts?.scope || 'configured_roots',
+        ...(opts?.title ? { title: opts.title } : {}),
+      }),
     reportHeight,
   }
 }

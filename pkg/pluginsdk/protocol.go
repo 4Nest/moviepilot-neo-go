@@ -149,6 +149,8 @@ const (
 	// HostFeaturePublicRoutes 表示宿主支持 manifest.http_proxy.public_routes（需 public:route 高危权限授权）的公开 Webhook 回调路由。
 	HostFeaturePublicRoutes         = "plugin.public_routes.v1"
 	HostFeatureUIESMCSS             = "ui.esm_css.v1"
+	// HostFeatureUIDirectoryPicker 表示宿主社区 iframe Bridge v2 支持受限白名单（configured_roots）宿主渲染目录选择器 pickDirectory（需插件声明并获授 storage:read）。
+	HostFeatureUIDirectoryPicker    = "ui.directory_picker.v1"
 	// HostFeatureDashboardWidgets 表示宿主支持插件通过 manifest.ui.dashboard_widget(s) 注册声明式或自定义 ESM 仪表盘组件。
 	HostFeatureDashboardWidgets     = "ui.dashboard_widgets.v1"
 	HostFeatureAnnualStats          = "stats.annual.v1"
