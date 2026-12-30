@@ -1838,7 +1838,11 @@ func (c *SubscribeChain) MutateSubscribeBestVersion(
 	if lerr != nil {
 		return nil, lerr
 	}
-	defer unlock()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 
 	sub, err := c.getSubscribeLite(ctx, subID)
 	if err != nil {
@@ -1906,20 +1910,71 @@ func (c *SubscribeChain) MutateSubscribeBestVersion(
 			sub.Note["top_tier_reached"] = true
 		}
 
-		sub.LastUpdate = time.Now().Format("2006-01-02 15:04:05")
+		// 洗版达标标记不沿用超时归档原因，保持普通洗版完成归档语义
+		if sub.ArchiveReason == ArchiveReasonBestVersionTimeout {
+			sub.ArchiveReason = ""
+		}
+		if sub.Note != nil {
+			if rawReason, ok := sub.Note[NoteKeyArchiveReason].(string); ok && strings.TrimSpace(rawReason) == ArchiveReasonBestVersionTimeout {
+				delete(sub.Note, NoteKeyArchiveReason)
+			}
+		}
+
+		nowFn := time.Now
+		if c.deps.NowFunc != nil {
+			nowFn = c.deps.NowFunc
+		}
+		sub.LastUpdate = nowFn().Format("2006-01-02 15:04:05")
 		sat, satEps := c.EvaluateBestVersionStatus(ctx, sub)
 		sub.BestVersionSatisfied = sat
 		sub.BestVersionSatisfiedEpisodes = satEps
 
 		if opts.ArchiveIfComplete && sat {
-			if aerr := c.deps.Repo.ArchiveSubscribe(ctx, sub); aerr != nil {
+			pendingSave := true
+			if c.deps.CompletionCheckHook != nil {
+				// 释放 SubLock 派发 subscribe.completion_check 前先持久化本次洗版变更，
+				// 确保钩子查询可见最新状态，且即便钩子否决归档也不会丢失本次 mutation。
+				if err := c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap); err != nil {
+					return nil, err
+				}
+				initSnap = cloneSubscribeUserSnapshot(sub)
+				pendingSave = false
+			}
+			archOut, aerr := c.archiveSubscribeWithCompletionCheckLocked(
+				ctx, subID, sub, initSnap, pendingSave, "best_version_mutation", "", true, &unlock,
+			)
+			if aerr != nil {
 				return nil, aerr
 			}
-			c.ReleaseLeasesBySubscribeID(subID)
+			if archOut.SubMissing {
+				c.ReleaseLeasesBySubscribeID(subID)
+				c.InvalidateRSSSeenForSubscribe(subID)
+				return nil, ErrSubscribeNotFound
+			}
+			if archOut.Archived {
+				archivedSub := archOut.ArchivedSub
+				if archivedSub == nil {
+					archivedSub = sub
+				}
+				archSat, archSatEps := c.EvaluateBestVersionStatus(ctx, archivedSub)
+				archivedSub.BestVersionSatisfied = archSat
+				archivedSub.BestVersionSatisfiedEpisodes = archSatEps
+				return &SubscribeBestVersionMutationResult{
+					Subscribe: archivedSub,
+					Archived:  true,
+				}, nil
+			}
+			latestSub := archOut.LatestSub
+			if latestSub == nil {
+				latestSub = sub
+			}
+			latestSat, latestSatEps := c.EvaluateBestVersionStatus(ctx, latestSub)
+			latestSub.BestVersionSatisfied = latestSat
+			latestSub.BestVersionSatisfiedEpisodes = latestSatEps
 			c.InvalidateRSSSeenForSubscribe(subID)
 			return &SubscribeBestVersionMutationResult{
-				Subscribe: sub,
-				Archived:  true,
+				Subscribe: latestSub,
+				Archived:  false,
 			}, nil
 		}
 

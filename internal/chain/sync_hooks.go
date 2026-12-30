@@ -284,7 +284,7 @@ func (c *SubscribeChain) archiveSubscribeWithCompletionCheckLocked(
 
 		decision := c.deps.CompletionCheckHook.InvokeSubscribeCompletionCheck(ctx, checkIn)
 
-		unlockReacq, lerr := c.deps.SubLock.Acquire(ctx, subID)
+		unlockReacq, lerr := c.AcquireSubscribeLock(ctx, subID)
 		if lerr != nil {
 			return out, lerr
 		}
@@ -340,9 +340,13 @@ func (c *SubscribeChain) archiveSubscribeWithCompletionCheckLocked(
 					out.ModifiedSub = latest
 				}
 			}
-			releaseLock()
+			var modifiedEventSub *SubscribeRecord
 			if out.ModifiedSub != nil && c.deps.Events != nil {
-				c.deps.Events.Publish(ctx, domain.EventSubscribeModified, out.ModifiedSub)
+				modifiedEventSub = cloneSubscribeRecordShallow(out.ModifiedSub)
+			}
+			releaseLock()
+			if modifiedEventSub != nil {
+				c.deps.Events.Publish(ctx, domain.EventSubscribeModified, modifiedEventSub)
 			}
 			return out, nil
 		}
@@ -413,9 +417,15 @@ func (c *SubscribeChain) archiveSubscribeWithCompletionCheckLocked(
 	}
 	out.Archived = true
 	out.ArchivedSub = target
-	releaseLock()
+	c.ReleaseLeasesBySubscribeID(subID)
+	c.InvalidateRSSSeenForSubscribe(subID)
+	var completeEventSub *SubscribeRecord
 	if c.deps.Events != nil {
-		c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, target)
+		completeEventSub = cloneSubscribeRecordShallow(target)
+	}
+	releaseLock()
+	if completeEventSub != nil {
+		c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, completeEventSub)
 	}
 	return out, nil
 }
