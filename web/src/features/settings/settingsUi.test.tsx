@@ -352,9 +352,14 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect(screen.queryByText('界面主题')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: /取消/ }))
 
-    // 切到 通知 Tab，点击发送测试按钮触发真实 API
+    // 切到 通知 Tab，点击发送测试按钮触发真实 API，并验证原生渠道测试不触发插件转发提示文案
     fireEvent.click(screen.getByRole('tab', { name: '通知' }))
-    await screen.findByText('TG 主通道')
+    const tgChannelCard = await screen.findByText('TG 主通道')
+    expect(
+      screen.getByText(
+        '测试通知仅验证当前原生通知渠道连通性，不触发插件转发（notice.message）；验证插件转发请使用对应插件自带的测试功能。',
+      ),
+    ).toBeTruthy()
     fireEvent.click(screen.getByLabelText('发送测试消息'))
 
     await waitFor(() => {
@@ -363,6 +368,15 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
         expect.objectContaining({ channel: 'TG 主通道' }),
       )
     })
+
+    // 打开通知渠道编辑弹窗，验证弹窗内「发送测试」同样提示不触发插件转发
+    fireEvent.click(tgChannelCard)
+    expect(
+      await screen.findByText(
+        '「发送测试」仅验证当前原生通知渠道连通性，不触发插件转发（notice.message）；验证插件转发请使用对应插件自带的测试功能。',
+      ),
+    ).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
   })
 
   it('支持可视化/源码双模重命名编辑器、目录整理去重、搜索 AniList 多选与 SearchFilterRuleGroups 保存、通知模板编辑器落库', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {

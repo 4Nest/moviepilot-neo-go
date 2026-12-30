@@ -2078,6 +2078,9 @@ export function NotificationChannelModal({
             checked={draft.enabled !== false}
             onCheckedChange={v => setDraft(prev => (prev ? { ...prev, enabled: v } : prev))}
           />
+          <p className="text-xs leading-relaxed text-[var(--fg-muted)]">
+            「发送测试」仅验证当前原生通知渠道连通性，不触发插件转发（notice.message）；验证插件转发请使用对应插件自带的测试功能。
+          </p>
         </DialogBody>
         <DialogFooter className="justify-between">
           <Button
