@@ -1695,8 +1695,9 @@ func (s *Server) handleSiteUserDataRefresh(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	start := time.Now()
+	manualCtx := chain.WithSiteUserDataRefreshTrigger(r.Context(), chain.SiteUserDataRefreshTriggerManual)
 	if target != "" {
-		ud, err := s.deps.SiteChain.RefreshSingleUserData(r.Context(), target)
+		ud, err := s.deps.SiteChain.RefreshSingleUserData(manualCtx, target)
 		elapsedMs := time.Since(start).Milliseconds()
 		if err != nil {
 			if s.deps.Logs != nil {
@@ -1720,7 +1721,7 @@ func (s *Server) handleSiteUserDataRefresh(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "站点数据已刷新", Data: ud})
 		return
 	}
-	list, err := s.deps.SiteChain.RefreshAllUserData(r.Context(), 4)
+	list, err := s.deps.SiteChain.RefreshAllUserData(manualCtx, 4)
 	elapsedMs := time.Since(start).Milliseconds()
 	if err != nil {
 		if s.deps.Logs != nil {

@@ -2,6 +2,7 @@ package pluginsdk
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 )
@@ -81,7 +82,13 @@ const (
 	HostFeatureSiteFetchTorrent     = "site.fetch_torrent.v1"
 	HostFeatureSiteRateLimit        = "site.rate_limit.v1"
 	// HostFeatureSiteUserData 表示宿主支持 GET /host/v1/sites/user-data 脱敏只读每站点最新用户统计接口（需独立只读权限 site:userdata:read）。
-	HostFeatureSiteUserData         = "site.userdata.v1"
+	HostFeatureSiteUserData = "site.userdata.v1"
+	// HostFeatureSiteUserDataStatus 表示 SiteUserDataItem 暴露脱敏刷新状态（last_refresh_ok/last_refresh_at/last_error_code/seeding_size_known）、失败最小投影及 site.userdata.refreshed 事件。
+	HostFeatureSiteUserDataStatus = "site.userdata_status.v1"
+	// HostFeatureSiteUserDataRefresh 表示宿主支持受控 POST /host/v1/sites/user-data/refresh 插件触发刷新接口（需独立高危权限 site:userdata:refresh，含冷却限流与并发合并）。
+	HostFeatureSiteUserDataRefresh = "site.userdata_refresh.v1"
+	// HostFeatureSiteSummaryURL 表示 SiteSummary 包含经严格脱敏（剥离 userinfo/query/fragment，仅 http/https）的 url 字段。
+	HostFeatureSiteSummaryURL = "site.summary_url.v1"
 	HostFeatureSubscribeSkipNotify        = "subscribe.skip_notify.v1"
 	HostFeatureSubscribeControl           = "subscribe.control.v1"
 	HostFeatureSubscribeMutation          = "subscribe.mutation.v1"
@@ -1560,6 +1567,7 @@ type SiteSummary struct {
 	ID            int64  `json:"id"`
 	Name          string `json:"name"`
 	Domain        string `json:"domain"`
+	URL           string `json:"url,omitempty"`            // 严格脱敏后的站点地址（仅 scheme://host[:port][path]，剥离 userinfo/query/fragment，仅 http/https）
 	Enabled       bool   `json:"enabled"`
 	Public        bool   `json:"public,omitempty"`
 	RSS           bool   `json:"rss,omitempty"`
@@ -1573,29 +1581,209 @@ type SiteSummary struct {
 	LimitSeconds  int    `json:"limit_seconds,omitempty"`  // 站点单次请求最小间隔（秒，非敏感整数配置）
 }
 
+// 站点用户数据刷新失败固定脱敏错误码白名单（严禁输出原始 ErrMsg 原文）。
+const (
+	SiteUserDataErrorAuthFailed   = "auth_failed"
+	SiteUserDataErrorTimeout      = "timeout"
+	SiteUserDataErrorNetworkError = "network_error"
+	SiteUserDataErrorRateLimited  = "rate_limited"
+	SiteUserDataErrorParseError   = "parse_error"
+	SiteUserDataErrorSiteDisabled = "site_disabled"
+	SiteUserDataErrorUnsupported  = "unsupported"
+	SiteUserDataErrorUnknown      = "unknown"
+)
+
+// IsKnownSiteUserDataErrorCode 判断错误码是否属于站点用户数据脱敏固定枚举白名单。
+func IsKnownSiteUserDataErrorCode(code string) bool {
+	switch code {
+	case SiteUserDataErrorAuthFailed,
+		SiteUserDataErrorTimeout,
+		SiteUserDataErrorNetworkError,
+		SiteUserDataErrorRateLimited,
+		SiteUserDataErrorParseError,
+		SiteUserDataErrorSiteDisabled,
+		SiteUserDataErrorUnsupported,
+		SiteUserDataErrorUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// ClassifySiteUserDataErrorCode 将任意站点刷新原始错误信息映射为固定脱敏枚举错误码，
+// 绝不透传原始 ErrMsg、站点域名、Cookie、Passkey、Token 或堆栈文本。
+func ClassifySiteUserDataErrorCode(raw string) string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return SiteUserDataErrorUnknown
+	}
+	if IsKnownSiteUserDataErrorCode(low) {
+		return low
+	}
+	// 1. 限流 / 熔断 / 人机验证质询优先于通用 403 鉴权判定，防止 Cloudflare 403 质询误判为凭据失效
+	for _, kw := range []string{
+		"429", "too many requests", "rate limit", "rate_limit", "ratelimit",
+		"限流", "频繁", "頻繁", "熔断", "circuit",
+		"cloudflare", "人机验证", "人機驗證", "质询", "質詢", "challenge", "captcha",
+	} {
+		if strings.Contains(low, kw) {
+			return SiteUserDataErrorRateLimited
+		}
+	}
+	// 2. 鉴权/登录失效
+	for _, kw := range []string{
+		"401", "403", "unauthorized", "unauthenticated", "forbidden",
+		"invalid token", "token expired", "invalid_token", "token_expired",
+		"bad credentials", "invalid credentials", "invalid api", "api key",
+		"not logged in", "login required", "please login", "cookie",
+		"鉴权", "鑒權", "认证", "認證", "未授权", "未授權", "登录", "登錄", "令牌", "凭证", "憑證",
+	} {
+		if strings.Contains(low, kw) {
+			return SiteUserDataErrorAuthFailed
+		}
+	}
+	// 3. 超时
+	for _, kw := range []string{
+		"deadline exceeded", "context deadline", "timeout", "timed out", "i/o timeout",
+		"超时", "超時", "逾时", "逾時",
+	} {
+		if strings.Contains(low, kw) {
+			return SiteUserDataErrorTimeout
+		}
+	}
+	// 4. 站点停用 / 未启用
+	for _, kw := range []string{
+		"site_disabled", "disabled", "inactive", "停用", "禁用", "未启用", "未啟用",
+	} {
+		if strings.Contains(low, kw) {
+			return SiteUserDataErrorSiteDisabled
+		}
+	}
+	// 5. 不支持 / 公开站无个人数据
+	for _, kw := range []string{
+		"unsupported", "公开站", "公開站", "不支持", "不支援", "无个人做种", "無個人做種",
+	} {
+		if strings.Contains(low, kw) {
+			return SiteUserDataErrorUnsupported
+		}
+	}
+	// 6. 解析 / 空页面异常
+	for _, kw := range []string{
+		"parse", "unmarshal", "invalid character", "syntax error",
+		"解析", "未提取到有效用户信息", "空壳", "空殼", "非 json", "非json",
+	} {
+		if strings.Contains(low, kw) {
+			return SiteUserDataErrorParseError
+		}
+	}
+	// 7. 网络 / 传输层 / 上游网关错误
+	for _, kw := range []string{
+		"dial ", "connection refused", "connection reset", "broken pipe", "eof",
+		"no such host", "lookup ", "dns", "tls", "x509", "ssl", "network",
+		"502", "503", "504", "bad gateway", "service unavailable", "gateway timeout",
+		"网络", "網絡", "连接", "連接", "连通", "連通", "读取响应失败", "讀取響應失敗",
+	} {
+		if strings.Contains(low, kw) {
+			return SiteUserDataErrorNetworkError
+		}
+	}
+	return SiteUserDataErrorUnknown
+}
+
 // SiteUserDataItem 是脱敏后的单站点最新用户统计快照（强类型白名单投影：
 // 严禁包含 Cookie、Passkey、Token、APIKey、UA、Proxy、URL 凭据、站内信正文或原始错误）。
 // 其中 SiteID 对应当前受管站点主键 site.id，SiteUserID 对应宿主 SiteUserData.UserID（siteuserdata.userid）。
+//
+// 做种体积未知保护语义：
+//   - SeedingSizeKnown == &true：SeedingSize 为真实字节数（含确实 0 做种时的 0）；
+//   - SeedingSizeKnown == &false：做种体积无法获取、发生分页截断或该站尚无成功快照，JSON 序列化省略 seeding_size 键，避免伪造 0；
+//   - SeedingSizeKnown == nil：旧宿主向后兼容态，按原样序列化 seeding_size。
+//
+// 刷新状态与失败最小投影语义：
+//   - LastRefreshOK == &true：最近一次刷新成功；
+//   - LastRefreshOK == &false：最近一次尝试失败，LastRefreshAt 为最近尝试时间，LastErrorCode 为固定脱敏枚举；
+//     若存在历史成功快照则保留其数值字段与 UpdatedAt；若从未成功则仅返回站点身份 + 刷新状态最小投影（UpdatedAt 为空）。
 type SiteUserDataItem struct {
-	SiteID        int64   `json:"site_id"`
-	Name          string  `json:"name"`
-	Domain        string  `json:"domain"`
-	SiteUserID    string  `json:"site_user_id"`
-	Username      string  `json:"username"`
-	UserLevel     string  `json:"user_level"`
-	JoinAt        string  `json:"join_at"`
-	Bonus         float64 `json:"bonus"`
-	Upload        int64   `json:"upload"`
-	Download      int64   `json:"download"`
-	Ratio         float64 `json:"ratio"`
-	Seeding       int     `json:"seeding"`
-	SeedingSize   int64   `json:"seeding_size"`
-	Leeching      int     `json:"leeching"`
-	LeechingSize  int64   `json:"leeching_size"`
-	MessageUnread int     `json:"message_unread"`
-	UpdatedDay    string  `json:"updated_day,omitempty"`
-	UpdatedTime   string  `json:"updated_time,omitempty"`
-	UpdatedAt     string  `json:"updated_at,omitempty"`
+	SiteID           int64   `json:"site_id"`
+	Name             string  `json:"name"`
+	Domain           string  `json:"domain"`
+	SiteUserID       string  `json:"site_user_id"`
+	Username         string  `json:"username"`
+	UserLevel        string  `json:"user_level"`
+	JoinAt           string  `json:"join_at"`
+	Bonus            float64 `json:"bonus"`
+	Upload           int64   `json:"upload"`
+	Download         int64   `json:"download"`
+	Ratio            float64 `json:"ratio"`
+	Seeding          int     `json:"seeding"`
+	SeedingSize      int64   `json:"seeding_size"`
+	SeedingSizeKnown *bool   `json:"seeding_size_known,omitempty"`
+	Leeching         int     `json:"leeching"`
+	LeechingSize     int64   `json:"leeching_size"`
+	MessageUnread    int     `json:"message_unread"`
+	UpdatedDay       string  `json:"updated_day,omitempty"`
+	UpdatedTime      string  `json:"updated_time,omitempty"`
+	UpdatedAt        string  `json:"updated_at,omitempty"`
+	LastRefreshOK    *bool   `json:"last_refresh_ok,omitempty"`
+	LastRefreshAt    string  `json:"last_refresh_at,omitempty"`
+	LastErrorCode    string  `json:"last_error_code,omitempty"`
+}
+
+// MarshalJSON 在明确标记做种体积未知（SeedingSizeKnown != nil && !*SeedingSizeKnown）时省略 seeding_size 键，
+// 避免桥接层向插件伪造 "seeding_size":0，同时在其余场景保持完全向后兼容。
+func (it SiteUserDataItem) MarshalJSON() ([]byte, error) {
+	if it.SeedingSizeKnown != nil && !*it.SeedingSizeKnown {
+		type alias struct {
+			SiteID           int64   `json:"site_id"`
+			Name             string  `json:"name"`
+			Domain           string  `json:"domain"`
+			SiteUserID       string  `json:"site_user_id"`
+			Username         string  `json:"username"`
+			UserLevel        string  `json:"user_level"`
+			JoinAt           string  `json:"join_at"`
+			Bonus            float64 `json:"bonus"`
+			Upload           int64   `json:"upload"`
+			Download         int64   `json:"download"`
+			Ratio            float64 `json:"ratio"`
+			Seeding          int     `json:"seeding"`
+			SeedingSizeKnown *bool   `json:"seeding_size_known,omitempty"`
+			Leeching         int     `json:"leeching"`
+			LeechingSize     int64   `json:"leeching_size"`
+			MessageUnread    int     `json:"message_unread"`
+			UpdatedDay       string  `json:"updated_day,omitempty"`
+			UpdatedTime      string  `json:"updated_time,omitempty"`
+			UpdatedAt        string  `json:"updated_at,omitempty"`
+			LastRefreshOK    *bool   `json:"last_refresh_ok,omitempty"`
+			LastRefreshAt    string  `json:"last_refresh_at,omitempty"`
+			LastErrorCode    string  `json:"last_error_code,omitempty"`
+		}
+		return json.Marshal(alias{
+			SiteID:           it.SiteID,
+			Name:             it.Name,
+			Domain:           it.Domain,
+			SiteUserID:       it.SiteUserID,
+			Username:         it.Username,
+			UserLevel:        it.UserLevel,
+			JoinAt:           it.JoinAt,
+			Bonus:            it.Bonus,
+			Upload:           it.Upload,
+			Download:         it.Download,
+			Ratio:            it.Ratio,
+			Seeding:          it.Seeding,
+			SeedingSizeKnown: it.SeedingSizeKnown,
+			Leeching:         it.Leeching,
+			LeechingSize:     it.LeechingSize,
+			MessageUnread:    it.MessageUnread,
+			UpdatedDay:       it.UpdatedDay,
+			UpdatedTime:      it.UpdatedTime,
+			UpdatedAt:        it.UpdatedAt,
+			LastRefreshOK:    it.LastRefreshOK,
+			LastRefreshAt:    it.LastRefreshAt,
+			LastErrorCode:    it.LastErrorCode,
+		})
+	}
+	type plain SiteUserDataItem
+	return json.Marshal(plain(it))
 }
 
 // SiteUserDataResponse 是 GET /host/v1/sites/user-data 的只读脱敏响应。
@@ -1603,6 +1791,32 @@ type SiteUserDataItem struct {
 type SiteUserDataResponse struct {
 	Ready bool               `json:"ready"`
 	Items []SiteUserDataItem `json:"items"`
+}
+
+// SiteUserDataRefreshRequest 是 POST /host/v1/sites/user-data/refresh 的请求参数。
+// SiteIDs 为空或省略时表示刷新全部已启用的非公开受管站点；非空时按上限校验、去重并逐站刷新。
+type SiteUserDataRefreshRequest struct {
+	SiteIDs []int64 `json:"site_ids,omitempty"`
+}
+
+// SiteUserDataRefreshSiteResult 描述单站点本次刷新尝试的严格脱敏结果摘要。
+type SiteUserDataRefreshSiteResult struct {
+	SiteID    int64  `json:"site_id"`
+	OK        bool   `json:"ok"`
+	ErrorCode string `json:"error_code,omitempty"`
+}
+
+// SiteUserDataRefreshResponse 是 POST /host/v1/sites/user-data/refresh 的严格脱敏响应。
+// 严禁包含 Cookie、Passkey、URL、HTML 片段或原始错误文本。
+type SiteUserDataRefreshResponse struct {
+	Scope          string                          `json:"scope"` // "all" | "site" | "sites"
+	RequestedCount int                             `json:"requested_count"`
+	SucceededCount int                             `json:"succeeded_count"`
+	FailedCount    int                             `json:"failed_count"`
+	SkippedCount   int                             `json:"skipped_count"`
+	Coalesced      bool                            `json:"coalesced,omitempty"`
+	RefreshedAt    string                          `json:"refreshed_at"`
+	Results        []SiteUserDataRefreshSiteResult `json:"results"`
 }
 
 // SiteFetch 目标通道常量。

@@ -391,6 +391,12 @@ const BUILTIN_PERMISSION_CATALOG: Record<
     description: '读取当前受管站点脱敏后的最新用户统计快照（含用户名、UID、等级、上传下载量、分享率、积分、保种/下载数及体积、未读消息计数与更新时间，严禁包含 Cookie、Passkey、Token、API Key、代理、站内信正文或原始错误；独立只读权限，不由 site:read 隐式包含）。',
     risk: 'low',
   },
+  'site:userdata:refresh': {
+    name: '触发刷新站点用户统计',
+    description: '高危：允许插件受控触发宿主刷新指定或全部已启用站点的用户统计（受宿主冷却限流、并发合并与并发度上限保护，返回严格脱敏摘要，绝不泄露 Cookie/Passkey/URL 或原始错误；独立高危权限，绝不默认授予也不由 site:userdata:read、site:read 或 site:fetch 隐式包含）。',
+    risk: 'high',
+    high_risk: true,
+  },
   'site:fetch': {
     name: '代表站点发起受控请求',
     description: '高危：允许宿主代为向已配置站点域名发起 HTTP 请求并自动注入站点 Cookie 与代理（凭据永不出宿主，严格限制同域与 SSRF 防护）。',
@@ -433,7 +439,8 @@ export function isHighRiskPermission(
     p === 'ui:esm' ||
     p === 'public:route' ||
     p === 'user:write' ||
-    p === 'site:fetch'
+    p === 'site:fetch' ||
+    p === 'site:userdata:refresh'
   ) {
     return true
   }

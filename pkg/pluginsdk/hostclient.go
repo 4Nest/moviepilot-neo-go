@@ -1386,6 +1386,20 @@ func (c *HostClient) ListSiteUserData(ctx context.Context) (*SiteUserDataRespons
 	return &out, nil
 }
 
+// RefreshSiteUserData 请求宿主受控触发指定或全部已启用非公开站点的用户统计刷新（需独立高危权限 site:userdata:refresh，能力位 site.userdata_refresh.v1）。
+// 受宿主冷却限流（冷却期内返回 429 HostRateLimitError）、并发合并与并发度上限保护；
+// 老宿主不支持该端点返回 404/405/501 时统一包装为 ErrUnsupportedCapability。
+func (c *HostClient) RefreshSiteUserData(ctx context.Context, req SiteUserDataRefreshRequest) (*SiteUserDataRefreshResponse, error) {
+	var out SiteUserDataRefreshResponse
+	if err := c.doJSONLong(ctx, http.MethodPost, "/host/v1/sites/user-data/refresh", req, &out); err != nil {
+		return nil, err
+	}
+	if out.Results == nil {
+		out.Results = []SiteUserDataRefreshSiteResult{}
+	}
+	return &out, nil
+}
+
 // SiteFetch 请求宿主代表指定站点发起受控 HTTP GET/POST 请求（按 target=web|api 自动注入站点 Cookie 或 API Key、UA 与代理，严格同源/路径边界与 SSRF 校验，凭据永不出宿主）。
 // 当 ctx 未设置 Deadline 时，按 req.TimeoutSeconds（未传则按宿主 30s 上限，兼容站点自定义超时与流控等待）预留 10s 余量（默认 40s，且不低于 SetTimeout）；
 // 手动/交互调用方如需自定义收紧或放宽，请显式传入带 Deadline 的 ctx。

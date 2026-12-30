@@ -736,6 +736,7 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 			       COALESCE(bonus, 0), COALESCE(seeding, 0), COALESCE(seeding_size, 0), COALESCE(updated_day, '')
 			FROM siteuserdata
 			WHERE updated_day >= ? AND updated_day <= ? AND domain IS NOT NULL AND domain != ''
+			  AND (err_msg IS NULL OR err_msg = '')
 			ORDER BY domain ASC, updated_day ASC, id ASC
 		`, startDay, endDay)
 		if err == nil {
