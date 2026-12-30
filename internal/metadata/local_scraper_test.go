@@ -284,3 +284,51 @@ func TestLocalScraperTVEpisodeMissingOnlyWithExistingShowAssets(t *testing.T) {
 		t.Fatalf("overwrite 模式下应更新单集封面")
 	}
 }
+
+func TestIssue567_ScrapeOverrideModeAndSwitches(t *testing.T) {
+	if got, err := ParseScrapeOverrideMode(""); err != nil || got != ScrapeOverrideModeDefault {
+		t.Fatalf("空 mode 解析不符: got=%q err=%v", got, err)
+	}
+	if got, err := ParseScrapeOverrideMode(" MISSING_ONLY "); err != nil || got != ScrapeOverrideModeMissingOnly {
+		t.Fatalf("missing_only 解析不符: got=%q err=%v", got, err)
+	}
+	if got, err := ParseScrapeOverrideMode("Force_All"); err != nil || got != ScrapeOverrideModeForceAll {
+		t.Fatalf("force_all 解析不符: got=%q err=%v", got, err)
+	}
+	if _, err := ParseScrapeOverrideMode("invalid_mode"); err == nil {
+		t.Fatal("未知 mode 应报错")
+	}
+
+	base := ScrapingSwitches{
+		MovieNFO:      ScrapingPolicyMissingOnly,
+		MoviePoster:   ScrapingPolicyOverwrite,
+		MovieBackdrop: ScrapingPolicySkip,
+		MovieLogo:     ScrapingPolicySkip,
+		MovieThumb:    ScrapingPolicyMissingOnly,
+		TVNFO:         ScrapingPolicyMissingOnly,
+		TVPoster:      ScrapingPolicyOverwrite,
+		TVBackdrop:    ScrapingPolicySkip,
+		TVLogo:        ScrapingPolicySkip,
+		SeasonPoster:  ScrapingPolicyMissingOnly,
+		EpisodeNFO:    ScrapingPolicyOverwrite,
+		EpisodeThumb:  ScrapingPolicySkip,
+	}
+
+	if def := base.ApplyOverrideMode(ScrapeOverrideModeDefault); def != base {
+		t.Fatalf("默认模式应原样返回: got=%+v want=%+v", def, base)
+	}
+
+	missing := base.ApplyOverrideMode(ScrapeOverrideModeMissingOnly)
+	if missing.MovieNFO != ScrapingPolicyMissingOnly || missing.MoviePoster != ScrapingPolicyMissingOnly ||
+		missing.MovieBackdrop != ScrapingPolicySkip || missing.TVPoster != ScrapingPolicyMissingOnly ||
+		missing.EpisodeNFO != ScrapingPolicyMissingOnly || missing.EpisodeThumb != ScrapingPolicySkip {
+		t.Fatalf("missing_only 仅应将 overwrite 降级为 missingOnly 并保留 skip: %+v", missing)
+	}
+
+	forced := base.ApplyOverrideMode(ScrapeOverrideModeForceAll)
+	if forced.MovieNFO != ScrapingPolicyOverwrite || forced.MoviePoster != ScrapingPolicyOverwrite ||
+		forced.MovieBackdrop != ScrapingPolicySkip || forced.TVNFO != ScrapingPolicyOverwrite ||
+		forced.SeasonPoster != ScrapingPolicyOverwrite || forced.EpisodeThumb != ScrapingPolicySkip {
+		t.Fatalf("force_all 仅应将 missingOnly 升级为 overwrite 并保留 skip: %+v", forced)
+	}
+}

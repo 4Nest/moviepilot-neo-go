@@ -126,6 +126,7 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 		tmdb:       deps.TMDB,
 		douban:     deps.Douban,
 	}
+	caps.MediaScrape = &pluginMediaScrapeAdapter{}
 	caps.MediaPresence = &pluginMediaPresenceAdapter{
 		db: deps.DB,
 		ms: deps.MediaServer,

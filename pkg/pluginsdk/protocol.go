@@ -130,6 +130,8 @@ const (
 	// HostFeatureMediaRecognizeIdentity 表示宿主 /host/v1/media/recognize 响应显式区分「元数据识别成功」与「仅本地解析」，
 	// 提供 recognized、规范化 media_source / media_id，以及元数据查询瞬时异常降级信号 degraded / error_code。
 	HostFeatureMediaRecognizeIdentity = "media.recognize.identity.v1"
+	// HostFeatureMediaScrapeLocal 表示宿主支持 POST /host/v1/media/scrape/local 受控本地媒体刮削（复用高危权限 storage:write，支持请求级 mode 覆盖模式）。
+	HostFeatureMediaScrapeLocal     = "media.scrape.local.v1"
 	HostFeatureMediaServerRefresh   = "mediaserver.refresh.v1"
 	HostFeatureCrossPluginRPC       = "plugin.call.v1"
 	// HostFeatureActionMinRole 表示宿主支持 manifest.action_routes 动作级 min_role 白名单，
@@ -1240,6 +1242,64 @@ type MediaRecognizeResponse struct {
 	GenreIDs        []int            `json:"genre_ids,omitempty"`
 	Category        string           `json:"category,omitempty"`
 	Extra           map[string]any   `json:"extra,omitempty"`
+}
+
+// 本地刮削请求级覆盖模式枚举（仅作用于当次请求，绝不修改宿主持久化 ScrapingSwitchs）。
+const (
+	LocalScrapeModeDefault     = ""             // 沿用宿主系统 ScrapingSwitchs 策略
+	LocalScrapeModeMissingOnly = "missing_only" // 仅补齐缺失 NFO/图片（保留已有文件）
+	LocalScrapeModeForceAll    = "force_all"    // 强制覆盖已有 NFO/图片（保留已禁用的 skip 项）
+)
+
+// LocalMediaScrapeRequest 请求宿主对受控本地媒体库/STRM 目录内的单个文件或目录执行受控本地刮削（需 storage:write 权限）。
+type LocalMediaScrapeRequest struct {
+	Path         string `json:"path"`
+	Type         string `json:"type,omitempty"`          // 可选：电影 | 电视剧 | movie | tv（兼容插件常用字段名）
+	TypeName     string `json:"type_name,omitempty"`     // 可选：与 REST /api/v1/media/scrape/local 对齐的类型提示（优先级高于 type）
+	MediaSource  string `json:"media_source,omitempty"`  // 可选：themoviedb/tmdb | douban | bangumi | anilist
+	MediaID      string `json:"media_id,omitempty"`      // 可选：配合 media_source 指定精确外部 ID
+	TMDBID       int    `json:"tmdbid,omitempty"`        // 可选：精确指定 TMDB ID
+	DoubanID     string `json:"doubanid,omitempty"`      // 可选：精确指定豆瓣 ID
+	BangumiID    int    `json:"bangumiid,omitempty"`     // 可选：精确指定 Bangumi ID
+	EpisodeGroup string `json:"episode_group,omitempty"` // 可选：剧集分组 ID
+	Title        string `json:"title,omitempty"`         // 可选：显式覆盖标题
+	Year         string `json:"year,omitempty"`          // 可选：显式覆盖年份
+	Season       *int   `json:"season,omitempty"`        // 可选：显式季号（支持 0 表示 Specials）
+	Episode      *int   `json:"episode,omitempty"`       // 可选：显式集号（支持 0 表示 E00）
+	Mode         string `json:"mode,omitempty"`          // 可选：""(沿用宿主系统策略) | "missing_only" | "force_all"
+}
+
+// LocalMediaScrapeMediaSummary 描述本地刮削命中的精简媒体摘要（不含任何上游凭据或私密字段）。
+type LocalMediaScrapeMediaSummary struct {
+	Title         string `json:"title,omitempty"`
+	OriginalTitle string `json:"original_title,omitempty"`
+	Year          string `json:"year,omitempty"`
+	Type          string `json:"type,omitempty"`
+	TMDBID        int    `json:"tmdbid,omitempty"`
+	IMDBID        string `json:"imdbid,omitempty"`
+	TVDBID        string `json:"tvdbid,omitempty"`
+	DoubanID      string `json:"doubanid,omitempty"`
+	BangumiID     int    `json:"bangumiid,omitempty"`
+}
+
+// LocalMediaScrapeResponse 返回受控本地刮削结果摘要。
+type LocalMediaScrapeResponse struct {
+	Success              bool                          `json:"success"`
+	Message              string                        `json:"message,omitempty"`
+	Path                 string                        `json:"path,omitempty"`
+	Mode                 string                        `json:"mode,omitempty"`
+	NFOPath              string                        `json:"nfo_path,omitempty"`
+	NFOFiles             []string                      `json:"nfo_files,omitempty"`
+	WrittenFiles         []string                      `json:"written_files,omitempty"`
+	SkippedFiles         []string                      `json:"skipped_files,omitempty"`
+	Warnings             []string                      `json:"warnings,omitempty"`
+	Errors               []string                      `json:"errors,omitempty"`
+	PosterPath           string                        `json:"poster_path,omitempty"`
+	PosterDownloaded     bool                          `json:"poster_downloaded,omitempty"`
+	PosterError          string                        `json:"poster_error,omitempty"`
+	MediaServerRefreshed bool                          `json:"media_server_refreshed,omitempty"`
+	RefreshedPaths       []string                      `json:"refreshed_paths,omitempty"`
+	Media                *LocalMediaScrapeMediaSummary `json:"media,omitempty"`
 }
 
 // TMDBMetadataResponse 返回复用宿主 TMDB 缓存与代理查得的元数据（严禁包含 API Key）。

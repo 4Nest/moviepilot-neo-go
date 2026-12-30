@@ -75,8 +75,9 @@ var capabilityExactEndpoints = map[capabilityEndpointKey]capabilityEndpointMeta{
 	{http.MethodPost, "/host/v1/storage/delete-dir"}:  {feature: HostFeatureStorageDelete},
 	{http.MethodPost, "/host/v1/storage/move"}:        {feature: HostFeatureStorageMove},
 
-	// 媒体识别 / 刷新 / 存在性 / 元数据桥
+	// 媒体识别 / 本地刮削 / 刷新 / 存在性 / 元数据桥
 	{http.MethodPost, "/host/v1/media/recognize"}:      {feature: HostFeatureMediaRecognize},
+	{http.MethodPost, "/host/v1/media/scrape/local"}:   {feature: HostFeatureMediaScrapeLocal},
 	{http.MethodPost, "/host/v1/mediaserver/refresh"}:  {feature: HostFeatureMediaServerRefresh},
 	{http.MethodPost, "/host/v1/mediaserver/exists"}:   {feature: "mediaserver.exists.v1"},
 	{http.MethodPost, "/host/v1/media/exists"}:         {feature: "media.exists.v1"},

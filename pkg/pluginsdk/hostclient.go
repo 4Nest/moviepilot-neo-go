@@ -1256,6 +1256,31 @@ func (c *HostClient) RecognizeMedia(ctx context.Context, req MediaRecognizeReque
 	return &out, nil
 }
 
+// ScrapeLocalMedia 请求宿主对受控本地媒体库/STRM 目录内的单个文件或目录执行受控本地刮削（需 storage:write 权限，能力标识 media.scrape.local.v1）。
+// Mode 支持 ""（沿用宿主系统策略）、LocalScrapeModeMissingOnly（"missing_only"）与 LocalScrapeModeForceAll（"force_all"）。
+// 刮削可能涉及远端元数据查询与多张图片下载，默认采用长操作超时（ctx 已指定 Deadline 时以 ctx 为准）。
+func (c *HostClient) ScrapeLocalMedia(ctx context.Context, req LocalMediaScrapeRequest) (*LocalMediaScrapeResponse, error) {
+	if strings.TrimSpace(req.Path) == "" {
+		return nil, errors.New("本地刮削路径 path 不能为空")
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Mode)) {
+	case LocalScrapeModeDefault, LocalScrapeModeMissingOnly, LocalScrapeModeForceAll:
+	default:
+		return nil, fmt.Errorf("无效的刮削覆盖模式 mode=%q（仅支持空值、missing_only 或 force_all）", strings.TrimSpace(req.Mode))
+	}
+	if req.Season != nil && *req.Season < 0 {
+		return nil, errors.New("season 不能为负数")
+	}
+	if req.Episode != nil && *req.Episode < 0 {
+		return nil, errors.New("episode 不能为负数")
+	}
+	var out LocalMediaScrapeResponse
+	if err := c.doJSONLong(ctx, http.MethodPost, "/host/v1/media/scrape/local", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // GetTMDBMetadata 查询复用宿主缓存与代理的 TMDB 元数据（mediaType 为 "movie" 或 "tv"）。
 func (c *HostClient) GetTMDBMetadata(ctx context.Context, mediaType string, tmdbID int, language string) (*TMDBMetadataResponse, error) {
 	path := fmt.Sprintf("/host/v1/metadata/tmdb/%s/%d", url.PathEscape(strings.TrimSpace(mediaType)), tmdbID)
