@@ -5300,7 +5300,7 @@ func buildMediaRelPathForPolicyWithMeta(
 	renameHooks ...domain.TransferRenameHookInvoker,
 ) (domain.MediaRelPath, error) {
 	if pol.Renaming {
-		return buildStandardMediaRelPathWithMeta(ctx, database, catMatcher, mediaChain, parsed, media, filePath, pol.HasFolderFlags, pol.UseTypeFolder, pol.UseCatFolder, renameHooks...)
+		return buildStandardMediaRelPathForRootWithMeta(ctx, database, catMatcher, mediaChain, parsed, media, filePath, pol.DestRoot, pol.HasFolderFlags, pol.UseTypeFolder, pol.UseCatFolder, renameHooks...)
 	}
 	baseName := filepath.Base(strings.TrimSpace(filePath))
 	if baseName == "" || baseName == "." || baseName == "/" {
@@ -5343,10 +5343,7 @@ func buildMediaRelPathForPolicyWithMeta(
 		}
 		prefixes = append(prefixes, catSegs...)
 	}
-	if len(prefixes) > 0 {
-		return domain.NewMediaRelPath(strings.Join(prefixes, "/") + "/" + baseName)
-	}
-	return domain.NewMediaRelPath(baseName)
+	return domain.NewMediaRelPath(domain.AssembleLibraryRelPath(pol.DestRoot, prefixes, baseName))
 }
 
 func buildStandardMediaRelPath(
@@ -5377,7 +5374,7 @@ func buildStandardMediaRelPathWithFlags(
 	overrideCatFolder bool,
 	renameHooks ...domain.TransferRenameHookInvoker,
 ) (domain.MediaRelPath, error) {
-	return buildStandardMediaRelPathWithMeta(ctx, database, catMatcher, nil, parsed, media, filePath, overrideFlags, overrideTypeFolder, overrideCatFolder, renameHooks...)
+	return buildStandardMediaRelPathForRootWithMeta(ctx, database, catMatcher, nil, parsed, media, filePath, "", overrideFlags, overrideTypeFolder, overrideCatFolder, renameHooks...)
 }
 
 func buildStandardMediaRelPathWithMeta(
@@ -5388,6 +5385,23 @@ func buildStandardMediaRelPathWithMeta(
 	parsed *domain.ParsedMedia,
 	media *domain.MediaInfo,
 	filePath string,
+	overrideFlags bool,
+	overrideTypeFolder bool,
+	overrideCatFolder bool,
+	renameHooks ...domain.TransferRenameHookInvoker,
+) (domain.MediaRelPath, error) {
+	return buildStandardMediaRelPathForRootWithMeta(ctx, database, catMatcher, mediaChain, parsed, media, filePath, "", overrideFlags, overrideTypeFolder, overrideCatFolder, renameHooks...)
+}
+
+func buildStandardMediaRelPathForRootWithMeta(
+	ctx context.Context,
+	database *db.DB,
+	catMatcher *metainfo.CategoryMatcher,
+	mediaChain *chain.MediaChain,
+	parsed *domain.ParsedMedia,
+	media *domain.MediaInfo,
+	filePath string,
+	destRoot string,
 	overrideFlags bool,
 	overrideTypeFolder bool,
 	overrideCatFolder bool,
@@ -5481,10 +5495,7 @@ func buildStandardMediaRelPathWithMeta(
 		}
 		prefixes = append(prefixes, catSegs...)
 	}
-	if len(prefixes) > 0 {
-		return domain.NewMediaRelPath(strings.Join(prefixes, "/") + "/" + strings.TrimLeft(rendered, "/"))
-	}
-	return domain.NewMediaRelPath(rendered)
+	return domain.NewMediaRelPath(domain.AssembleLibraryRelPath(destRoot, prefixes, rendered))
 }
 
 func resolveDirFolderFlagsFromDB(ctx context.Context, database *db.DB) (useTypeFolder bool, useCatFolder bool) {
