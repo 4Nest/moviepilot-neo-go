@@ -19,6 +19,8 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
+var _ MediaLibraryRefresher = (*EmbyJellyfinClient)(nil)
+
 // EmbyJellyfinClient 统一实现 Emby 4.10 与 Jellyfin 媒体服务器客户端（自动适配 /emby 前缀与全鉴权头）。
 type EmbyJellyfinClient struct {
 	cfg        ServerConfig
@@ -1522,6 +1524,18 @@ func (c *EmbyJellyfinClient) triggerEmbyLibraryScanForUpdates(ctx context.Contex
 // RefreshItemByID 刷新指定媒体库或单条剧集/电影 ID。
 func (c *EmbyJellyfinClient) RefreshItemByID(ctx context.Context, itemID string) error {
 	safeID, err := SanitizeItemID(itemID)
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	q.Set("Recursive", "true")
+	_, err = c.doJSON(ctx, http.MethodPost, "/Items/"+safeID+"/Refresh", q, nil, nil)
+	return err
+}
+
+// RefreshLibrary 按媒体库 ID 精准触发单个 Emby / Jellyfin 媒体库刷新，绝不降级为全库刷新。
+func (c *EmbyJellyfinClient) RefreshLibrary(ctx context.Context, libraryID string) error {
+	safeID, err := SanitizeLibraryID(libraryID)
 	if err != nil {
 		return err
 	}

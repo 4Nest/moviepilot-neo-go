@@ -35,9 +35,10 @@ const (
 )
 
 var (
-	_ ServerClient        = (*UgreenClient)(nil)
-	_ MediaPresenceFinder = (*UgreenClient)(nil)
-	_ MediaLibrarySyncer  = (*UgreenClient)(nil)
+	_ ServerClient          = (*UgreenClient)(nil)
+	_ MediaLibraryRefresher = (*UgreenClient)(nil)
+	_ MediaPresenceFinder   = (*UgreenClient)(nil)
+	_ MediaLibrarySyncer    = (*UgreenClient)(nil)
 
 	ugreenSeasonSuffixRe = regexp.MustCompile(`\s*(?:第\s*\d+\s*季|季\s*\d+)$`)
 )
@@ -1171,6 +1172,21 @@ func (c *UgreenClient) RefreshByPaths(ctx context.Context, paths []string) error
 		}
 	}
 	return nil
+}
+
+// RefreshLibrary 按媒体库 ID 精准触发单个绿联影视媒体库扫描刷新，绝不降级为全库刷新。
+func (c *UgreenClient) RefreshLibrary(ctx context.Context, libraryID string) error {
+	if _, err := SanitizeLibraryID(libraryID); err != nil {
+		return err
+	}
+	cleanID := strings.TrimSpace(libraryID)
+	if err := c.ensureAuthenticated(ctx, false); err != nil {
+		return err
+	}
+	if c.ActiveMode() == UgreenModeMediaService {
+		return errors.New("ugreen media_service 模式不支持按媒体库 ID 刷新")
+	}
+	return c.scanInternalLibrary(ctx, cleanID)
 }
 
 // RefreshRoot 触发绿联影视全部媒体库扫描刷新。

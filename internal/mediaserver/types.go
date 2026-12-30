@@ -381,6 +381,11 @@ type ServerClient interface {
 	RefreshRoot(ctx context.Context) error
 }
 
+// MediaLibraryRefresher 定义媒体服务器按媒体库 ID 精准刷新单个媒体库的能力。
+type MediaLibraryRefresher interface {
+	RefreshLibrary(ctx context.Context, libraryID string) error
+}
+
 // MediaPresenceFinder 定义媒体服务器实时查重能力（Emby / Jellyfin / Plex 统一实现）。
 type MediaPresenceFinder interface {
 	FindMediaPresence(ctx context.Context, mtype domain.MediaType, tmdbID int, imdbID, title, year string) (MediaPresence, error)
@@ -417,6 +422,23 @@ var (
 func SanitizeItemID(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || len(s) > 128 || s == "." || s == ".." || strings.Contains(s, "..") || !safeItemIDRe.MatchString(s) {
+		return "", ErrInvalidItemID
+	}
+	return url.PathEscape(s), nil
+}
+
+// SanitizeLibraryID 校验单段媒体库 ID，拒绝控制字符、路径穿越（..）与路径分隔符/查询/片段/百分号注入，并对路径段做单次 PathEscape。
+func SanitizeLibraryID(raw string) (string, error) {
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return "", ErrInvalidItemID
+		}
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 || s == "." || s == ".." || strings.Contains(s, "..") {
+		return "", ErrInvalidItemID
+	}
+	if strings.ContainsAny(s, `/\?#%`) {
 		return "", ErrInvalidItemID
 	}
 	return url.PathEscape(s), nil
