@@ -217,7 +217,7 @@ func (m *Manager) collectDownloaderLocalRoots(ctx context.Context) ([]string, er
 	return nil, nil
 }
 
-// collectReadableLocalAllowedRoots 共享收集宿主本地可读根目录白名单（供 /host/v1/storage/list、/host/v1/storage/read 与 /host/v1/storage/move 共用）：
+// collectReadableLocalAllowedRoots 共享收集宿主本地可读根目录白名单（供 /host/v1/storage/list、/host/v1/storage/read、/host/v1/storage/move、/host/v1/storage/delete-file 与 /host/v1/storage/delete-dir 共用）：
 // 1) Directories 配置中的已启用本地下载/监控源目录（DownloadPath）、本地整理目标/媒体库目录（LibraryPath）与 STRM 目录（StrmPath）；
 // 2) 宿主已启用下载器的本地下载根目录（复用 DownloaderLocalRootProvider / extractDownloadersConfigLocalRoots）。
 // 任何候选根在构造阶段即执行非根目录、非系统/配置/数据库/插件目录及 realpath 安全过滤；若结果为空，调用方必须 fail-closed 拒绝。
