@@ -301,6 +301,7 @@ export const PROTECTED_SUBSCRIBE_UPDATE_FIELDS = [
   'search_status',
   'best_version_satisfied',
   'best_version_satisfied_episodes',
+  'archive_reason',
   'date',
 ] as const
 
@@ -320,6 +321,11 @@ export const PROTECTED_SUBSCRIBE_UPDATE_NOTE_KEYS = [
   'backfill_fields',
   'best_version_satisfied_episodes',
   'best_version_satisfied_episodes_by_version',
+  'best_version_started_at',
+  'best_version_last_upgrade_at',
+  'best_version_elapsed_seconds',
+  'best_version_paused_at',
+  'archive_reason',
 ] as const
 
 const PROTECTED_TOP_FIELD_SET = new Set<string>(PROTECTED_SUBSCRIBE_UPDATE_FIELDS)

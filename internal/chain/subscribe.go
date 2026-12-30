@@ -293,6 +293,8 @@ type SubscribeRecord struct {
 	TargetStorage       string                    `json:"target_storage,omitempty"`
 	BestVersion                  bool                      `json:"best_version"`
 	BestVersionFull              bool                      `json:"best_version_full"`
+	BestVersionTimeoutDays       *int                      `json:"best_version_timeout_days,omitempty"` // 洗版时限（天）：nil 沿用默认 / 0 不限 / >0 自定义天数
+	ArchiveReason                string                    `json:"archive_reason,omitempty"`            // 归档原因（如 best_version_timeout），写入 subscribehistory 与完成事件
 	BestVersionSatisfied         bool                      `json:"best_version_satisfied"`
 	BestVersionSatisfiedEpisodes []int                     `json:"best_version_satisfied_episodes,omitempty"`
 	HoldForBestVersion           bool                      `json:"hold_for_best_version"` // 完结转洗版待机开关（可同步存 note 兼容旧列）
@@ -2356,6 +2358,9 @@ func validateSubscribeCoreBounds(sub *SubscribeRecord) error {
 	}
 	if sub.UpgradeMinDelta < 0 {
 		return fmt.Errorf("%w: 升级最小分差 upgrade_min_delta 不能为负数 (%d)", ErrInvalidSubscribeParam, sub.UpgradeMinDelta)
+	}
+	if sub.BestVersionTimeoutDays != nil && *sub.BestVersionTimeoutDays < 0 {
+		return fmt.Errorf("%w: 洗版时限 best_version_timeout_days 不能为负数 (%d)", ErrInvalidSubscribeParam, *sub.BestVersionTimeoutDays)
 	}
 	normMode, merr := ValidateVersionMode(sub.VersionMode)
 	if merr != nil {
@@ -7949,6 +7954,9 @@ func (c *SubscribeChain) expandTotalEpisodeForRSS(ctx context.Context, subID int
 		reconcileMultiVersionAggregate(sub, seasonKey)
 	}
 	sub.LackEpisode = len(getEffectiveMissingEpisodes(sub))
+	if sub.LackEpisode > 0 {
+		ClearBestVersionTimer(sub)
+	}
 	if sub.State == SubscribeStateHold {
 		sub.State = SubscribeStateRunning
 	}
@@ -8069,27 +8077,34 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 			continue
 		}
 
+		var hadBestVersionUpgrade bool
 		if isMultiVersion {
-			c.applyMultiVersionIngestWithRedirectLocked(ctx, sub, versionID, redirectedFromVersionID, seasonKey, eps, payload.MediaRelPath)
+			hadBestVersionUpgrade = c.applyMultiVersionIngestWithRedirectLocked(ctx, sub, versionID, redirectedFromVersionID, seasonKey, eps, payload.MediaRelPath)
 		} else {
-			c.applySingleVersionIngestLocked(ctx, sub, versionID, seasonKey, eps, payload.MediaRelPath)
+			hadBestVersionUpgrade = c.applySingleVersionIngestLocked(ctx, sub, versionID, seasonKey, eps, payload.MediaRelPath)
 		}
 
 		cleanEmptyMissingSeasonKeys(sub)
 		sub.LackEpisode = len(getEffectiveMissingEpisodes(sub))
-		if sub.LackEpisode > 0 && sub.Note != nil {
-			delete(sub.Note, "main_completed_at")
+		if sub.LackEpisode > 0 {
+			if sub.Note != nil {
+				delete(sub.Note, "main_completed_at")
+			}
+			ClearBestVersionTimer(sub)
 		}
 
 		// 判断是否全部集齐、是否需要转入洗版待机或达到顶档自动归档
 		allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
 		blockCompletion := false
 		refreshSeriesStatus := ""
+		var refreshRes tvSeasonRefreshResult
+		ranRefresh := false
 		if (allCollected || sub.LackEpisode == 0) && c.shouldRefreshBeforeCompletion(sub) {
 			// 完成/归档判定前先落盘当前回消进度并释放锁，在无锁态向 TMDB / 插件核验最新季集数与连载状态
 			_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
 			unlock()
-			refreshRes := c.fetchTVSeasonRefresh(ctx, sub)
+			refreshRes = c.fetchTVSeasonRefresh(ctx, sub)
+			ranRefresh = true
 			refreshSeriesStatus = refreshRes.SeriesStatus
 			unlockReacq, rerr := c.deps.SubLock.Acquire(ctx, ref.ID)
 			if rerr != nil {
@@ -8114,6 +8129,14 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 				sub.State = SubscribeStateHold
 				ensureDecisionHistory(sub)
 				sub.DecisionSummary.HoldMode = true
+				if isTVSeasonConfirmedEndedForTimeout(sub, refreshRes, ranRefresh) {
+					nowUTC := c.deps.NowFunc().UTC()
+					if hadBestVersionUpgrade {
+						RefreshBestVersionTimerOnUpgrade(sub, nowUTC)
+					} else {
+						EnsureBestVersionTimerStarted(sub, nowUTC)
+					}
+				}
 				_ = c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
 				if c.deps.Logger != nil {
 					c.deps.Logger.InfoContext(ctx, "订阅集齐转入洗版待机态",
@@ -8176,6 +8199,15 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 					}
 				}
 			} else {
+				// 保持洗版监控（电影首次入库完成 / 剧集目标季确认完结且全集入库）：起算或在有效洗版升级时自动续期
+				if isTVSeasonConfirmedEndedForTimeout(sub, refreshRes, ranRefresh) {
+					nowUTC := c.deps.NowFunc().UTC()
+					if hadBestVersionUpgrade {
+						RefreshBestVersionTimerOnUpgrade(sub, nowUTC)
+					} else {
+						EnsureBestVersionTimerStarted(sub, nowUTC)
+					}
+				}
 				_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
 				if c.deps.Logger != nil {
 					c.deps.Logger.InfoContext(ctx, "订阅入库回消完成（保持洗版监控）",
@@ -8325,7 +8357,7 @@ func (c *SubscribeChain) applySingleVersionIngestLocked(
 	seasonKey string,
 	eps []int,
 	mediaRelPath domain.MediaRelPath,
-) {
+) bool {
 	profileName := ""
 	if len(sub.FilterGroups) > 0 {
 		profileName = sub.FilterGroups[0]
@@ -8334,24 +8366,42 @@ func (c *SubscribeChain) applySingleVersionIngestLocked(
 	for _, ep := range eps {
 		releaseKeys = append(releaseKeys, EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID})
 	}
-	c.deleteLeases(releaseKeys)
+	releasedLeasePri := c.deleteLeasesWithPriorities(releaseKeys)
 	validEps := c.filterAndExpandEpisodesForIngestLocked(ctx, sub, seasonKey, eps, true)
+	completedBefore := intSliceToSet(sub.CompletedEpisodes)
+	newRelPath := strings.TrimSpace(mediaRelPath.String())
+	upgraded := false
 	for _, ep := range validEps {
-		sub.CompletedEpisodes = appendUniqueInt(sub.CompletedEpisodes, ep)
+		wasCompleted := completedBefore[ep]
 		oldRelPath := ""
 		if sub.ExistingRelPaths != nil {
 			oldRelPath = strings.TrimSpace(sub.ExistingRelPaths[ep])
 		}
-		if mediaRelPath != "" {
-			sub.ExistingRelPaths[ep] = mediaRelPath.String()
+		epStr := strconv.Itoa(ep)
+		oldEpPri := 0
+		if sub.EpisodePriority != nil {
+			oldEpPri = sub.EpisodePriority[epStr]
 		}
+		prevRealEnc, prevUsedReal := 0, false
+		if (wasCompleted || oldRelPath != "") && oldRelPath != "" && newRelPath != "" && newRelPath != oldRelPath &&
+			(sub.BestVersion || sub.HoldForBestVersion || sub.State == SubscribeStateHold) {
+			prevRealEnc, _, prevUsedReal = c.EvaluateExistingMediaBaseline(ctx, sub, profileName, ep)
+		}
+
+		sub.CompletedEpisodes = appendUniqueInt(sub.CompletedEpisodes, ep)
+		if mediaRelPath != "" {
+			sub.ExistingRelPaths[ep] = newRelPath
+		}
+		newRealEnc, newUsedReal := 0, false
 		// 高画质洗版成功（同集已有旧 ExistingRelPaths）或带新入库路径时，依据最新真实 MediaInfo 重算优先级
 		if mediaRelPath != "" && (oldRelPath != "" || sub.BestVersion || sub.State == SubscribeStateHold) {
 			if realEnc, _, usedReal := c.EvaluateExistingMediaBaseline(ctx, sub, profileName, ep); usedReal && realEnc > 0 {
+				newRealEnc = realEnc
+				newUsedReal = true
 				if sub.EpisodePriority == nil {
 					sub.EpisodePriority = make(map[string]int)
 				}
-				sub.EpisodePriority[strconv.Itoa(ep)] = realEnc
+				sub.EpisodePriority[epStr] = realEnc
 				maxPri := realEnc
 				for _, p := range sub.EpisodePriority {
 					if p > maxPri {
@@ -8363,11 +8413,31 @@ func (c *SubscribeChain) applySingleVersionIngestLocked(
 				}
 			}
 		}
+		if (wasCompleted || oldRelPath != "") && isBestVersionMonitoringEnabled(sub) {
+			leasePri := releasedLeasePri[ep]
+			switch {
+			case prevUsedReal && newUsedReal:
+				if newRealEnc > prevRealEnc {
+					upgraded = true
+				}
+			case prevUsedReal && !newUsedReal:
+				// 旧文件已具备真实 MediaInfo 基线评分，但新文件未能获得任何有效档位评分，属于降级或无效入库，严禁续期
+			case newUsedReal:
+				if newRealEnc > oldEpPri || (leasePri > 0 && newRealEnc >= leasePri && newRelPath != oldRelPath) || (oldEpPri == 0 && newRelPath != "" && newRelPath != oldRelPath) {
+					upgraded = true
+				}
+			default:
+				if (leasePri > 0 && (newRelPath == "" || newRelPath != oldRelPath)) || (newRelPath != "" && oldRelPath != "" && newRelPath != oldRelPath) {
+					upgraded = true
+				}
+			}
+		}
 		if sub.MissingEpisodes != nil && ep > 0 {
 			sub.MissingEpisodes[seasonKey] = removeInt(sub.MissingEpisodes[seasonKey], ep)
 		}
 	}
 	sort.Ints(sub.CompletedEpisodes)
+	return upgraded
 }
 
 func (c *SubscribeChain) applyMultiVersionIngestLocked(
@@ -8377,8 +8447,8 @@ func (c *SubscribeChain) applyMultiVersionIngestLocked(
 	seasonKey string,
 	eps []int,
 	mediaRelPath domain.MediaRelPath,
-) {
-	c.applyMultiVersionIngestWithRedirectLocked(ctx, sub, versionID, "", seasonKey, eps, mediaRelPath)
+) bool {
+	return c.applyMultiVersionIngestWithRedirectLocked(ctx, sub, versionID, "", seasonKey, eps, mediaRelPath)
 }
 
 func (c *SubscribeChain) applyMultiVersionIngestWithRedirectLocked(
@@ -8389,7 +8459,7 @@ func (c *SubscribeChain) applyMultiVersionIngestWithRedirectLocked(
 	seasonKey string,
 	eps []int,
 	mediaRelPath domain.MediaRelPath,
-) {
+) bool {
 	if sub.VersionProgress == nil {
 		sub.VersionProgress = make(map[string]VersionProgress)
 	}
@@ -8417,23 +8487,40 @@ func (c *SubscribeChain) applyMultiVersionIngestWithRedirectLocked(
 		}
 		releaseKeys = append(releaseKeys, EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID})
 	}
-	c.deleteLeases(releaseKeys)
+	releasedLeasePri := c.deleteLeasesWithPriorities(releaseKeys)
 	validEps := c.filterAndExpandEpisodesForIngestLocked(ctx, sub, seasonKey, eps, false)
+	completedBefore := intSliceToSet(vp.CompletedEpisodes)
+	newRelPath := strings.TrimSpace(mediaRelPath.String())
+	upgraded := false
 	for _, ep := range validEps {
-		vp.CompletedEpisodes = appendUniqueInt(vp.CompletedEpisodes, ep)
+		wasCompleted := completedBefore[ep]
 		oldRelPath := strings.TrimSpace(vp.ExistingRelPaths[ep])
+		epStr := strconv.Itoa(ep)
+		oldEpPri := 0
+		if vp.EpisodePriority != nil {
+			oldEpPri = vp.EpisodePriority[epStr]
+		}
+		prevRealEnc, prevUsedReal := 0, false
+		if (wasCompleted || oldRelPath != "") && oldRelPath != "" && newRelPath != "" && newRelPath != oldRelPath && versionBest {
+			prevRealEnc, _, prevUsedReal = c.EvaluateExistingMediaBaselineForVersion(ctx, sub, versionID, profileName, ep)
+		}
+
+		vp.CompletedEpisodes = appendUniqueInt(vp.CompletedEpisodes, ep)
 		if mediaRelPath != "" {
-			vp.ExistingRelPaths[ep] = mediaRelPath.String()
-			sub.ExistingRelPaths[ep] = mediaRelPath.String()
+			vp.ExistingRelPaths[ep] = newRelPath
+			sub.ExistingRelPaths[ep] = newRelPath
 		}
 		sub.VersionProgress[versionID] = vp
 
+		newRealEnc, newUsedReal := 0, false
 		if mediaRelPath != "" && (oldRelPath != "" || versionBest) {
 			if realEnc, _, usedReal := c.EvaluateExistingMediaBaselineForVersion(ctx, sub, versionID, profileName, ep); usedReal && realEnc > 0 {
+				newRealEnc = realEnc
+				newUsedReal = true
 				if vp.EpisodePriority == nil {
 					vp.EpisodePriority = make(map[string]int)
 				}
-				vp.EpisodePriority[strconv.Itoa(ep)] = realEnc
+				vp.EpisodePriority[epStr] = realEnc
 				vpMax := realEnc
 				for _, p := range vp.EpisodePriority {
 					if p > vpMax {
@@ -8446,11 +8533,30 @@ func (c *SubscribeChain) applyMultiVersionIngestWithRedirectLocked(
 				if sub.EpisodePriority == nil {
 					sub.EpisodePriority = make(map[string]int)
 				}
-				if realEnc > sub.EpisodePriority[strconv.Itoa(ep)] {
-					sub.EpisodePriority[strconv.Itoa(ep)] = realEnc
+				if realEnc > sub.EpisodePriority[epStr] {
+					sub.EpisodePriority[epStr] = realEnc
 				}
 				if realEnc > sub.CurrentPriority {
 					sub.CurrentPriority = realEnc
+				}
+			}
+		}
+		if (wasCompleted || oldRelPath != "") && versionBest {
+			leasePri := releasedLeasePri[ep]
+			switch {
+			case prevUsedReal && newUsedReal:
+				if newRealEnc > prevRealEnc {
+					upgraded = true
+				}
+			case prevUsedReal && !newUsedReal:
+				// 旧文件已具备真实 MediaInfo 基线评分，但新文件未能获得任何有效档位评分，属于降级或无效入库，严禁续期
+			case newUsedReal:
+				if newRealEnc > oldEpPri || (leasePri > 0 && newRealEnc >= leasePri && newRelPath != oldRelPath) || (oldEpPri == 0 && newRelPath != "" && newRelPath != oldRelPath) {
+					upgraded = true
+				}
+			default:
+				if (leasePri > 0 && (newRelPath == "" || newRelPath != oldRelPath)) || (newRelPath != "" && oldRelPath != "" && newRelPath != oldRelPath) {
+					upgraded = true
 				}
 			}
 		}
@@ -8460,6 +8566,7 @@ func (c *SubscribeChain) applyMultiVersionIngestWithRedirectLocked(
 
 	// 仅回消本版本，按 VersionMode 重新汇总主订阅完成集与缺集
 	reconcileMultiVersionAggregate(sub, seasonKey)
+	return upgraded
 }
 
 // HandleTransferFailed 存量撤回契约 + 升级 5 坏种自动拉黑：
@@ -8662,8 +8769,11 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	c.deleteLeases(releaseKeys)
 	cleanEmptyMissingSeasonKeys(sub)
 	sub.LackEpisode = len(getEffectiveMissingEpisodes(sub))
-	if sub.LackEpisode > 0 && sub.Note != nil {
-		delete(sub.Note, "main_completed_at")
+	if sub.LackEpisode > 0 {
+		if sub.Note != nil {
+			delete(sub.Note, "main_completed_at")
+		}
+		ClearBestVersionTimer(sub)
 	}
 	if sub.State == SubscribeStateHold && (sub.LackEpisode > 0 || (sub.Type == domain.MediaTypeMovie && len(sub.CompletedEpisodes) == 0)) {
 		sub.State = SubscribeStateRunning
@@ -9177,22 +9287,23 @@ type filterMediaScopeStatsProvider interface {
 }
 
 type subscribeUserSnapshot struct {
-	State              string
-	TMDBID             int
-	IMDBID             string
-	DoubanID           string
-	BangumiID          int
-	Keyword            string
-	UserNote           string
-	Quality            string
-	Resolution         string
-	Effect             string
-	Include            string
-	Exclude            string
-	ReleaseGroup       string
-	EpisodeOffset      string
-	TargetStorage      string
-	ManualTotalEpisode bool
+	State                  string
+	TMDBID                 int
+	IMDBID                 string
+	DoubanID               string
+	BangumiID              int
+	Keyword                string
+	UserNote               string
+	Quality                string
+	Resolution             string
+	Effect                 string
+	Include                string
+	Exclude                string
+	ReleaseGroup           string
+	EpisodeOffset          string
+	TargetStorage          string
+	ManualTotalEpisode     bool
+	BestVersionTimeoutDays *int
 }
 
 func cloneSubscribeUserSnapshot(sub *SubscribeRecord) subscribeUserSnapshot {
@@ -9200,22 +9311,23 @@ func cloneSubscribeUserSnapshot(sub *SubscribeRecord) subscribeUserSnapshot {
 		return subscribeUserSnapshot{}
 	}
 	return subscribeUserSnapshot{
-		State:              sub.State,
-		TMDBID:             sub.TMDBID,
-		IMDBID:             sub.IMDBID,
-		DoubanID:           sub.DoubanID,
-		BangumiID:          sub.BangumiID,
-		Keyword:            sub.Keyword,
-		UserNote:           sub.UserNote,
-		Quality:            sub.Quality,
-		Resolution:         sub.Resolution,
-		Effect:             sub.Effect,
-		Include:            sub.Include,
-		Exclude:            sub.Exclude,
-		ReleaseGroup:       sub.ReleaseGroup,
-		EpisodeOffset:      sub.EpisodeOffset,
-		TargetStorage:      sub.TargetStorage,
-		ManualTotalEpisode: isManualTotalEpisode(sub),
+		State:                  sub.State,
+		TMDBID:                 sub.TMDBID,
+		IMDBID:                 sub.IMDBID,
+		DoubanID:               sub.DoubanID,
+		BangumiID:              sub.BangumiID,
+		Keyword:                sub.Keyword,
+		UserNote:               sub.UserNote,
+		Quality:                sub.Quality,
+		Resolution:             sub.Resolution,
+		Effect:                 sub.Effect,
+		Include:                sub.Include,
+		Exclude:                sub.Exclude,
+		ReleaseGroup:           sub.ReleaseGroup,
+		EpisodeOffset:          sub.EpisodeOffset,
+		TargetStorage:          sub.TargetStorage,
+		ManualTotalEpisode:     isManualTotalEpisode(sub),
+		BestVersionTimeoutDays: CloneIntPtr(sub.BestVersionTimeoutDays),
 	}
 }
 
@@ -9293,6 +9405,10 @@ func applyUserSnapshotRebase(sub, latest *SubscribeRecord, initSnap subscribeUse
 		} else {
 			delete(sub.Note, "manual_total_episode")
 		}
+	}
+	if !SameIntPtr(latest.BestVersionTimeoutDays, initSnap.BestVersionTimeoutDays) &&
+		SameIntPtr(sub.BestVersionTimeoutDays, initSnap.BestVersionTimeoutDays) {
+		sub.BestVersionTimeoutDays = CloneIntPtr(latest.BestVersionTimeoutDays)
 	}
 }
 
@@ -9680,6 +9796,38 @@ func (c *SubscribeChain) deleteLeases(keys []EpisodeLeaseKey) int {
 		_ = c.persistLeases()
 	}
 	return removed
+}
+
+// deleteLeasesWithPriorities 释放多条在途租约并返回每个被释放集号的最高租约优先级（供识别有效洗版升级）。
+func (c *SubscribeChain) deleteLeasesWithPriorities(keys []EpisodeLeaseKey) map[int]int {
+	if len(keys) == 0 {
+		return nil
+	}
+	c.leaseMu.Lock()
+	removed := 0
+	var priByEp map[int]int
+	for _, key := range keys {
+		if lease, existed := c.leases[key]; existed {
+			if lease != nil && lease.EncodedPriority > 0 {
+				if priByEp == nil {
+					priByEp = make(map[int]int)
+				}
+				if lease.EncodedPriority > priByEp[key.Episode] {
+					priByEp[key.Episode] = lease.EncodedPriority
+				}
+			}
+			delete(c.leases, key)
+			removed++
+		}
+	}
+	if removed > 0 {
+		c.leaseVersion++
+	}
+	c.leaseMu.Unlock()
+	if removed > 0 {
+		_ = c.persistLeases()
+	}
+	return priByEp
 }
 
 func (c *SubscribeChain) releaseLeasesByHash(hash string) []InFlightEpisodeLease {
@@ -14518,6 +14666,8 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 		if alreadyComplete {
 			blockCompletion := false
 			refreshSeriesStatus := ""
+			var refreshRes tvSeasonRefreshResult
+			ranRefresh := false
 			if c.shouldRefreshBeforeCompletion(sub) {
 				if changed {
 					if serr := c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap); serr == nil {
@@ -14525,7 +14675,8 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 					}
 				}
 				unlock()
-				refreshRes := c.fetchTVSeasonRefresh(ctx, sub)
+				refreshRes = c.fetchTVSeasonRefresh(ctx, sub)
+				ranRefresh = true
 				refreshSeriesStatus = refreshRes.SeriesStatus
 				unlockReacq, rerr := c.deps.SubLock.Acquire(ctx, ref.ID)
 				if rerr != nil {
@@ -14553,6 +14704,10 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 							c.deps.Logger.InfoContext(ctx, "媒体库对齐发现已完整入库，订阅转入洗版待机态",
 								"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season, "state", sub.State)
 						}
+					}
+					if isTVSeasonConfirmedEndedForTimeout(sub, refreshRes, ranRefresh) &&
+						EnsureBestVersionTimerStarted(sub, c.deps.NowFunc().UTC()) {
+						changed = true
 					}
 				} else if allCollected && (!wantKeepBest || topTierReached) {
 					deferArchive, deferReason := c.shouldDeferArchiveForVariants(sub, c.deps.NowFunc().UTC())
@@ -14592,6 +14747,11 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 						c.deps.Logger.InfoContext(ctx, "媒体库对齐发现正片已完整入库，因开启衍生变体暂缓自动归档",
 							"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season, "defer_reason", deferReason)
 					}
+				} else if allCollected && wantKeepBest && !topTierReached {
+					if isTVSeasonConfirmedEndedForTimeout(sub, refreshRes, ranRefresh) &&
+						EnsureBestVersionTimerStarted(sub, c.deps.NowFunc().UTC()) {
+						changed = true
+					}
 				}
 			}
 		}
@@ -14626,15 +14786,16 @@ func intSliceEqual(a, b []int) bool {
 }
 
 type tvSeasonRefreshResult struct {
-	RemoteTotal        int
-	BlockCompletion    bool
-	FetchFailed        bool
-	SeriesStatus       string
-	PluginOverride     bool
-	PluginTotalEpisode int
-	PluginSource       string
-	PluginReason       string
-	PluginLeaseHours   int
+	RemoteTotal          int
+	BlockCompletion      bool
+	FetchFailed          bool
+	SeasonConfirmedEnded bool
+	SeriesStatus         string
+	PluginOverride       bool
+	PluginTotalEpisode   int
+	PluginSource         string
+	PluginReason         string
+	PluginLeaseHours     int
 }
 
 func isManualTotalEpisode(sub *SubscribeRecord) bool {
@@ -14819,9 +14980,10 @@ func (c *SubscribeChain) fetchTVSeasonRefresh(ctx context.Context, sub *Subscrib
 				(inProduction && !isEndedStatus)
 
 			res = tvSeasonRefreshResult{
-				RemoteTotal:     remoteTotal,
-				BlockCompletion: hasStatusSignal && isOngoingStatus && !isPastSeason,
-				SeriesStatus:    statusStr,
+				RemoteTotal:          remoteTotal,
+				BlockCompletion:      hasStatusSignal && isOngoingStatus && !isPastSeason,
+				SeasonConfirmedEnded: isEndedStatus || isPastSeason,
+				SeriesStatus:         statusStr,
 			}
 		}
 	}
@@ -14926,8 +15088,11 @@ func (c *SubscribeChain) applyTVSeasonRefreshLocked(ctx context.Context, sub *Su
 	}
 	cleanEmptyMissingSeasonKeys(sub)
 	sub.LackEpisode = len(getEffectiveMissingEpisodes(sub))
-	if sub.LackEpisode > 0 && sub.Note != nil {
-		delete(sub.Note, "main_completed_at")
+	if sub.LackEpisode > 0 {
+		if sub.Note != nil {
+			delete(sub.Note, "main_completed_at")
+		}
+		ClearBestVersionTimer(sub)
 	}
 	if sub.State == SubscribeStateHold && sub.LackEpisode > 0 {
 		sub.State = SubscribeStateRunning

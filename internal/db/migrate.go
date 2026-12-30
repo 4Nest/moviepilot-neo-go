@@ -215,6 +215,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 			downloader VARCHAR,
 			best_version INTEGER DEFAULT 0,
 			best_version_full INTEGER DEFAULT 0,
+			best_version_timeout_days INTEGER,
 			current_priority INTEGER,
 			episode_priority TEXT,
 			version_rules TEXT,
@@ -272,6 +273,8 @@ func (d *DB) Migrate(ctx context.Context) error {
 			sites TEXT,
 			best_version INTEGER DEFAULT 0,
 			best_version_full INTEGER DEFAULT 0,
+			best_version_timeout_days INTEGER,
+			archive_reason VARCHAR,
 			episode_priority TEXT,
 			version_rules TEXT,
 			version_progress TEXT,
@@ -822,6 +825,20 @@ func (d *DB) Migrate(ctx context.Context) error {
 	}
 	if err := d.cleanupOrphanPassKeysAndBackfillOwners(ctx); err != nil {
 		return fmt.Errorf("清理孤儿 passkey 并回填 owner_identity 失败: %w", err)
+	}
+
+	// Issue #603 增量迁移：为 subscribe / subscribehistory 补齐洗版时限（可空三态）与归档原因列（SQLite & PostgreSQL 17 通用）
+	for _, ddl := range []string{
+		`ALTER TABLE subscribe ADD COLUMN best_version_timeout_days INTEGER`,
+		`ALTER TABLE subscribehistory ADD COLUMN best_version_timeout_days INTEGER`,
+		`ALTER TABLE subscribehistory ADD COLUMN archive_reason VARCHAR`,
+	} {
+		if _, err := d.Exec(ctx, ddl); err != nil {
+			msg := strings.ToLower(err.Error())
+			if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") && !strings.Contains(msg, "42701") {
+				return fmt.Errorf("扩展订阅洗版时限与归档原因列失败: %w", err)
+			}
+		}
 	}
 	return nil
 }

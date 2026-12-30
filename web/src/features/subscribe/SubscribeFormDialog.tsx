@@ -822,6 +822,7 @@ export function SubscribeFormDialog({
   const [note, setNote] = useState('')
   const [bestVersion, setBestVersion] = useState(false)
   const [bestVersionFull, setBestVersionFull] = useState(false)
+  const [bestVersionTimeoutDays, setBestVersionTimeoutDays] = useState('')
   const [replaceOldOnUpgrade, setReplaceOldOnUpgrade] = useState(false)
   const [holdForBestVersion, setHoldForBestVersion] = useState(false)
   const [searchImdbId, setSearchImdbId] = useState(false)
@@ -862,6 +863,7 @@ export function SubscribeFormDialog({
     note: string
     bestVersion: boolean
     bestVersionFull: boolean
+    bestVersionTimeoutDays: string
     replaceOldOnUpgrade: boolean
     holdForBestVersion: boolean
     searchImdbId: boolean
@@ -889,6 +891,7 @@ export function SubscribeFormDialog({
         savePath: vals.savePath,
         bestVersion: vals.bestVersion,
         bestVersionFull: vals.bestVersionFull,
+        bestVersionTimeoutDays: vals.bestVersionTimeoutDays,
         replaceOldOnUpgrade: vals.replaceOldOnUpgrade,
         holdForBestVersion: vals.holdForBestVersion,
         searchImdbId: vals.searchImdbId,
@@ -922,6 +925,7 @@ export function SubscribeFormDialog({
       note: vals.note,
       bestVersion: vals.bestVersion,
       bestVersionFull: vals.bestVersionFull,
+      bestVersionTimeoutDays: vals.bestVersionTimeoutDays,
       replaceOldOnUpgrade: vals.replaceOldOnUpgrade,
       holdForBestVersion: vals.holdForBestVersion,
       searchImdbId: vals.searchImdbId,
@@ -967,9 +971,28 @@ export function SubscribeFormDialog({
         return {}
       }
     },
-    enabled: open && (defaultConfigMode || (!isEdit && isSuperuser)),
+    enabled: open && (defaultConfigMode || isSuperuser),
     staleTime: 0,
   })
+
+  const defaultTimeoutDays = useMemo(() => {
+    const raw = defaultConfigQuery.data?.best_version_timeout_days
+    if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) return raw
+    if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+      const n = Number(raw.trim())
+      if (Number.isInteger(n) && n > 0) return n
+    }
+    return 0
+  }, [defaultConfigQuery.data])
+
+  const bestVersionTimeoutError = useMemo(() => {
+    const trimmed = bestVersionTimeoutDays.trim()
+    if (trimmed === '') return null
+    if (!/^\d+$/.test(trimmed)) return '请输入大于等于 0 的整数天数，或留空'
+    const n = Number(trimmed)
+    if (!Number.isSafeInteger(n) || n < 0) return '请输入大于等于 0 的整数天数，或留空'
+    return null
+  }, [bestVersionTimeoutDays])
 
   useEffect(() => {
     if (!open || !defaultConfigMode) return
@@ -1073,6 +1096,7 @@ export function SubscribeFormDialog({
         note,
         bestVersion: initBestVersion,
         bestVersionFull: initBestVersionFull,
+        bestVersionTimeoutDays: '',
         replaceOldOnUpgrade: initReplaceOldOnUpgrade,
         holdForBestVersion: initHoldForBestVersion,
         searchImdbId: initSearchImdbId,
@@ -1116,6 +1140,14 @@ export function SubscribeFormDialog({
     const initSavePath = typeof cfg.save_path === 'string' ? cfg.save_path : ''
     const initBestVersion = Boolean(cfg.best_version)
     const initBestVersionFull = Boolean(cfg.best_version_full)
+    const rawCfgTimeout = cfg.best_version_timeout_days
+    const parsedCfgTimeout =
+      typeof rawCfgTimeout === 'number' && Number.isInteger(rawCfgTimeout) && rawCfgTimeout >= 0
+        ? rawCfgTimeout
+        : typeof rawCfgTimeout === 'string' && /^\d+$/.test(rawCfgTimeout.trim())
+          ? Number(rawCfgTimeout.trim())
+          : 0
+    const initBestVersionTimeoutDays = parsedCfgTimeout > 0 ? String(parsedCfgTimeout) : ''
     const initReplaceOldOnUpgrade = initBestVersion && extractReplaceOldOnUpgrade(cfg)
     const initHoldForBestVersion = Boolean(cfg.hold_for_best_version)
     const initSearchImdbId = Boolean(cfg.search_imdbid)
@@ -1140,6 +1172,7 @@ export function SubscribeFormDialog({
     setSavePath(initSavePath)
     setBestVersion(initBestVersion)
     setBestVersionFull(initBestVersionFull)
+    setBestVersionTimeoutDays(initBestVersionTimeoutDays)
     setReplaceOldOnUpgrade(initReplaceOldOnUpgrade)
     setHoldForBestVersion(initHoldForBestVersion)
     setSearchImdbId(initSearchImdbId)
@@ -1174,6 +1207,7 @@ export function SubscribeFormDialog({
         note: '',
         bestVersion: initBestVersion,
         bestVersionFull: initBestVersionFull,
+        bestVersionTimeoutDays: initBestVersionTimeoutDays,
         replaceOldOnUpgrade: initReplaceOldOnUpgrade,
         holdForBestVersion: initHoldForBestVersion,
         searchImdbId: initSearchImdbId,
@@ -1254,6 +1288,12 @@ export function SubscribeFormDialog({
       const initNote = extractUserNote(extSub)
       const initBestVersion = Boolean(extSub.best_version)
       const initBestVersionFull = Boolean(extSub.best_version_full)
+      const initBestVersionTimeoutDays =
+        typeof extSub.best_version_timeout_days === 'number' &&
+        Number.isInteger(extSub.best_version_timeout_days) &&
+        extSub.best_version_timeout_days >= 0
+          ? String(extSub.best_version_timeout_days)
+          : ''
       const initReplaceOldOnUpgrade = initBestVersion && extractReplaceOldOnUpgrade(extSub)
       const initHoldForBestVersion = Boolean(extSub.hold_for_best_version)
       const initSearchImdbId = Boolean(extSub.search_imdbid)
@@ -1295,6 +1335,7 @@ export function SubscribeFormDialog({
       setNote(initNote)
       setBestVersion(initBestVersion)
       setBestVersionFull(initBestVersionFull)
+      setBestVersionTimeoutDays(initBestVersionTimeoutDays)
       setReplaceOldOnUpgrade(initReplaceOldOnUpgrade)
       setHoldForBestVersion(initHoldForBestVersion)
       setSearchImdbId(initSearchImdbId)
@@ -1333,6 +1374,7 @@ export function SubscribeFormDialog({
           note: initNote,
           bestVersion: initBestVersion,
           bestVersionFull: initBestVersionFull,
+          bestVersionTimeoutDays: initBestVersionTimeoutDays,
           replaceOldOnUpgrade: initReplaceOldOnUpgrade,
           holdForBestVersion: initHoldForBestVersion,
           searchImdbId: initSearchImdbId,
@@ -1385,6 +1427,7 @@ export function SubscribeFormDialog({
       setNote('')
       setBestVersion(initBestVersion)
       setBestVersionFull(initBestVersionFull)
+      setBestVersionTimeoutDays('')
       setReplaceOldOnUpgrade(initReplaceOldOnUpgrade)
       setHoldForBestVersion(initHoldForBestVersion)
       setSearchImdbId(false)
@@ -1423,6 +1466,7 @@ export function SubscribeFormDialog({
           note: '',
           bestVersion: initBestVersion,
           bestVersionFull: initBestVersionFull,
+          bestVersionTimeoutDays: '',
           replaceOldOnUpgrade: initReplaceOldOnUpgrade,
           holdForBestVersion: initHoldForBestVersion,
           searchImdbId: false,
@@ -1468,6 +1512,7 @@ export function SubscribeFormDialog({
       setNote('')
       setBestVersion(initBestVersion)
       setBestVersionFull(initBestVersionFull)
+      setBestVersionTimeoutDays('')
       setReplaceOldOnUpgrade(initReplaceOldOnUpgrade)
       setHoldForBestVersion(initHoldForBestVersion)
       setSearchImdbId(false)
@@ -1506,6 +1551,7 @@ export function SubscribeFormDialog({
           note: '',
           bestVersion: initBestVersion,
           bestVersionFull: initBestVersionFull,
+          bestVersionTimeoutDays: '',
           replaceOldOnUpgrade: initReplaceOldOnUpgrade,
           holdForBestVersion: initHoldForBestVersion,
           searchImdbId: false,
@@ -1967,6 +2013,8 @@ export function SubscribeFormDialog({
     mutationFn: async () => {
       // 默认订阅规则模板配置保存
       if (defaultConfigMode) {
+        const trimmedTimeout = bestVersionTimeoutDays.trim()
+        const submitDefaultTimeout = trimmedTimeout === '' ? 0 : Number(trimmedTimeout)
         const templatePayload: Record<string, unknown> = {
           quality: quality.trim(),
           resolution: resolution.trim(),
@@ -1977,6 +2025,7 @@ export function SubscribeFormDialog({
           save_path: savePath.trim(),
           best_version: bestVersion,
           best_version_full: bestVersion && mediaType !== '电影' ? bestVersionFull : false,
+          best_version_timeout_days: Number.isInteger(submitDefaultTimeout) && submitDefaultTimeout >= 0 ? submitDefaultTimeout : 0,
           replace_old_on_upgrade: bestVersion ? replaceOldOnUpgrade : false,
           hold_for_best_version: holdForBestVersion,
           search_imdbid: searchImdbId,
@@ -2072,6 +2121,14 @@ export function SubscribeFormDialog({
             ? Math.trunc(parsedSeasonNum)
             : 1
 
+      const trimmedBestTimeout = bestVersionTimeoutDays.trim()
+      const submitBestTimeout: number | null | undefined =
+        trimmedBestTimeout === ''
+          ? isEdit
+            ? null
+            : undefined
+          : Number(trimmedBestTimeout)
+
       const payload: Record<string, unknown> = {
         id: subscribe?.id,
         name: trimmedTitle,
@@ -2101,6 +2158,7 @@ export function SubscribeFormDialog({
               filter_groups: filterGroups.filter(Boolean),
               best_version: bestVersion,
               best_version_full: bestVersion && mediaType !== '电影' ? bestVersionFull : false,
+              ...(submitBestTimeout !== undefined ? { best_version_timeout_days: submitBestTimeout } : {}),
               replace_old_on_upgrade: bestVersion ? replaceOldOnUpgrade : false,
               hold_for_best_version: holdForBestVersion,
               search_imdbid: searchImdbId,
@@ -2257,6 +2315,7 @@ export function SubscribeFormDialog({
         note,
         bestVersion,
         bestVersionFull,
+        bestVersionTimeoutDays,
         replaceOldOnUpgrade,
         holdForBestVersion,
         searchImdbId,
@@ -2294,6 +2353,7 @@ export function SubscribeFormDialog({
       note,
       bestVersion,
       bestVersionFull,
+      bestVersionTimeoutDays,
       replaceOldOnUpgrade,
       holdForBestVersion,
       searchImdbId,
@@ -2332,6 +2392,11 @@ export function SubscribeFormDialog({
       setActiveTab('basic')
       toast.error('请先搜索选择影视或手动填写片名')
       window.requestAnimationFrame(() => manualNameInputRef.current?.focus())
+      return
+    }
+    if (bestVersionTimeoutError) {
+      setActiveTab('basic')
+      toast.error(bestVersionTimeoutError)
       return
     }
     if (releaseGroupError || includeRegexError || excludeRegexError || episodeOffsetError) {
@@ -3469,6 +3534,84 @@ export function SubscribeFormDialog({
                         />
                       </label>
                     </div>
+
+                    {/* 第三层：单订阅洗版时限覆盖（极简原生内置，无冗余重置开关） */}
+                    {!defaultConfigMode && (
+                      <div className="space-y-1.5 pt-0.5">
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                          <label
+                            htmlFor={`${formId}-best-version-timeout`}
+                            className="text-[12px] font-medium text-[var(--fg-secondary)]"
+                          >
+                            洗版时限（天）
+                          </label>
+                          <Input
+                            id={`${formId}-best-version-timeout`}
+                            type="text"
+                            inputMode="numeric"
+                            value={bestVersionTimeoutDays}
+                            aria-invalid={Boolean(bestVersionTimeoutError)}
+                            onChange={e => setBestVersionTimeoutDays(e.target.value)}
+                            placeholder={defaultTimeoutDays > 0 ? `留空沿用默认（${defaultTimeoutDays} 天）` : '留空沿用默认（不限）'}
+                            className={cn(
+                              'sm:w-52 h-8 text-xs tabular-nums',
+                              bestVersionTimeoutError &&
+                                'border-[var(--status-err)] hover:border-[var(--status-err)] focus:border-[var(--status-err)] focus-visible:ring-[var(--status-err)]/30',
+                            )}
+                          />
+                        </div>
+                        {bestVersionTimeoutError ? (
+                          <p role="alert" className="text-xs text-[var(--status-err)]">
+                            {bestVersionTimeoutError}
+                          </p>
+                        ) : (
+                          <p className="text-xs text-[var(--fg-muted)] leading-snug">
+                            {defaultTimeoutDays > 0
+                              ? `留空沿用默认（当前 ${defaultTimeoutDays} 天），0 表示不限；连续超时未升级将自动归档`
+                              : '留空沿用默认（不限），0 表示不限；连续超时未升级将自动归档'}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 默认订阅规则模式：始终允许按电影/剧集独立配置默认洗版时限 */}
+                {defaultConfigMode && (
+                  <div className="pl-3 border-l-2 border-[var(--border-subtle)] space-y-1.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                      <label
+                        htmlFor={`${formId}-default-best-version-timeout`}
+                        className="text-[12px] font-medium text-[var(--fg-secondary)]"
+                      >
+                        默认{defaultConfigType}洗版时限（天）
+                      </label>
+                      <Input
+                        id={`${formId}-default-best-version-timeout`}
+                        type="text"
+                        inputMode="numeric"
+                        value={bestVersionTimeoutDays}
+                        aria-invalid={Boolean(bestVersionTimeoutError)}
+                        onChange={e => setBestVersionTimeoutDays(e.target.value)}
+                        placeholder="0 或留空表示不限"
+                        className={cn(
+                          'sm:w-52 h-8 text-xs tabular-nums',
+                          bestVersionTimeoutError &&
+                            'border-[var(--status-err)] hover:border-[var(--status-err)] focus:border-[var(--status-err)] focus-visible:ring-[var(--status-err)]/30',
+                        )}
+                      />
+                    </div>
+                    {bestVersionTimeoutError ? (
+                      <p role="alert" className="text-xs text-[var(--status-err)]">
+                        {bestVersionTimeoutError}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-[var(--fg-muted)] leading-snug">
+                        {defaultConfigType === '电影'
+                          ? '首次入库后连续超过设定天数未升级则自动归档；0 或留空表示不限，可被单订阅覆盖'
+                          : '目标季确认完结且全集入库后连续超过设定天数未升级则自动归档；0 或留空表示不限，可被单订阅覆盖'}
+                      </p>
+                    )}
                   </div>
                 )}
               </div>

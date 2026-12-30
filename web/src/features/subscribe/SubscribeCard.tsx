@@ -185,12 +185,18 @@ function SubscribeCardInner({
       : isBestVersionFull
         ? '整季洗版'
         : '分集洗版'
+  const timeoutSuffix =
+    typeof sub.best_version_timeout_days === 'number' && Number.isFinite(sub.best_version_timeout_days)
+      ? sub.best_version_timeout_days === 0
+        ? ' · 不限时'
+        : ` · ${Math.trunc(sub.best_version_timeout_days)} 天超时归档`
+      : ''
   const bestVersionTooltip =
-    sub.type === '电影'
+    (sub.type === '电影'
       ? '洗版已开启'
       : isBestVersionFull
         ? '整季洗版已开启'
-        : '分集洗版已开启'
+        : '分集洗版已开启') + timeoutSuffix
   const filterGroups = Array.isArray(sub.filter_groups)
     ? sub.filter_groups.map(g => (typeof g === 'string' ? g.trim() : '')).filter(Boolean)
     : []

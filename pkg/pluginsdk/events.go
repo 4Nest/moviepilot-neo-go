@@ -268,9 +268,11 @@ type SubscribeLifecycleEventData struct {
 	UpgradeMinDelta     int      `json:"upgrade_min_delta,omitempty"`
 	SearchIMDBID        bool     `json:"search_imdbid,omitempty"`
 	SkipLibraryCheck    bool     `json:"skip_library_check,omitempty"`
-	BestVersion         bool     `json:"best_version,omitempty"`
-	BestVersionFull     bool     `json:"best_version_full,omitempty"`
-	HoldForBestVersion  bool     `json:"hold_for_best_version,omitempty"`
+	BestVersion            bool     `json:"best_version,omitempty"`
+	BestVersionFull        bool     `json:"best_version_full,omitempty"`
+	BestVersionTimeoutDays *int     `json:"best_version_timeout_days,omitempty"`
+	ArchiveReason          string   `json:"archive_reason,omitempty"`
+	HoldForBestVersion     bool     `json:"hold_for_best_version,omitempty"`
 	ReplaceOldOnUpgrade bool     `json:"replace_old_on_upgrade,omitempty"`
 	MediaCategory       string   `json:"media_category,omitempty"`
 	IncludeVariants     bool     `json:"include_variants,omitempty"`

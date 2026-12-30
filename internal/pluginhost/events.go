@@ -2126,6 +2126,13 @@ func sanitizePluginSubscribeItem(item pluginsdk.SubscribeItem) pluginsdk.Subscri
 	if out.UpgradeMinDelta < 0 {
 		out.UpgradeMinDelta = 0
 	}
+	if item.BestVersionTimeoutDays != nil {
+		v := *item.BestVersionTimeoutDays
+		if v < 0 {
+			v = 0
+		}
+		out.BestVersionTimeoutDays = &v
+	}
 	if out.CurrentPriority < 0 {
 		out.CurrentPriority = 0
 	}
@@ -2258,8 +2265,16 @@ func sanitizeSubscribeLifecyclePayload(in map[string]any) (map[string]any, strin
 		UpgradeMinDelta:     anyToNonNegativeInt(firstAny(src["upgrade_min_delta"], in["upgrade_min_delta"], noteMap["upgrade_min_delta"])),
 		SearchIMDBID:        anyToBoolDefault(firstAny(src["search_imdbid"], in["search_imdbid"]), false),
 		SkipLibraryCheck:    anyToBoolDefault(firstAny(src["skip_library_check"], in["skip_library_check"]), false),
-		BestVersion:         anyToBoolDefault(firstAny(src["best_version"], in["best_version"]), false),
-		BestVersionFull:     anyToBoolDefault(firstAny(src["best_version_full"], in["best_version_full"]), false),
+		BestVersion:            anyToBoolDefault(firstAny(src["best_version"], in["best_version"]), false),
+		BestVersionFull:        anyToBoolDefault(firstAny(src["best_version_full"], in["best_version_full"]), false),
+		BestVersionTimeoutDays: func() *int {
+			if p := anyToIntPtr(firstAny(src["best_version_timeout_days"], in["best_version_timeout_days"])); p != nil && *p >= 0 {
+				v := *p
+				return &v
+			}
+			return nil
+		}(),
+		ArchiveReason:       sanitizePluginEventMeta(anyToString(firstAny(src["archive_reason"], in["archive_reason"], noteMap["archive_reason"]))),
 		HoldForBestVersion:  anyToBoolDefault(firstAny(src["hold_for_best_version"], in["hold_for_best_version"], noteMap["hold_for_best_version"]), false),
 		ReplaceOldOnUpgrade: anyToBoolDefault(firstAny(src["replace_old_on_upgrade"], in["replace_old_on_upgrade"], noteMap["replace_old_on_upgrade"]), false),
 		MediaCategory:       sanitizePluginEventMeta(anyToString(firstAny(src["media_category"], in["media_category"]))),

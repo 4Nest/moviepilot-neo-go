@@ -304,6 +304,8 @@ func ApplyDefaultSubscribeConfig(sub *SubscribeRecord, cfg map[string]any, expli
 			}
 		}
 	}
+	// best_version_timeout_days 故意保持 nil（留空沿用对应媒体类型全局默认），不固化拷贝默认值到单订阅，
+	// 确保修改全局默认洗版时限时可动态对未显式覆盖的订阅生效；显式 0 或正数覆盖由调用方直接写入。
 	return applied
 }
 

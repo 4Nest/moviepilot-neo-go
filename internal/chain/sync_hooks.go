@@ -127,9 +127,10 @@ func buildSubscribeHookSnapshot(sub *SubscribeRecord) domain.SubscribeHookSnapsh
 		TargetStorage:       strings.TrimSpace(sub.TargetStorage),
 		UpgradeMinDelta:     sub.UpgradeMinDelta,
 		SkipLibraryCheck:    sub.SkipLibraryCheck,
-		BestVersion:         sub.BestVersion,
-		BestVersionFull:     sub.BestVersionFull,
-		HoldForBestVersion:  sub.HoldForBestVersion,
+		BestVersion:            sub.BestVersion,
+		BestVersionFull:        sub.BestVersionFull,
+		BestVersionTimeoutDays: CloneIntPtr(sub.BestVersionTimeoutDays),
+		HoldForBestVersion:     sub.HoldForBestVersion,
 		ReplaceOldOnUpgrade: sub.ReplaceOldOnUpgrade,
 		MediaCategory:       strings.TrimSpace(sub.MediaCategory),
 		IncludeVariants:     sub.IncludeVariants,
@@ -208,13 +209,16 @@ func (c *SubscribeChain) saveSubscribeDirectStateChangeLocked(ctx context.Contex
 		return nil
 	}
 	cleanEmptyMissingSeasonKeys(sub)
-	sub.LastUpdate = c.deps.NowFunc().Format("2006-01-02 15:04:05")
+	now := c.deps.NowFunc()
+	SyncBestVersionTimerOnStateChange(sub, prevState, sub.State, now.UTC())
+	sub.LastUpdate = now.Format("2006-01-02 15:04:05")
 	if (prevState == SubscribeStateHold) != (sub.State == SubscribeStateHold) {
 		if sub.State != SubscribeStateHold && sub.DecisionSummary != nil {
 			sub.DecisionSummary.HoldMode = false
 		}
 		if full, err := c.deps.Repo.GetSubscribe(ctx, sub.ID); err == nil && full != nil {
 			full.State = sub.State
+			SyncBestVersionTimerOnStateChange(full, prevState, full.State, now.UTC())
 			full.LastUpdate = sub.LastUpdate
 			if full.State != SubscribeStateHold && full.DecisionSummary != nil {
 				full.DecisionSummary.HoldMode = false
@@ -357,7 +361,32 @@ func (c *SubscribeChain) archiveSubscribeWithCompletionCheckLocked(
 			return out, nil
 		}
 		reCollected, reWantHold, reWantKeepBest, reTopTier := c.evaluateCollectionCompletion(ctx, latest)
-		if !reCollected || (reWantHold && !reTopTier) || (reWantKeepBest && !reTopTier) {
+		if trigger == ArchiveReasonBestVersionTimeout {
+			effDays := c.resolveEffectiveBestVersionTimeoutDays(ctx, latest)
+			now := c.deps.NowFunc().UTC()
+			elapsed, started, paused := ComputeBestVersionElapsed(latest, now)
+			stillTimedOut := effDays > 0 && started && !paused && elapsed >= time.Duration(effDays)*24*time.Hour && !c.hasActiveLeaseForSubscribe(latest.ID, now)
+			if !reCollected || (!reWantHold && !reWantKeepBest) || (!reTopTier && !stillTimedOut) {
+				out.Vetoed = true
+				if c.deps.Logger != nil {
+					c.deps.Logger.InfoContext(ctx, "完成检查回调期间洗版超时状态已变化，中止超时归档",
+						"sub_id", latest.ID,
+						"name", latest.Name,
+						"lack_episode", latest.LackEpisode,
+						"total_episode", latest.TotalEpisode,
+						"trigger", trigger,
+					)
+				}
+				return out, nil
+			}
+			if !reTopTier {
+				latest.ArchiveReason = ArchiveReasonBestVersionTimeout
+				if latest.Note == nil {
+					latest.Note = make(map[string]any)
+				}
+				latest.Note[NoteKeyArchiveReason] = ArchiveReasonBestVersionTimeout
+			}
+		} else if !reCollected || (reWantHold && !reTopTier) || (reWantKeepBest && !reTopTier) {
 			out.Vetoed = true
 			if c.deps.Logger != nil {
 				c.deps.Logger.InfoContext(ctx, "完成检查回调期间订阅状态已变更且不再满足归档条件，中止归档",

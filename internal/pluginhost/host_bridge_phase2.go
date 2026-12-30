@@ -38,6 +38,7 @@ var protectedPluginSubscribeUpdateTopFields = map[string]struct{}{
 	"search_status":                   {},
 	"best_version_satisfied":          {},
 	"best_version_satisfied_episodes": {},
+	"archive_reason":                  {},
 	"date":                            {},
 	"lack_episode":                    {},
 }
@@ -56,6 +57,11 @@ var protectedPluginSubscribeUpdateNoteKeys = map[string]struct{}{
 	"backfill_fields":                            {},
 	"best_version_satisfied_episodes":            {},
 	"best_version_satisfied_episodes_by_version": {},
+	"best_version_started_at":                    {},
+	"best_version_last_upgrade_at":               {},
+	"best_version_elapsed_seconds":               {},
+	"best_version_paused_at":                     {},
+	"archive_reason":                             {},
 }
 
 // systemSensitiveDeletePrefixes 列出无论目录配置如何都绝对禁止插件访问或操作的宿主机系统敏感目录前缀。
@@ -1161,6 +1167,9 @@ func (m *Manager) handleHostUpdateSubscribe(w http.ResponseWriter, r *http.Reque
 	}
 	if _, exists := rawMap["filter_groups"]; exists {
 		req.FilterGroupsSet = true
+	}
+	if _, exists := rawMap["best_version_timeout_days"]; exists {
+		req.BestVersionTimeoutDaysSet = true
 	}
 
 	res, err := crud.UpdateSubscribe(r.Context(), pluginID, subID, req)
