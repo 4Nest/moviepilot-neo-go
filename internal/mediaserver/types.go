@@ -427,14 +427,21 @@ func SanitizeItemID(raw string) (string, error) {
 	return url.PathEscape(s), nil
 }
 
-// SanitizeLibraryID 校验单段媒体库 ID，拒绝控制字符、路径穿越与查询/片段注入，并对路径段做 PathEscape。
+// SanitizeLibraryID 校验单段媒体库 ID，拒绝控制字符、路径穿越（..）与路径分隔符/查询/片段/百分号注入，并对路径段做单次 PathEscape。
 func SanitizeLibraryID(raw string) (string, error) {
 	for _, r := range raw {
 		if r < 0x20 || r == 0x7f {
 			return "", ErrInvalidItemID
 		}
 	}
-	return SanitizeItemID(raw)
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 || s == "." || s == ".." || strings.Contains(s, "..") {
+		return "", ErrInvalidItemID
+	}
+	if strings.ContainsAny(s, `/\?#%`) {
+		return "", ErrInvalidItemID
+	}
+	return url.PathEscape(s), nil
 }
 
 // SanitizeImageTag 校验媒体服图片 tag 参数，阻断路径穿越与查询参数注入；空串视为未传 tag。

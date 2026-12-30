@@ -1176,17 +1176,17 @@ func (c *UgreenClient) RefreshByPaths(ctx context.Context, paths []string) error
 
 // RefreshLibrary 按媒体库 ID 精准触发单个绿联影视媒体库扫描刷新，绝不降级为全库刷新。
 func (c *UgreenClient) RefreshLibrary(ctx context.Context, libraryID string) error {
-	safeID, err := SanitizeLibraryID(libraryID)
-	if err != nil {
+	if _, err := SanitizeLibraryID(libraryID); err != nil {
 		return err
 	}
+	cleanID := strings.TrimSpace(libraryID)
 	if err := c.ensureAuthenticated(ctx, false); err != nil {
 		return err
 	}
 	if c.ActiveMode() == UgreenModeMediaService {
 		return errors.New("ugreen media_service 模式不支持按媒体库 ID 刷新")
 	}
-	return c.scanInternalLibrary(ctx, safeID)
+	return c.scanInternalLibrary(ctx, cleanID)
 }
 
 // RefreshRoot 触发绿联影视全部媒体库扫描刷新。

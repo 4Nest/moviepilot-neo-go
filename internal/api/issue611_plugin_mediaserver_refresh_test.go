@@ -70,18 +70,24 @@ func TestIssue611_RefreshModeLibraryWithLibraryIDAndRootCompat(t *testing.T) {
 	ctx := context.Background()
 
 	var (
-		embyLibHits  atomic.Int32
-		embyRootHits atomic.Int32
-		jfLibHits    atomic.Int32
-		jfRootHits   atomic.Int32
-		plexLibHits  atomic.Int32
-		plexRootHits atomic.Int32
+		embyLibHits        atomic.Int32
+		embyEscapedLibHits atomic.Int32
+		embyRootHits       atomic.Int32
+		jfLibHits          atomic.Int32
+		jfEscapedLibHits   atomic.Int32
+		jfRootHits         atomic.Int32
+		plexLibHits        atomic.Int32
+		plexEscapedLibHits atomic.Int32
+		plexRootHits       atomic.Int32
 	)
 
 	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/emby/Items/12345/Refresh":
 			embyLibHits.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/emby/Items/lib%20123/Refresh" && r.URL.Path == "/emby/Items/lib 123/Refresh":
+			embyEscapedLibHits.Add(1)
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && r.URL.Path == "/emby/Items/no-such-lib/Refresh":
 			http.Error(w, "not found", http.StatusNotFound)
@@ -99,6 +105,9 @@ func TestIssue611_RefreshModeLibraryWithLibraryIDAndRootCompat(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/Items/jf-lib-01/Refresh":
 			jfLibHits.Add(1)
 			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/Items/lib%20123/Refresh" && r.URL.Path == "/Items/lib 123/Refresh":
+			jfEscapedLibHits.Add(1)
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && r.URL.Path == "/Library/Refresh":
 			jfRootHits.Add(1)
 			w.WriteHeader(http.StatusNoContent)
@@ -112,6 +121,9 @@ func TestIssue611_RefreshModeLibraryWithLibraryIDAndRootCompat(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/library/sections/3/refresh":
 			plexLibHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/library/sections/lib%20123/refresh" && r.URL.Path == "/library/sections/lib 123/refresh":
+			plexEscapedLibHits.Add(1)
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodGet && r.URL.Path == "/library/sections/all/refresh":
 			plexRootHits.Add(1)
@@ -176,6 +188,26 @@ func TestIssue611_RefreshModeLibraryWithLibraryIDAndRootCompat(t *testing.T) {
 	}
 	if plexLibHits.Load() != 1 || plexRootHits.Load() != 0 {
 		t.Fatalf("Plex 应仅调用 section 刷新 1 次且不调用 RefreshRoot: lib=%d root=%d", plexLibHits.Load(), plexRootHits.Load())
+	}
+
+	// 1b. 含需 URL 转义字符的 library_id（如 "lib 123"）：adapter -> 客户端仅单次正确编码，不被双重校验误拒
+	for _, srvName := range []string{"Emby-A", "Jellyfin-A", "Plex-A"} {
+		res, err = adapter.Refresh(ctx, pluginsdk.MediaServerRefreshRequest{
+			Server:    srvName,
+			Mode:      pluginsdk.RefreshModeLibrary,
+			LibraryID: " lib 123 ",
+		})
+		if err != nil || res == nil || !res.Success || !strings.Contains(res.Message, "lib 123") {
+			t.Fatalf("%s 含空格 library_id 应单次编码成功且 Message 保留原值: res=%+v err=%v", srvName, res, err)
+		}
+	}
+	if embyEscapedLibHits.Load() != 1 || jfEscapedLibHits.Load() != 1 || plexEscapedLibHits.Load() != 1 {
+		t.Fatalf("含空格 library_id 应在各端单次编码命中: emby=%d jf=%d plex=%d",
+			embyEscapedLibHits.Load(), jfEscapedLibHits.Load(), plexEscapedLibHits.Load())
+	}
+	if embyRootHits.Load() != 0 || jfRootHits.Load() != 0 || plexRootHits.Load() != 0 {
+		t.Fatalf("含空格 library_id 绝不应触发 RefreshRoot: emby=%d jf=%d plex=%d",
+			embyRootHits.Load(), jfRootHits.Load(), plexRootHits.Load())
 	}
 
 	// 2. 非法 library_id 必须拒绝，且不触发任何上游请求

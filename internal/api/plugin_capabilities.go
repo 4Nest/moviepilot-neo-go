@@ -3955,11 +3955,9 @@ func (a *pluginMediaServerRefreshAdapter) Refresh(ctx context.Context, req plugi
 		}
 		libraryID := strings.TrimSpace(req.LibraryID)
 		if libraryID != "" {
-			safeLibID, err := mediaserver.SanitizeLibraryID(libraryID)
-			if err != nil {
+			if _, err := mediaserver.SanitizeLibraryID(libraryID); err != nil {
 				return nil, fmt.Errorf("非法的 library_id: %w", err)
 			}
-			libraryID = safeLibID
 		}
 		store := a.refreshStore()
 		if store == nil {
