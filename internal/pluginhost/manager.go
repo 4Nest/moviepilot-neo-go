@@ -320,6 +320,8 @@ type Manager struct {
 	publicRateLimiter            *publicRouteRateLimiter
 	siteUserDataRefreshGuardOnce sync.Once
 	siteUserDataRefreshGuard     *siteUserDataRefreshGuard
+	commandReplySessionsOnce     sync.Once
+	commandReplySessions         *commandReplySessionStore
 
 	storageMoveMu    sync.Mutex
 	storageMoveHooks *storageMoveHooks // 仅供包内单测注入 EXDEV/失败钩子，生产为 nil
@@ -369,6 +371,7 @@ func NewManager(cfg Config, caps Capabilities) (*Manager, error) {
 		safetySnapshots:            newTransferSafetySnapshotStore(),
 		publicRateLimiter:          newPublicRouteRateLimiter(),
 		siteUserDataRefreshGuard:   newSiteUserDataRefreshGuard(),
+		commandReplySessions:       newCommandReplySessionStore(),
 	}
 
 	// 将宿主真实的 ConfigDir 与 PluginsDir 同步给下载器网关，确保自定义插件目录同样受硬底线保护
@@ -455,6 +458,18 @@ func (m *Manager) notifyLifecycle(pluginID, event string) {
 			cb(pluginID, event)
 		}
 	}
+}
+
+func (m *Manager) commandReplyStore() *commandReplySessionStore {
+	if m == nil {
+		return nil
+	}
+	m.commandReplySessionsOnce.Do(func() {
+		if m.commandReplySessions == nil {
+			m.commandReplySessions = newCommandReplySessionStore()
+		}
+	})
+	return m.commandReplySessions
 }
 
 // PIDDir 返回当前宿主存放孤儿回收 pidfile 的目录路径。

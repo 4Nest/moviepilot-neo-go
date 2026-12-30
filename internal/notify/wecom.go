@@ -440,7 +440,11 @@ func (w *WeComClient) Send(ctx context.Context, msg domain.NotificationMessage) 
 		}
 		toUser = uid
 	} else {
-		toUser = w.resolveToUser(msg.UserID)
+		target := strings.TrimSpace(msg.UserID)
+		if target == "" {
+			target = strings.TrimSpace(msg.ChatID)
+		}
+		toUser = w.resolveToUser(target)
 	}
 
 	switch w.msgType {
