@@ -37,6 +37,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo/extmodel"
 	"github.com/4Nest/moviepilot-neo-go/internal/notify"
+	"github.com/4Nest/moviepilot-neo-go/internal/strm"
 )
 
 var publicSettingKeys = map[string]bool{
@@ -186,12 +187,12 @@ func (s *Server) handleSystemGlobalUser(w http.ResponseWriter, r *http.Request) 
 	tvFmt := s.deps.Config.GetString(ctx, "TV_RENAME_FORMAT", "")
 	siteAuthenticated, siteAuthLevel, primarySite, siteAuthManaged := s.siteAuthSummary(ctx)
 	info := map[string]any{
-		"RECOGNIZE_SOURCE":            s.deps.Config.GetString(ctx, "RECOGNIZE_SOURCE", "themoviedb"),
+		"RECOGNIZE_SOURCE":             s.deps.Config.GetString(ctx, "RECOGNIZE_SOURCE", "themoviedb"),
 		"TV_RENAME_FORMAT_HAS_VARIANT": strings.Contains(tvFmt, "variant"),
-		"site_authenticated":          siteAuthenticated,
-		"site_auth_level":             siteAuthLevel,
-		"site_auth_primary_site":      primarySite,
-		"site_auth_managed":           siteAuthManaged,
+		"site_authenticated":           siteAuthenticated,
+		"site_auth_level":              siteAuthLevel,
+		"site_auth_primary_site":       primarySite,
+		"site_auth_managed":            siteAuthManaged,
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: info})
 }
@@ -462,6 +463,7 @@ var u115StrmAllowedKeys = map[string]bool{
 	"audit_12libs_cron":           true,
 	"staging_prefixes":            true,
 	"custom_mappings":             true,
+	"strm_filter":                 true,
 	"channel_priority":            true,
 	"api_qps":                     true,
 	"downurl_qps":                 true,
@@ -1046,6 +1048,24 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				delete(cfgMap, "public_url")
+			}
+			if rawSF, hasSF := cfgMap["strm_filter"]; hasSF && rawSF != nil {
+				if b, merr := json.Marshal(rawSF); merr == nil {
+					var sf strm.StrmFilterConfig
+					if json.Unmarshal(b, &sf) == nil {
+						norm, ferr := strm.NormalizeStrmFilterConfig(sf)
+						if ferr != nil {
+							writeDetailError(w, http.StatusBadRequest, ferr.Error())
+							return
+						}
+						if b2, merr2 := json.Marshal(norm); merr2 == nil {
+							var anyNorm any
+							if json.Unmarshal(b2, &anyNorm) == nil {
+								cfgMap["strm_filter"] = anyNorm
+							}
+						}
+					}
+				}
 			}
 			val = sanitizeU115StrmConfigMap(cfgMap)
 		}
@@ -2655,10 +2675,10 @@ func (s *Server) handleDiagnoseFilterRules(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleRuleTestPK(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var req struct {
-		ProfileName   string                           `json:"profile_name"`
-		Scene         string                           `json:"scene,omitempty"`
-		Profile       *domain.StructuredFilterProfile  `json:"profile,omitempty"`
-		InlineProfile *domain.StructuredFilterProfile  `json:"inline_profile,omitempty"`
+		ProfileName   string                          `json:"profile_name"`
+		Scene         string                          `json:"scene,omitempty"`
+		Profile       *domain.StructuredFilterProfile `json:"profile,omitempty"`
+		InlineProfile *domain.StructuredFilterProfile `json:"inline_profile,omitempty"`
 		Candidates    []struct {
 			Title       string  `json:"title"`
 			Subtitle    string  `json:"subtitle,omitempty"`

@@ -96,6 +96,7 @@ interface StrmGenerateStatus {
   unchanged: number
   skipped_bdmv: number
   skipped_staging: number
+  skipped_filtered: number
   cleaned_orphans: number
   errors: number
   last_error?: string
@@ -817,6 +818,7 @@ export function StrmManagementTab({
                 <span>更新 {gen.updated}</span>
                 <span>未变 {gen.unchanged}</span>
                 {gen.skipped_bdmv > 0 && <span>跳过 BDMV {gen.skipped_bdmv}</span>}
+                {gen.skipped_filtered > 0 && <span>过滤跳过 {gen.skipped_filtered}</span>}
                 {gen.cleaned_orphans > 0 && <span className="text-[var(--status-warn)]">清孤儿 {gen.cleaned_orphans}</span>}
                 {gen.errors > 0 && <span className="text-[var(--status-err)]">错误 {gen.errors}</span>}
               </div>

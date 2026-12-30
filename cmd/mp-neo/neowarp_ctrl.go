@@ -425,14 +425,14 @@ func (c *neoWarpController) stopAllLocked(ctx context.Context) {
 		wg.Add(1)
 		go func(inst *neoWarpInstance) {
 			defer wg.Done()
+			shutdownCtx := ctx
+			if shutdownCtx == nil {
+				shutdownCtx = context.Background()
+			}
 			if inst.unregCaches != nil {
 				inst.unregCaches()
 			}
 			if inst.server != nil {
-				shutdownCtx := ctx
-				if shutdownCtx == nil {
-					shutdownCtx = context.Background()
-				}
 				if err := inst.server.Shutdown(shutdownCtx); err != nil {
 					_ = inst.server.Close()
 				}
@@ -443,7 +443,7 @@ func (c *neoWarpController) stopAllLocked(ctx context.Context) {
 			if inst.serveDone != nil {
 				select {
 				case <-inst.serveDone:
-				case <-ctx.Done():
+				case <-shutdownCtx.Done():
 				}
 			}
 			if inst.proxy != nil {

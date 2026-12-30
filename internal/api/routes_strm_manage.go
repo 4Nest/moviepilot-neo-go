@@ -76,12 +76,13 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		StrmOutputDir        *string `json:"strm_output_dir"`
-		StrmURLTemplate      *string `json:"strm_url_template"`
-		PublicURL            *string `json:"public_url"`
-		StrmFollowSubtitles  *bool   `json:"strm_follow_subtitles"`
-		LifeEventIntervalSec *int    `json:"lifeevent_interval_sec"`
-		Audit12LibsCron      *string `json:"audit_12libs_cron"`
+		StrmOutputDir        *string                `json:"strm_output_dir"`
+		StrmURLTemplate      *string                `json:"strm_url_template"`
+		PublicURL            *string                `json:"public_url"`
+		StrmFollowSubtitles  *bool                  `json:"strm_follow_subtitles"`
+		LifeEventIntervalSec *int                   `json:"lifeevent_interval_sec"`
+		Audit12LibsCron      *string                `json:"audit_12libs_cron"`
+		StrmFilter           *strm.StrmFilterConfig `json:"strm_filter"`
 	}
 	if err := json.Unmarshal(trimmedRaw, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("STRM 配置参数无效: %v", err))
@@ -116,10 +117,19 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	var cleanStrmFilter *strm.StrmFilterConfig
+	if req.StrmFilter != nil {
+		norm, ferr := strm.NormalizeStrmFilterConfig(*req.StrmFilter)
+		if ferr != nil {
+			writeDetailError(w, http.StatusBadRequest, ferr.Error())
+			return
+		}
+		cleanStrmFilter = &norm
+	}
 
 	ctx := r.Context()
 	strmCfgDirty := req.StrmOutputDir != nil || req.StrmURLTemplate != nil ||
-		req.StrmFollowSubtitles != nil || req.LifeEventIntervalSec != nil || req.Audit12LibsCron != nil
+		req.StrmFollowSubtitles != nil || req.LifeEventIntervalSec != nil || req.Audit12LibsCron != nil || req.StrmFilter != nil
 	if strmCfgDirty {
 		merged := make(map[string]any)
 		if raw, ok, err := s.deps.DB.GetConfig(ctx, U115StrmConfigKey); err == nil && ok && raw != nil {
@@ -151,6 +161,9 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 			if cron := strings.TrimSpace(*req.Audit12LibsCron); cron != "" {
 				merged["audit_12libs_cron"] = cron
 			}
+		}
+		if cleanStrmFilter != nil {
+			merged["strm_filter"] = *cleanStrmFilter
 		}
 		delete(merged, "public_url")
 		merged = sanitizeU115StrmConfigMap(merged)
@@ -599,6 +612,7 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		AllMappings:     rtCfg.EffectiveMappings,
 		Mode:            mode,
 		StagingPrefixes: rtCfg.StagingPrefixes,
+		Filter:          rtCfg.StrmFilter,
 	}
 	var (
 		status strm.GenerateStatus

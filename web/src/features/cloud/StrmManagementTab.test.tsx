@@ -443,7 +443,7 @@ describe('StrmManagementTab 搜索防抖、IME 组合态与 AbortSignal 回归�
               default_emby_server: 'Emby',
               emby_servers: [
                 { name: 'Emby', type: 'emby', enabled: true },
-                { name: 'PornEmby', type: 'emby', enabled: true, strm_only: true },
+                { name: 'Emby2', type: 'emby', enabled: true, strm_only: true },
               ],
             },
             mappings: [],
@@ -478,12 +478,12 @@ describe('StrmManagementTab 搜索防抖、IME 组合态与 AbortSignal 回归�
     renderStrmTab()
     const serverSelect = await screen.findByRole('combobox', { name: 'STRM 目标 Emby 服务器' })
     fireEvent.click(serverSelect)
-    fireEvent.click(await screen.findByRole('option', { name: 'PornEmby（仅 STRM）' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Emby2（仅 STRM）' }))
 
     await waitFor(() => {
       for (const endpoint of ['cloud/strm/overview', 'cloud/strm/audit', 'cloud/strm/records']) {
         const hit = [...calls].reverse().find(call => call.endpoint === endpoint)
-        expect(hit?.params?.server).toBe('PornEmby')
+        expect(hit?.params?.server).toBe('Emby2')
       }
     })
   })

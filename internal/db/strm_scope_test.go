@@ -19,7 +19,7 @@ func TestStrmScopedQueriesByRootPrefix(t *testing.T) {
 	recs := []*domain.StrmRecord{
 		{StrmPath: "/downloads6/strm/电影/a.strm", MediaRelPath: "电影/a.mkv", StorageSlug: "u115", CloudPath: "/media/电影/a.mkv", RemoteFileID: "f-a", PickCode: "p-a"},
 		{StrmPath: "/downloads6/strm/电视剧/b.strm", MediaRelPath: "电视剧/b.mkv", StorageSlug: "u115", CloudPath: "/media/电视剧/b.mkv", RemoteFileID: "f-b", PickCode: "p-b"},
-		{StrmPath: "/downloads6/strmav/日本AV/c.strm", MediaRelPath: "日本AV/c.mkv", StorageSlug: "u115", CloudPath: "/media/日本AV/c.mkv", RemoteFileID: "f-c", PickCode: "p-c"},
+		{StrmPath: "/downloads6/strm2/ShowA/c.strm", MediaRelPath: "ShowA/c.mkv", StorageSlug: "u115", CloudPath: "/media/ShowA/c.mkv", RemoteFileID: "f-c", PickCode: "p-c"},
 	}
 	for _, rec := range recs {
 		if err := d.UpsertStrmRecord(ctx, rec); err != nil {
@@ -35,9 +35,9 @@ func TestStrmScopedQueriesByRootPrefix(t *testing.T) {
 	if err != nil || mainCnt != 2 {
 		t.Fatalf("CountStrmRecordsScoped(main) = %d, err=%v", mainCnt, err)
 	}
-	avCnt, err := d.CountStrmRecordsScoped(ctx, []string{"/downloads6/strmav"})
+	avCnt, err := d.CountStrmRecordsScoped(ctx, []string{"/downloads6/strm2"})
 	if err != nil || avCnt != 1 {
-		t.Fatalf("CountStrmRecordsScoped(strmav) = %d, err=%v", avCnt, err)
+		t.Fatalf("CountStrmRecordsScoped(strm2) = %d, err=%v", avCnt, err)
 	}
 
 	scopedList, err := d.ListStrmRecordsFilteredScoped(ctx, "", "", []string{"/downloads6/strm"}, 50, 0)
@@ -49,8 +49,8 @@ func TestStrmScopedQueriesByRootPrefix(t *testing.T) {
 			t.Fatalf("作用域列表混入其他根: %s", rec.StrmPath)
 		}
 	}
-	if list, err := d.ListStrmRecordsFilteredScoped(ctx, "", "", []string{"/downloads6/strmav"}, 50, 0); err != nil || len(list) != 1 {
-		t.Fatalf("ListStrmRecordsFilteredScoped(strmav) len=%d err=%v", len(list), err)
+	if list, err := d.ListStrmRecordsFilteredScoped(ctx, "", "", []string{"/downloads6/strm2"}, 50, 0); err != nil || len(list) != 1 {
+		t.Fatalf("ListStrmRecordsFilteredScoped(strm2) len=%d err=%v", len(list), err)
 	}
 
 	ready, pending, failed, err := d.CountStrmRecordMediaInfoStatsScoped(ctx, []string{"/downloads6/strm"})

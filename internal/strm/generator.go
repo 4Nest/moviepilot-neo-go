@@ -72,31 +72,33 @@ const (
 
 // GenerateRequest 表示一次单目录或多映射全量 STRM 扫描生成请求。
 type GenerateRequest struct {
-	Mappings        []SyncMapping `json:"mappings"`
-	AllMappings     []SyncMapping `json:"all_mappings,omitempty"` // 可选全量映射清单，用于共享 strm_dir 下单目录 sync_clean 识别兄弟映射防止误删
-	Mode            GenerateMode  `json:"mode"`                   // incremental | overwrite | sync_clean
-	StagingPrefixes []string      `json:"staging_prefixes,omitempty"`
+	Mappings        []SyncMapping    `json:"mappings"`
+	AllMappings     []SyncMapping    `json:"all_mappings,omitempty"` // 可选全量映射清单，用于共享 strm_dir 下单目录 sync_clean 识别兄弟映射防止误删
+	Mode            GenerateMode     `json:"mode"`                   // incremental | overwrite | sync_clean
+	StagingPrefixes []string         `json:"staging_prefixes,omitempty"`
+	Filter          StrmFilterConfig `json:"filter,omitempty"`
 }
 
 // GenerateStatus 描述当前/最近一次 STRM 生成任务的实时进度快照。
 type GenerateStatus struct {
-	Running        bool      `json:"running"`
-	Mode           string    `json:"mode"`
-	CurrentDir     string    `json:"current_dir,omitempty"`
-	MappingsTotal  int       `json:"mappings_total"`
-	MappingsDone   int       `json:"mappings_done"`
-	ScannedDirs    int       `json:"scanned_dirs"`
-	ScannedFiles   int       `json:"scanned_files"`
-	Created        int       `json:"created"`
-	Updated        int       `json:"updated"`
-	Unchanged      int       `json:"unchanged"`
-	SkippedBDMV    int       `json:"skipped_bdmv"`
-	SkippedStaging int       `json:"skipped_staging"`
-	CleanedOrphans int       `json:"cleaned_orphans"`
-	Errors         int       `json:"errors"`
-	LastError      string    `json:"last_error,omitempty"`
-	StartedAt      time.Time `json:"started_at,omitempty"`
-	FinishedAt     time.Time `json:"finished_at,omitempty"`
+	Running         bool      `json:"running"`
+	Mode            string    `json:"mode"`
+	CurrentDir      string    `json:"current_dir,omitempty"`
+	MappingsTotal   int       `json:"mappings_total"`
+	MappingsDone    int       `json:"mappings_done"`
+	ScannedDirs     int       `json:"scanned_dirs"`
+	ScannedFiles    int       `json:"scanned_files"`
+	Created         int       `json:"created"`
+	Updated         int       `json:"updated"`
+	Unchanged       int       `json:"unchanged"`
+	SkippedBDMV     int       `json:"skipped_bdmv"`
+	SkippedStaging  int       `json:"skipped_staging"`
+	SkippedFiltered int       `json:"skipped_filtered"`
+	CleanedOrphans  int       `json:"cleaned_orphans"`
+	Errors          int       `json:"errors"`
+	LastError       string    `json:"last_error,omitempty"`
+	StartedAt       time.Time `json:"started_at,omitempty"`
+	FinishedAt      time.Time `json:"finished_at,omitempty"`
 }
 
 // SupportedStrmVideoExts 定义生成 .strm 所识别的视频扩展名集合（不含 .iso 与原盘碎片单独盲扫）。
@@ -327,6 +329,9 @@ func (g *Generator) StartAsync(parentCtx context.Context, req GenerateRequest) (
 	if mode == "" {
 		mode = GenerateModeIncremental
 	}
+	if _, err := NormalizeStrmFilterConfig(req.Filter); err != nil {
+		return GenerateStatus{}, err
+	}
 
 	g.mu.Lock()
 	if g.status.Running {
@@ -364,6 +369,9 @@ func (g *Generator) RunSync(ctx context.Context, req GenerateRequest) (GenerateS
 	if mode == "" {
 		mode = GenerateModeIncremental
 	}
+	if _, err := NormalizeStrmFilterConfig(req.Filter); err != nil {
+		return GenerateStatus{}, err
+	}
 	g.mu.Lock()
 	if g.status.Running {
 		st := g.status
@@ -387,6 +395,7 @@ func (g *Generator) RunSync(ctx context.Context, req GenerateRequest) (GenerateS
 
 func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode GenerateMode) error {
 	modeLabel := generateModeLabel(mode)
+	compiledFilter, filterErr := newCompiledStrmFilter(req.Filter)
 	if g.logger != nil {
 		g.logger.InfoContext(ctx, fmt.Sprintf("开始 STRM 扫描生成任务（模式=%s，目录映射 %d 个）", modeLabel, len(req.Mappings)),
 			"mode", string(mode),
@@ -408,7 +417,7 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 			if elapsedMs < 0 {
 				elapsedMs = 0
 			}
-			skipped := st.Unchanged + st.SkippedBDMV + st.SkippedStaging
+			skipped := st.Unchanged + st.SkippedBDMV + st.SkippedStaging + st.SkippedFiltered
 			canceled := errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 			attrs := []any{
 				"mode", st.Mode,
@@ -423,6 +432,7 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 				"skipped", skipped,
 				"skipped_bdmv", st.SkippedBDMV,
 				"skipped_staging", st.SkippedStaging,
+				"skipped_filtered", st.SkippedFiltered,
 				"cleaned_orphans", st.CleanedOrphans,
 				"errors", st.Errors,
 				"span_ms", elapsedMs,
@@ -444,6 +454,10 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 			}
 		}
 	}()
+	if filterErr != nil {
+		g.recordError(filterErr)
+		return filterErr
+	}
 
 	type rootCleanAgg struct {
 		root      string
@@ -480,7 +494,7 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 			return err
 		}
 		beforeErrCount := g.Status().Errors
-		strmRoot, generated, hadListErr, err := g.scanSingleMapping(ctx, m, mode, req.StagingPrefixes, existingByPath)
+		strmRoot, generated, hadListErr, err := g.scanSingleMapping(ctx, m, mode, req.StagingPrefixes, existingByPath, compiledFilter)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -863,7 +877,7 @@ func strmRecordMatches(existing, want *domain.StrmRecord) bool {
 	return true
 }
 
-func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode GenerateMode, stagingPrefixes []string, existingByPath map[string]*domain.StrmRecord) (string, map[string]bool, bool, error) {
+func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode GenerateMode, stagingPrefixes []string, existingByPath map[string]*domain.StrmRecord, filter *compiledStrmFilter) (string, map[string]bool, bool, error) {
 	if server := strings.TrimSpace(m.EmbyServer); server != "" {
 		ctx = WithRefreshServer(ctx, server)
 	}
@@ -1114,6 +1128,12 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 			g.mu.Unlock()
 
 			if strings.HasPrefix(ch.Name, ".") || !IsSupportedStrmVideoExt(ch.Name) {
+				continue
+			}
+			if !filter.allow(ch.Name, ch.Path, ch.Size) {
+				g.mu.Lock()
+				g.status.SkippedFiltered++
+				g.mu.Unlock()
 				continue
 			}
 			strmOut, strmContent, strmRec, notifyRec, miPending, werr := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, "", canBatchStrm || canBatchStrmEvicted, canBatchMI, existingByPath)

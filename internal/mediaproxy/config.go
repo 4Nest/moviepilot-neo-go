@@ -64,14 +64,14 @@ func (i InstanceConfig) IsEnabled() bool {
 
 // Config 定义 Neo-Warp 反代引擎的全部运行配置与 L0 窄接口依赖。
 type Config struct {
-	Enabled         bool   `json:"enabled"`
-	ListenAddr      string `json:"listen_addr"`
-	ServerName      string `json:"server_name"`
-	ServerType               string `json:"server_type"`                           // 支持 "emby" | "jellyfin" | "ugreen"（严禁 "plex"）
-	UpstreamURL              string `json:"upstream_url"`
-	UpstreamInsecureSkipVerify bool `json:"upstream_insecure_skip_verify,omitempty"` // 兼容绿联 9443 等局域网自签 HTTPS 上游
-	DefaultStorage           string `json:"default_storage"`
-	SigningSecret   string `json:"-"` // HMAC-SHA256 签发 neo_sig；严禁明文外泄
+	Enabled                    bool   `json:"enabled"`
+	ListenAddr                 string `json:"listen_addr"`
+	ServerName                 string `json:"server_name"`
+	ServerType                 string `json:"server_type"` // 支持 "emby" | "jellyfin" | "ugreen"（严禁 "plex"）
+	UpstreamURL                string `json:"upstream_url"`
+	UpstreamInsecureSkipVerify bool   `json:"upstream_insecure_skip_verify,omitempty"` // 兼容绿联 9443 等局域网自签 HTTPS 上游
+	DefaultStorage             string `json:"default_storage"`
+	SigningSecret              string `json:"-"` // HMAC-SHA256 签发 neo_sig；严禁明文外泄
 
 	// 起播加速核心开关
 	BlockFFprobeOnHit       bool          `json:"block_ffprobe_on_hit"`
@@ -95,12 +95,12 @@ type Config struct {
 	ExternalPlayerURL    string `json:"external_player_url,omitempty"`
 
 	// 边缘缓存与 Emby 字幕样式增强
-	ImageCacheTTL        time.Duration `json:"image_cache_ttl"`
-	ImageCacheMaxBytes   int64         `json:"image_cache_max_bytes"`
-	SubtitleCacheTTL     time.Duration `json:"subtitle_cache_ttl"`
-	SubtitleCacheMaxBytes int64        `json:"subtitle_cache_max_bytes"`
-	EnableEmbySRTToASS   bool          `json:"enable_emby_srt_to_ass"`
-	ASSStyleHeader       string        `json:"ass_style_header,omitempty"`
+	ImageCacheTTL         time.Duration `json:"image_cache_ttl"`
+	ImageCacheMaxBytes    int64         `json:"image_cache_max_bytes"`
+	SubtitleCacheTTL      time.Duration `json:"subtitle_cache_ttl"`
+	SubtitleCacheMaxBytes int64         `json:"subtitle_cache_max_bytes"`
+	EnableEmbySRTToASS    bool          `json:"enable_emby_srt_to_ass"`
+	ASSStyleHeader        string        `json:"ass_style_header,omitempty"`
 
 	// 客户端 UA 过滤器
 	ClientFilterMode     ClientFilterMode `json:"client_filter_mode"`
@@ -175,9 +175,6 @@ func (c Config) EffectiveInstances() []InstanceConfig {
 			}
 			if strings.TrimSpace(out[i].ServerType) == "" {
 				out[i].ServerType = "emby"
-			}
-			if strings.TrimSpace(out[i].ServerName) == "" {
-				out[i].ServerName = strings.TrimSpace(c.ServerName)
 			}
 			if strings.TrimSpace(out[i].Name) == "" {
 				if strings.TrimSpace(out[i].ServerName) != "" {

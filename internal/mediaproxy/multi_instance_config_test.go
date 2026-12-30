@@ -13,7 +13,7 @@ func multiInstanceBaseConfig() Config {
 		Instances: []InstanceConfig{
 			{
 				ID:          "main",
-				Name:        "主 Emby",
+				Name:        "Emby 1",
 				ListenAddr:  "127.0.0.1:8097",
 				ServerName:  "Emby",
 				ServerType:  "emby",
@@ -21,9 +21,9 @@ func multiInstanceBaseConfig() Config {
 			},
 			{
 				ID:          "porn",
-				Name:        "PornEmby",
+				Name:        "Emby2",
 				ListenAddr:  "127.0.0.1:8909",
-				ServerName:  "PornEmby",
+				ServerName:  "Emby2",
 				ServerType:  "emby",
 				UpstreamURL: "http://127.0.0.1:8099",
 			},
@@ -58,6 +58,24 @@ func TestEffectiveInstancesLegacyCompat(t *testing.T) {
 	}
 	if legacy.EffectiveInstances()[0].ID != "default" {
 		t.Fatalf("EffectiveInstances 不应修改原配置")
+	}
+}
+
+func TestEffectiveInstancesDoesNotLeakOuterServerName(t *testing.T) {
+	cfg := Config{
+		Enabled:    true,
+		ServerType: "emby",
+		ServerName: "LeakedOuterName",
+		Instances: []InstanceConfig{
+			{ID: "a", ListenAddr: ":1", UpstreamURL: "http://127.0.0.1:9"},
+			{ID: "b", ListenAddr: ":2", UpstreamURL: "http://127.0.0.1:10"},
+		},
+	}
+	instances := cfg.EffectiveInstances()
+	for _, inst := range instances {
+		if inst.ServerName != "" {
+			t.Fatalf("显式 instances 模式不得用外层 ServerName 回填子实例: %+v", inst)
+		}
 	}
 }
 

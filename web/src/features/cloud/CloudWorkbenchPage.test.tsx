@@ -2343,4 +2343,37 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
       expect(modHits.some(m => m.id === 'strm-lifeevent')).toBe(true)
     }
   })
+
+  it('STRM 同步过滤参数：屏蔽词/黑名单/白名单/最小体积保存进 strm_filter', async () => {
+    mockDefaultCloudApis()
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
+    renderCloud('/cloud?tab=settings')
+
+    fireEvent.click(await screen.findByRole('button', { name: /STRM 生成与路径模板/ }))
+    const excludeInput = await screen.findByLabelText('屏蔽词（每行一个）')
+    expect(excludeInput).not.toBeDisabled()
+    fireEvent.change(excludeInput, { target: { value: '预告\n花絮' } })
+    fireEvent.change(screen.getByLabelText('黑名单正则（每行一个）'), { target: { value: '\\.sample\\.' } })
+    fireEvent.change(screen.getByLabelText('白名单正则（每行一个）'), { target: { value: '\\.(mkv|mp4)$' } })
+    fireEvent.change(screen.getByLabelText('最小体积'), { target: { value: '100' } })
+    fireEvent.change(screen.getByLabelText('最大体积'), { target: { value: '5000' } })
+
+    const saveBar = await screen.findByRole('region', { name: '未保存更改' })
+    fireEvent.click(within(saveBar).getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      const call = postSpy.mock.calls.find(([endpoint]) => endpoint === 'system/setting/U115StrmConfig')
+      expect(call).toBeTruthy()
+      expect(call![1]).toEqual(
+        expect.objectContaining({
+          strm_filter: {
+            exclude_words: ['预告', '花絮'],
+            blacklist: ['\\.sample\\.'],
+            whitelist: ['\\.(mkv|mp4)$'],
+            min_size_mb: 100,
+            max_size_mb: 5000,
+          },
+        }),
+      )
+    })
+  })
 })

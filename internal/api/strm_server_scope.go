@@ -64,6 +64,10 @@ func resolveStrmServerScope(rtCfg StrmRuntimeConfig, rawServer string) strmServe
 	if strings.TrimSpace(rtCfg.StrmOutputDir) != "" {
 		defaultRoot = filepath.Clean(rtCfg.StrmOutputDir)
 	}
+	rootAllowed := func(candidate string) bool {
+		candidate = strings.TrimSpace(candidate)
+		return candidate != "" && !candidateTooBroadForScope(candidate, rtCfg.EffectiveMappings, seenIDs)
+	}
 	root := ""
 	if defaultRoot != "" {
 		allUnderDefault := true
@@ -73,16 +77,16 @@ func resolveStrmServerScope(rtCfg StrmRuntimeConfig, rawServer string) strmServe
 				break
 			}
 		}
-		if allUnderDefault {
+		if allUnderDefault && rootAllowed(defaultRoot) {
 			root = defaultRoot
 		}
 	}
-	if root == "" && len(scopeDirs) == 1 {
+	if root == "" && len(scopeDirs) == 1 && rootAllowed(scopeDirs[0]) {
 		root = scopeDirs[0]
 	}
 	if root == "" {
 		candidate := commonParentPath(scopeDirs)
-		if candidate != "" && !candidateTooBroadForScope(candidate, rtCfg.EffectiveMappings, seenIDs) {
+		if rootAllowed(candidate) {
 			root = candidate
 		}
 	}
@@ -101,15 +105,18 @@ func resolveStrmServerScope(rtCfg StrmRuntimeConfig, rawServer string) strmServe
 			rel := ""
 			for _, r := range scope.Roots {
 				if domain.PathSameOrUnder(dir, r) {
-					if rr, err := filepath.Rel(r, dir); err == nil && rr != "." {
-						rel = filepath.ToSlash(rr)
+					if rr, err := filepath.Rel(r, dir); err == nil {
+						if rr == "." {
+							rel = filepath.Base(dir)
+						} else {
+							rel = filepath.ToSlash(rr)
+						}
 						break
 					}
 				}
 			}
 			if rel == "" {
-				rel = strings.TrimSpace(strings.ReplaceAll(dir, "\\", "/"))
-				rel = strings.Trim(rel, "/")
+				rel = filepath.Base(dir)
 			}
 			if rel != "" {
 				if _, dup := seen[rel]; !dup {
@@ -122,7 +129,7 @@ func resolveStrmServerScope(rtCfg StrmRuntimeConfig, rawServer string) strmServe
 	}
 	if len(partitions) == 0 {
 		partitions = []string{"其他"}
-	} else if partitions[len(partitions)-1] != "其他" {
+	} else if len(partitions) > 1 && partitions[len(partitions)-1] != "其他" {
 		partitions = append(partitions, "其他")
 	}
 	scope.Partitions = partitions

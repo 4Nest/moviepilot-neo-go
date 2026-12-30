@@ -375,6 +375,11 @@ interface StrmPolicyForm {
   lifeevent_interval_sec: number
   audit_12libs_cron: string
   strm_follow_subtitles: boolean
+  strm_filter_exclude_words: string
+  strm_filter_blacklist: string
+  strm_filter_whitelist: string
+  strm_filter_min_size_mb: number
+  strm_filter_max_size_mb: number
 }
 
 function hasControlChar(raw: string): boolean {
@@ -522,6 +527,26 @@ const DEFAULT_STRM_POLICY: StrmPolicyForm = {
   lifeevent_interval_sec: 120,
   audit_12libs_cron: '0 4 * * *',
   strm_follow_subtitles: true,
+  strm_filter_exclude_words: '',
+  strm_filter_blacklist: '',
+  strm_filter_whitelist: '',
+  strm_filter_min_size_mb: 0,
+  strm_filter_max_size_mb: 0,
+}
+
+function buildStrmFilterPayload(policy: StrmPolicyForm) {
+  const splitLines = (raw: string) =>
+    raw
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean)
+  return {
+    exclude_words: splitLines(policy.strm_filter_exclude_words),
+    blacklist: splitLines(policy.strm_filter_blacklist),
+    whitelist: splitLines(policy.strm_filter_whitelist),
+    min_size_mb: Math.max(0, Math.floor(Number(policy.strm_filter_min_size_mb) || 0)),
+    max_size_mb: Math.max(0, Math.floor(Number(policy.strm_filter_max_size_mb) || 0)),
+  }
 }
 
 const DEFAULT_RATE_FORM: Cloud115RateForm = {
@@ -1171,6 +1196,10 @@ export default function CloudWorkbenchPage() {
           : DEFAULT_RATE_FORM.multi_playback
       const rawMultiTempDir = String(mergedObj.multi_playback_temp_dir || '').trim() || DEFAULT_RATE_FORM.multi_playback_temp_dir
       const rawMultiDelay = Number(mergedObj.multi_playback_delete_delay)
+      const sfObj = (u115StrmObj.strm_filter && typeof u115StrmObj.strm_filter === 'object'
+        ? u115StrmObj.strm_filter
+        : {}) as Record<string, any>
+      const joinSfLines = (v: any) => (Array.isArray(v) ? v.map((x: any) => String(x)).join('\n') : '')
 
       return {
         rawU115StrmConfig: u115StrmObj as Record<string, any>,
@@ -1209,6 +1238,11 @@ export default function CloudWorkbenchPage() {
             typeof u115StrmObj.strm_follow_subtitles === 'boolean'
               ? u115StrmObj.strm_follow_subtitles
               : DEFAULT_STRM_POLICY.strm_follow_subtitles,
+          strm_filter_exclude_words: joinSfLines(sfObj.exclude_words),
+          strm_filter_blacklist: joinSfLines(sfObj.blacklist),
+          strm_filter_whitelist: joinSfLines(sfObj.whitelist),
+          strm_filter_min_size_mb: Math.max(0, Math.floor(Number(sfObj.min_size_mb) || 0)),
+          strm_filter_max_size_mb: Math.max(0, Math.floor(Number(sfObj.max_size_mb) || 0)),
         } satisfies StrmPolicyForm,
       }
     },
@@ -1906,6 +1940,7 @@ export default function CloudWorkbenchPage() {
         strm_follow_subtitles: Boolean(snapshot.strm_follow_subtitles),
         lifeevent_interval_sec: interval,
         audit_12libs_cron: snapshot.audit_12libs_cron.trim() || DEFAULT_STRM_POLICY.audit_12libs_cron,
+        strm_filter: buildStrmFilterPayload(snapshot),
       }
       // 仅在用户显式修改对外地址时才提交 public_url，避免未修改时提交空字符串覆盖后端 MP_PUBLIC_URL
       if (publicUrlChanged) {
@@ -2392,6 +2427,7 @@ export default function CloudWorkbenchPage() {
       strm_follow_subtitles: Boolean(policy.strm_follow_subtitles),
       lifeevent_interval_sec: interval,
       audit_12libs_cron: policy.audit_12libs_cron.trim() || DEFAULT_STRM_POLICY.audit_12libs_cron,
+      strm_filter: buildStrmFilterPayload(policy),
     }
   }
 
@@ -5098,6 +5134,79 @@ export default function CloudWorkbenchPage() {
                       onCheckedChange={checked => setStrmPolicy(prev => ({ ...prev, strm_follow_subtitles: checked }))}
                     />
                   </label>
+
+                  <div className="pt-4 border-t border-[var(--mp-hairline)] space-y-4">
+                    <div className="min-w-0">
+                      <h3 className="text-[13px] font-semibold text-[var(--fg-primary)]">STRM 同步过滤参数</h3>
+                      <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
+                        扫描云端目录时过滤文件：屏蔽词按文件名/路径子串（不区分大小写）匹配；黑名单/白名单为正则；白名单非空时只保留命中项。
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                      <div>
+                        <Label htmlFor={`${formId}-strm-filter-exclude`}>屏蔽词（每行一个）</Label>
+                        <Textarea
+                          id={`${formId}-strm-filter-exclude`}
+                          disabled={!strmConfigReady}
+                          value={strmPolicy.strm_filter_exclude_words}
+                          onChange={e => setStrmPolicy(prev => ({ ...prev, strm_filter_exclude_words: e.target.value }))}
+                          rows={3}
+                          placeholder="例如 预告&#10;花絮"
+                          className="text-xs"
+                        />
+                      </div>
+                      <div>
+                        <Label htmlFor={`${formId}-strm-filter-blacklist`}>黑名单正则（每行一个）</Label>
+                        <Textarea
+                          id={`${formId}-strm-filter-blacklist`}
+                          disabled={!strmConfigReady}
+                          value={strmPolicy.strm_filter_blacklist}
+                          onChange={e => setStrmPolicy(prev => ({ ...prev, strm_filter_blacklist: e.target.value }))}
+                          rows={3}
+                          placeholder="例如 \\.sample\\.|trailer"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <Label htmlFor={`${formId}-strm-filter-whitelist`}>白名单正则（每行一个）</Label>
+                        <Textarea
+                          id={`${formId}-strm-filter-whitelist`}
+                          disabled={!strmConfigReady}
+                          value={strmPolicy.strm_filter_whitelist}
+                          onChange={e => setStrmPolicy(prev => ({ ...prev, strm_filter_whitelist: e.target.value }))}
+                          rows={3}
+                          placeholder="留空 = 不启用；非空时只保留命中项"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <Label htmlFor={`${formId}-strm-filter-min-size`}>最小体积</Label>
+                        <NumberInput
+                          id={`${formId}-strm-filter-min-size`}
+                          min={0}
+                          unit="MB"
+                          disabled={!strmConfigReady}
+                          value={strmPolicy.strm_filter_min_size_mb}
+                          onValueChange={v => setStrmPolicy(prev => ({ ...prev, strm_filter_min_size_mb: v }))}
+                        />
+                        <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">小于该体积的云端文件不生成 STRM；0 = 不限制</p>
+                      </div>
+                      <div>
+                        <Label htmlFor={`${formId}-strm-filter-max-size`}>最大体积</Label>
+                        <NumberInput
+                          id={`${formId}-strm-filter-max-size`}
+                          min={0}
+                          unit="MB"
+                          disabled={!strmConfigReady}
+                          value={strmPolicy.strm_filter_max_size_mb}
+                          onValueChange={v => setStrmPolicy(prev => ({ ...prev, strm_filter_max_size_mb: v }))}
+                        />
+                        <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">大于该体积的云端文件不生成 STRM；0 = 不限制</p>
+                      </div>
+                    </div>
+                  </div>
                 </div>
 
                 {/* 2.2 STRM 路径与直链模板 */}
