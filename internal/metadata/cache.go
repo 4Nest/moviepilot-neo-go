@@ -282,6 +282,12 @@ func cloneExtraValue(v any) any {
 			m[k] = val
 		}
 		return m
+	case map[string]string:
+		m := make(map[string]string, len(x))
+		for k, val := range x {
+			m[k] = val
+		}
+		return m
 	case []TMDBActor:
 		return append([]TMDBActor(nil), x...)
 	case []TMDBEpisodeGroup:
@@ -355,7 +361,7 @@ func cloneMediaInfo(src domain.MediaInfo) domain.MediaInfo {
 	if src.Seasons != nil {
 		seasons := make(map[int][]int, len(src.Seasons))
 		for k, eps := range src.Seasons {
-			seasons[k] = append([]int(nil), eps...)
+			seasons[k] = cloneIntSlicePreserveEmptyMeta(eps)
 		}
 		cp.Seasons = seasons
 	}

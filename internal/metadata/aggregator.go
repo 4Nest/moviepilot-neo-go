@@ -1370,6 +1370,12 @@ func isEmptyExtraValue(v any) bool {
 		return len(x) == 0
 	case []DiscoverItem:
 		return len(x) == 0
+	case map[int]string:
+		return len(x) == 0
+	case map[string]string:
+		return len(x) == 0
+	case map[string]any:
+		return len(x) == 0
 	}
 	return false
 }
