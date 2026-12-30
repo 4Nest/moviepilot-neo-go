@@ -1225,6 +1225,27 @@ func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 统一确定性排序：AddedOn 降序 → Downloader 升序 → Hash 升序，
+	// 消除多实例聚合与不同下载器输出顺序差异，确保轮询列表稳定并维持前端结构共享。
+	sort.SliceStable(entries, func(i, j int) bool {
+		ai, aj := entries[i].item.AddedOn, entries[j].item.AddedOn
+		if ai != aj {
+			return ai > aj
+		}
+		if entries[i].dlName != entries[j].dlName {
+			return entries[i].dlName < entries[j].dlName
+		}
+		hi := downloader.NormalizeHash(entries[i].item.Hash)
+		hj := downloader.NormalizeHash(entries[j].item.Hash)
+		if hi != hj {
+			return hi < hj
+		}
+		if entries[i].item.Hash != entries[j].item.Hash {
+			return entries[i].item.Hash < entries[j].item.Hash
+		}
+		return entries[i].item.Name < entries[j].item.Name
+	})
+
 	histMap := make(map[string]db.DownloadHistoryRow)
 	if s.deps.DB != nil && len(hashes) > 0 {
 		if m, err := s.deps.DB.GetDownloadHistoryByHashes(r.Context(), hashes); err == nil && m != nil {
@@ -1253,6 +1274,7 @@ func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
 			"state":        t.State,
 			"dlspeed":      t.DownloadSpeed,
 			"upspeed":      t.UploadSpeed,
+			"added_on":     t.AddedOn,
 			"left_time":    leftTime,
 			"tags":         t.Tags,
 			"category":     t.Category,

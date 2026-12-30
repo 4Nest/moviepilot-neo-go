@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -621,4 +622,116 @@ func TestIssue520_QBMaindataIncrementalSyncFallbackAndIsolation(t *testing.T) {
 			t.Fatalf("退避期内带过期缓存的 fetchFreeSpace 仍不应请求 maindata: before=%d after=%d", mdBefore, mdA.Load())
 		}
 	})
+}
+
+func TestIssue589_QBMaindataDeterministicOrderMatchesPagedFallback(t *testing.T) {
+	ctx := context.Background()
+	setQBTestLimits(t, 4<<20, 7) // pageSize=7 触发多页拉取，验证与分页路径顺序一致
+
+	const total = 24
+	fullTorrents := make(map[string]any, total)
+	pagedRows := make([]map[string]any, 0, total)
+	expectedHashes := make([]string, 0, total)
+	for i := 1; i <= total; i++ {
+		h := makeQBHash(i)
+		expectedHashes = append(expectedHashes, h)
+		row := map[string]any{
+			"hash":     h,
+			"name":     fmt.Sprintf("Item-%02d", i),
+			"size":     int64(1024 * i),
+			"progress": 0.5,
+			"state":    "downloading",
+			"tags":     "MP",
+			"added_on": int64(1700000000 + i),
+		}
+		fullTorrents[h] = row
+		pagedRows = append(pagedRows, row)
+	}
+	sort.Strings(expectedHashes)
+	sort.Slice(pagedRows, func(i, j int) bool {
+		return pagedRows[i]["hash"].(string) < pagedRows[j]["hash"].(string)
+	})
+
+	var ridCounter atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/sync/maindata":
+			rid := r.URL.Query().Get("rid")
+			nextRid := ridCounter.Add(1)
+			if rid == "0" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"rid":         nextRid,
+					"full_update": true,
+					"torrents":    fullTorrents,
+				})
+				return
+			}
+			// 增量轮询：微调单条进度，触发次轮增量路径
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"rid": nextRid,
+				"torrents": map[string]any{
+					makeQBHash(5): map[string]any{"progress": 0.6},
+				},
+			})
+		case "/api/v2/torrents/info":
+			offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			if offset >= len(pagedRows) {
+				_ = json.NewEncoder(w).Encode([]map[string]any{})
+				return
+			}
+			end := len(pagedRows)
+			if limit > 0 && offset+limit < end {
+				end = offset + limit
+			}
+			_ = json.NewEncoder(w).Encode(pagedRows[offset:end])
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	qb, err := NewQBittorrentClient(InstanceConfig{Name: "qb-sort", Type: TypeQBittorrent, Host: srv.URL}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	extractHashes := func(rows []qbRawTorrent) []string {
+		out := make([]string, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, NormalizeHash(r.Hash))
+		}
+		return out
+	}
+
+	// 连续多次调用 tryFetchRawTorrentsViaMaindata（覆盖首轮全量 + 多轮增量），每次输出顺序必须完全一致且严格按 hash 升序
+	var baseline []string
+	for round := 0; round < 20; round++ {
+		rows, ok := qb.tryFetchRawTorrentsViaMaindata(ctx)
+		if !ok {
+			t.Fatalf("第 %d 轮 tryFetchRawTorrentsViaMaindata 意外返回 false", round)
+		}
+		got := extractHashes(rows)
+		if len(got) != total {
+			t.Fatalf("第 %d 轮期望 %d 条，实际=%d", round, total, len(got))
+		}
+		if round == 0 {
+			baseline = got
+			if !sameStringSlice(baseline, expectedHashes) {
+				t.Fatalf("首轮顺序未按规范化 hash 升序排列:\nwant=%v\ngot=%v", expectedHashes, baseline)
+			}
+		} else if !sameStringSlice(got, baseline) {
+			t.Fatalf("第 %d 轮顺序发生漂移:\nbaseline=%v\ngot=%v", round, baseline, got)
+		}
+	}
+
+	// 验证与分页回退路径 fetchRawTorrentsPagedUnlocked 输出顺序完全一致
+	paged, err := qb.fetchRawTorrentsPagedUnlocked(ctx, url.Values{})
+	if err != nil {
+		t.Fatalf("fetchRawTorrentsPagedUnlocked 失败: %v", err)
+	}
+	pagedHashes := extractHashes(paged)
+	if !sameStringSlice(pagedHashes, baseline) {
+		t.Fatalf("maindata 路径与分页路径返回顺序不一致:\nmaindata=%v\npaged=%v", baseline, pagedHashes)
+	}
 }
