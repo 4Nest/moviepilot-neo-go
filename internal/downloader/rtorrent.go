@@ -653,7 +653,7 @@ func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([
 			hashSet[nh] = struct{}{}
 		}
 	}
-	reqTags := NormalizeTags(filter.Tags)
+	reqTags := NormalizeExactTags(filter.Tags)
 	statusFilter := strings.ToLower(strings.TrimSpace(filter.Status))
 
 	out := make([]TorrentItem, 0, len(rows))
@@ -672,9 +672,6 @@ func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([
 		complete := xmlrpcToInt64(cols[7]) // 0=incomplete, 1=complete
 		directory := xmlrpcToString(cols[8])
 		custom1 := xmlrpcToString(cols[9])
-		if decoded, uerr := url.QueryUnescape(custom1); uerr == nil {
-			custom1 = decoded
-		}
 		ratio := float64(xmlrpcToInt64(cols[12])) / 1000.0
 		basePath := xmlrpcToString(cols[13])
 		var addedOn int64
@@ -736,7 +733,7 @@ func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([
 			normState = "stalled"
 		}
 
-		tags := NormalizeTags([]string{custom1})
+		tags := decodeRTorrentCustom1(custom1)
 		if len(hashSet) > 0 {
 			if _, ok := hashSet[hash]; !ok {
 				continue
@@ -806,13 +803,13 @@ func (r *RTorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*AddR
 	if cat := firstNonEmpty(opts.Category, r.cfg.Category); cat != "" {
 		rawTags = append(append([]string(nil), rawTags...), cat)
 	}
-	tags := NormalizeTags(rawTags)
+	tags := NormalizeExactTags(rawTags)
 	var commands []any
 	if savePath != "" {
 		commands = append(commands, fmt.Sprintf(`d.directory.set="%s"`, escapeRTorrentArg(savePath)))
 	}
 	if len(tags) > 0 {
-		commands = append(commands, fmt.Sprintf(`d.custom1.set="%s"`, escapeRTorrentArg(strings.Join(tags, ","))))
+		commands = append(commands, fmt.Sprintf(`d.custom1.set="%s"`, escapeRTorrentArg(encodeRTorrentCustom1(tags))))
 	}
 
 	expectedHash, _ := ExtractInfoHash(opts.TorrentBytes, firstNonEmpty(opts.Magnet, opts.URL))
@@ -914,9 +911,6 @@ func (r *RTorrentClient) fetchConfirmCandidates(ctx context.Context) ([]rtConfir
 			continue
 		}
 		custom1 := xmlrpcToString(cols[3])
-		if decoded, uerr := url.QueryUnescape(custom1); uerr == nil {
-			custom1 = decoded
-		}
 		var addedOn int64
 		if len(cols) > 4 {
 			addedOn = xmlrpcToInt64(cols[4])
@@ -925,7 +919,7 @@ func (r *RTorrentClient) fetchConfirmCandidates(ctx context.Context) ([]rtConfir
 			hash:      h,
 			name:      strings.TrimSpace(xmlrpcToString(cols[1])),
 			directory: strings.TrimSpace(xmlrpcToString(cols[2])),
-			tags:      NormalizeTags([]string{custom1}),
+			tags:      decodeRTorrentCustom1(custom1),
 			addedOn:   addedOn,
 		})
 	}
@@ -945,7 +939,7 @@ func (r *RTorrentClient) snapshotTorrentHashes(ctx context.Context) (map[string]
 }
 
 func (r *RTorrentClient) confirmURLAddedTorrent(ctx context.Context, before map[string]struct{}, savePath string, tags []string) (string, string, bool) {
-	wantTags := NormalizeTags(tags)
+	wantTags := NormalizeExactTags(tags)
 	normSavePath := strings.TrimRight(strings.TrimSpace(savePath), "/")
 	hasConstraints := normSavePath != "" || len(wantTags) > 0
 	for _, wait := range rtURLConfirmIntervals {
@@ -1131,13 +1125,46 @@ func isSafeDeletePath(targetPath, downloadRoot string) bool {
 	return len(parts) > 2
 }
 
+// encodeRTorrentCustom1 将保真标签列表编码为 rTorrent d.custom1 单字符串：
+// 多个标签之间用逗号分隔，单个标签内的 '%' 与 ',' 转义为 %25 与 %2C，
+// 普通标签（不含 ','/'%'）保持原样，含逗号标签可无损往返且兼容 ruTorrent URI 解码。
+func encodeRTorrentCustom1(tags []string) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	encoded := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		esc := strings.ReplaceAll(tag, "%", "%25")
+		esc = strings.ReplaceAll(esc, ",", "%2C")
+		encoded = append(encoded, esc)
+	}
+	return strings.Join(encoded, ",")
+}
+
+// decodeRTorrentCustom1 解析 rTorrent d.custom1 为保真标签切片：
+// 先按未转义逗号分隔各个标签段，再逐段执行 URL Path 反转义，最后按精确去重清洗。
+func decodeRTorrentCustom1(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	decoded := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if dec, err := url.PathUnescape(part); err == nil {
+			part = dec
+		}
+		decoded = append(decoded, part)
+	}
+	return NormalizeExactTags(decoded)
+}
+
 // SetTorrentTags 通过 d.custom1.set 设置 rTorrent 标签（appendMode=true 先读后合并）。
 func (r *RTorrentClient) SetTorrentTags(ctx context.Context, hashes []string, tags []string, appendMode bool) error {
 	clean := normalizeHashes(hashes)
 	if len(clean) == 0 {
 		return nil
 	}
-	targetTags := NormalizeTags(tags)
+	targetTags := NormalizeExactTags(tags)
 	for _, h := range clean {
 		rpcHash := toRTorrentRPCHash(h)
 		finalTags := targetTags
@@ -1147,29 +1174,26 @@ func (r *RTorrentClient) SetTorrentTags(ctx context.Context, hashes []string, ta
 			if err != nil {
 				return fmt.Errorf("rtorrent 追加标签前读取现有标签失败(%s): %w", h, err)
 			}
-			cur := xmlrpcToString(val)
-			if dec, uerr := url.QueryUnescape(cur); uerr == nil {
-				cur = dec
-			}
-			finalTags = NormalizeTags(append(NormalizeTags([]string{cur}), targetTags...))
+			existing := decodeRTorrentCustom1(xmlrpcToString(val))
+			finalTags = NormalizeExactTags(append(existing, targetTags...))
 		}
-		if _, err := r.callXMLRPC(ctx, "d.custom1.set", rpcHash, strings.Join(finalTags, ",")); err != nil {
+		if _, err := r.callXMLRPC(ctx, "d.custom1.set", rpcHash, encodeRTorrentCustom1(finalTags)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// RemoveTorrentTags 安全移除 rTorrent 种子 d.custom1 中的目标标签（先读后过滤，读失败 Fail-Closed 不覆盖）。
+// RemoveTorrentTags 安全移除 rTorrent 种子 d.custom1 中的目标标签（先读后按区分大小写精确匹配过滤，读失败 Fail-Closed 不覆盖）。
 func (r *RTorrentClient) RemoveTorrentTags(ctx context.Context, hashes []string, tags []string) error {
 	clean := normalizeHashes(hashes)
-	rmTags := NormalizeTags(tags)
+	rmTags := NormalizeExactTags(tags)
 	if len(clean) == 0 || len(rmTags) == 0 {
 		return nil
 	}
 	rmSet := make(map[string]struct{}, len(rmTags))
 	for _, tg := range rmTags {
-		rmSet[strings.ToLower(tg)] = struct{}{}
+		rmSet[tg] = struct{}{}
 	}
 	for _, h := range clean {
 		rpcHash := toRTorrentRPCHash(h)
@@ -1177,15 +1201,11 @@ func (r *RTorrentClient) RemoveTorrentTags(ctx context.Context, hashes []string,
 		if err != nil {
 			return fmt.Errorf("rtorrent 移除标签前读取现有标签失败(%s): %w", h, err)
 		}
-		cur := xmlrpcToString(val)
-		if dec, uerr := url.QueryUnescape(cur); uerr == nil {
-			cur = dec
-		}
-		kept, removed := filterOutTags(NormalizeTags([]string{cur}), rmSet)
+		kept, removed := filterOutTagsExact(decodeRTorrentCustom1(xmlrpcToString(val)), rmSet)
 		if !removed {
 			continue
 		}
-		if _, err := r.callXMLRPC(ctx, "d.custom1.set", rpcHash, strings.Join(kept, ",")); err != nil {
+		if _, err := r.callXMLRPC(ctx, "d.custom1.set", rpcHash, encodeRTorrentCustom1(kept)); err != nil {
 			return err
 		}
 	}

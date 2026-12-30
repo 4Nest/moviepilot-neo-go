@@ -332,7 +332,7 @@ func (t *TransmissionClient) rawToItem(r trRawTorrent) TorrentItem {
 		RawState:      rawState,
 		SavePath:      r.DownloadDir,
 		ContentPath:   contentPath,
-		Tags:          NormalizeTags(r.Labels),
+		Tags:          NormalizeExactTags(r.Labels),
 		Ratio:         r.UploadRatio,
 		DownloadSpeed: max(int64(0), r.RateDownload),
 		UploadSpeed:   max(int64(0), r.RateUpload),
@@ -367,7 +367,7 @@ func (t *TransmissionClient) ListTorrents(ctx context.Context, filter ListFilter
 		return nil, err
 	}
 
-	reqTags := NormalizeTags(filter.Tags)
+	reqTags := NormalizeExactTags(filter.Tags)
 	statusFilter := strings.ToLower(strings.TrimSpace(filter.Status))
 	out := make([]TorrentItem, 0, len(resp.Torrents))
 	for _, r := range resp.Torrents {
@@ -415,7 +415,7 @@ func (t *TransmissionClient) AddTorrent(ctx context.Context, opts AddOptions) (*
 	if cat := firstNonEmpty(opts.Category, t.cfg.Category); cat != "" {
 		rawTags = append(append([]string(nil), rawTags...), cat)
 	}
-	tags := NormalizeTags(rawTags)
+	tags := NormalizeExactTags(rawTags)
 	if len(tags) > 0 {
 		args["labels"] = tags
 	}
@@ -535,7 +535,7 @@ func (t *TransmissionClient) SetTorrentTags(ctx context.Context, hashes []string
 	if len(clean) == 0 {
 		return nil
 	}
-	newTags := NormalizeTags(tags)
+	newTags := NormalizeExactTags(tags)
 	if newTags == nil {
 		newTags = []string{}
 	}
@@ -555,7 +555,7 @@ func (t *TransmissionClient) SetTorrentTags(ctx context.Context, hashes []string
 		existingByHash[it.Hash] = it.Tags
 	}
 	for _, h := range clean {
-		merged := NormalizeTags(append(append([]string{}, existingByHash[h]...), newTags...))
+		merged := NormalizeExactTags(append(append([]string{}, existingByHash[h]...), newTags...))
 		if merged == nil {
 			merged = []string{}
 		}
@@ -569,10 +569,10 @@ func (t *TransmissionClient) SetTorrentTags(ctx context.Context, hashes []string
 	return nil
 }
 
-// RemoveTorrentTags 安全移除指定种子上的目标标签（先读后过滤写回，未命中则跳过）。
+// RemoveTorrentTags 安全移除指定种子上的目标标签（先读后按区分大小写精确匹配过滤写回，未命中则跳过）。
 func (t *TransmissionClient) RemoveTorrentTags(ctx context.Context, hashes []string, tags []string) error {
 	clean := normalizeHashes(hashes)
-	rmTags := NormalizeTags(tags)
+	rmTags := NormalizeExactTags(tags)
 	if len(clean) == 0 || len(rmTags) == 0 {
 		return nil
 	}
@@ -582,10 +582,10 @@ func (t *TransmissionClient) RemoveTorrentTags(ctx context.Context, hashes []str
 	}
 	rmSet := make(map[string]struct{}, len(rmTags))
 	for _, tg := range rmTags {
-		rmSet[strings.ToLower(tg)] = struct{}{}
+		rmSet[tg] = struct{}{}
 	}
 	for _, it := range existing {
-		kept, removed := filterOutTags(it.Tags, rmSet)
+		kept, removed := filterOutTagsExact(it.Tags, rmSet)
 		if !removed {
 			continue
 		}
