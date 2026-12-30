@@ -639,6 +639,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		},
 		StrmStore:          database,
 		HistoryStore:       transferStore,
+		MatchesLocalSource: func(ctx context.Context, src string, size, mtimeNano int64) bool {
+			fp, ok, err := lookupDirectoryMonitorStateForPath(ctx, database, db.NormalizeTransferSrcKey(src), src)
+			return err == nil && ok && fp.isSettledSuccess() && !fp.Skipped && fp.Size == size && fp.MtimeUnixNano == mtimeNano
+		},
 		Refresher:          msMgr,
 		Scraper:            transferScraper,
 		Events:             bus,
@@ -7914,7 +7918,7 @@ func (g *workflowTransferGateway) transferSingleFileWithOutcome(ctx context.Cont
 	if err != nil {
 		return nil, err
 	}
-	if out == nil {
+	if out == nil || (out.Skipped && out.Deduplicated) {
 		return nil, nil
 	}
 	if strmPath := strings.TrimSpace(out.StrmPath); strmPath != "" {
