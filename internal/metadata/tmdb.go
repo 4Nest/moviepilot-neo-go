@@ -103,8 +103,11 @@ type TMDBPersonDetail struct {
 
 // TMDBDetailResult 聚合 7 路并发抓取后的完整 TMDB 条目结果。
 type TMDBDetailResult struct {
-	Media           domain.MediaInfo   `json:"media"`
-	Directors       []string           `json:"directors,omitempty"`
+	Media            domain.MediaInfo   `json:"media"`
+	Status           string             `json:"status,omitempty"`
+	NextEpisodeToAir *EpisodeAirInfo    `json:"next_episode_to_air,omitempty"`
+	LastEpisodeToAir *EpisodeAirInfo    `json:"last_episode_to_air,omitempty"`
+	Directors        []string           `json:"directors,omitempty"`
 	DirectorsInfo   []TMDBActor        `json:"directors_info,omitempty"`
 	Writers         []string           `json:"writers,omitempty"`
 	Cast            []string           `json:"cast,omitempty"`
@@ -703,6 +706,69 @@ type tmdbTranslationsPayload struct {
 	} `json:"translations"`
 }
 
+type tmdbEpisodeSummaryPayload struct {
+	ID            int     `json:"id"`
+	SeasonNumber  int     `json:"season_number"`
+	EpisodeNumber int     `json:"episode_number"`
+	Name          string  `json:"name"`
+	Overview      string  `json:"overview"`
+	AirDate       string  `json:"air_date"`
+	Runtime       int     `json:"runtime"`
+	StillPath     string  `json:"still_path"`
+	VoteAverage   float64 `json:"vote_average"`
+	EpisodeType   string  `json:"episode_type"`
+}
+
+func (c *TMDBClient) toEpisodeAirInfo(raw *tmdbEpisodeSummaryPayload) *EpisodeAirInfo {
+	if raw == nil {
+		return nil
+	}
+	name := strings.TrimSpace(raw.Name)
+	airDate := strings.TrimSpace(raw.AirDate)
+	epType := strings.TrimSpace(raw.EpisodeType)
+	if raw.ID == 0 && raw.SeasonNumber == 0 && raw.EpisodeNumber == 0 && name == "" && airDate == "" && epType == "" {
+		return nil
+	}
+	return &EpisodeAirInfo{
+		TMDBID:      raw.ID,
+		Season:      raw.SeasonNumber,
+		Episode:     raw.EpisodeNumber,
+		Name:        name,
+		Overview:    SanitizePlainTextOverview(raw.Overview),
+		AirDate:     airDate,
+		Runtime:     raw.Runtime,
+		StillPath:   c.fullPosterURL(raw.StillPath),
+		VoteAverage: raw.VoteAverage,
+		EpisodeType: epType,
+		Source:      SourceTMDB,
+	}
+}
+
+func mergeTMDBEpisodeType(cur, next string) string {
+	c := strings.TrimSpace(cur)
+	n := strings.TrimSpace(next)
+	if n == "" {
+		return c
+	}
+	if c == "" {
+		return n
+	}
+	rank := func(v string) int {
+		switch strings.ToLower(v) {
+		case "finale":
+			return 3
+		case "mid_season":
+			return 2
+		default:
+			return 1
+		}
+	}
+	if rank(n) > rank(c) {
+		return n
+	}
+	return c
+}
+
 type tmdbDetailPayload struct {
 	ID                  int      `json:"id"`
 	Title               string   `json:"title"`
@@ -725,8 +791,10 @@ type tmdbDetailPayload struct {
 	EpisodeRunTime   []int   `json:"episode_run_time"`
 	NumberOfSeasons  int     `json:"number_of_seasons"`
 	NumberOfEpisodes int     `json:"number_of_episodes"`
-	Status           string  `json:"status"`
-	InProduction     bool    `json:"in_production"`
+	Status           string                     `json:"status"`
+	InProduction     bool                       `json:"in_production"`
+	NextEpisodeToAir *tmdbEpisodeSummaryPayload `json:"next_episode_to_air,omitempty"`
+	LastEpisodeToAir *tmdbEpisodeSummaryPayload `json:"last_episode_to_air,omitempty"`
 	Genres           []struct {
 		ID   int    `json:"id"`
 		Name string `json:"name"`
@@ -978,17 +1046,29 @@ func (c *TMDBClient) getDetailWithOptions(
 				// 若 fullKey 已有缓存，原地同步其总集数/季信息与状态字段，而非直接删除导致紧随其后的 GetEpisodeAirDates 再次穿透 /tv/{id}
 				if fullCached, ok := c.detailCache.get(fullKey); ok && fullCached != nil && fetched != nil {
 					updated := cloneTMDBDetailResult(fullCached)
+					updated.Status = fetched.Status
+					updated.NextEpisodeToAir = cloneEpisodeAirInfoPtr(fetched.NextEpisodeToAir)
+					updated.LastEpisodeToAir = cloneEpisodeAirInfoPtr(fetched.LastEpisodeToAir)
 					updated.Media.NumberOfSeasons = fetched.Media.NumberOfSeasons
 					updated.Media.NumberOfEpisodes = fetched.Media.NumberOfEpisodes
 					if len(fetched.Media.Seasons) > 0 {
 						updated.Media.Seasons = fetched.Media.Seasons
 					}
-					if len(fetched.Media.Extra) > 0 {
-						if updated.Media.Extra == nil {
-							updated.Media.Extra = make(map[string]any, len(fetched.Media.Extra))
+					if updated.Media.Extra == nil && len(fetched.Media.Extra) > 0 {
+						updated.Media.Extra = make(map[string]any, len(fetched.Media.Extra))
+					}
+					for ek, ev := range fetched.Media.Extra {
+						updated.Media.Extra[ek] = cloneExtraValue(ev)
+					}
+					if updated.Media.Extra != nil {
+						if fetched.Status == "" {
+							delete(updated.Media.Extra, "status")
 						}
-						for ek, ev := range fetched.Media.Extra {
-							updated.Media.Extra[ek] = ev
+						if fetched.NextEpisodeToAir == nil {
+							delete(updated.Media.Extra, "next_episode_to_air")
+						}
+						if fetched.LastEpisodeToAir == nil {
+							delete(updated.Media.Extra, "last_episode_to_air")
 						}
 					}
 					c.detailCache.set(fullKey, updated, tmdbDetailCacheTTL)
@@ -1281,19 +1361,32 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 		overview = pickPreferredTMDBTranslationOverview(trans)
 	}
 
+	statusStr := strings.TrimSpace(detail.Status)
+	var nextEpisodeToAir, lastEpisodeToAir *EpisodeAirInfo
+	if kind == "tv" {
+		nextEpisodeToAir = c.toEpisodeAirInfo(detail.NextEpisodeToAir)
+		lastEpisodeToAir = c.toEpisodeAirInfo(detail.LastEpisodeToAir)
+	}
+
 	if lite {
-		extra := make(map[string]any, 4)
+		extra := make(map[string]any, 6)
 		if len(allNames) > 0 {
 			extra["names"] = allNames
 		}
 		if len(seasonAirDates) > 0 {
 			extra["seasons_air_dates"] = seasonAirDates
 		}
-		if s := strings.TrimSpace(detail.Status); s != "" {
-			extra["status"] = s
+		if statusStr != "" {
+			extra["status"] = statusStr
 		}
 		if kind == "tv" {
 			extra["in_production"] = detail.InProduction
+			if nextEpisodeToAir != nil {
+				extra["next_episode_to_air"] = cloneEpisodeAirInfoPtr(nextEpisodeToAir)
+			}
+			if lastEpisodeToAir != nil {
+				extra["last_episode_to_air"] = cloneEpisodeAirInfoPtr(lastEpisodeToAir)
+			}
 		}
 		media := domain.MediaInfo{
 			Source:           SourceTMDB,
@@ -1324,7 +1417,10 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 			Extra:            extra,
 		}
 		res := &TMDBDetailResult{
-			Media: media,
+			Media:            media,
+			Status:           statusStr,
+			NextEpisodeToAir: nextEpisodeToAir,
+			LastEpisodeToAir: lastEpisodeToAir,
 		}
 		if len(partialErrs) > 0 {
 			res.PartialErrors = partialErrs
@@ -1483,19 +1579,28 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 			if thumbPath != "" {
 				extra["thumb_path"] = thumbPath
 			}
-			if s := strings.TrimSpace(detail.Status); s != "" {
-				extra["status"] = s
+			if statusStr != "" {
+				extra["status"] = statusStr
 			}
 			if kind == "tv" {
 				extra["in_production"] = detail.InProduction
+				if nextEpisodeToAir != nil {
+					extra["next_episode_to_air"] = cloneEpisodeAirInfoPtr(nextEpisodeToAir)
+				}
+				if lastEpisodeToAir != nil {
+					extra["last_episode_to_air"] = cloneEpisodeAirInfoPtr(lastEpisodeToAir)
+				}
 			}
 			return extra
 		}(),
 	}
 
 	res := &TMDBDetailResult{
-		Media:           media,
-		Directors:       directors,
+		Media:            media,
+		Status:           statusStr,
+		NextEpisodeToAir: nextEpisodeToAir,
+		LastEpisodeToAir: lastEpisodeToAir,
+		Directors:        directors,
 		DirectorsInfo:   directorsInfo,
 		Writers:         writers,
 		Cast:            cast,
@@ -1655,6 +1760,7 @@ func (c *TMDBClient) getSeasonCalendarWithLang(ctx context.Context, tmdbID int, 
 				Runtime       int     `json:"runtime"`
 				StillPath     string  `json:"still_path"`
 				VoteAverage   float64 `json:"vote_average"`
+				EpisodeType   string  `json:"episode_type"`
 			} `json:"episodes"`
 		}
 		path := fmt.Sprintf("/tv/%d/season/%d", tmdbID, seasonNumber)
@@ -1677,6 +1783,7 @@ func (c *TMDBClient) getSeasonCalendarWithLang(ctx context.Context, tmdbID int, 
 				Runtime:     ep.Runtime,
 				StillPath:   c.fullPosterURL(ep.StillPath),
 				VoteAverage: ep.VoteAverage,
+				EpisodeType: strings.TrimSpace(ep.EpisodeType),
 				Source:      SourceTMDB,
 			})
 		}
@@ -1761,6 +1868,7 @@ func (c *TMDBClient) getEpisodeGroupCalendarWithLang(ctx context.Context, groupI
 			Runtime       int     `json:"runtime"`
 			StillPath     string  `json:"still_path"`
 			VoteAverage   float64 `json:"vote_average"`
+			EpisodeType   string  `json:"episode_type"`
 		}
 		type epGroupBucket struct {
 			Order    int              `json:"order"`
@@ -1812,6 +1920,7 @@ func (c *TMDBClient) getEpisodeGroupCalendarWithLang(ctx context.Context, groupI
 				runtime := 0
 				stillPath := ""
 				voteAvg := 0.0
+				episodeType := ""
 				for _, ep := range bucket {
 					if showID == 0 && ep.ShowID > 0 {
 						showID = ep.ShowID
@@ -1841,6 +1950,7 @@ func (c *TMDBClient) getEpisodeGroupCalendarWithLang(ctx context.Context, groupI
 					if voteAvg == 0 && ep.VoteAverage > 0 {
 						voteAvg = ep.VoteAverage
 					}
+					episodeType = mergeTMDBEpisodeType(episodeType, ep.EpisodeType)
 				}
 				if airDate != "" && (grpAirDate == "" || airDate < grpAirDate) {
 					grpAirDate = airDate
@@ -1856,6 +1966,7 @@ func (c *TMDBClient) getEpisodeGroupCalendarWithLang(ctx context.Context, groupI
 					Runtime:       runtime,
 					StillPath:     stillPath,
 					VoteAverage:   voteAvg,
+					EpisodeType:   episodeType,
 					Source:        SourceTMDB,
 				}
 				grpEps = append(grpEps, item)

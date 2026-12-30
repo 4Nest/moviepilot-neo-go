@@ -75,6 +75,7 @@ type EpisodeAirInfo struct {
 	Runtime       int     `json:"runtime,omitempty"`
 	StillPath     string  `json:"still_path,omitempty"`
 	VoteAverage   float64 `json:"vote_average,omitempty"`
+	EpisodeType   string  `json:"episode_type,omitempty"`
 	Source        string  `json:"source,omitempty"`
 }
 
