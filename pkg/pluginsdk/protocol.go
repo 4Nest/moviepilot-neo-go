@@ -1319,22 +1319,25 @@ type LocalMediaScrapeResponse struct {
 
 // TMDBMetadataResponse 返回复用宿主 TMDB 缓存与代理查得的元数据（严禁包含 API Key）。
 type TMDBMetadataResponse struct {
-	MediaType       string           `json:"media_type"` // movie | tv
-	TMDBID          int              `json:"tmdb_id"`
-	Title           string           `json:"title"`
-	OriginalTitle   string           `json:"original_title,omitempty"`
-	Year            string           `json:"year,omitempty"`
-	ReleaseDate     string           `json:"release_date,omitempty"`
-	Overview        string           `json:"overview,omitempty"`
-	PosterPath      string           `json:"poster_path,omitempty"`
-	BackdropPath    string           `json:"backdrop_path,omitempty"`
-	VoteAverage     float64          `json:"vote_average,omitempty"`
-	IMDBID          string           `json:"imdb_id,omitempty"`
-	Genres          []string         `json:"genres,omitempty"`
-	GenreIDs        []int            `json:"genre_ids,omitempty"`
-	NumberOfSeasons int              `json:"number_of_seasons,omitempty"`
-	Seasons         []map[string]any `json:"seasons,omitempty"`
-	Raw             map[string]any   `json:"raw,omitempty"`
+	MediaType        string           `json:"media_type"` // movie | tv
+	TMDBID           int              `json:"tmdb_id"`
+	Title            string           `json:"title"`
+	OriginalTitle    string           `json:"original_title,omitempty"`
+	Year             string           `json:"year,omitempty"`
+	ReleaseDate      string           `json:"release_date,omitempty"`
+	Status           string           `json:"status,omitempty"`
+	Overview         string           `json:"overview,omitempty"`
+	PosterPath       string           `json:"poster_path,omitempty"`
+	BackdropPath     string           `json:"backdrop_path,omitempty"`
+	VoteAverage      float64          `json:"vote_average,omitempty"`
+	IMDBID           string           `json:"imdb_id,omitempty"`
+	Genres           []string         `json:"genres,omitempty"`
+	GenreIDs         []int            `json:"genre_ids,omitempty"`
+	NumberOfSeasons  int              `json:"number_of_seasons,omitempty"`
+	Seasons          []map[string]any `json:"seasons,omitempty"`
+	NextEpisodeToAir *TMDBEpisodeItem `json:"next_episode_to_air,omitempty"`
+	LastEpisodeToAir *TMDBEpisodeItem `json:"last_episode_to_air,omitempty"`
+	Raw              map[string]any   `json:"raw,omitempty"`
 }
 
 // TMDBEpisodeItem 描述 TMDB TV 单集公开元数据（严禁包含 API Key 或代理凭据）。
@@ -1348,6 +1351,7 @@ type TMDBEpisodeItem struct {
 	Runtime       int     `json:"runtime,omitempty"`
 	StillPath     string  `json:"still_path,omitempty"`
 	VoteAverage   float64 `json:"vote_average,omitempty"`
+	EpisodeType   string  `json:"episode_type,omitempty"`
 }
 
 // TMDBSeasonEpisodes 描述 TMDB TV 单季摘要及其逐集列表。

@@ -286,6 +286,10 @@ func cloneExtraValue(v any) any {
 		return append([]TMDBActor(nil), x...)
 	case []TMDBEpisodeGroup:
 		return append([]TMDBEpisodeGroup(nil), x...)
+	case *EpisodeAirInfo:
+		return cloneEpisodeAirInfoPtr(x)
+	case EpisodeAirInfo:
+		return x
 	case []DiscoverItem:
 		out := make([]DiscoverItem, len(x))
 		for i, item := range x {
@@ -381,6 +385,14 @@ func cloneMediaInfoPtr(src *domain.MediaInfo) *domain.MediaInfo {
 	return &cp
 }
 
+func cloneEpisodeAirInfoPtr(src *EpisodeAirInfo) *EpisodeAirInfo {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
+}
+
 func cloneEpisodeAirInfos(src []EpisodeAirInfo) []EpisodeAirInfo {
 	if src == nil {
 		return nil
@@ -424,8 +436,11 @@ func cloneTMDBDetailResult(src *TMDBDetailResult) *TMDBDetailResult {
 		return nil
 	}
 	cp := &TMDBDetailResult{
-		Media:           cloneMediaInfo(src.Media),
-		Directors:       append([]string(nil), src.Directors...),
+		Media:            cloneMediaInfo(src.Media),
+		Status:           src.Status,
+		NextEpisodeToAir: cloneEpisodeAirInfoPtr(src.NextEpisodeToAir),
+		LastEpisodeToAir: cloneEpisodeAirInfoPtr(src.LastEpisodeToAir),
+		Directors:        append([]string(nil), src.Directors...),
 		DirectorsInfo:   append([]TMDBActor(nil), src.DirectorsInfo...),
 		Writers:         append([]string(nil), src.Writers...),
 		Cast:            append([]string(nil), src.Cast...),
@@ -462,8 +477,11 @@ func cloneTMDBDetailResultLite(src *TMDBDetailResult) *TMDBDetailResult {
 	media := cloneMediaInfo(src.Media)
 	pruneHeavyMediaExtra(media.Extra)
 	cp := &TMDBDetailResult{
-		Media:    media,
-		Calendar: cloneEpisodeAirInfos(src.Calendar),
+		Media:            media,
+		Status:           src.Status,
+		NextEpisodeToAir: cloneEpisodeAirInfoPtr(src.NextEpisodeToAir),
+		LastEpisodeToAir: cloneEpisodeAirInfoPtr(src.LastEpisodeToAir),
+		Calendar:         cloneEpisodeAirInfos(src.Calendar),
 	}
 	if len(src.PartialErrors) > 0 {
 		cp.PartialErrors = make(map[string]string, len(src.PartialErrors))

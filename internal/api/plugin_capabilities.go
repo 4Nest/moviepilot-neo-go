@@ -1780,6 +1780,155 @@ func normalizePluginReleaseDate(raw string) string {
 	return cand
 }
 
+func convertEpisodeAirInfoToSDK(ep metadata.EpisodeAirInfo) pluginsdk.TMDBEpisodeItem {
+	return pluginsdk.TMDBEpisodeItem{
+		ID:            ep.TMDBID,
+		SeasonNumber:  ep.Season,
+		EpisodeNumber: ep.Episode,
+		Name:          strings.TrimSpace(ep.Name),
+		Overview:      strings.TrimSpace(ep.Overview),
+		AirDate:       strings.TrimSpace(ep.AirDate),
+		Runtime:       ep.Runtime,
+		StillPath:     strings.TrimSpace(ep.StillPath),
+		VoteAverage:   ep.VoteAverage,
+		EpisodeType:   strings.TrimSpace(ep.EpisodeType),
+	}
+}
+
+func isZeroTMDBEpisodeItem(item pluginsdk.TMDBEpisodeItem) bool {
+	return item.ID == 0 &&
+		item.SeasonNumber == 0 &&
+		item.EpisodeNumber == 0 &&
+		item.Name == "" &&
+		item.AirDate == "" &&
+		item.EpisodeType == ""
+}
+
+func extractIntFromAnyMap(m map[string]any, keys ...string) int {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case int:
+			return v
+		case int32:
+			return int(v)
+		case int64:
+			return int(v)
+		case float64:
+			return int(v)
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				return int(n)
+			}
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func extractFloatFromAnyMap(m map[string]any, keys ...string) float64 {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case float64:
+			return v
+		case float32:
+			return float64(v)
+		case int:
+			return float64(v)
+		case int64:
+			return float64(v)
+		case json.Number:
+			if f, err := v.Float64(); err == nil {
+				return f
+			}
+		case string:
+			if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+				return f
+			}
+		}
+	}
+	return 0
+}
+
+// extractPluginTMDBEpisodeFromExtra 按严格白名单将 MediaInfo.Extra 中的单集摘要投影为脱敏 *pluginsdk.TMDBEpisodeItem。
+func extractPluginTMDBEpisodeFromExtra(extra map[string]any, key string) *pluginsdk.TMDBEpisodeItem {
+	if len(extra) == 0 {
+		return nil
+	}
+	raw, ok := extra[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	var item pluginsdk.TMDBEpisodeItem
+	switch v := raw.(type) {
+	case *metadata.EpisodeAirInfo:
+		if v == nil {
+			return nil
+		}
+		item = convertEpisodeAirInfoToSDK(*v)
+	case metadata.EpisodeAirInfo:
+		item = convertEpisodeAirInfoToSDK(v)
+	case *pluginsdk.TMDBEpisodeItem:
+		if v == nil {
+			return nil
+		}
+		item = pluginsdk.TMDBEpisodeItem{
+			ID:            v.ID,
+			SeasonNumber:  v.SeasonNumber,
+			EpisodeNumber: v.EpisodeNumber,
+			Name:          strings.TrimSpace(v.Name),
+			Overview:      strings.TrimSpace(v.Overview),
+			AirDate:       strings.TrimSpace(v.AirDate),
+			Runtime:       v.Runtime,
+			StillPath:     strings.TrimSpace(v.StillPath),
+			VoteAverage:   v.VoteAverage,
+			EpisodeType:   strings.TrimSpace(v.EpisodeType),
+		}
+	case pluginsdk.TMDBEpisodeItem:
+		item = pluginsdk.TMDBEpisodeItem{
+			ID:            v.ID,
+			SeasonNumber:  v.SeasonNumber,
+			EpisodeNumber: v.EpisodeNumber,
+			Name:          strings.TrimSpace(v.Name),
+			Overview:      strings.TrimSpace(v.Overview),
+			AirDate:       strings.TrimSpace(v.AirDate),
+			Runtime:       v.Runtime,
+			StillPath:     strings.TrimSpace(v.StillPath),
+			VoteAverage:   v.VoteAverage,
+			EpisodeType:   strings.TrimSpace(v.EpisodeType),
+		}
+	case map[string]any:
+		item = pluginsdk.TMDBEpisodeItem{
+			ID:            extractIntFromAnyMap(v, "id", "tmdb_id"),
+			SeasonNumber:  extractIntFromAnyMap(v, "season_number", "season"),
+			EpisodeNumber: extractIntFromAnyMap(v, "episode_number", "episode"),
+			Name:          strings.TrimSpace(firstNonEmptyMapStr(v, "name")),
+			Overview:      metadata.SanitizePlainTextOverview(firstNonEmptyMapStr(v, "overview")),
+			AirDate:       strings.TrimSpace(firstNonEmptyMapStr(v, "air_date")),
+			Runtime:       extractIntFromAnyMap(v, "runtime"),
+			StillPath:     strings.TrimSpace(firstNonEmptyMapStr(v, "still_path")),
+			VoteAverage:   extractFloatFromAnyMap(v, "vote_average"),
+			EpisodeType:   strings.TrimSpace(firstNonEmptyMapStr(v, "episode_type")),
+		}
+	default:
+		return nil
+	}
+	if isZeroTMDBEpisodeItem(item) {
+		return nil
+	}
+	return &item
+}
+
 func buildTMDBMetadataResponse(mtype domain.MediaType, m domain.MediaInfo) *pluginsdk.TMDBMetadataResponse {
 	seasons, posSeasons := formatPluginSeasons(m.Seasons)
 	numSeasons := m.NumberOfSeasons
@@ -1790,22 +1939,36 @@ func buildTMDBMetadataResponse(mtype domain.MediaType, m domain.MediaInfo) *plug
 	if mtype == domain.MediaTypeTV || m.Type == domain.MediaTypeTV {
 		normType = "tv"
 	}
+	status := ""
+	var nextEp, lastEp *pluginsdk.TMDBEpisodeItem
+	if len(m.Extra) > 0 {
+		if rawStatus, ok := m.Extra["status"].(string); ok {
+			status = strings.TrimSpace(rawStatus)
+		}
+		if normType == "tv" {
+			nextEp = extractPluginTMDBEpisodeFromExtra(m.Extra, "next_episode_to_air")
+			lastEp = extractPluginTMDBEpisodeFromExtra(m.Extra, "last_episode_to_air")
+		}
+	}
 	return &pluginsdk.TMDBMetadataResponse{
-		MediaType:       normType,
-		TMDBID:          m.TMDBID,
-		Title:           m.Title,
-		OriginalTitle:   m.OriginalTitle,
-		Year:            m.Year,
-		ReleaseDate:     normalizePluginReleaseDate(m.ReleaseDate),
-		Overview:        m.Overview,
-		PosterPath:      m.PosterPath,
-		BackdropPath:    m.BackdropPath,
-		VoteAverage:     m.VoteAverage,
-		IMDBID:          m.IMDBID,
-		Genres:          append([]string(nil), m.Genres...),
-		GenreIDs:        append([]int(nil), m.GenreIDs...),
-		NumberOfSeasons: numSeasons,
-		Seasons:         seasons,
+		MediaType:        normType,
+		TMDBID:           m.TMDBID,
+		Title:            m.Title,
+		OriginalTitle:    m.OriginalTitle,
+		Year:             m.Year,
+		ReleaseDate:      normalizePluginReleaseDate(m.ReleaseDate),
+		Status:           status,
+		Overview:         m.Overview,
+		PosterPath:       m.PosterPath,
+		BackdropPath:     m.BackdropPath,
+		VoteAverage:      m.VoteAverage,
+		IMDBID:           m.IMDBID,
+		Genres:           append([]string(nil), m.Genres...),
+		GenreIDs:         append([]int(nil), m.GenreIDs...),
+		NumberOfSeasons:  numSeasons,
+		Seasons:          seasons,
+		NextEpisodeToAir: nextEp,
+		LastEpisodeToAir: lastEp,
 	}
 }
 
@@ -1862,17 +2025,7 @@ func isTMDBUnavailableErr(err error) bool {
 func convertSeasonCalendarToSDK(sc *metadata.SeasonAirCalendar) pluginsdk.TMDBSeasonEpisodes {
 	eps := make([]pluginsdk.TMDBEpisodeItem, 0, len(sc.Episodes))
 	for _, ep := range sc.Episodes {
-		eps = append(eps, pluginsdk.TMDBEpisodeItem{
-			ID:            ep.TMDBID,
-			SeasonNumber:  ep.Season,
-			EpisodeNumber: ep.Episode,
-			Name:          ep.Name,
-			Overview:      ep.Overview,
-			AirDate:       ep.AirDate,
-			Runtime:       ep.Runtime,
-			StillPath:     ep.StillPath,
-			VoteAverage:   ep.VoteAverage,
-		})
+		eps = append(eps, convertEpisodeAirInfoToSDK(ep))
 	}
 	sort.SliceStable(eps, func(i, j int) bool {
 		if eps[i].SeasonNumber != eps[j].SeasonNumber {
