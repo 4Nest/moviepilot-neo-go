@@ -620,6 +620,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			curCfg := api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL)
 			return api.ResolveStrmPathForCloudForStorage(storageSlug, cloudPath, rel, curCfg, proj)
 		},
+		CloudDestRootResolver: func(storageSlug string, mediaType domain.MediaType, mediaCategory string) string {
+			curCfg := api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL)
+			return api.ResolveCloudDestRootFromMappings(storageSlug, curCfg.EffectiveMappings, "", mediaType, mediaCategory)
+		},
 		StrmFollowSubtitles: func() bool {
 			return api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL).StrmFollowSubtitles
 		},

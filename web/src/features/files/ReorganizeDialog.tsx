@@ -741,6 +741,7 @@ export function ReorganizeDialog({
         .get<TransferNamePreviewResp>('transfer/name', {
           filename: sampleFileName,
           src_storage: activeSampleItem?.storage || undefined,
+          target_storage: targetStorage || undefined,
           is_dir: activeSampleItem?.type === 'dir' ? true : undefined,
           dest_root: targetPath.trim() || undefined,
           filetype: mediaType || undefined,
@@ -802,6 +803,7 @@ export function ReorganizeDialog({
     sampleFileName,
     activeSampleItem?.storage,
     activeSampleItem?.type,
+    targetStorage,
     targetPath,
     mediaType,
     mediaSource,

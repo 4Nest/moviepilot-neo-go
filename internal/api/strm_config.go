@@ -661,6 +661,262 @@ func ResolveStrmPathForCloudForStorage(storageSlug, cloudPath string, rel domain
 	return fallbackProj.StrmPath(rel)
 }
 
+// ResolveCloudDestRootFromMappings 基于目标云盘存储的启用 STRM 同步映射、跨存储目录规则候选路径及媒体类型/二级分类，
+// 以与同步目录排列顺序完全无关的确定性策略推导最匹配的云盘目标根目录。
+//
+// 优先级（严格按 storageSlug 隔离，严禁跨云借用他云映射，且跳过自动合成的 default-media 兜底占位项）：
+//  1. 结合 crossRuleRoot（如本地目录规则的 /media/Tv 或 /mnt/user/media/Tv）与目标云盘映射对齐：
+//     a. 精确路径匹配（忽略大小写）；
+//     b. crossRuleRoot 严格位于某条映射 CloudDir 之下（最长前缀优先，如映射 /media 对应 /media/Tv）；
+//     c. 路径后缀段唯一最长匹配（适配本地挂载前缀，如 /mnt/user/media/Tv 匹配云盘 /media/Tv）；
+//     d. 非泛化尾段目录名唯一匹配（忽略大小写，如 /vol1/Tv 唯一匹配 /Cloud/Tv）；
+//  2. 按 mediaCategory / mediaType 语义对目标云盘映射的 CloudDir 与 Name 打分，仅当最高分候选严格唯一时采纳；
+//  3. 若目标云盘恰好仅配置 1 条真实启用映射，返回该唯一映射的 CloudDir。
+func ResolveCloudDestRootFromMappings(
+	storageSlug string,
+	mappings []strm.SyncMapping,
+	crossRuleRoot string,
+	mediaType domain.MediaType,
+	mediaCategory string,
+) string {
+	slug := NormalizeCloudStorageSlug(storageSlug)
+	if !IsSupportedCloudStorage(slug) {
+		return ""
+	}
+	enabled := make([]strm.SyncMapping, 0, len(mappings))
+	for _, m := range mappings {
+		if !m.Enabled || m.ID == "default-media" {
+			continue
+		}
+		mSlug := NormalizeCloudStorageSlug(m.StorageSlug)
+		if mSlug == "" {
+			mSlug = "u115"
+		}
+		if mSlug != slug {
+			continue
+		}
+		cDir := normalizeCloudDir(m.CloudDir)
+		if cDir == "" {
+			continue
+		}
+		cp := m
+		cp.StorageSlug = mSlug
+		cp.CloudDir = cDir
+		enabled = append(enabled, cp)
+	}
+	if len(enabled) == 0 {
+		return ""
+	}
+
+	normCross := normalizeCloudDir(crossRuleRoot)
+	if normCross != "" && normCross != "/" {
+		lowerCross := strings.ToLower(normCross)
+
+		// 1a. 精确路径匹配（保留映射原始大小写，确保与 STRM 映射口径完全一致）
+		for _, m := range enabled {
+			if strings.EqualFold(m.CloudDir, normCross) {
+				return m.CloudDir
+			}
+		}
+
+		// 1b. crossRuleRoot 严格位于某条非根映射 CloudDir 之下（最长前缀优先，例如映射 /media 覆盖 /media/Tv）
+		bestPrefixLen := -1
+		bestPrefixDir := ""
+		for _, m := range enabled {
+			if m.CloudDir == "/" {
+				continue
+			}
+			lowerCloud := strings.ToLower(m.CloudDir)
+			if strings.HasPrefix(lowerCross, lowerCloud+"/") && len(m.CloudDir) > bestPrefixLen {
+				bestPrefixLen = len(m.CloudDir)
+				bestPrefixDir = m.CloudDir + normCross[len(m.CloudDir):]
+			}
+		}
+		if bestPrefixDir != "" {
+			return bestPrefixDir
+		}
+
+		// 1c. 路径后缀段唯一最长匹配（适配宿主机前缀，如 /mnt/user/media/Tv -> /media/Tv）
+		bestSuffixLen := -1
+		var suffixMatches []string
+		for _, m := range enabled {
+			if m.CloudDir == "/" {
+				continue
+			}
+			lowerCloud := strings.ToLower(m.CloudDir)
+			if len(lowerCross) > len(lowerCloud) && strings.HasSuffix(lowerCross, lowerCloud) {
+				if len(lowerCloud) > bestSuffixLen {
+					bestSuffixLen = len(lowerCloud)
+					suffixMatches = []string{m.CloudDir}
+				} else if len(lowerCloud) == bestSuffixLen {
+					suffixMatches = append(suffixMatches, m.CloudDir)
+				}
+			}
+		}
+		if len(suffixMatches) == 1 {
+			return suffixMatches[0]
+		}
+
+		// 1d. 非泛化尾段目录名唯一匹配（如本地 /vol1/Tv 唯一匹配云盘 /Cloud/Tv）
+		crossBase := strings.ToLower(path.Base(normCross))
+		if crossBase != "" && crossBase != "/" && !isGenericMediaRootBaseName(crossBase) {
+			var baseMatches []string
+			for _, m := range enabled {
+				if m.CloudDir == "/" {
+					continue
+				}
+				if strings.EqualFold(path.Base(m.CloudDir), crossBase) {
+					baseMatches = append(baseMatches, m.CloudDir)
+				}
+			}
+			if len(baseMatches) == 1 {
+				return baseMatches[0]
+			}
+		}
+	}
+
+	// 2. 按媒体二级分类与媒体类型语义打分（严格要求唯一最高分，彻底与同步目录顺序解耦）
+	if matched := matchUniqueCloudMappingByMediaSemantics(enabled, mediaType, mediaCategory); matched != "" {
+		return matched
+	}
+
+	// 3. 目标云盘恰好仅配置 1 条启用映射时无顺序歧义，直接返回该映射目录
+	if len(enabled) == 1 {
+		return enabled[0].CloudDir
+	}
+	return ""
+}
+
+func isGenericMediaRootBaseName(lowerBase string) bool {
+	switch lowerBase {
+	case "media", "data", "video", "videos", "library", "downloads", "download", "strm", "cloud", "share", "shared", "root":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchUniqueCloudMappingByMediaSemantics(mappings []strm.SyncMapping, mediaType domain.MediaType, mediaCategory string) string {
+	normType := domain.NormalizeMediaType(string(mediaType))
+	catTrim := strings.TrimSpace(mediaCategory)
+	var catSegs []string
+	if catTrim != "" {
+		if segs, ok := domain.SplitCategoryPath(catTrim); ok {
+			catSegs = segs
+		} else {
+			catSegs = []string{catTrim}
+		}
+	}
+	if normType == domain.MediaTypeUnknown && len(catSegs) == 0 {
+		return ""
+	}
+
+	bestScore := 0
+	var bestDirs []string
+	for _, m := range mappings {
+		score := scoreCloudMappingForMedia(m, normType, catSegs)
+		if score <= 0 {
+			continue
+		}
+		if score > bestScore {
+			bestScore = score
+			bestDirs = []string{m.CloudDir}
+		} else if score == bestScore {
+			bestDirs = append(bestDirs, m.CloudDir)
+		}
+	}
+	if len(bestDirs) == 1 {
+		return bestDirs[0]
+	}
+	return ""
+}
+
+func scoreCloudMappingForMedia(m strm.SyncMapping, mediaType domain.MediaType, catSegs []string) int {
+	dirSegs := strings.Split(strings.Trim(m.CloudDir, "/"), "/")
+	nameTrim := strings.TrimSpace(m.Name)
+	dirNameTrim := strings.TrimSpace(m.DirectoryName)
+
+	score := 0
+	if len(catSegs) > 0 {
+		lastCat := strings.TrimSpace(catSegs[len(catSegs)-1])
+		if lastCat != "" {
+			for _, seg := range dirSegs {
+				if strings.EqualFold(strings.TrimSpace(seg), lastCat) {
+					score += 100
+					break
+				}
+			}
+			if score == 0 && (strings.EqualFold(nameTrim, lastCat) || strings.EqualFold(dirNameTrim, lastCat)) {
+				score += 90
+			}
+		}
+	}
+
+	hasTV, hasMovie := detectCloudMappingMediaKind(dirSegs, nameTrim, dirNameTrim)
+	switch mediaType {
+	case domain.MediaTypeTV:
+		if hasTV && !hasMovie {
+			score += 50
+		} else if hasMovie && !hasTV {
+			return -1
+		}
+	case domain.MediaTypeMovie:
+		if hasMovie && !hasTV {
+			score += 50
+		} else if hasTV && !hasMovie {
+			return -1
+		}
+	}
+	return score
+}
+
+func detectCloudMappingMediaKind(dirSegs []string, names ...string) (hasTV bool, hasMovie bool) {
+	checkToken := func(tok string) {
+		low := strings.ToLower(strings.TrimSpace(tok))
+		if low == "" {
+			return
+		}
+		switch low {
+		case "tv", "tvs", "tvshow", "tvshows", "tv-shows", "tv_shows", "show", "shows", "series", "drama", "dramas", "teleplay":
+			hasTV = true
+		case "movie", "movies", "film", "films", "cinema":
+			hasMovie = true
+		}
+	}
+	checkChinese := func(s string) {
+		for _, kw := range []string{"电视剧", "剧集", "连续剧", "美剧", "日韩剧", "国产剧", "港台剧", "韩剧", "日剧", "英剧", "番剧"} {
+			if strings.Contains(s, kw) {
+				hasTV = true
+				break
+			}
+		}
+		for _, kw := range []string{"电影", "影片", "院线"} {
+			if strings.Contains(s, kw) {
+				hasMovie = true
+				break
+			}
+		}
+	}
+	for _, seg := range dirSegs {
+		checkToken(seg)
+		checkChinese(seg)
+	}
+	for _, nm := range names {
+		trimmed := strings.TrimSpace(nm)
+		if trimmed == "" {
+			continue
+		}
+		checkToken(trimmed)
+		checkChinese(trimmed)
+		for _, part := range strings.FieldsFunc(trimmed, func(r rune) bool {
+			return r == ' ' || r == '/' || r == '-' || r == '_' || r == '·' || r == '(' || r == ')' || r == '（' || r == '）'
+		}) {
+			checkToken(part)
+		}
+	}
+	return hasTV, hasMovie
+}
+
 func normalizeCloudDir(raw string) string {
 	s := strings.TrimSpace(strings.ReplaceAll(raw, `\`, "/"))
 	if s == "" {

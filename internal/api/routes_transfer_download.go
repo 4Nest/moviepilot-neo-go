@@ -4184,8 +4184,12 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			if len(itemSnaps) > 0 {
 				primarySnap = itemSnaps[0]
 			}
-			destSt, _, _ := s.resolveManualItemTransferPolicy(
-				ctx, it.Path, reqHintType, "", explicitTargetStorage, explicitDestRoot, primarySnap,
+			itemSrcStorage := normalizeManualStorageSlug(it.Storage)
+			if itemSrcStorage == "" {
+				itemSrcStorage = "local"
+			}
+			destSt, _, _ := s.resolveManualItemTransferPolicyForStorage(
+				ctx, it.Path, itemSrcStorage, reqHintType, "", explicitTargetStorage, explicitDestRoot, primarySnap,
 			)
 			if !IsSupportedCloudStorage(destSt) {
 				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("云盘整理模式（%s）要求云盘目标存储，不支持本地目标存储（%s）", parsedReqMode, firstNonEmptyString(destSt, "local")))
@@ -5825,6 +5829,7 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 
 	var parsed *domain.ParsedMedia
 	var media *domain.MediaInfo
+	var histRec *db.TransferHistoryView
 	isBlurayPreview := false
 	blurayRootForPreview := ""
 	parseTarget := filename
@@ -5866,7 +5871,6 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				baseInput = filepath.Base(normTarget)
 			}
 		}
-		var histRec *db.TransferHistoryView
 		if fromHistory && !explicitExternalID && s.deps.DB != nil {
 			if rec, herr := s.deps.DB.FindLatestTransferHistoryBySrc(ctx, filename, srcStorQuery); herr == nil && rec != nil {
 				histRec = rec
@@ -6102,9 +6106,19 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		parsed, _ = chain.ApplyTransferEpisodeRemap(ctx, s.episodeRemapHooks(), filename, subtitle, parsed, media, 0, reqSeason, episodeGroup)
 		parsed = applyManualOverridesToParsed(parsed, reqSeason, reqEpisodes, episodeOffset, partHint, episodeGroup)
 
-		// BUG-205：预览与 manual 复用同一目标存储与根目录解析，确保显式 target_storage 优先
-		resolvedDestStorage, resolvedDestRoot = s.resolveManualItemDestStorageAndRoot(
-			ctx, filename, mType, category, targetStorQuery, destRoot, nil,
+		// BUG-205 & 预览/执行同源一致性：预览与 manual 共用完全相同的 resolveManualItemTransferPolicyForStorage
+		// （包含 srcStorage 隔离、跨存储目录规则 + 云盘 STRM 映射解析及 from_history 旧目标存储兜底）
+		var previewOldSnap *transferHistoryDestSnapshot
+		if histRec != nil {
+			previewOldSnap = &transferHistoryDestSnapshot{
+				LogID:       histRec.ID,
+				Src:         histRec.Src,
+				Dest:        histRec.Dest,
+				DestStorage: histRec.DestStorage,
+			}
+		}
+		resolvedDestStorage, resolvedDestRoot, _ = s.resolveManualItemTransferPolicyForStorage(
+			ctx, filename, srcStorQuery, mType, category, targetStorQuery, destRoot, previewOldSnap,
 		)
 
 		tpl := customFmt
@@ -11836,6 +11850,16 @@ func (s *Server) resolveManualItemTransferPolicyForStorage(
 	if destRoot == "" && destStorage == "local" {
 		destRoot = s.resolveDefaultLocalLibraryRoot(ctx)
 	}
+	// 当目标为云盘存储且未显式指定目标目录、同存储 Directories 规则也未给出 library_path 时，
+	// 结合跨存储目录规则（如本地电影/电视剧规则）与该云盘启用 STRM 同步映射以顺序无关方式推导精确云盘根目录，
+	// 避免留空跌回全局 Projector.CloudRoot（同步目录第一条）导致预览与执行不一致或跨媒体库错放。
+	if destRoot == "" && IsSupportedCloudStorage(destStorage) && s.deps.DB != nil {
+		_, crossRoot, _, _ := s.matchDirectoryRuleWithTransferTypeForManualWithStorage(ctx, srcPath, srcStorage, mediaType, mediaCategory, "")
+		rtCfg := LoadStrmRuntimeConfig(ctx, s.deps.DB, s.deps.DefaultStrmRoot, s.deps.DefaultRedirectBaseURL)
+		if resolved := ResolveCloudDestRootFromMappings(destStorage, rtCfg.EffectiveMappings, crossRoot, mediaType, mediaCategory); resolved != "" {
+			destRoot = resolved
+		}
+	}
 	return destStorage, destRoot, dirTransferType
 }
 
@@ -12187,6 +12211,11 @@ func (s *Server) matchDirectoryRuleEntryForManualWithStorage(
 		fallbackSpec      = -1
 		fallbackUnmatched = 0
 		fallbackPrio      = 0
+
+		genericFallback  map[string]any
+		genericSpec      = -1
+		genericUnmatched = 0
+		genericPrio      = 0
 	)
 	for _, item := range arr {
 		m, isMap := item.(map[string]any)
@@ -12223,7 +12252,14 @@ func (s *Server) matchDirectoryRuleEntryForManualWithStorage(
 		}
 
 		dlPath := strField(m, "download_path", "dir_src_path")
-		if dlPath != "" && cleanSrc != "" && cleanSrc != "." && (normSrcStor == "" || directoryRuleSrcStorage(m) == normSrcStor) {
+		if dlPath == "" {
+			if domain.IsBetterDirectoryRuleCandidate(genericFallback != nil, specScore, unmatched, prio, genericSpec, genericUnmatched, genericPrio) {
+				genericSpec = specScore
+				genericUnmatched = unmatched
+				genericPrio = prio
+				genericFallback = m
+			}
+		} else if cleanSrc != "" && cleanSrc != "." && (normSrcStor == "" || directoryRuleSrcStorage(m) == normSrcStor) {
 			cleanDL := filepath.Clean(dlPath)
 			if cleanSrc == cleanDL || strings.HasPrefix(cleanSrc, cleanDL+string(filepath.Separator)) {
 				dlLen := len(cleanDL)
@@ -12252,7 +12288,10 @@ func (s *Server) matchDirectoryRuleEntryForManualWithStorage(
 	if bestEntry != nil {
 		return bestEntry
 	}
-	return mediaFallback
+	if mediaFallback != nil {
+		return mediaFallback
+	}
+	return genericFallback
 }
 
 type manualTransferTaskObserverKey struct{}
