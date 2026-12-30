@@ -70,6 +70,16 @@ type StrmRuntimeConfig struct {
 	MultiPlaybackDeleteDelay int                `json:"multi_playback_delete_delay"`
 	CustomMappings           []strm.SyncMapping `json:"custom_mappings"`
 	EffectiveMappings        []strm.SyncMapping `json:"effective_mappings"`
+	DefaultEmbyServer        string             `json:"default_emby_server,omitempty"`
+	EmbyServers              []StrmEmbyServerOption `json:"emby_servers,omitempty"`
+}
+
+// StrmEmbyServerOption 描述可用于 STRM 生成/巡检刷新目标的 Emby/Jellyfin/绿联实例。
+type StrmEmbyServerOption struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Enabled  bool   `json:"enabled"`
+	StrmOnly bool   `json:"strm_only"`
 }
 
 // DefaultStagingPrefixes 定义严禁生成 STRM 的 115 中转与多端播放临时目录前缀。
@@ -240,7 +250,70 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 		})
 	}
 	cfg.EffectiveMappings = effective
+	cfg.EmbyServers, cfg.DefaultEmbyServer = loadStrmEmbyServers(ctx, database)
 	return cfg
+}
+
+// loadStrmEmbyServers 读取 MediaServers 配置中的 Emby/Jellyfin/绿联实例（保持配置顺序），
+// 并把首台启用的非 strm_only 实例作为未显式指定 emby_server 的 STRM 映射默认目标。
+func loadStrmEmbyServers(ctx context.Context, database *db.DB) ([]StrmEmbyServerOption, string) {
+	if database == nil {
+		return nil, ""
+	}
+	raw, ok, err := database.GetConfig(ctx, "MediaServers")
+	if err != nil || !ok || raw == nil {
+		return nil, ""
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil, ""
+	}
+	var arr []map[string]any
+	if err := json.Unmarshal(b, &arr); err != nil {
+		return nil, ""
+	}
+	out := make([]StrmEmbyServerOption, 0, len(arr))
+	defaultServer := ""
+	for _, m := range arr {
+		if m == nil {
+			continue
+		}
+		enabled := true
+		if v, exists := m["enabled"]; exists {
+			if b, ok := coerceFlexBool(v); ok {
+				enabled = b
+			}
+		}
+		if !enabled {
+			continue
+		}
+		name := strings.TrimSpace(firstNonEmptyMapStr(m, "name"))
+		tp := strings.ToLower(strings.TrimSpace(firstNonEmptyMapStr(m, "type")))
+		if name == "" || (tp != "emby" && tp != "jellyfin" && tp != "ugreen") {
+			continue
+		}
+		strmOnly := false
+		if v, exists := m["strm_only"]; exists {
+			if b, ok := coerceFlexBool(v); ok {
+				strmOnly = b
+			}
+		}
+		if cfgMap, ok := m["config"].(map[string]any); ok {
+			if v, exists := cfgMap["strm_only"]; exists {
+				if b, ok := coerceFlexBool(v); ok {
+					strmOnly = b
+				}
+			}
+		}
+		out = append(out, StrmEmbyServerOption{Name: name, Type: tp, Enabled: true, StrmOnly: strmOnly})
+		if defaultServer == "" && !strmOnly {
+			defaultServer = name
+		}
+	}
+	if defaultServer == "" && len(out) > 0 {
+		defaultServer = out[0].Name
+	}
+	return out, defaultServer
 }
 
 // ValidatePublicBaseURL 校验对外访问基址 URL（仅允许合法 http:// 或 https://，拒绝控制字符、空白、userinfo 凭据与 query/fragment），返回去除尾随斜杠的规范基址。
@@ -497,6 +570,7 @@ func extractCloudMappingsFromDirectories(ctx context.Context, database *db.DB, g
 			Enabled:       enabled,
 			AutoSync:      true,
 			DirectoryName: dirName,
+			EmbyServer:    strings.TrimSpace(firstNonEmptyMapStr(m, "emby_server", "strm_emby_server")),
 		})
 	}
 	return out

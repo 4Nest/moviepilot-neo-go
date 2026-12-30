@@ -344,12 +344,19 @@ interface Cloud115UploadPolicyForm {
   upload_retry_interval: number
 }
 
-interface NeoWarpConfigForm {
-  port: number
+interface NeoWarpInstanceForm {
+  id: string
+  name: string
+  enabled: boolean
+  listen_port: number
   server_type: 'emby' | 'jellyfin' | 'ugreen'
   upstream_server: string
   upstream_url: string
   upstream_insecure_skip_verify: boolean
+}
+
+interface NeoWarpConfigForm {
+  instances: NeoWarpInstanceForm[]
   ip_bucket_mode: 'server_egress' | 'client_ip'
   lead_seconds: number
   ua_mode: 'off' | 'whitelist' | 'blacklist'
@@ -435,14 +442,23 @@ interface MediaServerBrief {
   name?: string
   type?: string
   config?: { host?: string }
+  enabled?: boolean
+  strm_only?: boolean
 }
 
 const DEFAULT_NEOWARP_FORM: NeoWarpConfigForm = {
-  port: 8097,
-  server_type: 'emby',
-  upstream_server: 'Emby',
-  upstream_url: '',
-  upstream_insecure_skip_verify: false,
+  instances: [
+    {
+      id: 'default',
+      name: 'Emby',
+      enabled: true,
+      listen_port: 8097,
+      server_type: 'emby',
+      upstream_server: 'Emby',
+      upstream_url: '',
+      upstream_insecure_skip_verify: false,
+    },
+  ],
   ip_bucket_mode: 'server_egress',
   lead_seconds: 180,
   ua_mode: 'off',
@@ -452,6 +468,17 @@ const DEFAULT_NEOWARP_FORM: NeoWarpConfigForm = {
   web_cors_patch: true,
   detail_preheat: true,
   subtitle_srt_to_ass: true,
+}
+
+function matchNeoWarpServer(inst: NeoWarpInstanceForm, servers: MediaServerBrief[]): string | undefined {
+  const normalizeUrl = (u: string) => u.trim().replace(/\/+$/, '').toLowerCase()
+  const currentUrl = normalizeUrl(inst.upstream_url || '')
+  if (currentUrl) {
+    const byUrl = servers.find(s => s.name && normalizeUrl(String(s.config?.host || '')) === currentUrl)
+    return byUrl?.name ? String(byUrl.name) : undefined
+  }
+  const byName = servers.find(s => s.name && String(s.name) === inst.upstream_server)
+  return byName?.name ? String(byName.name) : undefined
 }
 
 // STRM 预设与可用变量标签（参照 Muvyo STRM 格式规范）
@@ -649,6 +676,7 @@ export default function CloudWorkbenchPage() {
   const [shareTargetPickerOpen, setShareTargetPickerOpen] = useState(false)
   const [lastTransferredPath, setLastTransferredPath] = useState('')
   const [cleanOrphanOpen, setCleanOrphanOpen] = useState(false)
+  const [cleanOrphanServer, setCleanOrphanServer] = useState('')
   const [stopWarpConfirmOpen, setStopWarpConfirmOpen] = useState(false)
   const [resetGuardConfirmOpen, setResetGuardConfirmOpen] = useState(false)
   const [showStoragesWhenDisabled, setShowStoragesWhenDisabled] = useState(false)
@@ -1241,19 +1269,49 @@ export default function CloudWorkbenchPage() {
             ? (envRes as Record<string, any>)
             : {}
 
-      let port = DEFAULT_NEOWARP_FORM.port
-      if (mp && typeof mp.listen_addr === 'string' && mp.listen_addr.includes(':')) {
-        const parsed = Number(mp.listen_addr.split(':').pop())
-        if (Number.isFinite(parsed) && parsed > 0) port = parsed
-      } else if (mp && Number.isFinite(Number(mp.listen_port)) && Number(mp.listen_port) > 0) {
-        port = Number(mp.listen_port)
-      } else if (Number.isFinite(Number(env.NEOWARP_PORT)) && Number(env.NEOWARP_PORT) > 0) {
-        port = Number(env.NEOWARP_PORT)
+      const normalizeServerType = (rawType: unknown): 'emby' | 'jellyfin' | 'ugreen' => {
+        const low = String(rawType || 'emby').trim().toLowerCase()
+        return low === 'jellyfin' ? 'jellyfin' : low === 'ugreen' ? 'ugreen' : 'emby'
       }
-
-      const rawType = String(mp?.server_type || servers[0]?.type || 'emby').toLowerCase()
-      const serverType: 'emby' | 'jellyfin' | 'ugreen' =
-        rawType === 'jellyfin' ? 'jellyfin' : rawType === 'ugreen' ? 'ugreen' : 'emby'
+      const parseListenPort = (listenAddr: unknown, explicitPort: unknown, fallback: number) => {
+        if (typeof listenAddr === 'string' && listenAddr.includes(':')) {
+          const parsed = Number(listenAddr.split(':').pop())
+          if (Number.isFinite(parsed) && parsed > 0) return parsed
+        }
+        if (Number.isFinite(Number(explicitPort)) && Number(explicitPort) > 0) return Number(explicitPort)
+        return fallback
+      }
+      const envPort = Number.isFinite(Number(env.NEOWARP_PORT)) && Number(env.NEOWARP_PORT) > 0
+        ? Number(env.NEOWARP_PORT)
+        : DEFAULT_NEOWARP_FORM.instances[0].listen_port
+      const fallbackServer = servers.find(s => s.enabled !== false && !s.strm_only) || servers[0]
+      const rawInstances = Array.isArray(mp?.instances) ? mp.instances : []
+      const instanceSource = rawInstances.length > 0
+        ? rawInstances
+        : [{
+            id: 'default',
+            name: mp?.server_name || fallbackServer?.name || 'Emby',
+            enabled: true,
+            listen_addr: mp?.listen_addr,
+            listen_port: mp?.listen_port,
+            server_type: mp?.server_type || fallbackServer?.type || 'emby',
+            server_name: mp?.server_name || fallbackServer?.name || 'Emby',
+            upstream_url: mp?.upstream_url || fallbackServer?.config?.host || '',
+            upstream_insecure_skip_verify: mp?.upstream_insecure_skip_verify,
+          }]
+      const instances: NeoWarpInstanceForm[] = instanceSource.map((item: any, idx: number) => ({
+        id: String(item?.id || `warp-${idx + 1}`),
+        name: String(item?.name || item?.server_name || `实例 ${idx + 1}`),
+        enabled: item?.enabled !== false,
+        listen_port: parseListenPort(item?.listen_addr, item?.listen_port, idx === 0 ? envPort : DEFAULT_NEOWARP_FORM.instances[0].listen_port),
+        server_type: normalizeServerType(item?.server_type || fallbackServer?.type),
+        upstream_server: String(item?.server_name || ''),
+        upstream_url: String(item?.upstream_url || ''),
+        upstream_insecure_skip_verify: Boolean(item?.upstream_insecure_skip_verify),
+      }))
+      if (instances.length === 0) {
+        instances.push({ ...DEFAULT_NEOWARP_FORM.instances[0] })
+      }
       const rawBucket = String(mp?.ip_bucket_mode || '').trim().toLowerCase()
       const ipBucket: 'server_egress' | 'client_ip' = rawBucket === 'client_ip' ? 'client_ip' : 'server_egress'
       const rawUaMode = String(mp?.client_filter_mode || '').trim().toLowerCase()
@@ -1265,11 +1323,7 @@ export default function CloudWorkbenchPage() {
         servers,
         rawConfig: mp,
         form: {
-          port,
-          server_type: serverType,
-          upstream_server: String(mp?.server_name || servers[0]?.name || 'Emby'),
-          upstream_url: String(mp?.upstream_url || servers[0]?.config?.host || ''),
-          upstream_insecure_skip_verify: Boolean(mp?.upstream_insecure_skip_verify),
+          instances,
           ip_bucket_mode: ipBucket,
           lead_seconds: Number.isFinite(leadRaw) && leadRaw >= 30 ? leadRaw : DEFAULT_NEOWARP_FORM.lead_seconds,
           ua_mode: uaMode,
@@ -1559,17 +1613,37 @@ export default function CloudWorkbenchPage() {
         : undefined
     const preservedPrewarmOnProgress =
       typeof rawMp?.prewarm_on_progress === 'boolean' ? rawMp.prewarm_on_progress : undefined
-    return {
-      listen_addr: `:${Number(form.port) || DEFAULT_NEOWARP_FORM.port}`,
-      server_name: form.upstream_server || 'Emby',
+    const formInstances = (form.instances && form.instances.length > 0 ? form.instances : DEFAULT_NEOWARP_FORM.instances).map((inst, idx) => ({
+      id: String(inst.id || `warp-${idx + 1}`),
+      name: String(inst.name || inst.upstream_server || `实例 ${idx + 1}`),
+      enabled: inst.enabled !== false,
+      listen_addr: `:${Number(inst.listen_port) || DEFAULT_NEOWARP_FORM.instances[0].listen_port}`,
+      server_name: String(inst.upstream_server || '').trim(),
       server_type:
-        form.server_type === 'jellyfin'
+        inst.server_type === 'jellyfin'
           ? 'jellyfin'
-          : form.server_type === 'ugreen'
+          : inst.server_type === 'ugreen'
             ? 'ugreen'
             : 'emby',
-      upstream_url: form.upstream_url.trim(),
-      upstream_insecure_skip_verify: Boolean(form.upstream_insecure_skip_verify),
+      upstream_url: String(inst.upstream_url || '').trim(),
+      upstream_insecure_skip_verify: Boolean(inst.upstream_insecure_skip_verify),
+    }))
+    const primaryInstance =
+      formInstances.find(inst => inst.enabled) || formInstances[0] || {
+        listen_addr: `:${DEFAULT_NEOWARP_FORM.instances[0].listen_port}`,
+        server_name: 'Emby',
+        server_type: 'emby',
+        upstream_url: '',
+        upstream_insecure_skip_verify: false,
+      }
+    return {
+      // 兼容旧版单实例调用方：顶层字段同步首台启用实例，完整多实例列表由 instances 提供
+      listen_addr: primaryInstance.listen_addr,
+      server_name: primaryInstance.server_name || 'Emby',
+      server_type: primaryInstance.server_type,
+      upstream_url: primaryInstance.upstream_url,
+      upstream_insecure_skip_verify: primaryInstance.upstream_insecure_skip_verify,
+      instances: formInstances,
       ...(preservedDefaultStorage !== undefined ? { default_storage: preservedDefaultStorage } : {}),
       block_ffprobe_on_hit: Boolean(form.block_ffprobe),
       disable_transcode_for_strm: Boolean(form.disable_strm_transcode),
@@ -1591,8 +1665,12 @@ export default function CloudWorkbenchPage() {
 
   const saveNeoWarpMut = useMutation({
     mutationFn: async () => {
-      const snapshot: NeoWarpConfigForm = { ...neoWarpForm }
-      const port = Number(snapshot.port) || DEFAULT_NEOWARP_FORM.port
+      const snapshot: NeoWarpConfigForm = {
+        ...neoWarpForm,
+        instances: neoWarpForm.instances.map(inst => ({ ...inst })),
+      }
+      const primaryInstance = snapshot.instances.find(inst => inst.enabled) || snapshot.instances[0]
+      const port = Number(primaryInstance?.listen_port) || DEFAULT_NEOWARP_FORM.instances[0].listen_port
       const [cfgRes, envRes] = await Promise.all([
         api.post<ApiWriteResult>('mediaproxy/config', buildNeoWarpPayload(snapshot)),
         api.post<ApiWriteResult>('system/env', { NEOWARP_PORT: port }),
@@ -2109,9 +2187,13 @@ export default function CloudWorkbenchPage() {
   })
 
   const runAuditMut = useMutation({
-    mutationFn: (cleanOrphans: boolean) =>
-      api.post<ApiWriteResult>('cloud/strm/audit/run', { clean_orphans: cleanOrphans }),
-    onSuccess: (res, clean) => {
+    mutationFn: (vars: { cleanOrphans: boolean; server?: string }) =>
+      api.post<ApiWriteResult>('cloud/strm/audit/run', {
+        clean_orphans: vars.cleanOrphans,
+        server: vars.server || undefined,
+      }),
+    onSuccess: (res, vars) => {
+      const clean = vars.cleanOrphans
       const errMsg = getApiFailureMessage(res, clean ? '清理失效死链失败' : '巡检失败')
       if (errMsg) {
         toast.error(errMsg)
@@ -2193,16 +2275,6 @@ export default function CloudWorkbenchPage() {
   const defaultAuthModalMode: Cloud115QrMode = hasOpenAPI && !hasCookie ? 'cookie' : 'oauth'
 
   const neoWarpServers = useMemo(() => neoWarpConfigQ.data?.servers || [], [neoWarpConfigQ.data?.servers])
-  const selectedNeoWarpServer = useMemo(() => {
-    const normalizeUrl = (u: string) => u.trim().replace(/\/+$/, '').toLowerCase()
-    const currentUrl = normalizeUrl(neoWarpForm.upstream_url || '')
-    if (currentUrl) {
-      const byUrl = neoWarpServers.find(s => s.name && normalizeUrl(String(s.config?.host || '')) === currentUrl)
-      return byUrl?.name ? String(byUrl.name) : undefined
-    }
-    const byName = neoWarpServers.find(s => s.name && String(s.name) === neoWarpForm.upstream_server)
-    return byName?.name ? String(byName.name) : undefined
-  }, [neoWarpForm.upstream_server, neoWarpForm.upstream_url, neoWarpServers])
 
   const refreshActiveTab = () => {
     void cloudSuiteQ.refetch()
@@ -4070,10 +4142,13 @@ export default function CloudWorkbenchPage() {
         <div key="cloud-tab-strm" className="mp-anim-tab-in">
           <StrmManagementTab
             lastSyncAt={guard?.last_sync_at}
-            onOpenCleanOrphan={() => setCleanOrphanOpen(true)}
+            onOpenCleanOrphan={server => {
+              setCleanOrphanServer(server || '')
+              setCleanOrphanOpen(true)
+            }}
             onTriggerLifeEvent={() => lifeEventMut.mutate()}
             lifeEventPending={lifeEventMut.isPending}
-            onTriggerAudit={() => runAuditMut.mutate(false)}
+            onTriggerAudit={server => runAuditMut.mutate({ cleanOrphans: false, server })}
             auditPending={runAuditMut.isPending}
           />
         </div>
@@ -4207,83 +4282,193 @@ export default function CloudWorkbenchPage() {
                 <h3 className="text-sm font-semibold text-[var(--fg-primary)]">接入与路由策略</h3>
               </header>
               <div className="p-4 sm:p-[18px] space-y-4 flex-1">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <Label htmlFor={`${formId}-neowarp-port`}>监听端口</Label>
-                    <NumberInput
-                      id={`${formId}-neowarp-port`}
-                      min={1}
-                      max={65535}
-                      value={neoWarpForm.port}
-                      onValueChange={v => setNeoWarpForm(prev => ({ ...prev, port: v }))}
-                      inputClassName="mp-privacy"
-                    />
+                <div className="flex items-start justify-between gap-2 flex-wrap">
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-semibold text-[var(--fg-primary)]">反代实例</div>
+                    <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
+                      每台 Emby / Jellyfin / 绿联媒体服务器可各用一个独立监听端口；共用下方秒开、预热与过滤策略。
+                    </p>
                   </div>
-                  <div>
-                    <Label htmlFor={`${formId}-neowarp-server-type`}>上游服务器类型</Label>
-                    <Select
-                      id={`${formId}-neowarp-server-type`}
-                      value={neoWarpForm.server_type}
-                      onValueChange={v =>
-                        setNeoWarpForm(prev => ({
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    onClick={() =>
+                      setNeoWarpForm(prev => {
+                        const used = new Set(prev.instances.map(inst => inst.listen_port))
+                        let nextPort = (prev.instances[prev.instances.length - 1]?.listen_port || 8096) + 1
+                        while (used.has(nextPort)) nextPort += 1
+                        let suffix = prev.instances.length + 1
+                        while (prev.instances.some(inst => inst.id === `warp-${suffix}`)) suffix += 1
+                        return {
                           ...prev,
-                          server_type: v === 'jellyfin' ? 'jellyfin' : v === 'ugreen' ? 'ugreen' : 'emby',
-                        }))
-                      }
-                      options={[
-                        { value: 'emby', label: 'Emby' },
-                        { value: 'jellyfin', label: 'Jellyfin' },
-                        { value: 'ugreen', label: '绿联影视（9443 媒体库服务）' },
-                      ]}
-                    />
-                  </div>
+                          instances: [
+                            ...prev.instances,
+                            {
+                              id: `warp-${suffix}`,
+                              name: '',
+                              enabled: true,
+                              listen_port: nextPort,
+                              server_type: 'emby',
+                              upstream_server: '',
+                              upstream_url: '',
+                              upstream_insecure_skip_verify: false,
+                            },
+                          ],
+                        }
+                      })
+                    }
+                  >
+                    <Plus className="h-3 w-3" />
+                    添加反代实例
+                  </Button>
                 </div>
 
-                <div>
-                  <Label htmlFor={`${formId}-neowarp-upstream-url`}>上游媒体服务器地址</Label>
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <Input
-                      id={`${formId}-neowarp-upstream-url`}
-                      value={neoWarpForm.upstream_url}
-                      onChange={e => setNeoWarpForm(prev => ({ ...prev, upstream_url: e.target.value }))}
-                      placeholder={
-                        neoWarpForm.server_type === 'ugreen'
-                          ? 'https://192.168.1.10:9443'
-                          : 'http://192.168.1.10:8096'
-                      }
-                      className="font-mono text-xs flex-1 min-w-0 mp-privacy"
-                    />
-                    {neoWarpServers.length > 0 && (
-                      <Select
-                        aria-label="从已配置媒体服务器填入"
-                        value={selectedNeoWarpServer}
-                        placeholder="从媒体服填入"
-                        onValueChange={name => {
-                          const found = neoWarpServers.find(s => String(s.name || '') === name)
-                          if (found) {
-                            const ft = String(found.type || 'emby').toLowerCase()
-                            setNeoWarpForm(prev => ({
-                              ...prev,
-                              upstream_server: String(found.name || prev.upstream_server),
-                              server_type: ft === 'jellyfin' ? 'jellyfin' : ft === 'ugreen' ? 'ugreen' : 'emby',
-                              upstream_url: String(found.config?.host || prev.upstream_url),
-                              upstream_insecure_skip_verify:
-                                ft === 'ugreen' ? true : prev.upstream_insecure_skip_verify,
-                            }))
-                          }
-                        }}
-                        options={neoWarpServers
-                          .filter(s => Boolean(s.name))
-                          .map(s => ({
-                            value: String(s.name),
-                            label: String(s.name),
-                          }))}
-                        className="w-full sm:w-36 shrink-0"
-                        valueClassName={selectedNeoWarpServer ? 'mp-privacy' : undefined}
-                      />
-                    )}
-                  </div>
-                </div>
+                {neoWarpForm.instances.map((inst, idx) => {
+                  const selectedServer = matchNeoWarpServer(inst, neoWarpServers)
+                  const updateInstance = (patch: Partial<NeoWarpInstanceForm>) =>
+                    setNeoWarpForm(prev => ({
+                      ...prev,
+                      instances: prev.instances.map((item, i) => (i === idx ? { ...item, ...patch } : item)),
+                    }))
+                  return (
+                    <div key={inst.id} className="mp-well p-3 sm:p-4 space-y-3" aria-label={`反代实例 ${idx + 1}`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-xs font-semibold text-[var(--fg-primary)]">实例 #{idx + 1}</span>
+                          {inst.upstream_server ? (
+                            <Badge tone="neutral" className="mp-privacy">{inst.upstream_server}</Badge>
+                          ) : null}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs text-[var(--fg-muted)]">启用</span>
+                          <Switch
+                            checked={inst.enabled !== false}
+                            onCheckedChange={v => updateInstance({ enabled: v })}
+                            aria-label={`启用反代实例 ${idx + 1}`}
+                          />
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            disabled={neoWarpForm.instances.length <= 1}
+                            title={neoWarpForm.instances.length <= 1 ? '至少保留一个反代实例' : '删除该反代实例'}
+                            onClick={() =>
+                              setNeoWarpForm(prev => ({
+                                ...prev,
+                                instances: prev.instances.filter((_, i) => i !== idx),
+                              }))
+                            }
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <Label htmlFor={`${formId}-neowarp-port-${idx}`}>监听端口</Label>
+                          <NumberInput
+                            id={`${formId}-neowarp-port-${idx}`}
+                            min={1}
+                            max={65535}
+                            value={inst.listen_port}
+                            onValueChange={v => updateInstance({ listen_port: v })}
+                            inputClassName="mp-privacy"
+                          />
+                        </div>
+                        <div>
+                          <Label htmlFor={`${formId}-neowarp-server-type-${idx}`}>上游服务器类型</Label>
+                          <Select
+                            id={`${formId}-neowarp-server-type-${idx}`}
+                            value={inst.server_type}
+                            onValueChange={v =>
+                              updateInstance({
+                                server_type: v === 'jellyfin' ? 'jellyfin' : v === 'ugreen' ? 'ugreen' : 'emby',
+                              })
+                            }
+                            options={[
+                              { value: 'emby', label: 'Emby' },
+                              { value: 'jellyfin', label: 'Jellyfin' },
+                              { value: 'ugreen', label: '绿联影视（9443 媒体库服务）' },
+                            ]}
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <Label htmlFor={`${formId}-neowarp-upstream-url-${idx}`}>上游媒体服务器地址</Label>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <Input
+                            id={`${formId}-neowarp-upstream-url-${idx}`}
+                            value={inst.upstream_url}
+                            onChange={e => updateInstance({ upstream_url: e.target.value })}
+                            placeholder={
+                              inst.server_type === 'ugreen'
+                                ? 'https://192.168.1.10:9443'
+                                : 'http://192.168.1.10:8096'
+                            }
+                            className="font-mono text-xs flex-1 min-w-0 mp-privacy"
+                          />
+                          {neoWarpServers.length > 0 && (
+                            <Select
+                              aria-label={`为反代实例 ${idx + 1} 从已配置媒体服务器填入`}
+                              value={selectedServer}
+                              placeholder="从媒体服填入"
+                              onValueChange={name => {
+                                const found = neoWarpServers.find(s => String(s.name || '') === name)
+                                if (found) {
+                                  const ft = String(found.type || 'emby').toLowerCase()
+                                  updateInstance({
+                                    name: String(found.name || inst.name),
+                                    upstream_server: String(found.name || ''),
+                                    server_type: ft === 'jellyfin' ? 'jellyfin' : ft === 'ugreen' ? 'ugreen' : 'emby',
+                                    upstream_url: String(found.config?.host || inst.upstream_url),
+                                    upstream_insecure_skip_verify:
+                                      ft === 'ugreen' ? true : inst.upstream_insecure_skip_verify,
+                                  })
+                                }
+                              }}
+                              options={neoWarpServers
+                                .filter(s => Boolean(s.name))
+                                .map(s => ({
+                                  value: String(s.name),
+                                  label: String(s.name),
+                                }))}
+                              className="w-full sm:w-36 shrink-0"
+                              valueClassName={selectedServer ? 'mp-privacy' : undefined}
+                            />
+                          )}
+                        </div>
+                      </div>
+
+                      <div>
+                        <Label htmlFor={`${formId}-neowarp-instance-name-${idx}`}>实例名称（仅展示）</Label>
+                        <Input
+                          id={`${formId}-neowarp-instance-name-${idx}`}
+                          value={inst.name}
+                          onChange={e => updateInstance({ name: e.target.value })}
+                          placeholder="例如 主 Emby"
+                        />
+                      </div>
+                      <label className="mp-well px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer select-none hover:bg-[var(--tile-hover-bg)] transition-colors">
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-4">
+                            跳过上游自签 HTTPS 证书校验
+                          </div>
+                          <div className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
+                            对接绿联 9443 等局域网自签名 HTTPS 媒体库服务时建议开启
+                          </div>
+                        </div>
+                        <Switch
+                          aria-label={`反代实例 ${idx + 1} 跳过上游自签 HTTPS 证书校验`}
+                          checked={Boolean(inst.upstream_insecure_skip_verify)}
+                          onCheckedChange={checked => updateInstance({ upstream_insecure_skip_verify: checked })}
+                        />
+                      </label>
+                    </div>
+                  )
+                })}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-[var(--mp-hairline)]">
                   <div>
@@ -4376,11 +4561,6 @@ export default function CloudWorkbenchPage() {
                       key: 'subtitle_srt_to_ass' as const,
                       title: 'Emby 外挂字幕自动美化（SRT → ASS）',
                       desc: '动态将纯文本 SRT 外挂字幕增强渲染为统一居中样式 ASS',
-                    },
-                    {
-                      key: 'upstream_insecure_skip_verify' as const,
-                      title: '跳过上游自签 HTTPS 证书校验',
-                      desc: '对接绿联 9443 等局域网自签名 HTTPS 媒体库服务时建议开启',
                     },
                   ] as const
                 ).map(item => (
@@ -5653,14 +5833,18 @@ export default function CloudWorkbenchPage() {
         open={cleanOrphanOpen}
         onOpenChange={setCleanOrphanOpen}
         title="清理失效 STRM？"
-        description="将批量扫描本地目录并移除失效或孤立的 STRM 文件。"
+        description={
+          cleanOrphanServer
+            ? `将仅扫描 ${cleanOrphanServer} 对应的 STRM 映射目录，并移除其中的失效或孤立 .strm 文件（其他服务器目录不受影响）。`
+            : '将批量扫描本地目录并移除失效或孤立的 STRM 文件。'
+        }
         impacts={[
           '仅删除本地失效或孤立的 .strm 文件',
           '同目录外挂字幕与云端源文件均保留不受影响',
         ]}
         confirmText="清理失效 STRM"
         loading={runAuditMut.isPending}
-        onConfirm={() => runAuditMut.mutate(true)}
+        onConfirm={() => runAuditMut.mutate({ cleanOrphans: true, server: cleanOrphanServer || undefined })}
       />
 
       {/* 网盘存储实例配置弹窗 */}

@@ -32,6 +32,8 @@ type SyncMapping struct {
 	Enabled       bool   `json:"enabled"`
 	AutoSync      bool   `json:"auto_sync"`
 	DirectoryName string `json:"directory_name,omitempty"`
+	// EmbyServer 指定本次 STRM 生成/刷新目标媒体服务器；留空表示默认（参与自动链路的非 strm_only 媒体服）。
+	EmbyServer string `json:"emby_server,omitempty"`
 }
 
 // CloudEntry 表示从网盘目录列举出的单个文件或目录元数据（L2 窄 DTO，不耦合具体云盘 SDK）。
@@ -862,6 +864,9 @@ func strmRecordMatches(existing, want *domain.StrmRecord) bool {
 }
 
 func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode GenerateMode, stagingPrefixes []string, existingByPath map[string]*domain.StrmRecord) (string, map[string]bool, bool, error) {
+	if server := strings.TrimSpace(m.EmbyServer); server != "" {
+		ctx = WithRefreshServer(ctx, server)
+	}
 	slug := strings.TrimSpace(m.StorageSlug)
 	if slug == "" {
 		slug = "u115"

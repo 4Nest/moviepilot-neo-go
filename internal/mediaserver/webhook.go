@@ -119,6 +119,8 @@ type WebhookProcessor struct {
 	Notifier                domain.NotificationSender
 	Publisher               domain.EventPublisher
 	OnExecuteDelete         DeleteActionCallback
+	// IgnoreServer 返回 true 时忽略该媒体服务器上报的 Webhook（如 strm_only 服务器不参与同步删除/自动整理）。
+	IgnoreServer func(serverName string) bool
 	Logger                  *slog.Logger
 }
 
@@ -882,6 +884,13 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 	}
 	if p.Publisher != nil {
 		p.Publisher.Publish(ctx, domain.EventWebhookReceived, ev)
+	}
+	if p.IgnoreServer != nil && strings.TrimSpace(ev.ServerName) != "" && p.IgnoreServer(strings.TrimSpace(ev.ServerName)) {
+		if p.Logger != nil {
+			p.Logger.DebugContext(ctx, "忽略 strm_only 媒体服务器的 Webhook 事件",
+				"server", ev.ServerName, "channel", ev.Channel, "event", ev.Event, "title", ev.ItemName)
+		}
+		return nil, nil
 	}
 	pol := p.GetSyncDeletePolicy()
 	if IsEmbyDeleteEvent(ev) && pol.SkipVirtual && isVirtualDeleteEvent(ev) {

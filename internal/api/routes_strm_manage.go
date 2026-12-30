@@ -203,11 +203,20 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rtCfg := s.currentStrmRuntimeConfig(r)
+	scope := resolveStrmServerScope(rtCfg, r.URL.Query().Get("server"))
+	scoped := !scope.All
 
 	var totalStrm, miReady, miPending, miFailed int64
 	if s.deps.DB != nil {
-		totalStrm, _ = s.deps.DB.CountStrmRecords(ctx)
-		miReady, miPending, miFailed, _ = s.deps.DB.CountStrmRecordMediaInfoStats(ctx)
+		if scoped {
+			if len(scope.Roots) > 0 {
+				totalStrm, _ = s.deps.DB.CountStrmRecordsScoped(ctx, scope.Roots)
+				miReady, miPending, miFailed, _ = s.deps.DB.CountStrmRecordMediaInfoStatsScoped(ctx, scope.Roots)
+			}
+		} else {
+			totalStrm, _ = s.deps.DB.CountStrmRecords(ctx)
+			miReady, miPending, miFailed, _ = s.deps.DB.CountStrmRecordMediaInfoStats(ctx)
+		}
 	}
 
 	var genStatus strm.GenerateStatus
@@ -268,14 +277,18 @@ func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request)
 		sampleURL = s.deps.StrmWriter.PreviewRedirectURL(previewResolved.BaseURL, previewTpl, sampleInput)
 	}
 
+	respCfg := rtCfg
+	if scoped {
+		respCfg.EffectiveMappings = scope.Mappings
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"data": map[string]any{
-			"config":                  rtCfg,
+			"config":                  respCfg,
 			"public_url":              rtCfg.PublicURL,
 			"effective_redirect_base": previewResolved.BaseURL,
 			"redirect_base_source":    previewResolved.Source,
-			"mappings":                rtCfg.EffectiveMappings,
+			"mappings":                respCfg.EffectiveMappings,
 			"custom_mappings":         rtCfg.CustomMappings,
 			"total_strm":              totalStrm,
 			"mediainfo_ready":         miReady,
@@ -283,6 +296,9 @@ func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request)
 			"mediainfo_failed":        miFailed,
 			"sample_strm_url":         sampleURL,
 			"generate_status":         genStatus,
+			"server":                  scope.Server,
+			"scoped_roots":            scope.Roots,
+			"scoped_partitions":       scope.Partitions,
 		},
 	})
 }
@@ -423,6 +439,7 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 				StrmDir:     strmDir,
 				Enabled:     m.Enabled,
 				AutoSync:    m.AutoSync,
+				EmbyServer:  strings.TrimSpace(m.EmbyServer),
 			})
 		}
 		merged["custom_mappings"] = cleanCustom
@@ -458,6 +475,7 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		Storage     string `json:"storage"`
 		Mode        string `json:"mode"` // incremental | overwrite | sync_clean
 		Sync        bool   `json:"sync"` // 可选同步执行（单测/小目录）
+		Server      string `json:"server"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
 		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("STRM 生成请求参数无效: %v", err))
@@ -465,6 +483,8 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 	}
 
 	rtCfg := s.currentStrmRuntimeConfig(r)
+	scope := resolveStrmServerScope(rtCfg, req.Server)
+	scoped := !scope.All
 	rawMode := strings.ToLower(strings.TrimSpace(req.Mode))
 	mode := strm.GenerateModeIncremental
 	switch strm.GenerateMode(rawMode) {
@@ -480,6 +500,10 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 	}
 
 	var targets []strm.SyncMapping
+	scopeMappings := rtCfg.EffectiveMappings
+	if scoped {
+		scopeMappings = scope.Mappings
+	}
 	if cDir := normalizeCloudDir(req.CloudDir); cDir != "" {
 		if strm.IsStagingCloudPath(cDir, rtCfg.StagingPrefixes) {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "拒绝为中转目录生成 STRM：" + cDir})
@@ -498,10 +522,14 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 			}
 		}
 		strmDir := strings.TrimSpace(req.StrmDir)
+		embyServer := strings.TrimSpace(req.Server)
 		if strmDir == "" {
-			for _, m := range strm.FilterSyncMappingsByStorage(rtCfg.EffectiveMappings, slug) {
+			for _, m := range strm.FilterSyncMappingsByStorage(scopeMappings, slug) {
 				if strings.EqualFold(normalizeCloudDir(m.CloudDir), cDir) && strings.TrimSpace(m.StrmDir) != "" {
 					strmDir = m.StrmDir
+					if embyServer == "" {
+						embyServer = strings.TrimSpace(m.EmbyServer)
+					}
 					break
 				}
 			}
@@ -518,16 +546,21 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 			StrmDir:     strmDir,
 			Enabled:     true,
 			AutoSync:    true,
+			EmbyServer:  embyServer,
 		}}
 	} else {
-		for _, m := range rtCfg.EffectiveMappings {
+		for _, m := range scopeMappings {
 			if m.Enabled && strings.TrimSpace(m.CloudDir) != "" {
 				targets = append(targets, m)
 			}
 		}
 	}
 	if len(targets) == 0 {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "没有可用的云盘目录映射，请先配置整理目录或自定义监控目录"})
+		msg := "没有可用的云盘目录映射，请先配置整理目录或自定义监控目录"
+		if scoped {
+			msg = fmt.Sprintf("媒体服务器 %s 没有可用的 STRM 映射", scope.Server)
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: msg})
 		return
 	}
 	var allowedForWriter []string

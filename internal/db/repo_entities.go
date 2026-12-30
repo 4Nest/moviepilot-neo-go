@@ -2939,6 +2939,11 @@ func (d *DB) ListStrmRecords(ctx context.Context, keyword string, limit, offset 
 
 // ListStrmRecordsFiltered 按关键词、MediaInfo 状态筛选与分页列出 strm_record（状态条件下推至 SQL，避免 100 条外异常漏查）。
 func (d *DB) ListStrmRecordsFiltered(ctx context.Context, keyword, statusFilter string, limit, offset int) ([]domain.StrmRecord, error) {
+	return d.ListStrmRecordsFilteredScoped(ctx, keyword, statusFilter, nil, limit, offset)
+}
+
+// ListStrmRecordsFilteredScoped 在 ListStrmRecordsFiltered 基础上按 strm_path 根目录前缀限定范围（用于多 Emby 目标隔离）。
+func (d *DB) ListStrmRecordsFilteredScoped(ctx context.Context, keyword, statusFilter string, roots []string, limit, offset int) ([]domain.StrmRecord, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -2948,6 +2953,10 @@ func (d *DB) ListStrmRecordsFiltered(ctx context.Context, keyword, statusFilter 
 	q := `SELECT ` + strmRecordCols + ` FROM strm_record`
 	where := make([]string, 0, 2)
 	args := make([]any, 0, 8)
+	if rootWhere, rootArgs := strmPathInRootsWhere(roots); rootWhere != "" {
+		where = append(where, rootWhere)
+		args = append(args, rootArgs...)
+	}
 	if kw := strings.TrimSpace(keyword); kw != "" {
 		like := buildWildcardLikePattern(kw)
 		op := d.caseInsensitiveLikeOp()
@@ -3015,6 +3024,11 @@ type StrmPartitionStat struct {
 
 // SummarizeStrmPartitions 真实读取 strm_record 表并按媒体库分区汇总数量、失效数与孤儿数。
 func (d *DB) SummarizeStrmPartitions(ctx context.Context, partitions []string) ([]StrmPartitionStat, error) {
+	return d.SummarizeStrmPartitionsScoped(ctx, partitions, nil)
+}
+
+// SummarizeStrmPartitionsScoped 按 strm_path 根目录范围汇总分区统计，供多 Emby 目标切换使用。
+func (d *DB) SummarizeStrmPartitionsScoped(ctx context.Context, partitions []string, roots []string) ([]StrmPartitionStat, error) {
 	stats := make([]StrmPartitionStat, 0, len(partitions)+1)
 	byName := make(map[string]int, len(partitions)+1)
 	for _, p := range partitions {
@@ -3026,10 +3040,15 @@ func (d *DB) SummarizeStrmPartitions(ctx context.Context, partitions []string) (
 		otherIdx = idx
 	}
 
-	rows, err := d.Query(ctx,
-		`SELECT COALESCE(strm_path,''), COALESCE(media_rel_path,''), COALESCE(cloud_path,''),
+	q := `SELECT COALESCE(strm_path,''), COALESCE(media_rel_path,''), COALESCE(cloud_path,''),
 		        COALESCE(play_fail_count,0), cloud_uploaded, transfer_id
-		 FROM strm_record`)
+		 FROM strm_record`
+	var args []any
+	if rootWhere, rootArgs := strmPathInRootsWhere(roots); rootWhere != "" {
+		q += " WHERE " + rootWhere
+		args = append(args, rootArgs...)
+	}
+	rows, err := d.Query(ctx, q, args...)
 	if err != nil {
 		return stats, err
 	}

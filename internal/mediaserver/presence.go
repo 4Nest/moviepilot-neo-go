@@ -869,7 +869,7 @@ func (m *Manager) FindMediaPresence(
 	}
 
 	startCfgVer := m.configVersion.Load()
-	clients := m.ListClients()
+	clients := m.ListAutomationClients()
 	if len(clients) == 0 {
 		return out
 	}

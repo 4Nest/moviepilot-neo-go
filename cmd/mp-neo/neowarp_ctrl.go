@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,27 +17,38 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaproxy"
 )
 
-// neoWarpController 管理独立监听端口的 Neo-Warp Emby/Jellyfin 302 反代生命周期（硬红线：严禁 Plex 反代）。
+// neoWarpInstance 运行中的单个 Neo-Warp 反代实例（对应一路监听端口与一台媒体服务器）。
+type neoWarpInstance struct {
+	id           string
+	name         string
+	serverName   string
+	serverType   string
+	upstreamURL  string // 已脱敏，仅用于日志/状态展示
+	listenAddr   string
+	configured   string // 原始 listen_addr，用于同端口判断
+	proxy        *mediaproxy.Proxy
+	server       *http.Server
+	listener     net.Listener
+	serveDone    chan struct{}
+	unregCaches  func()
+	running      bool
+	instanceSpec mediaproxy.InstanceConfig
+}
+
+// neoWarpController 管理多个独立监听端口的 Neo-Warp Emby/Jellyfin 302 反代生命周期
+// （硬红线：严禁 Plex 反代）。每个实例共用同一套签名、云盘解析与缓存策略，但独立监听、独立 302。
 type neoWarpController struct {
-	opMu          sync.Mutex // 串行化 Start / Stop / SetCacheRegistry 生命周期操作，不阻塞 Status / Metrics
-	mu            sync.Mutex
-	proxy         *mediaproxy.Proxy
-	unregCaches   func()
-	cacheReg      *cache.Registry
-	server        *http.Server
-	listener      net.Listener
-	serveDone     chan struct{}
-	configuredRaw string
-	listenAddr    string
-	running       bool
-	serverType    string
-	upstreamURL   string
-	signingSecret string
-	cloudResolver domain.CloudLinkResolver
-	strmStore     domain.StrmMetaStore
-	mediaReader   domain.MediaServerReader
-	playHealHook  func(ctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error)
-	logs          *logging.Manager
+	opMu           sync.Mutex // 串行化 Start / Stop / SetCacheRegistry 生命周期变更，不阻塞 Status / Metrics
+	mu             sync.Mutex
+	instances      map[string]*neoWarpInstance
+	lastStartedCfg *mediaproxy.Config
+	cacheReg       *cache.Registry
+	signingSecret  string
+	cloudResolver  domain.CloudLinkResolver
+	strmStore      domain.StrmMetaStore
+	mediaReader    domain.MediaServerReader
+	playHealHook   func(ctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error)
+	logs           *logging.Manager
 }
 
 func newNeoWarpController(
@@ -47,6 +59,7 @@ func newNeoWarpController(
 	logs *logging.Manager,
 ) *neoWarpController {
 	return &neoWarpController{
+		instances:     make(map[string]*neoWarpInstance),
 		signingSecret: signingSecret,
 		cloudResolver: cloudResolver,
 		strmStore:     strmStore,
@@ -61,16 +74,24 @@ func (c *neoWarpController) SetCacheRegistry(reg *cache.Registry) {
 
 	c.mu.Lock()
 	c.cacheReg = reg
-	p := c.proxy
-	oldUnreg := c.unregCaches
-	var newUnreg func()
-	if p != nil && reg != nil {
-		newUnreg = p.RegisterCaches(reg)
+	current := make([]*neoWarpInstance, 0, len(c.instances))
+	for _, inst := range c.instances {
+		current = append(current, inst)
 	}
-	c.unregCaches = newUnreg
 	c.mu.Unlock()
-	if oldUnreg != nil {
-		oldUnreg()
+
+	for _, inst := range current {
+		oldUnreg := inst.unregCaches
+		var newUnreg func()
+		if inst.proxy != nil && reg != nil {
+			newUnreg = inst.proxy.RegisterCaches(reg)
+		}
+		if oldUnreg != nil {
+			oldUnreg()
+		}
+		c.mu.Lock()
+		inst.unregCaches = newUnreg
+		c.mu.Unlock()
 	}
 }
 
@@ -81,53 +102,116 @@ func (c *neoWarpController) SetPlayHealHook(fn func(ctx context.Context, rec *do
 	c.mu.Unlock()
 }
 
-// InvalidateStrmCache 主动清理运行中 Neo-Warp 实例的 MediaSource 映射与直链缓存（供 STRM 更新/删除事件调用）。
+// InvalidateStrmCache 主动清理所有运行中 Neo-Warp 实例的 MediaSource 映射与直链缓存。
 func (c *neoWarpController) InvalidateStrmCache(strmPath, cloudPath, pickCode string) {
 	c.mu.Lock()
-	p := c.proxy
+	current := make([]*neoWarpInstance, 0, len(c.instances))
+	for _, inst := range c.instances {
+		current = append(current, inst)
+	}
 	c.mu.Unlock()
-	if p != nil {
-		p.InvalidateStrmCache(strmPath, cloudPath, pickCode)
+	for _, inst := range current {
+		if inst.proxy != nil {
+			inst.proxy.InvalidateStrmCache(strmPath, cloudPath, pickCode)
+		}
 	}
 }
 
 func (c *neoWarpController) Status() map[string]any {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return map[string]any{
-		"running":      c.running,
-		"listen_addr":  c.listenAddr,
-		"server_type":  c.serverType,
-		"upstream_url": mediaproxy.SanitizeUpstreamURL(c.upstreamURL),
+	ids := make([]string, 0, len(c.instances))
+	for id := range c.instances {
+		ids = append(ids, id)
 	}
+	sort.Strings(ids)
+	list := make([]map[string]any, 0, len(ids))
+	var first *neoWarpInstance
+	for _, id := range ids {
+		inst := c.instances[id]
+		if inst == nil {
+			continue
+		}
+		if first == nil && inst.running {
+			first = inst
+		}
+		if first == nil {
+			first = inst
+		}
+		list = append(list, map[string]any{
+			"id":           inst.id,
+			"name":         inst.name,
+			"server_name":  inst.serverName,
+			"server_type":  inst.serverType,
+			"listen_addr":  inst.listenAddr,
+			"upstream_url": inst.upstreamURL,
+			"running":      inst.running,
+			"enabled":      true,
+		})
+	}
+	status := map[string]any{
+		"running":   len(list) > 0 && first != nil && first.running,
+		"instances": list,
+	}
+	if first != nil {
+		status["listen_addr"] = first.listenAddr
+		status["server_type"] = first.serverType
+		status["upstream_url"] = first.upstreamURL
+	}
+	c.mu.Unlock()
+	return status
 }
 
 func (c *neoWarpController) Metrics() mediaproxy.MetricsSnapshot {
 	c.mu.Lock()
-	p := c.proxy
+	current := make([]*neoWarpInstance, 0, len(c.instances))
+	for _, inst := range c.instances {
+		if inst != nil && inst.proxy != nil {
+			current = append(current, inst)
+		}
+	}
 	c.mu.Unlock()
-	if p == nil {
+	if len(current) == 0 {
 		return mediaproxy.MetricsSnapshot{}
 	}
-	return p.Metrics()
+	agg := mediaproxy.MetricsSnapshot{}
+	var latencyWeight float64
+	for _, inst := range current {
+		snap := inst.proxy.Metrics()
+		agg.Redirect302Total += snap.Redirect302Total
+		agg.CacheHits += snap.CacheHits
+		agg.CacheMisses += snap.CacheMisses
+		agg.SingleflightCoalesce += snap.SingleflightCoalesce
+		agg.HeadFastHandled += snap.HeadFastHandled
+		agg.FFprobeBlocked += snap.FFprobeBlocked
+		agg.MediaStreamsInjected += snap.MediaStreamsInjected
+		agg.NeoSigFastPath += snap.NeoSigFastPath
+		agg.PrewarmDetailCount += snap.PrewarmDetailCount
+		agg.PrewarmProgressCount += snap.PrewarmProgressCount
+		agg.ImageCacheHits += snap.ImageCacheHits
+		agg.SubtitleCacheHits += snap.SubtitleCacheHits
+		agg.SRTConvertedToASS += snap.SRTConvertedToASS
+		agg.SRTGuardSkipped += snap.SRTGuardSkipped
+		agg.ActiveWebSockets += snap.ActiveWebSockets
+		latencyWeight += float64(snap.Redirect302Total)
+		agg.AvgRedirectLatencyUs += snap.AvgRedirectLatencyUs * float64(snap.Redirect302Total)
+	}
+	if hits := agg.CacheHits + agg.CacheMisses; hits > 0 {
+		agg.CacheHitRate = float64(agg.CacheHits) / float64(hits)
+	}
+	if latencyWeight > 0 {
+		agg.AvgRedirectLatencyUs /= latencyWeight
+	}
+	return agg
 }
 
-func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) error {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
+type preparedWarpInstance struct {
+	inst    mediaproxy.InstanceConfig
+	cfg     mediaproxy.Config
+	proxy   *mediaproxy.Proxy
+	safeURL string
+}
 
-	if strings.EqualFold(strings.TrimSpace(cfg.ServerType), "plex") {
-		return mediaproxy.ErrPlexProxyForbidden
-	}
-	if strings.TrimSpace(cfg.ServerType) == "" {
-		cfg.ServerType = "emby"
-	}
-	if strings.TrimSpace(cfg.ListenAddr) == "" {
-		return errors.New("Neo-Warp 缺少 listen_addr 配置")
-	}
-	if strings.TrimSpace(cfg.UpstreamURL) == "" {
-		return errors.New("Neo-Warp 缺少 upstream_url 配置")
-	}
+func (c *neoWarpController) withDeps(cfg mediaproxy.Config) mediaproxy.Config {
 	if cfg.SigningSecret == "" {
 		cfg.SigningSecret = c.signingSecret
 	}
@@ -143,131 +227,229 @@ func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) er
 		cfg.Logger = c.logs.Logger(domain.ScopeMediaProxy)
 	}
 	cfg.Enabled = true
+	return cfg
+}
 
-	p, err := mediaproxy.NewProxy(cfg)
+// prepareConfig 校验多实例配置并构建（但不监听）所有待启动 Proxy。
+func (c *neoWarpController) prepareConfig(cfg mediaproxy.Config) (mediaproxy.Config, []preparedWarpInstance, error) {
+	if err := mediaproxy.ValidateConfig(cfg, true, true); err != nil {
+		return cfg, nil, err
+	}
+	instances := cfg.EffectiveInstances()
+	if len(instances) == 0 {
+		return cfg, nil, errors.New("Neo-Warp 没有可启动的反代实例")
+	}
+	normalized := cfg
+	normalized.Instances = instances
+	prepared := make([]preparedWarpInstance, 0, len(instances))
+	cleanup := func() {
+		for _, p := range prepared {
+			if p.proxy != nil {
+				p.proxy.Close()
+			}
+		}
+	}
+	for _, inst := range instances {
+		if !inst.IsEnabled() {
+			continue
+		}
+		instCfg := c.withDeps(normalized.ForInstance(inst))
+		if strings.EqualFold(strings.TrimSpace(instCfg.ServerType), "plex") {
+			cleanup()
+			return cfg, nil, mediaproxy.ErrPlexProxyForbidden
+		}
+		p, err := mediaproxy.NewProxy(instCfg)
+		if err != nil {
+			cleanup()
+			return cfg, nil, fmt.Errorf("反代实例 %s 初始化失败: %w", inst.ID, err)
+		}
+		prepared = append(prepared, preparedWarpInstance{
+			inst:    inst,
+			cfg:     instCfg,
+			proxy:   p,
+			safeURL: mediaproxy.SanitizeUpstreamURL(inst.UpstreamURL),
+		})
+	}
+	if len(prepared) == 0 {
+		return cfg, nil, errors.New("Neo-Warp 至少需要启用一个反代实例")
+	}
+	return normalized, prepared, nil
+}
+
+// Start 启动或热重载全部 Neo-Warp 反代实例（原子切换并支持失败回滚）。
+func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	normalized, prepared, err := c.prepareConfig(cfg)
 	if err != nil {
 		return err
 	}
 
 	c.mu.Lock()
-	wasRunning := c.running
-	oldConfigured := c.configuredRaw
-	oldActual := c.listenAddr
-	reg := c.cacheReg
+	var oldCfg *mediaproxy.Config
+	if c.lastStartedCfg != nil {
+		cp := *c.lastStartedCfg
+		oldCfg = &cp
+	}
 	c.mu.Unlock()
 
-	sameAddr := wasRunning && mediaproxy.IsSameListenEndpoint(oldConfigured, oldActual, cfg.ListenAddr)
+	c.stopAllLocked(ctx)
 
-	var ln net.Listener
-	if !sameAddr {
-		// bind-new-before-stop-old：切换到新端口失败时不中断当前运行实例与缓存注册
-		ln, err = net.Listen("tcp", cfg.ListenAddr)
-		if err != nil {
-			p.Close()
-			return fmt.Errorf("Neo-Warp 监听 %s 失败: %w", cfg.ListenAddr, err)
+	if err := c.startPreparedLocked(ctx, normalized, prepared); err != nil {
+		if oldCfg != nil {
+			if restoreErr := c.restoreConfigLocked(ctx, *oldCfg); restoreErr != nil && c.logs != nil {
+				c.logs.Logger(domain.ScopeMediaProxy).Error("Neo-Warp 启动失败后回滚旧实例失败", "error", restoreErr.Error())
+			}
 		}
-		_ = c.stopLocked(ctx)
-	} else {
-		// 同端口平滑重启：先释放旧监听端口再重绑
-		_ = c.stopLocked(ctx)
-		ln, err = net.Listen("tcp", cfg.ListenAddr)
-		if err != nil {
-			p.Close()
-			return fmt.Errorf("Neo-Warp 监听 %s 失败: %w", cfg.ListenAddr, err)
-		}
+		return err
 	}
-
-	srv := &http.Server{
-		Handler:           p,
-		ReadHeaderTimeout: 15 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-
-	unregCaches := p.RegisterCaches(reg)
-
-	safeUpstream := mediaproxy.SanitizeUpstreamURL(cfg.UpstreamURL)
-	done := make(chan struct{})
 	c.mu.Lock()
-	c.proxy = p
-	c.unregCaches = unregCaches
-	c.server = srv
-	c.listener = ln
-	c.serveDone = done
-	c.configuredRaw = strings.TrimSpace(cfg.ListenAddr)
-	c.listenAddr = ln.Addr().String()
-	c.serverType = cfg.ServerType
-	c.upstreamURL = safeUpstream
-	c.running = true
+	cp := normalized
+	c.lastStartedCfg = &cp
 	c.mu.Unlock()
-
-	if c.logs != nil {
-		c.logs.Logger(domain.ScopeMediaProxy).Info("Neo-Warp 302 反代已启动",
-			"listen_addr", ln.Addr().String(),
-			"server_type", cfg.ServerType,
-			"upstream_url", safeUpstream,
-		)
-	}
-
-	go func() {
-		defer close(done)
-		err := srv.Serve(ln)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) && c.logs != nil {
-			c.logs.Logger(domain.ScopeMediaProxy).Error("Neo-Warp 反代服务异常退出", "error", err.Error())
-		}
-		c.mu.Lock()
-		if c.server == srv {
-			c.running = false
-		}
-		c.mu.Unlock()
-	}()
 	return nil
 }
 
+func (c *neoWarpController) restoreConfigLocked(ctx context.Context, cfg mediaproxy.Config) error {
+	normalized, prepared, err := c.prepareConfig(cfg)
+	if err != nil {
+		return err
+	}
+	return c.startPreparedLocked(ctx, normalized, prepared)
+}
+
+func (c *neoWarpController) startPreparedLocked(ctx context.Context, normalized mediaproxy.Config, prepared []preparedWarpInstance) error {
+	// 先确保所有端口可监听，再统一启动；绑定失败时清理已绑定/创建的实例。
+	listeners := make([]net.Listener, len(prepared))
+	for i, p := range prepared {
+		ln, err := net.Listen("tcp", p.inst.ListenAddr)
+		if err != nil {
+			for j := 0; j < i; j++ {
+				if listeners[j] != nil {
+					_ = listeners[j].Close()
+				}
+			}
+			for _, q := range prepared {
+				q.proxy.Close()
+			}
+			return fmt.Errorf("Neo-Warp 监听 %s 失败（实例 %s）: %w", p.inst.ListenAddr, p.inst.ID, err)
+		}
+		listeners[i] = ln
+	}
+
+	c.mu.Lock()
+	reg := c.cacheReg
+	c.instances = make(map[string]*neoWarpInstance, len(prepared))
+	c.mu.Unlock()
+
+	for i, p := range prepared {
+		ln := listeners[i]
+		srv := &http.Server{
+			Handler:           p.proxy,
+			ReadHeaderTimeout: 15 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		done := make(chan struct{})
+		unreg := p.proxy.RegisterCaches(reg)
+		inst := &neoWarpInstance{
+			id:           p.inst.ID,
+			name:         p.inst.Name,
+			serverName:   p.cfg.ServerName,
+			serverType:   p.cfg.ServerType,
+			upstreamURL:  p.safeURL,
+			listenAddr:   ln.Addr().String(),
+			configured:   strings.TrimSpace(p.inst.ListenAddr),
+			proxy:        p.proxy,
+			server:       srv,
+			listener:     ln,
+			serveDone:    done,
+			unregCaches:  unreg,
+			running:      true,
+			instanceSpec: p.inst,
+		}
+		c.mu.Lock()
+		c.instances[p.inst.ID] = inst
+		c.mu.Unlock()
+
+		if c.logs != nil {
+			c.logs.Logger(domain.ScopeMediaProxy).Info("Neo-Warp 302 反代已启动",
+				"instance", p.inst.ID,
+				"name", p.inst.Name,
+				"server_name", p.cfg.ServerName,
+				"listen_addr", ln.Addr().String(),
+				"server_type", p.cfg.ServerType,
+				"upstream_url", p.safeURL,
+			)
+		}
+
+		go func(inst *neoWarpInstance) {
+			defer close(inst.serveDone)
+			err := srv.Serve(ln)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) && c.logs != nil {
+				c.logs.Logger(domain.ScopeMediaProxy).Error("Neo-Warp 反代服务异常退出",
+					"instance", inst.id, "error", err.Error())
+			}
+			c.mu.Lock()
+			if cur, ok := c.instances[inst.id]; ok && cur == inst {
+				cur.running = false
+			}
+			c.mu.Unlock()
+		}(inst)
+	}
+	return nil
+}
+
+// Stop 优雅停止全部正在运行的 Neo-Warp 反代实例。
 func (c *neoWarpController) Stop(ctx context.Context) error {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-	return c.stopLocked(ctx)
+	c.stopAllLocked(ctx)
+	c.mu.Lock()
+	c.lastStartedCfg = nil
+	c.mu.Unlock()
+	return nil
 }
 
-func (c *neoWarpController) stopLocked(ctx context.Context) error {
+func (c *neoWarpController) stopAllLocked(ctx context.Context) {
 	c.mu.Lock()
-	srv := c.server
-	p := c.proxy
-	unregCaches := c.unregCaches
-	ln := c.listener
-	done := c.serveDone
-	c.server = nil
-	c.proxy = nil
-	c.unregCaches = nil
-	c.listener = nil
-	c.serveDone = nil
-	c.configuredRaw = ""
-	c.running = false
+	current := make([]*neoWarpInstance, 0, len(c.instances))
+	for _, inst := range c.instances {
+		current = append(current, inst)
+	}
+	c.instances = make(map[string]*neoWarpInstance)
 	c.mu.Unlock()
 
-	if unregCaches != nil {
-		unregCaches()
+	var wg sync.WaitGroup
+	for _, inst := range current {
+		wg.Add(1)
+		go func(inst *neoWarpInstance) {
+			defer wg.Done()
+			if inst.unregCaches != nil {
+				inst.unregCaches()
+			}
+			if inst.server != nil {
+				shutdownCtx := ctx
+				if shutdownCtx == nil {
+					shutdownCtx = context.Background()
+				}
+				if err := inst.server.Shutdown(shutdownCtx); err != nil {
+					_ = inst.server.Close()
+				}
+			}
+			if inst.listener != nil {
+				_ = inst.listener.Close()
+			}
+			if inst.serveDone != nil {
+				select {
+				case <-inst.serveDone:
+				case <-ctx.Done():
+				}
+			}
+			if inst.proxy != nil {
+				inst.proxy.Close()
+			}
+		}(inst)
 	}
-
-	var errs []error
-	if srv != nil {
-		if err := srv.Shutdown(ctx); err != nil {
-			_ = srv.Close()
-			errs = append(errs, err)
-		}
-	}
-	if ln != nil {
-		// 显式关闭 listener，防止 srv.Serve 协程尚未注册到 trackListener 时 Shutdown 未释放端口导致热重启 bind 失败
-		_ = ln.Close()
-	}
-	if done != nil {
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
-	}
-	if p != nil {
-		p.Close()
-	}
-	return errors.Join(errs...)
+	wg.Wait()
 }

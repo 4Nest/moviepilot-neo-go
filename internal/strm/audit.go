@@ -294,6 +294,15 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	logger := a.logger
 	a.mu.RUnlock()
 
+	if scope, scoped := AuditScopeFromContext(ctx); scoped {
+		if len(scope.Partitions) > 0 {
+			partitions = append([]string(nil), scope.Partitions...)
+		}
+		if len(scope.Roots) > 0 {
+			mainRoot = ""
+			extraRoots = append([]string(nil), scope.Roots...)
+		}
+	}
 	if len(partitions) == 0 {
 		partitions = DefaultLibraryPartitions
 	}

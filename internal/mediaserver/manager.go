@@ -181,6 +181,26 @@ func (m *Manager) ListClients() []ServerClient {
 	return out
 }
 
+// ListAutomationClients 返回参与下载/整理/订阅自动链路的媒体服务器客户端：
+// 自动排除 strm_only 实例（其仅作为 STRM/302 目标，须由显式 server_name 访问）。
+func (m *Manager) ListAutomationClients() []ServerClient {
+	if m == nil {
+		return nil
+	}
+	all := m.ListClients()
+	out := make([]ServerClient, 0, len(all))
+	for _, cli := range all {
+		if cli == nil {
+			continue
+		}
+		if cli.Config().StrmOnly {
+			continue
+		}
+		out = append(out, cli)
+	}
+	return out
+}
+
 // GetClient 按名称查找实例（serverName 为空时返回首个可用实例）。
 func (m *Manager) GetClient(serverName string) (ServerClient, error) {
 	m.mu.RLock()
@@ -413,6 +433,9 @@ func (m *Manager) scheduleRefreshWithType(ctx context.Context, serverName string
 		}
 	} else {
 		for _, cli := range m.clients {
+			if cli == nil || cli.Config().StrmOnly {
+				continue
+			}
 			targets = append(targets, cli)
 		}
 	}

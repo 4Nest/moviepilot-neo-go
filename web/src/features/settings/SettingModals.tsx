@@ -824,6 +824,13 @@ export function MediaServerModal({
             onCheckedChange={v => setDraft(prev => (prev ? { ...prev, enabled: v } : prev))}
           />
 
+          <SettingSwitchTile
+            label="仅作为 STRM / 302 目标（不参与下载整理）"
+            description="开启后仍可在「STRM 维护」中指定该服务器生成、巡检并刷新媒体库，也可配置到 Neo-Warp 多实例 302；自动整理刷新、订阅库判重、媒体库快照同步和自动删片 Webhook 将跳过它。"
+            checked={Boolean(draft.strm_only)}
+            onCheckedChange={v => setDraft(prev => (prev ? { ...prev, strm_only: v } : prev))}
+          />
+
           <div className="mp-well p-4 space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="min-w-0">

@@ -59,6 +59,8 @@ type ServerConfig struct {
 	SyncLibraries   []string      `json:"sync_libraries,omitempty"`
 	PathMappings    []PathMapping `json:"path_mappings,omitempty"`
 	Enabled        bool          `json:"enabled"`
+	// StrmOnly 为 true 时仅参与 STRM 生成/巡检与 Neo-Warp 302，不参与下载整理链路中的媒体库判重、快照同步、自动刷新与删片处理。
+	StrmOnly       bool          `json:"strm_only,omitempty"`
 	RequestTimeout time.Duration `json:"-"` // 内部 HTTP 客户端超时（如连通探活 8s / 单测覆盖，不经 DB JSON 持久化）
 }
 
