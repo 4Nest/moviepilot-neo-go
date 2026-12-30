@@ -298,6 +298,59 @@ func TestIssue590_NexusPHPHTML_SeedingSizeProtection_SummaryZeroTruncatedAndErro
 			t.Fatalf("blocked aux endpoints should leave join_at empty and seeding_size unknown: join=%q unknown=%v", ud.JoinAt, ud.SeedingSizeUnknown)
 		}
 	})
+
+	t.Run("unrelated Total Size on userdetails must not be misread as seeding_size", func(t *testing.T) {
+		var ajaxHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			switch r.URL.Path {
+			case "/index.php":
+				_, _ = w.Write([]byte(`<div id="info_block"><a href="userdetails.php?id=106">total_size_user</a> 上传量: 1 TB 下载量: 100 GB 魔力值: 20 当前做种: 2</div>`))
+			case "/userdetails.php":
+				// 含无关的 "Total Size: 999 GB"（例如已发种/已下载总量），但无明确做种体积标签
+				_, _ = w.Write([]byte(`<table>
+					<tr><td>Join date</td><td>2023-04-05</td></tr>
+					<tr><td>Total Size</td><td>999.00 GB</td></tr>
+				</table>`))
+			case "/getusertorrentlistajax.php":
+				ajaxHits.Add(1)
+				_, _ = w.Write([]byte(`<table><tr><th>Title</th><th>Size</th></tr><tr><td>A</td><td>12.00 GB</td></tr><tr><td>B</td><td>8.00 GB</td></tr></table>`))
+			}
+		}))
+		defer srv.Close()
+
+		site := &ResolvedSite{
+			Def:     SiteDefinition{Domain: "totalsize.example.test", Schema: "NexusPhp", URL: srv.URL},
+			Runtime: RuntimeSiteConfig{ID: 7, Domain: "totalsize.example.test", URL: srv.URL, Cookie: "c=1"},
+		}
+		ud, err := NewUserDataEngine(srv.Client()).FetchAndParseWithClient(context.Background(), srv.Client(), site)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ajaxHits.Load() != 1 {
+			t.Fatalf("unrelated Total Size must not skip ajax lookup, got ajaxHits=%d", ajaxHits.Load())
+		}
+		wantSize := ParseFileSizeBytes("12.00 GB") + ParseFileSizeBytes("8.00 GB")
+		if ud.SeedingSize != wantSize || ud.SeedingSizeUnknown {
+			t.Fatalf("expected real seeding size %d (not 999 GB), got size=%d unknown=%v", wantSize, ud.SeedingSize, ud.SeedingSizeUnknown)
+		}
+	})
+
+	t.Run("generic schema detection without hardcoded private site names", func(t *testing.T) {
+		eng := NewUserDataEngine(nil)
+		htmlWithDetails := []byte(`<a href="userdetails.php?id=1">u</a>`)
+		if !eng.isNexusPHPHTMLFamily("", htmlWithDetails) ||
+			!eng.isNexusPHPHTMLFamily("NexusPhp", htmlWithDetails) ||
+			!eng.isNexusPHPHTMLFamily("NexusCustomVariant", htmlWithDetails) ||
+			!eng.isNexusPHPHTMLFamily("UnknownCustomHTML", htmlWithDetails) {
+			t.Fatal("expected NexusPHP / empty / unknown custom HTML schemas to enable NexusPHP enrichment")
+		}
+		for _, nonNexus := range []string{"MTorrent", "Unit3d", "Gazelle", "Torznab", "DiscuzX", "IPTorrents", "TorrentLeech", "FileList", "NexusPhp_API"} {
+			if eng.isNexusPHPHTMLFamily(nonNexus, htmlWithDetails) {
+				t.Fatalf("non-NexusPHP/API schema %q should not enable NexusPHP HTML enrichment", nonNexus)
+			}
+		}
+	})
 }
 
 func TestIssue590_NexusPHPHTML_UserLevelVariants(t *testing.T) {

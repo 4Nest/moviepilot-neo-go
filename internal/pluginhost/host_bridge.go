@@ -5407,9 +5407,11 @@ func newSiteUserDataRefreshGuard() *siteUserDataRefreshGuard {
 }
 
 func (m *Manager) ensureSiteUserDataRefreshGuard() *siteUserDataRefreshGuard {
-	if m.siteUserDataRefreshGuard == nil {
-		m.siteUserDataRefreshGuard = newSiteUserDataRefreshGuard()
-	}
+	m.siteUserDataRefreshGuardOnce.Do(func() {
+		if m.siteUserDataRefreshGuard == nil {
+			m.siteUserDataRefreshGuard = newSiteUserDataRefreshGuard()
+		}
+	})
 	return m.siteUserDataRefreshGuard
 }
 

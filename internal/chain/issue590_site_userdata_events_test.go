@@ -143,3 +143,85 @@ func TestIssue590_SiteChainRefresh_AggregatedEventFailurePersistAndSingleflight(
 		t.Fatalf("unexpected aggregated event payload: %+v", payload)
 	}
 }
+
+func TestIssue590_RefreshSitesUserData_MixedRunnableAndSkipped_RaceSafe(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.php":
+			_, _ = w.Write([]byte(`<div id="info_block"><a href="userdetails.php?id=200">race_user</a> 上传量: 500 GB 下载量: 10 GB 魔力值: 88 当前做种: 0</div>`))
+		case "/userdetails.php":
+			_, _ = w.Write([]byte(`<table><tr><td>加入日期</td><td>2024-02-01</td></tr></table>`))
+		}
+	}))
+	defer srv.Close()
+
+	reg := indexer.NewBundleRegistryWithBundle(&indexer.SitesBundle{
+		AuthSites: map[string]indexer.AuthSiteSpec{
+			"auth_demo": {
+				Name:   "AuthDemo",
+				Domain: "ok1.example.test",
+				Params: map[string]indexer.AuthParamSpec{
+					"api_key": {Name: "API Key", Type: "text"},
+				},
+			},
+		},
+		Sites: map[string]*indexer.SiteDefinition{
+			"ok1.example.test":    {Name: "OK1", Domain: "ok1.example.test", Schema: "NexusPhp", URL: srv.URL},
+			"ok2.example.test":    {Name: "OK2", Domain: "ok2.example.test", Schema: "NexusPhp", URL: srv.URL},
+			"tripped.example.test": {Name: "Tripped", Domain: "tripped.example.test", Schema: "NexusPhp", URL: srv.URL},
+			"pub.example.test":    {Name: "Public", Domain: "pub.example.test", Schema: "NexusPhp", URL: srv.URL, Public: true},
+		},
+	})
+	repo := &issue590MockRepoWithFailures{
+		batchH06MockSiteRepo: batchH06MockSiteRepo{
+			sites: []indexer.RuntimeSiteConfig{
+				{ID: 1, Name: "OK1", Domain: "ok1.example.test", URL: srv.URL, Cookie: "c=1", IsActive: true},
+				{ID: 2, Name: "OK2", Domain: "ok2.example.test", URL: srv.URL, Cookie: "c=2", IsActive: true},
+				{ID: 3, Name: "Tripped", Domain: "tripped.example.test", URL: srv.URL, Cookie: "c=3", IsActive: true},
+				{ID: 4, Name: "Public", Domain: "pub.example.test", URL: srv.URL, Public: true, IsActive: true},
+			},
+		},
+	}
+	sentinel := indexer.NewSiteHealthSentinel(nil)
+	// 将 site 3 触发熔断（鉴权失效即刻熔断）
+	sentinel.RecordFailure(context.Background(), "tripped.example.test", "HTTP 401 unauthorized", true)
+
+	authMgr := newAuthenticatedTestSiteAuth(t, reg)
+	collector := &issue590EventCollector{}
+	sc := NewSiteChain(reg, authMgr, sentinel, indexer.NewUserDataEngine(srv.Client()), repo)
+	sc.SetEventPublisher(collector)
+
+	// 混合：正常可运行站（1, 2）+ 熔断跳过站（3）+ 公开跳过站（4）+ 不存在/停用跳过站（99）
+	// 并发下反复执行，确保预过滤与并发 goroutine 写入 itemResults 彻底无 DATA RACE
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := sc.RefreshSitesUserData(context.Background(), []int64{1, 3, 2, 4, 99}, 3)
+			if err != nil {
+				t.Errorf("RefreshSitesUserData failed: %v", err)
+				return
+			}
+			if res.Scope != "sites" || res.RequestedCount != 5 || res.SucceededCount != 2 || res.FailedCount != 0 || res.SkippedCount != 3 || len(res.Results) != 5 {
+				t.Errorf("unexpected mixed batch result: %+v", res)
+				return
+			}
+			codeByID := make(map[int64]string, len(res.Results))
+			okByID := make(map[int64]bool, len(res.Results))
+			for _, item := range res.Results {
+				codeByID[item.SiteID] = item.ErrorCode
+				okByID[item.SiteID] = item.OK
+			}
+			if !okByID[1] || !okByID[2] {
+				t.Errorf("expected site 1 & 2 succeeded, got ok=%+v", okByID)
+			}
+			if codeByID[3] != pluginsdk.SiteUserDataErrorRateLimited ||
+				codeByID[4] != pluginsdk.SiteUserDataErrorUnsupported ||
+				codeByID[99] != pluginsdk.SiteUserDataErrorSiteDisabled {
+				t.Errorf("unexpected skipped error codes: %+v", codeByID)
+			}
+		}()
+	}
+	wg.Wait()
+}

@@ -316,9 +316,10 @@ type Manager struct {
 	mediaConvertInFlight       map[string]int // key: lower(pluginID) 当前正在执行 media.recognize_convert 的并发计数，防自重入死锁
 	mediaConvertSourceInFlight map[string]int // key: lower(pluginID)+"|"+lower(source) 同插件同来源并发计数，精准防丢弃 ctx 重入同源
 
-	safetySnapshots          *transferSafetySnapshotStore
-	publicRateLimiter        *publicRouteRateLimiter
-	siteUserDataRefreshGuard *siteUserDataRefreshGuard
+	safetySnapshots              *transferSafetySnapshotStore
+	publicRateLimiter            *publicRouteRateLimiter
+	siteUserDataRefreshGuardOnce sync.Once
+	siteUserDataRefreshGuard     *siteUserDataRefreshGuard
 
 	storageMoveMu    sync.Mutex
 	storageMoveHooks *storageMoveHooks // 仅供包内单测注入 EXDEV/失败钩子，生产为 nil

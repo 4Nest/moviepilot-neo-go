@@ -449,3 +449,27 @@ func TestIssue590_SiteUserDataRefreshedEvent_SanitizeAndPermissionGate(t *testin
 		t.Fatal("plugin must not be allowed to emit site.userdata.refreshed")
 	}
 }
+
+func TestIssue590_EnsureSiteUserDataRefreshGuard_ConcurrentLazyInit(t *testing.T) {
+	// 非 NewManager 构造的零值 Manager 下并发调用 ensureSiteUserDataRefreshGuard 必须无 DATA RACE 且返回同一实例
+	m := &Manager{}
+	const goroutines = 16
+	results := make([]*siteUserDataRefreshGuard, goroutines)
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = m.ensureSiteUserDataRefreshGuard()
+		}(i)
+	}
+	wg.Wait()
+	if results[0] == nil {
+		t.Fatal("ensureSiteUserDataRefreshGuard returned nil")
+	}
+	for i := 1; i < goroutines; i++ {
+		if results[i] != results[0] {
+			t.Fatalf("concurrent lazy init returned different guard instances: idx=%d", i)
+		}
+	}
+}

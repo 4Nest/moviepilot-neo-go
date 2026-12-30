@@ -2308,6 +2308,12 @@ func (c *SiteChain) RefreshSitesUserData(ctx context.Context, siteIDs []int64, m
 		defer closeProxy()
 	}
 
+	type runnableSite struct {
+		site *indexer.ResolvedSite
+		id   int64
+	}
+	runnable := make([]runnableSite, 0, len(normIDs))
+	// 先序独立完成预过滤与跳过汇总，避免在并发 goroutine 写入 itemResults 期间于主循环无锁追加产生 DATA RACE
 	for _, id := range normIDs {
 		st, ok := byID[id]
 		if !ok || st == nil {
@@ -2339,6 +2345,10 @@ func (c *SiteChain) RefreshSitesUserData(ctx context.Context, siteIDs []int64, m
 				continue
 			}
 		}
+		runnable = append(runnable, runnableSite{site: st, id: id})
+	}
+
+	for _, target := range runnable {
 		wg.Add(1)
 		go func(site *indexer.ResolvedSite, sid int64) {
 			defer wg.Done()
@@ -2373,7 +2383,7 @@ func (c *SiteChain) RefreshSitesUserData(ctx context.Context, siteIDs []int64, m
 				})
 			}
 			mu.Unlock()
-		}(st, id)
+		}(target.site, target.id)
 	}
 	wg.Wait()
 

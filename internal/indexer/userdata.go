@@ -518,7 +518,7 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 	}
 	// NexusPHP 等 HTML 站点首页（/index.php）通常不含注册日期（join_at）与做种总体积（seeding_size），
 	// 完整刷新模式下按需以最小补充请求补齐 userdetails.php 与 getusertorrentlistajax.php，测活探针（enrich=false）跳过。
-	if enrich && ud != nil && !ud.AuthFailed && !strings.HasPrefix(strings.TrimSpace(string(body)), "{") && isNexusPHPHTMLFamily(schema) {
+	if enrich && ud != nil && !ud.AuthFailed && !strings.HasPrefix(strings.TrimSpace(string(body)), "{") && e.isNexusPHPHTMLFamily(schema, body) {
 		e.enrichNexusPHPUserData(ctx, cli, site, schema, targetURL, headers, ud)
 	}
 	if l := e.getLogger(); l != nil && ud != nil {
@@ -776,15 +776,33 @@ var (
 	nexusPHPSeedingPageDelay = 200 * time.Millisecond
 )
 
-// isNexusPHPHTMLFamily 判断 schema 是否属于基于 NexusPHP HTML 页面（userdetails.php / getusertorrentlistajax.php）的站点家族。
-func isNexusPHPHTMLFamily(schema string) bool {
-	switch strings.ToLower(strings.TrimSpace(schema)) {
-	case "", "nexusphp", "nexusproject", "nexusrabbit", "nexushhanclub", "nexusaudiences",
-		"small horse", "zhixing", "bitpt", "hddolby":
-		return true
-	default:
+// isNexusPHPHTMLFamily 基于通用协议架构与解析器路由判断站点是否适用 NexusPHP HTML 辅助补全，
+// 严禁硬编码私有站点名：排除已知非 NexusPHP/纯 API 通用架构后，放行标准 Nexus*、空 schema、通用 HTML 解析路径及含 userdetails.php 的页面。
+func (e *UserDataEngine) isNexusPHPHTMLFamily(schema string, body []byte) bool {
+	low := strings.ToLower(strings.TrimSpace(schema))
+	if strings.HasSuffix(low, "_api") || strings.HasSuffix(low, "-api") {
 		return false
 	}
+	switch low {
+	case "mtorrent", "unit3d", "gazelle", "torznab", "tnode",
+		"discuzx", "iptorrents", "torrentleech", "filelist", "filelists":
+		return false
+	}
+	if low == "" || strings.HasPrefix(low, "nexus") {
+		return true
+	}
+	if e != nil && len(e.parsers) > 0 {
+		if p, ok := e.parsers[low]; ok {
+			if _, isHTML := p.(*htmlUserDataParser); isHTML {
+				return true
+			}
+		} else {
+			// 未在注册表显式声明的未知自定义 HTML 变体默认回退至通用 NexusPHP 解析
+			return true
+		}
+	}
+	// 对兼容型解析器（如 JSON/HTML 双模站点实际返回 HTML 页），按 NexusPHP 标准用户详情链接特征识别
+	return reUserIDHref.Match(body)
 }
 
 func isPrivateOrLoopbackHostIP(ip net.IP) bool {
@@ -1078,7 +1096,7 @@ var (
 	reNexusAnySizeText  = regexp.MustCompile(`(?i)([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
 	reNexusAjaxPageParam = regexp.MustCompile(`(?i)(?:getusertorrentlistajax\.php[^"'<>\s]*|[?&])page=(\d+)`)
 	reNexusEmptySeeding  = regexp.MustCompile(`(?i)(?:没有记录|沒有記錄|暂无记录|暫無記錄|无做种|無做種|nothing\s+found|no\s+(?:seeding|torrents?)|共\s*0\s*条)`)
-	reSeedingSizeSummary = regexp.MustCompile(`(?i)(?:当前做种体积|當前做種體積|当前做种大小|當前做種大小|做种总体积|做種總體積|做种总大小|做種總大小|做种体积|做種體積|保种体积|保種體積|做种大小|做種大小|总做种体积|總做種體積|Seeding\s*Size|Total\s*Seeding\s*Size|Total\s*Size)\]?\s*[:：]?\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
+	reSeedingSizeSummary = regexp.MustCompile(`(?i)(?:当前做种体积|當前做種體積|当前做种大小|當前做種大小|做种总体积|做種總體積|做种总大小|做種總大小|做种体积|做種體積|保种体积|保種體積|做种大小|做種大小|总做种体积|總做種體積|Total\s*Seeding\s*Size|Seeding\s*Size)\]?\s*[:：]?\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
 )
 
 func extractSeedingSizeSummaryFromHTML(rawHTML string) (int64, bool) {
