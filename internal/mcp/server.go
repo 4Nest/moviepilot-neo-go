@@ -52,7 +52,7 @@ type Server struct {
 	deleteTokens  map[string]*pendingCloudDeleteToken
 }
 
-// NewServer 构建 MCP 2.0 Streamable HTTP 服务实例，自动注册全部 26 内建工具、动态插件工具、4 资源与 3 提示词。
+// NewServer 构建 MCP 2.0 Streamable HTTP 服务实例，自动注册全部 33 内建工具、动态插件工具、4 资源与 3 提示词。
 func NewServer(auth *Authenticator, backend *Backend) *Server {
 	if backend == nil {
 		backend = &Backend{}

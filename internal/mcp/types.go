@@ -1,5 +1,5 @@
 // Package mcp 实现 MoviePilot-Neo-Go L4 层的 MCP 2.0 Streamable HTTP 协议服务、
-// 全部 26 个内建业务工具（含 115/139 云盘离线与受控文件管理）、4 个只读资源、3 个提示词模板，
+// 全部 33 个内建业务工具（含云盘离线/受控文件管理及过滤/识别/分类/目录规则管理）、4 个只读资源、3 个提示词模板，
 // 以及 mpm_ 个人令牌安全体系与 REST 403 硬隔离中间件。
 package mcp
 
@@ -566,13 +566,173 @@ type CloudDeleteResult struct {
 	Message    string `json:"message"`
 }
 
-// CloudBackend 抽象 115 离线下载与 u115/u139 受控云盘文件浏览/删除能力（严禁暴露 local 存储）。
+// CloudBackend 抽象 115 离线下载与 u115/u139/guangya 受控云盘文件浏览/删除能力（严禁暴露 local 存储）。
 type CloudBackend interface {
 	SubmitOffline(ctx context.Context, links []string, wpPathID, savePath, targetCID string) (*CloudOfflineSubmitResult, error)
 	ListOfflineTasks(ctx context.Context, status string, refresh bool, limit int) (items []CloudOfflineTask, refreshed bool, quota map[string]any, err error)
 	ListCloudFiles(ctx context.Context, storage, path, fileID string, limit int) ([]CloudFileItem, error)
 	PreviewDeleteCloudFile(ctx context.Context, storage, path, fileID string, allowDir bool) (*CloudDeletePreview, error)
 	DeleteCloudFile(ctx context.Context, actor, keyID, storage, fileID, path string, isDir bool) (*CloudDeleteResult, error)
+}
+
+// ==================== 规则与策略管理窄接口（过滤规则 / 识别词 / 二级分类 / 目录规则） ====================
+
+// FilterRuleSceneBindings 表示搜索/订阅/洗版三个场景绑定的有序过滤规则组名称列表。
+type FilterRuleSceneBindings struct {
+	Search      []string `json:"search"`
+	Subscribe   []string `json:"subscribe"`
+	BestVersion []string `json:"best_version"`
+}
+
+// FilterRulesSnapshot 汇总当前生效的过滤规则与默认过滤/订阅策略快照。
+type FilterRulesSnapshot struct {
+	Section                string                           `json:"section"`
+	Profiles               []domain.StructuredFilterProfile `json:"profiles,omitempty"`
+	CustomRules            []domain.CustomFilterRule        `json:"custom_rules,omitempty"`
+	SceneBindings          *FilterRuleSceneBindings         `json:"scene_bindings,omitempty"`
+	SubscribeCategoryRules []map[string]any                 `json:"subscribe_category_rules,omitempty"`
+	Defaults               map[string]any                   `json:"defaults,omitempty"`
+}
+
+// FilterRulesUpdateRequest 描述对过滤规则与策略的编辑请求（支持 replace/upsert/delete 与 dry_run 校验预览）。
+type FilterRulesUpdateRequest struct {
+	Target                 string                           `json:"target"` // profiles | custom_rules | scene_bindings | subscribe_category_rules | defaults
+	Action                 string                           `json:"action"` // replace | upsert | delete
+	DryRun                 bool                             `json:"dry_run,omitempty"`
+	Profiles               []domain.StructuredFilterProfile `json:"profiles,omitempty"`
+	Profile                *domain.StructuredFilterProfile  `json:"profile,omitempty"`
+	CustomRules            []domain.CustomFilterRule        `json:"custom_rules,omitempty"`
+	CustomRule             *domain.CustomFilterRule         `json:"custom_rule,omitempty"`
+	SceneBindings          map[string][]string              `json:"scene_bindings,omitempty"`
+	SubscribeCategoryRules []map[string]any                 `json:"subscribe_category_rules,omitempty"`
+	Defaults               map[string]any                   `json:"defaults,omitempty"`
+	ID                     string                           `json:"id,omitempty"`
+	Name                   string                           `json:"name,omitempty"`
+}
+
+// FilterRulesUpdateResult 返回规则编辑结果、受影响键名与可选体检报告。
+type FilterRulesUpdateResult struct {
+	Success     bool           `json:"success"`
+	DryRun      bool           `json:"dry_run"`
+	Target      string         `json:"target"`
+	Action      string         `json:"action"`
+	UpdatedKeys []string       `json:"updated_keys,omitempty"`
+	Count       int            `json:"count,omitempty"`
+	Message     string         `json:"message"`
+	Diagnostics any            `json:"diagnostics,omitempty"`
+	Snapshot    map[string]any `json:"snapshot,omitempty"`
+}
+
+// FilterRuleTestCandidate 描述规则 PK 测试中的单条种子候选。
+type FilterRuleTestCandidate struct {
+	Title       string  `json:"title"`
+	Subtitle    string  `json:"subtitle,omitempty"`
+	SizeBytes   int64   `json:"size_bytes,omitempty"`
+	Seeders     int     `json:"seeders,omitempty"`
+	SiteName    string  `json:"site_name,omitempty"`
+	FreePercent float64 `json:"free_percent,omitempty"`
+}
+
+// FilterRuleTestRequest 描述单种子测试（single）、多候选排序（pk）或规则健康体检（diagnose）请求。
+type FilterRuleTestRequest struct {
+	Mode          string                           `json:"mode"` // single | pk | diagnose
+	ProfileName   string                           `json:"profile_name,omitempty"`
+	Scene         string                           `json:"scene,omitempty"`
+	MediaType     string                           `json:"media_type,omitempty"`
+	Category      string                           `json:"category,omitempty"`
+	Title         string                           `json:"title,omitempty"`
+	Subtitle      string                           `json:"subtitle,omitempty"`
+	Seeders       int                              `json:"seeders,omitempty"`
+	FreePercent   float64                          `json:"free_percent,omitempty"`
+	HasFree       bool                             `json:"-"`
+	InlineProfile *domain.StructuredFilterProfile  `json:"inline_profile,omitempty"`
+	Candidates    []FilterRuleTestCandidate        `json:"candidates,omitempty"`
+	Profiles      []domain.StructuredFilterProfile `json:"profiles,omitempty"`
+	HasProfiles   bool                             `json:"-"`
+	CustomRules   []domain.CustomFilterRule        `json:"custom_rules,omitempty"`
+	HasCustom     bool                             `json:"-"`
+}
+
+// RecognitionWordsSnapshot 汇总 NeoLex 识别词、制作组、变体/集数规则、整理屏蔽词与重命名模板。
+type RecognitionWordsSnapshot struct {
+	Section              string           `json:"section"`
+	CustomIdentifiers    []string         `json:"custom_identifiers,omitempty"`
+	CustomReleaseGroups  []string         `json:"custom_release_groups,omitempty"`
+	ContentVariantRules  []string         `json:"content_variant_rules,omitempty"`
+	EpisodeFormatRules   []map[string]any `json:"episode_format_rules,omitempty"`
+	TransferExcludeWords []string         `json:"transfer_exclude_words,omitempty"`
+	TransferExcludeTags  []string         `json:"transfer_exclude_tags,omitempty"`
+	Customization        []string         `json:"customization,omitempty"`
+	CustomizationMarkers []string         `json:"customization_markers,omitempty"`
+	MovieRenameFormat    string           `json:"movie_rename_format,omitempty"`
+	TVRenameFormat       string           `json:"tv_rename_format,omitempty"`
+}
+
+// RecognitionWordsUpdateRequest 描述识别词与整理/重命名规则更新请求。
+type RecognitionWordsUpdateRequest struct {
+	Target            string           `json:"target"` // custom_identifiers | custom_release_groups | content_variant_rules | episode_format_rules | transfer_exclude_words | transfer_exclude_tags | customization | customization_markers | rename_formats
+	Mode              string           `json:"mode"`   // replace | append | remove
+	DryRun            bool             `json:"dry_run,omitempty"`
+	Items             []string         `json:"items,omitempty"`
+	EpisodeRules      []map[string]any `json:"episode_format_rules,omitempty"`
+	MovieRenameFormat *string          `json:"movie_rename_format,omitempty"`
+	TVRenameFormat    *string          `json:"tv_rename_format,omitempty"`
+}
+
+// RecognitionWordsUpdateResult 描述识别词/整理规则更新结果。
+type RecognitionWordsUpdateResult struct {
+	Success     bool           `json:"success"`
+	DryRun      bool           `json:"dry_run"`
+	Target      string         `json:"target"`
+	Mode        string         `json:"mode"`
+	UpdatedKeys []string       `json:"updated_keys,omitempty"`
+	Count       int            `json:"count,omitempty"`
+	Message     string         `json:"message"`
+	Snapshot    map[string]any `json:"snapshot,omitempty"`
+}
+
+// CategoryRulesSnapshot 描述二级分类策略（结构化 + YAML）及可选目录整理规则。
+type CategoryRulesSnapshot struct {
+	Source      string           `json:"source"`
+	YAML        string           `json:"yaml"`
+	Config      map[string]any   `json:"config"`
+	Directories []map[string]any `json:"directories,omitempty"`
+}
+
+// CategoryRulesUpdateRequest 描述二级分类策略或目录整理规则（Directories）更新请求。
+type CategoryRulesUpdateRequest struct {
+	Target      string           `json:"target"` // category | directories
+	Action      string           `json:"action"` // replace | upsert | delete
+	DryRun      bool             `json:"dry_run,omitempty"`
+	YAML        string           `json:"yaml,omitempty"`
+	Movie       any              `json:"movie,omitempty"`
+	TV          any              `json:"tv,omitempty"`
+	Directories []map[string]any `json:"directories,omitempty"`
+	Directory   map[string]any   `json:"directory,omitempty"`
+	Name        string           `json:"name,omitempty"`
+}
+
+// CategoryRulesUpdateResult 描述二级分类/目录规则更新结果。
+type CategoryRulesUpdateResult struct {
+	Success     bool           `json:"success"`
+	DryRun      bool           `json:"dry_run"`
+	Target      string         `json:"target"`
+	Action      string         `json:"action"`
+	UpdatedKeys []string       `json:"updated_keys,omitempty"`
+	Count       int            `json:"count,omitempty"`
+	Message     string         `json:"message"`
+	Snapshot    map[string]any `json:"snapshot,omitempty"`
+}
+
+// RuleBackend 抽象过滤规则、规则测试/体检、识别词/重命名模板与二级分类/目录规则的统一读写能力。
+type RuleBackend interface {
+	GetFilterRules(ctx context.Context, section string) (*FilterRulesSnapshot, error)
+	UpdateFilterRules(ctx context.Context, actor string, req FilterRulesUpdateRequest) (*FilterRulesUpdateResult, error)
+	TestFilterRules(ctx context.Context, req FilterRuleTestRequest) (map[string]any, error)
+	GetRecognitionWords(ctx context.Context, section string) (*RecognitionWordsSnapshot, error)
+	UpdateRecognitionWords(ctx context.Context, actor string, req RecognitionWordsUpdateRequest) (*RecognitionWordsUpdateResult, error)
+	GetCategoryRules(ctx context.Context, includeDirectories bool) (*CategoryRulesSnapshot, error)
+	UpdateCategoryRules(ctx context.Context, actor string, req CategoryRulesUpdateRequest) (*CategoryRulesUpdateResult, error)
 }
 
 // Backend 汇总 MCP Server 所需的全部业务窄接口。
@@ -590,6 +750,7 @@ type Backend struct {
 	Workflow  WorkflowBackend
 	Logs      LogBackend
 	Cloud     CloudBackend
+	Rules     RuleBackend
 	Plugins   PluginToolBackend
 	Events    domain.EventPublisher
 

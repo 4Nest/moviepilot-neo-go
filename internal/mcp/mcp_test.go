@@ -345,7 +345,7 @@ func TestMCPProtocolAndFull22Tools4Resources3Prompts(t *testing.T) {
 		t.Fatalf("GET /api/v1/mcp 期望 405，实际 %d", rrGet.Code)
 	}
 
-	// 2. 验证管理员可见全部 26 个下划线规范工具、4 资源、3 提示词，且全量符合 ^[a-zA-Z0-9_-]{1,64}$
+	// 2. 验证管理员可见全部 33 个下划线规范工具、4 资源、3 提示词，且全量符合 ^[a-zA-Z0-9_-]{1,64}$
 	expectedTools := []string{
 		"media_search", "media_recognize", "media_exists", "torrent_search",
 		"subscribe_list", "subscribe_add", "subscribe_update", "subscribe_search", "subscribe_delete",
@@ -353,6 +353,9 @@ func TestMCPProtocolAndFull22Tools4Resources3Prompts(t *testing.T) {
 		"transfer_preview", "transfer_history", "transfer_queue", "transfer_run",
 		"site_list", "workflow_list", "workflow_run", "system_status", "system_logs",
 		"cloud_offline_submit", "cloud_offline_tasks", "cloud_files_list", "cloud_files_delete",
+		"filter_rules_get", "filter_rules_update", "filter_rules_test",
+		"recognition_words_get", "recognition_words_update",
+		"category_rules_get", "category_rules_update",
 	}
 	rrTools := doRPC(t, env.server, "X-API-KEY", env.adminKey, "", map[string]any{
 		"jsonrpc": "2.0", "id": 2, "method": "tools/list",
@@ -365,8 +368,8 @@ func TestMCPProtocolAndFull22Tools4Resources3Prompts(t *testing.T) {
 	if err := json.Unmarshal(rrTools.Body.Bytes(), &toolsResp); err != nil {
 		t.Fatalf("解码 tools/list 失败: %v", err)
 	}
-	if len(toolsResp.Result.Tools) != 26 {
-		t.Fatalf("管理员应看到全部 26 个工具，实际 %d", len(toolsResp.Result.Tools))
+	if len(toolsResp.Result.Tools) != 33 {
+		t.Fatalf("管理员应看到全部 33 个工具，实际 %d", len(toolsResp.Result.Tools))
 	}
 	toolSet := make(map[string]bool)
 	for _, tl := range toolsResp.Result.Tools {

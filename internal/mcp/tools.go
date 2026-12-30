@@ -588,6 +588,193 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeAdmin,
 			handler:       s.toolCloudFilesDelete,
 		},
+		// 27. filter_rules_get
+		{
+			name:        "filter_rules_get",
+			description: "查询当前生效的三层过滤/洗版规则组（StructuredFilterProfiles）、自定义原子过滤规则（CustomFilterRules）、搜索/订阅/洗版场景规则绑定、分类订阅规则及默认订阅/排序策略（仅管理员）",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"section": map[string]any{
+						"type":        "string",
+						"enum":        []string{"all", "profiles", "custom_rules", "scene_bindings", "subscribe_category_rules", "defaults"},
+						"default":     "all",
+						"description": "可选分区过滤，默认 all 返回全部过滤与默认策略配置",
+					},
+				},
+			},
+			annotations:   ToolAnnotations{Title: "查询过滤规则与策略", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolFilterRulesGet,
+		},
+		// 28. filter_rules_update
+		{
+			name:        "filter_rules_update",
+			description: "编辑三层过滤规则组（profiles）、自定义过滤规则（custom_rules）、三场景规则组绑定（scene_bindings）、分类订阅规则（subscribe_category_rules）或默认策略（defaults）；支持 replace/upsert/delete 与 dry_run 校验预览，保存后自动热重载过滤引擎并广播配置更新事件（仅管理员）",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"target": map[string]any{
+						"type":        "string",
+						"enum":        []string{"profiles", "custom_rules", "scene_bindings", "subscribe_category_rules", "defaults"},
+						"description": "编辑目标类型（必填）",
+					},
+					"action": map[string]any{
+						"type":        "string",
+						"enum":        []string{"replace", "upsert", "delete"},
+						"default":     "replace",
+						"description": "操作类型：replace 整表替换；upsert 按 name/id 新增或更新单条（适用 profiles/custom_rules）；delete 按 name/id 删除单条并触发引用检查",
+					},
+					"dry_run":                  map[string]any{"type": "boolean", "default": false, "description": "true 仅执行语法、引用完整性校验与健康体检预览，不写入数据库"},
+					"profiles":                 map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "target=profiles 且 action=replace 时的完整规则组列表"},
+					"profile":                  map[string]any{"type": "object", "description": "target=profiles 且 action=upsert 时的单条规则组对象（按 name 匹配更新或追加）"},
+					"custom_rules":             map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "target=custom_rules 且 action=replace 时的完整自定义规则列表"},
+					"custom_rule":              map[string]any{"type": "object", "description": "target=custom_rules 且 action=upsert 时的单条自定义规则对象（按 id 匹配更新或追加）"},
+					"scene_bindings":           map[string]any{"type": "object", "description": "target=scene_bindings 时的场景绑定对象，可选键：search、subscribe、best_version（均为规则组名称字符串数组）"},
+					"subscribe_category_rules": map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "target=subscribe_category_rules 时的分类订阅规则数组"},
+					"defaults":                 map[string]any{"type": "object", "description": "target=defaults 时的默认策略键值对，支持 default_movie_subscribe、default_tv_subscribe、filter_subscribe_strategy、torrents_priority、search_strategy"},
+					"id":                       map[string]any{"type": "string", "description": "action=delete 删除 custom_rules 时的规则 ID"},
+					"name":                     map[string]any{"type": "string", "description": "action=delete 删除 profiles 时的规则组名称"},
+				},
+				"required": []string{"target"},
+			},
+			annotations:   ToolAnnotations{Title: "编辑过滤规则与策略", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeAdmin,
+			handler:       s.toolFilterRulesUpdate,
+		},
+		// 29. filter_rules_test
+		{
+			name:        "filter_rules_test",
+			description: "验证与诊断过滤规则：支持 single 单种子命中/打分/全链路 trace、pk 多候选种子优先级排序对比（支持内联未保存 inline_profile）以及 diagnose 规则组冲突/死档健康体检（仅管理员）",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"mode": map[string]any{
+						"type":        "string",
+						"enum":        []string{"single", "pk", "diagnose"},
+						"default":     "single",
+						"description": "测试模式：single 单种子评估；pk 多候选排序对比；diagnose 规则组健康体检",
+					},
+					"profile_name":   map[string]any{"type": "string", "description": "待测试的已保存规则组名称（省略时走默认/场景匹配）"},
+					"scene":          map[string]any{"type": "string", "enum": []string{"search", "subscribe", "best_version"}, "description": "可选业务场景上下文"},
+					"media_type":     map[string]any{"type": "string", "enum": []string{"电影", "电视剧", "movie", "tv"}, "description": "single 模式可选媒体类型"},
+					"category":       map[string]any{"type": "string", "description": "single 模式可选二级分类名"},
+					"title":          map[string]any{"type": "string", "description": "single 模式必填：种子主标题"},
+					"subtitle":       map[string]any{"type": "string", "description": "single 模式可选：种子副标题"},
+					"seeders":        map[string]any{"type": "integer", "minimum": 0, "description": "single 模式可选：做种数"},
+					"free_percent":   map[string]any{"type": "number", "minimum": 0, "maximum": 100, "description": "single 模式可选：促销折扣（0=原价，50=50%，100=Free）"},
+					"inline_profile": map[string]any{"type": "object", "description": "pk 模式可选：直接传入未落盘的结构化规则组试跑对比"},
+					"candidates":     map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "pk 模式必填：待对比候选种子列表（每项含 title，可选 subtitle/size_bytes/seeders/site_name/free_percent）"},
+					"profiles":       map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "diagnose 模式可选：待体检的规则组列表（省略则读取当前生效配置）"},
+					"custom_rules":   map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "diagnose 模式可选：待体检的自定义规则列表（省略则读取当前生效配置）"},
+				},
+			},
+			annotations:   ToolAnnotations{Title: "测试与体检过滤规则", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolFilterRulesTest,
+		},
+		// 30. recognition_words_get
+		{
+			name:        "recognition_words_get",
+			description: "查询自定义识别词（CustomIdentifiers）、自定义制作组（CustomReleaseGroups）、衍生/内容变体规则（ContentVariantRules）、集数格式规则（EpisodeFormatRules）、整理排除词/标签、自定义占位符以及电影/剧集重命名模板（仅管理员）",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"section": map[string]any{
+						"type":        "string",
+						"enum":        []string{"all", "custom_identifiers", "custom_release_groups", "content_variant_rules", "episode_format_rules", "transfer_exclude_words", "transfer_exclude_tags", "customization", "rename_formats"},
+						"default":     "all",
+						"description": "可选分区过滤，默认 all",
+					},
+				},
+			},
+			annotations:   ToolAnnotations{Title: "查询识别词与整理规则", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolRecognitionWordsGet,
+		},
+		// 31. recognition_words_update
+		{
+			name:        "recognition_words_update",
+			description: "编辑自定义识别词、自定义制作组、衍生/内容变体规则、集数格式规则、整理排除词/标签、自定义占位符或电影/剧集重命名模板；词表类支持 replace/append/remove 与 dry_run 预览，保存后自动热重载 NeoLex 识别引擎（仅管理员）",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"target": map[string]any{
+						"type":        "string",
+						"enum":        []string{"custom_identifiers", "custom_release_groups", "content_variant_rules", "episode_format_rules", "transfer_exclude_words", "transfer_exclude_tags", "customization", "customization_markers", "rename_formats"},
+						"description": "编辑目标类型（必填）",
+					},
+					"mode": map[string]any{
+						"type":        "string",
+						"enum":        []string{"replace", "append", "remove"},
+						"default":     "replace",
+						"description": "词表更新模式：replace 整体替换；append 去重追加；remove 按值移除（rename_formats 与 episode_format_rules 使用 replace）",
+					},
+					"dry_run":              map[string]any{"type": "boolean", "default": false, "description": "true 仅校验并预览变更结果，不落库"},
+					"items":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "词表类目标的新增/替换/移除条目列表"},
+					"episode_format_rules": map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "target=episode_format_rules 时的集数格式规则对象数组"},
+					"movie_rename_format":  map[string]any{"type": "string", "description": "target=rename_formats 时的电影重命名 Jinja2/Go 模板（经真实样本渲染校验）"},
+					"tv_rename_format":     map[string]any{"type": "string", "description": "target=rename_formats 时的剧集重命名模板（经真实样本渲染校验）"},
+				},
+				"required": []string{"target"},
+			},
+			annotations:   ToolAnnotations{Title: "编辑识别词与整理规则", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeAdmin,
+			handler:       s.toolRecognitionWordsUpdate,
+		},
+		// 32. category_rules_get
+		{
+			name:        "category_rules_get",
+			description: "查询当前生效的二级分类策略（movie/tv 结构化规则与规范化 YAML）及可选的目录整理/同步规则列表 Directories（仅管理员）",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"include_directories": map[string]any{"type": "boolean", "default": false, "description": "是否同时返回目录整理规则列表（Directories）"},
+				},
+			},
+			annotations:   ToolAnnotations{Title: "查询二级分类与目录规则", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolCategoryRulesGet,
+		},
+		// 33. category_rules_update
+		{
+			name:        "category_rules_update",
+			description: "编辑二级分类策略（target=category，支持结构化 movie/tv 或 yaml 原文）或目录整理规则（target=directories，支持 replace/upsert/delete）；支持 dry_run 校验预览，保存后自动热重载分类引擎与 STRM 保护边界（仅管理员）",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"target": map[string]any{
+						"type":        "string",
+						"enum":        []string{"category", "directories"},
+						"default":     "category",
+						"description": "编辑目标：category 二级分类策略；directories 目录整理规则",
+					},
+					"action": map[string]any{
+						"type":        "string",
+						"enum":        []string{"replace", "upsert", "delete"},
+						"default":     "replace",
+						"description": "directories 支持 replace/upsert/delete；category 固定 replace",
+					},
+					"dry_run":     map[string]any{"type": "boolean", "default": false, "description": "true 仅校验并预览规范化结果，不写入数据库"},
+					"yaml":        map[string]any{"type": "string", "description": "target=category 时的二级分类 YAML 原文（与 movie/tv 二选一）"},
+					"movie":       map[string]any{"description": "target=category 时的电影二级分类有序数组（[{\"name\":\"华语电影\",\"conditions\":{\"original_language\":\"zh,cn\"}}]）或分类名映射对象"},
+					"tv":          map[string]any{"description": "target=category 时的剧集二级分类有序数组（[{\"name\":\"国产剧\",\"conditions\":{\"original_language\":\"zh,cn\"}}]）或分类名映射对象"},
+					"directories": map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "target=directories 且 action=replace 时的完整目录规则数组"},
+					"directory":   map[string]any{"type": "object", "description": "target=directories 且 action=upsert 时的单条目录规则对象（按 name 匹配更新或追加）"},
+					"name":        map[string]any{"type": "string", "description": "target=directories 且 action=delete 时待删除的目录规则名称"},
+				},
+			},
+			annotations:   ToolAnnotations{Title: "编辑二级分类与目录规则", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeAdmin,
+			handler:       s.toolCategoryRulesUpdate,
+		},
 	}
 
 	s.tools = tools

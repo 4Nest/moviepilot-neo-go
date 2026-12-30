@@ -3793,6 +3793,7 @@ func NewMCPBackend(deps Dependencies) *mcp.Backend {
 		Workflow:  &mcpWorkflowAdapter{deps: deps},
 		Logs:      &mcpLogAdapter{logs: deps.Logs},
 		Cloud:     newMCPCloudAdapter(deps),
+		Rules:     newMCPRuleAdapter(deps),
 		Events:    deps.Bus,
 		Plugins:   NewMCPPluginToolAdapter(deps.PluginManager),
 	}
