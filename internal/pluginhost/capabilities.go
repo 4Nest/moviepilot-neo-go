@@ -119,6 +119,21 @@ type EmbyUserGateway interface {
 	DeleteEmbyUser(ctx context.Context, server, userID string) error
 }
 
+// MediaServerLibraryGateway 为插件提供受控的 Emby/Jellyfin 媒体服务器列表、媒体库目录、
+// 媒体库条目列表与条目图片原始字节只读能力（能力标识 mediaserver.library_media.v1）。
+type MediaServerLibraryGateway interface {
+	ListMediaServers(ctx context.Context) ([]pluginsdk.MediaServerSummary, error)
+	ListMediaServerLibraries(ctx context.Context, server string) ([]pluginsdk.MediaServerLibrary, error)
+	ListMediaServerLibraryItems(ctx context.Context, server, libraryID string, query pluginsdk.MediaServerLibraryItemsQuery) (*pluginsdk.MediaServerLibraryItemsResponse, error)
+	FetchMediaServerItemImage(ctx context.Context, server, itemID string, query pluginsdk.MediaServerItemImageQuery) (data []byte, contentType string, err error)
+}
+
+// MediaServerLibraryArtworkWriter 为 MediaServerLibraryGateway 的可选扩展写子接口，
+// 提供受控的 Emby/Jellyfin 媒体库主封面上传能力（能力标识 mediaserver.library_artwork.write.v1，复用 mediaserver:write）。
+type MediaServerLibraryArtworkWriter interface {
+	SetMediaServerLibraryPrimaryImage(ctx context.Context, server, libraryID string, data []byte, contentType string) error
+}
+
 // LocalUserGateway 为 EmbyUserManager 提供本地非超管用户状态、改名全表级联迁移与删除能力。
 type LocalUserGateway interface {
 	ListMPUsers(ctx context.Context) ([]pluginsdk.MPUserSummary, error)
@@ -248,6 +263,17 @@ var ErrMediaScrapeBadRequest = errors.New("本地刮削请求参数无效")
 
 // ErrMediaScrapeUnavailable 表示宿主本地刮削网关未配置或暂不可用（Host Bridge 映射为 HTTP 503）。
 var ErrMediaScrapeUnavailable = errors.New("本地刮削网关未配置或暂不可用")
+
+// 媒体服务器媒体库素材与主封面桥接哨兵错误（均保持严格脱敏，绝不携带上游地址/凭据）。
+var (
+	ErrMediaServerBadRequest    = errors.New("媒体服务器请求参数无效")
+	ErrMediaServerNotFound      = errors.New("目标媒体服务器、媒体库或条目不存在")
+	ErrMediaServerDisabled      = errors.New("目标媒体服务器未启用")
+	ErrMediaServerUnsupported   = errors.New("不支持的媒体服务器类型，仅支持 Emby 与 Jellyfin")
+	ErrMediaServerImageTooLarge = errors.New("媒体服务器图片体积超过安全上限")
+	ErrMediaServerUpstream      = errors.New("媒体服务器上游请求失败")
+	ErrMediaServerUnavailable   = errors.New("媒体服务器媒体库桥接网关未配置")
+)
 
 // SubscribeMissingResolver 为 SubscribeGateway 的可选扩展子接口，提供主程序同源缺集口径只读计算。
 type SubscribeMissingResolver interface {
@@ -861,6 +887,7 @@ type Capabilities struct {
 	TransferHistory    TransferHistoryGateway
 	EmbyUsers          EmbyUserGateway
 	MediaServerRefresh MediaServerRefreshGateway
+	MediaServerLibrary MediaServerLibraryGateway
 	LocalUsers         LocalUserGateway
 	Subscribes         SubscribeGateway
 	LastSearch         LastSearchGateway

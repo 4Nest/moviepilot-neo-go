@@ -568,9 +568,10 @@ func NewPluginCapabilities(
 		KV:             &pluginKVAdapter{db: database},
 		Config:         &pluginConfigAdapter{db: database},
 		Downloader:     &pluginDownloaderAdapter{dl: dl, subChain: subChain, db: database},
-		TransferSafety: pluginhost.DomainTransferSafetyAdapter{Checker: database},
-		EmbyUsers:      &pluginEmbyUserAdapter{ms: ms, db: database},
-		LocalUsers:     &pluginLocalUserAdapter{db: database},
+		TransferSafety:     pluginhost.DomainTransferSafetyAdapter{Checker: database},
+		EmbyUsers:          &pluginEmbyUserAdapter{ms: ms, db: database},
+		MediaServerLibrary: &pluginMediaServerLibraryAdapter{ms: ms, db: database},
+		LocalUsers:         &pluginLocalUserAdapter{db: database},
 		Subscribes:     &pluginSubscribeAdapter{db: database, chain: subChain, repo: subRepo, bus: bus, logs: logs},
 		Notify: pluginhost.DomainNotifyAdapter{
 			Sender:           notifier,

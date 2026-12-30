@@ -296,6 +296,12 @@ func (m *Manager) HostFeatures() []string {
 	if m.caps.MediaServerRefresh != nil {
 		features = append(features, pluginsdk.HostFeatureMediaServerRefresh)
 	}
+	if m.caps.MediaServerLibrary != nil {
+		features = append(features, pluginsdk.HostFeatureMediaServerLibraryMedia)
+		if _, ok := m.caps.MediaServerLibrary.(MediaServerLibraryArtworkWriter); ok {
+			features = append(features, pluginsdk.HostFeatureMediaServerLibraryArtworkWrite)
+		}
+	}
 	if m.caps.Metadata != nil {
 		if _, ok := m.caps.Metadata.(TMDBEpisodesGateway); ok {
 			features = append(features, pluginsdk.HostFeatureTMDBTVEpisodes)
@@ -1450,6 +1456,9 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		writeBridgeJSON(w, http.StatusOK, res)
 	}))
+
+	// 媒体服务器媒体库素材读取与库主封面上传桥接（Issue #591）
+	m.registerMediaServerLibraryBridgeRoutes(mux, withAuth)
 
 	// ==================== 6. 本地 MP 用户 ====================
 	isProtectedSuperuser := func(ctx context.Context, username string) (bool, error) {
