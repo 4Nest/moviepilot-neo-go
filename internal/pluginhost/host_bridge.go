@@ -243,6 +243,9 @@ func (m *Manager) HostFeatures() []string {
 	}
 	if m.caps.TransferHistory != nil {
 		features = append(features, pluginsdk.HostFeatureTransferHistoryContext)
+		if _, ok := m.caps.TransferHistory.(TransferHistoryFilterGateway); ok {
+			features = append(features, pluginsdk.HostFeatureTransferHistoryFilterIdentity)
+		}
 		if _, ok := m.caps.TransferHistory.(TransferHistoryDeleter); ok {
 			features = append(features, pluginsdk.HostFeatureTransferHistoryDelete)
 			if m.transferHistoryGuardsDelete() {

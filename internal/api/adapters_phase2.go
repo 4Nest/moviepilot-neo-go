@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1044,85 +1045,79 @@ var (
 // （delete_src=true 不隐式删种 + 显式 delete_strm 控制，对应 transfer.history_delete_guard.v1）。
 func (a *pluginTransferHistoryAdapter) GuardsTransferHistoryDelete() bool { return true }
 
-func (a *pluginTransferHistoryAdapter) ListTransferHistoryFiltered(
-	ctx context.Context,
-	req pluginsdk.ListTransferHistoryRequest,
-) (*pluginsdk.TransferHistoryPage, error) {
-	page := req.Page
-	if page < 1 {
-		page = 1
+func parsePositiveStrictInt(s string) (int, bool) {
+	if s == "" {
+		return 0, false
 	}
-	count := req.Count
-	if count <= 0 {
-		count = req.Limit
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 || strconv.Itoa(n) != s {
+		return 0, false
 	}
-	if count <= 0 {
-		count = 50
-	}
-	if count > 200 {
-		count = 200
-	}
-	if a.db == nil {
-		return &pluginsdk.TransferHistoryPage{
-			Items: []pluginsdk.TransferHistoryEntry{},
-			Page:  page,
-			Count: count,
-		}, nil
-	}
+	return n, true
+}
 
-	var (
-		where []string
-		args  []any
-	)
-	if req.SinceID > 0 {
-		where = append(where, "t.id > ?")
-		args = append(args, req.SinceID)
-	}
-	if req.SubscribeID > 0 {
-		// 兼容 SQLite & PG17：通过 downloadhistory.subscribe_id 与 download_hash 安全关联
-		where = append(where, `EXISTS (
-			SELECT 1 FROM downloadhistory d
-			WHERE d.subscribe_id = ?
-			  AND COALESCE(d.download_hash, '') <> ''
-			  AND LOWER(COALESCE(d.download_hash, '')) = LOWER(COALESCE(t.download_hash, ''))
-		)`)
-		args = append(args, req.SubscribeID)
-	}
-	if h := strings.ToLower(strings.TrimSpace(req.DownloadHash)); h != "" {
-		where = append(where, "LOWER(COALESCE(t.download_hash, '')) = ?")
-		args = append(args, h)
-	}
-	if req.Status != nil {
-		where = append(where, "t.status = ?")
-		args = append(args, *req.Status)
-	}
-	if title := strings.TrimSpace(req.Title); title != "" {
-		where = append(where, "LOWER(COALESCE(t.title, '')) LIKE ?")
-		args = append(args, "%"+strings.ToLower(title)+"%")
-	}
-	whereSQL := ""
-	if len(where) > 0 {
-		whereSQL = " WHERE " + strings.Join(where, " AND ")
-	}
+func escapeSQLLike(raw string) string {
+	return strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(raw)
+}
 
-	var total int
-	if err := a.db.QueryRow(ctx, "SELECT COUNT(*) FROM transferhistory t"+whereSQL, args...).Scan(&total); err != nil {
-		return nil, err
+// appendTransferHistoryIdentitySupersetClause 构造与 ResolvePluginMediaIdentity 投影语义严格构成超集（零漏召回）的 SQL 候选预筛条件，
+// 保持 SQLite 与 PostgreSQL 17 强类型兼容；随后由 Go 侧调用 ResolvePluginMediaIdentity 执行精确投影过滤与分页计数。
+func appendTransferHistoryIdentitySupersetClause(where *[]string, args *[]any, wantSource, wantID string) {
+	orParts := []string{
+		"TRIM(COALESCE(t.media_id, '')) = ?",
+		"TRIM(COALESCE(t.media_id, '')) LIKE ? ESCAPE '!'",
 	}
-	offset := (page - 1) * count
-	if offset < 0 || offset >= total {
-		return &pluginsdk.TransferHistoryPage{
-			Items:   []pluginsdk.TransferHistoryEntry{},
-			LastID:  req.SinceID,
-			Total:   total,
-			Page:    page,
-			Count:   count,
-			HasMore: false,
-		}, nil
+	orArgs := []any{
+		wantID,
+		"%:" + escapeSQLLike(wantID),
 	}
+	switch wantSource {
+	case "tmdb":
+		if n, ok := parsePositiveStrictInt(wantID); ok {
+			orParts = append(orParts, "t.tmdbid = ?")
+			orArgs = append(orArgs, n)
+		}
+	case "douban":
+		orParts = append(orParts, "TRIM(COALESCE(t.doubanid, '')) = ?")
+		orArgs = append(orArgs, wantID)
+	case "bangumi":
+		if n, ok := parsePositiveStrictInt(wantID); ok {
+			orParts = append(orParts, "t.bangumiid = ?")
+			orArgs = append(orArgs, n)
+		}
+	case "anilist":
+		if n, ok := parsePositiveStrictInt(wantID); ok {
+			orParts = append(orParts, "t.anilistid = ?")
+			orArgs = append(orArgs, n)
+		}
+	case "imdb":
+		orParts = append(orParts, "TRIM(COALESCE(t.imdbid, '')) = ?")
+		orArgs = append(orArgs, wantID)
+	}
+	*where = append(*where, "("+strings.Join(orParts, " OR ")+")")
+	*args = append(*args, orArgs...)
+}
 
-	queryArgs := append(append([]any(nil), args...), count, offset)
-	querySQL := `SELECT
+func appendTransferHistoryTypeClause(where *[]string, args *[]any, rawType string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(rawType))
+	if trimmed == "" {
+		return true
+	}
+	switch trimmed {
+	case "movie", "电影", "film", "films":
+		*where = append(*where, "LOWER(TRIM(COALESCE(t.type, ''))) IN (?, ?, ?, ?)")
+		*args = append(*args, string(domain.MediaTypeMovie), "movie", "film", "films")
+		return true
+	case "tv", "电视剧", "series", "show", "anime", "动漫":
+		*where = append(*where, "LOWER(TRIM(COALESCE(t.type, ''))) IN (?, ?, ?, ?, ?, ?)")
+		*args = append(*args, string(domain.MediaTypeTV), "tv", "series", "show", "anime", "动漫")
+		return true
+	default:
+		return false
+	}
+}
+
+const transferHistorySelectColumnsSQL = `SELECT
 		t.id,
 		COALESCE(t.src, ''),
 		COALESCE(t.src_storage, ''),
@@ -1147,17 +1142,17 @@ func (a *pluginTransferHistoryAdapter) ListTransferHistoryFiltered(
 		COALESCE(t.errmsg, ''),
 		COALESCE(t.date, ''),
 		COALESCE(t.download_hash, '')
-	FROM transferhistory t` + whereSQL + ` ORDER BY t.id DESC LIMIT ? OFFSET ?`
+	FROM transferhistory t`
 
-	rows, err := a.db.Query(ctx, querySQL, queryArgs...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	items := make([]pluginsdk.TransferHistoryEntry, 0, min(count, total-offset))
-	keys := make([]db.TransferHistoryStrmKey, 0, min(count, total-offset))
-	lastID := req.SinceID
+func (a *pluginTransferHistoryAdapter) scanTransferHistoryRows(
+	ctx context.Context,
+	rows *sql.Rows,
+	sinceID int64,
+	capHint int,
+) ([]pluginsdk.TransferHistoryEntry, int64, error) {
+	items := make([]pluginsdk.TransferHistoryEntry, 0, max(capHint, 0))
+	keys := make([]db.TransferHistoryStrmKey, 0, max(capHint, 0))
+	lastID := sinceID
 	for rows.Next() {
 		var it pluginsdk.TransferHistoryEntry
 		var destItemRaw sql.NullString
@@ -1190,7 +1185,8 @@ func (a *pluginTransferHistoryAdapter) ListTransferHistoryFiltered(
 			&it.Date,
 			&it.DownloadHash,
 		); err != nil {
-			return nil, err
+			_ = rows.Close()
+			return nil, sinceID, err
 		}
 		it.MediaSource, it.MediaID = pluginhost.ResolvePluginMediaIdentity(
 			rawMediaSource, rawMediaID, it.TMDBID, rawDoubanID, rawBangumiID, rawAniListID, it.IMDBID,
@@ -1210,13 +1206,15 @@ func (a *pluginTransferHistoryAdapter) ListTransferHistoryFiltered(
 		})
 		items = append(items, it)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return nil, sinceID, rowsErr
 	}
 	if len(keys) > 0 {
 		matchedStrms, merr := a.db.BatchFindMatchedStrmByTransferHistory(ctx, keys)
 		if merr != nil {
-			return nil, merr
+			return nil, sinceID, merr
 		}
 		for i := range items {
 			if rec := matchedStrms[items[i].ID]; rec != nil {
@@ -1225,6 +1223,205 @@ func (a *pluginTransferHistoryAdapter) ListTransferHistoryFiltered(
 				items[i].CloudUploaded = rec.CloudUploaded
 			}
 		}
+	}
+	return items, lastID, nil
+}
+
+func (a *pluginTransferHistoryAdapter) ListTransferHistoryFiltered(
+	ctx context.Context,
+	req pluginsdk.ListTransferHistoryRequest,
+) (*pluginsdk.TransferHistoryPage, error) {
+	page := req.Page
+	if page < 1 {
+		page = 1
+	}
+	count := req.Count
+	if count <= 0 {
+		count = req.Limit
+	}
+	if count <= 0 {
+		count = 50
+	}
+	if count > 200 {
+		count = 200
+	}
+	emptyPage := func(total int) *pluginsdk.TransferHistoryPage {
+		return &pluginsdk.TransferHistoryPage{
+			Items:   []pluginsdk.TransferHistoryEntry{},
+			LastID:  req.SinceID,
+			Total:   total,
+			Page:    page,
+			Count:   count,
+			HasMore: false,
+		}
+	}
+	if a.db == nil {
+		return emptyPage(0), nil
+	}
+
+	var (
+		hasIdentityFilter bool
+		wantSource        string
+		wantID            string
+	)
+	if strings.TrimSpace(req.MediaSource) != "" || strings.TrimSpace(req.MediaID) != "" {
+		if strings.TrimSpace(req.MediaSource) == "" || strings.TrimSpace(req.MediaID) == "" {
+			return emptyPage(0), nil
+		}
+		wantSource, wantID = pluginhost.ResolvePluginMediaIdentity(req.MediaSource, req.MediaID, 0, "", 0, 0, "")
+		if wantSource == "" || wantID == "" {
+			return emptyPage(0), nil
+		}
+		hasIdentityFilter = true
+	}
+
+	var (
+		where []string
+		args  []any
+	)
+	if req.SinceID > 0 {
+		where = append(where, "t.id > ?")
+		args = append(args, req.SinceID)
+	}
+	if req.SubscribeID > 0 {
+		// 兼容 SQLite & PG17：通过 downloadhistory.subscribe_id 与 download_hash 安全关联
+		where = append(where, `EXISTS (
+			SELECT 1 FROM downloadhistory d
+			WHERE d.subscribe_id = ?
+			  AND COALESCE(d.download_hash, '') <> ''
+			  AND LOWER(COALESCE(d.download_hash, '')) = LOWER(COALESCE(t.download_hash, ''))
+		)`)
+		args = append(args, req.SubscribeID)
+	}
+	if h := strings.ToLower(strings.TrimSpace(req.DownloadHash)); h != "" {
+		where = append(where, "LOWER(COALESCE(t.download_hash, '')) = ?")
+		args = append(args, h)
+	}
+	if req.Status != nil {
+		where = append(where, "t.status = ?")
+		args = append(args, *req.Status)
+	}
+	if title := strings.TrimSpace(req.Title); title != "" {
+		where = append(where, "LOWER(COALESCE(t.title, '')) LIKE ?")
+		args = append(args, "%"+strings.ToLower(title)+"%")
+	}
+	if req.TMDBID > 0 {
+		tmdbStr := strconv.Itoa(req.TMDBID)
+		where = append(where, `(
+			t.tmdbid = ?
+			OR (LOWER(TRIM(COALESCE(t.media_source, ''))) IN ('tmdb', 'themoviedb') AND (TRIM(COALESCE(t.media_id, '')) = ? OR LOWER(TRIM(COALESCE(t.media_id, ''))) IN (?, ?)))
+			OR (TRIM(COALESCE(t.media_source, '')) = '' AND LOWER(TRIM(COALESCE(t.media_id, ''))) IN (?, ?))
+		)`)
+		args = append(args, req.TMDBID, tmdbStr, "tmdb:"+tmdbStr, "themoviedb:"+tmdbStr, "tmdb:"+tmdbStr, "themoviedb:"+tmdbStr)
+	}
+	if !appendTransferHistoryTypeClause(&where, &args, req.Type) {
+		return emptyPage(0), nil
+	}
+	if hasIdentityFilter {
+		appendTransferHistoryIdentitySupersetClause(&where, &args, wantSource, wantID)
+	}
+
+	whereSQL := ""
+	if len(where) > 0 {
+		whereSQL = " WHERE " + strings.Join(where, " AND ")
+	}
+	offset := (page - 1) * count
+
+	if hasIdentityFilter {
+		// 第一阶段：流式扫描轻量身份列，严格按 ResolvePluginMediaIdentity 投影比对，
+		// 仅保留当前页最多 count（<=200）个匹配 ID，确保分页 total / has_more 精确且内存 O(count) 有界。
+		candidateSQL := `SELECT
+			t.id,
+			COALESCE(t.tmdbid, 0),
+			COALESCE(t.imdbid, ''),
+			COALESCE(t.doubanid, ''),
+			COALESCE(t.bangumiid, 0),
+			COALESCE(t.anilistid, 0),
+			COALESCE(t.media_source, ''),
+			COALESCE(t.media_id, '')
+		FROM transferhistory t` + whereSQL + ` ORDER BY t.id DESC`
+
+		candRows, err := a.db.Query(ctx, candidateSQL, args...)
+		if err != nil {
+			return nil, err
+		}
+		matchedIDs := make([]int64, 0, count)
+		total := 0
+		for candRows.Next() {
+			var (
+				rowID                           int64
+				rowTMDBID, rowBangumi, rowAni   int
+				rowIMDB, rowDouban, rowMS, rowM string
+			)
+			if err := candRows.Scan(&rowID, &rowTMDBID, &rowIMDB, &rowDouban, &rowBangumi, &rowAni, &rowMS, &rowM); err != nil {
+				_ = candRows.Close()
+				return nil, err
+			}
+			projSource, projID := pluginhost.ResolvePluginMediaIdentity(
+				rowMS, rowM, rowTMDBID, rowDouban, rowBangumi, rowAni, rowIMDB,
+			)
+			if projSource != wantSource || projID != wantID {
+				continue
+			}
+			if total >= offset && len(matchedIDs) < count {
+				matchedIDs = append(matchedIDs, rowID)
+			}
+			total++
+		}
+		candErr := candRows.Err()
+		_ = candRows.Close()
+		if candErr != nil {
+			return nil, candErr
+		}
+		if len(matchedIDs) == 0 {
+			return emptyPage(total), nil
+		}
+
+		// 第二阶段：按主键 ID 精确拉取当前页完整记录并补齐 STRM 信息。
+		placeholders := make([]string, len(matchedIDs))
+		idArgs := make([]any, len(matchedIDs))
+		for i, id := range matchedIDs {
+			placeholders[i] = "?"
+			idArgs[i] = id
+		}
+		pageSQL := transferHistorySelectColumnsSQL +
+			" WHERE t.id IN (" + strings.Join(placeholders, ",") + ") ORDER BY t.id DESC"
+		rows, err := a.db.Query(ctx, pageSQL, idArgs...)
+		if err != nil {
+			return nil, err
+		}
+		items, lastID, err := a.scanTransferHistoryRows(ctx, rows, req.SinceID, len(matchedIDs))
+		if err != nil {
+			return nil, err
+		}
+		return &pluginsdk.TransferHistoryPage{
+			Items:   items,
+			LastID:  lastID,
+			Total:   total,
+			Page:    page,
+			Count:   count,
+			HasMore: offset+len(items) < total,
+		}, nil
+	}
+
+	var total int
+	if err := a.db.QueryRow(ctx, "SELECT COUNT(*) FROM transferhistory t"+whereSQL, args...).Scan(&total); err != nil {
+		return nil, err
+	}
+	if offset < 0 || offset >= total {
+		return emptyPage(total), nil
+	}
+
+	queryArgs := append(append([]any(nil), args...), count, offset)
+	querySQL := transferHistorySelectColumnsSQL + whereSQL + ` ORDER BY t.id DESC LIMIT ? OFFSET ?`
+
+	rows, err := a.db.Query(ctx, querySQL, queryArgs...)
+	if err != nil {
+		return nil, err
+	}
+	items, lastID, err := a.scanTransferHistoryRows(ctx, rows, req.SinceID, min(count, total-offset))
+	if err != nil {
+		return nil, err
 	}
 	return &pluginsdk.TransferHistoryPage{
 		Items:   items,

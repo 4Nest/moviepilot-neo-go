@@ -255,6 +255,10 @@ type ListTransferHistoryRequest struct {
 	DownloadHash string `json:"download_hash,omitempty"`
 	Status       *bool  `json:"status,omitempty"`
 	Title        string `json:"title,omitempty"`
+	MediaSource  string `json:"media_source,omitempty"`
+	MediaID      string `json:"media_id,omitempty"`
+	TMDBID       int    `json:"tmdbid,omitempty"`
+	Type         string `json:"type,omitempty"`
 	Page         int    `json:"page,omitempty"`
 	Count        int    `json:"count,omitempty"`
 }
