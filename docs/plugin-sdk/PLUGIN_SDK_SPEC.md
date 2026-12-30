@@ -838,7 +838,12 @@ rolledBack, err := host.RollbackSubscribeEpisodes(ctx, pluginsdk.RollbackSubscri
   - `template_vars` 由宿主经 `SanitizeTemplateVars` 严格白名单清洗：过滤 `__proto__`/`constructor`/`prototype`/`__class__`/`__globals__`/`__builtins__`/`_...`/`config`/`secret`/`token`/`cookie`/`passkey`/`password` 等保留字与凭据键；最大嵌套深度 `4`、单层最多 `64` 键；仅允许基础 JSON 类型，明确拒绝 `NaN`/`±Inf` 与非法类型。
   - 命中用户在宿主配置表 `NotificationTemplates` 中配置的自定义模板时自动在安全 Jinja2 沙箱渲染；未配置时优雅回退到 `content` 或 `title`/`text`。宿主 `GET /api/v1/system/notification/templates` 与模板编辑/预览页自动聚合已启用插件通知类型并支持变量速查与示例实时预览。
 
-其中 `download.added`（`pluginsdk.DownloadAddedEventData`，能力位 `event.download_added.context.v1`）按白名单透传脱敏任务与媒体字段：`download_hash`、`downloader`、`site_name`（仅脱敏展示名，含 `://`、`download.php`、`.torrent` 或凭据键时 Fail-Closed 拦截）、`title`、`title_year`、`media_type`、`genre_ids`、`media_source`、`media_id`、`torrent_title`、`season_episode`、`download_episodes`、`tmdbid`、`save_path`、`size`、`subscribe_id`；严格过滤并**禁止暴露**页面链接（`page_url`）、种子描述（`description`）、用户名（`username`）、封面图（`image`）及任何凭据（`cookie`/`passkey`/`enclosure`）。
+其中 `download.added`（`pluginsdk.DownloadAddedEventData`，能力位 `event.download_added.context.v1` / `event.download_added.title_fallback.v1`）按白名单透传脱敏任务与媒体字段：`download_hash`、`downloader`、`site_name`（仅脱敏展示名，含 `://`、`download.php`、`.torrent` 或凭据键时 Fail-Closed 拦截）、`title`、`title_is_fallback`、`title_year`、`media_type`、`genre_ids`、`media_source`、`media_id`、`torrent_title`、`season_episode`、`download_episodes`、`tmdbid`、`save_path`、`size`、`subscribe_id`；严格过滤并**禁止暴露**页面链接（`page_url`）、种子描述（`description`）、用户名（`username`）、封面图（`image`）及任何凭据（`cookie`/`passkey`/`enclosure`）。
+
+- **`title` 清洗与 `title_is_fallback` 语义**（能力位 `event.download_added.title_fallback.v1`，`pluginsdk.HostFeatureEventDownloadAddedTitleFallback`，零 DB 迁移）：
+  - `title` 为真实元数据标题（显式提供 `MediaIn.Title`、或携带媒体身份命中宿主元数据回填、或订阅名）时，`title_is_fallback` 为 `false`（`omitempty` 省略）；
+  - `title` 非真实元数据标题（未识别或元数据标题为空时，Web 与 MCP 写入下载历史 `Title` 与发射事件 `title` 统一优先取宿主 `metainfo` 解析器干净片名，解析为空时才回退为原始种子名 `torrent_title`；或事件桥接在载荷缺失 `title` 时兜底回退到 `torrent_title`）时，`title_is_fallback` 为 `true`，同时 `torrent_title` 始终保留原始种子名不变；
+  - 仅复用下载流程已有元数据查询与词法解析结果，不在事件发射或 `pluginhost` 投影阶段新增额外阻塞网络或重型 DB 查询。
 
 - **`genre_ids` 三态语义**（Go SDK 字段保持 `GenreIDs []int`，通过自定义 `MarshalJSON` 零破坏实现，无额外布尔标志字段）：
   - **字段缺失**（Go `GenreIDs == nil`）：题材未知或上游未提供（含上游未返回题材元数据、或传入非数组/全非法元素脏值被 Fail-Closed 丢弃）；JSON 省略 `"genre_ids"` 键，SDK 反序列化后 `GenreIDs == nil`，消费插件可按需执行 TMDB/识别兜底。

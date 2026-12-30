@@ -237,7 +237,8 @@ func TestIssue393_WebAndMCPDownloadAddedPayloadsCarryHashSubscribeIDAndMediaFiel
 	}
 	if p3["subscribe_id"] != int64(601) ||
 		p3["downloader"] != "Issue393QB" ||
-		p3["title"] != "Sample.Show.S02E05-E06.2026.1080p.WEB-DL-ExampleGroup" ||
+		p3["title"] != "Sample Show" ||
+		p3["title_is_fallback"] != true ||
 		p3["torrent_title"] != "Sample.Show.S02E05-E06.2026.1080p.WEB-DL-ExampleGroup" ||
 		p3["season_episode"] != "S02E05-E06" ||
 		p3["download_episodes"] != "E05-E06" ||

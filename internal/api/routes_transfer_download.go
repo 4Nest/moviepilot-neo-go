@@ -1857,6 +1857,164 @@ func firstNonEmptyAPI(vals ...string) string {
 	return ""
 }
 
+func normalizeDownloadMediaLookupSource(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "tmdb", "themoviedb", "tmdb_id":
+		return metadata.SourceTMDB
+	case "douban", "douban_id":
+		return metadata.SourceDouban
+	case "bangumi", "bangumi_id":
+		return metadata.SourceBangumi
+	case "anilist", "anilist_id":
+		return metadata.SourceAniList
+	case "imdb", "imdb_id":
+		return metadata.SourceIMDB
+	case "tvdb", "tvdb_id":
+		return metadata.SourceTVDB
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// resolveDownloadMediaLookup 统一按优先级解析 Web/MCP 下载请求携带的媒体身份，
+// 用于复用宿主元数据查询回填标题、类型、分类与海报。
+func resolveDownloadMediaLookup(mediaSource, mediaID string, tmdbID int, doubanID string, bangumiID, anilistID int, imdbID string) (string, string) {
+	src := normalizeDownloadMediaLookupSource(mediaSource)
+	id := strings.TrimSpace(mediaID)
+	doubanID = strings.TrimSpace(doubanID)
+	imdbID = strings.TrimSpace(imdbID)
+
+	if src == "" && id != "" {
+		if pSrc, pID, ok := strings.Cut(id, ":"); ok {
+			pSrc = normalizeDownloadMediaLookupSource(pSrc)
+			pID = strings.TrimSpace(pID)
+			if pSrc != "" && pID != "" {
+				src = pSrc
+				id = pID
+			}
+		}
+	}
+	if src != "" {
+		if id != "" {
+			return src, id
+		}
+		switch src {
+		case metadata.SourceTMDB:
+			if tmdbID > 0 {
+				return metadata.SourceTMDB, strconv.Itoa(tmdbID)
+			}
+		case metadata.SourceDouban:
+			if doubanID != "" {
+				return metadata.SourceDouban, doubanID
+			}
+		case metadata.SourceBangumi:
+			if bangumiID > 0 {
+				return metadata.SourceBangumi, strconv.Itoa(bangumiID)
+			}
+		case metadata.SourceAniList:
+			if anilistID > 0 {
+				return metadata.SourceAniList, strconv.Itoa(anilistID)
+			}
+		case metadata.SourceIMDB:
+			if imdbID != "" {
+				return metadata.SourceIMDB, imdbID
+			}
+		}
+	}
+	if tmdbID > 0 {
+		return metadata.SourceTMDB, strconv.Itoa(tmdbID)
+	}
+	if doubanID != "" {
+		return metadata.SourceDouban, doubanID
+	}
+	if bangumiID > 0 {
+		return metadata.SourceBangumi, strconv.Itoa(bangumiID)
+	}
+	if anilistID > 0 {
+		return metadata.SourceAniList, strconv.Itoa(anilistID)
+	}
+	if imdbID != "" {
+		return metadata.SourceIMDB, imdbID
+	}
+	return "", ""
+}
+
+func buildDownloadMetadataScrapeQuery(source, id string, mtype domain.MediaType) (metadata.ScrapeQuery, bool) {
+	q := metadata.ScrapeQuery{
+		MediaType:   mtype,
+		Lightweight: true,
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return q, false
+	}
+	switch normalizeDownloadMediaLookupSource(source) {
+	case metadata.SourceTMDB:
+		n, err := strconv.Atoi(id)
+		if err != nil || n <= 0 {
+			return q, false
+		}
+		q.TMDBID = n
+		return q, true
+	case metadata.SourceDouban:
+		q.DoubanID = id
+		return q, true
+	case metadata.SourceBangumi:
+		n, err := strconv.Atoi(id)
+		if err != nil || n <= 0 {
+			return q, false
+		}
+		q.BangumiID = n
+		return q, true
+	case metadata.SourceAniList:
+		n, err := strconv.Atoi(id)
+		if err != nil || n <= 0 {
+			return q, false
+		}
+		q.AniListID = n
+		return q, true
+	case metadata.SourceIMDB:
+		q.IMDBID = id
+		return q, true
+	case metadata.SourceTVDB:
+		q.TVDBID = id
+		return q, true
+	default:
+		return q, false
+	}
+}
+
+func extractParsedCleanTitle(pm *domain.ParsedMedia) string {
+	if pm == nil {
+		return ""
+	}
+	return firstNonEmptyAPI(pm.Title, pm.CNName, pm.ENName, pm.JPName)
+}
+
+// resolveDownloadFallbackTitle 在无真实元数据标题时统一优先取宿主 metainfo 解析器提取出的干净片名，
+// 仅在解析出的片名仍为空时回退为原始种子资源名 torrentName。
+func resolveDownloadFallbackTitle(
+	ctx context.Context,
+	recognizer domain.MediaRecognizer,
+	parsed *domain.ParsedMedia,
+	torrentName, torrentDesc string,
+) (string, *domain.ParsedMedia) {
+	cleanTorrentName := strings.TrimSpace(torrentName)
+	if parsed == nil && cleanTorrentName != "" {
+		if recognizer != nil {
+			if pm, err := recognizer.Parse(ctx, cleanTorrentName, torrentDesc, nil, false); err == nil && pm != nil {
+				parsed = pm
+			}
+		} else {
+			parsed = metainfo.ParseTitle(cleanTorrentName, torrentDesc)
+		}
+	}
+	if cleanTitle := extractParsedCleanTitle(parsed); cleanTitle != "" {
+		return cleanTitle, parsed
+	}
+	return cleanTorrentName, parsed
+}
+
 func checkExistingTorrentOwnershipForAPI(
 	ctx context.Context,
 	dlMgr *downloader.MultiManager,
@@ -2145,7 +2303,8 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	mediaTitle := torrentName
+	mediaTitle := ""
+	hasRealMediaTitle := false
 	mediaYear := ""
 	mType := ""
 	mCat := ""
@@ -2164,6 +2323,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	if req.MediaIn != nil {
 		if strings.TrimSpace(string(req.MediaIn.Title)) != "" {
 			mediaTitle = strings.TrimSpace(string(req.MediaIn.Title))
+			hasRealMediaTitle = true
 		}
 		mediaYear = strings.TrimSpace(string(req.MediaIn.Year))
 		if rawType := strings.TrimSpace(string(req.MediaIn.Type)); rawType != "" {
@@ -2273,35 +2433,96 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	if savePath == "" && btSavePath != "" {
 		savePath = stripLocalStoragePrefix(btSavePath)
 	}
+	lookupSource, lookupID := resolveDownloadMediaLookup(mediaSource, mediaID, tmdbID, doubanID, bangumiID, anilistID, imdbID)
+	detailAttempted := false
+	applyMediaDetail := func(detail *domain.MediaInfo) {
+		if detail == nil {
+			return
+		}
+		if !hasRealMediaTitle && strings.TrimSpace(detail.Title) != "" {
+			mediaTitle = strings.TrimSpace(detail.Title)
+			hasRealMediaTitle = true
+		}
+		if mediaYear == "" && strings.TrimSpace(detail.Year) != "" {
+			mediaYear = strings.TrimSpace(detail.Year)
+		}
+		if mType == "" && detail.Type != "" && detail.Type != domain.MediaTypeUnknown {
+			mType = string(detail.Type)
+		}
+		if mCat == "" {
+			mCat = strings.TrimSpace(detail.Category)
+			if mCat == "" && s.deps.CategoryMatcher != nil {
+				mCat = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(detail))
+			}
+		}
+		if (genreIDs == nil && detail.GenreIDs != nil) || (len(genreIDs) == 0 && len(detail.GenreIDs) > 0) {
+			genreIDs = cloneIntSlicePreserveEmptyAPI(detail.GenreIDs)
+		}
+		if tmdbID <= 0 && detail.TMDBID > 0 {
+			tmdbID = detail.TMDBID
+		}
+		if doubanID == "" && strings.TrimSpace(detail.DoubanID) != "" {
+			doubanID = strings.TrimSpace(detail.DoubanID)
+		}
+		if bangumiID <= 0 && detail.BangumiID > 0 {
+			bangumiID = detail.BangumiID
+		}
+		if imdbID == "" && strings.TrimSpace(detail.IMDBID) != "" {
+			imdbID = strings.TrimSpace(detail.IMDBID)
+		}
+		if posterURL == "" && strings.TrimSpace(detail.PosterPath) != "" {
+			posterURL = strings.TrimSpace(detail.PosterPath)
+		}
+		if backdropURL == "" && strings.TrimSpace(detail.BackdropPath) != "" {
+			backdropURL = strings.TrimSpace(detail.BackdropPath)
+		}
+		if backdropURL == "" {
+			backdropURL = posterURL
+		}
+		if parsedTorrent != nil && domain.NormalizeMediaType(mType) == domain.MediaTypeTV && (seasons == "" || episodes == "") {
+			pS, pE := formatParsedSeasonEpisodes(parsedTorrent)
+			if seasons == "" && pS != "" {
+				seasons = pS
+			}
+			if episodes == "" && pE != "" {
+				episodes = pE
+			}
+		}
+	}
+	fetchMediaDetailOnce := func() {
+		if detailAttempted || lookupSource == "" || lookupID == "" {
+			return
+		}
+		detailAttempted = true
+		var detail *domain.MediaInfo
+		if s.deps.MediaChain != nil {
+			dctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			d, derr := s.deps.MediaChain.GetDetail(dctx, lookupSource, lookupID, domain.NormalizeMediaType(mType))
+			cancel()
+			if derr == nil && d != nil {
+				detail = d
+			}
+		} else if s.deps.Metadata != nil {
+			if q, ok := buildDownloadMetadataScrapeQuery(lookupSource, lookupID, domain.NormalizeMediaType(mType)); ok {
+				dctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+				mRes, merr := s.deps.Metadata.Scrape(dctx, q)
+				cancel()
+				if merr == nil && mRes != nil && mRes.Media != nil {
+					detail = mRes.Media
+				}
+			}
+		}
+		applyMediaDetail(detail)
+	}
+	// 对齐 MCP：当请求携带媒体身份但 MediaIn.Title 为空时，复用单次元数据查询回填标题、类型、分类与海报。
+	if !hasRealMediaTitle && lookupSource != "" && lookupID != "" {
+		fetchMediaDetailOnce()
+	}
+
 	if s.deps.DB != nil {
 		enrichMediaForDownloadDir := func(needType, needCat bool) {
-			if ((needType && mType == "") || (needCat && mCat == "")) && tmdbID > 0 && s.deps.MediaChain != nil {
-				dctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-				detail, derr := s.deps.MediaChain.GetDetail(dctx, "tmdb", strconv.Itoa(tmdbID), domain.NormalizeMediaType(mType))
-				cancel()
-				if derr == nil && detail != nil {
-					if mType == "" && detail.Type != "" && detail.Type != domain.MediaTypeUnknown {
-						mType = string(detail.Type)
-					}
-					if mCat == "" {
-						mCat = strings.TrimSpace(detail.Category)
-						if mCat == "" && s.deps.CategoryMatcher != nil {
-							mCat = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(detail))
-						}
-					}
-					if (genreIDs == nil && detail.GenreIDs != nil) || (len(genreIDs) == 0 && len(detail.GenreIDs) > 0) {
-						genreIDs = cloneIntSlicePreserveEmptyAPI(detail.GenreIDs)
-					}
-					if parsedTorrent != nil && domain.NormalizeMediaType(mType) == domain.MediaTypeTV && (seasons == "" || episodes == "") {
-						pS, pE := formatParsedSeasonEpisodes(parsedTorrent)
-						if seasons == "" && pS != "" {
-							seasons = pS
-						}
-						if episodes == "" && pE != "" {
-							episodes = pE
-						}
-					}
-				}
+			if ((needType && mType == "") || (needCat && mCat == "")) && lookupSource != "" && lookupID != "" {
+				fetchMediaDetailOnce()
 			}
 			if mCat == "" && torrentCat != "" {
 				mCat = torrentCat
@@ -2641,12 +2862,11 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		if torrentName == "" && res != nil {
 			torrentName = strings.TrimSpace(res.Name)
 		}
-		if mediaTitle == "" {
-			mediaTitle = torrentName
-		}
 		// 仅当前置未拿到 torrentName（如裸链接仅在下载器返回后得知 res.Name）时，补充执行一次词法识别
-		if !parsedTorrentAttempted && (seasons == "" || episodes == "" || mType == "") && s.deps.Recognizer != nil && torrentName != "" {
+		if !parsedTorrentAttempted && (seasons == "" || episodes == "" || mType == "" || !hasRealMediaTitle) && s.deps.Recognizer != nil && torrentName != "" {
+			parsedTorrentAttempted = true
 			if pm, perr := s.deps.Recognizer.Parse(r.Context(), torrentName, torrentDesc, nil, false); perr == nil && pm != nil {
+				parsedTorrent = pm
 				if mType == "" && pm.Type != "" && pm.Type != domain.MediaTypeUnknown {
 					mType = string(pm.Type)
 				}
@@ -2672,22 +2892,23 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				mediaType = mType
 			}
 		}
-		if posterURL == "" && tmdbID > 0 && s.deps.Metadata != nil {
+		if posterURL == "" && !detailAttempted && tmdbID > 0 && s.deps.Metadata != nil {
 			qCtx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 			if mRes, merr := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
 				TMDBID:    tmdbID,
 				MediaType: domain.NormalizeMediaType(mediaType),
 			}); merr == nil && mRes != nil && mRes.Media != nil {
-				posterURL = strings.TrimSpace(mRes.Media.PosterPath)
-				if backdropURL == "" {
-					backdropURL = strings.TrimSpace(mRes.Media.BackdropPath)
-				}
-				if (genreIDs == nil && mRes.Media.GenreIDs != nil) || (len(genreIDs) == 0 && len(mRes.Media.GenreIDs) > 0) {
-					genreIDs = cloneIntSlicePreserveEmptyAPI(mRes.Media.GenreIDs)
-				}
+				applyMediaDetail(mRes.Media)
 			}
 			cancel()
 		}
+		if !hasRealMediaTitle {
+			mediaTitle, parsedTorrent = resolveDownloadFallbackTitle(r.Context(), s.deps.Recognizer, parsedTorrent, torrentName, torrentDesc)
+			if mediaYear == "" && parsedTorrent != nil && strings.TrimSpace(parsedTorrent.Year) != "" {
+				mediaYear = strings.TrimSpace(parsedTorrent.Year)
+			}
+		}
+		titleIsFallback := !hasRealMediaTitle && mediaTitle != ""
 		if backdropURL == "" {
 			backdropURL = posterURL
 		}
@@ -2865,6 +3086,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			}
 			if mediaID != "" {
 				dlPayload["media_id"] = mediaID
+			}
+			if titleIsFallback {
+				dlPayload["title_is_fallback"] = true
 			}
 			s.deps.Bus.Publish(r.Context(), domain.EventDownloadAdded, dlPayload)
 		}

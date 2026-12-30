@@ -187,6 +187,7 @@ func (m *Manager) HostFeatures() []string {
 		pluginsdk.HostFeatureCrossPluginRPC,
 		pluginsdk.HostFeatureEpisodeRemapHook,
 		pluginsdk.HostFeatureEventDownloadAddedContext,
+		pluginsdk.HostFeatureEventDownloadAddedTitleFallback,
 		pluginsdk.HostFeatureMetadataIdentityConvertDynamic,
 		pluginsdk.HostFeaturePluginCommands,
 		pluginsdk.HostFeaturePluginDataResetHook,
