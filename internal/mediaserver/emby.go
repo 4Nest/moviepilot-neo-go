@@ -3,6 +3,7 @@ package mediaserver
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -211,6 +212,152 @@ func (c *EmbyJellyfinClient) FetchImageWithTag(ctx context.Context, itemID, imgT
 		return data, safeCT, resp.StatusCode, nil
 	}
 	return lastBody, lastCT, lastCode, lastErr
+}
+
+// FetchRawImageWithOptions 拉取 Emby/Jellyfin 条目原始位图图片字节，严格执行：
+//   - 条目 ID / tag 安全字符校验；
+//   - type 白名单仅允许 Primary | Backdrop | Thumb（默认 Primary）；
+//   - maxWidth==0 表示原图不缩放，正数须 <= 4096；
+//   - 字节上限严格限流（默认 8 MiB，io.LimitReader(body, maxBytes+1) 超限即报错，绝不静默截断）；
+//   - 实际魔数 + 上游 Content-Type 双重白名单一致性校验（仅放行 JPEG/PNG/WebP/GIF，拒绝 SVG/HTML/XML）。
+func (c *EmbyJellyfinClient) FetchRawImageWithOptions(ctx context.Context, itemID, imgType, tag string, maxWidth int, maxBytes int64) (body []byte, contentType string, statusCode int, err error) {
+	safeID, err := SanitizeItemID(itemID)
+	if err != nil {
+		return nil, "", http.StatusBadRequest, err
+	}
+	safeTag, err := SanitizeImageTag(tag)
+	if err != nil {
+		return nil, "", http.StatusBadRequest, err
+	}
+	normType := "Primary"
+	if trimmedType := strings.TrimSpace(imgType); trimmedType != "" {
+		switch strings.ToLower(trimmedType) {
+		case "primary":
+			normType = "Primary"
+		case "backdrop":
+			normType = "Backdrop"
+		case "thumb":
+			normType = "Thumb"
+		default:
+			return nil, "", http.StatusBadRequest, fmt.Errorf("%w: 不支持的图片类型", ErrInvalidQueryParam)
+		}
+	}
+	if maxWidth < 0 || maxWidth > MaxImageWidth {
+		return nil, "", http.StatusBadRequest, fmt.Errorf("%w: max_width 须在 0..%d 之间", ErrInvalidQueryParam, MaxImageWidth)
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxItemImageBytes
+	}
+
+	q := url.Values{}
+	if maxWidth > 0 {
+		q.Set("maxWidth", strconv.Itoa(maxWidth))
+		q.Set("quality", "90")
+	}
+	if safeTag != "" {
+		q.Set("tag", safeTag)
+	}
+
+	paths := []string{"/Items/" + safeID + "/Images/" + normType}
+	if normType == "Backdrop" {
+		paths = []string{
+			"/Items/" + safeID + "/Images/Backdrop/0",
+			"/Items/" + safeID + "/Images/Backdrop",
+		}
+	}
+
+	var (
+		lastCode int
+		lastErr  error
+	)
+	for idx, relPath := range paths {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint(relPath, q), nil)
+		if rerr != nil {
+			return nil, "", 0, fmt.Errorf("%s image request build failed", c.cfg.Type)
+		}
+		c.applyAuthHeaders(req)
+
+		resp, derr := c.httpClient.Do(req)
+		if derr != nil {
+			return nil, "", 0, fmt.Errorf("%s image request failed", c.cfg.Type)
+		}
+		if resp.StatusCode == http.StatusNotFound && idx+1 < len(paths) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			lastCode = resp.StatusCode
+			lastErr = fmt.Errorf("%s image HTTP %d", c.cfg.Type, resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			return nil, "", resp.StatusCode, fmt.Errorf("%s image HTTP %d", c.cfg.Type, resp.StatusCode)
+		}
+		if resp.ContentLength > maxBytes {
+			resp.Body.Close()
+			return nil, "", http.StatusBadGateway, ErrImageTooLarge
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, "", http.StatusBadGateway, fmt.Errorf("%s image read failed", c.cfg.Type)
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, "", http.StatusBadGateway, ErrImageTooLarge
+		}
+		safeCT, verr := ValidateRasterImage(data, resp.Header.Get("Content-Type"), true)
+		if verr != nil {
+			return nil, "", http.StatusBadGateway, verr
+		}
+		return data, safeCT, http.StatusOK, nil
+	}
+	return nil, "", lastCode, lastErr
+}
+
+// SetLibraryPrimaryImage 向 Emby/Jellyfin 上传指定媒体库的主封面图片（POST /Items/{libraryId}/Images/Primary）。
+// 严格遵循 Emby/Jellyfin REST 契约：请求体为标准 Base64 编码字符串，Content-Type 为规范图片 MIME，复用管理员 API Key 鉴权头。
+func (c *EmbyJellyfinClient) SetLibraryPrimaryImage(ctx context.Context, libraryID string, data []byte, contentType string) error {
+	safeID, err := SanitizeItemID(libraryID)
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return fmt.Errorf("%w: 图片内容为空", ErrUnsupportedImageType)
+	}
+	if int64(len(data)) > MaxLibraryPrimaryImageBytes {
+		return ErrImageTooLarge
+	}
+	safeCT, err := ValidateRasterImage(data, contentType, true)
+	if err != nil {
+		return err
+	}
+
+	encoded := base64.StdEncoding.EncodeToString(data)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("/Items/"+safeID+"/Images/Primary", nil), strings.NewReader(encoded))
+	if err != nil {
+		return fmt.Errorf("%s set library primary image request build failed", c.cfg.Type)
+	}
+	c.applyAuthHeaders(req)
+	req.Header.Set("Content-Type", safeCT)
+
+	cli := c.httpClient
+	if c.cfg.RequestTimeout <= 0 && cli != nil && cli.Timeout < 30*time.Second {
+		cli = &http.Client{
+			Timeout:       30 * time.Second,
+			Transport:     cli.Transport,
+			CheckRedirect: cli.CheckRedirect,
+		}
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return fmt.Errorf("%s set library primary image request failed", c.cfg.Type)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("%s set library primary image HTTP %d", c.cfg.Type, resp.StatusCode)
+	}
+	return nil
 }
 
 func sanitizeSafeImageContentType(raw string) (string, bool) {
@@ -568,14 +715,16 @@ func (c *EmbyJellyfinClient) GetLibraries(ctx context.Context) ([]Library, error
 			libPaths = pathsByName[it.Name]
 		}
 		out = append(out, Library{
-			Server:     c.cfg.Name,
-			ServerType: c.cfg.Type,
-			ServerID:   strings.TrimSpace(it.ServerID),
-			ID:         it.ID,
-			Name:       it.Name,
-			Type:       mType,
-			Paths:      libPaths,
-			Link:       c.BuildLibraryURL(it.ID, it.CollectionType, it.Type, it.ServerID),
+			Server:         c.cfg.Name,
+			ServerType:     c.cfg.Type,
+			ServerID:       strings.TrimSpace(it.ServerID),
+			ID:             it.ID,
+			Name:           it.Name,
+			Type:           mType,
+			CollectionType: strings.TrimSpace(it.CollectionType),
+			RawType:        strings.TrimSpace(it.Type),
+			Paths:          libPaths,
+			Link:           c.BuildLibraryURL(it.ID, it.CollectionType, it.Type, it.ServerID),
 		})
 	}
 	return out, nil
@@ -901,6 +1050,97 @@ func (c *EmbyJellyfinClient) GetItemsPage(ctx context.Context, parentID string, 
 		})
 	}
 	return items, resp.TotalRecordCount, nil
+}
+
+// QueryLibraryItems 按受控分页、白名单类型与排序条件查询指定媒体库的脱敏条目及图片标签摘要（严禁读取或返回物理路径）。
+func (c *EmbyJellyfinClient) QueryLibraryItems(ctx context.Context, libraryID string, query LibraryItemsQuery) (*LibraryItemsResult, error) {
+	safeLibID, err := SanitizeItemID(libraryID)
+	if err != nil {
+		return nil, err
+	}
+	if query.StartIndex < 0 {
+		return nil, fmt.Errorf("%w: start 不能为负数", ErrInvalidQueryParam)
+	}
+	limit := query.Limit
+	if limit == 0 {
+		limit = DefaultLibraryItemsLimit
+	}
+	if limit < 0 || limit > MaxLibraryItemsPageLimit {
+		return nil, fmt.Errorf("%w: limit 须在 1..%d 之间", ErrInvalidQueryParam, MaxLibraryItemsPageLimit)
+	}
+	includeTypes, err := NormalizeLibraryIncludeTypes(query.IncludeItemTypes)
+	if err != nil {
+		return nil, err
+	}
+	appliedSortBy := NormalizeLibrarySortBy(query.SortBy)
+
+	uid, err := c.ensureUserID(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	q := url.Values{}
+	q.Set("ParentId", safeLibID)
+	q.Set("Recursive", "true")
+	q.Set("IncludeItemTypes", strings.Join(includeTypes, ","))
+	q.Set("StartIndex", strconv.Itoa(query.StartIndex))
+	q.Set("Limit", strconv.Itoa(limit))
+	q.Set("Fields", "ImageTags,BackdropImageTags")
+	if appliedSortBy != "" {
+		q.Set("SortBy", appliedSortBy)
+		if appliedSortBy != "Random" {
+			q.Set("SortOrder", "Descending")
+		}
+	}
+
+	var resp struct {
+		TotalRecordCount int `json:"TotalRecordCount"`
+		Items            []struct {
+			ID                string            `json:"Id"`
+			Name              string            `json:"Name"`
+			ImageTags         map[string]string `json:"ImageTags"`
+			BackdropImageTags []string          `json:"BackdropImageTags"`
+		} `json:"Items"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, "/Users/"+uid+"/Items", q, nil, &resp); err != nil {
+		return nil, err
+	}
+
+	out := &LibraryItemsResult{
+		LibraryID: strings.TrimSpace(libraryID),
+		Total:     resp.TotalRecordCount,
+		SortBy:    appliedSortBy,
+		Items:     make([]LibraryItemSummary, 0, len(resp.Items)),
+	}
+	for _, it := range resp.Items {
+		primaryTag := ""
+		if len(it.ImageTags) > 0 {
+			if rawTag := lookupProviderID(it.ImageTags, "Primary"); rawTag != "" {
+				if clean, serr := SanitizeImageTag(rawTag); serr == nil {
+					primaryTag = clean
+				}
+			}
+		}
+		backdropCount := 0
+		firstBackdropTag := ""
+		for _, rawTag := range it.BackdropImageTags {
+			if clean, serr := SanitizeImageTag(rawTag); serr == nil && clean != "" {
+				backdropCount++
+				if firstBackdropTag == "" {
+					firstBackdropTag = clean
+				}
+			}
+		}
+		out.Items = append(out.Items, LibraryItemSummary{
+			ID:            strings.TrimSpace(it.ID),
+			Name:          it.Name,
+			HasPrimary:    primaryTag != "",
+			PrimaryTag:    primaryTag,
+			BackdropCount: backdropCount,
+			BackdropTag:   firstBackdropTag,
+		})
+	}
+	return out, nil
 }
 
 func buildEmbySyncFingerprint(dateLastMediaAdded, etag string, childCount, recursiveItemCount int) string {

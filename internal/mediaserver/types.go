@@ -5,10 +5,12 @@
 package mediaserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -29,13 +31,23 @@ const (
 	DefaultRefreshDebounce = 3 * time.Second
 	MinRefreshDebounceSec  = 1
 	MaxRefreshDebounceSec  = 300
+
+	// 媒体库素材代理与主封面上传安全上限（Issue #591）。
+	MaxItemImageBytes           int64 = 8 << 20  // 8 MiB
+	MaxLibraryPrimaryImageBytes int64 = 20 << 20 // 20 MiB
+	DefaultLibraryItemsLimit          = 50
+	MaxLibraryItemsPageLimit          = 200
+	MaxImageWidth                     = 4096
 )
 
 var (
-	ErrServerNotFound    = errors.New("mediaserver: 未找到指定的媒体服务器实例")
-	ErrUnsupportedServer = errors.New("mediaserver: 不支持的媒体服务器类型")
-	ErrInvalidItemID     = errors.New("mediaserver: 非法的媒体条目 ID")
-	ErrDeleteNotPending  = errors.New("mediaserver: 该删片确认记录已处理或不存在")
+	ErrServerNotFound       = errors.New("mediaserver: 未找到指定的媒体服务器实例")
+	ErrUnsupportedServer    = errors.New("mediaserver: 不支持的媒体服务器类型")
+	ErrInvalidItemID        = errors.New("mediaserver: 非法的媒体条目 ID")
+	ErrInvalidQueryParam    = errors.New("mediaserver: 非法的查询参数")
+	ErrImageTooLarge        = errors.New("mediaserver: 图片体积超过安全上限")
+	ErrUnsupportedImageType = errors.New("mediaserver: 不支持的图片类型")
+	ErrDeleteNotPending     = errors.New("mediaserver: 该删片确认记录已处理或不存在")
 )
 
 // PathMapping 定义本地路径前缀与媒体服务器容器内路径前缀的映射规则。
@@ -66,15 +78,43 @@ type ServerConfig struct {
 
 // Library 描述媒体服务器的单个媒体库。
 type Library struct {
-	Server     string   `json:"server"`
-	ServerType string   `json:"server_type"`
-	ServerID   string   `json:"server_id,omitempty"`
-	ID         string   `json:"id"`
-	Name       string   `json:"name"`
-	Type       string   `json:"type"` // 电影 | 电视剧 | 未知
-	Paths      []string `json:"paths,omitempty"`
-	ItemCount  int      `json:"item_count,omitempty"`
-	Link       string   `json:"link,omitempty"`
+	Server         string   `json:"server"`
+	ServerType     string   `json:"server_type"`
+	ServerID       string   `json:"server_id,omitempty"`
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Type           string   `json:"type"` // 电影 | 电视剧 | 未知
+	CollectionType string   `json:"collection_type,omitempty"`
+	RawType        string   `json:"raw_type,omitempty"`
+	Paths          []string `json:"paths,omitempty"`
+	ItemCount      int      `json:"item_count,omitempty"`
+	Link           string   `json:"link,omitempty"`
+}
+
+// LibraryItemsQuery 描述按媒体库分页查询条目素材的参数。
+type LibraryItemsQuery struct {
+	StartIndex       int
+	Limit            int
+	IncludeItemTypes []string
+	SortBy           string
+}
+
+// LibraryItemSummary 描述媒体库内单条目的脱敏图片素材摘要（不含任何物理路径）。
+type LibraryItemSummary struct {
+	ID            string
+	Name          string
+	HasPrimary    bool
+	PrimaryTag    string
+	BackdropCount int
+	BackdropTag   string
+}
+
+// LibraryItemsResult 描述按媒体库分页查询条目素材的返回结果。
+type LibraryItemsResult struct {
+	LibraryID string
+	Total     int
+	SortBy    string
+	Items     []LibraryItemSummary
 }
 
 // MediaItem 描述同步入本地 mediaserveritem 表的媒体条目（TVDBID 严格为 string 兼容 VARCHAR）。
@@ -740,4 +780,142 @@ func lookupProviderIDAny(ids map[string]any, want string) string {
 		}
 	}
 	return ""
+}
+
+// NormalizeLibraryCollectionType 将上游 Emby/Jellyfin 的 CollectionType 归一为标准枚举，
+// 未识别或空值统一归为 mixed。
+func NormalizeLibraryCollectionType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "movies", "tvshows", "boxsets", "music", "musicvideos", "homevideos", "playlists", "mixed":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "mixed"
+	}
+}
+
+var allowedLibraryIncludeTypes = map[string]string{
+	"movie":      "Movie",
+	"series":     "Series",
+	"boxset":     "BoxSet",
+	"musicalbum": "MusicAlbum",
+	"musicvideo": "MusicVideo",
+	"video":      "Video",
+	"playlist":   "Playlist",
+}
+
+// NormalizeLibraryIncludeTypes 校验并规范化媒体库条目查询的 include_types 白名单；
+// 传入为空时默认返回 ["Movie", "Series"]，遇到未知类型立即 Fail-Closed 返回 ErrInvalidQueryParam。
+func NormalizeLibraryIncludeTypes(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return []string{"Movie", "Series"}, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		for _, tok := range strings.Split(entry, ",") {
+			s := strings.TrimSpace(tok)
+			if s == "" {
+				continue
+			}
+			canon, ok := allowedLibraryIncludeTypes[strings.ToLower(s)]
+			if !ok {
+				return nil, fmt.Errorf("%w: 不支持的 include_types 项", ErrInvalidQueryParam)
+			}
+			if _, dup := seen[canon]; dup {
+				continue
+			}
+			seen[canon] = struct{}{}
+			out = append(out, canon)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"Movie", "Series"}, nil
+	}
+	return out, nil
+}
+
+// NormalizeLibrarySortBy 将媒体库条目排序参数归一为白名单枚举（Random|DateCreated|PremiereDate）；
+// 未提供或不支持的排序值返回空串（调用方应显式忽略并在响应 sort_by 中标注实际采用值）。
+func NormalizeLibrarySortBy(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "random":
+		return "Random"
+	case "datecreated":
+		return "DateCreated"
+	case "premieredate":
+		return "PremiereDate"
+	default:
+		return ""
+	}
+}
+
+// NormalizeRasterImageMIME 解析并校验允许的位图图片 MIME 白名单（image/jpeg|image/png|image/webp|image/gif）。
+// 严格拒绝 SVG、HTML、XML 及任何非白名单类型。
+func NormalizeRasterImageMIME(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	mediaType, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "image/jpeg", "image/png", "image/webp", "image/gif":
+		return strings.ToLower(strings.TrimSpace(mediaType)), true
+	default:
+		return "", false
+	}
+}
+
+// DetectRasterImageMIME 通过真实文件头魔数识别安全位图图片格式（JPEG / PNG / GIF / WebP）。
+// 拒绝 SVG、HTML、文本、空数据与未知二进制格式。
+func DetectRasterImageMIME(data []byte) (string, bool) {
+	if len(data) < 3 {
+		return "", false
+	}
+	// JPEG: FF D8 FF
+	if data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		return "image/jpeg", true
+	}
+	// PNG: 89 50 4E 47 0D 0A 1A 0A
+	if len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}) {
+		return "image/png", true
+	}
+	// GIF: GIF87a / GIF89a
+	if len(data) >= 6 && (bytes.Equal(data[:6], []byte("GIF87a")) || bytes.Equal(data[:6], []byte("GIF89a"))) {
+		return "image/gif", true
+	}
+	// WebP: RIFF....WEBP
+	if len(data) >= 12 && bytes.Equal(data[:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")) {
+		return "image/webp", true
+	}
+	return "", false
+}
+
+// ValidateRasterImage 同时校验真实字节魔数与声明的 Content-Type（requireDeclared 为 true 时不允许空声明），
+// 确保实际内容为安全位图图片（JPEG/PNG/WebP/GIF）且与声明 MIME 严格一致。
+func ValidateRasterImage(data []byte, declaredContentType string, requireDeclared bool) (string, error) {
+	if len(data) == 0 {
+		return "", fmt.Errorf("%w: 图片内容为空", ErrUnsupportedImageType)
+	}
+	detected, ok := DetectRasterImageMIME(data)
+	if !ok {
+		return "", fmt.Errorf("%w: 仅支持 JPEG/PNG/WebP/GIF 位图格式", ErrUnsupportedImageType)
+	}
+	decl := strings.TrimSpace(declaredContentType)
+	if decl == "" {
+		if requireDeclared {
+			return "", fmt.Errorf("%w: 缺少 Content-Type", ErrUnsupportedImageType)
+		}
+		return detected, nil
+	}
+	normDecl, validDecl := NormalizeRasterImageMIME(decl)
+	if !validDecl {
+		return "", fmt.Errorf("%w: 不允许的 Content-Type", ErrUnsupportedImageType)
+	}
+	if normDecl != detected {
+		return "", fmt.Errorf("%w: 声明的 Content-Type 与图片内容魔数不匹配", ErrUnsupportedImageType)
+	}
+	return detected, nil
 }

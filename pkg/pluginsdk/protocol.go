@@ -169,6 +169,10 @@ const (
 	HostFeatureDownloaderTagInventory = "downloader.tag_inventory.v1"
 	// HostFeatureDownloaderSyncChanges 表示宿主支持受控下载器删种/增量变更游标查询（仅 qBittorrent 支持，严格脱敏投影）。
 	HostFeatureDownloaderSyncChanges = "downloader.sync_changes.v1"
+	// HostFeatureMediaServerLibraryMedia 表示宿主支持受控 Emby/Jellyfin 媒体服务器列表、媒体库列表、媒体库条目列表及条目图片原始字节只读桥接（需 mediaserver:read）。
+	HostFeatureMediaServerLibraryMedia = "mediaserver.library_media.v1"
+	// HostFeatureMediaServerLibraryArtworkWrite 表示宿主支持受控 Emby/Jellyfin 媒体库主封面上传桥接（复用 mediaserver:write）。
+	HostFeatureMediaServerLibraryArtworkWrite = "mediaserver.library_artwork.write.v1"
 )
 
 // InitRequest.Reason 触发原因枚举：用于区分宿主下发 /_internal/init 的来源，

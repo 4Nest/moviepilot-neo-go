@@ -184,6 +184,10 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 		ms: deps.MediaServer,
 		db: deps.DB,
 	}
+	caps.MediaServerLibrary = &pluginMediaServerLibraryAdapter{
+		ms: deps.MediaServer,
+		db: deps.DB,
+	}
 	caps.WorkflowRefs = &pluginWorkflowRefAdapter{
 		db: deps.DB,
 	}
