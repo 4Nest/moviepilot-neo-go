@@ -429,6 +429,10 @@ func (m *Manager) handleHostMediaServerLibraryPrimaryImage(w http.ResponseWriter
 	}
 
 	if err := writer.SetMediaServerLibraryPrimaryImage(r.Context(), server, libraryID, data, safeCT); err != nil {
+		// 上传路由中即使底层实现返回读图超限哨兵，也统一归并为上传超限（HTTP 413，不带 response_too_large）
+		if errors.Is(err, ErrMediaServerImageTooLarge) {
+			err = ErrMediaServerPrimaryImageTooLarge
+		}
 		errStatus, errReason := classifyMediaServerLibraryErrorForAudit(err)
 		m.auditLibraryPrimaryImage(pluginID, server, libraryID, safeCT, int64(len(data)), errStatus, errReason)
 		writeMediaServerLibraryBridgeError(w, err, "更新媒体库主封面失败")
@@ -613,6 +617,11 @@ func writeMediaServerLibraryBridgeError(w http.ResponseWriter, err error, fallba
 		writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: ErrMediaServerUnsupported.Error()})
 	case errors.Is(err, ErrMediaServerNotFound):
 		writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: ErrMediaServerNotFound.Error()})
+	case errors.Is(err, ErrMediaServerPrimaryImageTooLarge):
+		writeBridgeJSON(w, http.StatusRequestEntityTooLarge, pluginsdk.APIResponse{
+			Success: false,
+			Message: ErrMediaServerPrimaryImageTooLarge.Error(),
+		})
 	case errors.Is(err, ErrMediaServerImageTooLarge):
 		writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{
 			Success: false,
@@ -625,6 +634,10 @@ func writeMediaServerLibraryBridgeError(w http.ResponseWriter, err error, fallba
 		msg := strings.TrimSpace(fallbackMsg)
 		if msg == "" {
 			msg = ErrMediaServerUpstream.Error()
+		}
+		var upstreamStatusErr *MediaServerUpstreamStatusError
+		if errors.As(err, &upstreamStatusErr) && upstreamStatusErr != nil && upstreamStatusErr.StatusCode >= 100 && upstreamStatusErr.StatusCode <= 599 {
+			msg = fmt.Sprintf("%s（媒体服务器返回 HTTP %d）", msg, upstreamStatusErr.StatusCode)
 		}
 		writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{Success: false, Message: msg})
 	}
@@ -640,11 +653,17 @@ func classifyMediaServerLibraryErrorForAudit(err error) (result, reason string) 
 		return "rejected", "server_unsupported"
 	case errors.Is(err, ErrMediaServerNotFound):
 		return "rejected", "not_found"
+	case errors.Is(err, ErrMediaServerPrimaryImageTooLarge):
+		return "rejected", "payload_too_large"
 	case errors.Is(err, ErrMediaServerImageTooLarge):
 		return "rejected", "image_too_large"
 	case errors.Is(err, ErrMediaServerUnavailable):
 		return "error", "gateway_unavailable"
 	default:
+		var upstreamStatusErr *MediaServerUpstreamStatusError
+		if errors.As(err, &upstreamStatusErr) && upstreamStatusErr != nil && upstreamStatusErr.StatusCode >= 100 && upstreamStatusErr.StatusCode <= 599 {
+			return "error", fmt.Sprintf("upstream_http_%d", upstreamStatusErr.StatusCode)
+		}
 		return "error", "upstream_error"
 	}
 }

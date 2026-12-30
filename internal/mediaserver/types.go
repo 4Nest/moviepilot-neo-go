@@ -51,6 +51,40 @@ var (
 	ErrDeleteNotPending     = errors.New("mediaserver: 该删片确认记录已处理或不存在")
 )
 
+// UpstreamStatusError 表示媒体服务器上游返回非 2xx HTTP 状态码。
+// 仅携带服务器类型、操作名与整数状态码，严禁包含响应体、服务器地址或鉴权凭据。
+type UpstreamStatusError struct {
+	ServerType string
+	Operation  string
+	StatusCode int
+	Err        error
+}
+
+func (e *UpstreamStatusError) Error() string {
+	if e == nil {
+		return ""
+	}
+	serverType := strings.TrimSpace(e.ServerType)
+	op := strings.TrimSpace(e.Operation)
+	switch {
+	case serverType != "" && op != "":
+		return fmt.Sprintf("%s %s HTTP %d", serverType, op, e.StatusCode)
+	case op != "":
+		return fmt.Sprintf("%s HTTP %d", op, e.StatusCode)
+	case serverType != "":
+		return fmt.Sprintf("%s HTTP %d", serverType, e.StatusCode)
+	default:
+		return fmt.Sprintf("HTTP %d", e.StatusCode)
+	}
+}
+
+func (e *UpstreamStatusError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 // PathMapping 定义本地路径前缀与媒体服务器容器内路径前缀的映射规则。
 type PathMapping struct {
 	LocalPrefix  string `json:"local_prefix"`

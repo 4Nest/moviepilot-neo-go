@@ -276,14 +276,31 @@ var ErrMediaScrapeUnavailable = errors.New("本地刮削网关未配置或暂不
 
 // 媒体服务器媒体库素材与主封面桥接哨兵错误（均保持严格脱敏，绝不携带上游地址/凭据）。
 var (
-	ErrMediaServerBadRequest    = errors.New("媒体服务器请求参数无效")
-	ErrMediaServerNotFound      = errors.New("目标媒体服务器、媒体库或条目不存在")
-	ErrMediaServerDisabled      = errors.New("目标媒体服务器未启用")
-	ErrMediaServerUnsupported   = errors.New("不支持的媒体服务器类型，仅支持 Emby 与 Jellyfin")
-	ErrMediaServerImageTooLarge = errors.New("媒体服务器图片体积超过安全上限")
-	ErrMediaServerUpstream      = errors.New("媒体服务器上游请求失败")
-	ErrMediaServerUnavailable   = errors.New("媒体服务器媒体库桥接网关未配置")
+	ErrMediaServerBadRequest           = errors.New("媒体服务器请求参数无效")
+	ErrMediaServerNotFound             = errors.New("目标媒体服务器、媒体库或条目不存在")
+	ErrMediaServerDisabled             = errors.New("目标媒体服务器未启用")
+	ErrMediaServerUnsupported          = errors.New("不支持的媒体服务器类型，仅支持 Emby 与 Jellyfin")
+	ErrMediaServerImageTooLarge        = errors.New("媒体服务器图片体积超过安全上限")
+	ErrMediaServerPrimaryImageTooLarge = errors.New("封面图片超过大小上限（本地或媒体服务器拒绝）")
+	ErrMediaServerUpstream             = errors.New("媒体服务器上游请求失败")
+	ErrMediaServerUnavailable          = errors.New("媒体服务器媒体库桥接网关未配置")
 )
+
+// MediaServerUpstreamStatusError 表示上游媒体服务器返回非 2xx HTTP 状态码（仅携带安全状态码，严禁暴露地址/凭据/响应正文）。
+type MediaServerUpstreamStatusError struct {
+	StatusCode int
+}
+
+func (e *MediaServerUpstreamStatusError) Error() string {
+	if e == nil || e.StatusCode < 100 || e.StatusCode > 599 {
+		return ErrMediaServerUpstream.Error()
+	}
+	return fmt.Sprintf("%s（媒体服务器返回 HTTP %d）", ErrMediaServerUpstream.Error(), e.StatusCode)
+}
+
+func (e *MediaServerUpstreamStatusError) Unwrap() error {
+	return ErrMediaServerUpstream
+}
 
 // SubscribeMissingResolver 为 SubscribeGateway 的可选扩展子接口，提供主程序同源缺集口径只读计算。
 type SubscribeMissingResolver interface {
