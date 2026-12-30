@@ -1255,11 +1255,6 @@ var (
 		".nfo": true, ".xml": true, ".json": true, ".txt": true,
 		".log": true, ".md": true, ".torrent": true, ".yaml": true, ".yml": true,
 	}
-	videoFileExts = map[string]bool{
-		".mp4": true, ".mkv": true, ".avi": true, ".mov": true, ".wmv": true,
-		".flv": true, ".webm": true, ".ts": true, ".m2ts": true, ".iso": true,
-		".rmvb": true, ".m4v": true, ".mpg": true, ".mpeg": true, ".strm": true,
-	}
 	blockedSystemPrefixes = []string{
 		"/etc", "/private/etc", "/proc", "/sys", "/dev", "/boot",
 		"/sbin", "/usr/sbin", "/usr/bin", "/bin", "/lib", "/lib64",
@@ -1620,51 +1615,6 @@ func extractScrapeEpisodesFromParsed(pm *domain.ParsedMedia) []int {
 		return out
 	}
 	return nil
-}
-
-func collectTVScrapeTargets(rootDir string) (targets []string, warnings []string, err error) {
-	if chain.IsLocalBlurayDir(rootDir) {
-		return []string{rootDir}, nil, nil
-	}
-	entries, rerr := os.ReadDir(rootDir)
-	if rerr != nil {
-		return nil, nil, fmt.Errorf("读取刮削目录失败: %w", rerr)
-	}
-	for _, e := range entries {
-		full := filepath.Join(rootDir, e.Name())
-		if !e.IsDir() {
-			if videoFileExts[strings.ToLower(filepath.Ext(full))] {
-				targets = append(targets, full)
-			}
-			continue
-		}
-		if chain.IsLocalBlurayDir(full) {
-			targets = append(targets, full)
-			continue
-		}
-		if _, kind := metadata.ParseSeasonFolderName(e.Name()); kind == metadata.SeasonFolderNone {
-			continue
-		}
-		subEntries, serr := os.ReadDir(full)
-		if serr != nil {
-			warnings = append(warnings, fmt.Sprintf("读取季目录 %s 失败: %v", e.Name(), serr))
-			continue
-		}
-		for _, se := range subEntries {
-			subFull := filepath.Join(full, se.Name())
-			if !se.IsDir() {
-				if videoFileExts[strings.ToLower(filepath.Ext(subFull))] {
-					targets = append(targets, subFull)
-				}
-				continue
-			}
-			if chain.IsLocalBlurayDir(subFull) {
-				targets = append(targets, subFull)
-			}
-		}
-	}
-	sort.Strings(targets)
-	return targets, warnings, nil
 }
 
 // scrapeFlexOptionalInt 兼容 JSON 整数、数字字符串、空串与 null，精确区分「未填写」与「显式填写 0（如 Specials/E00）」。
@@ -2139,46 +2089,60 @@ func (s *Server) executeLocalMediaScrape(ctx context.Context, input localMediaSc
 		logger = s.deps.Logs.Logger(domain.ScopeTransfer)
 	}
 
-	targets := []string{cleanPath}
-	explicitShowRootDir := ""
-	var allWarnings []string
-	if !isFile && media.Type == domain.MediaTypeTV {
-		tvTargets, scanWarns, scanErr := collectTVScrapeTargets(cleanPath)
-		if scanErr != nil {
-			return &localMediaScrapeOutcome{
-				Success: false,
-				Path:    cleanPath,
-				Mode:    input.Mode,
-				Message: scanErr.Error(),
-			}, nil
-		}
-		allWarnings = append(allWarnings, scanWarns...)
-		if len(tvTargets) > 0 {
-			targets = tvTargets
-			// 仅当用户显式选中的目录本身不是季目录且透入下级季目录收集到单集时，固定其为剧集根目录
-			if _, selfSeasonKind := metadata.ParseSeasonFolderName(filepath.Base(cleanPath)); selfSeasonKind == metadata.SeasonFolderNone {
-				for _, tp := range tvTargets {
-					if filepath.Dir(tp) != cleanPath {
-						explicitShowRootDir = cleanPath
-						break
-					}
-				}
-			}
-		}
-	}
-	protectedRoots := s.collectScrapeProtectedRoots(ctx, targets...)
+	protectedRoots := s.collectScrapeProtectedRoots(ctx, cleanPath)
 	if len(input.AllowedRoots) > 0 {
 		protectedRoots = append(protectedRoots, input.AllowedRoots...)
+	}
+
+	reqSeason := 0
+	reqHasSeason := false
+	var reqEpisodes []int
+	if isFile {
+		if parsed != nil && parsed.BeginSeason != nil && *parsed.BeginSeason >= 0 {
+			reqSeason = *parsed.BeginSeason
+			reqHasSeason = true
+		}
+		reqEpisodes = extractScrapeEpisodesFromParsed(parsed)
+		if hasExplicitSeason {
+			reqSeason = explicitSeason
+			reqHasSeason = true
+		}
+		if hasExplicitEpisode {
+			reqEpisodes = []int{explicitEpisode}
+		}
+	} else {
+		// 目录目标：仅在调用方显式指定季号时固定季号（例如按季目录 + episode_group 刮削）；
+		// 否则由 LocalScraper 递归枚举每个视频文件并结合文件名与所在季目录独立解析季号与单集/多集列表。
+		if hasExplicitSeason {
+			reqSeason = explicitSeason
+			reqHasSeason = true
+		}
+	}
+
+	var epParser func(context.Context, string) (int, bool, []int)
+	if !isFile && media.Type == domain.MediaTypeTV && s.deps.Recognizer != nil {
+		epParser = func(pCtx context.Context, fp string) (int, bool, []int) {
+			p, perr := s.deps.Recognizer.Parse(pCtx, filepath.Base(fp), "", extractDirChain(fp), true)
+			if perr != nil || p == nil {
+				return 0, false, nil
+			}
+			sn := 0
+			hasSn := false
+			if p.BeginSeason != nil && *p.BeginSeason >= 0 {
+				sn = *p.BeginSeason
+				hasSn = true
+			}
+			return sn, hasSn, extractScrapeEpisodesFromParsed(p)
+		}
 	}
 
 	var (
 		writtenFiles []string
 		skippedFiles []string
+		allWarnings  []string
 		scrapeErrs   []string
 		writtenSeen  = make(map[string]struct{})
 		skippedSeen  = make(map[string]struct{})
-		seenShowRoot bool
-		seenSeasons  = make(map[int]struct{})
 	)
 	appendUnique := func(dst *[]string, seen map[string]struct{}, items []string) {
 		for _, it := range items {
@@ -2190,110 +2154,69 @@ func (s *Server) executeLocalMediaScrape(ctx context.Context, input localMediaSc
 		}
 	}
 
-	for _, tp := range targets {
-		if s.isBlockedSensitivePath(tp) {
-			allWarnings = append(allWarnings, "跳过受保护敏感路径: "+tp)
-			continue
-		}
-		if len(input.AllowedRoots) > 0 {
-			realTP, evalErr := filepath.EvalSymlinks(tp)
-			if evalErr != nil || s.isBlockedSensitivePath(realTP) || !isPathWithinAllowedLocalRoots(realTP, input.AllowedRoots) {
-				allWarnings = append(allWarnings, "跳过越界或符号链接逃逸路径: "+filepath.Base(tp))
-				continue
+	rep, serr := scraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
+		DestPath:             cleanPath,
+		ProtectedRoots:       protectedRoots,
+		AllowedRoots:         input.AllowedRoots,
+		Media:                media,
+		Parsed:               parsed,
+		Season:               reqSeason,
+		HasSeason:            reqHasSeason,
+		Episodes:             reqEpisodes,
+		EpisodeGroup:         epGroup,
+		Switches:             switches,
+		Logger:               logger,
+		EpisodeParser:        epParser,
+		SensitivePathChecker: s.isBlockedSensitivePath,
+	})
+	if serr != nil {
+		scrapeErrs = append(scrapeErrs, fmt.Sprintf("%s: %v", filepath.Base(cleanPath), serr))
+	}
+
+	var scrapedTargets []metadata.LocalScrapedTarget
+	if rep != nil {
+		appendUnique(&writtenFiles, writtenSeen, rep.WrittenFiles)
+		appendUnique(&skippedFiles, skippedSeen, rep.SkippedFiles)
+		allWarnings = append(allWarnings, rep.Warnings...)
+		scrapedTargets = rep.ScrapedTargets
+	}
+	if len(scrapedTargets) == 0 && serr == nil {
+		scrapedTargets = []metadata.LocalScrapedTarget{{
+			Path:      cleanPath,
+			Season:    reqSeason,
+			HasSeason: reqHasSeason,
+			Episodes:  reqEpisodes,
+		}}
+	}
+
+	if s.deps.Bus != nil && serr == nil {
+		for _, st := range scrapedTargets {
+			evPayload := map[string]any{
+				"target_path": st.Path,
 			}
-		}
-		targetParsed := parsed
-		if tp != cleanPath && s.deps.Recognizer != nil {
-			st, serr := os.Stat(tp)
-			isTargetFile := serr == nil && !st.IsDir()
-			if p, perr := s.deps.Recognizer.Parse(ctx, filepath.Base(tp), "", extractDirChain(tp), isTargetFile); perr == nil && p != nil {
-				targetParsed = p
-			}
-		}
-		season := 0
-		hasSeason := false
-		if targetParsed != nil && targetParsed.BeginSeason != nil && *targetParsed.BeginSeason >= 0 {
-			season = *targetParsed.BeginSeason
-			hasSeason = true
-		}
-		episodes := extractScrapeEpisodesFromParsed(targetParsed)
-		if hasExplicitSeason {
-			season = explicitSeason
-			hasSeason = true
-		}
-		if hasExplicitEpisode {
-			episodes = []int{explicitEpisode}
-		}
-		targetSW := switches
-		if seenShowRoot && media.Type == domain.MediaTypeTV {
-			// 多集目录批刮时，避免后续单集重复覆写同一套剧集根目录资产
-			if metadata.ParseScrapingPolicy(targetSW.TVNFO) == metadata.ScrapingPolicyOverwrite {
-				targetSW.TVNFO = metadata.ScrapingPolicyMissingOnly
-			}
-			if metadata.ParseScrapingPolicy(targetSW.TVPoster) == metadata.ScrapingPolicyOverwrite {
-				targetSW.TVPoster = metadata.ScrapingPolicyMissingOnly
-			}
-			if metadata.ParseScrapingPolicy(targetSW.TVBackdrop) == metadata.ScrapingPolicyOverwrite {
-				targetSW.TVBackdrop = metadata.ScrapingPolicyMissingOnly
-			}
-			if metadata.ParseScrapingPolicy(targetSW.TVLogo) == metadata.ScrapingPolicyOverwrite {
-				targetSW.TVLogo = metadata.ScrapingPolicyMissingOnly
-			}
-			if _, seasonDone := seenSeasons[season]; seasonDone && metadata.ParseScrapingPolicy(targetSW.SeasonPoster) == metadata.ScrapingPolicyOverwrite {
-				targetSW.SeasonPoster = metadata.ScrapingPolicyMissingOnly
-			}
-		}
-		rep, serr := scraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
-			DestPath:       tp,
-			ShowRootDir:    explicitShowRootDir,
-			ProtectedRoots: protectedRoots,
-			Media:          media,
-			Parsed:         targetParsed,
-			Season:         season,
-			HasSeason:      hasSeason,
-			Episodes:       episodes,
-			EpisodeGroup:   epGroup,
-			Switches:       targetSW,
-			Logger:         logger,
-		})
-		if serr != nil {
-			scrapeErrs = append(scrapeErrs, fmt.Sprintf("%s: %v", filepath.Base(tp), serr))
-			continue
-		}
-		seenShowRoot = true
-		seenSeasons[season] = struct{}{}
-		if rep != nil {
-			appendUnique(&writtenFiles, writtenSeen, rep.WrittenFiles)
-			appendUnique(&skippedFiles, skippedSeen, rep.SkippedFiles)
-			allWarnings = append(allWarnings, rep.Warnings...)
-			if s.deps.Bus != nil {
-				evPayload := map[string]any{
-					"target_path": tp,
+			if media != nil {
+				if t := strings.TrimSpace(media.Title); t != "" {
+					evPayload["title"] = t
 				}
-				if media != nil {
-					if t := strings.TrimSpace(media.Title); t != "" {
-						evPayload["title"] = t
-					}
-					if y := strings.TrimSpace(media.Year); y != "" {
-						evPayload["year"] = y
-					}
-					if mt := strings.TrimSpace(string(media.Type)); mt != "" {
-						evPayload["media_type"] = mt
-					}
-					if media.TMDBID > 0 {
-						evPayload["tmdb_id"] = media.TMDBID
-					}
+				if y := strings.TrimSpace(media.Year); y != "" {
+					evPayload["year"] = y
 				}
-				if hasSeason || (media != nil && media.Type == domain.MediaTypeTV && season > 0) {
-					evPayload["season"] = season
+				if mt := strings.TrimSpace(string(media.Type)); mt != "" {
+					evPayload["media_type"] = mt
 				}
-				if len(episodes) == 1 && episodes[0] >= 0 {
-					evPayload["episode"] = episodes[0]
-				} else if len(episodes) > 1 {
-					evPayload["episodes"] = append([]int(nil), episodes...)
+				if media.TMDBID > 0 {
+					evPayload["tmdb_id"] = media.TMDBID
 				}
-				s.deps.Bus.Publish(ctx, domain.EventMediaScraped, evPayload)
 			}
+			if st.HasSeason || (media != nil && media.Type == domain.MediaTypeTV && st.Season > 0) {
+				evPayload["season"] = st.Season
+			}
+			if len(st.Episodes) == 1 && st.Episodes[0] >= 0 {
+				evPayload["episode"] = st.Episodes[0]
+			} else if len(st.Episodes) > 1 {
+				evPayload["episodes"] = append([]int(nil), st.Episodes...)
+			}
+			s.deps.Bus.Publish(ctx, domain.EventMediaScraped, evPayload)
 		}
 	}
 
@@ -2340,9 +2263,9 @@ func (s *Server) executeLocalMediaScrape(ctx context.Context, input localMediaSc
 	mediaServerRefreshed := false
 	var refreshedPaths []string
 	if len(writtenFiles) > 0 && s.deps.MediaServer != nil && len(s.deps.MediaServer.ListNames()) > 0 {
-		refreshSeen := make(map[string]struct{}, len(targets))
-		for _, tp := range targets {
-			p := strings.TrimSpace(tp)
+		refreshSeen := make(map[string]struct{}, len(scrapedTargets))
+		for _, st := range scrapedTargets {
+			p := strings.TrimSpace(st.Path)
 			if p == "" {
 				continue
 			}
