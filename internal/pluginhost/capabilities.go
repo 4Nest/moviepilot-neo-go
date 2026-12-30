@@ -696,6 +696,20 @@ func hasExternalNoticeForwarder(ctx context.Context) bool {
 	return v
 }
 
+type authorizedCommandReplyCtxKey struct{}
+
+func withAuthorizedCommandReply(ctx context.Context) context.Context {
+	return context.WithValue(ctx, authorizedCommandReplyCtxKey{}, true)
+}
+
+func isAuthorizedCommandReply(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(authorizedCommandReplyCtxKey{}).(bool)
+	return v
+}
+
 type notificationStatsSender interface {
 	SendWithStats(ctx context.Context, msg domain.NotificationMessage) (string, int, error)
 }
@@ -741,9 +755,10 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 		return &pluginsdk.NotifySendResponse{Success: false, Message: "通知网关未配置"}, nil
 	}
 	buttons, droppedCallbacks := sanitizePluginNotifyButtons(req.Buttons)
+	targetChat := strings.TrimSpace(req.ChatID)
 	targetUser := strings.TrimSpace(req.UserID)
 	if targetUser == "" {
-		targetUser = strings.TrimSpace(req.ChatID)
+		targetUser = targetChat
 	}
 	// 插件未显式声明分类时默认归入「插件」；若传入自定义非内置 MType，保留原值供显式策略匹配与日志追踪，
 	// 同时由 Dispatcher 按 Fail-Closed 自动继承「插件 -> 系统（默认 admin）」全局基线，严防绕过直发公开渠道或外部转发 hook。
@@ -754,6 +769,7 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 
 	callerID := notifyCallerPluginID(ctx)
 	normNoticeType, hasNoticeType := NormalizePluginNoticeTypeForCaller(callerID, req.NoticeType)
+	commandReply := isAuthorizedCommandReply(ctx) && targetChat != "" && isPluginCommandReplyMType(mtype)
 
 	nmsg := domain.NotificationMessage{
 		Channel:          req.Channel,
@@ -767,8 +783,10 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 		ForcePlain:       req.ForcePlain,
 		Link:             req.Link,
 		UserID:           targetUser,
+		ChatID:           targetChat,
 		Buttons:          buttons,
-		SkipDispatchHook: shouldSkipNotifyDispatch(ctx),
+		SkipDispatchHook: shouldSkipNotifyDispatch(ctx) || commandReply,
+		CommandReply:     commandReply,
 	}
 
 	// 若携带结构化 content，先完成安全转换与纯文本兜底（防止自定义模板未命中或无富排版渠道丢失正文）
@@ -839,6 +857,10 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 		delivered int
 		err       error
 	)
+	respChatID := targetUser
+	if commandReply && targetChat != "" {
+		respChatID = targetChat
+	}
 	if statsSender, ok := a.Sender.(notificationStatsSender); ok {
 		msgID, delivered, err = statsSender.SendWithStats(ctx, nmsg)
 		if err != nil {
@@ -848,7 +870,7 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 			return &pluginsdk.NotifySendResponse{
 				Success: false,
 				Source:  req.Source,
-				ChatID:  targetUser,
+				ChatID:  respChatID,
 				Message: "没有匹配的可发送通知渠道（目标渠道未启用或未勾选对应消息分类开关）",
 			}, nil
 		}
@@ -862,7 +884,7 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 	resp := &pluginsdk.NotifySendResponse{
 		Success:   true,
 		Source:    req.Source,
-		ChatID:    targetUser,
+		ChatID:    respChatID,
 		MessageID: msgID,
 		Delivered: delivered,
 	}
@@ -877,9 +899,10 @@ func (a DomainNotifyAdapter) EditMessage(ctx context.Context, req pluginsdk.Noti
 	if a.Sender == nil {
 		return nil
 	}
+	targetChat := strings.TrimSpace(req.ChatID)
 	targetUser := strings.TrimSpace(req.UserID)
 	if targetUser == "" {
-		targetUser = strings.TrimSpace(req.ChatID)
+		targetUser = targetChat
 	}
 	buttons, _ := sanitizePluginNotifyButtons(req.Buttons)
 	return a.Sender.Edit(ctx, domain.NotificationMessage{
@@ -889,6 +912,7 @@ func (a DomainNotifyAdapter) EditMessage(ctx context.Context, req pluginsdk.Noti
 		Text:      req.Text,
 		Image:     req.Image,
 		UserID:    targetUser,
+		ChatID:    targetChat,
 		MessageID: req.MessageID,
 		Buttons:   buttons,
 	})

@@ -405,7 +405,7 @@ func (d *Dispatcher) SetOnDispatch(fn func(msg domain.NotificationMessage)) {
 // EmitDispatch 在未配置主通知渠道但存在观察者（如 WeChatForward 插件）时，按全局分类开关安全广播通知事件。
 // 命中全局关闭（off）、仅管理员（admin）分类或消息级 AdminOnly 时按 Fail-Closed 策略跳过广播，防止泄露至外部公共转发插件。
 func (d *Dispatcher) EmitDispatch(msg domain.NotificationMessage) {
-	if d == nil || msg.SkipDispatchHook {
+	if d == nil || msg.SkipDispatchHook || msg.CommandReply {
 		return
 	}
 	d.mu.RLock()
@@ -1000,7 +1000,7 @@ func effectiveNotificationScope(globalScope NotificationScope, adminOnly bool) N
 }
 
 func shouldDispatchNotice(msg domain.NotificationMessage, resolveErr error, scope NotificationScope) bool {
-	if msg.SkipDispatchHook || msg.AdminOnly || scope == NotificationScopeOff || scope == NotificationScopeAdmin {
+	if msg.SkipDispatchHook || msg.AdminOnly || msg.CommandReply || scope == NotificationScopeOff || scope == NotificationScopeAdmin {
 		return false
 	}
 	if resolveErr == nil {
@@ -1011,6 +1011,38 @@ func shouldDispatchNotice(msg domain.NotificationMessage, resolveErr error, scop
 		return ch == "" || ch == "wechat" || ch == "wecom"
 	}
 	return false
+}
+
+func isAuthorizedCommandChatReply(msg domain.NotificationMessage, scope NotificationScope) bool {
+	return msg.CommandReply &&
+		!msg.AdminOnly &&
+		scope == NotificationScopeAdmin &&
+		strings.TrimSpace(msg.ChatID) != ""
+}
+
+func resolveCommandReplyMessagesForDriver(
+	drv ChannelDriver,
+	msg domain.NotificationMessage,
+	logger *slog.Logger,
+) []domain.NotificationMessage {
+	if drv == nil {
+		return nil
+	}
+	if _, ok := drv.(AdminTargetedDriver); !ok {
+		if logger != nil {
+			logger.Warn("命令会话回执已跳过不支持会话定向的公共推送渠道（Fail-Closed）",
+				"channel", drv.Name(),
+				"mtype", msg.MType,
+				"title", msg.Title,
+				"reason", "command_reply_channel_unsupported",
+			)
+		}
+		return nil
+	}
+	clone := msg
+	clone.ChatID = strings.TrimSpace(msg.ChatID)
+	clone.SkipDispatchHook = true
+	return []domain.NotificationMessage{clone}
 }
 
 type channelDeliveryPlan struct {
@@ -1086,6 +1118,7 @@ func resolveAdminMessagesForDriver(
 		}
 		clone := msg
 		clone.UserID = matchedID
+		clone.ChatID = ""
 		return []domain.NotificationMessage{clone}
 	}
 
@@ -1093,6 +1126,7 @@ func resolveAdminMessagesForDriver(
 	for _, uid := range adminTargets {
 		clone := msg
 		clone.UserID = uid
+		clone.ChatID = ""
 		out = append(out, clone)
 	}
 	return out
@@ -1190,12 +1224,23 @@ func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 		}
 		d.mu.Unlock()
 
-		extra := d.resolveAdminRecipients(nil, resolver)
-		plans := make([]channelDeliveryPlan, 0, len(candidates))
-		for _, cand := range candidates {
-			msgs := resolveAdminMessagesForDriver(cand.drv, msg, extra, logger)
-			if len(msgs) > 0 {
-				plans = append(plans, channelDeliveryPlan{key: cand.key, driver: cand.drv, msgs: msgs})
+		var plans []channelDeliveryPlan
+		if isAuthorizedCommandChatReply(msg, scope) {
+			plans = make([]channelDeliveryPlan, 0, len(candidates))
+			for _, cand := range candidates {
+				msgs := resolveCommandReplyMessagesForDriver(cand.drv, msg, logger)
+				if len(msgs) > 0 {
+					plans = append(plans, channelDeliveryPlan{key: cand.key, driver: cand.drv, msgs: msgs})
+				}
+			}
+		} else {
+			extra := d.resolveAdminRecipients(nil, resolver)
+			plans = make([]channelDeliveryPlan, 0, len(candidates))
+			for _, cand := range candidates {
+				msgs := resolveAdminMessagesForDriver(cand.drv, msg, extra, logger)
+				if len(msgs) > 0 {
+					plans = append(plans, channelDeliveryPlan{key: cand.key, driver: cand.drv, msgs: msgs})
+				}
 			}
 		}
 		if len(plans) == 0 {
@@ -1301,16 +1346,28 @@ func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationM
 	}
 
 	if scope == NotificationScopeAdmin {
-		extra := d.resolveAdminRecipients(ctx, resolver)
-		filtered := plans[:0]
-		for _, plan := range plans {
-			msgs := resolveAdminMessagesForDriver(plan.driver, msg, extra, logger)
-			if len(msgs) > 0 {
-				plan.msgs = msgs
-				filtered = append(filtered, plan)
+		if isAuthorizedCommandChatReply(msg, scope) {
+			filtered := plans[:0]
+			for _, plan := range plans {
+				msgs := resolveCommandReplyMessagesForDriver(plan.driver, msg, logger)
+				if len(msgs) > 0 {
+					plan.msgs = msgs
+					filtered = append(filtered, plan)
+				}
 			}
+			plans = filtered
+		} else {
+			extra := d.resolveAdminRecipients(ctx, resolver)
+			filtered := plans[:0]
+			for _, plan := range plans {
+				msgs := resolveAdminMessagesForDriver(plan.driver, msg, extra, logger)
+				if len(msgs) > 0 {
+					plan.msgs = msgs
+					filtered = append(filtered, plan)
+				}
+			}
+			plans = filtered
 		}
-		plans = filtered
 		if len(plans) == 0 {
 			return "", 0, nil
 		}

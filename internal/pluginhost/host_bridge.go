@@ -2106,6 +2106,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		}
 		sendCtx := r.Context()
 		skipDispatch := false
+		authorizedCommandReply := false
 		// 若调用插件自身订阅了 notice.message，跳过 OnDispatch 防止 notice.message <-> notify/send 级联自激循环
 		if mp != nil {
 			mf := mp.getManifest()
@@ -2114,11 +2115,15 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				skipDispatch = true
 				sendCtx = withSkipNotifyDispatch(sendCtx)
 			}
+			if isPluginCommandReplyMType(req.MType) && m.isAuthorizedCommandReply(mf.ID, req.Channel, req.ChatID, req.UserID) {
+				authorizedCommandReply = true
+				sendCtx = withAuthorizedCommandReply(sendCtx)
+			}
 		}
 		if len(req.TemplateVars) > 0 {
 			req.TemplateVars = SanitizeTemplateVars(req.TemplateVars)
 		}
-		if !skipDispatch && len(m.runningEventPlugins(pluginsdk.EventNoticeMessage)) > 0 {
+		if !skipDispatch && !authorizedCommandReply && len(m.runningEventPlugins(pluginsdk.EventNoticeMessage)) > 0 {
 			sendCtx = withExternalNoticeForwarder(sendCtx)
 		}
 		res, err := m.caps.Notify.SendMessage(sendCtx, req)

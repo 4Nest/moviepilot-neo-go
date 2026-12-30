@@ -511,6 +511,13 @@ func (t *TelegramClient) resolveChatID(userID string) (string, error) {
 	return chatID, nil
 }
 
+func (t *TelegramClient) resolveTargetChatID(explicitChatID, userID string) (string, error) {
+	if chatID := strings.TrimSpace(explicitChatID); chatID != "" {
+		return chatID, nil
+	}
+	return t.resolveChatID(userID)
+}
+
 func (t *TelegramClient) callAPI(ctx context.Context, method string, payload map[string]any) (json.RawMessage, error) {
 	return t.callAPIWithClient(ctx, t.client, method, payload)
 }
@@ -897,7 +904,7 @@ func (t *TelegramClient) Send(ctx context.Context, msg domain.NotificationMessag
 			return "", nonRetryableNotifyError("仅管理员通知缺少有效 Telegram 管理员私聊 ID（Fail-Closed，禁止回退默认频道）")
 		}
 	} else {
-		chatID, err = t.resolveChatID(msg.UserID)
+		chatID, err = t.resolveTargetChatID(msg.ChatID, msg.UserID)
 		if err != nil {
 			return "", err
 		}
@@ -1378,7 +1385,7 @@ func (t *TelegramClient) sendLegacyTextChunks(
 
 // Edit 原地更新已有 Telegram 消息的正文卡片与 inline 按钮状态。
 func (t *TelegramClient) Edit(ctx context.Context, msg domain.NotificationMessage) error {
-	chatID, err := t.resolveChatID(msg.UserID)
+	chatID, err := t.resolveTargetChatID(msg.ChatID, msg.UserID)
 	if err != nil {
 		return err
 	}

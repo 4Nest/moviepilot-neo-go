@@ -252,6 +252,7 @@ type NotificationMessage struct {
 	ImageName    string               `json:"image_name,omitempty"`
 	Link         string               `json:"link,omitempty"`
 	UserID       string               `json:"userid,omitempty"`
+	ChatID       string               `json:"chat_id,omitempty"` // 可选：显式目标会话/群聊 ID（非 AdminOnly 时优先于 UserID）
 	Username     string               `json:"username,omitempty"`
 	Buttons      [][]ActionButton     `json:"buttons,omitempty"`
 	MessageID    string               `json:"message_id,omitempty"`    // 原地编辑时传入
@@ -262,6 +263,7 @@ type NotificationMessage struct {
 	ForceRich        bool             `json:"force_rich,omitempty"`    // 为 true 时优先走 sendRichMessage（用于未保存草稿测试）
 	AdminOnly        bool             `json:"admin_only,omitempty"`    // 为 true 时强制仅管理员定向投递（Fail-Closed，绝不回退默认频道/群组）
 	SkipDispatchHook bool             `json:"-"`                       // 内部防环/测试标记：为 true 时不触发 OnDispatch 通知观察回调
+	CommandReply     bool             `json:"-"`                       // 宿主内部授权标记：为 true 时允许按已授权入站命令会话 ChatID 定向回执（严禁外部 JSON 伪造）
 }
 
 // ActionButton 表示交互式卡片按钮（如 TG 删片确认 / 求片审批）。
