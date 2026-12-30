@@ -169,4 +169,72 @@ describe('Batch 3B ReorganizeDialog 契约回归（from_history / 非 TMDB 源 /
     expect(payload.min_filesize).toBe(50)
     expect(payload.episode_format).toBe('[{ep}]')
   })
+
+  it('切换目标存储为光鸭云盘时，实时预览 transfer/name 同步透传 target_storage=guangya 并与 transfer/manual 保持一致', async () => {
+    const getCalls: Array<{ url: string; params?: Record<string, unknown> }> = []
+    const postCalls: Array<{ url: string; payload: Record<string, unknown> }> = []
+
+    vi.spyOn(api, 'get').mockImplementation((async (url: string, params?: Record<string, unknown>) => {
+      getCalls.push({ url, params })
+      if (url === 'system/setting/public/Storages') {
+        return {
+          data: {
+            value: [
+              { type: 'local', name: '本地存储' },
+              { type: 'guangya', name: '光鸭云盘' },
+            ],
+          },
+        }
+      }
+      if (url === 'transfer/name') {
+        const isGuangya = params?.target_storage === 'guangya'
+        return {
+          success: true,
+          data: {
+            name: '日韩剧/孤单又灿烂的神：鬼怪 (2016)/Season 01/孤单又灿烂的神：鬼怪 - S01E15.mkv',
+            dest_root: isGuangya ? '/media/Tv' : '/local/Tv',
+            dest_storage: isGuangya ? 'guangya' : 'local',
+            parsed: {},
+            media: {},
+          },
+        }
+      }
+      if (url.startsWith('system/setting/')) return { data: { value: [] } }
+      return { data: [] }
+    }) as never)
+
+    vi.spyOn(api, 'post').mockImplementation((async (url: string, payload?: Record<string, unknown>) => {
+      postCalls.push({ url, payload: payload || {} })
+      return { success: true, message: 'ok', data: {} }
+    }) as never)
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <ReorganizeDialog
+          open
+          onOpenChange={() => {}}
+          items={[{ storage: 'local', path: '/downloads/Goblin.S01E15.mkv', name: 'Goblin.S01E15.mkv', type: 'file' }]}
+        />
+      </QueryClientProvider>,
+    )
+
+    // 切换目标存储为「光鸭云盘」
+    const storageSelect = screen.getByLabelText('目标存储')
+    fireEvent.click(storageSelect)
+    const guangyaOpt = await screen.findByRole('option', { name: /光鸭云盘/ })
+    fireEvent.click(guangyaOpt)
+
+    // 实时预览必须携带 target_storage='guangya' 并显示光鸭目标根目录 /media/Tv
+    await waitFor(() =>
+      expect(getCalls.some(c => c.url === 'transfer/name' && c.params?.target_storage === 'guangya')).toBe(true),
+    )
+    expect(await screen.findByText('/media/Tv')).toBeInTheDocument()
+
+    // 提交执行同样携带 target_storage='guangya' 且 dest_root 留空
+    fireEvent.click(screen.getByRole('button', { name: '执行整理' }))
+    await waitFor(() => expect(postCalls.filter(p => p.url === 'transfer/manual')).toHaveLength(1))
+    expect(postCalls[0].payload.target_storage).toBe('guangya')
+    expect(postCalls[0].payload.dest_root).toBeUndefined()
+  })
 })

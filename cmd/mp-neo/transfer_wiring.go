@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/api"
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
@@ -2129,9 +2130,17 @@ func resolveDirectoryRuleForStorageMediaSourceWithFilter(
 	}
 	defaultMode, defaultStorage, defaultOverwrite, defaultDeleteSource := resolveTransferPolicyDetailForDest(ctx, database, fallbackLocalRoot)
 	useType, useCat := resolveDirFolderFlagsFromDB(ctx, database)
+	fallbackDestRoot := fallbackLocalRoot
+	if isCloudStorageLabel(defaultStorage) {
+		fallbackDestRoot = ""
+		if database != nil {
+			rtCfg := api.LoadStrmRuntimeConfig(ctx, database, "", "")
+			fallbackDestRoot = api.ResolveCloudDestRootFromMappings(defaultStorage, rtCfg.EffectiveMappings, fallbackLocalRoot, mediaType, mediaCategory)
+		}
+	}
 	fallback := resolvedDirectoryPolicy{
 		DestStorage:    defaultStorage,
-		DestRoot:       fallbackLocalRoot,
+		DestRoot:       fallbackDestRoot,
 		Mode:           defaultMode,
 		DeleteSource:   defaultDeleteSource,
 		Renaming:       true,
@@ -2265,6 +2274,12 @@ func resolveDirectoryRuleForStorageMediaSourceWithFilter(
 		return fallback
 	}
 	pol := parseDirectoryEntryPolicyWithDefault(bestEntry, fallbackLocalRoot, resolveEnvDefaultTransferType(ctx, database))
+	if isCloudStorageLabel(pol.DestStorage) && strings.TrimSpace(pol.DestRoot) == "" {
+		rtCfg := api.LoadStrmRuntimeConfig(ctx, database, "", "")
+		if resolved := api.ResolveCloudDestRootFromMappings(pol.DestStorage, rtCfg.EffectiveMappings, "", mediaType, mediaCategory); resolved != "" {
+			pol.DestRoot = resolved
+		}
+	}
 	if !pol.HasFolderFlags {
 		pol.UseTypeFolder = useType
 		pol.UseCatFolder = useCat

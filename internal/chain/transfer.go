@@ -524,7 +524,8 @@ type TransferChainDeps struct {
 	StrmWriter                 StrmWriter
 	StrmPathResolver           func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string
 	StrmPathResolverForStorage func(storageSlug, cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string
-	StrmFollowSubtitles     func() bool
+	CloudDestRootResolver      func(storageSlug string, mediaType domain.MediaType, mediaCategory string) string
+	StrmFollowSubtitles        func() bool
 	StagingPrefixesResolver func() []string
 	SourceDirGuard          func(ctx context.Context) func(dir string) bool
 	Prober                  LocalMediaProber
@@ -1609,6 +1610,10 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			} else {
 				preProj.LocalRoot = destRoot
 			}
+		} else if isCloudDest {
+			if resolvedRoot := c.resolveCloudDestRoot(preStorageSlug, task.Media); resolvedRoot != "" {
+				preProj.CloudRoot = resolvedRoot
+			}
 		}
 		preDest := preProj.LocalPath(rel)
 		if isCloudDest {
@@ -1786,14 +1791,18 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 	}
 	transferSource := firstNonEmptyStr(task.TransferSource, "organize")
 	proj := c.Projector()
+	isCloudDest := isCloudStorageName(task.DestStorage) ||
+		isCloudUploadOrRapidMode(task.Mode) ||
+		task.Mode == TransferModeCloud115Move
 	if destRoot := strings.TrimSpace(task.DestRoot); destRoot != "" {
-		isCloudDest := isCloudStorageName(task.DestStorage) ||
-			isCloudUploadOrRapidMode(task.Mode) ||
-			task.Mode == TransferModeCloud115Move
 		if isCloudDest {
 			proj.CloudRoot = destRoot
 		} else {
 			proj.LocalRoot = destRoot
+		}
+	} else if isCloudDest {
+		if resolvedRoot := c.resolveCloudDestRoot(storageSlug, task.Media); resolvedRoot != "" {
+			proj.CloudRoot = resolvedRoot
 		}
 	}
 
@@ -4530,6 +4539,19 @@ func (c *TransferChain) resolveStrmPathForStorage(storageSlug, cloudPath string,
 		}
 	}
 	return proj.StrmPath(rel)
+}
+
+func (c *TransferChain) resolveCloudDestRoot(storageSlug string, media *domain.MediaInfo) string {
+	if c.deps.CloudDestRootResolver == nil {
+		return ""
+	}
+	var mType domain.MediaType
+	var mCat string
+	if media != nil {
+		mType = media.Type
+		mCat = strings.TrimSpace(media.Category)
+	}
+	return strings.TrimSpace(c.deps.CloudDestRootResolver(storageSlug, mType, mCat))
 }
 
 func (c *TransferChain) writeAtomicStrm(ctx context.Context, strmPath string, rec *domain.StrmRecord, forceOverwrite bool) error {
