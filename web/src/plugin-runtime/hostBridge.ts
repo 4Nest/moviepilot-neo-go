@@ -189,6 +189,19 @@ export interface PluginActionCallInit {
   headers?: Record<string, string>
 }
 
+export type PluginDirectoryPickerScope = 'configured_roots'
+
+export interface PluginPickDirectoryOptions {
+  storage?: string
+  initialPath?: string
+  scope?: PluginDirectoryPickerScope | string
+  title?: string
+}
+
+export type PluginPickDirectoryResult =
+  | { cancelled: true }
+  | { cancelled: false; storage: string; path: string }
+
 /**
  * 阶段 D1 标准插件挂载上下文（Shadow DOM 的 mount(container, ctx) 与 community iframe postMessage 桥共用同一契约）。
  */
@@ -213,6 +226,8 @@ export interface PluginMountContext {
   /** 订阅宿主刷新信号（例如主仪表盘手动刷新或定时周期触发），返回取消订阅函数 */
   onRefresh: (listener: () => void) => () => void
   openLogModal: (opts?: { traceId?: string; search?: string }) => void
+  /** 宿主渲染受限白名单（configured_roots）目录选择器（需插件已获授权 storage:read） */
+  pickDirectory?: (opts?: PluginPickDirectoryOptions) => Promise<PluginPickDirectoryResult>
 }
 
 export const MP_PLUGIN_BRIDGE_CHANNEL = 'mp-plugin-bridge'
@@ -243,6 +258,7 @@ export type PluginBridgeMethod =
   | 'getTheme'
   | 'getTokens'
   | 'openLogModal'
+  | 'pickDirectory'
 
 export interface PluginBridgeRequestMessage {
   channel: typeof MP_PLUGIN_BRIDGE_CHANNEL
@@ -757,8 +773,18 @@ export function createPluginMountContext(opts: {
   widgetId?: string
   navigate?: (to: string) => void
   onMutated?: () => void
+  pickDirectory?: (opts?: PluginPickDirectoryOptions) => Promise<PluginPickDirectoryResult>
 }): ManagedPluginMountContext {
-  const { pluginId, trustLevel, portalRoot, surface = 'page', widgetId, navigate: routerNavigate, onMutated } = opts
+  const {
+    pluginId,
+    trustLevel,
+    portalRoot,
+    surface = 'page',
+    widgetId,
+    navigate: routerNavigate,
+    onMutated,
+    pickDirectory,
+  } = opts
   const proxyBaseUrl = getPluginProxyBaseUrl(pluginId)
   const scopedFetch = createScopedPluginFetch(pluginId, { onMutated })
   const scopedCallAction = createScopedPluginActionCaller(pluginId, { onMutated })
@@ -817,6 +843,7 @@ export function createPluginMountContext(opts: {
         search: logOpts?.search,
       })
     },
+    ...(pickDirectory ? { pickDirectory } : {}),
   }
 
   return {
@@ -1409,6 +1436,21 @@ export function attachCommunityIframeBridge(
             search: typeof payload.search === 'string' ? payload.search : undefined,
           })
           reply(true, { opened: true })
+          return
+        }
+
+        case 'pickDirectory': {
+          if (!ctx.pickDirectory) {
+            reply(false, undefined, '当前宿主上下文未启用目录选择器 pickDirectory')
+            return
+          }
+          const result = await ctx.pickDirectory({
+            storage: typeof payload.storage === 'string' ? payload.storage : undefined,
+            initialPath: typeof payload.initialPath === 'string' ? payload.initialPath : undefined,
+            scope: typeof payload.scope === 'string' ? payload.scope : undefined,
+            title: typeof payload.title === 'string' ? payload.title : undefined,
+          })
+          reply(true, result)
           return
         }
 

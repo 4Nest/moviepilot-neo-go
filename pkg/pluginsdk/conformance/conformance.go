@@ -183,6 +183,7 @@ func Run(ctx context.Context, pluginDir string, opts Options) (*Report, error) {
 		pluginsdk.HostFeatureTransferRenameHook,
 		pluginsdk.HostFeatureTransferSafetyPaging,
 		pluginsdk.HostFeatureUIESMCSS,
+		pluginsdk.HostFeatureUIDirectoryPicker,
 	}
 
 	hostSrv := &http.Server{Handler: newMockHostBridgeHandler(token, opts.CoreVersion, manifest.Permissions, mockFeatures)}

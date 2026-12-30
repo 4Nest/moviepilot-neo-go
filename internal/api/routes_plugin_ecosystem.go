@@ -16,6 +16,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
+	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
 // registerPluginEcosystemRoutes 注册阶段 A6 透明代理与阶段 C3 插件源/安装/授权/回滚/卸载路由。
@@ -47,6 +48,10 @@ func (s *Server) registerPluginEcosystemRoutes() {
 	// 社区沙箱 iframe 官方零依赖 postMessage Bridge 客户端 SDK（公共只读脚本，同时兼容 /plugin-bridge.js 别名）
 	s.mux.HandleFunc("GET /api/v1/plugin/bridge.js", s.handlePluginBridgeJS)
 	s.mux.HandleFunc("GET /plugin-bridge.js", s.handlePluginBridgeJS)
+
+	// Issue #509：社区插件 iframe Bridge v2 宿主渲染受限白名单目录选择器（强制管理员会话 + 插件 storage:read 权限交集 + configured_roots 白名单 + 审计日志）
+	s.mux.HandleFunc("POST /api/v1/plugin/directory-picker/list", s.RequireAdmin(s.handlePluginDirectoryPickerList))
+	s.mux.HandleFunc("POST /api/v1/plugin/directory-picker/confirm", s.RequireAdmin(s.handlePluginDirectoryPickerConfirm))
 
 	// C3：去中心化源管理、安装、本地导入、授权审批、回滚、卸载 —— 全部强制 RequireInteractiveAdmin（严禁 API_TOKEN）
 	s.mux.HandleFunc("GET /api/v1/plugin/registries", s.RequireInteractiveAdmin(s.handleListPluginRegistries))
@@ -883,6 +888,79 @@ func (s *Server) handleUninstallPlugin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
 		Message: fmt.Sprintf("插件 %s 已卸载", res.PluginID),
+		Data:    res,
+	})
+}
+
+// ==================== Issue #509：社区插件受限白名单目录选择器（宿主侧列举 + 权威确认 + 审计） ====================
+
+func writePluginDirectoryPickerError(w http.ResponseWriter, err error) {
+	msg := pluginhost.SanitizeLogText(err.Error())
+	switch {
+	case errors.Is(err, pluginhost.ErrDirectoryPickerBadRequest):
+		writeDetailError(w, http.StatusBadRequest, msg)
+	case errors.Is(err, pluginhost.ErrDirectoryPickerPermissionDenied):
+		w.Header().Set(pluginsdk.HeaderHostRejectReason, pluginsdk.HostRejectReasonAuth)
+		writeDetailError(w, http.StatusForbidden, msg)
+	case errors.Is(err, pluginhost.ErrDirectoryPickerPolicyDenied):
+		w.Header().Set(pluginsdk.HeaderHostRejectReason, pluginsdk.HostRejectReasonPolicy)
+		writeDetailError(w, http.StatusForbidden, msg)
+	case errors.Is(err, pluginhost.ErrDirectoryPickerPluginNotFound),
+		errors.Is(err, pluginhost.ErrDirectoryPickerNotFound):
+		writeDetailError(w, http.StatusNotFound, msg)
+	case errors.Is(err, pluginhost.ErrDirectoryPickerUnavailable):
+		writeDetailError(w, http.StatusServiceUnavailable, msg)
+	default:
+		writeDetailError(w, http.StatusInternalServerError, msg)
+	}
+}
+
+func (s *Server) handlePluginDirectoryPickerList(w http.ResponseWriter, r *http.Request) {
+	if s.deps.PluginManager == nil {
+		writeDetailError(w, http.StatusServiceUnavailable, "插件宿主未启用")
+		return
+	}
+	var req pluginhost.PluginDirectoryPickerListRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "目录选择器请求参数无效")
+		return
+	}
+	actor := ""
+	if p, ok := PrincipalFromContext(r.Context()); ok && p != nil && p.User != nil {
+		actor = p.User.Name
+	}
+	res, err := s.deps.PluginManager.ListPluginPickerDirectories(r.Context(), req, actor)
+	if err != nil {
+		writePluginDirectoryPickerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data:    res,
+	})
+}
+
+func (s *Server) handlePluginDirectoryPickerConfirm(w http.ResponseWriter, r *http.Request) {
+	if s.deps.PluginManager == nil {
+		writeDetailError(w, http.StatusServiceUnavailable, "插件宿主未启用")
+		return
+	}
+	var req pluginhost.PluginDirectoryPickerConfirmRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "目录选择器确认参数无效")
+		return
+	}
+	actor := ""
+	if p, ok := PrincipalFromContext(r.Context()); ok && p != nil && p.User != nil {
+		actor = p.User.Name
+	}
+	res, err := s.deps.PluginManager.ConfirmPluginPickedDirectory(r.Context(), req, actor)
+	if err != nil {
+		writePluginDirectoryPickerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
 		Data:    res,
 	})
 }

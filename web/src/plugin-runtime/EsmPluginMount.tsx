@@ -24,6 +24,7 @@ import {
   type PluginMountContext,
   type PluginTrustLevel,
 } from './hostBridge'
+import { PluginDirectoryPickerHost, usePluginDirectoryPicker } from './PluginDirectoryPickerDialog'
 import {
   OFFICIAL_BUILTIN_PLUGINS,
   isAllowedPluginAssetUrl,
@@ -455,6 +456,9 @@ function ShadowDomPluginContainer({
   const hasNavigate = Boolean(navigate)
   const [mountError, setMountError] = useState<string | null>(null)
   const [mountNonce, setMountNonce] = useState(0)
+  const directoryPicker = usePluginDirectoryPicker(pluginId)
+  const pickDirectoryRef = useRef(directoryPicker.pickDirectory)
+  pickDirectoryRef.current = directoryPicker.pickDirectory
 
   const cssUrlsKey = JSON.stringify(cssUrls)
 
@@ -541,6 +545,7 @@ function ShadowDomPluginContainer({
       widgetId,
       navigate: hasNavigate ? to => navigateRef.current?.(to) : undefined,
       onMutated: () => onPluginMutatedRef.current?.(),
+      pickDirectory: opts => pickDirectoryRef.current(opts),
     })
     managedRef.current = managed
 
@@ -627,6 +632,7 @@ function ShadowDomPluginContainer({
         data-plugin-shadow-host={pluginId}
         className={mountError ? 'hidden' : 'w-full min-w-0'}
       />
+      <PluginDirectoryPickerHost controller={directoryPicker} />
     </div>
   )
 }
@@ -657,6 +663,11 @@ function CommunityIframeMount({
   const onPluginMutatedRef = useRef(onPluginMutated)
   const hasNavigate = Boolean(navigate)
   const [height, setHeight] = useState(compact ? 220 : 420)
+  const directoryPicker = usePluginDirectoryPicker(pluginId)
+  const pickDirectoryRef = useRef(directoryPicker.pickDirectory)
+  pickDirectoryRef.current = directoryPicker.pickDirectory
+  const closeDirectoryPickerRef = useRef(directoryPicker.closePicker)
+  closeDirectoryPickerRef.current = directoryPicker.closePicker
 
   useEffect(() => {
     navigateRef.current = navigate
@@ -773,6 +784,7 @@ function CommunityIframeMount({
       widgetId,
       navigate: hasNavigate ? to => navigateRef.current?.(to) : undefined,
       onMutated: () => onPluginMutatedRef.current?.(),
+      pickDirectory: opts => pickDirectoryRef.current(opts),
     })
     managedRef.current = managed
 
@@ -796,6 +808,7 @@ function CommunityIframeMount({
           return
         }
         clearHandshakeTimer()
+        closeDirectoryPickerRef.current()
         revokedReasonRef.current = reason
         setRevokedReason(reason)
         setLoadTimedOut(false)
@@ -813,6 +826,7 @@ function CommunityIframeMount({
 
     return () => {
       clearHandshakeTimer()
+      closeDirectoryPickerRef.current()
       detach()
       if (managedRef.current === managed) {
         managedRef.current = null
@@ -823,6 +837,7 @@ function CommunityIframeMount({
 
   const handleReload = () => {
     clearHandshakeTimer()
+    closeDirectoryPickerRef.current()
     initialLoadHandledRef.current = false
     bridgeReadyRef.current = false
     bridgeDiagnosticRef.current = null
@@ -988,6 +1003,7 @@ function CommunityIframeMount({
           style={{ width: '100%', height: `${height}px`, border: 0, display: 'block' }}
         />
       </div>
+      <PluginDirectoryPickerHost controller={directoryPicker} />
     </div>
   )
 }
