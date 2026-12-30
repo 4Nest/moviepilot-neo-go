@@ -3086,7 +3086,7 @@ func (m *u115DirectoryMonitor) buildTargetRelPath(
 	pol resolvedDirectoryPolicy,
 ) (domain.MediaRelPath, error) {
 	if pol.Renaming {
-		return buildStandardMediaRelPathWithMeta(
+		return buildStandardMediaRelPathForRootWithMeta(
 			ctx,
 			m.deps.DB,
 			m.deps.CategoryMatcher,
@@ -3094,26 +3094,30 @@ func (m *u115DirectoryMonitor) buildTargetRelPath(
 			parsed,
 			media,
 			cand.Path,
+			pol.DestRoot,
 			pol.HasFolderFlags,
 			pol.UseTypeFolder,
 			pol.UseCatFolder,
 			m.deps.RenameHooks,
 		)
 	}
-	var segs []string
+	var prefixes []string
 	if pol.UseTypeFolder && media != nil {
 		switch media.Type {
 		case domain.MediaTypeMovie:
-			segs = append(segs, "电影")
+			prefixes = append(prefixes, "电影")
 		case domain.MediaTypeTV:
-			segs = append(segs, "电视剧")
+			prefixes = append(prefixes, "电视剧")
 		}
 	}
 	if pol.UseCatFolder && media != nil && strings.TrimSpace(media.Category) != "" {
-		segs = append(segs, strings.TrimSpace(media.Category))
+		_, catSegs, cerr := domain.ValidateCategoryPath(media.Category)
+		if cerr != nil {
+			return "", cerr
+		}
+		prefixes = append(prefixes, catSegs...)
 	}
-	segs = append(segs, cand.Name)
-	return domain.NewMediaRelPath(path.Join(segs...))
+	return domain.NewMediaRelPath(domain.AssembleLibraryRelPath(pol.DestRoot, prefixes, cand.Name))
 }
 
 func (m *u115DirectoryMonitor) collectCloudCompanions(

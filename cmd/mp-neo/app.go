@@ -7696,7 +7696,7 @@ func (g *workflowTransferGateway) transferSingleFileWithOutcome(ctx context.Cont
 		parsed, _ = chain.ApplyTransferEpisodeRemap(ctx, wfRemapInvoker, item.Path, "", parsed, media, 0, nil, strings.TrimSpace(parsed.EpisodeGroup))
 	}
 	dirPol := resolveDirectoryRuleForMediaSource(ctx, g.database, item.Path, media.Type, media.Category, g.defaultMediaRoot)
-	rel, relErr := buildStandardMediaRelPathWithMeta(ctx, g.database, g.catMatcher, g.mediaChain, parsed, media, item.Path, dirPol.HasFolderFlags, dirPol.UseTypeFolder, dirPol.UseCatFolder, g.renameHooks)
+	rel, relErr := buildStandardMediaRelPathForRootWithMeta(ctx, g.database, g.catMatcher, g.mediaChain, parsed, media, item.Path, dirPol.DestRoot, dirPol.HasFolderFlags, dirPol.UseTypeFolder, dirPol.UseCatFolder, g.renameHooks)
 	if relErr == nil && isBlurayDir {
 		partHint := ""
 		if parsed != nil {

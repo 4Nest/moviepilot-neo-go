@@ -165,6 +165,122 @@ func longestSuffixPrefixOverlap(baseSegs, appendSegs []string) int {
 	return 0
 }
 
+// DeduplicateLibraryPrefixes 按目标库根目录 destRoot 尾段与待拼接目录前缀 prefixes 做大小写不敏感的最长尾首重叠去重，
+// 避免 library_path 末尾与类型/分类目录首段重复叠加（如 /media/Tv + ["Tv","日韩剧"] -> ["日韩剧"]）。
+func DeduplicateLibraryPrefixes(destRoot string, prefixes []string) []string {
+	clean := make([]string, 0, len(prefixes))
+	for _, p := range prefixes {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			clean = append(clean, trimmed)
+		}
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	rootSegs := splitDownloadPathSegments(destRoot)
+	if len(rootSegs) == 0 {
+		return clean
+	}
+	overlap := longestSuffixPrefixOverlap(rootSegs, clean)
+	if overlap >= len(clean) {
+		return nil
+	}
+	return clean[overlap:]
+}
+
+func isSeasonDirSegment(seg string) bool {
+	s := strings.ToLower(strings.TrimSpace(seg))
+	if s == "" {
+		return false
+	}
+	if s == "season" || s == "specials" {
+		return true
+	}
+	if strings.HasPrefix(s, "season") {
+		rest := strings.TrimLeft(s[len("season"):], " _-.")
+		if rest == "" {
+			return false
+		}
+		for i := 0; i < len(rest); i++ {
+			if rest[i] < '0' || rest[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	// 兼容中文季目录（如 "第1季" / "第01季"）
+	if strings.HasPrefix(s, "第") && strings.HasSuffix(s, "季") {
+		inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "第"), "季"))
+		if inner == "" {
+			return false
+		}
+		for i := 0; i < len(inner); i++ {
+			if inner[i] < '0' || inner[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// AssembleLibraryRelPath 结合目标媒体库根目录 destRoot 安全组装「类型/分类目录前缀 + 重命名模板输出」，
+// 分两阶段消除尾首重叠目录段：
+//   - 阶段 A：对 destRoot 尾段与 prefixes（类型目录 / 多级分类目录）执行大小写不敏感的最长尾首重叠去重；
+//   - 阶段 B：以 destRoot + 阶段 A 生效前缀作为父路径尾段，当 rendered 包含至少 2 层目录（>=3 段）时，
+//     若顶层目录与父路径尾段大小写不敏感重叠，且待剥离首段与剥离后新首段均非季目录（Season ...），
+//     剥离该重叠顶层目录段；对单层目录（如 Movies/Movies.mkv）或单文件（Movies.mkv）绝不剥离，防止误伤同名电影目录。
+func AssembleLibraryRelPath(destRoot string, prefixes []string, rendered string) string {
+	effectivePrefixes := DeduplicateLibraryPrefixes(destRoot, prefixes)
+
+	normRendered := strings.ReplaceAll(strings.TrimSpace(rendered), "\\", "/")
+	trimmedRendered := strings.TrimLeft(normRendered, "/")
+	if trimmedRendered == "" {
+		return strings.Join(effectivePrefixes, "/")
+	}
+
+	rawParts := strings.Split(trimmedRendered, "/")
+	renderSegs := make([]string, 0, len(rawParts))
+	for _, seg := range rawParts {
+		if seg != "" {
+			renderSegs = append(renderSegs, seg)
+		}
+	}
+
+	if len(renderSegs) >= 3 && !isSeasonDirSegment(renderSegs[0]) {
+		rootSegs := splitDownloadPathSegments(destRoot)
+		parentSegs := make([]string, 0, len(rootSegs)+len(effectivePrefixes))
+		parentSegs = append(parentSegs, rootSegs...)
+		parentSegs = append(parentSegs, effectivePrefixes...)
+
+		if len(parentSegs) > 0 {
+			// 最多剥离到至少保留 1 层目录 + 文件名，防止把电影/剧集自身目录剥光
+			maxStripCandidates := renderSegs[:len(renderSegs)-2]
+			overlap := longestSuffixPrefixOverlap(parentSegs, maxStripCandidates)
+			if overlap > 0 {
+				safeToStrip := !isSeasonDirSegment(renderSegs[overlap])
+				if safeToStrip {
+					for i := 0; i < overlap; i++ {
+						if isSeasonDirSegment(renderSegs[i]) {
+							safeToStrip = false
+							break
+						}
+					}
+				}
+				if safeToStrip {
+					renderSegs = renderSegs[overlap:]
+					trimmedRendered = strings.Join(renderSegs, "/")
+				}
+			}
+		}
+	}
+
+	if len(effectivePrefixes) == 0 {
+		return trimmedRendered
+	}
+	return strings.Join(effectivePrefixes, "/") + "/" + trimmedRendered
+}
+
 func isWindowsBackslashStylePath(p string) bool {
 	return strings.Contains(p, "\\") && !strings.Contains(p, "/")
 }

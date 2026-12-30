@@ -182,6 +182,36 @@ func MatchMappingForCloudPathForStorage(storageSlug, cloudPath string, mappings 
 	return MatchMappingForCloudPath(cloudPath, filtered, fallbackProjector)
 }
 
+// stripCloudRootPrefix 严格按目录边界从 cloudPath 剥离 cloudRoot 前缀：
+//   - 当 cloudRoot == "/" 时剥离前导斜杠；
+//   - 当 cloudRoot 为非根目录时，要求规范化后的 cloudPath 严格以 cloudRoot + "/" 开头，
+//     防止 /media/Tv2/... 被 /media/Tv 误匹配，或前缀不匹配/大小写漂移时静默回退全路径造成嵌套错位。
+func stripCloudRootPrefix(cloudPath, cloudRoot string) (string, bool) {
+	rawPath := strings.TrimSpace(strings.ReplaceAll(cloudPath, `\`, "/"))
+	if rawPath == "" || domain.HasDotDotSegment(rawPath) {
+		return "", false
+	}
+	normPath := path.Clean("/" + strings.TrimLeft(rawPath, "/"))
+	if normPath == "/" {
+		return "", false
+	}
+	rawRoot := strings.TrimSpace(strings.ReplaceAll(cloudRoot, `\`, "/"))
+	if domain.HasDotDotSegment(rawRoot) {
+		return "", false
+	}
+	normRoot := path.Clean("/" + strings.TrimLeft(rawRoot, "/"))
+	if normRoot == "/" {
+		rel := strings.TrimLeft(normPath, "/")
+		return rel, rel != ""
+	}
+	prefix := normRoot + "/"
+	if !strings.HasPrefix(normPath, prefix) {
+		return "", false
+	}
+	rel := strings.TrimLeft(strings.TrimPrefix(normPath, prefix), "/")
+	return rel, rel != ""
+}
+
 // MatchMappingForCloudPath 在启用映射中按最长 CloudDir 前缀匹配，推导对应的本地 .strm 绝对路径与 MediaRelPath。
 func MatchMappingForCloudPath(cloudPath string, mappings []SyncMapping, fallbackProjector domain.PathProjector) (strmPath string, rel domain.MediaRelPath, mapping *SyncMapping, ok bool) {
 	normCloud := path.Clean("/" + strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(cloudPath), `\`, "/"), "/"))
@@ -214,22 +244,8 @@ func MatchMappingForCloudPath(cloudPath string, mappings []SyncMapping, fallback
 		return "", "", nil, false
 	}
 	cDir := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(best.CloudDir), "/"))
-	var subRel string
-	if cDir == "/" {
-		subRel = strings.TrimLeft(normCloud, "/")
-	} else {
-		subRel = strings.TrimLeft(strings.TrimPrefix(normCloud, cDir), "/")
-	}
-	if subRel == "" {
-		return "", "", best, false
-	}
-	// MediaRelPath 优先相对于全局 CloudRoot，避免不同子映射产生重名 relPath；回退为 subRel
-	mediaRelStr := subRel
-	if globalRel, err := fallbackProjector.FromCloud(normCloud); err == nil && globalRel != "" {
-		mediaRelStr = globalRel.String()
-	}
-	mediaRel, err := domain.NewMediaRelPath(mediaRelStr)
-	if err != nil {
+	subRel, okPrefix := stripCloudRootPrefix(normCloud, cDir)
+	if !okPrefix || subRel == "" {
 		return "", "", best, false
 	}
 	subMediaRel, err := domain.NewMediaRelPath(subRel)
@@ -241,7 +257,7 @@ func MatchMappingForCloudPath(cloudPath string, mappings []SyncMapping, fallback
 		strmDir = fallbackProjector.StrmRoot
 	}
 	targetStrm := filepath.Join(strmDir, filepath.FromSlash(subMediaRel.WithStrmExt().String()))
-	return targetStrm, mediaRel, best, true
+	return targetStrm, subMediaRel, best, true
 }
 
 // Generator 负责对 115 等云端目录执行 P2 限速 BFS 扫描生成与同步清理 STRM，支持实时进度查询与取消。
@@ -1255,26 +1271,19 @@ func (g *Generator) writeEntryStrmBatched(
 ) (string, string, *domain.StrmRecord, *domain.StrmRecord, *domain.StrmMediaInfo, error) {
 	subRel := overrideSubRel
 	if subRel == "" {
-		if cloudRoot == "/" {
-			subRel = strings.TrimLeft(ch.Path, "/")
-		} else {
-			subRel = strings.TrimLeft(strings.TrimPrefix(ch.Path, cloudRoot), "/")
+		var okPrefix bool
+		subRel, okPrefix = stripCloudRootPrefix(ch.Path, cloudRoot)
+		if !okPrefix {
+			return "", "", nil, nil, nil, fmt.Errorf("strm: 云端路径 %q 不在映射目录 %q 边界内", ch.Path, cloudRoot)
 		}
 	}
 	subMediaRel, err := domain.NewMediaRelPath(subRel)
 	if err != nil {
 		return "", "", nil, nil, nil, err
 	}
-	mediaRelStr := subMediaRel.String()
-	if overrideSubRel == "" {
-		if globalRel, gerr := proj.FromCloud(ch.Path); gerr == nil && globalRel != "" {
-			mediaRelStr = globalRel.String()
-		}
-	}
-	mediaRel, err := domain.NewMediaRelPath(mediaRelStr)
-	if err != nil {
-		return "", "", nil, nil, nil, err
-	}
+	// MediaRelPath 始终对齐当前映射剥离出的 subMediaRel（与 targetStrm 相对 strmRoot 口径 100% 一致），
+	// 防止多云不同 cloud_dir 场景下被全局 Projector.CloudRoot（首条映射）跨映射截断。
+	mediaRel := subMediaRel
 	cleanRoot, rootErr := g.writer.ValidateTargetDir(strmRoot)
 	if rootErr != nil {
 		return "", "", nil, nil, nil, rootErr

@@ -839,3 +839,115 @@ func TestInspectExplicitDownloadRootSubdirNeeds(t *testing.T) {
 		t.Fatalf("同根已知剧集应返回 (true, true)，实际=(%v, %v)", nt, nc)
 	}
 }
+
+func TestAssembleLibraryRelPath_DedupAndGuards(t *testing.T) {
+	cases := []struct {
+		name     string
+		destRoot string
+		prefixes []string
+		rendered string
+		want     string
+	}{
+		{
+			name:     "stageA_nested_category_overlaps_dest_root_tail",
+			destRoot: "/media/Tv",
+			prefixes: []string{"Tv", "日韩剧"},
+			rendered: "孤单又灿烂的神：鬼怪 (2016)/Season 01/孤单又灿烂的神：鬼怪 - S01E01.mkv",
+			want:     "日韩剧/孤单又灿烂的神：鬼怪 (2016)/Season 01/孤单又灿烂的神：鬼怪 - S01E01.mkv",
+		},
+		{
+			name:     "stageA_case_insensitive_dedup",
+			destRoot: "/media/tv",
+			prefixes: []string{"TV", "日韩剧"},
+			rendered: "Show (2024)/Season 01/Show - S01E01.mkv",
+			want:     "日韩剧/Show (2024)/Season 01/Show - S01E01.mkv",
+		},
+		{
+			name:     "stageA_chinese_type_folder_overlaps_dest_root",
+			destRoot: "/media/电视剧",
+			prefixes: []string{"电视剧", "日韩剧"},
+			rendered: "Show (2024)/Season 01/Show - S01E01.mkv",
+			want:     "日韩剧/Show (2024)/Season 01/Show - S01E01.mkv",
+		},
+		{
+			name:     "stageA_default_behavior_preserved_when_no_overlap",
+			destRoot: "/media/Tv",
+			prefixes: []string{"电视剧", "日韩剧"},
+			rendered: "Show (2024)/Season 01/Show - S01E01.mkv",
+			want:     "电视剧/日韩剧/Show (2024)/Season 01/Show - S01E01.mkv",
+		},
+		{
+			name:     "stageB_rename_template_leading_segment_overlaps_dest_root_tv",
+			destRoot: "/media/Tv",
+			prefixes: nil,
+			rendered: "Tv/孤单又灿烂的神：鬼怪 (2016)/Season 01/孤单又灿烂的神：鬼怪 - S01E01.mkv",
+			want:     "孤单又灿烂的神：鬼怪 (2016)/Season 01/孤单又灿烂的神：鬼怪 - S01E01.mkv",
+		},
+		{
+			name:     "stageB_rename_template_leading_segment_case_insensitive_movie",
+			destRoot: "/media/movies",
+			prefixes: nil,
+			rendered: "MOVIES/沙丘 (2021)/沙丘 (2021).mkv",
+			want:     "沙丘 (2021)/沙丘 (2021).mkv",
+		},
+		{
+			name:     "stageB_guard_single_level_movie_same_name_as_library_not_stripped",
+			destRoot: "/media/Movies",
+			prefixes: nil,
+			rendered: "Movies/Movies.mkv",
+			want:     "Movies/Movies.mkv",
+		},
+		{
+			name:     "stageB_guard_bare_filename_not_stripped",
+			destRoot: "/media/Movies",
+			prefixes: nil,
+			rendered: "Movies.mkv",
+			want:     "Movies.mkv",
+		},
+		{
+			name:     "stageB_guard_tv_show_named_same_as_library_keeps_show_dir_before_season",
+			destRoot: "/media/Tv",
+			prefixes: nil,
+			rendered: "Tv/Season 01/Tv - S01E01.mkv",
+			want:     "Tv/Season 01/Tv - S01E01.mkv",
+		},
+		{
+			name:     "stageB_guard_season_leading_segment_never_stripped",
+			destRoot: "/media/Season 01",
+			prefixes: nil,
+			rendered: "Season 01/Show/ep01.mkv",
+			want:     "Season 01/Show/ep01.mkv",
+		},
+		{
+			name:     "stageB_movie_named_season_of_the_witch_still_dedups_library_prefix",
+			destRoot: "/media/Movies",
+			prefixes: nil,
+			rendered: "Movies/Season of the Witch (2011)/Season of the Witch (2011).mkv",
+			want:     "Season of the Witch (2011)/Season of the Witch (2011).mkv",
+		},
+		{
+			name:     "windows_path_separators_and_drive_letter_supported",
+			destRoot: `D:\media\Tv\`,
+			prefixes: []string{"TV", "日韩剧"},
+			rendered: `Show (2024)\Season 01\Show - S01E01.mkv`,
+			want:     "日韩剧/Show (2024)/Season 01/Show - S01E01.mkv",
+		},
+		{
+			name:     "empty_dest_root_keeps_prefixes_backward_compatible",
+			destRoot: "",
+			prefixes: []string{"剧集", "华语剧集"},
+			rendered: "Example Show (2025)/Season 01/Example Show - S01E01.mkv",
+			want:     "剧集/华语剧集/Example Show (2025)/Season 01/Example Show - S01E01.mkv",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := AssembleLibraryRelPath(tc.destRoot, tc.prefixes, tc.rendered)
+			if got != tc.want {
+				t.Fatalf("AssembleLibraryRelPath(%q, %v, %q) = %q, want %q",
+					tc.destRoot, tc.prefixes, tc.rendered, got, tc.want)
+			}
+		})
+	}
+}

@@ -4139,7 +4139,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(
 					runCtx, srcPath, srcStorage, mType, media.Category, itemDestStorage, itemDestRoot, req.LibraryTypeFolder, req.LibraryCategoryFolder,
 				)
-				rawTarget = applyFolderPrefixes(rendered, mType, media.Category, useTypeDir, useCatDir)
+				rawTarget = applyFolderPrefixesForRoot(itemDestRoot, rendered, mType, media.Category, useTypeDir, useCatDir)
 			}
 		}
 		if rawTarget == "" {
@@ -5638,6 +5638,10 @@ func (s *Server) resolveDirectoryOverwriteMode(ctx context.Context, destStorage,
 }
 
 func applyFolderPrefixes(rendered string, mType domain.MediaType, category string, useTypeFolder, useCategoryFolder bool) string {
+	return applyFolderPrefixesForRoot("", rendered, mType, category, useTypeFolder, useCategoryFolder)
+}
+
+func applyFolderPrefixesForRoot(destRoot, rendered string, mType domain.MediaType, category string, useTypeFolder, useCategoryFolder bool) string {
 	var prefixes []string
 	if useTypeFolder {
 		if mType == domain.MediaTypeTV {
@@ -5651,10 +5655,7 @@ func applyFolderPrefixes(rendered string, mType domain.MediaType, category strin
 			prefixes = append(prefixes, segs...)
 		}
 	}
-	if len(prefixes) == 0 {
-		return rendered
-	}
-	return strings.Join(prefixes, "/") + "/" + strings.TrimLeft(rendered, "/")
+	return domain.AssembleLibraryRelPath(destRoot, prefixes, rendered)
 }
 
 func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Request) {
@@ -6134,7 +6135,7 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(ctx, filename, srcStorQuery, mType, category, resolvedDestStorage, resolvedDestRoot, reqTypeDir, reqCatDir)
 				resolvedUseTypeDir = useTypeDir
 				resolvedUseCatDir = useCatDir
-				rendered = applyFolderPrefixes(out, mType, category, useTypeDir, useCatDir)
+				rendered = applyFolderPrefixesForRoot(resolvedDestRoot, out, mType, category, useTypeDir, useCatDir)
 				if isBlurayPreview {
 					if renderedRel, rerr := domain.NewMediaRelPath(rendered); rerr == nil {
 						if bdRel, berr := chain.BuildBlurayTargetRelPath(renderedRel, mType, parsed.Part, 1, blurayRootForPreview); berr == nil {
