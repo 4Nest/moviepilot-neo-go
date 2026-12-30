@@ -34,56 +34,52 @@ func (m *Manager) effectiveResetHookTimeout() time.Duration {
 	return DefaultPluginDataResetHookTimeout
 }
 
+func cloneIntPtr(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
 func toSDKSubscribeHookSnapshot(in domain.SubscribeHookSnapshot) pluginsdk.SubscribeLifecycleEventData {
-	out := pluginsdk.SubscribeLifecycleEventData{
-		SubscribeID:         in.SubscribeID,
-		Name:                sanitizePluginReadText(in.Name),
-		Year:                strings.TrimSpace(in.Year),
-		Type:                strings.TrimSpace(in.Type),
-		TMDBID:              in.TMDBID,
-		DoubanID:            strings.TrimSpace(in.DoubanID),
-		BangumiID:           in.BangumiID,
-		IMDBID:              strings.TrimSpace(in.IMDBID),
-		MediaSource:         strings.TrimSpace(in.MediaSource),
-		MediaID:             strings.TrimSpace(in.MediaID),
-		EpisodeGroup:        strings.TrimSpace(in.EpisodeGroup),
-		State:               strings.TrimSpace(in.State),
-		ManualTotalEpisode:  in.ManualTotalEpisode,
-		SavePath:            sanitizePluginSavePath(in.SavePath),
-		Downloader:          strings.TrimSpace(in.Downloader),
-		TargetStorage:       strings.TrimSpace(in.TargetStorage),
-		UpgradeMinDelta:     anyToNonNegativeInt(in.UpgradeMinDelta),
-		SkipLibraryCheck:    in.SkipLibraryCheck,
-		BestVersion:         in.BestVersion,
-		BestVersionFull:     in.BestVersionFull,
-		HoldForBestVersion:  in.HoldForBestVersion,
-		ReplaceOldOnUpgrade: in.ReplaceOldOnUpgrade,
-		MediaCategory:       strings.TrimSpace(in.MediaCategory),
-		IncludeVariants:     in.IncludeVariants,
-		IncludeVariantTypes: sanitizeSubscribeVariantTypes(in.IncludeVariantTypes),
-		VersionMode:         sanitizeSubscribeVersionMode(in.VersionMode),
-		Username:            strings.TrimSpace(in.Username),
-		Source:              strings.TrimSpace(in.Source),
-		Date:                strings.TrimSpace(in.Date),
-		LastUpdate:          strings.TrimSpace(in.LastUpdate),
+	return pluginsdk.SubscribeLifecycleEventData{
+		SubscribeID:            in.SubscribeID,
+		Name:                   sanitizePluginReadText(in.Name),
+		Year:                   strings.TrimSpace(in.Year),
+		Type:                   strings.TrimSpace(in.Type),
+		TMDBID:                 in.TMDBID,
+		DoubanID:               strings.TrimSpace(in.DoubanID),
+		BangumiID:              in.BangumiID,
+		IMDBID:                 strings.TrimSpace(in.IMDBID),
+		MediaSource:            strings.TrimSpace(in.MediaSource),
+		MediaID:                strings.TrimSpace(in.MediaID),
+		Season:                 cloneIntPtr(in.Season),
+		EpisodeGroup:           strings.TrimSpace(in.EpisodeGroup),
+		State:                  strings.TrimSpace(in.State),
+		TotalEpisode:           cloneIntPtr(in.TotalEpisode),
+		StartEpisode:           cloneIntPtr(in.StartEpisode),
+		LackEpisode:            cloneIntPtr(in.LackEpisode),
+		ManualTotalEpisode:     in.ManualTotalEpisode,
+		SavePath:               sanitizePluginSavePath(in.SavePath),
+		Downloader:             strings.TrimSpace(in.Downloader),
+		TargetStorage:          strings.TrimSpace(in.TargetStorage),
+		UpgradeMinDelta:        anyToNonNegativeInt(in.UpgradeMinDelta),
+		SkipLibraryCheck:       in.SkipLibraryCheck,
+		BestVersion:            in.BestVersion,
+		BestVersionFull:        in.BestVersionFull,
+		BestVersionTimeoutDays: cloneIntPtr(in.BestVersionTimeoutDays),
+		HoldForBestVersion:     in.HoldForBestVersion,
+		ReplaceOldOnUpgrade:    in.ReplaceOldOnUpgrade,
+		MediaCategory:          strings.TrimSpace(in.MediaCategory),
+		IncludeVariants:        in.IncludeVariants,
+		IncludeVariantTypes:    sanitizeSubscribeVariantTypes(in.IncludeVariantTypes),
+		VersionMode:            sanitizeSubscribeVersionMode(in.VersionMode),
+		Username:               strings.TrimSpace(in.Username),
+		Source:                 strings.TrimSpace(in.Source),
+		Date:                   strings.TrimSpace(in.Date),
+		LastUpdate:             strings.TrimSpace(in.LastUpdate),
 	}
-	if in.Season != nil {
-		v := *in.Season
-		out.Season = &v
-	}
-	if in.TotalEpisode != nil {
-		v := *in.TotalEpisode
-		out.TotalEpisode = &v
-	}
-	if in.StartEpisode != nil {
-		v := *in.StartEpisode
-		out.StartEpisode = &v
-	}
-	if in.LackEpisode != nil {
-		v := *in.LackEpisode
-		out.LackEpisode = &v
-	}
-	return out
 }
 
 func (m *Manager) logSyncHookCallError(pid, hookName, endpoint string, hCtx context.Context, err error, extra map[string]any) {
