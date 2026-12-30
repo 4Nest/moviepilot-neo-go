@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
@@ -284,12 +284,9 @@ func TestIssue590_PluginSiteAdapterWithRefresh_EndToEndValidationAndEvents(t *te
 		},
 	})
 	bus := eventbus.New(16)
-	var evMu sync.Mutex
-	var gotEvents []domain.Event
+	evCh := make(chan domain.Event, 4)
 	unsub := bus.Subscribe(domain.EventSiteUserDataRefreshed, func(_ context.Context, ev domain.Event) {
-		evMu.Lock()
-		gotEvents = append(gotEvents, ev)
-		evMu.Unlock()
+		evCh <- ev
 	})
 	defer unsub()
 
@@ -360,15 +357,21 @@ func TestIssue590_PluginSiteAdapterWithRefresh_EndToEndValidationAndEvents(t *te
 		t.Fatalf("expected both ok and fail projection items, got: %+v", udItems)
 	}
 
-	// 验证仅发布 1 条汇总事件且 trigger="plugin"
-	evMu.Lock()
-	defer evMu.Unlock()
-	if len(gotEvents) != 1 {
-		t.Fatalf("expected exactly 1 aggregated event, got %d", len(gotEvents))
+	// 验证仅发布 1 条汇总事件且 trigger="plugin"（确定性等待异步 EventBus 投递，并复核短窗内无重复事件）
+	var gotEv domain.Event
+	select {
+	case gotEv = <-evCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for aggregated site.userdata.refreshed event")
 	}
-	payload, ok := gotEvents[0].Payload.(pluginsdk.SiteUserDataRefreshedEventData)
+	select {
+	case extra := <-evCh:
+		t.Fatalf("expected exactly 1 aggregated event, got extra event: %+v", extra)
+	case <-time.After(50 * time.Millisecond):
+	}
+	payload, ok := gotEv.Payload.(pluginsdk.SiteUserDataRefreshedEventData)
 	if !ok {
-		t.Fatalf("unexpected event payload type: %T", gotEvents[0].Payload)
+		t.Fatalf("unexpected event payload type: %T", gotEv.Payload)
 	}
 	if payload.Scope != "sites" || payload.Trigger != "plugin" || payload.SucceededCount != 1 || payload.FailedCount != 1 ||
 		!slices.Equal(payload.SiteIDs, []int64{siteOK.ID, siteFail.ID}) {

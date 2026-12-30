@@ -290,8 +290,10 @@ func TestIssue590_SiteUserDataRefresh_PermissionsValidationCooldownAndSingleflig
 			resCh <- r
 		}()
 		<-started
+		secondStarted := make(chan struct{})
 		go func() {
 			defer wg.Done()
+			close(secondStarted)
 			r, e := cli.RefreshSiteUserData(context.Background(), pluginsdk.SiteUserDataRefreshRequest{})
 			if e != nil {
 				errCh <- e
@@ -299,8 +301,9 @@ func TestIssue590_SiteUserDataRefresh_PermissionsValidationCooldownAndSingleflig
 			}
 			resCh <- r
 		}()
-		// 稍等第二个请求挂入 singleflight 后释放
-		time.Sleep(30 * time.Millisecond)
+		<-secondStarted
+		// 给第二个 UDS 请求充足窗口挂入 singleflight 后再释放，避免高负载 CI 下竞态错过合并
+		time.Sleep(150 * time.Millisecond)
 		close(release)
 		wg.Wait()
 		close(errCh)

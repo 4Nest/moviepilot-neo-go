@@ -110,11 +110,15 @@ func TestIssue590_SiteChainRefresh_AggregatedEventFailurePersistAndSingleflight(
 		_, _ = sc.RefreshAllUserData(schedCtx, 2)
 	}()
 	<-started
+	secondStarted := make(chan struct{})
 	go func() {
 		defer wg.Done()
+		close(secondStarted)
 		_, _ = sc.RefreshAllUserData(context.Background(), 2)
 	}()
-	time.Sleep(30 * time.Millisecond)
+	<-secondStarted
+	// 给第二路 goroutine 充足窗口进入 singleflight 阻塞态，避免高负载 CI 下提前释放
+	time.Sleep(150 * time.Millisecond)
 	close(release)
 	wg.Wait()
 
