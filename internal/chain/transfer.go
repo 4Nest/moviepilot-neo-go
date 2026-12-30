@@ -534,6 +534,8 @@ type TransferChainDeps struct {
 	ShouldProbeLocal        func(ctx context.Context) bool
 	StrmStore           domain.StrmMetaStore
 	HistoryStore        TransferHistoryStore
+	// MatchesLocalSource 用已有的整理成功指纹校验未记录 mtime 的旧版历史。
+	MatchesLocalSource func(ctx context.Context, src string, size, mtimeNano int64) bool
 	Refresher               domain.MediaServerRefresher
 	Scraper                 TransferMetadataScraper
 	Events                  domain.EventPublisher
@@ -2580,13 +2582,23 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		}
 		destPath := proj.LocalPath(rel)
 		sameLocalDest := sameLocalPathString(task.SrcPath, destPath)
+		requestedMode := task.Mode
 		if !sameLocalDest {
-			if skip, skipReason := shouldSkipByOverwriteMode(task.SrcPath, destPath, task.OverwriteMode); skip {
+			skip, skipReason := shouldSkipByOverwriteMode(task.SrcPath, destPath, task.OverwriteMode)
+			// 在源和目标锁内复核，覆盖不同入口同时通过各自预检的情况。
+			if id, err := c.reuseLocalTransfer(ctx, task, destPath, skip); err != nil {
+				return nil, err
+			} else if id > 0 {
+				outcome.TransferID, outcome.DestPath = id, destPath
+				outcome.Status, outcome.Skipped, outcome.Deduplicated = true, true, true
+				return outcome, nil
+			}
+			if skip {
 				if c.deps.Logger != nil {
 					c.deps.Logger.InfoContext(ctx, fmt.Sprintf("目标路径已存在，按覆盖策略跳过：%s（%s）", destPath, skipReason),
 						"src", task.SrcPath, "dest", destPath, "overwrite_mode", task.OverwriteMode)
 				}
-				tid, herr := c.recordHistory(ctx, task, destPath, "local", true, "")
+				tid, herr := c.recordLocalHistory(ctx, task, destPath, requestedMode, true, "")
 				if herr != nil {
 					return c.failTask(ctx, task, outcome, herr, startedAt)
 				}
@@ -2628,7 +2640,6 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 					localBlurayBackup = nil
 				}
 			}
-			requestedMode := task.Mode
 			initLocalState, initLocalLabel := localTransferStageMeta(requestedMode)
 			c.updateActive(trackKey, func(at *ActiveTransferTask) {
 				at.State = initLocalState
@@ -2758,7 +2769,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		if len(compFailures) > 0 {
 			compErrMsg = fmt.Sprintf("主视频已整理至 %s，但 %d 个伴生文件整理失败: %s", destPath, len(compFailures), strings.Join(compFailures, "; "))
 		}
-		tid, herr := c.recordHistory(ctx, task, destPath, "local", len(compFailures) == 0, compErrMsg)
+		tid, herr := c.recordLocalHistory(ctx, task, destPath, requestedMode, false, compErrMsg)
 		if herr != nil {
 			return c.failTask(ctx, task, outcome, herr, startedAt)
 		}
@@ -3152,7 +3163,7 @@ func BuildTransferHistoryRecord(task TransferTask, destPath, destStorage string,
 		}
 	}
 	// 记录源文件与目标文件元数据（含真实文件/BDMV 原盘目录大小，供媒体整理页高密度展示）
-	var srcSize, destSize int64
+	var srcSize, destSize, srcMtime, destMtime int64
 	srcItemType := "file"
 	destItemType := "file"
 	if strings.EqualFold(srcStorage, "local") && strings.TrimSpace(task.SrcPath) != "" {
@@ -3163,6 +3174,7 @@ func BuildTransferHistoryRecord(task TransferTask, destPath, destStorage string,
 				srcSize = CalcBlurayDirSize(task.SrcPath)
 			} else {
 				srcSize = fi.Size()
+				srcMtime = fi.ModTime().UnixNano()
 			}
 		}
 	}
@@ -3174,6 +3186,7 @@ func BuildTransferHistoryRecord(task TransferTask, destPath, destStorage string,
 				destSize = CalcBlurayDirSize(destPath)
 			} else {
 				destSize = fi.Size()
+				destMtime = fi.ModTime().UnixNano()
 			}
 		}
 	}
@@ -3210,6 +3223,10 @@ func BuildTransferHistoryRecord(task TransferTask, destPath, destStorage string,
 			"name":    filepath.Base(destPath),
 			"size":    destSize,
 		}
+	}
+	if ok && srcMtime != 0 && destMtime != 0 {
+		rec.SrcFileItem["mtime_unix_nano"] = srcMtime
+		rec.DestFileItem["mtime_unix_nano"] = destMtime
 	}
 	return rec
 }

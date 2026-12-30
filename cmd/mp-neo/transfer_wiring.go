@@ -3917,7 +3917,17 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 					recordExternalTransferMonitorFingerprint(context.WithoutCancel(ctx), deps.DB, vf, fileSize, fileMtimeNano, time.Now())
 				}
 				torrentPending.Add(-1)
-				transferredFilesAtomic.Add(1)
+				if out != nil && out.Skipped && out.Deduplicated {
+					// 复用历史不广播入库事件。只结算本文件对应的在途订阅，仍允许整包打标。
+					if deps.SubscribeChain != nil && len(matchedLeases) > 0 && subID > 0 {
+						_ = deps.SubscribeChain.HandleIngestEvent(ctx, chain.TransferCompleteEventPayload{
+							SubscribeID: subID, Season: season, Episodes: episodes, VersionID: versionID,
+							ContentVariant: parsed.ContentVariant, DownloadHash: torHash, MediaRelPath: relPath,
+						})
+					}
+				} else {
+					transferredFilesAtomic.Add(1)
+				}
 				torrentSucceeded.Add(1)
 				recordMoveMeta(taskMode, taskDeleteSrc, taskSourceRoot, out)
 			}()
