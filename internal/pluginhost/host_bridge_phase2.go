@@ -251,6 +251,33 @@ func SanitizeDownloadHistoryEpisodeGroup(raw string) string {
 	return sanitizeDownloadHistoryFieldText(raw, maxDownloadMetaRunes)
 }
 
+// SanitizePluginEpisodeGroup 对整理历史与 transfer.complete 暴露的公开 episode_group 标识执行安全清洗：
+// 去首尾空白与控制字符，拒绝 URL、本机绝对路径、内网 IP 与凭据污染（脱敏后残留占位符时 Fail-Closed 置空）。
+func SanitizePluginEpisodeGroup(raw string) string {
+	clean := SanitizeDownloadHistoryEpisodeGroup(raw)
+	if clean == "" || strings.Contains(clean, "[redacted-") || strings.Contains(clean, "******") {
+		return ""
+	}
+	return clean
+}
+
+func sanitizeTransferHistoryEntries(items []pluginsdk.TransferHistoryEntry) []pluginsdk.TransferHistoryEntry {
+	if len(items) == 0 {
+		return []pluginsdk.TransferHistoryEntry{}
+	}
+	out := make([]pluginsdk.TransferHistoryEntry, len(items))
+	for i, it := range items {
+		cleanMediaSource, cleanMediaID := ResolvePluginMediaIdentity(
+			it.MediaSource, it.MediaID, it.TMDBID, "", 0, 0, it.IMDBID,
+		)
+		it.MediaSource = cleanMediaSource
+		it.MediaID = cleanMediaID
+		it.EpisodeGroup = SanitizePluginEpisodeGroup(it.EpisodeGroup)
+		out[i] = it
+	}
+	return out
+}
+
 // SanitizeDownloadHistoryNote 对下载历史 note 对象执行严格白名单过滤与值脱敏（供 Adapter 与 Host Bridge 双重守卫复用）。
 // 仅保留 downloadHistoryNoteAllowedKeys 中允许的非空字符串值，其余非白名单键、空值或非法类型一律丢弃；
 // 若脱敏后无任何合法键，返回 nil（配合 json omitempty 避免输出空对象 {}）。
@@ -1240,9 +1267,7 @@ func (m *Manager) handleHostTransferHistory(w http.ResponseWriter, r *http.Reque
 		if res == nil {
 			res = &pluginsdk.TransferHistoryPage{Items: []pluginsdk.TransferHistoryEntry{}}
 		}
-		if res.Items == nil {
-			res.Items = []pluginsdk.TransferHistoryEntry{}
-		}
+		res.Items = sanitizeTransferHistoryEntries(res.Items)
 		writeBridgeJSON(w, http.StatusOK, res)
 		return
 	}
@@ -1273,9 +1298,7 @@ func (m *Manager) handleHostTransferHistory(w http.ResponseWriter, r *http.Reque
 		writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
 		return
 	}
-	if items == nil {
-		items = []pluginsdk.TransferHistoryEntry{}
-	}
+	items = sanitizeTransferHistoryEntries(items)
 	lastID := sinceID
 	for _, it := range items {
 		if it.ID > lastID {

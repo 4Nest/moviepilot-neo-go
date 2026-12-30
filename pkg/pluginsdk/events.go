@@ -92,9 +92,12 @@ type TransferCompleteEventData struct {
 	Year         string `json:"year,omitempty"`
 	MediaType    string `json:"media_type,omitempty"`
 	TMDBID       int    `json:"tmdb_id,omitempty"`
+	MediaSource  string `json:"media_source,omitempty"`
+	MediaID      string `json:"media_id,omitempty"`
 	Season       *int   `json:"season,omitempty"`
 	Episode      *int   `json:"episode,omitempty"`
 	Episodes     []int  `json:"episodes,omitempty"`
+	EpisodeGroup string `json:"episode_group,omitempty"`
 	Success      bool   `json:"success"`
 }
 

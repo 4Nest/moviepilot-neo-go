@@ -188,6 +188,7 @@ func (m *Manager) HostFeatures() []string {
 		pluginsdk.HostFeatureEpisodeRemapHook,
 		pluginsdk.HostFeatureEventDownloadAddedContext,
 		pluginsdk.HostFeatureEventDownloadAddedTitleFallback,
+		pluginsdk.HostFeatureEventTransferCompleteContext,
 		pluginsdk.HostFeatureMetadataIdentityConvertDynamic,
 		pluginsdk.HostFeaturePluginCommands,
 		pluginsdk.HostFeaturePluginDataResetHook,
@@ -241,6 +242,7 @@ func (m *Manager) HostFeatures() []string {
 		features = append(features, pluginsdk.HostFeatureTransferSafetyPaging)
 	}
 	if m.caps.TransferHistory != nil {
+		features = append(features, pluginsdk.HostFeatureTransferHistoryContext)
 		if _, ok := m.caps.TransferHistory.(TransferHistoryDeleter); ok {
 			features = append(features, pluginsdk.HostFeatureTransferHistoryDelete)
 			if m.transferHistoryGuardsDelete() {

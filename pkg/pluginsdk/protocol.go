@@ -159,6 +159,10 @@ const (
 	HostFeatureEventDownloadAddedTitleFallback = "event.download_added.title_fallback.v1"
 	// HostFeatureHistoryMediaIdentity 表示 DownloadHistoryItem 暴露只读规范媒体身份投影（media_source / media_id）。
 	HostFeatureHistoryMediaIdentity = "history.media_identity.v1"
+	// HostFeatureTransferHistoryContext 表示整理历史桥（GET /host/v1/transfer/history 游标与过滤模式）在 TransferHistoryEntry 中暴露只读规范媒体身份（media_source / media_id）与剧集组（episode_group）。
+	HostFeatureTransferHistoryContext = "transfer.history_context.v1"
+	// HostFeatureEventTransferCompleteContext 表示 transfer.complete 事件在 TransferCompleteEventData 中零额外 IO 透传规范媒体身份（media_source / media_id）与剧集组（episode_group）。
+	HostFeatureEventTransferCompleteContext = "event.transfer_complete.context.v1"
 	// HostFeatureDownloaderTagInventory 表示宿主支持受控下载器标签清册查询与标签定义删除（仅 qBittorrent 支持）。
 	HostFeatureDownloaderTagInventory = "downloader.tag_inventory.v1"
 	// HostFeatureDownloaderSyncChanges 表示宿主支持受控下载器删种/增量变更游标查询（仅 qBittorrent 支持，严格脱敏投影）。
@@ -1499,8 +1503,11 @@ type TransferHistoryEntry struct {
 	Year          string `json:"year,omitempty"`
 	TMDBID        int    `json:"tmdb_id,omitempty"`
 	IMDBID        string `json:"imdb_id,omitempty"`
+	MediaSource   string `json:"media_source,omitempty"`
+	MediaID       string `json:"media_id,omitempty"`
 	Season        string `json:"season,omitempty"`
 	Episode       string `json:"episode,omitempty"`
+	EpisodeGroup  string `json:"episode_group,omitempty"`
 	Status        bool   `json:"status"`
 	ErrMsg        string `json:"errmsg,omitempty"`
 	Date          string `json:"date,omitempty"`

@@ -2880,8 +2880,14 @@ func (a *pluginTransferHistoryAdapter) ListTransferHistorySince(ctx context.Cont
 		COALESCE(t.year, ''),
 		COALESCE(t.tmdbid, 0),
 		COALESCE(t.imdbid, ''),
+		COALESCE(t.doubanid, ''),
+		COALESCE(t.bangumiid, 0),
+		COALESCE(t.anilistid, 0),
+		COALESCE(t.media_source, ''),
+		COALESCE(t.media_id, ''),
 		COALESCE(t.seasons, ''),
 		COALESCE(t.episodes, ''),
+		COALESCE(t.episode_group, ''),
 		t.status,
 		COALESCE(t.errmsg, ''),
 		COALESCE(t.date, ''),
@@ -2904,6 +2910,8 @@ func (a *pluginTransferHistoryAdapter) ListTransferHistorySince(ctx context.Cont
 		var it pluginsdk.TransferHistoryEntry
 		var destItemRaw sql.NullString
 		var statusBool sql.NullBool
+		var rawDoubanID, rawMediaSource, rawMediaID, rawEpisodeGroup string
+		var rawBangumiID, rawAniListID int
 		if err := rows.Scan(
 			&it.ID,
 			&it.SrcPath,
@@ -2917,8 +2925,14 @@ func (a *pluginTransferHistoryAdapter) ListTransferHistorySince(ctx context.Cont
 			&it.Year,
 			&it.TMDBID,
 			&it.IMDBID,
+			&rawDoubanID,
+			&rawBangumiID,
+			&rawAniListID,
+			&rawMediaSource,
+			&rawMediaID,
 			&it.Season,
 			&it.Episode,
+			&rawEpisodeGroup,
 			&statusBool,
 			&it.ErrMsg,
 			&it.Date,
@@ -2926,6 +2940,10 @@ func (a *pluginTransferHistoryAdapter) ListTransferHistorySince(ctx context.Cont
 		); err != nil {
 			return nil, false, err
 		}
+		it.MediaSource, it.MediaID = pluginhost.ResolvePluginMediaIdentity(
+			rawMediaSource, rawMediaID, it.TMDBID, rawDoubanID, rawBangumiID, rawAniListID, it.IMDBID,
+		)
+		it.EpisodeGroup = pluginhost.SanitizePluginEpisodeGroup(rawEpisodeGroup)
 		it.Status = statusBool.Valid && statusBool.Bool
 		if len(items) == limit {
 			hasMore = true
