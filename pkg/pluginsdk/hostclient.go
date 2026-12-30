@@ -1433,11 +1433,21 @@ func (c *HostClient) FetchSiteTorrent(ctx context.Context, req SiteFetchTorrentR
 	return &out, nil
 }
 
-// CheckMediaExists 查询媒体库（Emby/Jellyfin/本地快照/近期整理）是否已存在指定影片或各季集数。
+// CheckMediaExists 查询媒体库（Emby/Jellyfin/本地快照/近期整理）是否已存在指定影片或各季集数，
+// 并在宿主支持 mediaserver.exists.libraries.v1 时返回 Emby/Jellyfin 脱敏媒体库定位字段（server_id/library_ids/locations）。
 func (c *HostClient) CheckMediaExists(ctx context.Context, req MediaExistsRequest) (*MediaExistsResponse, error) {
 	var out MediaExistsResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/media/exists", req, &out); err != nil {
 		return nil, err
+	}
+	if out.LibraryIDs == nil {
+		out.LibraryIDs = []string{}
+	}
+	if out.Locations == nil {
+		out.Locations = []MediaExistsLocation{}
+	}
+	if !out.Exists && (out.MovieExists || len(out.SeasonEpisodes) > 0 || len(out.Locations) > 0) {
+		out.Exists = true
 	}
 	return &out, nil
 }

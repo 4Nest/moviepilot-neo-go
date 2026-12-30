@@ -180,6 +180,10 @@ const (
 	HostFeatureMediaServerLibraryMedia = "mediaserver.library_media.v1"
 	// HostFeatureMediaServerLibraryArtworkWrite 表示宿主支持受控 Emby/Jellyfin 媒体库主封面上传桥接（复用 mediaserver:write）。
 	HostFeatureMediaServerLibraryArtworkWrite = "mediaserver.library_artwork.write.v1"
+	// HostFeatureEventMediaScrapedDetails 表示 media.scraped 事件向后兼容携带脱敏可选字段（media_source/media_id/generated_files/items，零本地目录路径与凭据）。
+	HostFeatureEventMediaScrapedDetails = "event.media_scraped.details.v1"
+	// HostFeatureMediaExistsLibraries 表示 POST /host/v1/media/exists 支持 media_source/media_id/media_type 兼容入参，并返回 exists 与 Emby/Jellyfin 脱敏媒体库定位字段（server_id/library_ids/locations）。
+	HostFeatureMediaExistsLibraries = "mediaserver.exists.libraries.v1"
 )
 
 // InitRequest.Reason 触发原因枚举：用于区分宿主下发 /_internal/init 的来源，
@@ -1466,24 +1470,37 @@ type DownloadContextResponse struct {
 	Trackers           []string `json:"trackers,omitempty"`
 }
 
-// MediaExistsRequest 查询媒体库（Emby/Jellyfin/本地快照/近期整理）是否已存在影片或缺失集数。
+// MediaExistsLocation 表示单台 Emby/Jellyfin 媒体服务器上的脱敏媒体库定位结果（严禁包含本地路径、地址、内网 IP 或凭据）。
+type MediaExistsLocation struct {
+	ServerID   string   `json:"server_id"`
+	LibraryIDs []string `json:"library_ids"`
+}
+
+// MediaExistsRequest 查询媒体库（Emby/Jellyfin/本地快照/近期整理）是否已存在影片或缺失集数，并可选返回 Emby/Jellyfin 脱敏媒体库定位信息。
 type MediaExistsRequest struct {
-	Type                string `json:"type"` // 电影 | 电视剧 | movie | tv
+	Type                string `json:"type,omitempty"`       // 电影 | 电视剧 | movie | tv
+	MediaType           string `json:"media_type,omitempty"` // 可选别名：type 为空时回退读取
 	Title               string `json:"title,omitempty"`
 	Year                string `json:"year,omitempty"`
 	TMDBID              int    `json:"tmdb_id,omitempty"`
 	IMDBID              string `json:"imdb_id,omitempty"`
+	MediaSource         string `json:"media_source,omitempty"`
+	MediaID             string `json:"media_id,omitempty"`
 	Season              *int   `json:"season,omitempty"`
 	RaiseOnQueryFailure bool   `json:"raise_on_query_failure,omitempty"` // 为 true 且媒体库查询失败时由宿主返回明确 502/503 错误
 }
 
-// MediaExistsResponse 返回媒体库存在性快照（电影存在标识、剧集每季已有集号列表及查询健康状态）。
+// MediaExistsResponse 返回媒体库存在性快照（电影存在标识、剧集每季已有集号列表、Emby/Jellyfin 脱敏库定位及查询健康状态）。
 type MediaExistsResponse struct {
-	MovieExists    bool          `json:"movie_exists"`
-	SeasonEpisodes map[int][]int `json:"season_episodes,omitempty"`
-	QueriedLive    bool          `json:"queried_live,omitempty"`
-	QueryFailed    bool          `json:"query_failed,omitempty"` // 明确区分「媒体库查询失败」与「未找到」
-	QueryError     string        `json:"query_error,omitempty"`
+	Exists         bool                  `json:"exists"`
+	MovieExists    bool                  `json:"movie_exists"`
+	SeasonEpisodes map[int][]int         `json:"season_episodes,omitempty"`
+	ServerID       string                `json:"server_id,omitempty"`
+	LibraryIDs     []string              `json:"library_ids"`
+	Locations      []MediaExistsLocation `json:"locations"`
+	QueriedLive    bool                  `json:"queried_live,omitempty"`
+	QueryFailed    bool                  `json:"query_failed,omitempty"` // 明确区分「媒体库查询失败」与「未找到」
+	QueryError     string                `json:"query_error,omitempty"`
 }
 
 // DoubanMetadataResponse 返回复用宿主 DoubanClient 查得的豆瓣条目详情与限流信号。

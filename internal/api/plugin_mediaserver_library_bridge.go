@@ -32,11 +32,11 @@ type configuredMediaServerEntry struct {
 	Enabled bool
 }
 
-func (a *pluginMediaServerLibraryAdapter) loadConfiguredServers(ctx context.Context) []configuredMediaServerEntry {
-	if a == nil || a.db == nil {
+func loadConfiguredMediaServerEntries(ctx context.Context, database *db.DB) []configuredMediaServerEntry {
+	if database == nil {
 		return nil
 	}
-	raw, ok, err := a.db.GetConfig(ctx, "MediaServers")
+	raw, ok, err := database.GetConfig(ctx, "MediaServers")
 	if err != nil || !ok || raw == nil {
 		return nil
 	}
@@ -76,6 +76,13 @@ func (a *pluginMediaServerLibraryAdapter) loadConfiguredServers(ctx context.Cont
 		})
 	}
 	return out
+}
+
+func (a *pluginMediaServerLibraryAdapter) loadConfiguredServers(ctx context.Context) []configuredMediaServerEntry {
+	if a == nil {
+		return nil
+	}
+	return loadConfiguredMediaServerEntries(ctx, a.db)
 }
 
 // ListMediaServers 列出宿主已配置的 Emby/Jellyfin 媒体服务器脱敏摘要（严禁包含地址、API Key、Cookie 或凭据）。

@@ -182,15 +182,29 @@ func (d DownloadAddedEventData) MarshalJSON() ([]byte, error) {
 	return json.Marshal(alias(d))
 }
 
+// MediaScrapedItem 表示 media.scraped 事件中受影响媒体的脱敏身份摘要（零本地路径、零凭据）。
+type MediaScrapedItem struct {
+	MediaSource string `json:"media_source,omitempty"`
+	MediaID     string `json:"media_id,omitempty"`
+	TMDBID      int    `json:"tmdb_id,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Year        string `json:"year,omitempty"`
+	MediaType   string `json:"media_type,omitempty"`
+}
+
 // MediaScrapedEventData 是 media.scraped 事件的标准脱敏载荷 DTO。
 type MediaScrapedEventData struct {
-	TargetPath string `json:"target_path"`
-	Title      string `json:"title,omitempty"`
-	Year       string `json:"year,omitempty"`
-	MediaType  string `json:"media_type,omitempty"`
-	TMDBID     int    `json:"tmdb_id,omitempty"`
-	Season     *int   `json:"season,omitempty"`
-	Episode    *int   `json:"episode,omitempty"`
+	TargetPath     string             `json:"target_path"`
+	Title          string             `json:"title,omitempty"`
+	Year           string             `json:"year,omitempty"`
+	MediaType      string             `json:"media_type,omitempty"`
+	TMDBID         int                `json:"tmdb_id,omitempty"`
+	MediaSource    string             `json:"media_source,omitempty"`
+	MediaID        string             `json:"media_id,omitempty"`
+	Season         *int               `json:"season,omitempty"`
+	Episode        *int               `json:"episode,omitempty"`
+	GeneratedFiles []string           `json:"generated_files,omitempty"`
+	Items          []MediaScrapedItem `json:"items,omitempty"`
 }
 
 // NoticeMessageButton 是 notice.message 事件中透传的安全只读按钮摘要（仅保留展示文案、安全 http(s) 外链与白名单语义样式，绝不包含 callback_data 等内部交互凭据）。

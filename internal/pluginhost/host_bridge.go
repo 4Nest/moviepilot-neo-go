@@ -188,6 +188,7 @@ func (m *Manager) HostFeatures() []string {
 		pluginsdk.HostFeatureEpisodeRemapHook,
 		pluginsdk.HostFeatureEventDownloadAddedContext,
 		pluginsdk.HostFeatureEventDownloadAddedTitleFallback,
+		pluginsdk.HostFeatureEventMediaScrapedDetails,
 		pluginsdk.HostFeatureEventTransferCompleteContext,
 		pluginsdk.HostFeatureMetadataIdentityConvertDynamic,
 		pluginsdk.HostFeaturePluginCommands,
@@ -296,6 +297,9 @@ func (m *Manager) HostFeatures() []string {
 			pluginsdk.HostFeatureMetadataSearchIMDB,
 			pluginsdk.HostFeatureMetadataIdentityConvertSeason,
 		)
+	}
+	if m.caps.MediaPresence != nil {
+		features = append(features, pluginsdk.HostFeatureMediaExistsLibraries)
 	}
 	if m.caps.MediaServerRefresh != nil {
 		features = append(features, pluginsdk.HostFeatureMediaServerRefresh)
@@ -2669,7 +2673,12 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			return
 		}
 		if m.caps.MediaPresence == nil {
-			writeBridgeJSON(w, http.StatusOK, pluginsdk.MediaExistsResponse{SeasonEpisodes: map[int][]int{}})
+			writeBridgeJSON(w, http.StatusOK, pluginsdk.MediaExistsResponse{
+				Exists:         false,
+				SeasonEpisodes: map[int][]int{},
+				LibraryIDs:     []string{},
+				Locations:      []pluginsdk.MediaExistsLocation{},
+			})
 			return
 		}
 		var req pluginsdk.MediaExistsRequest
@@ -2680,22 +2689,21 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		res, err := m.caps.MediaPresence.CheckMediaExists(r.Context(), req)
 		if err != nil {
 			if errors.Is(err, ErrLibraryQueryFailed) {
+				msg := sanitizeMediaExistsErrorText(err.Error())
 				writeBridgeJSON(w, http.StatusBadGateway, map[string]any{
 					"success":      false,
 					"query_failed": true,
-					"query_error":  sanitizeBridgeErrorText(err.Error()),
-					"message":      sanitizeBridgeErrorText(err.Error()),
+					"query_error":  msg,
+					"message":      msg,
 				})
 				return
 			}
-			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: sanitizeMediaExistsErrorText(err.Error())})
 			return
 		}
-		if res == nil {
-			res = &pluginsdk.MediaExistsResponse{SeasonEpisodes: map[int][]int{}}
-		}
-		if req.RaiseOnQueryFailure && res.QueryFailed {
-			msg := sanitizeBridgeErrorText(res.QueryError)
+		sanitized := sanitizeMediaExistsResponse(res)
+		if req.RaiseOnQueryFailure && sanitized.QueryFailed {
+			msg := sanitized.QueryError
 			if msg == "" {
 				msg = ErrLibraryQueryFailed.Error()
 			}
@@ -2707,7 +2715,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			})
 			return
 		}
-		writeBridgeJSON(w, http.StatusOK, res)
+		writeBridgeJSON(w, http.StatusOK, sanitized)
 	}))
 
 	mux.HandleFunc("/host/v1/metadata/tmdb/match", withAuth(pluginsdk.PermMetadataRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
@@ -4284,6 +4292,114 @@ func sanitizeBridgeErrorText(raw string) string {
 	s = reURLUserInfoInText.ReplaceAllString(s, "$1://******@")
 	s = reSensitiveKVInText.ReplaceAllString(s, "$1$2******")
 	return s
+}
+
+func sanitizeMediaExistsErrorText(raw string) string {
+	s := sanitizeTransferFailedReason(raw)
+	if s == "" {
+		return ""
+	}
+	if containsLocalAbsPathInConfig(s) {
+		s = reTransferReasonSensitivePath.ReplaceAllString(s, "[redacted-path]")
+	}
+	return s
+}
+
+func sanitizeMediaExistsIdentifier(raw string, forbidSpaces bool) string {
+	s := stripControlChars(raw)
+	if s == "" {
+		return ""
+	}
+	if forbidSpaces && strings.ContainsAny(s, " \t\r\n") {
+		return ""
+	}
+	low := strings.ToLower(s)
+	if strings.Contains(low, "://") || strings.Contains(s, "..") || strings.ContainsAny(s, `/\?#@`) {
+		return ""
+	}
+	if isPrivateOrLocalSubscribeHost(s) || rePrivateIPForBridge.MatchString(s) || reSubscribeExtraLocalIP.MatchString(s) {
+		return ""
+	}
+	for _, secretKey := range []string{"passkey=", "token=", "cookie=", "apikey=", "api_key=", "secret=", "password="} {
+		if strings.Contains(low, secretKey) {
+			return ""
+		}
+	}
+	return truncateRunes(s, maxNoticeMetaRunes)
+}
+
+// sanitizeMediaExistsResponse 对 /host/v1/media/exists 响应执行二次脱敏与契约规整：
+// 绝不泄露本地路径、媒体服务器 URL、内网 IP 或 API Key，且保证 library_ids/locations 未命中为空切片 []。
+func sanitizeMediaExistsResponse(in *pluginsdk.MediaExistsResponse) *pluginsdk.MediaExistsResponse {
+	out := &pluginsdk.MediaExistsResponse{
+		SeasonEpisodes: make(map[int][]int),
+		LibraryIDs:     []string{},
+		Locations:      []pluginsdk.MediaExistsLocation{},
+	}
+	if in == nil {
+		return out
+	}
+	out.MovieExists = in.MovieExists
+	out.QueriedLive = in.QueriedLive
+	out.QueryFailed = in.QueryFailed
+	out.QueryError = sanitizeMediaExistsErrorText(in.QueryError)
+	for season, eps := range in.SeasonEpisodes {
+		if len(eps) > 0 {
+			out.SeasonEpisodes[season] = append([]int(nil), eps...)
+		}
+	}
+
+	libsByServer := make(map[string]map[string]struct{})
+	addLoc := func(rawServerID string, rawLibIDs []string) {
+		sid := sanitizeMediaExistsIdentifier(rawServerID, false)
+		if sid == "" || len(rawLibIDs) == 0 {
+			return
+		}
+		set := libsByServer[sid]
+		for _, rawLib := range rawLibIDs {
+			lid := sanitizeMediaExistsIdentifier(rawLib, true)
+			if lid == "" {
+				continue
+			}
+			if set == nil {
+				set = make(map[string]struct{})
+				libsByServer[sid] = set
+			}
+			set[lid] = struct{}{}
+		}
+	}
+	for _, loc := range in.Locations {
+		addLoc(loc.ServerID, loc.LibraryIDs)
+	}
+	if len(libsByServer) == 0 && in.ServerID != "" && len(in.LibraryIDs) > 0 {
+		addLoc(in.ServerID, in.LibraryIDs)
+	}
+
+	if len(libsByServer) > 0 {
+		serverIDs := make([]string, 0, len(libsByServer))
+		for sid := range libsByServer {
+			serverIDs = append(serverIDs, sid)
+		}
+		sort.Strings(serverIDs)
+		out.Locations = make([]pluginsdk.MediaExistsLocation, 0, len(serverIDs))
+		for _, sid := range serverIDs {
+			libSet := libsByServer[sid]
+			libs := make([]string, 0, len(libSet))
+			for lid := range libSet {
+				libs = append(libs, lid)
+			}
+			sort.Strings(libs)
+			out.Locations = append(out.Locations, pluginsdk.MediaExistsLocation{
+				ServerID:   sid,
+				LibraryIDs: libs,
+			})
+		}
+		out.ServerID = out.Locations[0].ServerID
+		out.LibraryIDs = append([]string(nil), out.Locations[0].LibraryIDs...)
+	}
+
+	out.Exists = in.Exists || out.MovieExists || len(out.SeasonEpisodes) > 0 || len(out.Locations) > 0
+	return out
 }
 
 // sanitizeDownloaderBridgeError 对下载器桥响应与错误文本做增强脱敏，

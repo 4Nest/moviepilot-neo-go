@@ -681,16 +681,61 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 			epVal := episodes[0]
 			episodePtr = &epVal
 		}
-		dto := pluginsdk.MediaScrapedEventData{
-			TargetPath: anyToString(firstAny(in["target_path"], in["path"], in["dest_path"])),
-			Title:      anyToString(in["title"]),
-			Year:       anyToString(in["year"]),
-			MediaType:  anyToString(firstAny(in["media_type"], in["type"])),
-			TMDBID:     int(anyToInt64(firstAny(in["tmdb_id"], in["tmdbid"]))),
-			Season:     anyToIntPtr(in["season"]),
-			Episode:    episodePtr,
+		tmdbID := int(anyToInt64(firstAny(in["tmdb_id"], in["tmdbid"])))
+		if tmdbID < 0 {
+			tmdbID = 0
 		}
-		return toPayloadMap(dto), dto.TargetPath
+		bangumiID := int(anyToInt64(firstAny(in["bangumi_id"], in["bangumiid"])))
+		if bangumiID < 0 {
+			bangumiID = 0
+		}
+		anilistID := int(anyToInt64(firstAny(in["anilist_id"], in["anilistid"])))
+		if anilistID < 0 {
+			anilistID = 0
+		}
+		mediaSource, mediaID := ResolvePluginMediaIdentity(
+			anyToString(in["media_source"]),
+			anyToString(firstAny(in["media_id"], in["mediaid"])),
+			tmdbID,
+			anyToString(firstAny(in["douban_id"], in["doubanid"])),
+			bangumiID,
+			anilistID,
+			anyToString(firstAny(in["imdb_id"], in["imdbid"])),
+		)
+		title := sanitizePluginEventMeta(anyToString(in["title"]))
+		year := sanitizePluginEventMeta(anyToString(in["year"]))
+		mediaType := sanitizePluginEventMeta(anyToString(firstAny(in["media_type"], in["type"])))
+		targetPath := sanitizePluginSavePath(anyToString(firstAny(in["target_path"], in["path"], in["dest_path"])))
+		generatedFiles := sanitizeMediaScrapedGeneratedFiles(in["generated_files"])
+		fallbackItem := pluginsdk.MediaScrapedItem{
+			MediaSource: mediaSource,
+			MediaID:     mediaID,
+			TMDBID:      tmdbID,
+			Title:       title,
+			Year:        year,
+			MediaType:   mediaType,
+		}
+		items := sanitizeMediaScrapedItems(in["items"], fallbackItem)
+		dto := pluginsdk.MediaScrapedEventData{
+			TargetPath:     targetPath,
+			Title:          title,
+			Year:           year,
+			MediaType:      mediaType,
+			TMDBID:         tmdbID,
+			MediaSource:    mediaSource,
+			MediaID:        mediaID,
+			Season:         anyToIntPtr(in["season"]),
+			Episode:        episodePtr,
+			GeneratedFiles: generatedFiles,
+			Items:          items,
+		}
+		pk := dto.TargetPath
+		if pk == "" && dto.MediaSource != "" && dto.MediaID != "" {
+			pk = dto.MediaSource + ":" + dto.MediaID
+		} else if pk == "" {
+			pk = dto.Title
+		}
+		return toPayloadMap(dto), truncateRunes(pk, maxPrimaryKeyRunes)
 
 	case pluginsdk.EventPluginAction:
 		dto := pluginsdk.PluginActionEventData{
@@ -1254,6 +1299,181 @@ func sanitizePluginEventMeta(raw string) string {
 		}
 	}
 	return truncateRunes(s, maxNoticeMetaRunes)
+}
+
+const (
+	maxMediaScrapedGeneratedFiles = 64
+	maxMediaScrapedItems          = 64
+)
+
+// sanitizeMediaScrapedGeneratedFiles 将 media.scraped 中的 generated_files 严格脱敏为纯文件 basename 列表：
+// 强制剥离任意 Unix/Windows 目录路径前缀，阻断 URL、凭据与敏感系统文件名，去重保序并限制数量。
+func sanitizeMediaScrapedGeneratedFiles(raw any) []string {
+	var rawList []string
+	switch v := raw.(type) {
+	case []string:
+		rawList = v
+	case []any:
+		rawList = make([]string, 0, len(v))
+		for _, item := range v {
+			rawList = append(rawList, anyToString(item))
+		}
+	default:
+		return nil
+	}
+	if len(rawList) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(rawList), maxMediaScrapedGeneratedFiles))
+	seen := make(map[string]struct{}, len(rawList))
+	for _, entry := range rawList {
+		if len(out) >= maxMediaScrapedGeneratedFiles {
+			break
+		}
+		s := stripControlChars(entry)
+		if s == "" {
+			continue
+		}
+		low := strings.ToLower(s)
+		if strings.Contains(low, "://") {
+			continue
+		}
+		for _, secretKey := range []string{"passkey=", "token=", "cookie=", "apikey=", "api_key=", "secret=", "password="} {
+			if strings.Contains(low, secretKey) {
+				s = ""
+				break
+			}
+		}
+		if s == "" {
+			continue
+		}
+		if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+			s = strings.TrimSpace(s[idx+1:])
+		}
+		if s == "" || s == "." || s == ".." || strings.Contains(s, "..") || strings.ContainsAny(s, `/\:`) {
+			continue
+		}
+		lowBase := strings.ToLower(s)
+		if lowBase == ".env" || lowBase == "app.env" || lowBase == "passwd" || lowBase == "shadow" ||
+			strings.HasPrefix(lowBase, "id_rsa") || strings.HasPrefix(lowBase, "id_ed25519") {
+			continue
+		}
+		s = truncateRunes(s, maxNoticeMetaRunes)
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// sanitizeMediaScrapedItems 清洗 media.scraped 的受影响媒体身份摘要数组（仅白名单脱敏字段，零本地路径与凭据）。
+// 当输入未提供有效 items 但顶层存在媒体身份时，按一致语义生成单元素切片。
+func sanitizeMediaScrapedItems(raw any, fallback pluginsdk.MediaScrapedItem) []pluginsdk.MediaScrapedItem {
+	normalizeItem := func(in pluginsdk.MediaScrapedItem, doubanID string, bangumiID, anilistID int, imdbID string) (pluginsdk.MediaScrapedItem, bool) {
+		if in.TMDBID < 0 {
+			in.TMDBID = 0
+		}
+		if bangumiID < 0 {
+			bangumiID = 0
+		}
+		if anilistID < 0 {
+			anilistID = 0
+		}
+		src, mid := ResolvePluginMediaIdentity(in.MediaSource, in.MediaID, in.TMDBID, doubanID, bangumiID, anilistID, imdbID)
+		title := sanitizePluginEventMeta(in.Title)
+		if containsLocalAbsPathInConfig(title) || strings.Contains(strings.ToLower(title), "://") {
+			title = ""
+		}
+		year := sanitizePluginEventMeta(in.Year)
+		mtype := sanitizePluginEventMeta(in.MediaType)
+		if src == "" && mid == "" && in.TMDBID <= 0 && title == "" {
+			return pluginsdk.MediaScrapedItem{}, false
+		}
+		return pluginsdk.MediaScrapedItem{
+			MediaSource: src,
+			MediaID:     mid,
+			TMDBID:      in.TMDBID,
+			Title:       title,
+			Year:        year,
+			MediaType:   mtype,
+		}, true
+	}
+
+	var out []pluginsdk.MediaScrapedItem
+	seen := make(map[string]struct{})
+	appendItem := func(it pluginsdk.MediaScrapedItem) {
+		if len(out) >= maxMediaScrapedItems {
+			return
+		}
+		key := fmt.Sprintf("%s|%s|%d|%s|%s|%s", it.MediaSource, it.MediaID, it.TMDBID, it.Title, it.Year, it.MediaType)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, it)
+	}
+
+	parseMap := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		rawItem := pluginsdk.MediaScrapedItem{
+			MediaSource: anyToString(m["media_source"]),
+			MediaID:     anyToString(firstAny(m["media_id"], m["mediaid"])),
+			TMDBID:      int(anyToInt64(firstAny(m["tmdb_id"], m["tmdbid"]))),
+			Title:       anyToString(m["title"]),
+			Year:        anyToString(m["year"]),
+			MediaType:   anyToString(firstAny(m["media_type"], m["type"])),
+		}
+		if cleaned, ok := normalizeItem(
+			rawItem,
+			anyToString(firstAny(m["douban_id"], m["doubanid"])),
+			int(anyToInt64(firstAny(m["bangumi_id"], m["bangumiid"]))),
+			int(anyToInt64(firstAny(m["anilist_id"], m["anilistid"]))),
+			anyToString(firstAny(m["imdb_id"], m["imdbid"])),
+		); ok {
+			appendItem(cleaned)
+		}
+	}
+
+	switch v := raw.(type) {
+	case []pluginsdk.MediaScrapedItem:
+		for _, it := range v {
+			if cleaned, ok := normalizeItem(it, "", 0, 0, ""); ok {
+				appendItem(cleaned)
+			}
+		}
+	case []map[string]any:
+		for _, m := range v {
+			parseMap(m)
+		}
+	case []any:
+		for _, elem := range v {
+			switch x := elem.(type) {
+			case map[string]any:
+				parseMap(x)
+			case pluginsdk.MediaScrapedItem:
+				if cleaned, ok := normalizeItem(x, "", 0, 0, ""); ok {
+					appendItem(cleaned)
+				}
+			}
+		}
+	}
+
+	if len(out) == 0 {
+		if cleaned, ok := normalizeItem(fallback, "", 0, 0, ""); ok {
+			appendItem(cleaned)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 var (
