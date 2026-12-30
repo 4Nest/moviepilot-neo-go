@@ -74,16 +74,18 @@ type PartitionAuditSummary struct {
 
 // AuditReport 是完整 12 子库分区死链审计报告。
 type AuditReport struct {
-	StartedAt   time.Time               `json:"started_at"`
-	FinishedAt  time.Time               `json:"finished_at"`
-	DryRun      bool                    `json:"dry_run"`
-	TotalStrm   int                     `json:"total_strm"`
-	TotalDead   int                     `json:"total_dead"`
-	TotalClean  int                     `json:"total_clean"`
-	TotalHealed int                     `json:"total_healed,omitempty"`
-	TotalErrors int                     `json:"total_errors,omitempty"`
-	Errors      []string                `json:"errors,omitempty"`
-	Partitions  []PartitionAuditSummary `json:"partitions"`
+	StartedAt         time.Time               `json:"started_at"`
+	FinishedAt        time.Time               `json:"finished_at"`
+	DryRun            bool                    `json:"dry_run"`
+	TotalStrm         int                     `json:"total_strm"`
+	TotalDead         int                     `json:"total_dead"`
+	TotalClean        int                     `json:"total_clean"`
+	TotalHealed       int                     `json:"total_healed,omitempty"`
+	DeleteFuseTripped bool                    `json:"delete_fuse_tripped,omitempty"`
+	DeleteFuseMessage string                  `json:"delete_fuse_message,omitempty"`
+	TotalErrors       int                     `json:"total_errors,omitempty"`
+	Errors            []string                `json:"errors,omitempty"`
+	Partitions        []PartitionAuditSummary `json:"partitions"`
 }
 
 type manualAuditCtxKey struct{}
@@ -102,6 +104,16 @@ func IsManualAudit(ctx context.Context) bool {
 		return false
 	}
 	v, _ := ctx.Value(manualAuditCtxKey{}).(bool)
+	return v
+}
+
+type auditDeleteFusePreflightKey struct{}
+
+func auditDeleteFusePreflight(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(auditDeleteFusePreflightKey{}).(bool)
 	return v
 }
 
@@ -163,6 +175,7 @@ type Auditor struct {
 	checkerFactory   CloudExistenceCheckerFactory
 	checkerExFactory CloudExistenceCheckerExFactory
 	logger           *slog.Logger
+	deleteFuse       StrmDeleteFuseConfig
 }
 
 // SetExistenceCheckerEx 注入支持返回新 RemoteFileID 与 PickCode 的扩展云端存在性校验器。
@@ -206,6 +219,15 @@ func (a *Auditor) SetLogger(l *slog.Logger) {
 	if a != nil {
 		a.mu.Lock()
 		a.logger = l
+		a.mu.Unlock()
+	}
+}
+
+// SetDeleteFuseConfig 注入死链清理删除熔断配置（与 sync_clean 同一套阈值）。
+func (a *Auditor) SetDeleteFuseConfig(cfg StrmDeleteFuseConfig) {
+	if a != nil {
+		a.mu.Lock()
+		a.deleteFuse = cfg
 		a.mu.Unlock()
 	}
 }
@@ -292,7 +314,23 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	factory := a.checkerFactory
 	factoryEx := a.checkerExFactory
 	logger := a.logger
+	deleteFuse := a.deleteFuse
 	a.mu.RUnlock()
+
+	// 死链清理删除熔断：与 sync_clean 共用 StrmDeleteFuseConfig。真正删除前先做一次 dry-run
+	// 预检，候选死链数/占比达阈值则整轮不删，原样返回预检报告并标记 DeleteFuseTripped。
+	if !dryRun && !auditDeleteFusePreflight(ctx) && deleteFuse.Enabled && strings.ToLower(strings.TrimSpace(deleteFuse.Mode)) != "off" {
+		preCtx := context.WithValue(ctx, auditDeleteFusePreflightKey{}, true)
+		if pre, perr := a.Run(preCtx, true); perr == nil && pre != nil && deleteFuse.ShouldTrip(pre.TotalDead, pre.TotalStrm) {
+			pre.DryRun = false
+			pre.DeleteFuseTripped = true
+			pre.DeleteFuseMessage = deleteFuse.TripMessage(pre.TotalDead, pre.TotalStrm)
+			if logger != nil {
+				logger.WarnContext(ctx, pre.DeleteFuseMessage, "reason", "delete_fuse_tripped", "dead", pre.TotalDead, "total", pre.TotalStrm)
+			}
+			return pre, nil
+		}
+	}
 
 	if scope, scoped := AuditScopeFromContext(ctx); scoped {
 		if len(scope.Partitions) > 0 {

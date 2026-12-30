@@ -768,6 +768,7 @@ func applyStrmRuntimeConfig(
 			}
 		}
 		strmAuditor.UpdateConfig(proj, extraRoots, strm.DefaultLibraryPartitions)
+		strmAuditor.SetDeleteFuseConfig(rtCfg.StrmDeleteFuse)
 	}
 	if treeSync != nil {
 		var watchRoots []cloud115.WatchRoot

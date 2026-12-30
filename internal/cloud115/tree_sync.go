@@ -595,6 +595,7 @@ func (s *TreeSynchronizer) fetchBehaviorDetailPage(ctx context.Context, ck *Cook
 		code := parsed.errorCode()
 		msg := parsed.errorMessage()
 		detail := fmt.Sprintf("cloud115 LifeEvent 接口失败 (http=%d, errno=%s): %s", statusCode, code, msg)
+		s.client.note115Risk911(ctx, code, msg)
 		if isCookieAuthExpiredCode(code, msg) {
 			return nil, &cookieAuthExpiredError{
 				Code:    code,

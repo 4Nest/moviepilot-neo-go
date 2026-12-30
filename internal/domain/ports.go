@@ -63,6 +63,9 @@ type CloudGuardState struct {
 	Reason      string     `json:"reason,omitempty"`
 	CooldownEnd *time.Time `json:"cooldown_end,omitempty"`
 	FrozenP1P2  bool       `json:"frozen_p1_p2"`
+	Risk911     bool       `json:"risk_911,omitempty"`
+	Risk911At   *time.Time `json:"risk_911_at,omitempty"`
+	Risk911Hint string     `json:"risk_911_hint,omitempty"`
 }
 
 // CloudLinkResolver 跨 L2 窄接口：供 mediaproxy / strm 解析与预热 115 直链，严禁跨导入 internal/cloud115。

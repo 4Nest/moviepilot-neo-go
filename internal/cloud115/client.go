@@ -111,13 +111,13 @@ type Client struct {
 	accountCache  *AccountInfo
 	usageCachedTo time.Time
 
-	uploadCacheLock sync.Mutex
-	uploadCache     UploadCacheStore
-	pendingInitMu   sync.Mutex
-	pendingInits    map[string]pendingInitSession
-	folderMu            sync.RWMutex
-	folderCache         map[string]cachedFolderItem
-	treeStore           CloudTreeStore
+	uploadCacheLock        sync.Mutex
+	uploadCache            UploadCacheStore
+	pendingInitMu          sync.Mutex
+	pendingInits           map[string]pendingInitSession
+	folderMu               sync.RWMutex
+	folderCache            map[string]cachedFolderItem
+	treeStore              CloudTreeStore
 	offlineStore           OfflineTaskStore
 	offlineStateMu         sync.Mutex
 	offlinePollMu          sync.Mutex
@@ -352,13 +352,13 @@ func NewClient(cfg Config) *Client {
 		cookies:           cookiesCopy,
 		cookieAuthBackoff: cfg.CookieAuthBackoff,
 		pkceQRs:           make(map[string]*PKCEAuthSession),
-		cookieQRs:    make(map[string]*CookieQRSession),
-		linkCache:    make(map[string]cachedDirectLink),
-		multiPlay:    newMultiPlaybackManager(mpPolicy),
-		folderCache:  make(map[string]cachedFolderItem, 128),
-		uploadCache:  cfg.UploadCache,
-		treeStore:    cfg.TreeStore,
-		offlineStore: cfg.OfflineStore,
+		cookieQRs:         make(map[string]*CookieQRSession),
+		linkCache:         make(map[string]cachedDirectLink),
+		multiPlay:         newMultiPlaybackManager(mpPolicy),
+		folderCache:       make(map[string]cachedFolderItem, 128),
+		uploadCache:       cfg.UploadCache,
+		treeStore:         cfg.TreeStore,
+		offlineStore:      cfg.OfflineStore,
 	}
 }
 
@@ -2440,6 +2440,7 @@ func (c *Client) resolveViaCookieChrome(ctx context.Context, ck *CookieCredentia
 		if codeStr == "<nil>" {
 			codeStr = ""
 		}
+		c.note115Risk911(ctx, codeStr, errMsg)
 		if isCookieAuthExpiredCode(codeStr, errMsg) {
 			c.RecordCookieAuthExpired(ctx, codeStr, errMsg)
 			return nil, true, &cookieAuthExpiredError{
@@ -2561,6 +2562,7 @@ func (c *Client) resolveViaCookie(ctx context.Context, ck *CookieCredential, req
 			if codeStr == "<nil>" {
 				codeStr = ""
 			}
+			c.note115Risk911(ctx, codeStr, errMsg)
 			if isCookieAuthExpiredCode(codeStr, errMsg) {
 				c.RecordCookieAuthExpired(ctx, codeStr, errMsg)
 				return nil, &cookieAuthExpiredError{
@@ -2703,6 +2705,7 @@ func (c *Client) resolveShareDirectLink(ctx context.Context, req domain.CloudLin
 			codeStr = strconv.FormatInt(code, 10)
 		}
 		msg := firstNonEmptyTip(parsed.Error, parsed.Message, "")
+		c.note115Risk911(ctx, codeStr, msg)
 		if isCookieAuthExpiredCode(codeStr, msg) {
 			c.RecordCookieAuthExpired(ctx, codeStr, msg)
 			return nil, ErrCookieAuthExpired
@@ -2946,6 +2949,7 @@ func (c *Client) doOpenAPIRequestInternal(
 		if msg == "" {
 			msg = head.Error
 		}
+		c.note115Risk911(ctx, fmt.Sprint(headCode), msg)
 		// 115 OpenAPI 在 access_token 过期/失效时常返回 HTTP 200 + JSON code=40140125/40140126/40140123，
 		// 必须与 HTTP 401 一致触发一次强制刷新令牌重试，避免直接将可恢复的失效 token 抛给前端。
 		if isOpenAPITokenInvalidCode(headCode, msg) {

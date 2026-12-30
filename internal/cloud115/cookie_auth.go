@@ -215,6 +215,9 @@ func (c *Client) RecordCookieAuthExpired(_ context.Context, code, msg string) (f
 	c.cookieAuthFailCount++
 	c.cookieAuthBackoffTo = now.Add(backoff)
 	c.cookieAuthMu.Unlock()
+	if firstTransition {
+		c.notify115CookieAuthExpired(code, msg)
+	}
 	return firstTransition
 }
 

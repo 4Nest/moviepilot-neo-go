@@ -464,6 +464,7 @@ var u115StrmAllowedKeys = map[string]bool{
 	"staging_prefixes":            true,
 	"custom_mappings":             true,
 	"strm_filter":                 true,
+	"strm_delete_fuse":            true,
 	"channel_priority":            true,
 	"api_qps":                     true,
 	"downurl_qps":                 true,
@@ -1069,6 +1070,29 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 					var anyNorm any
 					if json.Unmarshal(b2, &anyNorm) == nil {
 						cfgMap["strm_filter"] = anyNorm
+					}
+				}
+			}
+			if rawDF, hasDF := cfgMap["strm_delete_fuse"]; hasDF && rawDF != nil {
+				b, merr := json.Marshal(rawDF)
+				if merr != nil {
+					writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("strm_delete_fuse 参数无效: %v", merr))
+					return
+				}
+				var df strm.StrmDeleteFuseConfig
+				if uerr := json.Unmarshal(b, &df); uerr != nil {
+					writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("strm_delete_fuse 参数无效: %v", uerr))
+					return
+				}
+				norm, ferr := strm.NormalizeStrmDeleteFuseConfig(df)
+				if ferr != nil {
+					writeDetailError(w, http.StatusBadRequest, ferr.Error())
+					return
+				}
+				if b2, merr2 := json.Marshal(norm); merr2 == nil {
+					var anyNorm any
+					if json.Unmarshal(b2, &anyNorm) == nil {
+						cfgMap["strm_delete_fuse"] = anyNorm
 					}
 				}
 			}

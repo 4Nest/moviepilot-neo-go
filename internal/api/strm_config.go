@@ -66,6 +66,7 @@ type StrmRuntimeConfig struct {
 	Audit12LibsCron          string                 `json:"audit_12libs_cron"`
 	StagingPrefixes          []string               `json:"staging_prefixes"`
 	StrmFilter               strm.StrmFilterConfig  `json:"strm_filter"`
+	StrmDeleteFuse           strm.StrmDeleteFuseConfig `json:"strm_delete_fuse"`
 	MultiPlayback            bool                   `json:"multi_playback"`
 	MultiPlaybackTempDir     string                 `json:"multi_playback_temp_dir"`
 	MultiPlaybackDeleteDelay int                    `json:"multi_playback_delete_delay"`
@@ -93,6 +94,7 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 		StrmFollowSubtitles:      true,
 		LifeEventIntervalSec:     120,
 		Audit12LibsCron:          "0 4 * * *",
+		StrmDeleteFuse:           strm.DefaultStrmDeleteFuseConfig(),
 		StagingPrefixes:          append([]string(nil), DefaultStagingPrefixes...),
 		MultiPlayback:            true,
 		MultiPlaybackTempDir:     "/TempStream",
@@ -149,6 +151,17 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 						sf = norm
 					}
 					cfg.StrmFilter = sf
+				}
+			}
+		}
+		if dfRaw, exists := rawMap["strm_delete_fuse"]; exists && dfRaw != nil {
+			if b, merr := json.Marshal(dfRaw); merr == nil {
+				var df strm.StrmDeleteFuseConfig
+				if json.Unmarshal(b, &df) == nil {
+					if norm, nerr := strm.NormalizeStrmDeleteFuseConfig(df); nerr == nil {
+						df = norm
+					}
+					cfg.StrmDeleteFuse = df
 				}
 			}
 		}

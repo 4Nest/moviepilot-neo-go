@@ -201,6 +201,8 @@ func (s *Server) handleCloudGuard(w http.ResponseWriter, r *http.Request) {
 	}
 	state := "healthy"
 	switch {
+	case guard.Risk911:
+		state = "risk_911"
 	case guard.Tripped:
 		state = "cooldown"
 	case openapiCooling:
@@ -223,6 +225,9 @@ func (s *Server) handleCloudGuard(w http.ResponseWriter, r *http.Request) {
 		"reason":               guard.Reason,
 		"cooldown_end":         guard.CooldownEnd,
 		"frozen_p1_p2":         guard.FrozenP1P2 || openapiCooling,
+		"risk_911":             guard.Risk911,
+		"risk_911_at":          guard.Risk911At,
+		"risk_911_hint":        guard.Risk911Hint,
 		"openapi_cooling":      openapiCooling,
 		"openapi_tier":         openapiTier,
 		"openapi_cooldown_end": openapiCooldownEnd,

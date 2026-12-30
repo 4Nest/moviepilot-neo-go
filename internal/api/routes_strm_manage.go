@@ -83,6 +83,7 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 		LifeEventIntervalSec *int                   `json:"lifeevent_interval_sec"`
 		Audit12LibsCron      *string                `json:"audit_12libs_cron"`
 		StrmFilter           *strm.StrmFilterConfig `json:"strm_filter"`
+		StrmDeleteFuse       *strm.StrmDeleteFuseConfig `json:"strm_delete_fuse"`
 	}
 	if err := json.Unmarshal(trimmedRaw, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("STRM 配置参数无效: %v", err))
@@ -126,10 +127,19 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 		}
 		cleanStrmFilter = &norm
 	}
+	var cleanStrmDeleteFuse *strm.StrmDeleteFuseConfig
+	if req.StrmDeleteFuse != nil {
+		norm, ferr := strm.NormalizeStrmDeleteFuseConfig(*req.StrmDeleteFuse)
+		if ferr != nil {
+			writeDetailError(w, http.StatusBadRequest, ferr.Error())
+			return
+		}
+		cleanStrmDeleteFuse = &norm
+	}
 
 	ctx := r.Context()
 	strmCfgDirty := req.StrmOutputDir != nil || req.StrmURLTemplate != nil ||
-		req.StrmFollowSubtitles != nil || req.LifeEventIntervalSec != nil || req.Audit12LibsCron != nil || req.StrmFilter != nil
+		req.StrmFollowSubtitles != nil || req.LifeEventIntervalSec != nil || req.Audit12LibsCron != nil || req.StrmFilter != nil || req.StrmDeleteFuse != nil
 	if strmCfgDirty {
 		merged := make(map[string]any)
 		if raw, ok, err := s.deps.DB.GetConfig(ctx, U115StrmConfigKey); err == nil && ok && raw != nil {
@@ -164,6 +174,9 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 		}
 		if cleanStrmFilter != nil {
 			merged["strm_filter"] = *cleanStrmFilter
+		}
+		if cleanStrmDeleteFuse != nil {
+			merged["strm_delete_fuse"] = *cleanStrmDeleteFuse
 		}
 		delete(merged, "public_url")
 		merged = sanitizeU115StrmConfigMap(merged)
@@ -613,6 +626,7 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		Mode:            mode,
 		StagingPrefixes: rtCfg.StagingPrefixes,
 		Filter:          rtCfg.StrmFilter,
+		DeleteFuse:      rtCfg.StrmDeleteFuse,
 	}
 	var (
 		status strm.GenerateStatus

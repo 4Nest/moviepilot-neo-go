@@ -156,6 +156,7 @@ func (c *Client) cookieUploadUserInfo(ctx context.Context, ck *CookieCredential)
 		if code != 0 {
 			codeStr = strconv.FormatInt(code, 10)
 		}
+		c.note115Risk911(ctx, codeStr, msg)
 		if isCookieAuthExpiredCode(codeStr, msg) {
 			c.RecordCookieAuthExpired(ctx, codeStr, msg)
 			return "", "", fmt.Errorf("%w (code=%d msg=%s)", ErrCookieAuthExpired, code, msg)
@@ -196,6 +197,7 @@ func (c *Client) getUploadTokenCookie(ctx context.Context) (OSSCredentials, erro
 	if strings.TrimSpace(r.AccessKeyID) == "" || strings.TrimSpace(r.AccessKeySecret) == "" || strings.TrimSpace(r.SecurityToken) == "" {
 		codeStr := strings.TrimSpace(r.StatusCode.String())
 		msg := firstNonEmptyTip(r.Error, r.Message, "")
+		c.note115Risk911(ctx, codeStr, msg)
 		if isCookieAuthExpiredCode(codeStr, msg) {
 			c.RecordCookieAuthExpired(ctx, codeStr, msg)
 			return OSSCredentials{}, fmt.Errorf("%w (status=%s msg=%s)", ErrCookieAuthExpired, codeStr, msg)
@@ -469,6 +471,7 @@ func (c *Client) cookieUploadInitOnce(ctx context.Context, ck *CookieCredential,
 	}
 	if r.Status != 1 && r.Status != 2 && r.Status != 7 {
 		codeStr := strconv.FormatInt(int64(r.StatusCode), 10)
+		c.note115Risk911(ctx, codeStr, r.StatusMsg)
 		if isCookieAuthExpiredCode(codeStr, r.StatusMsg) {
 			c.RecordCookieAuthExpired(ctx, codeStr, r.StatusMsg)
 			return nil, fmt.Errorf("%w (status=%d statuscode=%d msg=%s)", ErrCookieAuthExpired, int64(r.Status), int64(r.StatusCode), r.StatusMsg)

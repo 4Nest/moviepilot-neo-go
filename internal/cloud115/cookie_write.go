@@ -44,6 +44,7 @@ func (c *Client) cookieWriteForm(ctx context.Context, ck *CookieCredential, endp
 	}
 	msg := firstNonEmptyTip(r.Error, r.Message, "115 Cookie 写操作失败")
 	codeStr := strconv.FormatInt(code, 10)
+	c.note115Risk911(ctx, codeStr, msg)
 	if isCookieAuthExpiredCode(codeStr, msg) {
 		c.RecordCookieAuthExpired(ctx, codeStr, msg)
 		return fmt.Errorf("%w (code=%d msg=%s)", ErrCookieAuthExpired, code, msg)

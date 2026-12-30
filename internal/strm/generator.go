@@ -77,6 +77,7 @@ type GenerateRequest struct {
 	Mode            GenerateMode     `json:"mode"`                   // incremental | overwrite | sync_clean
 	StagingPrefixes []string         `json:"staging_prefixes,omitempty"`
 	Filter          StrmFilterConfig `json:"filter,omitempty"`
+	DeleteFuse      StrmDeleteFuseConfig `json:"delete_fuse,omitempty"`
 }
 
 // GenerateStatus 描述当前/最近一次 STRM 生成任务的实时进度快照。
@@ -95,6 +96,7 @@ type GenerateStatus struct {
 	SkippedStaging  int       `json:"skipped_staging"`
 	SkippedFiltered int       `json:"skipped_filtered"`
 	CleanedOrphans  int       `json:"cleaned_orphans"`
+	DeleteFuseTripped bool    `json:"delete_fuse_tripped,omitempty"`
 	Errors          int       `json:"errors"`
 	LastError       string    `json:"last_error,omitempty"`
 	StartedAt       time.Time `json:"started_at,omitempty"`
@@ -332,6 +334,9 @@ func (g *Generator) StartAsync(parentCtx context.Context, req GenerateRequest) (
 	if _, err := NormalizeStrmFilterConfig(req.Filter); err != nil {
 		return GenerateStatus{}, err
 	}
+	if _, err := NormalizeStrmDeleteFuseConfig(req.DeleteFuse); err != nil {
+		return GenerateStatus{}, err
+	}
 
 	g.mu.Lock()
 	if g.status.Running {
@@ -372,6 +377,9 @@ func (g *Generator) RunSync(ctx context.Context, req GenerateRequest) (GenerateS
 	if _, err := NormalizeStrmFilterConfig(req.Filter); err != nil {
 		return GenerateStatus{}, err
 	}
+	if _, err := NormalizeStrmDeleteFuseConfig(req.DeleteFuse); err != nil {
+		return GenerateStatus{}, err
+	}
 	g.mu.Lock()
 	if g.status.Running {
 		st := g.status
@@ -396,6 +404,7 @@ func (g *Generator) RunSync(ctx context.Context, req GenerateRequest) (GenerateS
 func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode GenerateMode) error {
 	modeLabel := generateModeLabel(mode)
 	compiledFilter, filterErr := newCompiledStrmFilter(req.Filter)
+	deleteFuse, _ := NormalizeStrmDeleteFuseConfig(req.DeleteFuse)
 	if g.logger != nil {
 		g.logger.InfoContext(ctx, fmt.Sprintf("开始 STRM 扫描生成任务（模式=%s，目录映射 %d 个）", modeLabel, len(req.Mappings)),
 			"mode", string(mode),
@@ -579,6 +588,8 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 
 			cleanDirs, requireStoreMatch := resolveSyncCleanScopes(r, agg.mappings, req.AllMappings, projCloudRoot)
 			for _, scanDir := range cleanDirs {
+				var candidates []string
+				totalStrm := 0
 				_ = filepath.WalkDir(scanDir, func(p string, d fs.DirEntry, walkErr error) error {
 					if walkErr != nil || d.IsDir() {
 						return nil
@@ -586,7 +597,11 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}
-					if IsProtectedCompanionPath(p) || !strings.HasSuffix(strings.ToLower(p), ".strm") {
+					if !strings.HasSuffix(strings.ToLower(p), ".strm") {
+						return nil
+					}
+					totalStrm++
+					if IsProtectedCompanionPath(p) {
 						return nil
 					}
 					cleanP := filepath.Clean(p)
@@ -596,6 +611,26 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 					if !g.isStrmOwnedByMappings(ctx, cleanP, agg.mappings, requireStoreMatch) {
 						return nil
 					}
+					candidates = append(candidates, cleanP)
+					return nil
+				})
+				if len(candidates) > 0 && deleteFuse.ShouldTrip(len(candidates), totalStrm) {
+					msg := deleteFuse.TripMessage(len(candidates), totalStrm)
+					g.mu.Lock()
+					g.status.DeleteFuseTripped = true
+					g.mu.Unlock()
+					ferr := errors.New(msg)
+					g.recordError(ferr)
+					if firstErr == nil {
+						firstErr = ferr
+					}
+					if g.logger != nil {
+						g.logger.WarnContext(ctx, msg, "strm_root", r, "scan_dir", scanDir,
+							"candidates", len(candidates), "total_strm", totalStrm, "reason", "delete_fuse_tripped")
+					}
+					continue
+				}
+				for _, cleanP := range candidates {
 					if err := g.writer.SafeDeleteStrm(ctx, cleanP); err == nil {
 						g.mu.Lock()
 						g.status.CleanedOrphans++
@@ -606,8 +641,7 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 							firstErr = err
 						}
 					}
-					return nil
-				})
+				}
 			}
 		}
 	}
