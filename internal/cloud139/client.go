@@ -31,7 +31,15 @@ type object = map[string]any
 
 type dirCacheEntry struct {
 	rootID    string
+	credGen   uint64
 	items     []FileItem
+	expiresAt time.Time
+}
+
+type indexMeta struct {
+	dirPath   string
+	rootID    string
+	credGen   uint64
 	expiresAt time.Time
 }
 
@@ -64,7 +72,9 @@ type Client struct {
 	cacheMu     sync.RWMutex
 	cacheGen    uint64
 	pathIndex   map[string]FileItem
+	pathMeta    map[string]indexMeta
 	idIndex     map[string]FileItem
+	idMeta      map[string]indexMeta
 	dirCache    map[string]dirCacheEntry
 	dirSF       singleflight.Group
 	linkCache   *cloudkit.LinkCache
@@ -153,7 +163,9 @@ func NewClient(cfg Config) *Client {
 		cred:               Credential{Mode: ModePersonalNew, RootID: RootIDPersonalNew},
 		limiter:            lim,
 		pathIndex:          make(map[string]FileItem),
+		pathMeta:           make(map[string]indexMeta),
 		idIndex:            make(map[string]FileItem),
+		idMeta:             make(map[string]indexMeta),
 		dirCache:           make(map[string]dirCacheEntry),
 		linkCache:          cloudkit.NewLinkCache(2048, 30*time.Second),
 		quotaCache:         cloudkit.NewQuotaCache[*QuotaInfo](60 * time.Second),
@@ -254,15 +266,17 @@ func (c *Client) InvalidateCache() {
 	c.cacheMu.Lock()
 	c.cacheGen++
 	c.pathIndex = make(map[string]FileItem)
+	c.pathMeta = make(map[string]indexMeta)
 	c.idIndex = make(map[string]FileItem)
+	c.idMeta = make(map[string]indexMeta)
 	c.dirCache = make(map[string]dirCacheEntry)
 	c.cacheMu.Unlock()
 	c.linkCache.Clear()
 	c.quotaCache.Invalidate()
 }
 
-// invalidateAffectedIDs 对 Move/Trash/Rename 精确失效受影响节点及其父目录缓存，保留无关目录与正在播放的其他直链缓存。
-// 若存在未知路径的 fileID，则回退目录级清理但仍仅精准删除受影响 fileID 的 linkCache。
+// invalidateAffectedIDs 对 Move/Trash/Rename 精确失效受影响节点及其父目录/后代子文件缓存与直链缓存（CK-11），
+// 保留无关目录与正在播放的其他直链缓存。
 func (c *Client) invalidateAffectedIDs(fileIDs []string, extraDirIDs ...string) {
 	if c == nil {
 		return
@@ -271,19 +285,25 @@ func (c *Client) invalidateAffectedIDs(fileIDs []string, extraDirIDs ...string) 
 	c.quotaCache.Invalidate()
 
 	c.cacheMu.Lock()
-	defer c.cacheMu.Unlock()
 	c.cacheGen++
 
 	affectedPaths := make([]string, 0, len(fileIDs)+len(extraDirIDs))
+	extraLinkDelete := make([]string, 0, 16)
 	allKnown := true
+	hasUnknownOrDir := false
 	for _, fid := range fileIDs {
 		it, ok := c.idIndex[fid]
 		if !ok || strings.TrimSpace(it.Path) == "" {
 			allKnown = false
+			hasUnknownOrDir = true
 			continue
+		}
+		if it.IsDir {
+			hasUnknownOrDir = true
 		}
 		affectedPaths = append(affectedPaths, normalizeCloudPath(it.Path))
 		delete(c.idIndex, fid)
+		delete(c.idMeta, fid)
 	}
 	for _, did := range extraDirIDs {
 		did = strings.TrimSpace(did)
@@ -301,10 +321,16 @@ func (c *Client) invalidateAffectedIDs(fileIDs []string, extraDirIDs ...string) 
 		}
 	}
 	if !allKnown {
-		// 存在未知父目录路径时保守清理目录缓存，确保一致性，同时保留无关文件的 linkCache
+		// 存在未知父目录路径时保守清理目录缓存；若被操作对象含未知节点或目录，亦收集或清空可能关联的子文件直链
 		c.pathIndex = make(map[string]FileItem)
+		c.pathMeta = make(map[string]indexMeta)
 		c.idIndex = make(map[string]FileItem)
+		c.idMeta = make(map[string]indexMeta)
 		c.dirCache = make(map[string]dirCacheEntry)
+		c.cacheMu.Unlock()
+		if hasUnknownOrDir {
+			c.linkCache.Clear()
+		}
 		return
 	}
 	for _, norm := range affectedPaths {
@@ -317,9 +343,18 @@ func (c *Client) invalidateAffectedIDs(fileIDs []string, extraDirIDs ...string) 
 		for k, it := range c.pathIndex {
 			if k == norm || (norm != "/" && strings.HasPrefix(k, norm+"/")) {
 				delete(c.pathIndex, k)
+				delete(c.pathMeta, k)
 				delete(c.idIndex, it.FileID)
+				delete(c.idMeta, it.FileID)
+				if it.FileID != "" {
+					extraLinkDelete = append(extraLinkDelete, it.FileID)
+				}
 			}
 		}
+	}
+	c.cacheMu.Unlock()
+	if len(extraLinkDelete) > 0 {
+		c.linkCache.Delete(extraLinkDelete...)
 	}
 }
 
@@ -347,7 +382,9 @@ func (c *Client) invalidatePathPrefix(cloudPath string) {
 	for k, it := range c.pathIndex {
 		if k == norm || strings.HasPrefix(k, norm+"/") {
 			delete(c.pathIndex, k)
+			delete(c.pathMeta, k)
 			delete(c.idIndex, it.FileID)
+			delete(c.idMeta, it.FileID)
 		}
 	}
 }
@@ -365,7 +402,9 @@ func (c *Client) invalidateMissingSubtree(cloudPath string) {
 	for k, it := range c.pathIndex {
 		if k == norm || strings.HasPrefix(k, norm+"/") {
 			delete(c.pathIndex, k)
+			delete(c.pathMeta, k)
 			delete(c.idIndex, it.FileID)
+			delete(c.idMeta, it.FileID)
 		}
 	}
 }
@@ -454,14 +493,20 @@ func credentialReadyKey(cred Credential, gen uint64) string {
 
 // ensureReady 校验当前凭据、在 15 天窗口自动续期并按需探测个人云 api_host。
 func (c *Client) ensureReady(ctx context.Context) (Credential, error) {
+	cred, _, err := c.ensureReadyWithGen(ctx)
+	return cred, err
+}
+
+// ensureReadyWithGen 原子返回就绪凭据及其对应的 credGen，供缓存写入与单飞 key 严防切号跨账号污染（CK-03）。
+func (c *Client) ensureReadyWithGen(ctx context.Context) (Credential, uint64, error) {
 	const maxReloadAttempts = 4
 	for attempt := 0; attempt < maxReloadAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return Credential{}, err
+			return Credential{}, 0, err
 		}
 		cur, gen := c.snapshotCredentialWithGen()
 		if cur.Authorization == "" {
-			return cur, ErrNotConfigured
+			return cur, gen, ErrNotConfigured
 		}
 		sfKey := credentialReadyKey(cur, gen)
 		resVal, err, _ := c.readySF.Do(sfKey, func() (any, error) {
@@ -492,10 +537,10 @@ func (c *Client) ensureReady(ctx context.Context) (Credential, error) {
 			return updated, nil
 		})
 		if err != nil {
-			return Credential{}, err
+			return Credential{}, 0, err
 		}
 		if err := ctx.Err(); err != nil {
-			return Credential{}, err
+			return Credential{}, 0, err
 		}
 		after, afterGen := c.snapshotCredentialWithGen()
 		if afterGen != gen {
@@ -503,11 +548,11 @@ func (c *Client) ensureReady(ctx context.Context) (Credential, error) {
 			continue
 		}
 		if updated, ok := resVal.(Credential); ok && after.APIHost == "" && updated.APIHost != "" {
-			return updated, nil
+			return updated, afterGen, nil
 		}
-		return after, nil
+		return after, afterGen, nil
 	}
-	return Credential{}, fmt.Errorf("cloud139: 凭据频繁热切换导致就绪探测未收敛")
+	return Credential{}, 0, fmt.Errorf("cloud139: 凭据频繁热切换导致就绪探测未收敛")
 }
 
 func (c *Client) prepareCredential(ctx context.Context, cred Credential, applyThrottle bool) (Credential, bool, error) {
@@ -871,17 +916,16 @@ func (c *Client) TestConnection(ctx context.Context, override *Credential) (*Quo
 	return info, nil
 }
 
-// Quota 查询当前移动云盘账号状态与存储配额（内置 60s TTL + singleflight 缓存，防前端轮询穿透）。
+// Quota 查询当前移动云盘账号状态与存储配额（内置 60s TTL + singleflight 缓存，按 credGen 原子隔离）。
 func (c *Client) Quota(ctx context.Context) (*QuotaInfo, error) {
 	if !c.HasAuth() {
 		return &QuotaInfo{Configured: false, Mode: ModePersonalNew}, nil
 	}
-	cred, err := c.ensureReady(ctx)
+	cred, startCredGen, err := c.ensureReadyWithGen(ctx)
 	if err != nil {
 		return nil, err
 	}
-	_, gen := c.snapshotCredentialWithGen()
-	info, err := c.quotaCache.GetOrFetch(ctx, gen, func(sfCtx context.Context) (*QuotaInfo, error) {
+	info, err := c.quotaCache.GetOrFetch(ctx, startCredGen, func(sfCtx context.Context) (*QuotaInfo, error) {
 		return c.fetchQuotaWithCred(sfCtx, cred)
 	})
 	if err != nil || info == nil {
@@ -930,10 +974,12 @@ func (c *Client) fetchQuotaWithCred(ctx context.Context, cred Credential) (*Quot
 // 若仅传入非根 parentID 且未提供有效非根 parentPath，会先尝试从内存索引还原真实父路径；
 // 仍无法还原时绝不伪造根路径或污染 dirCache["/"] 与 pathIndex。
 func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]FileItem, error) {
-	cred, err := c.ensureReady(ctx)
+	// CK-03: 在任何网络 I/O 之前原子锁定起始 cred 与 credGen/cacheGen，严防 GetItemStrict 阻塞期间切号将旧账号数据写入新账号缓存
+	cred, startCredGen, err := c.ensureReadyWithGen(ctx)
 	if err != nil {
 		return nil, err
 	}
+	startCacheGen := c.snapshotCacheGen()
 	rawTrimPath := strings.TrimSpace(parentPath)
 	pid := strings.TrimSpace(parentID)
 
@@ -955,6 +1001,10 @@ func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]Fi
 				return nil, fmt.Errorf("cloud139: 路径不是目录: %s", normPath)
 			}
 			pid = item.FileID
+			// 若 GetItemStrict 期间未切号，重新对齐最新 cacheGen（GetItemStrict 自身不改变 cacheGen）；若已切号则保留 startCredGen 以阻断脏回填
+			if _, curGen := c.snapshotCredentialWithGen(); curGen == startCredGen {
+				startCacheGen = c.snapshotCacheGen()
+			}
 		}
 	} else if isProtectedRootID(pid, cred) {
 		normPath = "/"
@@ -981,16 +1031,14 @@ func (c *Client) ListDir(ctx context.Context, parentID, parentPath string) ([]Fi
 		}
 	}
 
-	_, credGen := c.snapshotCredentialWithGen()
-	gen := c.snapshotCacheGen()
-	sfKey := fmt.Sprintf("%d:%d:%s:%s:%s:%t", credGen, gen, cred.RootID, pid, normPath, parentPathKnown)
+	sfKey := fmt.Sprintf("%d:%d:%s:%s:%s:%t", startCredGen, startCacheGen, cred.RootID, pid, normPath, parentPathKnown)
 	v, err := cloudkit.DoSingleflightDetached(ctx, &c.dirSF, sfKey, 60*time.Second, func(sfCtx context.Context) (any, error) {
 		items, lerr := c.listDirWithCred(sfCtx, cred, pid, normPath, 0)
 		if lerr != nil {
 			return nil, lerr
 		}
 		if parentPathKnown && normPath != "" {
-			c.cacheDirListingIfGenForRoot(cred.RootID, normPath, items, gen)
+			c.cacheDirListingIfGenForRootAndCred(cred.RootID, normPath, items, startCacheGen, startCredGen)
 		}
 		return items, nil
 	})
@@ -1212,30 +1260,51 @@ func (c *Client) listDirWithCred(ctx context.Context, cred Credential, parentID,
 }
 
 func (c *Client) cacheDirListingIfGen(dirPath string, items []FileItem, expectedGen uint64) {
-	c.cacheDirListingIfGenForRoot(c.SnapshotCredential().RootID, dirPath, items, expectedGen)
+	cred, credGen := c.snapshotCredentialWithGen()
+	c.cacheDirListingIfGenForRootAndCred(cred.RootID, dirPath, items, expectedGen, credGen)
 }
 
 func (c *Client) cacheDirListingIfGenForRoot(rootID, dirPath string, items []FileItem, expectedGen uint64) {
-	// 若在途请求持有的旧 rootID 已与当前运行期 RootID 不一致，直接丢弃，防止旧根列表污染新根缓存
-	if curRoot := c.SnapshotCredential().RootID; rootID != "" && curRoot != "" && rootID != curRoot {
+	_, credGen := c.snapshotCredentialWithGen()
+	c.cacheDirListingIfGenForRootAndCred(rootID, dirPath, items, expectedGen, credGen)
+}
+
+func (c *Client) cacheDirListingIfGenForRootAndCred(rootID, dirPath string, items []FileItem, expectedGen, expectedCredGen uint64) {
+	// CK-03: 同步校验当前 credGen 与 RootID，严防在途请求在切号后污染新账号缓存
+	curCred, curCredGen := c.snapshotCredentialWithGen()
+	if curCredGen != expectedCredGen {
+		return
+	}
+	if rootID != "" && curCred.RootID != "" && rootID != curCred.RootID {
 		return
 	}
 	norm := normalizeCloudPath(dirPath)
 	copied := make([]FileItem, len(items))
 	copy(copied, items)
+	expAt := time.Now().Add(45 * time.Second)
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	if c.cacheGen != expectedGen {
 		return
 	}
+	if _, latestCredGen := c.snapshotCredentialWithGen(); latestCredGen != expectedCredGen {
+		return
+	}
 	c.dirCache[norm] = dirCacheEntry{
 		rootID:    rootID,
+		credGen:   expectedCredGen,
 		items:     copied,
-		expiresAt: time.Now().Add(45 * time.Second),
+		expiresAt: expAt,
 	}
 	prefix := norm + "/"
 	if norm == "/" {
 		prefix = "/"
+	}
+	meta := indexMeta{
+		dirPath:   norm,
+		rootID:    rootID,
+		credGen:   expectedCredGen,
+		expiresAt: expAt,
 	}
 	livePaths := make(map[string]struct{}, len(copied))
 	for _, it := range copied {
@@ -1245,8 +1314,10 @@ func (c *Client) cacheDirListingIfGenForRoot(rootID, dirPath string, items []Fil
 		p := normalizeCloudPath(it.Path)
 		livePaths[p] = struct{}{}
 		c.pathIndex[p] = it
+		c.pathMeta[p] = meta
 		if strings.TrimSpace(it.FileID) != "" {
 			c.idIndex[it.FileID] = it
+			c.idMeta[it.FileID] = meta
 		}
 	}
 	// 同步清理该父目录下已不在最新远端列表中的直属旧 pathIndex/idIndex 条目，防止删除后残留陈旧索引
@@ -1256,15 +1327,58 @@ func (c *Client) cacheDirListingIfGenForRoot(rootID, dirPath string, items []Fil
 			if !strings.Contains(rest, "/") {
 				if _, ok := livePaths[k]; !ok {
 					delete(c.pathIndex, k)
+					delete(c.pathMeta, k)
 					if oldItem.FileID != "" {
 						if cur, ok := c.idIndex[oldItem.FileID]; ok && normalizeCloudPath(cur.Path) == k {
 							delete(c.idIndex, oldItem.FileID)
+							delete(c.idMeta, oldItem.FileID)
 						}
 					}
 				}
 			}
 		}
 	}
+}
+
+func (c *Client) isMetaValidLocked(meta indexMeta, hasMeta bool, now time.Time, curRoot string, curCredGen uint64) bool {
+	if !hasMeta {
+		return false
+	}
+	if meta.credGen != curCredGen {
+		return false
+	}
+	if curRoot != "" && meta.rootID != "" && meta.rootID != curRoot {
+		return false
+	}
+	if now.After(meta.expiresAt) {
+		return false
+	}
+	// 若归属目录快照已被手动调整/过期，则索引条目同步失效（CK-10）
+	if meta.dirPath != "" {
+		if dEnt, ok := c.dirCache[meta.dirPath]; !ok || now.After(dEnt.expiresAt) || (curRoot != "" && dEnt.rootID != "" && dEnt.rootID != curRoot) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Client) lookupCachedItemByPath(cloudPath string) (*FileItem, bool) {
+	if c == nil {
+		return nil, false
+	}
+	norm := normalizeCloudPath(cloudPath)
+	curCred, curCredGen := c.snapshotCredentialWithGen()
+	now := time.Now()
+	c.cacheMu.RLock()
+	it, ok := c.pathIndex[norm]
+	meta, hasMeta := c.pathMeta[norm]
+	valid := ok && c.isMetaValidLocked(meta, hasMeta, now, curCred.RootID, curCredGen)
+	c.cacheMu.RUnlock()
+	if valid {
+		cp := it
+		return &cp, true
+	}
+	return nil, false
 }
 
 func (c *Client) cachedDirItems(dirPath string) ([]FileItem, bool) {
@@ -1287,7 +1401,7 @@ func (c *Client) cachedDirItemsForRoot(rootID, dirPath string) ([]FileItem, bool
 	return out, true
 }
 
-// LookupCachedItemByID 从客户端内存倒排索引 O(1) 检索节点信息（含真实 IsDir 标记）。
+// LookupCachedItemByID 从客户端内存倒排索引 O(1) 检索未过期且归属当前账号的节点信息（CK-10）。
 func (c *Client) LookupCachedItemByID(fileID string) (*FileItem, bool) {
 	if c == nil {
 		return nil, false
@@ -1296,13 +1410,27 @@ func (c *Client) LookupCachedItemByID(fileID string) (*FileItem, bool) {
 	if fid == "" {
 		return nil, false
 	}
+	curCred, curCredGen := c.snapshotCredentialWithGen()
+	now := time.Now()
 	c.cacheMu.RLock()
 	defer c.cacheMu.RUnlock()
 	if it, ok := c.idIndex[fid]; ok {
-		cp := it
-		return &cp, true
+		meta, hasMeta := c.idMeta[fid]
+		if c.isMetaValidLocked(meta, hasMeta, now, curCred.RootID, curCredGen) {
+			cp := it
+			return &cp, true
+		}
 	}
 	for _, entry := range c.dirCache {
+		if now.After(entry.expiresAt) {
+			continue
+		}
+		if curCred.RootID != "" && entry.rootID != "" && entry.rootID != curCred.RootID {
+			continue
+		}
+		if entry.credGen != 0 && entry.credGen != curCredGen {
+			continue
+		}
 		for _, it := range entry.items {
 			if it.FileID == fid {
 				cp := it

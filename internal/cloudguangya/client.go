@@ -1570,11 +1570,16 @@ func (c *Client) EnsureFolder(ctx context.Context, cloudDir string) (*FileItem, 
 		}
 		var found *FileItem
 		for _, it := range entries {
-			if it.IsDir && it.Name == seg {
-				cp := it
-				found = &cp
-				break
+			if it.Name != seg {
+				continue
 			}
+			// CK-14: 父目录下已存在同名普通文件时直接返回冲突错误，严禁调用 create_dir 或将其复用为目录
+			if !it.IsDir {
+				return nil, fmt.Errorf("光鸭目录 %q 与已存在普通文件同名冲突 (fileId=%s)", joinCloudPath(curPath, seg), it.FileID)
+			}
+			cp := it
+			found = &cp
+			break
 		}
 		if found != nil {
 			curID = found.FileID
@@ -1631,18 +1636,39 @@ func (c *Client) createSingleFolder(ctx context.Context, parentID, parentPath, d
 	}, &resp); err != nil {
 		return nil, err
 	}
-	// 光鸭 code=159（文件夹名称重复）时响应中直接附带已存在目录的 fileId，可直接幂等复用免去额外 ListDir
+	// CK-14: 光鸭 code=159（名称重复）时响应可能返回同名普通文件的 fileId，
+	// 必须经 GetFileDetail 或父目录复查确认为目录（IsDir=true）后才允许幂等复用。
 	if resp.Code == 159 && strings.TrimSpace(resp.Data.FileID) != "" {
 		fid := strings.TrimSpace(resp.Data.FileID)
-		return &FileItem{
-			FileID:     fid,
-			ParentID:   parentID,
-			Name:       firstNonEmpty(resp.Data.FileName, name),
-			Path:       joinCloudPath(parentPath, name),
-			IsDir:      true,
-			CreatedAt:  unixOrZero(resp.Data.CTime),
-			ModifiedAt: unixOrZero(resp.Data.UTime),
-		}, nil
+		childPath := joinCloudPath(parentPath, name)
+		if det, derr := c.GetFileDetail(ctx, fid); derr == nil && det != nil && strings.TrimSpace(det.FileID) != "" {
+			if !det.IsDir {
+				return nil, fmt.Errorf("光鸭目录 %q 与已存在普通文件同名冲突 (fileId=%s)", childPath, fid)
+			}
+			return &FileItem{
+				FileID:     fid,
+				ParentID:   parentID,
+				Name:       firstNonEmpty(det.Name, resp.Data.FileName, name),
+				Path:       childPath,
+				IsDir:      true,
+				CreatedAt:  det.CreatedAt,
+				ModifiedAt: det.ModifiedAt,
+			}, nil
+		}
+		// 若 GetFileDetail 不可用，清缓存回查父目录确认该同名项是否为目录
+		c.invalidateParentCache(parentID, parentPath)
+		if entries, lerr := c.ListDir(ctx, parentID, parentPath); lerr == nil {
+			for _, it := range entries {
+				if strings.TrimSpace(it.FileID) == fid || it.Name == name {
+					if !it.IsDir {
+						return nil, fmt.Errorf("光鸭目录 %q 与已存在普通文件同名冲突 (fileId=%s)", childPath, it.FileID)
+					}
+					cp := it
+					return &cp, nil
+				}
+			}
+		}
+		return nil, fmt.Errorf("创建光鸭目录 %q 遇同名冲突且无法确认目标为目录: code=%d msg=%s", name, resp.Code, strings.TrimSpace(resp.Msg))
 	}
 	if !isBizSuccess(resp.Code, resp.Msg) {
 		return nil, fmt.Errorf("创建光鸭目录 %q 失败: code=%d msg=%s", name, resp.Code, strings.TrimSpace(resp.Msg))

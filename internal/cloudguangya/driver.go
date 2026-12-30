@@ -155,14 +155,33 @@ func (c *Client) GetFileDetail(ctx context.Context, fileID string) (*FileDetail,
 		return nil, ErrNotFound
 	}
 
+	fullParentIDs := strings.TrimSpace(resp.Data.FullParentIDs)
+	if fullParentIDs == "" && resp.Data.FileInfo != nil {
+		fullParentIDs = strings.TrimSpace(resp.Data.FileInfo.FullParentIDs)
+	}
 	loc := strings.TrimSpace(resp.Data.Location)
 	fullPath := ""
 	if loc != "" {
 		normLoc := normalizeCloudPath(loc)
-		if dto.FileName != "" && !strings.HasSuffix(normLoc, "/"+dto.FileName) && normLoc != "/"+dto.FileName {
-			fullPath = joinCloudPath(normLoc, dto.FileName)
-		} else {
+		if dto.FileName == "" {
 			fullPath = normLoc
+		} else {
+			// CK-09: 光鸭 get_file_detail 的 location 语义是父目录路径，不能仅凭后缀匹配 fileName 跳过拼接，
+			// 否则父子同名（如 /Movies/Avatar/Avatar）会被误截断。
+			// 仅当同时存在 fullParentIds 且 normLoc 段数恰等于父级段数+1 且末段等于 fileName 时，才判定已含自身。
+			alreadyIncludesSelf := false
+			if fullParentIDs != "" {
+				parentDepth := countParentIDSegments(fullParentIDs)
+				locDepth := countCloudPathSegments(normLoc)
+				if locDepth == parentDepth+1 && (strings.HasSuffix(normLoc, "/"+dto.FileName) || normLoc == "/"+dto.FileName) {
+					alreadyIncludesSelf = true
+				}
+			}
+			if alreadyIncludesSelf {
+				fullPath = normLoc
+			} else {
+				fullPath = joinCloudPath(normLoc, dto.FileName)
+			}
 		}
 	}
 	var subtreeSize int64
@@ -268,10 +287,17 @@ func (c *Client) ExportCloudTree(ctx context.Context, rootID, rootPath string) (
 		return nil, ErrNotConfigured
 	}
 	cred := c.SnapshotCredential()
+	isRootAnchor := func(id string) bool {
+		id = strings.TrimSpace(id)
+		return id == "" || id == "0" || id == "/" || strings.EqualFold(id, "root")
+	}
 	cfgRootID := strings.TrimSpace(cred.RootID)
+	if isRootAnchor(cfgRootID) {
+		cfgRootID = ""
+	}
 	normTargetRoot := normalizeCloudPath(rootPath)
 	targetRootID := strings.TrimSpace(rootID)
-	if targetRootID == "0" || targetRootID == "/" || strings.EqualFold(targetRootID, "root") {
+	if isRootAnchor(targetRootID) {
 		targetRootID = cfgRootID
 	}
 	if targetRootID == "" && normTargetRoot != "/" {
@@ -288,9 +314,18 @@ func (c *Client) ExportCloudTree(ctx context.Context, rootID, rootPath string) (
 		targetRootID = cfgRootID
 	}
 
+	// CK-06: 兼容严格 1-based 分页网关（page=0 返回空但 total>0）以及 page=0/1 重复首页的网关
 	first, err := c.fetchFlatListPage(ctx, "*", 0, exportPageSize, 3, 1, 0)
 	if err != nil {
 		return nil, err
+	}
+	oneBased := false
+	if len(first.Items) == 0 && first.Total > 0 {
+		oneBased = true
+		first, err = c.fetchFlatListPage(ctx, "*", 1, exportPageSize, 3, 1, 0)
+		if err != nil {
+			return nil, err
+		}
 	}
 	rawAll := make([]fileListItemDTO, 0, max(len(first.Items), first.Total))
 	rawAll = append(rawAll, first.Items...)
@@ -299,28 +334,47 @@ func (c *Client) ExportCloudTree(ctx context.Context, rootID, rootPath string) (
 	if effPageSize <= 0 {
 		effPageSize = exportPageSize
 	}
+	const maxExportPages = 400
 	if first.Total > len(first.Items) {
 		totalPages := (first.Total + effPageSize - 1) / effPageSize
-		const maxExportPages = 400
 		if totalPages > maxExportPages {
 			totalPages = maxExportPages
 		}
-		restPages, ferr := cloudkit.FetchRemainingPagesConcurrent(ctx, 1, totalPages, 4, func(pCtx context.Context, p int) ([]fileListItemDTO, error) {
-			pg, perr := c.fetchFlatListPage(pCtx, "*", p, exportPageSize, 3, 1, 0)
-			if perr != nil {
-				return nil, perr
+		startPage := 1
+		endPageExclusive := totalPages
+		if oneBased {
+			// 1-based 有效页为 1..totalPages，第 1 页已拉取，剩余页为 [2, totalPages+1)
+			startPage = 2
+			endPageExclusive = totalPages + 1
+		}
+		if startPage < endPageExclusive {
+			restPages, ferr := cloudkit.FetchRemainingPagesConcurrent(ctx, startPage, endPageExclusive, 4, func(pCtx context.Context, p int) ([]fileListItemDTO, error) {
+				pg, perr := c.fetchFlatListPage(pCtx, "*", p, exportPageSize, 3, 1, 0)
+				if perr != nil {
+					return nil, perr
+				}
+				return pg.Items, nil
+			})
+			if ferr != nil {
+				return nil, ferr
 			}
-			return pg.Items, nil
-		})
-		if ferr != nil {
-			return nil, ferr
+			for _, pg := range restPages {
+				rawAll = append(rawAll, pg...)
+			}
 		}
-		for _, pg := range restPages {
-			rawAll = append(rawAll, pg...)
+	} else if first.Total == 0 && len(first.Items) >= defaultPageSize {
+		// 若服务端未返回 total 且首页达到标准页容量（含服务端截断 pageSize 的情况），顺序翻页至短页/空页为止
+		seenFirst := make(map[string]struct{}, len(first.Items))
+		for _, it := range first.Items {
+			if fid := strings.TrimSpace(it.FileID); fid != "" {
+				seenFirst[fid] = struct{}{}
+			}
 		}
-	} else if first.Total == 0 && len(first.Items) >= exportPageSize {
-		// 若服务端未返回 total，顺序翻页至短页为止
-		for p := 1; p < 400; p++ {
+		startP := 1
+		if oneBased {
+			startP = 2
+		}
+		for p := startP; p < maxExportPages; p++ {
 			pg, perr := c.fetchFlatListPage(ctx, "*", p, exportPageSize, 3, 1, 0)
 			if perr != nil {
 				return nil, perr
@@ -328,8 +382,24 @@ func (c *Client) ExportCloudTree(ctx context.Context, rootID, rootPath string) (
 			if len(pg.Items) == 0 {
 				break
 			}
+			newInPage := 0
+			for _, it := range pg.Items {
+				if fid := strings.TrimSpace(it.FileID); fid != "" {
+					if _, dup := seenFirst[fid]; !dup {
+						seenFirst[fid] = struct{}{}
+						newInPage++
+					}
+				}
+			}
 			rawAll = append(rawAll, pg.Items...)
-			if len(pg.Items) < exportPageSize {
+			if newInPage == 0 {
+				if p == 1 && !oneBased && len(pg.Items) == len(first.Items) {
+					oneBased = true
+					continue
+				}
+				break
+			}
+			if len(pg.Items) < effPageSize {
 				break
 			}
 		}
@@ -367,11 +437,15 @@ func (c *Client) ExportCloudTree(ctx context.Context, rootID, rootPath string) (
 	var resolveDir func(id string) (string, bool)
 	resolveDir = func(id string) (string, bool) {
 		id = strings.TrimSpace(id)
-		if id == targetRootID {
+		if targetRootID == "" {
+			if isRootAnchor(id) {
+				return normTargetRoot, true
+			}
+		} else if id == targetRootID {
 			return normTargetRoot, true
 		}
-		if id == "" {
-			// 已触达云盘最顶层 "" 但 targetRootID 非空：说明该节点不在目标子树内
+		if isRootAnchor(id) {
+			// 已触达云盘最顶层但 targetRootID 非空：说明该节点不在目标子树内
 			return "", false
 		}
 		if st := dirState[id]; st == stateResolved {
@@ -451,20 +525,32 @@ func (c *Client) PollCloudChanges(ctx context.Context, cursor int64) ([]domain.C
 	}
 
 	var (
-		changes        []domain.CloudChangeEvent
-		maxTS          = cursor
-		needFullResync bool
-		seen           = make(map[string]struct{})
+		changes         []domain.CloudChangeEvent
+		maxTS           = cursor
+		needFullResync  bool
+		seen            = make(map[string]struct{})
+		shiftedOneBased bool
+		firstPageCount  int
+		nonEmptyPages   int
 	)
-	for page := 0; page < maxIncPages; page++ {
+	// CK-07: 同时兼容 (1) 严格 1-based 分页（page=0 空但 total>0）与 page=0/1 重复首页；
+	// (2) 服务端“文件夹置顶”导致前几页满页均为旧目录时绝不因 matchedInPage==0 提前 break，
+	// 仅在到达末页或已越过置顶目录区见到普通文件且整页无匹配时才短路停止。
+	for page := 0; nonEmptyPages < maxIncPages; page++ {
 		pg, err := c.fetchFlatListPage(ctx, "*", page, incPageSize, 3, 1, 0)
 		if err != nil {
 			return nil, cursor, false, err
 		}
 		if len(pg.Items) == 0 {
+			if page == 0 && pg.Total > 0 {
+				shiftedOneBased = true
+				continue
+			}
 			break
 		}
+		newInPage := 0
 		matchedInPage := 0
+		nonDirCount := 0
 		for _, it := range pg.Items {
 			fid := strings.TrimSpace(it.FileID)
 			if fid == "" {
@@ -474,6 +560,12 @@ func (c *Client) PollCloudChanges(ctx context.Context, cursor int64) ([]domain.C
 				continue
 			}
 			seen[fid] = struct{}{}
+			newInPage++
+
+			isDir := it.isDir()
+			if !isDir {
+				nonDirCount++
+			}
 
 			var ut int64
 			if t := unixOrZero(it.UTime); !t.IsZero() {
@@ -487,7 +579,6 @@ func (c *Client) PollCloudChanges(ctx context.Context, cursor int64) ([]domain.C
 				continue
 			}
 			matchedInPage++
-			isDir := it.isDir()
 			if isDir {
 				// 父目录重命名或移动可能不刷新子文件 utime，提醒上层做子树/全量对账
 				needFullResync = true
@@ -502,15 +593,56 @@ func (c *Client) PollCloudChanges(ctx context.Context, cursor int64) ([]domain.C
 				ModifyTime: ut,
 			})
 		}
-		// 若本页已无任何大于 cutoff 的新增/变动条目，或已到末页，立即短路停止翻页
-		if matchedInPage == 0 || len(pg.Items) < incPageSize {
+		if page == 0 {
+			firstPageCount = newInPage
+		}
+		if newInPage == 0 {
+			// 兼容 1-based 服务端：page=0 与 page=1 返回相同首页数据时跳过重复并继续拉 page=2
+			if page == 1 && !shiftedOneBased && firstPageCount > 0 && len(pg.Items) == firstPageCount {
+				shiftedOneBased = true
+				if len(pg.Items) < incPageSize {
+					break
+				}
+				continue
+			}
 			break
 		}
-		if page == maxIncPages-1 {
+		nonEmptyPages++
+
+		// 到达末页（不满页），立即结束
+		if len(pg.Items) < incPageSize {
+			break
+		}
+		// 仅当本页已出现普通文件（越过置顶目录区）且本页无任何新变动条目时，才安全短路停止翻页；
+		// 若整页满页均为旧目录（nonDirCount==0），必须继续翻页检查后续页面中的新文件。
+		if nonDirCount > 0 && matchedInPage == 0 {
+			break
+		}
+		if nonEmptyPages >= maxIncPages {
 			needFullResync = true
 		}
 	}
 	return changes, maxTS, needFullResync, nil
+}
+
+func countParentIDSegments(raw string) int {
+	n := 0
+	for _, seg := range strings.FieldsFunc(raw, func(r rune) bool { return r == '/' || r == ',' }) {
+		s := strings.TrimSpace(seg)
+		if s == "" || s == "0" || strings.EqualFold(s, "root") {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+func countCloudPathSegments(normPath string) int {
+	trimmed := strings.Trim(normPath, "/")
+	if trimmed == "" {
+		return 0
+	}
+	return len(strings.Split(trimmed, "/"))
 }
 
 func toDomainItem(it FileItem) domain.CloudItem {

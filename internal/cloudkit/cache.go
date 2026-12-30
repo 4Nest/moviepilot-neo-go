@@ -102,11 +102,14 @@ func (c *LinkCache) Get(key string, credGen uint64, allowNearExpiry bool) (*doma
 		return nil, false
 	}
 	if ent.credGen != credGen || !now.Before(ent.expiresAt) {
-		c.mu.Lock()
-		if cur, exists := c.entries[key]; exists && (cur.credGen != credGen || !now.Before(cur.expiresAt)) {
-			delete(c.entries, key)
+		// CK-16: 滞后旧 credGen 查询仅允许淘汰更老代际或已过期的条目，严禁误删新账号刚写入的有效缓存
+		if ent.credGen < credGen || !now.Before(ent.expiresAt) {
+			c.mu.Lock()
+			if cur, exists := c.entries[key]; exists && (cur.credGen < credGen || !now.Before(cur.expiresAt)) {
+				delete(c.entries, key)
+			}
+			c.mu.Unlock()
 		}
-		c.mu.Unlock()
 		return nil, false
 	}
 	if !allowNearExpiry && !ent.refreshAt.IsZero() && !now.Before(ent.refreshAt) {
@@ -197,13 +200,14 @@ func (c *LinkCache) Len() int {
 	return n
 }
 
-// QuotaCache 提供带 TTL、credGen 隔离与 DetachedSingleflight 的泛型配额缓存，防止前端/状态轮询高频打穿上游。
+// QuotaCache 提供带 TTL、credGen + invGen 双代际隔离与 DetachedSingleflight 的泛型配额缓存，防止前端/状态轮询高频打穿上游与在途旧请求回填。
 type QuotaCache[T any] struct {
 	mu      sync.RWMutex
 	ttl     time.Duration
 	val     T
 	hasVal  bool
 	credGen uint64
+	invGen  uint64
 	expAt   time.Time
 	nowFn   func() time.Time
 	sf      singleflight.Group
@@ -217,7 +221,7 @@ func NewQuotaCache[T any](ttl time.Duration) *QuotaCache[T] {
 	return &QuotaCache[T]{ttl: ttl}
 }
 
-// GetOrFetch 优先返回未过期且 credGen 匹配的缓存，否则通过单飞拉取并回填缓存。
+// GetOrFetch 优先返回未过期且 credGen 匹配的缓存，否则通过按 (credGen, invGen) 隔离的单飞拉取并回填缓存。
 func (q *QuotaCache[T]) GetOrFetch(ctx context.Context, credGen uint64, fetch func(context.Context) (T, error)) (T, error) {
 	var zero T
 	if q == nil {
@@ -225,6 +229,7 @@ func (q *QuotaCache[T]) GetOrFetch(ctx context.Context, credGen uint64, fetch fu
 	}
 	now := q.now()
 	q.mu.RLock()
+	startInvGen := q.invGen
 	if q.hasVal && q.credGen == credGen && now.Before(q.expAt) {
 		v := q.val
 		q.mu.RUnlock()
@@ -232,11 +237,11 @@ func (q *QuotaCache[T]) GetOrFetch(ctx context.Context, credGen uint64, fetch fu
 	}
 	q.mu.RUnlock()
 
-	key := "quota:" + strconv.FormatUint(credGen, 10)
+	key := "quota:" + strconv.FormatUint(credGen, 10) + ":" + strconv.FormatUint(startInvGen, 10)
 	raw, err := DoSingleflightDetached(ctx, &q.sf, key, 15*time.Second, func(sfCtx context.Context) (any, error) {
 		n := q.now()
 		q.mu.RLock()
-		if q.hasVal && q.credGen == credGen && n.Before(q.expAt) {
+		if q.hasVal && q.credGen == credGen && q.invGen == startInvGen && n.Before(q.expAt) {
 			v := q.val
 			q.mu.RUnlock()
 			return v, nil
@@ -247,11 +252,14 @@ func (q *QuotaCache[T]) GetOrFetch(ctx context.Context, credGen uint64, fetch fu
 		if ferr != nil {
 			return nil, ferr
 		}
+		// CK-13: 回写前校验期间未触发 Invalidate()，防止在途旧配额覆盖新状态并锁死 60s TTL
 		q.mu.Lock()
-		q.val = fetched
-		q.hasVal = true
-		q.credGen = credGen
-		q.expAt = q.now().Add(q.ttl)
+		if q.invGen == startInvGen {
+			q.val = fetched
+			q.hasVal = true
+			q.credGen = credGen
+			q.expAt = q.now().Add(q.ttl)
+		}
 		q.mu.Unlock()
 		return fetched, nil
 	})
@@ -262,7 +270,7 @@ func (q *QuotaCache[T]) GetOrFetch(ctx context.Context, credGen uint64, fetch fu
 	return v, nil
 }
 
-// Invalidate 立即失效配额缓存（切号、上传或删除完成后调用）。
+// Invalidate 立即递增失效代际并清空配额缓存（切号、上传或删除完成后调用）。
 func (q *QuotaCache[T]) Invalidate() {
 	if q == nil {
 		return
@@ -271,6 +279,7 @@ func (q *QuotaCache[T]) Invalidate() {
 	var zero T
 	q.val = zero
 	q.hasVal = false
+	q.invGen++
 	q.expAt = time.Time{}
 	q.mu.Unlock()
 }

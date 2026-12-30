@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -255,5 +256,292 @@ func TestCloud139_RealWorld_LinkCacheSingleflight_Quota_SelectiveInvalidate_Conc
 	qSum, err := drv.QuotaSummary(ctx)
 	if err != nil || qSum.TotalBytes <= 0 {
 		t.Fatalf("QuotaSummary failed: %+v err=%v", qSum, err)
+	}
+}
+
+func TestCloud139_AuditRegressions_CK03_CK10_CK11_CK15(t *testing.T) {
+	ctx := context.Background()
+
+	// CK-03: ListDir 在网络 I/O 阻塞期间切号，旧账号列表绝不可写入新账号缓存
+	{
+		authA := makeTestAuth("13900000001", time.Now().Add(24*time.Hour))
+		authB := makeTestAuth("13900000002", time.Now().Add(24*time.Hour))
+		subEntered := make(chan struct{})
+		releaseSub := make(chan struct{})
+		var (
+			enterOnce sync.Once
+			bCalls    atomic.Int32
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/hcy/file/list" {
+				http.NotFound(w, r)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			pid, _ := body["parentFileId"].(string)
+			auth := r.Header.Get("Authorization")
+			if strings.Contains(auth, authB) {
+				bCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"items": []any{}, "nextPageCursor": ""}})
+				return
+			}
+			if pid == "/" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": true,
+					"data": map[string]any{
+						"items": []map[string]any{{"fileId": "d-sub-a", "name": "Sub", "type": "folder"}},
+					},
+				})
+				return
+			}
+			enterOnce.Do(func() { close(subEntered) })
+			<-releaseSub
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"items": []map[string]any{{"fileId": "fileA-secret", "name": "SecretA.mkv", "type": "file", "size": 999}},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		cli := NewClient(Config{MinRequestInterval: -1, AllowAnyHost: true})
+		cli.SyncCredential(Credential{
+			Authorization: authA,
+			Mode:          ModePersonalNew,
+			APIHost:       srv.URL + "/hcy",
+		})
+		doneA := make(chan struct{})
+		go func() {
+			defer close(doneA)
+			_, _ = cli.ListDir(ctx, "", "/Sub")
+		}()
+		<-subEntered
+		// 切号至 B 后再放行 A 的 ListDir
+		cli.SyncCredential(Credential{
+			Authorization: authB,
+			Mode:          ModePersonalNew,
+			APIHost:       srv.URL + "/hcy",
+		})
+		close(releaseSub)
+		<-doneA
+
+		if _, ok := cli.LookupCachedItemByID("fileA-secret"); ok {
+			t.Fatal("CK-03: account A item leaked into account B idIndex")
+		}
+		if it, err := cli.GetCloudItem(ctx, "/Sub/SecretA.mkv"); err == nil && it != nil {
+			t.Fatalf("CK-03: account A item leaked into account B GetCloudItem: %+v", it)
+		}
+		if bCalls.Load() == 0 {
+			t.Fatal("CK-03: account B GetCloudItem should have queried upstream, not hit account A cache")
+		}
+	}
+
+	// CK-10 & CK-11: (1) dirCache 45s TTL 过期后 GetCloudItem / LookupCachedItemByID 不返回幽灵节点；
+	// (2) 删除目录时级联清理下属子文件 linkCache
+	{
+		var (
+			dlCalls   atomic.Int32
+			deletedOn atomic.Bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/hcy/file/list":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				pid, _ := body["parentFileId"].(string)
+				if deletedOn.Load() {
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"items": []any{}}})
+					return
+				}
+				switch pid {
+				case "/":
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{
+						"items": []map[string]any{{"fileId": "d-action", "name": "Action", "type": "folder"}},
+					}})
+				case "d-action":
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{
+						"items": []map[string]any{{"fileId": "f-child-1", "name": "Child.mkv", "type": "file", "size": 500}},
+					}})
+				}
+			case "/hcy/file/getDownloadUrl":
+				dlCalls.Add(1)
+				exp := time.Now().Add(30 * time.Minute).Unix()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": true,
+					"data":    map[string]any{"url": fmt.Sprintf("https://cdn.yun.139.com/c.mkv?Expires=%d", exp)},
+				})
+			case "/hcy/recyclebin/batchTrash":
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cli := NewClient(Config{MinRequestInterval: -1, AllowAnyHost: true})
+		cli.SyncCredential(Credential{
+			Authorization: makeTestAuth("13800138001", time.Now().Add(24*time.Hour)),
+			Mode:          ModePersonalNew,
+			APIHost:       srv.URL + "/hcy",
+		})
+		if _, err := cli.ListDir(ctx, "/", "/"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cli.ListDir(ctx, "d-action", "/Action"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cli.ResolveDirectLink(ctx, domain.CloudLinkRequest{StorageSlug: "u139", RemoteFileID: "f-child-1"}); err != nil {
+			t.Fatal(err)
+		}
+		// CK-11: 删除父目录 d-action，子文件 f-child-1 的 linkCache 必须级联清除
+		if err := cli.Trash(ctx, []string{"d-action"}, false); err != nil {
+			t.Fatal(err)
+		}
+		before := dlCalls.Load()
+		if link, err := cli.ResolveDirectLink(ctx, domain.CloudLinkRequest{StorageSlug: "u139", RemoteFileID: "f-child-1"}); err != nil || link.FromCache || dlCalls.Load() != before+1 {
+			t.Fatalf("CK-11: child linkCache must be invalidated when parent dir is trashed, link=%+v calls=%d->%d err=%v", link, before, dlCalls.Load(), err)
+		}
+
+		// CK-10: 重新缓存后强制将 dirCache / pathMeta / idMeta 过期 1 小时，验证 LookupCachedItemByID & GetCloudItem 均不命中
+		if _, err := cli.ListDir(ctx, "d-action", "/Action"); err != nil {
+			t.Fatal(err)
+		}
+		deletedOn.Store(true)
+		past := time.Now().Add(-time.Hour)
+		cli.cacheMu.Lock()
+		for k, e := range cli.dirCache {
+			e.expiresAt = past
+			cli.dirCache[k] = e
+		}
+		for k, m := range cli.pathMeta {
+			m.expiresAt = past
+			cli.pathMeta[k] = m
+		}
+		for k, m := range cli.idMeta {
+			m.expiresAt = past
+			cli.idMeta[k] = m
+		}
+		cli.cacheMu.Unlock()
+
+		if _, ok := cli.LookupCachedItemByID("f-child-1"); ok {
+			t.Fatal("CK-10: LookupCachedItemByID must respect TTL and reject expired entry")
+		}
+		if it, err := cli.GetCloudItem(ctx, "/Action/Child.mkv"); err == nil && it != nil {
+			t.Fatalf("CK-10: GetCloudItem must not return expired deleted item, got=%+v", it)
+		}
+	}
+
+	// CK-15: 正式上传分片 PUT 403 或 /file/complete 失败自动 batchTrash 清理孤儿，紧接重试成功不报 FILE_EXISTS
+	{
+		var (
+			mu           sync.Mutex
+			createdNames = make(map[string]string)
+			idToName     = make(map[string]string)
+			failPartPUT  = true
+			failComplete = false
+			trashCalls   int
+		)
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/up/p1" {
+				_, _ = io.ReadAll(r.Body)
+				mu.Lock()
+				fp := failPartPUT
+				mu.Unlock()
+				if fp {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.URL.Path {
+			case "/hcy/file/create":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				name, _ := body["name"].(string)
+				if createdNames[name] != "" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "code": "FILE_EXISTS", "message": "already exists"})
+					return
+				}
+				fid := fmt.Sprintf("fid-%d", len(idToName)+1)
+				createdNames[name] = fid
+				idToName[fid] = name
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": true,
+					"data": map[string]any{
+						"fileId": fid, "uploadId": "u-" + fid, "name": name,
+						"partInfos": []map[string]any{{"partNumber": 1, "uploadUrl": srv.URL + "/up/p1"}},
+					},
+				})
+			case "/hcy/file/complete":
+				if failComplete {
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "code": "MERGE_FAILED", "message": "merge failed"})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{}})
+			case "/hcy/recyclebin/batchTrash":
+				trashCalls++
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if ids, ok := body["fileIds"].([]any); ok {
+					for _, raw := range ids {
+						fid := fmt.Sprint(raw)
+						if nm, exists := idToName[fid]; exists && createdNames[nm] == fid {
+							delete(createdNames, nm)
+						}
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cli := NewClient(Config{MinRequestInterval: -1, AllowAnyHost: true})
+		cli.SyncCredential(Credential{
+			Authorization: makeTestAuth("13800138002", time.Now().Add(24*time.Hour)),
+			Mode:          ModePersonalNew,
+			APIHost:       srv.URL + "/hcy",
+		})
+		tmp := filepath.Join(t.TempDir(), "ck15.mkv")
+		if err := os.WriteFile(tmp, []byte("ck15-payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		parent := FileItem{FileID: "/", Path: "/", IsDir: true}
+
+		// 首次分片 PUT 失败应自动回收孤儿
+		if _, err := cli.UploadWithOptions(ctx, parent, tmp, "Retry.mkv", UploadOptions{}); err == nil {
+			t.Fatal("CK-15: expected first PUT 403 upload to fail")
+		}
+		mu.Lock()
+		failPartPUT = false
+		failComplete = true
+		c1 := trashCalls
+		mu.Unlock()
+		if c1 != 1 {
+			t.Fatalf("CK-15: expected 1 batchTrash cleanup after PUT failure, got %d", c1)
+		}
+		// 第二次合并失败也应自动回收孤儿（不报 FILE_EXISTS）
+		if _, err := cli.UploadWithOptions(ctx, parent, tmp, "Retry.mkv", UploadOptions{}); err == nil {
+			t.Fatal("CK-15: expected second complete-failed upload to fail")
+		}
+		mu.Lock()
+		failComplete = false
+		c2 := trashCalls
+		mu.Unlock()
+		if c2 != 2 {
+			t.Fatalf("CK-15: expected 2 batchTrash cleanups after complete failure, got %d", c2)
+		}
+		// 第三次同名重试成功
+		res, err := cli.UploadWithOptions(ctx, parent, tmp, "Retry.mkv", UploadOptions{})
+		if err != nil || res == nil || res.Item == nil {
+			t.Fatalf("CK-15: retry after automatic orphan cleanup must succeed, res=%+v err=%v", res, err)
+		}
 	}
 }

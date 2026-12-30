@@ -63,6 +63,7 @@ type QRPollResult struct {
 
 type cachedDirectLink struct {
 	link      domain.CloudDirectLink
+	credGen   uint64
 	refreshAt time.Time
 }
 
@@ -76,6 +77,7 @@ type Client struct {
 	logger     *slog.Logger
 
 	credMu      sync.RWMutex
+	credGen     atomic.Uint64
 	openAPI     OpenAPICredential
 	openAPIGen  uint64
 	cookies     []CookieCredential
@@ -539,12 +541,13 @@ func (c *Client) invalidateAccountCache() {
 	c.usageMu.Unlock()
 }
 
-// invalidateCredentialDependentCaches 在凭据热更新、扫码换号或清除后统一失效账号缓存、直链缓存、目录缓存与离线配额/轮询缓存，
-// 防止旧账号的 linkCache / folderCache / offlineQuotaCache 串号污染新账号。
+// invalidateCredentialDependentCaches 在凭据热更新、扫码换号或清除后统一递增 credGen 并失效账号缓存、直链缓存、目录缓存与离线配额/轮询缓存，
+// 防止旧账号在途请求回填或旧缓存污染新账号（CK-04）。
 func (c *Client) invalidateCredentialDependentCaches() {
 	if c == nil {
 		return
 	}
+	c.credGen.Add(1)
 	c.invalidateAccountCache()
 	c.linkMu.Lock()
 	clear(c.linkCache)
@@ -2115,11 +2118,12 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 		slug = c.cfg.StorageSlug
 	}
 	routedReq, isMultiCopy := c.routeMultiPlayback(ctx, req)
+	startCredGen := c.credGen.Load()
 	cacheKey := directLinkCacheKey(slug, routedReq)
 	now := time.Now()
 
 	if !routedReq.ForceRefresh {
-		if hit, ok := c.getCachedLink(cacheKey, now, false); ok {
+		if hit, ok := c.getCachedLink(cacheKey, startCredGen, now, false); ok {
 			hit.MultiPlaybackCopy = isMultiCopy
 			return hit, nil
 		}
@@ -2128,7 +2132,7 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 	// 全局风控熔断期间：允许 P0 使用尚未彻底过期的缓存（即使已进入 120s 预续期窗口）保播放
 	if c.qos.IsGlobalGuardActive() {
 		if routedReq.Priority == domain.QoSP0Realtime {
-			if hit, ok := c.getCachedLink(cacheKey, now, true); ok {
+			if hit, ok := c.getCachedLink(cacheKey, startCredGen, now, true); ok {
 				hit.MultiPlaybackCopy = isMultiCopy
 				return hit, nil
 			}
@@ -2137,18 +2141,19 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 		return nil, ErrCloudGuardFrozen
 	}
 
-	v, err := doSingleflightDetached(ctx, &c.linkSF, cacheKey, 30*time.Second, func(sfCtx context.Context) (any, error) {
+	sfKey := strconv.FormatUint(startCredGen, 10) + "|" + cacheKey
+	v, err := doSingleflightDetached(ctx, &c.linkSF, sfKey, 30*time.Second, func(sfCtx context.Context) (any, error) {
 		if !routedReq.ForceRefresh {
-			if hit, ok := c.getCachedLink(cacheKey, time.Now(), false); ok {
+			if hit, ok := c.getCachedLink(cacheKey, startCredGen, time.Now(), false); ok {
 				return hit, nil
 			}
 		}
-		return c.resolveDirectLinkUncached(sfCtx, routedReq, cacheKey)
+		return c.resolveDirectLinkUncached(sfCtx, routedReq, cacheKey, startCredGen)
 	})
 	if err != nil {
 		// 远端失败时若有未彻底过期的旧缓存则保底返回（仅 P0）
 		if routedReq.Priority == domain.QoSP0Realtime {
-			if hit, ok := c.getCachedLink(cacheKey, time.Now(), true); ok {
+			if hit, ok := c.getCachedLink(cacheKey, startCredGen, time.Now(), true); ok {
 				hit.MultiPlaybackCopy = isMultiCopy
 				return hit, nil
 			}
@@ -2168,11 +2173,17 @@ func (c *Client) PrewarmDirectLink(ctx context.Context, req domain.CloudLinkRequ
 	return err
 }
 
-func (c *Client) getCachedLink(key string, now time.Time, allowNearExpiry bool) (*domain.CloudDirectLink, bool) {
+func (c *Client) getCachedLink(key string, expectedCredGen uint64, now time.Time, allowNearExpiry bool) (*domain.CloudDirectLink, bool) {
+	if c.credGen.Load() != expectedCredGen {
+		return nil, false
+	}
 	c.linkMu.RLock()
 	entry, ok := c.linkCache[key]
 	c.linkMu.RUnlock()
 	if !ok {
+		return nil, false
+	}
+	if entry.credGen != expectedCredGen {
 		return nil, false
 	}
 	if !entry.link.ExpiresAt.IsZero() && now.After(entry.link.ExpiresAt) {
@@ -2188,16 +2199,24 @@ func (c *Client) getCachedLink(key string, now time.Time, allowNearExpiry bool) 
 
 const maxDirectLinkCacheEntries = 4096
 
-func (c *Client) putCachedLink(key string, link domain.CloudDirectLink) {
+func (c *Client) putCachedLink(key string, expectedCredGen uint64, link domain.CloudDirectLink) {
+	// CK-04: 仅在当前凭据代际与请求起始代际一致时允许回填直链缓存，彻底阻断切号后在途旧请求串号回写
+	if c.credGen.Load() != expectedCredGen {
+		return
+	}
 	now := time.Now()
 	refreshAt := link.ExpiresAt.Add(-c.cfg.LinkRefreshAhead)
 	if refreshAt.Before(now) {
 		refreshAt = now.Add(15 * time.Second)
 	}
 	c.linkMu.Lock()
+	defer c.linkMu.Unlock()
+	if c.credGen.Load() != expectedCredGen {
+		return
+	}
 	if len(c.linkCache) >= maxDirectLinkCacheEntries {
 		for k, v := range c.linkCache {
-			if !v.link.ExpiresAt.IsZero() && now.After(v.link.ExpiresAt) {
+			if v.credGen != expectedCredGen || (!v.link.ExpiresAt.IsZero() && now.After(v.link.ExpiresAt)) {
 				delete(c.linkCache, k)
 			}
 		}
@@ -2220,19 +2239,19 @@ func (c *Client) putCachedLink(key string, link domain.CloudDirectLink) {
 	}
 	c.linkCache[key] = cachedDirectLink{
 		link:      link,
+		credGen:   expectedCredGen,
 		refreshAt: refreshAt,
 	}
-	c.linkMu.Unlock()
 }
 
-func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.CloudLinkRequest, cacheKey string) (*domain.CloudDirectLink, error) {
+func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.CloudLinkRequest, cacheKey string, startCredGen uint64) (*domain.CloudDirectLink, error) {
 	// 分享直挂优先通过分享直链接口解析
 	if req.ShareCode != "" && req.RemoteFileID != "" {
 		link, err := c.resolveShareDirectLink(ctx, req)
 		if err != nil {
 			return nil, err
 		}
-		c.putCachedLink(cacheKey, *link)
+		c.putCachedLink(cacheKey, startCredGen, *link)
 		return link, nil
 	}
 
@@ -2284,7 +2303,7 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 			if err == nil {
 				c.qos.RecordChannelSuccess("cookie:" + ck.ID)
 				c.RecordCookieAuthSuccess()
-				c.putCachedLink(cacheKey, *link)
+				c.putCachedLink(cacheKey, startCredGen, *link)
 				if logger != nil {
 					if failedChannel != "" {
 						logger.WarnContext(ctx, fmt.Sprintf("115 直链主通道[%s]失败，已热切至[%s]成功", failedChannel, link.Channel),
@@ -2315,7 +2334,7 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 			}
 			link, err := c.resolveViaOpenAPI(ctx, req)
 			if err == nil {
-				c.putCachedLink(cacheKey, *link)
+				c.putCachedLink(cacheKey, startCredGen, *link)
 				if logger != nil {
 					if failedChannel != "" {
 						logger.WarnContext(ctx, fmt.Sprintf("115 直链主通道[%s]失败，已热切至[openapi]成功", failedChannel),

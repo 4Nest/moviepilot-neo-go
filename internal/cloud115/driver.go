@@ -76,14 +76,14 @@ func (c *Client) ListCloudDir(ctx context.Context, parentID, parentPath string) 
 	return out, nil
 }
 
-// GetCloudItem 实现 domain.CloudDriver（优先查缓存，未命中回源）。
+// GetCloudItem 实现 domain.CloudDriver（仅在受短 TTL 约束的 folderCache 命中时复用，绝不读无 TTL treeStore，CK-02）。
 func (c *Client) GetCloudItem(ctx context.Context, cloudPath string) (*domain.CloudItem, error) {
-	it, err := c.GetItem(ctx, cloudPath)
-	if err != nil || it == nil {
-		return nil, err
+	norm := normalizeCloudPath(cloudPath, false)
+	if cached, ok := c.getCachedFolder(norm); ok && cached != nil {
+		d := toDomain115Item(*cached)
+		return &d, nil
 	}
-	d := toDomain115Item(*it)
-	return &d, nil
+	return c.GetCloudItemStrict(ctx, cloudPath)
 }
 
 // GetCloudItemStrict 实现 domain.CloudDriver。
@@ -201,7 +201,7 @@ func (c *Client) ListFlatRecentFiles(ctx context.Context, rootCID string, sinceT
 			break
 		}
 
-		reachedCutoff := false
+		matchedInPage := 0
 		for _, entry := range entries {
 			fid := strings.TrimSpace(entry.FID.String())
 			if fid == "" {
@@ -216,10 +216,11 @@ func (c *Client) ListFlatRecentFiles(ctx context.Context, rootCID string, sinceT
 			if upt > maxTS {
 				maxTS = upt
 			}
+			// CK-08: 页内不因单条 upt <= cutoff 提前 break（防止 user_utime 与 upt 轻微失序漏检同页及后续页新文件）
 			if sinceTS > 0 && upt > 0 && upt <= cutoff {
-				reachedCutoff = true
-				break
+				continue
 			}
+			matchedInPage++
 			isDir := entry.FC.String() == "0"
 			ext := strings.TrimSpace(entry.ICO)
 			if !isDir && ext == "" {
@@ -238,13 +239,17 @@ func (c *Client) ListFlatRecentFiles(ctx context.Context, rootCID string, sinceT
 				ModifyTime: upt,
 			})
 		}
-		if reachedCutoff || len(entries) < pageSize {
+		if matchedInPage == 0 || len(entries) < pageSize {
 			break
 		}
 		offset += len(entries)
 		if page == maxPages-1 {
 			truncated = true
 		}
+	}
+	// CK-08: 发生分页截断时严禁前推游标越过未扫描页，保持旧游标并交由上层触发全量对账
+	if truncated {
+		maxTS = sinceTS
 	}
 	return out, maxTS, truncated, nil
 }

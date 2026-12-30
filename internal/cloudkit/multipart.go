@@ -25,15 +25,16 @@ type UploadedPart struct {
 
 // ConcurrentUploadConfig 描述并发分片上传引擎参数。
 type ConcurrentUploadConfig struct {
-	LocalPath      string
-	TotalSize      int64
-	PartSize       int64
-	Concurrency    int            // 默认 4，范围 [1, 8]
-	MaxRetries     int            // 默认 3
-	CompletedParts map[int]string // 可选：断点续传已完成分片 partNumber -> ETag
-	ShouldRetry    func(err error) bool
-	OnPartDone     func(part UploadedPart) // 每片上传成功后回调（已加锁串行化调用，可直接安全更新 map 与节流落盘）
-	OnProgress     func(uploaded, total int64)
+	LocalPath          string
+	TotalSize          int64
+	PartSize           int64
+	Concurrency        int            // 默认 4，范围 [1, 8]
+	MaxRetries         int            // 默认 3
+	KeepInflightOnFail bool           // 默认 false：首片失败立即 cancel 兄弟 Worker 防浪费上行带宽；开启断点续传时可置 true 让在途健康分片落盘
+	CompletedParts     map[int]string // 可选：断点续传已完成分片 partNumber -> ETag
+	ShouldRetry        func(err error) bool
+	OnPartDone         func(part UploadedPart) // 每片上传成功后回调（已加锁串行化调用，可直接安全更新 map 与节流落盘）
+	OnProgress         func(uploaded, total int64)
 }
 
 // PartUploadFunc 上传单个分片（partNumber 为 1-based）并返回 ETag。
@@ -111,6 +112,9 @@ func UploadPartsConcurrent(ctx context.Context, cfg ConcurrentUploadConfig, uplo
 		return results, nil
 	}
 
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	var (
 		cbMu        sync.Mutex
 		lastProgAt  time.Time
@@ -151,7 +155,7 @@ func UploadPartsConcurrent(ctx context.Context, cfg ConcurrentUploadConfig, uplo
 		go func() {
 			defer wg.Done()
 			for partNum := range jobs {
-				if ctx.Err() != nil || stopNewJobs.Load() {
+				if runCtx.Err() != nil || stopNewJobs.Load() {
 					return
 				}
 				off := int64(partNum-1) * cfg.PartSize
@@ -170,9 +174,9 @@ func UploadPartsConcurrent(ctx context.Context, cfg ConcurrentUploadConfig, uplo
 						backoff := time.Duration(attempt) * time.Second
 						timer := time.NewTimer(backoff)
 						select {
-						case <-ctx.Done():
+						case <-runCtx.Done():
 							timer.Stop()
-							partErr = ctx.Err()
+							partErr = runCtx.Err()
 						case <-timer.C:
 							partErr = nil
 						}
@@ -191,7 +195,7 @@ func UploadPartsConcurrent(ctx context.Context, cfg ConcurrentUploadConfig, uplo
 							emitProgress(false)
 						},
 					}
-					etag, partErr = uploadFn(ctx, partNum, cr, sz)
+					etag, partErr = uploadFn(runCtx, partNum, cr, sz)
 					if partErr == nil {
 						// 若 uploadFn 未消耗全部进度或读完未补齐，校准本片总字节数
 						if diff := sz - attemptBytes; diff != 0 {
@@ -203,7 +207,7 @@ func UploadPartsConcurrent(ctx context.Context, cfg ConcurrentUploadConfig, uplo
 					if attemptBytes > 0 {
 						uploadedBytes.Add(-attemptBytes)
 					}
-					if ctx.Err() != nil {
+					if runCtx.Err() != nil {
 						break
 					}
 					if cfg.ShouldRetry != nil && !cfg.ShouldRetry(partErr) {
@@ -217,6 +221,10 @@ func UploadPartsConcurrent(ctx context.Context, cfg ConcurrentUploadConfig, uplo
 						firstErr = fmt.Errorf("分片 %d/%d 上传失败: %w", partNum, partCount, partErr)
 						firstErrSet = true
 						stopNewJobs.Store(true)
+						if !cfg.KeepInflightOnFail {
+							// CK-18: 默认首错立即 cancel 兄弟 Worker，避免在途大块分片继续空耗上行带宽
+							cancel()
+						}
 					}
 					errMu.Unlock()
 					return

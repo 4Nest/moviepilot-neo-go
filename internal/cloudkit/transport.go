@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -77,7 +78,8 @@ func (d *cachedDialer) DialContext(ctx context.Context, network, addr string) (n
 		return d.dialer.DialContext(ctx, network, addr)
 	}
 
-	ips, lerr := d.lookup(ctx, host)
+	normHost := strings.ToLower(strings.TrimSpace(host))
+	ips, lerr := d.lookup(ctx, normHost)
 	if lerr != nil || len(ips) == 0 {
 		if d.checkIP != nil {
 			return nil, lerr
@@ -85,13 +87,17 @@ func (d *cachedDialer) DialContext(ctx context.Context, network, addr string) (n
 		return d.dialer.DialContext(ctx, network, addr)
 	}
 
-	var lastErr error
-	for _, ip := range ips {
-		if d.checkIP != nil {
+	// CK-05: 强 SSRF 护栏下必须先对全量解析 IP 执行预检，只要包含任一受限 IP 即整域名拒绝，严禁首 IP 拨通短路绕过。
+	if d.checkIP != nil {
+		for _, ip := range ips {
 			if cerr := d.checkIP(ip); cerr != nil {
 				return nil, cerr
 			}
 		}
+	}
+
+	var lastErr error
+	for _, ip := range ips {
 		conn, dialErr := d.dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 		if dialErr == nil {
 			return conn, nil
@@ -101,11 +107,11 @@ func (d *cachedDialer) DialContext(ctx context.Context, network, addr string) (n
 
 	// 缓存 IP 全失败时清缓存并回退一次实时解析，防上游 CDN IP 切换导致长时间失联
 	d.mu.Lock()
-	delete(d.cache, host)
+	delete(d.cache, normHost)
 	d.mu.Unlock()
 
 	if d.checkIP != nil {
-		freshIPs, ferr := d.lookup(ctx, host)
+		freshIPs, ferr := d.lookup(ctx, normHost)
 		if ferr != nil || len(freshIPs) == 0 {
 			if lastErr != nil {
 				return nil, lastErr
@@ -116,6 +122,8 @@ func (d *cachedDialer) DialContext(ctx context.Context, network, addr string) (n
 			if cerr := d.checkIP(ip); cerr != nil {
 				return nil, cerr
 			}
+		}
+		for _, ip := range freshIPs {
 			conn, dialErr := d.dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 			if dialErr == nil {
 				return conn, nil

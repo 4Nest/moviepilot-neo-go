@@ -273,7 +273,7 @@ func (c *Client) CopyFiles(ctx context.Context, fileIDs []string, destCID string
 }
 
 func (c *Client) copyFilesViaCookie(ctx context.Context, ck *CookieCredential, fileIDs []string, destCID string, priority domain.QoSPriority) error {
-	if err := c.qos.Acquire(ctx, priority, BucketAPI); err != nil {
+	if err := c.qos.Acquire(ctx, priority, BucketCookieAPI); err != nil {
 		return err
 	}
 	baseURL := strings.TrimRight(c.cfg.WebAPIBaseURL, "/")
@@ -699,7 +699,7 @@ func (c *Client) deleteTempDirAuto(ctx context.Context, dirCID string) error {
 }
 
 func (c *Client) getTempDirIDViaCookie(ctx context.Context, ck *CookieCredential, dirPath string) (string, error) {
-	if err := c.qos.Acquire(ctx, domain.QoSP2Backfill, BucketAPI); err != nil {
+	if err := c.qos.Acquire(ctx, domain.QoSP2Backfill, BucketCookieAPI); err != nil {
 		return "", err
 	}
 	baseURL := strings.TrimRight(c.cfg.WebAPIBaseURL, "/")
@@ -744,7 +744,7 @@ func (c *Client) getTempDirIDViaCookie(ctx context.Context, ck *CookieCredential
 }
 
 func (c *Client) listTempSubdirsViaCookie(ctx context.Context, ck *CookieCredential, parentCID, parentPath string) ([]FileItem, error) {
-	if err := c.qos.Acquire(ctx, domain.QoSP2Backfill, BucketAPI); err != nil {
+	if err := c.qos.Acquire(ctx, domain.QoSP2Backfill, BucketCookieAPI); err != nil {
 		return nil, err
 	}
 	baseURL := strings.TrimRight(c.cfg.WebAPIBaseURL, "/")
@@ -822,7 +822,7 @@ func (c *Client) listTempSubdirsViaCookie(ctx context.Context, ck *CookieCredent
 }
 
 func (c *Client) deleteTempDirViaCookie(ctx context.Context, ck *CookieCredential, dirCID string) error {
-	if err := c.qos.Acquire(ctx, domain.QoSP2Backfill, BucketAPI); err != nil {
+	if err := c.qos.Acquire(ctx, domain.QoSP2Backfill, BucketCookieAPI); err != nil {
 		return err
 	}
 	baseURL := strings.TrimRight(c.cfg.WebAPIBaseURL, "/")

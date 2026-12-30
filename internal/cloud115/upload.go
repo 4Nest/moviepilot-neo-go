@@ -261,29 +261,8 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 	return &cp, nil
 }
 
-// GetItem 查询指定云端路径：优先命中 5 分钟目录缓存或本地 cloud_file_cache，未命中再回源 GetItemStrict。
+// GetItem 查询指定云端路径（保持强一致回源语义，保护建目录/上传回查/删除链路不被陈旧缓存击穿，CK-02）。
 func (c *Client) GetItem(ctx context.Context, cloudPath string) (*FileItem, error) {
-	norm := normalizeCloudPath(cloudPath, false)
-	if cached, ok := c.getCachedFolder(norm); ok && cached != nil {
-		return cached, nil
-	}
-	if c != nil && c.treeStore != nil && norm != "" && norm != "/" {
-		if node, err := c.treeStore.GetByPath(ctx, c.cfg.StorageSlug, norm); err == nil && node != nil && strings.TrimSpace(node.RemoteFileID) != "" {
-			return &FileItem{
-				Storage:    c.cfg.StorageSlug,
-				FileID:     node.RemoteFileID,
-				ParentCID:  node.ParentCID,
-				PickCode:   node.PickCode,
-				Name:       path.Base(norm),
-				Path:       norm,
-				Size:       node.FileSize,
-				SHA1:       node.SHA1,
-				IsDir:      node.IsDir,
-				Extension:  strings.TrimPrefix(path.Ext(norm), "."),
-				ModifyTime: node.UpdatedAt.Unix(),
-			}, nil
-		}
-	}
 	return c.GetItemStrict(ctx, cloudPath)
 }
 
@@ -1668,12 +1647,13 @@ func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, loca
 		)
 		// 使用 cloudkit 4 并发 Worker Pool 推片（流量直连阿里云 OSS，不消耗 115 API QPS，上传提速 3x~6x）
 		concurrentParts, upErr := cloudkit.UploadPartsConcurrent(ctx, cloudkit.ConcurrentUploadConfig{
-			LocalPath:      localPath,
-			TotalSize:      fileSize,
-			PartSize:       partSize,
-			Concurrency:    4,
-			MaxRetries:     1,
-			CompletedParts: completedMap,
+			LocalPath:          localPath,
+			TotalSize:          fileSize,
+			PartSize:           partSize,
+			Concurrency:        4,
+			MaxRetries:         1,
+			KeepInflightOnFail: true,
+			CompletedParts:     completedMap,
 			ShouldRetry: func(perr error) bool {
 				var oe *OSSError
 				if errors.As(perr, &oe) && oe.Status >= 400 && oe.Status < 500 && oe.Status != 408 && oe.Status != 429 {

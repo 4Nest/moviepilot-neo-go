@@ -75,7 +75,7 @@ func (c *Client) cookieUploadTokenEndpoint() string {
 
 // doCookieAPIRequest performs one Cookie-channel WebAPI/upload request.
 func (c *Client) doCookieAPIRequest(ctx context.Context, ck *CookieCredential, method, reqURL, contentType string, body []byte, uaOverride string) ([]byte, error) {
-	if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketAPI); err != nil {
+	if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketCookieAPI); err != nil {
 		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, bytes.NewReader(body))

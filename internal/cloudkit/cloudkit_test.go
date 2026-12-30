@@ -320,3 +320,114 @@ func TestTransport_CheckIPBlocksLoopback(t *testing.T) {
 		t.Fatalf("expected loopback blocked error, got %v", err)
 	}
 }
+
+func TestCloudkit_AuditRegressions_CK05_CK13_CK16_CK17_CK18(t *testing.T) {
+	ctx := context.Background()
+
+	// CK-05: cachedDialer 必须对域名解析出的全部 IP 预检，含任一受限 IP 即整域名拒绝（不可因首 IP 拨通短路）
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	cd := newCachedDialer(time.Second, 30*time.Second, time.Minute, func(ip net.IP) error {
+		if ip.Equal(net.ParseIP("169.254.169.254")) {
+			return errors.New("restricted link-local ip")
+		}
+		return nil
+	})
+	cd.mu.Lock()
+	cd.cache["evil.example.com"] = dnsCacheEntry{
+		ips:       []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("169.254.169.254")},
+		expiresAt: time.Now().Add(time.Minute),
+	}
+	cd.mu.Unlock()
+	if conn, derr := cd.DialContext(ctx, "tcp", net.JoinHostPort("EVIL.EXAMPLE.COM", port)); derr == nil {
+		_ = conn.Close()
+		t.Fatal("CK-05: expected DialContext rejected when any resolved IP is restricted")
+	} else if !strings.Contains(derr.Error(), "restricted link-local ip") {
+		t.Fatalf("CK-05: unexpected error: %v", derr)
+	}
+
+	// CK-13: QuotaCache.Invalidate 递增失效代际，在途旧 fetch 不可回填覆盖新状态
+	qc := NewQuotaCache[int](60 * time.Second)
+	fetchStarted := make(chan struct{})
+	releaseOld := make(chan struct{})
+	var fetchCalls atomic.Int32
+	doneOld := make(chan int, 1)
+	go func() {
+		v, _ := qc.GetOrFetch(ctx, 1, func(context.Context) (int, error) {
+			fetchCalls.Add(1)
+			close(fetchStarted)
+			<-releaseOld
+			return 100, nil
+		})
+		doneOld <- v
+	}()
+	<-fetchStarted
+	qc.Invalidate()
+	close(releaseOld)
+	<-doneOld
+	gotFresh, err := qc.GetOrFetch(ctx, 1, func(context.Context) (int, error) {
+		fetchCalls.Add(1)
+		return 200, nil
+	})
+	if err != nil || gotFresh != 200 || fetchCalls.Load() != 2 {
+		t.Fatalf("CK-13: expected stale inflight fetch not cached after Invalidate, got=%d calls=%d err=%v", gotFresh, fetchCalls.Load(), err)
+	}
+
+	// CK-16: LinkCache.Get 携带滞后旧 credGen 查询不得误删新账号写入的有效缓存
+	now := time.Unix(1_700_000_000, 0)
+	lc := NewLinkCache(4, 30*time.Second)
+	lc.SetNowFunc(func() time.Time { return now })
+	lc.Put("k-file", 2, domain.CloudDirectLink{URL: "https://cdn/acct2", ExpiresAt: now.Add(10 * time.Minute)})
+	if _, ok := lc.Get("k-file", 1, false); ok {
+		t.Fatal("CK-16: stale credGen=1 must miss")
+	}
+	if got, ok := lc.Get("k-file", 2, false); !ok || got.URL != "https://cdn/acct2" {
+		t.Fatalf("CK-16: valid credGen=2 cache was deleted by stale credGen=1 Get: ok=%v got=%+v", ok, got)
+	}
+
+	// CK-17: AdaptiveLimiter.RecordThrottle 对低速桶 (<0.5 QPS) 不可反向提速至 0.5 QPS
+	lim := NewAdaptiveLimiter(0.2, 1)
+	lim.SetBucketRate("slow", 0.2, 1)
+	lim.RecordThrottle("slow", 10*time.Millisecond)
+	if q := lim.BucketQPS("slow"); q > 0.2 || q <= 0 {
+		t.Fatalf("CK-17: low-QPS bucket (0.2) must slow down on 429, not speed up; got %.3f", q)
+	}
+
+	// CK-18: UploadPartsConcurrent 默认首片不可重试失败应立即取消兄弟 Worker 上下文
+	tmp := filepath.Join(t.TempDir(), "ck18.bin")
+	if err := os.WriteFile(tmp, bytes.Repeat([]byte("A"), 4*64*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var siblingCanceled atomic.Bool
+	part2Started := make(chan struct{})
+	_, uerr := UploadPartsConcurrent(ctx, ConcurrentUploadConfig{
+		LocalPath:   tmp,
+		TotalSize:   4 * 64 * 1024,
+		PartSize:    64 * 1024,
+		Concurrency: 2,
+		MaxRetries:  1,
+		ShouldRetry: func(error) bool { return false },
+	}, func(pCtx context.Context, partNumber int, _ io.Reader, _ int64) (string, error) {
+		if partNumber == 2 {
+			close(part2Started)
+			<-pCtx.Done()
+			siblingCanceled.Store(true)
+			return "", pCtx.Err()
+		}
+		if partNumber == 1 {
+			select {
+			case <-part2Started:
+			case <-time.After(time.Second):
+			}
+			return "", errors.New("fatal part 1 error")
+		}
+		return "ok", nil
+	})
+	if uerr == nil || !siblingCanceled.Load() {
+		t.Fatalf("CK-18: expected fatal part error to cancel sibling worker ctx, err=%v siblingCanceled=%v", uerr, siblingCanceled.Load())
+	}
+}

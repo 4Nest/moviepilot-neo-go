@@ -238,15 +238,20 @@ func (p *MediaInfoProber) ProbeLocalAndPersist(ctx context.Context, localVideoPa
 // ProbeFile 探测单个本地媒体文件（支持 mediainfo -> ffprobe -> 内置容器头快速解析三级降级）。
 // 对纯文本 .strm 索引文件直接拒绝探测，严禁对其拉起 mediainfo/ffprobe 子进程或触发内部 URL 请求。
 func (p *MediaInfoProber) ProbeFile(ctx context.Context, filePath string) (*domain.StrmMediaInfo, error) {
+	info, _, err := p.probeFileDetail(ctx, filePath)
+	return info, err
+}
+
+func (p *MediaInfoProber) probeFileDetail(ctx context.Context, filePath string) (info *domain.StrmMediaInfo, lightweight bool, err error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if strings.EqualFold(filepath.Ext(strings.TrimSpace(filePath)), ".strm") {
-		return nil, fmt.Errorf("跳过 .strm 索引文件的流媒体探测: %s", filepath.Base(filePath))
+		return nil, false, fmt.Errorf("跳过 .strm 索引文件的流媒体探测: %s", filepath.Base(filePath))
 	}
 	fi, err := os.Stat(filePath)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	timeout := p.ProbeTimeout
 	if timeout <= 0 {
@@ -259,36 +264,37 @@ func (p *MediaInfoProber) ProbeFile(ctx context.Context, filePath string) (*doma
 	if p.MediaInfoBin != "" {
 		info, perr := p.probeWithMediaInfo(probeCtx, filePath, fi.Size())
 		if perr == nil && info != nil && len(info.Streams) > 0 {
-			return info, nil
+			return info, false, nil
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 		if probeCtx.Err() != nil {
-			return nil, fmt.Errorf("mediainfo 探测超时: %w", probeCtx.Err())
+			return nil, false, fmt.Errorf("mediainfo 探测超时: %w", probeCtx.Err())
 		}
 	}
 	// 2. 降级 ffprobe
 	if p.FFprobeBin != "" {
 		info, perr := p.probeWithFFprobe(probeCtx, filePath, fi.Size())
 		if perr == nil && info != nil && len(info.Streams) > 0 {
-			return info, nil
+			return info, false, nil
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 		if probeCtx.Err() != nil {
-			return nil, fmt.Errorf("ffprobe 探测超时: %w", probeCtx.Err())
+			return nil, false, fmt.Errorf("ffprobe 探测超时: %w", probeCtx.Err())
 		}
 	}
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, false, ctx.Err()
 	}
 	if probeCtx.Err() != nil {
-		return nil, probeCtx.Err()
+		return nil, false, probeCtx.Err()
 	}
 	// 3. 轻量纯 Go 容器头兜底（MKV/EBML、MP4/ISOBMFF、TS），确保测试或最小容器环境也能毫秒级产出结构
-	return probeLightweightHeader(filePath, fi.Size())
+	lwInfo, lwErr := probeLightweightHeader(filePath, fi.Size())
+	return lwInfo, lwErr == nil, lwErr
 }
 
 func hasNonASCII(s string) bool {
@@ -1044,8 +1050,10 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 		return pPath, d, "", nil
 	}
 
-	// 两段式最小 Range 探测：优先拉取首 256 KiB（90%+ MKV/MP4 可一次解析，流量降 93%），
-	// 仅在首 256 KiB 解析不足且未读完整个文件时才按需扩容至 headBytes（默认 4 MiB）复探。
+	// 两段式最小 Range 探测：优先拉取首 256 KiB（90%+ faststart MP4/MKV 可一次完整解析，流量降 93%）；
+	// CK-01: 若存在外部 mediainfo/ffprobe 但首 256 KiB 仅落入轻量魔数兜底（头部截断未能解出真实流/分辨率/时长），
+	// 或直接解析失败，且尚未读完整个文件时，强制扩容至 headBytes（默认 4 MiB）重探。
+	hasExternalProber := p.MediaInfoBin != "" || p.FFprobeBin != ""
 	firstLimit := headBytes
 	if headBytes > fastProbeBytes {
 		firstLimit = fastProbeBytes
@@ -1057,9 +1065,10 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 		}
 		return fail(stage, fetchErr)
 	}
-	info, err := p.ProbeFile(ctx, tmpPath)
+	info, lightweight, err := p.probeFileDetail(ctx, tmpPath)
 	_ = os.Remove(tmpPath)
-	if err != nil && firstLimit < headBytes && diag.BytesRead >= firstLimit {
+	needExpand := err != nil || (lightweight && hasExternalProber)
+	if needExpand && firstLimit < headBytes && diag.BytesRead >= firstLimit {
 		tmpPath2, diag2, stage2, fetchErr2 := fetchRangeToTemp(headBytes)
 		if fetchErr2 != nil {
 			if diag2.HTTPStatus > 0 || diag2.BytesRead > 0 {
@@ -1067,13 +1076,14 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 			}
 			return fail(stage2, fetchErr2)
 		}
-		info, err = p.ProbeFile(ctx, tmpPath2)
+		info, lightweight, err = p.probeFileDetail(ctx, tmpPath2)
 		_ = os.Remove(tmpPath2)
 		diag = diag2
 	}
 	if err != nil {
 		return failWithDiag("probe_file", fmt.Errorf("%w [%s]", err, diag.summary()), &diag)
 	}
+	_ = lightweight
 	info.StorageSlug = normalizeRedirectStorageSlug(rec.StorageSlug)
 	if info.StorageSlug == "" {
 		info.StorageSlug = "u115"

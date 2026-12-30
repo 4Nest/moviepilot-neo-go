@@ -1443,7 +1443,7 @@ func (c *Client) snapShareLevel(ctx context.Context, shareCode, receiveCode, cid
 	offset := 0
 	for {
 		// HUNT2-07：每页 HTTP 请求前均经过 QoS 限流与 CloudGuard 熔断校验，杜绝第 2 页起绕过限流
-		if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketAPI); err != nil {
+		if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketCookieAPI); err != nil {
 			return nil, err
 		}
 		u := fmt.Sprintf("%s/share/snap?share_code=%s&receive_code=%s&cid=%s&offset=%d&limit=200",
@@ -1580,7 +1580,7 @@ func (c *Client) ReceiveShareFiles(ctx context.Context, shareCode, receiveCode s
 		}
 		return ErrChannelUnavailable
 	}
-	if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketAPI); err != nil {
+	if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketCookieAPI); err != nil {
 		return err
 	}
 

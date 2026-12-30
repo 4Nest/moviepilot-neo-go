@@ -238,9 +238,14 @@ func (l *AdaptiveLimiter) RecordThrottle(bucket string, retryAfter time.Duration
 	l.mu.Lock()
 	b := l.getOrInitLocked(bucket, now)
 	if b.effectiveQPS > 0 {
+		// CK-17: 低速桶（targetQPS < 0.5）遇 429 必须严格降速而非反向抬升至 0.5 QPS
+		minFloor := 0.5
+		if b.targetQPS > 0 && b.targetQPS*0.5 < minFloor {
+			minFloor = math.Max(0.05, b.targetQPS*0.5)
+		}
 		nextQPS := b.effectiveQPS * 0.5
-		if nextQPS < 0.5 {
-			nextQPS = 0.5
+		if nextQPS < minFloor {
+			nextQPS = minFloor
 		}
 		b.effectiveQPS = nextQPS
 		b.burst = effectiveBurstForQPS(nextQPS, b.burst)

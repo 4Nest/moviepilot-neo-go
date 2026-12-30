@@ -64,16 +64,13 @@ func (c *Client) ListCloudDir(ctx context.Context, parentID, parentPath string) 
 	return out, nil
 }
 
-// GetCloudItem 实现 domain.CloudDriver（优先命中缓存，未命中再回源）。
+// GetCloudItem 实现 domain.CloudDriver（严格校验 45s TTL 与 credGen，过期自动回源，CK-10）。
 func (c *Client) GetCloudItem(ctx context.Context, cloudPath string) (*domain.CloudItem, error) {
 	norm := normalizeCloudPath(cloudPath)
-	c.cacheMu.RLock()
-	if it, ok := c.pathIndex[norm]; ok {
-		c.cacheMu.RUnlock()
-		d := toDomainCloudItem(it)
+	if it, ok := c.lookupCachedItemByPath(norm); ok && it != nil {
+		d := toDomainCloudItem(*it)
 		return &d, nil
 	}
-	c.cacheMu.RUnlock()
 	return c.GetCloudItemStrict(ctx, norm)
 }
 

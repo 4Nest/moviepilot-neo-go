@@ -178,6 +178,28 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 		}, nil
 	}
 
+	// CK-15: 正式上传在 /file/create 创建会话后，若后续分片 PUT 或 /file/complete 失败，
+	// 必须主动回收未完成的孤儿条目，防止紧随其后的同名重试永久命中 fileRenameMode=refuse (FILE_EXISTS)。
+	uploadCompleted := false
+	defer func() {
+		if uploadCompleted || isProtectedRootID(fileID, cred) {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		_, terr := c.mobileDo(cleanupCtx, cred.Authorization, cred.APIHost+"/recyclebin/batchTrash", object{
+			"fileIds": []string{fileID},
+		}, false)
+		cancel()
+		if terr != nil {
+			if c.logger != nil {
+				c.logger.WarnContext(ctx, "移动云盘上传失败后清理孤儿上传会话失败",
+					"file_id", fileID, "name", targetName, "error", terr.Error())
+			}
+		} else {
+			c.invalidatePathPrefix(parentPath)
+		}
+	}()
+
 	uploadID := strVal(data["uploadId"])
 	if totalParts > 0 && uploadID == "" {
 		return nil, &CloudError{Kind: "protocol", Code: "missing_upload_id", Message: "移动云盘创建上传任务未返回 uploadId"}
@@ -305,6 +327,7 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 	if err != nil {
 		return nil, err
 	}
+	uploadCompleted = true
 
 	c.invalidatePathPrefix(parentPath)
 	c.quotaCache.Invalidate()

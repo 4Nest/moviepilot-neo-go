@@ -1463,10 +1463,12 @@ func (a *cloudExecAdapter) MoveCloudFile(ctx context.Context, storageSlug, remot
 		}
 		if matchedItem != nil {
 			res.FileSize = matchedItem.Size
-			if strings.TrimSpace(matchedItem.Path) != "" {
-				res.CloudPath = path.Clean("/" + strings.TrimLeft(strings.TrimSpace(matchedItem.Path), "/"))
-			} else if strings.TrimSpace(matchedItem.Name) != "" {
+			// CK-09: 目标相对目录 normDir 已知，优先基于 normDir + Name 构造相对 CloudPath，
+			// 避免配置 RootID 时 GetFileDetail 返回的全局 location 覆盖污染 treeStore 路径。
+			if strings.TrimSpace(matchedItem.Name) != "" {
 				res.CloudPath = path.Join(normDir, strings.TrimSpace(matchedItem.Name))
+			} else if strings.TrimSpace(matchedItem.Path) != "" {
+				res.CloudPath = path.Clean("/" + strings.TrimLeft(strings.TrimSpace(matchedItem.Path), "/"))
 			}
 		}
 		if ts := a.resolveTreeStore(); ts != nil {

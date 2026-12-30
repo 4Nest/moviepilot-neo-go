@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
@@ -195,5 +196,58 @@ func TestMultiCloud_E2E_GuangyaTreeSync_DetailAudit_PooledMediaInfo_Registry(t *
 	if rangeReqBytes.Load() != 2*262144 || mediaServeCnt.Load() != 2 {
 		t.Fatalf("expected 2 minimal 256KiB Range probes (total 512KiB, not 8MiB), bytes=%d reqs=%d",
 			rangeReqBytes.Load(), mediaServeCnt.Load())
+	}
+}
+
+func TestCloudGuangya_CK09_MoveCloudFilePreservesRelativePathUnderRootID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/userres/v1/file/get_file_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"total": 1,
+					"list": []map[string]any{
+						{"fileId": "dir-movies", "parentId": "safe-root", "fileName": "Movies", "resType": 2},
+					},
+				},
+			})
+		case "/nd.bizuserres.s/v1/file/move_file":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"taskId": "task-1"}})
+		case "/nd.bizuserres.s/v1/get_task_status":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"status": 2}})
+		case "/userres/v1/file/get_file_detail":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"location": "/MediaRoot/Movies",
+					"fileInfo": map[string]any{
+						"fileId": "file-moved-1", "parentId": "dir-movies",
+						"fileName": "Demo.2026.mkv", "fileSize": 4096, "resType": 1,
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	gyCli := cloudguangya.NewClient(cloudguangya.Config{APIBaseURL: srv.URL, AllowAnyHost: true, RateInterval: -1})
+	gyCli.SyncCredential(cloudguangya.Credential{AccessToken: "gy-at", RootID: "safe-root"})
+	ts := cloud115.NewMemoryTreeStore()
+	adapter := &cloudExecAdapter{cGuangya: gyCli, treeStore: ts}
+
+	ctx := context.Background()
+	res, err := adapter.MoveCloudFile(ctx, "guangya", "file-moved-1", "/Movies")
+	if err != nil {
+		t.Fatalf("CK-09: MoveCloudFile failed: %v", err)
+	}
+	if res.CloudPath != "/Movies/Demo.2026.mkv" {
+		t.Fatalf("CK-09: expected relative CloudPath /Movies/Demo.2026.mkv, got %q", res.CloudPath)
+	}
+	node, err := ts.GetByFileID(ctx, "guangya", "file-moved-1")
+	if err != nil || node == nil || node.CloudPath != "/Movies/Demo.2026.mkv" {
+		t.Fatalf("CK-09: treeStore must store relative CloudPath /Movies/Demo.2026.mkv, got=%+v err=%v", node, err)
 	}
 }
