@@ -2208,7 +2208,9 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 	message := "ok"
 	var warnings []string
 	if addRes != nil && strings.TrimSpace(addRes.Warning) != "" {
-		warnings = append(warnings, strings.TrimSpace(addRes.Warning))
+		if cleanWarn := pluginhost.SanitizeDownloaderBridgeError(addRes.Warning); cleanWarn != "" {
+			warnings = append(warnings, cleanWarn)
+		}
 	}
 
 	rechecked := false
@@ -2217,7 +2219,12 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 			if errors.Is(err, downloader.ErrActionUnsupported) {
 				warnings = append(warnings, fmt.Sprintf("种子已添加至目标下载器 %s，但目标驱动不支持显式 recheck", dstName))
 			} else {
-				return nil, fmt.Errorf("种子已添加至目标下载器 %s，但触发 recheck 失败: %w", dstName, err)
+				// 种子已写入目标下载器，不得丢弃 targetHash 退化为裸错误；统一返回结构化部分成功响应并附脱敏告警。
+				cleanErr := pluginhost.SanitizeDownloaderBridgeError(err.Error())
+				if cleanErr == "" {
+					cleanErr = "未知错误"
+				}
+				warnings = append(warnings, fmt.Sprintf("种子已添加至目标下载器 %s，但触发 recheck 失败: %s", dstName, cleanErr))
 			}
 		} else {
 			rechecked = true
