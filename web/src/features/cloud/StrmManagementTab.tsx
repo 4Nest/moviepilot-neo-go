@@ -73,6 +73,14 @@ export interface StrmSyncMappingItem {
   enabled: boolean
   auto_sync: boolean
   directory_name?: string
+  emby_server?: string
+}
+
+interface StrmEmbyServerOption {
+  name: string
+  type: string
+  enabled?: boolean
+  strm_only?: boolean
 }
 
 interface StrmGenerateStatus {
@@ -88,6 +96,7 @@ interface StrmGenerateStatus {
   unchanged: number
   skipped_bdmv: number
   skipped_staging: number
+  skipped_filtered: number
   cleaned_orphans: number
   errors: number
   last_error?: string
@@ -96,6 +105,8 @@ interface StrmGenerateStatus {
 interface StrmOverviewData {
   config?: {
     strm_output_dir?: string
+    default_emby_server?: string
+    emby_servers?: StrmEmbyServerOption[]
   }
   mappings?: StrmSyncMappingItem[]
   custom_mappings?: StrmSyncMappingItem[]
@@ -181,17 +192,20 @@ interface PendingGenerateRequest {
   storageSlug?: string
   cloudDir?: string
   strmDir?: string
+  embyServer?: string
   mode: 'overwrite' | 'sync_clean'
 }
 
 interface StrmManagementTabProps {
   lastSyncAt?: string | null
-  onOpenCleanOrphan: () => void
+  onOpenCleanOrphan: (server?: string) => void
   onTriggerLifeEvent: () => void
   lifeEventPending: boolean
-  onTriggerAudit: () => void
+  onTriggerAudit: (server?: string) => void
   auditPending: boolean
 }
+
+const ALL_STRM_SERVERS = '__all_emby__'
 
 export function StrmManagementTab({
   lastSyncAt,
@@ -215,6 +229,7 @@ export function StrmManagementTab({
   const [statusFilter, setStatusFilter] = useState<'all' | 'ready' | 'pending' | 'failed'>('all')
   const [strmPage, setStrmPage] = useState(0)
   const [genMode, setGenMode] = useState<StrmGenMode>('incremental')
+  const [strmServer, setStrmServer] = useState('')
 
   const clearSearchTimer = useCallback(() => {
     if (searchTimerRef.current !== null) {
@@ -260,6 +275,7 @@ export function StrmManagementTab({
   const [newMapName, setNewMapName] = useState('')
   const [newMapCloudDir, setNewMapCloudDir] = useState('')
   const [newMapStrmDir, setNewMapStrmDir] = useState('')
+  const [newMapEmbyServer, setNewMapEmbyServer] = useState('')
   const [pathPickerTarget, setPathPickerTarget] = useState<'cloud' | 'local' | null>(null)
 
   // 单条安全删除、映射移除与破坏性生成二次确认、行级忙碌状态
@@ -270,18 +286,24 @@ export function StrmManagementTab({
   const [generatingMappingId, setGeneratingMappingId] = useState<string | null>(null)
 
   const overviewQ = useQuery({
-    queryKey: ['cloud', 'strm', 'overview'],
+    queryKey: ['cloud', 'strm', 'overview', strmServer],
     queryFn: async () => {
-      const res = await api.get<{ data?: StrmOverviewData }>('cloud/strm/overview')
+      const res = await api.get<{ data?: StrmOverviewData }>('cloud/strm/overview', {
+        server: strmServer || undefined,
+      })
       return res?.data || {}
     },
+    placeholderData: previousData => previousData,
     refetchInterval: query => (query.state.data?.generate_status?.running ? 2000 : 12000),
   })
 
   const auditQ = useQuery({
-    queryKey: ['cloud', 'strm', 'audit'],
+    queryKey: ['cloud', 'strm', 'audit', strmServer],
     queryFn: async () => {
-      const res = await api.get<{ libraries?: RawStrmSubLibraryAudit[]; data?: RawStrmSubLibraryAudit[] }>('cloud/strm/audit')
+      const res = await api.get<{ libraries?: RawStrmSubLibraryAudit[]; data?: RawStrmSubLibraryAudit[] }>(
+        'cloud/strm/audit',
+        { server: strmServer || undefined },
+      )
       return res?.libraries || res?.data || (Array.isArray(res) ? (res as RawStrmSubLibraryAudit[]) : [])
     },
   })
@@ -289,7 +311,7 @@ export function StrmManagementTab({
   const defaultQueryRetry = queryClient.getDefaultOptions().queries?.retry
 
   const strmRecordsQ = useQuery({
-    queryKey: ['cloud', 'strm', 'records', debouncedSearch, statusFilter, strmPage],
+    queryKey: ['cloud', 'strm', 'records', strmServer, debouncedSearch, statusFilter, strmPage],
     retry:
       defaultQueryRetry === false || defaultQueryRetry === 0
         ? false
@@ -316,6 +338,7 @@ export function StrmManagementTab({
             status: statusFilter === 'all' ? undefined : statusFilter,
             limit: STRM_PAGE_SIZE + 1,
             offset: strmPage * STRM_PAGE_SIZE,
+            server: strmServer || undefined,
           },
           { signal: controller.signal },
         )
@@ -349,12 +372,13 @@ export function StrmManagementTab({
   }, [strmRecordsQ.isSuccess, strmRecordsQ.isFetching, strmItems.length, strmPage])
 
   const generateMut = useMutation({
-    mutationFn: (vars: { mappingId?: string; storageSlug?: string; cloudDir?: string; strmDir?: string; mode: string }) =>
+    mutationFn: (vars: { mappingId?: string; storageSlug?: string; cloudDir?: string; strmDir?: string; embyServer?: string; mode: string }) =>
       api.post<ApiWriteResult>('cloud/strm/generate', {
         storage_slug: vars.storageSlug || undefined,
         cloud_dir: vars.cloudDir || undefined,
         strm_dir: vars.strmDir || undefined,
         mode: vars.mode,
+        server: vars.embyServer || strmServer || undefined,
       }),
     onMutate: vars => setGeneratingMappingId(vars.mappingId || '__all__'),
     onSuccess: res => {
@@ -461,6 +485,7 @@ export function StrmManagementTab({
   const gen = overview?.generate_status
   const mappings = overview?.mappings || []
   const customMappings = overview?.custom_mappings || []
+  const embyServers = overview?.config?.emby_servers || []
   const totalStrm = overview?.total_strm ?? 0
   const miReady = overview?.mediainfo_ready ?? 0
   const miPending = overview?.mediainfo_pending ?? 0
@@ -500,6 +525,7 @@ export function StrmManagementTab({
         strm_dir: newMapStrmDir.trim(),
         enabled: true,
         auto_sync: true,
+        emby_server: newMapEmbyServer || undefined,
       },
     ])
   }
@@ -518,6 +544,7 @@ export function StrmManagementTab({
         storageSlug: target?.storage_slug,
         cloudDir: target?.cloud_dir,
         strmDir: target?.strm_dir,
+        embyServer: target?.emby_server,
         mode: genMode,
       })
       return
@@ -528,6 +555,7 @@ export function StrmManagementTab({
       storageSlug: target?.storage_slug,
       cloudDir: target?.cloud_dir,
       strmDir: target?.strm_dir,
+      embyServer: target?.emby_server,
       mode: genMode,
     })
   }
@@ -545,6 +573,26 @@ export function StrmManagementTab({
             </span>
           </div>
           <div className="flex items-center gap-2 flex-wrap shrink-0">
+            <div className="w-44">
+              <Select
+                size="sm"
+                aria-label="STRM 目标 Emby 服务器"
+                value={strmServer || ALL_STRM_SERVERS}
+                onValueChange={val => {
+                  setStrmServer(val === ALL_STRM_SERVERS ? '' : val)
+                  setStrmPage(0)
+                  setStrmSearch('')
+                  setDebouncedSearch('')
+                }}
+                options={[
+                  { value: ALL_STRM_SERVERS, label: '全部 Emby 服务器' },
+                  ...embyServers.map(s => ({
+                    value: s.name,
+                    label: `${s.name}${s.strm_only ? '（仅 STRM）' : ''}`,
+                  })),
+                ]}
+              />
+            </div>
             <div className="w-32">
               <Select
                 size="sm"
@@ -615,11 +663,11 @@ export function StrmManagementTab({
                     <span>重试失败 MediaInfo ({miFailed})</span>
                   </DropdownMenuItem>
                 )}
-                <DropdownMenuItem disabled={auditPending} onSelect={onTriggerAudit}>
+                <DropdownMenuItem disabled={auditPending} onSelect={() => onTriggerAudit(strmServer || undefined)}>
                   <Activity />
                   <span>巡检死链与孤立文件</span>
                 </DropdownMenuItem>
-                <DropdownMenuItem danger disabled={auditPending} onSelect={onOpenCleanOrphan}>
+                <DropdownMenuItem danger disabled={auditPending} onSelect={() => onOpenCleanOrphan(strmServer || undefined)}>
                   <Trash2 />
                   <span>清理失效 STRM</span>
                 </DropdownMenuItem>
@@ -728,7 +776,7 @@ export function StrmManagementTab({
                 {auditSummary.hasIssue ? (
                   <button
                     type="button"
-                    onClick={onOpenCleanOrphan}
+                    onClick={() => onOpenCleanOrphan(strmServer || undefined)}
                     className="mp-touch-target mp-text-ui font-medium text-[var(--status-err)] hover:underline cursor-pointer"
                   >
                     清理失效
@@ -773,6 +821,7 @@ export function StrmManagementTab({
                 <span>更新 {gen.updated}</span>
                 <span>未变 {gen.unchanged}</span>
                 {gen.skipped_bdmv > 0 && <span>跳过 BDMV {gen.skipped_bdmv}</span>}
+                {gen.skipped_filtered > 0 && <span>过滤跳过 {gen.skipped_filtered}</span>}
                 {gen.cleaned_orphans > 0 && <span className="text-[var(--status-warn)]">清孤儿 {gen.cleaned_orphans}</span>}
                 {gen.errors > 0 && <span className="text-[var(--status-err)]">错误 {gen.errors}</span>}
               </div>
@@ -816,7 +865,12 @@ export function StrmManagementTab({
                 size="xs"
                 variant="secondary"
                 className="mp-touch-target"
-                onClick={() => setAddMappingOpen(true)}
+                onClick={() => {
+                  setNewMapEmbyServer(
+                    strmServer || overview?.config?.default_emby_server || embyServers[0]?.name || '',
+                  )
+                  setAddMappingOpen(true)
+                }}
               >
                 <FolderPlus className="h-3 w-3" />
                 添加目录
@@ -863,6 +917,11 @@ export function StrmManagementTab({
                       <Badge tone={m.source === 'directory' ? 'accent' : 'neutral'}>
                         {m.source === 'directory' ? '整理目录' : '自定义'}
                       </Badge>
+                      {(m.emby_server || overview?.config?.default_emby_server) && (
+                        <Badge tone="info">
+                          {m.emby_server || overview?.config?.default_emby_server}
+                        </Badge>
+                      )}
                       {!m.enabled && <Badge tone="warn">已停用</Badge>}
                     </div>
                     <div
@@ -1183,6 +1242,23 @@ export function StrmManagementTab({
               <Label htmlFor={`${idPrefix}-map-name`}>名称（可选）</Label>
               <Input id={`${idPrefix}-map-name`} value={newMapName} onChange={e => setNewMapName(e.target.value)} placeholder="例如 4K 电影库" />
             </div>
+            {embyServers.length > 0 && (
+              <div>
+                <Label htmlFor={`${idPrefix}-map-emby-server`}>目标 Emby 服务器</Label>
+                <Select
+                  id={`${idPrefix}-map-emby-server`}
+                  value={newMapEmbyServer}
+                  onValueChange={setNewMapEmbyServer}
+                  options={embyServers.map(s => ({
+                    value: s.name,
+                    label: `${s.name}${s.strm_only ? '（仅 STRM）' : ''}`,
+                  }))}
+                />
+                <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
+                  仅决定生成/清理后刷新哪台 Emby，并用于 STRM 按服务器筛选；不会把该目录加入下载或整理流程。
+                </p>
+              </div>
+            )}
             <div>
               <Label htmlFor={`${idPrefix}-map-cloud-dir`}>云盘目录</Label>
               <div className="flex items-center gap-1.5">
@@ -1324,6 +1400,7 @@ export function StrmManagementTab({
             storageSlug: pendingGenerate.storageSlug,
             cloudDir: pendingGenerate.cloudDir,
             strmDir: pendingGenerate.strmDir,
+            embyServer: pendingGenerate.embyServer,
             mode: pendingGenerate.mode,
           })
         }}

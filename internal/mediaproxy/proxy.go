@@ -41,21 +41,21 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 `
 
 var (
-	rePlaybackInfoPath = regexp.MustCompile(`(?i)^/(?:emby/)?items/([^/]+)/playbackinfo$`)
-	reVideoStreamPath  = regexp.MustCompile(`(?i)^/(?:emby/)?(?:videos/([^/]+)/(?:stream|original)(?:\.[^/]+)?|items/([^/]+)/download)$`)
-	reUserItemDetail   = regexp.MustCompile(`(?i)^/(?:emby/)?users/[^/]+/items/([^/]+)$`)
-	rePlayingProgress  = regexp.MustCompile(`(?i)^/(?:emby/)?sessions/playing/progress$`)
-	reImagePath        = regexp.MustCompile(`(?i)^/(?:emby/)?items/[^/]+/images/[^/]+(?:/[^/]+)?$`)
-	reSubtitlePath     = regexp.MustCompile(`(?i)^/(?:emby/)?videos/[^/]+/[^/]+/subtitles/\d+(?:/\d+)?/stream\.([^/?]+)$`)
-	reSRTTimeLine      = regexp.MustCompile(`^(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})`)
-	reBlankLineSplit   = regexp.MustCompile(`\n[ \t]*\n+`)
-	reSRTItalicOpen    = regexp.MustCompile(`(?i)<i(?:\s[^>]*)?>`)
-	reSRTItalicClose   = regexp.MustCompile(`(?i)</i>`)
-	reSRTBoldOpen      = regexp.MustCompile(`(?i)<b(?:\s[^>]*)?>`)
-	reSRTBoldClose     = regexp.MustCompile(`(?i)</b>`)
-	reSRTUnderOpen     = regexp.MustCompile(`(?i)<u(?:\s[^>]*)?>`)
-	reSRTUnderClose    = regexp.MustCompile(`(?i)</u>`)
-	reSRTHtmlTag       = regexp.MustCompile(`</?[A-Za-z][^>]*>`)
+	rePlaybackInfoPath     = regexp.MustCompile(`(?i)^/(?:emby/)?items/([^/]+)/playbackinfo$`)
+	reVideoStreamPath      = regexp.MustCompile(`(?i)^/(?:emby/)?(?:videos/([^/]+)/(?:stream|original)(?:\.[^/]+)?|items/([^/]+)/download)$`)
+	reUserItemDetail       = regexp.MustCompile(`(?i)^/(?:emby/)?users/[^/]+/items/([^/]+)$`)
+	rePlayingProgress      = regexp.MustCompile(`(?i)^/(?:emby/)?sessions/playing/progress$`)
+	reImagePath            = regexp.MustCompile(`(?i)^/(?:emby/)?items/[^/]+/images/[^/]+(?:/[^/]+)?$`)
+	reSubtitlePath         = regexp.MustCompile(`(?i)^/(?:emby/)?videos/[^/]+/[^/]+/subtitles/\d+(?:/\d+)?/stream\.([^/?]+)$`)
+	reSRTTimeLine          = regexp.MustCompile(`^(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})`)
+	reBlankLineSplit       = regexp.MustCompile(`\n[ \t]*\n+`)
+	reSRTItalicOpen        = regexp.MustCompile(`(?i)<i(?:\s[^>]*)?>`)
+	reSRTItalicClose       = regexp.MustCompile(`(?i)</i>`)
+	reSRTBoldOpen          = regexp.MustCompile(`(?i)<b(?:\s[^>]*)?>`)
+	reSRTBoldClose         = regexp.MustCompile(`(?i)</b>`)
+	reSRTUnderOpen         = regexp.MustCompile(`(?i)<u(?:\s[^>]*)?>`)
+	reSRTUnderClose        = regexp.MustCompile(`(?i)</u>`)
+	reSRTHtmlTag           = regexp.MustCompile(`</?[A-Za-z][^>]*>`)
 	reBaseHTMLCrossOrg     = regexp.MustCompile(`(?i)(\.crossOrigin\s*=\s*["']anonymous["']|crossorigin\s*=\s*["']anonymous["'])`)
 	reGetCrossOriginHeader = regexp.MustCompile(`(?i)(getCrossOriginValue\s*(?:[:=]\s*function\s*)?\([^)]*\)\s*)\{`)
 	reSetAttrCrossOrigin   = regexp.MustCompile(`(?i)setAttribute\(\s*(?:"crossorigin"|'crossorigin')\s*,\s*(?:"anonymous"|'anonymous')\s*\)`)
@@ -171,6 +171,16 @@ func (p *Proxy) RegisterCaches(reg *cache.Registry) func() {
 	if p == nil || reg == nil {
 		return func() {}
 	}
+	// 多实例共享同一个 cache.Registry 时必须按实例隔离桶名，否则后注册实例会覆盖前者。
+	scope := strings.TrimSpace(p.cfg.ServerName)
+	if scope == "" {
+		scope = strings.TrimSpace(p.cfg.ListenAddr)
+	}
+	if scope == "" {
+		scope = "default"
+	}
+	suffix := ":" + scope
+	labelSuffix := " · " + scope
 	var unregs []func()
 	add := func(b cache.Bucket) {
 		if b != nil {
@@ -178,13 +188,13 @@ func (p *Proxy) RegisterCaches(reg *cache.Registry) func() {
 		}
 	}
 	if p.linkCache != nil {
-		add(p.linkCache.AsBucket("mediaproxy:links", "Neo-Warp 302 直链缓存"))
+		add(p.linkCache.AsBucket("mediaproxy:links"+suffix, "Neo-Warp 302 直链缓存"+labelSuffix))
 	}
 	if p.imageCache != nil {
-		add(p.imageCache.AsBucket("mediaproxy:images", "Neo-Warp 图片边缘缓存"))
+		add(p.imageCache.AsBucket("mediaproxy:images"+suffix, "Neo-Warp 图片边缘缓存"+labelSuffix))
 	}
 	if p.subtitleCache != nil {
-		add(p.subtitleCache.AsBucket("mediaproxy:subtitles", "Neo-Warp 字幕边缘缓存"))
+		add(p.subtitleCache.AsBucket("mediaproxy:subtitles"+suffix, "Neo-Warp 字幕边缘缓存"+labelSuffix))
 	}
 	return func() {
 		for _, fn := range unregs {
@@ -564,7 +574,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqPath := r.URL.Path
 
 	// 3. GET/HEAD /Videos/{id}/stream -> 毫秒级 302 直连（<0.2ms 缓存直出 + singleflight Range 折叠）
-	if (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		if m := reVideoStreamPath.FindStringSubmatch(reqPath); len(m) > 0 {
 			itemID := m[1]
 			if itemID == "" {
@@ -933,9 +943,9 @@ func isEdgeCORSCompatible(reqOrigin, cachedAllowOrigin string) bool {
 }
 
 // edgeAuthScopeKey 为边缘缓存构造按认证主体隔离的命名空间前缀：
-// - 匿名请求使用 "anon" 分区，仅能命中上游明确允许匿名 200 返回的公开条目，绝不读取他人已鉴权缓存；
-// - 带 Emby Token 的请求使用 "tok:<sha256_prefix>" 分区，同一用户/播放器跨大小写路径、tag、PlaySessionId 或 header/query 方式 100% 命中缓存，
-//   不同用户不同 Token 天然隔离，首次访问必须由上游 Emby 鉴权校验（200 才写入各自缓存分区，401/403 不缓存）。
+//   - 匿名请求使用 "anon" 分区，仅能命中上游明确允许匿名 200 返回的公开条目，绝不读取他人已鉴权缓存；
+//   - 带 Emby Token 的请求使用 "tok:<sha256_prefix>" 分区，同一用户/播放器跨大小写路径、tag、PlaySessionId 或 header/query 方式 100% 命中缓存，
+//     不同用户不同 Token 天然隔离，首次访问必须由上游 Emby 鉴权校验（200 才写入各自缓存分区，401/403 不缓存）。
 func edgeAuthScopeKey(r *http.Request) string {
 	tok := extractEmbyAuthToken(r)
 	if tok == "" {

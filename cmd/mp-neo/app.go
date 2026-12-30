@@ -489,6 +489,13 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		),
 	}
 	webhookProc.SetBaseContext(appBaseCtx)
+	webhookProc.IgnoreServer = func(name string) bool {
+		cli, err := msMgr.GetClient(strings.TrimSpace(name))
+		if err != nil || cli == nil {
+			return false
+		}
+		return cli.Config().StrmOnly
+	}
 	syncStrmPathGuardsAndDeletePolicy(ctx, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc, catMatcher)
 	// 服务启动自愈：将旧进程崩溃或异常遗留的 executing 僵尸同步删除记录全部复位为 pending
 	_, _ = webhookProc.RecoverExecutingOnStartup(ctx)
@@ -776,6 +783,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		},
 		BackfillFieldsProvider: func(c context.Context) []string {
 			return loadSubscribeDownloadBackfillFromDB(c, database)
+		},
+		StrmOnlyRootsProvider: func(c context.Context) []string {
+			return api.StrmOnlyMappingRoots(api.LoadStrmRuntimeConfig(c, database, defaultStrmRoot, defaultRedirectBaseURL))
 		},
 	})
 	api.BindPluginSubscribeChain(pluginCaps, subChain)
@@ -3326,6 +3336,16 @@ func loadMediaServersFromDB(ctx context.Context, database *db.DB, mgr *mediaserv
 				if len(pathMappings) == 0 && len(fallbackMappings) > 0 {
 					pathMappings = append(pathMappings, fallbackMappings...)
 				}
+				strmOnly := false
+				if rawStrmOnly, exists := cfgMap["strm_only"]; exists {
+					if b, okB := parseFlexBool(rawStrmOnly); okB {
+						strmOnly = b
+					}
+				} else if rawStrmOnly, exists := m["strm_only"]; exists {
+					if b, okB := parseFlexBool(rawStrmOnly); okB {
+						strmOnly = b
+					}
+				}
 				if _, err := mgr.Register(mediaserver.ServerConfig{
 					Name:          name,
 					Type:          strings.ToLower(tp),
@@ -3340,6 +3360,7 @@ func loadMediaServersFromDB(ctx context.Context, database *db.DB, mgr *mediaserv
 					SyncLibraries: syncLibs,
 					PathMappings:  pathMappings,
 					Enabled:       true,
+					StrmOnly:      strmOnly,
 				}); err != nil {
 					if sysLog != nil {
 						sysLog.WarnContext(ctx, "注册媒体服务器实例跳过", "name", name, "type", tp, "error", err.Error())
@@ -5203,7 +5224,7 @@ func autoStartNeoWarpIfConfigured(ctx context.Context, database *db.DB, ctrl *ne
 		return
 	}
 	cfg := loadNeoWarpConfigFromDB(ctx, database)
-	if !cfg.Enabled || strings.TrimSpace(cfg.ListenAddr) == "" || strings.TrimSpace(cfg.UpstreamURL) == "" {
+	if !cfg.Enabled || len(cfg.EffectiveInstances()) == 0 {
 		return
 	}
 	if err := ctrl.Start(ctx, cfg); err != nil && sysLog != nil {
@@ -5221,7 +5242,16 @@ func loadNeoWarpConfigFromDB(ctx context.Context, database *db.DB) mediaproxy.Co
 		}
 	}
 	if envListen := strings.TrimSpace(os.Getenv("NEO_WARP_LISTEN")); envListen != "" {
-		cfg.ListenAddr = envListen
+		if len(cfg.Instances) > 0 {
+			for i := range cfg.Instances {
+				if cfg.Instances[i].IsEnabled() {
+					cfg.Instances[i].ListenAddr = envListen
+					break
+				}
+			}
+		} else {
+			cfg.ListenAddr = envListen
+		}
 	}
 	return cfg
 }
@@ -5238,7 +5268,7 @@ func syncNeoWarpFromConfig(ctx context.Context, database *db.DB, ctrl *neoWarpCo
 		}
 		return
 	}
-	if strings.TrimSpace(cfg.ListenAddr) == "" || strings.TrimSpace(cfg.UpstreamURL) == "" {
+	if len(cfg.EffectiveInstances()) == 0 {
 		return
 	}
 	if err := ctrl.Start(ctx, cfg); err != nil && sysLog != nil {

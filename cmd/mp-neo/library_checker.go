@@ -340,7 +340,7 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 	var failedServers []string
 	localOnly := !fresh && isLocalLibrarySnapshotOnly(ctx) && c.database != nil
 	if !localOnly && c.msMgr != nil {
-		hasConfiguredLiveMS = len(c.msMgr.ListClients()) > 0
+		hasConfiguredLiveMS = len(c.msMgr.ListAutomationClients()) > 0
 		live := c.queryLiveMediaPresenceCached(ctx, sub)
 		failedServers = live.FailedServers
 		if live.QueriedAny {
@@ -894,7 +894,7 @@ func doSyncAllMediaServersToDBWithConfig(
 	defer msFullSyncMu.Unlock()
 	syncMediaServerVariantPathMatcher(ctx, database)
 
-	clients := msMgr.ListClients()
+	clients := msMgr.ListAutomationClients()
 	type syncTarget struct {
 		cli     mediaserver.ServerClient
 		syncer  mediaserver.MediaLibrarySyncer
@@ -1056,7 +1056,7 @@ func doSyncAllMediaServersToDBWithConfig(
 	// 若全部媒体服务器已在同步期间被删除/停用（activeServers 为空），则执行整表清空防止在途回写残留幽灵快照。
 	if syncedServers > 0 || removedDuringSync {
 		msMgr.InvalidatePresenceCache()
-		latestClients := msMgr.ListClients()
+		latestClients := msMgr.ListAutomationClients()
 		activeServers := make([]string, 0, len(latestClients))
 		for _, cli := range latestClients {
 			if cli == nil {

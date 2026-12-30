@@ -37,6 +37,8 @@ export interface MediaServerConf {
   name: string
   type: MediaServerType | string
   enabled?: boolean
+  /** 仅作为 STRM 同步/巡检与 Neo-Warp 302 目标：不参与下载整理刷新、库存在性判重、媒体库快照同步与删片 Webhook。 */
+  strm_only?: boolean
   sync_libraries?: string[]
   path_mappings?: Array<MediaServerPathMapping | [string, string] | string> | Record<string, string> | string
   config: {

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TooltipProvider, toast } from '@/design-system'
@@ -429,5 +429,62 @@ describe('StrmManagementTab 搜索防抖、IME 组合态与 AbortSignal 回归�
     expect(warnSpy).toHaveBeenCalledWith(
       '云端文件入口存在，但 MediaInfo 内容头部校验失败（远端文件首段全为零字节），请核查源文件是否损坏或重新探测',
     )
+  })
+
+  it('STRM 目标 Emby 服务器选择器：切换后 overview / audit / records 请求均带 server 参数', async () => {
+    const calls: Array<{ endpoint: string; params?: Record<string, unknown> }> = []
+    vi.spyOn(api, 'get').mockImplementation(((endpoint: string, params?: Record<string, unknown>) => {
+      calls.push({ endpoint, params })
+      if (endpoint === 'cloud/strm/overview') {
+        return Promise.resolve({
+          data: {
+            config: {
+              strm_output_dir: '/media/strm',
+              default_emby_server: 'Emby',
+              emby_servers: [
+                { name: 'Emby', type: 'emby', enabled: true },
+                { name: 'Emby2', type: 'emby', enabled: true, strm_only: true },
+              ],
+            },
+            mappings: [],
+            custom_mappings: [],
+            total_strm: 0,
+            mediainfo_ready: 0,
+            mediainfo_pending: 0,
+            mediainfo_failed: 0,
+            generate_status: {
+              running: false,
+              mode: 'incremental',
+              mappings_total: 0,
+              mappings_done: 0,
+              scanned_dirs: 0,
+              scanned_files: 0,
+              created: 0,
+              updated: 0,
+              unchanged: 0,
+              skipped_bdmv: 0,
+              skipped_staging: 0,
+              cleaned_orphans: 0,
+              errors: 0,
+            },
+          },
+        })
+      }
+      if (endpoint === 'cloud/strm/audit') return Promise.resolve({ libraries: [] })
+      if (endpoint === 'cloud/strm/records') return Promise.resolve({ items: [] })
+      return Promise.resolve({})
+    }) as any)
+
+    renderStrmTab()
+    const serverSelect = await screen.findByRole('combobox', { name: 'STRM 目标 Emby 服务器' })
+    fireEvent.click(serverSelect)
+    fireEvent.click(await screen.findByRole('option', { name: 'Emby2（仅 STRM）' }))
+
+    await waitFor(() => {
+      for (const endpoint of ['cloud/strm/overview', 'cloud/strm/audit', 'cloud/strm/records']) {
+        const hit = [...calls].reverse().find(call => call.endpoint === endpoint)
+        expect(hit?.params?.server).toBe('Emby2')
+      }
+    })
   })
 })

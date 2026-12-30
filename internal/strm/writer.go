@@ -1261,7 +1261,7 @@ func (w *Writer) writeAtomicInternal(ctx context.Context, in WriteInput, skipCon
 				cfg.Publisher.Publish(ctx, domain.EventStrmUpdated, rec)
 			}
 			if cfg.Refresher != nil {
-				_ = cfg.Refresher.ScheduleRefresh(ctx, cfg.ServerName, strmPath, in.MediaType)
+				_ = cfg.Refresher.ScheduleRefresh(ctx, refreshServerOr(ctx, cfg.ServerName), strmPath, in.MediaType)
 			}
 		}
 	} else if cfg.Logger != nil {
@@ -1289,7 +1289,7 @@ func (w *Writer) NotifyWritten(ctx context.Context, rec *domain.StrmRecord, medi
 		cfg.Publisher.Publish(ctx, domain.EventStrmUpdated, rec)
 	}
 	if cfg.Refresher != nil && rec.StrmPath != "" {
-		_ = cfg.Refresher.ScheduleRefresh(ctx, cfg.ServerName, rec.StrmPath, mediaType)
+		_ = cfg.Refresher.ScheduleRefresh(ctx, refreshServerOr(ctx, cfg.ServerName), rec.StrmPath, mediaType)
 	}
 }
 
@@ -1570,9 +1570,9 @@ func (w *Writer) safeDeleteStrmCore(ctx context.Context, strmPath string) error 
 		if dr, ok := cfg.Refresher.(interface {
 			ScheduleDeleteRefresh(context.Context, string, string, domain.MediaType) error
 		}); ok {
-			_ = dr.ScheduleDeleteRefresh(ctx, cfg.ServerName, strmPath, domain.MediaTypeUnknown)
+			_ = dr.ScheduleDeleteRefresh(ctx, refreshServerOr(ctx, cfg.ServerName), strmPath, domain.MediaTypeUnknown)
 		} else {
-			_ = cfg.Refresher.ScheduleRefresh(ctx, cfg.ServerName, strmPath, domain.MediaTypeUnknown)
+			_ = cfg.Refresher.ScheduleRefresh(ctx, refreshServerOr(ctx, cfg.ServerName), strmPath, domain.MediaTypeUnknown)
 		}
 	}
 	return nil
@@ -1667,9 +1667,9 @@ func (w *Writer) SafeDeleteOrphanStrm(ctx context.Context, strmPath string, expe
 		if dr, ok := cfg.Refresher.(interface {
 			ScheduleDeleteRefresh(context.Context, string, string, domain.MediaType) error
 		}); ok {
-			_ = dr.ScheduleDeleteRefresh(ctx, cfg.ServerName, strmPath, domain.MediaTypeUnknown)
+			_ = dr.ScheduleDeleteRefresh(ctx, refreshServerOr(ctx, cfg.ServerName), strmPath, domain.MediaTypeUnknown)
 		} else {
-			_ = cfg.Refresher.ScheduleRefresh(ctx, cfg.ServerName, strmPath, domain.MediaTypeUnknown)
+			_ = cfg.Refresher.ScheduleRefresh(ctx, refreshServerOr(ctx, cfg.ServerName), strmPath, domain.MediaTypeUnknown)
 		}
 	}
 	return true, nil

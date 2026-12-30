@@ -55,21 +55,32 @@ func IsCloudSuiteEnabled(ctx context.Context, database *db.DB) bool {
 
 // StrmRuntimeConfig 聚合全局 U115StrmConfig 与自动继承自 Directories 的 115 目录同步映射。
 type StrmRuntimeConfig struct {
-	StrmOutputDir            string             `json:"strm_output_dir"`
-	StrmURLTemplate          string             `json:"strm_url_template"`
-	PublicURL                string             `json:"public_url"`
-	EffectiveRedirectURL     string             `json:"effective_redirect_url"`
-	EffectiveRedirectBase    string             `json:"effective_redirect_base"`
-	RedirectBaseSource       string             `json:"redirect_base_source"`
-	StrmFollowSubtitles      bool               `json:"strm_follow_subtitles"`
-	LifeEventIntervalSec     int                `json:"lifeevent_interval_sec"`
-	Audit12LibsCron          string             `json:"audit_12libs_cron"`
-	StagingPrefixes          []string           `json:"staging_prefixes"`
-	MultiPlayback            bool               `json:"multi_playback"`
-	MultiPlaybackTempDir     string             `json:"multi_playback_temp_dir"`
-	MultiPlaybackDeleteDelay int                `json:"multi_playback_delete_delay"`
-	CustomMappings           []strm.SyncMapping `json:"custom_mappings"`
-	EffectiveMappings        []strm.SyncMapping `json:"effective_mappings"`
+	StrmOutputDir            string                 `json:"strm_output_dir"`
+	StrmURLTemplate          string                 `json:"strm_url_template"`
+	PublicURL                string                 `json:"public_url"`
+	EffectiveRedirectURL     string                 `json:"effective_redirect_url"`
+	EffectiveRedirectBase    string                 `json:"effective_redirect_base"`
+	RedirectBaseSource       string                 `json:"redirect_base_source"`
+	StrmFollowSubtitles      bool                   `json:"strm_follow_subtitles"`
+	LifeEventIntervalSec     int                    `json:"lifeevent_interval_sec"`
+	Audit12LibsCron          string                 `json:"audit_12libs_cron"`
+	StagingPrefixes          []string               `json:"staging_prefixes"`
+	StrmFilter               strm.StrmFilterConfig  `json:"strm_filter"`
+	MultiPlayback            bool                   `json:"multi_playback"`
+	MultiPlaybackTempDir     string                 `json:"multi_playback_temp_dir"`
+	MultiPlaybackDeleteDelay int                    `json:"multi_playback_delete_delay"`
+	CustomMappings           []strm.SyncMapping     `json:"custom_mappings"`
+	EffectiveMappings        []strm.SyncMapping     `json:"effective_mappings"`
+	DefaultEmbyServer        string                 `json:"default_emby_server,omitempty"`
+	EmbyServers              []StrmEmbyServerOption `json:"emby_servers,omitempty"`
+}
+
+// StrmEmbyServerOption 描述可用于 STRM 生成/巡检刷新目标的 Emby/Jellyfin/绿联实例。
+type StrmEmbyServerOption struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Enabled  bool   `json:"enabled"`
+	StrmOnly bool   `json:"strm_only"`
 }
 
 // DefaultStagingPrefixes 定义严禁生成 STRM 的 115 中转与多端播放临时目录前缀。
@@ -128,6 +139,17 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 			cfg.StagingPrefixes = sp
 			if len(sp) == 0 {
 				explicitEmptyStaging = true
+			}
+		}
+		if sfRaw, exists := rawMap["strm_filter"]; exists && sfRaw != nil {
+			if b, merr := json.Marshal(sfRaw); merr == nil {
+				var sf strm.StrmFilterConfig
+				if json.Unmarshal(b, &sf) == nil {
+					if norm, nerr := strm.NormalizeStrmFilterConfig(sf); nerr == nil {
+						sf = norm
+					}
+					cfg.StrmFilter = sf
+				}
 			}
 		}
 		if v, exists := rawMap["multi_playback"]; exists {
@@ -240,7 +262,103 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 		})
 	}
 	cfg.EffectiveMappings = effective
+	cfg.EmbyServers, cfg.DefaultEmbyServer = loadStrmEmbyServers(ctx, database)
 	return cfg
+}
+
+// loadStrmEmbyServers 读取 MediaServers 配置中的 Emby/Jellyfin/绿联实例（保持配置顺序），
+// 并把首台启用的非 strm_only 实例作为未显式指定 emby_server 的 STRM 映射默认目标。
+func loadStrmEmbyServers(ctx context.Context, database *db.DB) ([]StrmEmbyServerOption, string) {
+	if database == nil {
+		return nil, ""
+	}
+	raw, ok, err := database.GetConfig(ctx, "MediaServers")
+	if err != nil || !ok || raw == nil {
+		return nil, ""
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil, ""
+	}
+	var arr []map[string]any
+	if err := json.Unmarshal(b, &arr); err != nil {
+		return nil, ""
+	}
+	out := make([]StrmEmbyServerOption, 0, len(arr))
+	defaultServer := ""
+	for _, m := range arr {
+		if m == nil {
+			continue
+		}
+		enabled := true
+		if v, exists := m["enabled"]; exists {
+			if b, ok := coerceFlexBool(v); ok {
+				enabled = b
+			}
+		}
+		if !enabled {
+			continue
+		}
+		name := strings.TrimSpace(firstNonEmptyMapStr(m, "name"))
+		tp := strings.ToLower(strings.TrimSpace(firstNonEmptyMapStr(m, "type")))
+		if name == "" || (tp != "emby" && tp != "jellyfin" && tp != "ugreen") {
+			continue
+		}
+		strmOnly := false
+		if v, exists := m["strm_only"]; exists {
+			if b, ok := coerceFlexBool(v); ok {
+				strmOnly = b
+			}
+		}
+		if cfgMap, ok := m["config"].(map[string]any); ok {
+			if v, exists := cfgMap["strm_only"]; exists {
+				if b, ok := coerceFlexBool(v); ok {
+					strmOnly = b
+				}
+			}
+		}
+		out = append(out, StrmEmbyServerOption{Name: name, Type: tp, Enabled: true, StrmOnly: strmOnly})
+		if defaultServer == "" && !strmOnly {
+			defaultServer = name
+		}
+	}
+	if defaultServer == "" && len(out) > 0 {
+		defaultServer = out[0].Name
+	}
+	return out, defaultServer
+}
+
+// StrmOnlyMappingRoots 返回显式归属 strm_only 媒体服务器的 STRM 映射根目录（已规范化去重）。
+func StrmOnlyMappingRoots(cfg StrmRuntimeConfig) []string {
+	only := make(map[string]struct{})
+	for _, s := range cfg.EmbyServers {
+		if s.StrmOnly && strings.TrimSpace(s.Name) != "" {
+			only[strings.ToLower(strings.TrimSpace(s.Name))] = struct{}{}
+		}
+	}
+	if len(only) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, m := range cfg.EffectiveMappings {
+		if !m.Enabled {
+			continue
+		}
+		if _, ok := only[strings.ToLower(strings.TrimSpace(m.EmbyServer))]; !ok {
+			continue
+		}
+		dir := strings.TrimRight(strings.TrimSpace(m.StrmDir), "/")
+		if dir == "" {
+			continue
+		}
+		if _, dup := seen[dir]; dup {
+			continue
+		}
+		seen[dir] = struct{}{}
+		out = append(out, dir)
+	}
+	return out
 }
 
 // ValidatePublicBaseURL 校验对外访问基址 URL（仅允许合法 http:// 或 https://，拒绝控制字符、空白、userinfo 凭据与 query/fragment），返回去除尾随斜杠的规范基址。
@@ -497,6 +615,7 @@ func extractCloudMappingsFromDirectories(ctx context.Context, database *db.DB, g
 			Enabled:       enabled,
 			AutoSync:      true,
 			DirectoryName: dirName,
+			EmbyServer:    strings.TrimSpace(firstNonEmptyMapStr(m, "emby_server", "strm_emby_server")),
 		})
 	}
 	return out

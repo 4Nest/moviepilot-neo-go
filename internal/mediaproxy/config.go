@@ -44,16 +44,34 @@ const (
 	ClientFilterWhitelist ClientFilterMode = "whitelist"
 )
 
+// InstanceConfig 描述一个独立的 Neo-Warp 反代监听实例（对应一台 Emby/Jellyfin/绿联媒体服务器）。
+// 共享的秒开、预热、缓存与过滤等参数仍由外层 Config 提供。
+type InstanceConfig struct {
+	ID                         string `json:"id"`
+	Name                       string `json:"name,omitempty"`
+	Enabled                    *bool  `json:"enabled,omitempty"`
+	ListenAddr                 string `json:"listen_addr"`
+	ServerName                 string `json:"server_name"`
+	ServerType                 string `json:"server_type"`
+	UpstreamURL                string `json:"upstream_url"`
+	UpstreamInsecureSkipVerify bool   `json:"upstream_insecure_skip_verify,omitempty"`
+}
+
+// IsEnabled 返回实例是否启用；省略 enabled 字段时默认启用。
+func (i InstanceConfig) IsEnabled() bool {
+	return i.Enabled == nil || *i.Enabled
+}
+
 // Config 定义 Neo-Warp 反代引擎的全部运行配置与 L0 窄接口依赖。
 type Config struct {
-	Enabled         bool   `json:"enabled"`
-	ListenAddr      string `json:"listen_addr"`
-	ServerName      string `json:"server_name"`
-	ServerType               string `json:"server_type"`                           // 支持 "emby" | "jellyfin" | "ugreen"（严禁 "plex"）
-	UpstreamURL              string `json:"upstream_url"`
-	UpstreamInsecureSkipVerify bool `json:"upstream_insecure_skip_verify,omitempty"` // 兼容绿联 9443 等局域网自签 HTTPS 上游
-	DefaultStorage           string `json:"default_storage"`
-	SigningSecret   string `json:"-"` // HMAC-SHA256 签发 neo_sig；严禁明文外泄
+	Enabled                    bool   `json:"enabled"`
+	ListenAddr                 string `json:"listen_addr"`
+	ServerName                 string `json:"server_name"`
+	ServerType                 string `json:"server_type"` // 支持 "emby" | "jellyfin" | "ugreen"（严禁 "plex"）
+	UpstreamURL                string `json:"upstream_url"`
+	UpstreamInsecureSkipVerify bool   `json:"upstream_insecure_skip_verify,omitempty"` // 兼容绿联 9443 等局域网自签 HTTPS 上游
+	DefaultStorage             string `json:"default_storage"`
+	SigningSecret              string `json:"-"` // HMAC-SHA256 签发 neo_sig；严禁明文外泄
 
 	// 起播加速核心开关
 	BlockFFprobeOnHit       bool          `json:"block_ffprobe_on_hit"`
@@ -77,12 +95,12 @@ type Config struct {
 	ExternalPlayerURL    string `json:"external_player_url,omitempty"`
 
 	// 边缘缓存与 Emby 字幕样式增强
-	ImageCacheTTL        time.Duration `json:"image_cache_ttl"`
-	ImageCacheMaxBytes   int64         `json:"image_cache_max_bytes"`
-	SubtitleCacheTTL     time.Duration `json:"subtitle_cache_ttl"`
-	SubtitleCacheMaxBytes int64        `json:"subtitle_cache_max_bytes"`
-	EnableEmbySRTToASS   bool          `json:"enable_emby_srt_to_ass"`
-	ASSStyleHeader       string        `json:"ass_style_header,omitempty"`
+	ImageCacheTTL         time.Duration `json:"image_cache_ttl"`
+	ImageCacheMaxBytes    int64         `json:"image_cache_max_bytes"`
+	SubtitleCacheTTL      time.Duration `json:"subtitle_cache_ttl"`
+	SubtitleCacheMaxBytes int64         `json:"subtitle_cache_max_bytes"`
+	EnableEmbySRTToASS    bool          `json:"enable_emby_srt_to_ass"`
+	ASSStyleHeader        string        `json:"ass_style_header,omitempty"`
 
 	// 客户端 UA 过滤器
 	ClientFilterMode     ClientFilterMode `json:"client_filter_mode"`
@@ -90,6 +108,9 @@ type Config struct {
 
 	// 路径投影（用于将 Emby 看到的 STRM 路径反推为 MediaRelPath）
 	StrmRoots []string `json:"strm_roots,omitempty"`
+
+	// Instances 为多实例反代配置；为空时兼容旧的单实例 listen_addr/upstream_url 字段。
+	Instances []InstanceConfig `json:"instances,omitempty"`
 
 	// L0 窄接口依赖注入（由 L4 cmd/mp-neo 装配，严禁直接导入兄弟 L2 包）
 	CloudResolver domain.CloudLinkResolver `json:"-"`
@@ -138,6 +159,68 @@ func ValidateUpstreamURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// EffectiveInstances 返回规范化后的反代实例列表：
+// - 显式配置了 instances 时按其返回（补齐 id/name/server_type/server_name 缺省值）；
+// - 未配置 instances 时，将旧的单实例 listen_addr/upstream_url 包装为 default 实例。
+func (c Config) EffectiveInstances() []InstanceConfig {
+	if len(c.Instances) > 0 {
+		out := make([]InstanceConfig, len(c.Instances))
+		for i, inst := range c.Instances {
+			out[i] = inst
+			if strings.TrimSpace(out[i].ID) == "" {
+				out[i].ID = fmt.Sprintf("warp-%d", i+1)
+			}
+			if strings.TrimSpace(out[i].ServerType) == "" {
+				out[i].ServerType = strings.TrimSpace(c.ServerType)
+			}
+			if strings.TrimSpace(out[i].ServerType) == "" {
+				out[i].ServerType = "emby"
+			}
+			if strings.TrimSpace(out[i].Name) == "" {
+				if strings.TrimSpace(out[i].ServerName) != "" {
+					out[i].Name = strings.TrimSpace(out[i].ServerName)
+				} else {
+					out[i].Name = out[i].ID
+				}
+			}
+		}
+		return out
+	}
+	if strings.TrimSpace(c.ListenAddr) == "" && strings.TrimSpace(c.UpstreamURL) == "" {
+		return nil
+	}
+	enabled := true
+	name := strings.TrimSpace(c.ServerName)
+	if name == "" {
+		name = "默认"
+	}
+	return []InstanceConfig{{
+		ID:                         "default",
+		Name:                       name,
+		Enabled:                    &enabled,
+		ListenAddr:                 strings.TrimSpace(c.ListenAddr),
+		ServerName:                 strings.TrimSpace(c.ServerName),
+		ServerType:                 strings.TrimSpace(c.ServerType),
+		UpstreamURL:                strings.TrimSpace(c.UpstreamURL),
+		UpstreamInsecureSkipVerify: c.UpstreamInsecureSkipVerify,
+	}}
+}
+
+// ForInstance 将共享 Config 与单个实例字段合并成可直接构建 Proxy 的单实例 Config。
+func (c Config) ForInstance(inst InstanceConfig) Config {
+	out := c
+	out.Instances = nil
+	out.Enabled = inst.IsEnabled()
+	out.ListenAddr = inst.ListenAddr
+	out.ServerName = inst.ServerName
+	if strings.TrimSpace(inst.ServerType) != "" {
+		out.ServerType = inst.ServerType
+	}
+	out.UpstreamURL = inst.UpstreamURL
+	out.UpstreamInsecureSkipVerify = inst.UpstreamInsecureSkipVerify
+	return out
+}
+
 // ValidateConfig 校验 Neo-Warp 配置合法性；requireEndpoints 为 true 时强制要求 listen_addr 与 upstream_url 非空。
 func ValidateConfig(cfg Config, requireEndpoints bool, allowZeroPort bool) error {
 	st := strings.ToLower(strings.TrimSpace(cfg.ServerType))
@@ -146,16 +229,6 @@ func ValidateConfig(cfg Config, requireEndpoints bool, allowZeroPort bool) error
 	}
 	if st != "" && st != "emby" && st != "jellyfin" && st != "ugreen" {
 		return fmt.Errorf("mediaproxy: 不支持的媒体服务器类型 %q（支持 emby / jellyfin / ugreen）", cfg.ServerType)
-	}
-	if strings.TrimSpace(cfg.ListenAddr) != "" || requireEndpoints {
-		if err := ValidateListenAddr(cfg.ListenAddr, allowZeroPort); err != nil {
-			return err
-		}
-	}
-	if strings.TrimSpace(cfg.UpstreamURL) != "" || requireEndpoints {
-		if _, err := ValidateUpstreamURL(cfg.UpstreamURL); err != nil {
-			return err
-		}
 	}
 	if err := ValidateExternalPlayerURL(cfg.ExternalPlayerURL); err != nil {
 		return err
@@ -172,6 +245,97 @@ func ValidateConfig(cfg Config, requireEndpoints bool, allowZeroPort bool) error
 		case ClientFilterOff, ClientFilterBlacklist, ClientFilterWhitelist:
 		default:
 			return fmt.Errorf("mediaproxy: 无效的客户端过滤模式 %q（仅支持 off / blacklist / whitelist）", cfg.ClientFilterMode)
+		}
+	}
+
+	if len(cfg.Instances) > 0 {
+		instances := cfg.EffectiveInstances()
+		seenIDs := make(map[string]struct{}, len(instances))
+		seenEndpoints := make(map[string]struct{}, len(instances))
+		seenServerNames := make(map[string]struct{}, len(instances))
+		enabledCount := 0
+		for _, inst := range instances {
+			id := strings.TrimSpace(inst.ID)
+			if id == "" {
+				return fmt.Errorf("mediaproxy: 反代实例缺少 id")
+			}
+			if _, dup := seenIDs[id]; dup {
+				return fmt.Errorf("mediaproxy: 反代实例 id 重复: %s", id)
+			}
+			seenIDs[id] = struct{}{}
+			instType := strings.ToLower(strings.TrimSpace(inst.ServerType))
+			if instType == "plex" {
+				return ErrPlexProxyForbidden
+			}
+			if instType != "" && instType != "emby" && instType != "jellyfin" && instType != "ugreen" {
+				return fmt.Errorf("mediaproxy: 实例 %s 不支持的媒体服务器类型 %q（支持 emby / jellyfin / ugreen）", id, inst.ServerType)
+			}
+			if !inst.IsEnabled() {
+				if strings.TrimSpace(inst.ListenAddr) != "" {
+					if err := ValidateListenAddr(inst.ListenAddr, allowZeroPort); err != nil {
+						return fmt.Errorf("mediaproxy: 实例 %s listen_addr 无效: %w", id, err)
+					}
+				}
+				if strings.TrimSpace(inst.UpstreamURL) != "" {
+					if _, err := ValidateUpstreamURL(inst.UpstreamURL); err != nil {
+						return fmt.Errorf("mediaproxy: 实例 %s upstream_url 无效: %w", id, err)
+					}
+				}
+				continue
+			}
+			enabledCount++
+			if requireEndpoints && strings.TrimSpace(inst.ListenAddr) == "" {
+				return fmt.Errorf("mediaproxy: 实例 %s 缺少 listen_addr", id)
+			}
+			if requireEndpoints && strings.TrimSpace(inst.UpstreamURL) == "" {
+				return fmt.Errorf("mediaproxy: 实例 %s 缺少 upstream_url", id)
+			}
+			if strings.TrimSpace(inst.ListenAddr) != "" || requireEndpoints {
+				if err := ValidateListenAddr(inst.ListenAddr, allowZeroPort); err != nil {
+					return fmt.Errorf("mediaproxy: 实例 %s listen_addr 无效: %w", id, err)
+				}
+			}
+			if strings.TrimSpace(inst.UpstreamURL) != "" || requireEndpoints {
+				if _, err := ValidateUpstreamURL(inst.UpstreamURL); err != nil {
+					return fmt.Errorf("mediaproxy: 实例 %s upstream_url 无效: %w", id, err)
+				}
+			}
+			endpointKey := strings.ToLower(strings.TrimSpace(inst.ListenAddr))
+			if endpointKey != "" {
+				if _, dup := seenEndpoints[endpointKey]; dup {
+					return fmt.Errorf("mediaproxy: 反代实例监听地址重复: %s", inst.ListenAddr)
+				}
+				seenEndpoints[endpointKey] = struct{}{}
+			}
+			serverName := strings.ToLower(strings.TrimSpace(inst.ServerName))
+			if serverName != "" {
+				if _, dup := seenServerNames[serverName]; dup {
+					return fmt.Errorf("mediaproxy: 反代实例 server_name 重复: %s", inst.ServerName)
+				}
+				seenServerNames[serverName] = struct{}{}
+			}
+		}
+		if requireEndpoints && enabledCount == 0 {
+			return fmt.Errorf("mediaproxy: 至少需要启用一个反代实例")
+		}
+		if enabledCount > 1 {
+			for _, inst := range instances {
+				if inst.IsEnabled() && strings.TrimSpace(inst.ServerName) == "" {
+					return fmt.Errorf("mediaproxy: 多实例模式下实例 %s 必须填写 server_name", inst.ID)
+				}
+			}
+		}
+		return nil
+	}
+
+	if strings.TrimSpace(cfg.ListenAddr) != "" || requireEndpoints {
+		if err := ValidateListenAddr(cfg.ListenAddr, allowZeroPort); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(cfg.UpstreamURL) != "" || requireEndpoints {
+		if _, err := ValidateUpstreamURL(cfg.UpstreamURL); err != nil {
+			return err
 		}
 	}
 	return nil

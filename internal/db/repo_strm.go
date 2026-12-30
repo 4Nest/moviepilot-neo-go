@@ -1251,8 +1251,19 @@ func (d *DB) CountStrmMediaInfoStats(ctx context.Context) (cached int64, pending
 
 // CountStrmRecords 返回 strm_record 表中的总记录数。
 func (d *DB) CountStrmRecords(ctx context.Context) (int64, error) {
+	return d.CountStrmRecordsScoped(ctx, nil)
+}
+
+// CountStrmRecordsScoped 返回指定 strm_path 根目录范围内的 strm_record 数量。
+func (d *DB) CountStrmRecordsScoped(ctx context.Context, roots []string) (int64, error) {
 	var total int64
-	if err := d.QueryRow(ctx, `SELECT COUNT(*) FROM strm_record`).Scan(&total); err != nil {
+	q := `SELECT COUNT(*) FROM strm_record`
+	var args []any
+	if where, rootArgs := strmPathInRootsWhere(roots); where != "" {
+		q += " WHERE " + where
+		args = append(args, rootArgs...)
+	}
+	if err := d.QueryRow(ctx, q, args...).Scan(&total); err != nil {
 		return 0, err
 	}
 	return total, nil
@@ -1260,14 +1271,23 @@ func (d *DB) CountStrmRecords(ctx context.Context) (int64, error) {
 
 // CountStrmRecordMediaInfoStats 直接基于冗余维护的 strm_record.mediainfo_status 索引列聚合统计，消除全表 LEFT JOIN 子查询。
 func (d *DB) CountStrmRecordMediaInfoStats(ctx context.Context) (ready int64, pending int64, failed int64, err error) {
-	const q = `
+	return d.CountStrmRecordMediaInfoStatsScoped(ctx, nil)
+}
+
+// CountStrmRecordMediaInfoStatsScoped 在指定 strm_path 根目录范围内统计 MediaInfo 状态分布。
+func (d *DB) CountStrmRecordMediaInfoStatsScoped(ctx context.Context, roots []string) (ready int64, pending int64, failed int64, err error) {
+	q := `
 		SELECT
 			COALESCE(SUM(CASE WHEN mediainfo_status = 'ready' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN mediainfo_status = '' OR mediainfo_status = 'pending' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN mediainfo_status != '' AND mediainfo_status != 'ready' AND mediainfo_status != 'pending' THEN 1 ELSE 0 END), 0)
-		FROM strm_record
-	`
-	if err = d.QueryRow(ctx, q).Scan(&ready, &pending, &failed); err != nil {
+		FROM strm_record`
+	var args []any
+	if where, rootArgs := strmPathInRootsWhere(roots); where != "" {
+		q += " WHERE " + where
+		args = append(args, rootArgs...)
+	}
+	if err = d.QueryRow(ctx, q, args...).Scan(&ready, &pending, &failed); err != nil {
 		return 0, 0, 0, err
 	}
 	return ready, pending, failed, nil

@@ -1583,7 +1583,21 @@ func (s *Server) handleCloudStrmRecords(w http.ResponseWriter, r *http.Request) 
 	statusFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
 	limit := parseIntQuery(r, "limit", 100)
 	offset := parseIntQuery(r, "offset", 0)
-	list, err := s.deps.DB.ListStrmRecordsFiltered(r.Context(), keyword, statusFilter, limit, offset)
+	rtCfg := s.currentStrmRuntimeConfig(r)
+	scope := resolveStrmServerScope(rtCfg, r.URL.Query().Get("server"))
+	var (
+		list []domain.StrmRecord
+		err  error
+	)
+	if !scope.All {
+		if len(scope.Roots) == 0 {
+			list = []domain.StrmRecord{}
+		} else {
+			list, err = s.deps.DB.ListStrmRecordsFilteredScoped(r.Context(), keyword, statusFilter, scope.Roots, limit, offset)
+		}
+	} else {
+		list, err = s.deps.DB.ListStrmRecordsFiltered(r.Context(), keyword, statusFilter, limit, offset)
+	}
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询 STRM 索引失败")
 		return
@@ -1642,7 +1656,21 @@ func (s *Server) handleCloudStrmRecords(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleCloudStrmAudit(w http.ResponseWriter, r *http.Request) {
-	stats, err := s.deps.DB.SummarizeStrmPartitions(r.Context(), strm.DefaultLibraryPartitions)
+	rtCfg := s.currentStrmRuntimeConfig(r)
+	scope := resolveStrmServerScope(rtCfg, r.URL.Query().Get("server"))
+	var (
+		stats []db.StrmPartitionStat
+		err   error
+	)
+	if !scope.All {
+		if len(scope.Roots) == 0 {
+			stats = []db.StrmPartitionStat{}
+		} else {
+			stats, err = s.deps.DB.SummarizeStrmPartitionsScoped(r.Context(), scope.Partitions, scope.Roots)
+		}
+	} else {
+		stats, err = s.deps.DB.SummarizeStrmPartitions(r.Context(), strm.DefaultLibraryPartitions)
+	}
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "统计 STRM 审计状态失败")
 		return
@@ -1657,9 +1685,24 @@ func (s *Server) handleCloudStrmAuditRun(w http.ResponseWriter, r *http.Request)
 	}
 	var req struct {
 		CleanOrphans bool `json:"clean_orphans"`
+		Server       string `json:"server"`
 	}
 	_ = decodeJSONBody(r, &req)
-	report, err := s.deps.StrmAuditor.Run(r.Context(), !req.CleanOrphans)
+	runCtx := r.Context()
+	if strings.TrimSpace(req.Server) == "" {
+		req.Server = strings.TrimSpace(r.URL.Query().Get("server"))
+	}
+	if server := strings.TrimSpace(req.Server); server != "" {
+		rtCfg := s.currentStrmRuntimeConfig(r)
+		scope := resolveStrmServerScope(rtCfg, server)
+		if len(scope.Roots) == 0 {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: fmt.Sprintf("媒体服务器 %s 没有可巡检的 STRM 映射", server)})
+			return
+		}
+		runCtx = strm.WithRefreshServer(runCtx, scope.Server)
+		runCtx = strm.WithAuditScope(runCtx, strm.AuditScope{Roots: scope.Roots, Partitions: scope.Partitions})
+	}
+	report, err := s.deps.StrmAuditor.Run(runCtx, !req.CleanOrphans)
 	if err != nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error(), Data: report})
 		return
@@ -1940,6 +1983,12 @@ func (s *Server) handleMediaProxyStatus(w http.ResponseWriter, _ *http.Request) 
 					continue
 				}
 			}
+			if k == "instances" {
+				if entries, ok := sanitizeMediaProxyInstanceStatuses(v); ok {
+					sanitized[k] = entries
+					continue
+				}
+			}
 			sanitized[k] = v
 		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: sanitized})
@@ -1954,6 +2003,49 @@ func (s *Server) handleGetMediaProxyConfig(w http.ResponseWriter, r *http.Reques
 		raw = config.MaskStructuredValue("NeoWarpConfig", raw)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: raw})
+}
+
+func sanitizeMediaProxyInstanceStatuses(raw any) ([]map[string]any, bool) {
+	switch items := raw.(type) {
+	case []map[string]any:
+		out := make([]map[string]any, 0, len(items))
+		for _, item := range items {
+			cp := make(map[string]any, len(item))
+			for k, v := range item {
+				if k == "upstream_url" {
+					if u, ok := v.(string); ok {
+						cp[k] = mediaproxy.SanitizeUpstreamURL(u)
+						continue
+					}
+				}
+				cp[k] = v
+			}
+			out = append(out, cp)
+		}
+		return out, true
+	case []any:
+		out := make([]map[string]any, 0, len(items))
+		for _, it := range items {
+			item, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			cp := make(map[string]any, len(item))
+			for k, v := range item {
+				if k == "upstream_url" {
+					if u, ok := v.(string); ok {
+						cp[k] = mediaproxy.SanitizeUpstreamURL(u)
+						continue
+					}
+				}
+				cp[k] = v
+			}
+			out = append(out, cp)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 // DefaultMediaProxyConfig 返回 Neo-Warp 302 反代默认配置（未显式传布尔字段时默认开启秒开与预热核心开关）。
@@ -1986,11 +2078,9 @@ func (s *Server) handleSaveMediaProxyConfig(w http.ResponseWriter, r *http.Reque
 	baseCfg := s.loadBaseMediaProxyConfig(r)
 	cfg := baseCfg
 	wasRunning := false
-	oldActualAddr := ""
 	if s.deps.MediaProxyCtrl != nil {
 		if st := s.deps.MediaProxyCtrl.Status(); st != nil {
 			wasRunning, _ = st["running"].(bool)
-			oldActualAddr, _ = st["listen_addr"].(string)
 		}
 		cfg.Enabled = wasRunning
 	}
@@ -2007,6 +2097,9 @@ func (s *Server) handleSaveMediaProxyConfig(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
+	if len(cfg.Instances) > 0 {
+		cfg.Instances = cfg.EffectiveInstances()
+	}
 	// 硬红线与参数前置严格校验（Plex 拦截 / listen_addr 端口校验 / upstream_url 协议主机校验 / ip_bucket_mode 白名单）
 	requireEndpoints := cfg.Enabled
 	if err := mediaproxy.ValidateConfig(cfg, requireEndpoints, true); err != nil {
@@ -2018,20 +2111,6 @@ func (s *Server) handleSaveMediaProxyConfig(w http.ResponseWriter, r *http.Reque
 	startedNow := false
 	if s.deps.MediaProxyCtrl != nil {
 		if cfg.Enabled {
-			if wasRunning {
-				if _, isAtomic := s.deps.MediaProxyCtrl.(*mediaproxy.Controller); !isAtomic {
-					if !mediaproxy.IsSameListenEndpoint(baseCfg.ListenAddr, oldActualAddr, cfg.ListenAddr) {
-						if _, portStr, err := net.SplitHostPort(strings.TrimSpace(cfg.ListenAddr)); err == nil && portStr != "0" {
-							probeLn, perr := net.Listen("tcp", cfg.ListenAddr)
-							if perr != nil {
-								writeDetailError(w, http.StatusBadRequest, "Neo-Warp 监听新端口失败: "+perr.Error())
-								return
-							}
-							_ = probeLn.Close()
-						}
-					}
-				}
-			}
 			if err := s.deps.MediaProxyCtrl.Start(r.Context(), cfg); err != nil {
 				msg := "Neo-Warp 启动失败: "
 				if wasRunning {
@@ -2071,6 +2150,9 @@ func (s *Server) handleStartMediaProxy(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	if len(cfg.Instances) > 0 {
+		cfg.Instances = cfg.EffectiveInstances()
 	}
 	if err := mediaproxy.ValidateConfig(cfg, true, true); err != nil {
 		writeDetailError(w, http.StatusBadRequest, err.Error())

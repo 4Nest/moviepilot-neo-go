@@ -289,6 +289,9 @@ func (s *Server) listEmbyClients() []*mediaserver.EmbyJellyfinClient {
 		if !ok || ec == nil {
 			continue
 		}
+		if ec.Config().StrmOnly {
+			continue
+		}
 		if strings.EqualFold(ec.Config().Type, mediaserver.ServerTypeEmby) {
 			out = append(out, ec)
 		}

@@ -284,6 +284,40 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     expect(await screen.findByRole('heading', { level: 2, name: '离线下载' })).toBeTruthy()
   })
 
+  it('Neo-Warp 多实例：可添加第二个反代实例并保存 instances 数组', async () => {
+    mockDefaultCloudApis()
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
+    renderCloud('/cloud?tab=neowarp')
+    await screen.findByDisplayValue('http://192.168.1.10:8096')
+
+    expect(await screen.findByText('实例 #1')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /添加反代实例/ }))
+    expect(await screen.findByText('实例 #2')).toBeTruthy()
+
+    const portInputs = screen.getAllByLabelText('监听端口') as HTMLInputElement[]
+    expect(portInputs.length).toBe(2)
+    fireEvent.change(portInputs[1], { target: { value: '8909' } })
+
+    const serverSelector2 = screen.getByRole('combobox', { name: '为反代实例 2 从已配置媒体服务器填入' })
+    fireEvent.click(serverSelector2)
+    fireEvent.click(await screen.findByRole('option', { name: 'Emby' }))
+
+    const saveBar = await screen.findByLabelText('未保存更改')
+    fireEvent.click(within(saveBar).getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(postSpy.mock.calls.some(([endpoint]) => endpoint === 'mediaproxy/config')).toBe(true)
+    })
+
+    const payload = postSpy.mock.calls.find(([endpoint]) => endpoint === 'mediaproxy/config')?.[1] as any
+    expect(payload.instances).toHaveLength(2)
+    expect(payload.instances[0].listen_addr).toBe(':8097')
+    expect(payload.instances[0].server_name).toBe('Emby')
+    const second = payload.instances.find((item: any) => item.listen_addr === ':8909')
+    expect(second).toBeTruthy()
+    expect(second.server_name).toBe('Emby')
+    expect(second.enabled).toBe(true)
+  })
+
   it('SyncDeleteTab 切到 auto_both 保存前二次确认且禁用区 inert + disabled 阻断键盘穿透', async () => {
     mockDefaultCloudApis()
     const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true })
@@ -2308,5 +2342,38 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
       const modHits = searchSettingsModules(kw)
       expect(modHits.some(m => m.id === 'strm-lifeevent')).toBe(true)
     }
+  })
+
+  it('STRM 同步过滤参数：屏蔽词/黑名单/白名单/最小体积保存进 strm_filter', async () => {
+    mockDefaultCloudApis()
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
+    renderCloud('/cloud?tab=settings')
+
+    fireEvent.click(await screen.findByRole('button', { name: /STRM 生成与路径模板/ }))
+    const excludeInput = await screen.findByLabelText('屏蔽词（每行一个）')
+    expect(excludeInput).not.toBeDisabled()
+    fireEvent.change(excludeInput, { target: { value: '预告\n花絮' } })
+    fireEvent.change(screen.getByLabelText('黑名单正则（每行一个）'), { target: { value: '\\.sample\\.' } })
+    fireEvent.change(screen.getByLabelText('白名单正则（每行一个）'), { target: { value: '\\.(mkv|mp4)$' } })
+    fireEvent.change(screen.getByLabelText('最小体积'), { target: { value: '100' } })
+    fireEvent.change(screen.getByLabelText('最大体积'), { target: { value: '5000' } })
+
+    const saveBar = await screen.findByRole('region', { name: '未保存更改' })
+    fireEvent.click(within(saveBar).getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      const call = postSpy.mock.calls.find(([endpoint]) => endpoint === 'system/setting/U115StrmConfig')
+      expect(call).toBeTruthy()
+      expect(call![1]).toEqual(
+        expect.objectContaining({
+          strm_filter: {
+            exclude_words: ['预告', '花絮'],
+            blacklist: ['\\.sample\\.'],
+            whitelist: ['\\.(mkv|mp4)$'],
+            min_size_mb: 100,
+            max_size_mb: 5000,
+          },
+        }),
+      )
+    })
   })
 })
