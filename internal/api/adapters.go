@@ -1882,11 +1882,6 @@ func (a *pluginDownloaderAdapter) SetTorrentTags(ctx context.Context, req plugin
 	if err != nil || drv == nil {
 		return nil, fmt.Errorf("%w: 下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dlName)
 	}
-	targetHashes, err := resolveTorrentHashesInDriver(ctx, drv, dlName, req.Hashes)
-	if err != nil {
-		return nil, err
-	}
-
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if req.Category != nil {
 		cat := strings.TrimSpace(*req.Category)
@@ -1895,23 +1890,37 @@ func (a *pluginDownloaderAdapter) SetTorrentTags(ctx context.Context, req plugin
 		}
 	}
 
+	normalizedTags := downloader.NormalizeTagsForDriver(drv.Type(), req.Tags)
+	switch mode {
+	case "", pluginsdk.TorrentTagModeSet:
+	case pluginsdk.TorrentTagModeAppend, pluginsdk.TorrentTagModeRemove:
+		if len(normalizedTags) == 0 {
+			return nil, fmt.Errorf("%w: mode=%s 时 tags 经清洗后不能为空", pluginhost.ErrDownloaderBadRequest, mode)
+		}
+	default:
+		return nil, fmt.Errorf("%w: 不支持的标签更新模式 %q", pluginhost.ErrDownloaderBadRequest, req.Mode)
+	}
+
+	targetHashes, err := resolveTorrentHashesInDriver(ctx, drv, dlName, req.Hashes)
+	if err != nil {
+		return nil, err
+	}
+
 	switch mode {
 	case "":
 		// 仅更新分类
 	case pluginsdk.TorrentTagModeSet:
-		if err := drv.SetTorrentTags(ctx, targetHashes, req.Tags, false); err != nil {
+		if err := drv.SetTorrentTags(ctx, targetHashes, normalizedTags, false); err != nil {
 			return nil, err
 		}
 	case pluginsdk.TorrentTagModeAppend:
-		if err := drv.SetTorrentTags(ctx, targetHashes, req.Tags, true); err != nil {
+		if err := drv.SetTorrentTags(ctx, targetHashes, normalizedTags, true); err != nil {
 			return nil, err
 		}
 	case pluginsdk.TorrentTagModeRemove:
-		if err := downloader.RemoveTorrentTags(ctx, drv, targetHashes, req.Tags); err != nil {
+		if err := downloader.RemoveTorrentTags(ctx, drv, targetHashes, normalizedTags); err != nil {
 			return nil, err
 		}
-	default:
-		return nil, fmt.Errorf("%w: 不支持的标签更新模式 %q", pluginhost.ErrDownloaderBadRequest, req.Mode)
 	}
 
 	if req.Category != nil {

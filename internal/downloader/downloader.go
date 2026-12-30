@@ -649,7 +649,7 @@ func (m *MultiManager) ListTorrents(ctx context.Context, instanceName string, fi
 		return nil, fmt.Errorf("%w: %s", ErrDownloaderNotFound, target)
 	}
 
-	reqTags := NormalizeTags(filter.Tags)
+	reqTags := NormalizeTagsForDriver(inst.driver.Type(), filter.Tags)
 	filter.Tags = reqTags
 
 	startAt := time.Now()
@@ -817,7 +817,8 @@ func HasExcludedTag(tags []string, excludeTags []string) bool {
 	return false
 }
 
-// NormalizeTags 拆分、去空、去重并保持原始顺序的标签列表。
+// NormalizeTags 按逗号拆分、去空白、过滤空串与控制字符，并按小写去重保持原始顺序。
+// 适用于逗号分隔的标签来源（如环境变量配置及 qBittorrent 表单协议）。
 func NormalizeTags(raw []string) []string {
 	if len(raw) == 0 {
 		return nil
@@ -827,7 +828,7 @@ func NormalizeTags(raw []string) []string {
 	for _, item := range raw {
 		for _, part := range strings.Split(item, ",") {
 			clean := strings.TrimSpace(part)
-			if clean == "" {
+			if clean == "" || strings.ContainsAny(clean, "\x00\r\n") {
 				continue
 			}
 			key := strings.ToLower(clean)
@@ -839,6 +840,38 @@ func NormalizeTags(raw []string) []string {
 		}
 	}
 	return out
+}
+
+// NormalizeExactTags 对原生保留单个标签元素的下载器（如 Transmission / rTorrent）执行通用清洗：
+// 仅去首尾空白、过滤空串与控制字符（\x00/\r/\n），并按区分大小写的精确字符串去重，不拆分逗号。
+func NormalizeExactTags(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		clean := strings.TrimSpace(item)
+		if clean == "" || strings.ContainsAny(clean, "\x00\r\n") {
+			continue
+		}
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
+}
+
+// NormalizeTagsForDriver 按下载器驱动类型选择标签清洗策略：
+// qBittorrent 表单协议以逗号分隔标签，走 NormalizeTags；
+// 非 qBittorrent 下载器保留单个标签中的逗号与大小写语义，走 NormalizeExactTags。
+func NormalizeTagsForDriver(driverType string, raw []string) []string {
+	if strings.EqualFold(strings.TrimSpace(driverType), TypeQBittorrent) {
+		return NormalizeTags(raw)
+	}
+	return NormalizeExactTags(raw)
 }
 
 // NormalizeHash 将种子 InfoHash 规范化为小写去空白字符串。
@@ -1186,14 +1219,15 @@ func ExportTorrent(ctx context.Context, drv Downloader, hash string) ([]byte, er
 	return exp.ExportTorrent(ctx, nh)
 }
 
-// RemoveTorrentTags 安全移除指定种子上的目标标签（大小写不敏感匹配）：
+// RemoveTorrentTags 安全移除指定种子上的目标标签：
 // 优先使用驱动原生 TagRemover 实现；否则先查现有标签，仅在命中待移除标签时以过滤后的标签集写回，无命中时保持零副作用。
+// qBittorrent 走逗号拆分与大小写不敏感匹配，非 qBittorrent 驱动保留标签逗号与区分大小写精确匹配。
 func RemoveTorrentTags(ctx context.Context, drv Downloader, hashes []string, tags []string) error {
 	if drv == nil {
 		return nil
 	}
 	clean := normalizeHashes(hashes)
-	rmTags := NormalizeTags(tags)
+	rmTags := NormalizeTagsForDriver(drv.Type(), tags)
 	if len(clean) == 0 || len(rmTags) == 0 {
 		return nil
 	}
@@ -1207,12 +1241,25 @@ func RemoveTorrentTags(ctx context.Context, drv Downloader, hashes []string, tag
 	if len(existing) == 0 {
 		return nil
 	}
+	isQB := strings.EqualFold(strings.TrimSpace(drv.Type()), TypeQBittorrent)
 	rmSet := make(map[string]struct{}, len(rmTags))
 	for _, t := range rmTags {
-		rmSet[strings.ToLower(t)] = struct{}{}
+		if isQB {
+			rmSet[strings.ToLower(t)] = struct{}{}
+		} else {
+			rmSet[t] = struct{}{}
+		}
 	}
 	for _, it := range existing {
-		kept, removed := filterOutTags(it.Tags, rmSet)
+		var (
+			kept    []string
+			removed bool
+		)
+		if isQB {
+			kept, removed = filterOutTags(it.Tags, rmSet)
+		} else {
+			kept, removed = filterOutTagsExact(it.Tags, rmSet)
+		}
 		if !removed {
 			continue
 		}
@@ -1228,6 +1275,19 @@ func filterOutTags(existing []string, removeLower map[string]struct{}) (kept []s
 	kept = make([]string, 0, len(norm))
 	for _, t := range norm {
 		if _, hit := removeLower[strings.ToLower(t)]; hit {
+			removed = true
+			continue
+		}
+		kept = append(kept, t)
+	}
+	return kept, removed
+}
+
+func filterOutTagsExact(existing []string, removeExact map[string]struct{}) (kept []string, removed bool) {
+	norm := NormalizeExactTags(existing)
+	kept = make([]string, 0, len(norm))
+	for _, t := range norm {
+		if _, hit := removeExact[t]; hit {
 			removed = true
 			continue
 		}

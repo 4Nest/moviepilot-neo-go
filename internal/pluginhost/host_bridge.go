@@ -671,12 +671,13 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			return
 		}
 		req.Hashes = cleanHashes
+		rawTagsCount := len(req.Tags)
 		req.Mode = strings.ToLower(strings.TrimSpace(req.Mode))
 		req.Tags = sanitizeDownloaderTags(req.Tags)
 
 		switch req.Mode {
 		case "":
-			if len(req.Tags) > 0 {
+			if rawTagsCount > 0 {
 				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
 					Success: false,
 					Message: "提供 tags 时必须指定 mode（set、append 或 remove）",
@@ -687,9 +688,13 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			// set 允许空标签列表以清空现有标签
 		case pluginsdk.TorrentTagModeAppend, pluginsdk.TorrentTagModeRemove:
 			if len(req.Tags) == 0 {
+				msg := fmt.Sprintf("mode=%s 时 tags 不能为空", req.Mode)
+				if rawTagsCount > 0 {
+					msg = fmt.Sprintf("mode=%s 时 tags 经清洗后不能为空（空白或包含非法控制字符的标签已被过滤）", req.Mode)
+				}
 				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
 					Success: false,
-					Message: fmt.Sprintf("mode=%s 时 tags 不能为空", req.Mode),
+					Message: msg,
 				})
 				return
 			}
@@ -4691,6 +4696,9 @@ func sanitizeDownloaderHashes(raw []string) ([]string, error) {
 	return out, nil
 }
 
+// sanitizeDownloaderTags 对桥层接收的下载器标签执行通用安全过滤：
+// 仅去首尾空白、丢弃空串与包含控制字符（\x00/\r/\n）的项，并按区分大小写的精确字符串去重；
+// 不在桥层按逗号拆分，逗号协议编码与拆分下沉到 qBittorrent 驱动层处理。
 func sanitizeDownloaderTags(raw []string) []string {
 	if len(raw) == 0 {
 		return nil
@@ -4698,18 +4706,15 @@ func sanitizeDownloaderTags(raw []string) []string {
 	seen := make(map[string]struct{}, len(raw))
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
-		for _, part := range strings.Split(item, ",") {
-			tag := strings.TrimSpace(part)
-			if tag == "" || strings.ContainsAny(tag, "\x00\r\n") {
-				continue
-			}
-			key := strings.ToLower(tag)
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			out = append(out, tag)
+		tag := strings.TrimSpace(item)
+		if tag == "" || strings.ContainsAny(tag, "\x00\r\n") {
+			continue
 		}
+		if _, dup := seen[tag]; dup {
+			continue
+		}
+		seen[tag] = struct{}{}
+		out = append(out, tag)
 	}
 	return out
 }
