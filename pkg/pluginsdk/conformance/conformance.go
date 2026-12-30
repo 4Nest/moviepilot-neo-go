@@ -286,6 +286,7 @@ waitHealth:
 		TempDir:          tempDir,
 		Config:           map[string]any{},
 		HostFeatures:     mockFeatures,
+		Reason:           pluginsdk.InitReasonStartup,
 	})
 	initStatus, initRaw, initErr := doPluginReq(ctx, client, token, http.MethodPost, "/_internal/init", initBody)
 	var initResp pluginsdk.InitResponse

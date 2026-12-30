@@ -1130,11 +1130,14 @@ func (m *Manager) StartPlugin(ctx context.Context, pluginID string) error {
 	if current == nil || current != mp {
 		return fmt.Errorf("未找到插件: %s", pluginID)
 	}
-	return m.startPluginLocked(ctx, current)
+	return m.startPluginLocked(ctx, current, pluginsdk.InitReasonStartup)
 }
 
 // startPluginLocked 假定调用方已持有 canonicalID 对应的 pluginOpLock 与生命周期计数。
-func (m *Manager) startPluginLocked(ctx context.Context, mp *managedPlugin) error {
+func (m *Manager) startPluginLocked(ctx context.Context, mp *managedPlugin, reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		reason = pluginsdk.InitReasonStartup
+	}
 	if m.isClosed() {
 		return ErrManagerClosed
 	}
@@ -1181,7 +1184,7 @@ func (m *Manager) startPluginLocked(ctx context.Context, mp *managedPlugin) erro
 	wdCtx, wdCancel := context.WithCancel(context.Background())
 	wdDone := make(chan struct{})
 
-	waitCh, err := m.launchOnce(launchCtx, mp)
+	waitCh, err := m.launchOnce(launchCtx, mp, reason)
 	if err != nil {
 		wdCancel()
 		mp.mu.Lock()
@@ -1353,7 +1356,7 @@ func (m *Manager) ReloadPlugin(ctx context.Context, pluginID string) error {
 
 	m.ensureInitialGrantsAndMeta(ctx, mp)
 
-	if err := m.startPluginLocked(ctx, mp); err != nil {
+	if err := m.startPluginLocked(ctx, mp, pluginsdk.InitReasonReload); err != nil {
 		return err
 	}
 	if m.caps.Events != nil {
@@ -1403,7 +1406,7 @@ func (m *Manager) ResetPlugin(ctx context.Context, pluginID string) error {
 	if len(delErrs) > 0 {
 		return fmt.Errorf("重置插件 %s 数据失败: %w", manifest.ID, errors.Join(delErrs...))
 	}
-	return m.startPluginLocked(ctx, mp)
+	return m.startPluginLocked(ctx, mp, pluginsdk.InitReasonReload)
 }
 
 // Shutdown 优雅收割全部插件子进程、解绑事件总线并关闭宿主能力桥（关停后拒绝所有新启动并等待在途生命周期操作退出）。
@@ -3686,7 +3689,7 @@ func (m *Manager) SavePluginConfigWithCondition(ctx context.Context, pluginID st
 	}
 	if state == StateRunning && rt != nil && rt.Client() != nil {
 		dataDir, tempDir, _ := ensurePluginPrivateDirs(m.configDir(), manifest.ID)
-		applyInit := func(targetCfg map[string]any) (pluginsdk.InitResponse, error) {
+		applyInit := func(targetCfg map[string]any, reason string) (pluginsdk.InitResponse, error) {
 			initCtx, initCancel := withDefaultTimeout(ctx, DefaultInternalCallTimeout)
 			defer initCancel()
 			var resp pluginsdk.InitResponse
@@ -3699,6 +3702,7 @@ func (m *Manager) SavePluginConfigWithCondition(ctx context.Context, pluginID st
 				TempDir:          tempDir,
 				Config:           targetCfg,
 				HostFeatures:     m.HostFeatures(),
+				Reason:           reason,
 			}, &resp); err != nil {
 				return resp, err
 			}
@@ -3720,7 +3724,7 @@ func (m *Manager) SavePluginConfigWithCondition(ctx context.Context, pluginID st
 
 		appliedCfg := committedCfg
 		appliedRev := writeRev
-		initResp, initFailErr := applyInit(appliedCfg)
+		initResp, initFailErr := applyInit(appliedCfg, pluginsdk.InitReasonUserSave)
 
 		// 校验 runtime 实例指针与代际；初始化失败时无论插件是否因坏配置崩溃退出，只要未卸载且宿主未关闭，
 		// 在确认期间未被并发 /host/v1/config 新写入覆盖（CAS: st.rev == writeRev）的前提下回滚旧配置并恢复健康态。
@@ -3773,7 +3777,7 @@ func (m *Manager) SavePluginConfigWithCondition(ctx context.Context, pluginID st
 			}
 			if needRestartRecover && strings.TrimSpace(mpDir) != "" {
 				m.stopPluginLocked(context.Background(), mp)
-				if recErr := m.startPluginLocked(context.Background(), mp); recErr != nil && !errors.Is(recErr, ErrMissingDependencies) {
+				if recErr := m.startPluginLocked(context.Background(), mp, pluginsdk.InitReasonReload); recErr != nil && !errors.Is(recErr, ErrMissingDependencies) {
 					m.logHost("ERROR", "plugin:"+manifest.ID, "配置回滚后恢复插件健康态失败", map[string]any{
 						"init_error":    initFailErr.Error(),
 						"recover_error": recErr.Error(),
@@ -3782,7 +3786,7 @@ func (m *Manager) SavePluginConfigWithCondition(ctx context.Context, pluginID st
 				}
 			} else if superseded && sameRuntime && latestAfterFail != nil {
 				// 期间已有更新的 /host/v1/config 提交且进程仍健康存活：尽力将最新落盘配置同步回运行时，避免内存残留被拒配置。
-				if syncResp, syncErr := applyInit(latestAfterFail); syncErr == nil {
+				if syncResp, syncErr := applyInit(latestAfterFail, pluginsdk.InitReasonConfigConvergence); syncErr == nil {
 					st.mu.Lock()
 					if st.rev == latestRevAfterFail {
 						if m.commitRuntimeInitStateLocked(mp, rt, gen, latestRevAfterFail, syncResp, true) {
@@ -3843,7 +3847,7 @@ func (m *Manager) SavePluginConfigWithCondition(ctx context.Context, pluginID st
 				return curRev, curRev, nil
 			}
 
-			nextResp, nextErr := applyInit(latestCfg)
+			nextResp, nextErr := applyInit(latestCfg, pluginsdk.InitReasonConfigConvergence)
 			if nextErr != nil {
 				m.logHost("WARN", "plugin:"+manifest.ID, "同步并发更新的最新配置至运行时失败", map[string]any{
 					"error": nextErr.Error(),

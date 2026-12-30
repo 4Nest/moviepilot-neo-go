@@ -269,7 +269,7 @@ ui:
 ### 3.2 握手、心跳与停机时序
 
 1. **启动与监听**：宿主拉起插件进程后（独占进程组 PGID，Linux 附加 `Pdeathsig=SIGKILL`，并写 `<runDir>/pids/<id>.json`），轮询插件 UDS `GET /_internal/health`（请求头 `X-Plugin-Token: <MP_HOST_TOKEN>`）。
-2. **初始化**：健康握手返回 `{"ok": true}` 后，宿主发送 `POST /_internal/init`，载荷含 `plugin_id`、`storage_namespace`、`superuser`、`config`。
+2. **初始化**：健康握手返回 `{"ok": true}` 后，宿主发送 `POST /_internal/init`，载荷含 `plugin_id`、`storage_namespace`、`superuser`、`config`、`host_features` 与可选触发原因 `reason`（详见 4.0 节）。
 3. **运行监控**：
    - 健康心跳默认每 `10s` 探测 `/_internal/health`，连续失败 `3` 次强杀重启；
    - 资源看门狗每 `15s` 采样整个进程组（含 ffmpeg 等子进程）RSS 总和，连续 `2` 次超出 `resources.max_memory_mb` 终止并计入崩溃计数；
@@ -320,6 +320,23 @@ ui:
 | `ANY /action/{path...}` | JSON Action 路由（由 `/api/v1/plugin/{id}/action/{path...}` 转发）；默认仅限管理员且常规超时 60s，可通过 `manifest.action_routes` 按路径前缀显式放宽 `min_role: user` 或声明 `timeout_seconds`（1~600s，详见 7.3 节），宿主剥离入站伪造头后注入 `X-MP-Actor`、`X-MP-Role` 与 `X-MP-Is-Superuser` |
 | `ANY /_proxy/{rest...}` | `http_proxy.enabled: true` 时的透明流式反代入口（支持 `multipart/form-data`、Range、文件下载等） |
 | `POST/GET/HEAD /_public{path}` | `http_proxy.public_routes` 的公开 Webhook 回调入口（与 `/_proxy/*` 和 `/action/*` 彻底路径隔离；Go SDK 实现 `PublicRoutePlugin` 接口即可接入，详见 7.4 节） |
+
+### 4.0 初始化契约与触发原因（`POST /_internal/init`）
+
+宿主在进程启动、配置热更新、配置收敛重发与显式重载等时机向插件发送 `POST /_internal/init`（载荷为 `pluginsdk.InitRequest`）。`InitRequest.reason`（JSON 字段 `reason`，`omitempty`）用于向插件透传本次 `Init` 的触发来源：
+
+| `reason` 值 | Go SDK 常量 | 触发场景 |
+|---|---|---|
+| `"startup"` | `pluginsdk.InitReasonStartup` | 插件子进程首次拉起、手动启动（`StartPlugin` / `StartAll`）、全新安装后首次启动、看门狗崩溃退避拉起 |
+| `"user_save"` | `pluginsdk.InitReasonUserSave` | 管理员通过宿主 API / Web / MCP 保存配置（`PUT /api/v1/plugin/{id}` → `SavePluginConfig*`）触发的热更新 |
+| `"config_convergence"` | `pluginsdk.InitReasonConfigConvergence` | 热更新 `Init` 期间（或失败后被并发写超越时）检测到插件通过 `PUT /host/v1/config` 回写了与当轮不同的配置，宿主为使运行态（`enabled`、`sidebar_nav`、`cron_jobs` 等）与最新落盘配置收敛一致而自动补发的 `Init`（最多追赶 3 轮） |
+| `"reload"` | `pluginsdk.InitReasonReload` | 管理员显式热重载（`ReloadPlugin`）、数据重置重启（`ResetPlugin`）、热升级替换重启、版本回滚重启或坏配置热更新失败后的回滚恢复重启 |
+| `""`（空字符串） | — | 旧版宿主未透传该字段时的兼容缺省值 |
+
+> **幂等与 `onlyonce` 收敛契约（必读）**：
+> - 插件在 `Init` 内通过 `PUT /host/v1/config` 回写配置（例如消费一次性开关 `onlyonce=true` 并复位落盘 `onlyonce=false`，或执行配置迁移）后，宿主检测到持久化配置发生变化，会以 `reason="config_convergence"` 再次调用 `Init` 以收敛运行态；若回写内容与当轮配置等价则自动短路，不再重复调用。
+> - **插件必须保证 `Init` 幂等**：收到 `reason == pluginsdk.InitReasonConfigConvergence` 时，应应用最新配置并返回准确的 `Enabled`/`SidebarNav`/`CronJobs`，**切勿在该轮误取消同轮 `user_save` 刚刚安排的一次性任务（`onlyonce`）**，也不要重复回写已复位的配置字段。
+> - **向后兼容**：无需区分触发原因的插件可直接忽略 `reason`；需兼容旧版宿主（`req.Reason == ""`）时，仅在 `req.Reason == pluginsdk.InitReasonConfigConvergence` 时跳过取消一次性任务，或在空值下保留幂等兜底。
 
 ### 4.1 同步 Hook 契约：`episode.remap`（`POST /_internal/hook/episode-remap`）
 
@@ -551,7 +568,7 @@ func (p *MyPlugin) OnEpisodeRemap(ctx context.Context, req pluginsdk.EpisodeRema
 | `PUT /host/v1/kv/{key}` | `kv:write` | 写入 `{"value": ...}`（最大 8 MB） |
 | `DELETE /host/v1/kv/{key}` | `kv:write` | 删除键 |
 | `GET /host/v1/config` | `config:read` | 读取 `PluginConfig:<ns>` 字典 |
-| `PUT /host/v1/config` | `config:write` | 保存插件配置字典（最大 4 MB） |
+| `PUT /host/v1/config` | `config:write` | 保存插件配置字典（最大 4 MB；支持 `If-Match` / `X-Config-Revision` CAS；在 `Init` 内回写不同配置会触发宿主以 `reason="config_convergence"` 补发 `Init` 收敛运行态，详见 4.0 节） |
 
 ### 5.2 目录映射与文件存储（海拉鲁级能力）
 

@@ -165,6 +165,16 @@ const (
 	HostFeatureDownloaderSyncChanges = "downloader.sync_changes.v1"
 )
 
+// InitRequest.Reason 触发原因枚举：用于区分宿主下发 /_internal/init 的来源，
+// 便于插件在 config_convergence 轮保持幂等，避免误取消同轮刚安排的一次性任务（onlyonce）。
+// 旧版宿主下发时该字段为空字符串 ""，插件应保持向后兼容。
+const (
+	InitReasonStartup           = "startup"            // 进程首次启动 / 手动启动 / 首次安装拉起 / 看门狗崩溃退避拉起
+	InitReasonUserSave          = "user_save"          // 管理员/API/MCP 通过宿主配置保存触发的热更新初始化
+	InitReasonConfigConvergence = "config_convergence" // Init 期间检测到 /host/v1/config 回写配置变化后，宿主为收敛运行态补发的二次 Init
+	InitReasonReload            = "reload"             // 管理员显式重载（ReloadPlugin）、重置重启（ResetPlugin）、升级/回滚重启或配置失败回滚恢复重启
+)
+
 // InitRequest 由宿主在握手后下发给插件，包含当前持久化配置与运行环境上下文。
 type InitRequest struct {
 	PluginID         string         `json:"plugin_id"`
@@ -175,6 +185,7 @@ type InitRequest struct {
 	TempDir          string         `json:"temp_dir,omitempty"`
 	Config           map[string]any `json:"config,omitempty"`
 	HostFeatures     []string       `json:"host_features,omitempty"`
+	Reason           string         `json:"reason,omitempty"`
 }
 
 // HasHostFeature 判断宿主在初始化阶段是否已宣告支持指定能力特性（大小写不敏感）。
