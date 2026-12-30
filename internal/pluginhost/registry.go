@@ -1930,7 +1930,7 @@ func (m *Manager) installExtractedArchive(
 				if rErr != nil {
 					compErrs = append(compErrs, fmt.Errorf("恢复旧版内存状态失败: %w", rErr))
 				} else if oldWasRunning {
-					if sErr := m.startPluginLocked(context.Background(), restoredMP); sErr != nil && !errors.Is(sErr, ErrMissingDependencies) {
+					if sErr := m.startPluginLocked(context.Background(), restoredMP, pluginsdk.InitReasonReload); sErr != nil && !errors.Is(sErr, ErrMissingDependencies) {
 						compErrs = append(compErrs, fmt.Errorf("重启旧版插件失败: %w", sErr))
 					}
 				}
@@ -1969,7 +1969,7 @@ func (m *Manager) installExtractedArchive(
 			if bErr != nil {
 				if oldWasRunning {
 					if cur := m.findPlugin(manifest.ID); cur != nil {
-						_ = m.startPluginLocked(context.Background(), cur)
+						_ = m.startPluginLocked(context.Background(), cur, pluginsdk.InitReasonReload)
 					}
 				}
 				return nil, fmt.Errorf("备份旧版插件失败: %w", bErr)
@@ -1979,7 +1979,7 @@ func (m *Manager) installExtractedArchive(
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			if oldWasRunning {
 				if cur := m.findPlugin(manifest.ID); cur != nil {
-					_ = m.startPluginLocked(context.Background(), cur)
+					_ = m.startPluginLocked(context.Background(), cur, pluginsdk.InitReasonReload)
 				}
 			}
 			return nil, fmt.Errorf("检查旧版插件目录失败: %w", statErr)
@@ -2025,7 +2025,11 @@ func (m *Manager) installExtractedArchive(
 	memUpdated = true
 
 	if !hadExisting || oldWasRunning {
-		startErr := m.startPluginLocked(ctx, mpNew)
+		startReason := pluginsdk.InitReasonStartup
+		if hadExisting {
+			startReason = pluginsdk.InitReasonReload
+		}
+		startErr := m.startPluginLocked(ctx, mpNew, startReason)
 		if startErr != nil && !errors.Is(startErr, ErrMissingDependencies) {
 			m.logHost("ERROR", "plugin:"+manifest.ID, "新版插件握手启动失败，触发自动回滚", map[string]any{
 				"version": manifest.Version,
@@ -2180,7 +2184,7 @@ func (m *Manager) Rollback(ctx context.Context, pluginID, targetVersion string) 
 	tmpCurrent, err := os.MkdirTemp(m.cfg.PluginsDir, ".rollback-prev-*")
 	if err != nil {
 		if oldWasRunning {
-			_ = m.startPluginLocked(context.Background(), mp)
+			_ = m.startPluginLocked(context.Background(), mp, pluginsdk.InitReasonReload)
 		}
 		return nil, err
 	}
@@ -2189,7 +2193,7 @@ func (m *Manager) Rollback(ctx context.Context, pluginID, targetVersion string) 
 	if _, sErr := os.Stat(targetDir); sErr == nil {
 		if err := os.Rename(targetDir, tmpCurrent); err != nil {
 			if oldWasRunning {
-				_ = m.startPluginLocked(context.Background(), mp)
+				_ = m.startPluginLocked(context.Background(), mp, pluginsdk.InitReasonReload)
 			}
 			return nil, fmt.Errorf("切换当前版本目录失败: %w", err)
 		}
@@ -2234,7 +2238,7 @@ func (m *Manager) Rollback(ctx context.Context, pluginID, targetVersion string) 
 		if regErr != nil {
 			compErrs = append(compErrs, fmt.Errorf("恢复当前版本内存状态失败: %w", regErr))
 		} else if oldWasRunning {
-			if sErr := m.startPluginLocked(context.Background(), restoredMP); sErr != nil && !errors.Is(sErr, ErrMissingDependencies) {
+			if sErr := m.startPluginLocked(context.Background(), restoredMP, pluginsdk.InitReasonReload); sErr != nil && !errors.Is(sErr, ErrMissingDependencies) {
 				compErrs = append(compErrs, fmt.Errorf("重启当前版本插件失败: %w", sErr))
 			}
 		}
@@ -2264,7 +2268,7 @@ func (m *Manager) Rollback(ctx context.Context, pluginID, targetVersion string) 
 		return nil, restoreCurrent(fmt.Errorf("更新回滚版本内存状态失败: %w", regErr))
 	}
 	if oldWasRunning {
-		if err := m.startPluginLocked(ctx, mpUpdated); err != nil && !errors.Is(err, ErrMissingDependencies) {
+		if err := m.startPluginLocked(ctx, mpUpdated, pluginsdk.InitReasonReload); err != nil && !errors.Is(err, ErrMissingDependencies) {
 			m.logHost("ERROR", "plugin:"+canonicalID, "手动回滚版本启动失败，自动恢复原版本", map[string]any{
 				"target_version": chosen,
 				"restore_ver":    oldManifest.Version,

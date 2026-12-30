@@ -245,7 +245,10 @@ func resolvePluginSocketPath(runDir, pluginID string) string {
 }
 
 // launchOnce 探测外部二进制依赖、准备私有目录、写入 pidfile、拉起单次子进程并完成健康握手与 Init 下发。
-func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error, error) {
+func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin, reason string) (chan error, error) {
+	if strings.TrimSpace(reason) == "" {
+		reason = pluginsdk.InitReasonStartup
+	}
 	mp.mu.RLock()
 	manifest := mp.manifest
 	pluginDir := mp.dir
@@ -430,6 +433,7 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 		TempDir:          tempDir,
 		Config:           storedCfg,
 		HostFeatures:     m.HostFeatures(),
+		Reason:           reason,
 	}, &initResp)
 	initCancel()
 	if initErr != nil {
@@ -580,7 +584,7 @@ func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialW
 				return
 			}
 			var err error
-			waitCh, err = m.launchOnce(wdCtx, mp)
+			waitCh, err = m.launchOnce(wdCtx, mp, pluginsdk.InitReasonStartup)
 			if err != nil {
 				if wdCtx.Err() != nil || m.isClosed() {
 					return

@@ -45,7 +45,10 @@ func (d *demo) Manifest() pluginsdk.Manifest {
 	}
 }
 
-func (d *demo) Init(_ context.Context, _ *pluginsdk.HostClient, _ pluginsdk.InitRequest) (*pluginsdk.InitResponse, error) {
+func (d *demo) Init(_ context.Context, _ *pluginsdk.HostClient, req pluginsdk.InitRequest) (*pluginsdk.InitResponse, error) {
+	if req.Reason != pluginsdk.InitReasonStartup {
+		return &pluginsdk.InitResponse{OK: false, Message: "unexpected init reason: " + req.Reason}, nil
+	}
 	return &pluginsdk.InitResponse{OK: true, Enabled: true}, nil
 }
 
