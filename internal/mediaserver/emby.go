@@ -338,7 +338,7 @@ func (c *EmbyJellyfinClient) SetLibraryPrimaryImage(ctx context.Context, library
 	encoded := base64.StdEncoding.EncodeToString(data)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("/Items/"+safeID+"/Images/Primary", nil), strings.NewReader(encoded))
 	if err != nil {
-		return fmt.Errorf("%s set library primary image request build failed", c.cfg.Type)
+		return fmt.Errorf("%s set library primary image request build failed: %w", c.cfg.Type, err)
 	}
 	c.applyAuthHeaders(req)
 	req.Header.Set("Content-Type", safeCT)
@@ -353,12 +353,20 @@ func (c *EmbyJellyfinClient) SetLibraryPrimaryImage(ctx context.Context, library
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s set library primary image request failed", c.cfg.Type)
+		return fmt.Errorf("%s set library primary image request failed: %w", c.cfg.Type, err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("%s set library primary image HTTP %d", c.cfg.Type, resp.StatusCode)
+		statusErr := &UpstreamStatusError{
+			ServerType: c.cfg.Type,
+			Operation:  "set library primary image",
+			StatusCode: resp.StatusCode,
+		}
+		if resp.StatusCode == http.StatusRequestEntityTooLarge {
+			statusErr.Err = ErrImageTooLarge
+		}
+		return statusErr
 	}
 	return nil
 }

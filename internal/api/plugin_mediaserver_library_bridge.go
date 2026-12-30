@@ -319,13 +319,22 @@ func (a *pluginMediaServerLibraryAdapter) SetMediaServerLibraryPrimaryImage(ctx 
 		return err
 	}
 	if err := cli.SetLibraryPrimaryImage(ctx, matchedLib.ID, data, contentType); err != nil {
+		var statusErr *mediaserver.UpstreamStatusError
 		switch {
 		case errors.Is(err, mediaserver.ErrInvalidItemID),
 			errors.Is(err, mediaserver.ErrInvalidQueryParam),
 			errors.Is(err, mediaserver.ErrUnsupportedImageType):
 			return pluginhost.ErrMediaServerBadRequest
 		case errors.Is(err, mediaserver.ErrImageTooLarge):
-			return pluginhost.ErrMediaServerImageTooLarge
+			return pluginhost.ErrMediaServerPrimaryImageTooLarge
+		case errors.As(err, &statusErr):
+			if statusErr.StatusCode == http.StatusRequestEntityTooLarge {
+				return pluginhost.ErrMediaServerPrimaryImageTooLarge
+			}
+			if statusErr.StatusCode >= 100 && statusErr.StatusCode <= 599 {
+				return &pluginhost.MediaServerUpstreamStatusError{StatusCode: statusErr.StatusCode}
+			}
+			return pluginhost.ErrMediaServerUpstream
 		default:
 			return pluginhost.ErrMediaServerUpstream
 		}
