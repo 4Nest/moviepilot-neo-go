@@ -321,26 +321,38 @@ func NewLocalScraper(deps LocalScraperDeps) *LocalScraper {
 	return &LocalScraper{deps: deps}
 }
 
-// LocalScrapeRequest 描述单个已落盘媒体文件（或 BDMV 目录）的刮削请求。
+// LocalScrapeRequest 描述单个已落盘媒体文件、剧集/季目录或 BDMV 目录的刮削请求。
 type LocalScrapeRequest struct {
-	DestPath       string
-	ShowRootDir    string   // 可选：调用方显式确定的剧集根目录（校验不越界且非受保护根目录后优先采信）
-	ProtectedRoots []string // 可选：受保护目录边界（媒体库根、下载根、STRM 根、一级类型与二级分类目录），禁止向上提升至此边界或之上
-	Media          *domain.MediaInfo
-	Parsed         *domain.ParsedMedia
-	Season         int
-	HasSeason      bool
-	Episodes       []int
-	EpisodeGroup   string
-	Switches       ScrapingSwitches
-	Logger         *slog.Logger
+	DestPath             string
+	ShowRootDir          string   // 可选：调用方显式确定的剧集根目录（校验不越界且非受保护根目录后优先采信）
+	ProtectedRoots       []string // 可选：受保护目录边界（媒体库根、下载根、STRM 根、一级类型与二级分类目录），禁止向上提升至此边界或之上
+	AllowedRoots         []string // 可选：受控根目录白名单（非空时，目标与递归扫描子项真实路径须位于白名单内且非敏感路径）
+	Media                *domain.MediaInfo
+	Parsed               *domain.ParsedMedia
+	Season               int
+	HasSeason            bool
+	Episodes             []int
+	EpisodeGroup         string
+	Switches             ScrapingSwitches
+	Logger               *slog.Logger
+	EpisodeParser        func(ctx context.Context, filePath string) (season int, hasSeason bool, episodes []int) // 可选：递归目录刮削时对单个视频文件的季/集解析回调
+	SensitivePathChecker func(path string) bool                                                                 // 可选：自定义敏感路径检查（叠加默认系统敏感路径守卫）
 }
 
-// LocalScrapeReport 汇总本次刮削生成、跳过及告警详情。
+// LocalScrapedTarget 记录本次刮削实际处理过的媒体目标（视频文件、BDMV 目录或兜底目录），供上层发布事件与刷新媒体服务器。
+type LocalScrapedTarget struct {
+	Path      string
+	Season    int
+	HasSeason bool
+	Episodes  []int
+}
+
+// LocalScrapeReport 汇总本次刮削生成、跳过、处理目标及告警详情。
 type LocalScrapeReport struct {
-	WrittenFiles []string
-	SkippedFiles []string
-	Warnings     []string
+	WrittenFiles   []string
+	SkippedFiles   []string
+	Warnings       []string
+	ScrapedTargets []LocalScrapedTarget
 }
 
 type scrapeNFOUniqueID struct {
@@ -442,10 +454,35 @@ var (
 	reSeasonTier2Specials    = regexp.MustCompile(`(?i)^(?:specials|sps)[\s._\-\[\(（【]+.+$`)
 	reDirExplicitTMDBTag     = regexp.MustCompile(`(?i)(?:\{|\[|\b)(?:tmdbid|tmdb)[-=:](\d+)(?:\}|\]|\b)`)
 	reShowDirTrailingMetaTag = regexp.MustCompile(`(?i)(?:\s*(?:[\(\[（【](?:18|19|20|21)\d{2}[\)\]）】]|\{(?:tmdb|tmdbid|imdb|imdbid|tvdb|tvdbid|douban|doubanid|bangumi|bangumiid|anilist|anilistid|edition)[-=:][^}]+\}|\[(?:tmdb|tmdbid|imdb|imdbid|tvdb|tvdbid|douban|doubanid|bangumi|bangumiid|anilist|anilistid|edition)[-=:][^\]]+\]))+$`)
+	reFallbackSEMulti        = regexp.MustCompile(`(?i)S(\d{1,2})[\s._\-]*((?:E\d{1,4})(?:(?:\s*[-~]\s*E?\d{1,4}(?:$|[^A-Za-z0-9]))|(?:[\s._\-]*E\d{1,4})+)*)`)
+	reFallbackSEEpRange      = regexp.MustCompile(`(?i)E(\d{1,4})\s*[-~]\s*E?(\d{1,4})`)
+	reFallbackSEEpToken      = regexp.MustCompile(`(?i)E(\d{1,4})`)
 	reFallbackSERange        = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})(?:\s*[-~]\s*E?(\d{1,4})|E(\d{1,4}))`)
-	reFallbackSE             = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})`)
-	reFallbackEp             = regexp.MustCompile(`(?i)(?:^|[\s._\-\[])(?:EP?|第)(\d{1,4})(?:[\s._\-\]集]|$)`)
+	reFallbackSE             = regexp.MustCompile(`(?i)S(\d{1,2})[\s._\-]*E(\d{1,4})`)
+	reFallbackEp             = regexp.MustCompile(`(?i)(?:^|[\s._\-\[])(?:EP?|第)(\d{1,4})(?:\s*[-~]\s*(?:EP?|第)?(\d{1,4}))?(?:[\s._\-\]集]|$)`)
 )
+
+// scrapeVideoFileExts 定义本地目录递归刮削支持的视频与 STRM 文件扩展名（小写）。
+var scrapeVideoFileExts = map[string]bool{
+	".mp4": true, ".mkv": true, ".avi": true, ".mov": true, ".wmv": true,
+	".flv": true, ".webm": true, ".ts": true, ".m2ts": true, ".iso": true,
+	".rmvb": true, ".m4v": true, ".mpg": true, ".mpeg": true, ".strm": true,
+}
+
+// ignoredScrapeDirNames 列出目录递归刮削时自动忽略的系统、缩略图、回收站与元数据伴生子目录名（小写）。
+var ignoredScrapeDirNames = map[string]bool{
+	"@eadir":                    true,
+	"#recycle":                  true,
+	"$recycle.bin":              true,
+	"system volume information": true,
+	"extrafanart":               true,
+	"extrathumbs":               true,
+	"trailers":                  true,
+	"theme-music":               true,
+	"backdrops":                 true,
+	"bdmv":                      true,
+	"certificate":               true,
+}
 
 // genericContainerDirNames 列出不应凭兄弟目录或弱结构证据自动提升为剧集根的常见公共/分类目录名。
 var genericContainerDirNames = map[string]bool{
@@ -478,9 +515,32 @@ func (s *LocalScraper) ScrapeLocalMedia(ctx context.Context, req LocalScrapeRequ
 	if cleanDest == "" || cleanDest == "." || !filepath.IsAbs(cleanDest) {
 		return report, errors.New("本地刮削目标路径无效")
 	}
+	isSensitive := func(p string) bool {
+		if domain.IsBlockedSensitivePath(p, domain.PathGuardOptions{}) {
+			return true
+		}
+		if req.SensitivePathChecker != nil && req.SensitivePathChecker(p) {
+			return true
+		}
+		return false
+	}
+	if isSensitive(cleanDest) {
+		return report, errors.New("禁止刮削受保护敏感路径")
+	}
 	st, err := os.Stat(cleanDest)
 	if err != nil {
 		return report, fmt.Errorf("本地刮削目标不存在: %w", err)
+	}
+	if len(req.AllowedRoots) > 0 {
+		realDest, evalErr := filepath.EvalSymlinks(cleanDest)
+		if evalErr != nil {
+			return report, fmt.Errorf("解析本地刮削目标真实路径失败: %w", evalErr)
+		}
+		realDest = filepath.Clean(realDest)
+		if isSensitive(realDest) || !isScrapePathWithinAnyRoot(realDest, req.AllowedRoots) {
+			return report, errors.New("禁止刮削受控根目录外或符号链接逃逸路径")
+		}
+		cleanDest = realDest
 	}
 	isDir := st.IsDir()
 
@@ -516,9 +576,10 @@ func (s *LocalScraper) ScrapeLocalMedia(ctx context.Context, req LocalScrapeRequ
 	}
 
 	if media.Type == domain.MediaTypeTV {
-		s.scrapeTVTarget(ctx, cleanDest, isDir, media, req, sw, report, logger, recordWarn)
+		s.scrapeTVTarget(ctx, cleanDest, isDir, media, req, sw, isSensitive, report, logger, recordWarn)
 	} else {
 		s.scrapeMovieTarget(ctx, cleanDest, isDir, media, sw, report, logger, recordWarn)
+		report.ScrapedTargets = append(report.ScrapedTargets, LocalScrapedTarget{Path: cleanDest})
 	}
 
 	if logger != nil && (len(report.WrittenFiles) > 0 || len(report.Warnings) > 0) {
@@ -550,16 +611,24 @@ func (s *LocalScraper) scrapeTVTarget(
 	media *domain.MediaInfo,
 	req LocalScrapeRequest,
 	sw ScrapingSwitches,
+	isSensitive func(string) bool,
 	report *LocalScrapeReport,
 	logger *slog.Logger,
 	recordWarn func(string, ...any),
 ) {
+	// 电视剧目录目标（非 BDMV 原盘）：递归枚举受控目录内的单集与多集视频文件，
+	// 单次请求内剧集根资产仅写/下载 1 次，各涉及季的季级资产各自仅写/下载 1 次，再逐文件写单集/多集 NFO 与缩略图。
+	if isDir && !isLocalBlurayDirForScrape(cleanDest) {
+		s.scrapeTVDirectoryTarget(ctx, cleanDest, media, req, sw, isSensitive, report, logger, recordWarn)
+		return
+	}
+
 	destDir := cleanDest
 	if !isDir {
 		destDir = filepath.Dir(cleanDest)
 	}
 	tvShowDir := resolveTVShowRootDirForRequest(destDir, req, media)
-	seasonDir := resolveTVSeasonDir(destDir, tvShowDir)
+	seasonDir := resolveTVSeasonDirDeep(destDir, tvShowDir)
 	season, episodes := resolveSeasonEpisodesForScrape(cleanDest, req)
 	primaryEpisode := -1
 	if len(episodes) > 0 {
@@ -567,6 +636,368 @@ func (s *LocalScraper) scrapeTVTarget(
 	}
 
 	// 1. 剧集根目录资产（tvshow.nfo / poster.jpg / fanart.jpg / clearlogo.png）：严格独立判定，绝不因 tvshow.nfo 已存在而跳过单集刮削
+	s.writeTVShowRootAssets(ctx, tvShowDir, media, sw, report, logger, recordWarn)
+
+	// 2. 计算季级与单集级目标路径，仅在确有缺失/需覆写资产时拉取 TMDB 分季详情
+	seasonPosterPath := ""
+	if season >= 0 {
+		seasonPosterPath = filepath.Join(tvShowDir, formatSeasonPosterFilename(season))
+	}
+	needSeasonPoster := seasonPosterPath != "" && shouldWriteScrapeAsset(seasonPosterPath, sw.SeasonPoster)
+
+	seasonNFOPath := ""
+	needSeasonNFO := false
+	if seasonDir != "" && season >= 0 {
+		seasonNFOPath = filepath.Join(seasonDir, "season.nfo")
+		needSeasonNFO = shouldWriteScrapeAsset(seasonNFOPath, sw.TVNFO)
+	}
+
+	needEpNFO := false
+	needEpThumb := false
+	if !isDir && len(episodes) > 0 {
+		stemPath := stripFileExt(cleanDest)
+		needEpNFO = shouldWriteScrapeAsset(stemPath+".nfo", sw.EpisodeNFO)
+		needEpThumb = shouldWriteScrapeAsset(stemPath+"-thumb.jpg", sw.EpisodeThumb)
+	} else if !isDir && len(episodes) == 0 && (ParseScrapingPolicy(sw.EpisodeNFO) != ScrapingPolicySkip || ParseScrapingPolicy(sw.EpisodeThumb) != ScrapingPolicySkip) {
+		recordWarn("单集刮削跳过：未能从整理上下文或文件名解析出有效集号", "dest", cleanDest, "tmdb_id", media.TMDBID, "season", season)
+	}
+
+	var (
+		seasonCal *SeasonAirCalendar
+		epInfoMap map[int]*EpisodeAirInfo
+		fetchErr  error
+	)
+	if (needSeasonPoster || needSeasonNFO || needEpNFO || needEpThumb) && media.TMDBID > 0 {
+		seasonCal, epInfoMap, fetchErr = s.fetchSeasonAndEpisodesInfo(ctx, media.TMDBID, season, episodes, req.EpisodeGroup)
+		if fetchErr != nil {
+			epLabel := fmt.Sprintf("S%02d", season)
+			if primaryEpisode >= 0 {
+				epLabel = fmt.Sprintf("S%02dE%02d", season, primaryEpisode)
+			}
+			recordWarn(fmt.Sprintf("拉取 TMDB 分集元数据失败（TMDB=%d %s）: %v", media.TMDBID, epLabel, fetchErr),
+				"tmdb_id", media.TMDBID, "season", season, "episode", primaryEpisode, "dest", cleanDest, "error", fetchErr.Error())
+		}
+	}
+
+	// 3. 季海报 & 季 NFO
+	s.writeTVSeasonPosterAsset(ctx, tvShowDir, season, seasonCal, media, sw, report, logger, recordWarn)
+	if seasonDir != "" && season >= 0 {
+		s.writeTVSeasonNFOAsset(seasonDir, season, seasonCal, fetchErr, media, sw, report, recordWarn)
+	}
+
+	// 4. 单集 / 多集 NFO 与缩略图封面
+	if !isDir && len(episodes) > 0 {
+		s.writeTVEpisodeAssets(ctx, cleanDest, season, episodes, seasonCal, epInfoMap, fetchErr, media, sw, report, logger, recordWarn)
+	}
+	report.ScrapedTargets = append(report.ScrapedTargets, LocalScrapedTarget{
+		Path:      cleanDest,
+		Season:    season,
+		HasSeason: season >= 0,
+		Episodes:  append([]int(nil), episodes...),
+	})
+}
+
+type tvDirScrapedItem struct {
+	path      string
+	isBluray  bool
+	season    int
+	episodes  []int
+	seasonDir string
+}
+
+func (s *LocalScraper) scrapeTVDirectoryTarget(
+	ctx context.Context,
+	cleanDest string,
+	media *domain.MediaInfo,
+	req LocalScrapeRequest,
+	sw ScrapingSwitches,
+	isSensitive func(string) bool,
+	report *LocalScrapeReport,
+	logger *slog.Logger,
+	recordWarn func(string, ...any),
+) {
+	videoFiles, blurayDirs, scanWarns := collectTVDirectoryVideoTargets(cleanDest, req.AllowedRoots, isSensitive)
+	for _, w := range scanWarns {
+		recordWarn(w, "dest", cleanDest, "tmdb_id", media.TMDBID)
+	}
+
+	// 推导剧集根目录：
+	// 若目标目录本身不是季目录且透入下级子目录发现视频/原盘，且调用方未显式覆盖 ShowRootDir，则锁定当前目录为剧集根目录。
+	dirReq := req
+	if strings.TrimSpace(dirReq.ShowRootDir) == "" {
+		if _, selfSeasonKind := ParseSeasonFolderName(filepath.Base(cleanDest)); selfSeasonKind == SeasonFolderNone {
+			for _, p := range videoFiles {
+				if filepath.Dir(p) != cleanDest {
+					dirReq.ShowRootDir = cleanDest
+					break
+				}
+			}
+			if dirReq.ShowRootDir == "" {
+				for _, p := range blurayDirs {
+					if p != cleanDest {
+						dirReq.ShowRootDir = cleanDest
+						break
+					}
+				}
+			}
+		}
+	}
+	tvShowDir := resolveTVShowRootDirForRequest(cleanDest, dirReq, media)
+
+	// 1. 剧集根目录资产（单次目录刮削请求严格仅执行 1 次，即使在 force_all 下也绝不随集数放大）
+	s.writeTVShowRootAssets(ctx, tvShowDir, media, sw, report, logger, recordWarn)
+
+	// 2. 空目录向后兼容：未发现任何视频或原盘子目录时，按当前目录自身季号写季海报与 season.nfo（仅 1 次）
+	if len(videoFiles) == 0 && len(blurayDirs) == 0 {
+		seasonDir := resolveTVSeasonDirDeep(cleanDest, tvShowDir)
+		season, _ := resolveSeasonEpisodesForScrape(cleanDest, req)
+		seasonPosterPath := ""
+		if season >= 0 {
+			seasonPosterPath = filepath.Join(tvShowDir, formatSeasonPosterFilename(season))
+		}
+		needSeasonPoster := seasonPosterPath != "" && shouldWriteScrapeAsset(seasonPosterPath, sw.SeasonPoster)
+		needSeasonNFO := seasonDir != "" && season >= 0 && shouldWriteScrapeAsset(filepath.Join(seasonDir, "season.nfo"), sw.TVNFO)
+		var (
+			seasonCal *SeasonAirCalendar
+			fetchErr  error
+		)
+		if (needSeasonPoster || needSeasonNFO) && media.TMDBID > 0 {
+			seasonCal, _, fetchErr = s.fetchSeasonAndEpisodesInfo(ctx, media.TMDBID, season, nil, req.EpisodeGroup)
+			if fetchErr != nil {
+				recordWarn(fmt.Sprintf("拉取 TMDB 分季元数据失败（TMDB=%d S%02d）: %v", media.TMDBID, season, fetchErr),
+					"tmdb_id", media.TMDBID, "season", season, "dest", cleanDest, "error", fetchErr.Error())
+			}
+		}
+		s.writeTVSeasonPosterAsset(ctx, tvShowDir, season, seasonCal, media, sw, report, logger, recordWarn)
+		if seasonDir != "" && season >= 0 {
+			s.writeTVSeasonNFOAsset(seasonDir, season, seasonCal, fetchErr, media, sw, report, recordWarn)
+		}
+		report.ScrapedTargets = append(report.ScrapedTargets, LocalScrapedTarget{
+			Path:      cleanDest,
+			Season:    season,
+			HasSeason: season >= 0,
+		})
+		return
+	}
+
+	// 3. 对递归发现的每个视频文件与原盘目录独立解析季号与集号列表，并按季归组
+	type seasonBucket struct {
+		season     int
+		items      []tvDirScrapedItem
+		seasonDirs []string
+		dirSeen    map[string]struct{}
+		epSet      map[int]struct{}
+	}
+	buckets := make(map[int]*seasonBucket)
+	var seasonOrder []int
+	getBucket := func(season int) *seasonBucket {
+		b, ok := buckets[season]
+		if !ok {
+			b = &seasonBucket{
+				season:  season,
+				dirSeen: make(map[string]struct{}),
+				epSet:   make(map[int]struct{}),
+			}
+			buckets[season] = b
+			seasonOrder = append(seasonOrder, season)
+		}
+		return b
+	}
+
+	resolveItem := func(itemPath string, isBluray bool) tvDirScrapedItem {
+		season := -1
+		var episodes []int
+
+		if req.HasSeason {
+			season = req.Season
+		}
+
+		// 若外部注入了 EpisodeParser（如 API 层 Recognizer），优先用于单文件解析
+		if !isBluray && req.EpisodeParser != nil {
+			pSeason, pHasSeason, pEps := req.EpisodeParser(ctx, itemPath)
+			if !req.HasSeason && pHasSeason && pSeason >= 0 {
+				season = pSeason
+			}
+			if len(pEps) > 0 {
+				episodes = dedupeSortedNonNegInts(pEps)
+			}
+		}
+
+		// 结合文件名正则补齐季号与完整多集列表（避免识别器对多集文件 S01E01-E02 / S01E01E02 仅吐出首集）
+		if !isBluray {
+			fSeason, fHasSeason, fEps := parseSeasonEpisodesFromFilename(filepath.Base(itemPath))
+			if !req.HasSeason && season < 0 && fHasSeason && fSeason >= 0 {
+				season = fSeason
+			}
+			if len(fEps) > 0 && (len(episodes) == 0 || (len(fEps) > len(episodes) && containsAllInts(fEps, episodes))) {
+				episodes = fEps
+			}
+		}
+
+		// 仍未确定季号时从所在季目录向上追溯，最后兜底第 1 季
+		if season < 0 {
+			if dirSeason, ok := extractSeasonFromAncestorDirsBounded(itemPath, tvShowDir); ok {
+				season = dirSeason
+			} else if dirSeason, ok := extractSeasonFromAncestorDirs(itemPath); ok {
+				season = dirSeason
+			} else {
+				season = 1
+			}
+		}
+
+		seasonDirBase := itemPath
+		if !isBluray {
+			seasonDirBase = filepath.Dir(itemPath)
+		}
+		itemSeasonDir := resolveTVSeasonDirDeep(seasonDirBase, tvShowDir)
+		return tvDirScrapedItem{
+			path:      itemPath,
+			isBluray:  isBluray,
+			season:    season,
+			episodes:  episodes,
+			seasonDir: itemSeasonDir,
+		}
+	}
+
+	for _, vf := range videoFiles {
+		item := resolveItem(vf, false)
+		b := getBucket(item.season)
+		b.items = append(b.items, item)
+		if item.seasonDir != "" {
+			if _, dup := b.dirSeen[item.seasonDir]; !dup {
+				b.dirSeen[item.seasonDir] = struct{}{}
+				b.seasonDirs = append(b.seasonDirs, item.seasonDir)
+			}
+		}
+		for _, ep := range item.episodes {
+			b.epSet[ep] = struct{}{}
+		}
+	}
+	for _, bd := range blurayDirs {
+		item := resolveItem(bd, true)
+		b := getBucket(item.season)
+		b.items = append(b.items, item)
+		if item.seasonDir != "" {
+			if _, dup := b.dirSeen[item.seasonDir]; !dup {
+				b.dirSeen[item.seasonDir] = struct{}{}
+				b.seasonDirs = append(b.seasonDirs, item.seasonDir)
+			}
+		}
+	}
+
+	sort.Ints(seasonOrder)
+
+	// 若携带 episode_group，整个目录请求最多拉取 1 次剧集组日历并按季复用
+	var (
+		epGroupFetched bool
+		epGroupCals    []EpisodeAirInfo
+		epGroupErr     error
+	)
+	trimmedGroup := strings.TrimSpace(req.EpisodeGroup)
+	getEpisodeGroupOnce := func() ([]EpisodeAirInfo, error) {
+		if epGroupFetched || trimmedGroup == "" || s.deps.TMDB == nil {
+			return epGroupCals, epGroupErr
+		}
+		epGroupFetched = true
+		qCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		epGroupCals, epGroupErr = s.deps.TMDB.GetEpisodeGroupCalendar(qCtx, trimmedGroup)
+		return epGroupCals, epGroupErr
+	}
+
+	// 4. 逐季处理：每季资产（季海报、季 NFO）与 TMDB 分季请求各自严格仅处理 1 次
+	for _, season := range seasonOrder {
+		b := buckets[season]
+		allEps := make([]int, 0, len(b.epSet))
+		for ep := range b.epSet {
+			allEps = append(allEps, ep)
+		}
+		sort.Ints(allEps)
+
+		seasonPosterPath := ""
+		if season >= 0 {
+			seasonPosterPath = filepath.Join(tvShowDir, formatSeasonPosterFilename(season))
+		}
+		needSeasonPoster := seasonPosterPath != "" && shouldWriteScrapeAsset(seasonPosterPath, sw.SeasonPoster)
+
+		needAnySeasonNFO := false
+		for _, sd := range b.seasonDirs {
+			if shouldWriteScrapeAsset(filepath.Join(sd, "season.nfo"), sw.TVNFO) {
+				needAnySeasonNFO = true
+				break
+			}
+		}
+
+		needAnyEpAsset := false
+		for _, item := range b.items {
+			if item.isBluray || len(item.episodes) == 0 {
+				continue
+			}
+			stem := stripFileExt(item.path)
+			if shouldWriteScrapeAsset(stem+".nfo", sw.EpisodeNFO) || shouldWriteScrapeAsset(stem+"-thumb.jpg", sw.EpisodeThumb) {
+				needAnyEpAsset = true
+				break
+			}
+		}
+
+		var (
+			seasonCal *SeasonAirCalendar
+			epInfoMap map[int]*EpisodeAirInfo
+			fetchErr  error
+		)
+		if (needSeasonPoster || needAnySeasonNFO || needAnyEpAsset) && media.TMDBID > 0 {
+			var preGroup []EpisodeAirInfo
+			var preGroupErr error
+			if trimmedGroup != "" {
+				preGroup, preGroupErr = getEpisodeGroupOnce()
+			}
+			seasonCal, epInfoMap, fetchErr = s.fetchSeasonAndEpisodesInfoWithGroup(ctx, media.TMDBID, season, allEps, trimmedGroup, preGroup, preGroupErr)
+			if fetchErr != nil {
+				recordWarn(fmt.Sprintf("拉取 TMDB 分季元数据失败（TMDB=%d S%02d）: %v", media.TMDBID, season, fetchErr),
+					"tmdb_id", media.TMDBID, "season", season, "dest", cleanDest, "error", fetchErr.Error())
+			}
+		}
+
+		// 4a. 季海报（该季严格仅执行 1 次）
+		s.writeTVSeasonPosterAsset(ctx, tvShowDir, season, seasonCal, media, sw, report, logger, recordWarn)
+
+		// 4b. 季 NFO（该季每个季目录严格仅执行 1 次）
+		sort.Strings(b.seasonDirs)
+		for _, sd := range b.seasonDirs {
+			s.writeTVSeasonNFOAsset(sd, season, seasonCal, fetchErr, media, sw, report, recordWarn)
+		}
+
+		// 4c. 逐视频文件写入单集/多集 NFO 与缩略图
+		for _, item := range b.items {
+			if !item.isBluray {
+				if len(item.episodes) == 0 {
+					if ParseScrapingPolicy(sw.EpisodeNFO) != ScrapingPolicySkip || ParseScrapingPolicy(sw.EpisodeThumb) != ScrapingPolicySkip {
+						recordWarn("单集刮削跳过：未能从整理上下文或文件名解析出有效集号",
+							"dest", item.path, "tmdb_id", media.TMDBID, "season", item.season)
+					}
+				} else {
+					s.writeTVEpisodeAssets(ctx, item.path, item.season, item.episodes, seasonCal, epInfoMap, fetchErr, media, sw, report, logger, recordWarn)
+				}
+			}
+			report.ScrapedTargets = append(report.ScrapedTargets, LocalScrapedTarget{
+				Path:      item.path,
+				Season:    item.season,
+				HasSeason: item.season >= 0,
+				Episodes:  append([]int(nil), item.episodes...),
+			})
+		}
+	}
+}
+
+func (s *LocalScraper) writeTVShowRootAssets(
+	ctx context.Context,
+	tvShowDir string,
+	media *domain.MediaInfo,
+	sw ScrapingSwitches,
+	report *LocalScrapeReport,
+	logger *slog.Logger,
+	recordWarn func(string, ...any),
+) {
 	tvNFOPath := filepath.Join(tvShowDir, "tvshow.nfo")
 	if shouldWriteScrapeAsset(tvNFOPath, sw.TVNFO) {
 		if xmlBytes, err := marshalScrapeNFOXML(scrapeNFOTVShow{
@@ -599,120 +1030,119 @@ func (s *LocalScraper) scrapeTVTarget(
 	s.maybeDownloadAsset(ctx, filepath.Join(tvShowDir, "poster.jpg"), media.PosterPath, sw.TVPoster, "剧集海报", report, logger, recordWarn)
 	s.maybeDownloadAsset(ctx, filepath.Join(tvShowDir, "fanart.jpg"), media.BackdropPath, sw.TVBackdrop, "剧集背景图", report, logger, recordWarn)
 	s.maybeDownloadAsset(ctx, filepath.Join(tvShowDir, "clearlogo.png"), mediaExtraString(media, "logo_path"), sw.TVLogo, "剧集 Logo", report, logger, recordWarn)
+}
 
-	// 2. 计算季级与单集级目标路径，仅在确有缺失/需覆写资产时拉取 TMDB 分季详情
-	seasonPosterPath := ""
-	if season >= 0 {
-		seasonPosterPath = filepath.Join(tvShowDir, formatSeasonPosterFilename(season))
+func (s *LocalScraper) writeTVSeasonPosterAsset(
+	ctx context.Context,
+	tvShowDir string,
+	season int,
+	seasonCal *SeasonAirCalendar,
+	media *domain.MediaInfo,
+	sw ScrapingSwitches,
+	report *LocalScrapeReport,
+	logger *slog.Logger,
+	recordWarn func(string, ...any),
+) {
+	if season < 0 {
+		return
 	}
-	needSeasonPoster := seasonPosterPath != "" && shouldWriteScrapeAsset(seasonPosterPath, sw.SeasonPoster)
-
-	seasonNFOPath := ""
-	needSeasonNFO := false
-	if seasonDir != "" && season >= 0 {
-		seasonNFOPath = filepath.Join(seasonDir, "season.nfo")
-		needSeasonNFO = shouldWriteScrapeAsset(seasonNFOPath, sw.TVNFO)
-		if !needSeasonNFO {
-			report.SkippedFiles = append(report.SkippedFiles, seasonNFOPath)
-		}
-	}
-
-	stemPath := ""
-	epNFOPath := ""
-	epThumbPath := ""
-	needEpNFO := false
-	needEpThumb := false
-	if !isDir && len(episodes) > 0 {
-		stemPath = stripFileExt(cleanDest)
-		epNFOPath = stemPath + ".nfo"
-		epThumbPath = stemPath + "-thumb.jpg"
-		needEpNFO = shouldWriteScrapeAsset(epNFOPath, sw.EpisodeNFO)
-		needEpThumb = shouldWriteScrapeAsset(epThumbPath, sw.EpisodeThumb)
-		if !needEpNFO {
-			report.SkippedFiles = append(report.SkippedFiles, epNFOPath)
-		}
-		if !needEpThumb {
-			report.SkippedFiles = append(report.SkippedFiles, epThumbPath)
-		}
-	} else if !isDir && len(episodes) == 0 && (ParseScrapingPolicy(sw.EpisodeNFO) != ScrapingPolicySkip || ParseScrapingPolicy(sw.EpisodeThumb) != ScrapingPolicySkip) {
-		recordWarn("单集刮削跳过：未能从整理上下文或文件名解析出有效集号", "dest", cleanDest, "tmdb_id", media.TMDBID, "season", season)
-	}
-
-	var (
-		seasonCal *SeasonAirCalendar
-		epInfoMap map[int]*EpisodeAirInfo
-		fetchErr  error
-	)
-	if (needSeasonPoster || needSeasonNFO || needEpNFO || needEpThumb) && media.TMDBID > 0 {
-		seasonCal, epInfoMap, fetchErr = s.fetchSeasonAndEpisodesInfo(ctx, media.TMDBID, season, episodes, req.EpisodeGroup)
-		if fetchErr != nil {
-			epLabel := fmt.Sprintf("S%02d", season)
-			if primaryEpisode >= 0 {
-				epLabel = fmt.Sprintf("S%02dE%02d", season, primaryEpisode)
-			}
-			recordWarn(fmt.Sprintf("拉取 TMDB 分集元数据失败（TMDB=%d %s）: %v", media.TMDBID, epLabel, fetchErr),
-				"tmdb_id", media.TMDBID, "season", season, "episode", primaryEpisode, "dest", cleanDest, "error", fetchErr.Error())
-		}
-	}
-
-	// 3. 季海报
-	if needSeasonPoster {
-		if seasonCal != nil && strings.TrimSpace(seasonCal.PosterPath) != "" {
-			s.maybeDownloadAsset(ctx, seasonPosterPath, seasonCal.PosterPath, sw.SeasonPoster, "季海报", report, logger, recordWarn)
-		} else {
-			report.SkippedFiles = append(report.SkippedFiles, seasonPosterPath)
-			if logger != nil {
-				logger.DebugContext(ctx, fmt.Sprintf("跳过季海报：TMDB 未返回第 %d 季海报地址", season),
-					"path", seasonPosterPath, "tmdb_id", media.TMDBID, "season", season)
-			}
-		}
-	} else if seasonPosterPath != "" {
+	seasonPosterPath := filepath.Join(tvShowDir, formatSeasonPosterFilename(season))
+	if !shouldWriteScrapeAsset(seasonPosterPath, sw.SeasonPoster) {
 		report.SkippedFiles = append(report.SkippedFiles, seasonPosterPath)
+		return
 	}
+	if seasonCal != nil && strings.TrimSpace(seasonCal.PosterPath) != "" {
+		s.maybeDownloadAsset(ctx, seasonPosterPath, seasonCal.PosterPath, sw.SeasonPoster, "季海报", report, logger, recordWarn)
+		return
+	}
+	report.SkippedFiles = append(report.SkippedFiles, seasonPosterPath)
+	if logger != nil {
+		logger.DebugContext(ctx, fmt.Sprintf("跳过季海报：TMDB 未返回第 %d 季海报地址", season),
+			"path", seasonPosterPath, "tmdb_id", media.TMDBID, "season", season)
+	}
+}
 
-	// 3.5 季 NFO（Season XX/season.nfo，复用已获取的 seasonCal 与 sw.TVNFO 策略）
+func (s *LocalScraper) writeTVSeasonNFOAsset(
+	seasonDir string,
+	season int,
+	seasonCal *SeasonAirCalendar,
+	fetchErr error,
+	media *domain.MediaInfo,
+	sw ScrapingSwitches,
+	report *LocalScrapeReport,
+	recordWarn func(string, ...any),
+) {
+	if seasonDir == "" || season < 0 {
+		return
+	}
+	seasonNFOPath := filepath.Join(seasonDir, "season.nfo")
+	if !shouldWriteScrapeAsset(seasonNFOPath, sw.TVNFO) {
+		report.SkippedFiles = append(report.SkippedFiles, seasonNFOPath)
+		return
+	}
 	// 当 TMDB 分季元数据拉取因网络/超时失败且无可用季数据时，跳过落盘避免在 missingOnly 策略下永久锁死无法补刮。
-	if needSeasonNFO {
-		if seasonCal == nil && fetchErr != nil {
-			report.SkippedFiles = append(report.SkippedFiles, seasonNFOPath)
-			recordWarn(fmt.Sprintf("跳过写入 season.nfo：TMDB 第 %d 季元数据拉取失败，避免写入占位 NFO 锁死补刮", season),
-				"path", seasonNFOPath, "tmdb_id", media.TMDBID, "season", season, "error", fetchErr.Error())
-		} else {
-			seasonTitle := fmt.Sprintf("第 %d 季", season)
-			if season == 0 {
-				seasonTitle = "Specials"
-			}
-			seasonPlot := ""
-			seasonPremiered := ""
-			if seasonCal != nil {
-				if t := strings.TrimSpace(seasonCal.Name); t != "" {
-					seasonTitle = t
-				}
-				seasonPlot = strings.TrimSpace(seasonCal.Overview)
-				seasonPremiered = strings.TrimSpace(seasonCal.AirDate)
-			}
-			seasonXML, err := marshalScrapeNFOXML(scrapeNFOSeason{
-				Title:        seasonTitle,
-				SeasonNumber: season,
-				Plot:         seasonPlot,
-				Premiered:    seasonPremiered,
-				Year:         extractYearStr(seasonPremiered),
-			})
-			if err != nil {
-				recordWarn("生成 season.nfo 失败: "+err.Error(), "path", seasonNFOPath, "tmdb_id", media.TMDBID, "season", season)
-			} else if err := atomicWriteScrapeFile(seasonNFOPath, seasonXML, 0o644); err != nil {
-				recordWarn("写入 season.nfo 失败: "+err.Error(), "path", seasonNFOPath, "tmdb_id", media.TMDBID, "season", season)
-			} else {
-				report.WrittenFiles = append(report.WrittenFiles, seasonNFOPath)
-			}
-		}
+	if seasonCal == nil && fetchErr != nil {
+		report.SkippedFiles = append(report.SkippedFiles, seasonNFOPath)
+		recordWarn(fmt.Sprintf("跳过写入 season.nfo：TMDB 第 %d 季元数据拉取失败，避免写入占位 NFO 锁死补刮", season),
+			"path", seasonNFOPath, "tmdb_id", media.TMDBID, "season", season, "error", fetchErr.Error())
+		return
 	}
+	seasonTitle := fmt.Sprintf("第 %d 季", season)
+	if season == 0 {
+		seasonTitle = "Specials"
+	}
+	seasonPlot := ""
+	seasonPremiered := ""
+	if seasonCal != nil {
+		if t := strings.TrimSpace(seasonCal.Name); t != "" {
+			seasonTitle = t
+		}
+		seasonPlot = strings.TrimSpace(seasonCal.Overview)
+		seasonPremiered = strings.TrimSpace(seasonCal.AirDate)
+	}
+	seasonXML, err := marshalScrapeNFOXML(scrapeNFOSeason{
+		Title:        seasonTitle,
+		SeasonNumber: season,
+		Plot:         seasonPlot,
+		Premiered:    seasonPremiered,
+		Year:         extractYearStr(seasonPremiered),
+	})
+	if err != nil {
+		recordWarn("生成 season.nfo 失败: "+err.Error(), "path", seasonNFOPath, "tmdb_id", media.TMDBID, "season", season)
+	} else if err := atomicWriteScrapeFile(seasonNFOPath, seasonXML, 0o644); err != nil {
+		recordWarn("写入 season.nfo 失败: "+err.Error(), "path", seasonNFOPath, "tmdb_id", media.TMDBID, "season", season)
+	} else {
+		report.WrittenFiles = append(report.WrittenFiles, seasonNFOPath)
+	}
+}
 
-	// 4. 单集 / 多集 NFO（<video_stem>.nfo）
+func (s *LocalScraper) writeTVEpisodeAssets(
+	ctx context.Context,
+	videoPath string,
+	season int,
+	episodes []int,
+	seasonCal *SeasonAirCalendar,
+	epInfoMap map[int]*EpisodeAirInfo,
+	fetchErr error,
+	media *domain.MediaInfo,
+	sw ScrapingSwitches,
+	report *LocalScrapeReport,
+	logger *slog.Logger,
+	recordWarn func(string, ...any),
+) {
+	if len(episodes) == 0 {
+		return
+	}
+	primaryEpisode := episodes[0]
+	stemPath := stripFileExt(videoPath)
+	epNFOPath := stemPath + ".nfo"
+	epThumbPath := stemPath + "-thumb.jpg"
+
+	// 单集 / 多集 NFO（<video_stem>.nfo）
 	// 严禁把剧集级 TMDBID/IMDBID/UniqueIDs 填入单集节点，仅在具备单集自身 TMDB ID 时写入；
 	// <year> 优先取单集播出年份（air_date[:4]），避免跨年多季剧错写剧集首播年；
 	// 当 TMDB 分集拉取失败导致目标集号元数据缺失时跳过落盘，避免写入占位残缺 NFO 永久锁死 missingOnly 补刮。
-	if needEpNFO {
+	if shouldWriteScrapeAsset(epNFOPath, sw.EpisodeNFO) {
 		missingFetchedEp := false
 		if fetchErr != nil {
 			for _, epNum := range episodes {
@@ -797,10 +1227,12 @@ func (s *LocalScraper) scrapeTVTarget(
 				report.WrittenFiles = append(report.WrittenFiles, epNFOPath)
 			}
 		}
+	} else {
+		report.SkippedFiles = append(report.SkippedFiles, epNFOPath)
 	}
 
-	// 5. 单集缩略图封面（<video_stem>-thumb.jpg）
-	if needEpThumb {
+	// 单集缩略图封面（<video_stem>-thumb.jpg）
+	if shouldWriteScrapeAsset(epThumbPath, sw.EpisodeThumb) {
 		stillURL := ""
 		for _, epNum := range episodes {
 			if epInfo := epInfoMap[epNum]; epInfo != nil && strings.TrimSpace(epInfo.StillPath) != "" {
@@ -814,6 +1246,8 @@ func (s *LocalScraper) scrapeTVTarget(
 		} else {
 			s.maybeDownloadAsset(ctx, epThumbPath, stillURL, sw.EpisodeThumb, "单集封面", report, logger, recordWarn)
 		}
+	} else {
+		report.SkippedFiles = append(report.SkippedFiles, epThumbPath)
 	}
 }
 
@@ -1039,6 +1473,17 @@ func (s *LocalScraper) fetchSeasonAndEpisodesInfo(
 	episodes []int,
 	episodeGroup string,
 ) (*SeasonAirCalendar, map[int]*EpisodeAirInfo, error) {
+	return s.fetchSeasonAndEpisodesInfoWithGroup(ctx, tmdbID, season, episodes, episodeGroup, nil, nil)
+}
+
+func (s *LocalScraper) fetchSeasonAndEpisodesInfoWithGroup(
+	ctx context.Context,
+	tmdbID, season int,
+	episodes []int,
+	episodeGroup string,
+	preFetchedGroup []EpisodeAirInfo,
+	preFetchedGroupErr error,
+) (*SeasonAirCalendar, map[int]*EpisodeAirInfo, error) {
 	qCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
@@ -1064,7 +1509,12 @@ func (s *LocalScraper) fetchSeasonAndEpisodesInfo(
 
 	if s.deps.TMDB != nil {
 		if strings.TrimSpace(episodeGroup) != "" {
-			if groupEps, err := s.deps.TMDB.GetEpisodeGroupCalendar(qCtx, episodeGroup); err == nil {
+			groupEps := preFetchedGroup
+			gErr := preFetchedGroupErr
+			if groupEps == nil && gErr == nil {
+				groupEps, gErr = s.deps.TMDB.GetEpisodeGroupCalendar(qCtx, episodeGroup)
+			}
+			if gErr == nil {
 				for i := range groupEps {
 					if groupEps[i].Season == season && wantEp[groupEps[i].Episode] {
 						cp := groupEps[i]
@@ -1072,7 +1522,7 @@ func (s *LocalScraper) fetchSeasonAndEpisodesInfo(
 					}
 				}
 			} else {
-				lastErr = err
+				lastErr = gErr
 			}
 		}
 		if sc, err := s.deps.TMDB.GetSeasonCalendar(qCtx, tmdbID, season); err == nil && sc != nil {
@@ -1805,20 +2255,405 @@ func hasSiblingSeasonDir(parentDir, currentSeasonDir string) bool {
 }
 
 func resolveTVSeasonDir(destDir, tvShowDir string) string {
+	return resolveTVSeasonDirDeep(destDir, tvShowDir)
+}
+
+// resolveTVSeasonDirDeep 从 destDir 向上在 tvShowDir 之下查找最近的季目录（支持 Season XX/ep.mkv 与多层嵌套目录）。
+func resolveTVSeasonDirDeep(destDir, tvShowDir string) string {
 	clean := filepath.Clean(strings.TrimSpace(destDir))
-	if clean == "" || clean == "." || clean == "/" || clean == tvShowDir {
+	cleanShow := filepath.Clean(strings.TrimSpace(tvShowDir))
+	if clean == "" || clean == "." || clean == "/" || clean == cleanShow {
 		return ""
 	}
-	if _, kind := ParseSeasonFolderName(filepath.Base(clean)); kind != SeasonFolderNone {
-		return clean
-	}
-	parent := filepath.Dir(clean)
-	if parent != "" && parent != "." && parent != "/" && parent != tvShowDir {
-		if _, kind := ParseSeasonFolderName(filepath.Base(parent)); kind != SeasonFolderNone {
-			return parent
+	cur := clean
+	for depth := 0; depth < 8; depth++ {
+		if cur == "" || cur == "." || cur == "/" || cur == cleanShow {
+			break
 		}
+		if _, kind := ParseSeasonFolderName(filepath.Base(cur)); kind != SeasonFolderNone {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
 	}
 	return ""
+}
+
+func extractSeasonFromAncestorDirsBounded(destPath, stopAtDir string) (int, bool) {
+	cur := filepath.Clean(strings.TrimSpace(destPath))
+	cleanStop := filepath.Clean(strings.TrimSpace(stopAtDir))
+	if cur == "" || cur == "." || cur == "/" {
+		return 0, false
+	}
+	for depth := 0; depth < 8; depth++ {
+		if cur == "" || cur == "." || cur == "/" || cur == cleanStop {
+			break
+		}
+		if sn, ok := parseSeasonNumFromFolderName(filepath.Base(cur)); ok {
+			return sn, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return 0, false
+}
+
+func isLocalBlurayDirForScrape(dirPath string) bool {
+	target := strings.TrimSpace(dirPath)
+	if target == "" {
+		return false
+	}
+	st, err := os.Stat(target)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return false
+	}
+	bdmvDir := ""
+	for _, ent := range entries {
+		if ent.IsDir() && strings.EqualFold(ent.Name(), "BDMV") {
+			bdmvDir = filepath.Join(target, ent.Name())
+			break
+		}
+	}
+	if bdmvDir == "" {
+		return false
+	}
+	subEntries, err := os.ReadDir(bdmvDir)
+	if err != nil {
+		return false
+	}
+	for _, ent := range subEntries {
+		name := ent.Name()
+		if ent.IsDir() && (strings.EqualFold(name, "STREAM") || strings.EqualFold(name, "PLAYLIST") || strings.EqualFold(name, "CLIPINF")) {
+			return true
+		}
+		if !ent.IsDir() && (strings.EqualFold(name, "index.bdmv") || strings.EqualFold(name, "MovieObject.bdmv")) {
+			return true
+		}
+	}
+	return false
+}
+
+func isIgnoredScrapeDirName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" || strings.HasPrefix(low, ".") {
+		return true
+	}
+	return ignoredScrapeDirNames[low]
+}
+
+func normalizeScrapePathKey(p string) string {
+	return strings.ToLower(filepath.ToSlash(filepath.Clean(p)))
+}
+
+func isScrapePathWithinRoot(target, root string) bool {
+	cleanTarget := filepath.Clean(strings.TrimSpace(target))
+	cleanRoot := filepath.Clean(strings.TrimSpace(root))
+	if cleanTarget == "" || cleanRoot == "" || cleanRoot == "." || cleanRoot == "/" || !filepath.IsAbs(cleanRoot) {
+		return false
+	}
+	if realRoot, err := filepath.EvalSymlinks(cleanRoot); err == nil {
+		cleanRoot = filepath.Clean(realRoot)
+	}
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel)
+}
+
+func isScrapePathWithinAnyRoot(target string, roots []string) bool {
+	if len(roots) == 0 {
+		return true
+	}
+	for _, root := range roots {
+		if isScrapePathWithinRoot(target, root) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectTVDirectoryVideoTargets 在既有敏感路径拦截、受控根白名单与符号链接防逃逸/防循环护栏内，
+// 递归枚举电视剧目录（剧集根目录或季目录）下的所有视频/STRM 文件与蓝光 BDMV 子目录。
+func collectTVDirectoryVideoTargets(
+	rootDir string,
+	allowedRoots []string,
+	isSensitive func(string) bool,
+) (videoFiles []string, blurayDirs []string, warnings []string) {
+	const (
+		maxDepth = 16
+		maxFiles = 10000
+	)
+	realRoot, err := filepath.EvalSymlinks(rootDir)
+	if err != nil {
+		return nil, nil, []string{fmt.Sprintf("解析刮削目录真实路径失败: %v", err)}
+	}
+	realRoot = filepath.Clean(realRoot)
+	if (isSensitive != nil && isSensitive(realRoot)) || (len(allowedRoots) > 0 && !isScrapePathWithinAnyRoot(realRoot, allowedRoots)) {
+		return nil, nil, []string{"跳过受保护或受控根目录外路径: " + filepath.Base(rootDir)}
+	}
+
+	visitedDirs := map[string]struct{}{
+		normalizeScrapePathKey(realRoot): {},
+	}
+	limitWarned := false
+
+	var walk func(dir string, depth int)
+	walk = func(dir string, depth int) {
+		if depth > maxDepth {
+			warnings = append(warnings, "跳过超过最大递归深度的目录: "+filepath.Base(dir))
+			return
+		}
+		entries, rerr := os.ReadDir(dir)
+		if rerr != nil {
+			warnings = append(warnings, fmt.Sprintf("读取目录 %s 失败: %v", filepath.Base(dir), rerr))
+			return
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			isSymlink := entry.Type()&os.ModeSymlink != 0
+
+			if isSymlink {
+				realPath, evalErr := filepath.EvalSymlinks(full)
+				if evalErr != nil {
+					warnings = append(warnings, "跳过无效或悬空符号链接路径: "+name)
+					continue
+				}
+				realPath = filepath.Clean(realPath)
+				if (isSensitive != nil && isSensitive(realPath)) ||
+					!isScrapePathWithinRoot(realPath, realRoot) ||
+					(len(allowedRoots) > 0 && !isScrapePathWithinAnyRoot(realPath, allowedRoots)) {
+					warnings = append(warnings, "跳过越界或符号链接逃逸路径: "+name)
+					continue
+				}
+				st, serr := os.Stat(realPath)
+				if serr != nil {
+					warnings = append(warnings, "跳过无法访问的符号链接路径: "+name)
+					continue
+				}
+				if st.IsDir() {
+					if isIgnoredScrapeDirName(name) {
+						continue
+					}
+					if isLocalBlurayDirForScrape(full) {
+						blurayDirs = append(blurayDirs, full)
+						continue
+					}
+					dirKey := normalizeScrapePathKey(realPath)
+					if _, seen := visitedDirs[dirKey]; seen {
+						warnings = append(warnings, "跳过循环符号链接目录: "+name)
+						continue
+					}
+					visitedDirs[dirKey] = struct{}{}
+					walk(full, depth+1)
+					continue
+				}
+				if st.Mode().IsRegular() && scrapeVideoFileExts[strings.ToLower(filepath.Ext(name))] {
+					if len(videoFiles) >= maxFiles {
+						if !limitWarned {
+							limitWarned = true
+							warnings = append(warnings, fmt.Sprintf("目录递归视频文件数达到上限 %d，后续文件已截断", maxFiles))
+						}
+						return
+					}
+					videoFiles = append(videoFiles, full)
+				}
+				continue
+			}
+
+			if isSensitive != nil && isSensitive(full) {
+				warnings = append(warnings, "跳过受保护敏感路径: "+name)
+				continue
+			}
+
+			if entry.IsDir() {
+				if isIgnoredScrapeDirName(name) {
+					continue
+				}
+				if isLocalBlurayDirForScrape(full) {
+					blurayDirs = append(blurayDirs, full)
+					continue
+				}
+				dirKey := normalizeScrapePathKey(full)
+				if realSub, evalErr := filepath.EvalSymlinks(full); evalErr == nil {
+					realSub = filepath.Clean(realSub)
+					if (isSensitive != nil && isSensitive(realSub)) ||
+						!isScrapePathWithinRoot(realSub, realRoot) ||
+						(len(allowedRoots) > 0 && !isScrapePathWithinAnyRoot(realSub, allowedRoots)) {
+						warnings = append(warnings, "跳过越界或符号链接逃逸路径: "+name)
+						continue
+					}
+					dirKey = normalizeScrapePathKey(realSub)
+				}
+				if _, seen := visitedDirs[dirKey]; seen {
+					continue
+				}
+				visitedDirs[dirKey] = struct{}{}
+				walk(full, depth+1)
+				continue
+			}
+
+			if entry.Type().IsRegular() && scrapeVideoFileExts[strings.ToLower(filepath.Ext(name))] {
+				if len(videoFiles) >= maxFiles {
+					if !limitWarned {
+						limitWarned = true
+						warnings = append(warnings, fmt.Sprintf("目录递归视频文件数达到上限 %d，后续文件已截断", maxFiles))
+					}
+					return
+				}
+				videoFiles = append(videoFiles, full)
+			}
+		}
+	}
+
+	walk(rootDir, 0)
+	sort.Strings(videoFiles)
+	sort.Strings(blurayDirs)
+	return videoFiles, blurayDirs, warnings
+}
+
+func dedupeSortedNonNegInts(in []int) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(in))
+	out := make([]int, 0, len(in))
+	for _, v := range in {
+		if v < 0 {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	sort.Ints(out)
+	return out
+}
+
+func containsAllInts(superset, subset []int) bool {
+	if len(subset) == 0 {
+		return true
+	}
+	set := make(map[int]struct{}, len(superset))
+	for _, v := range superset {
+		set[v] = struct{}{}
+	}
+	for _, v := range subset {
+		if _, ok := set[v]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// parseSeasonEpisodesFromFilename 从视频文件名解析季号与单集/多集集号列表
+// （支持 S01E01、S01E01-E02、S01E01-02、S01E01E02、S01E01E02E03、S01.E01、EP01-EP02、第01集 等）。
+func parseSeasonEpisodesFromFilename(base string) (season int, hasSeason bool, episodes []int) {
+	season = -1
+	addEp := func(ep int) {
+		if ep < 0 {
+			return
+		}
+		for _, exist := range episodes {
+			if exist == ep {
+				return
+			}
+		}
+		episodes = append(episodes, ep)
+	}
+
+	if m := reFallbackSEMulti.FindStringSubmatch(base); len(m) == 3 {
+		if sn, err := strconv.Atoi(m[1]); err == nil && sn >= 0 {
+			season = sn
+			hasSeason = true
+		}
+		epSegment := m[2]
+		if rm := reFallbackSEEpRange.FindStringSubmatch(epSegment); len(rm) == 3 {
+			startEp, err1 := strconv.Atoi(rm[1])
+			endEp, err2 := strconv.Atoi(rm[2])
+			if err1 == nil && err2 == nil && startEp >= 0 && endEp >= startEp && endEp-startEp <= 20 {
+				for e := startEp; e <= endEp; e++ {
+					addEp(e)
+				}
+			} else if err1 == nil && startEp >= 0 {
+				addEp(startEp)
+			}
+		}
+		for _, tm := range reFallbackSEEpToken.FindAllStringSubmatch(epSegment, -1) {
+			if len(tm) == 2 {
+				if ep, err := strconv.Atoi(tm[1]); err == nil && ep >= 0 {
+					addEp(ep)
+				}
+			}
+		}
+	}
+	if len(episodes) == 0 {
+		if m := reFallbackSERange.FindStringSubmatch(base); len(m) == 5 {
+			if !hasSeason {
+				if sn, err := strconv.Atoi(m[1]); err == nil && sn >= 0 {
+					season = sn
+					hasSeason = true
+				}
+			}
+			startEp, err1 := strconv.Atoi(m[2])
+			endStr := m[3]
+			if endStr == "" {
+				endStr = m[4]
+			}
+			endEp, err2 := strconv.Atoi(endStr)
+			if err1 == nil && err2 == nil && startEp >= 0 && endEp >= startEp && endEp-startEp <= 20 {
+				for e := startEp; e <= endEp; e++ {
+					addEp(e)
+				}
+			}
+		}
+	}
+	if len(episodes) == 0 {
+		if m := reFallbackSE.FindStringSubmatch(base); len(m) == 3 {
+			if !hasSeason {
+				if sn, err := strconv.Atoi(m[1]); err == nil && sn >= 0 {
+					season = sn
+					hasSeason = true
+				}
+			}
+			if ep, err := strconv.Atoi(m[2]); err == nil && ep >= 0 {
+				addEp(ep)
+			}
+		}
+	}
+	if len(episodes) == 0 {
+		if m := reFallbackEp.FindStringSubmatch(base); len(m) == 3 {
+			startEp, err1 := strconv.Atoi(m[1])
+			if err1 == nil && startEp >= 0 {
+				if m[2] != "" {
+					if endEp, err2 := strconv.Atoi(m[2]); err2 == nil && endEp >= startEp && endEp-startEp <= 20 {
+						for e := startEp; e <= endEp; e++ {
+							addEp(e)
+						}
+					} else {
+						addEp(startEp)
+					}
+				} else {
+					addEp(startEp)
+				}
+			}
+		}
+	}
+	sort.Ints(episodes)
+	return season, hasSeason, episodes
 }
 
 func parseSeasonNumFromFolderName(name string) (int, bool) {
@@ -1894,44 +2729,13 @@ func resolveSeasonEpisodesForScrape(destPath string, req LocalScrapeRequest) (se
 		}
 	}
 
-	base := filepath.Base(destPath)
-	if m := reFallbackSERange.FindStringSubmatch(base); len(m) == 5 {
-		if season < 0 {
-			if sn, err := strconv.Atoi(m[1]); err == nil && sn >= 0 {
-				season = sn
-			}
-		}
-		if len(episodes) == 0 {
-			startEp, err1 := strconv.Atoi(m[2])
-			endStr := m[3]
-			if endStr == "" {
-				endStr = m[4]
-			}
-			endEp, err2 := strconv.Atoi(endStr)
-			if err1 == nil && err2 == nil && startEp >= 0 && endEp >= startEp && endEp-startEp <= 20 {
-				for e := startEp; e <= endEp; e++ {
-					addEp(e)
-				}
-			}
-		}
+	fSeason, fHasSeason, fEps := parseSeasonEpisodesFromFilename(filepath.Base(destPath))
+	if season < 0 && fHasSeason {
+		season = fSeason
 	}
-	if m := reFallbackSE.FindStringSubmatch(base); len(m) == 3 {
-		if season < 0 {
-			if sn, err := strconv.Atoi(m[1]); err == nil && sn >= 0 {
-				season = sn
-			}
-		}
-		if len(episodes) == 0 {
-			if ep, err := strconv.Atoi(m[2]); err == nil && ep >= 0 {
-				addEp(ep)
-			}
-		}
-	}
-	if len(episodes) == 0 {
-		if m := reFallbackEp.FindStringSubmatch(base); len(m) == 2 {
-			if ep, err := strconv.Atoi(m[1]); err == nil && ep >= 0 {
-				addEp(ep)
-			}
+	if len(episodes) == 0 && len(fEps) > 0 {
+		for _, ep := range fEps {
+			addEp(ep)
 		}
 	}
 	if season < 0 {

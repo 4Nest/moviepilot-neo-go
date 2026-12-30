@@ -465,3 +465,78 @@ func TestIssue567_MediaScrapeBridgePathGuardsAndValidation(t *testing.T) {
 			recFailClosed.Code, recFailClosed.Header().Get(pluginsdk.HeaderHostRejectReason), recFailClosed.Body.String())
 	}
 }
+
+func TestIssue582_MediaScrapeBridgeTVDirectoryPassthrough(t *testing.T) {
+	cfgDir := t.TempDir()
+	mediaRoot, err := os.MkdirTemp("", "mp-host582-dir-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(mediaRoot)
+	if realRoot, rerr := filepath.EvalSymlinks(mediaRoot); rerr == nil {
+		mediaRoot = realRoot
+	}
+	seasonDir := filepath.Join(mediaRoot, "DemoShow (2025)", "Season 01")
+	if err := os.MkdirAll(seasonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seasonDir, "DemoShow.S01E01-E02.mkv"), []byte("vid"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var captured LocalMediaScrapeExecRequest
+	mgr, err := NewManager(Config{
+		PluginsDir:  filepath.Join(cfgDir, "plugins"),
+		ConfigDir:   cfgDir,
+		CoreVersion: "v1.0.17",
+	}, Capabilities{
+		Directories: issue567StubDirGateway{
+			dirs: []pluginsdk.DirectoryMapping{
+				{Name: "TV", Storage: "local", LibraryStorage: "local", LibraryPath: mediaRoot},
+			},
+		},
+		MediaScrape: issue567StubScrapeGateway{
+			fn: func(_ context.Context, req LocalMediaScrapeExecRequest) (*pluginsdk.LocalMediaScrapeResponse, error) {
+				captured = req
+				return &pluginsdk.LocalMediaScrapeResponse{
+					Success:      true,
+					Path:         req.Request.Path,
+					Mode:         req.Request.Mode,
+					WrittenFiles: []string{filepath.Join(seasonDir, "DemoShow.S01E01-E02.nfo")},
+				}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer mgr.Shutdown(context.Background())
+
+	mp := &managedPlugin{
+		manifest: pluginsdk.Manifest{ID: "LibraryScraper", Permissions: []string{pluginsdk.PermStorageWrite}},
+		grants:   &PluginGrantRecord{PluginID: "LibraryScraper", Granted: []string{pluginsdk.PermStorageWrite}},
+	}
+	mgr.registerPluginToken(mp, "tok-dir-582")
+	handler := mgr.buildHostBridgeHandler()
+
+	body := `{
+		"path": "` + seasonDir + `",
+		"type": "tv",
+		"tmdbid": 582001,
+		"season": 1,
+		"episode_group": "grp-582",
+		"mode": "force_all"
+	}`
+	req := httptest.NewRequest(http.MethodPost, "http://plugin-host/host/v1/media/scrape/local", bytes.NewBufferString(body))
+	req.Header.Set(pluginsdk.HeaderPluginToken, "tok-dir-582")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("季目录刮削桥接请求预期 200，实际=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if captured.Request.Path != seasonDir || captured.Request.Season == nil || *captured.Request.Season != 1 ||
+		captured.Request.Episode != nil || captured.Request.EpisodeGroup != "grp-582" ||
+		captured.Request.Mode != pluginsdk.LocalScrapeModeForceAll {
+		t.Fatalf("季目录请求透传不符: %+v", captured.Request)
+	}
+}
