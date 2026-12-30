@@ -614,4 +614,153 @@ describe('DownloadsPage', () => {
       expect(screen.queryByTestId('downloads-partial-error')).not.toBeInTheDocument()
     })
   })
+
+  it('Issue #589：后端轮询返回顺序打乱时，默认状态及进度/速率/体积同值任务均保持确定性稳定顺序', async () => {
+    const baseTasks = [
+      {
+        hash: 'h-dl-new',
+        title: '下载最新',
+        name: 'DL.New.mkv',
+        progress: 50,
+        state: 'downloading',
+        size: 2000,
+        downloader: 'qB-B',
+        dlspeed: 1024,
+        upspeed: 0,
+        added_on: 1700000300,
+      },
+      {
+        hash: 'h-dl-a2',
+        title: '下载同刻A2',
+        name: 'DL.TieA2.mkv',
+        progress: 50,
+        state: 'downloading',
+        size: 2000,
+        downloader: 'qB-A',
+        dlspeed: 1024,
+        upspeed: 0,
+        added_on: 1700000200,
+      },
+      {
+        hash: 'h-dl-a1',
+        title: '下载同刻A1',
+        name: 'DL.TieA1.mkv',
+        progress: 50,
+        state: 'downloading',
+        size: 2000,
+        downloader: 'qB-A',
+        dlspeed: 1024,
+        upspeed: 0,
+        added_on: 1700000200,
+      },
+      {
+        hash: 'h-dl-b1',
+        title: '下载同刻B1',
+        name: 'DL.TieB1.mkv',
+        progress: 50,
+        state: 'downloading',
+        size: 2000,
+        downloader: 'qB-B',
+        dlspeed: 1024,
+        upspeed: 0,
+        added_on: 1700000200,
+      },
+      {
+        hash: 'h-pause-old',
+        title: '暂停较早',
+        name: 'Pause.Old.mkv',
+        progress: 50,
+        state: 'pausedDL',
+        size: 2000,
+        downloader: 'qB-A',
+        dlspeed: 1024,
+        upspeed: 0,
+        added_on: 1700000100,
+      },
+      {
+        hash: 'h-pause-new',
+        title: '暂停较新',
+        name: 'Pause.New.mkv',
+        progress: 50,
+        state: 'pausedDL',
+        size: 2000,
+        downloader: 'qB-A',
+        dlspeed: 1024,
+        upspeed: 0,
+        added_on: 1700000400,
+      },
+      {
+        hash: 'h-pause-missing',
+        title: '暂停缺时间戳',
+        name: 'Pause.NoTs.mkv',
+        progress: 50,
+        state: 'pausedDL',
+        size: 2000,
+        downloader: 'qB-A',
+        dlspeed: 1024,
+        upspeed: 0,
+      },
+    ]
+
+    // 每轮刷新返回完全不同的后端数组排列，模拟乱序响应
+    const permutations = [
+      [baseTasks[6], baseTasks[4], baseTasks[1], baseTasks[3], baseTasks[0], baseTasks[5], baseTasks[2]],
+      [baseTasks[2], baseTasks[5], baseTasks[0], baseTasks[6], baseTasks[3], baseTasks[1], baseTasks[4]],
+      [baseTasks[3], baseTasks[0], baseTasks[4], baseTasks[2], baseTasks[1], baseTasks[5], baseTasks[6]],
+      [baseTasks[5], baseTasks[4], baseTasks[6], baseTasks[3], baseTasks[2], baseTasks[1], baseTasks[0]],
+    ]
+    let pollIdx = 0
+
+    vi.spyOn(api, 'get').mockImplementation(async path => {
+      if (path === 'download/clients') {
+        return [
+          { name: 'qB-A', type: 'qbittorrent' },
+          { name: 'qB-B', type: 'qbittorrent' },
+        ]
+      }
+      if (path === 'download/') {
+        const batch = permutations[pollIdx % permutations.length]
+        pollIdx += 1
+        return batch.map(item => ({ ...item }))
+      }
+      return []
+    })
+
+    // 预期确定性顺序：先按桶（downloading < paused），桶内按 added_on 降序（缺失按 0）-> downloader 升序 -> hash 升序
+    const expectedOrder = [
+      '下载最新',
+      '下载同刻A1',
+      '下载同刻A2',
+      '下载同刻B1',
+      '暂停较新',
+      '暂停较早',
+      '暂停缺时间戳',
+    ]
+
+    const getRenderedTitles = () => screen.getAllByRole('heading', { level: 3 }).map(el => el.textContent)
+
+    renderDownloads()
+    expect(await screen.findByText('下载最新')).toBeInTheDocument()
+    expect(getRenderedTitles()).toEqual(expectedOrder)
+
+    // 1. 「默认状态」下连续触发刷新并打乱后端顺序，渲染顺序严格不变
+    fireEvent.click(screen.getByRole('button', { name: '刷新下载列表' }))
+    await waitFor(() => expect(pollIdx).toBeGreaterThanOrEqual(2))
+    expect(getRenderedTitles()).toEqual(expectedOrder)
+
+    // 2. 依次切换到「下载进度 / 下载速率 / 文件体积」（所有任务主排序键同值），并再次刷新乱序数据，顺序均保持稳定
+    for (const sortLabel of ['下载进度', '下载速率', '文件体积']) {
+      const sortBtn = screen.getByRole('button', { name: '排序方式' })
+      fireEvent.keyDown(sortBtn, { key: 'Enter' })
+      const menuItem = await screen.findByRole('menuitem', { name: sortLabel })
+      fireEvent.click(menuItem)
+      await waitFor(() => expect(screen.getByRole('button', { name: '排序方式' })).toHaveTextContent(sortLabel))
+      expect(getRenderedTitles()).toEqual(expectedOrder)
+
+      const prevPoll = pollIdx
+      fireEvent.click(screen.getByRole('button', { name: '刷新下载列表' }))
+      await waitFor(() => expect(pollIdx).toBeGreaterThan(prevPoll))
+      expect(getRenderedTitles()).toEqual(expectedOrder)
+    }
+  })
 })

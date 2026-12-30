@@ -391,3 +391,99 @@ func TestIssue520_DownloadListSingleFailureAndMultiInstancePartialFailure(t *tes
 		}
 	})
 }
+
+// TestIssue589_DownloadListDeterministicSortAndAddedOn 验证 Issue #589：
+// 1. handleListDownloads 在响应项中向后兼容地透出 added_on；
+// 2. 多下载器聚合与同时间戳场景下，严格按 AddedOn 降序 → Downloader 升序 → Hash 升序返回确定性顺序。
+func TestIssue589_DownloadListDeterministicSortAndAddedOn(t *testing.T) {
+	newQBStub := func(torrents []map[string]any) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v2/torrents/tags":
+				_ = json.NewEncoder(w).Encode([]string{"MP"})
+			case "/api/v2/torrents/info":
+				_ = json.NewEncoder(w).Encode(torrents)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+	}
+
+	const (
+		hNewest      = "0000000000000000000000000000000000000099"
+		hTieA1       = "0000000000000000000000000000000000000001"
+		hTieA2       = "0000000000000000000000000000000000000002"
+		hTieB1       = "0000000000000000000000000000000000000000"
+		hOlder       = "0000000000000000000000000000000000000010"
+		hZeroAddedOn = "0000000000000000000000000000000000000020"
+	)
+
+	// 故意乱序返回，且先注册 qB-B 再注册 qB-A，确保排序结果完全不依赖实例注册或上游返回顺序
+	srvB := newQBStub([]map[string]any{
+		{"hash": hOlder, "name": "", "size": 1000, "progress": 0.4, "state": "downloading", "tags": "MP", "added_on": int64(1700000100)},
+		{"hash": hTieB1, "name": "", "size": 1000, "progress": 0.5, "state": "downloading", "tags": "MP", "added_on": int64(1700000200)},
+		{"hash": hNewest, "name": "", "size": 1000, "progress": 0.2, "state": "downloading", "tags": "MP", "added_on": int64(1700000300)},
+	})
+	defer srvB.Close()
+
+	srvA := newQBStub([]map[string]any{
+		{"hash": hZeroAddedOn, "name": "", "size": 1000, "progress": 0.1, "state": "downloading", "tags": "MP", "added_on": int64(0)},
+		{"hash": hTieA2, "name": "", "size": 1000, "progress": 0.6, "state": "downloading", "tags": "MP", "added_on": int64(1700000200)},
+		{"hash": hTieA1, "name": "", "size": 1000, "progress": 0.7, "state": "downloading", "tags": "MP", "added_on": int64(1700000200)},
+	})
+	defer srvA.Close()
+
+	dlMgr := downloader.NewMultiManager(nil)
+	dlMgr.SetRequiredTags([]string{"MP"})
+	if _, err := dlMgr.Register(downloader.InstanceConfig{Name: "qB-B", Type: downloader.TypeQBittorrent, Host: srvB.URL, Default: true, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dlMgr.Register(downloader.InstanceConfig{Name: "qB-A", Type: downloader.TypeQBittorrent, Host: srvA.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	ts, _, apiKey := setupIssue520APIServer(t, dlMgr)
+
+	type wantRow struct {
+		downloader string
+		hash       string
+		addedOn    int64
+	}
+	want := []wantRow{
+		{downloader: "qB-B", hash: hNewest, addedOn: 1700000300},
+		{downloader: "qB-A", hash: hTieA1, addedOn: 1700000200},
+		{downloader: "qB-A", hash: hTieA2, addedOn: 1700000200},
+		{downloader: "qB-B", hash: hTieB1, addedOn: 1700000200},
+		{downloader: "qB-B", hash: hOlder, addedOn: 1700000100},
+		{downloader: "qB-A", hash: hZeroAddedOn, addedOn: 0},
+	}
+
+	for round := 0; round < 5; round++ {
+		resp, body := doIssue520AuthedGet(t, ts.URL+"/api/v1/download/?status=active", apiKey, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("第 %d 轮期望 HTTP 200，实际=%d body=%s", round, resp.StatusCode, string(body))
+		}
+		var got []map[string]any
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("解析响应失败: %v", err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("第 %d 轮期望 %d 条，实际=%d", round, len(want), len(got))
+		}
+		for i, w := range want {
+			gotDL, _ := got[i]["downloader"].(string)
+			gotHash, _ := got[i]["hash"].(string)
+			rawAdded, exists := got[i]["added_on"]
+			if !exists {
+				t.Fatalf("第 %d 轮第 %d 项缺少 added_on 字段: %+v", round, i, got[i])
+			}
+			gotAdded, ok := rawAdded.(float64)
+			if !ok || int64(gotAdded) != w.addedOn {
+				t.Fatalf("第 %d 轮第 %d 项 added_on 不符: want=%d got=%v", round, i, w.addedOn, rawAdded)
+			}
+			if gotDL != w.downloader || gotHash != w.hash {
+				t.Fatalf("第 %d 轮第 %d 项排序不符: want=(%s, %s, %d) got=(%s, %s, %v)", round, i, w.downloader, w.hash, w.addedOn, gotDL, gotHash, rawAdded)
+			}
+		}
+	}
+}

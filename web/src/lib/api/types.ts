@@ -542,6 +542,7 @@ export interface DownloadingTask {
   state: string
   dlspeed: string
   upspeed: string
+  added_on?: number
   left_time?: string
   save_path?: string
   downloader?: string

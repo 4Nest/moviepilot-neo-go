@@ -1993,7 +1993,33 @@ func (q *QBittorrentClient) tryFetchRawTorrentsViaMaindata(ctx context.Context) 
 		out = append(out, r)
 	}
 	q.stateMu.Unlock()
+	// 释放锁后按规范化 hash 升序排序，与 /api/v2/torrents/info?sort=hash 分页路径对齐，
+	// 消除 Go map 随机遍历与快/慢路径切换导致的顺序抖动。
+	sortQBRawTorrentsByHash(out)
 	return out, true
+}
+
+func sortQBRawTorrentsByHash(rows []qbRawTorrent) {
+	if len(rows) <= 1 {
+		return
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		hi := NormalizeHash(rows[i].Hash)
+		hj := NormalizeHash(rows[j].Hash)
+		if hi != hj {
+			return hi < hj
+		}
+		if v1i, v1j := NormalizeHash(rows[i].InfohashV1), NormalizeHash(rows[j].InfohashV1); v1i != v1j {
+			return v1i < v1j
+		}
+		if v2i, v2j := NormalizeHash(rows[i].InfohashV2), NormalizeHash(rows[j].InfohashV2); v2i != v2j {
+			return v2i < v2j
+		}
+		if rows[i].Hash != rows[j].Hash {
+			return rows[i].Hash < rows[j].Hash
+		}
+		return rows[i].Name < rows[j].Name
+	})
 }
 
 func (q *QBittorrentClient) fetchFreeSpace(ctx context.Context) (int64, bool) {

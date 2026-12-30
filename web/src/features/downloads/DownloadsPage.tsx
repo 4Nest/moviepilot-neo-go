@@ -171,6 +171,19 @@ function copyText(text: string, label = '路径') {
   })
 }
 
+function normalizeAddedOn(val: unknown): number {
+  const num = Number(val ?? 0)
+  return Number.isFinite(num) && num > 0 ? num : 0
+}
+
+function compareDeterministicString(a?: string, b?: string): number {
+  const sa = a || ''
+  const sb = b || ''
+  if (sa < sb) return -1
+  if (sa > sb) return 1
+  return 0
+}
+
 function normalizeProgress(progress: unknown): number {
   const raw = Number(progress ?? 0)
   if (!Number.isFinite(raw)) return 0
@@ -923,7 +936,18 @@ export default function DownloadsPage() {
           const diff = (Number(b.size) || 0) - (Number(a.size) || 0)
           if (diff !== 0) return diff
         }
-        return bucketRank[getTaskBucket(a)] - bucketRank[getTaskBucket(b)]
+        const bucketDiff = bucketRank[getTaskBucket(a)] - bucketRank[getTaskBucket(b)]
+        if (bucketDiff !== 0) return bucketDiff
+        const addedDiff = normalizeAddedOn(b.added_on) - normalizeAddedOn(a.added_on)
+        if (addedDiff !== 0) return addedDiff
+        const downloaderDiff = compareDeterministicString(a.downloader, b.downloader)
+        if (downloaderDiff !== 0) return downloaderDiff
+        const hashDiff = compareDeterministicString(
+          (a.hash || '').toLowerCase(),
+          (b.hash || '').toLowerCase(),
+        )
+        if (hashDiff !== 0) return hashDiff
+        return compareDeterministicString(a.hash, b.hash)
       })
   }, [rawTasks, filterText, stateFilter, sortBy])
 
