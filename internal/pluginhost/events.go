@@ -574,6 +574,7 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 		if torrentTitle == "" {
 			torrentTitle = sanitizePluginEventText(anyToString(in["original_name"]), maxDownloadTitleRunes)
 		}
+		titleIsFallback := anyToBoolDefault(in["title_is_fallback"], false)
 		title := sanitizePluginEventText(anyToString(in["title"]), maxDownloadTitleRunes)
 		if title == "" {
 			title = sanitizePluginEventText(anyToString(in["name"]), maxDownloadTitleRunes)
@@ -581,8 +582,9 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 		if title == "" {
 			title = titleYear
 		}
-		if title == "" {
+		if title == "" && torrentTitle != "" {
 			title = torrentTitle
+			titleIsFallback = true
 		}
 		seasonEpisode := sanitizePluginEventToken(anyToString(in["season_episode"]), maxDownloadMetaRunes)
 		downloadEpisodes := sanitizeDownloadEpisodes(in["download_episodes"])
@@ -616,6 +618,7 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 			Downloader:       sanitizePluginEventToken(anyToString(firstAny(in["downloader"], in["downloader_name"])), maxDownloadMetaRunes),
 			SiteName:         sanitizePluginDownloadSiteName(anyToString(firstAny(in["site_name"], in["site"]))),
 			Title:            title,
+			TitleIsFallback:  titleIsFallback,
 			TitleYear:        titleYear,
 			MediaType:        sanitizePluginEventMeta(anyToString(firstAny(in["media_type"], in["type"]))),
 			GenreIDs:         sanitizeGenreIDs(in["genre_ids"]),

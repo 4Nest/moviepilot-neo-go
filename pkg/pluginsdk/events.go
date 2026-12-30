@@ -146,6 +146,7 @@ type DownloadAddedEventData struct {
 	Downloader       string `json:"downloader,omitempty"`
 	SiteName         string `json:"site_name,omitempty"`
 	Title            string `json:"title,omitempty"`
+	TitleIsFallback  bool   `json:"title_is_fallback,omitempty"`
 	TitleYear        string `json:"title_year,omitempty"`
 	MediaType        string `json:"media_type,omitempty"`
 	GenreIDs         []int  `json:"genre_ids,omitempty"`

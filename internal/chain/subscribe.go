@@ -6415,11 +6415,27 @@ versionLoop:
 				}
 				c.deps.Events.Publish(ctx, domain.EventSubscribeMatched, matchedPayload)
 
+				evTitle := strings.TrimSpace(sub.Name)
+				titleIsFallback := false
+				if evTitle == "" {
+					if sel.parsed != nil {
+						evTitle = firstNonEmptyStr(
+							strings.TrimSpace(sel.parsed.Title),
+							strings.TrimSpace(sel.parsed.CNName),
+							strings.TrimSpace(sel.parsed.ENName),
+							strings.TrimSpace(sel.parsed.JPName),
+						)
+					}
+					if evTitle == "" {
+						evTitle = cleanTitle
+					}
+					titleIsFallback = evTitle != ""
+				}
 				payload := map[string]any{
 					"download_hash":     strings.TrimSpace(dlHash),
 					"downloader":        actualDownloader,
 					"save_path":         actualSavePath,
-					"title":             firstNonEmptyStr(strings.TrimSpace(sub.Name), cleanTitle),
+					"title":             evTitle,
 					"title_year":        titleYear,
 					"type":              string(sub.Type),
 					"category":          categoryText,
@@ -6444,6 +6460,9 @@ versionLoop:
 					"freedate":          indexer.NormalizeRSSPubDate(sel.item.Torrent.FreeDate),
 					"image":             imgURL,
 					"username":          strings.TrimSpace(sub.Username),
+				}
+				if titleIsFallback {
+					payload["title_is_fallback"] = true
 				}
 				if sel.item.Torrent.Size > 0 {
 					payload["size_bytes"] = sel.item.Torrent.Size

@@ -5361,6 +5361,22 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 	if tmdbID <= 0 {
 		tmdbID, _ = mcpArgInt(args["tmdb_id"])
 	}
+	doubanIDArg, _ := args["doubanid"].(string)
+	if strings.TrimSpace(doubanIDArg) == "" {
+		doubanIDArg, _ = args["douban_id"].(string)
+	}
+	bangumiIDArg, _ := mcpArgInt(args["bangumiid"])
+	if bangumiIDArg <= 0 {
+		bangumiIDArg, _ = mcpArgInt(args["bangumi_id"])
+	}
+	anilistIDArg, _ := mcpArgInt(args["anilistid"])
+	if anilistIDArg <= 0 {
+		anilistIDArg, _ = mcpArgInt(args["anilist_id"])
+	}
+	imdbIDArg, _ := args["imdbid"].(string)
+	if strings.TrimSpace(imdbIDArg) == "" {
+		imdbIDArg, _ = args["imdb_id"].(string)
+	}
 	subscribeID, _ := mcpArgInt64(args["subscribe_id"])
 	if subscribeID <= 0 {
 		subscribeID, _ = mcpArgInt64(args["sub_id"])
@@ -5398,25 +5414,30 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 	}
 
 	// 3. 轻量识别媒体上下文（供自动分配下载目录、downloadhistory 落库与 EventDownloadAdded 通知使用）
+	rawTitle := strings.TrimSpace(title)
 	var (
-		mediaTitle  = strings.TrimSpace(title)
-		mediaYear   string
-		mediaType   = "未知"
-		mediaCat    string
-		seasons     string
-		episodes    string
-		posterURL   string
-		backdropURL string
-		resTerm     string
-		resEffect   string
-		webSource   string
-		genreIDs    []int
-		doubanID    string
-		bangumiID   int
-		imdbID      string
+		mediaTitle        string
+		hasRealMediaTitle bool
+		mediaYear         string
+		mediaType         = "未知"
+		mediaCat          string
+		seasons           string
+		episodes          string
+		posterURL         string
+		backdropURL       string
+		resTerm           string
+		resEffect         string
+		webSource         string
+		genreIDs          []int
+		doubanID          = strings.TrimSpace(doubanIDArg)
+		bangumiID         = bangumiIDArg
+		anilistID         = anilistIDArg
+		imdbID            = strings.TrimSpace(imdbIDArg)
+		parsedTorrent     *domain.ParsedMedia
 	)
-	if a.deps.Recognizer != nil && mediaTitle != "" {
-		if pm, perr := a.deps.Recognizer.Parse(ctx, mediaTitle, description, nil, false); perr == nil && pm != nil {
+	if a.deps.Recognizer != nil && rawTitle != "" {
+		if pm, perr := a.deps.Recognizer.Parse(ctx, rawTitle, description, nil, false); perr == nil && pm != nil {
+			parsedTorrent = pm
 			if pm.Type != "" && pm.Type != domain.MediaTypeUnknown {
 				mediaType = string(pm.Type)
 			}
@@ -5433,18 +5454,26 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			}
 		}
 	}
-	if a.deps.MediaChain != nil && (tmdbID > 0 || (strings.TrimSpace(mediaSource) != "" && strings.TrimSpace(mediaID) != "")) {
-		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	lookupSource, lookupID := resolveDownloadMediaLookup(mediaSource, mediaID, tmdbID, doubanID, bangumiID, anilistID, imdbID)
+	if lookupSource != "" && lookupID != "" {
 		var med *domain.MediaInfo
-		if strings.TrimSpace(mediaSource) != "" && strings.TrimSpace(mediaID) != "" {
-			med, _ = a.deps.MediaChain.GetDetail(qCtx, strings.TrimSpace(mediaSource), strings.TrimSpace(mediaID), domain.NormalizeMediaType(mediaType))
-		} else if tmdbID > 0 {
-			med, _ = a.deps.MediaChain.GetDetail(qCtx, "themoviedb", strconv.Itoa(tmdbID), domain.NormalizeMediaType(mediaType))
+		if a.deps.MediaChain != nil {
+			qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			med, _ = a.deps.MediaChain.GetDetail(qCtx, lookupSource, lookupID, domain.NormalizeMediaType(mediaType))
+			cancel()
+		} else if a.deps.Metadata != nil {
+			if q, ok := buildDownloadMetadataScrapeQuery(lookupSource, lookupID, domain.NormalizeMediaType(mediaType)); ok {
+				qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				if mRes, merr := a.deps.Metadata.Scrape(qCtx, q); merr == nil && mRes != nil {
+					med = mRes.Media
+				}
+				cancel()
+			}
 		}
-		cancel()
 		if med != nil {
 			if strings.TrimSpace(med.Title) != "" {
 				mediaTitle = strings.TrimSpace(med.Title)
+				hasRealMediaTitle = true
 			}
 			if strings.TrimSpace(med.Year) != "" {
 				mediaYear = strings.TrimSpace(med.Year)
@@ -5476,6 +5505,15 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			backdropURL = strings.TrimSpace(med.BackdropPath)
 			if backdropURL == "" {
 				backdropURL = posterURL
+			}
+			if parsedTorrent != nil && domain.NormalizeMediaType(mediaType) == domain.MediaTypeTV && (seasons == "" || episodes == "") {
+				pS, pE := formatParsedSeasonEpisodes(parsedTorrent)
+				if seasons == "" && pS != "" {
+					seasons = pS
+				}
+				if episodes == "" && pE != "" {
+					episodes = pE
+				}
 			}
 		}
 	}
@@ -5776,13 +5814,41 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			unlockDownloadAdd, lockedDownloadKeys = sharedDownloadAddLocker.LockAll(dlName, eventHash)
 		}
 	}
-	torrentName := strings.TrimSpace(title)
+	torrentName := rawTitle
 	if torrentName == "" {
 		torrentName = resName
 	}
-	if mediaTitle == "" {
-		mediaTitle = torrentName
+	if !hasRealMediaTitle {
+		hadParsed := parsedTorrent != nil
+		mediaTitle, parsedTorrent = resolveDownloadFallbackTitle(ctx, a.deps.Recognizer, parsedTorrent, torrentName, description)
+		if !hadParsed && parsedTorrent != nil {
+			if mediaType == "未知" && parsedTorrent.Type != "" && parsedTorrent.Type != domain.MediaTypeUnknown {
+				mediaType = string(parsedTorrent.Type)
+			}
+			if mediaYear == "" && strings.TrimSpace(parsedTorrent.Year) != "" {
+				mediaYear = strings.TrimSpace(parsedTorrent.Year)
+			}
+			if resTerm == "" {
+				resTerm = domain.FormatResourceTerm(parsedTorrent)
+			}
+			if resEffect == "" {
+				resEffect = strings.TrimSpace(parsedTorrent.ResourceEffect)
+			}
+			if webSource == "" {
+				webSource = strings.TrimSpace(parsedTorrent.WebSource)
+			}
+			if domain.NormalizeMediaType(mediaType) == domain.MediaTypeTV {
+				pS, pE := formatParsedSeasonEpisodes(parsedTorrent)
+				if seasons == "" && pS != "" {
+					seasons = pS
+				}
+				if episodes == "" && pE != "" {
+					episodes = pE
+				}
+			}
+		}
 	}
+	titleIsFallback := !hasRealMediaTitle && mediaTitle != ""
 	torrentSite := strings.TrimSpace(siteNameHint)
 	if torrentSite == "" && siteRow != nil {
 		torrentSite = siteRow.Name
@@ -5809,6 +5875,7 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 				IMDBID:             imdbID,
 				DoubanID:           doubanID,
 				BangumiID:          bangumiID,
+				AniListID:          anilistID,
 				MediaSource:        strings.TrimSpace(mediaSource),
 				MediaID:            strings.TrimSpace(mediaID),
 				Seasons:            seasons,
@@ -5831,8 +5898,9 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		}
 	}
 	if a.deps.Bus != nil && !resAlreadyExists && !skipHistInsert {
-		if resTerm == "" && a.deps.Recognizer != nil && torrentName != "" {
+		if resTerm == "" && parsedTorrent == nil && a.deps.Recognizer != nil && torrentName != "" {
 			if pm, perr := a.deps.Recognizer.Parse(ctx, torrentName, description, nil, false); perr == nil && pm != nil {
+				parsedTorrent = pm
 				resTerm = domain.FormatResourceTerm(pm)
 				if resEffect == "" {
 					resEffect = strings.TrimSpace(pm.ResourceEffect)
@@ -5895,6 +5963,9 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		if bangumiID > 0 {
 			dlPayload["bangumiid"] = bangumiID
 		}
+		if anilistID > 0 {
+			dlPayload["anilistid"] = anilistID
+		}
 		if imdbID != "" {
 			dlPayload["imdbid"] = imdbID
 		}
@@ -5903,6 +5974,9 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		}
 		if mid := strings.TrimSpace(mediaID); mid != "" {
 			dlPayload["media_id"] = mid
+		}
+		if titleIsFallback {
+			dlPayload["title_is_fallback"] = true
 		}
 		a.deps.Bus.Publish(ctx, domain.EventDownloadAdded, dlPayload)
 	}

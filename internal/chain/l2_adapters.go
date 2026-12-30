@@ -22,6 +22,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
 	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
+	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 )
 
 // ErrTorrentAlreadyInDownloader 表示种子已存在于目标下载器中。
@@ -1440,10 +1441,33 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 			if img == "" {
 				img = strings.TrimSpace(sub.Poster)
 			}
+			torrentTitle := firstNonEmptyStr(tor.Title, resName)
+			histTitle := strings.TrimSpace(sub.Name)
+			if histTitle == "" && torrentTitle != "" {
+				var parsed *domain.ParsedMedia
+				if d.recognizer != nil {
+					if pm, perr := d.recognizer.Parse(ctx, torrentTitle, tor.Description, nil, false); perr == nil && pm != nil {
+						parsed = pm
+					}
+				} else {
+					parsed = metainfo.ParseTitle(torrentTitle, tor.Description)
+				}
+				if parsed != nil {
+					histTitle = firstNonEmptyStr(
+						strings.TrimSpace(parsed.Title),
+						strings.TrimSpace(parsed.CNName),
+						strings.TrimSpace(parsed.ENName),
+						strings.TrimSpace(parsed.JPName),
+					)
+				}
+				if histTitle == "" {
+					histTitle = torrentTitle
+				}
+			}
 			_, _ = d.db.InsertDownloadHistory(ctx, &db.DownloadHistoryRow{
 				Path:               histPath,
 				Type:               string(sub.Type),
-				Title:              sub.Name,
+				Title:              histTitle,
 				Year:               sub.Year,
 				TMDBID:             sub.TMDBID,
 				IMDBID:             strings.TrimSpace(sub.IMDBID),
@@ -1457,7 +1481,7 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 				Poster:             strings.TrimSpace(sub.Poster),
 				Downloader:         dlName,
 				DownloadHash:       dlHash,
-				TorrentName:        firstNonEmptyStr(tor.Title, resName),
+				TorrentName:        torrentTitle,
 				TorrentDescription: tor.Description,
 				TorrentSite:        tor.SiteName,
 				Username:           sub.Username,

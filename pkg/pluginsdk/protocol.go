@@ -152,6 +152,9 @@ const (
 	HostFeatureDownloaderTrackers = "downloader.trackers.v1"
 	// HostFeatureEventDownloadAddedContext 表示 download.added 事件携带脱敏站点名、媒体类型、题材 ID 及规范媒体身份上下文（零额外阻塞 IO）。
 	HostFeatureEventDownloadAddedContext = "event.download_added.context.v1"
+	// HostFeatureEventDownloadAddedTitleFallback 表示 download.added 事件支持 title_is_fallback 标记，
+	// 用于区分真实元数据标题（false/省略）与未识别回退标题（metainfo 干净片名或种子资源名，true）。
+	HostFeatureEventDownloadAddedTitleFallback = "event.download_added.title_fallback.v1"
 	// HostFeatureHistoryMediaIdentity 表示 DownloadHistoryItem 暴露只读规范媒体身份投影（media_source / media_id）。
 	HostFeatureHistoryMediaIdentity = "history.media_identity.v1"
 	// HostFeatureDownloaderTagInventory 表示宿主支持受控下载器标签清册查询与标签定义删除（仅 qBittorrent 支持）。
