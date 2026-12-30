@@ -39,6 +39,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 	"github.com/4Nest/moviepilot-neo-go/internal/notify"
+	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 )
 
 // registerLegacyParityRoutes 注册前端 1:1 复刻老 Neo 所需的补齐后端端点。
@@ -2190,32 +2191,9 @@ func (s *Server) executeLocalMediaScrape(ctx context.Context, input localMediaSc
 	}
 
 	if s.deps.Bus != nil && serr == nil {
+		generatedFiles := sanitizeScrapedGeneratedFileNames(writtenFiles)
 		for _, st := range scrapedTargets {
-			evPayload := map[string]any{
-				"target_path": st.Path,
-			}
-			if media != nil {
-				if t := strings.TrimSpace(media.Title); t != "" {
-					evPayload["title"] = t
-				}
-				if y := strings.TrimSpace(media.Year); y != "" {
-					evPayload["year"] = y
-				}
-				if mt := strings.TrimSpace(string(media.Type)); mt != "" {
-					evPayload["media_type"] = mt
-				}
-				if media.TMDBID > 0 {
-					evPayload["tmdb_id"] = media.TMDBID
-				}
-			}
-			if st.HasSeason || (media != nil && media.Type == domain.MediaTypeTV && st.Season > 0) {
-				evPayload["season"] = st.Season
-			}
-			if len(st.Episodes) == 1 && st.Episodes[0] >= 0 {
-				evPayload["episode"] = st.Episodes[0]
-			} else if len(st.Episodes) > 1 {
-				evPayload["episodes"] = append([]int(nil), st.Episodes...)
-			}
+			evPayload := buildMediaScrapedEventPayload(st.Path, media, st.Season, st.HasSeason, st.Episodes, generatedFiles)
 			s.deps.Bus.Publish(ctx, domain.EventMediaScraped, evPayload)
 		}
 	}
@@ -2307,6 +2285,137 @@ func (s *Server) executeLocalMediaScrape(ctx context.Context, input localMediaSc
 		Media:                media,
 		Parsed:               parsed,
 	}, nil
+}
+
+func sanitizeScrapedGeneratedFileNames(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for _, raw := range paths {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+			s = strings.TrimSpace(s[idx+1:])
+		}
+		if s == "" || s == "." || s == ".." {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func buildMediaScrapedEventPayload(
+	targetPath string,
+	media *domain.MediaInfo,
+	season int,
+	hasSeason bool,
+	episodes []int,
+	generatedFiles []string,
+) map[string]any {
+	evPayload := map[string]any{
+		"target_path": targetPath,
+	}
+	var (
+		mediaSource string
+		mediaID     string
+		itemTitle   string
+		itemYear    string
+		itemType    string
+		itemTMDBID  int
+	)
+	if media != nil {
+		if t := strings.TrimSpace(media.Title); t != "" {
+			evPayload["title"] = t
+			itemTitle = t
+		}
+		if y := strings.TrimSpace(media.Year); y != "" {
+			evPayload["year"] = y
+			itemYear = y
+		}
+		if mt := strings.TrimSpace(string(media.Type)); mt != "" {
+			evPayload["media_type"] = mt
+			itemType = mt
+		}
+		if media.TMDBID > 0 {
+			evPayload["tmdb_id"] = media.TMDBID
+			itemTMDBID = media.TMDBID
+		}
+		rawSource := strings.TrimSpace(media.Source)
+		rawID := ""
+		anilistID := 0
+		if media.Extra != nil {
+			if s, ok := media.Extra["media_source"].(string); ok && strings.TrimSpace(s) != "" {
+				rawSource = strings.TrimSpace(s)
+			}
+			if id, ok := media.Extra["media_id"].(string); ok && strings.TrimSpace(id) != "" {
+				rawID = strings.TrimSpace(id)
+			}
+			switch v := media.Extra["anilist_id"].(type) {
+			case int:
+				anilistID = v
+			case int64:
+				anilistID = int(v)
+			case float64:
+				anilistID = int(v)
+			}
+		}
+		mediaSource, mediaID = pluginhost.ResolvePluginMediaIdentity(
+			rawSource,
+			rawID,
+			media.TMDBID,
+			media.DoubanID,
+			media.BangumiID,
+			anilistID,
+			media.IMDBID,
+		)
+		if mediaSource != "" && mediaID != "" {
+			evPayload["media_source"] = mediaSource
+			evPayload["media_id"] = mediaID
+		}
+	}
+	if hasSeason || (media != nil && media.Type == domain.MediaTypeTV && season > 0) {
+		evPayload["season"] = season
+	}
+	if len(episodes) == 1 && episodes[0] >= 0 {
+		evPayload["episode"] = episodes[0]
+	} else if len(episodes) > 1 {
+		evPayload["episodes"] = append([]int(nil), episodes...)
+	}
+	if len(generatedFiles) > 0 {
+		evPayload["generated_files"] = append([]string(nil), generatedFiles...)
+	}
+	if mediaSource != "" || mediaID != "" || itemTMDBID > 0 || itemTitle != "" {
+		item := map[string]any{}
+		if mediaSource != "" {
+			item["media_source"] = mediaSource
+		}
+		if mediaID != "" {
+			item["media_id"] = mediaID
+		}
+		if itemTMDBID > 0 {
+			item["tmdb_id"] = itemTMDBID
+		}
+		if itemTitle != "" {
+			item["title"] = itemTitle
+		}
+		if itemYear != "" {
+			item["year"] = itemYear
+		}
+		if itemType != "" {
+			item["media_type"] = itemType
+		}
+		evPayload["items"] = []map[string]any{item}
+	}
+	return evPayload
 }
 
 func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {

@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1366,6 +1367,125 @@ func (c *EmbyJellyfinClient) matchAffectedLibraryIDs(ctx context.Context, update
 		}
 	}
 	return matchedIDs, nil
+}
+
+// LocateLibrariesForItems 将当前 Emby/Jellyfin 服务器上命中的媒体条目解析为去重升序的顶层合法媒体库 ID 列表。
+// 解析全程留在宿主内部，严禁向调用方暴露物理路径、服务器地址或凭据：
+//  1. 优先校验条目的 LibraryID (ParentId) 是否直接属于合法顶层媒体库 ID 集合；
+//  2. 其次按条目 Path 与媒体库虚拟目录根执行最长前缀匹配；
+//  3. 最后通过 GET /Items/{id}/Ancestors?UserId={uid} 回溯祖先链定位顶层合法媒体库 ID。
+func (c *EmbyJellyfinClient) LocateLibrariesForItems(ctx context.Context, items []MediaItem) ([]string, error) {
+	if c == nil || len(items) == 0 {
+		return nil, nil
+	}
+	libs, err := c.cachedLibraries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(libs) == 0 {
+		return nil, nil
+	}
+
+	type rootEntry struct {
+		libID string
+		root  string
+	}
+	validIDs := make(map[string]struct{}, len(libs))
+	idByName := make(map[string]string, len(libs))
+	var roots []rootEntry
+	for _, lib := range libs {
+		id := strings.TrimSpace(lib.ID)
+		if id == "" {
+			continue
+		}
+		if _, serr := SanitizeItemID(id); serr != nil {
+			continue
+		}
+		validIDs[id] = struct{}{}
+		if nameKey := strings.ToLower(strings.TrimSpace(lib.Name)); nameKey != "" {
+			if _, exists := idByName[nameKey]; !exists {
+				idByName[nameKey] = id
+			}
+		}
+		for _, loc := range lib.Paths {
+			norm := normalizeMediaPath(loc)
+			if norm != "" {
+				roots = append(roots, rootEntry{libID: id, root: norm})
+			}
+		}
+	}
+	if len(validIDs) == 0 {
+		return nil, nil
+	}
+
+	matchedSet := make(map[string]struct{})
+	for _, it := range items {
+		cand := strings.TrimSpace(it.LibraryID)
+		if _, ok := validIDs[cand]; ok {
+			matchedSet[cand] = struct{}{}
+			continue
+		}
+		if normPath := normalizeMediaPath(it.Path); normPath != "" && len(roots) > 0 {
+			bestLen := -1
+			bestID := ""
+			for _, r := range roots {
+				if pathUnderRoot(normPath, r.root) && len(r.root) > bestLen {
+					bestLen = len(r.root)
+					bestID = r.libID
+				}
+			}
+			if bestID != "" {
+				matchedSet[bestID] = struct{}{}
+				continue
+			}
+		}
+		if itemID := strings.TrimSpace(it.ItemID); itemID != "" {
+			if ancLibID, aerr := c.resolveItemAncestorLibraryID(ctx, itemID, validIDs); aerr == nil && ancLibID != "" {
+				matchedSet[ancLibID] = struct{}{}
+				continue
+			}
+		}
+		if cand != "" {
+			if byName, ok := idByName[strings.ToLower(cand)]; ok {
+				matchedSet[byName] = struct{}{}
+			}
+		}
+	}
+	if len(matchedSet) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(matchedSet))
+	for id := range matchedSet {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (c *EmbyJellyfinClient) resolveItemAncestorLibraryID(ctx context.Context, itemID string, validIDs map[string]struct{}) (string, error) {
+	safeID, err := SanitizeItemID(itemID)
+	if err != nil {
+		return "", err
+	}
+	uid, err := c.ensureUserID(ctx)
+	if err != nil {
+		return "", err
+	}
+	q := url.Values{}
+	q.Set("UserId", uid)
+	var ancestors []struct {
+		ID string `json:"Id"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, "/Items/"+safeID+"/Ancestors", q, nil, &ancestors); err != nil {
+		return "", err
+	}
+	for _, anc := range ancestors {
+		id := strings.TrimSpace(anc.ID)
+		if _, ok := validIDs[id]; ok {
+			return id, nil
+		}
+	}
+	return "", nil
 }
 
 func (c *EmbyJellyfinClient) triggerEmbyLibraryScanForUpdates(ctx context.Context, updates []RefreshUpdate) error {

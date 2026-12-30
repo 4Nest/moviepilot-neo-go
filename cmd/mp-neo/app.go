@@ -6728,6 +6728,7 @@ func publishMediaScrapedEvent(
 	season int,
 	hasSeason bool,
 	episodes []int,
+	writtenFiles []string,
 ) {
 	if pub == nil || strings.TrimSpace(targetPath) == "" {
 		return
@@ -6735,18 +6736,62 @@ func publishMediaScrapedEvent(
 	payload := map[string]any{
 		"target_path": strings.TrimSpace(targetPath),
 	}
+	var (
+		mediaSource string
+		mediaID     string
+		itemTitle   string
+		itemYear    string
+		itemType    string
+		itemTMDBID  int
+	)
 	if media != nil {
 		if t := strings.TrimSpace(media.Title); t != "" {
 			payload["title"] = t
+			itemTitle = t
 		}
 		if y := strings.TrimSpace(media.Year); y != "" {
 			payload["year"] = y
+			itemYear = y
 		}
 		if mt := strings.TrimSpace(string(media.Type)); mt != "" {
 			payload["media_type"] = mt
+			itemType = mt
 		}
 		if media.TMDBID > 0 {
 			payload["tmdb_id"] = media.TMDBID
+			itemTMDBID = media.TMDBID
+		}
+		rawSource := strings.TrimSpace(media.Source)
+		rawID := ""
+		anilistID := 0
+		if media.Extra != nil {
+			if s, ok := media.Extra["media_source"].(string); ok && strings.TrimSpace(s) != "" {
+				rawSource = strings.TrimSpace(s)
+			}
+			if id, ok := media.Extra["media_id"].(string); ok && strings.TrimSpace(id) != "" {
+				rawID = strings.TrimSpace(id)
+			}
+			switch v := media.Extra["anilist_id"].(type) {
+			case int:
+				anilistID = v
+			case int64:
+				anilistID = int(v)
+			case float64:
+				anilistID = int(v)
+			}
+		}
+		mediaSource, mediaID = pluginhost.ResolvePluginMediaIdentity(
+			rawSource,
+			rawID,
+			media.TMDBID,
+			media.DoubanID,
+			media.BangumiID,
+			anilistID,
+			media.IMDBID,
+		)
+		if mediaSource != "" && mediaID != "" {
+			payload["media_source"] = mediaSource
+			payload["media_id"] = mediaID
 		}
 	}
 	if hasSeason || (media != nil && media.Type == domain.MediaTypeTV && season > 0) {
@@ -6757,7 +6802,58 @@ func publishMediaScrapedEvent(
 	} else if len(episodes) > 1 {
 		payload["episodes"] = append([]int(nil), episodes...)
 	}
+	if genFiles := sanitizeScrapedBasenames(writtenFiles); len(genFiles) > 0 {
+		payload["generated_files"] = genFiles
+	}
+	if mediaSource != "" || mediaID != "" || itemTMDBID > 0 || itemTitle != "" {
+		item := map[string]any{}
+		if mediaSource != "" {
+			item["media_source"] = mediaSource
+		}
+		if mediaID != "" {
+			item["media_id"] = mediaID
+		}
+		if itemTMDBID > 0 {
+			item["tmdb_id"] = itemTMDBID
+		}
+		if itemTitle != "" {
+			item["title"] = itemTitle
+		}
+		if itemYear != "" {
+			item["year"] = itemYear
+		}
+		if itemType != "" {
+			item["media_type"] = itemType
+		}
+		payload["items"] = []map[string]any{item}
+	}
 	pub.Publish(ctx, domain.EventMediaScraped, payload)
+}
+
+func sanitizeScrapedBasenames(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for _, raw := range paths {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+			s = strings.TrimSpace(s[idx+1:])
+		}
+		if s == "" || s == "." || s == ".." {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
 
 func loadScrapingSwitchesFromDB(ctx context.Context, database *db.DB) metadata.ScrapingSwitches {
@@ -6821,7 +6917,7 @@ func (a *transferScraperAdapter) ScrapeAfterTransfer(ctx context.Context, task c
 		Logger:         a.logger,
 	})
 	if err == nil && report != nil {
-		publishMediaScrapedEvent(ctx, a.events, targetPath, task.Media, task.Season, task.HasSeason, task.Episodes)
+		publishMediaScrapedEvent(ctx, a.events, targetPath, task.Media, task.Season, task.HasSeason, task.Episodes, report.WrittenFiles)
 	}
 	return err
 }
@@ -6900,7 +6996,7 @@ func (g *workflowMediaGateway) ScrapeMetadata(ctx context.Context, file workflow
 		return err
 	}
 	if report != nil {
-		publishMediaScrapedEvent(ctx, g.events, file.Path, media, season, hasSeason, episodes)
+		publishMediaScrapedEvent(ctx, g.events, file.Path, media, season, hasSeason, episodes, report.WrittenFiles)
 	}
 	if report != nil && len(report.Warnings) > 0 && g.logger != nil {
 		g.logger.WarnContext(ctx, fmt.Sprintf("工作流刮削存在 %d 条告警：%s", len(report.Warnings), filepath.Base(file.Path)),

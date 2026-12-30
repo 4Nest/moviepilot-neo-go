@@ -1779,22 +1779,42 @@ func mergePluginSeasonEpisodes(dst, src map[int][]int) {
 func (a *pluginMediaPresenceAdapter) CheckMediaExists(ctx context.Context, req pluginsdk.MediaExistsRequest) (*pluginsdk.MediaExistsResponse, error) {
 	out := &pluginsdk.MediaExistsResponse{
 		SeasonEpisodes: make(map[int][]int),
+		LibraryIDs:     []string{},
+		Locations:      []pluginsdk.MediaExistsLocation{},
 	}
-	mtype := domain.NormalizeMediaType(req.Type)
+	rawType := strings.TrimSpace(req.Type)
+	if rawType == "" {
+		rawType = strings.TrimSpace(req.MediaType)
+	}
+	mtype := domain.NormalizeMediaType(rawType)
 	if mtype == domain.MediaTypeUnknown {
 		mtype = domain.MediaTypeMovie
 	}
 	title := strings.TrimSpace(req.Title)
 	year := strings.TrimSpace(req.Year)
+	tmdbID := req.TMDBID
 	imdbID := strings.TrimSpace(req.IMDBID)
+	if strings.TrimSpace(req.MediaSource) != "" || strings.TrimSpace(req.MediaID) != "" {
+		normSource, normID := pluginhost.ResolvePluginMediaIdentity(req.MediaSource, req.MediaID, tmdbID, "", 0, 0, imdbID)
+		if tmdbID <= 0 && normSource == "tmdb" && normID != "" {
+			if parsed, err := strconv.Atoi(normID); err == nil && parsed > 0 {
+				tmdbID = parsed
+			}
+		}
+		if imdbID == "" && normSource == "imdb" && normID != "" {
+			imdbID = normID
+		}
+	}
 
 	liveQueried := false
 	hasConfiguredLiveMS := false
 	var failedServers []string
+	var liveMatchedItems []mediaserver.MediaItem
 	if a.ms != nil {
 		hasConfiguredLiveMS = len(a.ms.ListClients()) > 0
-		live := a.ms.FindMediaPresence(ctx, mtype, req.TMDBID, imdbID, title, year)
+		live := a.ms.FindMediaPresence(ctx, mtype, tmdbID, imdbID, title, year)
 		failedServers = live.FailedServers
+		liveMatchedItems = live.MatchedItems
 		if live.QueriedAny {
 			liveQueried = true
 			out.QueriedLive = true
@@ -1817,7 +1837,7 @@ func (a *pluginMediaPresenceAdapter) CheckMediaExists(ctx context.Context, req p
 	}
 
 	if !liveQueried && a.db != nil {
-		if dbPres, err := a.db.QueryMediaServerPresence(ctx, mtype, req.TMDBID, imdbID, title, year); err == nil {
+		if dbPres, err := a.db.QueryMediaServerPresence(ctx, mtype, tmdbID, imdbID, title, year); err == nil {
 			if dbPres.MovieExists {
 				out.MovieExists = true
 			}
@@ -1825,27 +1845,132 @@ func (a *pluginMediaPresenceAdapter) CheckMediaExists(ctx context.Context, req p
 		} else {
 			out.QueryFailed = true
 			if out.QueryError == "" {
-				out.QueryError = "本地媒体库快照查询失败: " + err.Error()
+				out.QueryError = "本地媒体库快照查询失败"
 			}
 		}
 	}
 
-	if a.db != nil && req.TMDBID > 0 {
+	if a.db != nil && tmdbID > 0 {
 		window := 48 * time.Hour
 		if liveQueried {
 			window = 2 * time.Hour
 		}
-		if tfPres, err := a.db.QueryRecentTransferPresence(ctx, mtype, req.TMDBID, time.Now().Add(-window)); err == nil {
+		if tfPres, err := a.db.QueryRecentTransferPresence(ctx, mtype, tmdbID, time.Now().Add(-window)); err == nil {
 			if tfPres.MovieExists {
 				out.MovieExists = true
 			}
 			mergePluginSeasonEpisodes(out.SeasonEpisodes, tfPres.SeasonEpisodes)
 		}
 	}
+
+	if len(liveMatchedItems) > 0 && a.ms != nil {
+		locations := a.locateEmbyJellyfinLibraries(ctx, liveMatchedItems)
+		if len(locations) > 0 {
+			out.Locations = locations
+			out.ServerID = locations[0].ServerID
+			out.LibraryIDs = append([]string(nil), locations[0].LibraryIDs...)
+		}
+	}
+	out.Exists = out.MovieExists || len(out.SeasonEpisodes) > 0 || len(out.Locations) > 0
+
 	if req.RaiseOnQueryFailure && out.QueryFailed {
 		return nil, fmt.Errorf("%w: %s", pluginhost.ErrLibraryQueryFailed, out.QueryError)
 	}
 	return out, nil
+}
+
+// locateEmbyJellyfinLibraries 将实时命中的媒体条目按已启用 Emby/Jellyfin 服务器归组并解析脱敏 (server_id, library_ids)。
+// 命名口径与 #591（GET /host/v1/mediaserver/servers）100% 一致；单服定位失败只跳过该服，绝不拖垮其他健康服务器。
+func (a *pluginMediaPresenceAdapter) locateEmbyJellyfinLibraries(ctx context.Context, matchedItems []mediaserver.MediaItem) []pluginsdk.MediaExistsLocation {
+	if a == nil || a.ms == nil || len(matchedItems) == 0 {
+		return []pluginsdk.MediaExistsLocation{}
+	}
+	serverIDByName := make(map[string]string)
+	for _, entry := range loadConfiguredMediaServerEntries(ctx, a.db) {
+		if entry.Type != mediaserver.ServerTypeEmby && entry.Type != mediaserver.ServerTypeJellyfin {
+			continue
+		}
+		if entry.Name != "" && entry.ID != "" {
+			serverIDByName[entry.Name] = entry.ID
+		}
+	}
+
+	grouped := make(map[string][]mediaserver.MediaItem)
+	serverNames := make([]string, 0)
+	for _, it := range matchedItems {
+		srvName := strings.TrimSpace(it.Server)
+		if srvName == "" {
+			continue
+		}
+		if _, exists := grouped[srvName]; !exists {
+			serverNames = append(serverNames, srvName)
+		}
+		grouped[srvName] = append(grouped[srvName], it)
+	}
+	sort.Strings(serverNames)
+
+	libSetsByServerID := make(map[string]map[string]struct{})
+	for _, srvName := range serverNames {
+		cli, err := a.ms.GetClient(srvName)
+		if err != nil || cli == nil {
+			continue
+		}
+		cfg := cli.Config()
+		st := strings.ToLower(strings.TrimSpace(cfg.Type))
+		if !cfg.Enabled || (st != mediaserver.ServerTypeEmby && st != mediaserver.ServerTypeJellyfin) {
+			continue
+		}
+		ejCli, ok := cli.(*mediaserver.EmbyJellyfinClient)
+		if !ok || ejCli == nil {
+			continue
+		}
+		libIDs, err := ejCli.LocateLibrariesForItems(ctx, grouped[srvName])
+		if err != nil || len(libIDs) == 0 {
+			continue
+		}
+		serverID := strings.TrimSpace(serverIDByName[srvName])
+		if serverID == "" {
+			serverID = strings.TrimSpace(cfg.Name)
+		}
+		if serverID == "" {
+			continue
+		}
+		set := libSetsByServerID[serverID]
+		if set == nil {
+			set = make(map[string]struct{}, len(libIDs))
+			libSetsByServerID[serverID] = set
+		}
+		for _, libID := range libIDs {
+			clean := strings.TrimSpace(libID)
+			if clean != "" {
+				set[clean] = struct{}{}
+			}
+		}
+	}
+	if len(libSetsByServerID) == 0 {
+		return []pluginsdk.MediaExistsLocation{}
+	}
+
+	serverIDs := make([]string, 0, len(libSetsByServerID))
+	for sid := range libSetsByServerID {
+		serverIDs = append(serverIDs, sid)
+	}
+	sort.Strings(serverIDs)
+
+	locations := make([]pluginsdk.MediaExistsLocation, 0, len(serverIDs))
+	for _, sid := range serverIDs {
+		set := libSetsByServerID[sid]
+		libs := make([]string, 0, len(set))
+		for lid := range set {
+			libs = append(libs, lid)
+		}
+		sort.Strings(libs)
+		locations = append(locations, pluginsdk.MediaExistsLocation{
+			ServerID:   sid,
+			LibraryIDs: libs,
+		})
+	}
+	return locations
 }
 
 // ==================== 4. TMDB / 豆瓣元数据与 RSS 代理抓取适配器（凭据永不出宿主） ====================
