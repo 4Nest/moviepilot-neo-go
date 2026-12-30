@@ -76,13 +76,18 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		StrmOutputDir        *string                `json:"strm_output_dir"`
-		StrmURLTemplate      *string                `json:"strm_url_template"`
-		PublicURL            *string                `json:"public_url"`
-		StrmFollowSubtitles  *bool                  `json:"strm_follow_subtitles"`
-		LifeEventIntervalSec *int                   `json:"lifeevent_interval_sec"`
-		Audit12LibsCron      *string                `json:"audit_12libs_cron"`
-		StrmFilter           *strm.StrmFilterConfig `json:"strm_filter"`
+		StrmOutputDir        *string                    `json:"strm_output_dir"`
+		StrmURLTemplate      *string                    `json:"strm_url_template"`
+		PublicURL            *string                    `json:"public_url"`
+		StrmFollowSubtitles  *bool                      `json:"strm_follow_subtitles"`
+		StrmSyncMode         *string                    `json:"strm_sync_mode"`
+		StrmNumThreads       *int                       `json:"strm_num_threads"`
+		StrmMetadataCopyer   *string                    `json:"strm_metadata_copyer_mode"`
+		StrmMetadataExt      *string                    `json:"strm_metadata_ext"`
+		StrmMetadataCovered  *bool                      `json:"strm_metadata_covered"`
+		LifeEventIntervalSec *int                       `json:"lifeevent_interval_sec"`
+		Audit12LibsCron      *string                    `json:"audit_12libs_cron"`
+		StrmFilter           *strm.StrmFilterConfig     `json:"strm_filter"`
 		StrmDeleteFuse       *strm.StrmDeleteFuseConfig `json:"strm_delete_fuse"`
 	}
 	if err := json.Unmarshal(trimmedRaw, &req); err != nil {
@@ -138,8 +143,26 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 	}
 
 	ctx := r.Context()
+	if req.StrmSyncMode != nil {
+		sm := strings.ToLower(strings.TrimSpace(*req.StrmSyncMode))
+		switch strm.GenerateMode(sm) {
+		case "", strm.GenerateModeIncremental, strm.GenerateModeOverwrite, strm.GenerateModeSyncClean, strm.GenerateModeDirectoryTree:
+			*req.StrmSyncMode = sm
+		default:
+			writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的 strm_sync_mode: %s", *req.StrmSyncMode))
+			return
+		}
+	}
+	if req.StrmNumThreads != nil {
+		if *req.StrmNumThreads < 1 || *req.StrmNumThreads > 64 {
+			writeDetailError(w, http.StatusBadRequest, "strm_num_threads 必须在 1~64 之间")
+			return
+		}
+	}
 	strmCfgDirty := req.StrmOutputDir != nil || req.StrmURLTemplate != nil ||
-		req.StrmFollowSubtitles != nil || req.LifeEventIntervalSec != nil || req.Audit12LibsCron != nil || req.StrmFilter != nil || req.StrmDeleteFuse != nil
+		req.StrmFollowSubtitles != nil || req.StrmSyncMode != nil || req.StrmNumThreads != nil ||
+		req.StrmMetadataCopyer != nil || req.StrmMetadataExt != nil || req.StrmMetadataCovered != nil ||
+		req.LifeEventIntervalSec != nil || req.Audit12LibsCron != nil || req.StrmFilter != nil || req.StrmDeleteFuse != nil
 	if strmCfgDirty {
 		merged := make(map[string]any)
 		if raw, ok, err := s.deps.DB.GetConfig(ctx, U115StrmConfigKey); err == nil && ok && raw != nil {
@@ -159,6 +182,21 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 		}
 		if req.StrmFollowSubtitles != nil {
 			merged["strm_follow_subtitles"] = *req.StrmFollowSubtitles
+		}
+		if req.StrmSyncMode != nil {
+			merged["strm_sync_mode"] = *req.StrmSyncMode
+		}
+		if req.StrmNumThreads != nil {
+			merged["strm_num_threads"] = *req.StrmNumThreads
+		}
+		if req.StrmMetadataCopyer != nil {
+			merged["strm_metadata_copyer_mode"] = strings.TrimSpace(*req.StrmMetadataCopyer)
+		}
+		if req.StrmMetadataExt != nil {
+			merged["strm_metadata_ext"] = strings.TrimSpace(*req.StrmMetadataExt)
+		}
+		if req.StrmMetadataCovered != nil {
+			merged["strm_metadata_covered"] = *req.StrmMetadataCovered
 		}
 		if req.LifeEventIntervalSec != nil {
 			interval := *req.LifeEventIntervalSec
@@ -512,6 +550,9 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 	scope := resolveStrmServerScope(rtCfg, req.Server)
 	scoped := !scope.All
 	rawMode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if rawMode == "" && strings.EqualFold(strings.TrimSpace(rtCfg.StrmSyncMode), string(strm.GenerateModeDirectoryTree)) {
+		rawMode = string(strm.GenerateModeDirectoryTree)
+	}
 	mode := strm.GenerateModeIncremental
 	switch strm.GenerateMode(rawMode) {
 	case "", strm.GenerateModeIncremental:
@@ -520,8 +561,10 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		mode = strm.GenerateModeOverwrite
 	case strm.GenerateModeSyncClean:
 		mode = strm.GenerateModeSyncClean
+	case strm.GenerateModeDirectoryTree:
+		mode = strm.GenerateModeDirectoryTree
 	default:
-		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的 STRM 生成模式: %s（仅支持 incremental / overwrite / sync_clean）", req.Mode))
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的 STRM 生成模式: %s（仅支持 incremental / overwrite / sync_clean / directory_tree）", req.Mode))
 		return
 	}
 
@@ -627,6 +670,7 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		StagingPrefixes: rtCfg.StagingPrefixes,
 		Filter:          rtCfg.StrmFilter,
 		DeleteFuse:      rtCfg.StrmDeleteFuse,
+		NumThreads:      rtCfg.StrmNumThreads,
 	}
 	var (
 		status strm.GenerateStatus

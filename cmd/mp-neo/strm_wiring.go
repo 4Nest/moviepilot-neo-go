@@ -721,6 +721,83 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 		}
 		_ = database.UpsertCloudFileCacheBatch(ctx, recs)
 	})
+	// SA 同款目录树同步：115 官方 export_dir 一次取整棵树，再按 cloud_file_cache 回填元数据。
+	gen.SetTreeLister(func(ctx context.Context, storageSlug, cid, cloudRoot string) ([]strm.CloudEntry, error) {
+		if normalizeCloudStorageSlug(storageSlug) != "u115" || cloudClient == nil {
+			return nil, fmt.Errorf("目录树同步仅支持 115 云盘")
+		}
+		paths, err := cloudClient.ExportDirTree(ctx, cid)
+		if err != nil {
+			return nil, err
+		}
+		if logger != nil {
+			logger.InfoContext(ctx, fmt.Sprintf("115 export_dir 路径过滤开始：paths=%d cloudRoot=%s", len(paths), cloudRoot),
+				"paths", len(paths), "cloud_root", cloudRoot)
+		}
+		rootName := path.Base(path.Clean(cloudRoot))
+		seen := make(map[string]struct{}, len(paths))
+		out := make([]strm.CloudEntry, 0, len(paths))
+		for _, raw := range paths {
+			// 115 导出的目录树可能从更上层根开始（如 已整理/动画电影/...），
+			// 不能假设 rootName 在路径开头：按路径段里第一次出现的目录名切出相对路径。
+			rel := raw
+			if rootName != "" {
+				segs := strings.Split(raw, "/")
+				idx := -1
+				for si, seg := range segs {
+					if seg == rootName {
+						idx = si
+						break
+					}
+				}
+				if idx >= 0 {
+					if idx == len(segs)-1 {
+						continue
+					}
+					rel = strings.Join(segs[idx+1:], "/")
+				} else if strings.HasPrefix(raw, strings.TrimLeft(cloudRoot, "/")+"/") {
+					rel = strings.TrimPrefix(raw, strings.TrimLeft(cloudRoot, "/")+"/")
+				}
+			}
+			name := path.Base(rel)
+			if name == "." || name == "/" || !strm.IsSupportedStrmVideoExt(name) {
+				continue
+			}
+			full := path.Join(cloudRoot, rel)
+			if _, dup := seen[full]; dup {
+				continue
+			}
+			seen[full] = struct{}{}
+			entry := strm.CloudEntry{Name: name, Path: full}
+			if database != nil {
+				if rec, _ := database.GetCloudFileCacheByPath(ctx, "u115", full); rec != nil {
+					entry.FileID = rec.RemoteFileID
+					entry.ParentCID = rec.ParentCID
+					entry.PickCode = rec.PickCode
+					entry.SHA1 = rec.SHA1
+					entry.Size = rec.FileSize
+				}
+			}
+			if entry.FileID == "" {
+				if it, ierr := cloudClient.GetItemStrict(ctx, full); ierr == nil && it != nil {
+					entry.FileID = it.FileID
+					entry.ParentCID = it.ParentCID
+					entry.PickCode = it.PickCode
+					entry.SHA1 = it.SHA1
+					entry.Size = it.Size
+				}
+			}
+			if entry.FileID == "" {
+				continue
+			}
+			out = append(out, entry)
+		}
+		if logger != nil {
+			logger.InfoContext(ctx, fmt.Sprintf("115 export_dir 路径过滤完成：kept=%d/%d", len(out), len(paths)),
+				"kept", len(out), "paths", len(paths))
+		}
+		return out, nil
+	})
 	return gen
 }
 

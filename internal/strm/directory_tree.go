@@ -1,0 +1,156 @@
+package strm
+
+import (
+	"context"
+	"fmt"
+	"path"
+	"strings"
+	"sync"
+)
+
+// GenerateModeDirectoryTree 是 SA 同款的「目录树同步」模式：用 115 官方 export_dir
+// 一次性导出整棵目录树后直接写 .strm，不再逐目录 ListDir。
+const GenerateModeDirectoryTree GenerateMode = "directory_tree"
+
+// CloudTreeLister 通过 115 官方「导出目录树」接口返回指定根下的全部文件条目。
+// 与 CloudDirLister 的逐目录列举不同，它一次返回整棵树（已由 L4 按 cloud_file_cache 补全元数据）。
+type CloudTreeLister func(ctx context.Context, storageSlug, cid, cloudRoot string) ([]CloudEntry, error)
+
+// SetTreeLister 注入目录树导出器（nil 时 directory_tree 模式报错，不影响原三种模式）。
+func (g *Generator) SetTreeLister(fn CloudTreeLister) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.treeLister = fn
+	g.mu.Unlock()
+}
+
+// runDirectoryTree 执行一次目录树同步：逐 mapping 导出整棵树 -> 过滤 -> WriteAtomic。
+// 语义与 incremental 相同（只补新增/变更、保留未变 mtime），不删孤儿（孤儿清理仍用 sync_clean）。
+func (g *Generator) runDirectoryTree(ctx context.Context, req GenerateRequest, filter *compiledStrmFilter) error {
+	g.mu.RLock()
+	treeLister := g.treeLister
+	g.mu.RUnlock()
+	if treeLister == nil {
+		return fmt.Errorf("STRM 目录树导出器未初始化")
+	}
+	proj := g.writer.Projector()
+	firstErrSet := false
+	var firstErr error
+	for _, m := range req.Mappings {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slug := strings.TrimSpace(m.StorageSlug)
+		if slug == "" {
+			slug = "u115"
+		}
+		cloudRoot := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(m.CloudDir), "/"))
+		strmRoot := strings.TrimSpace(m.StrmDir)
+		if strmRoot == "" {
+			strmRoot = proj.StrmRoot
+		}
+		cleanRoot, rootErr := g.writer.ValidateTargetDir(strmRoot)
+		if rootErr != nil {
+			g.recordError(rootErr)
+			if !firstErrSet {
+				firstErr, firstErrSet = rootErr, true
+			}
+			continue
+		}
+		strmRoot = cleanRoot
+		g.mu.Lock()
+		g.status.CurrentDir = cloudRoot
+		g.mu.Unlock()
+		if IsStagingCloudPath(cloudRoot, req.StagingPrefixes) {
+			g.mu.Lock()
+			g.status.SkippedStaging++
+			g.mu.Unlock()
+			g.mu.Lock()
+			g.status.MappingsDone++
+			g.mu.Unlock()
+			continue
+		}
+		cid := "0"
+		if cloudRoot != "/" && g.resolver != nil {
+			var rerr error
+			cid, rerr = g.resolver(ctx, slug, cloudRoot)
+			if rerr != nil {
+				if !firstErrSet {
+					firstErr, firstErrSet = rerr, true
+				}
+				g.recordError(fmt.Errorf("解析云端目录失败(%s): %w", cloudRoot, rerr))
+				continue
+			}
+		}
+		entries, err := treeLister(ctx, slug, cid, cloudRoot)
+		if err != nil {
+			g.recordError(err)
+			if !firstErrSet {
+				firstErr, firstErrSet = err, true
+			}
+			continue
+		}
+		g.mu.Lock()
+		g.status.ScannedDirs++
+		g.mu.Unlock()
+		workers := req.NumThreads
+		if workers < 1 {
+			workers = 1
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		var errMu sync.Mutex
+		for _, ch := range entries {
+			if ctx.Err() != nil {
+				wg.Wait()
+				return ctx.Err()
+			}
+			g.mu.Lock()
+			g.status.ScannedFiles++
+			g.mu.Unlock()
+			if ch.IsDir {
+				continue
+			}
+			up := strings.ToUpper(strings.ReplaceAll(ch.Path, "\\", "/"))
+			if strings.Contains(up, "/BDMV/") {
+				g.mu.Lock()
+				g.status.SkippedBDMV++
+				g.mu.Unlock()
+				continue
+			}
+			if !IsSupportedStrmVideoExt(path.Base(ch.Name)) {
+				continue
+			}
+			if filter != nil && !filter.allow(ch.Name, ch.Path, ch.Size) {
+				g.mu.Lock()
+				g.status.SkippedFiltered++
+				g.mu.Unlock()
+				continue
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(ch CloudEntry) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if _, _, _, _, _, werr := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, GenerateModeIncremental, "", false, false, nil); werr != nil {
+					g.recordError(werr)
+					errMu.Lock()
+					if !firstErrSet {
+						firstErr, firstErrSet = werr, true
+					}
+					errMu.Unlock()
+				}
+			}(ch)
+		}
+		wg.Wait()
+		g.mu.Lock()
+		g.status.MappingsDone++
+		g.mu.Unlock()
+	}
+	if firstErr != nil {
+		return fmt.Errorf("STRM 目录树生成存在 %d 个错误（最近错误: %v）", g.status.Errors, firstErr)
+	}
+	return nil
+}
