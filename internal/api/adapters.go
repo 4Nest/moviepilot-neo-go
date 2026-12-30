@@ -578,9 +578,29 @@ func NewPluginCapabilities(
 			Sender:           notifier,
 			ApproverFunc:     makeTGApproverChecker(database),
 			TemplateRenderer: makePluginNoticeTemplateRenderer(database),
+			WebMessageWriter: makeWebMessageWriter(database),
 		},
 		Events:         bus,
 		LogSink:        &pluginLogSinkAdapter{logs: logs},
+	}
+}
+
+func makeWebMessageWriter(database *db.DB) pluginhost.WebMessageWriter {
+	if database == nil {
+		return nil
+	}
+	return func(ctx context.Context, msg pluginhost.WebMessageInput) error {
+		return database.InsertMessage(ctx, &db.MessageRow{
+			Channel: msg.Channel,
+			Source:  msg.Source,
+			MType:   msg.MType,
+			Title:   msg.Title,
+			Text:    msg.Text,
+			Image:   msg.Image,
+			Link:    msg.Link,
+			UserID:  msg.UserID,
+			Action:  msg.Action,
+		})
 	}
 }
 

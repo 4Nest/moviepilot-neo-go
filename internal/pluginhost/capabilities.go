@@ -644,11 +644,28 @@ type RenderedPluginTemplate struct {
 // 保持 L2 pluginhost 与 L2 notify 零同层互导。
 type PluginNoticeTemplateRenderer func(ctx context.Context, noticeType string, vars map[string]any) (*RenderedPluginTemplate, bool, error)
 
+// WebMessageInput 描述经插件桥写入 Web 消息中心（message 表）的一条回执消息。
+type WebMessageInput struct {
+	Channel string
+	Source  string
+	MType   string
+	Title   string
+	Text    string
+	Image   string
+	Link    string
+	UserID  string
+	Action  int
+}
+
+// WebMessageWriter 供 L4 注入 Web 消息中心持久化回调（仅写 message 表，严禁再触发消息或命令事件回环）。
+type WebMessageWriter func(ctx context.Context, msg WebMessageInput) error
+
 // DomainNotifyAdapter 将 L0 domain.NotificationSender 适配为 pluginhost.NotifyGateway。
 type DomainNotifyAdapter struct {
 	Sender           domain.NotificationSender
 	ApproverFunc     func(ctx context.Context, req pluginsdk.CheckTGApproverRequest) (bool, error)
 	TemplateRenderer PluginNoticeTemplateRenderer
+	WebMessageWriter WebMessageWriter
 }
 
 type notifyCallerPluginIDCtxKey struct{}
@@ -751,7 +768,8 @@ func sanitizePluginNotifyButtons(rows [][]pluginsdk.NotifyButton) ([][]domain.Ac
 
 // SendMessage 转换并发信。
 func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.NotifyMessageRequest) (*pluginsdk.NotifySendResponse, error) {
-	if a.Sender == nil {
+	isWebChannel := strings.EqualFold(strings.TrimSpace(req.Channel), "web")
+	if !isWebChannel && a.Sender == nil {
 		return &pluginsdk.NotifySendResponse{Success: false, Message: "通知网关未配置"}, nil
 	}
 	buttons, droppedCallbacks := sanitizePluginNotifyButtons(req.Buttons)
@@ -852,6 +870,10 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 			nmsg.Content = nil
 		}
 	}
+
+	if isWebChannel {
+		return a.sendWebMessage(ctx, req, nmsg, callerID, targetUser)
+	}
 	var (
 		msgID     string
 		delivered int
@@ -892,6 +914,66 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 		resp.Message = fmt.Sprintf("已拦截 %d 个超过 %d 字节上限的 callback_data 按钮", droppedCallbacks, maxPluginNotifyCallbackDataBytes)
 	}
 	return resp, nil
+}
+
+// sendWebMessage 将 channel="web" 的插件回执直接持久化至 Web 消息中心（message 表），
+// 跳过外部通知 Dispatcher 渠道解析且绝不重新发布命令或消息事件。
+func (a DomainNotifyAdapter) sendWebMessage(
+	ctx context.Context,
+	req pluginsdk.NotifyMessageRequest,
+	nmsg domain.NotificationMessage,
+	callerID string,
+	targetUser string,
+) (*pluginsdk.NotifySendResponse, error) {
+	source := strings.TrimSpace(req.Source)
+	if source == "" {
+		source = callerID
+	}
+	if source == "" {
+		source = "plugin"
+	}
+	if a.WebMessageWriter == nil {
+		return &pluginsdk.NotifySendResponse{
+			Success: false,
+			Source:  source,
+			ChatID:  targetUser,
+			Message: "Web 消息存储未配置",
+		}, nil
+	}
+	title := strings.TrimSpace(nmsg.Title)
+	text := strings.TrimSpace(nmsg.Text)
+	if title == "" && text == "" {
+		return &pluginsdk.NotifySendResponse{
+			Success: false,
+			Source:  source,
+			ChatID:  targetUser,
+			Message: "消息标题和内容不能同时为空",
+		}, nil
+	}
+	if err := a.WebMessageWriter(ctx, WebMessageInput{
+		Channel: "web",
+		Source:  source,
+		MType:   nmsg.MType,
+		Title:   title,
+		Text:    text,
+		Image:   strings.TrimSpace(nmsg.Image),
+		Link:    strings.TrimSpace(nmsg.Link),
+		UserID:  targetUser,
+		Action:  1,
+	}); err != nil {
+		return &pluginsdk.NotifySendResponse{
+			Success: false,
+			Source:  source,
+			ChatID:  targetUser,
+			Message: err.Error(),
+		}, err
+	}
+	return &pluginsdk.NotifySendResponse{
+		Success:   true,
+		Source:    source,
+		ChatID:    targetUser,
+		Delivered: 1,
+	}, nil
 }
 
 // EditMessage 原地编辑消息。
