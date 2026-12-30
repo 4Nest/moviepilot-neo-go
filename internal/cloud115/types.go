@@ -134,8 +134,8 @@ type Config struct {
 	PassportBaseURL      string `json:"passport_base_url,omitempty"`
 	QRCodeBaseURL        string `json:"qrcode_base_url,omitempty"`
 	WebAPIBaseURL        string `json:"webapi_base_url,omitempty"`
-	OfflineBaseURL  string `json:"offline_base_url,omitempty"`
-	OAuthServerURL  string `json:"oauth_server_url,omitempty"`
+	OfflineBaseURL       string `json:"offline_base_url,omitempty"`
+	OAuthServerURL       string `json:"oauth_server_url,omitempty"`
 
 	// 认证通道
 	OpenAPI         OpenAPICredential  `json:"openapi"`
@@ -148,8 +148,8 @@ type Config struct {
 	GuardCooldown     time.Duration `json:"guard_cooldown,omitempty"`
 	CookieAuthBackoff time.Duration `json:"cookie_auth_backoff,omitempty"`
 	LinkRefreshAhead  time.Duration `json:"link_refresh_ahead,omitempty"`
-	RequestTimeout   time.Duration `json:"request_timeout,omitempty"`
-	UploadTimeout    time.Duration `json:"upload_timeout,omitempty"`
+	RequestTimeout    time.Duration `json:"request_timeout,omitempty"`
+	UploadTimeout     time.Duration `json:"upload_timeout,omitempty"`
 
 	// 多端并发播放独立直链（分身副本）策略
 	MultiPlayback *MultiPlaybackPolicy `json:"multi_playback,omitempty"`
@@ -232,19 +232,19 @@ func (c *Config) applyDefaults() {
 
 // FileItem 表示 115 云端文件或目录条目。
 type FileItem struct {
-	Storage      string `json:"storage"`
-	FileID       string `json:"file_id"`
-	ParentCID    string `json:"parent_cid,omitempty"`
-	PickCode     string `json:"pick_code,omitempty"`
-	Name         string `json:"name"`
-	Path         string `json:"path"`
-	Size         int64  `json:"size"`
-	SHA1         string `json:"sha1,omitempty"`
-	IsDir        bool   `json:"is_dir"`
-	Extension    string `json:"extension,omitempty"`
-	ModifyTime   int64  `json:"modify_time,omitempty"`
-	ShareCode    string `json:"share_code,omitempty"`
-	ReceiveCode  string `json:"receive_code,omitempty"`
+	Storage     string `json:"storage"`
+	FileID      string `json:"file_id"`
+	ParentCID   string `json:"parent_cid,omitempty"`
+	PickCode    string `json:"pick_code,omitempty"`
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	Size        int64  `json:"size"`
+	SHA1        string `json:"sha1,omitempty"`
+	IsDir       bool   `json:"is_dir"`
+	Extension   string `json:"extension,omitempty"`
+	ModifyTime  int64  `json:"modify_time,omitempty"`
+	ShareCode   string `json:"share_code,omitempty"`
+	ReceiveCode string `json:"receive_code,omitempty"`
 }
 
 // ChannelGuardStatus 描述单个 115 通道的实时阶梯冷却状态（供 API 与前端展示）。
@@ -266,10 +266,12 @@ type PersistedChannelGuard struct {
 
 // PersistedGuardSnapshot 是 CloudGuard 全局与分通道冷却状态的轻量持久化快照。
 type PersistedGuardSnapshot struct {
-	GlobalUntil  time.Time                        `json:"global_until,omitempty"`
-	GlobalReason string                           `json:"global_reason,omitempty"`
-	Channels     map[string]PersistedChannelGuard `json:"channels,omitempty"`
-	UpdatedAt    time.Time                        `json:"updated_at,omitempty"`
+	GlobalUntil    time.Time                        `json:"global_until,omitempty"`
+	GlobalReason   string                           `json:"global_reason,omitempty"`
+	GuardRisk911   bool                             `json:"guard_risk911,omitempty"`
+	GuardRisk911At time.Time                        `json:"guard_risk911_at,omitempty"`
+	Channels       map[string]PersistedChannelGuard `json:"channels,omitempty"`
+	UpdatedAt      time.Time                        `json:"updated_at,omitempty"`
 }
 
 // StorageUsage 表示 115 空间容量（字节）。

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { SubscribeItem } from '@/lib/api/types'
 import {
+  buildSubscribeResourceSearchHref,
   filterAndSortSubscribes,
   formatSeasonBadge,
   getBestVersionProgressSegments,
@@ -102,5 +103,27 @@ describe('subscribeHelpers 筛选、排序、季号与双段洗版进度', () =>
       downloadedPercent: 14,
       washedPercent: 14,
     })
+  })
+
+  it('订阅站点搜索链接优先带 mediaid（douban/tmdb），不退回裸 keyword', () => {
+    const sub = {
+      ...subs[0],
+      tmdbid: undefined,
+      doubanid: '38931172',
+      media_source: 'douban',
+      media_id: '38931172',
+      season: 1,
+    } as SubscribeItem
+    const href = buildSubscribeResourceSearchHref(sub)
+    expect(href).toContain('mediaid=douban%3A38931172')
+    expect(href).toContain('type=%E7%94%B5%E8%A7%86%E5%89%A7')
+    expect(href).toContain('season=1')
+    expect(href).not.toContain('keyword=')
+
+    const tmdbSub = { ...subs[0], tmdbid: 136915, media_source: 'themoviedb', media_id: '136915' } as SubscribeItem
+    expect(buildSubscribeResourceSearchHref(tmdbSub)).toContain('mediaid=tmdb%3A136915')
+
+    const movieSub = { ...subs[1], tmdbid: 12345, season: 0 } as SubscribeItem
+    expect(buildSubscribeResourceSearchHref(movieSub)).not.toContain('season=')
   })
 })

@@ -55,24 +55,27 @@ func IsCloudSuiteEnabled(ctx context.Context, database *db.DB) bool {
 
 // StrmRuntimeConfig 聚合全局 U115StrmConfig 与自动继承自 Directories 的 115 目录同步映射。
 type StrmRuntimeConfig struct {
-	StrmOutputDir            string                 `json:"strm_output_dir"`
-	StrmURLTemplate          string                 `json:"strm_url_template"`
-	PublicURL                string                 `json:"public_url"`
-	EffectiveRedirectURL     string                 `json:"effective_redirect_url"`
-	EffectiveRedirectBase    string                 `json:"effective_redirect_base"`
-	RedirectBaseSource       string                 `json:"redirect_base_source"`
-	StrmFollowSubtitles      bool                   `json:"strm_follow_subtitles"`
-	LifeEventIntervalSec     int                    `json:"lifeevent_interval_sec"`
-	Audit12LibsCron          string                 `json:"audit_12libs_cron"`
-	StagingPrefixes          []string               `json:"staging_prefixes"`
-	StrmFilter               strm.StrmFilterConfig  `json:"strm_filter"`
-	MultiPlayback            bool                   `json:"multi_playback"`
-	MultiPlaybackTempDir     string                 `json:"multi_playback_temp_dir"`
-	MultiPlaybackDeleteDelay int                    `json:"multi_playback_delete_delay"`
-	CustomMappings           []strm.SyncMapping     `json:"custom_mappings"`
-	EffectiveMappings        []strm.SyncMapping     `json:"effective_mappings"`
-	DefaultEmbyServer        string                 `json:"default_emby_server,omitempty"`
-	EmbyServers              []StrmEmbyServerOption `json:"emby_servers,omitempty"`
+	StrmOutputDir            string                    `json:"strm_output_dir"`
+	StrmURLTemplate          string                    `json:"strm_url_template"`
+	PublicURL                string                    `json:"public_url"`
+	EffectiveRedirectURL     string                    `json:"effective_redirect_url"`
+	EffectiveRedirectBase    string                    `json:"effective_redirect_base"`
+	RedirectBaseSource       string                    `json:"redirect_base_source"`
+	StrmFollowSubtitles      bool                      `json:"strm_follow_subtitles"`
+	StrmSyncMode             string                    `json:"strm_sync_mode"`
+	StrmNumThreads           int                       `json:"strm_num_threads"`
+	LifeEventIntervalSec     int                       `json:"lifeevent_interval_sec"`
+	Audit12LibsCron          string                    `json:"audit_12libs_cron"`
+	StagingPrefixes          []string                  `json:"staging_prefixes"`
+	StrmFilter               strm.StrmFilterConfig     `json:"strm_filter"`
+	StrmDeleteFuse           strm.StrmDeleteFuseConfig `json:"strm_delete_fuse"`
+	MultiPlayback            bool                      `json:"multi_playback"`
+	MultiPlaybackTempDir     string                    `json:"multi_playback_temp_dir"`
+	MultiPlaybackDeleteDelay int                       `json:"multi_playback_delete_delay"`
+	CustomMappings           []strm.SyncMapping        `json:"custom_mappings"`
+	EffectiveMappings        []strm.SyncMapping        `json:"effective_mappings"`
+	DefaultEmbyServer        string                    `json:"default_emby_server,omitempty"`
+	EmbyServers              []StrmEmbyServerOption    `json:"emby_servers,omitempty"`
 }
 
 // StrmEmbyServerOption 描述可用于 STRM 生成/巡检刷新目标的 Emby/Jellyfin/绿联实例。
@@ -91,8 +94,11 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 	cfg := StrmRuntimeConfig{
 		StrmOutputDir:            strings.TrimSpace(defaultStrmRoot),
 		StrmFollowSubtitles:      true,
+		StrmSyncMode:             string(strm.GenerateModeIncremental),
+		StrmNumThreads:           8,
 		LifeEventIntervalSec:     120,
 		Audit12LibsCron:          "0 4 * * *",
+		StrmDeleteFuse:           strm.DefaultStrmDeleteFuseConfig(),
 		StagingPrefixes:          append([]string(nil), DefaultStagingPrefixes...),
 		MultiPlayback:            true,
 		MultiPlaybackTempDir:     "/TempStream",
@@ -124,6 +130,15 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 				cfg.StrmFollowSubtitles = b
 			}
 		}
+		if s := firstNonEmptyMapStr(rawMap, "strm_sync_mode"); s != "" {
+			cfg.StrmSyncMode = s
+		}
+		if n := toIntAnyLocal(rawMap["strm_num_threads"]); n > 0 {
+			if n > 64 {
+				n = 64
+			}
+			cfg.StrmNumThreads = n
+		}
 		if n := toIntAnyLocal(rawMap["lifeevent_interval_sec"]); n >= 30 {
 			cfg.LifeEventIntervalSec = n
 		}
@@ -149,6 +164,17 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 						sf = norm
 					}
 					cfg.StrmFilter = sf
+				}
+			}
+		}
+		if dfRaw, exists := rawMap["strm_delete_fuse"]; exists && dfRaw != nil {
+			if b, merr := json.Marshal(dfRaw); merr == nil {
+				var df strm.StrmDeleteFuseConfig
+				if json.Unmarshal(b, &df) == nil {
+					if norm, nerr := strm.NormalizeStrmDeleteFuseConfig(df); nerr == nil {
+						df = norm
+					}
+					cfg.StrmDeleteFuse = df
 				}
 			}
 		}

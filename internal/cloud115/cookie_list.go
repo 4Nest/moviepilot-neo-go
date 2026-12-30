@@ -196,6 +196,7 @@ func (c *Client) listDirCookieUncached(ctx context.Context, priority domain.QoSP
 				finalCode := parsed.errCode()
 				finalMsg := parsed.errMsg()
 				codeStr := strconv.FormatInt(finalCode, 10)
+				c.note115Risk911(ctx, codeStr, finalMsg)
 				if isCookieAuthExpiredCode(codeStr, finalMsg) {
 					c.RecordCookieAuthExpired(ctx, codeStr, finalMsg)
 					return nil, fmt.Errorf("%w: %w (code=%d msg=%s)", ErrStorageQuery, ErrCookieAuthExpired, finalCode, finalMsg)
@@ -352,6 +353,7 @@ func (c *Client) getItemStrictCookie(ctx context.Context, norm string) (*FileIte
 							codeStr = strconv.FormatInt(code, 10)
 						}
 						msg := firstNonEmptyTip(parsed.Error, parsed.Message, "")
+						c.note115Risk911(ctx, codeStr, msg)
 						if isCookieAuthExpiredCode(codeStr, msg) {
 							c.RecordCookieAuthExpired(ctx, codeStr, msg)
 							return nil, fmt.Errorf("%w: %w (code=%d msg=%s)", ErrStorageQuery, ErrCookieAuthExpired, code, msg)
@@ -503,6 +505,7 @@ func (c *Client) createFolderViaCookie(ctx context.Context, parentCID, parentPat
 				return existing, nil
 			}
 		}
+		c.note115Risk911(ctx, codeStr, msg)
 		if isCookieAuthExpiredCode(codeStr, msg) {
 			c.RecordCookieAuthExpired(ctx, codeStr, msg)
 			return nil, fmt.Errorf("%w (code=%d msg=%s)", ErrCookieAuthExpired, code, msg)
@@ -659,6 +662,7 @@ func (c *Client) getInfoByIDCookie(ctx context.Context, priority domain.QoSPrior
 				codeStr = strconv.FormatInt(code, 10)
 			}
 			if cat.State != nil && !bool(*cat.State) {
+				c.note115Risk911(ctx, codeStr, msg)
 				if isCookieAuthExpiredCode(codeStr, msg) {
 					c.RecordCookieAuthExpired(ctx, codeStr, msg)
 					return nil, fmt.Errorf("%w: %w (code=%d msg=%s)", ErrStorageQuery, ErrCookieAuthExpired, code, msg)
@@ -835,6 +839,7 @@ func (c *Client) getInfoByIDCookie(ctx context.Context, priority domain.QoSPrior
 		if code != 0 {
 			codeStr = strconv.FormatInt(code, 10)
 		}
+		c.note115Risk911(ctx, codeStr, msg)
 		if isCookieAuthExpiredCode(codeStr, msg) {
 			c.RecordCookieAuthExpired(ctx, codeStr, msg)
 			return nil, fmt.Errorf("%w: %w (code=%d msg=%s)", ErrStorageQuery, ErrCookieAuthExpired, code, msg)

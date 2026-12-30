@@ -72,33 +72,36 @@ const (
 
 // GenerateRequest 表示一次单目录或多映射全量 STRM 扫描生成请求。
 type GenerateRequest struct {
-	Mappings        []SyncMapping    `json:"mappings"`
-	AllMappings     []SyncMapping    `json:"all_mappings,omitempty"` // 可选全量映射清单，用于共享 strm_dir 下单目录 sync_clean 识别兄弟映射防止误删
-	Mode            GenerateMode     `json:"mode"`                   // incremental | overwrite | sync_clean
-	StagingPrefixes []string         `json:"staging_prefixes,omitempty"`
-	Filter          StrmFilterConfig `json:"filter,omitempty"`
+	Mappings        []SyncMapping        `json:"mappings"`
+	AllMappings     []SyncMapping        `json:"all_mappings,omitempty"` // 可选全量映射清单，用于共享 strm_dir 下单目录 sync_clean 识别兄弟映射防止误删
+	Mode            GenerateMode         `json:"mode"`                   // incremental | overwrite | sync_clean | directory_tree
+	StagingPrefixes []string             `json:"staging_prefixes,omitempty"`
+	Filter          StrmFilterConfig     `json:"filter,omitempty"`
+	DeleteFuse      StrmDeleteFuseConfig `json:"delete_fuse,omitempty"`
+	NumThreads      int                  `json:"num_threads,omitempty"` // 目录树模式写入并发（0 = 串行）
 }
 
 // GenerateStatus 描述当前/最近一次 STRM 生成任务的实时进度快照。
 type GenerateStatus struct {
-	Running         bool      `json:"running"`
-	Mode            string    `json:"mode"`
-	CurrentDir      string    `json:"current_dir,omitempty"`
-	MappingsTotal   int       `json:"mappings_total"`
-	MappingsDone    int       `json:"mappings_done"`
-	ScannedDirs     int       `json:"scanned_dirs"`
-	ScannedFiles    int       `json:"scanned_files"`
-	Created         int       `json:"created"`
-	Updated         int       `json:"updated"`
-	Unchanged       int       `json:"unchanged"`
-	SkippedBDMV     int       `json:"skipped_bdmv"`
-	SkippedStaging  int       `json:"skipped_staging"`
-	SkippedFiltered int       `json:"skipped_filtered"`
-	CleanedOrphans  int       `json:"cleaned_orphans"`
-	Errors          int       `json:"errors"`
-	LastError       string    `json:"last_error,omitempty"`
-	StartedAt       time.Time `json:"started_at,omitempty"`
-	FinishedAt      time.Time `json:"finished_at,omitempty"`
+	Running           bool      `json:"running"`
+	Mode              string    `json:"mode"`
+	CurrentDir        string    `json:"current_dir,omitempty"`
+	MappingsTotal     int       `json:"mappings_total"`
+	MappingsDone      int       `json:"mappings_done"`
+	ScannedDirs       int       `json:"scanned_dirs"`
+	ScannedFiles      int       `json:"scanned_files"`
+	Created           int       `json:"created"`
+	Updated           int       `json:"updated"`
+	Unchanged         int       `json:"unchanged"`
+	SkippedBDMV       int       `json:"skipped_bdmv"`
+	SkippedStaging    int       `json:"skipped_staging"`
+	SkippedFiltered   int       `json:"skipped_filtered"`
+	CleanedOrphans    int       `json:"cleaned_orphans"`
+	DeleteFuseTripped bool      `json:"delete_fuse_tripped,omitempty"`
+	Errors            int       `json:"errors"`
+	LastError         string    `json:"last_error,omitempty"`
+	StartedAt         time.Time `json:"started_at,omitempty"`
+	FinishedAt        time.Time `json:"finished_at,omitempty"`
 }
 
 // SupportedStrmVideoExts 定义生成 .strm 所识别的视频扩展名集合（不含 .iso 与原盘碎片单独盲扫）。
@@ -106,6 +109,8 @@ var SupportedStrmVideoExts = map[string]bool{
 	".mkv": true, ".mp4": true, ".ts": true, ".m2ts": true,
 	".avi": true, ".mov": true, ".wmv": true, ".flv": true,
 	".rmvb": true, ".webm": true, ".m4v": true, ".mpg": true, ".mpeg": true,
+	// 补齐 115 常见视频扩展名（3gp/asf/tp/f4v）。
+	".3gp": true, ".asf": true, ".tp": true, ".f4v": true,
 }
 
 // IsSupportedStrmVideoExt 判断文件名或扩展名是否属于可生成 STRM 的视频格式。
@@ -244,6 +249,7 @@ type Generator struct {
 	writer             *Writer
 	store              domain.StrmMetaStore
 	lister             CloudDirLister
+	treeLister         CloudTreeLister
 	resolver           CloudPathResolver
 	cacheRecorder      CloudCacheRecorder
 	batchCacheRecorder CloudCacheBatchRecorder
@@ -291,6 +297,8 @@ func generateModeLabel(mode GenerateMode) string {
 		return "覆写"
 	case GenerateModeSyncClean:
 		return "清孤儿"
+	case GenerateModeDirectoryTree:
+		return "目录树"
 	default:
 		return "增量"
 	}
@@ -330,6 +338,9 @@ func (g *Generator) StartAsync(parentCtx context.Context, req GenerateRequest) (
 		mode = GenerateModeIncremental
 	}
 	if _, err := NormalizeStrmFilterConfig(req.Filter); err != nil {
+		return GenerateStatus{}, err
+	}
+	if _, err := NormalizeStrmDeleteFuseConfig(req.DeleteFuse); err != nil {
 		return GenerateStatus{}, err
 	}
 
@@ -372,6 +383,9 @@ func (g *Generator) RunSync(ctx context.Context, req GenerateRequest) (GenerateS
 	if _, err := NormalizeStrmFilterConfig(req.Filter); err != nil {
 		return GenerateStatus{}, err
 	}
+	if _, err := NormalizeStrmDeleteFuseConfig(req.DeleteFuse); err != nil {
+		return GenerateStatus{}, err
+	}
 	g.mu.Lock()
 	if g.status.Running {
 		st := g.status
@@ -396,6 +410,7 @@ func (g *Generator) RunSync(ctx context.Context, req GenerateRequest) (GenerateS
 func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode GenerateMode) error {
 	modeLabel := generateModeLabel(mode)
 	compiledFilter, filterErr := newCompiledStrmFilter(req.Filter)
+	deleteFuse, _ := NormalizeStrmDeleteFuseConfig(req.DeleteFuse)
 	if g.logger != nil {
 		g.logger.InfoContext(ctx, fmt.Sprintf("开始 STRM 扫描生成任务（模式=%s，目录映射 %d 个）", modeLabel, len(req.Mappings)),
 			"mode", string(mode),
@@ -457,6 +472,10 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 	if filterErr != nil {
 		g.recordError(filterErr)
 		return filterErr
+	}
+	if mode == GenerateModeDirectoryTree {
+		firstErr = g.runDirectoryTree(ctx, req, compiledFilter)
+		return firstErr
 	}
 
 	type rootCleanAgg struct {
@@ -578,6 +597,8 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 			}
 
 			cleanDirs, requireStoreMatch := resolveSyncCleanScopes(r, agg.mappings, req.AllMappings, projCloudRoot)
+			var candidates []string
+			ownedTotalStrm := 0
 			for _, scanDir := range cleanDirs {
 				_ = filepath.WalkDir(scanDir, func(p string, d fs.DirEntry, walkErr error) error {
 					if walkErr != nil || d.IsDir() {
@@ -586,28 +607,54 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}
-					if IsProtectedCompanionPath(p) || !strings.HasSuffix(strings.ToLower(p), ".strm") {
+					if !strings.HasSuffix(strings.ToLower(p), ".strm") {
+						return nil
+					}
+					if IsProtectedCompanionPath(p) {
 						return nil
 					}
 					cleanP := filepath.Clean(p)
 					if allGenerated[cleanP] {
+						// 本轮已生成/已存在的归属 .strm 也计入分母，但不进入待删候选。
+						ownedTotalStrm++
 						return nil
 					}
 					if !g.isStrmOwnedByMappings(ctx, cleanP, agg.mappings, requireStoreMatch) {
 						return nil
 					}
-					if err := g.writer.SafeDeleteStrm(ctx, cleanP); err == nil {
-						g.mu.Lock()
-						g.status.CleanedOrphans++
-						g.mu.Unlock()
-					} else {
-						g.recordError(err)
-						if firstErr == nil {
-							firstErr = err
-						}
-					}
+					ownedTotalStrm++
+					candidates = append(candidates, cleanP)
 					return nil
 				})
+			}
+			// 跨 cleanDirs 汇总本映射归属的 .strm 总量与待删候选数后统一判定，不按单个 scanDir 分别计算。
+			if len(candidates) > 0 && deleteFuse.ShouldTrip(len(candidates), ownedTotalStrm) {
+				msg := deleteFuse.TripMessage(len(candidates), ownedTotalStrm)
+				g.mu.Lock()
+				g.status.DeleteFuseTripped = true
+				g.mu.Unlock()
+				ferr := errors.New(msg)
+				g.recordError(ferr)
+				if firstErr == nil {
+					firstErr = ferr
+				}
+				if g.logger != nil {
+					g.logger.WarnContext(ctx, msg, "strm_root", r,
+						"candidates", len(candidates), "total_strm", ownedTotalStrm, "reason", "delete_fuse_tripped")
+				}
+				continue
+			}
+			for _, cleanP := range candidates {
+				if err := g.writer.SafeDeleteStrm(ctx, cleanP); err == nil {
+					g.mu.Lock()
+					g.status.CleanedOrphans++
+					g.mu.Unlock()
+				} else {
+					g.recordError(err)
+					if firstErr == nil {
+						firstErr = err
+					}
+				}
 			}
 		}
 	}

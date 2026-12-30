@@ -459,11 +459,14 @@ var u115StrmAllowedKeys = map[string]bool{
 	"strm_output_dir":             true,
 	"strm_url_template":           true,
 	"strm_follow_subtitles":       true,
+	"strm_sync_mode":              true,
+	"strm_num_threads":            true,
 	"lifeevent_interval_sec":      true,
 	"audit_12libs_cron":           true,
 	"staging_prefixes":            true,
 	"custom_mappings":             true,
 	"strm_filter":                 true,
+	"strm_delete_fuse":            true,
 	"channel_priority":            true,
 	"api_qps":                     true,
 	"downurl_qps":                 true,
@@ -1040,6 +1043,29 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 				}
 				cfgMap["staging_prefixes"] = validatedStaging
 			}
+			if rawSM, hasSM := cfgMap["strm_sync_mode"]; hasSM && rawSM != nil {
+				sm, ok := rawSM.(string)
+				if !ok {
+					writeDetailError(w, http.StatusBadRequest, "strm_sync_mode 必须为字符串")
+					return
+				}
+				sm = strings.ToLower(strings.TrimSpace(sm))
+				switch strm.GenerateMode(sm) {
+				case "", strm.GenerateModeIncremental, strm.GenerateModeOverwrite, strm.GenerateModeSyncClean, strm.GenerateModeDirectoryTree:
+					cfgMap["strm_sync_mode"] = sm
+				default:
+					writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的 strm_sync_mode: %s", sm))
+					return
+				}
+			}
+			if rawNT, hasNT := cfgMap["strm_num_threads"]; hasNT && rawNT != nil {
+				n := toIntAnyLocal(rawNT)
+				if n < 1 || n > 64 {
+					writeDetailError(w, http.StatusBadRequest, "strm_num_threads 必须在 1~64 之间")
+					return
+				}
+				cfgMap["strm_num_threads"] = n
+			}
 			if rawPub, hasPub := cfgMap["public_url"]; hasPub {
 				syncPublicURL = true
 				if rawPub != nil {
@@ -1069,6 +1095,29 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 					var anyNorm any
 					if json.Unmarshal(b2, &anyNorm) == nil {
 						cfgMap["strm_filter"] = anyNorm
+					}
+				}
+			}
+			if rawDF, hasDF := cfgMap["strm_delete_fuse"]; hasDF && rawDF != nil {
+				b, merr := json.Marshal(rawDF)
+				if merr != nil {
+					writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("strm_delete_fuse 参数无效: %v", merr))
+					return
+				}
+				var df strm.StrmDeleteFuseConfig
+				if uerr := json.Unmarshal(b, &df); uerr != nil {
+					writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("strm_delete_fuse 参数无效: %v", uerr))
+					return
+				}
+				norm, ferr := strm.NormalizeStrmDeleteFuseConfig(df)
+				if ferr != nil {
+					writeDetailError(w, http.StatusBadRequest, ferr.Error())
+					return
+				}
+				if b2, merr2 := json.Marshal(norm); merr2 == nil {
+					var anyNorm any
+					if json.Unmarshal(b2, &anyNorm) == nil {
+						cfgMap["strm_delete_fuse"] = anyNorm
 					}
 				}
 			}

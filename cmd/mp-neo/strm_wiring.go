@@ -721,6 +721,84 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 		}
 		_ = database.UpsertCloudFileCacheBatch(ctx, recs)
 	})
+	// 目录树同步：115 官方 export_dir 一次取整棵树，再按 cloud_file_cache 回填元数据。
+	gen.SetTreeLister(func(ctx context.Context, storageSlug, cid, cloudRoot string) ([]strm.CloudEntry, error) {
+		if normalizeCloudStorageSlug(storageSlug) != "u115" || cloudClient == nil {
+			return nil, fmt.Errorf("目录树同步仅支持 115 云盘")
+		}
+		paths, err := cloudClient.ExportDirTree(ctx, cid)
+		if err != nil {
+			return nil, err
+		}
+		if logger != nil {
+			logger.InfoContext(ctx, fmt.Sprintf("115 export_dir 路径过滤开始：paths=%d cloudRoot=%s", len(paths), cloudRoot),
+				"paths", len(paths), "cloud_root", cloudRoot)
+		}
+		type expCandidate struct {
+			name string
+			full string
+		}
+		candidates := make([]expCandidate, 0, len(paths))
+		seen := make(map[string]struct{}, len(paths))
+		unmatched := 0
+		for _, raw := range paths {
+			rel, matched := strm.ResolveExportDirTreeRelPath(raw, cloudRoot)
+			if !matched {
+				unmatched++
+				continue
+			}
+			if rel == "" {
+				continue
+			}
+			name := path.Base(rel)
+			if name == "." || name == "/" || !strm.IsSupportedStrmVideoExt(name) {
+				continue
+			}
+			full := path.Join(cloudRoot, rel)
+			if _, dup := seen[full]; dup {
+				continue
+			}
+			seen[full] = struct{}{}
+			candidates = append(candidates, expCandidate{name: name, full: full})
+		}
+		cacheByPath := map[string]db.CloudFileCacheRecord{}
+		if database != nil && len(candidates) > 0 {
+			allPaths := make([]string, 0, len(candidates))
+			for _, c := range candidates {
+				allPaths = append(allPaths, c.full)
+			}
+			var cerr error
+			cacheByPath, cerr = database.LookupCloudFileCacheFullByPath(ctx, "u115", allPaths)
+			if cerr != nil {
+				return nil, fmt.Errorf("115 export_dir 批量读取 cloud_file_cache 失败: %w", cerr)
+			}
+		}
+		out := make([]strm.CloudEntry, 0, len(candidates))
+		missingFileID := 0
+		for _, c := range candidates {
+			entry := strm.CloudEntry{Name: c.name, Path: c.full}
+			if rec, ok := cacheByPath[c.full]; ok {
+				entry.FileID = rec.RemoteFileID
+				entry.ParentCID = rec.ParentCID
+				entry.PickCode = rec.PickCode
+				entry.SHA1 = rec.SHA1
+				entry.Size = rec.FileSize
+			}
+			if entry.FileID == "" {
+				missingFileID++
+				continue
+			}
+			out = append(out, entry)
+		}
+		if logger != nil {
+			logger.InfoContext(ctx, fmt.Sprintf("115 export_dir 路径过滤完成：kept=%d/%d unmatched=%d missing_file_id=%d", len(out), len(paths), unmatched, missingFileID),
+				"kept", len(out), "paths", len(paths), "unmatched", unmatched, "missing_file_id", missingFileID)
+		}
+		if unmatched > 0 || missingFileID > 0 {
+			return out, fmt.Errorf("115 export_dir 路径过滤异常：%d 条路径未匹配导出根目录，%d 条缺少 FileID（已跳过）", unmatched, missingFileID)
+		}
+		return out, nil
+	})
 	return gen
 }
 
@@ -768,6 +846,7 @@ func applyStrmRuntimeConfig(
 			}
 		}
 		strmAuditor.UpdateConfig(proj, extraRoots, strm.DefaultLibraryPartitions)
+		strmAuditor.SetDeleteFuseConfig(rtCfg.StrmDeleteFuse)
 	}
 	if treeSync != nil {
 		var watchRoots []cloud115.WatchRoot

@@ -111,6 +111,8 @@ type QoSScheduler struct {
 	guardUntil        time.Time
 	guardReason       string
 	guardActiveLogged bool
+	guardRisk911      bool
+	guardRisk911At    time.Time
 	onGuardChange     func(PersistedGuardSnapshot)
 	channelCoolMu     sync.RWMutex
 	channelCool       map[string]time.Time           // openapi | cookie:<id> -> cooldown end
@@ -410,6 +412,10 @@ func (s *QoSScheduler) ExportGuardSnapshot() PersistedGuardSnapshot {
 		snap.GlobalUntil = s.guardUntil.UTC()
 		snap.GlobalReason = s.guardReason
 	}
+	if s.guardRisk911 {
+		snap.GuardRisk911 = true
+		snap.GuardRisk911At = s.guardRisk911At.UTC()
+	}
 	s.guardMu.RUnlock()
 
 	s.channelCoolMu.RLock()
@@ -450,6 +456,11 @@ func (s *QoSScheduler) RestoreGuardSnapshot(snap PersistedGuardSnapshot) {
 	if snap.GlobalUntil.After(now) {
 		s.guardUntil = snap.GlobalUntil
 		s.guardReason = snap.GlobalReason
+		s.guardActiveLogged = true
+	}
+	if snap.GuardRisk911 {
+		s.guardRisk911 = true
+		s.guardRisk911At = snap.GuardRisk911At
 		s.guardActiveLogged = true
 	}
 	s.guardMu.Unlock()
@@ -866,6 +877,54 @@ func (s *QoSScheduler) TripGuard(ctx context.Context, reason string, customCoold
 	s.scheduleTransferGuardRecovery()
 }
 
+// TripGuard911 标记 115 已触发 911 风控验证（app 人工解除类，非限流冷却）：
+// 冻结 P1/P2、保持 24h 强制态，直到管理员在 115 App 点击任意文件夹人工解除后调用 ResetGuard。
+// 首次触发时发送一条 115风控 卡片告警（节流由状态本身保证：同一轮只发一次）。
+func (s *QoSScheduler) TripGuard911(ctx context.Context, detail string) {
+	if s == nil {
+		return
+	}
+	now := s.now()
+	until := now.Add(24 * time.Hour)
+	s.guardMu.Lock()
+	first := !s.guardRisk911
+	if first {
+		s.guardRisk911 = true
+		s.guardRisk911At = now
+	}
+	if until.After(s.guardUntil) {
+		s.guardUntil = until
+	}
+	s.guardReason = "115 触发 911 风控验证"
+	s.guardActiveLogged = true
+	logger := s.logger
+	s.guardMu.Unlock()
+
+	if first {
+		if logger != nil {
+			logger.WarnContext(ctx, "115 触发 911 风控验证，已冻结 P1/P2 任务保号；请打开 115 App 点击任意文件夹人工解除风控",
+				"storage", s.storageSlug, "detail", detail)
+		}
+		state := s.GuardState()
+		if s.publisher != nil {
+			s.publisher.Publish(ctx, domain.EventCloudGuardTrip, map[string]any{
+				"storage_slug": s.storageSlug,
+				"state":        state,
+			})
+		}
+		s.sendNotificationAsync(domain.NotificationMessage{
+			Channel: "telegram",
+			MType:   "115风控",
+			Title:   "🚨 115 触发 911 风控 · 115",
+			Text:    "📌 状态：触发 911 风控验证\n💡 建议：请打开 115 App 点击任意文件夹人工解除风控，或重新扫码登录",
+		})
+	}
+	if first {
+		s.emitGuardSnapshot()
+	}
+	s.scheduleTransferGuardRecovery()
+}
+
 // ResetGuard 手动解除全局 CloudGuard 熔断及所有单通道冷却（用于管理台人工恢复或测试）。
 func (s *QoSScheduler) ResetGuard() {
 	transferWasCooling, _, _ := s.TransferGuardStatus()
@@ -876,6 +935,8 @@ func (s *QoSScheduler) ResetGuard() {
 	s.guardUntil = time.Time{}
 	s.guardReason = ""
 	s.guardActiveLogged = false
+	s.guardRisk911 = false
+	s.guardRisk911At = time.Time{}
 	s.guardMu.Unlock()
 
 	s.channelCoolMu.Lock()
@@ -909,13 +970,13 @@ func (s *QoSScheduler) ResetGuard() {
 func (s *QoSScheduler) IsGlobalGuardActive() bool {
 	now := s.now()
 	s.guardMu.RLock()
-	active := now.Before(s.guardUntil)
+	active := now.Before(s.guardUntil) || s.guardRisk911
 	needRecoverLog := !active && s.guardActiveLogged
 	s.guardMu.RUnlock()
 
 	if needRecoverLog {
 		s.guardMu.Lock()
-		stillRecovered := !s.now().Before(s.guardUntil) && s.guardActiveLogged
+		stillRecovered := !s.now().Before(s.guardUntil) && !s.guardRisk911 && s.guardActiveLogged
 		var logger *slog.Logger
 		if stillRecovered {
 			s.guardActiveLogged = false
@@ -937,11 +998,29 @@ func (s *QoSScheduler) GuardState() domain.CloudGuardState {
 	now := s.now()
 	if now.Before(s.guardUntil) {
 		end := s.guardUntil
-		return domain.CloudGuardState{
+		st := domain.CloudGuardState{
 			Tripped:     true,
 			Reason:      s.guardReason,
 			CooldownEnd: &end,
 			FrozenP1P2:  true,
+		}
+		if s.guardRisk911 {
+			at := s.guardRisk911At
+			st.Risk911 = true
+			st.Risk911At = &at
+			st.Risk911Hint = "请打开 115 App 点击任意文件夹人工解除风控，或重新扫码登录"
+		}
+		return st
+	}
+	if s.guardRisk911 {
+		at := s.guardRisk911At
+		return domain.CloudGuardState{
+			Tripped:     true,
+			Reason:      "115 触发 911 风控验证",
+			FrozenP1P2:  true,
+			Risk911:     true,
+			Risk911At:   &at,
+			Risk911Hint: "请打开 115 App 点击任意文件夹人工解除风控，或重新扫码登录",
 		}
 	}
 	return domain.CloudGuardState{Tripped: false}

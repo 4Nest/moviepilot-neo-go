@@ -321,12 +321,12 @@ func skipBencodeValueDepth(data []byte, pos, depth int) (int, error) {
 // ============================
 
 const (
-	offlineQuotaCacheTTL            = 60 * time.Second
-	offlinePollMaxPages             = 20
-	offlinePollPageSize             = 100
+	offlineQuotaCacheTTL             = 60 * time.Second
+	offlinePollMaxPages              = 20
+	offlinePollPageSize              = 100
 	offlineEmptyListConfirmThreshold = 3
-	defaultOfflineMissingGrace      = 2 * time.Minute
-	offlineTaskExistsCode           = 10008
+	defaultOfflineMissingGrace       = 2 * time.Minute
+	offlineTaskExistsCode            = 10008
 )
 
 // SetOfflineMissingGrace 调整远端消失离线任务收敛为 skipped 前的宽限期（默认 2m，供测试加速覆盖）。
@@ -1509,6 +1509,7 @@ func (c *Client) snapShareLevel(ctx context.Context, shareCode, receiveCode, cid
 				codeStr = strconv.FormatInt(code, 10)
 			}
 			msg := firstNonEmptyTip(parsed.Error, parsed.Message, "")
+			c.note115Risk911(ctx, codeStr, msg)
 			if isCookieAuthExpiredCode(codeStr, msg) {
 				c.RecordCookieAuthExpired(ctx, codeStr, msg)
 				return nil, fmt.Errorf("cloud115 读取分享目录失败: %w: share=%s", ErrCookieAuthExpired, shareCode)
@@ -1645,6 +1646,7 @@ func (c *Client) ReceiveShareFiles(ctx context.Context, shareCode, receiveCode s
 			codeStr = strconv.FormatInt(code, 10)
 		}
 		msg := firstNonEmptyTip(parsed.Error, parsed.Message, "")
+		c.note115Risk911(ctx, codeStr, msg)
 		if isCookieAuthExpiredCode(codeStr, msg) {
 			c.RecordCookieAuthExpired(ctx, codeStr, msg)
 			return fmt.Errorf("cloud115 分享转存失败: %w: %s", ErrCookieAuthExpired, msg)

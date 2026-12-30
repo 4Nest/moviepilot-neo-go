@@ -74,16 +74,18 @@ type PartitionAuditSummary struct {
 
 // AuditReport 是完整 12 子库分区死链审计报告。
 type AuditReport struct {
-	StartedAt   time.Time               `json:"started_at"`
-	FinishedAt  time.Time               `json:"finished_at"`
-	DryRun      bool                    `json:"dry_run"`
-	TotalStrm   int                     `json:"total_strm"`
-	TotalDead   int                     `json:"total_dead"`
-	TotalClean  int                     `json:"total_clean"`
-	TotalHealed int                     `json:"total_healed,omitempty"`
-	TotalErrors int                     `json:"total_errors,omitempty"`
-	Errors      []string                `json:"errors,omitempty"`
-	Partitions  []PartitionAuditSummary `json:"partitions"`
+	StartedAt         time.Time               `json:"started_at"`
+	FinishedAt        time.Time               `json:"finished_at"`
+	DryRun            bool                    `json:"dry_run"`
+	TotalStrm         int                     `json:"total_strm"`
+	TotalDead         int                     `json:"total_dead"`
+	TotalClean        int                     `json:"total_clean"`
+	TotalHealed       int                     `json:"total_healed,omitempty"`
+	DeleteFuseTripped bool                    `json:"delete_fuse_tripped,omitempty"`
+	DeleteFuseMessage string                  `json:"delete_fuse_message,omitempty"`
+	TotalErrors       int                     `json:"total_errors,omitempty"`
+	Errors            []string                `json:"errors,omitempty"`
+	Partitions        []PartitionAuditSummary `json:"partitions"`
 }
 
 type manualAuditCtxKey struct{}
@@ -163,6 +165,7 @@ type Auditor struct {
 	checkerFactory   CloudExistenceCheckerFactory
 	checkerExFactory CloudExistenceCheckerExFactory
 	logger           *slog.Logger
+	deleteFuse       StrmDeleteFuseConfig
 }
 
 // SetExistenceCheckerEx 注入支持返回新 RemoteFileID 与 PickCode 的扩展云端存在性校验器。
@@ -206,6 +209,15 @@ func (a *Auditor) SetLogger(l *slog.Logger) {
 	if a != nil {
 		a.mu.Lock()
 		a.logger = l
+		a.mu.Unlock()
+	}
+}
+
+// SetDeleteFuseConfig 注入死链清理删除熔断配置（与 sync_clean 同一套阈值）。
+func (a *Auditor) SetDeleteFuseConfig(cfg StrmDeleteFuseConfig) {
+	if a != nil {
+		a.mu.Lock()
+		a.deleteFuse = cfg
 		a.mu.Unlock()
 	}
 }
@@ -292,6 +304,7 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	factory := a.checkerFactory
 	factoryEx := a.checkerExFactory
 	logger := a.logger
+	deleteFuse := a.deleteFuse
 	a.mu.RUnlock()
 
 	if scope, scoped := AuditScopeFromContext(ctx); scoped {
@@ -387,6 +400,18 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 		}
 	}
 
+	// 死链清理删除熔断：单遍扫描期间只把「原本会删」的候选暂存起来，扫描结束后按本轮
+	// 汇总的候选数/总条数统一判定是否熔断；绝不重跑第二遍扫描，也绝不在存在错误时放行删除。
+	type deferredAuditDelete struct {
+		pIdx       int
+		cleanPath  string
+		findingIdx int
+		run        func() (bool, error)
+	}
+	var pendingDeletes []deferredAuditDelete
+	diskMissingCount := 0
+	fuseArmed := !dryRun && deleteFuse.Enabled && strings.ToLower(strings.TrimSpace(deleteFuse.Mode)) != "off"
+
 	if factoryEx != nil {
 		if batchChkEx := factoryEx(ctx); batchChkEx != nil {
 			checkerEx = batchChkEx
@@ -423,6 +448,26 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	handleMissingRecord := func(item auditPendingItem) {
 		if a.writer != nil && a.writer.IsPendingCommit(item.cleanPath) {
 			report.Partitions[item.pIdx].Healthy++
+			return
+		}
+		if fuseArmed && a.writer != nil {
+			finding := AuditFinding{Partition: item.partName, StrmPath: item.rawPath, Reason: "missing_record"}
+			report.TotalDead++
+			report.Partitions[item.pIdx].DeadLinks++
+			findingIdx := len(report.Partitions[item.pIdx].Findings)
+			report.Partitions[item.pIdx].Findings = append(report.Partitions[item.pIdx].Findings, finding)
+			pendingDeletes = append(pendingDeletes, deferredAuditDelete{
+				pIdx:       item.pIdx,
+				cleanPath:  item.cleanPath,
+				findingIdx: findingIdx,
+				run: func() (bool, error) {
+					deleted, derr := a.writer.SafeDeleteOrphanStrm(ctx, item.cleanPath, item.expectedInfo)
+					if derr != nil {
+						return false, fmt.Errorf("清理孤儿 STRM 复核/删除失败: %w", derr)
+					}
+					return deleted, nil
+				},
+			})
 			return
 		}
 		if !dryRun && a.writer != nil {
@@ -466,6 +511,26 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 				StrmPath:  item.rawPath,
 				CloudPath: entry.CloudPath,
 				Reason:    reason,
+			}
+			if fuseArmed && a.writer != nil {
+				report.TotalDead++
+				report.Partitions[item.pIdx].DeadLinks++
+				findingIdx := len(report.Partitions[item.pIdx].Findings)
+				report.Partitions[item.pIdx].Findings = append(report.Partitions[item.pIdx].Findings, finding)
+				pendingDeletes = append(pendingDeletes, deferredAuditDelete{
+					pIdx:       item.pIdx,
+					cleanPath:  item.cleanPath,
+					findingIdx: findingIdx,
+					run: func() (bool, error) {
+						if derr := a.writer.SafeDeleteStrm(ctx, item.rawPath); derr == nil {
+							return true, nil
+						} else {
+							return false, fmt.Errorf("清理云端缺失 STRM 失败: %w", derr)
+						}
+					},
+				})
+				reportedDeadPaths[item.cleanPath] = struct{}{}
+				return
 			}
 			if !dryRun && a.writer != nil {
 				if err := a.writer.SafeDeleteStrm(ctx, item.rawPath); err == nil {
@@ -894,6 +959,30 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 							CloudPath: entry.CloudPath,
 							Reason:    "disk_missing",
 						}
+						// disk_missing 没有本地 .strm 可计，单独累计并纳入熔断分母，避免掉盘空卷 TotalStrm==0 时绕过删除熔断。
+						diskMissingCount++
+						if fuseArmed {
+							report.TotalDead++
+							report.Partitions[pIdx].DeadLinks++
+							findingIdx := len(report.Partitions[pIdx].Findings)
+							report.Partitions[pIdx].Findings = append(report.Partitions[pIdx].Findings, finding)
+							entryPath := entry.StrmPath
+							pendingDeletes = append(pendingDeletes, deferredAuditDelete{
+								pIdx:       pIdx,
+								cleanPath:  cleanP,
+								findingIdx: findingIdx,
+								run: func() (bool, error) {
+									if a.writer != nil {
+										a.writer.RecordSelfDelete(cleanP)
+									}
+									if derr := deleteByPath(ctx, entryPath); derr != nil {
+										return false, fmt.Errorf("清理 DB 僵尸 strm_record 失败: %w", derr)
+									}
+									return true, nil
+								},
+							})
+							return
+						}
 						if !dryRun {
 							if a.writer != nil {
 								a.writer.RecordSelfDelete(cleanP)
@@ -1100,6 +1189,38 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 						CloudPath: stale.CloudPath,
 						Reason:    "duplicate_remote_file_id",
 					}
+					if fuseArmed {
+						report.TotalDead++
+						report.Partitions[pIdx].DeadLinks++
+						findingIdx := len(report.Partitions[pIdx].Findings)
+						report.Partitions[pIdx].Findings = append(report.Partitions[pIdx].Findings, finding)
+						stalePath := stale.StrmPath
+						pendingDeletes = append(pendingDeletes, deferredAuditDelete{
+							pIdx:       pIdx,
+							cleanPath:  staleClean,
+							findingIdx: findingIdx,
+							run: func() (bool, error) {
+								cleanedOK := false
+								if a.writer != nil {
+									derr := a.writer.SafeDeleteStrm(ctx, stalePath)
+									if derr == nil || os.IsNotExist(derr) {
+										if os.IsNotExist(derr) {
+											_ = deleteByPath(ctx, stalePath)
+										}
+										cleanedOK = true
+									} else {
+										return false, fmt.Errorf("清理重复 remote_file_id 旧 STRM 失败: %w", derr)
+									}
+								} else if derr := deleteByPath(ctx, stalePath); derr == nil {
+									cleanedOK = true
+								} else {
+									return false, fmt.Errorf("清理重复 remote_file_id 旧记录失败: %w", derr)
+								}
+								return cleanedOK, nil
+							},
+						})
+						continue
+					}
 					if !dryRun {
 						cleanedOK := false
 						if a.writer != nil {
@@ -1132,6 +1253,43 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	err := walkErrFinal
 	if err == nil && firstCheckErr != nil {
 		err = fmt.Errorf("STRM 审计存在 %d 处索引或文件校验异常: %w", report.TotalErrors, firstCheckErr)
+	}
+	if fuseArmed && len(pendingDeletes) > 0 {
+		fuseTotal := report.TotalStrm + diskMissingCount
+		switch {
+		case err != nil:
+			// Fail-Closed：本轮审计存在错误时绝不放行任何候选删除（旧预检的 perr != nil 曾静默放行）。
+			report.DeleteFuseTripped = true
+			report.DeleteFuseMessage = fmt.Sprintf("STRM 删除熔断未放行：审计存在错误，已跳过 %d 条候选删除（%v）", len(pendingDeletes), err)
+			if logger != nil {
+				logger.WarnContext(ctx, report.DeleteFuseMessage,
+					"reason", "delete_fuse_error", "candidates", len(pendingDeletes), "error", err.Error())
+			}
+		case deleteFuse.ShouldTrip(len(pendingDeletes), fuseTotal):
+			report.DeleteFuseTripped = true
+			report.DeleteFuseMessage = deleteFuse.TripMessage(len(pendingDeletes), fuseTotal)
+			if logger != nil {
+				logger.WarnContext(ctx, report.DeleteFuseMessage,
+					"reason", "delete_fuse_tripped", "dead", len(pendingDeletes), "total", fuseTotal)
+			}
+		default:
+			for _, d := range pendingDeletes {
+				ok, derr := d.run()
+				if derr != nil {
+					recordCheckError(d.pIdx, d.cleanPath, derr)
+					continue
+				}
+				if !ok {
+					continue
+				}
+				report.TotalClean++
+				report.Partitions[d.pIdx].Cleaned++
+				report.Partitions[d.pIdx].Findings[d.findingIdx].Cleaned = true
+			}
+			if err == nil && firstCheckErr != nil {
+				err = fmt.Errorf("STRM 审计存在 %d 处索引或文件校验异常: %w", report.TotalErrors, firstCheckErr)
+			}
+		}
 	}
 	report.FinishedAt = time.Now()
 	if logger != nil {
