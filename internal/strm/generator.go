@@ -597,7 +597,11 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 			}
 
 			cleanDirs, requireStoreMatch := resolveSyncCleanScopes(r, agg.mappings, req.AllMappings, projCloudRoot)
-			var candidates []string
+			type syncCleanCandidate struct {
+				path   string
+				server string
+			}
+			var candidates []syncCleanCandidate
 			ownedTotalStrm := 0
 			for _, scanDir := range cleanDirs {
 				_ = filepath.WalkDir(scanDir, func(p string, d fs.DirEntry, walkErr error) error {
@@ -619,11 +623,12 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 						ownedTotalStrm++
 						return nil
 					}
-					if !g.isStrmOwnedByMappings(ctx, cleanP, agg.mappings, requireStoreMatch) {
+					owned, ownerServer := g.strmOwnerServer(ctx, cleanP, agg.mappings, requireStoreMatch)
+					if !owned {
 						return nil
 					}
 					ownedTotalStrm++
-					candidates = append(candidates, cleanP)
+					candidates = append(candidates, syncCleanCandidate{path: cleanP, server: ownerServer})
 					return nil
 				})
 			}
@@ -644,8 +649,12 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 				}
 				continue
 			}
-			for _, cleanP := range candidates {
-				if err := g.writer.SafeDeleteStrm(ctx, cleanP); err == nil {
+			for _, cand := range candidates {
+				refreshCtx := ctx
+				if cand.server != "" {
+					refreshCtx = WithRefreshServer(ctx, cand.server)
+				}
+				if err := g.writer.SafeDeleteStrm(refreshCtx, cand.path); err == nil {
 					g.mu.Lock()
 					g.status.CleanedOrphans++
 					g.mu.Unlock()
@@ -773,12 +782,19 @@ func resolveSyncCleanScopes(strmRoot string, scannedMappings, allMappings []Sync
 }
 
 func (g *Generator) isStrmOwnedByMappings(ctx context.Context, strmPath string, mappings []SyncMapping, requireStoreMatch bool) bool {
+	owned, _ := g.strmOwnerServer(ctx, strmPath, mappings, requireStoreMatch)
+	return owned
+}
+
+// strmOwnerServer 在判断 .strm 是否归属本轮映射的同时返回其归属映射的 EmbyServer，
+// 供 sync_clean 删除后的局部刷新只发给该路径实际所属的媒体服（strm_only 服务器也可），避免广播到无关媒体服。
+func (g *Generator) strmOwnerServer(ctx context.Context, strmPath string, mappings []SyncMapping, requireStoreMatch bool) (bool, string) {
 	if g.store == nil {
-		return !requireStoreMatch
+		return !requireStoreMatch, ""
 	}
 	rec, err := g.store.GetStrmByPath(ctx, strmPath)
 	if err != nil || rec == nil {
-		return !requireStoreMatch
+		return !requireStoreMatch, ""
 	}
 	recSlug := normSyncSlug(rec.StorageSlug)
 	recCloud := normSyncCloudDir(rec.CloudPath)
@@ -788,10 +804,10 @@ func (g *Generator) isStrmOwnedByMappings(ctx context.Context, strmPath string, 
 		}
 		mCloud := normSyncCloudDir(m.CloudDir)
 		if mCloud == "/" || strings.EqualFold(recCloud, mCloud) || strings.HasPrefix(strings.ToLower(recCloud), strings.ToLower(mCloud)+"/") {
-			return true
+			return true, strings.TrimSpace(m.EmbyServer)
 		}
 	}
-	return false
+	return false, ""
 }
 
 func (g *Generator) recordError(err error) {
