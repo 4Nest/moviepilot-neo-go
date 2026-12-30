@@ -203,6 +203,68 @@ func (sw ScrapingSwitches) WithoutOverwrite() ScrapingSwitches {
 	}
 }
 
+// ScrapeOverrideMode 描述单次本地刮削请求的覆盖模式（仅对当次请求生效，绝不修改全局 ScrapingSwitchs）。
+type ScrapeOverrideMode string
+
+const (
+	ScrapeOverrideModeDefault     ScrapeOverrideMode = ""             // 沿用宿主系统 ScrapingSwitchs 策略
+	ScrapeOverrideModeMissingOnly ScrapeOverrideMode = "missing_only" // 仅补齐缺失 NFO/图片（将 overwrite 降级为 missingOnly，保留 skip）
+	ScrapeOverrideModeForceAll    ScrapeOverrideMode = "force_all"    // 强制覆盖已有 NFO/图片（将 missingOnly 升级为 overwrite，保留 skip）
+)
+
+// ParseScrapeOverrideMode 校验并归一化请求级覆盖模式；未知非空值返回错误。
+func ParseScrapeOverrideMode(raw string) (ScrapeOverrideMode, error) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "":
+		return ScrapeOverrideModeDefault, nil
+	case string(ScrapeOverrideModeMissingOnly):
+		return ScrapeOverrideModeMissingOnly, nil
+	case string(ScrapeOverrideModeForceAll):
+		return ScrapeOverrideModeForceAll, nil
+	default:
+		return "", fmt.Errorf("无效的刮削覆盖模式 mode=%q（仅支持空值、missing_only 或 force_all）", trimmed)
+	}
+}
+
+// WithOverwrite 返回将所有 missingOnly 策略升级为 overwrite 的副本（skip 保持 skip），
+// 用于请求级 force_all 覆盖已有 NFO/图片而不越权开启管理员已显式关闭的资产项。
+func (sw ScrapingSwitches) WithOverwrite() ScrapingSwitches {
+	norm := normalizeScrapingSwitches(sw)
+	upgrade := func(p ScrapingPolicy) ScrapingPolicy {
+		if ParseScrapingPolicy(p) == ScrapingPolicySkip {
+			return ScrapingPolicySkip
+		}
+		return ScrapingPolicyOverwrite
+	}
+	return ScrapingSwitches{
+		MovieNFO:      upgrade(norm.MovieNFO),
+		MoviePoster:   upgrade(norm.MoviePoster),
+		MovieBackdrop: upgrade(norm.MovieBackdrop),
+		MovieLogo:     upgrade(norm.MovieLogo),
+		MovieThumb:    upgrade(norm.MovieThumb),
+		TVNFO:         upgrade(norm.TVNFO),
+		TVPoster:      upgrade(norm.TVPoster),
+		TVBackdrop:    upgrade(norm.TVBackdrop),
+		TVLogo:        upgrade(norm.TVLogo),
+		SeasonPoster:  upgrade(norm.SeasonPoster),
+		EpisodeNFO:    upgrade(norm.EpisodeNFO),
+		EpisodeThumb:  upgrade(norm.EpisodeThumb),
+	}
+}
+
+// ApplyOverrideMode 按请求级覆盖模式返回当次请求生效的刮削开关副本（绝不修改原值与全局配置）。
+func (sw ScrapingSwitches) ApplyOverrideMode(mode ScrapeOverrideMode) ScrapingSwitches {
+	switch mode {
+	case ScrapeOverrideModeMissingOnly:
+		return normalizeScrapingSwitches(sw).WithoutOverwrite()
+	case ScrapeOverrideModeForceAll:
+		return sw.WithOverwrite()
+	default:
+		return sw
+	}
+}
+
 // ErrScrapeImageSSRFBlocked 表示刮削图片下载地址或重定向目标被 SSRF 安全策略拦截。
 var ErrScrapeImageSSRFBlocked = errors.New("刮削图片下载目标被 SSRF 安全策略拦截")
 

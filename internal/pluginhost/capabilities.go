@@ -243,6 +243,12 @@ var ErrStorageNotFound = errors.New("目标存储文件或目录不存在")
 // ErrTransferNotFound 表示目标整理历史记录不存在（Host Bridge 映射为 HTTP 404）。
 var ErrTransferNotFound = errors.New("整理历史记录不存在")
 
+// ErrMediaScrapeBadRequest 表示受控本地刮削请求参数无效（Host Bridge 映射为 HTTP 400）。
+var ErrMediaScrapeBadRequest = errors.New("本地刮削请求参数无效")
+
+// ErrMediaScrapeUnavailable 表示宿主本地刮削网关未配置或暂不可用（Host Bridge 映射为 HTTP 503）。
+var ErrMediaScrapeUnavailable = errors.New("本地刮削网关未配置或暂不可用")
+
 // SubscribeMissingResolver 为 SubscribeGateway 的可选扩展子接口，提供主程序同源缺集口径只读计算。
 type SubscribeMissingResolver interface {
 	ResolveSubscribeMissing(ctx context.Context, req pluginsdk.ResolveSubscribeMissingRequest) (*pluginsdk.ResolveSubscribeMissingResponse, error)
@@ -398,6 +404,19 @@ type StorageGateway interface {
 // 响应通过 Recognized、MediaSource/MediaID 与 Degraded/ErrorCode 严格区分「元数据识别成功」、「仅本地解析无匹配」与「元数据瞬时查询异常」。
 type MediaRecognizeGateway interface {
 	Recognize(ctx context.Context, req pluginsdk.MediaRecognizeRequest) (*pluginsdk.MediaRecognizeResponse, error)
+}
+
+// LocalMediaScrapeExecRequest 描述通过宿主权限与路径守卫后交付给刮削执行层的受控本地刮削请求。
+type LocalMediaScrapeExecRequest struct {
+	PluginID     string
+	AllowedRoots []string
+	Request      pluginsdk.LocalMediaScrapeRequest
+}
+
+// MediaScrapeGateway 为插件提供受控本地媒体刮削能力（复用高危权限 storage:write，能力标识 media.scrape.local.v1）。
+// 宿主桥在调用本接口前已完成权限交集校验、参数规范化、敏感路径拦截、受控根目录白名单与符号链接逃逸校验。
+type MediaScrapeGateway interface {
+	ScrapeLocalMedia(ctx context.Context, req LocalMediaScrapeExecRequest) (*pluginsdk.LocalMediaScrapeResponse, error)
 }
 
 // MetadataGateway 复用宿主 TMDB 缓存与代理（API Key 永不出宿主）。
@@ -849,6 +868,7 @@ type Capabilities struct {
 	Directories        DirectoryGateway
 	Storage            StorageGateway
 	MediaRecognize     MediaRecognizeGateway
+	MediaScrape        MediaScrapeGateway
 	MediaPresence      MediaPresenceGateway
 	Metadata           MetadataGateway
 	MetadataOptions    MetadataOptionsGateway

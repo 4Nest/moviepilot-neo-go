@@ -278,6 +278,9 @@ func (m *Manager) HostFeatures() []string {
 			pluginsdk.HostFeatureMediaRecognizeIdentity,
 		)
 	}
+	if m.caps.MediaScrape != nil {
+		features = append(features, pluginsdk.HostFeatureMediaScrapeLocal)
+	}
 	if m.caps.MediaSearch != nil {
 		features = append(features,
 			pluginsdk.HostFeatureMetadataSearchIMDB,
@@ -2529,6 +2532,118 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		writeBridgeJSON(w, http.StatusOK, res)
 	}))
 
+	mux.HandleFunc("/host/v1/media/scrape/local", withAuth(pluginsdk.PermStorageWrite, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		if m.caps.MediaScrape == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrMediaScrapeUnavailable.Error()})
+			return
+		}
+		rawBody, rerr := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+		if rerr != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "读取本地刮削请求体失败"})
+			return
+		}
+		if len(rawBody) > 1<<20 {
+			writeBridgeJSON(w, http.StatusRequestEntityTooLarge, pluginsdk.APIResponse{Success: false, Message: "本地刮削请求体超过 1 MiB 上限"})
+			return
+		}
+		if len(bytes.TrimSpace(rawBody)) == 0 {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "本地刮削请求体不能为空"})
+			return
+		}
+		type wireLocalScrapeReq struct {
+			pluginsdk.LocalMediaScrapeRequest
+			TMDBIDAlt    int    `json:"tmdb_id,omitempty"`
+			DoubanIDAlt  string `json:"douban_id,omitempty"`
+			BangumiIDAlt int    `json:"bangumi_id,omitempty"`
+			MediaTypeAlt string `json:"media_type,omitempty"`
+		}
+		var wire wireLocalScrapeReq
+		dec := json.NewDecoder(bytes.NewReader(rawBody))
+		if err := dec.Decode(&wire); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "本地刮削请求参数 JSON 格式或字段类型无效: " + sanitizeBridgeErrorText(err.Error())})
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "本地刮削请求体仅允许包含单个 JSON 对象"})
+			return
+		}
+		req := wire.LocalMediaScrapeRequest
+		if req.TMDBID <= 0 && wire.TMDBIDAlt > 0 {
+			req.TMDBID = wire.TMDBIDAlt
+		}
+		if strings.TrimSpace(req.DoubanID) == "" && strings.TrimSpace(wire.DoubanIDAlt) != "" {
+			req.DoubanID = strings.TrimSpace(wire.DoubanIDAlt)
+		}
+		if req.BangumiID <= 0 && wire.BangumiIDAlt > 0 {
+			req.BangumiID = wire.BangumiIDAlt
+		}
+		if strings.TrimSpace(req.TypeName) == "" && strings.TrimSpace(wire.MediaTypeAlt) != "" {
+			req.TypeName = strings.TrimSpace(wire.MediaTypeAlt)
+		}
+
+		// 规范化并校验请求级覆盖模式 mode（仅允许 "" / missing_only / force_all）
+		normMode := strings.ToLower(strings.TrimSpace(req.Mode))
+		switch normMode {
+		case pluginsdk.LocalScrapeModeDefault, pluginsdk.LocalScrapeModeMissingOnly, pluginsdk.LocalScrapeModeForceAll:
+			req.Mode = normMode
+		default:
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{
+				Success: false,
+				Message: fmt.Sprintf("无效的刮削覆盖模式 mode=%q（仅支持空值、missing_only 或 force_all）", strings.TrimSpace(req.Mode)),
+			})
+			return
+		}
+		if req.Season != nil && *req.Season < 0 {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "季号 season 不能为负数"})
+			return
+		}
+		if req.Episode != nil && *req.Episode < 0 {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "集号 episode 不能为负数"})
+			return
+		}
+
+		realPath, allowedRoots, perr := m.validateLocalScrapePath(r.Context(), req.Path)
+		if perr != nil {
+			writeLocalStorageReadError(w, perr)
+			return
+		}
+		req.Path = realPath
+
+		pluginID := mp.getManifest().ID
+		res, serr := m.caps.MediaScrape.ScrapeLocalMedia(r.Context(), LocalMediaScrapeExecRequest{
+			PluginID:     pluginID,
+			AllowedRoots: allowedRoots,
+			Request:      req,
+		})
+		if serr != nil {
+			m.logHost("WARN", "plugin:"+pluginID, "插件受控本地刮削失败", map[string]any{
+				"plugin_id": pluginID,
+				"mode":      req.Mode,
+				"error":     sanitizeBridgeErrorText(serr.Error()),
+			})
+			writeLocalMediaScrapeBridgeError(w, serr)
+			return
+		}
+		if res == nil {
+			res = &pluginsdk.LocalMediaScrapeResponse{Success: false, Path: realPath, Mode: req.Mode, Message: "本地刮削未返回有效结果"}
+		}
+		sanitized := sanitizeLocalMediaScrapeResponse(*res)
+		m.logHost("INFO", "plugin:"+pluginID, "插件执行受控本地刮削", map[string]any{
+			"plugin_id":     pluginID,
+			"mode":          req.Mode,
+			"success":       sanitized.Success,
+			"written_count": len(sanitized.WrittenFiles),
+			"skipped_count": len(sanitized.SkippedFiles),
+			"warning_count": len(sanitized.Warnings),
+		})
+		writeBridgeJSON(w, http.StatusOK, sanitized)
+	}))
+
 	mux.HandleFunc("/host/v1/media/exists", withAuth(pluginsdk.PermMediaServerRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
 		if r.Method != http.MethodPost {
 			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
@@ -3700,6 +3815,135 @@ func (m *Manager) validateLocalStorageReadPath(ctx context.Context, rawPath stri
 		return "", fmt.Errorf("%w: 目标不是普通文件", errStorageReadBadRequest)
 	}
 	return realPath, nil
+}
+
+// collectLocalScrapeAllowedRoots 收集宿主已配置的本地媒体库与 STRM 根目录白名单（与 storage:write 语义严格一致，
+// 自动剔除 "/"、系统敏感目录、宿主配置/数据库/插件目录及符号链接逃逸，且不把只读下载器 save_path 纳入刮削写范围）。
+func (m *Manager) collectLocalScrapeAllowedRoots(ctx context.Context) ([]string, error) {
+	dirs, err := m.listConfiguredDirectories(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{})
+	var roots []string
+	addRoot := func(raw string) {
+		realRoot, _, ok := m.normalizeAllowedLocalRoot(raw)
+		if !ok {
+			return
+		}
+		if _, dup := seen[realRoot]; !dup {
+			seen[realRoot] = struct{}{}
+			roots = append(roots, realRoot)
+		}
+	}
+	for _, d := range dirs {
+		if d.LibraryStorage == "" || strings.EqualFold(strings.TrimSpace(d.LibraryStorage), "local") {
+			addRoot(d.LibraryPath)
+		}
+		addRoot(d.StrmPath)
+	}
+	return roots, nil
+}
+
+// validateLocalScrapePath 对 /host/v1/media/scrape/local 的本地路径执行与 storage/list & storage/write 同源的安全校验：
+// 1) 空/含控制字符/NUL 或非绝对路径返回 400；
+// 2) ".." 路径穿越、空受控根（fail-closed）、根目录 "/"、系统/配置/数据库/插件敏感路径、受控根目录外路径及符号链接逃逸均返回 403 (policy)；
+// 3) 严格先判敏感路径与受控根白名单、后判磁盘存在性，防止借助 404/403 差异探测白名单外路径；
+// 4) 允许常规视频/STRM 文件或媒体目录，拒绝 FIFO/Socket/设备等非常规文件。
+func (m *Manager) validateLocalScrapePath(ctx context.Context, rawPath string) (string, []string, error) {
+	if err := validateRequestPathSyntax(rawPath); err != nil {
+		return "", nil, err
+	}
+	cleanTarget := filepath.Clean(strings.TrimSpace(rawPath))
+	if !filepath.IsAbs(cleanTarget) {
+		return "", nil, fmt.Errorf("%w: 必须提供绝对路径", errStorageReadBadRequest)
+	}
+	if err := m.isForbiddenLocalStoragePath(cleanTarget); err != nil {
+		return "", nil, err
+	}
+
+	roots, err := m.collectLocalScrapeAllowedRoots(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(roots) == 0 {
+		return "", nil, fmt.Errorf("%w: 宿主未配置允许刮削的本地媒体库或 STRM 根目录（fail-closed）", ErrStoragePolicyDenied)
+	}
+
+	preResolved, preErr := resolvePathForRootCheck(cleanTarget, false)
+	if preErr != nil {
+		return "", nil, fmt.Errorf("%w: 解析路径真实位置失败: %v", ErrStoragePolicyDenied, preErr)
+	}
+	preResolved = filepath.Clean(preResolved)
+	if err := m.isForbiddenLocalStoragePath(preResolved); err != nil {
+		return "", nil, err
+	}
+	if !isPathSameOrUnderAnyRoot(preResolved, roots) {
+		return "", nil, fmt.Errorf("%w: 目标路径 %q 不在宿主已授权本地媒体库或 STRM 根目录范围之内", ErrStoragePolicyDenied, rawPath)
+	}
+
+	info, statErr := os.Stat(cleanTarget)
+	if statErr != nil {
+		if os.IsNotExist(statErr) || errors.Is(statErr, syscall.ENOTDIR) {
+			return "", nil, fmt.Errorf("%w: 刮削路径不存在", ErrStorageNotFound)
+		}
+		return "", nil, fmt.Errorf("%w: 无法访问目标路径: %v", ErrStoragePolicyDenied, statErr)
+	}
+
+	realPath, evalErr := filepath.EvalSymlinks(cleanTarget)
+	if evalErr != nil {
+		if os.IsNotExist(evalErr) {
+			return "", nil, fmt.Errorf("%w: 刮削路径不存在", ErrStorageNotFound)
+		}
+		return "", nil, fmt.Errorf("%w: 解析真实路径失败: %v", ErrStoragePolicyDenied, evalErr)
+	}
+	realPath = filepath.Clean(realPath)
+	if err := m.isForbiddenLocalStoragePath(realPath); err != nil {
+		return "", nil, err
+	}
+	if !isPathSameOrUnderAnyRoot(realPath, roots) {
+		return "", nil, fmt.Errorf("%w: 目标路径 %q 逃逸出已授权本地媒体库或 STRM 根目录范围", ErrStoragePolicyDenied, rawPath)
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("%w: 刮削目标仅支持普通文件或目录", errStorageReadBadRequest)
+	}
+	return realPath, roots, nil
+}
+
+func sanitizeLocalMediaScrapeResponse(res pluginsdk.LocalMediaScrapeResponse) pluginsdk.LocalMediaScrapeResponse {
+	res.Message = sanitizeBridgeErrorText(res.Message)
+	res.PosterError = sanitizeBridgeErrorText(res.PosterError)
+	if len(res.Warnings) > 0 {
+		warns := make([]string, len(res.Warnings))
+		for i, item := range res.Warnings {
+			warns[i] = sanitizeBridgeErrorText(item)
+		}
+		res.Warnings = warns
+	}
+	if len(res.Errors) > 0 {
+		errs := make([]string, len(res.Errors))
+		for i, item := range res.Errors {
+			errs[i] = sanitizeBridgeErrorText(item)
+		}
+		res.Errors = errs
+	}
+	return res
+}
+
+func writeLocalMediaScrapeBridgeError(w http.ResponseWriter, err error) {
+	cleanMsg := sanitizeBridgeErrorText(err.Error())
+	switch {
+	case errors.Is(err, ErrStoragePolicyDenied):
+		writeBridgePolicyDenied(w, cleanMsg)
+	case errors.Is(err, ErrMediaScrapeBadRequest):
+		writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	case errors.Is(err, ErrStorageNotFound):
+		writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	case errors.Is(err, ErrMediaScrapeUnavailable):
+		writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	default:
+		writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+	}
 }
 
 func (m *Manager) filterSafeLocalStorageEntries(entries []pluginsdk.StorageEntry) []pluginsdk.StorageEntry {

@@ -17,11 +17,12 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
-// BindPluginAPIServer 在 API Server 构造完成后延迟绑定整理历史删除守卫与最近搜索只读缓存。
+// BindPluginAPIServer 在 API Server 构造完成后延迟绑定整理历史删除守卫、最近搜索只读缓存与受控本地刮削执行器。
 func BindPluginAPIServer(caps pluginhost.Capabilities, srv *Server) {
 	if srv == nil {
 		return
@@ -36,6 +37,85 @@ func BindPluginAPIServer(caps pluginhost.Capabilities, srv *Server) {
 		lsAdapter.srv = srv
 		lsAdapter.mu.Unlock()
 	}
+	if scrapeAdapter, ok := caps.MediaScrape.(*pluginMediaScrapeAdapter); ok && scrapeAdapter != nil {
+		scrapeAdapter.mu.Lock()
+		scrapeAdapter.srv = srv
+		scrapeAdapter.mu.Unlock()
+	}
+}
+
+type pluginMediaScrapeAdapter struct {
+	mu  sync.RWMutex
+	srv *Server
+}
+
+var _ pluginhost.MediaScrapeGateway = (*pluginMediaScrapeAdapter)(nil)
+
+func (a *pluginMediaScrapeAdapter) ScrapeLocalMedia(ctx context.Context, execReq pluginhost.LocalMediaScrapeExecRequest) (*pluginsdk.LocalMediaScrapeResponse, error) {
+	a.mu.RLock()
+	srv := a.srv
+	a.mu.RUnlock()
+	if srv == nil {
+		return nil, pluginhost.ErrMediaScrapeUnavailable
+	}
+	mode, err := metadata.ParseScrapeOverrideMode(execReq.Request.Mode)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", pluginhost.ErrMediaScrapeBadRequest, err.Error())
+	}
+	outcome, err := srv.executeLocalMediaScrape(ctx, localMediaScrapeInput{
+		Path:         execReq.Request.Path,
+		Type:         execReq.Request.Type,
+		TypeName:     execReq.Request.TypeName,
+		MediaSource:  execReq.Request.MediaSource,
+		MediaID:      execReq.Request.MediaID,
+		TMDBID:       execReq.Request.TMDBID,
+		DoubanID:     execReq.Request.DoubanID,
+		BangumiID:    execReq.Request.BangumiID,
+		EpisodeGroup: execReq.Request.EpisodeGroup,
+		Title:        execReq.Request.Title,
+		Year:         execReq.Request.Year,
+		Season:       execReq.Request.Season,
+		Episode:      execReq.Request.Episode,
+		Mode:         mode,
+		AllowedRoots: execReq.AllowedRoots,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if outcome.InvalidParam {
+		return nil, fmt.Errorf("%w: %s", pluginhost.ErrMediaScrapeBadRequest, outcome.Message)
+	}
+	resp := &pluginsdk.LocalMediaScrapeResponse{
+		Success:              outcome.Success,
+		Message:              outcome.Message,
+		Path:                 outcome.Path,
+		Mode:                 string(outcome.Mode),
+		NFOPath:              outcome.NFOPath,
+		NFOFiles:             outcome.NFOFiles,
+		WrittenFiles:         outcome.WrittenFiles,
+		SkippedFiles:         outcome.SkippedFiles,
+		Warnings:             outcome.Warnings,
+		Errors:               outcome.Errors,
+		PosterPath:           outcome.PosterPath,
+		PosterDownloaded:     outcome.PosterDownloaded,
+		PosterError:          outcome.PosterError,
+		MediaServerRefreshed: outcome.MediaServerRefreshed,
+		RefreshedPaths:       outcome.RefreshedPaths,
+	}
+	if outcome.Media != nil {
+		resp.Media = &pluginsdk.LocalMediaScrapeMediaSummary{
+			Title:         outcome.Media.Title,
+			OriginalTitle: outcome.Media.OriginalTitle,
+			Year:          outcome.Media.Year,
+			Type:          string(outcome.Media.Type),
+			TMDBID:        outcome.Media.TMDBID,
+			IMDBID:        outcome.Media.IMDBID,
+			TVDBID:        outcome.Media.TVDBID,
+			DoubanID:      outcome.Media.DoubanID,
+			BangumiID:     outcome.Media.BangumiID,
+		}
+	}
+	return resp, nil
 }
 
 // ---------------- #8 / #9 / #11：pluginSubscribeAdapter Phase 2 扩展 ----------------

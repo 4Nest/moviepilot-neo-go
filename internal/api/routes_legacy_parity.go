@@ -1752,147 +1752,123 @@ type mediaScrapeRequest struct {
 	Year         scrapeFlexString      `json:"year,omitempty"`
 	Season       scrapeFlexOptionalInt `json:"season,omitempty"`
 	Episode      scrapeFlexOptionalInt `json:"episode,omitempty"`
+	Mode         string                `json:"mode,omitempty"`
 }
 
-func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	storage := strings.ToLower(strings.TrimSpace(r.PathValue("storage")))
-	if storage == "" {
-		storage = "local"
+type localMediaScrapeInput struct {
+	Path         string
+	Type         string
+	TypeName     string
+	MediaType    string
+	MediaSource  string
+	MediaID      string
+	TMDBID       int
+	DoubanID     string
+	BangumiID    int
+	EpisodeGroup string
+	Title        string
+	Year         string
+	Season       *int
+	Episode      *int
+	Mode         metadata.ScrapeOverrideMode
+	AllowedRoots []string // 非空时（插件桥调用）：合并进 ProtectedRoots 并对多集目录子项逐一防符号链接逃逸校验
+}
+
+type localMediaScrapeOutcome struct {
+	Success              bool
+	InvalidParam         bool
+	Message              string
+	Path                 string
+	Mode                 metadata.ScrapeOverrideMode
+	NFOPath              string
+	NFOFiles             []string
+	WrittenFiles         []string
+	SkippedFiles         []string
+	Warnings             []string
+	Errors               []string
+	PosterPath           string
+	PosterDownloaded     bool
+	PosterError          string
+	MediaServerRefreshed bool
+	RefreshedPaths       []string
+	Media                *domain.MediaInfo
+	Parsed               *domain.ParsedMedia
+}
+
+func isPathWithinAllowedLocalRoots(target string, roots []string) bool {
+	if len(roots) == 0 {
+		return true
 	}
-	var req mediaScrapeRequest
-	if r.Body != nil {
-		rawBody, rerr := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024+1))
-		_ = r.Body.Close()
-		if rerr != nil {
-			writeDetailError(w, http.StatusBadRequest, "读取刮削请求体失败")
-			return
+	cleanTarget := filepath.Clean(target)
+	for _, root := range roots {
+		cleanRoot := filepath.Clean(strings.TrimSpace(root))
+		if cleanRoot == "" || cleanRoot == "." || cleanRoot == "/" || !filepath.IsAbs(cleanRoot) {
+			continue
 		}
-		if len(rawBody) > 2*1024*1024 {
-			writeDetailError(w, http.StatusRequestEntityTooLarge, "刮削请求体过大")
-			return
+		if realRoot, err := filepath.EvalSymlinks(cleanRoot); err == nil {
+			cleanRoot = filepath.Clean(realRoot)
 		}
-		if len(bytes.TrimSpace(rawBody)) > 0 {
-			dec := json.NewDecoder(bytes.NewReader(rawBody))
-			if err := dec.Decode(&req); err != nil {
-				writeDetailError(w, http.StatusBadRequest, "刮削请求参数 JSON 格式或字段类型无效: "+err.Error())
-				return
-			}
-			var extra any
-			if err := dec.Decode(&extra); err != io.EOF {
-				writeDetailError(w, http.StatusBadRequest, "刮削请求体仅允许包含单个 JSON 对象")
-				return
-			}
+		rel, err := filepath.Rel(cleanRoot, cleanTarget)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel) {
+			return true
 		}
 	}
-	targetPath := strings.TrimSpace(req.Path)
-	if targetPath == "" {
-		targetPath = strings.TrimSpace(r.URL.Query().Get("path"))
-	}
+	return false
+}
+
+func (s *Server) executeLocalMediaScrape(ctx context.Context, input localMediaScrapeInput) (*localMediaScrapeOutcome, error) {
+	targetPath := strings.TrimSpace(input.Path)
 	if targetPath == "" || hasDotDotSegment(targetPath) {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "刮削路径无效"})
-		return
-	}
-	if storage != "local" {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "当前仅支持本地存储原地刮削"})
-		return
+		return &localMediaScrapeOutcome{Success: false, InvalidParam: true, Message: "刮削路径无效"}, nil
 	}
 	cleanPath := filepath.Clean(targetPath)
 	if !filepath.IsAbs(cleanPath) || s.isBlockedSensitivePath(cleanPath) {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "禁止刮削非法或系统敏感路径"})
-		return
+		return &localMediaScrapeOutcome{Success: false, Message: "禁止刮削非法或系统敏感路径"}, nil
 	}
 	info, err := os.Stat(cleanPath)
 	if err != nil {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "刮削路径不存在"})
-		return
+		return &localMediaScrapeOutcome{Success: false, Message: "刮削路径不存在"}, nil
+	}
+	if len(input.AllowedRoots) > 0 {
+		realClean, evalErr := filepath.EvalSymlinks(cleanPath)
+		if evalErr != nil || s.isBlockedSensitivePath(realClean) || !isPathWithinAllowedLocalRoots(realClean, input.AllowedRoots) {
+			return &localMediaScrapeOutcome{Success: false, Message: "禁止刮削受控根目录外或符号链接逃逸路径"}, nil
+		}
+		cleanPath = filepath.Clean(realClean)
 	}
 
-	mediaSource := strings.ToLower(strings.TrimSpace(req.MediaSource))
-	if mediaSource == "" {
-		mediaSource = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("media_source")))
-	}
-	mediaID := strings.TrimSpace(string(req.MediaID))
-	if mediaID == "" {
-		mediaID = strings.TrimSpace(r.URL.Query().Get("media_id"))
-	}
-	tmdbID := 0
-	if req.TMDBID.Set {
-		tmdbID = req.TMDBID.Value
-	}
-	if tmdbID <= 0 {
-		tmdbID = parseIntQuery(r, "tmdbid", 0)
-	}
-	doubanID := strings.TrimSpace(string(req.DoubanID))
-	if doubanID == "" {
-		doubanID = strings.TrimSpace(r.URL.Query().Get("doubanid"))
-	}
-	bangumiID := 0
-	if req.BangumiID.Set {
-		bangumiID = req.BangumiID.Value
-	}
-	if bangumiID <= 0 {
-		bangumiID = parseIntQuery(r, "bangumiid", 0)
-	}
-	typeHint := domain.NormalizeMediaType(req.TypeName)
+	mediaSource := strings.ToLower(strings.TrimSpace(input.MediaSource))
+	mediaID := strings.TrimSpace(input.MediaID)
+	tmdbID := input.TMDBID
+	doubanID := strings.TrimSpace(input.DoubanID)
+	bangumiID := input.BangumiID
+	typeHint := domain.NormalizeMediaType(strings.TrimSpace(input.TypeName))
 	if typeHint == domain.MediaTypeUnknown {
-		typeHint = domain.NormalizeMediaType(req.MediaType)
+		typeHint = domain.NormalizeMediaType(strings.TrimSpace(input.MediaType))
 	}
 	if typeHint == domain.MediaTypeUnknown {
-		typeHint = domain.NormalizeMediaType(r.URL.Query().Get("type_name"))
+		typeHint = domain.NormalizeMediaType(strings.TrimSpace(input.Type))
 	}
-	if typeHint == domain.MediaTypeUnknown {
-		typeHint = domain.NormalizeMediaType(r.URL.Query().Get("media_type"))
-	}
-	epGroup := strings.TrimSpace(req.EpisodeGroup)
-	if epGroup == "" {
-		epGroup = strings.TrimSpace(r.URL.Query().Get("episode_group"))
-	}
-
-	explicitTitle := strings.TrimSpace(req.Title)
-	if explicitTitle == "" {
-		explicitTitle = strings.TrimSpace(r.URL.Query().Get("title"))
-	}
-	explicitYear := strings.TrimSpace(string(req.Year))
-	if explicitYear == "" {
-		explicitYear = strings.TrimSpace(r.URL.Query().Get("year"))
-	}
+	epGroup := strings.TrimSpace(input.EpisodeGroup)
+	explicitTitle := strings.TrimSpace(input.Title)
+	explicitYear := strings.TrimSpace(input.Year)
 
 	explicitSeason := 0
 	hasExplicitSeason := false
-	if req.Season.Set {
-		if req.Season.Value < 0 {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "季号不能为负数"})
-			return
+	if input.Season != nil {
+		if *input.Season < 0 {
+			return &localMediaScrapeOutcome{Success: false, InvalidParam: true, Message: "季号不能为负数"}, nil
 		}
-		explicitSeason = req.Season.Value
-		hasExplicitSeason = true
-	} else if rawSeason := strings.TrimSpace(r.URL.Query().Get("season")); rawSeason != "" {
-		sn, serr := strconv.Atoi(rawSeason)
-		if serr != nil || sn < 0 {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "季号参数无效"})
-			return
-		}
-		explicitSeason = sn
+		explicitSeason = *input.Season
 		hasExplicitSeason = true
 	}
-
 	explicitEpisode := 0
 	hasExplicitEpisode := false
-	if req.Episode.Set {
-		if req.Episode.Value < 0 {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "集号不能为负数"})
-			return
+	if input.Episode != nil {
+		if *input.Episode < 0 {
+			return &localMediaScrapeOutcome{Success: false, InvalidParam: true, Message: "集号不能为负数"}, nil
 		}
-		explicitEpisode = req.Episode.Value
-		hasExplicitEpisode = true
-	} else if rawEpisode := strings.TrimSpace(r.URL.Query().Get("episode")); rawEpisode != "" {
-		ep, eerr := strconv.Atoi(rawEpisode)
-		if eerr != nil || ep < 0 {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "集号参数无效"})
-			return
-		}
-		explicitEpisode = ep
+		explicitEpisode = *input.Episode
 		hasExplicitEpisode = true
 	}
 
@@ -1917,8 +1893,12 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if s.deps.Metadata == nil {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "刮削失败：元数据服务未配置，无法按指定媒体 ID 精确查询"})
-			return
+			return &localMediaScrapeOutcome{
+				Success: false,
+				Path:    cleanPath,
+				Mode:    input.Mode,
+				Message: "刮削失败：元数据服务未配置，无法按指定媒体 ID 精确查询",
+			}, nil
 		}
 		sq := metadata.ScrapeQuery{
 			MediaType:    typeHint,
@@ -1949,24 +1929,39 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 			case "bangumi":
 				bid, berr := strconv.Atoi(mediaID)
 				if berr != nil || bid <= 0 {
-					writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: fmt.Sprintf("刮削失败：指定的 Bangumi ID %q 无效", mediaID)})
-					return
+					return &localMediaScrapeOutcome{
+						Success:      false,
+						InvalidParam: true,
+						Path:         cleanPath,
+						Mode:         input.Mode,
+						Message:      fmt.Sprintf("刮削失败：指定的 Bangumi ID %q 无效", mediaID),
+					}, nil
 				}
 				sq.BangumiID = bid
 				idLabel = fmt.Sprintf("bangumi:%d", bid)
 			case "anilist":
 				aid, aerr := strconv.Atoi(mediaID)
 				if aerr != nil || aid <= 0 {
-					writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: fmt.Sprintf("刮削失败：指定的 AniList ID %q 无效", mediaID)})
-					return
+					return &localMediaScrapeOutcome{
+						Success:      false,
+						InvalidParam: true,
+						Path:         cleanPath,
+						Mode:         input.Mode,
+						Message:      fmt.Sprintf("刮削失败：指定的 AniList ID %q 无效", mediaID),
+					}, nil
 				}
 				sq.AniListID = aid
 				idLabel = fmt.Sprintf("anilist:%d", aid)
 			default:
 				tid, terr := strconv.Atoi(mediaID)
 				if terr != nil || tid <= 0 {
-					writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: fmt.Sprintf("刮削失败：指定的 TMDB ID %q 无效", mediaID)})
-					return
+					return &localMediaScrapeOutcome{
+						Success:      false,
+						InvalidParam: true,
+						Path:         cleanPath,
+						Mode:         input.Mode,
+						Message:      fmt.Sprintf("刮削失败：指定的 TMDB ID %q 无效", mediaID),
+					}, nil
 				}
 				sq.TMDBID = tid
 				idLabel = fmt.Sprintf("tmdbid=%d", tid)
@@ -1978,8 +1973,12 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 			if serr != nil {
 				msg = msg + ": " + serr.Error()
 			}
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: msg})
-			return
+			return &localMediaScrapeOutcome{
+				Success: false,
+				Path:    cleanPath,
+				Mode:    input.Mode,
+				Message: msg,
+			}, nil
 		}
 		mediaCopy := *res.Media
 		media = &mediaCopy
@@ -2112,8 +2111,12 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 		if len(recogErrs) > 0 {
 			msg = msg + ": " + strings.Join(recogErrs, "; ")
 		}
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: msg})
-		return
+		return &localMediaScrapeOutcome{
+			Success: false,
+			Path:    cleanPath,
+			Mode:    input.Mode,
+			Message: msg,
+		}, nil
 	}
 	if explicitTitle != "" {
 		media.Title = explicitTitle
@@ -2129,7 +2132,8 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 	}
 
 	scraper := s.resolveLocalScraper()
-	switches := s.loadScrapingSwitches(ctx)
+	// 仅在当次请求内存中应用覆盖模式，绝不写回或修改全局持久化 ScrapingSwitchs
+	switches := s.loadScrapingSwitches(ctx).ApplyOverrideMode(input.Mode)
 	var logger *slog.Logger
 	if s.deps.Logs != nil {
 		logger = s.deps.Logs.Logger(domain.ScopeTransfer)
@@ -2141,8 +2145,12 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 	if !isFile && media.Type == domain.MediaTypeTV {
 		tvTargets, scanWarns, scanErr := collectTVScrapeTargets(cleanPath)
 		if scanErr != nil {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: scanErr.Error()})
-			return
+			return &localMediaScrapeOutcome{
+				Success: false,
+				Path:    cleanPath,
+				Mode:    input.Mode,
+				Message: scanErr.Error(),
+			}, nil
 		}
 		allWarnings = append(allWarnings, scanWarns...)
 		if len(tvTargets) > 0 {
@@ -2159,6 +2167,9 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	protectedRoots := s.collectScrapeProtectedRoots(ctx, targets...)
+	if len(input.AllowedRoots) > 0 {
+		protectedRoots = append(protectedRoots, input.AllowedRoots...)
+	}
 
 	var (
 		writtenFiles []string
@@ -2167,6 +2178,7 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 		writtenSeen  = make(map[string]struct{})
 		skippedSeen  = make(map[string]struct{})
 		seenShowRoot bool
+		seenSeasons  = make(map[int]struct{})
 	)
 	appendUnique := func(dst *[]string, seen map[string]struct{}, items []string) {
 		for _, it := range items {
@@ -2182,6 +2194,13 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 		if s.isBlockedSensitivePath(tp) {
 			allWarnings = append(allWarnings, "跳过受保护敏感路径: "+tp)
 			continue
+		}
+		if len(input.AllowedRoots) > 0 {
+			realTP, evalErr := filepath.EvalSymlinks(tp)
+			if evalErr != nil || s.isBlockedSensitivePath(realTP) || !isPathWithinAllowedLocalRoots(realTP, input.AllowedRoots) {
+				allWarnings = append(allWarnings, "跳过越界或符号链接逃逸路径: "+filepath.Base(tp))
+				continue
+			}
 		}
 		targetParsed := parsed
 		if tp != cleanPath && s.deps.Recognizer != nil {
@@ -2220,7 +2239,7 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 			if metadata.ParseScrapingPolicy(targetSW.TVLogo) == metadata.ScrapingPolicyOverwrite {
 				targetSW.TVLogo = metadata.ScrapingPolicyMissingOnly
 			}
-			if metadata.ParseScrapingPolicy(targetSW.SeasonPoster) == metadata.ScrapingPolicyOverwrite {
+			if _, seasonDone := seenSeasons[season]; seasonDone && metadata.ParseScrapingPolicy(targetSW.SeasonPoster) == metadata.ScrapingPolicyOverwrite {
 				targetSW.SeasonPoster = metadata.ScrapingPolicyMissingOnly
 			}
 		}
@@ -2242,6 +2261,7 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seenShowRoot = true
+		seenSeasons[season] = struct{}{}
 		if rep != nil {
 			appendUnique(&writtenFiles, writtenSeen, rep.WrittenFiles)
 			appendUnique(&skippedFiles, skippedSeen, rep.SkippedFiles)
@@ -2278,16 +2298,14 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(scrapeErrs) > 0 && len(writtenFiles) == 0 && len(skippedFiles) == 0 {
-		writeJSON(w, http.StatusOK, APIResponse{
-			Success: false,
-			Message: "刮削失败: " + strings.Join(scrapeErrs, "; "),
-			Data: map[string]any{
-				"path":     cleanPath,
-				"errors":   scrapeErrs,
-				"warnings": allWarnings,
-			},
-		})
-		return
+		return &localMediaScrapeOutcome{
+			Success:  false,
+			Path:     cleanPath,
+			Mode:     input.Mode,
+			Message:  "刮削失败: " + strings.Join(scrapeErrs, "; "),
+			Errors:   scrapeErrs,
+			Warnings: allWarnings,
+		}, nil
 	}
 	if len(scrapeErrs) > 0 {
 		allWarnings = append(allWarnings, scrapeErrs...)
@@ -2347,23 +2365,224 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 	if len(allWarnings) > 0 {
 		msg = fmt.Sprintf("%s 刮削完成（%d 条告警）", cleanPath, len(allWarnings))
 	}
+	return &localMediaScrapeOutcome{
+		Success:              true,
+		Message:              msg,
+		Path:                 cleanPath,
+		Mode:                 input.Mode,
+		NFOPath:              firstNFO,
+		NFOFiles:             nfoFiles,
+		WrittenFiles:         writtenFiles,
+		SkippedFiles:         skippedFiles,
+		Warnings:             allWarnings,
+		Errors:               scrapeErrs,
+		PosterPath:           posterSavedPath,
+		PosterDownloaded:     posterDownloaded,
+		PosterError:          posterErr,
+		MediaServerRefreshed: mediaServerRefreshed,
+		RefreshedPaths:       refreshedPaths,
+		Media:                media,
+		Parsed:               parsed,
+	}, nil
+}
+
+func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	storage := strings.ToLower(strings.TrimSpace(r.PathValue("storage")))
+	if storage == "" {
+		storage = "local"
+	}
+	var req mediaScrapeRequest
+	if r.Body != nil {
+		rawBody, rerr := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024+1))
+		_ = r.Body.Close()
+		if rerr != nil {
+			writeDetailError(w, http.StatusBadRequest, "读取刮削请求体失败")
+			return
+		}
+		if len(rawBody) > 2*1024*1024 {
+			writeDetailError(w, http.StatusRequestEntityTooLarge, "刮削请求体过大")
+			return
+		}
+		if len(bytes.TrimSpace(rawBody)) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(rawBody))
+			if err := dec.Decode(&req); err != nil {
+				writeDetailError(w, http.StatusBadRequest, "刮削请求参数 JSON 格式或字段类型无效: "+err.Error())
+				return
+			}
+			var extra any
+			if err := dec.Decode(&extra); err != io.EOF {
+				writeDetailError(w, http.StatusBadRequest, "刮削请求体仅允许包含单个 JSON 对象")
+				return
+			}
+		}
+	}
+
+	rawMode := strings.TrimSpace(req.Mode)
+	if rawMode == "" {
+		rawMode = strings.TrimSpace(r.URL.Query().Get("mode"))
+	}
+	scrapeMode, modeErr := metadata.ParseScrapeOverrideMode(rawMode)
+	if modeErr != nil {
+		writeDetailError(w, http.StatusBadRequest, modeErr.Error())
+		return
+	}
+
+	targetPath := strings.TrimSpace(req.Path)
+	if targetPath == "" {
+		targetPath = strings.TrimSpace(r.URL.Query().Get("path"))
+	}
+	if targetPath == "" || hasDotDotSegment(targetPath) {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "刮削路径无效"})
+		return
+	}
+	if storage != "local" {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "当前仅支持本地存储原地刮削"})
+		return
+	}
+
+	mediaSource := strings.ToLower(strings.TrimSpace(req.MediaSource))
+	if mediaSource == "" {
+		mediaSource = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("media_source")))
+	}
+	mediaID := strings.TrimSpace(string(req.MediaID))
+	if mediaID == "" {
+		mediaID = strings.TrimSpace(r.URL.Query().Get("media_id"))
+	}
+	tmdbID := 0
+	if req.TMDBID.Set {
+		tmdbID = req.TMDBID.Value
+	}
+	if tmdbID <= 0 {
+		tmdbID = parseIntQuery(r, "tmdbid", 0)
+	}
+	doubanID := strings.TrimSpace(string(req.DoubanID))
+	if doubanID == "" {
+		doubanID = strings.TrimSpace(r.URL.Query().Get("doubanid"))
+	}
+	bangumiID := 0
+	if req.BangumiID.Set {
+		bangumiID = req.BangumiID.Value
+	}
+	if bangumiID <= 0 {
+		bangumiID = parseIntQuery(r, "bangumiid", 0)
+	}
+	typeName := strings.TrimSpace(req.TypeName)
+	if typeName == "" {
+		typeName = strings.TrimSpace(r.URL.Query().Get("type_name"))
+	}
+	mediaType := strings.TrimSpace(req.MediaType)
+	if mediaType == "" {
+		mediaType = strings.TrimSpace(r.URL.Query().Get("media_type"))
+	}
+	typeField := strings.TrimSpace(req.Type)
+	if typeField == "" {
+		typeField = strings.TrimSpace(r.URL.Query().Get("type"))
+	}
+	epGroup := strings.TrimSpace(req.EpisodeGroup)
+	if epGroup == "" {
+		epGroup = strings.TrimSpace(r.URL.Query().Get("episode_group"))
+	}
+	explicitTitle := strings.TrimSpace(req.Title)
+	if explicitTitle == "" {
+		explicitTitle = strings.TrimSpace(r.URL.Query().Get("title"))
+	}
+	explicitYear := strings.TrimSpace(string(req.Year))
+	if explicitYear == "" {
+		explicitYear = strings.TrimSpace(r.URL.Query().Get("year"))
+	}
+
+	var seasonPtr *int
+	if req.Season.Set {
+		if req.Season.Value < 0 {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "季号不能为负数"})
+			return
+		}
+		v := req.Season.Value
+		seasonPtr = &v
+	} else if rawSeason := strings.TrimSpace(r.URL.Query().Get("season")); rawSeason != "" {
+		sn, serr := strconv.Atoi(rawSeason)
+		if serr != nil || sn < 0 {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "季号参数无效"})
+			return
+		}
+		seasonPtr = &sn
+	}
+
+	var episodePtr *int
+	if req.Episode.Set {
+		if req.Episode.Value < 0 {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "集号不能为负数"})
+			return
+		}
+		v := req.Episode.Value
+		episodePtr = &v
+	} else if rawEpisode := strings.TrimSpace(r.URL.Query().Get("episode")); rawEpisode != "" {
+		ep, eerr := strconv.Atoi(rawEpisode)
+		if eerr != nil || ep < 0 {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "集号参数无效"})
+			return
+		}
+		episodePtr = &ep
+	}
+
+	outcome, err := s.executeLocalMediaScrape(ctx, localMediaScrapeInput{
+		Path:         targetPath,
+		Type:         typeField,
+		TypeName:     typeName,
+		MediaType:    mediaType,
+		MediaSource:  mediaSource,
+		MediaID:      mediaID,
+		TMDBID:       tmdbID,
+		DoubanID:     doubanID,
+		BangumiID:    bangumiID,
+		EpisodeGroup: epGroup,
+		Title:        explicitTitle,
+		Year:         explicitYear,
+		Season:       seasonPtr,
+		Episode:      episodePtr,
+		Mode:         scrapeMode,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	if !outcome.Success {
+		var errData any
+		if len(outcome.Errors) > 0 {
+			errData = map[string]any{
+				"path":     outcome.Path,
+				"mode":     string(outcome.Mode),
+				"errors":   outcome.Errors,
+				"warnings": outcome.Warnings,
+			}
+		}
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: false,
+			Message: outcome.Message,
+			Data:    errData,
+		})
+		return
+	}
+
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
-		Message: msg,
+		Message: outcome.Message,
 		Data: map[string]any{
-			"path":                   cleanPath,
-			"nfo_path":               firstNFO,
-			"nfo_files":              nfoFiles,
-			"written_files":          writtenFiles,
-			"skipped_files":          skippedFiles,
-			"warnings":               allWarnings,
-			"poster_path":            posterSavedPath,
-			"poster_downloaded":      posterDownloaded,
-			"poster_error":           posterErr,
-			"media_server_refreshed": mediaServerRefreshed,
-			"refreshed_paths":        refreshedPaths,
-			"media_info":             media,
-			"meta_info":              parsed,
+			"path":                   outcome.Path,
+			"mode":                   string(outcome.Mode),
+			"nfo_path":               outcome.NFOPath,
+			"nfo_files":              outcome.NFOFiles,
+			"written_files":          outcome.WrittenFiles,
+			"skipped_files":          outcome.SkippedFiles,
+			"warnings":               outcome.Warnings,
+			"poster_path":            outcome.PosterPath,
+			"poster_downloaded":      outcome.PosterDownloaded,
+			"poster_error":           outcome.PosterError,
+			"media_server_refreshed": outcome.MediaServerRefreshed,
+			"refreshed_paths":        outcome.RefreshedPaths,
+			"media_info":             outcome.Media,
+			"meta_info":              outcome.Parsed,
 		},
 	})
 }
