@@ -25,7 +25,7 @@ MoviePilot-Neo-Go 为多云生成零冗余查询参数的极简 `.strm` 链接�
 - **增量生成**：仅补充新增云端文件，跳过已有 `.strm`。
 - **覆写重建**：按最新模板重写目录内 `.strm`。
 - **同步清孤儿（`sync_clean`）**：对比云端目录清单清理已失效的本地孤儿 `.strm`。
-- **目录树同步（`directory_tree`）**：走 115 官方 `files/export_dir` 导出接口（`POST file_ids=<cid>&target=U_1_0` → 轮询 `export_id` → 下载 UTF-16 目录树 → 按路径回填 `pick_code`）一次性取得整棵目录树后批量写 `.strm`，不再逐目录 `ListDir`。受 115 限制：同一时刻只允许一个导出任务、不可中止、空目录不导出。`strm_sync_mode` 可把手动生成的默认模式设为 `directory_tree`；`strm_num_threads`（默认 8）控制目录树模式写入并发。`strm_ext` 对齐 115 常见视频扩展名（含 `.iso`/`.3gp`/`.asf`/`.tp`/`.f4v`/`.m4a`）。
+- **目录树同步（`directory_tree`）**：走 115 官方 `files/export_dir` 导出接口（`POST file_ids=<cid>&target=U_1_0` → 轮询 `export_id` → 下载 UTF-16 目录树 → 按路径回填 `pick_code`）一次性取得整棵目录树后批量写 `.strm`，不再逐目录 `ListDir`。受 115 限制：同一时刻只允许一个导出任务、不可中止、空目录不导出。`strm_sync_mode` 可把手动生成的默认模式设为 `directory_tree`；`strm_num_threads`（默认 8）控制目录树模式写入并发。同时补齐 `.3gp`/`.asf`/`.tp`/`.f4v` 等 115 常见视频扩展名。
   - **防误删铁闸**：本轮扫描只要出现任意目录列举错误（风控/超时/网络异常）或上下文取消，将立即自动跳过 `sync_clean` 并记录告警；多条映射共享/嵌套同一本地 `strmRoot` 时，汇总全量有效清单后再统一清理，绝不误删健康 `.strm`。
 - **按 Emby 服务器作用域**：**STRM 维护**页的「STRM 目标 Emby 服务器」选择器会把概览、记录、生成与死链巡检/清理限定在所选服务器对应的映射根目录；映射可显式配置 `emby_server`（未配置的归属首台启用的非 `strm_only` 媒体服务器）。在 **设置 → 媒体服务器** 勾选「仅作为 STRM / 302 目标（不参与下载整理）」（`strm_only: true`）后，该服务器仍可被 STRM 与 Neo-Warp 显式指向，但自动整理刷新、订阅库判重、媒体库快照同步与自动删片 Webhook 都会跳过它。
 - **STRM 同步过滤参数**：STRM 设置支持 `strm_filter.exclude_words`（文件名/路径子串屏蔽词，不区分大小写）、`strm_filter.blacklist` / `strm_filter.whitelist`（正则，白名单非空时只保留命中项）、`strm_filter.min_size_mb` / `strm_filter.max_size_mb`（文件体积上下限，0=不限）。命中过滤的云端文件不生成 `.strm`，生成进度中以 `skipped_filtered` 计数。

@@ -122,5 +122,8 @@ describe('subscribeHelpers 筛选、排序、季号与双段洗版进度', () =>
 
     const tmdbSub = { ...subs[0], tmdbid: 136915, media_source: 'themoviedb', media_id: '136915' } as SubscribeItem
     expect(buildSubscribeResourceSearchHref(tmdbSub)).toContain('mediaid=tmdb%3A136915')
+
+    const movieSub = { ...subs[1], tmdbid: 12345, season: 0 } as SubscribeItem
+    expect(buildSubscribeResourceSearchHref(movieSub)).not.toContain('season=')
   })
 })

@@ -64,9 +64,6 @@ type StrmRuntimeConfig struct {
 	StrmFollowSubtitles      bool                      `json:"strm_follow_subtitles"`
 	StrmSyncMode             string                    `json:"strm_sync_mode"`
 	StrmNumThreads           int                       `json:"strm_num_threads"`
-	StrmMetadataCopyerMode   string                    `json:"strm_metadata_copyer_mode"`
-	StrmMetadataExt          string                    `json:"strm_metadata_ext"`
-	StrmMetadataCovered      bool                      `json:"strm_metadata_covered"`
 	LifeEventIntervalSec     int                       `json:"lifeevent_interval_sec"`
 	Audit12LibsCron          string                    `json:"audit_12libs_cron"`
 	StagingPrefixes          []string                  `json:"staging_prefixes"`
@@ -99,9 +96,6 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 		StrmFollowSubtitles:      true,
 		StrmSyncMode:             string(strm.GenerateModeIncremental),
 		StrmNumThreads:           8,
-		StrmMetadataCopyerMode:   "下载模式",
-		StrmMetadataExt:          ".nfo;.jpg;jpeg;.png;.svg;.ass;.srt;.sup;.mp3;.flac;.wav;.aac;mka",
-		StrmMetadataCovered:      false,
 		LifeEventIntervalSec:     120,
 		Audit12LibsCron:          "0 4 * * *",
 		StrmDeleteFuse:           strm.DefaultStrmDeleteFuseConfig(),
@@ -144,17 +138,6 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 				n = 64
 			}
 			cfg.StrmNumThreads = n
-		}
-		if s := firstNonEmptyMapStr(rawMap, "strm_metadata_copyer_mode"); s != "" {
-			cfg.StrmMetadataCopyerMode = s
-		}
-		if s := firstNonEmptyMapStr(rawMap, "strm_metadata_ext"); s != "" {
-			cfg.StrmMetadataExt = s
-		}
-		if v, exists := rawMap["strm_metadata_covered"]; exists {
-			if b, ok := coerceFlexBool(v); ok {
-				cfg.StrmMetadataCovered = b
-			}
 		}
 		if n := toIntAnyLocal(rawMap["lifeevent_interval_sec"]); n >= 30 {
 			cfg.LifeEventIntervalSec = n

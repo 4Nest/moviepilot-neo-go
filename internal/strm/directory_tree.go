@@ -8,7 +8,7 @@ import (
 	"sync"
 )
 
-// GenerateModeDirectoryTree 是 SA 同款的「目录树同步」模式：用 115 官方 export_dir
+// GenerateModeDirectoryTree 是「目录树同步」模式：用 115 官方 export_dir
 // 一次性导出整棵目录树后直接写 .strm，不再逐目录 ListDir。
 const GenerateModeDirectoryTree GenerateMode = "directory_tree"
 
@@ -90,7 +90,10 @@ func (g *Generator) runDirectoryTree(ctx context.Context, req GenerateRequest, f
 			if !firstErrSet {
 				firstErr, firstErrSet = err, true
 			}
-			continue
+			// 树导出可能部分成功（返回了条目同时附带错误），有结果时仍继续写入已确认的条目。
+			if len(entries) == 0 {
+				continue
+			}
 		}
 		g.mu.Lock()
 		g.status.ScannedDirs++
@@ -130,7 +133,13 @@ func (g *Generator) runDirectoryTree(ctx context.Context, req GenerateRequest, f
 				continue
 			}
 			wg.Add(1)
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				wg.Done()
+				wg.Wait()
+				return ctx.Err()
+			}
 			go func(ch CloudEntry) {
 				defer wg.Done()
 				defer func() { <-sem }()
@@ -150,7 +159,10 @@ func (g *Generator) runDirectoryTree(ctx context.Context, req GenerateRequest, f
 		g.mu.Unlock()
 	}
 	if firstErr != nil {
-		return fmt.Errorf("STRM 目录树生成存在 %d 个错误（最近错误: %v）", g.status.Errors, firstErr)
+		g.mu.RLock()
+		errCount := g.status.Errors
+		g.mu.RUnlock()
+		return fmt.Errorf("STRM 目录树生成存在 %d 个错误（最近错误: %v）", errCount, firstErr)
 	}
 	return nil
 }

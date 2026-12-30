@@ -82,9 +82,6 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 		StrmFollowSubtitles  *bool                      `json:"strm_follow_subtitles"`
 		StrmSyncMode         *string                    `json:"strm_sync_mode"`
 		StrmNumThreads       *int                       `json:"strm_num_threads"`
-		StrmMetadataCopyer   *string                    `json:"strm_metadata_copyer_mode"`
-		StrmMetadataExt      *string                    `json:"strm_metadata_ext"`
-		StrmMetadataCovered  *bool                      `json:"strm_metadata_covered"`
 		LifeEventIntervalSec *int                       `json:"lifeevent_interval_sec"`
 		Audit12LibsCron      *string                    `json:"audit_12libs_cron"`
 		StrmFilter           *strm.StrmFilterConfig     `json:"strm_filter"`
@@ -161,7 +158,6 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 	}
 	strmCfgDirty := req.StrmOutputDir != nil || req.StrmURLTemplate != nil ||
 		req.StrmFollowSubtitles != nil || req.StrmSyncMode != nil || req.StrmNumThreads != nil ||
-		req.StrmMetadataCopyer != nil || req.StrmMetadataExt != nil || req.StrmMetadataCovered != nil ||
 		req.LifeEventIntervalSec != nil || req.Audit12LibsCron != nil || req.StrmFilter != nil || req.StrmDeleteFuse != nil
 	if strmCfgDirty {
 		merged := make(map[string]any)
@@ -188,15 +184,6 @@ func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Reques
 		}
 		if req.StrmNumThreads != nil {
 			merged["strm_num_threads"] = *req.StrmNumThreads
-		}
-		if req.StrmMetadataCopyer != nil {
-			merged["strm_metadata_copyer_mode"] = strings.TrimSpace(*req.StrmMetadataCopyer)
-		}
-		if req.StrmMetadataExt != nil {
-			merged["strm_metadata_ext"] = strings.TrimSpace(*req.StrmMetadataExt)
-		}
-		if req.StrmMetadataCovered != nil {
-			merged["strm_metadata_covered"] = *req.StrmMetadataCovered
 		}
 		if req.LifeEventIntervalSec != nil {
 			interval := *req.LifeEventIntervalSec

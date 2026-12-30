@@ -163,7 +163,7 @@ export function buildSubscribeResourceSearchHref(sub: SubscribeItem): string {
     if (sub.type) params.set('type', sub.type)
     if (sub.name) params.set('title', sub.name)
     if (sub.year) params.set('year', String(sub.year))
-    if (typeof sub.season === 'number' && Number.isFinite(sub.season) && sub.season >= 0) {
+    if (sub.type !== '电影' && typeof sub.season === 'number' && Number.isFinite(sub.season) && sub.season >= 0) {
       params.set('season', String(sub.season))
     }
     if (Array.isArray(sub.sites) && sub.sites.length > 0) params.set('sites', sub.sites.join(','))

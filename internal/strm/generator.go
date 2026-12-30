@@ -109,8 +109,8 @@ var SupportedStrmVideoExts = map[string]bool{
 	".mkv": true, ".mp4": true, ".ts": true, ".m2ts": true,
 	".avi": true, ".mov": true, ".wmv": true, ".flv": true,
 	".rmvb": true, ".webm": true, ".m4v": true, ".mpg": true, ".mpeg": true,
-	// 与 115 目录树同步的 strm_ext 对齐（含 ISO 原盘与 3gp/asf/tp/f4v/m4a）。
-	".iso": true, ".3gp": true, ".asf": true, ".tp": true, ".f4v": true, ".m4a": true,
+	// 补齐 115 常见视频扩展名（3gp/asf/tp/f4v）。
+	".3gp": true, ".asf": true, ".tp": true, ".f4v": true,
 }
 
 // IsSupportedStrmVideoExt 判断文件名或扩展名是否属于可生成 STRM 的视频格式。
@@ -597,9 +597,9 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 			}
 
 			cleanDirs, requireStoreMatch := resolveSyncCleanScopes(r, agg.mappings, req.AllMappings, projCloudRoot)
+			var candidates []string
+			ownedTotalStrm := 0
 			for _, scanDir := range cleanDirs {
-				var candidates []string
-				totalStrm := 0
 				_ = filepath.WalkDir(scanDir, func(p string, d fs.DirEntry, walkErr error) error {
 					if walkErr != nil || d.IsDir() {
 						return nil
@@ -610,46 +610,49 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 					if !strings.HasSuffix(strings.ToLower(p), ".strm") {
 						return nil
 					}
-					totalStrm++
 					if IsProtectedCompanionPath(p) {
 						return nil
 					}
 					cleanP := filepath.Clean(p)
 					if allGenerated[cleanP] {
+						// 本轮已生成/已存在的归属 .strm 也计入分母，但不进入待删候选。
+						ownedTotalStrm++
 						return nil
 					}
 					if !g.isStrmOwnedByMappings(ctx, cleanP, agg.mappings, requireStoreMatch) {
 						return nil
 					}
+					ownedTotalStrm++
 					candidates = append(candidates, cleanP)
 					return nil
 				})
-				if len(candidates) > 0 && deleteFuse.ShouldTrip(len(candidates), totalStrm) {
-					msg := deleteFuse.TripMessage(len(candidates), totalStrm)
-					g.mu.Lock()
-					g.status.DeleteFuseTripped = true
-					g.mu.Unlock()
-					ferr := errors.New(msg)
-					g.recordError(ferr)
-					if firstErr == nil {
-						firstErr = ferr
-					}
-					if g.logger != nil {
-						g.logger.WarnContext(ctx, msg, "strm_root", r, "scan_dir", scanDir,
-							"candidates", len(candidates), "total_strm", totalStrm, "reason", "delete_fuse_tripped")
-					}
-					continue
+			}
+			// 跨 cleanDirs 汇总本映射归属的 .strm 总量与待删候选数后统一判定，不按单个 scanDir 分别计算。
+			if len(candidates) > 0 && deleteFuse.ShouldTrip(len(candidates), ownedTotalStrm) {
+				msg := deleteFuse.TripMessage(len(candidates), ownedTotalStrm)
+				g.mu.Lock()
+				g.status.DeleteFuseTripped = true
+				g.mu.Unlock()
+				ferr := errors.New(msg)
+				g.recordError(ferr)
+				if firstErr == nil {
+					firstErr = ferr
 				}
-				for _, cleanP := range candidates {
-					if err := g.writer.SafeDeleteStrm(ctx, cleanP); err == nil {
-						g.mu.Lock()
-						g.status.CleanedOrphans++
-						g.mu.Unlock()
-					} else {
-						g.recordError(err)
-						if firstErr == nil {
-							firstErr = err
-						}
+				if g.logger != nil {
+					g.logger.WarnContext(ctx, msg, "strm_root", r,
+						"candidates", len(candidates), "total_strm", ownedTotalStrm, "reason", "delete_fuse_tripped")
+				}
+				continue
+			}
+			for _, cleanP := range candidates {
+				if err := g.writer.SafeDeleteStrm(ctx, cleanP); err == nil {
+					g.mu.Lock()
+					g.status.CleanedOrphans++
+					g.mu.Unlock()
+				} else {
+					g.recordError(err)
+					if firstErr == nil {
+						firstErr = err
 					}
 				}
 			}

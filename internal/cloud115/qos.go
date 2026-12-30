@@ -888,8 +888,10 @@ func (s *QoSScheduler) TripGuard911(ctx context.Context, detail string) {
 	until := now.Add(24 * time.Hour)
 	s.guardMu.Lock()
 	first := !s.guardRisk911
-	s.guardRisk911 = true
-	s.guardRisk911At = now
+	if first {
+		s.guardRisk911 = true
+		s.guardRisk911At = now
+	}
 	if until.After(s.guardUntil) {
 		s.guardUntil = until
 	}
@@ -917,7 +919,9 @@ func (s *QoSScheduler) TripGuard911(ctx context.Context, detail string) {
 			Text:    "📌 状态：触发 911 风控验证\n💡 建议：请打开 115 App 点击任意文件夹人工解除风控，或重新扫码登录",
 		})
 	}
-	s.emitGuardSnapshot()
+	if first {
+		s.emitGuardSnapshot()
+	}
 	s.scheduleTransferGuardRecovery()
 }
 

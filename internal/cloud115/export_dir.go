@@ -179,6 +179,18 @@ func (c *Client) ExportDirTree(ctx context.Context, cid string) ([]string, error
 		}
 	}
 
+	if fileID != "" {
+		cleanupID := fileID
+		defer func() {
+			dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer dcancel()
+			if derr := c.DeleteIDs(dctx, []string{cleanupID}); derr != nil {
+				if l := c.Logger(); l != nil {
+					l.WarnContext(ctx, "115 export_dir 临时导出文件清理失败", "file_id", cleanupID, "error", derr.Error())
+				}
+			}
+		}()
+	}
 	slug := strings.TrimSpace(c.cfg.StorageSlug)
 	if slug == "" {
 		slug = "u115"
@@ -213,9 +225,13 @@ func (c *Client) ExportDirTree(ctx context.Context, cid string) ([]string, error
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("115 export_dir 下载导出文件 HTTP %d", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	const maxExportDirBytes = 64 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxExportDirBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > maxExportDirBytes {
+		return nil, fmt.Errorf("115 export_dir 导出文件超过 %d 字节上限", maxExportDirBytes)
 	}
 	text := decodeExportDirUTF16(raw)
 	paths := parseExportDirTreePaths(text)
@@ -228,10 +244,6 @@ func (c *Client) ExportDirTree(ctx context.Context, cid string) ([]string, error
 			sample = paths[0]
 		}
 		l.InfoContext(ctx, "115 export_dir 目录树解析完成", "paths", len(paths), "first_path", sample, "raw_bytes", len(raw))
-	}
-	// 导出完成后清理这次生成的临时导出文件，避免在云盘堆积。
-	if fileID != "" {
-		_ = c.DeleteIDs(ctx, []string{fileID})
 	}
 	return paths, nil
 }
@@ -274,8 +286,19 @@ func parseExportDirTreePaths(text string) []string {
 			continue
 		}
 		depth := strings.Count(line[:i], "| ")
-		name := strings.TrimSpace(strings.TrimLeft(line[i:], "-—– \t"))
+		rest := line[i:]
+		if strings.HasPrefix(rest, "—") || strings.HasPrefix(rest, "–") {
+			rest = strings.TrimLeft(rest, "—–")
+		} else if strings.HasPrefix(rest, "- ") {
+			rest = rest[2:]
+		} else if strings.HasPrefix(rest, "-") {
+			rest = rest[1:]
+		}
+		name := strings.TrimSpace(rest)
 		if name == "" {
+			continue
+		}
+		if name == "." || name == ".." || strings.ContainsAny(name, "/\\") || strings.ContainsRune(name, 0) {
 			continue
 		}
 		if depth == 0 && (name == "根目录" || strings.EqualFold(name, "root")) {

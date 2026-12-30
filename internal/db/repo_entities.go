@@ -3324,6 +3324,66 @@ func (d *DB) GetCloudFileCacheByPath(ctx context.Context, storageSlug, cloudPath
 	return r, err
 }
 
+// LookupCloudFileCacheFullByPath 按 cloud_path 批量查询完整 cloud_file_cache 记录（含 RemoteFileID/PickCode/SHA1/FileSize），
+// 供 115 export_dir 目录树同步一次补齐整棵树元数据，避免逐文件查询的 N+1 风暴。
+func (d *DB) LookupCloudFileCacheFullByPath(ctx context.Context, storageSlug string, cloudPaths []string) (map[string]CloudFileCacheRecord, error) {
+	out := make(map[string]CloudFileCacheRecord, len(cloudPaths))
+	slug := normalizeStorageSlug(storageSlug)
+	if slug == "" || len(cloudPaths) == 0 {
+		return out, nil
+	}
+	uniq := make([]string, 0, len(cloudPaths))
+	seen := make(map[string]struct{}, len(cloudPaths))
+	for _, p := range cloudPaths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		uniq = append(uniq, p)
+	}
+	const chunkSize = 500
+	for start := 0; start < len(uniq); start += chunkSize {
+		end := start + chunkSize
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		chunk := uniq[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, slug)
+		for i, p := range chunk {
+			placeholders[i] = "?"
+			args = append(args, p)
+		}
+		rows, err := d.Query(ctx,
+			`SELECT `+cloudFileCacheCols+` FROM cloud_file_cache WHERE storage_slug = ? AND cloud_path IN (`+strings.Join(placeholders, ",")+`)`,
+			args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			r, serr := scanCloudFileCache(rows)
+			if serr != nil {
+				rows.Close()
+				return nil, serr
+			}
+			if r != nil {
+				out[r.CloudPath] = *r
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			rows.Close()
+			return nil, rerr
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
 func (d *DB) ListCloudFileCacheChildren(ctx context.Context, storageSlug, parentCID string) ([]CloudFileCacheRecord, error) {
 	rows, err := d.Query(ctx,
 		`SELECT `+cloudFileCacheCols+` FROM cloud_file_cache WHERE storage_slug = ? AND parent_cid = ? ORDER BY is_dir DESC, cloud_path ASC`,
