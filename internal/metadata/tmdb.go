@@ -1052,7 +1052,11 @@ func (c *TMDBClient) getDetailWithOptions(
 					updated.Media.NumberOfSeasons = fetched.Media.NumberOfSeasons
 					updated.Media.NumberOfEpisodes = fetched.Media.NumberOfEpisodes
 					if len(fetched.Media.Seasons) > 0 {
-						updated.Media.Seasons = fetched.Media.Seasons
+						seasonsCopy := make(map[int][]int, len(fetched.Media.Seasons))
+						for sk, seps := range fetched.Media.Seasons {
+							seasonsCopy[sk] = cloneIntSlicePreserveEmptyMeta(seps)
+						}
+						updated.Media.Seasons = seasonsCopy
 					}
 					if updated.Media.Extra == nil && len(fetched.Media.Extra) > 0 {
 						updated.Media.Extra = make(map[string]any, len(fetched.Media.Extra))
@@ -1069,6 +1073,9 @@ func (c *TMDBClient) getDetailWithOptions(
 						}
 						if fetched.LastEpisodeToAir == nil {
 							delete(updated.Media.Extra, "last_episode_to_air")
+						}
+						if _, hasSeasonDates := fetched.Media.Extra["seasons_air_dates"]; !hasSeasonDates {
+							delete(updated.Media.Extra, "seasons_air_dates")
 						}
 					}
 					c.detailCache.set(fullKey, updated, tmdbDetailCacheTTL)
@@ -1337,11 +1344,15 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 		if s.SeasonNumber < 0 {
 			continue
 		}
-		if strings.TrimSpace(s.AirDate) != "" {
-			seasonAirDates[s.SeasonNumber] = strings.TrimSpace(s.AirDate)
+		if airDate := strings.TrimSpace(s.AirDate); airDate != "" {
+			seasonAirDates[s.SeasonNumber] = airDate
 		}
-		eps := make([]int, 0, s.EpisodeCount)
-		for i := 1; i <= s.EpisodeCount; i++ {
+		epCount := s.EpisodeCount
+		if epCount < 0 {
+			epCount = 0
+		}
+		eps := make([]int, 0, epCount)
+		for i := 1; i <= epCount; i++ {
 			eps = append(eps, i)
 		}
 		seasonsMap[s.SeasonNumber] = eps
@@ -1570,8 +1581,10 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 				"recommendations":   recommendations,
 				"episode_groups":    epGroups.Results,
 				"names":             allNames,
-				"seasons_air_dates": seasonAirDates,
 				"detail_enriched":   true,
+			}
+			if len(seasonAirDates) > 0 {
+				extra["seasons_air_dates"] = seasonAirDates
 			}
 			if logoPath != "" {
 				extra["logo_path"] = logoPath

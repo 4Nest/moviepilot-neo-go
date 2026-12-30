@@ -1223,13 +1223,89 @@ type pluginMediaRecognizeAdapter struct {
 	douban     *metadata.DoubanClient
 }
 
+// extractPluginSeasonAirDates 按严格白名单从 MediaInfo.Extra["seasons_air_dates"] 提取逐季规范化开播日期（YYYY-MM-DD）。
+// 兼容内存强类型 map[int]string / map[string]string 以及缓存 JSON 反序列化后的 map[string]any，
+// 自动丢弃非法季号、无效日期及非白名单敏感键，绝不回退整剧首播日期。
+func extractPluginSeasonAirDates(extra map[string]any) map[int]string {
+	if len(extra) == 0 {
+		return nil
+	}
+	raw, ok := extra["seasons_air_dates"]
+	if !ok || raw == nil {
+		return nil
+	}
+	out := make(map[int]string)
+	add := func(seasonNum int, rawDate string) {
+		if seasonNum < 0 {
+			return
+		}
+		if norm := normalizePluginReleaseDate(rawDate); norm != "" {
+			out[seasonNum] = norm
+		}
+	}
+	switch v := raw.(type) {
+	case map[int]string:
+		for sn, dt := range v {
+			add(sn, dt)
+		}
+	case map[string]string:
+		for k, dt := range v {
+			if sn, err := strconv.Atoi(strings.TrimSpace(k)); err == nil {
+				add(sn, dt)
+			}
+		}
+	case map[int]any:
+		for sn, val := range v {
+			if dt, ok := val.(string); ok {
+				add(sn, dt)
+			}
+		}
+	case map[string]any:
+		for k, val := range v {
+			sn, err := strconv.Atoi(strings.TrimSpace(k))
+			if err != nil {
+				continue
+			}
+			if dt, ok := val.(string); ok {
+				add(sn, dt)
+			}
+		}
+	default:
+		return nil
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func formatPluginSeasons(sm map[int][]int) ([]map[string]any, int) {
-	if len(sm) == 0 {
+	return formatPluginSeasonsWithAirDates(sm, nil)
+}
+
+func formatPluginSeasonsWithAirDates(sm map[int][]int, seasonAirDates map[int]string) ([]map[string]any, int) {
+	keySet := make(map[int]struct{}, len(sm)+len(seasonAirDates))
+	for k := range sm {
+		if k >= 0 {
+			keySet[k] = struct{}{}
+		}
+	}
+	normDates := make(map[int]string, len(seasonAirDates))
+	for k, raw := range seasonAirDates {
+		if k < 0 {
+			continue
+		}
+		if norm := normalizePluginReleaseDate(raw); norm != "" {
+			normDates[k] = norm
+			keySet[k] = struct{}{}
+		}
+	}
+	if len(keySet) == 0 {
 		return nil, 0
 	}
-	keys := make([]int, 0, len(sm))
+	keys := make([]int, 0, len(keySet))
 	posCount := 0
-	for k := range sm {
+	for k := range keySet {
 		keys = append(keys, k)
 		if k > 0 {
 			posCount++
@@ -1238,11 +1314,18 @@ func formatPluginSeasons(sm map[int][]int) ([]map[string]any, int) {
 	sort.Ints(keys)
 	seasons := make([]map[string]any, 0, len(keys))
 	for _, k := range keys {
-		seasons = append(seasons, map[string]any{
+		srcEps := sm[k]
+		eps := make([]int, len(srcEps))
+		copy(eps, srcEps)
+		item := map[string]any{
 			"season_number": k,
-			"episodes":      sm[k],
-			"episode_count": len(sm[k]),
-		})
+			"episodes":      eps,
+			"episode_count": len(eps),
+		}
+		if airDate := normDates[k]; airDate != "" {
+			item["air_date"] = airDate
+		}
+		seasons = append(seasons, item)
 	}
 	return seasons, posCount
 }
@@ -1612,7 +1695,11 @@ func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req plugins
 		res.Category = mediaInfo.Category
 		res.Genres = append([]string(nil), mediaInfo.Genres...)
 		res.GenreIDs = append([]int(nil), mediaInfo.GenreIDs...)
-		seasons, posSeasons := formatPluginSeasons(mediaInfo.Seasons)
+		var seasonAirDates map[int]string
+		if mediaInfo.Type != domain.MediaTypeMovie {
+			seasonAirDates = extractPluginSeasonAirDates(mediaInfo.Extra)
+		}
+		seasons, posSeasons := formatPluginSeasonsWithAirDates(mediaInfo.Seasons, seasonAirDates)
 		res.Seasons = seasons
 		if mediaInfo.NumberOfSeasons > 0 {
 			res.NumberOfSeasons = mediaInfo.NumberOfSeasons
@@ -1930,14 +2017,18 @@ func extractPluginTMDBEpisodeFromExtra(extra map[string]any, key string) *plugin
 }
 
 func buildTMDBMetadataResponse(mtype domain.MediaType, m domain.MediaInfo) *pluginsdk.TMDBMetadataResponse {
-	seasons, posSeasons := formatPluginSeasons(m.Seasons)
-	numSeasons := m.NumberOfSeasons
-	if numSeasons <= 0 {
-		numSeasons = posSeasons
-	}
 	normType := "movie"
 	if mtype == domain.MediaTypeTV || m.Type == domain.MediaTypeTV {
 		normType = "tv"
+	}
+	var seasonAirDates map[int]string
+	if normType == "tv" {
+		seasonAirDates = extractPluginSeasonAirDates(m.Extra)
+	}
+	seasons, posSeasons := formatPluginSeasonsWithAirDates(m.Seasons, seasonAirDates)
+	numSeasons := m.NumberOfSeasons
+	if numSeasons <= 0 {
+		numSeasons = posSeasons
 	}
 	status := ""
 	var nextEp, lastEp *pluginsdk.TMDBEpisodeItem

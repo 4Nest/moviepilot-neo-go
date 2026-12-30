@@ -1318,6 +1318,14 @@ type LocalMediaScrapeResponse struct {
 }
 
 // TMDBMetadataResponse 返回复用宿主 TMDB 缓存与代理查得的元数据（严禁包含 API Key）。
+//
+// Seasons 中每个元素为非敏感单季摘要字典（保持 []map[string]any 向后兼容，也可反序列化为 TMDBSeasonSummary），
+// 标准白名单字段包含：
+//   - season_number (int): 季号（0 表示特别篇）
+//   - episodes ([]int): 该季已知集号列表（预播/待开播季可能为空数组 []）
+//   - episode_count (int): 该季集数
+//   - air_date (string, 可选): 规范化逐季开播日期（YYYY-MM-DD）；TMDB 未提供或日期无效时省略，
+//     绝不回退填入整剧 release_date/first_air_date。
 type TMDBMetadataResponse struct {
 	MediaType        string           `json:"media_type"` // movie | tv
 	TMDBID           int              `json:"tmdb_id"`
@@ -1338,6 +1346,16 @@ type TMDBMetadataResponse struct {
 	NextEpisodeToAir *TMDBEpisodeItem `json:"next_episode_to_air,omitempty"`
 	LastEpisodeToAir *TMDBEpisodeItem `json:"last_episode_to_air,omitempty"`
 	Raw              map[string]any   `json:"raw,omitempty"`
+}
+
+// TMDBSeasonSummary 描述 TMDBMetadataResponse.Seasons 与 MediaRecognizeResponse.Seasons 中的单季摘要强类型视图。
+// AirDate 为可选规范化逐季开播日期（YYYY-MM-DD，omitempty），TMDB 未提供或日期无效时为空字符串并在 JSON 中省略，
+// 绝不回退整剧首播日期。
+type TMDBSeasonSummary struct {
+	SeasonNumber int    `json:"season_number"`
+	Episodes     []int  `json:"episodes,omitempty"`
+	EpisodeCount int    `json:"episode_count"`
+	AirDate      string `json:"air_date,omitempty"`
 }
 
 // TMDBEpisodeItem 描述 TMDB TV 单集公开元数据（严禁包含 API Key 或代理凭据）。
