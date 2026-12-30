@@ -3610,7 +3610,7 @@ func (m *Manager) listConfiguredDirectories(ctx context.Context) ([]pluginsdk.Di
 }
 
 // collectAllowedRoots 按用途收集宿主已配置的本地根目录白名单（供 storage/write 的 library_local / strm_dir
-// 及既有删除路径边界使用，保持写目标专用根目录边界不变，同时拒绝根目录 "/" 与不安全路径）。
+// 使用，保持写目标专用根目录边界不变，同时拒绝根目录 "/" 与不安全路径）。
 func (m *Manager) collectAllowedRoots(ctx context.Context, target string) ([]string, error) {
 	dirs, err := m.listConfiguredDirectories(ctx)
 	if err != nil {

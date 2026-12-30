@@ -1475,32 +1475,12 @@ func (m *Manager) handleHostTransferHistory(w http.ResponseWriter, r *http.Reque
 
 // ---------------- #10：受控存储文件/目录删除安全守卫 ----------------
 
-func (m *Manager) isForbiddenSystemOrConfigPath(cleanAbs string) error {
-	slash := filepath.ToSlash(filepath.Clean(cleanAbs))
-	if slash == "/" || slash == "." || slash == "" {
-		return fmt.Errorf("%w: 禁止删除根目录", ErrStoragePolicyDenied)
-	}
-	for _, pref := range systemSensitiveDeletePrefixes {
-		if slash == pref || strings.HasPrefix(slash, pref+"/") {
-			return fmt.Errorf("%w: 禁止删除系统敏感目录路径 %s", ErrStoragePolicyDenied, slash)
-		}
-	}
-	if cfgDir := strings.TrimSpace(m.cfg.ConfigDir); cfgDir != "" {
-		cleanCfg := filepath.ToSlash(filepath.Clean(cfgDir))
-		if realCfg, err := filepath.EvalSymlinks(cfgDir); err == nil {
-			cleanCfg = filepath.ToSlash(filepath.Clean(realCfg))
-		}
-		if cleanCfg != "/" && (slash == cleanCfg || strings.HasPrefix(slash, cleanCfg+"/")) {
-			return fmt.Errorf("%w: 禁止删除宿主配置目录内路径", ErrStoragePolicyDenied)
-		}
-	}
-	return nil
-}
-
 // validateLocalDeletePath 严格校验本地删除路径：
-// 1) 拒绝空路径、NUL、..、非绝对路径、根路径、系统敏感目录及宿主 ConfigDir；
-// 2) 校验父目录及目标的真实符号链接解析路径必须严格位于宿主已授权目录根内（且绝不能等于授权根目录本身）；
-// 3) 拒绝符号链接本身（严禁通过目录或文件符号链接逃逸删除外部目标）。
+// 1) 拒绝空路径、NUL、..、非绝对路径、根路径、系统敏感目录及宿主配置/数据库/插件目录；
+// 2) 本地允许根目录白名单与 storage/list、storage/read、storage/move 对齐（collectReadableLocalAllowedRoots），
+//    覆盖 Directories 本地目录与已启用下载器本地根，并在根收集阶段经 normalizeAllowedLocalRoot 过滤危险根；
+// 3) 校验目标（含存在性前预检与 Lstat/EvalSymlinks 后复检）绝不能等于任一允许根目录本身，且必须严格位于至少一个允许根目录内；
+// 4) 拒绝符号链接本身（os.Lstat ModeSymlink）及父目录/目标 EvalSymlinks 逃逸。
 func (m *Manager) validateLocalDeletePath(ctx context.Context, rawPath string, expectDir bool) (string, os.FileInfo, error) {
 	if err := rejectUnsafePath(rawPath); err != nil {
 		return "", nil, fmt.Errorf("%w: %v", ErrStoragePolicyDenied, err)
@@ -1509,16 +1489,56 @@ func (m *Manager) validateLocalDeletePath(ctx context.Context, rawPath string, e
 	if !filepath.IsAbs(cleanTarget) {
 		return "", nil, fmt.Errorf("%w: 必须提供绝对路径", ErrStoragePolicyDenied)
 	}
-	if err := m.isForbiddenSystemOrConfigPath(cleanTarget); err != nil {
+	if err := m.isForbiddenLocalStoragePath(cleanTarget); err != nil {
 		return "", nil, err
 	}
 
-	roots, err := m.collectAllowedRoots(ctx, "")
+	roots, err := m.collectReadableLocalAllowedRoots(ctx)
 	if err != nil {
 		return "", nil, err
 	}
 	if len(roots) == 0 {
 		return "", nil, fmt.Errorf("%w: 宿主未配置允许删除的本地下载/媒体/转移根目录", ErrStoragePolicyDenied)
+	}
+
+	checkStrictSubpathOfAllowedRoots := func(candidate string) error {
+		insideStrictSubpath := false
+		for _, root := range roots {
+			realRoot, rErr := resolvePathForRootCheck(root, false)
+			if rErr != nil {
+				continue
+			}
+			realRoot = filepath.Clean(realRoot)
+			if realRoot == "/" {
+				continue
+			}
+			rel, relErr := filepath.Rel(realRoot, candidate)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+				continue
+			}
+			if rel == "." {
+				return fmt.Errorf("%w: 禁止删除已授权根目录本身 %q", ErrStoragePolicyDenied, rawPath)
+			}
+			insideStrictSubpath = true
+		}
+		if !insideStrictSubpath {
+			return fmt.Errorf("%w: 目标路径 %q 不在已授权下载/媒体/转移根目录的严格子路径范围内", ErrStoragePolicyDenied, rawPath)
+		}
+		return nil
+	}
+
+	// 先按最近已存在祖先/符号链接展开做存在性前白名单与敏感路径预检，
+	// 既防止白名单外路径被 404 存在性探测，也在 Lstat 前拦截等于允许根本身及越界路径。
+	preResolved, preErr := resolvePathForRootCheck(cleanTarget, false)
+	if preErr != nil {
+		return "", nil, fmt.Errorf("%w: 解析路径真实位置失败: %v", ErrStoragePolicyDenied, preErr)
+	}
+	preResolved = filepath.Clean(preResolved)
+	if err := m.isForbiddenLocalStoragePath(preResolved); err != nil {
+		return "", nil, err
+	}
+	if err := checkStrictSubpathOfAllowedRoots(preResolved); err != nil {
+		return "", nil, err
 	}
 
 	// 先对目标本身做 Lstat，严禁跟随符号链接
@@ -1544,32 +1564,15 @@ func (m *Manager) validateLocalDeletePath(ctx context.Context, rawPath string, e
 	if perr != nil {
 		return "", nil, fmt.Errorf("%w: 解析父目录真实路径失败: %v", ErrStoragePolicyDenied, perr)
 	}
-	realTarget := filepath.Join(realParent, filepath.Base(cleanTarget))
+	realTarget := filepath.Clean(filepath.Join(realParent, filepath.Base(cleanTarget)))
 	if evalTarget, terr := filepath.EvalSymlinks(cleanTarget); terr == nil {
-		realTarget = evalTarget
+		realTarget = filepath.Clean(evalTarget)
 	}
-	if err := m.isForbiddenSystemOrConfigPath(realTarget); err != nil {
+	if err := m.isForbiddenLocalStoragePath(realTarget); err != nil {
 		return "", nil, err
 	}
-
-	insideStrictSubpath := false
-	for _, root := range roots {
-		realRoot, rErr := resolvePathForRootCheck(root, false)
-		if rErr != nil {
-			continue
-		}
-		if filepath.Clean(realRoot) == "/" {
-			continue
-		}
-		rel, relErr := filepath.Rel(realRoot, realTarget)
-		if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
-			continue
-		}
-		insideStrictSubpath = true
-		break
-	}
-	if !insideStrictSubpath {
-		return "", nil, fmt.Errorf("%w: 目标路径 %q 不在已授权下载/媒体/转移根目录的严格子路径范围内", ErrStoragePolicyDenied, rawPath)
+	if err := checkStrictSubpathOfAllowedRoots(realTarget); err != nil {
+		return "", nil, err
 	}
 
 	return realTarget, linfo, nil
