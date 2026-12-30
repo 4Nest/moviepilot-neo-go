@@ -1050,6 +1050,7 @@ func (c *EmbyJellyfinClient) GetItemsPage(ctx context.Context, parentID string, 
 			BackdropImageTags: backdropTags,
 			HasBackdropTags:   hasBackdropTags,
 			SyncFingerprint:   buildEmbySyncFingerprint(it.DateLastMediaAdded, it.Etag, it.ChildCount, it.RecursiveItemCount),
+			ProviderIDs:       cloneStringMap(it.ProviderIds),
 		})
 	}
 	return items, resp.TotalRecordCount, nil

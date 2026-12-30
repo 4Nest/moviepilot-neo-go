@@ -38,6 +38,86 @@ type MediaServerPresenceResult struct {
 	SeasonEpisodes map[int][]int
 }
 
+// MediaServerPresenceQuery 描述本地 mediaserveritem 快照查询参数（支持通用外部身份与防串台保护）。
+type MediaServerPresenceQuery struct {
+	Type           domain.MediaType
+	TMDBID         int
+	IMDBID         string
+	ExternalSource string
+	ExternalID     string
+	Title          string
+	Year           string
+	Servers        []string
+}
+
+func normalizeDBExternalMediaIdentity(rawSource, rawID string) (string, string) {
+	source := strings.ToLower(strings.TrimSpace(rawSource))
+	id := strings.TrimSpace(rawID)
+	switch source {
+	case "themoviedb", "tmdbid", "tmdb_id":
+		source = "tmdb"
+	case "imdbid", "imdb_id":
+		source = "imdb"
+	case "thetvdb", "tvdbid", "tvdb_id":
+		source = "tvdb"
+	case "doubanid", "douban_id":
+		source = "douban"
+	case "bangumiid", "bangumi_id", "bgm", "bgmid", "bgm_id":
+		source = "bangumi"
+	case "anilistid", "anilist_id":
+		source = "anilist"
+	}
+	if idx := strings.IndexByte(id, ':'); idx > 0 {
+		prefix := strings.ToLower(strings.TrimSpace(id[:idx]))
+		switch prefix {
+		case "themoviedb", "tmdbid", "tmdb_id":
+			prefix = "tmdb"
+		case "imdbid", "imdb_id":
+			prefix = "imdb"
+		case "thetvdb", "tvdbid", "tvdb_id":
+			prefix = "tvdb"
+		case "doubanid", "douban_id":
+			prefix = "douban"
+		case "bangumiid", "bangumi_id", "bgm", "bgmid", "bgm_id":
+			prefix = "bangumi"
+		case "anilistid", "anilist_id":
+			prefix = "anilist"
+		}
+		if prefix != "" && (source == "" || source == prefix) {
+			source = prefix
+			id = strings.TrimSpace(id[idx+1:])
+		}
+	}
+	if source == "" || id == "" {
+		return "", ""
+	}
+	return source, id
+}
+
+func parseExternalIDsFromNoteJSON(raw string) map[string]string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" || !strings.Contains(trimmed, `"ext_ids"`) {
+		return nil
+	}
+	var doc struct {
+		ExtIDs map[string]string `json:"ext_ids"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil || len(doc.ExtIDs) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(doc.ExtIDs))
+	for k, v := range doc.ExtIDs {
+		src, val := normalizeDBExternalMediaIdentity(k, v)
+		if src != "" && val != "" {
+			out[src] = val
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // QueryMediaServerPresence 从本地 mediaserveritem 表高速检索某作品（电影/剧集季集）的存在快照。
 // 可选传入 servers 按媒体服务器实例名筛选（为空则查询全部服务器快照）。
 func (d *DB) QueryMediaServerPresence(
@@ -49,10 +129,51 @@ func (d *DB) QueryMediaServerPresence(
 	year string,
 	servers ...string,
 ) (MediaServerPresenceResult, error) {
+	return d.QueryMediaServerPresenceWithIdentity(ctx, MediaServerPresenceQuery{
+		Type:    mtype,
+		TMDBID:  tmdbID,
+		IMDBID:  imdbID,
+		Title:   title,
+		Year:    year,
+		Servers: servers,
+	})
+}
+
+func escapeSQLLikeBang(raw string) string {
+	r := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+	return r.Replace(raw)
+}
+
+// QueryMediaServerPresenceWithIdentity 从本地 mediaserveritem 表检索某作品的存在快照，
+// 支持 TMDB / IMDb / TVDB / note.ext_ids（douban/bangumi/anilist）精确匹配，并在携带明确外部身份的标题兜底中启用防串台校验。
+func (d *DB) QueryMediaServerPresenceWithIdentity(
+	ctx context.Context,
+	q MediaServerPresenceQuery,
+) (MediaServerPresenceResult, error) {
 	out := MediaServerPresenceResult{SeasonEpisodes: make(map[int][]int)}
 	if d == nil {
 		return out, nil
 	}
+
+	mtype := q.Type
+	tmdbID := q.TMDBID
+	imdbID := strings.TrimSpace(q.IMDBID)
+	extSource, extID := normalizeDBExternalMediaIdentity(q.ExternalSource, q.ExternalID)
+	if extSource == "tmdb" && extID != "" {
+		if tmdbID <= 0 {
+			if parsed, err := strconv.Atoi(extID); err == nil && parsed > 0 {
+				tmdbID = parsed
+			}
+		}
+		extSource, extID = "", ""
+	} else if extSource == "imdb" && extID != "" {
+		if imdbID == "" {
+			imdbID = extID
+		}
+		extSource, extID = "", ""
+	}
+	title := strings.TrimSpace(q.Title)
+	year := strings.TrimSpace(q.Year)
 
 	var typeCond string
 	if mtype == domain.MediaTypeTV {
@@ -65,10 +186,10 @@ func (d *DB) QueryMediaServerPresence(
 		serverCond string
 		serverArgs []any
 	)
-	if len(servers) > 0 {
-		seenSrv := make(map[string]struct{}, len(servers))
-		placeholders := make([]string, 0, len(servers))
-		for _, srv := range servers {
+	if len(q.Servers) > 0 {
+		seenSrv := make(map[string]struct{}, len(q.Servers))
+		placeholders := make([]string, 0, len(q.Servers))
+		for _, srv := range q.Servers {
 			name := strings.TrimSpace(srv)
 			if name == "" {
 				continue
@@ -88,11 +209,11 @@ func (d *DB) QueryMediaServerPresence(
 	}
 
 	queryRows := func(where string, args ...any) (bool, error) {
-		q := `SELECT COALESCE(item_type,''), COALESCE(CAST(seasoninfo AS TEXT),'') FROM mediaserveritem WHERE ` + typeCond + serverCond + ` AND ` + where
+		sqlText := `SELECT COALESCE(item_type,''), COALESCE(CAST(seasoninfo AS TEXT),'') FROM mediaserveritem WHERE ` + typeCond + serverCond + ` AND ` + where
 		fullArgs := make([]any, 0, len(serverArgs)+len(args))
 		fullArgs = append(fullArgs, serverArgs...)
 		fullArgs = append(fullArgs, args...)
-		rows, err := d.Query(ctx, q, fullArgs...)
+		rows, err := d.Query(ctx, sqlText, fullArgs...)
 		if err != nil {
 			return false, err
 		}
@@ -123,21 +244,139 @@ func (d *DB) QueryMediaServerPresence(
 			return out, nil
 		}
 	}
-	if iid := strings.TrimSpace(imdbID); iid != "" {
-		if found, err := queryRows(`LOWER(COALESCE(imdbid,'')) = ?`, strings.ToLower(iid)); err != nil {
+	if imdbID != "" {
+		if found, err := queryRows(`LOWER(COALESCE(imdbid,'')) = ?`, strings.ToLower(imdbID)); err != nil {
 			return out, err
 		} else if found {
 			return out, nil
 		}
 	}
-	if tmdbID <= 0 && strings.TrimSpace(title) != "" {
-		if yr := strings.TrimSpace(year); len(yr) >= 4 {
-			if _, err := queryRows(`LOWER(COALESCE(title,'')) = LOWER(?) AND COALESCE(year,'') = ?`, strings.TrimSpace(title), yr[:4]); err != nil {
-				return out, err
+	if extSource == "tvdb" && extID != "" {
+		if found, err := queryRows(`LOWER(COALESCE(CAST(tvdbid AS TEXT),'')) = ?`, strings.ToLower(extID)); err != nil {
+			return out, err
+		} else if found {
+			return out, nil
+		}
+	}
+	// 非 TMDB/IMDb/TVDB 外部身份（如 douban/bangumi/anilist）：优先从 mediaserveritem.note.ext_ids 精确命中（支持无标题查询）
+	if extSource != "" && extID != "" && extSource != "tvdb" {
+		likePattern := "%" + escapeSQLLikeBang(strings.ToLower(extID)) + "%"
+		sqlText := `SELECT COALESCE(item_type,''), COALESCE(CAST(seasoninfo AS TEXT),''), COALESCE(CAST(note AS TEXT),'')
+			FROM mediaserveritem
+			WHERE ` + typeCond + serverCond + ` AND LOWER(COALESCE(CAST(note AS TEXT),'')) LIKE '%ext_ids%' AND LOWER(COALESCE(CAST(note AS TEXT),'')) LIKE ? ESCAPE '!'`
+		fullArgs := make([]any, 0, len(serverArgs)+1)
+		fullArgs = append(fullArgs, serverArgs...)
+		fullArgs = append(fullArgs, likePattern)
+		rows, err := d.Query(ctx, sqlText, fullArgs...)
+		if err != nil {
+			return out, err
+		}
+		foundExt := false
+		for rows.Next() {
+			var itType, seasonRaw, noteRaw string
+			if serr := rows.Scan(&itType, &seasonRaw, &noteRaw); serr != nil {
+				continue
 			}
+			extIDs := parseExternalIDsFromNoteJSON(noteRaw)
+			if v, ok := extIDs[extSource]; !ok || !strings.EqualFold(v, extID) {
+				continue
+			}
+			foundExt = true
+			out.HasRows = true
+			if mtype == domain.MediaTypeMovie {
+				out.MovieExists = true
+				continue
+			}
+			if parsed := parseSeasonInfoJSON(seasonRaw); len(parsed) > 0 {
+				mergeIntSliceMap(out.SeasonEpisodes, parsed)
+			}
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return out, rowsErr
+		}
+		if foundExt {
+			return out, nil
+		}
+	}
+	if tmdbID <= 0 && title != "" {
+		var (
+			where string
+			args  []any
+		)
+		if len(year) >= 4 {
+			where = `LOWER(COALESCE(title,'')) = LOWER(?) AND COALESCE(year,'') = ?`
+			args = []any{title, year[:4]}
 		} else {
-			if _, err := queryRows(`LOWER(COALESCE(title,'')) = LOWER(?)`, strings.TrimSpace(title)); err != nil {
-				return out, err
+			where = `LOWER(COALESCE(title,'')) = LOWER(?)`
+			args = []any{title}
+		}
+		sqlText := `SELECT COALESCE(item_type,''), COALESCE(CAST(seasoninfo AS TEXT),''), COALESCE(tmdbid,0), COALESCE(imdbid,''), COALESCE(CAST(tvdbid AS TEXT),''), COALESCE(CAST(note AS TEXT),'')
+			FROM mediaserveritem WHERE ` + typeCond + serverCond + ` AND ` + where
+		fullArgs := make([]any, 0, len(serverArgs)+len(args))
+		fullArgs = append(fullArgs, serverArgs...)
+		fullArgs = append(fullArgs, args...)
+		rows, err := d.Query(ctx, sqlText, fullArgs...)
+		if err != nil {
+			return out, err
+		}
+		defer rows.Close()
+
+		type snapshotRow struct {
+			seasonRaw string
+			tmdbID    int
+			imdbID    string
+			tvdbID    string
+			extIDs    map[string]string
+		}
+		var (
+			exactExtRows []snapshotRow
+			fallbackRows []snapshotRow
+		)
+		for rows.Next() {
+			var (
+				itType, seasonRaw, rowIMDB, rowTVDB, noteRaw string
+				rowTMDB                                      int
+			)
+			if serr := rows.Scan(&itType, &seasonRaw, &rowTMDB, &rowIMDB, &rowTVDB, &noteRaw); serr != nil {
+				continue
+			}
+			sr := snapshotRow{
+				seasonRaw: seasonRaw,
+				tmdbID:    rowTMDB,
+				imdbID:    strings.TrimSpace(rowIMDB),
+				tvdbID:    strings.TrimSpace(rowTVDB),
+				extIDs:    parseExternalIDsFromNoteJSON(noteRaw),
+			}
+			if extSource != "" && extID != "" {
+				if v, ok := sr.extIDs[extSource]; ok && strings.EqualFold(v, extID) {
+					exactExtRows = append(exactExtRows, sr)
+					continue
+				}
+				// 防串台保护：携带非 TMDB/IMDb 明确外部身份且未精确命中该身份时，
+				// 跳过已绑定任意权威外部 ID（tmdbid/imdbid/tvdbid/其他 ext_ids）的同名异作品。
+				if sr.tmdbID > 0 || sr.imdbID != "" || sr.tvdbID != "" || len(sr.extIDs) > 0 {
+					continue
+				}
+			}
+			fallbackRows = append(fallbackRows, sr)
+		}
+		if err := rows.Err(); err != nil {
+			return out, err
+		}
+		chosen := fallbackRows
+		if len(exactExtRows) > 0 {
+			chosen = exactExtRows
+		}
+		for _, sr := range chosen {
+			out.HasRows = true
+			if mtype == domain.MediaTypeMovie {
+				out.MovieExists = true
+				continue
+			}
+			if parsed := parseSeasonInfoJSON(sr.seasonRaw); len(parsed) > 0 {
+				mergeIntSliceMap(out.SeasonEpisodes, parsed)
 			}
 		}
 	}
@@ -324,6 +563,165 @@ func isTransferDerivativeVariantPath(rawPath string) bool {
 		return true
 	}
 	return false
+}
+
+// buildTransferExternalIdentitySQLCondition 构造 transferhistory 中外部媒体身份（douban/bangumi/anilist/tvdb/imdb/动态来源）的跨方言强类型 SQL 过滤条件。
+func buildTransferExternalIdentitySQLCondition(extSource, extID string) (string, []any) {
+	src, id := normalizeDBExternalMediaIdentity(extSource, extID)
+	if src == "" || id == "" {
+		return "", nil
+	}
+	lowerID := strings.ToLower(id)
+	prefixedID := src + ":" + lowerID
+	parts := []string{`(LOWER(COALESCE(media_source,'')) = ? AND LOWER(COALESCE(media_id,'')) IN (?, ?))`}
+	args := []any{src, lowerID, prefixedID}
+
+	switch src {
+	case "douban":
+		parts = append(parts, `LOWER(COALESCE(doubanid,'')) = ?`)
+		args = append(args, lowerID)
+	case "imdb":
+		parts = append(parts, `LOWER(COALESCE(imdbid,'')) = ?`)
+		args = append(args, lowerID)
+	case "bangumi":
+		if n, err := strconv.Atoi(id); err == nil && n > 0 {
+			parts = append(parts, `bangumiid = ?`)
+			args = append(args, n)
+		}
+	case "anilist":
+		if n, err := strconv.Atoi(id); err == nil && n > 0 {
+			parts = append(parts, `anilistid = ?`)
+			args = append(args, n)
+		}
+	case "tvdb":
+		if n, err := strconv.Atoi(id); err == nil && n > 0 {
+			parts = append(parts, `tvdbid = ?`)
+			args = append(args, n)
+		}
+	}
+	return "(" + strings.Join(parts, " OR ") + ")", args
+}
+
+// LookupTransferHistoryStandardIDs 从本地 transferhistory 检索外部身份（douban/bangumi/anilist/tvdb 等）最近关联的标准 TMDB/IMDb ID（零外网开销）。
+func (d *DB) LookupTransferHistoryStandardIDs(
+	ctx context.Context,
+	mtype domain.MediaType,
+	extSource string,
+	extID string,
+) (int, string, error) {
+	if d == nil {
+		return 0, "", nil
+	}
+	idCond, idArgs := buildTransferExternalIdentitySQLCondition(extSource, extID)
+	if idCond == "" {
+		return 0, "", nil
+	}
+	typeCond, typeArgs := mediaTypeSQLCondition("type", mtype)
+	q := `SELECT COALESCE(tmdbid,0), COALESCE(imdbid,'') FROM transferhistory
+		WHERE ` + idCond + ` AND ` + typeCond + ` AND (COALESCE(tmdbid,0) > 0 OR COALESCE(imdbid,'') != '')
+		ORDER BY id DESC LIMIT 1`
+	args := make([]any, 0, len(idArgs)+len(typeArgs))
+	args = append(args, idArgs...)
+	args = append(args, typeArgs...)
+	var (
+		tmdbID int
+		imdbID string
+	)
+	err := d.QueryRow(ctx, q, args...).Scan(&tmdbID, &imdbID)
+	if err != nil {
+		return 0, "", nil
+	}
+	return tmdbID, strings.TrimSpace(imdbID), nil
+}
+
+// QueryRecentTransferPresenceByIdentity 按 TMDBID / IMDbID / 外部身份查询指定时间窗内已成功整理入库的记录。
+func (d *DB) QueryRecentTransferPresenceByIdentity(
+	ctx context.Context,
+	mtype domain.MediaType,
+	tmdbID int,
+	imdbID string,
+	extSource string,
+	extID string,
+	since time.Time,
+) (MediaServerPresenceResult, error) {
+	out := MediaServerPresenceResult{SeasonEpisodes: make(map[int][]int)}
+	if d == nil {
+		return out, nil
+	}
+	if tmdbID > 0 {
+		return d.QueryRecentTransferPresence(ctx, mtype, tmdbID, since)
+	}
+	var (
+		idParts []string
+		idArgs  []any
+	)
+	if iid := strings.TrimSpace(imdbID); iid != "" {
+		idParts = append(idParts, `LOWER(COALESCE(imdbid,'')) = ?`)
+		idArgs = append(idArgs, strings.ToLower(iid))
+	}
+	if extCond, extArgs := buildTransferExternalIdentitySQLCondition(extSource, extID); extCond != "" {
+		idParts = append(idParts, extCond)
+		idArgs = append(idArgs, extArgs...)
+	}
+	if len(idParts) == 0 {
+		return out, nil
+	}
+	sinceStr := since.Format("2006-01-02 15:04:05")
+	typeCond, typeArgs := mediaTypeSQLCondition("type", mtype)
+	q := `SELECT COALESCE(seasons,''), COALESCE(episodes,''), COALESCE(dest,''), COALESCE(src,'') FROM transferhistory
+		WHERE status = ? AND (` + strings.Join(idParts, " OR ") + `) AND ` + typeCond + ` AND date >= ?`
+	queryArgs := make([]any, 0, 2+len(idArgs)+len(typeArgs))
+	queryArgs = append(queryArgs, true)
+	queryArgs = append(queryArgs, idArgs...)
+	queryArgs = append(queryArgs, typeArgs...)
+	queryArgs = append(queryArgs, sinceStr)
+	rows, err := d.Query(ctx, q, queryArgs...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sRaw, eRaw, destRaw, srcRaw string
+		if serr := rows.Scan(&sRaw, &eRaw, &destRaw, &srcRaw); serr != nil {
+			continue
+		}
+		if mtype == domain.MediaTypeMovie {
+			out.HasRows = true
+			out.MovieExists = true
+			continue
+		}
+		if isTransferDerivativeVariantPath(destRaw) || isTransferDerivativeVariantPath(srcRaw) {
+			continue
+		}
+		out.HasRows = true
+		season := 1
+		if sm := reTransferSeasonNum.FindStringSubmatch(sRaw); len(sm) >= 2 {
+			if v, cerr := strconv.Atoi(sm[1]); cerr == nil && v >= 0 {
+				season = v
+			}
+		}
+		matches := reTransferEpisodeNum.FindAllStringSubmatch(eRaw, -1)
+		var eps []int
+		for _, em := range matches {
+			startEp, cerr1 := strconv.Atoi(em[1])
+			if cerr1 != nil || startEp <= 0 {
+				continue
+			}
+			endEp := startEp
+			if len(em) >= 3 && em[2] != "" {
+				if v2, cerr2 := strconv.Atoi(em[2]); cerr2 == nil && v2 >= startEp && v2-startEp <= 500 {
+					endEp = v2
+				}
+			}
+			for ep := startEp; ep <= endEp; ep++ {
+				eps = append(eps, ep)
+			}
+		}
+		if len(eps) > 0 {
+			mergeIntSliceMap(out.SeasonEpisodes, map[int][]int{season: eps})
+		}
+	}
+	return out, rows.Err()
 }
 
 // QueryRecentTransferPresence 查询指定时间窗内已成功整理入库的记录（防止刚入库 Emby 尚未扫库时触发重复下载）。

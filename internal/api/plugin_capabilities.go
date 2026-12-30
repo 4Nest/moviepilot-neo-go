@@ -129,8 +129,9 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 	}
 	caps.MediaScrape = &pluginMediaScrapeAdapter{}
 	caps.MediaPresence = &pluginMediaPresenceAdapter{
-		db: deps.DB,
-		ms: deps.MediaServer,
+		db:         deps.DB,
+		ms:         deps.MediaServer,
+		mediaChain: deps.MediaChain,
 	}
 	caps.Metadata = &pluginMetadataAdapter{
 		tmdb:       deps.TMDB,
@@ -1743,9 +1744,42 @@ func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req plugins
 
 // ==================== 3b. 媒体库存在性查询适配器（Emby/Jellyfin 实时 + 本地快照 + 近期整理） ====================
 
+const pluginPresenceIdentityConvertTimeout = 3 * time.Second
+
 type pluginMediaPresenceAdapter struct {
-	db *db.DB
-	ms *mediaserver.Manager
+	db         *db.DB
+	ms         *mediaserver.Manager
+	mediaChain *chain.MediaChain
+}
+
+// resolveExternalIdentityForPresence 在短超时护栏下复用宿主 MediaChain（底层带 24h 缓存与 singleflight）
+// 将 douban/bangumi/anilist/tvdb 等外部身份换算为标准 TMDB/IMDb ID；失败或超时静默降级不阻断主查询。
+func (a *pluginMediaPresenceAdapter) resolveExternalIdentityForPresence(
+	ctx context.Context,
+	extSource string,
+	extID string,
+	mtype domain.MediaType,
+	season *int,
+) (int, string) {
+	if a == nil || a.mediaChain == nil || extSource == "" || extID == "" {
+		return 0, ""
+	}
+	switch extSource {
+	case "douban", "bangumi", "anilist", "tvdb":
+	default:
+		return 0, ""
+	}
+	seasonNum := 0
+	if season != nil && *season > 0 {
+		seasonNum = *season
+	}
+	convCtx, cancel := context.WithTimeout(ctx, pluginPresenceIdentityConvertTimeout)
+	defer cancel()
+	det, err := a.mediaChain.GetDetailWithSeason(convCtx, extSource, extID, mtype, seasonNum)
+	if err != nil || det == nil {
+		return 0, ""
+	}
+	return det.TMDBID, strings.TrimSpace(det.IMDBID)
 }
 
 func mergePluginSeasonEpisodes(dst, src map[int][]int) {
@@ -1794,15 +1828,38 @@ func (a *pluginMediaPresenceAdapter) CheckMediaExists(ctx context.Context, req p
 	year := strings.TrimSpace(req.Year)
 	tmdbID := req.TMDBID
 	imdbID := strings.TrimSpace(req.IMDBID)
+	var extSource, extID string
 	if strings.TrimSpace(req.MediaSource) != "" || strings.TrimSpace(req.MediaID) != "" {
 		normSource, normID := pluginhost.ResolvePluginMediaIdentity(req.MediaSource, req.MediaID, tmdbID, "", 0, 0, imdbID)
-		if tmdbID <= 0 && normSource == "tmdb" && normID != "" {
-			if parsed, err := strconv.Atoi(normID); err == nil && parsed > 0 {
-				tmdbID = parsed
+		normSource = mediaserver.NormalizeExternalMediaSource(normSource)
+		switch normSource {
+		case "tmdb":
+			if tmdbID <= 0 && normID != "" {
+				if parsed, err := strconv.Atoi(normID); err == nil && parsed > 0 {
+					tmdbID = parsed
+				}
+			}
+		case "imdb":
+			if imdbID == "" && normID != "" {
+				imdbID = normID
+			}
+		default:
+			if normSource != "" && normID != "" {
+				extSource = normSource
+				extID = normID
 			}
 		}
-		if imdbID == "" && normSource == "imdb" && normID != "" {
-			imdbID = normID
+	}
+
+	// 1. 本地快路：若仅携带非 TMDB/IMDb 外部身份，先从本地 transferhistory 零外网开销补齐已记录的标准 TMDB/IMDb ID
+	if tmdbID <= 0 && imdbID == "" && extSource != "" && extID != "" && a.db != nil {
+		if mappedTMDB, mappedIMDB, err := a.db.LookupTransferHistoryStandardIDs(ctx, mtype, extSource, extID); err == nil {
+			if mappedTMDB > 0 {
+				tmdbID = mappedTMDB
+			}
+			if mappedIMDB != "" {
+				imdbID = mappedIMDB
+			}
 		}
 	}
 
@@ -1810,34 +1867,80 @@ func (a *pluginMediaPresenceAdapter) CheckMediaExists(ctx context.Context, req p
 	hasConfiguredLiveMS := false
 	var failedServers []string
 	var liveMatchedItems []mediaserver.MediaItem
-	if a.ms != nil {
-		hasConfiguredLiveMS = len(a.ms.ListClients()) > 0
-		live := a.ms.FindMediaPresence(ctx, mtype, tmdbID, imdbID, title, year)
+	applyLivePresence := func(live mediaserver.MediaPresence) {
 		failedServers = live.FailedServers
 		liveMatchedItems = live.MatchedItems
+		liveQueried = live.QueriedAny
 		if live.QueriedAny {
-			liveQueried = true
 			out.QueriedLive = true
 			if live.MovieExists {
 				out.MovieExists = true
 			}
 			mergePluginSeasonEpisodes(out.SeasonEpisodes, live.SeasonEpisodes)
-			if len(failedServers) > 0 && !out.MovieExists && len(out.SeasonEpisodes) == 0 {
-				out.QueryFailed = true
-				out.QueryError = "部分媒体服务器查询失败: " + strings.Join(failedServers, ", ")
-			}
-		} else if hasConfiguredLiveMS {
+		}
+	}
+
+	if a.ms != nil {
+		hasConfiguredLiveMS = len(a.ms.ListClients()) > 0
+		live := a.ms.FindMediaPresenceWithQuery(ctx, mediaserver.MediaPresenceQuery{
+			Type:       mtype,
+			TMDBID:     tmdbID,
+			IMDBID:     imdbID,
+			ExternalID: mediaserver.ExternalMediaID{Source: extSource, ID: extID},
+			Title:      title,
+			Year:       year,
+		})
+		applyLivePresence(live)
+	}
+
+	// 2. 按需受控换算：若携带非 TMDB/IMDb 外部身份且尚无标准 TMDB/IMDb ID 且实时未命中，
+	// 复用宿主 MediaChain（24h 缓存 + 短超时护栏）换算标准 ID；成功补齐后复查实时媒体服或惠及离线快照。
+	hasLiveHit := out.MovieExists || len(out.SeasonEpisodes) > 0 || len(liveMatchedItems) > 0
+	if !hasLiveHit && tmdbID <= 0 && imdbID == "" && extSource != "" && extID != "" {
+		convTMDB, convIMDB := a.resolveExternalIdentityForPresence(ctx, extSource, extID, mtype, req.Season)
+		if convTMDB > 0 {
+			tmdbID = convTMDB
+		}
+		if convIMDB != "" {
+			imdbID = convIMDB
+		}
+		if a.ms != nil && hasConfiguredLiveMS && (tmdbID > 0 || imdbID != "") {
+			live2 := a.ms.FindMediaPresenceWithQuery(ctx, mediaserver.MediaPresenceQuery{
+				Type:       mtype,
+				TMDBID:     tmdbID,
+				IMDBID:     imdbID,
+				ExternalID: mediaserver.ExternalMediaID{Source: extSource, ID: extID},
+				Title:      title,
+				Year:       year,
+			})
+			applyLivePresence(live2)
+		}
+	}
+
+	if liveQueried {
+		if len(failedServers) > 0 && !out.MovieExists && len(out.SeasonEpisodes) == 0 {
 			out.QueryFailed = true
-			if len(failedServers) > 0 {
-				out.QueryError = "实时媒体服务器查询失败: " + strings.Join(failedServers, ", ")
-			} else {
-				out.QueryError = "实时媒体服务器查询失败或不可达"
-			}
+			out.QueryError = "部分媒体服务器查询失败: " + strings.Join(failedServers, ", ")
+		}
+	} else if hasConfiguredLiveMS {
+		out.QueryFailed = true
+		if len(failedServers) > 0 {
+			out.QueryError = "实时媒体服务器查询失败: " + strings.Join(failedServers, ", ")
+		} else {
+			out.QueryError = "实时媒体服务器查询失败或不可达"
 		}
 	}
 
 	if !liveQueried && a.db != nil {
-		if dbPres, err := a.db.QueryMediaServerPresence(ctx, mtype, tmdbID, imdbID, title, year); err == nil {
+		if dbPres, err := a.db.QueryMediaServerPresenceWithIdentity(ctx, db.MediaServerPresenceQuery{
+			Type:           mtype,
+			TMDBID:         tmdbID,
+			IMDBID:         imdbID,
+			ExternalSource: extSource,
+			ExternalID:     extID,
+			Title:          title,
+			Year:           year,
+		}); err == nil {
 			if dbPres.MovieExists {
 				out.MovieExists = true
 			}
@@ -1850,12 +1953,12 @@ func (a *pluginMediaPresenceAdapter) CheckMediaExists(ctx context.Context, req p
 		}
 	}
 
-	if a.db != nil && tmdbID > 0 {
+	if a.db != nil && (tmdbID > 0 || imdbID != "" || (extSource != "" && extID != "")) {
 		window := 48 * time.Hour
 		if liveQueried {
 			window = 2 * time.Hour
 		}
-		if tfPres, err := a.db.QueryRecentTransferPresence(ctx, mtype, tmdbID, time.Now().Add(-window)); err == nil {
+		if tfPres, err := a.db.QueryRecentTransferPresenceByIdentity(ctx, mtype, tmdbID, imdbID, extSource, extID, time.Now().Add(-window)); err == nil {
 			if tfPres.MovieExists {
 				out.MovieExists = true
 			}

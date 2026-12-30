@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -119,24 +120,41 @@ type LibraryItemsResult struct {
 
 // MediaItem 描述同步入本地 mediaserveritem 表的媒体条目（TVDBID 严格为 string 兼容 VARCHAR）。
 type MediaItem struct {
-	Server            string        `json:"server"`
-	LibraryID         string        `json:"library"`
-	ItemID            string        `json:"item_id"`
-	ItemType          string        `json:"item_type"`
-	Title             string        `json:"title"`
-	OriginalTitle     string        `json:"original_title,omitempty"`
-	Year              string        `json:"year,omitempty"`
-	TMDBID            int           `json:"tmdbid,omitempty"`
-	IMDBID            string        `json:"imdbid,omitempty"`
-	TVDBID            string        `json:"tvdbid,omitempty"`
-	Path              string        `json:"path,omitempty"`
-	SeasonInfo        map[int][]int `json:"seasoninfo,omitempty"`
-	Overview          string        `json:"overview,omitempty"`
-	VoteAverage       float64       `json:"vote_average,omitempty"`
-	PrimaryImageTag   string        `json:"primary_image_tag,omitempty"`
-	BackdropImageTags []string      `json:"backdrop_image_tags,omitempty"`
-	HasBackdropTags   bool          `json:"-"` // 上游显式返回 BackdropImageTags 字段（含空数组）时为 true
-	SyncFingerprint   string        `json:"-"` // 仅用于增量全库同步比对，不落库序列化
+	Server            string            `json:"server"`
+	LibraryID         string            `json:"library"`
+	ItemID            string            `json:"item_id"`
+	ItemType          string            `json:"item_type"`
+	Title             string            `json:"title"`
+	OriginalTitle     string            `json:"original_title,omitempty"`
+	Year              string            `json:"year,omitempty"`
+	TMDBID            int               `json:"tmdbid,omitempty"`
+	IMDBID            string            `json:"imdbid,omitempty"`
+	TVDBID            string            `json:"tvdbid,omitempty"`
+	Path              string            `json:"path,omitempty"`
+	SeasonInfo        map[int][]int     `json:"seasoninfo,omitempty"`
+	Overview          string            `json:"overview,omitempty"`
+	VoteAverage       float64           `json:"vote_average,omitempty"`
+	PrimaryImageTag   string            `json:"primary_image_tag,omitempty"`
+	BackdropImageTags []string          `json:"backdrop_image_tags,omitempty"`
+	HasBackdropTags   bool              `json:"-"` // 上游显式返回 BackdropImageTags 字段（含空数组）时为 true
+	SyncFingerprint   string            `json:"-"` // 仅用于增量全库同步比对，不落库序列化
+	ProviderIDs       map[string]string `json:"-"` // 媒体服原始 ProviderIds 快照（供外部 ID 精确匹配、防串台校验与离线 ext_ids 归档）
+}
+
+// ExternalMediaID 表示一个归一化的外部媒体身份（如 douban/bangumi/anilist/tvdb/tmdb/imdb）。
+type ExternalMediaID struct {
+	Source string
+	ID     string
+}
+
+// MediaPresenceQuery 描述媒体服务器实时查重的完整参数（向后兼容 TMDB/IMDb/标题年份，并支持通用外部 Provider 身份）。
+type MediaPresenceQuery struct {
+	Type       domain.MediaType
+	TMDBID     int
+	IMDBID     string
+	ExternalID ExternalMediaID
+	Title      string
+	Year       string
 }
 
 // MediaPresence 描述单部作品在实时媒体服务器中的存在性快照。
@@ -391,6 +409,11 @@ type MediaPresenceFinder interface {
 	FindMediaPresence(ctx context.Context, mtype domain.MediaType, tmdbID int, imdbID, title, year string) (MediaPresence, error)
 }
 
+// MediaPresenceQueryFinder 可选扩展接口：支持携带通用外部身份（douban/bangumi/anilist/tvdb 等）实时探测媒体库存在状态。
+type MediaPresenceQueryFinder interface {
+	FindMediaPresenceWithQuery(ctx context.Context, q MediaPresenceQuery) (MediaPresence, error)
+}
+
 // MediaLibrarySyncer 定义媒体服务器全库条目与剧集季集拉取能力（Emby / Jellyfin / Plex 统一实现）。
 type MediaLibrarySyncer interface {
 	ListAllMediaItemsWithSeasons(ctx context.Context) ([]MediaItem, error)
@@ -492,6 +515,9 @@ func BuildMediaItemNoteJSON(item MediaItem) string {
 		if fp := strings.TrimSpace(item.SyncFingerprint); fp != "" {
 			note["sync_fp"] = fp
 		}
+	}
+	if extIDs := extractKnownExternalProviderIDs(item.ProviderIDs); len(extIDs) > 0 {
+		note["ext_ids"] = extIDs
 	}
 	if len(note) == 0 {
 		return ""
@@ -782,6 +808,213 @@ func lookupProviderID(ids map[string]string, want string) string {
 		}
 	}
 	return ""
+}
+
+// NormalizeExternalMediaSource 规范化外部媒体来源名称（如 themoviedb->tmdb、bgm->bangumi、douban_id->douban）。
+func NormalizeExternalMediaSource(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || strings.Contains(s, "://") || strings.Contains(s, "..") {
+		return ""
+	}
+	switch s {
+	case "tmdb", "themoviedb", "tmdbid", "tmdb_id":
+		return "tmdb"
+	case "imdb", "imdbid", "imdb_id":
+		return "imdb"
+	case "tvdb", "thetvdb", "tvdbid", "tvdb_id":
+		return "tvdb"
+	case "douban", "doubanid", "douban_id":
+		return "douban"
+	case "bangumi", "bangumiid", "bangumi_id", "bgm", "bgmid", "bgm_id":
+		return "bangumi"
+	case "anilist", "anilistid", "anilist_id":
+		return "anilist"
+	}
+	if len(s) > 64 || s[0] == '.' || s[len(s)-1] == '.' {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+		if !ok {
+			return ""
+		}
+	}
+	return s
+}
+
+func sanitizeExternalMediaIDValue(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 || strings.Contains(s, "://") || strings.ContainsAny(s, " \t\r\n/?#&=") {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return ""
+		}
+	}
+	return s
+}
+
+func normalizeExternalMediaID(ext ExternalMediaID) (string, string) {
+	source := NormalizeExternalMediaSource(ext.Source)
+	id := sanitizeExternalMediaIDValue(ext.ID)
+	if idx := strings.IndexByte(id, ':'); idx > 0 {
+		if prefix := NormalizeExternalMediaSource(id[:idx]); prefix != "" {
+			if source == "" {
+				source = prefix
+			}
+			if source == prefix {
+				id = sanitizeExternalMediaIDValue(id[idx+1:])
+			}
+		}
+	}
+	if source == "" || id == "" {
+		return "", ""
+	}
+	return source, id
+}
+
+func providerIDAliasKeys(normSource string) []string {
+	switch normSource {
+	case "douban":
+		return []string{"Douban", "DoubanId", "Douban_Id"}
+	case "bangumi":
+		return []string{"Bangumi", "BangumiId", "Bangumi_Id", "Bgm", "BgmId", "Bgm_Id"}
+	case "anilist":
+		return []string{"AniList", "AniListId", "AniList_Id"}
+	case "tvdb":
+		return []string{"Tvdb", "TheTvdb", "TvdbId", "Tvdb_Id"}
+	case "tmdb":
+		return []string{"Tmdb", "TheMovieDb", "TmdbId", "Tmdb_Id"}
+	case "imdb":
+		return []string{"Imdb", "ImdbId", "Imdb_Id"}
+	default:
+		if normSource == "" {
+			return nil
+		}
+		return []string{normSource}
+	}
+}
+
+// lookupExternalProviderID 大小写不敏感且兼容常见别名键名地从 ProviderIds 提取指定规范来源的外部 ID。
+func lookupExternalProviderID(ids map[string]string, normSource string) string {
+	if len(ids) == 0 || normSource == "" {
+		return ""
+	}
+	for _, key := range providerIDAliasKeys(normSource) {
+		if v := lookupProviderID(ids, key); v != "" {
+			if idx := strings.IndexByte(v, ':'); idx > 0 {
+				if prefix := NormalizeExternalMediaSource(v[:idx]); prefix == normSource {
+					v = strings.TrimSpace(v[idx+1:])
+				}
+			}
+			if v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func cloneStringMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		tk := strings.TrimSpace(k)
+		tv := strings.TrimSpace(v)
+		if tk != "" && tv != "" {
+			out[tk] = tv
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func extractKnownExternalProviderIDs(ids map[string]string) map[string]string {
+	if len(ids) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, src := range []string{"douban", "bangumi", "anilist"} {
+		if v := sanitizeExternalMediaIDValue(lookupExternalProviderID(ids, src)); v != "" {
+			if out == nil {
+				out = make(map[string]string, 3)
+			}
+			out[src] = v
+		}
+	}
+	return out
+}
+
+func mediaItemHasAnyExternalIdentity(it MediaItem) bool {
+	if it.TMDBID > 0 || strings.TrimSpace(it.IMDBID) != "" || strings.TrimSpace(it.TVDBID) != "" {
+		return true
+	}
+	for _, v := range it.ProviderIDs {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func mediaItemMatchesExternalID(it MediaItem, normSource, normID string) bool {
+	if normSource == "" || normID == "" {
+		return false
+	}
+	switch normSource {
+	case "tmdb":
+		if it.TMDBID > 0 && strconv.Itoa(it.TMDBID) == normID {
+			return true
+		}
+	case "imdb":
+		if strings.TrimSpace(it.IMDBID) != "" && strings.EqualFold(strings.TrimSpace(it.IMDBID), normID) {
+			return true
+		}
+	case "tvdb":
+		if strings.TrimSpace(it.TVDBID) != "" && strings.EqualFold(strings.TrimSpace(it.TVDBID), normID) {
+			return true
+		}
+	}
+	if got := lookupExternalProviderID(it.ProviderIDs, normSource); got != "" {
+		return strings.EqualFold(got, normID)
+	}
+	return false
+}
+
+// mediaItemHasConflictingIdentity 在标题模糊兜底阶段执行防串台判定：
+//  1. 显式 TMDB / IMDb 身份冲突时直接拒绝；
+//  2. 显式通用外部身份（如 douban/bangumi/anilist/tvdb）同源冲突时直接拒绝；
+//  3. 当请求仅携带非 TMDB/IMDb 外部身份（tmdbID <= 0 且 imdbID == ""）且未精确命中该外部 ID 时，
+//     拒绝任何已刮削出权威外部身份（TMDB/IMDb/TVDB 或其他 ProviderIds）的候选条目，防止同名异作品串台。
+func mediaItemHasConflictingIdentity(it MediaItem, tmdbID int, imdbID, extSource, extID string) bool {
+	if tmdbID > 0 && it.TMDBID > 0 && it.TMDBID != tmdbID {
+		return true
+	}
+	wantIMDB := strings.TrimSpace(imdbID)
+	if wantIMDB != "" && strings.TrimSpace(it.IMDBID) != "" && !strings.EqualFold(strings.TrimSpace(it.IMDBID), wantIMDB) {
+		return true
+	}
+	if extSource != "" && extID != "" {
+		if mediaItemMatchesExternalID(it, extSource, extID) {
+			return false
+		}
+		if got := lookupExternalProviderID(it.ProviderIDs, extSource); got != "" && !strings.EqualFold(got, extID) {
+			return true
+		}
+		if extSource == "tvdb" && strings.TrimSpace(it.TVDBID) != "" && !strings.EqualFold(strings.TrimSpace(it.TVDBID), extID) {
+			return true
+		}
+		if tmdbID <= 0 && wantIMDB == "" && mediaItemHasAnyExternalIdentity(it) {
+			return true
+		}
+	}
+	return false
 }
 
 // lookupProviderIDAny 大小写不敏感地从 map[string]any（如 Webhook JSON）提取外部 ID。
