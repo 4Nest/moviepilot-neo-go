@@ -1571,12 +1571,15 @@ func (s *DBTransferHistoryStore) InsertTransferHistory(ctx context.Context, rec 
 		q := `INSERT INTO transferhistory (
 			src, src_storage, src_fileitem, dest, dest_storage, dest_fileitem,
 			mode, type, category, title, year,
-			tmdbid, imdbid, seasons, episodes, episode_group, image, download_hash, status, errmsg, date
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+			tmdbid, imdbid, doubanid, bangumiid, anilistid, media_source, media_id,
+			seasons, episodes, episode_group, image, download_hash, status, errmsg, date
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 		args := []any{
 			rec.Src, rec.SrcStorage, srcItemJSON, rec.Dest, rec.DestStorage, destItemJSON,
 			rec.Mode, string(rec.Type), strings.TrimSpace(rec.Category), rec.Title, rec.Year,
-			rec.TMDBID, rec.IMDBID, rec.Seasons, rec.Episodes, strings.TrimSpace(rec.EpisodeGroup), strings.TrimSpace(rec.Image),
+			rec.TMDBID, strings.TrimSpace(rec.IMDBID), strings.TrimSpace(rec.DoubanID),
+			rec.BangumiID, rec.AniListID, strings.TrimSpace(rec.MediaSource), strings.TrimSpace(rec.MediaID),
+			rec.Seasons, rec.Episodes, strings.TrimSpace(rec.EpisodeGroup), strings.TrimSpace(rec.Image),
 			strings.ToLower(strings.TrimSpace(rec.DownloadHash)),
 			rec.Status, rec.ErrMsg, rec.Date,
 		}

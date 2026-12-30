@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -291,6 +292,10 @@ type TransferCompleteEventPayload struct {
 	IMDBID        string              `json:"imdb_id,omitempty"`
 	DoubanID      string              `json:"douban_id,omitempty"`
 	BangumiID     int                 `json:"bangumi_id,omitempty"`
+	AniListID     int                 `json:"anilist_id,omitempty"`
+	MediaSource   string              `json:"media_source,omitempty"`
+	MediaID       string              `json:"media_id,omitempty"`
+	EpisodeGroup  string              `json:"episode_group,omitempty"`
 	Image         string              `json:"image,omitempty"`
 }
 
@@ -336,6 +341,11 @@ type TransferHistoryRecord struct {
 	Year         string           `json:"year"`
 	TMDBID       int              `json:"tmdbid"`
 	IMDBID       string           `json:"imdbid"`
+	DoubanID     string           `json:"doubanid,omitempty"`
+	BangumiID    int              `json:"bangumiid,omitempty"`
+	AniListID    int              `json:"anilistid,omitempty"`
+	MediaSource  string           `json:"media_source,omitempty"`
+	MediaID      string           `json:"media_id,omitempty"`
 	Seasons      string           `json:"seasons"`
 	Episodes     string           `json:"episodes"`
 	EpisodeGroup string           `json:"episode_group,omitempty"`
@@ -2875,6 +2885,7 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 		Season:         task.Season,
 		Episode:        singleEpisode,
 		Episodes:       append([]int(nil), task.Episodes...),
+		EpisodeGroup:   resolveTransferTaskEpisodeGroup(task),
 		VersionID:      task.VersionID,
 		ContentVariant: variant,
 		DownloadHash:   strings.ToLower(strings.TrimSpace(task.DownloadHash)),
@@ -2901,6 +2912,7 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 		TorrentTitle:  torrentTitle,
 	}
 	if task.Media != nil {
+		mediaSource, mediaID, anilistID := resolveTransferMediaIdentity(task.Media)
 		payload.TMDBID = task.Media.TMDBID
 		payload.Title = task.Media.Title
 		payload.OriginalTitle = strings.TrimSpace(task.Media.OriginalTitle)
@@ -2912,9 +2924,170 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 		payload.IMDBID = strings.TrimSpace(task.Media.IMDBID)
 		payload.DoubanID = strings.TrimSpace(task.Media.DoubanID)
 		payload.BangumiID = task.Media.BangumiID
+		payload.AniListID = anilistID
+		payload.MediaSource = mediaSource
+		payload.MediaID = mediaID
 		payload.Image = firstNonEmptyStr(task.Media.BackdropPath, task.Media.PosterPath)
 	}
 	return payload
+}
+
+// resolveTransferTaskEpisodeGroup 从内存中已有的整理任务、解析结果或媒体元数据提取公开 episode_group 标识（零额外 IO）。
+func resolveTransferTaskEpisodeGroup(task TransferTask) string {
+	if eg := strings.TrimSpace(task.EpisodeGroup); eg != "" {
+		return eg
+	}
+	if task.Parsed != nil {
+		if eg := strings.TrimSpace(task.Parsed.EpisodeGroup); eg != "" {
+			return eg
+		}
+	}
+	if task.Media != nil {
+		if eg := strings.TrimSpace(task.Media.EpisodeGroup); eg != "" {
+			return eg
+		}
+	}
+	return ""
+}
+
+func extractTransferMediaAniListID(m *domain.MediaInfo) int {
+	if m == nil || len(m.Extra) == 0 {
+		return 0
+	}
+	raw := m.Extra["anilist_id"]
+	if raw == nil {
+		raw = m.Extra["anilistid"]
+	}
+	switch v := raw.(type) {
+	case int:
+		if v > 0 {
+			return v
+		}
+	case int32:
+		if v > 0 {
+			return int(v)
+		}
+	case int64:
+		if v > 0 {
+			return int(v)
+		}
+	case uint:
+		if v > 0 {
+			return int(v)
+		}
+	case uint64:
+		if v > 0 {
+			return int(v)
+		}
+	case float64:
+		if v > 0 {
+			return int(v)
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n > 0 {
+			return int(n)
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func normalizeTransferMediaSource(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "themoviedb", "tmdb":
+		return "tmdb"
+	default:
+		return s
+	}
+}
+
+// resolveTransferMediaIdentity 从内存 MediaInfo 确定性提取规范 (media_source, media_id, anilist_id)（零额外 IO）：
+// 优先保留显式主身份（如 douban/bangumi/anilist 等非 TMDB 来源），避免被辅助 tmdbid 覆盖；
+// 缺省时按宿主统一优先级回退：tmdbid > doubanid > bangumiid > anilistid > imdbid。
+func resolveTransferMediaIdentity(m *domain.MediaInfo) (string, string, int) {
+	if m == nil {
+		return "", "", 0
+	}
+	anilistID := extractTransferMediaAniListID(m)
+	rawSource := strings.TrimSpace(m.Source)
+	rawID := ""
+	if len(m.Extra) > 0 {
+		if rawSource == "" {
+			if s, ok := m.Extra["media_source"].(string); ok {
+				rawSource = strings.TrimSpace(s)
+			}
+		}
+		if s, ok := m.Extra["media_id"].(string); ok && strings.TrimSpace(s) != "" {
+			rawID = strings.TrimSpace(s)
+		} else if s, ok := m.Extra["mediaid"].(string); ok && strings.TrimSpace(s) != "" {
+			rawID = strings.TrimSpace(s)
+		}
+	}
+	source := normalizeTransferMediaSource(rawSource)
+	if idx := strings.IndexByte(rawID, ':'); idx > 0 {
+		if prefix := normalizeTransferMediaSource(rawID[:idx]); prefix != "" {
+			if source == "" {
+				source = prefix
+			}
+			rawID = strings.TrimSpace(rawID[idx+1:])
+		}
+	}
+	if source != "" && rawID != "" {
+		return source, rawID, anilistID
+	}
+
+	doubanID := strings.TrimSpace(m.DoubanID)
+	imdbID := strings.TrimSpace(m.IMDBID)
+	tvdbID := strings.TrimSpace(m.TVDBID)
+	if source != "" {
+		switch source {
+		case "tmdb":
+			if m.TMDBID > 0 {
+				return "tmdb", strconv.Itoa(m.TMDBID), anilistID
+			}
+		case "douban":
+			if doubanID != "" {
+				return "douban", doubanID, anilistID
+			}
+		case "bangumi":
+			if m.BangumiID > 0 {
+				return "bangumi", strconv.Itoa(m.BangumiID), anilistID
+			}
+		case "anilist":
+			if anilistID > 0 {
+				return "anilist", strconv.Itoa(anilistID), anilistID
+			}
+		case "imdb":
+			if imdbID != "" {
+				return "imdb", imdbID, anilistID
+			}
+		case "tvdb":
+			if tvdbID != "" {
+				return "tvdb", tvdbID, anilistID
+			}
+		}
+	}
+
+	if m.TMDBID > 0 {
+		return "tmdb", strconv.Itoa(m.TMDBID), anilistID
+	}
+	if doubanID != "" {
+		return "douban", doubanID, anilistID
+	}
+	if m.BangumiID > 0 {
+		return "bangumi", strconv.Itoa(m.BangumiID), anilistID
+	}
+	if anilistID > 0 {
+		return "anilist", strconv.Itoa(anilistID), anilistID
+	}
+	if imdbID != "" {
+		return "imdb", imdbID, anilistID
+	}
+	return "", "", anilistID
 }
 
 // EvalManualEpisodeOffset 评估手动整理传入的集数偏移公式（复用订阅偏移引擎）。
@@ -2925,10 +3098,7 @@ func EvalManualEpisodeOffset(expr string, ep int) (int, bool) {
 // BuildTransferHistoryRecord 根据整理任务与结果构造兼容存量 transferhistory 21 表的记录对象。
 func BuildTransferHistoryRecord(task TransferTask, destPath, destStorage string, ok bool, errMsg string) *TransferHistoryRecord {
 	srcStorage := firstNonEmptyStr(task.SrcStorage, "local")
-	epGroup := strings.TrimSpace(task.EpisodeGroup)
-	if epGroup == "" && task.Parsed != nil {
-		epGroup = strings.TrimSpace(task.Parsed.EpisodeGroup)
-	}
+	epGroup := resolveTransferTaskEpisodeGroup(task)
 	rec := &TransferHistoryRecord{
 		Src:          task.SrcPath,
 		SrcStorage:   srcStorage,
@@ -2943,12 +3113,18 @@ func BuildTransferHistoryRecord(task TransferTask, destPath, destStorage string,
 	}
 	isMovie := false
 	if task.Media != nil {
+		mediaSource, mediaID, anilistID := resolveTransferMediaIdentity(task.Media)
 		rec.Type = task.Media.Type
 		rec.Category = strings.TrimSpace(task.Media.Category)
 		rec.Title = task.Media.Title
 		rec.Year = task.Media.Year
 		rec.TMDBID = task.Media.TMDBID
-		rec.IMDBID = task.Media.IMDBID
+		rec.IMDBID = strings.TrimSpace(task.Media.IMDBID)
+		rec.DoubanID = strings.TrimSpace(task.Media.DoubanID)
+		rec.BangumiID = task.Media.BangumiID
+		rec.AniListID = anilistID
+		rec.MediaSource = mediaSource
+		rec.MediaID = mediaID
 		rec.Image = strings.TrimSpace(task.Media.PosterPath)
 		isMovie = task.Media.Type == domain.MediaTypeMovie
 	}

@@ -504,6 +504,28 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 		if subID < 0 {
 			subID = 0
 		}
+		tmdbID := int(anyToInt64(firstAny(in["tmdb_id"], in["tmdbid"])))
+		if tmdbID < 0 {
+			tmdbID = 0
+		}
+		bangumiID := int(anyToInt64(firstAny(in["bangumi_id"], in["bangumiid"])))
+		if bangumiID < 0 {
+			bangumiID = 0
+		}
+		anilistID := int(anyToInt64(firstAny(in["anilist_id"], in["anilistid"])))
+		if anilistID < 0 {
+			anilistID = 0
+		}
+		mediaSource, mediaID := ResolvePluginMediaIdentity(
+			anyToString(in["media_source"]),
+			anyToString(firstAny(in["media_id"], in["mediaid"])),
+			tmdbID,
+			anyToString(firstAny(in["douban_id"], in["doubanid"])),
+			bangumiID,
+			anilistID,
+			anyToString(firstAny(in["imdb_id"], in["imdbid"])),
+		)
+		episodeGroup := SanitizePluginEpisodeGroup(anyToString(in["episode_group"]))
 		dto := pluginsdk.TransferCompleteEventData{
 			TransferID:   anyToInt64(firstAny(in["transfer_id"], in["id"])),
 			SubscribeID:  subID,
@@ -517,10 +539,13 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 			Title:        anyToString(in["title"]),
 			Year:         anyToString(in["year"]),
 			MediaType:    anyToString(firstAny(in["media_type"], in["type"])),
-			TMDBID:       int(anyToInt64(firstAny(in["tmdb_id"], in["tmdbid"]))),
+			TMDBID:       tmdbID,
+			MediaSource:  mediaSource,
+			MediaID:      mediaID,
 			Season:       anyToIntPtr(in["season"]),
 			Episode:      episodePtr,
 			Episodes:     episodes,
+			EpisodeGroup: episodeGroup,
 			Success:      anyToBoolDefault(in["success"], anyToBoolDefault(in["status"], true)),
 		}
 		pk := ""
