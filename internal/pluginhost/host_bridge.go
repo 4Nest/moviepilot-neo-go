@@ -2964,7 +2964,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		if err := validateExternalFetchURL(r.Context(), req.URL); err != nil {
+		if err := validateExternalFetchURLOpts(r.Context(), req.URL, req.UseProxy); err != nil {
 			writeBridgePolicyDenied(w, err.Error())
 			return
 		}
@@ -5006,6 +5006,12 @@ func validateExternalIP(ctx context.Context, ip net.IP) error {
 // validateExternalFetchURL 对插件委托宿主代发或插件源拉取的外网 HTTP 请求执行 SSRF 护栏校验：
 // 仅允许 http/https，禁止内嵌账密、localhost、非规范数字 IPv4 与未在 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES 白名单内的回环/RFC1918 私网/CGNAT/链路本地（含 IMDS 169.254.169.254）地址。
 func validateExternalFetchURL(ctx context.Context, rawURL string) error {
+	return validateExternalFetchURLOpts(ctx, rawURL, false)
+}
+
+// validateExternalFetchURLOpts 在 deferDNSToProxy=true 时对域名目标跳过本地 DNS 解析（交给显式 HTTP/SOCKS 代理），
+// 仍拦截字面私网/回环 IP、localhost 族域名与非规范数字 IP。
+func validateExternalFetchURLOpts(ctx context.Context, rawURL string, deferDNSToProxy bool) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return fmt.Errorf("无效请求地址: %w", err)
@@ -5031,6 +5037,9 @@ func validateExternalFetchURL(ctx context.Context, rawURL string) error {
 	if domain.IsNonCanonicalNumericIPv4Host(host) {
 		return fmt.Errorf("SSRF 安全策略拦截：禁止非规范数字 IP 主机名 %q", u.Hostname())
 	}
+	if deferDNSToProxy {
+		return nil
+	}
 	resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	ips, rerr := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
@@ -5045,8 +5054,6 @@ func validateExternalFetchURL(ctx context.Context, rawURL string) error {
 	return nil
 }
 
-// normalizeHostProxyURL 校验并规范化插件宿主网络代理地址。
-// 支持 http://、https://、socks5://、socks5h:// 以及无协议前缀的 host:port（默认补全 http://）。
 func normalizeHostProxyURL(raw string) (*url.URL, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {

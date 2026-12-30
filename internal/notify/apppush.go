@@ -65,6 +65,17 @@ func isNonCanonicalNumericIPv4Host(lowHost string) bool {
 
 // ValidateExternalURL 校验推送目标 URL 合法性并阻断内网/元数据/回环 SSRF 目标。
 func ValidateExternalURL(ctx context.Context, rawURL string, allowPrivate bool) error {
+	return validateExternalURL(ctx, rawURL, allowPrivate, false)
+}
+
+// ValidateExternalURLDeferDNS 与 ValidateExternalURL 相同，但对域名目标跳过本地 DNS 解析。
+// 供 NetFetch 在 UseProxy=true 且将走显式代理时使用：字面私网/回环 IP、localhost 族域名与
+// 非规范数字 IP 仍拦截，域名解析交给远端代理，避免本地 DNS 污染或失败误杀代理请求。
+func ValidateExternalURLDeferDNS(ctx context.Context, rawURL string, allowPrivate bool) error {
+	return validateExternalURL(ctx, rawURL, allowPrivate, true)
+}
+
+func validateExternalURL(ctx context.Context, rawURL string, allowPrivate bool, deferDNSToProxy bool) error {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return errors.New("推送目标 URL 不能为空")
@@ -106,12 +117,14 @@ func ValidateExternalURL(ctx context.Context, rawURL string, allowPrivate bool) 
 		}
 		return nil
 	}
-	// 显式阻断八进制/十六进制/十进制整数等非规范 IPv4 字面量（如 0177.0.0.1、2130706433、0x7f000001、127.1）
 	if isNonCanonicalNumericIPv4Host(lowHost) {
 		return fmt.Errorf("%w: 禁止非规范数字 IP 主机名 %q", ErrSSRFBlocked, host)
 	}
 
-	// DNS 解析后逐一校验全部返回 IP
+	if deferDNSToProxy {
+		return nil
+	}
+
 	resolver := net.DefaultResolver
 	addrs, err := resolver.LookupIPAddr(ctx, host)
 	if err != nil {
@@ -128,9 +141,6 @@ func ValidateExternalURL(ctx context.Context, rawURL string, allowPrivate bool) 
 	return nil
 }
 
-// NewSSRFSafeHTTPClient 构造在建连阶段复检解析 IP（防 DNS Rebinding）的直连安全 HTTP 客户端。
-// 显式将 Proxy 设为 nil，避免宿主机 HTTP_PROXY/HTTPS_PROXY 指向本机回环或私网代理时触发 DialContext 的 SSRF 自拦截；
-// 需走显式代理的链路应由调用方自行构造带 http.ProxyURL 与 CheckRedirect 外网校验的客户端。
 func NewSSRFSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
 	if timeout <= 0 {
 		timeout = 15 * time.Second

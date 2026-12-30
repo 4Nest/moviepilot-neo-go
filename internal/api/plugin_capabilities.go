@@ -4968,23 +4968,11 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 		timeout = 30 * time.Second
 	}
 
-	if err := notify.ValidateExternalURL(ctx, req.URL, a.allowPrivateForTest); err != nil {
-		return nil, err
-	}
-
 	followRedirects := req.ShouldFollowRedirects()
-	checkRedirect := func(r *http.Request, via []*http.Request) error {
-		if !followRedirects {
-			return http.ErrUseLastResponse
-		}
-		if len(via) >= 5 {
-			return errors.New("重定向次数过多")
-		}
-		return notify.ValidateExternalURL(r.Context(), r.URL.String(), a.allowPrivateForTest)
-	}
 
 	var cli *http.Client
 	var closeIdle func()
+	deferDNSToProxy := false
 	if req.UseProxy && a.proxyURLProvider != nil {
 		if rawProxy := strings.TrimSpace(a.proxyURLProvider(ctx)); rawProxy != "" {
 			pu, err := domain.ParseStrictProxyURL(rawProxy)
@@ -4994,6 +4982,7 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 				}
 				return nil, err
 			}
+			deferDNSToProxy = true
 			tr := &http.Transport{
 				Proxy:                 http.ProxyURL(pu),
 				ForceAttemptHTTP2:     true,
@@ -5003,20 +4992,37 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 				ResponseHeaderTimeout: timeout,
 			}
 			cli = &http.Client{
-				Transport:     tr,
-				Timeout:       timeout,
-				CheckRedirect: checkRedirect,
+				Transport: tr,
+				Timeout:   timeout,
 			}
 			closeIdle = tr.CloseIdleConnections
 		}
 	}
+
+	validateURL := notify.ValidateExternalURL
+	if deferDNSToProxy {
+		validateURL = notify.ValidateExternalURLDeferDNS
+	}
+	if err := validateURL(ctx, req.URL, a.allowPrivateForTest); err != nil {
+		return nil, err
+	}
+	checkRedirect := func(r *http.Request, via []*http.Request) error {
+		if !followRedirects {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 5 {
+			return errors.New("重定向次数过多")
+		}
+		return validateURL(r.Context(), r.URL.String(), a.allowPrivateForTest)
+	}
+
 	if cli == nil {
 		cli = notify.NewSSRFSafeHTTPClient(timeout, a.allowPrivateForTest)
-		cli.CheckRedirect = checkRedirect
 		if tr, ok := cli.Transport.(*http.Transport); ok && tr != nil {
 			closeIdle = tr.CloseIdleConnections
 		}
 	}
+	cli.CheckRedirect = checkRedirect
 	if closeIdle != nil {
 		defer closeIdle()
 	}
@@ -5070,7 +5076,6 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 	}, nil
 }
 
-// parseBoolQuery 辅助解析布尔型 query / form 参数。
 func parseBoolFlag(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
