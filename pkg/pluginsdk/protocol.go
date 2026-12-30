@@ -161,6 +161,8 @@ const (
 	HostFeatureHistoryMediaIdentity = "history.media_identity.v1"
 	// HostFeatureTransferHistoryContext 表示整理历史桥（GET /host/v1/transfer/history 游标与过滤模式）在 TransferHistoryEntry 中暴露只读规范媒体身份（media_source / media_id）与剧集组（episode_group）。
 	HostFeatureTransferHistoryContext = "transfer.history_context.v1"
+	// HostFeatureTransferHistoryFilterIdentity 表示整理历史桥（GET /host/v1/transfer/history 过滤模式）支持按规范投影媒体身份（media_source / media_id）、可选 tmdbid 与 type（movie / tv）过滤。
+	HostFeatureTransferHistoryFilterIdentity = "transfer.history_filter_identity.v1"
 	// HostFeatureEventTransferCompleteContext 表示 transfer.complete 事件在 TransferCompleteEventData 中零额外 IO 透传规范媒体身份（media_source / media_id）与剧集组（episode_group）。
 	HostFeatureEventTransferCompleteContext = "event.transfer_complete.context.v1"
 	// HostFeatureDownloaderTagInventory 表示宿主支持受控下载器标签清册查询与标签定义删除（仅 qBittorrent 支持）。

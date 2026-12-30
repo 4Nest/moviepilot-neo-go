@@ -142,7 +142,7 @@ func (c *HostClient) ListDownloadHistory(ctx context.Context, req ListDownloadHi
 	return &out, nil
 }
 
-// ListTransferHistory 按游标或 subscribe_id / download_hash / status / title 等过滤条件查询整理历史（需 transfer:read 权限）。
+// ListTransferHistory 按游标或 subscribe_id / download_hash / status / title / media_source / media_id / tmdbid / type 等过滤条件查询整理历史（需 transfer:read 权限）。
 func (c *HostClient) ListTransferHistory(ctx context.Context, req ListTransferHistoryRequest) (*TransferHistoryPage, error) {
 	q := url.Values{}
 	if req.SinceID > 0 {
@@ -162,6 +162,18 @@ func (c *HostClient) ListTransferHistory(ctx context.Context, req ListTransferHi
 	}
 	if title := strings.TrimSpace(req.Title); title != "" {
 		q.Set("title", title)
+	}
+	if ms := strings.TrimSpace(req.MediaSource); ms != "" {
+		q.Set("media_source", ms)
+	}
+	if mid := strings.TrimSpace(req.MediaID); mid != "" {
+		q.Set("media_id", mid)
+	}
+	if req.TMDBID != 0 {
+		q.Set("tmdbid", strconv.Itoa(req.TMDBID))
+	}
+	if mtype := strings.TrimSpace(req.Type); mtype != "" {
+		q.Set("type", mtype)
 	}
 	if req.Page > 0 {
 		q.Set("page", strconv.Itoa(req.Page))

@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
@@ -137,7 +139,7 @@ func sanitizeDownloadHistoryFieldText(raw string, maxRunes int) string {
 // normalizePluginMediaSource 规范化媒体来源标识（如 themoviedb -> tmdb），拒绝非法/敏感字符串。
 func normalizePluginMediaSource(raw string) string {
 	s := strings.ToLower(sanitizePluginEventMeta(raw))
-	if s == "" || strings.Contains(s, "://") {
+	if s == "" || strings.Contains(s, "://") || strings.Contains(s, "..") {
 		return ""
 	}
 	switch s {
@@ -154,17 +156,131 @@ func normalizePluginMediaSource(raw string) string {
 	case "tvdb":
 		return "tvdb"
 	}
-	if len(s) > 32 {
+	if len(s) > 64 || s[0] == '.' || s[len(s)-1] == '.' {
 		return ""
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
 		if !ok {
 			return ""
 		}
 	}
 	return s
+}
+
+func containsASCIIControlChar(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// parseTransferHistoryFilterMediaIdentity 校验并归一化整理历史过滤模式下的 (media_source, media_id) 成对参数。
+// 规则：
+//  1. 任一字段含控制字符返回 400；
+//  2. media_source 与 media_id 必须成对提供（单传其一返回 400）；
+//  3. media_source 支持内置来源（themoviedb 归一化为 tmdb）与合法动态来源（对齐 ValidateDynamicMediaSource）；
+//  4. media_id 拒绝空白、URL、路径/查询字符、".." 与超长（>128 runes），支持同源 "source:id" 前缀并拒绝前缀冲突。
+func parseTransferHistoryFilterMediaIdentity(rawSource, rawID string) (string, string, string) {
+	if containsASCIIControlChar(rawSource) || containsASCIIControlChar(rawID) {
+		return "", "", "media_source 或 media_id 包含非法控制字符"
+	}
+	srcTrim := strings.TrimSpace(rawSource)
+	idTrim := strings.TrimSpace(rawID)
+	if srcTrim == "" && idTrim == "" {
+		return "", "", ""
+	}
+	if srcTrim == "" || idTrim == "" {
+		return "", "", "media_source 与 media_id 必须同时提供"
+	}
+
+	if strings.Contains(srcTrim, "://") || strings.Contains(srcTrim, "..") || strings.ContainsAny(srcTrim, "/\\?#&=") {
+		return "", "", "media_source 格式无效"
+	}
+	for _, r := range srcTrim {
+		if unicode.IsSpace(r) {
+			return "", "", "media_source 格式无效"
+		}
+	}
+	lowerSrc := strings.ToLower(srcTrim)
+	var normSrc string
+	switch lowerSrc {
+	case "tmdb", "themoviedb":
+		normSrc = "tmdb"
+	case "douban", "bangumi", "anilist", "imdb", "tvdb":
+		normSrc = lowerSrc
+	default:
+		if err := pluginsdk.ValidateDynamicMediaSource(lowerSrc); err != nil {
+			return "", "", "media_source 格式无效（仅支持内置来源或合法动态来源标识）"
+		}
+		normSrc = lowerSrc
+	}
+
+	if strings.Contains(idTrim, "://") || strings.Contains(idTrim, "..") || strings.ContainsAny(idTrim, "/\\?#&=") {
+		return "", "", "media_id 格式无效"
+	}
+	for _, r := range idTrim {
+		if unicode.IsSpace(r) {
+			return "", "", "media_id 格式无效"
+		}
+	}
+	if utf8.RuneCountInString(idTrim) > 128 {
+		return "", "", "media_id 长度不能超过 128 个字符"
+	}
+	if idx := strings.IndexByte(idTrim, ':'); idx >= 0 {
+		if idx == 0 || idx == len(idTrim)-1 {
+			return "", "", "media_id 格式无效"
+		}
+		prefix := normalizePluginMediaSource(idTrim[:idx])
+		if prefix == "" {
+			return "", "", "media_id 格式无效"
+		}
+		if prefix != normSrc {
+			return "", "", "media_id 前缀与 media_source 不一致"
+		}
+		idTrim = idTrim[idx+1:]
+		if idTrim == "" || strings.Contains(idTrim, ":") {
+			return "", "", "media_id 格式无效"
+		}
+	}
+	if sanitizePluginMediaIDToken(idTrim) != idTrim {
+		return "", "", "media_id 格式无效"
+	}
+	return normSrc, idTrim, ""
+}
+
+func parseTransferHistoryFilterTMDBID(raw string) (int, string) {
+	if containsASCIIControlChar(raw) {
+		return 0, "tmdbid 必须为正整数"
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, ""
+	}
+	v, err := strconv.Atoi(trimmed)
+	if err != nil || v <= 0 {
+		return 0, "tmdbid 必须为正整数"
+	}
+	return v, ""
+}
+
+func parseTransferHistoryFilterType(raw string) (string, string) {
+	if containsASCIIControlChar(raw) {
+		return "", "type 仅支持 movie 或 tv"
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return "", ""
+	}
+	switch trimmed {
+	case "movie", "tv":
+		return trimmed, ""
+	default:
+		return "", "type 仅支持 movie 或 tv"
+	}
 }
 
 func sanitizePluginMediaIDToken(raw string) string {
@@ -1184,10 +1300,21 @@ func (m *Manager) handleHostTransferHistory(w http.ResponseWriter, r *http.Reque
 	rawHash := strings.TrimSpace(q.Get("download_hash"))
 	rawStatus := strings.TrimSpace(q.Get("status"))
 	rawTitle := strings.TrimSpace(q.Get("title"))
+	rawMediaSource := q.Get("media_source")
+	rawMediaID := q.Get("media_id")
+	rawTMDBID := q.Get("tmdbid")
+	rawType := q.Get("type")
 	rawPage := strings.TrimSpace(q.Get("page"))
 	rawCount := strings.TrimSpace(q.Get("count"))
 
-	hasFilter := rawSubID != "" || rawHash != "" || rawStatus != "" || rawTitle != "" || rawPage != "" || rawCount != ""
+	hasIdentityParam := strings.TrimSpace(rawMediaSource) != "" || strings.TrimSpace(rawMediaID) != "" ||
+		containsASCIIControlChar(rawMediaSource) || containsASCIIControlChar(rawMediaID)
+	hasTMDBParam := strings.TrimSpace(rawTMDBID) != "" || containsASCIIControlChar(rawTMDBID)
+	hasTypeParam := strings.TrimSpace(rawType) != "" || containsASCIIControlChar(rawType)
+
+	hasFilter := rawSubID != "" || rawHash != "" || rawStatus != "" || rawTitle != "" ||
+		hasIdentityParam || hasTMDBParam || hasTypeParam ||
+		rawPage != "" || rawCount != ""
 	if hasFilter {
 		filterGW, ok := m.caps.TransferHistory.(TransferHistoryFilterGateway)
 		if !ok || filterGW == nil {
@@ -1224,6 +1351,31 @@ func (m *Manager) handleHostTransferHistory(w http.ResponseWriter, r *http.Reque
 				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "status 仅支持 true 或 false"})
 				return
 			}
+		}
+		if hasIdentityParam {
+			normSource, normID, errMsg := parseTransferHistoryFilterMediaIdentity(rawMediaSource, rawMediaID)
+			if errMsg != "" {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: errMsg})
+				return
+			}
+			req.MediaSource = normSource
+			req.MediaID = normID
+		}
+		if hasTMDBParam {
+			tmdbID, errMsg := parseTransferHistoryFilterTMDBID(rawTMDBID)
+			if errMsg != "" {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: errMsg})
+				return
+			}
+			req.TMDBID = tmdbID
+		}
+		if hasTypeParam {
+			normType, errMsg := parseTransferHistoryFilterType(rawType)
+			if errMsg != "" {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: errMsg})
+				return
+			}
+			req.Type = normType
 		}
 		if rawPage != "" {
 			v, err := strconv.Atoi(rawPage)
