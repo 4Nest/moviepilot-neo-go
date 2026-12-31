@@ -31,6 +31,7 @@ var internalPackageLayer = map[string]int{
 	"logging":  1,
 	"keylock":  1,
 	"cloudkit": 1,
+	"netguard": 1,
 
 	// L2
 	"auth":        2,

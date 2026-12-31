@@ -3648,7 +3648,7 @@ func (s *Server) serveSystemImageProxy(w http.ResponseWriter, r *http.Request, r
 
 	// 缓存未命中时再执行完整 SSRF 校验（已配置有效 PROXY_HOST 时由 netguard 自动跳过外网域名本地 DNS，避免污染/::1 误拦）
 	if !needsPreCacheValidate {
-		if err := s.validateExternalURLForProxy(r.Context(), imgURL, proxyStr != "", false); err != nil {
+		if err := s.validateExternalURLForProxy(r.Context(), imgURL, proxyStr != "", false, true); err != nil {
 			writeDetailError(w, http.StatusForbidden, "目标图片地址被安全策略拦截")
 			return
 		}

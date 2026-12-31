@@ -1234,7 +1234,7 @@ func (s *Server) serveSignedTMDBArtwork(w http.ResponseWriter, r *http.Request, 
 	}
 
 	if !needsPreCacheValidate {
-		if err := s.validateExternalURLForProxy(r.Context(), imgURL, proxyStr != "", false); err != nil {
+		if err := s.validateExternalURLForProxy(r.Context(), imgURL, proxyStr != "", false, true); err != nil {
 			writeDetailError(w, http.StatusForbidden, "目标封面地址被 SSRF 安全策略拦截")
 			return
 		}

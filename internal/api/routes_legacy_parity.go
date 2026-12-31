@@ -2797,7 +2797,7 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !isConfiguredInternalTarget {
-		if verr := s.validateExternalURLForProxy(ctx, rawURL, useProxy, true); verr != nil {
+		if verr := s.validateExternalURLForProxy(ctx, rawURL, useProxy, true, true); verr != nil {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "目标地址被 SSRF 安全策略拦截"})
 			return
 		}
@@ -3901,7 +3901,8 @@ func (s *Server) fetchRemoteSiteFavicon(ctx context.Context, site *db.SiteRow) *
 
 	fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := s.validateExternalURLForProxy(fetchCtx, faviconURL, site.Proxy > 0, true); err != nil {
+	// 管理员自配站点支持非标端口，不额外限制 80/443；仍严格执行 SSRF 回环/私网/IMDS 校验
+	if err := s.validateExternalURLForProxy(fetchCtx, faviconURL, site.Proxy > 0, true, false); err != nil {
 		return nil
 	}
 
@@ -3921,9 +3922,7 @@ func (s *Server) fetchRemoteSiteFavicon(ctx context.Context, site *db.SiteRow) *
 		if len(via) >= 5 {
 			return errors.New("重定向次数过多")
 		}
-		if err := netguard.ValidateURLForTransport(req.Context(), cli.Transport, req.URL.String(), netguard.URLCheckOptions{
-			EnforceStandardProxyPorts: true,
-		}); err != nil {
+		if err := netguard.ValidateURLForTransport(req.Context(), cli.Transport, req.URL.String(), netguard.URLCheckOptions{}); err != nil {
 			return err
 		}
 		// 跨域跳转时剥离站点 Cookie，防止凭据外泄至第三方或跳转目标

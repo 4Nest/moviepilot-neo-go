@@ -398,7 +398,7 @@ func (s *Server) sharedHTTPTransport(ctx context.Context, useProxy bool) *http.T
 // validateExternalURLForProxy 使用全仓统一的 netguard 校验外网 URL：
 // 当 useProxy=true 且目标 URL 实际经代理出站（或代理配置非法待下游 Fail-Closed 拦截）时，
 // 跳过本地 DNS 预检（避免本机 DNS 污染/::1/FakeIP 误杀），仍严拦字面私网/回环/元数据 IP、localhost、非规范数字 IP 与非标端口。
-func (s *Server) validateExternalURLForProxy(ctx context.Context, rawURL string, useProxy, allowEnvFallback bool) error {
+func (s *Server) validateExternalURLForProxy(ctx context.Context, rawURL string, useProxy, allowEnvFallback, enforceStandardProxyPorts bool) error {
 	deferDNS := false
 	if useProxy {
 		proxyStr := ""
@@ -419,7 +419,7 @@ func (s *Server) validateExternalURLForProxy(ctx context.Context, rawURL string,
 	}
 	return netguard.ValidateURL(ctx, rawURL, netguard.URLCheckOptions{
 		DeferDNSToProxy:           deferDNS,
-		EnforceStandardProxyPorts: true,
+		EnforceStandardProxyPorts: enforceStandardProxyPorts,
 	})
 }
 

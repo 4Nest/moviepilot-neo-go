@@ -2659,7 +2659,7 @@ export function AdvancedSettingsModal({
                       <div className="sm:col-span-2">
                         <Label htmlFor={`${idPrefix}-proxy-host`} className="flex items-center gap-1.5">
                           <span>全局网络代理</span>
-                          <span className="font-mono text-[11px] text-[var(--fg-muted)] font-normal">PROXY_HOST</span>
+                          <span className="font-mono text-xs text-[var(--fg-muted)] font-normal">PROXY_HOST</span>
                         </Label>
                         <Input
                           id={`${idPrefix}-proxy-host`}
@@ -2678,7 +2678,7 @@ export function AdvancedSettingsModal({
                           <button
                             type="button"
                             onClick={() => setField('NO_PROXY', appendCommaTokens(String(form.NO_PROXY || ''), NO_PROXY_LAN_PRESET))}
-                            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-0.5 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:border-[var(--border-default)] transition-colors cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-0.5 text-xs text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:border-[var(--border-default)] transition-colors cursor-pointer"
                           >
                             <Plus className="h-3 w-3" /> 填入局域网常用
                           </button>
@@ -2740,7 +2740,7 @@ export function AdvancedSettingsModal({
                                 appendCommaTokens(String(form.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES || ''), [preset.cidr]),
                               )
                             }
-                            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-1 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:border-[var(--border-default)] transition-colors cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-1 text-xs text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:border-[var(--border-default)] transition-colors cursor-pointer"
                           >
                             <Plus className="h-3 w-3 shrink-0" />
                             <span>{preset.label}</span>
