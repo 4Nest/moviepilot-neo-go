@@ -5076,6 +5076,7 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 	}, nil
 }
 
+// parseBoolQuery 辅助解析布尔型 query / form 参数。
 func parseBoolFlag(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {

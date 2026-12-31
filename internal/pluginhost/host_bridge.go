@@ -5024,6 +5024,12 @@ func validateExternalFetchURLOpts(ctx context.Context, rawURL string, deferDNSTo
 		return errors.New("SSRF 安全策略拦截：禁止 URL 内嵌用户名/密码凭据")
 	}
 	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if deferDNSToProxy {
+		// 代理路径仅放行协议默认端口或显式 80/443，拒绝非标端口（含字面 IP）。
+		if port := u.Port(); port != "" && port != "80" && port != "443" {
+			return fmt.Errorf("SSRF 安全策略拦截：代理请求仅允许默认端口或 80/443，拒绝端口 %s", port)
+		}
+	}
 	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 		return errors.New("SSRF 安全策略拦截：禁止访问本机或内网域名")
 	}
@@ -5054,6 +5060,8 @@ func validateExternalFetchURLOpts(ctx context.Context, rawURL string, deferDNSTo
 	return nil
 }
 
+// normalizeHostProxyURL 校验并规范化插件宿主网络代理地址。
+// 支持 http://、https://、socks5://、socks5h:// 以及无协议前缀的 host:port（默认补全 http://）。
 func normalizeHostProxyURL(raw string) (*url.URL, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {

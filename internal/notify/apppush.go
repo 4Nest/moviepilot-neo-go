@@ -70,9 +70,19 @@ func ValidateExternalURL(ctx context.Context, rawURL string, allowPrivate bool) 
 
 // ValidateExternalURLDeferDNS 与 ValidateExternalURL 相同，但对域名目标跳过本地 DNS 解析。
 // 供 NetFetch 在 UseProxy=true 且将走显式代理时使用：字面私网/回环 IP、localhost 族域名与
-// 非规范数字 IP 仍拦截，域名解析交给远端代理，避免本地 DNS 污染或失败误杀代理请求。
+// 非规范数字 IP 仍拦截，域名解析交给远端代理，避免本地 DNS 污染或失败误杀代理请求；
+// 同时仅放行协议默认端口或显式 80/443 端口。
 func ValidateExternalURLDeferDNS(ctx context.Context, rawURL string, allowPrivate bool) error {
 	return validateExternalURL(ctx, rawURL, allowPrivate, true)
+}
+
+// checkProxyDeferredPort 限制代理远端解析路径的目标端口：仅放行协议默认端口（未显式指定）或显式 80/443。
+func checkProxyDeferredPort(u *url.URL) error {
+	switch u.Port() {
+	case "", "80", "443":
+		return nil
+	}
+	return fmt.Errorf("%w: 代理请求仅允许默认端口或 80/443，拒绝端口 %s", ErrSSRFBlocked, u.Port())
 }
 
 func validateExternalURL(ctx context.Context, rawURL string, allowPrivate bool, deferDNSToProxy bool) error {
@@ -99,6 +109,13 @@ func validateExternalURL(ctx context.Context, rawURL string, allowPrivate bool, 
 		return nil
 	}
 
+	if deferDNSToProxy {
+		// 代理路径由远端代理解析域名：仅放行协议默认端口或显式 80/443，拒绝非标端口（含字面 IP），收敛经本机代理探测宿主机非标服务的风险。
+		if err := checkProxyDeferredPort(u); err != nil {
+			return err
+		}
+	}
+
 	lowHost := strings.ToLower(strings.TrimRight(host, "."))
 	if lowHost == "" || lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") || strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal") {
 		return fmt.Errorf("%w: 禁止访问本机或内网域名 %q", ErrSSRFBlocked, host)
@@ -117,6 +134,7 @@ func validateExternalURL(ctx context.Context, rawURL string, allowPrivate bool, 
 		}
 		return nil
 	}
+	// 显式阻断八进制/十六进制/十进制整数等非规范 IPv4 字面量（如 0177.0.0.1、2130706433、0x7f000001、127.1）
 	if isNonCanonicalNumericIPv4Host(lowHost) {
 		return fmt.Errorf("%w: 禁止非规范数字 IP 主机名 %q", ErrSSRFBlocked, host)
 	}
@@ -124,6 +142,8 @@ func validateExternalURL(ctx context.Context, rawURL string, allowPrivate bool, 
 	if deferDNSToProxy {
 		return nil
 	}
+
+	// DNS 解析后逐一校验全部返回 IP
 
 	resolver := net.DefaultResolver
 	addrs, err := resolver.LookupIPAddr(ctx, host)
@@ -141,6 +161,9 @@ func validateExternalURL(ctx context.Context, rawURL string, allowPrivate bool, 
 	return nil
 }
 
+// NewSSRFSafeHTTPClient 构造在建连阶段复检解析 IP（防 DNS Rebinding）的直连安全 HTTP 客户端。
+// 显式将 Proxy 设为 nil，避免宿主机 HTTP_PROXY/HTTPS_PROXY 指向本机回环或私网代理时触发 DialContext 的 SSRF 自拦截；
+// 需走显式代理的链路应由调用方自行构造带 http.ProxyURL 与 CheckRedirect 外网校验的客户端。
 func NewSSRFSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
 	if timeout <= 0 {
 		timeout = 15 * time.Second

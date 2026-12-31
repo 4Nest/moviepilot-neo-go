@@ -36,3 +36,19 @@ func TestIssue615_ValidateExternalFetchURLOptsDeferDNS(t *testing.T) {
 		t.Fatalf("回环拦截文案异常: %v", err)
 	}
 }
+
+func TestIssue615_ValidateExternalFetchURLOptsPortPolicy(t *testing.T) {
+	ctx := context.Background()
+	for _, allowed := range []string{"http://1.1.1.1/", "https://1.1.1.1:443/", "http://1.1.1.1:80/"} {
+		if err := validateExternalFetchURLOpts(ctx, allowed, true); err != nil {
+			t.Fatalf("代理路径应放行 %q，实际=%v", allowed, err)
+		}
+	}
+	for _, blocked := range []string{"http://1.1.1.1:8080/", "https://1.1.1.1:8443/", "http://example.com:9000/"} {
+		if err := validateExternalFetchURLOpts(ctx, blocked, true); err == nil {
+			t.Fatalf("代理路径应拦截非标端口 %q", blocked)
+		} else if !strings.Contains(err.Error(), "端口") {
+			t.Fatalf("非标端口 %q 错误文案异常: %v", blocked, err)
+		}
+	}
+}

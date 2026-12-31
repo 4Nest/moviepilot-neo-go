@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -46,4 +47,46 @@ func TestIssue615_ValidateExternalURLDeferDNS(t *testing.T) {
 			t.Fatalf("受限目标 %q 错误类型不符合预期: %v", blocked, err)
 		}
 	}
+}
+
+func TestIssue615_ValidateExternalURLDeferDNSPortPolicy(t *testing.T) {
+	ctx := context.Background()
+	for _, allowed := range []string{
+		"http://example.com/",
+		"https://example.com/",
+		"http://example.com:80/",
+		"https://example.com:443/",
+		"http://example.com:443/",
+		"https://1.1.1.1/",
+	} {
+		if err := ValidateExternalURLDeferDNS(ctx, allowed, false); err != nil {
+			// 域名可能因本地 DNS 不可用而失败；代理 defer 路径不应因端口被拒。
+			if errors.Is(err, ErrSSRFBlocked) {
+				t.Fatalf("代理路径应放行默认/80/443 端口 %q，实际=%v", allowed, err)
+			}
+		}
+	}
+	for _, blocked := range []string{
+		"http://example.com:8080/",
+		"https://example.com:8443/",
+		"http://1.1.1.1:6379/",
+		"http://[2606:4700:4700::1111]:8080/",
+	} {
+		if err := ValidateExternalURLDeferDNS(ctx, blocked, false); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("代理路径应拦截非标端口 %q，实际=%v", blocked, err)
+		}
+	}
+	// 直连路径不受该端口策略影响（仍由本地 DNS+IP 校验决定）。
+	if err := checkProxyDeferredPort(mustParseURL(t, "http://example.com:8080/")); err == nil {
+		t.Fatal("checkProxyDeferredPort 应拒绝 8080")
+	}
+}
+
+func mustParseURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
 }
