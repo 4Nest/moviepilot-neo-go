@@ -1270,7 +1270,11 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 		}
 	}
 
-	title := firstNonEmpty(detail.Title, detail.Name)
+	rawTitle := firstNonEmpty(detail.Title, detail.Name)
+	title := rawTitle
+	if fallbackTitle := pickPreferredTMDBChineseTitle(lang, kind, title, trans, altTitles); fallbackTitle != "" {
+		title = fallbackTitle
+	}
 	origTitle := firstNonEmpty(detail.OriginalTitle, detail.OriginalName)
 	enTitle := ""
 	if isLatinTitle(origTitle) {
@@ -1285,6 +1289,7 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 		}
 	}
 	addName(title)
+	addName(rawTitle)
 	addName(origTitle)
 	for _, tr := range trans.Translations {
 		tName := firstNonEmpty(tr.Data.Title, tr.Data.Name)
@@ -2665,6 +2670,138 @@ func (c *TMDBClient) SearchCollections(ctx context.Context, query string, page i
 		})
 	}
 	return out, nil
+}
+
+// parseChineseTMDBLocale 判断请求语言是否为中文 locale，并返回归一化地区偏好（"CN" / "SG" / "TW" / "HK" / ""）。
+func parseChineseTMDBLocale(lang string) (string, bool) {
+	norm := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(lang)), "_", "-")
+	if norm == "zh" {
+		return "", true
+	}
+	if !strings.HasPrefix(norm, "zh-") {
+		return "", false
+	}
+	parts := strings.Split(norm, "-")
+	scriptHint := ""
+	for _, p := range parts[1:] {
+		switch p {
+		case "cn":
+			return "CN", true
+		case "sg":
+			return "SG", true
+		case "tw":
+			return "TW", true
+		case "hk", "mo":
+			return "HK", true
+		case "hant":
+			scriptHint = "TW"
+		case "hans":
+			scriptHint = "CN"
+		}
+	}
+	return scriptHint, true
+}
+
+// chineseTMDBRegionOrder 返回指定中文 locale 的地区偏好顺序：
+// - transOrder 用于 translations（包含 "" 表示未指定地区的通用 zh）；
+// - altOrder 用于 alternative_titles（限定 CN/SG/TW/HK 华语地区，避免误取 JP/US 等非中文地区标题）。
+func chineseTMDBRegionOrder(region string) (transOrder []string, altOrder []string) {
+	switch region {
+	case "TW":
+		return []string{"TW", "HK", "", "CN", "SG"}, []string{"TW", "HK", "CN", "SG"}
+	case "HK":
+		return []string{"HK", "TW", "", "CN", "SG"}, []string{"HK", "TW", "CN", "SG"}
+	default:
+		// zh-CN / zh-SG / zh 默认简体优先
+		return []string{"CN", "SG", "", "TW", "HK"}, []string{"CN", "SG", "TW", "HK"}
+	}
+}
+
+// pickPreferredTMDBChineseTitle 在请求中文 locale 且主标题缺失中文汉字时，
+// 按 locale 地区偏好顺序依次从 translations（data.title/data.name）与 alternative_titles（CN/SG/TW/HK）挑选含汉字的中文译名。
+func pickPreferredTMDBChineseTitle(lang, kind, currentTitle string, trans tmdbTranslationsPayload, altTitles tmdbAltTitlesPayload) string {
+	region, isZh := parseChineseTMDBLocale(lang)
+	if !isZh || containsHan(currentTitle) {
+		return ""
+	}
+	transOrder, altOrder := chineseTMDBRegionOrder(region)
+
+	// 1. 优先从 translations 中选取 iso_639_1=="zh" 且含汉字的译名
+	byTransRegion := make(map[string]string, 6)
+	var zhOther string
+	for _, tr := range trans.Translations {
+		if !strings.EqualFold(strings.TrimSpace(tr.ISO639_1), "zh") {
+			continue
+		}
+		var cand string
+		if kind == "tv" {
+			cand = firstNonEmpty(tr.Data.Name, tr.Data.Title)
+		} else {
+			cand = firstNonEmpty(tr.Data.Title, tr.Data.Name)
+		}
+		if cand == "" || !containsHan(cand) {
+			continue
+		}
+		reg := strings.ToUpper(strings.TrimSpace(tr.ISO3166_1))
+		switch reg {
+		case "CN", "SG", "TW", "HK", "":
+			if byTransRegion[reg] == "" {
+				byTransRegion[reg] = cand
+			}
+		default:
+			if zhOther == "" {
+				zhOther = cand
+			}
+		}
+	}
+	for _, reg := range transOrder {
+		if v := byTransRegion[reg]; v != "" {
+			return v
+		}
+	}
+	if zhOther != "" {
+		return zhOther
+	}
+
+	// 2. 回退到 alternative_titles（movie 的 titles / tv 的 results）按地区偏好挑选首个含汉字的译名
+	byAltRegion := make(map[string]string, 4)
+	recordAlt := func(iso3166, rawTitle string) {
+		reg := strings.ToUpper(strings.TrimSpace(iso3166))
+		switch reg {
+		case "CN", "SG", "TW", "HK":
+		default:
+			return
+		}
+		if byAltRegion[reg] != "" {
+			return
+		}
+		cand := strings.TrimSpace(rawTitle)
+		if cand == "" || !containsHan(cand) {
+			return
+		}
+		byAltRegion[reg] = cand
+	}
+	if kind == "tv" {
+		for _, alt := range altTitles.Results {
+			recordAlt(alt.ISO3166_1, alt.Title)
+		}
+		for _, alt := range altTitles.Titles {
+			recordAlt(alt.ISO3166_1, alt.Title)
+		}
+	} else {
+		for _, alt := range altTitles.Titles {
+			recordAlt(alt.ISO3166_1, alt.Title)
+		}
+		for _, alt := range altTitles.Results {
+			recordAlt(alt.ISO3166_1, alt.Title)
+		}
+	}
+	for _, reg := range altOrder {
+		if v := byAltRegion[reg]; v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // pickPreferredTMDBTranslationOverview 在 TMDB 主语言简介为空时，按中文优先（zh-CN > zh-SG > zh-TW > zh-HK > 其它 zh）再回退 en 选取简介。
