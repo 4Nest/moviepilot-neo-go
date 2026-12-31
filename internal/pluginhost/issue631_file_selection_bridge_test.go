@@ -59,6 +59,7 @@ func TestIssue631_HostFeaturesAndUDSBridgeFileSelection(t *testing.T) {
 		hPartial    = "1111111111111111111111111111111111111101"
 		hAllUnwant  = "1111111111111111111111111111111111111102"
 		hFullDone   = "1111111111111111111111111111111111111103"
+		hFailSafe   = "1111111111111111111111111111111111111104"
 	)
 
 	stub := &issue631BridgeDownloaderStub{
@@ -99,6 +100,15 @@ func TestIssue631_HostFeaturesAndUDSBridgeFileSelection(t *testing.T) {
 					"all_files_complete": true,
 					"completed":          true,
 					"progress":           100.0,
+				},
+				{
+					"hash":          hFailSafe,
+					"name":          "Hybrid.Pad.FailSafe",
+					"size":          int64(3000),
+					"total_size":    int64(3512),
+					"selected_size": int64(3000),
+					"completed":     true,
+					"progress":      100.0,
 				},
 			},
 		}},
@@ -155,7 +165,7 @@ func TestIssue631_HostFeaturesAndUDSBridgeFileSelection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListDownloaders via UDS failed: %v", err)
 	}
-	if len(snaps) != 1 || len(snaps[0].Torrents) != 3 {
+	if len(snaps) != 1 || len(snaps[0].Torrents) != 4 {
 		t.Fatalf("unexpected snapshots: %+v", snaps)
 	}
 	rawSnap, _ := json.Marshal(snaps)
@@ -180,6 +190,16 @@ func TestIssue631_HostFeaturesAndUDSBridgeFileSelection(t *testing.T) {
 	if decoded[2].HasUnwantedFiles == nil || *decoded[2].HasUnwantedFiles ||
 		decoded[2].AllFilesComplete == nil || !*decoded[2].AllFilesComplete {
 		t.Fatalf("false has_unwanted_files or true all_files_complete lost through UDS: %+v", decoded[2])
+	}
+	if decoded[3].TotalSize != 3512 || decoded[3].SelectedSize == nil || *decoded[3].SelectedSize != 3000 ||
+		decoded[3].HasUnwantedFiles != nil || decoded[3].AllFilesComplete != nil {
+		t.Fatalf("fail-safe unknown torrent fields must omit booleans while preserving sizes: %+v", decoded[3])
+	}
+	if _, exists := snaps[0].Torrents[3]["has_unwanted_files"]; exists {
+		t.Fatalf("fail-safe row must omit has_unwanted_files key: %+v", snaps[0].Torrents[3])
+	}
+	if _, exists := snaps[0].Torrents[3]["all_files_complete"]; exists {
+		t.Fatalf("fail-safe row must omit all_files_complete key: %+v", snaps[0].Torrents[3])
 	}
 
 	// 2c. 验证 POST /host/v1/downloaders/transfer 经 UDS 脱敏并透传目标暂停部分成功告警

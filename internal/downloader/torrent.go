@@ -363,6 +363,26 @@ func ExtractTorrentFiles(torrentBytes []byte) ([]TorrentMetaFile, error) {
 	return nil, nil
 }
 
+// isPadPathSegment 判断单个路径段是否为 BEP-47/BEP-52/BitComet 填充目录或填充文件名。
+func isPadPathSegment(seg string) bool {
+	trimmed := strings.TrimSpace(seg)
+	return trimmed == ".pad" || strings.HasPrefix(trimmed, "_____padding_file_")
+}
+
+// isPadFilePath 判断种子内文件相对路径是否为 BEP-47/BEP-52/BitComet 填充文件（同时兼容 / 与 \ 分隔符）。
+func isPadFilePath(filePath string) bool {
+	norm := strings.ReplaceAll(strings.TrimSpace(filePath), "\\", "/")
+	if norm == "" {
+		return false
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if isPadPathSegment(seg) {
+			return true
+		}
+	}
+	return false
+}
+
 // TorrentHasPadFiles 检测 .torrent 的 info["files"] 列表中是否包含 BEP-47/BEP-52 填充文件（.pad 或 attr 含 'p'）。
 // 在 BEP-52 Hybrid 种子跨引擎转种（例如 qBittorrent -> Transmission）时，不同客户端对 pad 文件的索引计数可能不一致，
 // 检测到 pad 文件时应避免直接按源端裸索引写入目标，改用暂停入种后按目标文件清单路径对齐。
@@ -400,8 +420,7 @@ func TorrentHasPadFiles(torrentBytes []byte) bool {
 			if !ok {
 				continue
 			}
-			trimmed := strings.TrimSpace(s)
-			if trimmed == ".pad" || strings.HasPrefix(trimmed, "_____padding_file_") {
+			if isPadPathSegment(s) {
 				return true
 			}
 		}
