@@ -566,22 +566,22 @@ func NewPluginCapabilities(
 	notifier domain.NotificationSender,
 ) pluginhost.Capabilities {
 	return pluginhost.Capabilities{
-		KV:             &pluginKVAdapter{db: database},
-		Config:         &pluginConfigAdapter{db: database},
-		Downloader:     &pluginDownloaderAdapter{dl: dl, subChain: subChain, db: database},
+		KV:                 &pluginKVAdapter{db: database},
+		Config:             &pluginConfigAdapter{db: database},
+		Downloader:         &pluginDownloaderAdapter{dl: dl, subChain: subChain, db: database},
 		TransferSafety:     pluginhost.DomainTransferSafetyAdapter{Checker: database},
 		EmbyUsers:          &pluginEmbyUserAdapter{ms: ms, db: database},
 		MediaServerLibrary: &pluginMediaServerLibraryAdapter{ms: ms, db: database},
 		LocalUsers:         &pluginLocalUserAdapter{db: database},
-		Subscribes:     &pluginSubscribeAdapter{db: database, chain: subChain, repo: subRepo, bus: bus, logs: logs},
+		Subscribes:         &pluginSubscribeAdapter{db: database, chain: subChain, repo: subRepo, bus: bus, logs: logs},
 		Notify: pluginhost.DomainNotifyAdapter{
 			Sender:           notifier,
 			ApproverFunc:     makeTGApproverChecker(database),
 			TemplateRenderer: makePluginNoticeTemplateRenderer(database),
 			WebMessageWriter: makeWebMessageWriter(database),
 		},
-		Events:         bus,
-		LogSink:        &pluginLogSinkAdapter{logs: logs},
+		Events:  bus,
+		LogSink: &pluginLogSinkAdapter{logs: logs},
 	}
 }
 
@@ -955,6 +955,7 @@ var (
 	_ pluginhost.DownloaderAwareSavePathValidator = (*pluginDownloaderAdapter)(nil)
 	_ pluginhost.DownloaderHostPathBinder         = (*pluginDownloaderAdapter)(nil)
 	_ pluginhost.DownloaderLocalRootProvider      = (*pluginDownloaderAdapter)(nil)
+	_ pluginhost.DownloaderFilesGateway           = (*pluginDownloaderAdapter)(nil)
 )
 
 type pluginDownloaderAdapter struct {
@@ -1174,6 +1175,32 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 		out = append(out, snap)
 	}
 	return out, nil
+}
+
+// ListDownloaderFiles 读取指定下载器种子的文件清单（qBittorrent / Transmission / rTorrent 均通过统一 GetTorrentFiles 接口支持，
+// 供插件只读核对路径独占/硬链接）。
+func (a *pluginDownloaderAdapter) ListDownloaderFiles(ctx context.Context, req pluginsdk.DownloaderFilesRequest) (*pluginsdk.DownloaderFilesResponse, error) {
+	if a.dl == nil {
+		return nil, pluginhost.ErrDownloaderUnavailable
+	}
+	dlName := strings.TrimSpace(req.Downloader)
+	drv, err := a.dl.Get(dlName)
+	if err != nil || drv == nil {
+		return nil, fmt.Errorf("%w: 下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dlName)
+	}
+	hash := strings.ToLower(strings.TrimSpace(req.Hash))
+	if hash == "" {
+		return nil, fmt.Errorf("%w: 缺少种子 hash", pluginhost.ErrDownloaderBadRequest)
+	}
+	files, err := drv.GetTorrentFiles(ctx, hash)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]pluginsdk.DownloaderFileItem, 0, len(files))
+	for _, f := range files {
+		out = append(out, pluginsdk.DownloaderFileItem{Index: f.Index, Name: f.Name, Size: f.Size})
+	}
+	return &pluginsdk.DownloaderFilesResponse{Downloader: dlName, Hash: hash, Files: out}, nil
 }
 
 // normalizePluginTorrentStateToken 将下载器状态字符串归一化为小写下划线形式，
@@ -2079,6 +2106,15 @@ func (a *pluginDownloaderAdapter) SyncDownloaderChanges(ctx context.Context, req
 	}, nil
 }
 
+// pluginAddTorrentTags 计算插件加种最终标签：默认合并系统必需标签（TORRENT_TAG）以便后续自动整理；
+// 插件声明 SkipSystemTags（如刷流 / 保种任务）时仅保留自身标签，避免被自动整理、死种巡检等系统任务接管。
+func pluginAddTorrentTags(dl *downloader.MultiManager, req pluginsdk.AddTorrentRequest) []string {
+	if req.SkipSystemTags {
+		return downloader.NormalizeTags(req.Tags)
+	}
+	return dl.MergeTorrentTags(req.Tags)
+}
+
 func (a *pluginDownloaderAdapter) AddTorrent(ctx context.Context, req pluginsdk.AddTorrentRequest, decodedTorrent []byte) (*pluginsdk.AddTorrentResponse, error) {
 	if a.dl == nil {
 		return nil, pluginhost.ErrDownloaderUnavailable
@@ -2100,13 +2136,13 @@ func (a *pluginDownloaderAdapter) AddTorrent(ctx context.Context, req pluginsdk.
 	}
 
 	opts := downloader.AddOptions{
-		FileName:     strings.TrimSpace(req.FileName),
-		SavePath:     cleanSavePath,
-		Category:     strings.TrimSpace(req.Category),
-		Tags:         a.dl.MergeTorrentTags(req.Tags),
-		Paused:       req.Paused,
-		SkipChecking: req.SkipChecking,
-		AutoTMM:      req.AutoTMM,
+		FileName:           strings.TrimSpace(req.FileName),
+		SavePath:           cleanSavePath,
+		Category:           strings.TrimSpace(req.Category),
+		Tags:               pluginAddTorrentTags(a.dl, req),
+		Paused:             req.Paused,
+		SkipChecking:       req.SkipChecking,
+		AutoTMM:            req.AutoTMM,
 		UploadLimitBytes:   max(int64(0), req.UploadLimitBytes),
 		DownloadLimitBytes: max(int64(0), req.DownloadLimitBytes),
 	}
@@ -3431,47 +3467,47 @@ func buildSubscribeRecordFromPluginRequest(req pluginsdk.AddSubscribeRequest, sa
 		variantTypes = append([]string(nil), req.IncludeVariantTypes...)
 	}
 	rec := &chain.SubscribeRecord{
-		Name:                req.Title,
-		Year:                req.Year,
-		Type:                domain.NormalizeMediaType(req.Type),
-		Keyword:             strings.TrimSpace(req.Keyword),
-		IMDBID:              strings.TrimSpace(req.IMDBID),
-		DoubanID:            strings.TrimSpace(req.DoubanID),
-		MediaSource:         mediaSource,
-		MediaID:             mediaID,
-		Poster:              strings.TrimSpace(req.Poster),
-		Backdrop:            strings.TrimSpace(req.Backdrop),
-		Description:         strings.TrimSpace(req.Description),
-		Username:            req.Username,
-		Sites:               append([]int64(nil), req.Sites...),
-		Filter:              strings.TrimSpace(req.Filter),
-		FilterGroups:        append([]string(nil), req.FilterGroups...),
-		Downloader:          strings.TrimSpace(req.Downloader),
-		SavePath:            savePath,
-		TargetStorage:       strings.TrimSpace(req.TargetStorage),
-		Quality:             strings.TrimSpace(req.Quality),
-		Resolution:          strings.TrimSpace(req.Resolution),
-		Effect:              strings.TrimSpace(req.Effect),
-		ReleaseGroup:        strings.TrimSpace(req.ReleaseGroup),
-		EpisodeOffset:       strings.TrimSpace(req.EpisodeOffset),
-		Include:             strings.TrimSpace(req.Include),
-		Exclude:             strings.TrimSpace(req.Exclude),
-		CustomWords:         strings.TrimSpace(req.CustomWords),
-		UpgradeMinDelta:     req.UpgradeMinDelta,
+		Name:                   req.Title,
+		Year:                   req.Year,
+		Type:                   domain.NormalizeMediaType(req.Type),
+		Keyword:                strings.TrimSpace(req.Keyword),
+		IMDBID:                 strings.TrimSpace(req.IMDBID),
+		DoubanID:               strings.TrimSpace(req.DoubanID),
+		MediaSource:            mediaSource,
+		MediaID:                mediaID,
+		Poster:                 strings.TrimSpace(req.Poster),
+		Backdrop:               strings.TrimSpace(req.Backdrop),
+		Description:            strings.TrimSpace(req.Description),
+		Username:               req.Username,
+		Sites:                  append([]int64(nil), req.Sites...),
+		Filter:                 strings.TrimSpace(req.Filter),
+		FilterGroups:           append([]string(nil), req.FilterGroups...),
+		Downloader:             strings.TrimSpace(req.Downloader),
+		SavePath:               savePath,
+		TargetStorage:          strings.TrimSpace(req.TargetStorage),
+		Quality:                strings.TrimSpace(req.Quality),
+		Resolution:             strings.TrimSpace(req.Resolution),
+		Effect:                 strings.TrimSpace(req.Effect),
+		ReleaseGroup:           strings.TrimSpace(req.ReleaseGroup),
+		EpisodeOffset:          strings.TrimSpace(req.EpisodeOffset),
+		Include:                strings.TrimSpace(req.Include),
+		Exclude:                strings.TrimSpace(req.Exclude),
+		CustomWords:            strings.TrimSpace(req.CustomWords),
+		UpgradeMinDelta:        req.UpgradeMinDelta,
 		BestVersion:            req.BestVersion != 0,
 		BestVersionFull:        req.BestVersionFull,
 		BestVersionTimeoutDays: chain.CloneIntPtr(req.BestVersionTimeoutDays),
 		HoldForBestVersion:     req.HoldForBestVersion,
-		ReplaceOldOnUpgrade: req.ReplaceOldOnUpgrade,
-		SearchIMDBID:        req.SearchIMDBID,
-		SkipLibraryCheck:    req.SkipLibraryCheck,
-		MediaCategory:       strings.TrimSpace(req.MediaCategory),
-		IncludeVariants:     req.IncludeVariants,
-		IncludeVariantTypes: variantTypes,
-		VersionMode:         strings.TrimSpace(req.VersionMode),
-		SkipNotify:          req.SkipNotify,
-		UserNote:            strings.TrimSpace(req.UserNote),
-		EpisodeGroup:        epGroup,
+		ReplaceOldOnUpgrade:    req.ReplaceOldOnUpgrade,
+		SearchIMDBID:           req.SearchIMDBID,
+		SkipLibraryCheck:       req.SkipLibraryCheck,
+		MediaCategory:          strings.TrimSpace(req.MediaCategory),
+		IncludeVariants:        req.IncludeVariants,
+		IncludeVariantTypes:    variantTypes,
+		VersionMode:            strings.TrimSpace(req.VersionMode),
+		SkipNotify:             req.SkipNotify,
+		UserNote:               strings.TrimSpace(req.UserNote),
+		EpisodeGroup:           epGroup,
 	}
 	if strings.TrimSpace(req.Filter) != "" && len(rec.FilterGroups) == 0 {
 		rec.FilterGroups = []string{strings.TrimSpace(req.Filter)}
@@ -5509,50 +5545,50 @@ func toMCPSubscribe(s *chain.SubscribeRecord) mcp.SubscribeRecord {
 		filterVal = strings.TrimSpace(s.FilterGroups[0])
 	}
 	return mcp.SubscribeRecord{
-		ID:                  s.ID,
-		Name:                s.Name,
-		Year:                s.Year,
-		Type:                string(s.Type),
-		Season:              &se,
-		TMDBID:              s.TMDBID,
-		DoubanID:            s.DoubanID,
-		BangumiID:           s.BangumiID,
-		IMDBID:              s.IMDBID,
-		MediaSource:         mediaSource,
-		MediaID:             mediaID,
-		SearchIMDBID:        simdb,
-		Username:            s.Username,
-		State:               s.State,
-		TotalEpisode:        s.TotalEpisode,
-		StartEpisode:        s.StartEpisode,
-		LackEpisode:         s.LackEpisode,
+		ID:                     s.ID,
+		Name:                   s.Name,
+		Year:                   s.Year,
+		Type:                   string(s.Type),
+		Season:                 &se,
+		TMDBID:                 s.TMDBID,
+		DoubanID:               s.DoubanID,
+		BangumiID:              s.BangumiID,
+		IMDBID:                 s.IMDBID,
+		MediaSource:            mediaSource,
+		MediaID:                mediaID,
+		SearchIMDBID:           simdb,
+		Username:               s.Username,
+		State:                  s.State,
+		TotalEpisode:           s.TotalEpisode,
+		StartEpisode:           s.StartEpisode,
+		LackEpisode:            s.LackEpisode,
 		BestVersion:            bv,
 		BestVersionFull:        bvf,
 		BestVersionTimeoutDays: chain.CloneIntPtr(s.BestVersionTimeoutDays),
 		UpgradeMinDelta:        s.UpgradeMinDelta,
-		SkipLibraryCheck:    skipLib,
-		IncludeVariants:     iv,
-		IncludeVariantTypes: s.IncludeVariantTypes,
-		VersionMode:         s.VersionMode,
-		Quality:             s.Quality,
-		Resolution:          s.Resolution,
-		Effect:              s.Effect,
-		Include:             s.Include,
-		Exclude:             s.Exclude,
-		Filter:              filterVal,
-		FilterGroups:        s.FilterGroups,
-		Sites:               s.Sites,
-		SavePath:            s.SavePath,
-		TargetStorage:       s.TargetStorage,
-		Downloader:          s.Downloader,
-		ReleaseGroup:        s.ReleaseGroup,
-		EpisodeOffset:       s.EpisodeOffset,
-		Poster:              s.Poster,
-		CustomWords:         s.CustomWords,
-		Keyword:             s.Keyword,
-		EpisodeGroup:        eg,
-		MediaCategory:       s.MediaCategory,
-		LastUpdate:          s.LastUpdate,
+		SkipLibraryCheck:       skipLib,
+		IncludeVariants:        iv,
+		IncludeVariantTypes:    s.IncludeVariantTypes,
+		VersionMode:            s.VersionMode,
+		Quality:                s.Quality,
+		Resolution:             s.Resolution,
+		Effect:                 s.Effect,
+		Include:                s.Include,
+		Exclude:                s.Exclude,
+		Filter:                 filterVal,
+		FilterGroups:           s.FilterGroups,
+		Sites:                  s.Sites,
+		SavePath:               s.SavePath,
+		TargetStorage:          s.TargetStorage,
+		Downloader:             s.Downloader,
+		ReleaseGroup:           s.ReleaseGroup,
+		EpisodeOffset:          s.EpisodeOffset,
+		Poster:                 s.Poster,
+		CustomWords:            s.CustomWords,
+		Keyword:                s.Keyword,
+		EpisodeGroup:           eg,
+		MediaCategory:          s.MediaCategory,
+		LastUpdate:             s.LastUpdate,
 	}
 }
 

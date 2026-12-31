@@ -33,13 +33,13 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
-	"github.com/4Nest/moviepilot-neo-go/internal/netguard"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
 	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 	"github.com/4Nest/moviepilot-neo-go/internal/mcp"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
+	"github.com/4Nest/moviepilot-neo-go/internal/netguard"
 	"github.com/4Nest/moviepilot-neo-go/internal/notify"
 	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/internal/strm"
@@ -3853,6 +3853,10 @@ func extractSiteBrowseTorrentID(t domain.TorrentInfo) string {
 				return v
 			}
 		}
+		// 实验室 API 换票端点 .../torrents/{id}/download-link：路径中段为数字种子 ID，末段 download-link 不可当 ID。
+		if id := extractTorrentsDownloadLinkID(strings.Trim(u.Path, "/")); id != "" {
+			return id
+		}
 		p := strings.Trim(u.Path, "/")
 		if i := strings.LastIndex(p, "/"); i >= 0 {
 			p = p[i+1:]
@@ -3871,12 +3875,42 @@ func extractSiteBrowseTorrentID(t domain.TorrentInfo) string {
 func isGenericSiteBrowsePathSegment(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "download", "downloads", "dl", "get", "file", "play", "stream", "view", "torrent", "torrents",
+		"download-link", "download_link", "dl-link", "dl_link",
 		"attach", "attachment", "index", "detail", "details", "viewtopic", "topic", "post", "forum",
 		"search", "rss", "api", "ajax", "login", "logout", "register", "signup", "home", "page",
 		"profile", "user", "users":
 		return true
 	}
 	return false
+}
+
+// extractTorrentsDownloadLinkID 识别 .../torrents/{id}/download-link 路径并提取数字种子 ID。
+func extractTorrentsDownloadLinkID(trimmedPath string) string {
+	p := strings.TrimRight(strings.TrimSpace(trimmedPath), "/")
+	const suffix = "/download-link"
+	if !strings.HasSuffix(strings.ToLower(p), suffix) {
+		return ""
+	}
+	before := p[:len(p)-len(suffix)]
+	idx := strings.LastIndex(before, "/")
+	if idx < 0 {
+		return ""
+	}
+	id := strings.TrimSpace(before[idx+1:])
+	prefixLower := strings.ToLower(strings.TrimRight(before[:idx], "/"))
+	segment := prefixLower
+	if slash := strings.LastIndex(prefixLower, "/"); slash >= 0 {
+		segment = prefixLower[slash+1:]
+	}
+	if id == "" || segment != "torrents" {
+		return ""
+	}
+	for _, r := range id {
+		if r < '0' || r > '9' {
+			return ""
+		}
+	}
+	return id
 }
 
 func isSafeSiteBrowseTorrentID(v string) bool {

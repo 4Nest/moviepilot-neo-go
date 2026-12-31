@@ -14,7 +14,7 @@ const (
 	EnvHostSocket    = "MP_HOST_SOCKET"
 	EnvHostToken     = "MP_HOST_TOKEN"
 	EnvPluginDir     = "MP_PLUGIN_DIR"
-	EnvParentWatch   = "MP_PARENT_WATCH"   // 宿主设为 "stdin" 时，SDK 监听 stdin EOF 自动优雅退出
+	EnvParentWatch   = "MP_PARENT_WATCH"    // 宿主设为 "stdin" 时，SDK 监听 stdin EOF 自动优雅退出
 	EnvPluginDataDir = "MP_PLUGIN_DATA_DIR" // 插件持久化私有目录 <CONFIG_DIR>/plugin_data/<id>
 	EnvPluginTempDir = "MP_PLUGIN_TEMP_DIR" // 插件临时工作目录 <CONFIG_DIR>/plugin_tmp/<id>（启动时清 24h 前文件）
 	EnvCoreVersion   = "MP_CORE_VERSION"    // 当前宿主核心版本号（如 v1.0.16、v1.0.16-dev.<sha> 或 dev）
@@ -23,8 +23,8 @@ const (
 
 // 内部 HTTP 头名称（所有入站 X-MP-* 与 Authorization/Cookie 均由宿主透明代理清洗后重新注入）。
 const (
-	HeaderPluginToken   = "X-Plugin-Token"
-	HeaderMPPluginToken = "X-MP-Plugin-Token"
+	HeaderPluginToken       = "X-Plugin-Token"
+	HeaderMPPluginToken     = "X-MP-Plugin-Token"
 	HeaderActor             = "X-MP-Actor"
 	HeaderRole              = "X-MP-Role" // admin | user
 	HeaderIsSuperuser       = "X-MP-Is-Superuser"
@@ -37,9 +37,9 @@ const (
 	HeaderMediaConvertDepth = "X-MP-Media-Convert-Depth" // 动态媒体来源跨源转换递归深度（防重入死循环）
 	HeaderMediaConvertTrail = "X-MP-Media-Convert-Trail" // 动态媒体来源跨源转换已访问来源/插件链路标记
 	HeaderHostRejectReason  = "X-MP-Host-Reject-Reason"  // 区分宿主 403 拒绝类型：auth（权限/令牌）| policy（SSRF/安全策略）
-	HeaderConfigRevision   = "X-Config-Revision"       // 插件配置单调递增修订版本号（十进制无符号整数）
-	HeaderETag             = "ETag"                    // 插件配置乐观锁实体标签（如 "cfg-rev-1"）
-	HeaderIfMatch          = "If-Match"                // 插件配置条件写入乐观锁请求头
+	HeaderConfigRevision    = "X-Config-Revision"        // 插件配置单调递增修订版本号（十进制无符号整数）
+	HeaderETag              = "ETag"                     // 插件配置乐观锁实体标签（如 "cfg-rev-1"）
+	HeaderIfMatch           = "If-Match"                 // 插件配置条件写入乐观锁请求头
 )
 
 // 宿主能力桥 403 拒绝原因标准枚举（写入 HeaderHostRejectReason）。
@@ -101,7 +101,7 @@ const (
 	// HostFeatureSiteUserDataRefresh 表示宿主支持受控 POST /host/v1/sites/user-data/refresh 插件触发刷新接口（需独立高危权限 site:userdata:refresh，含冷却限流与并发合并）。
 	HostFeatureSiteUserDataRefresh = "site.userdata_refresh.v1"
 	// HostFeatureSiteSummaryURL 表示 SiteSummary 包含经严格脱敏（剥离 userinfo/query/fragment，仅 http/https）的 url 字段。
-	HostFeatureSiteSummaryURL = "site.summary_url.v1"
+	HostFeatureSiteSummaryURL             = "site.summary_url.v1"
 	HostFeatureSubscribeSkipNotify        = "subscribe.skip_notify.v1"
 	HostFeatureSubscribeControl           = "subscribe.control.v1"
 	HostFeatureSubscribeMutation          = "subscribe.mutation.v1"
@@ -114,8 +114,8 @@ const (
 	HostFeatureTransferHistoryDelete      = "transfer.history_delete.v1"
 	// HostFeatureTransferHistoryDeleteGuard 表示插件桥 POST /host/v1/transfer/history/delete 遵循安全删除契约：
 	// delete_src=true 仅删除源文件本身而不隐式联动删种，并支持显式 delete_strm 独立控制关联 STRM 删除。
-	HostFeatureTransferHistoryDeleteGuard = "transfer.history_delete_guard.v1"
-	HostFeatureHistoryRead                = "history.read.v1"
+	HostFeatureTransferHistoryDeleteGuard   = "transfer.history_delete_guard.v1"
+	HostFeatureHistoryRead                  = "history.read.v1"
 	HostFeatureTransferRenameHook           = "hook.transfer_rename.v1"
 	HostFeatureEpisodeRemapHook             = "hook.episode_remap.v1"
 	HostFeatureSubscribeCompletionCheckHook = "hook.subscribe_completion_check.v1"
@@ -123,7 +123,7 @@ const (
 	HostFeatureResourcePipelineHooks        = "hook.resource_pipeline.v1"
 	HostFeatureTransferInterceptHook        = "hook.transfer_intercept.v1"
 	HostFeaturePluginDataResetHook          = "hook.plugin_data_reset.v1"
-	HostFeatureTMDBTVEpisodes             = "metadata.tmdb_episodes.v1"
+	HostFeatureTMDBTVEpisodes               = "metadata.tmdb_episodes.v1"
 	// HostFeatureMetadataSearchIMDB 表示宿主 SearchMedia / GetDetail 支持 imdb 源及 imdb_id 字段转换并返回标准化影视详情（含 TMDB ID）。
 	HostFeatureMetadataSearchIMDB = "metadata.search.imdb.v1"
 	// HostFeatureTMDBEpisodeGroup 表示宿主支持在 GET /host/v1/metadata/tmdb/tv/{id}/episodes 上传入可选 episode_group 参数获取剧集分组季集列表。
@@ -134,8 +134,8 @@ const (
 	HostFeatureMetadataIdentityConvertSeason = "metadata.identity_convert.season.v1"
 	// HostFeatureMetadataIdentityConvertDynamic 表示宿主支持通过 media.recognize_convert 同步钩子执行受控的插件动态 MediaSource 跨源身份转换。
 	HostFeatureMetadataIdentityConvertDynamic = "metadata.identity_convert.dynamic.v1"
-	HostFeatureDownloadContext            = "download.context.v1"
-	HostFeatureNetFetch                   = "net.fetch.v1"
+	HostFeatureDownloadContext                = "download.context.v1"
+	HostFeatureNetFetch                       = "net.fetch.v1"
 	// HostFeatureNetFetchPut 表示宿主 /host/v1/net/fetch 支持 PUT 方法及请求体。
 	HostFeatureNetFetchPut = "net.fetch.put.v1"
 	// HostFeatureNetFetchNoRedirect 表示宿主 /host/v1/net/fetch 支持 NetFetchRequest.FollowRedirects=false 禁用重定向跟随。
@@ -146,32 +146,32 @@ const (
 	HostFeatureNetFetchCookies = "net.fetch.cookies.v1"
 	// HostFeatureNetFetchRedirectLocation 表示宿主 /host/v1/net/fetch 在 FollowRedirects=false 且返回 3xx 时返回清洗后的 Location 字段。
 	HostFeatureNetFetchRedirectLocation = "net.fetch.redirect_location.v1"
-	HostFeatureStorageBridge           = "storage.bridge.v1"
-	HostFeatureStorageDelete              = "storage.delete.v1"
+	HostFeatureStorageBridge            = "storage.bridge.v1"
+	HostFeatureStorageDelete            = "storage.delete.v1"
 	// HostFeatureStorageMove 表示宿主支持 POST /host/v1/storage/move 受控本地文件/目录移动（需独立高危权限 storage:move）。
-	HostFeatureStorageMove                = "storage.move.v1"
+	HostFeatureStorageMove    = "storage.move.v1"
 	HostFeatureMediaRecognize = "media.recognize.v1"
 	// HostFeatureMediaRecognizeIdentity 表示宿主 /host/v1/media/recognize 响应显式区分「元数据识别成功」与「仅本地解析」，
 	// 提供 recognized、规范化 media_source / media_id，以及元数据查询瞬时异常降级信号 degraded / error_code。
 	HostFeatureMediaRecognizeIdentity = "media.recognize.identity.v1"
 	// HostFeatureMediaScrapeLocal 表示宿主支持 POST /host/v1/media/scrape/local 受控本地媒体刮削（复用高危权限 storage:write，支持请求级 mode 覆盖模式）。
-	HostFeatureMediaScrapeLocal     = "media.scrape.local.v1"
-	HostFeatureMediaServerRefresh   = "mediaserver.refresh.v1"
-	HostFeatureCrossPluginRPC       = "plugin.call.v1"
+	HostFeatureMediaScrapeLocal   = "media.scrape.local.v1"
+	HostFeatureMediaServerRefresh = "mediaserver.refresh.v1"
+	HostFeatureCrossPluginRPC     = "plugin.call.v1"
 	// HostFeatureActionMinRole 表示宿主支持 manifest.action_routes 动作级 min_role 白名单，
 	// 并在转发至插件 UDS /action/* 时剥离伪造入站头、注入宿主权威的 X-MP-Actor 与 X-MP-Role。
-	HostFeatureActionMinRole        = "plugin.action_min_role.v1"
+	HostFeatureActionMinRole = "plugin.action_min_role.v1"
 	// HostFeatureActionTimeout 表示宿主支持 manifest.action_routes[].timeout_seconds 动作级声明式超时（上限 600s）。
-	HostFeatureActionTimeout        = "plugin.action_timeout.v1"
+	HostFeatureActionTimeout = "plugin.action_timeout.v1"
 	// HostFeaturePublicRoutes 表示宿主支持 manifest.http_proxy.public_routes（需 public:route 高危权限授权）的公开 Webhook 回调路由。
-	HostFeaturePublicRoutes         = "plugin.public_routes.v1"
-	HostFeatureUIESMCSS             = "ui.esm_css.v1"
+	HostFeaturePublicRoutes = "plugin.public_routes.v1"
+	HostFeatureUIESMCSS     = "ui.esm_css.v1"
 	// HostFeatureUIDirectoryPicker 表示宿主社区 iframe Bridge v2 支持受限白名单（configured_roots）宿主渲染目录选择器 pickDirectory（需插件声明并获授 storage:read）。
-	HostFeatureUIDirectoryPicker    = "ui.directory_picker.v1"
+	HostFeatureUIDirectoryPicker = "ui.directory_picker.v1"
 	// HostFeatureDashboardWidgets 表示宿主支持插件通过 manifest.ui.dashboard_widget(s) 注册声明式或自定义 ESM 仪表盘组件。
-	HostFeatureDashboardWidgets     = "ui.dashboard_widgets.v1"
-	HostFeatureAnnualStats          = "stats.annual.v1"
-	HostFeatureDownloaderControl    = "downloader.control.v1"
+	HostFeatureDashboardWidgets  = "ui.dashboard_widgets.v1"
+	HostFeatureAnnualStats       = "stats.annual.v1"
+	HostFeatureDownloaderControl = "downloader.control.v1"
 	// HostFeatureDownloaderDeleteGuard 表示宿主会按 DeleteTorrentRequest.AddedOn 执行删种代际校验（不匹配即拒绝删除）。
 	HostFeatureDownloaderDeleteGuard = "downloader.delete_guard.v1"
 	// HostFeatureDownloaderTrackers 表示下载器快照（及按需单种上下文）暴露严格脱敏的 trackers 列表（仅保留 scheme://host[:port]，去重保序，全量快照零 N+1 放大）。
@@ -184,6 +184,10 @@ const (
 	// HostFeatureDownloaderTransferWarningCode 表示 TransferTorrentResponse 通过可选 warning_code
 	// 结构化表达转种部分成功与文件勾选护栏告警语义。
 	HostFeatureDownloaderTransferWarningCode = "downloader.transfer.warning_code.v1"
+	// HostFeatureDownloaderFiles 表示宿主支持 POST /host/v1/downloaders/files 读取指定种子的文件清单（qBittorrent / Transmission / rTorrent 通用，需 downloader:read）。
+	HostFeatureDownloaderFiles = "downloader.files.v1"
+	// HostFeatureDownloaderAddSkipSystemTags 表示宿主加种接口尊重 skip_system_tags 字段（为 true 时不追加系统必需标签 TORRENT_TAG）。
+	HostFeatureDownloaderAddSkipSystemTags = "downloader.add.skip_system_tags.v1"
 	// HostFeatureEventDownloadAddedContext 表示 download.added 事件携带脱敏站点名、媒体类型、题材 ID 及规范媒体身份上下文（零额外阻塞 IO）。
 	HostFeatureEventDownloadAddedContext = "event.download_added.context.v1"
 	// HostFeatureEventDownloadAddedTitleFallback 表示 download.added 事件支持 title_is_fallback 标记，
@@ -480,6 +484,26 @@ type DownloaderSnapshot struct {
 	Error         string           `json:"error,omitempty"`
 }
 
+// DownloaderFilesRequest 请求宿主读取指定下载器种子的文件清单（仅用于路径独占/硬链接核对）。
+type DownloaderFilesRequest struct {
+	Downloader string `json:"downloader"`
+	Hash       string `json:"hash"`
+}
+
+// DownloaderFileItem 是下载器种子文件清单的受控投影，只保留索引、相对路径与大小。
+type DownloaderFileItem struct {
+	Index int    `json:"index"`
+	Name  string `json:"name"`
+	Size  int64  `json:"size"`
+}
+
+// DownloaderFilesResponse 是种子文件清单响应。
+type DownloaderFilesResponse struct {
+	Downloader string               `json:"downloader"`
+	Hash       string               `json:"hash"`
+	Files      []DownloaderFileItem `json:"files"`
+}
+
 // DeleteTorrentRequest 表示请求宿主通过下载器删除单个种子。
 //
 // AddedOn 为可选代际校验（能力标识 HostFeatureDownloaderDeleteGuard），用于避免扫描后同 hash 任务被删除重加时误删新任务：
@@ -613,6 +637,9 @@ type AddTorrentRequest struct {
 	// UploadLimitBytes / DownloadLimitBytes 为单种限速（字节/秒，0 或省略=不限制）。
 	UploadLimitBytes   int64 `json:"upload_limit_bytes,omitempty"`
 	DownloadLimitBytes int64 `json:"download_limit_bytes,omitempty"`
+	// SkipSystemTags 为 true 时宿主不向该种子附加系统必需标签（TORRENT_TAG）；
+	// 刷流 / 保种等不应进入自动整理与死种巡检的插件任务应置为 true。
+	SkipSystemTags bool `json:"skip_system_tags,omitempty"`
 }
 
 // AddTorrentResponse 是添加种子后的响应摘要。
@@ -808,17 +835,17 @@ type SubscribeVersionProgress struct {
 
 // SubscribeItem 表示订阅记录摘要。
 type SubscribeItem struct {
-	ID                           int64    `json:"id"`
-	Name                         string   `json:"name"`
-	Year                         string   `json:"year,omitempty"`
-	Type                         string   `json:"type"` // 电影 | 电视剧
-	Keyword                      string   `json:"keyword,omitempty"`
-	TMDBID                       int      `json:"tmdbid,omitempty"`
-	IMDBID                       string   `json:"imdbid,omitempty"`
-	DoubanID                     string   `json:"doubanid,omitempty"`
-	BangumiID                    int      `json:"bangumiid,omitempty"`
-	MediaSource                  string   `json:"media_source,omitempty"`
-	MediaID                      string   `json:"media_id,omitempty"`
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Year        string `json:"year,omitempty"`
+	Type        string `json:"type"` // 电影 | 电视剧
+	Keyword     string `json:"keyword,omitempty"`
+	TMDBID      int    `json:"tmdbid,omitempty"`
+	IMDBID      string `json:"imdbid,omitempty"`
+	DoubanID    string `json:"doubanid,omitempty"`
+	BangumiID   int    `json:"bangumiid,omitempty"`
+	MediaSource string `json:"media_source,omitempty"`
+	MediaID     string `json:"media_id,omitempty"`
 	// Season 为与宿主 subscribeSeasonKey 对齐的有效季号：
 	//   - 电影订阅恒为 nil（JSON 省略）；
 	//   - 电视剧显式第 0 季 / 特别篇（S00）返回 &0；
@@ -857,21 +884,21 @@ type SubscribeItem struct {
 	BestVersionSatisfied         bool     `json:"best_version_satisfied"`
 	BestVersionSatisfiedEpisodes []int    `json:"best_version_satisfied_episodes,omitempty"`
 	// 以下 3 个运行态字段为只读投影（对齐 REST GET /api/v1/subscribe），写入须经宿主受控 mutation 接口。
-	CurrentPriority              int                                 `json:"current_priority,omitempty"`
-	EpisodePriority              map[string]int                      `json:"episode_priority,omitempty"`
-	VersionProgress              map[string]SubscribeVersionProgress `json:"version_progress,omitempty"`
-	ReplaceOldOnUpgrade          bool     `json:"replace_old_on_upgrade,omitempty"`
-	HoldForBestVersion           bool     `json:"hold_for_best_version,omitempty"`
-	SkipLibraryCheck             bool     `json:"skip_library_check,omitempty"`
-	SearchIMDBID                 bool     `json:"search_imdbid,omitempty"`
-	MediaCategory                string   `json:"media_category,omitempty"`
-	IncludeVariants              bool     `json:"include_variants,omitempty"`
-	IncludeVariantTypes          []string `json:"include_variant_types,omitempty"`
-	VersionMode                  string   `json:"version_mode,omitempty"`
-	UserNote                     string   `json:"user_note,omitempty"`
-	Date                         string   `json:"date,omitempty"`
-	LastUpdate                   string   `json:"last_update,omitempty"`
-	Username                     string   `json:"username,omitempty"`
+	CurrentPriority     int                                 `json:"current_priority,omitempty"`
+	EpisodePriority     map[string]int                      `json:"episode_priority,omitempty"`
+	VersionProgress     map[string]SubscribeVersionProgress `json:"version_progress,omitempty"`
+	ReplaceOldOnUpgrade bool                                `json:"replace_old_on_upgrade,omitempty"`
+	HoldForBestVersion  bool                                `json:"hold_for_best_version,omitempty"`
+	SkipLibraryCheck    bool                                `json:"skip_library_check,omitempty"`
+	SearchIMDBID        bool                                `json:"search_imdbid,omitempty"`
+	MediaCategory       string                              `json:"media_category,omitempty"`
+	IncludeVariants     bool                                `json:"include_variants,omitempty"`
+	IncludeVariantTypes []string                            `json:"include_variant_types,omitempty"`
+	VersionMode         string                              `json:"version_mode,omitempty"`
+	UserNote            string                              `json:"user_note,omitempty"`
+	Date                string                              `json:"date,omitempty"`
+	LastUpdate          string                              `json:"last_update,omitempty"`
+	Username            string                              `json:"username,omitempty"`
 }
 
 // SubscribeHistoryItem 表示已归档完成的订阅历史摘要（含海报/背景图与订阅用户）。
@@ -908,61 +935,61 @@ type SubscribeExistsRequest struct {
 
 // AddSubscribeRequest 请求宿主正式提交订阅（带 skip_intercept 防止递归审批，带 skip_notify 可跳过核心 subscribeAdded 默认通知）。
 type AddSubscribeRequest struct {
-	Title               string   `json:"title"`
-	Year                string   `json:"year,omitempty"`
-	Type                string   `json:"type"`
-	Keyword             string   `json:"keyword,omitempty"`
-	TMDBID              *int     `json:"tmdbid,omitempty"`
-	IMDBID              string   `json:"imdbid,omitempty"`
-	TVDBID              *int     `json:"tvdbid,omitempty"`
-	DoubanID            string   `json:"doubanid,omitempty"`
-	BangumiID           *int     `json:"bangumiid,omitempty"`
-	AniListID           *int     `json:"anilistid,omitempty"`
-	MediaIDRaw          string   `json:"mediaid,omitempty"`
-	MediaSource         string   `json:"media_source,omitempty"`
-	MediaID             string   `json:"media_id,omitempty"`
-	EpisodeGroup        string   `json:"episode_group,omitempty"`
-	Season              *int     `json:"season,omitempty"`
-	Poster              string   `json:"poster,omitempty"`
-	Backdrop            string   `json:"backdrop,omitempty"`
-	Vote                *float64 `json:"vote,omitempty"`
-	Description         string   `json:"description,omitempty"`
-	TotalEpisode        *int     `json:"total_episode,omitempty"`
-	ManualTotalEpisode  *bool    `json:"manual_total_episode,omitempty"`
-	StartEpisode        *int     `json:"start_episode,omitempty"`
-	Sites               []int64  `json:"sites,omitempty"`
-	Filter              string   `json:"filter,omitempty"`
-	FilterGroups        []string `json:"filter_groups,omitempty"`
-	Downloader          string   `json:"downloader,omitempty"`
-	SavePath            string   `json:"save_path,omitempty"`
-	TargetStorage       string   `json:"target_storage,omitempty"`
-	Quality             string   `json:"quality,omitempty"`
-	Resolution          string   `json:"resolution,omitempty"`
-	Effect              string   `json:"effect,omitempty"`
-	ReleaseGroup        string   `json:"release_group,omitempty"`
-	EpisodeOffset       string   `json:"episode_offset,omitempty"`
-	Include             string   `json:"include,omitempty"`
-	Exclude             string   `json:"exclude,omitempty"`
-	CustomWords         string   `json:"custom_words,omitempty"`
-	UpgradeMinDelta     int      `json:"upgrade_min_delta,omitempty"`
+	Title                  string   `json:"title"`
+	Year                   string   `json:"year,omitempty"`
+	Type                   string   `json:"type"`
+	Keyword                string   `json:"keyword,omitempty"`
+	TMDBID                 *int     `json:"tmdbid,omitempty"`
+	IMDBID                 string   `json:"imdbid,omitempty"`
+	TVDBID                 *int     `json:"tvdbid,omitempty"`
+	DoubanID               string   `json:"doubanid,omitempty"`
+	BangumiID              *int     `json:"bangumiid,omitempty"`
+	AniListID              *int     `json:"anilistid,omitempty"`
+	MediaIDRaw             string   `json:"mediaid,omitempty"`
+	MediaSource            string   `json:"media_source,omitempty"`
+	MediaID                string   `json:"media_id,omitempty"`
+	EpisodeGroup           string   `json:"episode_group,omitempty"`
+	Season                 *int     `json:"season,omitempty"`
+	Poster                 string   `json:"poster,omitempty"`
+	Backdrop               string   `json:"backdrop,omitempty"`
+	Vote                   *float64 `json:"vote,omitempty"`
+	Description            string   `json:"description,omitempty"`
+	TotalEpisode           *int     `json:"total_episode,omitempty"`
+	ManualTotalEpisode     *bool    `json:"manual_total_episode,omitempty"`
+	StartEpisode           *int     `json:"start_episode,omitempty"`
+	Sites                  []int64  `json:"sites,omitempty"`
+	Filter                 string   `json:"filter,omitempty"`
+	FilterGroups           []string `json:"filter_groups,omitempty"`
+	Downloader             string   `json:"downloader,omitempty"`
+	SavePath               string   `json:"save_path,omitempty"`
+	TargetStorage          string   `json:"target_storage,omitempty"`
+	Quality                string   `json:"quality,omitempty"`
+	Resolution             string   `json:"resolution,omitempty"`
+	Effect                 string   `json:"effect,omitempty"`
+	ReleaseGroup           string   `json:"release_group,omitempty"`
+	EpisodeOffset          string   `json:"episode_offset,omitempty"`
+	Include                string   `json:"include,omitempty"`
+	Exclude                string   `json:"exclude,omitempty"`
+	CustomWords            string   `json:"custom_words,omitempty"`
+	UpgradeMinDelta        int      `json:"upgrade_min_delta,omitempty"`
 	BestVersion            int      `json:"best_version,omitempty"`
 	BestVersionFull        bool     `json:"best_version_full,omitempty"`
 	BestVersionTimeoutDays *int     `json:"best_version_timeout_days,omitempty"`
 	HoldForBestVersion     bool     `json:"hold_for_best_version,omitempty"`
-	ReplaceOldOnUpgrade bool     `json:"replace_old_on_upgrade,omitempty"`
-	SearchIMDBID        bool     `json:"search_imdbid,omitempty"`
-	SkipLibraryCheck    bool     `json:"skip_library_check,omitempty"`
-	MediaCategory       string   `json:"media_category,omitempty"`
-	IncludeVariants     bool     `json:"include_variants,omitempty"`
-	IncludeVariantTypes []string `json:"include_variant_types,omitempty"`
-	VersionMode         string   `json:"version_mode,omitempty"`
-	State               string   `json:"state,omitempty"`
-	UserNote            string   `json:"user_note,omitempty"`
-	Username            string   `json:"username"`
-	ExistOK             bool     `json:"exist_ok"`
-	OwnerScope          bool     `json:"owner_scope"`
-	SkipIntercept       bool     `json:"skip_intercept"`
-	SkipNotify          bool     `json:"skip_notify,omitempty"`
+	ReplaceOldOnUpgrade    bool     `json:"replace_old_on_upgrade,omitempty"`
+	SearchIMDBID           bool     `json:"search_imdbid,omitempty"`
+	SkipLibraryCheck       bool     `json:"skip_library_check,omitempty"`
+	MediaCategory          string   `json:"media_category,omitempty"`
+	IncludeVariants        bool     `json:"include_variants,omitempty"`
+	IncludeVariantTypes    []string `json:"include_variant_types,omitempty"`
+	VersionMode            string   `json:"version_mode,omitempty"`
+	State                  string   `json:"state,omitempty"`
+	UserNote               string   `json:"user_note,omitempty"`
+	Username               string   `json:"username"`
+	ExistOK                bool     `json:"exist_ok"`
+	OwnerScope             bool     `json:"owner_scope"`
+	SkipIntercept          bool     `json:"skip_intercept"`
+	SkipNotify             bool     `json:"skip_notify,omitempty"`
 }
 
 // SetSubscribeStateRequest 批量暂停或恢复指定订阅 ID。
@@ -1055,12 +1082,12 @@ type MediaLibraryExistsRequest struct {
 
 // MediaLibraryExistsResponse 返回媒体库存在性详情。
 type MediaLibraryExistsResponse struct {
-	Exists           bool   `json:"exists"`                     // 电影已存在，或剧集目标季已有至少 1 集入库
-	Complete         bool   `json:"complete"`                   // 电影已存在，或剧集目标季已完整覆盖 total_episode
+	Exists           bool   `json:"exists"`   // 电影已存在，或剧集目标季已有至少 1 集入库
+	Complete         bool   `json:"complete"` // 电影已存在，或剧集目标季已完整覆盖 total_episode
 	ExistingEpisodes []int  `json:"existing_episodes,omitempty"`
-	Verified         bool   `json:"verified"`                   // 本次是否真正完成了可信媒体库核验（实时媒体服可达或本地快照非空）
-	LibrarySource    string `json:"library_source,omitempty"`   // mediaserver_live | mediaserver_cache | transfer_history | unavailable
-	Reason           string `json:"reason,omitempty"`           // 核验结果或不可用原因说明
+	Verified         bool   `json:"verified"`                 // 本次是否真正完成了可信媒体库核验（实时媒体服可达或本地快照非空）
+	LibrarySource    string `json:"library_source,omitempty"` // mediaserver_live | mediaserver_cache | transfer_history | unavailable
+	Reason           string `json:"reason,omitempty"`         // 核验结果或不可用原因说明
 }
 
 // MetadataOptionsResponse 返回插件配置弹窗所需的宿主只读选项（不含任何凭据）。
@@ -1215,16 +1242,16 @@ type CheckTGApproverResponse struct {
 
 // DirectoryMapping 表示宿主已配置的下载/媒体库/STRM 目录映射（只含路径与存储类型，不含任何凭据）。
 type DirectoryMapping struct {
-	Name            string `json:"name"`
-	Storage         string `json:"storage"`                   // local | u115 | ...
-	LibraryStorage  string `json:"library_storage,omitempty"` // local | u115 | ...
-	DownloadPath    string `json:"download_path,omitempty"`
-	LibraryPath     string `json:"library_path,omitempty"`
-	StrmPath        string `json:"strm_path,omitempty"`
-	MediaType       string `json:"media_type,omitempty"`
-	MediaCategory   string `json:"media_category,omitempty"`
-	MonitorType     string `json:"monitor_type,omitempty"`
-	TransferType    string `json:"transfer_type,omitempty"`
+	Name           string `json:"name"`
+	Storage        string `json:"storage"`                   // local | u115 | ...
+	LibraryStorage string `json:"library_storage,omitempty"` // local | u115 | ...
+	DownloadPath   string `json:"download_path,omitempty"`
+	LibraryPath    string `json:"library_path,omitempty"`
+	StrmPath       string `json:"strm_path,omitempty"`
+	MediaType      string `json:"media_type,omitempty"`
+	MediaCategory  string `json:"media_category,omitempty"`
+	MonitorType    string `json:"monitor_type,omitempty"`
+	TransferType   string `json:"transfer_type,omitempty"`
 }
 
 // StorageEntry 表示媒体库/存储目录中的单个文件或目录条目。
@@ -1647,7 +1674,7 @@ type SiteSummary struct {
 	ID            int64  `json:"id"`
 	Name          string `json:"name"`
 	Domain        string `json:"domain"`
-	URL           string `json:"url,omitempty"`            // 严格脱敏后的站点地址（仅 scheme://host[:port][path]，剥离 userinfo/query/fragment，仅 http/https）
+	URL           string `json:"url,omitempty"` // 严格脱敏后的站点地址（仅 scheme://host[:port][path]，剥离 userinfo/query/fragment，仅 http/https）
 	Enabled       bool   `json:"enabled"`
 	Public        bool   `json:"public,omitempty"`
 	RSS           bool   `json:"rss,omitempty"`
@@ -2041,8 +2068,8 @@ type LibraryMediaQuery struct {
 
 // LibraryMediaItem 表示按作品聚合的只读媒体摘要（严禁包含任何物理文件路径）。
 type LibraryMediaItem struct {
-	MediaID     string `json:"media_id"`               // 宿主稳定作品 ID（优先 tmdb:<type>:<id>，无 TMDB ID 时按类型+规范化标题+年份确定性生成）
-	Type        string `json:"type"`                   // movie | tv
+	MediaID     string `json:"media_id"` // 宿主稳定作品 ID（优先 tmdb:<type>:<id>，无 TMDB ID 时按类型+规范化标题+年份确定性生成）
+	Type        string `json:"type"`     // movie | tv
 	Title       string `json:"title"`
 	Year        string `json:"year,omitempty"`
 	TMDBID      int    `json:"tmdb_id,omitempty"`
@@ -2076,10 +2103,10 @@ type LibraryTargetQuery struct {
 
 // LibraryTargetItem 表示单部作品下位于当前授权目录内的文件目标（可直接传给 HostClient.ReadStorageStream）。
 type LibraryTargetItem struct {
-	FileID     string `json:"file_id"`               // 确定性稳定文件标识
-	Storage    string `json:"storage"`               // local | u115 | u139 | ...
-	Path       string `json:"path"`                  // 仅限授权目录内路径
-	PickCode   string `json:"pick_code,omitempty"`   // 云盘句柄（绝不含 Cookie/Token/长期直链）
+	FileID     string `json:"file_id"`             // 确定性稳定文件标识
+	Storage    string `json:"storage"`             // local | u115 | u139 | ...
+	Path       string `json:"path"`                // 仅限授权目录内路径
+	PickCode   string `json:"pick_code,omitempty"` // 云盘句柄（绝不含 Cookie/Token/长期直链）
 	FileName   string `json:"file_name"`
 	Size       int64  `json:"size,omitempty"`
 	Season     *int   `json:"season,omitempty"`
