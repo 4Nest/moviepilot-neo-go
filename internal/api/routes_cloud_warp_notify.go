@@ -33,6 +33,7 @@ import (
 func (s *Server) registerCloudWarpNotifyRoutes() {
 	// /api/v1/cloud/*（115 双通道、移动云盘 139、CloudGuard、离线、分享树转存、STRM 索引/审计、LifeEvent、Emby 删片确认）
 	s.mux.HandleFunc("GET /api/v1/cloud/115/avatar", s.requireUserOrResource(s.handleCloud115Avatar))
+	s.mux.HandleFunc("POST /api/v1/cloud/115/cd2/test", s.RequireInteractiveAdmin(s.handleCloud115CD2Test))
 	s.mux.HandleFunc("GET /api/v1/cloud/139/status", s.RequireAdmin(s.handleCloud139Status))
 	s.mux.HandleFunc("POST /api/v1/cloud/139/test", s.RequireInteractiveAdmin(s.handleCloud139Test))
 	s.mux.HandleFunc("DELETE /api/v1/cloud/139/auth", s.RequireInteractiveAdmin(s.handleCloud139AuthDelete))
@@ -1689,7 +1690,7 @@ func (s *Server) handleCloudStrmAuditRun(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		CleanOrphans bool `json:"clean_orphans"`
+		CleanOrphans bool   `json:"clean_orphans"`
 		Server       string `json:"server"`
 	}
 	_ = decodeJSONBody(r, &req)

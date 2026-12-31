@@ -129,6 +129,11 @@ type Client struct {
 	offlineQuotaCache      *OfflineQuota
 	offlineQuotaValidTo    time.Time
 	offlineMissingGrace    time.Duration
+
+	cd2Mu     sync.RWMutex
+	cd2       CD2Backend
+	cd2Err    error
+	cd2Config CD2Config
 }
 
 const (
@@ -338,7 +343,7 @@ func NewClient(cfg Config) *Client {
 	}
 	qos := NewQoSScheduler(cfg.StorageSlug, cfg.APIQPS, cfg.DownURLQPS, cfg.GuardCooldown, cfg.EventPublisher, cfg.Notifier)
 	qos.SetLogger(cfg.Logger)
-	return &Client{
+	c := &Client{
 		cfg: cfg,
 		httpClient: &http.Client{
 			Transport: transport,
@@ -362,6 +367,10 @@ func NewClient(cfg Config) *Client {
 		treeStore:         cfg.TreeStore,
 		offlineStore:      cfg.OfflineStore,
 	}
+	if cfg.CD2 != nil {
+		c.UpdateCD2(*cfg.CD2)
+	}
+	return c
 }
 
 // SetLogger 注入 115 云盘板块结构化日志记录器（由 L4 装配 ScopeCloud115）。
@@ -393,6 +402,14 @@ func (c *Client) Close() {
 	c.qos.Close()
 	c.httpClient.CloseIdleConnections()
 	c.uploadHTTP.CloseIdleConnections()
+	c.cd2Mu.Lock()
+	b := c.cd2
+	c.cd2 = nil
+	c.cd2Err = nil
+	c.cd2Mu.Unlock()
+	if b != nil {
+		_ = b.Close()
+	}
 }
 
 // QoS 返回底层三级 QoS 调度器与 CloudGuard 护盾实例，供健康看板与测试观测。
@@ -2170,8 +2187,9 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 		}
 	}
 
-	// 全局风控熔断期间：允许 P0 使用尚未彻底过期的缓存（即使已进入 120s 预续期窗口）保播放
-	if c.qos.IsGlobalGuardActive() {
+	// 全局风控熔断期间：允许 P0 使用尚未彻底过期的缓存（即使已进入 120s 预续期窗口）保播放。
+	// 仅当直链走 CD2 HTTP static（不消耗 115 Cookie/OpenAPI 配额）时不阻断；默认 115 CDN 直链仍受该护盾约束。
+	if c.qos.IsGlobalGuardActive() && !c.cd2DirectLinkStatic() {
 		if routedReq.Priority == domain.QoSP0Realtime {
 			if hit, ok := c.getCachedLink(cacheKey, startCredGen, now, true); ok {
 				hit.MultiPlaybackCopy = isMultiCopy
@@ -2296,6 +2314,33 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 		return link, nil
 	}
 
+	// 仅当 CD2 直链模式选为 HTTP static 时，直链才走 CD2 static 地址（流量经 NAS 上的 CD2 中转）。
+	// 默认（cookie 模式）保持 115 Cookie 签发 CDN 直链：播放器直连 115 CDN，不占用家庭上行带宽。
+	if c.CD2Enabled() && c.cd2DirectLinkStatic() {
+		if b, on, berr := c.cd2BackendBranch(); on {
+			if berr != nil {
+				return nil, fmt.Errorf("%w: %v", ErrStorageQuery, berr)
+			}
+			cloudPath := strings.TrimSpace(req.CloudPath)
+			if cloudPath == "" {
+				if fid := strings.TrimSpace(req.RemoteFileID); fid != "" {
+					if p, perr := c.resolveCD2PathByID(ctx, b, fid, ""); perr == nil {
+						cloudPath = p
+					}
+				}
+			}
+			if cloudPath != "" {
+				link, lerr := c.resolveCD2DirectLink(ctx, b, cloudPath)
+				if lerr != nil {
+					return nil, lerr
+				}
+				c.putCachedLink(cacheKey, startCredGen, *link)
+				return link, nil
+			}
+			// 无法确定云盘路径（例如只带旧 pick_code 的请求）时，回退原有 Cookie 解析。
+		}
+	}
+
 	pickCode := strings.TrimSpace(req.PickCode)
 	if pickCode == "" && req.CloudPath != "" {
 		// 先查本地目录树缓存，未命中再查远端
@@ -2305,22 +2350,31 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 			pickCode = item.PickCode
 		}
 	}
+	if pickCode == "" && req.CloudPath != "" && c.CD2Enabled() {
+		// CD2 不提供 pick_code；Cookie 直链仍按原逻辑使用 pick_code，这里通过 Cookie 列目录补全。
+		pickCode = c.pickCodeViaCookieForPath(ctx, req.CloudPath)
+	}
 	if pickCode == "" {
 		return nil, ErrNotFound
 	}
 	req.PickCode = pickCode
 
-	// 决定通道尝试顺序（支持单边冷却时无感热切）
+	// 决定通道尝试顺序（支持单边冷却时无感热切）。
+	// CD2 模式下原 OpenAPI 能力已改走 CD2，直链解析保持 Cookie 通道不变。
 	var channels []string
-	switch c.channelPriority() {
-	case PriorityCookieOnly:
+	if c.CD2Enabled() {
 		channels = []string{"cookie"}
-	case PriorityOpenAPIOnly:
-		channels = []string{"openapi"}
-	case PriorityOpenAPIFirst:
-		channels = []string{"openapi", "cookie"}
-	default:
-		channels = []string{"cookie", "openapi"}
+	} else {
+		switch c.channelPriority() {
+		case PriorityCookieOnly:
+			channels = []string{"cookie"}
+		case PriorityOpenAPIOnly:
+			channels = []string{"openapi"}
+		case PriorityOpenAPIFirst:
+			channels = []string{"openapi", "cookie"}
+		default:
+			channels = []string{"cookie", "openapi"}
+		}
 	}
 
 	var (

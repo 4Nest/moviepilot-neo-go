@@ -33,8 +33,8 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     title: '115、移动云盘、光鸭与存储实例',
     description: '115 自建应用/Cookie 双扫码、中国移动云盘（139）、光鸭云盘扫码/离线与直链通道、CloudGuard',
     pinyin: '115ydypgyyccsl u115 u139 139 guangya cloudguard',
-    envKeys: ['U115_AUTH_MODE', 'U115_QPS_LIMIT', 'U115_DOWNURL_QPS', 'STORAGE_CONF'],
-    keywords: ['115', '139', '移动云盘', 'u139', '光鸭', '光鸭云盘', 'guangya', '云盘', 'PKCE', 'Cookie', '扫码', 'CloudGuard', 'QPS', '存储'],
+    envKeys: ['U115_AUTH_MODE', 'U115_QPS_LIMIT', 'U115_DOWNURL_QPS', 'U115_CD2_ENABLED', 'U115_CD2_ADDR', 'U115_CD2_TOKEN', 'U115_CD2_ROOT', 'U115_CD2_DIRECT_LINK', 'STORAGE_CONF'],
+    keywords: ['115', '139', '移动云盘', 'u139', '光鸭', '光鸭云盘', 'guangya', '云盘', 'PKCE', 'Cookie', '扫码', 'CloudGuard', 'QPS', '存储', 'CloudDrive2', 'cd2'],
   },
   {
     id: 'downloaders',
@@ -496,8 +496,8 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
     sectionId: 'sec-cloud-u115',
     title: '115 速率与防风控',
     subtitle: '前往「STRM → 设置」管理授权通道、QPS 与 429 冷却',
-    envKeys: ['U115_AUTH_MODE', 'U115_QPS_LIMIT', 'U115_DOWNURL_QPS'],
-    keywords: ['115', 'cloudguard', 'pkce', 'cookie', '扫码', 'qps', '限流', '429', '风控'],
+    envKeys: ['U115_AUTH_MODE', 'U115_QPS_LIMIT', 'U115_DOWNURL_QPS', 'U115_CD2_ENABLED', 'U115_CD2_ADDR', 'U115_CD2_TOKEN', 'U115_CD2_ROOT', 'U115_CD2_DIRECT_LINK'],
+    keywords: ['115', 'cloudguard', 'pkce', 'cookie', '扫码', 'qps', '限流', '429', '风控', 'CloudDrive2', 'cd2'],
     externalPath: '/cloud?tab=settings',
   },
   {

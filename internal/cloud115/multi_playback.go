@@ -109,15 +109,16 @@ type MultiPlaybackStatus struct {
 }
 
 type multiPlaybackCopyEntry struct {
-	CopyPickCode string
-	CopyFileID   string
-	SubDirCID    string
-	SubDirName   string
-	CreatedAt    time.Time
-	LastActive   time.Time
-	DeleteAt     time.Time
-	CleanupTimer *time.Timer
-	Deleted      bool
+	CopyPickCode  string
+	CopyFileID    string
+	CopyCloudPath string
+	SubDirCID     string
+	SubDirName    string
+	CreatedAt     time.Time
+	LastActive    time.Time
+	DeleteAt      time.Time
+	CleanupTimer  *time.Timer
+	Deleted       bool
 }
 
 type multiPlaybackFileState struct {
@@ -225,6 +226,24 @@ func (c *Client) CopyFiles(ctx context.Context, fileIDs []string, destCID string
 	destCID = strings.TrimSpace(destCID)
 	if len(cleanIDs) == 0 || destCID == "" {
 		return ErrInvalidPath
+	}
+	if b, on, berr := c.cd2BackendBranch(); on {
+		if berr != nil {
+			return berr
+		}
+		destPath, derr := c.resolveCD2PathByID(ctx, b, destCID, "")
+		if derr != nil {
+			return derr
+		}
+		paths := make([]string, 0, len(cleanIDs))
+		for _, id := range cleanIDs {
+			p, perr := c.resolveCD2PathByID(ctx, b, id, "")
+			if perr != nil {
+				return perr
+			}
+			paths = append(paths, p)
+		}
+		return b.Copy(ctx, paths, destPath)
 	}
 
 	var openErr error
@@ -445,6 +464,9 @@ func (c *Client) routeMultiPlayback(ctx context.Context, req domain.CloudLinkReq
 		}
 		effectiveReq.PickCode = existing.CopyPickCode
 		effectiveReq.RemoteFileID = existing.CopyFileID
+		if strings.TrimSpace(existing.CopyCloudPath) != "" {
+			effectiveReq.CloudPath = existing.CopyCloudPath
+		}
 		m.mu.Unlock()
 		return effectiveReq, true
 	}
@@ -471,6 +493,9 @@ func (c *Client) routeMultiPlayback(ctx context.Context, req domain.CloudLinkReq
 	cpEntry := val.(*multiPlaybackCopyEntry)
 	effectiveReq.PickCode = cpEntry.CopyPickCode
 	effectiveReq.RemoteFileID = cpEntry.CopyFileID
+	if strings.TrimSpace(cpEntry.CopyCloudPath) != "" {
+		effectiveReq.CloudPath = cpEntry.CopyCloudPath
+	}
 	return effectiveReq, true
 }
 
@@ -575,7 +600,14 @@ func (c *Client) createTempPlaybackCopy(
 	// 从专属子目录查出新副本的独立 pick_code（最多 2 次轻短重试应对 115 最终一致性）
 	var copiedFile *FileItem
 	for attempt := 0; attempt < 2; attempt++ {
-		children, lErr := c.ListDir(ctx, domain.QoSP0Realtime, subDir.FileID, subDir.Path)
+		var children []FileItem
+		var lErr error
+		if c.CD2Enabled() {
+			// CD2 列目录不返回 pick_code；临时副本的独立 pick_code 必须走 115 Cookie 列目录补回。
+			children, lErr = c.listDirCookieUncached(ctx, domain.QoSP0Realtime, strings.TrimSpace(subDir.FileID), normalizeCloudPath(subDir.Path, true), 0)
+		} else {
+			children, lErr = c.ListDir(ctx, domain.QoSP0Realtime, subDir.FileID, subDir.Path)
+		}
 		if lErr == nil {
 			for i := range children {
 				if !children[i].IsDir && strings.TrimSpace(children[i].PickCode) != "" {
@@ -601,15 +633,24 @@ func (c *Client) createTempPlaybackCopy(
 		return nil, errors.New("复制完成但未能读取到临时副本 pick_code")
 	}
 
+	copyName := strings.TrimSpace(copiedFile.Name)
+	if copyName == "" {
+		copyName = path.Base(normalizeCloudPath(req.CloudPath, false))
+	}
+	copyCloudPath := normalizeCloudPath(path.Join(subDir.Path, copyName), false)
+	if strings.TrimSpace(subDir.Path) == "" {
+		copyCloudPath = normalizeCloudPath(path.Join(policy.TempDir, subDirName, copyName), false)
+	}
 	delay := policy.effectiveDeleteDelay()
 	entry := &multiPlaybackCopyEntry{
-		CopyPickCode: strings.TrimSpace(copiedFile.PickCode),
-		CopyFileID:   strings.TrimSpace(copiedFile.FileID),
-		SubDirCID:    subDir.FileID,
-		SubDirName:   subDirName,
-		CreatedAt:    now,
-		LastActive:   now,
-		DeleteAt:     now.Add(delay),
+		CopyPickCode:  strings.TrimSpace(copiedFile.PickCode),
+		CopyFileID:    strings.TrimSpace(copiedFile.FileID),
+		CopyCloudPath: copyCloudPath,
+		SubDirCID:     subDir.FileID,
+		SubDirName:    subDirName,
+		CreatedAt:     now,
+		LastActive:    now,
+		DeleteAt:      now.Add(delay),
 	}
 	entry.CleanupTimer = time.AfterFunc(delay, func() {
 		c.cleanupTempCopyDir(subDir.FileID, origPick, clientKey, subDirName)
@@ -671,7 +712,9 @@ func (c *Client) cleanupTempCopyDir(subDirCID, origPick, clientKey, subDirName s
 func (c *Client) deleteTempDirAuto(ctx context.Context, dirCID string) error {
 	var openErr error
 	priorityMode := c.channelPriority()
-	if priorityMode != PriorityCookieOnly && c.HasOpenAPIChannel() && !c.qos.IsChannelCooling("openapi") {
+	// CD2 模式下 c.Delete 会优先走 CD2；未启用 CD2 时保持原 OpenAPI/Cookie 逻辑。
+	canUsePrimary := c.CD2Enabled() || (priorityMode != PriorityCookieOnly && c.HasOpenAPIChannel() && !c.qos.IsChannelCooling("openapi"))
+	if canUsePrimary {
 		if err := c.Delete(ctx, FileItem{FileID: dirCID}); err == nil {
 			return nil
 		} else {
@@ -875,13 +918,14 @@ func (c *Client) CleanupExpiredTempStreams(ctx context.Context, maxAge time.Dura
 		maxAge = defaultMultiPlaybackOrphanMaxAge
 	}
 	policy := c.MultiPlaybackPolicy()
+	hasCD2 := c.CD2Enabled()
 	hasOpenAPI := c.channelPriority() != PriorityCookieOnly && c.HasOpenAPIChannel() && !c.qos.IsChannelCooling("openapi")
 	hasCookie := c.channelPriority() != PriorityOpenAPIOnly && c.HasHealthyCookieChannel()
-	if !policy.Enabled || c.qos.IsGlobalGuardActive() || (!hasOpenAPI && !hasCookie) {
+	if !policy.Enabled || c.qos.IsGlobalGuardActive() || (!hasCD2 && !hasOpenAPI && !hasCookie) {
 		return 0, nil
 	}
 	var children []FileItem
-	if hasOpenAPI {
+	if hasCD2 || hasOpenAPI {
 		folder, err := c.GetItem(ctx, policy.TempDir)
 		if err == nil && folder != nil && strings.TrimSpace(folder.FileID) != "" {
 			if list, lerr := c.ListDir(ctx, domain.QoSP2Backfill, folder.FileID, policy.TempDir); lerr == nil {
@@ -889,7 +933,7 @@ func (c *Client) CleanupExpiredTempStreams(ctx context.Context, maxAge time.Dura
 			}
 		}
 	}
-	if len(children) == 0 && !hasOpenAPI {
+	if len(children) == 0 && !hasCD2 && !hasOpenAPI {
 		ck, ok := c.pickCookieHealthy()
 		if !ok {
 			return 0, nil

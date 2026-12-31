@@ -783,3 +783,46 @@ func normalizeCookieApp(raw string) cloud115.CookieChannelApp {
 	}
 	return cloud115.AppWeb
 }
+
+// LoadCloud115CD2FromDB 从 Env:U115_CD2_* / U115_CD2_* / 进程环境变量加载 CD2 通道并热更新到 115 客户端。
+// 启用规则：U115_CD2_ENABLED 显式控制；未显式设置时，只要配置了 ADDR 或 TOKEN 即启用（缺参数由 UpdateCD2 报错并记日志）。
+// 典型配置：U115_CD2_ADDR=127.0.0.1:19798、U115_CD2_TOKEN=<CD2 api_tokens.json 的 key>、U115_CD2_ROOT=/115open。
+func LoadCloud115CD2FromDB(ctx context.Context, database *db.DB, cli *cloud115.Client) {
+	if cli == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	readEnv := func(key string) string {
+		if database != nil {
+			for _, k := range []string{"Env:" + key, key} {
+				if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+					if s := cloudStrVal(raw); s != "" {
+						return strings.TrimSpace(s)
+					}
+				}
+			}
+		}
+		return strings.TrimSpace(os.Getenv(key))
+	}
+	addr := readEnv("U115_CD2_ADDR")
+	token := readEnv("U115_CD2_TOKEN")
+	root := readEnv("U115_CD2_ROOT")
+	directLink := cloud115.NormalizeCD2DirectLink(readEnv("U115_CD2_DIRECT_LINK"))
+	enabled := token != "" || addr != ""
+	if raw := readEnv("U115_CD2_ENABLED"); raw != "" {
+		if b, ok := coerceFlexBool(raw); ok {
+			enabled = b
+		} else {
+			enabled = true
+		}
+	}
+	cli.UpdateCD2(cloud115.CD2Config{
+		Enabled:    enabled,
+		Addr:       addr,
+		Token:      token,
+		Root:       root,
+		DirectLink: directLink,
+	})
+}

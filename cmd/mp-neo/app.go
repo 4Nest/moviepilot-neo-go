@@ -378,6 +378,16 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		OfflineStore:   api.NewDBOfflineTaskStore(database),
 		UploadCache:    uploadCache,
 		Logger:         cloud115Log,
+		ResolveCloudPathByID: func(c context.Context, fileID string) (string, error) {
+			if database == nil {
+				return "", nil
+			}
+			rec, err := database.GetCloudFileCacheByID(c, "u115", fileID)
+			if err != nil || rec == nil {
+				return "", err
+			}
+			return rec.CloudPath, nil
+		},
 		OnOpenAPITokenUpdate: func(cred cloud115.OpenAPICredential) {
 			api.PersistCloud115OpenAPIToDB(database, cred)
 		},
@@ -386,6 +396,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		},
 	})
 	api.LoadCloud115CredentialsFromDB(ctx, database, cloudClient)
+	api.LoadCloud115CD2FromDB(ctx, database, cloudClient)
 	api.LoadCloud115GuardStateFromDB(ctx, database, cloudClient)
 	if q := cloudClient.QoS(); q != nil {
 		q.SetOnGuardChange(func(snap cloud115.PersistedGuardSnapshot) {
@@ -2134,6 +2145,42 @@ func registerBuiltinSchedulerJobs(
 				},
 				Logger: cloudLog,
 			}, report)
+		},
+		scheduler.JobCloud115RiskPatrol: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+			if cloudClient == nil || database == nil {
+				return nil
+			}
+			var pickCode string
+			if err := database.QueryRow(ctx, `SELECT pick_code FROM strm_record WHERE pick_code <> '' ORDER BY id DESC LIMIT 1`).Scan(&pickCode); err != nil || strings.TrimSpace(pickCode) == "" {
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{Changed: false, Summary: "无可用探测种子，已跳过"})
+				return nil
+			}
+			const probeUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+			_, err := cloudClient.ResolveDirectLink(ctx, domain.CloudLinkRequest{
+				StorageSlug:  "u115",
+				PickCode:     pickCode,
+				UserAgent:    probeUA,
+				Priority:     domain.QoSP2Backfill,
+				IsPrewarm:    true,
+				ForceRefresh: true,
+			})
+			healthy := err == nil
+			summary := "115 风控巡检通过"
+			if !healthy {
+				summary = "115 风控巡检未通过"
+				if msg := strings.TrimSpace(err.Error()); msg != "" {
+					if runes := []rune(msg); len(runes) > 160 {
+						msg = string(runes[:160]) + "…"
+					}
+					summary += ": " + msg
+				}
+			}
+			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+				Changed: false,
+				Summary: summary,
+				Metrics: map[string]any{"healthy": healthy},
+			})
+			return nil
 		},
 		scheduler.JobStrmAuditAndLifeSync: func(ctx context.Context, _ scheduler.ProgressReporter) error {
 			if !api.IsCloudSuiteEnabled(ctx, database) {

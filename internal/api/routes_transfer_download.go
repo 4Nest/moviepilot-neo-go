@@ -9710,8 +9710,8 @@ func (s *Server) RetryTransferHistoryByID(ctx context.Context, historyID int64) 
 		"tmdbid":         rec.TMDBID,
 		"download_hash":  rec.DownloadHash,
 		"logid":          rec.ID,
-		"reorganize":    true,
-		"background":    true,
+		"reorganize":     true,
+		"background":     true,
 	}
 	if sn, ok := parseSingleSeasonNumber(rec.Seasons); ok {
 		payload["season"] = sn
@@ -9932,7 +9932,7 @@ func (s *Server) handleStorageUsage(w http.ResponseWriter, r *http.Request) {
 			cookieExpired := hasCookie && cookieAuth.Expired
 			hasHealthyCookie := s.deps.Cloud115.HasHealthyCookieChannel()
 			activeCh := s.deps.Cloud115.ActiveChannelLabel()
-			if hasOpenAPI {
+			if hasOpenAPI || s.deps.Cloud115.CD2Enabled() {
 				uCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 				info, err := s.deps.Cloud115.AccountInfo(uCtx)
 				cancel()
@@ -10942,9 +10942,9 @@ func (s *Server) handleMediaServerLibrary(w http.ResponseWriter, r *http.Request
 }
 
 // resolveMediaServerImageClient 按严格白名单解析图片代理目标客户端：
-// - serverName 为空时回退首个已配置媒体服务器（兼容历史未传 server 参数的调用）；
-// - serverName 非空时仅允许精确匹配已配置实例名或已配置实例的类型名（emby/jellyfin/plex/ugreen），
-//   未命中一律返回 nil，严禁回退至无关实例或接受任意 URL。
+//   - serverName 为空时回退首个已配置媒体服务器（兼容历史未传 server 参数的调用）；
+//   - serverName 非空时仅允许精确匹配已配置实例名或已配置实例的类型名（emby/jellyfin/plex/ugreen），
+//     未命中一律返回 nil，严禁回退至无关实例或接受任意 URL。
 func (s *Server) resolveMediaServerImageClient(serverName string) mediaserver.ServerClient {
 	if s == nil || s.deps.MediaServer == nil {
 		return nil

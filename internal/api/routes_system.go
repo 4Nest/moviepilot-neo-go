@@ -758,6 +758,11 @@ var canonicalRuntimeEnvKeys = map[string]bool{
 	"U115_AUTH_MODE":                   true,
 	"U115_APP_ID":                      true,
 	"U115_AUTH_SERVER":                 true,
+	"U115_CD2_ENABLED":                 true,
+	"U115_CD2_ADDR":                    true,
+	"U115_CD2_TOKEN":                   true,
+	"U115_CD2_ROOT":                    true,
+	"U115_CD2_DIRECT_LINK":             true,
 	"SEARCH_SOURCE":                    true,
 	"STORAGE_DIRECTORIES":              true,
 	"TRANSFER_EXCLUDE_WORDS":           true,
@@ -1806,7 +1811,12 @@ func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 	case "Storages", "U115StrmConfig", cloud115CredsConfigKey, cloud139CredsConfigKey, cloudGuangyaCredsConfigKey,
 		"U115_QPS_LIMIT", "Env:U115_QPS_LIMIT",
 		"U115_DOWNURL_QPS", "Env:U115_DOWNURL_QPS",
-		"U115_AUTH_MODE", "Env:U115_AUTH_MODE":
+		"U115_AUTH_MODE", "Env:U115_AUTH_MODE",
+		"U115_CD2_ENABLED", "Env:U115_CD2_ENABLED",
+		"U115_CD2_ADDR", "Env:U115_CD2_ADDR",
+		"U115_CD2_TOKEN", "Env:U115_CD2_TOKEN",
+		"U115_CD2_ROOT", "Env:U115_CD2_ROOT",
+		"U115_CD2_DIRECT_LINK", "Env:U115_CD2_DIRECT_LINK":
 		if key == "Storages" {
 			BackfillCloud115CredentialsToStorages(ctx, s.deps.DB)
 			BackfillCloud139CredentialsToStorages(ctx, s.deps.DB)
@@ -1820,6 +1830,7 @@ func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 		}
 		if s.deps.Cloud115 != nil {
 			LoadCloud115CredentialsFromDB(ctx, s.deps.DB, s.deps.Cloud115)
+			LoadCloud115CD2FromDB(ctx, s.deps.DB, s.deps.Cloud115)
 		}
 		if s.deps.Cloud139 != nil {
 			LoadCloud139CredentialsFromDB(ctx, s.deps.DB, s.deps.Cloud139)

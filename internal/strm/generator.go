@@ -81,6 +81,14 @@ type GenerateRequest struct {
 	NumThreads      int                  `json:"num_threads,omitempty"` // 目录树模式写入并发（0 = 串行）
 }
 
+// strmRootCleanAgg 汇总单个 STRM 根目录本轮生成集合，用于 sync_clean 孤儿清理。
+type strmRootCleanAgg struct {
+	root      string
+	generated map[string]bool
+	mappings  []SyncMapping
+	hadErrors bool
+}
+
 // GenerateStatus 描述当前/最近一次 STRM 生成任务的实时进度快照。
 type GenerateStatus struct {
 	Running           bool      `json:"running"`
@@ -423,6 +431,130 @@ func (g *Generator) RunSync(ctx context.Context, req GenerateRequest) (GenerateS
 	return g.Status(), err
 }
 
+// cleanupOrphanedStrms 依据本轮生成的 .strm 集合清理归属映射下的孤儿 .strm；共享/嵌套 strmRoot 与 delete_fuse 规则在调用方汇总后统一处理。
+func (g *Generator) cleanupOrphanedStrms(ctx context.Context, req GenerateRequest, aggByRoot map[string]*strmRootCleanAgg, orderedRoots []string, deleteFuse StrmDeleteFuseConfig) error {
+	var cleanErr error
+	allGenerated := make(map[string]bool)
+	for _, r := range orderedRoots {
+		for p := range aggByRoot[r].generated {
+			allGenerated[p] = true
+		}
+	}
+	projCloudRoot := ""
+	if g.writer != nil {
+		if cr := strings.TrimSpace(g.writer.Projector().CloudRoot); cr != "" {
+			projCloudRoot = path.Clean("/" + strings.TrimLeft(cr, "/"))
+		}
+	}
+	sep := string(os.PathSeparator)
+	for _, r := range orderedRoots {
+		agg := aggByRoot[r]
+		// 若本目录或任意嵌套父/子映射发生列举错误，跳过该根目录清理以防大面积误删健康 .strm
+		blockedByError := agg.hadErrors
+		if !blockedByError {
+			for _, other := range orderedRoots {
+				if other == r || !aggByRoot[other].hadErrors {
+					continue
+				}
+				if strings.HasPrefix(other, r+sep) || strings.HasPrefix(r, other+sep) {
+					blockedByError = true
+					break
+				}
+			}
+		}
+		if blockedByError {
+			if g.logger != nil {
+				g.logger.WarnContext(ctx, fmt.Sprintf("STRM sync_clean 因本轮存在云端目录列举/导出异常已跳过孤儿清理以防误删：%s", r),
+					"strm_root", r, "reason", "skip_clean_on_list_error")
+			}
+			continue
+		}
+		// 若存在外层已清理父根且父根未跳过，则跳过内层重复遍历
+		coveredByParent := false
+		for _, other := range orderedRoots {
+			if other != r && !aggByRoot[other].hadErrors && strings.HasPrefix(r, other+sep) {
+				coveredByParent = true
+				break
+			}
+		}
+		if coveredByParent {
+			continue
+		}
+
+		cleanDirs, requireStoreMatch := resolveSyncCleanScopes(r, agg.mappings, req.AllMappings, projCloudRoot)
+		type syncCleanCandidate struct {
+			path   string
+			server string
+		}
+		var candidates []syncCleanCandidate
+		ownedTotalStrm := 0
+		for _, scanDir := range cleanDirs {
+			_ = filepath.WalkDir(scanDir, func(p string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil || d.IsDir() {
+					return nil
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if !strings.HasSuffix(strings.ToLower(p), ".strm") {
+					return nil
+				}
+				if IsProtectedCompanionPath(p) {
+					return nil
+				}
+				cleanP := filepath.Clean(p)
+				if allGenerated[cleanP] {
+					// 本轮已生成/已存在的归属 .strm 也计入分母，但不进入待删候选。
+					ownedTotalStrm++
+					return nil
+				}
+				owned, ownerServer := g.strmOwnerServer(ctx, cleanP, agg.mappings, requireStoreMatch)
+				if !owned {
+					return nil
+				}
+				ownedTotalStrm++
+				candidates = append(candidates, syncCleanCandidate{path: cleanP, server: ownerServer})
+				return nil
+			})
+		}
+		// 跨 cleanDirs 汇总本映射归属的 .strm 总量与待删候选数后统一判定，不按单个 scanDir 分别计算。
+		if len(candidates) > 0 && deleteFuse.ShouldTrip(len(candidates), ownedTotalStrm) {
+			msg := deleteFuse.TripMessage(len(candidates), ownedTotalStrm)
+			g.mu.Lock()
+			g.status.DeleteFuseTripped = true
+			g.mu.Unlock()
+			ferr := errors.New(msg)
+			g.recordError(ferr)
+			if cleanErr == nil {
+				cleanErr = ferr
+			}
+			if g.logger != nil {
+				g.logger.WarnContext(ctx, msg, "strm_root", r,
+					"candidates", len(candidates), "total_strm", ownedTotalStrm, "reason", "delete_fuse_tripped")
+			}
+			continue
+		}
+		for _, cand := range candidates {
+			refreshCtx := ctx
+			if cand.server != "" {
+				refreshCtx = WithRefreshServer(ctx, cand.server)
+			}
+			if err := g.writer.SafeDeleteStrm(refreshCtx, cand.path); err == nil {
+				g.mu.Lock()
+				g.status.CleanedOrphans++
+				g.mu.Unlock()
+			} else {
+				g.recordError(err)
+				if cleanErr == nil {
+					cleanErr = err
+				}
+			}
+		}
+	}
+
+	return cleanErr
+}
+
 func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode GenerateMode) error {
 	modeLabel := generateModeLabel(mode)
 	compiledFilter, filterErr := newCompiledStrmFilter(req.Filter)
@@ -490,37 +622,25 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 		return filterErr
 	}
 	if mode == GenerateModeDirectoryTree {
-		firstErr = g.runDirectoryTree(ctx, req, compiledFilter)
+		firstErr = g.runDirectoryTree(ctx, req, compiledFilter, GenerateModeIncremental, false)
+		return firstErr
+	}
+	if (mode == GenerateModeIncremental || mode == GenerateModeSyncClean || mode == GenerateModeOverwrite) && g.useTreeListerForMappings(req.Mappings) {
+		if g.logger != nil {
+			g.logger.InfoContext(ctx, "STRM 生成改用 115 目录树导出（export_dir）+ 本地差异，避免逐目录 ListDir", "mode", string(mode))
+		}
+		writeMode := mode
+		if writeMode == GenerateModeSyncClean {
+			writeMode = GenerateModeIncremental
+		}
+		firstErr = g.runDirectoryTree(ctx, req, compiledFilter, writeMode, mode == GenerateModeSyncClean)
 		return firstErr
 	}
 
-	type rootCleanAgg struct {
-		root      string
-		generated map[string]bool
-		mappings  []SyncMapping
-		hadErrors bool
-	}
-	aggByRoot := make(map[string]*rootCleanAgg)
+	aggByRoot := make(map[string]*strmRootCleanAgg)
 	var orderedRoots []string
 
-	var existingByPath map[string]*domain.StrmRecord
-	if scopedLoader, ok := any(g.store).(strmScopedRecordLoader); ok {
-		preloadRoots := g.collectPreloadRoots(req.Mappings)
-		if len(preloadRoots) == 0 {
-			existingByPath = make(map[string]*domain.StrmRecord)
-		} else if recs, lerr := scopedLoader.LoadStrmRecordsByPathPrefixes(ctx, preloadRoots); lerr == nil {
-			existingByPath = recs
-		}
-	} else if loader, ok := any(g.store).(strmRecordLoader); ok {
-		if recs, lerr := loader.LoadAllStrmRecords(ctx); lerr == nil {
-			existingByPath = make(map[string]*domain.StrmRecord, len(recs))
-			for i := range recs {
-				if recs[i].StrmPath != "" {
-					existingByPath[filepath.Clean(recs[i].StrmPath)] = &recs[i]
-				}
-			}
-		}
-	}
+	existingByPath := g.loadExistingStrmRecords(ctx, req.Mappings)
 
 	for _, m := range req.Mappings {
 		if err := ctx.Err(); err != nil {
@@ -542,7 +662,7 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 		if cleanRoot := filepath.Clean(strings.TrimSpace(strmRoot)); cleanRoot != "" && cleanRoot != "." && cleanRoot != "/" {
 			agg, ok := aggByRoot[cleanRoot]
 			if !ok {
-				agg = &rootCleanAgg{
+				agg = &strmRootCleanAgg{
 					root:      cleanRoot,
 					generated: make(map[string]bool),
 				}
@@ -565,122 +685,8 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 	// sync_clean 模式：先跨映射汇总（处理共用与嵌套 strmRoot），仅在零列举/解析错误且未取消时安全清理孤儿 .strm。
 	// BUG-098：当多个映射共用同一 strmRoot 而本轮仅扫描其中单目录/子集时，严禁把同根下其他映射的 .strm 误判为孤儿删除！
 	if mode == GenerateModeSyncClean && ctx.Err() == nil && len(orderedRoots) > 0 {
-		allGenerated := make(map[string]bool)
-		for _, r := range orderedRoots {
-			for p := range aggByRoot[r].generated {
-				allGenerated[p] = true
-			}
-		}
-		projCloudRoot := ""
-		if g.writer != nil {
-			if cr := strings.TrimSpace(g.writer.Projector().CloudRoot); cr != "" {
-				projCloudRoot = path.Clean("/" + strings.TrimLeft(cr, "/"))
-			}
-		}
-		sep := string(os.PathSeparator)
-		for _, r := range orderedRoots {
-			agg := aggByRoot[r]
-			// 若本目录或任意嵌套父/子映射发生列举错误，跳过该根目录清理以防大面积误删健康 .strm
-			blockedByError := agg.hadErrors
-			if !blockedByError {
-				for _, other := range orderedRoots {
-					if other == r || !aggByRoot[other].hadErrors {
-						continue
-					}
-					if strings.HasPrefix(other, r+sep) || strings.HasPrefix(r, other+sep) {
-						blockedByError = true
-						break
-					}
-				}
-			}
-			if blockedByError {
-				if g.logger != nil {
-					g.logger.WarnContext(ctx, fmt.Sprintf("STRM sync_clean 因本轮存在云端目录列举异常已跳过孤儿清理以防误删：%s", r),
-						"strm_root", r, "reason", "skip_clean_on_list_error")
-				}
-				continue
-			}
-			// 若存在外层已清理父根且父根未跳过，则跳过内层重复遍历
-			coveredByParent := false
-			for _, other := range orderedRoots {
-				if other != r && !aggByRoot[other].hadErrors && strings.HasPrefix(r, other+sep) {
-					coveredByParent = true
-					break
-				}
-			}
-			if coveredByParent {
-				continue
-			}
-
-			cleanDirs, requireStoreMatch := resolveSyncCleanScopes(r, agg.mappings, req.AllMappings, projCloudRoot)
-			type syncCleanCandidate struct {
-				path   string
-				server string
-			}
-			var candidates []syncCleanCandidate
-			ownedTotalStrm := 0
-			for _, scanDir := range cleanDirs {
-				_ = filepath.WalkDir(scanDir, func(p string, d fs.DirEntry, walkErr error) error {
-					if walkErr != nil || d.IsDir() {
-						return nil
-					}
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					if !strings.HasSuffix(strings.ToLower(p), ".strm") {
-						return nil
-					}
-					if IsProtectedCompanionPath(p) {
-						return nil
-					}
-					cleanP := filepath.Clean(p)
-					if allGenerated[cleanP] {
-						// 本轮已生成/已存在的归属 .strm 也计入分母，但不进入待删候选。
-						ownedTotalStrm++
-						return nil
-					}
-					owned, ownerServer := g.strmOwnerServer(ctx, cleanP, agg.mappings, requireStoreMatch)
-					if !owned {
-						return nil
-					}
-					ownedTotalStrm++
-					candidates = append(candidates, syncCleanCandidate{path: cleanP, server: ownerServer})
-					return nil
-				})
-			}
-			// 跨 cleanDirs 汇总本映射归属的 .strm 总量与待删候选数后统一判定，不按单个 scanDir 分别计算。
-			if len(candidates) > 0 && deleteFuse.ShouldTrip(len(candidates), ownedTotalStrm) {
-				msg := deleteFuse.TripMessage(len(candidates), ownedTotalStrm)
-				g.mu.Lock()
-				g.status.DeleteFuseTripped = true
-				g.mu.Unlock()
-				ferr := errors.New(msg)
-				g.recordError(ferr)
-				if firstErr == nil {
-					firstErr = ferr
-				}
-				if g.logger != nil {
-					g.logger.WarnContext(ctx, msg, "strm_root", r,
-						"candidates", len(candidates), "total_strm", ownedTotalStrm, "reason", "delete_fuse_tripped")
-				}
-				continue
-			}
-			for _, cand := range candidates {
-				refreshCtx := ctx
-				if cand.server != "" {
-					refreshCtx = WithRefreshServer(ctx, cand.server)
-				}
-				if err := g.writer.SafeDeleteStrm(refreshCtx, cand.path); err == nil {
-					g.mu.Lock()
-					g.status.CleanedOrphans++
-					g.mu.Unlock()
-				} else {
-					g.recordError(err)
-					if firstErr == nil {
-						firstErr = err
-					}
-				}
-			}
+		if cerr := g.cleanupOrphanedStrms(ctx, req, aggByRoot, orderedRoots, deleteFuse); cerr != nil && firstErr == nil {
+			firstErr = cerr
 		}
 	}
 	if firstErr == nil {
@@ -954,6 +960,29 @@ func strmRecordMatches(existing, want *domain.StrmRecord) bool {
 		}
 	}
 	return true
+}
+
+// loadExistingStrmRecords 按本轮映射的 STRM 根目录预加载已有 strm_record，供 pick_code 继承与变更判定使用。
+func (g *Generator) loadExistingStrmRecords(ctx context.Context, mappings []SyncMapping) map[string]*domain.StrmRecord {
+	var existingByPath map[string]*domain.StrmRecord
+	if scopedLoader, ok := any(g.store).(strmScopedRecordLoader); ok {
+		preloadRoots := g.collectPreloadRoots(mappings)
+		if len(preloadRoots) == 0 {
+			existingByPath = make(map[string]*domain.StrmRecord)
+		} else if recs, lerr := scopedLoader.LoadStrmRecordsByPathPrefixes(ctx, preloadRoots); lerr == nil {
+			existingByPath = recs
+		}
+	} else if loader, ok := any(g.store).(strmRecordLoader); ok {
+		if recs, lerr := loader.LoadAllStrmRecords(ctx); lerr == nil {
+			existingByPath = make(map[string]*domain.StrmRecord, len(recs))
+			for i := range recs {
+				if recs[i].StrmPath != "" {
+					existingByPath[filepath.Clean(recs[i].StrmPath)] = &recs[i]
+				}
+			}
+		}
+	}
+	return existingByPath
 }
 
 func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode GenerateMode, stagingPrefixes []string, existingByPath map[string]*domain.StrmRecord, filter *compiledStrmFilter) (string, map[string]bool, bool, error) {
@@ -1298,6 +1327,16 @@ func (g *Generator) writeEntryStrmBatched(
 		return "", "", nil, nil, nil, verr
 	}
 	targetStrm = validTarget
+	// CD2 列目录/目录树缓存不返回 pick_code 时，按同一目标 STRM 路径继承已有记录的 pick_code，
+	// 避免把现有 /redirect/p/<pick> 重写成 /redirect/f/<file_id> 或清空库里的 pick_code。
+	if strings.TrimSpace(ch.PickCode) == "" && existingByPath != nil {
+		if prev := existingByPath[filepath.Clean(targetStrm)]; prev != nil {
+			prevFID := strings.TrimSpace(prev.RemoteFileID)
+			if prevFID == "" || prevFID == strings.TrimSpace(ch.FileID) {
+				ch.PickCode = strings.TrimSpace(prev.PickCode)
+			}
+		}
+	}
 	_, existedBefore := os.Stat(targetStrm)
 
 	if batchStrm {

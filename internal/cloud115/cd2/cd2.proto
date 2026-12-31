@@ -1,0 +1,242 @@
+// CloudDrive2 gRPC 最小子集定义（字段编号/名称与官方 clouddrive.proto 保持一致，
+// 仅保留 MoviePilot-Neo 115/CD2 通道实际调用到的 RPC 与消息）。
+// 官方完整定义：https://www.clouddrive2.com/api/clouddrive.proto
+syntax = "proto3";
+
+package clouddrive;
+
+option go_package = "github.com/4Nest/moviepilot-neo-go/internal/cloud115/cd2/cd2pb";
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service CloudDriveFileSrv {
+  rpc GetSystemInfo(google.protobuf.Empty) returns (CloudDriveSystemInfo) {}
+  rpc GetSubFiles(ListSubFileRequest) returns (stream SubFilesReply) {}
+  rpc FindFileByPath(FindFileByPathRequest) returns (CloudDriveFile) {}
+  rpc CreateFolder(CreateFolderRequest) returns (CloudDriveFile) {}
+  rpc RenameFile(RenameFileRequest) returns (FileOperationResult) {}
+  rpc MoveFile(MoveFileRequest) returns (FileOperationResult) {}
+  rpc CopyFile(CopyFileRequest) returns (FileOperationResult) {}
+  rpc DeleteFile(FileRequest) returns (FileOperationResult) {}
+  rpc DeleteFiles(MultiFileRequest) returns (FileOperationResult) {}
+  rpc CreateFile(CreateFileRequest) returns (CreateFileResult) {}
+  rpc WriteToFile(WriteFileRequest) returns (WriteFileResult) {}
+  rpc CloseFile(CloseFileRequest) returns (FileOperationResult) {}
+  rpc GetSpaceInfo(FileRequest) returns (SpaceInfo) {}
+  rpc GetCloudMemberships(FileRequest) returns (CloudMemberships) {}
+  rpc GetAllCloudApis(google.protobuf.Empty) returns (CloudAPIList) {}
+  rpc GetUploadFileList(GetUploadFileListRequest) returns (GetUploadFileListResult) {}
+  rpc GetDownloadUrlPath(GetDownloadUrlPathRequest) returns (DownloadUrlPathInfo) {}
+}
+
+message CloudDriveSystemInfo {
+  bool IsLogin = 1;
+  string UserName = 2;
+  bool SystemReady = 3;
+  optional bool hasError = 5;
+}
+
+message ListSubFileRequest {
+  string path = 1;
+  bool forceRefresh = 2;
+  optional bool checkExpires = 3;
+}
+
+message SubFilesReply {
+  repeated CloudDriveFile subFiles = 1;
+}
+
+message CloudDriveFile {
+  enum FileType {
+    Directory = 0;
+    File = 1;
+    Other = 2;
+  }
+  string id = 1;
+  string name = 2;
+  string fullPathName = 3;
+  int64 size = 4;
+  FileType fileType = 5;
+  google.protobuf.Timestamp writeTime = 7;
+  map<uint32, string> fileHashes = 70;
+  bool isDirectory = 30;
+  bool isRoot = 31;
+  bool isCloudRoot = 32;
+  bool isCloudDirectory = 33;
+  bool isCloudFile = 34;
+  bool readOnly = 80;
+}
+
+message FindFileByPathRequest {
+  string parentPath = 1;
+  string path = 2;
+}
+
+message CreateFolderRequest {
+  string parentPath = 1;
+  string folderName = 2;
+}
+
+message RenameFileRequest {
+  string theFilePath = 1;
+  string newName = 2;
+}
+
+message MoveFileRequest {
+  enum ConflictPolicy {
+    Overwrite = 0;
+    Rename = 1;
+    Skip = 2;
+  }
+  repeated string theFilePaths = 1;
+  string destPath = 2;
+  optional ConflictPolicy conflictPolicy = 3;
+  optional bool moveAcrossClouds = 4;
+  optional bool handleConflictRecursively = 5;
+}
+
+message CopyFileRequest {
+  enum ConflictPolicy {
+    Overwrite = 0;
+    Rename = 1;
+    Skip = 2;
+  }
+  repeated string theFilePaths = 1;
+  string destPath = 2;
+  optional ConflictPolicy conflictPolicy = 3;
+  optional bool handleConflictRecursively = 5;
+}
+
+message FileRequest {
+  string path = 1;
+  optional bool forceRefresh = 2;
+}
+
+message MultiFileRequest {
+  repeated string path = 1;
+}
+
+message FileOperationResult {
+  bool success = 1;
+  string errorMessage = 2;
+  repeated string resultFilePaths = 3;
+}
+
+message CreateFileRequest {
+  string parentPath = 1;
+  string fileName = 2;
+}
+
+message CreateFileResult {
+  uint64 fileHandle = 1;
+}
+
+message WriteFileRequest {
+  uint64 fileHandle = 1;
+  uint64 startPos = 2;
+  uint64 length = 3;
+  bytes buffer = 4;
+  bool closeFile = 5;
+  optional bool uploadImmediately = 6;
+}
+
+message WriteFileResult {
+  uint64 bytesWritten = 1;
+}
+
+message CloseFileRequest {
+  uint64 fileHandle = 1;
+  optional bool uploadImmediately = 2;
+}
+
+message SpaceInfo {
+  int64 totalSpace = 1;
+  int64 usedSpace = 2;
+  int64 freeSpace = 3;
+}
+
+message CloudMembership {
+  string identity = 1;
+  optional google.protobuf.Timestamp expireTime = 2;
+  optional string level = 3;
+}
+
+message CloudMemberships {
+  repeated CloudMembership memberships = 1;
+}
+
+message CloudAPI {
+  string name = 1;
+  string userName = 2;
+  string nickName = 3;
+  bool isLocked = 4;
+  bool readOnly = 12;
+}
+
+message CloudAPIList {
+  repeated CloudAPI apis = 1;
+}
+
+message UploadFileInfo {
+  enum Status {
+    WaitforPreprocessing = 0;
+    Preprocessing = 1;
+    Cancelled = 2;
+    Transfer = 3;
+    Pause = 4;
+    Finish = 5;
+    Skipped = 6;
+    Inqueue = 7;
+    Ignored = 8;
+    Error = 9;
+    FatalError = 10;
+  }
+  enum OperatorType {
+    Mount = 0;
+    Copy = 1;
+    BackupFile = 2;
+    RemoteUpload = 3;
+  }
+  string key = 1;
+  string destPath = 2;
+  uint64 size = 3;
+  uint64 transferedBytes = 4;
+  string status = 5;
+  string errorMessage = 6;
+  OperatorType operatorType = 7;
+  Status statusEnum = 8;
+}
+
+message GetUploadFileListRequest {
+  bool getAll = 1;
+  uint32 itemsPerPage = 2;
+  uint32 pageNumber = 3;
+  string filter = 4;
+  optional UploadFileInfo.Status statusFilter = 5;
+  optional UploadFileInfo.OperatorType operatorTypeFilter = 6;
+}
+
+message GetUploadFileListResult {
+  uint32 totalCount = 1;
+  repeated UploadFileInfo uploadFiles = 2;
+  double globalBytesPerSecond = 3;
+  uint64 totalBytes = 4;
+  uint64 finishedBytes = 5;
+  uint32 totalCountFiltered = 6;
+}
+
+message GetDownloadUrlPathRequest {
+  string path = 1;
+  bool preview = 2;
+  bool lazy_read = 3;
+  bool get_direct_url = 4;
+}
+
+message DownloadUrlPathInfo {
+  string downloadUrlPath = 1;
+  optional uint64 expiresIn = 2;
+  optional string directUrl = 3;
+  optional string userAgent = 4;
+  map<string, string> additionalHeaders = 5;
+}

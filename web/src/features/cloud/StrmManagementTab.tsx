@@ -155,7 +155,7 @@ function getBasename(p?: string): string {
   return idx >= 0 ? norm.slice(idx + 1) : norm
 }
 
-type StrmGenMode = 'incremental' | 'overwrite' | 'sync_clean'
+type StrmGenMode = 'directory_tree' | 'incremental' | 'overwrite' | 'sync_clean'
 
 const GEN_MODE_META: Record<
   StrmGenMode,
@@ -166,6 +166,12 @@ const GEN_MODE_META: Record<
     destructive: boolean
   }
 > = {
+  directory_tree: {
+    label: '目录树同步',
+    primaryAction: '目录树同步',
+    rowAction: '目录树同步',
+    destructive: false,
+  },
   incremental: {
     label: '增量补齐',
     primaryAction: '扫描生成',
@@ -538,7 +544,7 @@ export function StrmManagementTab({
   const enabledMappingsCount = mappings.filter(m => m.enabled).length
 
   const requestGenerate = (target?: StrmSyncMappingItem) => {
-    if (genMode === 'incremental') {
+    if (genMode === 'incremental' || genMode === 'directory_tree') {
       generateMut.mutate({
         mappingId: target?.id,
         storageSlug: target?.storage_slug,
@@ -600,6 +606,7 @@ export function StrmManagementTab({
                 value={genMode}
                 onValueChange={val => setGenMode(val as StrmGenMode)}
                 options={[
+                  { value: 'directory_tree', label: '目录树同步' },
                   { value: 'incremental', label: '增量补齐' },
                   { value: 'overwrite', label: '覆写重建' },
                   { value: 'sync_clean', label: '同步清孤儿' },

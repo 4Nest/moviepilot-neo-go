@@ -54,6 +54,10 @@ func (c *Client) cookieWritePreferred() bool {
 }
 
 func (c *Client) shouldUseCookieUpload() bool {
+	// CD2 模式下上传/秒传固定走 115 Cookie。
+	if c.CD2Enabled() {
+		return c.HasHealthyCookieChannel()
+	}
 	return c.cookieWritePreferred() && c.HasHealthyCookieChannel()
 }
 

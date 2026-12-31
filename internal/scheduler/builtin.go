@@ -23,6 +23,7 @@ const (
 	JobSiteMessageCheck     = "site_message_check"
 	JobStrmAuditAndLifeSync = "strm_audit_and_life_event"
 	JobCloud115OfflineSync  = "cloud115_offline_sync"
+	JobCloud115RiskPatrol   = "cloud115_risk_patrol"
 )
 
 // BuiltinJobSpec 描述一项内置核心定时任务的默认规格。
@@ -145,6 +146,14 @@ func BuiltinJobSpecs() []BuiltinJobSpec {
 			LogScope:         domain.ScopeCloud115,
 			DefaultInterval:  2 * time.Minute,
 			CoalesceTriggers: true,
+		},
+		{
+			ID:              JobCloud115RiskPatrol,
+			Name:            "115 风控巡检",
+			Provider:        "[系统]",
+			LogScope:        domain.ScopeCloud115,
+			DefaultInterval: 5 * time.Minute,
+			InitialDelay:    1 * time.Minute,
 		},
 	}
 }

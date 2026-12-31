@@ -142,6 +142,13 @@ type Config struct {
 	Cookies         []CookieCredential `json:"cookies,omitempty"`
 	ChannelPriority ChannelPriority    `json:"channel_priority,omitempty"`
 
+	// CD2 可选：启用后，115 原本走 OpenAPI 的目录/查项/建档/改名/移动/删除/复制能力改由 CloudDrive2 执行；
+	// 上传/秒传与账号容量仍走 115 Cookie，直链默认仍走 115 Cookie CDN 直链。
+	CD2 *CD2Config `json:"cd2,omitempty"`
+
+	// ResolveCloudPathByID 由 L4 装配注入（如 DB cloud_file_cache），供 CD2 路径型接口把 file_id 反查为云盘路径。
+	ResolveCloudPathByID func(ctx context.Context, fileID string) (string, error)
+
 	// 限流与风控
 	APIQPS            float64       `json:"api_qps,omitempty"`
 	DownURLQPS        float64       `json:"downurl_qps,omitempty"`

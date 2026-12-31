@@ -3150,10 +3150,10 @@ func (d *DB) UpsertCloudFileCache(ctx context.Context, rec CloudFileCacheRecord)
 		`INSERT INTO cloud_file_cache (storage_slug, remote_file_id, parent_cid, pick_code, cloud_path, sha1, file_size, is_dir, updated_at)
 		 VALUES (?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(storage_slug, remote_file_id) DO UPDATE SET
-		 parent_cid=excluded.parent_cid, pick_code=excluded.pick_code, cloud_path=excluded.cloud_path,
+		 parent_cid=excluded.parent_cid, pick_code=CASE WHEN excluded.pick_code <> '' THEN excluded.pick_code ELSE cloud_file_cache.pick_code END, cloud_path=excluded.cloud_path,
 		 sha1=excluded.sha1, file_size=excluded.file_size, is_dir=excluded.is_dir, updated_at=excluded.updated_at
 		 WHERE cloud_file_cache.parent_cid IS DISTINCT FROM excluded.parent_cid
-		    OR cloud_file_cache.pick_code IS DISTINCT FROM excluded.pick_code
+		    OR (excluded.pick_code <> '' AND cloud_file_cache.pick_code IS DISTINCT FROM excluded.pick_code)
 		    OR cloud_file_cache.cloud_path IS DISTINCT FROM excluded.cloud_path
 		    OR cloud_file_cache.sha1 IS DISTINCT FROM excluded.sha1
 		    OR cloud_file_cache.file_size IS DISTINCT FROM excluded.file_size
@@ -3172,10 +3172,10 @@ func (d *DB) UpsertCloudFileCacheBatch(ctx context.Context, recs []CloudFileCach
 	const q = `INSERT INTO cloud_file_cache (storage_slug, remote_file_id, parent_cid, pick_code, cloud_path, sha1, file_size, is_dir, updated_at)
 		VALUES (?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(storage_slug, remote_file_id) DO UPDATE SET
-		parent_cid=excluded.parent_cid, pick_code=excluded.pick_code, cloud_path=excluded.cloud_path,
+		parent_cid=excluded.parent_cid, pick_code=CASE WHEN excluded.pick_code <> '' THEN excluded.pick_code ELSE cloud_file_cache.pick_code END, cloud_path=excluded.cloud_path,
 		sha1=excluded.sha1, file_size=excluded.file_size, is_dir=excluded.is_dir, updated_at=excluded.updated_at
 		WHERE cloud_file_cache.parent_cid IS DISTINCT FROM excluded.parent_cid
-		   OR cloud_file_cache.pick_code IS DISTINCT FROM excluded.pick_code
+		   OR (excluded.pick_code <> '' AND cloud_file_cache.pick_code IS DISTINCT FROM excluded.pick_code)
 		   OR cloud_file_cache.cloud_path IS DISTINCT FROM excluded.cloud_path
 		   OR cloud_file_cache.sha1 IS DISTINCT FROM excluded.sha1
 		   OR cloud_file_cache.file_size IS DISTINCT FROM excluded.file_size
@@ -4217,10 +4217,10 @@ func (d *DB) ListSubscribeHistoryForUser(ctx context.Context, mtype, username st
 	out := make([]map[string]any, 0)
 	for rows.Next() {
 		var (
-			id                                                              int64
-			tmdbid, bangumiid, season, totalEp, startEp                     int
-			name, year, tp, keyword, imdbid, doubanid, mediaSource, mediaID string
-			poster, backdrop, desc, inc, exc, quality, resolution, effect   string
+			id                                                                 int64
+			tmdbid, bangumiid, season, totalEp, startEp                        int
+			name, year, tp, keyword, imdbid, doubanid, mediaSource, mediaID    string
+			poster, backdrop, desc, inc, exc, quality, resolution, effect      string
 			dt, uname, savePath, customWords, mediaCategory, eg, archiveReason string
 			vote                                                               sql.NullFloat64
 			sitesRaw, filterGroupsRaw                                          sql.NullString

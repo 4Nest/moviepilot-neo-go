@@ -202,6 +202,12 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 	norm := normalizeCloudPath(cloudPath, false)
 	sfKey := "getitem:" + norm
 	v, err := doSingleflightDetached(ctx, &c.readSF, sfKey, 30*time.Second, func(sfCtx context.Context) (any, error) {
+		if b, on, berr := c.cd2BackendBranch(); on {
+			if berr != nil {
+				return nil, fmt.Errorf("%w: %v", ErrStorageQuery, berr)
+			}
+			return c.getItemStrictCD2(sfCtx, b, norm)
+		}
 		priority := c.channelPriority()
 		if priority == PriorityCookieOnly {
 			if !c.HasHealthyCookieChannel() {
@@ -272,6 +278,12 @@ func (c *Client) GetInfoByID(ctx context.Context, priority domain.QoSPriority, f
 	fileID = strings.TrimSpace(fileID)
 	if fileID == "" {
 		return nil, nil
+	}
+	if b, on, berr := c.cd2BackendBranch(); on {
+		if berr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStorageQuery, berr)
+		}
+		return c.getInfoByIDCD2(ctx, b, fileID)
 	}
 	chPriority := c.channelPriority()
 	if chPriority == PriorityCookieOnly {
@@ -473,6 +485,12 @@ func (c *Client) ListDirLimited(ctx context.Context, priority domain.QoSPriority
 }
 
 func (c *Client) listDirLimitedUncached(ctx context.Context, priority domain.QoSPriority, cid string, normDir string, maxItems int) ([]FileItem, error) {
+	if b, on, berr := c.cd2BackendBranch(); on {
+		if berr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStorageQuery, berr)
+		}
+		return c.listDirCD2(ctx, b, cid, normDir, maxItems)
+	}
 	chPriority := c.channelPriority()
 	if chPriority == PriorityCookieOnly {
 		if !c.HasHealthyCookieChannel() {
@@ -582,6 +600,12 @@ func (c *Client) CreateFolder(ctx context.Context, parentCID, parentPath, name s
 	}
 	if parentCID == "" {
 		parentCID = "0"
+	}
+	if b, on, berr := c.cd2BackendBranch(); on {
+		if berr != nil {
+			return nil, berr
+		}
+		return c.createFolderCD2(ctx, b, parentCID, parentPath, name)
 	}
 	chPriority := c.channelPriority()
 	if chPriority == PriorityCookieOnly {
@@ -803,6 +827,12 @@ func (c *Client) Rename(ctx context.Context, fileID, newName string) error {
 	if !isSafeSingleName(newName) || fid == "" || fid == "0" {
 		return ErrInvalidPath
 	}
+	if b, on, berr := c.cd2BackendBranch(); on {
+		if berr != nil {
+			return berr
+		}
+		return c.renameCD2(ctx, b, fid, newName)
+	}
 	if c.cookieWritePreferred() && c.HasHealthyCookieChannel() {
 		if err := c.renameViaCookie(ctx, fid, newName); err == nil {
 			c.invalidateFolderCacheByIDs(true, fid)
@@ -847,6 +877,12 @@ func (c *Client) MoveWithResult(ctx context.Context, fileIDs []string, destCID s
 	cleanIDs, err := sanitizeBatchFileIDs(fileIDs)
 	if err != nil {
 		return nil, err
+	}
+	if b, on, berr := c.cd2BackendBranch(); on {
+		if berr != nil {
+			return nil, berr
+		}
+		return c.moveWithResultCD2(ctx, b, cleanIDs, destCID)
 	}
 	if c.cookieWritePreferred() && c.HasHealthyCookieChannel() {
 		moved, cerr := c.moveIDsViaCookie(ctx, cleanIDs, destCID)
@@ -948,6 +984,12 @@ func (c *Client) Delete(ctx context.Context, item FileItem) error {
 			return ErrInvalidPath
 		}
 	}
+	if b, on, berr := c.cd2BackendBranch(); on {
+		if berr != nil {
+			return berr
+		}
+		return c.deleteItemCD2(ctx, b, item)
+	}
 	if c.cookieWritePreferred() && c.HasHealthyCookieChannel() {
 		fID := strings.TrimSpace(item.FileID)
 		if fID == "" && item.Path != "" {
@@ -1036,6 +1078,12 @@ func (c *Client) DeleteIDsWithResult(ctx context.Context, fileIDs []string) ([]s
 	if err != nil {
 		return nil, err
 	}
+	if b, on, berr := c.cd2BackendBranch(); on {
+		if berr != nil {
+			return nil, berr
+		}
+		return c.deleteIDsCD2(ctx, b, cleanIDs)
+	}
 	if c.cookieWritePreferred() && c.HasHealthyCookieChannel() {
 		deleted, derr := c.deleteIDsViaCookie(ctx, cleanIDs)
 		if derr == nil {
@@ -1110,6 +1158,29 @@ func (c *Client) AccountInfo(ctx context.Context) (*AccountInfo, error) {
 		return &cp, nil
 	}
 	c.usageMu.RUnlock()
+
+	// CD2 模式下账号与空间信息走 115 Cookie（/user/info），不依赖 CD2 GetSpaceInfo。
+	// 非 CD2 模式保持上游语义（cookie_only 下 OpenAPI-only 操作 fail-closed，见 #514）。
+	if c.CD2Enabled() {
+		info, cerr := c.accountInfoViaCookie(ctx)
+		if cerr == nil {
+			u := &StorageUsage{Total: info.Total, Available: info.Available, Used: info.Used}
+			c.usageMu.Lock()
+			c.accountCache = info
+			c.usageCache = u
+			c.usageCachedTo = now.Add(DefaultUsageCacheTTL)
+			c.usageMu.Unlock()
+			cp := *info
+			return &cp, nil
+		}
+		c.usageMu.RLock()
+		defer c.usageMu.RUnlock()
+		if c.accountCache != nil {
+			cp := *c.accountCache
+			return &cp, nil
+		}
+		return nil, cerr
+	}
 
 	raw, err := c.doOpenAPIRequest(ctx, domain.QoSP2Backfill, BucketAPI, http.MethodGet, "/open/user/info", nil, nil, "", defaultAcceptedCodes)
 	if err != nil {
@@ -1365,6 +1436,10 @@ func (c *Client) Upload(ctx context.Context, targetDir FileItem, localPath strin
 // 4. 若 RapidOnly=true 且未命中秒传，零流量消耗立即返回 NeedUpload=true；
 // 5. Step 4~6 纯 Go OSS V1 HMAC-SHA1 分片断点续传（含 ListParts 严格一致性恢复、实时速率上报与孤儿会话清理）。
 func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, localPath string, newName string, opts UploadOptions) (*UploadOutcome, error) {
+	// 上传/秒传走 115 Cookie API（不使用 CD2 上传）。
+	if c.CD2Enabled() && !c.HasHealthyCookieChannel() {
+		return nil, fmt.Errorf("%s 上传/秒传不可用（CD2 模式固定走 115 Cookie）: %w", c.cfg.StorageSlug, c.cookieChannelUnavailableErr())
+	}
 	if c.IsOpenAPIDisabled() && !c.HasHealthyCookieChannel() {
 		return nil, fmt.Errorf("cloud115 上传/秒传不可用: %w", ErrOpenAPIDisabled)
 	}
@@ -1886,7 +1961,7 @@ func (c *Client) negotiateUploadSession(ctx context.Context, localPath, targetNa
 		if cerr == nil {
 			return data, nil
 		}
-		if c.channelPriority() == PriorityCookieOnly {
+		if c.channelPriority() == PriorityCookieOnly || c.CD2Enabled() {
 			return nil, cerr
 		}
 	}

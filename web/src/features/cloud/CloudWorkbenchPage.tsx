@@ -63,6 +63,7 @@ import {
 import { api } from '@/lib/api/client'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { formatCloudChannelLabel, formatTransferStateLabel } from '@/lib/displayLabels'
+import { Cd2ChannelCard } from './Cd2ChannelCard'
 import { formatPercentSafe, normalizeNeoWarpMetrics, type RawNeoWarpMetrics } from '@/lib/formatMetrics'
 import { resolveCloud115AvatarUrl } from '@/lib/mediaImage'
 import type {
@@ -4800,6 +4801,8 @@ export default function CloudWorkbenchPage() {
               </div>
             </div>
           </section>
+
+          <Cd2ChannelCard />
 
           {/* 分区 1（默认展开）：云盘播放与请求限速（多云通用限速 + 115 专属通道/分身） */}
           <section className="mp-setting-card overflow-hidden">
