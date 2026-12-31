@@ -277,6 +277,15 @@ func containsCJK(s string) bool {
 	return false
 }
 
+func containsHan(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
 func containsJapaneseKana(s string) bool {
 	for _, r := range s {
 		if (r >= 0x3040 && r <= 0x309f) || (r >= 0x30a0 && r <= 0x30ff) || (r >= 0x31f0 && r <= 0x31ff) {
