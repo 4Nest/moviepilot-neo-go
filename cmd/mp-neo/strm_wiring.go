@@ -1040,8 +1040,8 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 				return nil, fmt.Errorf("115 export_dir 批量读取 cloud_file_cache 失败: %w", cerr)
 			}
 		}
-		out := make([]strm.CloudEntry, 0, len(candidates))
-		missingFileID := 0
+		entries := make([]strm.CloudEntry, 0, len(candidates))
+		missingByParent := make(map[string][]int)
 		for _, c := range candidates {
 			entry := strm.CloudEntry{Name: c.name, Path: c.full}
 			if rec, ok := cacheByPath[c.full]; ok {
@@ -1051,6 +1051,89 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 				entry.SHA1 = rec.SHA1
 				entry.Size = rec.FileSize
 			}
+			idx := len(entries)
+			entries = append(entries, entry)
+			if entry.FileID == "" || strings.TrimSpace(entry.PickCode) == "" {
+				parent := path.Dir(c.full)
+				if parent == "." || parent == "" {
+					parent = "/"
+				}
+				missingByParent[parent] = append(missingByParent[parent], idx)
+			}
+		}
+		// 115 export_dir 只返回路径，不带 file_id / pick_code：仅对本地缓存未命中的新增或缺少 pick_code 的条目，
+		// 按父目录批量走 115 Cookie 列目录补全（每个新目录 1~2 次 Cookie 请求）并回写 cloud_file_cache；
+		// 已命中缓存的条目零云端请求，避免退化成逐目录/逐文件全量 API 放大。
+		enriched := 0
+		var cacheUpdates []db.CloudFileCacheRecord
+		if cloudClient != nil && len(missingByParent) > 0 {
+			if !cloudClient.HasHealthyCookieChannel() {
+				if logger != nil {
+					logger.WarnContext(ctx, "115 export_dir 新增条目补全跳过：Cookie 通道不可用", "missing_parents", len(missingByParent))
+				}
+			} else {
+				for parent, idxs := range missingByParent {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					items, lerr := cloudClient.ListDirByCookiePath(ctx, parent)
+					if lerr != nil {
+						if logger != nil {
+							logger.WarnContext(ctx, fmt.Sprintf("115 export_dir 新增条目补全列目录失败: %s: %v", parent, lerr), "cloud_dir", parent, "error", lerr.Error())
+						}
+						// Cookie 通道不可用/登录失效/触发 115 风控时立即熔断，避免继续按父目录撞墙放大请求。
+						if errors.Is(lerr, cloud115.ErrChannelUnavailable) || errors.Is(lerr, cloud115.ErrCookieAuthExpired) || errors.Is(lerr, cloud115.ErrCloudGuardTripped) {
+							if logger != nil {
+								logger.WarnContext(ctx, "115 export_dir 新增条目补全中止：Cookie 通道不可用或触发风控", "cloud_dir", parent, "error", lerr.Error())
+							}
+							break
+						}
+						continue
+					}
+					byName := make(map[string]cloud115.FileItem, len(items))
+					for _, it := range items {
+						if name := strings.TrimSpace(it.Name); name != "" {
+							byName[name] = it
+						}
+					}
+					for _, idx := range idxs {
+						e := &entries[idx]
+						it, ok := byName[strings.TrimSpace(e.Name)]
+						if !ok || strings.TrimSpace(it.FileID) == "" || it.IsDir {
+							continue
+						}
+						e.FileID = strings.TrimSpace(it.FileID)
+						if strings.TrimSpace(it.ParentCID) != "" {
+							e.ParentCID = strings.TrimSpace(it.ParentCID)
+						}
+						e.PickCode = strings.TrimSpace(it.PickCode)
+						e.SHA1 = strings.TrimSpace(it.SHA1)
+						e.Size = it.Size
+						enriched++
+						cacheUpdates = append(cacheUpdates, db.CloudFileCacheRecord{
+							StorageSlug:  "u115",
+							RemoteFileID: e.FileID,
+							ParentCID:    e.ParentCID,
+							PickCode:     e.PickCode,
+							CloudPath:    e.Path,
+							SHA1:         e.SHA1,
+							FileSize:     e.Size,
+							IsDir:        false,
+							UpdatedAt:    time.Now(),
+						})
+					}
+				}
+				if database != nil && len(cacheUpdates) > 0 {
+					for start := 0; start < len(cacheUpdates); start += 500 {
+						end := min(start+500, len(cacheUpdates))
+						_ = database.UpsertCloudFileCacheBatch(ctx, cacheUpdates[start:end])
+					}
+				}
+			}
+		}
+		out := make([]strm.CloudEntry, 0, len(entries))
+		missingFileID := 0
+		for _, entry := range entries {
 			if entry.FileID == "" {
 				missingFileID++
 				continue
@@ -1058,13 +1141,28 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 			out = append(out, entry)
 		}
 		if logger != nil {
-			logger.InfoContext(ctx, fmt.Sprintf("115 export_dir 路径过滤完成：kept=%d/%d unmatched=%d missing_file_id=%d", len(out), len(paths), unmatched, missingFileID),
-				"kept", len(out), "paths", len(paths), "unmatched", unmatched, "missing_file_id", missingFileID)
+			logger.InfoContext(ctx, fmt.Sprintf("115 export_dir 路径过滤完成：kept=%d/%d unmatched=%d missing_file_id=%d enriched=%d", len(out), len(paths), unmatched, missingFileID, enriched),
+				"kept", len(out), "paths", len(paths), "unmatched", unmatched, "missing_file_id", missingFileID, "enriched", enriched)
 		}
 		if unmatched > 0 || missingFileID > 0 {
-			return out, fmt.Errorf("115 export_dir 路径过滤异常：%d 条路径未匹配导出根目录，%d 条缺少 FileID（已跳过）", unmatched, missingFileID)
+			if logger != nil {
+				logger.WarnContext(ctx, "115 export_dir 路径过滤不完整，已返回已确认条目并禁止本轮 sync_clean 清理",
+					"unmatched", unmatched, "missing_file_id", missingFileID)
+			}
+			return out, fmt.Errorf("115 export_dir 路径过滤不完整：%d 条路径未匹配导出根目录，%d 条缺少 FileID（已跳过并禁止本轮孤儿清理）", unmatched, missingFileID)
 		}
 		return out, nil
+	})
+	// 事前按通道能力选路：115 需健康 Cookie，光鸭需已授权；不满足时 incremental/overwrite/sync_clean 走原 ListDir，不进入目录树后事中失败。
+	gen.SetTreeCapability(func(storageSlug string) bool {
+		switch normalizeCloudStorageSlug(storageSlug) {
+		case domain.CloudSlug115:
+			return cloudClient != nil && cloudClient.HasHealthyCookieChannel()
+		case domain.CloudSlugGuangya:
+			return cloudGuangyaClient != nil && cloudGuangyaClient.HasAuth()
+		default:
+			return false
+		}
 	})
 	return gen
 }

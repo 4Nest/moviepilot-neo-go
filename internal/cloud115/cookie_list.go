@@ -272,6 +272,27 @@ func (c *Client) listDirCookieUncached(ctx context.Context, priority domain.QoSP
 	return all, nil
 }
 
+// ListDirByCookiePath 通过 115 Cookie 通道列出云端目录直属子项（/files/getid 解析目录 ID + /files 分页）。
+// 供 115 export_dir 目录树中未命中本地缓存的条目按父目录批量补全 file_id / pick_code。
+func (c *Client) ListDirByCookiePath(ctx context.Context, cloudDir string) ([]FileItem, error) {
+	if c == nil || !c.HasHealthyCookieChannel() {
+		return nil, ErrChannelUnavailable
+	}
+	norm := normalizeCloudPath(cloudDir, true)
+	dir, err := c.getItemStrictCookie(ctx, norm)
+	if err != nil {
+		return nil, err
+	}
+	if dir == nil || !dir.IsDir {
+		return nil, nil
+	}
+	cid := strings.TrimSpace(dir.FileID)
+	if cid == "" {
+		return nil, nil
+	}
+	return c.listDirCookieUncached(ctx, domain.QoSP2Backfill, cid, norm, 0)
+}
+
 // getItemStrictCookie 通过 Cookie 通道解析任意 115 云端路径（优先 /files/getid，未命中或文件场景自动逐层向下查项）。
 func (c *Client) getItemStrictCookie(ctx context.Context, norm string) (*FileItem, error) {
 	if norm == "/" || norm == "" {
