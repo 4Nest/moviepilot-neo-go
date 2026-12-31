@@ -671,7 +671,44 @@ func TestIssue631_ListDownloadersSnapshotFileSelectionFields(t *testing.T) {
 					"progress":    0.0,
 					"state":       "metaDL",
 				},
+				{
+					"hash":        "1111111111111111111111111111111111111104",
+					"name":        "Hybrid.Pad.Full.Seeding",
+					"size":        3000,
+					"total_size":  3512,
+					"amount_left": 0,
+					"completed":   3000,
+					"progress":    1.0,
+					"state":       "stalledUP",
+				},
+				{
+					"hash":        "1111111111111111111111111111111111111105",
+					"name":        "FailSafe.Unknown.Done",
+					"size":        3000,
+					"total_size":  3512,
+					"amount_left": 0,
+					"completed":   3000,
+					"progress":    1.0,
+					"state":       "stalledUP",
+				},
 			})
+		case "/api/v2/torrents/files":
+			switch r.URL.Query().Get("hash") {
+			case "1111111111111111111111111111111111111101":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"index": 0, "name": "Partial.Done/E01.mkv", "size": 1000, "progress": 1.0, "priority": 1},
+					{"index": 1, "name": "Partial.Done/E02.mkv", "size": 1000, "progress": 0.0, "priority": 0},
+				})
+			case "1111111111111111111111111111111111111104":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"index": 0, "name": "Hybrid.Pad.Full.Seeding/E01.mkv", "size": 1000, "progress": 1.0, "priority": 1},
+					{"index": 1, "name": "Hybrid.Pad.Full.Seeding/E02.mkv", "size": 2000, "progress": 1.0, "priority": 1},
+				})
+			case "1111111111111111111111111111111111111105":
+				http.Error(w, "upstream busy", http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -684,10 +721,10 @@ func TestIssue631_ListDownloadersSnapshotFileSelectionFields(t *testing.T) {
 	}
 	ad := &pluginDownloaderAdapter{dl: mm}
 	snaps, err := ad.ListDownloaders(ctx)
-	if err != nil || len(snaps) != 1 || len(snaps[0].Torrents) != 3 {
+	if err != nil || len(snaps) != 1 || len(snaps[0].Torrents) != 5 {
 		t.Fatalf("ListDownloaders failed: snaps=%+v err=%v", snaps, err)
 	}
-	byHash := make(map[string]map[string]any, 3)
+	byHash := make(map[string]map[string]any, 5)
 	for _, row := range snaps[0].Torrents {
 		byHash[row["hash"].(string)] = row
 	}
@@ -707,6 +744,22 @@ func TestIssue631_ListDownloadersSnapshotFileSelectionFields(t *testing.T) {
 	for _, k := range []string{"total_size", "selected_size", "has_unwanted_files", "all_files_complete"} {
 		if _, exists := meta[k]; exists {
 			t.Fatalf("metaDL snapshot row must omit %q, got %+v", k, meta)
+		}
+	}
+
+	hybridFull := byHash["1111111111111111111111111111111111111104"]
+	if hybridFull["total_size"] != int64(3000) || hybridFull["selected_size"] != int64(3000) ||
+		hybridFull["has_unwanted_files"] != false || hybridFull["all_files_complete"] != true {
+		t.Fatalf("hybrid pad full seeding snapshot row mismatch: %+v", hybridFull)
+	}
+
+	failSafe := byHash["1111111111111111111111111111111111111105"]
+	if failSafe["total_size"] != int64(3512) || failSafe["selected_size"] != int64(3000) {
+		t.Fatalf("fail-safe snapshot row must keep total_size and selected_size: %+v", failSafe)
+	}
+	for _, k := range []string{"has_unwanted_files", "all_files_complete"} {
+		if _, exists := failSafe[k]; exists {
+			t.Fatalf("fail-safe snapshot row must omit %q, got %+v", k, failSafe)
 		}
 	}
 }

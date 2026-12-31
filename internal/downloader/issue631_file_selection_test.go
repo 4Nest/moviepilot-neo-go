@@ -17,62 +17,73 @@ func TestIssue631_QBittorrentFileSelectionSnapshotAndMaindataDelta(t *testing.T)
 
 	t.Run("torrents_info_all_cases", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/api/v2/torrents/info" {
+			switch r.URL.Path {
+			case "/api/v2/torrents/info":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"hash":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01",
+						"name":        "Full.Complete",
+						"size":        2000,
+						"total_size":  2000,
+						"amount_left": 0,
+						"completed":   2000,
+						"progress":    1.0,
+						"state":       "stalledUP",
+					},
+					{
+						"hash":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa02",
+						"name":        "Partial.Complete",
+						"size":        1000,
+						"total_size":  2000,
+						"amount_left": 0,
+						"completed":   1000,
+						"progress":    1.0,
+						"state":       "stalledUP",
+					},
+					{
+						"hash":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa03",
+						"name":        "All.Unwanted",
+						"size":        0,
+						"total_size":  2000,
+						"amount_left": 0,
+						"completed":   0,
+						"progress":    1.0,
+						"state":       "pausedUP",
+					},
+					{
+						"hash":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa04",
+						"name":        "Full.Downloading",
+						"size":        2000,
+						"total_size":  2000,
+						"amount_left": 500,
+						"completed":   1500,
+						"progress":    0.75,
+						"state":       "downloading",
+					},
+					{
+						"hash":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa05",
+						"name":        "MetaDL.Unknown",
+						"size":        0,
+						"total_size":  -1,
+						"amount_left": 0,
+						"completed":   0,
+						"progress":    0.0,
+						"state":       "metaDL",
+					},
+				})
+			case "/api/v2/torrents/files":
+				if r.URL.Query().Get("hash") != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa02" {
+					t.Errorf("unexpected /torrents/files call for hash=%q", r.URL.Query().Get("hash"))
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"index": 0, "name": "Partial.Complete/E01.mkv", "size": 1000, "progress": 1.0, "priority": 1},
+					{"index": 1, "name": "Partial.Complete/E02.mkv", "size": 1000, "progress": 0.0, "priority": 0},
+				})
+			default:
 				http.NotFound(w, r)
-				return
 			}
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{
-					"hash":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01",
-					"name":        "Full.Complete",
-					"size":        2000,
-					"total_size":  2000,
-					"amount_left": 0,
-					"completed":   2000,
-					"progress":    1.0,
-					"state":       "stalledUP",
-				},
-				{
-					"hash":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa02",
-					"name":        "Partial.Complete",
-					"size":        1000,
-					"total_size":  2000,
-					"amount_left": 0,
-					"completed":   1000,
-					"progress":    1.0,
-					"state":       "stalledUP",
-				},
-				{
-					"hash":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa03",
-					"name":        "All.Unwanted",
-					"size":        0,
-					"total_size":  2000,
-					"amount_left": 0,
-					"completed":   0,
-					"progress":    1.0,
-					"state":       "pausedUP",
-				},
-				{
-					"hash":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa04",
-					"name":        "Full.Downloading",
-					"size":        2000,
-					"total_size":  2000,
-					"amount_left": 500,
-					"completed":   1500,
-					"progress":    0.75,
-					"state":       "downloading",
-				},
-				{
-					"hash":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa05",
-					"name":        "MetaDL.Unknown",
-					"size":        0,
-					"total_size":  -1,
-					"amount_left": 0,
-					"completed":   0,
-					"progress":    0.0,
-					"state":       "metaDL",
-				},
-			})
 		}))
 		defer srv.Close()
 

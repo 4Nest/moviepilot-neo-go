@@ -31,8 +31,11 @@ const (
 	qbSyncCacheIdleTTL        = 10 * time.Minute
 	maxQBSyncChangelogEntries = 512
 	maxQBSyncChangelogHashes  = 20000
-	defaultQBSyncChangesLimit = 500
-	maxQBSyncChangesLimit     = 2000
+	defaultQBSyncChangesLimit       = 500
+	maxQBSyncChangesLimit           = 2000
+	maxQBEffectiveTotalCacheEntries = 10000
+	qbEffectiveTotalFetchWorkers    = 4
+	qbEffectiveTotalFetchBudget     = 64
 )
 
 var (
@@ -85,6 +88,11 @@ type qbSyncChangeEntry struct {
 	updated []string
 }
 
+type qbEffectiveTotalEntry struct {
+	rawTotalSize   int64
+	effectiveTotal int64
+}
+
 // QBittorrentClient 实现兼容 qBittorrent 4.x / 5.x / 旧版 Web API 的原生 Go 驱动。
 type QBittorrentClient struct {
 	cfg     InstanceConfig
@@ -119,6 +127,7 @@ type QBittorrentClient struct {
 	startStyle                 qbControlStyle
 	stopStyle                  qbControlStyle
 	includeTrackersUnsupported bool
+	effectiveTotalCache        map[string]qbEffectiveTotalEntry
 
 	// freeSpaceMu 串行化同会话的 /api/v2/sync/maindata 同步请求，保证 rid 单调推进且绝不阻塞分页回退。
 	freeSpaceMu sync.Mutex
@@ -557,29 +566,157 @@ func resolveQBContentPath(contentPath, savePath, name string) string {
 	return path.Join(strings.ReplaceAll(sp, "\\", "/"), strings.ReplaceAll(n, "\\", "/"))
 }
 
+func (q *QBittorrentClient) lookupEffectiveTotal(normHash string, rawTotalSize int64) (int64, bool) {
+	if normHash == "" || rawTotalSize <= 0 {
+		return 0, false
+	}
+	q.stateMu.RLock()
+	entry, ok := q.effectiveTotalCache[normHash]
+	q.stateMu.RUnlock()
+	if !ok || entry.rawTotalSize != rawTotalSize || entry.effectiveTotal <= 0 || entry.effectiveTotal > rawTotalSize {
+		return 0, false
+	}
+	return entry.effectiveTotal, true
+}
+
+func (q *QBittorrentClient) storeEffectiveTotal(normHash string, rawTotalSize, effectiveTotal int64) {
+	if normHash == "" || rawTotalSize <= 0 || effectiveTotal <= 0 || effectiveTotal > rawTotalSize {
+		return
+	}
+	q.stateMu.Lock()
+	defer q.stateMu.Unlock()
+	if q.effectiveTotalCache == nil {
+		q.effectiveTotalCache = make(map[string]qbEffectiveTotalEntry)
+	}
+	if _, exists := q.effectiveTotalCache[normHash]; !exists && len(q.effectiveTotalCache) >= maxQBEffectiveTotalCacheEntries {
+		for k := range q.effectiveTotalCache {
+			delete(q.effectiveTotalCache, k)
+			if len(q.effectiveTotalCache) < maxQBEffectiveTotalCacheEntries {
+				break
+			}
+		}
+	}
+	q.effectiveTotalCache[normHash] = qbEffectiveTotalEntry{
+		rawTotalSize:   rawTotalSize,
+		effectiveTotal: effectiveTotal,
+	}
+}
+
+func (q *QBittorrentClient) deleteEffectiveTotalHashes(hashes []string) {
+	if len(hashes) == 0 {
+		return
+	}
+	q.stateMu.Lock()
+	if len(q.effectiveTotalCache) > 0 {
+		for _, h := range hashes {
+			if nh := NormalizeHash(h); nh != "" {
+				delete(q.effectiveTotalCache, nh)
+			}
+		}
+	}
+	q.stateMu.Unlock()
+}
+
+func (q *QBittorrentClient) pruneEffectiveTotalCache(activeRows []qbRawTorrent) {
+	q.stateMu.Lock()
+	defer q.stateMu.Unlock()
+	if len(q.effectiveTotalCache) == 0 {
+		return
+	}
+	if len(activeRows) == 0 {
+		clear(q.effectiveTotalCache)
+		return
+	}
+	active := make(map[string]struct{}, len(activeRows))
+	for _, r := range activeRows {
+		if nh := NormalizeHash(r.Hash); nh != "" {
+			active[nh] = struct{}{}
+		}
+	}
+	for h := range q.effectiveTotalCache {
+		if _, ok := active[h]; !ok {
+			delete(q.effectiveTotalCache, h)
+		}
+	}
+}
+
+// applyQBFileSelection 按 qBittorrent 精确语义推导文件选择与整包完成状态：
+//   - metadata 未就绪（r.TotalSize <= 0 || r.Size < 0）时保持全部文件选择字段省略（0 / nil）；
+//   - r.Size >= r.TotalSize 或 r.Size == 0 时零额外 RPC 确定输出；
+//   - 0 < r.Size < r.TotalSize 时优先使用不含 .pad 填充文件的有效总大小 effectiveTotal 判定，
+//     未命中且尚未解析时按 Fail-Safe 省略 has_unwanted_files（完成态亦省略 all_files_complete），绝不误报。
+func applyQBFileSelection(
+	item *TorrentItem,
+	r qbRawTorrent,
+	effectiveTotal int64,
+	hasEffective bool,
+	hasUnwantedNonPad bool,
+) {
+	if r.TotalSize <= 0 || r.Size < 0 {
+		item.TotalSize = 0
+		item.SelectedSize = nil
+		item.HasUnwantedFiles = nil
+		item.AllFilesComplete = nil
+		return
+	}
+
+	sel := r.Size
+	item.SelectedSize = &sel
+
+	if r.Size >= r.TotalSize {
+		item.TotalSize = r.TotalSize
+		unwanted := false
+		allDone := r.AmountLeft == 0 && r.Progress >= 1.0
+		item.HasUnwantedFiles = &unwanted
+		item.AllFilesComplete = &allDone
+		return
+	}
+
+	if r.Size == 0 {
+		item.TotalSize = r.TotalSize
+		unwanted := true
+		allDone := false
+		item.HasUnwantedFiles = &unwanted
+		item.AllFilesComplete = &allDone
+		return
+	}
+
+	if hasEffective && effectiveTotal > 0 && effectiveTotal <= r.TotalSize {
+		if r.Size > effectiveTotal && !hasUnwantedNonPad {
+			// 极端防御兜底：客户端上报的 size 超过缓存 effectiveTotal 时勿错判为有未勾选文件
+			item.TotalSize = r.TotalSize
+			unwanted := false
+			allDone := r.AmountLeft == 0 && r.Progress >= 1.0
+			item.HasUnwantedFiles = &unwanted
+			item.AllFilesComplete = &allDone
+			return
+		}
+		item.TotalSize = effectiveTotal
+		unwanted := hasUnwantedNonPad || r.Size < effectiveTotal
+		allDone := !unwanted && r.AmountLeft == 0 && r.Progress >= 1.0
+		item.HasUnwantedFiles = &unwanted
+		item.AllFilesComplete = &allDone
+		return
+	}
+
+	// Fail-Safe：未解析有效总大小前，绝不凭 r.Size < r.TotalSize 盲目断言 has_unwanted_files=true
+	item.TotalSize = r.TotalSize
+	item.HasUnwantedFiles = nil
+	if r.AmountLeft > 0 || r.Progress < 1.0 {
+		allDone := false
+		item.AllFilesComplete = &allDone
+	} else {
+		item.AllFilesComplete = nil
+	}
+}
+
 func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 	pct := progressRatioToPercent(r.Progress)
 	size := r.Size
 	if size <= 0 {
 		size = r.TotalSize
 	}
-	var (
-		totalSize        int64
-		selectedSize     *int64
-		hasUnwantedFiles *bool
-		allFilesComplete *bool
-	)
-	if r.TotalSize > 0 {
-		totalSize = r.TotalSize
-		if r.Size >= 0 {
-			sel := r.Size
-			selectedSize = &sel
-			unwanted := r.Size < r.TotalSize
-			hasUnwantedFiles = &unwanted
-			allDone := !unwanted && r.AmountLeft == 0 && r.Progress >= 1.0
-			allFilesComplete = &allDone
-		}
-	}
+	normHash := NormalizeHash(r.Hash)
 	rawState := strings.TrimSpace(r.State)
 	paused := isQBPausedState(rawState)
 	completed := pct >= 100 || isQBSeedingState(rawState) || (r.CompletionOn > 0 && r.Progress >= 1.0)
@@ -599,18 +736,14 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 
 	tracker, trackers, trackerMsg, trackerDetailsLoaded := extractQBItemTrackers(r)
 
-	return TorrentItem{
+	item := TorrentItem{
 		Downloader:           q.cfg.Name,
-		Hash:                 NormalizeHash(r.Hash),
+		Hash:                 normHash,
 		InfoHashV1:           NormalizeHash(r.InfohashV1),
 		InfoHashV2:           NormalizeHash(r.InfohashV2),
 		Name:                 r.Name,
 		Size:                 size,
-		TotalSize:            totalSize,
-		SelectedSize:         selectedSize,
 		Completed:            r.Completed,
-		HasUnwantedFiles:     hasUnwantedFiles,
-		AllFilesComplete:     allFilesComplete,
 		Progress:             pct,
 		State:                normState,
 		RawState:             rawState,
@@ -639,6 +772,15 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 		IsPaused:             paused,
 		IsStalled:            stalled,
 	}
+	var (
+		effectiveTotal int64
+		hasEffective   bool
+	)
+	if r.TotalSize > 0 && r.Size > 0 && r.Size < r.TotalSize && normHash != "" {
+		effectiveTotal, hasEffective = q.lookupEffectiveTotal(normHash, r.TotalSize)
+	}
+	applyQBFileSelection(&item, r, effectiveTotal, hasEffective, false)
+	return item
 }
 
 func (q *QBittorrentClient) invalidateTagsCacheUnlocked() {
@@ -1064,6 +1206,87 @@ func (q *QBittorrentClient) fetchRawTorrentsUnlocked(ctx context.Context, filter
 	return q.fetchRawTorrentsPagedUnlocked(ctx, params)
 }
 
+type qbPendingSelectionTarget struct {
+	hash         string
+	rawTotalSize int64
+	itemIndices  []int
+	rawRows      []qbRawTorrent
+}
+
+type qbSelectionResolveResult struct {
+	effectiveTotal    int64
+	hasUnwantedNonPad bool
+	valid             bool
+}
+
+// resolvePendingFileSelectionsUnlocked 锁外按需补查未命中缓存且 0 < size < total_size 的种子文件列表，
+// 以有界并发与单轮预算计算扣除 .pad 填充文件后的不可变有效总大小并回填快照；失败或超预算条目保持 Fail-Safe 省略状态。
+func (q *QBittorrentClient) resolvePendingFileSelectionsUnlocked(ctx context.Context, items []TorrentItem, targets []qbPendingSelectionTarget) {
+	if len(targets) == 0 || ctx.Err() != nil {
+		return
+	}
+	if len(targets) > qbEffectiveTotalFetchBudget {
+		targets = targets[:qbEffectiveTotalFetchBudget]
+	}
+
+	results := make([]qbSelectionResolveResult, len(targets))
+	workers := min(qbEffectiveTotalFetchWorkers, len(targets))
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(targets) {
+					return
+				}
+				target := targets[idx]
+				files, err := q.GetTorrentFiles(ctx, target.hash)
+				if err != nil || len(files) == 0 {
+					continue
+				}
+				var effectiveTotal int64
+				hasUnwantedNonPad := false
+				for _, f := range files {
+					if isPadFilePath(f.Name) {
+						continue
+					}
+					if f.Size > 0 {
+						effectiveTotal += f.Size
+					}
+					if !f.Wanted {
+						hasUnwantedNonPad = true
+					}
+				}
+				if effectiveTotal > 0 && effectiveTotal <= target.rawTotalSize {
+					results[idx] = qbSelectionResolveResult{
+						effectiveTotal:    effectiveTotal,
+						hasUnwantedNonPad: hasUnwantedNonPad,
+						valid:             true,
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	for i, target := range targets {
+		res := results[i]
+		if !res.valid {
+			continue
+		}
+		q.storeEffectiveTotal(target.hash, target.rawTotalSize, res.effectiveTotal)
+		for j, itemIdx := range target.itemIndices {
+			applyQBFileSelection(&items[itemIdx], target.rawRows[j], res.effectiveTotal, true, res.hasUnwantedNonPad)
+		}
+	}
+}
+
 // ListTorrents 查询种子列表并按状态、哈希、标签做本地精确过滤。
 func (q *QBittorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([]TorrentItem, error) {
 	rows, err := q.fetchRawTorrentsUnlocked(ctx, filter)
@@ -1080,7 +1303,14 @@ func (q *QBittorrentClient) ListTorrents(ctx context.Context, filter ListFilter)
 	reqTags := NormalizeTags(filter.Tags)
 	statusFilter := strings.ToLower(strings.TrimSpace(filter.Status))
 
+	// 仅在无任何过滤条件的全量查询拿到完整活跃任务集后裁剪已删除 hash，避免子集查询误删活跃缓存
+	if len(hashSet) == 0 && strings.TrimSpace(filter.Category) == "" && len(reqTags) == 0 && statusFilter == "" {
+		q.pruneEffectiveTotalCache(rows)
+	}
+
 	out := make([]TorrentItem, 0, len(rows))
+	var pending []qbPendingSelectionTarget
+	pendingIndexByHash := make(map[string]int)
 	for _, r := range rows {
 		item := q.rawToItem(r)
 		if len(hashSet) > 0 && !qbRawMatchesHashSet(r, item.Hash, hashSet) {
@@ -1111,7 +1341,25 @@ func (q *QBittorrentClient) ListTorrents(ctx context.Context, filter ListFilter)
 				continue
 			}
 		}
+		outIdx := len(out)
 		out = append(out, item)
+		if r.TotalSize > 0 && r.Size > 0 && r.Size < r.TotalSize && item.Hash != "" && item.HasUnwantedFiles == nil {
+			if pIdx, exists := pendingIndexByHash[item.Hash]; exists && pending[pIdx].rawTotalSize == r.TotalSize {
+				pending[pIdx].itemIndices = append(pending[pIdx].itemIndices, outIdx)
+				pending[pIdx].rawRows = append(pending[pIdx].rawRows, r)
+			} else if !exists {
+				pendingIndexByHash[item.Hash] = len(pending)
+				pending = append(pending, qbPendingSelectionTarget{
+					hash:         item.Hash,
+					rawTotalSize: r.TotalSize,
+					itemIndices:  []int{outIdx},
+					rawRows:      []qbRawTorrent{r},
+				})
+			}
+		}
+	}
+	if len(pending) > 0 {
+		q.resolvePendingFileSelectionsUnlocked(ctx, out, pending)
 	}
 	return out, nil
 }
@@ -1607,6 +1855,7 @@ func (q *QBittorrentClient) RemoveTorrents(ctx context.Context, hashes []string,
 	if _, _, err := q.requestWithFallbackUnlocked(ctx, attempts); err != nil {
 		return nil, err
 	}
+	q.deleteEffectiveTotalHashes(clean)
 
 	removedDirs := 0
 	if deleteFiles && len(cleanup.dirs) > 0 && strings.TrimSpace(q.cfg.DownloadRoot) != "" {
@@ -2259,6 +2508,11 @@ func (q *QBittorrentClient) recordMaindataChangesLocked(isFull bool, removed []s
 	}
 	if len(removed) == 0 && len(updated) == 0 {
 		return
+	}
+	if len(removed) > 0 && len(q.effectiveTotalCache) > 0 {
+		for _, h := range removed {
+			delete(q.effectiveTotalCache, h)
+		}
 	}
 	q.syncChangeSeq++
 	entry := qbSyncChangeEntry{
