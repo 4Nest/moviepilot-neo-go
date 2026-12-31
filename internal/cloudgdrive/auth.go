@@ -23,10 +23,12 @@ import (
 )
 
 type saTokenState struct {
-	accessToken   string
-	expiresAt     time.Time
-	cooldownUntil time.Time
-	lastErr       string
+	accessToken     string
+	lastToken       string
+	expiresAt       time.Time
+	usedAfterRotate bool // 标记该 SA 是否在切入当前游标后实际对外签发过 Token，防并发 403 级联误杀健康 SA
+	cooldownUntil   time.Time
+	lastErr         string
 }
 
 // BuildAuthURL 构造 Google OAuth 2.0 授权链接（offline + consent 确保返回 refresh_token）。
@@ -380,36 +382,53 @@ func (c *Client) refreshOAuthTokenForGen(ctx context.Context, cred Credential, e
 
 		var persistCred *Credential
 		c.credMu.Lock()
-		if c.credGen.Load() == expectedGen {
-			c.cred.AccessToken = newAccess
-			c.cred.TokenExpiry = newExpiry
-			if rt := strings.TrimSpace(parsed.RefreshToken); rt != "" {
-				c.cred.RefreshToken = rt
-			}
-			cp := c.cred.Clone()
-			persistCred = &cp
+		if c.credGen.Load() != expectedGen {
+			c.credMu.Unlock()
+			return "", ErrAuthExpired
 		}
+		c.cred.AccessToken = newAccess
+		c.cred.TokenExpiry = newExpiry
+		if rt := strings.TrimSpace(parsed.RefreshToken); rt != "" {
+			c.cred.RefreshToken = rt
+		}
+		cp := c.cred.Clone()
+		persistCred = &cp
 		c.credMu.Unlock()
+
 		if persistCred != nil && c.onTokenRefreshed != nil {
-			c.onTokenRefreshed(*persistCred)
+			c.persistMu.Lock()
+			if c.credGen.Load() == expectedGen {
+				c.onTokenRefreshed(*persistCred)
+			}
+			c.persistMu.Unlock()
+		}
+		if c.credGen.Load() != expectedGen {
+			return "", ErrAuthExpired
 		}
 		return newAccess, nil
 	})
 	if err != nil {
 		return "", err
 	}
+	if c.credGen.Load() != expectedGen {
+		return "", ErrAuthExpired
+	}
 	return val.(string), nil
 }
 
-func (c *Client) selectHealthySAIndex(n int, now time.Time) (int, bool) {
+func (c *Client) selectHealthySAIndex(expectedGen uint64, n int, now time.Time) (int, bool, bool) {
 	if n <= 0 {
-		return -1, false
+		return -1, false, false
 	}
 	c.saMu.Lock()
 	defer c.saMu.Unlock()
-	if len(c.saStates) != n {
+	if c.credGen.Load() != expectedGen {
+		return -1, false, true
+	}
+	if c.saGen != expectedGen || len(c.saStates) != n {
 		c.saStates = make([]saTokenState, n)
 		c.saCursor = 0
+		c.saGen = expectedGen
 	}
 	start := c.saCursor % n
 	for off := 0; off < n; off++ {
@@ -417,10 +436,10 @@ func (c *Client) selectHealthySAIndex(n int, now time.Time) (int, bool) {
 		st := c.saStates[idx]
 		if st.cooldownUntil.IsZero() || !now.Before(st.cooldownUntil) {
 			c.saCursor = idx
-			return idx, true
+			return idx, true, false
 		}
 	}
-	return -1, false
+	return -1, false, false
 }
 
 func (c *Client) acquireServiceAccountToken(ctx context.Context, cred Credential, expectedGen uint64, force bool) (string, int, error) {
@@ -429,14 +448,22 @@ func (c *Client) acquireServiceAccountToken(ctx context.Context, cred Credential
 		return "", -1, ErrNotConfigured
 	}
 	now := c.now()
-	idx, ok := c.selectHealthySAIndex(n, now)
+	idx, ok, genChanged := c.selectHealthySAIndex(expectedGen, n, now)
+	if genChanged {
+		return "", -1, ErrAuthExpired
+	}
 	if !ok {
 		return "", -1, ErrAllServiceAccountsExhausted
 	}
 	if !force {
 		c.saMu.Lock()
-		if len(c.saStates) == n && c.saStates[idx].accessToken != "" && c.saStates[idx].expiresAt.After(now.Add(tokenRefreshLeadTime)) {
+		if c.credGen.Load() != expectedGen {
+			c.saMu.Unlock()
+			return "", -1, ErrAuthExpired
+		}
+		if c.saGen == expectedGen && len(c.saStates) == n && c.saStates[idx].accessToken != "" && c.saStates[idx].expiresAt.After(now.Add(tokenRefreshLeadTime)) {
 			tok := c.saStates[idx].accessToken
+			c.saStates[idx].usedAfterRotate = true
 			c.saMu.Unlock()
 			return tok, idx, nil
 		}
@@ -445,6 +472,9 @@ func (c *Client) acquireServiceAccountToken(ctx context.Context, cred Credential
 
 	sfKey := fmt.Sprintf("sa:%d:%d:%v", expectedGen, idx, force)
 	val, err := cloudkit.DoSingleflightDetached(ctx, &c.tokenSF, sfKey, 25*time.Second, func(sfCtx context.Context) (any, error) {
+		if c.credGen.Load() != expectedGen {
+			return "", ErrAuthExpired
+		}
 		sa := cred.ServiceAccounts[idx]
 		tokenURI := strings.TrimSpace(sa.TokenURI)
 		if tokenURI == "" || c.tokenURL != DefaultTokenURL {
@@ -493,50 +523,72 @@ func (c *Client) acquireServiceAccountToken(ctx context.Context, cred Credential
 		}
 		tok := strings.TrimSpace(parsed.AccessToken)
 		expAt := c.now().Add(time.Duration(expSec) * time.Second)
-		if c.credGen.Load() == expectedGen {
-			c.saMu.Lock()
-			if len(c.saStates) == n {
-				c.saStates[idx].accessToken = tok
-				c.saStates[idx].expiresAt = expAt
-				c.saStates[idx].lastErr = ""
-			}
+		c.saMu.Lock()
+		if c.credGen.Load() != expectedGen {
 			c.saMu.Unlock()
+			return "", ErrAuthExpired
 		}
+		if c.saGen != expectedGen || len(c.saStates) != n {
+			c.saStates = make([]saTokenState, n)
+			c.saGen = expectedGen
+		}
+		c.saStates[idx].accessToken = tok
+		c.saStates[idx].lastToken = tok
+		c.saStates[idx].expiresAt = expAt
+		c.saStates[idx].usedAfterRotate = true
+		c.saStates[idx].lastErr = ""
+		c.saMu.Unlock()
 		return tok, nil
 	})
 	if err != nil {
 		return "", idx, err
 	}
+	if c.credGen.Load() != expectedGen {
+		return "", idx, ErrAuthExpired
+	}
 	return val.(string), idx, nil
 }
 
 // markSACooldownAndRotate 在当前 SA 触发每日 750GB 上传或下载限额 403 时标记冷却并切换到池中下一个可用 SA。
+// 单 SA 场景（n == 1）同样写入 cooldownUntil 进入冷却保护，仅返回 false 表示无其他备用 SA 可轮换（GD-07）。
 func (c *Client) markSACooldownAndRotate(expectedGen uint64, saIdx int, reason string) bool {
 	if saIdx < 0 || c.credGen.Load() != expectedGen {
 		return false
 	}
 	cred := c.SnapshotCredential()
 	n := len(cred.ServiceAccounts)
-	if n <= 1 || saIdx >= n {
+	if n <= 0 || saIdx >= n {
 		return false
 	}
 	now := c.now()
 	c.saMu.Lock()
 	defer c.saMu.Unlock()
-	if len(c.saStates) != n {
+	if c.credGen.Load() != expectedGen {
+		return false
+	}
+	if c.saGen != expectedGen || len(c.saStates) != n {
 		c.saStates = make([]saTokenState, n)
+		c.saGen = expectedGen
 	}
 	c.saStates[saIdx].cooldownUntil = now.Add(c.saCooldownDur)
 	c.saStates[saIdx].lastErr = reason
+	if c.saStates[saIdx].accessToken != "" {
+		c.saStates[saIdx].lastToken = c.saStates[saIdx].accessToken
+	}
 	c.saStates[saIdx].accessToken = ""
 	c.saStates[saIdx].expiresAt = time.Time{}
+	c.saStates[saIdx].usedAfterRotate = false
+	c.linkCache.Clear()
 
+	if n <= 1 {
+		return false
+	}
 	// 寻找下一个非冷却 SA
 	for off := 1; off < n; off++ {
 		next := (saIdx + off) % n
 		if c.saStates[next].cooldownUntil.IsZero() || !now.Before(c.saStates[next].cooldownUntil) {
 			c.saCursor = next
-			c.linkCache.Clear()
+			c.saStates[next].usedAfterRotate = false
 			return true
 		}
 	}
@@ -556,11 +608,12 @@ func (c *Client) PoolStatus() (total, available, cooling int) {
 	if total == 0 {
 		return 0, 0, 0
 	}
+	gen := c.credGen.Load()
 	now := c.now()
 	c.saMu.Lock()
 	defer c.saMu.Unlock()
 	for i := 0; i < total; i++ {
-		if i < len(c.saStates) && !c.saStates[i].cooldownUntil.IsZero() && now.Before(c.saStates[i].cooldownUntil) {
+		if c.saGen == gen && i < len(c.saStates) && !c.saStates[i].cooldownUntil.IsZero() && now.Before(c.saStates[i].cooldownUntil) {
 			cooling++
 		} else {
 			available++
@@ -569,13 +622,21 @@ func (c *Client) PoolStatus() (total, available, cooling int) {
 	return total, available, cooling
 }
 
-// NotifyStreamUpstreamError 供 /redirect 与 Neo-Warp 在流式代理首包前遇 401/403 时刷新凭据或轮换 SA 并提示重试。
+// NotifyStreamUpstreamError 供 /redirect、MediaInfo 与 Neo-Warp 在流式代理首包前遇 401/403 时刷新凭据或轮换 SA 并提示重试。
 func (c *Client) NotifyStreamUpstreamError(ctx context.Context, statusCode int) bool {
+	return c.NotifyStreamUpstreamErrorForAuth(ctx, statusCode, "")
+}
+
+// NotifyStreamUpstreamErrorForAuth 在流式代理首包前遇 401/403 时基于引发错误的 Authorization 头归属或轮换因果序
+// 安全刷新凭据 / 轮换 SA，防止并发 Range 请求同时 403 时级联误杀尚未使用的健康 SA（GD-17）。
+func (c *Client) NotifyStreamUpstreamErrorForAuth(ctx context.Context, statusCode int, failedAuthHeader string) bool {
 	if c == nil {
 		return false
 	}
-	cred := c.SnapshotCredential()
+	c.credMu.RLock()
+	cred := c.cred.Clone()
 	gen := c.credGen.Load()
+	c.credMu.RUnlock()
 	if !cred.HasAuth() {
 		return false
 	}
@@ -585,8 +646,76 @@ func (c *Client) NotifyStreamUpstreamError(ctx context.Context, statusCode int) 
 		return err == nil
 	}
 	if statusCode == http.StatusForbidden && cred.NormalizedAuthMode() == AuthModeServiceAccount {
+		n := len(cred.ServiceAccounts)
+		if n == 0 {
+			return false
+		}
+		failedTok := strings.TrimSpace(failedAuthHeader)
+		if strings.HasPrefix(strings.ToLower(failedTok), "bearer ") {
+			failedTok = strings.TrimSpace(failedTok[7:])
+		}
+		now := c.now()
 		c.saMu.Lock()
+		if c.credGen.Load() != gen {
+			c.saMu.Unlock()
+			return true
+		}
+		if c.saGen != gen || len(c.saStates) != n {
+			c.saStates = make([]saTokenState, n)
+			c.saCursor = 0
+			c.saGen = gen
+		}
+		hasAnyHealthy := func() bool {
+			for i := 0; i < n; i++ {
+				if c.saStates[i].cooldownUntil.IsZero() || !now.Before(c.saStates[i].cooldownUntil) {
+					return true
+				}
+			}
+			return false
+		}
+		// 若携带了引发 403 的 Token，优先按 Token 精确归属到对应 SA
+		if failedTok != "" {
+			ownerIdx := -1
+			for i := 0; i < n; i++ {
+				if c.saStates[i].accessToken == failedTok || c.saStates[i].lastToken == failedTok {
+					ownerIdx = i
+					break
+				}
+			}
+			if ownerIdx >= 0 {
+				st := c.saStates[ownerIdx]
+				if !st.cooldownUntil.IsZero() && now.Before(st.cooldownUntil) {
+					// 该 SA 已被其他并发协程标记冷却并轮换，绝不误杀当前健康 SA
+					ok := hasAnyHealthy()
+					c.saMu.Unlock()
+					return ok
+				}
+				c.saMu.Unlock()
+				return c.markSACooldownAndRotate(gen, ownerIdx, "stream_403_quota")
+			}
+			// Token 不在当前 SA 池状态中（例如切号/已轮换的陈旧 Token），不误杀当前健康 SA
+			ok := hasAnyHealthy()
+			c.saMu.Unlock()
+			return ok
+		}
+
+		// 未携带 failedAuthHeader 时，按因果序守卫：仅当当前 cursor 对应 SA 在切入后实际签发过 Token 才允许冷却，
+		// 否则说明当前 cursor 已被并发兄弟协程切换到新健康 SA，直接返回 true 触发重解析即可（GD-17）。
 		curIdx := c.saCursor
+		if curIdx < 0 || curIdx >= n {
+			curIdx = 0
+		}
+		curState := c.saStates[curIdx]
+		if !curState.cooldownUntil.IsZero() && now.Before(curState.cooldownUntil) {
+			ok := hasAnyHealthy()
+			c.saMu.Unlock()
+			return ok
+		}
+		if !curState.usedAfterRotate {
+			ok := hasAnyHealthy()
+			c.saMu.Unlock()
+			return ok
+		}
 		c.saMu.Unlock()
 		return c.markSACooldownAndRotate(gen, curIdx, "stream_403_quota")
 	}

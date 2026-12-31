@@ -2504,9 +2504,11 @@ function RecentImportRow({ item }: { item: TransferHistoryItem }) {
       ? '移动云盘'
       : destSlug === 'guangya' || destSlug === 'guangyapan' || destSlug === 'uguangya'
         ? '光鸭云盘'
-        : item.cloud_uploaded || destSlug === 'u115' || destSlug === '115'
-          ? '115'
-          : undefined
+        : destSlug === 'gdrive' || destSlug === 'googledrive' || destSlug === 'google_drive' || destSlug === 'gd'
+          ? 'Google Drive'
+          : item.cloud_uploaded || destSlug === 'u115' || destSlug === '115'
+            ? '115'
+            : undefined
   const metaText = [
     item.type ? formatMediaTypeLabel(item.type) : '',
     item.seasons,

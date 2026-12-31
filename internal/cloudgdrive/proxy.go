@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/http/httpproxy"
+
 	"github.com/4Nest/moviepilot-neo-go/internal/cloudkit"
 )
 
@@ -63,12 +65,25 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 	if trimmed == "" {
 		return nil, nil
 	}
-	if strings.ContainsAny(trimmed, " \t\r\n") {
-		return nil, fmt.Errorf("%w: 包含空白或控制字符", ErrInvalidProxy)
+	if strings.ContainsAny(trimmed, " \t\r\n#") {
+		return nil, fmt.Errorf("%w: 包含空白、控制字符或未编码的 # 片段符号", ErrInvalidProxy)
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u == nil || strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" {
 		return nil, fmt.Errorf("%w: 缺少有效主机地址", ErrInvalidProxy)
+	}
+	if u.Fragment != "" {
+		return nil, fmt.Errorf("%w: 代理地址不允许包含 fragment", ErrInvalidProxy)
+	}
+	// 严格拒绝空端口（如 http://127.0.0.1:）或越界端口（仅允许 1~65535）
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, fmt.Errorf("%w: 代理端口号不能为空", ErrInvalidProxy)
+	}
+	if portStr := u.Port(); portStr != "" {
+		portNum, perr := strconv.Atoi(portStr)
+		if perr != nil || portNum < 1 || portNum > 65535 {
+			return nil, fmt.Errorf("%w: 代理端口号越界或非法 (%s)", ErrInvalidProxy, portStr)
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
 	case "http", "https", "socks5", "socks5h":
@@ -78,19 +93,23 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 	}
 }
 
-// MaskProxyURL 脱敏代理 URL 中的密码片段（如 socks5://user:secret@127.0.0.1:7890 -> socks5://user:****@127.0.0.1:7890）。
+// MaskProxyURL 脱敏代理 URL 中的密码片段（统一 6 星 :******@ 与 config.MaskProxyURL 对齐；异常或含 # 时 Fail-Closed 返回 "******"）。
 func MaskProxyURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
+	if strings.Contains(trimmed, "#") {
+		return "******"
+	}
 	u, err := url.Parse(trimmed)
-	if err != nil || u == nil {
+	if err != nil || u == nil || u.Scheme == "" || u.Host == "" {
 		return "******"
 	}
 	if u.User != nil {
 		if _, hasPwd := u.User.Password(); hasPwd {
-			u.User = url.UserPassword(u.User.Username(), "****")
+			u.User = url.UserPassword(u.User.Username(), "MP_MASK_TOKEN")
+			return strings.Replace(u.String(), ":MP_MASK_TOKEN@", ":******@", 1)
 		}
 	}
 	return u.String()
@@ -221,6 +240,7 @@ func ValidateWorkerResolvedIPs(ctx context.Context, rawTpl string, lookupFn func
 }
 
 // BuildWorkerRedirectURL 根据模板与可选 HMAC 密钥构造外部 Worker 302 播放地址。
+// GD-20：按占位符所处 URL 段落区分编码（path 段用 url.PathEscape，query 段用 url.QueryEscape），彻底防范 &/= 参数注入。
 func BuildWorkerRedirectURL(tpl, signSecret, fileID, fileName string, expiresAt time.Time) (string, error) {
 	expStr := strconv.FormatInt(expiresAt.Unix(), 10)
 	sig := ""
@@ -229,12 +249,35 @@ func BuildWorkerRedirectURL(tpl, signSecret, fileID, fileName string, expiresAt 
 		_, _ = mac.Write([]byte(fileID + "|" + expStr))
 		sig = hex.EncodeToString(mac.Sum(nil))[:32]
 	}
-	out := strings.NewReplacer(
+	raw := strings.TrimSpace(tpl)
+	pathRepl := strings.NewReplacer(
 		"{file_id}", url.PathEscape(fileID),
 		"{name}", url.PathEscape(fileName),
 		"{exp}", expStr,
 		"{sig}", sig,
-	).Replace(strings.TrimSpace(tpl))
+	)
+	queryRepl := strings.NewReplacer(
+		"{file_id}", url.QueryEscape(fileID),
+		"{name}", url.QueryEscape(fileName),
+		"{exp}", expStr,
+		"{sig}", sig,
+	)
+	var out string
+	if qIdx := strings.IndexByte(raw, '?'); qIdx >= 0 {
+		basePart := raw[:qIdx]
+		rest := raw[qIdx+1:]
+		if fIdx := strings.IndexByte(rest, '#'); fIdx >= 0 {
+			queryPart := rest[:fIdx]
+			fragPart := rest[fIdx+1:]
+			out = pathRepl.Replace(basePart) + "?" + queryRepl.Replace(queryPart) + "#" + pathRepl.Replace(fragPart)
+		} else {
+			out = pathRepl.Replace(basePart) + "?" + queryRepl.Replace(rest)
+		}
+	} else if fIdx := strings.IndexByte(raw, '#'); fIdx >= 0 {
+		out = pathRepl.Replace(raw[:fIdx]) + "#" + pathRepl.Replace(raw[fIdx+1:])
+	} else {
+		out = pathRepl.Replace(raw)
+	}
 	if strings.Contains(out, "{") || strings.Contains(out, "}") {
 		return "", errors.New("Worker URL 模板包含未知占位符")
 	}
@@ -243,6 +286,57 @@ func BuildWorkerRedirectURL(tpl, signSecret, fileID, fileName string, expiresAt 
 
 func noRedirectCheck(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
+}
+
+// makeSafeRedirectCheck 为流式代理与 MediaInfo 探测构造受控重定向检查器：
+// - 限跳数 ≤ 5；
+// - 生产模式（!allowAnyHost）严格要求 HTTPS、禁止 Userinfo、禁止私网/元数据/保留 IP 与本地主机名，且仅放行受信任 Google/CDN 域（解决 GD-12 SSRF 与 GD-13 302 分流 502）；
+// - 跨源重定向自动剥离 Authorization / Cookie / Proxy-Authorization，绝不向第三方 CDN 泄漏 Bearer Token。
+func (c *Client) makeSafeRedirectCheck() func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("Google Drive 重定向次数超过安全上限(5)")
+		}
+		if req == nil || req.URL == nil {
+			return errors.New("Google Drive 重定向目标地址为空")
+		}
+		if req.URL.User != nil {
+			return errors.New("Google Drive 拒绝含内嵌账密的重定向地址")
+		}
+		scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.URL.Hostname()), "."))
+		if !c.allowAnyHost {
+			if scheme != "https" {
+				return fmt.Errorf("Google Drive 拒绝降级或非 HTTPS 重定向: %s", scheme)
+			}
+			if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+				strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+				return fmt.Errorf("Google Drive 拒绝指向本地/内网主机的重定向: %s", host)
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if IsRestrictedIP(ip) {
+					return fmt.Errorf("Google Drive 拒绝指向受限/元数据 IP 的重定向: %s", host)
+				}
+				return fmt.Errorf("Google Drive 拒绝指向裸 IP 的重定向: %s", host)
+			}
+			if !IsAllowedGoogleHost(host) {
+				return fmt.Errorf("Google Drive 重定向目标域名不在受信任官方白名单中: %s", host)
+			}
+		} else if scheme != "http" && scheme != "https" {
+			return fmt.Errorf("不支持的重定向协议: %s", scheme)
+		}
+
+		// 跨源重定向剥离敏感认证头（Google alt=media 302 到 googleusercontent.com CDN 携带独立签名，不需也不能暴露 OAuth Bearer Token）
+		if len(via) > 0 && via[0] != nil && via[0].URL != nil {
+			orig := via[0].URL
+			if !strings.EqualFold(orig.Host, req.URL.Host) || !strings.EqualFold(orig.Scheme, req.URL.Scheme) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+				req.Header.Del("Proxy-Authorization")
+			}
+		}
+		return nil
+	}
 }
 
 func buildTransportForProxy(proxyMode ProxyMode, resolvedProxy *url.URL, allowAnyHost bool) *http.Transport {
@@ -255,7 +349,7 @@ func buildTransportForProxy(proxyMode ProxyMode, resolvedProxy *url.URL, allowAn
 		IdleConnTimeout:     90 * time.Second,
 	}
 	if !allowAnyHost && resolvedProxy == nil {
-		// 直连模式下启用全量 IP SSRF 防护（走代理时由代理节点完成出站连接）
+		// 直连模式下启用全量 IP SSRF 防护（走显式或环境变量代理时由代理节点完成出站连接，避免误拦本机回环/局域网代理 IP）
 		opts.CheckIP = func(ip net.IP) error {
 			if IsRestrictedIP(ip) {
 				return fmt.Errorf("Google Drive 拦截受限目标 IP: %s", ip.String())
@@ -272,8 +366,8 @@ func buildTransportForProxy(proxyMode ProxyMode, resolvedProxy *url.URL, allowAn
 			return fixed, nil
 		}
 	default:
-		// inherit 且无全局 PROXY_HOST 时兼容环境变量 HTTP_PROXY/HTTPS_PROXY
-		opts.DisableProxy = false
+		// 未配置全局 PROXY_HOST 且探测无环境变量代理时，强制直连确保与 CheckIP 语义一致
+		opts.DisableProxy = true
 	}
 	return cloudkit.NewHTTP2Transport(opts)
 }
@@ -299,42 +393,82 @@ func (c *Client) resolveProxySpec(ctx context.Context, cred Credential) (mode Pr
 		if c.globalProxyProvider != nil {
 			rawGlobal = strings.TrimSpace(c.globalProxyProvider(ctx))
 		}
-		if rawGlobal == "" {
-			return ProxyModeInherit, nil, "inherit:env", nil
+		if rawGlobal != "" {
+			pu, perr := ValidateProxyURL(rawGlobal)
+			if perr != nil {
+				return ProxyModeInherit, nil, "", perr
+			}
+			return ProxyModeInherit, pu, "inherit:" + pu.String(), nil
 		}
-		pu, perr := ValidateProxyURL(rawGlobal)
-		if perr != nil {
-			return ProxyModeInherit, nil, "", perr
+		// GD-14：无全局 PROXY_HOST 时实时探测环境变量 HTTP_PROXY/HTTPS_PROXY（绕过标准库 http.ProxyFromEnvironment 的 sync.Once 缓存）；
+		// 若命中合法环境代理则作为 resolvedProxy 传入，避免直连 SSRF CheckIP 误拦截本机 127.0.0.1 / 局域网代理地址。
+		probeTarget := c.apiBaseURL
+		if strings.TrimSpace(probeTarget) == "" {
+			probeTarget = DefaultAPIBaseURL
 		}
-		return ProxyModeInherit, pu, "inherit:" + pu.String(), nil
+		if probeURL, perr := url.Parse(probeTarget); perr == nil && probeURL != nil {
+			envProxy, envErr := httpproxy.FromEnvironment().ProxyFunc()(probeURL)
+			if envErr != nil {
+				return ProxyModeInherit, nil, "", fmt.Errorf("%w: 环境变量代理配置无效: %v", ErrInvalidProxy, envErr)
+			}
+			if envProxy != nil {
+				pu, verr := ValidateProxyURL(envProxy.String())
+				if verr != nil {
+					return ProxyModeInherit, nil, "", verr
+				}
+				return ProxyModeInherit, pu, "inherit:env:" + pu.String(), nil
+			}
+		}
+		return ProxyModeInherit, nil, "inherit:direct", nil
 	}
 }
 
 func (c *Client) getTransport(ctx context.Context, cred Credential) (*http.Transport, error) {
+	startGen := c.trGen.Load()
 	mode, pu, key, err := c.resolveProxySpec(ctx, cred)
 	if err != nil {
+		// GD-19：切换至非法代理失败时立即清理旧代理连接池，防止陈旧空闲连接残留
+		c.InvalidateProxyTransport()
 		return nil, err
 	}
 	c.trMu.Lock()
-	defer c.trMu.Unlock()
+	if c.cachedTr != nil && c.cachedTrKey == key && c.trGen.Load() == startGen {
+		tr := c.cachedTr
+		c.trMu.Unlock()
+		return tr, nil
+	}
+	c.trMu.Unlock()
+
+	tr := buildTransportForProxy(mode, pu, c.allowAnyHost)
+
+	c.trMu.Lock()
+	if c.trGen.Load() != startGen {
+		// GD-19：构造期间发生并发代际失效，拒绝用旧代理配置覆写缓存
+		c.trMu.Unlock()
+		return tr, nil
+	}
 	if c.cachedTr != nil && c.cachedTrKey == key {
-		return c.cachedTr, nil
+		existing := c.cachedTr
+		c.trMu.Unlock()
+		go tr.CloseIdleConnections()
+		return existing, nil
 	}
 	old := c.cachedTr
-	tr := buildTransportForProxy(mode, pu, c.allowAnyHost)
 	c.cachedTr = tr
 	c.cachedTrKey = key
+	c.trMu.Unlock()
 	if old != nil {
 		go old.CloseIdleConnections()
 	}
 	return tr, nil
 }
 
-// InvalidateProxyTransport 在全局 PROXY_HOST 热更新时主动刷新代理连接池。
+// InvalidateProxyTransport 在全局 PROXY_HOST 热更新或代理切换时递增代际并主动释放旧连接池。
 func (c *Client) InvalidateProxyTransport() {
 	if c == nil {
 		return
 	}
+	c.trGen.Add(1)
 	c.trMu.Lock()
 	old := c.cachedTr
 	c.cachedTr = nil
@@ -345,17 +479,18 @@ func (c *Client) InvalidateProxyTransport() {
 	}
 }
 
-func (c *Client) httpClientFor(ctx context.Context, cred Credential, timeout time.Duration, disableRedirect bool) (*http.Client, error) {
+func (c *Client) httpClientWithRedirect(ctx context.Context, cred Credential, timeout time.Duration, checkRedirect func(*http.Request, []*http.Request) error) (*http.Client, error) {
 	if c.injectedHTTP != nil {
 		if _, _, _, err := c.resolveProxySpec(ctx, cred); err != nil {
+			c.InvalidateProxyTransport()
 			return nil, err
 		}
 		cp := *c.injectedHTTP
 		if timeout > 0 {
 			cp.Timeout = timeout
 		}
-		if disableRedirect {
-			cp.CheckRedirect = noRedirectCheck
+		if checkRedirect != nil {
+			cp.CheckRedirect = checkRedirect
 		}
 		return &cp, nil
 	}
@@ -363,31 +498,39 @@ func (c *Client) httpClientFor(ctx context.Context, cred Credential, timeout tim
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{
-		Transport: tr,
-		Timeout:   timeout,
-	}
-	if disableRedirect {
-		hc.CheckRedirect = noRedirectCheck
-	}
-	return hc, nil
+	return &http.Client{
+		Transport:     tr,
+		Timeout:       timeout,
+		CheckRedirect: checkRedirect,
+	}, nil
 }
 
-// StreamHTTPClient 返回面向服务端零缓冲流式播放与 MediaInfo 探测的代理 HTTP 客户端（无整请求超时，允许大视频流长连接）。
+func (c *Client) httpClientFor(ctx context.Context, cred Credential, timeout time.Duration, disableRedirect bool) (*http.Client, error) {
+	var checkRedirect func(*http.Request, []*http.Request) error
+	if disableRedirect {
+		checkRedirect = noRedirectCheck
+	} else {
+		checkRedirect = c.makeSafeRedirectCheck()
+	}
+	return c.httpClientWithRedirect(ctx, cred, timeout, checkRedirect)
+}
+
+// StreamHTTPClient 返回面向服务端零缓冲流式播放的代理 HTTP 客户端：
+// 无整请求超时（由请求 ctx 控制生命周期），并安装受控安全重定向检查器以跟随 Google alt=media 302 CDN 分流（GD-13）。
 func (c *Client) StreamHTTPClient(ctx context.Context) (*http.Client, error) {
 	if c == nil {
 		return nil, ErrNotConfigured
 	}
 	cred := c.SnapshotCredential()
 	// 播放流严禁设置全局 Client.Timeout（否则长影片播到固定分钟会断流），取消由请求 ctx 控制
-	return c.httpClientFor(ctx, cred, 0, true)
+	return c.httpClientWithRedirect(ctx, cred, 0, c.makeSafeRedirectCheck())
 }
 
-// ProbeHTTPClient 返回面向 MediaInfo 开头字节探测的代理 HTTP 客户端（带合理超时，支持重定向校验）。
+// ProbeHTTPClient 返回面向 MediaInfo 开头字节探测的代理 HTTP 客户端（带合理超时及严格重定向 SSRF 校验，GD-12）。
 func (c *Client) ProbeHTTPClient(ctx context.Context) (*http.Client, error) {
 	if c == nil {
 		return nil, ErrNotConfigured
 	}
 	cred := c.SnapshotCredential()
-	return c.httpClientFor(ctx, cred, 30*time.Second, false)
+	return c.httpClientWithRedirect(ctx, cred, 30*time.Second, c.makeSafeRedirectCheck())
 }

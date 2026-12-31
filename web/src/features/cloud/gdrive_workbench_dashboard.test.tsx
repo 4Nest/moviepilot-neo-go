@@ -33,7 +33,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { TooltipProvider } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { useUIStore } from '@/stores/uiStore'
-import { Cloud115Widget, OpsStatusStrip } from '@/features/dashboard/DashboardWidgets'
+import { Cloud115Widget, OpsStatusStrip, RecentImportsWidget } from '@/features/dashboard/DashboardWidgets'
 import { getStageBadgeMeta } from '@/features/history/transferQueueUtils'
 import { resolveLogTroubleshootingHint } from '@/features/logs/logTroubleshooting'
 import { StrmManagementTab } from './StrmManagementTab'
@@ -193,5 +193,65 @@ describe('Google Drive 仪表盘无限容量、STRM 管理、队列状态与日�
     } as any)
     expect(hint?.actionLabel).toBe('检查 Google Drive')
     expect(hint?.to).toBe('/cloud')
+  })
+
+  it('GD-50: RecentImportsWidget 将 dest_storage 为 gdrive 及其别名的云上传记录正确标为 Google Drive，而非 115', () => {
+    render(
+      wrap(
+        <RecentImportsWidget
+          loading={false}
+          items={[
+            {
+              id: 101,
+              title: 'GD主标识电影',
+              type: '电影',
+              dest_storage: 'gdrive',
+              cloud_uploaded: true,
+              status: true,
+              date: '2026-12-31 12:00:00',
+              date_ts: 1798737600,
+            },
+            {
+              id: 102,
+              title: 'GD别名电影',
+              type: '电影',
+              dest_storage: 'google_drive',
+              cloud_uploaded: true,
+              status: true,
+              date: '2026-12-31 12:01:00',
+              date_ts: 1798737660,
+            },
+            {
+              id: 103,
+              title: 'GD短别名电影',
+              type: '电影',
+              dest_storage: 'gd',
+              cloud_uploaded: true,
+              status: true,
+              date: '2026-12-31 12:02:00',
+              date_ts: 1798737720,
+            },
+            {
+              id: 104,
+              title: '115对照电影',
+              type: '电影',
+              dest_storage: 'u115',
+              cloud_uploaded: true,
+              status: true,
+              date: '2026-12-31 12:03:00',
+              date_ts: 1798737780,
+            },
+          ]}
+        />,
+      ),
+    )
+
+    for (const title of ['GD主标识电影', 'GD别名电影', 'GD短别名电影']) {
+      const rowContainer = screen.getByText(title).closest('.grid')
+      expect(rowContainer?.textContent).toContain('Google Drive')
+      expect(rowContainer?.textContent).not.toContain('· 115')
+    }
+    const row115 = screen.getByText('115对照电影').closest('.grid')
+    expect(row115?.textContent).toContain('115')
   })
 })

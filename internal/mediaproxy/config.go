@@ -122,9 +122,11 @@ type Config struct {
 	// PlayHealHook 为可选的播放期 STRM 死链自愈回调（由 L4 注入 PlayHealth.Heal，严禁导入 internal/strm 保持 L2 隔离）。
 	PlayHealHook func(ctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error) `json:"-"`
 
-	// StreamHTTPClientProvider / StreamAuthRetryHook 供服务端零缓冲代理流模式（如 Google Drive ProxyStream）注入代理网络客户端与 401/403 透明重试钩子。
-	StreamHTTPClientProvider func(ctx context.Context, storageSlug string) (*http.Client, error) `json:"-"`
-	StreamAuthRetryHook      func(ctx context.Context, storageSlug string, statusCode int) bool  `json:"-"`
+	// StreamHTTPClientProvider / StreamAuthRetryHook / StreamAuthRetryHookEx 供服务端零缓冲代理流模式（如 Google Drive ProxyStream）
+	// 注入代理网络客户端与 401/403 透明重试钩子（Ex 额外透传触发失败的 Authorization 头防并发 403 误杀健康 SA，GD-17）。
+	StreamHTTPClientProvider func(ctx context.Context, storageSlug string) (*http.Client, error)                   `json:"-"`
+	StreamAuthRetryHook      func(ctx context.Context, storageSlug string, statusCode int) bool                    `json:"-"`
+	StreamAuthRetryHookEx    func(ctx context.Context, storageSlug string, statusCode int, failedAuth string) bool `json:"-"`
 }
 
 // ValidateListenAddr 严格校验 TCP 监听地址格式（host:port 或 :port，allowZeroPort 允许测试用 :0 随机端口）。

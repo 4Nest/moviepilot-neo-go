@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from 'react'
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight,
@@ -50,7 +50,7 @@ import { copyTextToClipboard } from '@/lib/clipboard'
 import { resolveCloud115AvatarUrl } from '@/lib/mediaImage'
 import type { Cloud115AccountInfo, Cloud139StatusInfo } from '@/lib/api/types'
 import { CloudGuangyaAuthPanel } from './CloudGuangyaAuthPanel'
-import { CloudGDriveAuthPanel } from './CloudGDriveAuthPanel'
+import { CloudGDriveAuthPanel, type CloudGDriveAuthPanelHandle } from './CloudGDriveAuthPanel'
 import { useUIStore } from '@/stores/uiStore'
 import {
   parsePathMappingLinesDetailed,
@@ -1147,6 +1147,25 @@ export function MediaServerModal({
 
 // ==================== 3. 存储实例配置弹窗（含 115 PKCE/Cookie 双扫码） ====================
 
+/** 键序无关的规范 JSON 序列化，避免面板回填配置字段插入顺序不同导致 baseline 误判为脏 */
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(item => (item === undefined ? 'null' : stableStringify(item))).join(',')}]`
+  }
+  const obj = value as Record<string, unknown>
+  const keys = Object.keys(obj).sort()
+  const parts: string[] = []
+  for (const k of keys) {
+    const v = obj[k]
+    if (v === undefined) continue
+    parts.push(`${JSON.stringify(k)}:${stableStringify(v)}`)
+  }
+  return `{${parts.join(',')}}`
+}
+
 export function StorageModal({
   open,
   initial,
@@ -1175,6 +1194,9 @@ export function StorageModal({
   const [baselineJson, setBaselineJson] = useState('')
   const [cloudAuthedHint, setCloudAuthedHint] = useState<string | null>(null)
   const [confirmClearU139, setConfirmClearU139] = useState(false)
+  const [gdrivePendingSecrets, setGdrivePendingSecrets] = useState(false)
+  const [submittingGDrive, setSubmittingGDrive] = useState(false)
+  const gdrivePanelRef = useRef<CloudGDriveAuthPanelHandle | null>(null)
 
   const rawTypeKey = String(draft?.type || initial?.type || 'local').trim().toLowerCase()
   const typeKey = normalizeSupportedStorageType(rawTypeKey)
@@ -1243,7 +1265,7 @@ export function StorageModal({
           delete nextCfg.token
           delete nextCfg.api_host
           parsed.config = nextCfg
-          return JSON.stringify(parsed)
+          return stableStringify(parsed)
         } catch {
           return prevBase
         }
@@ -1270,14 +1292,36 @@ export function StorageModal({
         cloned.config.cookie = cloned.config.cookies
       }
       setDraft(cloned)
-      setBaselineJson(JSON.stringify(cloned))
+      setBaselineJson(stableStringify(cloned))
       setCloudAuthedHint(null)
       setU139TestedInfo(null)
       setConfirmClearU139(false)
+      setGdrivePendingSecrets(false)
+      setSubmittingGDrive(false)
     }
   }, [open, initial])
 
-  const isDirty = Boolean(open && draft && baselineJson && JSON.stringify(draft) !== baselineJson)
+  const syncPersistedConfigPatch = useCallback((patch: Record<string, any>) => {
+    if (Object.keys(patch).length === 0) return
+    setDraft(prev => (prev ? { ...prev, config: { ...(prev.config || {}), ...patch } } : prev))
+    setBaselineJson(prevBase => {
+      if (!prevBase) return prevBase
+      try {
+        const parsed = JSON.parse(prevBase) as StorageConf
+        parsed.config = { ...(parsed.config || {}), ...patch }
+        return stableStringify(parsed)
+      } catch {
+        return prevBase
+      }
+    })
+  }, [])
+
+  const isDirty = Boolean(
+    open &&
+      draft &&
+      ((baselineJson && stableStringify(draft) !== baselineJson) ||
+        (typeKey === 'gdrive' && gdrivePendingSecrets)),
+  )
   const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
 
   if (!draft) return guardDialog
@@ -1287,20 +1331,40 @@ export function StorageModal({
 
   const handleSubmit = () => {
     if (!isSupportedStorageType(draft.type)) {
-      toast.error('当前仅原生支持本地存储、115 网盘、中国移动云盘与光鸭云盘，不支持保存该迁移遗留存储类型')
+      toast.error('当前仅原生支持本地存储、115 网盘、中国移动云盘、光鸭云盘与 Google Drive，不支持保存该迁移遗留存储类型')
       return
     }
     if (!draft.name.trim()) {
       toast.error('请填写存储名称')
       return
     }
+    const normalizedType = normalizeSupportedStorageType(draft.type)
     const nextConfig = { ...(draft.config || {}) }
-    if (normalizeSupportedStorageType(draft.type) === 'u115') {
+    if (normalizedType === 'u115') {
       delete nextConfig.cookies
+    }
+    if (normalizedType === 'gdrive' && gdrivePendingSecrets && gdrivePanelRef.current) {
+      if (submittingGDrive) return
+      setSubmittingGDrive(true)
+      void gdrivePanelRef.current
+        .savePendingConfig()
+        .then(savedPatch => {
+          if (!savedPatch) return
+          onSave({
+            ...draft,
+            type: normalizedType,
+            name: draft.name.trim(),
+            config: { ...nextConfig, ...savedPatch },
+          })
+        })
+        .finally(() => {
+          setSubmittingGDrive(false)
+        })
+      return
     }
     onSave({
       ...draft,
-      type: normalizeSupportedStorageType(draft.type),
+      type: normalizedType,
       name: draft.name.trim(),
       config: nextConfig,
     })
@@ -1385,7 +1449,8 @@ export function StorageModal({
                 id={`${idPrefix}-type`}
                 value={typeKey}
                 disabled={isLegacyUnsupported || (!isNew && typeKey === 'local')}
-                onValueChange={v =>
+                onValueChange={v => {
+                  if (v !== 'gdrive') setGdrivePendingSecrets(false)
                   setDraft(prev => {
                     if (!prev) return prev
                     const nextName = isNew
@@ -1393,7 +1458,7 @@ export function StorageModal({
                       : prev.name
                     return { ...prev, type: v, name: nextName }
                   })
-                }
+                }}
                 options={storageTypeOptions}
               />
             </div>
@@ -1496,7 +1561,7 @@ export function StorageModal({
                         try {
                           const parsed = JSON.parse(prevBase) as StorageConf
                           parsed.config = { ...(parsed.config || {}), ...patch }
-                          return JSON.stringify(parsed)
+                          return stableStringify(parsed)
                         } catch {
                           return prevBase
                         }
@@ -1557,7 +1622,7 @@ export function StorageModal({
                           delete nextCfg.cookies
                           delete nextCfg.cookie_app
                           parsed.config = nextCfg
-                          return JSON.stringify(parsed)
+                          return stableStringify(parsed)
                         } catch {
                           return prevBase
                         }
@@ -1776,7 +1841,7 @@ export function StorageModal({
                       delete nextCfg.user_id
                       delete nextCfg.user_name
                       parsed.config = nextCfg
-                      return JSON.stringify(parsed)
+                      return stableStringify(parsed)
                     } catch {
                       return prevBase
                     }
@@ -1788,26 +1853,44 @@ export function StorageModal({
 
             {typeKey === 'gdrive' && (
               <CloudGDriveAuthPanel
+                ref={gdrivePanelRef}
                 open={open}
                 isNew={isNew}
                 config={draft.config || {}}
                 onUpdateConfig={updateCfg}
+                onHydrateConfig={syncPersistedConfigPatch}
+                onConfigSaved={syncPersistedConfigPatch}
+                onPendingSecretsChange={setGdrivePendingSecrets}
                 onAuthorized={() => {
                   setCloudAuthedHint('Google Drive 已连接')
                   onCloudAuthorized?.()
                 }}
                 onCleared={() => {
                   setCloudAuthedHint(null)
+                  setGdrivePendingSecrets(false)
+                  const clearedKeys = [
+                    'auth_mode',
+                    'client_id',
+                    'client_secret',
+                    'refresh_token',
+                    'access_token',
+                    'service_accounts',
+                    'drive_id',
+                    'drive_name',
+                    'root_id',
+                    'proxy_mode',
+                    'proxy_url',
+                    'delivery_mode',
+                    'worker_url_template',
+                    'worker_sign_secret',
+                    'resolve_shortcuts',
+                    'user_email',
+                    'user_name',
+                  ]
                   setDraft(prev => {
                     if (!prev) return prev
                     const nextCfg = { ...(prev.config || {}) }
-                    delete nextCfg.client_secret
-                    delete nextCfg.refresh_token
-                    delete nextCfg.access_token
-                    delete nextCfg.service_accounts
-                    delete nextCfg.worker_sign_secret
-                    delete nextCfg.user_email
-                    delete nextCfg.user_name
+                    for (const key of clearedKeys) delete nextCfg[key]
                     return { ...prev, config: nextCfg }
                   })
                   setBaselineJson(prevBase => {
@@ -1815,15 +1898,9 @@ export function StorageModal({
                     try {
                       const parsed = JSON.parse(prevBase) as StorageConf
                       const nextCfg = { ...(parsed.config || {}) }
-                      delete nextCfg.client_secret
-                      delete nextCfg.refresh_token
-                      delete nextCfg.access_token
-                      delete nextCfg.service_accounts
-                      delete nextCfg.worker_sign_secret
-                      delete nextCfg.user_email
-                      delete nextCfg.user_name
+                      for (const key of clearedKeys) delete nextCfg[key]
                       parsed.config = nextCfg
-                      return JSON.stringify(parsed)
+                      return stableStringify(parsed)
                     } catch {
                       return prevBase
                     }
@@ -1838,7 +1915,13 @@ export function StorageModal({
           <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>
             {isLegacyUnsupported ? '关闭' : '取消'}
           </Button>
-          <Button variant="primary" size="sm" loading={saving} disabled={isLegacyUnsupported} onClick={handleSubmit}>
+          <Button
+            variant="primary"
+            size="sm"
+            loading={saving || submittingGDrive}
+            disabled={isLegacyUnsupported}
+            onClick={handleSubmit}
+          >
             <Save className="h-3.5 w-3.5" /> 保存存储
           </Button>
         </DialogFooter>

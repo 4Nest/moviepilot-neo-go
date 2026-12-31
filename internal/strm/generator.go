@@ -710,7 +710,8 @@ func normSyncCloudDir(raw string) string {
 }
 
 func normSyncSlug(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
+	// GD-43：统一委托 canonicalSyncStorageSlug 收敛 GoogleDrive/gd/google_drive 等别名，防止 sync_clean 孤儿归属核验失配
+	s := canonicalSyncStorageSlug(raw)
 	if s == "" {
 		return "u115"
 	}

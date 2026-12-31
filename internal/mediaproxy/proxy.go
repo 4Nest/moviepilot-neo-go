@@ -225,6 +225,14 @@ func (p *Proxy) InvalidateStrmCache(strmPath, cloudPath, pickCode string) {
 	p.invalidateStrmCacheWithRemoteFileID(strmPath, cloudPath, pickCode, "")
 }
 
+// InvalidateStorageLinkCache 按存储标识（如 "gdrive"）原子驱逐该存储全部直链缓存与在途刷新（GD-15）。
+func (p *Proxy) InvalidateStorageLinkCache(storageSlug string) {
+	if p == nil || p.linkCache == nil {
+		return
+	}
+	p.linkCache.InvalidateByStorage(storageSlug)
+}
+
 func (p *Proxy) invalidateStrmCacheWithRemoteFileID(strmPath, cloudPath, pickCode, remoteFileID string) {
 	if p == nil {
 		return

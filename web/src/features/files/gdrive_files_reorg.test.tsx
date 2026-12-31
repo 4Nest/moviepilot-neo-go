@@ -21,8 +21,12 @@ vi.hoisted(() => {
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router-dom'
+import { TooltipProvider } from '@/design-system'
 import { api } from '@/lib/api/client'
+import type { FileItem } from '@/lib/api/types'
 import { ReorganizeDialog } from './ReorganizeDialog'
+import FilesPage from './FilesPage'
 
 describe('Google Drive ReorganizeDialog 回归测试（无秒传隐藏 / 禁软硬链 / 同盘整理锁定）', () => {
   afterEach(() => {
@@ -148,5 +152,117 @@ describe('Google Drive ReorganizeDialog 回归测试（无秒传隐藏 / 禁软�
     expect(localOpt.getAttribute('aria-disabled')).toBe('true')
     expect(u115Opt.getAttribute('aria-disabled')).toBe('true')
     expect(gdOpt.getAttribute('aria-disabled')).not.toBe('true')
+  })
+
+  it('GD-49 与轻观察：FilesPage 跨存储切换至 gdrive 立即清空旧列表且工具栏胶囊渲染云盘图标', async () => {
+    let resolveGDriveList!: (val: FileItem[]) => void
+    let resolveGDriveSubdir!: (val: FileItem[]) => void
+
+    vi.spyOn(api, 'get').mockImplementation((async (path: string) => {
+      if (path === 'system/setting/public/Storages') {
+        return {
+          data: {
+            value: [
+              { type: 'local', name: '本地存储' },
+              { type: 'gdrive', name: 'Google Drive' },
+            ],
+          },
+        }
+      }
+      if (path === 'system/setting/Directories') return { data: { value: [] } }
+      if (path.startsWith('user/config/')) return {}
+      if (path.startsWith('storage/usage/')) return { configured: true, unlimited: true, total: 0, used: 1024 }
+      return null
+    }) as never)
+
+    vi.spyOn(api, 'post').mockImplementation(((path: string, payload?: { storage?: string; path?: string }) => {
+      if (path === 'storage/list') {
+        if (payload?.storage === 'local') {
+          return Promise.resolve([
+            {
+              storage: 'local',
+              type: 'file',
+              name: 'LocalOnlySecret.mkv',
+              path: '/LocalOnlySecret.mkv',
+              size: 4096,
+            },
+          ] as FileItem[])
+        }
+        if (payload?.storage === 'gdrive') {
+          if (payload?.path === '/Movies') {
+            return new Promise<FileItem[]>(resolve => {
+              resolveGDriveSubdir = resolve
+            })
+          }
+          return new Promise<FileItem[]>(resolve => {
+            resolveGDriveList = resolve
+          })
+        }
+      }
+      return Promise.resolve({ success: true })
+    }) as never)
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={['/files?storage=local&path=%2F']}>
+            <FilesPage />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByRole('button', { name: 'LocalOnlySecret.mkv' })).toBeInTheDocument()
+
+    // 跨存储切换至 Google Drive：挂起期间旧 local 文件与操作按钮必须立即清空
+    const storageTrigger = screen.getByRole('button', { name: '本地存储' })
+    fireEvent.keyDown(storageTrigger, { key: 'Enter' })
+    const gdMenuItem = await screen.findByRole('menuitem', { name: /Google Drive/ })
+    expect(gdMenuItem.querySelector('svg.lucide-cloud')).toBeTruthy()
+    fireEvent.click(gdMenuItem)
+
+    await waitFor(() => {
+      expect(typeof resolveGDriveList).toBe('function')
+    })
+
+    // 1. 跨存储切换加载期间旧 local 条目不得泄漏在 Google Drive 视图下
+    expect(screen.queryByRole('button', { name: 'LocalOnlySecret.mkv' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '手动整理 LocalOnlySecret.mkv' })).toBeNull()
+
+    // 2. 选中 Google Drive 时存储切换胶囊渲染 Cloud 图标而非 HardDrive 图标
+    const gdTrigger = screen.getAllByRole('button', { name: /^Google Drive$/ })[0]
+    expect(gdTrigger.querySelector('svg.lucide-cloud')).toBeTruthy()
+    expect(gdTrigger.querySelector('svg.lucide-hard-drive')).toBeNull()
+
+    // 3. gdrive 根目录加载完成，再同存储切入子目录时保留上一帧且禁用行操作防误点
+    resolveGDriveList([
+      {
+        storage: 'gdrive',
+        type: 'dir',
+        name: 'Movies',
+        path: '/Movies',
+        fileid: 'dir-movies',
+      },
+      {
+        storage: 'gdrive',
+        type: 'file',
+        name: 'GDriveFilm.mkv',
+        path: '/GDriveFilm.mkv',
+        size: 8192,
+      },
+    ])
+
+    expect(await screen.findByRole('button', { name: 'GDriveFilm.mkv' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Movies' }))
+    await waitFor(() => {
+      expect(typeof resolveGDriveSubdir).toBe('function')
+    })
+    expect(screen.getByRole('button', { name: '手动整理 GDriveFilm.mkv' })).toBeDisabled()
+
+    resolveGDriveSubdir([])
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'GDriveFilm.mkv' })).toBeNull()
+    })
   })
 })

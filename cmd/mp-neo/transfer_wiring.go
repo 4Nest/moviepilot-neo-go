@@ -4744,7 +4744,7 @@ func isCloudDestPolicy(pol resolvedDirectoryPolicy) bool {
 
 func isCloudStorageLabel(s string) bool {
 	low := normalizeCloudStorageSlug(s)
-	return low == "u115" || low == "u139" || low == "guangya"
+	return low == "u115" || low == "u139" || low == "guangya" || low == "gdrive"
 }
 
 func normalizeWiringCloudPath(p string) string {

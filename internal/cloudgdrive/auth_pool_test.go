@@ -151,6 +151,16 @@ func TestCloudGDrive_AuthOAuth2_SAPoolRotation_CredGenIsolation(t *testing.T) {
 			})
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, "/drive/v3/files/") {
+			fid := strings.TrimPrefix(r.URL.Path, "/drive/v3/files/")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       fid,
+				"name":     fid + ".mkv",
+				"mimeType": "video/x-matroska",
+				"size":     "2048",
+			})
+			return
+		}
 		http.NotFound(w, r)
 	}))
 	defer srvIso.Close()

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useInRouterContext, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
@@ -89,7 +89,12 @@ import { api, apiRequest } from '@/lib/api/client'
 import { stripHtmlToPlainText } from '@/lib/plainText'
 import { resolveRecognizeDialectBadge, resolveRecognizeModelBadge } from '@/lib/recognizeMetaDisplay'
 import type { Cloud115AccountInfo, FileItem, MediaItem, ParsedMetaInfo } from '@/lib/api/types'
-import { STORAGE_TYPE_META, isSupportedStorageType, normalizeSupportedStorageType } from '@/features/settings/settingsTypes'
+import {
+  STORAGE_TYPE_META,
+  isCloudStorageType,
+  isSupportedStorageType,
+  normalizeSupportedStorageType,
+} from '@/features/settings/settingsTypes'
 import { useUIStore } from '@/stores/uiStore'
 import { FileInfoDrawer } from './FileInfoDrawer'
 import { ReorganizeDialog } from './ReorganizeDialog'
@@ -829,7 +834,11 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
     queryKey: ['storage', 'list', storage, currentPath, currentFileId],
     queryFn: () => fetchDirList(storage, currentPath, currentFileId || undefined),
     enabled: !waitingInitialPathResolve && !isUnsupportedLegacyStorage,
-    placeholderData: keepPreviousData,
+    // 仅在同一存储内切换目录时保留上一帧列表避免闪烁；跨存储切换立即清空旧列表，杜绝旧存储条目泄露与误操作
+    placeholderData: (previousData, previousQuery) => {
+      const prevStorage = Array.isArray(previousQuery?.queryKey) ? previousQuery.queryKey[2] : undefined
+      return prevStorage === storage ? previousData : undefined
+    },
     staleTime: 15_000,
   })
 
@@ -1880,7 +1889,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                 type="button"
                 className="h-8 max-sm:h-10 px-2.5 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--fg-primary)] shrink-0 transition-colors cursor-pointer"
               >
-                {storage === 'u115' || storage === 'u139' || storage === 'guangya' ? (
+                {isCloudStorageType(storage) ? (
                   <Cloud className="h-[15px] w-[15px] text-[var(--accent-text)] shrink-0" />
                 ) : (
                   <HardDrive className="h-[15px] w-[15px] text-[var(--accent-text)] shrink-0" />
@@ -1892,7 +1901,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
             <DropdownMenuContent align="start">
               {storageOptions.map(opt => (
                 <DropdownMenuItem key={opt.type} onSelect={() => switchStorage(opt.type)}>
-                  {opt.type === 'u115' || opt.type === 'u139' || opt.type === 'guangya' ? (
+                  {isCloudStorageType(opt.type) ? (
                     <Cloud className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                   ) : (
                     <HardDrive className="h-3.5 w-3.5 text-[var(--fg-secondary)]" />
@@ -2450,6 +2459,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                 <ContextMenu
                   aria-label="文件快捷菜单"
                   items={target => {
+                    if (listQ.isPlaceholderData) return []
                     const rowEl = target.closest<HTMLElement>('[data-file-path]')
                     const filePath = rowEl?.dataset.filePath
                     const ctxItem = filePath ? visibleItemByPath.get(filePath) : undefined
@@ -2733,6 +2743,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                           <Button
                             size="icon-sm"
                             variant="ghost"
+                            disabled={listQ.isPlaceholderData}
                             onClick={() => openTransferDialog([item])}
                             title={privacyMode ? '手动整理' : `手动整理 ${item.name}`}
                             aria-label={`手动整理 ${item.name}`}
@@ -2743,6 +2754,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                           <Button
                             size="icon-sm"
                             variant="ghost"
+                            disabled={listQ.isPlaceholderData}
                             onClick={() => void handleRecognize(item)}
                             title={privacyMode ? '识别媒体' : `识别媒体 ${item.name}`}
                             aria-label={`识别媒体 ${item.name}`}
@@ -2752,6 +2764,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                           <Button
                             size="icon-sm"
                             variant="ghost"
+                            disabled={listQ.isPlaceholderData}
                             onClick={() => {
                               setRenameTarget(item)
                               setRenameDraft(item.name)
@@ -2764,6 +2777,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                           <Button
                             size="icon-sm"
                             variant="ghost"
+                            disabled={listQ.isPlaceholderData}
                             onClick={() => openMoveDialog([item])}
                             title={privacyMode ? '移动到' : `移动 ${item.name}`}
                             aria-label={`移动 ${item.name}`}
@@ -2775,6 +2789,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                               <Button
                                 size="icon-sm"
                                 variant="ghost"
+                                disabled={listQ.isPlaceholderData}
                                 title={privacyMode ? '更多操作' : `更多操作：${item.name}`}
                                 aria-label={`更多操作：${item.name}`}
                                 className="data-[state=open]:bg-[var(--tile-hover-bg)] data-[state=open]:text-[var(--fg-primary)]"
@@ -2796,9 +2811,10 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                             <DropdownMenuTrigger asChild>
                               <button
                                 type="button"
+                                disabled={listQ.isPlaceholderData}
                                 title={privacyMode ? '更多操作' : `更多操作：${item.name}`}
                                 aria-label={`更多操作：${item.name}`}
-                                className="mp-touch-target h-10 w-10 -mr-2 rounded-lg inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45 cursor-pointer"
+                                className="mp-touch-target h-10 w-10 -mr-2 rounded-lg inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45 cursor-pointer disabled:opacity-45 disabled:pointer-events-none"
                               >
                                 <MoreVertical className="h-4 w-4" />
                               </button>

@@ -52,6 +52,7 @@ type RedirectHandler struct {
 	FallbackByFilename       func(ctx context.Context, storageSlug, filename string) (*domain.StrmRecord, error)
 	StreamHTTPClientProvider func(ctx context.Context, storageSlug string) (*http.Client, error)
 	StreamAuthRetryHook      func(ctx context.Context, storageSlug string, statusCode int) bool
+	StreamAuthRetryHookEx    func(ctx context.Context, storageSlug string, statusCode int, failedAuth string) bool
 }
 
 type strmFilenameFallbackStore interface {
@@ -648,6 +649,7 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var matchedRec *domain.StrmRecord
 	var resolvedCloudPath string
 	foundByPickCode := false
+	foundByFileID := false
 	if h.Store != nil {
 		if pickCode != "" {
 			if rec, _ := h.Store.GetStrmByPickCode(r.Context(), storage, pickCode); strmRecordMatchesStorage(rec, storage) {
@@ -661,6 +663,7 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}); ok {
 				if rec, _ := rfStore.GetStrmByRemoteFileID(r.Context(), storage, fileID); strmRecordMatchesStorage(rec, storage) {
 					matchedRec = rec
+					foundByFileID = true
 				}
 			}
 		}
@@ -718,9 +721,12 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			shareCode = matchedRec.ShareCode
 			receiveCode = matchedRec.ShareReceiveCode
 		}
-		if fileID == "" || (!foundByPickCode && matchedRec.RemoteFileID != "" && matchedRec.RemoteFileID != fileID) {
-			if matchedRec.RemoteFileID != "" {
-				fileID = matchedRec.RemoteFileID
+		if fileID == "" || (!foundByPickCode && !foundByFileID && matchedRec.RemoteFileID != "" && matchedRec.RemoteFileID != fileID) {
+			// 若请求在启用签名校验下显式绑定了 file_id 但未传路径候选，禁止仅凭 tailFilename 越界替换为其他文件的 RemoteFileID
+			if !(h.SigningSecret != "" && fileID != "" && len(pathCands) == 0 && len(cloudPathCands) == 0 && !foundByFileID) {
+				if matchedRec.RemoteFileID != "" {
+					fileID = matchedRec.RemoteFileID
+				}
 			}
 		}
 		resolvedCloudPath = matchedRec.CloudPath
@@ -900,12 +906,22 @@ func (h *RedirectHandler) serveProxyStream(
 		return
 	}
 
-	// 首包前遇 401/403：通知底层刷新 OAuth Token 或轮换 Service Account 后重新解析直链透明重试 1 次
-	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && h.StreamAuthRetryHook != nil {
+	// 首包前遇 401/403：通知底层刷新 OAuth Token 或轮换 Service Account 后重新解析直链透明重试 1 次（优先透传失败 Authorization 防并发误杀健康 SA，GD-17）
+	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && (h.StreamAuthRetryHookEx != nil || h.StreamAuthRetryHook != nil) {
 		statusCode := resp.StatusCode
+		failedAuth := ""
+		if curLink != nil && curLink.Headers != nil {
+			failedAuth = curLink.Headers["Authorization"]
+		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		if h.StreamAuthRetryHook(r.Context(), storage, statusCode) {
+		retryOK := false
+		if h.StreamAuthRetryHookEx != nil {
+			retryOK = h.StreamAuthRetryHookEx(r.Context(), storage, statusCode, failedAuth)
+		} else {
+			retryOK = h.StreamAuthRetryHook(r.Context(), storage, statusCode)
+		}
+		if retryOK {
 			retryReq := baseReq
 			retryReq.ForceRefresh = true
 			if newLink, rerr := h.Resolver.ResolveDirectLink(r.Context(), retryReq); rerr == nil && newLink != nil {

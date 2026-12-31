@@ -2604,7 +2604,7 @@ export default function CloudWorkbenchPage() {
                   : stType === 'guangya' && gyData?.total
                     ? { total: gyData.total, used: gyData.used }
                     : stType === 'gdrive' && gdData?.configured && (gdData.total || gdData.used || gdData.unlimited)
-                      ? { total: gdData.total || 0, used: gdData.used || 0 }
+                      ? { total: gdData.total || 0, used: gdData.used || 0, unlimited: Boolean(gdData.unlimited) }
                       : undefined
             const stAccount =
               stType === 'u115' && account

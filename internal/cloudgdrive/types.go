@@ -213,18 +213,31 @@ func (c Credential) Clone() Credential {
 	return cp
 }
 
-// IdentityFingerprint 计算账号/作用域身份指纹（不含易变的 access_token），用于切号与断点会话隔离。
+// IdentityFingerprint 计算账号/作用域身份指纹（不含常规刷新易变的 access_token），用于切号与断点会话隔离。
 func (c Credential) IdentityFingerprint() string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "mode=%s|cid=%s|rt=%s|drive=%s|root=%s|",
-		c.NormalizedAuthMode(),
+	mode := c.NormalizedAuthMode()
+	rt := strings.TrimSpace(c.RefreshToken)
+	_, _ = fmt.Fprintf(h, "mode=%s|cid=%s|csec=%s|rt=%s|email=%s|drive=%s|root=%s|",
+		mode,
 		strings.TrimSpace(c.ClientID),
-		strings.TrimSpace(c.RefreshToken),
+		strings.TrimSpace(c.ClientSecret),
+		rt,
+		strings.ToLower(strings.TrimSpace(c.UserEmail)),
 		strings.TrimSpace(c.DriveID),
 		c.EffectiveRootID(),
 	)
+	// 纯 AccessToken 场景（无 RefreshToken）必须纳入 AccessToken 指纹，确保换号必然递增 credGen
+	if mode == AuthModeOAuth2 && rt == "" {
+		_, _ = fmt.Fprintf(h, "at=%s|", strings.TrimSpace(c.AccessToken))
+	}
 	for _, sa := range c.ServiceAccounts {
-		_, _ = fmt.Fprintf(h, "sa=%s:%s|", strings.TrimSpace(sa.ClientEmail), strings.TrimSpace(sa.PrivateKeyID))
+		pkSum := sha256.Sum256([]byte(strings.TrimSpace(sa.PrivateKey)))
+		_, _ = fmt.Fprintf(h, "sa=%s:%s:%x|",
+			strings.ToLower(strings.TrimSpace(sa.ClientEmail)),
+			strings.TrimSpace(sa.PrivateKeyID),
+			pkSum[:8],
+		)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
@@ -278,10 +291,22 @@ type FileItem struct {
 	SHA256      string    `json:"sha256,omitempty"`
 	ModifiedAt  time.Time `json:"modified_at,omitempty"`
 	CreatedAt   time.Time `json:"created_at,omitempty"`
-	Trashed     bool      `json:"trashed,omitempty"`
-	IsShortcut  bool      `json:"is_shortcut,omitempty"`
-	ShortcutID  string    `json:"shortcut_id,omitempty"`
-	DriveID     string    `json:"drive_id,omitempty"`
+	Trashed       bool      `json:"trashed,omitempty"`
+	IsShortcut    bool      `json:"is_shortcut,omitempty"`
+	ShortcutID    string    `json:"shortcut_id,omitempty"`
+	TargetFileID  string    `json:"target_file_id,omitempty"`
+	TargetTrashed bool      `json:"target_trashed,omitempty"`
+	OutOfRoot     bool      `json:"out_of_root,omitempty"`
+	DriveID       string    `json:"drive_id,omitempty"`
+}
+
+// EffectiveContentID 返回读取文件字节流时应使用的真实内容对象 ID（快捷方式返回目标 ID，普通条目返回自身 ID）。
+// 注意：删除、重命名、移动、覆写等所有写操作严禁调用本方法，必须直接作用于 FileID（条目自身节点 ID）。
+func (f FileItem) EffectiveContentID() string {
+	if f.IsShortcut && strings.TrimSpace(f.TargetFileID) != "" {
+		return strings.TrimSpace(f.TargetFileID)
+	}
+	return strings.TrimSpace(f.FileID)
 }
 
 // SharedDrive 描述一个 Google Shared Drive（共享云端硬盘 / 团队盘）。

@@ -222,7 +222,7 @@ func (s *Server) handleCloudGDriveOAuthURL(w http.ResponseWriter, r *http.Reques
 		proxyMode = snap.NormalizedProxyMode()
 	}
 	proxyURL := strings.TrimSpace(req.ProxyURL)
-	if proxyURL == "" || isMaskedCloudPlaceholder(proxyURL) || strings.Contains(proxyURL, ":****@") {
+	if proxyURL == "" || isMaskedGDriveProxyPlaceholder(proxyURL) {
 		proxyURL = snap.ProxyURL
 	}
 	if proxyMode == cloudgdrive.ProxyModeCustom {
@@ -280,7 +280,7 @@ func (s *Server) handleCloudGDriveOAuthCallback(w http.ResponseWriter, r *http.R
 .card{background:#181b25;border:1px solid #2b3040;border-radius:12px;padding:28px 32px;max-width:460px;text-align:center}
 h2{margin:0 0 12px;font-size:18px}p{margin:0;color:#9ca3af;font-size:14px;line-height:1.6}</style></head>
 <body><div class="card"><h2>%s</h2><p>%s</p></div>
-<script>try{if(window.opener){window.opener.postMessage({type:'mp-gdrive-oauth-done',ok:%v},'*');}}catch(e){}</script>
+<script>try{if(window.opener){window.opener.postMessage({type:'mp-gdrive-oauth-done',ok:%v},window.location.origin);}}catch(e){}</script>
 </body></html>`, title, title, escaped, ok)
 	}
 
@@ -324,6 +324,9 @@ h2{margin:0 0 12px;font-size:18px}p{margin:0;color:#9ca3af;font-size:14px;line-h
 	if exchanged.RefreshToken == "" && snap.RefreshToken != "" && snap.ClientID == exchanged.ClientID {
 		exchanged.RefreshToken = snap.RefreshToken
 	}
+	if exchanged.IdentityFingerprint() != snap.IdentityFingerprint() {
+		exchanged.ChangesPageToken = ""
+	}
 
 	s.applyGDriveCredentialUpdate(r.Context(), snap, exchanged)
 	renderResult(true, "授权已完成并自动保存，您现在可以关闭此窗口返回 MoviePilot。")
@@ -354,18 +357,6 @@ func (s *Server) handleCloudGDriveOAuthExchange(w http.ResponseWriter, r *http.R
 	snap := s.deps.CloudGDrive.SnapshotCredential()
 	draft := snap.Clone()
 	draft.AuthMode = cloudgdrive.AuthModeOAuth2
-	if cid := strings.TrimSpace(req.ClientID); cid != "" {
-		draft.ClientID = cid
-	}
-	if cs := strings.TrimSpace(req.ClientSecret); cs != "" && !isMaskedCloudPlaceholder(cs) {
-		draft.ClientSecret = cs
-	}
-	if pm := strings.ToLower(strings.TrimSpace(req.ProxyMode)); pm != "" {
-		draft.ProxyMode = cloudgdrive.ProxyMode(pm)
-	}
-	if pu := strings.TrimSpace(req.ProxyURL); pu != "" && !isMaskedCloudPlaceholder(pu) && !strings.Contains(pu, ":****@") {
-		draft.ProxyURL = pu
-	}
 
 	// 支持直接粘贴完整回调 URL，自动提取 code / state / redirect_uri
 	code := strings.TrimSpace(req.Code)
@@ -387,18 +378,39 @@ func (s *Server) handleCloudGDriveOAuthExchange(w http.ResponseWriter, r *http.R
 			}
 		}
 	}
+	// GD-09：只要传入了 state，就必须严格核验并一次性消费；非法或重放 state 严禁放行，
+	// 且以 state 绑定的凭据与代理配置为默认基准（仅在本次请求显式传值时覆盖）。
 	if state != "" {
-		if entry, ok := consumeGDriveOAuthState(state); ok {
-			if draft.ClientID == "" {
-				draft.ClientID = entry.ClientID
-			}
-			if draft.ClientSecret == "" {
-				draft.ClientSecret = entry.ClientSecret
-			}
-			if redirectURI == "" {
-				redirectURI = entry.RedirectURI
-			}
+		entry, ok := consumeGDriveOAuthState(state)
+		if !ok {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "授权 state 无效、已使用或已过期，请重新发起授权"})
+			return
 		}
+		if entry.ClientID != "" {
+			draft.ClientID = entry.ClientID
+		}
+		if entry.ClientSecret != "" {
+			draft.ClientSecret = entry.ClientSecret
+		}
+		if entry.ProxyMode != "" {
+			draft.ProxyMode = cloudgdrive.ProxyMode(entry.ProxyMode)
+			draft.ProxyURL = entry.ProxyURL
+		}
+		if redirectURI == "" {
+			redirectURI = entry.RedirectURI
+		}
+	}
+	if cid := strings.TrimSpace(req.ClientID); cid != "" {
+		draft.ClientID = cid
+	}
+	if cs := strings.TrimSpace(req.ClientSecret); cs != "" && !isMaskedCloudPlaceholder(cs) {
+		draft.ClientSecret = cs
+	}
+	if pm := strings.ToLower(strings.TrimSpace(req.ProxyMode)); pm != "" {
+		draft.ProxyMode = cloudgdrive.ProxyMode(pm)
+	}
+	if pu := strings.TrimSpace(req.ProxyURL); pu != "" && !isMaskedGDriveProxyPlaceholder(pu) {
+		draft.ProxyURL = pu
 	}
 	if redirectURI == "" {
 		redirectURI = deriveDefaultGDriveRedirectURI(r)
@@ -483,9 +495,17 @@ func (s *Server) handleCloudGDriveConfigSave(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	if cid := strings.TrimSpace(req.ClientID); cid != "" {
+		if cid != next.ClientID {
+			next.AccessToken = ""
+			next.TokenExpiry = 0
+		}
 		next.ClientID = cid
 	}
 	if cs := strings.TrimSpace(req.ClientSecret); cs != "" && !isMaskedCloudPlaceholder(cs) {
+		if cs != next.ClientSecret {
+			next.AccessToken = ""
+			next.TokenExpiry = 0
+		}
 		next.ClientSecret = cs
 	}
 	if rt := strings.TrimSpace(req.RefreshToken); rt != "" && !isMaskedCloudPlaceholder(rt) {
@@ -494,6 +514,7 @@ func (s *Server) handleCloudGDriveConfigSave(w http.ResponseWriter, r *http.Requ
 			next.TokenExpiry = 0
 			next.UserEmail = ""
 			next.UserDisplayName = ""
+			next.ChangesPageToken = ""
 		}
 		next.RefreshToken = rt
 	}
@@ -510,13 +531,21 @@ func (s *Server) handleCloudGDriveConfigSave(w http.ResponseWriter, r *http.Requ
 		next.TokenExpiry = 0
 	}
 	if req.DriveID != nil {
-		next.DriveID = strings.TrimSpace(*req.DriveID)
+		newDID := strings.TrimSpace(*req.DriveID)
+		if newDID != next.DriveID {
+			next.ChangesPageToken = ""
+		}
+		next.DriveID = newDID
 	}
 	if req.DriveName != nil {
 		next.DriveName = strings.TrimSpace(*req.DriveName)
 	}
 	if req.RootID != nil {
-		next.RootID = strings.TrimSpace(*req.RootID)
+		newRID := strings.TrimSpace(*req.RootID)
+		if newRID != next.RootID {
+			next.ChangesPageToken = ""
+		}
+		next.RootID = newRID
 	}
 	if pm := cloudgdrive.ProxyMode(strings.ToLower(strings.TrimSpace(req.ProxyMode))); pm != "" {
 		switch pm {
@@ -531,7 +560,7 @@ func (s *Server) handleCloudGDriveConfigSave(w http.ResponseWriter, r *http.Requ
 		pu := strings.TrimSpace(*req.ProxyURL)
 		if pu == "" {
 			next.ProxyURL = ""
-		} else if !isMaskedCloudPlaceholder(pu) && !strings.Contains(pu, ":****@") {
+		} else if !isMaskedGDriveProxyPlaceholder(pu) {
 			next.ProxyURL = pu
 		}
 	}
@@ -582,12 +611,21 @@ func (s *Server) handleCloudGDriveConfigSave(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) applyGDriveCredentialUpdate(ctx context.Context, prev, next cloudgdrive.Credential) {
 	identityChanged := prev.IdentityFingerprint() != next.IdentityFingerprint()
-	if identityChanged && s.deps.CloudGDrive != nil {
-		s.deps.CloudGDrive.ClearPersistedUploadSessions()
+	if identityChanged {
+		next.ChangesPageToken = ""
 	}
-	PersistCloudGDriveCredentialToDB(s.deps.DB, next)
+	// GD-01：必须先 SyncCredential 递增 credGen 使一切在途刷新失效，再在 persistMu 互斥锁内落库，
+	// 杜绝后台在途 Token 刷新回调在切号/保存后越序写回旧凭据。
 	if s.deps.CloudGDrive != nil {
+		if identityChanged {
+			s.deps.CloudGDrive.ClearPersistedUploadSessions()
+		}
 		s.deps.CloudGDrive.SyncCredential(next)
+		s.deps.CloudGDrive.WithPersistLock(func() {
+			PersistCloudGDriveCredentialToDB(s.deps.DB, next)
+		})
+	} else {
+		PersistCloudGDriveCredentialToDB(s.deps.DB, next)
 	}
 	if s.deps.Bus != nil {
 		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": cloudGDriveCredsConfigKey})
@@ -621,9 +659,17 @@ func (s *Server) handleCloudGDriveTest(w http.ResponseWriter, r *http.Request) {
 		draft.AuthMode = cloudgdrive.AuthMode(am)
 	}
 	if cid := strings.TrimSpace(req.ClientID); cid != "" {
+		if cid != draft.ClientID {
+			draft.AccessToken = ""
+			draft.TokenExpiry = 0
+		}
 		draft.ClientID = cid
 	}
 	if cs := strings.TrimSpace(req.ClientSecret); cs != "" && !isMaskedCloudPlaceholder(cs) {
+		if cs != draft.ClientSecret {
+			draft.AccessToken = ""
+			draft.TokenExpiry = 0
+		}
 		draft.ClientSecret = cs
 	}
 	if rt := strings.TrimSpace(req.RefreshToken); rt != "" && !isMaskedCloudPlaceholder(rt) {
@@ -656,7 +702,7 @@ func (s *Server) handleCloudGDriveTest(w http.ResponseWriter, r *http.Request) {
 		pu := strings.TrimSpace(*req.ProxyURL)
 		if pu == "" {
 			draft.ProxyURL = ""
-		} else if !isMaskedCloudPlaceholder(pu) && !strings.Contains(pu, ":****@") {
+		} else if !isMaskedGDriveProxyPlaceholder(pu) {
 			draft.ProxyURL = pu
 		}
 	}
@@ -754,13 +800,21 @@ func (s *Server) handleCloudGDriveListDrives(w http.ResponseWriter, r *http.Requ
 func (s *Server) handleCloudGDriveDisconnect(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := r.Context()
-	if err := DeleteCloudGDriveCredentialsFromDB(ctx, s.deps.DB); err != nil {
-		writeDetailError(w, http.StatusInternalServerError, "清除 Google Drive 凭据失败")
-		return
-	}
+	// GD-01：先递增内存 credGen 并清空运行态凭据与断点会话，再在 persistMu 互斥锁下清空 DB，
+	// 彻底阻断在途 OAuth 刷新回调在删除完成后把旧凭据重新写回 DB 复活。
+	var delErr error
 	if s.deps.CloudGDrive != nil {
 		s.deps.CloudGDrive.ClearPersistedUploadSessions()
 		s.deps.CloudGDrive.SyncCredential(cloudgdrive.Credential{})
+		s.deps.CloudGDrive.WithPersistLock(func() {
+			delErr = DeleteCloudGDriveCredentialsFromDB(ctx, s.deps.DB)
+		})
+	} else {
+		delErr = DeleteCloudGDriveCredentialsFromDB(ctx, s.deps.DB)
+	}
+	if delErr != nil {
+		writeDetailError(w, http.StatusInternalServerError, "清除 Google Drive 凭据失败")
+		return
 	}
 	if s.deps.Bus != nil {
 		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": cloudGDriveCredsConfigKey})

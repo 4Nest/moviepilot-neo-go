@@ -28,7 +28,7 @@ func NormalizeCloudStorageSlug(raw string) string {
 		return CloudSlug139
 	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
 		return CloudSlugGuangya
-	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive":
+	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘":
 		return CloudSlugGDrive
 	default:
 		return s

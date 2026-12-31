@@ -696,7 +696,7 @@ export function StorageCard({
   onDelete,
 }: {
   storage: StorageConf
-  usage?: { total?: number; available?: number; used?: number }
+  usage?: { total?: number; available?: number; used?: number; unlimited?: boolean }
   account?: { user_name?: string; vip_level?: string; vip_expire?: number; avatar?: string }
   dragProps?: CardDragProps
   onEdit: () => void
@@ -710,7 +710,7 @@ export function StorageCard({
   const isConfigured =
     !isUnsupportedLegacy &&
     (isLocal ||
-      Boolean(account?.user_name || (usage?.total && usage.total > 0)) ||
+      Boolean(account?.user_name || (usage?.total && usage.total > 0) || usage?.unlimited) ||
       Object.keys(storage.config || {}).some(k => Boolean(storage.config?.[k])))
   const total = usage?.total || 0
   const used = usage?.used !== undefined ? usage.used : total > 0 && usage?.available !== undefined ? Math.max(0, total - usage.available) : 0
@@ -816,7 +816,14 @@ export function StorageCard({
                 </span>
                 <span>·</span>
                 <span className={cn('break-all mp-text-ui mp-privacy', pathHint && 'font-mono')}>
-                  {pathHint || (typeKey === 'gdrive' && isConfigured && used > 0 ? `已用 ${formatBytes(used)} / 无限制` : isConfigured ? '已就绪' : '点击配置授权')}
+                  {pathHint ||
+                    (typeKey === 'gdrive' &&
+                    isConfigured &&
+                    (usage?.unlimited || (usage !== undefined && (usage.total ?? 0) === 0))
+                      ? `已用 ${formatBytes(used)} / 无限制`
+                      : isConfigured
+                        ? '已就绪'
+                        : '点击配置授权')}
                 </span>
               </div>
             )}

@@ -524,13 +524,23 @@ func (p *Proxy) serveProxyStream(
 		return
 	}
 
-	// 首包前遇 401/403：驱逐旧链接缓存，通知底层刷新 Token 或轮换 SA 后透明重试一次
-	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && p.cfg.StreamAuthRetryHook != nil {
+	// 首包前遇 401/403：驱逐旧链接缓存，通知底层刷新 Token 或轮换 SA 后透明重试一次（优先透传失败 Authorization 防并发误杀健康 SA，GD-17）
+	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && (p.cfg.StreamAuthRetryHookEx != nil || p.cfg.StreamAuthRetryHook != nil) {
 		statusCode := resp.StatusCode
+		failedAuth := ""
+		if curLink != nil && curLink.Headers != nil {
+			failedAuth = curLink.Headers["Authorization"]
+		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		p.linkCache.InvalidateWithRemoteFileID(resolveReq.PickCode, resolveReq.CloudPath, resolveReq.RemoteFileID)
-		if p.cfg.StreamAuthRetryHook(r.Context(), storageSlug, statusCode) {
+		retryOK := false
+		if p.cfg.StreamAuthRetryHookEx != nil {
+			retryOK = p.cfg.StreamAuthRetryHookEx(r.Context(), storageSlug, statusCode, failedAuth)
+		} else {
+			retryOK = p.cfg.StreamAuthRetryHook(r.Context(), storageSlug, statusCode)
+		}
+		if retryOK {
 			retryReq := resolveReq
 			retryReq.ForceRefresh = true
 			if newLink, _, rerr := p.linkCache.GetOrResolve(r.Context(), retryReq, ipBucket); rerr == nil && newLink != nil {

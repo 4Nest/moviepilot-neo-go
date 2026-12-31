@@ -50,6 +50,7 @@ type neoWarpController struct {
 	playHealHook             func(ctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error)
 	streamHTTPClientProvider func(ctx context.Context, storageSlug string) (*http.Client, error)
 	streamAuthRetryHook      func(ctx context.Context, storageSlug string, statusCode int) bool
+	streamAuthRetryHookEx    func(ctx context.Context, storageSlug string, statusCode int, failedAuth string) bool
 	logs                     *logging.Manager
 }
 
@@ -115,6 +116,15 @@ func (c *neoWarpController) SetStreamProxyHooks(
 	c.mu.Unlock()
 }
 
+// SetStreamAuthRetryHookEx 注入带失败 Authorization 头的 401/403 精准重试钩子（防并发 403 误杀健康 SA，GD-17）。
+func (c *neoWarpController) SetStreamAuthRetryHookEx(
+	retryHookEx func(ctx context.Context, storageSlug string, statusCode int, failedAuth string) bool,
+) {
+	c.mu.Lock()
+	c.streamAuthRetryHookEx = retryHookEx
+	c.mu.Unlock()
+}
+
 // InvalidateStrmCache 主动清理所有运行中 Neo-Warp 实例的 MediaSource 映射与直链缓存。
 func (c *neoWarpController) InvalidateStrmCache(strmPath, cloudPath, pickCode string) {
 	c.mu.Lock()
@@ -126,6 +136,24 @@ func (c *neoWarpController) InvalidateStrmCache(strmPath, cloudPath, pickCode st
 	for _, inst := range current {
 		if inst.proxy != nil {
 			inst.proxy.InvalidateStrmCache(strmPath, cloudPath, pickCode)
+		}
+	}
+}
+
+// InvalidateStorageLinkCache 主动清理所有运行中 Neo-Warp 实例中指定云存储的全部直链缓存（用于云盘切号、断开与交付模式切换，GD-15）。
+func (c *neoWarpController) InvalidateStorageLinkCache(storageSlug string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	current := make([]*neoWarpInstance, 0, len(c.instances))
+	for _, inst := range c.instances {
+		current = append(current, inst)
+	}
+	c.mu.Unlock()
+	for _, inst := range current {
+		if inst.proxy != nil {
+			inst.proxy.InvalidateStorageLinkCache(storageSlug)
 		}
 	}
 }
@@ -240,6 +268,9 @@ func (c *neoWarpController) withDeps(cfg mediaproxy.Config) mediaproxy.Config {
 	}
 	if cfg.StreamAuthRetryHook == nil {
 		cfg.StreamAuthRetryHook = c.streamAuthRetryHook
+	}
+	if cfg.StreamAuthRetryHookEx == nil {
+		cfg.StreamAuthRetryHookEx = c.streamAuthRetryHookEx
 	}
 	c.mu.Unlock()
 	if c.logs != nil {

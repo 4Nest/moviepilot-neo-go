@@ -148,19 +148,22 @@ func TestCloudGDrive_CacheTTL_QueryEscape_DuplicateDisambig_SubtreeInvalidate(t 
 		RootID:      "safe-root",
 	})
 
-	// 1. 同目录重名确定性消歧：必须选出 modifiedTime 更新的 f-dup-new
+	// 1. GD-41：ListDir 按 FileID 去重完整保留同目录同名不同 ID 的两个真实文件；pathIndex 确定性消歧选出 modifiedTime 更新的 f-dup-new
 	entries, err := cli.ListDir(ctx, "safe-root", "/")
 	if err != nil {
 		t.Fatalf("ListDir failed: %v", err)
 	}
-	foundAvatar := ""
+	avatarIDs := make(map[string]bool)
 	for _, it := range entries {
 		if it.Name == "Avatar.mkv" {
-			foundAvatar = it.FileID
+			avatarIDs[it.FileID] = true
 		}
 	}
-	if foundAvatar != "f-dup-new" {
-		t.Fatalf("expected deterministic newest duplicate f-dup-new, got %q", foundAvatar)
+	if len(avatarIDs) != 2 || !avatarIDs["f-dup-old"] || !avatarIDs["f-dup-new"] {
+		t.Fatalf("GD-41: expected ListDir keeping both duplicate-name siblings (f-dup-old & f-dup-new), got %+v", avatarIDs)
+	}
+	if chosen, ok := cli.lookupCachedItemByPath("/Avatar.mkv"); !ok || chosen.FileID != "f-dup-new" {
+		t.Fatalf("expected pathIndex deterministic newest duplicate f-dup-new, got ok=%v item=%+v", ok, chosen)
 	}
 
 	// 2. CK-14: EnsureFolder 遇同名普通文件必须报 ErrNameConflictWithFile，绝不包装为目录

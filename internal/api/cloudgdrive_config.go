@@ -7,10 +7,76 @@ import (
 	"sync"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/cloudgdrive"
+	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 )
 
 const cloudGDriveCredsConfigKey = "GoogleDriveCredentials"
+
+// isMaskedGDriveProxyPlaceholder 同时兼容 6 星 (:******@) 与旧版 4 星 (:****@) 代理 URL 脱敏占位符（GD-08）。
+func isMaskedGDriveProxyPlaceholder(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	return config.IsMaskedPlaceholder(trimmed) || strings.Contains(trimmed, ":****@") || strings.Contains(trimmed, ":******@")
+}
+
+// mergeGDriveCredentialsSetting 在通用设置接口保存 GoogleDriveCredentials 时：
+// 1. GD-04：保护部分字段提交时不抹除既有未传入的密钥/SA/代理/配置字段；
+// 2. GD-05：换绑 refresh_token（或变更 client_id/client_secret）且未显式提交新明文 access_token 时，
+//    主动清空旧账号 access_token/token_expiry/user_email/user_display_name/changes_page_token，杜绝串号复用。
+func mergeGDriveCredentialsSetting(existing, preserved, rawIncoming any) any {
+	origMap, origOK := existing.(map[string]any)
+	incMap, incOK := preserved.(map[string]any)
+	if !origOK || !incOK {
+		return preserved
+	}
+	rawMap, _ := rawIncoming.(map[string]any)
+
+	out := make(map[string]any, len(origMap)+len(incMap))
+	for k, v := range incMap {
+		out[k] = v
+	}
+	// GD-04：未在本次 JSON 中出现的已有字段默认从 DB 原值保留（若调用方显式传入 "" / null / [] 则尊重清空意图）
+	for k, origVal := range origMap {
+		if _, present := out[k]; !present {
+			out[k] = origVal
+		}
+	}
+
+	origRT := cloudStrVal(origMap["refresh_token"])
+	newRT := cloudStrVal(out["refresh_token"])
+	origCID := cloudStrVal(origMap["client_id"])
+	newCID := cloudStrVal(out["client_id"])
+	origCSec := cloudStrVal(origMap["client_secret"])
+	newCSec := cloudStrVal(out["client_secret"])
+
+	rtChanged := newRT != "" && newRT != origRT
+	oauthClientChanged := (newCID != "" && origCID != "" && newCID != origCID) ||
+		(newCSec != "" && origCSec != "" && newCSec != origCSec)
+
+	rawAT := ""
+	if rawMap != nil {
+		rawAT = cloudStrVal(rawMap["access_token"])
+	}
+	explicitNewPlainAT := rawAT != "" && !config.IsMaskedPlaceholder(rawAT)
+
+	if (rtChanged || oauthClientChanged) && !explicitNewPlainAT {
+		delete(out, "access_token")
+		delete(out, "token_expiry")
+		if rtChanged {
+			delete(out, "user_email")
+			delete(out, "user_display_name")
+			delete(out, "changes_page_token")
+		}
+	}
+	if cloudStrVal(origMap["drive_id"]) != cloudStrVal(out["drive_id"]) ||
+		cloudStrVal(origMap["root_id"]) != cloudStrVal(out["root_id"]) {
+		delete(out, "changes_page_token")
+	}
+	return out
+}
 
 // cloudGDriveStoragesMu 串行化对 systemconfig["GoogleDriveCredentials"] 与 Storages(gdrive) 凭据的读写，避免并发覆盖。
 var cloudGDriveStoragesMu sync.Mutex
@@ -169,7 +235,7 @@ func sanitizeGDriveCredentialSecrets(cred *cloudgdrive.Credential) {
 	if isMaskedCloudPlaceholder(cred.WorkerSignSecret) {
 		cred.WorkerSignSecret = ""
 	}
-	if isMaskedCloudPlaceholder(cred.ProxyURL) {
+	if isMaskedGDriveProxyPlaceholder(cred.ProxyURL) {
 		cred.ProxyURL = ""
 	}
 }
@@ -193,6 +259,7 @@ func mergeGDriveConfigMapIntoCred(cfgMap map[string]any, stored *cloudgdrive.Cre
 			stored.TokenExpiry = 0
 			stored.UserEmail = ""
 			stored.UserDisplayName = ""
+			stored.ChangesPageToken = ""
 		}
 		stored.RefreshToken = rt
 	}
@@ -216,18 +283,26 @@ func mergeGDriveConfigMapIntoCred(cfgMap map[string]any, stored *cloudgdrive.Cre
 		}
 	}
 	if did, exists := cfgMap["drive_id"]; exists {
-		stored.DriveID = cloudStrVal(did)
+		newDID := cloudStrVal(did)
+		if newDID != stored.DriveID {
+			stored.ChangesPageToken = ""
+		}
+		stored.DriveID = newDID
 	}
 	if dname, exists := cfgMap["drive_name"]; exists {
 		stored.DriveName = cloudStrVal(dname)
 	}
 	if rid, exists := cfgMap["root_id"]; exists {
-		stored.RootID = cloudStrVal(rid)
+		newRID := cloudStrVal(rid)
+		if newRID != stored.RootID {
+			stored.ChangesPageToken = ""
+		}
+		stored.RootID = newRID
 	}
 	if pm := cloudStrVal(cfgMap["proxy_mode"]); pm != "" {
 		stored.ProxyMode = cloudgdrive.ProxyMode(strings.ToLower(pm))
 	}
-	if pu := cloudStrVal(cfgMap["proxy_url"]); pu != "" && !isMaskedCloudPlaceholder(pu) && !strings.Contains(pu, ":****@") {
+	if pu := cloudStrVal(cfgMap["proxy_url"]); pu != "" && !isMaskedGDriveProxyPlaceholder(pu) {
 		stored.ProxyURL = pu
 	}
 	if dm := cloudStrVal(cfgMap["delivery_mode"]); dm != "" {
@@ -421,24 +496,32 @@ func BackfillCloudGDriveCredentialsToStorages(ctx context.Context, database *db.
 
 	changed := false
 	credChanged := false
+	origAT := stored.AccessToken
+	rtChanged := false
 	preserveSecret := func(field string, storedVal *string, resetATOnChange bool) {
 		val := cloudStrVal(cfgMap[field])
-		if val != "" && !isMaskedCloudPlaceholder(val) && !strings.Contains(val, ":****@") {
+		isMasked := isMaskedCloudPlaceholder(val)
+		if field == "proxy_url" {
+			isMasked = isMaskedGDriveProxyPlaceholder(val)
+		}
+		if val != "" && !isMasked {
 			if val != *storedVal {
 				*storedVal = val
 				credChanged = true
 				if resetATOnChange {
+					rtChanged = true
 					stored.AccessToken = ""
 					stored.TokenExpiry = 0
 					stored.UserEmail = ""
 					stored.UserDisplayName = ""
+					stored.ChangesPageToken = ""
 					delete(cfgMap, "access_token")
 					delete(cfgMap, "user_email")
 					delete(cfgMap, "user_name")
 					changed = true
 				}
 			}
-		} else if *storedVal != "" && (isMaskedCloudPlaceholder(val) || strings.Contains(val, ":****@") || (val == "" && count == 1)) {
+		} else if *storedVal != "" && (isMasked || (val == "" && count == 1)) {
 			cfgMap[field] = *storedVal
 			changed = true
 		}
@@ -446,7 +529,14 @@ func BackfillCloudGDriveCredentialsToStorages(ctx context.Context, database *db.
 
 	preserveSecret("client_secret", &stored.ClientSecret, false)
 	preserveSecret("refresh_token", &stored.RefreshToken, true)
-	preserveSecret("access_token", &stored.AccessToken, false)
+	if !rtChanged {
+		preserveSecret("access_token", &stored.AccessToken, false)
+	} else {
+		// 若 refresh_token 已更换，仅在请求显式提供了不同于旧账号的新明文 access_token 时才采纳（GD-05）
+		if newAT := cloudStrVal(cfgMap["access_token"]); newAT != "" && !isMaskedCloudPlaceholder(newAT) && newAT != origAT {
+			stored.AccessToken = newAT
+		}
+	}
 	preserveSecret("worker_sign_secret", &stored.WorkerSignSecret, false)
 	preserveSecret("proxy_url", &stored.ProxyURL, false)
 
@@ -479,34 +569,73 @@ func BackfillCloudGDriveCredentialsToStorages(ctx context.Context, database *db.
 	if am := cloudStrVal(cfgMap["auth_mode"]); am != "" && cloudgdrive.AuthMode(strings.ToLower(am)) != stored.AuthMode {
 		stored.AuthMode = cloudgdrive.AuthMode(strings.ToLower(am))
 		credChanged = true
+	} else if am == "" && stored.AuthMode != "" && count == 1 {
+		cfgMap["auth_mode"] = stored.NormalizedAuthMode()
+		changed = true
 	}
-	if cid := cloudStrVal(cfgMap["client_id"]); cid != stored.ClientID {
-		stored.ClientID = cid
-		credChanged = true
+	// GD-03：仅当 cfgMap 显式携带非空 client_id 时才更新 stored.ClientID；新增或保存缺失/空 client_id 的槽位绝不抹空已授权 ClientID
+	if rawCID, exists := cfgMap["client_id"]; exists {
+		cid := cloudStrVal(rawCID)
+		if cid != "" && cid != stored.ClientID {
+			stored.ClientID = cid
+			credChanged = true
+		} else if cid == "" && stored.ClientID != "" {
+			cfgMap["client_id"] = stored.ClientID
+			changed = true
+		}
+	} else if stored.ClientID != "" && count == 1 {
+		cfgMap["client_id"] = stored.ClientID
+		changed = true
 	}
-	if did, exists := cfgMap["drive_id"]; exists && cloudStrVal(did) != stored.DriveID {
-		stored.DriveID = cloudStrVal(did)
-		credChanged = true
+	if did, exists := cfgMap["drive_id"]; exists {
+		newDID := cloudStrVal(did)
+		if newDID != stored.DriveID {
+			stored.DriveID = newDID
+			stored.ChangesPageToken = ""
+			credChanged = true
+		}
+	} else if stored.DriveID != "" && count == 1 {
+		cfgMap["drive_id"] = stored.DriveID
+		changed = true
 	}
 	if dname, exists := cfgMap["drive_name"]; exists && cloudStrVal(dname) != stored.DriveName {
 		stored.DriveName = cloudStrVal(dname)
 		credChanged = true
+	} else if !exists && stored.DriveName != "" && count == 1 {
+		cfgMap["drive_name"] = stored.DriveName
+		changed = true
 	}
-	if rid, exists := cfgMap["root_id"]; exists && cloudStrVal(rid) != stored.RootID {
-		stored.RootID = cloudStrVal(rid)
-		credChanged = true
+	if rid, exists := cfgMap["root_id"]; exists {
+		newRID := cloudStrVal(rid)
+		if newRID != stored.RootID {
+			stored.RootID = newRID
+			stored.ChangesPageToken = ""
+			credChanged = true
+		}
+	} else if stored.RootID != "" && count == 1 {
+		cfgMap["root_id"] = stored.RootID
+		changed = true
 	}
 	if pm := cloudStrVal(cfgMap["proxy_mode"]); pm != "" && cloudgdrive.ProxyMode(strings.ToLower(pm)) != stored.ProxyMode {
 		stored.ProxyMode = cloudgdrive.ProxyMode(strings.ToLower(pm))
 		credChanged = true
+	} else if pm == "" && stored.ProxyMode != "" && count == 1 {
+		cfgMap["proxy_mode"] = stored.NormalizedProxyMode()
+		changed = true
 	}
 	if dm := cloudStrVal(cfgMap["delivery_mode"]); dm != "" && cloudgdrive.DeliveryMode(strings.ToLower(dm)) != stored.DeliveryMode {
 		stored.DeliveryMode = cloudgdrive.DeliveryMode(strings.ToLower(dm))
 		credChanged = true
+	} else if dm == "" && stored.DeliveryMode != "" && count == 1 {
+		cfgMap["delivery_mode"] = stored.NormalizedDeliveryMode()
+		changed = true
 	}
 	if wt, exists := cfgMap["worker_url_template"]; exists && cloudStrVal(wt) != stored.WorkerURLTemplate {
 		stored.WorkerURLTemplate = cloudStrVal(wt)
 		credChanged = true
+	} else if !exists && stored.WorkerURLTemplate != "" && count == 1 {
+		cfgMap["worker_url_template"] = stored.WorkerURLTemplate
+		changed = true
 	}
 	if rs, ok := cfgMap["resolve_shortcuts"].(bool); ok {
 		if stored.ResolveShortcuts == nil || *stored.ResolveShortcuts != rs {

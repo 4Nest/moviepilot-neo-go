@@ -120,8 +120,8 @@ func TestCloudGDrive_ExportCloudTree_And_ChangesCursorSafety(t *testing.T) {
 			t.Fatalf("missing expected item %s in exported tree: %+v", want, byPath)
 		}
 	}
-	if sc := byPath["/Movies/LinkedMovie.mkv"]; sc.FileID != "f-target" || sc.Size != 9999 {
-		t.Fatalf("expected shortcut resolved to target fileId=f-target size=9999, got %+v", sc)
+	if sc := byPath["/Movies/LinkedMovie.mkv"]; sc.FileID != "sc-1" || sc.Size != 9999 {
+		t.Fatalf("expected shortcut keeping own fileId=sc-1 and backfilled target size=9999, got %+v", sc)
 	}
 	for _, forbidden := range []string{"/SecretOutside.mkv", "/SharedOrphan.mkv", "/LoopA", "/LoopB", "/Movies/Trash.mkv"} {
 		if _, leaked := byPath[forbidden]; leaked {

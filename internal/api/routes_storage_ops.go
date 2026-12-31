@@ -1351,6 +1351,29 @@ func (s *Server) resolveCloudItemForOp(ctx context.Context, storage, rawFID, raw
 						} else {
 							res.PathIDConflict = true
 						}
+					} else {
+						// GD-40：冷缓存下同时传入 fileid 与过期/伪造 path 且 GetItemStrict 未命中时，
+						// 严禁跳过权威核验直接放行；必须按 clientFID 查 GetFileDetail 确认真实类型与路径并标记 PathIDConflict。
+						dCtx, dCancel := context.WithTimeout(ctx, 10*time.Second)
+						det, derr := s.deps.CloudGDrive.GetFileDetail(dCtx, clientFID)
+						dCancel()
+						if derr == nil && det != nil {
+							authPath := cleanCloudDisplayPath(det.Path)
+							if authPath != "/" && authPath != "" {
+								res.AuthoritativePath = authPath
+							}
+							if strings.TrimSpace(det.Name) != "" {
+								res.Name = strings.TrimSpace(det.Name)
+							}
+							if strings.TrimSpace(det.ParentID) != "" {
+								res.ParentID = strings.TrimSpace(det.ParentID)
+							}
+							res.ServerIsDir = det.IsDir
+							res.ServerDirKnown = true
+							if authPath == "" || authPath == "/" || authPath != clientPath {
+								res.PathIDConflict = true
+							}
+						}
 					}
 				} else if res.AuthoritativePath == "" || !res.ServerDirKnown {
 					gCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -2677,10 +2700,8 @@ func (s *Server) handleStorageMoveCloud(w http.ResponseWriter, r *http.Request, 
 				movedIDs = append([]string{}, moveIDs...)
 			}
 		} else if storage == "gdrive" {
-			moveErr = s.deps.CloudGDrive.Move(ctx, moveIDs, destID)
-			if moveErr == nil {
-				movedIDs = append([]string{}, moveIDs...)
-			}
+			// GD-35：批量移动部分失败时精准保留已成功项，确保逐项记账、缓存失效与 STRM 联动更新原子一致
+			movedIDs, moveErr = s.deps.CloudGDrive.MoveWithResult(ctx, moveIDs, destID)
 		} else {
 			movedIDs, moveErr = s.deps.Cloud139.MoveWithResult(ctx, moveIDs, destID)
 		}
@@ -3199,11 +3220,11 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 			for _, e := range validEntries {
 				ids = append(ids, e.meta.FileID)
 			}
-			execErr = s.deps.CloudGDrive.Trash(ctx, ids)
-			if execErr == nil {
-				for _, id := range ids {
-					deletedSet[id] = struct{}{}
-				}
+			// GD-35：批量回收部分失败时精准同步已成功项，确保缓存与本地 STRM 不残留幽灵项
+			var doneIDs []string
+			doneIDs, execErr = s.deps.CloudGDrive.TrashWithResult(ctx, ids)
+			for _, id := range doneIDs {
+				deletedSet[id] = struct{}{}
 			}
 		} else {
 			// u139：按 isDir 分组以同时兼容 personal_new 与 personal_old，并保留已成功分组/分块的真实回收明细

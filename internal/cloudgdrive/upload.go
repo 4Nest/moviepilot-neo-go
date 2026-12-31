@@ -50,9 +50,9 @@ func (c *Client) ClearPersistedUploadSessions() {
 	}
 }
 
-func buildSessionKey(credFP, parentID, fileName, localPath string, size, mtimeNano int64) string {
+func buildSessionKey(credFP, parentID, fileName, localPath, localMD5 string, size, mtimeNano int64) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%d|%d", credFP, parentID, fileName, localPath, size, mtimeNano)
+	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%d|%d", credFP, parentID, fileName, localPath, strings.ToLower(strings.TrimSpace(localMD5)), size, mtimeNano)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -182,7 +182,9 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 	parentPath := normalizeCloudPath(parent.Path)
 
 	// 1. 强一致检查父目录下是否已存在同名未删除项（防同名目录冲突 & 支持 PATCH 原地洗版覆盖）
+	// GD-21: 若同名项为快捷方式，绝不原地 PATCH 目标外部原片；Overwrite=true 时先将快捷方式本体移入回收站再新建上传。
 	existingFileID := ""
+	existingShortcutID := ""
 	matches, err := c.findDirectChildStrict(ctx, cred, parentID, parentPath, cleanName)
 	if err != nil {
 		return nil, err
@@ -191,11 +193,20 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 		if m.IsDir {
 			return nil, fmt.Errorf("目标目录已存在同名文件夹 %q，无法上传同名文件", joinCloudPath(parentPath, cleanName))
 		}
+		if m.IsShortcut {
+			existingShortcutID = m.FileID
+			break
+		}
 		existingFileID = m.FileID
 		break
 	}
-	if existingFileID != "" && !opts.Overwrite {
+	if (existingFileID != "" || existingShortcutID != "") && !opts.Overwrite {
 		return nil, fmt.Errorf("%w: %s", ErrFileExists, joinCloudPath(parentPath, cleanName))
+	}
+	if existingShortcutID != "" && opts.Overwrite {
+		if err := c.Trash(ctx, []string{existingShortcutID}); err != nil {
+			return nil, fmt.Errorf("覆盖快捷方式前移入回收站失败: %w", err)
+		}
 	}
 
 	// 2. 空文件（0 字节）快捷上传
@@ -216,10 +227,11 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 		}, nil
 	}
 
-	sessKey := buildSessionKey(cred.IdentityFingerprint(), parentID, cleanName, localPath, fileSize, mtimeNano)
+	sessKey := buildSessionKey(cred.IdentityFingerprint(), parentID, cleanName, localPath, localMD5, fileSize, mtimeNano)
 	maxRotations := 2
 	if cred.NormalizedAuthMode() == AuthModeServiceAccount && len(cred.ServiceAccounts) > 1 {
-		maxRotations = min(len(cred.ServiceAccounts)+1, 6)
+		// GD-31：允许遍历全部 SA 池成员，不再硬编码截断为 6
+		maxRotations = len(cred.ServiceAccounts) + 1
 	}
 
 	for rot := 0; rot < maxRotations; rot++ {
@@ -239,30 +251,61 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 		)
 		if saved, ok := c.getResumableSession(sessKey); ok && saved.SessionURI != "" && saved.ExistingFileID == existingFileID {
 			if saved.SAIndex == saIdx || saIdx < 0 {
-				off, probeStatus, perr := c.probeResumableOffset(ctx, curCred, token, saved.SessionURI, fileSize)
-				if perr == nil && probeStatus == http.StatusPermanentRedirect {
-					sessionURI = saved.SessionURI
-					offset = off
-					resumed = off > 0
-				} else if probeStatus == http.StatusOK || probeStatus == http.StatusCreated {
-					// 已在上次请求落盘完成，补查校验
-					c.deleteResumableSession(sessKey)
-					if fresh, ferr := c.findDirectChildStrict(ctx, curCred, parentID, parentPath, cleanName); ferr == nil && len(fresh) > 0 && !fresh[0].IsDir {
-						c.invalidateDirAndSubtree([]string{parentID}, []string{fresh[0].FileID})
-						c.quotaCache.Invalidate()
-						return &UploadResult{
-							FileID:         fresh[0].FileID,
-							FileName:       cleanName,
-							CloudPath:      joinCloudPath(parentPath, cleanName),
-							Size:           fresh[0].Size,
-							MD5:            fresh[0].MD5,
-							UpdatedInPlace: existingFileID != "",
-							Resumed:        true,
-						}, nil
+				off, probeStatus, completedDTO, perr := c.probeResumableOffset(ctx, curCred, token, saved.SessionURI, fileSize)
+				switch {
+				case perr != nil:
+					// GD-28：网络瞬时故障或 ctx 取消严禁删除本地断点会话
+					return nil, perr
+				case probeStatus == http.StatusPermanentRedirect:
+					if off >= fileSize {
+						// GD-26：异常越界偏移禁止静默回绕重传，清除无效会话并重开
+						c.deleteResumableSession(sessKey)
+					} else {
+						sessionURI = saved.SessionURI
+						offset = off
+						resumed = off > 0
 					}
-				} else {
-					// 404/410 会话过期或失效，清除并重开新会话
+				case probeStatus == http.StatusOK || probeStatus == http.StatusCreated:
+					// GD-27：200/201 必须直接强校验探测响应体元数据（ID / Size / MD5），严禁按同名列表拿旧文件冒充成功
 					c.deleteResumableSession(sessKey)
+					if completedDTO != nil && strings.TrimSpace(completedDTO.ID) != "" {
+						dtoID := strings.TrimSpace(completedDTO.ID)
+						rSize, sizeErr := strconv.ParseInt(strings.TrimSpace(completedDTO.Size), 10, 64)
+						rMD5 := strings.ToLower(strings.TrimSpace(completedDTO.MD5Checksum))
+						idMatch := existingFileID == "" || dtoID == existingFileID
+						sizeMatch := sizeErr == nil && rSize == fileSize
+						md5Match := rMD5 != "" && rMD5 == strings.ToLower(localMD5)
+						if idMatch && sizeMatch && md5Match {
+							c.invalidateDirAndSubtree([]string{parentID}, []string{dtoID})
+							c.quotaCache.Invalidate()
+							return &UploadResult{
+								FileID:         dtoID,
+								FileName:       cleanName,
+								CloudPath:      joinCloudPath(parentPath, cleanName),
+								Size:           rSize,
+								MD5:            rMD5,
+								UpdatedInPlace: existingFileID != "",
+								Resumed:        true,
+							}, nil
+						}
+					}
+					// 校验未通过（如文件内容已被替换为新版本或响应体缺失校验值）：安全重开新会话上传真实新内容
+				case probeStatus == http.StatusNotFound || probeStatus == http.StatusGone:
+					// 仅 404/410 确认远端会话已过期失效时才删除本地断点并重开
+					c.deleteResumableSession(sessKey)
+				case probeStatus == http.StatusUnauthorized:
+					// GD-28：401 瞬时鉴权失效不删会话，刷新 Token 后进入下一轮重试
+					_, _, _, _, _ = c.acquireAccessToken(ctx, true)
+					continue
+				case probeStatus == http.StatusForbidden && curCred.NormalizedAuthMode() == AuthModeServiceAccount && saIdx >= 0:
+					// SA 403 限流保留原会话不误删，轮换新 SA 重试
+					if c.markSACooldownAndRotate(credGen, saIdx, "probe_403") {
+						continue
+					}
+					return nil, &APIError{StatusCode: probeStatus, Message: "探测断点上传进度被拒绝"}
+				default:
+					// GD-28：5xx / 429 等瞬时服务端错误保留本地断点会话并返回错误待下次重试
+					return nil, &APIError{StatusCode: probeStatus, Message: fmt.Sprintf("探测断点上传进度失败 (HTTP %d)", probeStatus)}
 				}
 			}
 		}
@@ -317,11 +360,11 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 			return nil, uerr
 		}
 
-		// 5. 校验远端文件大小与 MD5 一致性，清理断点会话与缓存
+		// 5. 校验远端文件大小与 MD5 一致性，清理断点会话与缓存（GD-26：严格要求 remoteSize == fileSize 且拒绝空 Size 放行）
 		c.deleteResumableSession(sessKey)
-		remoteSize, _ := strconv.ParseInt(strings.TrimSpace(dto.Size), 10, 64)
-		if remoteSize > 0 && remoteSize != fileSize {
-			return nil, fmt.Errorf("Google Drive 上传校验失败：远端大小(%d)与本地大小(%d)不一致", remoteSize, fileSize)
+		remoteSize, sizeErr := strconv.ParseInt(strings.TrimSpace(dto.Size), 10, 64)
+		if sizeErr != nil || remoteSize != fileSize {
+			return nil, fmt.Errorf("Google Drive 上传校验失败：远端大小(%q)与本地大小(%d)不一致", dto.Size, fileSize)
 		}
 		if rmd5 := strings.ToLower(strings.TrimSpace(dto.MD5Checksum)); rmd5 != "" && rmd5 != strings.ToLower(localMD5) {
 			return nil, fmt.Errorf("Google Drive 上传校验失败：远端 MD5(%s)与本地 MD5(%s)不一致", rmd5, localMD5)
@@ -341,18 +384,69 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 	return nil, ErrAllServiceAccountsExhausted
 }
 
+// uploadEmptyFile 创建或原地清空 0 字节文件：
+// GD-25：当 existingFileID != "" 时必须向上传端点 PATCH /upload/drive/v3/files/{id}?uploadType=media 发送空请求体，
+// 真正清空远端旧文件内容，严禁仅调元数据端点导致旧字节残留。
 func (c *Client) uploadEmptyFile(ctx context.Context, parentID, existingFileID, name string) (*driveFileDTO, error) {
 	q := url.Values{}
 	q.Set("supportsAllDrives", "true")
 	q.Set("fields", driveFileFields)
 	if existingFileID != "" {
-		var dto driveFileDTO
-		if err := c.doAPIJSON(ctx, "upload", http.MethodPatch, "/drive/v3/files/"+url.PathEscape(existingFileID), q, map[string]any{
-			"name": name,
-		}, &dto); err != nil {
+		q.Set("uploadType", "media")
+		fullURL := c.uploadBaseURL + "/upload/drive/v3/files/" + url.PathEscape(existingFileID) + "?" + q.Encode()
+		if err := ValidateTrustedGoogleURL(fullURL, c.allowAnyHost); err != nil {
 			return nil, err
 		}
-		return &dto, nil
+		cred := c.SnapshotCredential()
+		maxRotations := 2
+		if cred.NormalizedAuthMode() == AuthModeServiceAccount && len(cred.ServiceAccounts) > 1 {
+			maxRotations = len(cred.ServiceAccounts) + 1
+		}
+		for rot := 0; rot < maxRotations; rot++ {
+			if err := c.limiter.Wait(ctx, "upload"); err != nil {
+				return nil, err
+			}
+			token, curCred, credGen, saIdx, err := c.acquireAccessToken(ctx, false)
+			if err != nil {
+				return nil, err
+			}
+			hc, err := c.httpClientFor(ctx, curCred, 30*time.Second, true)
+			if err != nil {
+				return nil, err
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPatch, fullURL, bytes.NewReader(nil))
+			if err != nil {
+				return nil, err
+			}
+			req.ContentLength = 0
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Content-Type", "application/octet-stream")
+			resp, err := hc.Do(req)
+			if err != nil {
+				return nil, err
+			}
+			rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				var dto driveFileDTO
+				if err := json.Unmarshal(rawBody, &dto); err != nil || strings.TrimSpace(dto.ID) == "" {
+					return nil, fmt.Errorf("解析 Google Drive 0 字节覆盖响应失败: %w", err)
+				}
+				return &dto, nil
+			}
+			apiErr := parseGoogleAPIError(resp.StatusCode, rawBody)
+			if apiErr.IsAuthError() && rot == 0 {
+				_, _, _, _, _ = c.acquireAccessToken(ctx, true)
+				continue
+			}
+			if apiErr.IsQuotaOrRateLimit() && curCred.NormalizedAuthMode() == AuthModeServiceAccount && saIdx >= 0 {
+				if c.markSACooldownAndRotate(credGen, saIdx, apiErr.Reason) {
+					continue
+				}
+			}
+			return nil, apiErr
+		}
+		return nil, ErrAllServiceAccountsExhausted
 	}
 	var dto driveFileDTO
 	if err := c.doAPIJSON(ctx, "upload", http.MethodPost, "/drive/v3/files", q, map[string]any{
@@ -418,17 +512,17 @@ func (c *Client) initResumableSession(ctx context.Context, cred Credential, toke
 	return loc, nil
 }
 
-func (c *Client) probeResumableOffset(ctx context.Context, cred Credential, token, sessionURI string, totalSize int64) (int64, int, error) {
+func (c *Client) probeResumableOffset(ctx context.Context, cred Credential, token, sessionURI string, totalSize int64) (int64, int, *driveFileDTO, error) {
 	if err := ValidateTrustedGoogleURL(sessionURI, c.allowAnyHost); err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	hc, err := c.httpClientFor(ctx, cred, 20*time.Second, true)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, sessionURI, nil)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Length", "0")
@@ -436,33 +530,41 @@ func (c *Client) probeResumableOffset(ctx context.Context, cred Credential, toke
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	_ = resp.Body.Close()
 
 	if resp.StatusCode == http.StatusPermanentRedirect { // 308 Resume Incomplete
-		off := parseGoogleUploadedRangeOffset(resp.Header.Get("Range"))
-		return off, resp.StatusCode, nil
+		off, _ := parseGoogleUploadedRangeOffsetStrict(resp.Header.Get("Range"))
+		return off, resp.StatusCode, nil, nil
 	}
-	return 0, resp.StatusCode, nil
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
+		var dto driveFileDTO
+		if json.Unmarshal(rawBody, &dto) == nil && strings.TrimSpace(dto.ID) != "" {
+			return totalSize, resp.StatusCode, &dto, nil
+		}
+		return totalSize, resp.StatusCode, nil, nil
+	}
+	return 0, resp.StatusCode, nil, nil
 }
 
-func parseGoogleUploadedRangeOffset(rangeHdr string) int64 {
+func parseGoogleUploadedRangeOffsetStrict(rangeHdr string) (int64, bool) {
 	// Google 返回格式：Range: bytes=0-16777215
 	s := strings.TrimSpace(rangeHdr)
 	if !strings.HasPrefix(strings.ToLower(s), "bytes=") {
-		return 0
+		return 0, false
 	}
 	parts := strings.Split(s[len("bytes="):], "-")
 	if len(parts) != 2 {
-		return 0
+		return 0, false
 	}
-	endByte, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-	if err != nil || endByte < 0 {
-		return 0
+	startByte, err1 := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+	endByte, err2 := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+	if err1 != nil || err2 != nil || startByte != 0 || endByte < 0 {
+		return 0, false
 	}
-	return endByte + 1
+	return endByte + 1, true
 }
 
 func (c *Client) uploadChunksToSession(
@@ -478,6 +580,10 @@ func (c *Client) uploadChunksToSession(
 	if err := ValidateTrustedGoogleURL(sessionURI, c.allowAnyHost); err != nil {
 		return nil, err
 	}
+	// GD-26：拒绝负偏移或 >= totalSize 的越界续传偏移，严禁静默回绕为 0 重复覆盖
+	if startOffset < 0 || startOffset >= totalSize {
+		return nil, fmt.Errorf("Google Drive 续传偏移异常: startOffset=%d totalSize=%d", startOffset, totalSize)
+	}
 	f, err := os.Open(localPath)
 	if err != nil {
 		return nil, err
@@ -490,9 +596,6 @@ func (c *Client) uploadChunksToSession(
 	}
 
 	offset := startOffset
-	if offset < 0 || offset >= totalSize {
-		offset = 0
-	}
 	if offset > 0 && onProgress != nil {
 		onProgress(offset, totalSize)
 	}
@@ -561,12 +664,16 @@ func (c *Client) uploadChunksToSession(
 
 		switch resp.StatusCode {
 		case http.StatusPermanentRedirect: // 308 Resume Incomplete
-			nextOff := parseGoogleUploadedRangeOffset(resp.Header.Get("Range"))
-			if nextOff > offset {
-				offset = nextOff
-			} else {
-				offset = endByte + 1
+			// GD-26：必须校验远端 308 确认的 Range 严格前推，严禁未确认增长时强行推进 offset 产生零空洞
+			rangeHdr := strings.TrimSpace(resp.Header.Get("Range"))
+			nextOff, parsedOK := parseGoogleUploadedRangeOffsetStrict(rangeHdr)
+			if !parsedOK || nextOff <= offset {
+				return nil, fmt.Errorf("Google Drive 308 响应 Range 偏移未推进 (offset=%d, range=%q)", offset, rangeHdr)
 			}
+			if nextOff > endByte+1 {
+				return nil, fmt.Errorf("Google Drive 308 响应 Range 偏移越界 (next=%d, sentEnd=%d)", nextOff, endByte+1)
+			}
+			offset = nextOff
 			if onProgress != nil {
 				onProgress(offset, totalSize)
 			}

@@ -736,11 +736,12 @@ func IsSensitiveBusinessKey(key string) bool {
 	if upper == "" {
 		return false
 	}
-	// 排除明确非凭据的命名字段，避免误脱敏（如 COOKIECLOUD_HOST 是服务地址，COOKIE_APP/COOKIE_TYPE/HAS_COOKIE 是终端元信息而非 Cookie 凭据）
+	// 排除明确非凭据的命名字段，避免误脱敏（如 COOKIECLOUD_HOST 是服务地址，TOKEN_URI/TOKEN_EXPIRY/TOKEN_TYPE/PRIVATE_KEY_ID 是非密钥元信息）
 	switch upper {
 	case "MEDIA_KEY", "CONCURRENCY_KEY", "PRIMARY_KEY", "CACHE_KEY", "SORT_KEY",
 		"AUTH_LEVEL", "AUTH_MODE", "AUTH_SITE", "AUTH_TYPE", "AUTH_STATUS",
 		"COOKIE_APP", "COOKIE_TYPE", "HAS_COOKIE",
+		"TOKEN_URI", "TOKEN_EXPIRY", "TOKEN_TYPE", "PRIVATE_KEY_ID",
 		"COOKIECLOUD_HOST", "COOKIECLOUD_INTERVAL", "COOKIECLOUD_ENABLE_LOCAL",
 		"COOKIECLOUD_BLACKLIST", "COOKIECLOUD_ONLY_ON_INVALID":
 		return false
@@ -782,14 +783,20 @@ func MaskSecretValue(raw string) string {
 	return s[:2] + "******" + s[len(s)-2:]
 }
 
-// MaskProxyURL 仅脱敏代理 URL 中的账密部分，保留协议与主机端口。
+// MaskProxyURL 仅脱敏代理 URL 中的账密部分，保留协议与主机端口；解析失败或含未编码 # 时 Fail-Closed 返回 "******" 杜绝明文泄漏（GD-08）。
 func MaskProxyURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
+	if strings.Contains(s, "#") {
+		return "******"
+	}
 	u, err := url.Parse(s)
-	if err != nil || u.User == nil {
+	if err != nil || u == nil || u.Scheme == "" || u.Host == "" {
+		return "******"
+	}
+	if u.User == nil {
 		return s
 	}
 	user := u.User.Username()
@@ -885,6 +892,9 @@ func PreserveMaskedSecrets(existing, incoming any) any {
 		}
 		byID := make(map[string]any)
 		byName := make(map[string]any)
+		bySAKey := make(map[string]any)
+		byEmail := make(map[string]any)
+		emailCount := make(map[string]int)
 		for _, item := range origSlice {
 			if m, ok := item.(map[string]any); ok {
 				if idStr := stringField(m, "id"); idStr != "" {
@@ -892,6 +902,14 @@ func PreserveMaskedSecrets(existing, incoming any) any {
 				}
 				if nameStr := stringField(m, "name"); nameStr != "" {
 					byName[nameStr] = item
+				}
+				// GD-02：兼容 Service Account 对象数组按 (client_email, private_key_id) / 唯一 client_email 精确匹配还原脱敏 private_key
+				if emailStr := strings.ToLower(stringField(m, "client_email")); emailStr != "" {
+					if kidStr := stringField(m, "private_key_id"); kidStr != "" {
+						bySAKey[emailStr+"|"+kidStr] = item
+					}
+					emailCount[emailStr]++
+					byEmail[emailStr] = item
 				}
 			}
 		}
@@ -907,7 +925,17 @@ func PreserveMaskedSecrets(existing, incoming any) any {
 						matched = byName[nameStr]
 					}
 				}
-				// 对象数组按 id/name 匹配失败时严禁按数组下标回退继承旧项密钥
+				if matched == nil {
+					if emailStr := strings.ToLower(stringField(m, "client_email")); emailStr != "" {
+						if kidStr := stringField(m, "private_key_id"); kidStr != "" {
+							matched = bySAKey[emailStr+"|"+kidStr]
+						}
+						if matched == nil && emailCount[emailStr] == 1 {
+							matched = byEmail[emailStr]
+						}
+					}
+				}
+				// 对象数组按 id/name/SA 键匹配失败时严禁按数组下标回退继承旧项密钥
 			} else if i < len(origSlice) {
 				if _, origIsObj := origSlice[i].(map[string]any); !origIsObj {
 					matched = origSlice[i]
@@ -946,7 +974,7 @@ func isMaskedURLPlaceholder(trimmed string) bool {
 		return false
 	}
 	if u.User != nil {
-		if pwd, hasPwd := u.User.Password(); hasPwd && pwd == "******" {
+		if pwd, hasPwd := u.User.Password(); hasPwd && (pwd == "******" || pwd == "****") {
 			return true
 		}
 	}

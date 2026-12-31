@@ -386,7 +386,7 @@ func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, c
 			return strm.CloudExistenceResult{Exists: true}, nil
 		}
 
-		// Google Drive 存在性核验：优先按 fileId O(1) 调 GetFileDetail，缺失或路径漂移时再回退 GetItemStrict
+		// Google Drive 存在性核验：优先按 fileId O(1) 调 GetFileDetail，缺失/越出 RootID/目标已回收或路径漂移时再回退 GetItemStrict
 		if slug == "gdrive" {
 			if cloudGDriveClient == nil || !cloudGDriveClient.HasAuth() {
 				if driftedInCache {
@@ -397,26 +397,36 @@ func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, c
 			if rec.RemoteFileID != "" {
 				det, derr := cloudGDriveClient.GetFileDetail(ctx, rec.RemoteFileID)
 				if derr == nil && det != nil && !det.IsDir {
-					realPath := normalizeAuditCloudPath(det.Path)
-					if wantPath == "" || realPath == "" || realPath == wantPath {
-						if database != nil && rec.CloudPath != "" {
-							_ = database.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
-								StorageSlug:  "gdrive",
-								RemoteFileID: det.FileID,
-								ParentCID:    strings.TrimSpace(det.ParentID),
-								CloudPath:    rec.CloudPath,
-								IsDir:        false,
-								FileSize:     det.Size,
-							})
+					if det.OutOfRoot || det.TargetTrashed {
+						driftedInCache = true
+					} else {
+						realPath := normalizeAuditCloudPath(det.Path)
+						if wantPath == "" || (realPath != "" && realPath == wantPath) {
+							if database != nil && rec.CloudPath != "" {
+								_ = database.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
+									StorageSlug:  "gdrive",
+									RemoteFileID: det.FileID,
+									ParentCID:    strings.TrimSpace(det.ParentID),
+									CloudPath:    rec.CloudPath,
+									IsDir:        false,
+									FileSize:     det.Size,
+								})
+							}
+							return strm.CloudExistenceResult{
+								Exists:          true,
+								NewRemoteFileID: det.FileID,
+							}, nil
 						}
-						return strm.CloudExistenceResult{
-							Exists:          true,
-							NewRemoteFileID: det.FileID,
-						}, nil
+						driftedInCache = true
+					}
+				} else if errors.Is(derr, cloudgdrive.ErrNotFound) {
+					if rec.CloudPath == "" {
+						return strm.CloudExistenceResult{Exists: false}, nil
 					}
 					driftedInCache = true
-				} else if errors.Is(derr, cloudgdrive.ErrNotFound) && rec.CloudPath == "" {
-					return strm.CloudExistenceResult{Exists: false}, nil
+				} else if derr != nil && rec.CloudPath == "" {
+					// 远端 403/500 等非 NotFound 错误严格 Fail-Closed 透传错误，不静默吞错
+					return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, derr
 				}
 			}
 			if rec.CloudPath != "" {
@@ -434,6 +444,22 @@ func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, c
 				if item == nil || item.IsDir {
 					return strm.CloudExistenceResult{Exists: false}, nil
 				}
+				// GD-23: 快捷方式需二次验证目标未进回收站，防止目标已删但快捷方式仍存活被误判健康
+				if item.IsShortcut {
+					scDet, scErr := cloudGDriveClient.GetFileDetail(ctx, item.FileID)
+					if scErr != nil {
+						if errors.Is(scErr, cloudgdrive.ErrNotFound) {
+							return strm.CloudExistenceResult{Exists: false}, nil
+						}
+						return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, scErr
+					}
+					if scDet == nil || scDet.TargetTrashed || scDet.OutOfRoot {
+						return strm.CloudExistenceResult{Exists: false}, nil
+					}
+					if scDet.Size > 0 {
+						item.Size = scDet.Size
+					}
+				}
 				newFID := strings.TrimSpace(item.FileID)
 				if database != nil && newFID != "" {
 					_ = database.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
@@ -449,6 +475,9 @@ func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, c
 					Exists:          true,
 					NewRemoteFileID: newFID,
 				}, nil
+			}
+			if driftedInCache {
+				return strm.CloudExistenceResult{Exists: false, Reason: "stale_moved"}, nil
 			}
 			return strm.CloudExistenceResult{Exists: true}, nil
 		}

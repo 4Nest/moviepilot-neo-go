@@ -672,6 +672,66 @@ func (c *LinkCache) InvalidateWithRemoteFileID(pickCode, cloudPath, remoteFileID
 	return removed
 }
 
+// InvalidateByStorage 按存储标识（如 "gdrive"）原子驱逐该存储全部直链缓存与在途前后台刷新并递增代际，
+// 防止云盘断开、切号或切换交付模式后残留旧账号 Bearer Token 直链（GD-15）。
+func (c *LinkCache) InvalidateByStorage(storageSlug string) int {
+	if c == nil {
+		return 0
+	}
+	target := domain.NormalizeCloudStorageSlug(storageSlug)
+	if target == "" {
+		return c.Clear()
+	}
+	matchStorage := func(cacheKey string) bool {
+		parts := strings.SplitN(cacheKey, "|", 2)
+		if len(parts) == 0 {
+			return false
+		}
+		return domain.NormalizeCloudStorageSlug(parts[0]) == target
+	}
+
+	var cancelBg []context.CancelFunc
+	var forgetBgKeys []string
+
+	c.flightMu.Lock()
+	c.mu.Lock()
+	c.clearGen.Add(1)
+	removed := 0
+	for k := range c.entries {
+		if matchStorage(k) {
+			delete(c.entries, k)
+			c.evictions.Add(1)
+			removed++
+		}
+	}
+	for fk, fl := range c.flights {
+		if fl != nil && matchStorage(fl.key) {
+			fl.invalidated.Store(true)
+			delete(c.flights, fk)
+		}
+	}
+	for bk, bfl := range c.bgFlights {
+		if bfl != nil && matchStorage(bfl.key) {
+			bfl.invalidated.Store(true)
+			if bfl.cancel != nil {
+				cancelBg = append(cancelBg, bfl.cancel)
+			}
+			forgetBgKeys = append(forgetBgKeys, bk)
+			delete(c.bgFlights, bk)
+		}
+	}
+	c.mu.Unlock()
+	c.flightMu.Unlock()
+
+	for _, fn := range cancelBg {
+		fn()
+	}
+	for _, bk := range forgetBgKeys {
+		c.bgRefreshSF.Forget(bk)
+	}
+	return removed
+}
+
 func normalizeSlashPath(p string) string {
 	s := strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
 	if s == "" {

@@ -131,9 +131,11 @@ type MediaInfoProber struct {
 	ProbeTimeout         time.Duration // 默认 5s
 	CloudHeadBytes       int64         // 云端探测拉取开头字节数，默认 4 MiB
 	TransientBackoffBase time.Duration // 瞬时探测失败内存退避基准时长，默认 30s
-	HTTPClient           *http.Client
-	HTTPClientForStorage func(ctx context.Context, storageSlug string) (*http.Client, error)
-	Logger               *slog.Logger
+	HTTPClient            *http.Client
+	HTTPClientForStorage  func(ctx context.Context, storageSlug string) (*http.Client, error)
+	StreamAuthRetryHook   func(ctx context.Context, storageSlug string, statusCode int) bool
+	StreamAuthRetryHookEx func(ctx context.Context, storageSlug string, statusCode int, failedAuth string) bool
+	Logger                *slog.Logger
 
 	backoffMu    sync.Mutex
 	probeBackoff map[string]probeBackoffEntry
@@ -949,22 +951,27 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 	fail := func(stage string, err error) (*domain.StrmMediaInfo, error) {
 		return failWithDiag(stage, err, nil)
 	}
-	link, err := p.CloudResolver.ResolveDirectLink(ctx, domain.CloudLinkRequest{
-		StorageSlug:      rec.StorageSlug,
-		PickCode:         rec.PickCode,
-		CloudPath:        rec.CloudPath,
-		ShareCode:        rec.ShareCode,
-		ShareReceiveCode: rec.ShareReceiveCode,
-		RemoteFileID:     rec.RemoteFileID,
-		Priority:         domain.QoSP2Backfill,
-	})
+	normStorage := normalizeRedirectStorageSlug(rec.StorageSlug)
+	resolveLink := func(forceRefresh bool) (*domain.CloudDirectLink, error) {
+		return p.CloudResolver.ResolveDirectLink(ctx, domain.CloudLinkRequest{
+			StorageSlug:      rec.StorageSlug,
+			PickCode:         rec.PickCode,
+			CloudPath:        rec.CloudPath,
+			ShareCode:        rec.ShareCode,
+			ShareReceiveCode: rec.ShareReceiveCode,
+			RemoteFileID:     rec.RemoteFileID,
+			ForceRefresh:     forceRefresh,
+			Priority:         domain.QoSP2Backfill,
+		})
+	}
+	link, err := resolveLink(false)
 	if err != nil {
 		return fail("resolve_link", sanitizeProbeHTTPError(err))
 	}
 
 	probeHTTPClient := p.HTTPClient
 	if p.HTTPClientForStorage != nil {
-		customCli, cerr := p.HTTPClientForStorage(ctx, normalizeRedirectStorageSlug(rec.StorageSlug))
+		customCli, cerr := p.HTTPClientForStorage(ctx, normStorage)
 		if cerr != nil {
 			return fail("proxy_client", cerr)
 		}
@@ -981,88 +988,117 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 		headBytes = 4 * 1024 * 1024
 	}
 	const fastProbeBytes int64 = 256 * 1024
+	authRetried := false
 	fetchRangeToTemp := func(limit int64) (tmpPath string, diag cloudProbeDiag, errStage string, err error) {
-		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, link.URL, nil)
-		if rerr != nil {
-			return "", cloudProbeDiag{}, "build_request", errors.New("构造云端探测请求失败")
-		}
-		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", limit-1))
-		for k, v := range link.Headers {
-			req.Header.Set(k, v)
-		}
-		resp, derr := probeHTTPClient.Do(req)
-		if derr != nil {
-			return "", cloudProbeDiag{}, "download_head", sanitizeProbeHTTPError(derr)
-		}
-		defer resp.Body.Close()
-		respContentType := resp.Header.Get("Content-Type")
-		respContentRange := resp.Header.Get("Content-Range")
-		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-			if headReq, herr := http.NewRequestWithContext(ctx, http.MethodHead, link.URL, nil); herr == nil {
-				for k, v := range link.Headers {
-					headReq.Header.Set(k, v)
-				}
-				if headResp, herr := probeHTTPClient.Do(headReq); herr == nil {
-					headStatus := headResp.StatusCode
-					cl := headResp.ContentLength
-					_ = headResp.Body.Close()
-					if headStatus == http.StatusOK && cl == 0 {
-						expectedSize := link.FileSize
-						if expectedSize <= 0 {
-							expectedSize = rec.FileSize
-						}
-						if expectedSize > 0 {
-							return "", cloudProbeDiag{}, "empty_cloud_file", fmt.Errorf("云端实际文件为空（0 字节，元数据仍为 %s，可能已损坏或被网盘屏蔽）", formatProbeBytes(expectedSize))
-						}
-						return "", cloudProbeDiag{}, "empty_cloud_file", errors.New("云端文件为空（0 字节，可能已损坏或被网盘屏蔽）")
-					}
-					if headStatus != http.StatusOK {
-						return "", cloudProbeDiag{}, "http_status", fmt.Errorf("云端探测 HTTP 416（HEAD 校验返回 HTTP %d）", headStatus)
-					}
-				}
+		for {
+			req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, link.URL, nil)
+			if rerr != nil {
+				return "", cloudProbeDiag{}, "build_request", errors.New("构造云端探测请求失败")
 			}
-			return "", cloudProbeDiag{}, "http_status", errors.New("云端探测 HTTP 416（文件大小异常或不支持 Range 读取）")
-		}
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-			httpDiag := buildCloudProbeDiag(resp.StatusCode, respContentType, respContentRange, 0, nil)
-			return "", httpDiag, "http_status", fmt.Errorf("云端探测 HTTP %d", resp.StatusCode)
-		}
+			req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", limit-1))
+			for k, v := range link.Headers {
+				req.Header.Set(k, v)
+			}
+			resp, derr := probeHTTPClient.Do(req)
+			if derr != nil {
+				return "", cloudProbeDiag{}, "download_head", sanitizeProbeHTTPError(derr)
+			}
+			// GD-18：探测首包遇 401/403 时，触发认证刷新或 Service Account 轮换并带 ForceRefresh 重解析直链重试 1 次
+			if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+				!authRetried && (p.StreamAuthRetryHookEx != nil || p.StreamAuthRetryHook != nil) {
+				statusCode := resp.StatusCode
+				failedAuth := ""
+				if link != nil && link.Headers != nil {
+					failedAuth = link.Headers["Authorization"]
+				}
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				authRetried = true
+				retryOK := false
+				if p.StreamAuthRetryHookEx != nil {
+					retryOK = p.StreamAuthRetryHookEx(ctx, normStorage, statusCode, failedAuth)
+				} else {
+					retryOK = p.StreamAuthRetryHook(ctx, normStorage, statusCode)
+				}
+				if retryOK {
+					if refreshed, rerr := resolveLink(true); rerr == nil && refreshed != nil {
+						link = refreshed
+						continue
+					}
+				}
+				httpDiag := buildCloudProbeDiag(statusCode, "", "", 0, nil)
+				return "", httpDiag, "http_status", fmt.Errorf("云端探测 HTTP %d", statusCode)
+			}
+			defer resp.Body.Close()
+			respContentType := resp.Header.Get("Content-Type")
+			respContentRange := resp.Header.Get("Content-Range")
+			if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+				if headReq, herr := http.NewRequestWithContext(ctx, http.MethodHead, link.URL, nil); herr == nil {
+					for k, v := range link.Headers {
+						headReq.Header.Set(k, v)
+					}
+					if headResp, herr := probeHTTPClient.Do(headReq); herr == nil {
+						headStatus := headResp.StatusCode
+						cl := headResp.ContentLength
+						_ = headResp.Body.Close()
+						if headStatus == http.StatusOK && cl == 0 {
+							expectedSize := link.FileSize
+							if expectedSize <= 0 {
+								expectedSize = rec.FileSize
+							}
+							if expectedSize > 0 {
+								return "", cloudProbeDiag{}, "empty_cloud_file", fmt.Errorf("云端实际文件为空（0 字节，元数据仍为 %s，可能已损坏或被网盘屏蔽）", formatProbeBytes(expectedSize))
+							}
+							return "", cloudProbeDiag{}, "empty_cloud_file", errors.New("云端文件为空（0 字节，可能已损坏或被网盘屏蔽）")
+						}
+						if headStatus != http.StatusOK {
+							return "", cloudProbeDiag{}, "http_status", fmt.Errorf("云端探测 HTTP 416（HEAD 校验返回 HTTP %d）", headStatus)
+						}
+					}
+				}
+				return "", cloudProbeDiag{}, "http_status", errors.New("云端探测 HTTP 416（文件大小异常或不支持 Range 读取）")
+			}
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+				httpDiag := buildCloudProbeDiag(resp.StatusCode, respContentType, respContentRange, 0, nil)
+				return "", httpDiag, "http_status", fmt.Errorf("云端探测 HTTP %d", resp.StatusCode)
+			}
 
-		tmpExt := filepath.Ext(rec.MediaRelPath)
-		if strings.EqualFold(tmpExt, ".strm") {
-			tmpExt = ".bin"
-		}
-		tmp, cerr := os.CreateTemp("", "mp-cloud-probe-*"+tmpExt)
-		if cerr != nil {
-			return "", cloudProbeDiag{}, "create_temp", cerr
-		}
-		pPath := tmp.Name()
-		written, cerr := io.Copy(tmp, io.LimitReader(resp.Body, limit))
-		_ = tmp.Close()
-		if cerr != nil {
-			_ = os.Remove(pPath)
-			return "", cloudProbeDiag{}, "read_head", sanitizeProbeHTTPError(cerr)
-		}
+			tmpExt := filepath.Ext(rec.MediaRelPath)
+			if strings.EqualFold(tmpExt, ".strm") {
+				tmpExt = ".bin"
+			}
+			tmp, cerr := os.CreateTemp("", "mp-cloud-probe-*"+tmpExt)
+			if cerr != nil {
+				return "", cloudProbeDiag{}, "create_temp", cerr
+			}
+			pPath := tmp.Name()
+			written, cerr := io.Copy(tmp, io.LimitReader(resp.Body, limit))
+			_ = tmp.Close()
+			if cerr != nil {
+				_ = os.Remove(pPath)
+				return "", cloudProbeDiag{}, "read_head", sanitizeProbeHTTPError(cerr)
+			}
 
-		sample, sampleErr := readFilePrefix(pPath, 4096)
-		if sampleErr != nil {
-			_ = os.Remove(pPath)
-			return "", cloudProbeDiag{}, "read_head", sampleErr
+			sample, sampleErr := readFilePrefix(pPath, 4096)
+			if sampleErr != nil {
+				_ = os.Remove(pPath)
+				return "", cloudProbeDiag{}, "read_head", sampleErr
+			}
+			d := buildCloudProbeDiag(resp.StatusCode, respContentType, respContentRange, written, sample)
+			if written == 0 {
+				_ = os.Remove(pPath)
+				return "", d, "empty_cloud_file", fmt.Errorf("云端返回空响应体（0 字节，可能已损坏或被网盘屏蔽） [%s]", d.summary())
+			}
+			if isZeroFilledHeader(sample) {
+				_ = os.Remove(pPath)
+				return "", d, "zero_filled_header", fmt.Errorf("远端文件首段全为零字节（疑似未下载完整、稀疏预分配或源文件头部损坏） [%s]", d.summary())
+			}
+			if (isNonVideoContentType(d.ContentType) && detectVideoContainerMagic(sample) == "") || looksLikeNonVideoPayload(sample) {
+				_ = os.Remove(pPath)
+				return "", d, "non_video_response", fmt.Errorf("远端返回非视频响应体（疑似直链失效、风控拦截或 CDN 错误页） [%s]", d.summary())
+			}
+			return pPath, d, "", nil
 		}
-		d := buildCloudProbeDiag(resp.StatusCode, respContentType, respContentRange, written, sample)
-		if written == 0 {
-			_ = os.Remove(pPath)
-			return "", d, "empty_cloud_file", fmt.Errorf("云端返回空响应体（0 字节，可能已损坏或被网盘屏蔽） [%s]", d.summary())
-		}
-		if isZeroFilledHeader(sample) {
-			_ = os.Remove(pPath)
-			return "", d, "zero_filled_header", fmt.Errorf("远端文件首段全为零字节（疑似未下载完整、稀疏预分配或源文件头部损坏） [%s]", d.summary())
-		}
-		if (isNonVideoContentType(d.ContentType) && detectVideoContainerMagic(sample) == "") || looksLikeNonVideoPayload(sample) {
-			_ = os.Remove(pPath)
-			return "", d, "non_video_response", fmt.Errorf("远端返回非视频响应体（疑似直链失效、风控拦截或 CDN 错误页） [%s]", d.summary())
-		}
-		return pPath, d, "", nil
 	}
 
 	// 两段式最小 Range 探测：优先拉取首 256 KiB（90%+ faststart MP4/MKV 可一次完整解析，流量降 93%）；

@@ -9513,7 +9513,7 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 							})
 						}
 					}
-					items = append(items, map[string]any{
+					row := map[string]any{
 						"storage":     "gdrive",
 						"type":        kind,
 						"path":        itemPath,
@@ -9523,7 +9523,12 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 						"fileid":      it.FileID,
 						"size":        it.Size,
 						"modify_time": modTS,
-					})
+					}
+					if it.IsShortcut {
+						row["is_shortcut"] = true
+						row["shortcut_id"] = it.ShortcutID
+					}
+					items = append(items, row)
 				}
 				s.flushCloudFileCacheBatch(ctx, "gdrive", cacheRecs)
 				writeJSON(w, http.StatusOK, items)

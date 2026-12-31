@@ -491,8 +491,17 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		}
 		return false
 	}
+	streamRetryHookEx := func(pctx context.Context, slug string, statusCode int, failedAuth string) bool {
+		if normalizeCloudStorageSlug(slug) == domain.CloudSlugGDrive && cloudGDriveClient != nil {
+			return cloudGDriveClient.NotifyStreamUpstreamErrorForAuth(pctx, statusCode, failedAuth)
+		}
+		return false
+	}
+	strmProber.StreamAuthRetryHook = streamRetryHook
+	strmProber.StreamAuthRetryHookEx = streamRetryHookEx
 	redirectHandler.StreamHTTPClientProvider = streamClientProvider
 	redirectHandler.StreamAuthRetryHook = streamRetryHook
+	redirectHandler.StreamAuthRetryHookEx = streamRetryHookEx
 
 	cloudSuiteEnabled := api.IsCloudSuiteEnabled(ctx, database)
 	syncDelCfg := api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL)
@@ -539,6 +548,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	neoWarpCtrl := newNeoWarpController(boot.ResourceSecretKey, cloudLinkRouter, database, msMgr, logMgr)
 	neoWarpCtrl.SetCacheRegistry(cacheReg)
 	neoWarpCtrl.SetStreamProxyHooks(streamClientProvider, streamRetryHook)
+	neoWarpCtrl.SetStreamAuthRetryHookEx(streamRetryHookEx)
 	neoWarpCtrl.SetPlayHealHook(func(hctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error) {
 		if rec == nil || strings.TrimSpace(rec.StrmPath) == "" || playHealth == nil {
 			return nil, nil
@@ -1168,6 +1178,26 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			if spiderReg != nil {
 				spiderReg.SetFlareSolverr(resolveFlareSolverrClient(c, database, cfgMgr))
 			}
+		case "GoogleDriveCredentials", "GDriveCredentials":
+			if neoWarpCtrl != nil {
+				neoWarpCtrl.InvalidateStorageLinkCache(domain.CloudSlugGDrive)
+			}
+		case "Storages":
+			if neoWarpCtrl != nil {
+				neoWarpCtrl.InvalidateStorageLinkCache("")
+			}
+		case "Cloud115Credentials":
+			if neoWarpCtrl != nil {
+				neoWarpCtrl.InvalidateStorageLinkCache(domain.CloudSlug115)
+			}
+		case "Cloud139Credentials":
+			if neoWarpCtrl != nil {
+				neoWarpCtrl.InvalidateStorageLinkCache(domain.CloudSlug139)
+			}
+		case "GuangyaCredentials":
+			if neoWarpCtrl != nil {
+				neoWarpCtrl.InvalidateStorageLinkCache(domain.CloudSlugGuangya)
+			}
 		case "ExtModelConfig":
 			if extClient != nil {
 				extClient.UpdateConfig(api.LoadExtModelConfig(c, database))
@@ -1202,8 +1232,30 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		}))
 		eventUnsubs = append(eventUnsubs, bus.Subscribe(domain.EventConfigUpdated, func(_ context.Context, ev domain.Event) {
 			if m, ok := ev.Payload.(map[string]any); ok {
-				if key, _ := m["key"].(string); key == "MediaServers" {
+				key, _ := m["key"].(string)
+				switch key {
+				case "MediaServers":
 					libraryChecker.InvalidatePresenceCache()
+				case "GoogleDriveCredentials", "GDriveCredentials":
+					if neoWarpCtrl != nil {
+						neoWarpCtrl.InvalidateStorageLinkCache(domain.CloudSlugGDrive)
+					}
+				case "Storages":
+					if neoWarpCtrl != nil {
+						neoWarpCtrl.InvalidateStorageLinkCache("")
+					}
+				case "Cloud115Credentials":
+					if neoWarpCtrl != nil {
+						neoWarpCtrl.InvalidateStorageLinkCache(domain.CloudSlug115)
+					}
+				case "Cloud139Credentials":
+					if neoWarpCtrl != nil {
+						neoWarpCtrl.InvalidateStorageLinkCache(domain.CloudSlug139)
+					}
+				case "GuangyaCredentials":
+					if neoWarpCtrl != nil {
+						neoWarpCtrl.InvalidateStorageLinkCache(domain.CloudSlugGuangya)
+					}
 				}
 			}
 		}))

@@ -43,9 +43,14 @@ func TestCloudGDrive_ProxyFailClosed_HostWhitelist_WorkerSSRF(t *testing.T) {
 
 	// 2. 代理 Fail-Closed：当 inherit 继承非法 PROXY_HOST 或 custom 代理非法时，绝不静默降级直连
 	var directHit atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		directHit.Add(1)
 		w.WriteHeader(http.StatusOK)
+		if strings.HasPrefix(r.URL.Path, "/drive/v3/files/") {
+			fid := strings.TrimPrefix(r.URL.Path, "/drive/v3/files/")
+			_, _ = w.Write([]byte(`{"id":"` + fid + `","name":"movie.mkv","mimeType":"video/x-matroska","size":"1024"}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"user":{"emailAddress":"ok@example.com"},"storageQuota":{"limit":"100","usage":"10"}}`))
 	}))
 	defer srv.Close()

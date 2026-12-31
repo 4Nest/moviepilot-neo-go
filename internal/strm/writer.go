@@ -2039,13 +2039,28 @@ func (w *Writer) RewriteExistingKeepMtimeWithTemplate(ctx context.Context, overr
 }
 
 // SignRedirectParams 计算重定向短 HMAC-SHA256 签名（截断 16 hex 字符）。
+// GD-11: 采用长度前缀编码各字段，彻底杜绝路径/参数含 '|' 分隔符引发的跨字段 HMAC 碰撞伪造。
 func SignRedirectParams(secret, storage, pickCode, shareCode, fileID, relPath string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = fmt.Fprintf(mac, "%d:%s|%d:%s|%d:%s|%d:%s|%d:%s",
+		len(storage), storage,
+		len(pickCode), pickCode,
+		len(shareCode), shareCode,
+		len(fileID), fileID,
+		len(relPath), relPath,
+	)
+	return hex.EncodeToString(mac.Sum(nil))[:16]
+}
+
+// signRedirectParamsLegacyV1 计算历史裸 '|' 拼接签名（仅在 5 个字段均不含 '|' 时作为存量兼容兜底，避免碰撞）。
+func signRedirectParamsLegacyV1(secret, storage, pickCode, shareCode, fileID, relPath string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write([]byte(storage + "|" + pickCode + "|" + shareCode + "|" + fileID + "|" + relPath))
 	return hex.EncodeToString(mac.Sum(nil))[:16]
 }
 
 // VerifyRedirectSignature 恒定时间校验重定向签名。
+// 优先校验防碰撞长度前缀签名；仅当全部字段均不含 '|' 字符（严格单射无碰撞可能）时兼容校验存量旧签名。
 func VerifyRedirectSignature(secret, provided, storage, pickCode, shareCode, fileID, relPath string) bool {
 	if secret == "" {
 		return true
@@ -2054,5 +2069,16 @@ func VerifyRedirectSignature(secret, provided, storage, pickCode, shareCode, fil
 		return false
 	}
 	expected := SignRedirectParams(secret, storage, pickCode, shareCode, fileID, relPath)
-	return hmac.Equal([]byte(expected), []byte(provided))
+	if hmac.Equal([]byte(expected), []byte(provided)) {
+		return true
+	}
+	if !strings.Contains(storage, "|") &&
+		!strings.Contains(pickCode, "|") &&
+		!strings.Contains(shareCode, "|") &&
+		!strings.Contains(fileID, "|") &&
+		!strings.Contains(relPath, "|") {
+		legacy := signRedirectParamsLegacyV1(secret, storage, pickCode, shareCode, fileID, relPath)
+		return hmac.Equal([]byte(legacy), []byte(provided))
+	}
+	return false
 }

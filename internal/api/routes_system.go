@@ -711,6 +711,7 @@ var canonicalSystemSettingKeys = map[string]string{
 	"CLOUD139CREDENTIALS":         cloud139CredsConfigKey,
 	"GUANGYACREDENTIALS":          cloudGuangyaCredsConfigKey,
 	"GOOGLEDRIVECREDENTIALS":      cloudGDriveCredsConfigKey,
+	"GDRIVECREDENTIALS":           cloudGDriveCredsConfigKey,
 	"USERSITEAUTHPARAMS":          "UserSiteAuthParams",
 	"SITEAUTHRECEIPT":             "SiteAuthReceipt",
 	"PLUGINREGISTRIES":            "PluginRegistries",
@@ -1010,7 +1011,10 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 写回结构化配置前合并保留掩码占位符（******）对应的原真实密钥，防止修改其它字段误覆盖密钥
+	rawIncomingVal := val
+	var existingSettingVal any
 	if existing, found, err := s.deps.DB.GetConfig(ctx, key); err == nil && found && existing != nil {
+		existingSettingVal = existing
 		val = config.PreserveMaskedSecrets(existing, val)
 	}
 	// BUG-264: 若 PreserveMaskedSecrets 后仍存在未匹配的掩码占位符（如改名未带 id 或新增项误填 ******），
@@ -1024,6 +1028,10 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		}
 		writeDetailError(w, http.StatusUnprocessableEntity, "配置项包含未匹配的掩码凭据占位符（******），请保留原配置项 ID 或重新填写完整凭据后再保存")
 		return
+	}
+	// GD-04 / GD-05：GoogleDriveCredentials 支持部分字段合并保留未传密钥，并在换绑 refresh_token 时清空旧账号 access_token
+	if key == cloudGDriveCredsConfigKey && existingSettingVal != nil {
+		val = mergeGDriveCredentialsSetting(existingSettingVal, val, rawIncomingVal)
 	}
 	// 确保新写入的结构化配置数组项均具备不可变稳定 id
 	if val != nil && config.IsStructuredArraySettingKey(key) {

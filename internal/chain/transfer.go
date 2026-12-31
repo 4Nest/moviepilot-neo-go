@@ -1015,6 +1015,10 @@ func (c *TransferChain) prepareCloudUploadBackup(
 	if c == nil || c.deps.CloudExec == nil {
 		return nil
 	}
+	// GD-30：Google Drive 原生支持同 FileID 原地 PATCH 覆盖上传（无需 .mp_bak_* 临时改名，保持原 FileID 不断链）
+	if normalizeCloudStorageName(storageSlug) == domain.CloudSlugGDrive {
+		return nil
+	}
 	normCloud := normalizeCloudPathStr(cloudPath)
 	origName := cloudBaseNameSafe(normCloud)
 	if normCloud == "" || origName == "" {
@@ -2009,41 +2013,43 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		progressCb := c.makeUploadProgressCallback(trackKey, trackToken, storageSlug)
 
 		// 支持秒传独立探测时：若配置了延迟上传、仅秒传或前端异步上传，则先同步极速检测秒传！
-		// Google Drive 不支持秒传，直接跳过秒传探测进入断点续传上传管线。
+		// GD-29：不支持秒传的云盘（如 Google Drive）开启 AsyncUpload 时，跳过秒传探测直接入队后台异步上传，不阻塞同步调用。
 		var syncUploadBackup *cloudUploadBackupState
-		if supportsOpts && supportsRapid && (policy.CheckInstantUpload || rapidOnly || shouldDelay || task.AsyncUpload) {
-			rapidStart := time.Now()
-			if c.deps.Logger != nil {
-				c.deps.Logger.InfoContext(ctx, fmt.Sprintf("开始校验%s秒传：%s → %s", cloudPrefix, srcBase, cloudPath),
-					"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "strategy", string(policy.NonRapidStrategy), "size", fileSize)
-			}
-			// 覆盖已有云端文件时先将旧文件改名为 .mp_bak_*：
-			// 1) 避免 139 fileRenameMode=refuse 同名冲突；
-			// 2) 避免 115 秒传落盘后同路径指向新 fid 触发 DeleteCloudFile Fail-Closed 自锁。
-			if pendingCloudDelete != nil && !pendingCloudDelete.IsDir && pendingCloudDelete.RemoteFileID != "" {
-				syncUploadBackup = c.prepareCloudUploadBackup(ctx, storageSlug, cloudPath, pendingCloudDelete)
-			}
-			probeRes, perr := progressExec.UploadToCloudWithOptions(ctx, storageSlug, task.SrcPath, cloudPath, CloudUploadOptions{
-				RapidOnly:  true,
-				OnProgress: progressCb,
-			})
-			if perr != nil {
-				c.restoreCloudUploadBackup(ctx, storageSlug, cloudPath, syncUploadBackup)
-				return c.failTask(ctx, task, outcome, perr, startedAt)
-			}
-			// 秒传命中：直接同步落盘完成（mode = rapid_115，旧备份在 finalizeCloud115Upload 中按备份路径安全删除）
-			if probeRes != nil && probeRes.Rapid && !probeRes.NeedUpload {
-				return c.finalizeCloud115Upload(ctx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, probeRes, syncUploadBackup, outcome, startedAt, rapidStart)
-			}
-
-			// 未命中秒传！按三档方案分流处理
-			if rapidOnly {
-				c.restoreCloudUploadBackup(ctx, storageSlug, cloudPath, syncUploadBackup)
+		if supportsOpts && (task.AsyncUpload || (supportsRapid && (policy.CheckInstantUpload || rapidOnly || shouldDelay))) {
+			if supportsRapid && (policy.CheckInstantUpload || rapidOnly || shouldDelay || task.AsyncUpload) {
+				rapidStart := time.Now()
 				if c.deps.Logger != nil {
-					c.deps.Logger.WarnContext(ctx, fmt.Sprintf("未命中%s秒传（当前策略：仅允许秒传），已跳过上传：%s", cloudPrefix, srcBase),
-						"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "size", fileSize, "span_ms", time.Since(rapidStart).Milliseconds())
+					c.deps.Logger.InfoContext(ctx, fmt.Sprintf("开始校验%s秒传：%s → %s", cloudPrefix, srcBase, cloudPath),
+						"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "strategy", string(policy.NonRapidStrategy), "size", fileSize)
 				}
-				return c.failTask(ctx, task, outcome, ErrRapidOnlyMiss, startedAt)
+				// 覆盖已有云端文件时先将旧文件改名为 .mp_bak_*：
+				// 1) 避免 139 fileRenameMode=refuse 同名冲突；
+				// 2) 避免 115 秒传落盘后同路径指向新 fid 触发 DeleteCloudFile Fail-Closed 自锁。
+				if pendingCloudDelete != nil && !pendingCloudDelete.IsDir && pendingCloudDelete.RemoteFileID != "" {
+					syncUploadBackup = c.prepareCloudUploadBackup(ctx, storageSlug, cloudPath, pendingCloudDelete)
+				}
+				probeRes, perr := progressExec.UploadToCloudWithOptions(ctx, storageSlug, task.SrcPath, cloudPath, CloudUploadOptions{
+					RapidOnly:  true,
+					OnProgress: progressCb,
+				})
+				if perr != nil {
+					c.restoreCloudUploadBackup(ctx, storageSlug, cloudPath, syncUploadBackup)
+					return c.failTask(ctx, task, outcome, perr, startedAt)
+				}
+				// 秒传命中：直接同步落盘完成（mode = rapid_115，旧备份在 finalizeCloud115Upload 中按备份路径安全删除）
+				if probeRes != nil && probeRes.Rapid && !probeRes.NeedUpload {
+					return c.finalizeCloud115Upload(ctx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, probeRes, syncUploadBackup, outcome, startedAt, rapidStart)
+				}
+
+				// 未命中秒传！按三档方案分流处理
+				if rapidOnly {
+					c.restoreCloudUploadBackup(ctx, storageSlug, cloudPath, syncUploadBackup)
+					if c.deps.Logger != nil {
+						c.deps.Logger.WarnContext(ctx, fmt.Sprintf("未命中%s秒传（当前策略：仅允许秒传），已跳过上传：%s", cloudPrefix, srcBase),
+							"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "size", fileSize, "span_ms", time.Since(rapidStart).Milliseconds())
+					}
+					return c.failTask(ctx, task, outcome, ErrRapidOnlyMiss, startedAt)
+				}
 			}
 
 			if shouldDelay || task.AsyncUpload {
