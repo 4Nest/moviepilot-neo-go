@@ -387,3 +387,110 @@ func TestGeneratorSyncCleanSkipsCleanupWhenTreeListerReturnsPartialError(t *test
 		t.Fatalf("已确认条目应继续写入: %v", statErr)
 	}
 }
+
+func TestGeneratorCapabilityFalseFallsBackToListDir(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	strmRoot := filepath.Join(tmp, "strm")
+	cloudRoot := "/Media/Movies"
+	proj := domain.PathProjector{LocalRoot: filepath.Join(tmp, "local"), CloudRoot: cloudRoot, StrmRoot: strmRoot}
+	store := &dirTreeLoaderStore{MemoryStore: NewMemoryStore()}
+	writer := NewWriter(WriterConfig{Projector: proj, RedirectBaseURL: "http://127.0.0.1:8080/redirect", Store: store})
+	listerCalled := false
+	lister := func(context.Context, string, string, string) ([]CloudEntry, error) {
+		listerCalled = true
+		return []CloudEntry{{FileID: "f1", PickCode: "pc1", Name: "A.mkv", Path: cloudRoot + "/A.mkv", Size: 1024}}, nil
+	}
+	treeCalled := false
+	gen := NewGenerator(writer, store, lister, nil, nil, nil)
+	gen.SetTreeLister(func(context.Context, string, string, string) ([]CloudEntry, error) {
+		treeCalled = true
+		return nil, errors.New("tree lister should not be called")
+	})
+	gen.SetTreeCapability(func(string) bool { return false })
+	req := GenerateRequest{Mode: GenerateModeIncremental, Mappings: []SyncMapping{{ID: "m1", StorageSlug: "u115", CloudDir: cloudRoot, StrmDir: strmRoot, Enabled: true}}}
+	st, err := gen.RunSync(ctx, req)
+	if err != nil {
+		t.Fatalf("无目录树通道能力时应回退 ListDir: %v", err)
+	}
+	if !listerCalled || treeCalled {
+		t.Fatalf("能力不足时应调用 ListDir 且不调用 treeLister: lister=%v tree=%v", listerCalled, treeCalled)
+	}
+	if st.Created != 1 {
+		t.Fatalf("created=%d want 1 (%+v)", st.Created, st)
+	}
+}
+
+func TestGeneratorSyncCleanResolverErrorBlocksSharedRootCleanup(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	strmRoot := filepath.Join(tmp, "strm")
+	proj := domain.PathProjector{LocalRoot: filepath.Join(tmp, "local"), CloudRoot: "/Media", StrmRoot: strmRoot}
+	store := &dirTreeLoaderStore{MemoryStore: NewMemoryStore()}
+	writer := NewWriter(WriterConfig{Projector: proj, RedirectBaseURL: "http://127.0.0.1:8080/redirect", Store: store})
+	if err := os.MkdirAll(strmRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	healthyBad := filepath.Join(strmRoot, "Bad.strm")
+	if err := os.WriteFile(healthyBad, []byte("http://127.0.0.1:8080/redirect/p/old/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolver := func(_ context.Context, _, cloudPath string) (string, error) {
+		if strings.Contains(cloudPath, "Bad") {
+			return "", errors.New("resolve bad root failed")
+		}
+		return "cid-good", nil
+	}
+	gen := NewGenerator(writer, store, func(context.Context, string, string, string) ([]CloudEntry, error) { return nil, nil }, resolver, nil, nil)
+	gen.SetTreeLister(func(context.Context, string, string, string) ([]CloudEntry, error) {
+		return []CloudEntry{{FileID: "g1", PickCode: "pcg1", Name: "Good.mkv", Path: "/Media/Good/Good.mkv", Size: 1024}}, nil
+	})
+	req := GenerateRequest{Mode: GenerateModeSyncClean, Mappings: []SyncMapping{
+		{ID: "good", StorageSlug: "u115", CloudDir: "/Media/Good", StrmDir: strmRoot, Enabled: true},
+		{ID: "bad", StorageSlug: "u115", CloudDir: "/Media/Bad", StrmDir: strmRoot, Enabled: true},
+	}}
+	if _, err := gen.RunSync(ctx, req); err == nil {
+		t.Fatal("目录解析失败必须返回错误")
+	}
+	if _, err := os.Stat(healthyBad); err != nil {
+		t.Fatalf("目录解析失败的共享映射下健康 .strm 不得被误删: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(strmRoot, "Good.strm")); err != nil {
+		t.Fatalf("正常映射应继续生成 Good.strm: %v", err)
+	}
+}
+
+func TestGeneratorDirectoryTreeSkipsDisabledMappings(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	strmRoot := filepath.Join(tmp, "strm")
+	proj := domain.PathProjector{LocalRoot: filepath.Join(tmp, "local"), CloudRoot: "/Media", StrmRoot: strmRoot}
+	store := &dirTreeLoaderStore{MemoryStore: NewMemoryStore()}
+	writer := NewWriter(WriterConfig{Projector: proj, RedirectBaseURL: "http://127.0.0.1:8080/redirect", Store: store})
+	resolverCalls := 0
+	resolver := func(_ context.Context, _, cloudPath string) (string, error) {
+		resolverCalls++
+		if strings.Contains(cloudPath, "Disabled") {
+			return "", errors.New("disabled mapping must not be resolved")
+		}
+		return "cid-good", nil
+	}
+	gen := NewGenerator(writer, store, func(context.Context, string, string, string) ([]CloudEntry, error) { return nil, nil }, resolver, nil, nil)
+	gen.SetTreeLister(func(context.Context, string, string, string) ([]CloudEntry, error) {
+		return []CloudEntry{{FileID: "g1", PickCode: "pcg1", Name: "Good.mkv", Path: "/Media/Good/Good.mkv", Size: 1024}}, nil
+	})
+	req := GenerateRequest{Mode: GenerateModeDirectoryTree, Mappings: []SyncMapping{
+		{ID: "good", StorageSlug: "u115", CloudDir: "/Media/Good", StrmDir: strmRoot, Enabled: true},
+		{ID: "off", StorageSlug: "u115", CloudDir: "/Media/Disabled", StrmDir: strmRoot, Enabled: false},
+	}}
+	st, err := gen.RunSync(ctx, req)
+	if err != nil {
+		t.Fatalf("disabled mapping should be skipped: %v", err)
+	}
+	if resolverCalls != 1 {
+		t.Fatalf("disabled mapping 不应解析云端目录，resolver calls=%d", resolverCalls)
+	}
+	if st.Created != 1 {
+		t.Fatalf("created=%d want 1 (%+v)", st.Created, st)
+	}
+}

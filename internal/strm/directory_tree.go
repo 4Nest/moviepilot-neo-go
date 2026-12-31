@@ -109,6 +109,17 @@ func (g *Generator) SetTreeLister(fn CloudTreeLister) {
 	g.mu.Unlock()
 }
 
+// SetTreeCapability 注入按存储判断当前是否具备目录树导出能力的回调。
+// 例如 115 需要健康 Cookie、光鸭需要授权；能力不满足时 incremental/overwrite/sync_clean 继续走 ListDir，避免事中失败后无法回退。
+func (g *Generator) SetTreeCapability(fn func(storageSlug string) bool) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.treeCapable = fn
+	g.mu.Unlock()
+}
+
 // useTreeListerForMappings 判断本轮映射是否可走 115/光鸭目录树导出（treeLister 已注入且全部启用映射都是支持导出的存储）。
 func (g *Generator) useTreeListerForMappings(mappings []SyncMapping) bool {
 	if g == nil {
@@ -116,6 +127,7 @@ func (g *Generator) useTreeListerForMappings(mappings []SyncMapping) bool {
 	}
 	g.mu.RLock()
 	hasTree := g.treeLister != nil
+	capable := g.treeCapable
 	g.mu.RUnlock()
 	if !hasTree {
 		return false
@@ -127,6 +139,9 @@ func (g *Generator) useTreeListerForMappings(mappings []SyncMapping) bool {
 		}
 		slug := normSyncSlug(m.StorageSlug)
 		if slug != "u115" && slug != domain.CloudSlugGuangya {
+			return false
+		}
+		if capable != nil && !capable(slug) {
 			return false
 		}
 		enabled++
@@ -150,9 +165,28 @@ func (g *Generator) runDirectoryTree(ctx context.Context, req GenerateRequest, f
 	existingByPath := g.loadExistingStrmRecords(ctx, req.Mappings)
 	firstErrSet := false
 	var firstErr error
+	registerRootError := func(cleanRoot string, m SyncMapping) {
+		if cleanRoot == "" || cleanRoot == "." || cleanRoot == "/" {
+			return
+		}
+		agg := aggByRoot[cleanRoot]
+		if agg == nil {
+			agg = &strmRootCleanAgg{root: cleanRoot, generated: make(map[string]bool)}
+			aggByRoot[cleanRoot] = agg
+			orderedRoots = append(orderedRoots, cleanRoot)
+		}
+		agg.mappings = append(agg.mappings, m)
+		agg.hadErrors = true
+	}
 	for _, m := range req.Mappings {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if !m.Enabled {
+			g.mu.Lock()
+			g.status.MappingsDone++
+			g.mu.Unlock()
+			continue
 		}
 		mapCtx := ctx
 		if server := strings.TrimSpace(m.EmbyServer); server != "" {
@@ -200,6 +234,7 @@ func (g *Generator) runDirectoryTree(ctx context.Context, req GenerateRequest, f
 					firstErr, firstErrSet = rerr, true
 				}
 				g.recordError(fmt.Errorf("解析云端目录失败(%s): %w", cloudRoot, rerr))
+				registerRootError(cleanRoot, m)
 				g.mu.Lock()
 				g.status.MappingsDone++
 				g.mu.Unlock()

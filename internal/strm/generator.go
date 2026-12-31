@@ -274,6 +274,7 @@ type Generator struct {
 	store              domain.StrmMetaStore
 	lister             CloudDirLister
 	treeLister         CloudTreeLister
+	treeCapable        func(storageSlug string) bool
 	resolver           CloudPathResolver
 	cacheRecorder      CloudCacheRecorder
 	batchCacheRecorder CloudCacheBatchRecorder

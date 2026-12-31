@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -870,54 +871,67 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 		enriched := 0
 		var cacheUpdates []db.CloudFileCacheRecord
 		if cloudClient != nil && len(missingByParent) > 0 {
-			for parent, idxs := range missingByParent {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
+			if !cloudClient.HasHealthyCookieChannel() {
+				if logger != nil {
+					logger.WarnContext(ctx, "115 export_dir 新增条目补全跳过：Cookie 通道不可用", "missing_parents", len(missingByParent))
 				}
-				items, lerr := cloudClient.ListDirByCookiePath(ctx, parent)
-				if lerr != nil {
-					if logger != nil {
-						logger.WarnContext(ctx, fmt.Sprintf("115 export_dir 新增条目补全列目录失败: %s: %v", parent, lerr), "cloud_dir", parent, "error", lerr.Error())
+			} else {
+				for parent, idxs := range missingByParent {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
 					}
-					continue
-				}
-				byName := make(map[string]cloud115.FileItem, len(items))
-				for _, it := range items {
-					if name := strings.TrimSpace(it.Name); name != "" {
-						byName[name] = it
-					}
-				}
-				for _, idx := range idxs {
-					e := &entries[idx]
-					it, ok := byName[strings.TrimSpace(e.Name)]
-					if !ok || strings.TrimSpace(it.FileID) == "" || it.IsDir {
+					items, lerr := cloudClient.ListDirByCookiePath(ctx, parent)
+					if lerr != nil {
+						if logger != nil {
+							logger.WarnContext(ctx, fmt.Sprintf("115 export_dir 新增条目补全列目录失败: %s: %v", parent, lerr), "cloud_dir", parent, "error", lerr.Error())
+						}
+						// Cookie 通道不可用/登录失效/触发 115 风控时立即熔断，避免继续按父目录撞墙放大请求。
+						if errors.Is(lerr, cloud115.ErrChannelUnavailable) || errors.Is(lerr, cloud115.ErrCookieAuthExpired) || errors.Is(lerr, cloud115.ErrCloudGuardTripped) {
+							if logger != nil {
+								logger.WarnContext(ctx, "115 export_dir 新增条目补全中止：Cookie 通道不可用或触发风控", "cloud_dir", parent, "error", lerr.Error())
+							}
+							break
+						}
 						continue
 					}
-					e.FileID = strings.TrimSpace(it.FileID)
-					if strings.TrimSpace(it.ParentCID) != "" {
-						e.ParentCID = strings.TrimSpace(it.ParentCID)
+					byName := make(map[string]cloud115.FileItem, len(items))
+					for _, it := range items {
+						if name := strings.TrimSpace(it.Name); name != "" {
+							byName[name] = it
+						}
 					}
-					e.PickCode = strings.TrimSpace(it.PickCode)
-					e.SHA1 = strings.TrimSpace(it.SHA1)
-					e.Size = it.Size
-					enriched++
-					cacheUpdates = append(cacheUpdates, db.CloudFileCacheRecord{
-						StorageSlug:  "u115",
-						RemoteFileID: e.FileID,
-						ParentCID:    e.ParentCID,
-						PickCode:     e.PickCode,
-						CloudPath:    e.Path,
-						SHA1:         e.SHA1,
-						FileSize:     e.Size,
-						IsDir:        false,
-						UpdatedAt:    time.Now(),
-					})
+					for _, idx := range idxs {
+						e := &entries[idx]
+						it, ok := byName[strings.TrimSpace(e.Name)]
+						if !ok || strings.TrimSpace(it.FileID) == "" || it.IsDir {
+							continue
+						}
+						e.FileID = strings.TrimSpace(it.FileID)
+						if strings.TrimSpace(it.ParentCID) != "" {
+							e.ParentCID = strings.TrimSpace(it.ParentCID)
+						}
+						e.PickCode = strings.TrimSpace(it.PickCode)
+						e.SHA1 = strings.TrimSpace(it.SHA1)
+						e.Size = it.Size
+						enriched++
+						cacheUpdates = append(cacheUpdates, db.CloudFileCacheRecord{
+							StorageSlug:  "u115",
+							RemoteFileID: e.FileID,
+							ParentCID:    e.ParentCID,
+							PickCode:     e.PickCode,
+							CloudPath:    e.Path,
+							SHA1:         e.SHA1,
+							FileSize:     e.Size,
+							IsDir:        false,
+							UpdatedAt:    time.Now(),
+						})
+					}
 				}
-			}
-			if database != nil && len(cacheUpdates) > 0 {
-				for start := 0; start < len(cacheUpdates); start += 500 {
-					end := min(start+500, len(cacheUpdates))
-					_ = database.UpsertCloudFileCacheBatch(ctx, cacheUpdates[start:end])
+				if database != nil && len(cacheUpdates) > 0 {
+					for start := 0; start < len(cacheUpdates); start += 500 {
+						end := min(start+500, len(cacheUpdates))
+						_ = database.UpsertCloudFileCacheBatch(ctx, cacheUpdates[start:end])
+					}
 				}
 			}
 		}
@@ -942,6 +956,17 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 			return out, fmt.Errorf("115 export_dir 路径过滤不完整：%d 条路径未匹配导出根目录，%d 条缺少 FileID（已跳过并禁止本轮孤儿清理）", unmatched, missingFileID)
 		}
 		return out, nil
+	})
+	// 事前按通道能力选路：115 需健康 Cookie，光鸭需已授权；不满足时 incremental/overwrite/sync_clean 走原 ListDir，不进入目录树后事中失败。
+	gen.SetTreeCapability(func(storageSlug string) bool {
+		switch normalizeCloudStorageSlug(storageSlug) {
+		case domain.CloudSlug115:
+			return cloudClient != nil && cloudClient.HasHealthyCookieChannel()
+		case domain.CloudSlugGuangya:
+			return cloudGuangyaClient != nil && cloudGuangyaClient.HasAuth()
+		default:
+			return false
+		}
 	})
 	return gen
 }
