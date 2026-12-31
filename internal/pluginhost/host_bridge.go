@@ -339,6 +339,7 @@ func (m *Manager) HostFeatures() []string {
 			pluginsdk.HostFeatureDownloaderTrackers,
 			pluginsdk.HostFeatureDownloaderFileSelection,
 			pluginsdk.HostFeatureDownloaderTransferWarningCode,
+			pluginsdk.HostFeatureDownloaderAddSkipSystemTags,
 		)
 		if _, ok := m.caps.Downloader.(DownloaderControlGateway); ok {
 			features = append(features, pluginsdk.HostFeatureDownloaderControl)

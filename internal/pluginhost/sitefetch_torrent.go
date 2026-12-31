@@ -161,9 +161,22 @@ func executeSiteFetchTorrent(ctx context.Context, provider SiteProfileProvider, 
 	if schemaLower == "mtorrent" && (downloadURL == "" || isMTorrentGenDlTokenPath(downloadURL)) {
 		return executeMTorrentSiteFetchTorrent(ctx, limiter, profile, torrentID, downloadURL, timeout, ua, secretList)
 	}
-	// 分支 1b：实验室 API 站点：下载端点仅接受 POST JSON 换票，返回的一次性签名地址再匿名 GET 拉取 .torrent
+	// 分支 1b：实验室 API 站点：下载端点仅接受 POST JSON 换票，返回的一次性签名地址再匿名 GET 拉取 .torrent。
+	// 仅在配置了可信 API 基址或 download_url 明确命中 /torrents/{id}/download-link 时走两步换票；
+	// 普通 Web 下载地址（非 API 场景）保持通用流程，避免把可直取的种子误送换票接口。
 	if schemaLower == "piggo" {
-		return executePiggoSiteFetchTorrent(ctx, limiter, profile, torrentID, downloadURL, timeout, ua, secretList)
+		piggoHasAPI := strings.TrimSpace(profile.APIURL) != ""
+		piggoDownloadLink := false
+		if raw := strings.TrimSpace(downloadURL); raw != "" {
+			if parsed, perr := url.Parse(raw); perr == nil && parsed != nil {
+				if _, ok := extractPiggoDownloadLinkID(parsed.Path); ok {
+					piggoDownloadLink = true
+				}
+			}
+		}
+		if piggoHasAPI || piggoDownloadLink {
+			return executePiggoSiteFetchTorrent(ctx, limiter, profile, torrentID, downloadURL, timeout, ua, secretList)
+		}
 	}
 
 	// 解析站点 Web 主基址（以及可选的可信 API 基址）
@@ -832,18 +845,23 @@ func buildPiggoDownloadLinkEndpoint(apiBase *url.URL, rawDownloadURL, torrentID 
 // extractPiggoDownloadLinkID 识别 .../torrents/{id}/download-link 路径并提取数字种子 ID。
 func extractPiggoDownloadLinkID(rawPath string) (string, bool) {
 	p := strings.TrimRight(strings.TrimSpace(rawPath), "/")
+	lower := strings.ToLower(p)
 	const suffix = "/download-link"
-	if !strings.HasSuffix(p, suffix) {
+	if !strings.HasSuffix(lower, suffix) {
 		return "", false
 	}
-	before := strings.TrimSuffix(p, suffix)
+	before := p[:len(p)-len(suffix)]
 	idx := strings.LastIndex(before, "/")
 	if idx < 0 {
 		return "", false
 	}
 	id := strings.TrimSpace(before[idx+1:])
-	prefix := strings.TrimRight(strings.ToLower(before[:idx]), "/")
-	if id == "" || !strings.HasSuffix(prefix, "torrents") {
+	prefixLower := strings.ToLower(strings.TrimRight(before[:idx], "/"))
+	segment := prefixLower
+	if slash := strings.LastIndex(prefixLower, "/"); slash >= 0 {
+		segment = prefixLower[slash+1:]
+	}
+	if id == "" || segment != "torrents" {
 		return "", false
 	}
 	for _, r := range id {

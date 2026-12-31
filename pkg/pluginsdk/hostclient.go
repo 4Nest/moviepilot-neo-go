@@ -753,6 +753,13 @@ func (c *HostClient) SyncDownloaderChanges(ctx context.Context, req SyncDownload
 // 当 ctx 未设置 Deadline 时使用 DefaultLongOperationTimeout（3m）；传入带 Deadline 的 ctx 时以 ctx 为准。
 // 注意：若返回客户端超时（errors.Is(err, context.DeadlineExceeded)），宿主侧加种仍可能在后台成功，调用方应通过下载器状态确认。
 func (c *HostClient) AddTorrent(ctx context.Context, req AddTorrentRequest) (*AddTorrentResponse, error) {
+	// SkipSystemTags 会让种子脱离自动整理与死种巡检，必须对旧宿主 Fail-Closed，
+	// 避免旧宿主静默忽略该字段后误打 TORRENT_TAG。
+	if req.SkipSystemTags {
+		if err := c.requireHostFeature(ctx, HostFeatureDownloaderAddSkipSystemTags, "加种跳过系统标签"); err != nil {
+			return nil, err
+		}
+	}
 	var out AddTorrentResponse
 	if err := c.doJSONLong(ctx, http.MethodPost, "/host/v1/downloaders/add", req, &out); err != nil {
 		return nil, err
