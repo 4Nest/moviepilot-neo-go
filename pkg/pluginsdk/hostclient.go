@@ -1645,7 +1645,8 @@ func (c *HostClient) ConvertMediaIdentity(ctx context.Context, req MediaIdentity
 }
 
 // NetFetch 委托宿主代发受 SSRF 防护保护的外网 HTTP GET/POST/PUT 请求（可选走宿主全局代理，代理凭据永不出宿主，不携带站点 Cookie；需要 net:fetch 权限）。
-// 可通过 req.FollowRedirects=false 禁用重定向跟随（能力标识 HostFeatureNetFetchNoRedirect），响应头仅返回安全白名单字段（含 X-Request-Id/X-Trace-Id/CF-Ray）。
+// 可通过 req.FollowRedirects=false 禁用重定向跟随（能力标识 HostFeatureNetFetchNoRedirect），并在返回 3xx 时通过独立字段 Location 获取清洗后的跳转目标（能力标识 HostFeatureNetFetchRedirectLocation）；
+// 可通过 req.IncludeResponseCookies=true 显式 opt-in 获取独立切片字段 SetCookies（能力标识 HostFeatureNetFetchCookies）；默认响应头 Headers 严格仅返回安全白名单字段（含 X-Request-Id/X-Trace-Id/CF-Ray）。
 // 当 ctx 未设置 Deadline 时，按 req.TimeoutSeconds（宿主默认 18s、上限 30s）预留 10s 余量并与默认超时取较大值（35s~40s，且不低于 SetTimeout）；
 // 手动/交互调用方如需自定义收紧或放宽，请显式传入带 Deadline 的 ctx。
 func (c *HostClient) NetFetch(ctx context.Context, req NetFetchRequest) (*NetFetchResponse, error) {

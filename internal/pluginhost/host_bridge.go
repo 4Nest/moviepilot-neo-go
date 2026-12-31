@@ -279,6 +279,8 @@ func (m *Manager) HostFeatures() []string {
 			pluginsdk.HostFeatureNetFetchPut,
 			pluginsdk.HostFeatureNetFetchNoRedirect,
 			pluginsdk.HostFeatureNetFetchResponseHeaders,
+			pluginsdk.HostFeatureNetFetchCookies,
+			pluginsdk.HostFeatureNetFetchRedirectLocation,
 		)
 	}
 	if m.caps.Storage != nil {
@@ -2991,7 +2993,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		writeBridgeJSON(w, http.StatusOK, res)
+		writeBridgeJSON(w, http.StatusOK, sanitizeNetFetchResponse(req, res))
 	}))
 
 	mux.HandleFunc("/host/v1/metadata/douban/", withAuth(pluginsdk.PermMetadataRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
@@ -5807,4 +5809,103 @@ func sanitizeSiteUserDataRefreshResponse(res *pluginsdk.SiteUserDataRefreshRespo
 		out.Results = cleanResults
 	}
 	return out
+}
+
+// hasHTTPHeaderControlChar 检测字符串是否包含 CR/LF 或任意 ASCII 控制字符（0x00-0x1F、0x7F）。
+func hasHTTPHeaderControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// SanitizeNetFetchSetCookies 按安全护栏逐条清洗上游 Set-Cookie 响应头：
+// 拒绝含 CR/LF 或控制字符及超过单条 4 KiB 上限的值，过滤空值，并限制最多返回 64 条。
+func SanitizeNetFetchSetCookies(rawValues []string) []string {
+	if len(rawValues) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(rawValues), pluginsdk.MaxNetFetchSetCookies))
+	for _, raw := range rawValues {
+		if len(out) >= pluginsdk.MaxNetFetchSetCookies {
+			break
+		}
+		if hasHTTPHeaderControlChar(raw) {
+			continue
+		}
+		v := strings.TrimSpace(raw)
+		if v == "" || len(v) > pluginsdk.MaxNetFetchSetCookieBytes {
+			continue
+		}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// SanitizeNetFetchLocation 清洗禁跟随 3xx 场景下返回的 Location 响应头：
+// 过滤控制字符/CR/LF、限制 4 KiB 上限、仅放行相对路径或 http(s) URL，并剥离 URL 中的 userinfo 凭据。
+func SanitizeNetFetchLocation(raw string) string {
+	if raw == "" || hasHTTPHeaderControlChar(raw) {
+		return ""
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > pluginsdk.MaxNetFetchLocationBytes {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	if u.Scheme != "" {
+		if (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Opaque != "" || u.Host == "" {
+			return ""
+		}
+	}
+	if u.User != nil {
+		u.User = nil
+		cleaned := u.String()
+		if cleaned == "" || len(cleaned) > pluginsdk.MaxNetFetchLocationBytes || hasHTTPHeaderControlChar(cleaned) {
+			return ""
+		}
+		return cleaned
+	}
+	return trimmed
+}
+
+// sanitizeNetFetchResponse 为 /host/v1/net/fetch 桥接出口提供防线纵深守卫：
+// 强制保证敏感头绝不混入 Headers、未 opt-in 不返回 SetCookies、仅禁跟随 3xx 返回清洗后的 Location。
+func sanitizeNetFetchResponse(req pluginsdk.NetFetchRequest, resp *pluginsdk.NetFetchResponse) *pluginsdk.NetFetchResponse {
+	if resp == nil {
+		return nil
+	}
+	cp := *resp
+	if len(resp.Headers) > 0 {
+		filtered := make(map[string]string, len(resp.Headers))
+		for k, v := range resp.Headers {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "set-cookie", "cookie", "authorization", "proxy-authorization", "location":
+				continue
+			default:
+				filtered[k] = v
+			}
+		}
+		cp.Headers = filtered
+	}
+	if req.IncludeResponseCookies {
+		cp.SetCookies = SanitizeNetFetchSetCookies(resp.SetCookies)
+	} else {
+		cp.SetCookies = nil
+	}
+	if !req.ShouldFollowRedirects() && resp.StatusCode >= 300 && resp.StatusCode <= 399 {
+		cp.Location = SanitizeNetFetchLocation(resp.Location)
+	} else {
+		cp.Location = ""
+	}
+	return &cp
 }

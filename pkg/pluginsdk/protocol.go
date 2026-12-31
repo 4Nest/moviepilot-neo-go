@@ -57,6 +57,15 @@ const (
 // MaxNetFetchResponseBytes 为宿主 /host/v1/net/fetch 单次允许读取的上游响应体最大字节数（8 MiB）。
 const MaxNetFetchResponseBytes int64 = 8 << 20
 
+// MaxNetFetchSetCookies 为宿主 /host/v1/net/fetch 单次响应允许返回的最大 Set-Cookie 条数上限。
+const MaxNetFetchSetCookies = 64
+
+// MaxNetFetchSetCookieBytes 为宿主 /host/v1/net/fetch 单条 Set-Cookie 值的最大字节上限（4 KiB）。
+const MaxNetFetchSetCookieBytes = 4 << 10
+
+// MaxNetFetchLocationBytes 为宿主 /host/v1/net/fetch 禁跟随 3xx 场景下清洗后 Location 的最大字节上限（4 KiB）。
+const MaxNetFetchLocationBytes = 4 << 10
+
 // APIResponse 是 MoviePilot 插件动作标准响应信封。
 type APIResponse struct {
 	Success bool   `json:"success"`
@@ -133,6 +142,10 @@ const (
 	HostFeatureNetFetchNoRedirect = "net.fetch.no_redirect.v1"
 	// HostFeatureNetFetchResponseHeaders 表示宿主 /host/v1/net/fetch 响应头白名单包含安全诊断头（X-Request-Id、X-Trace-Id、CF-Ray）。
 	HostFeatureNetFetchResponseHeaders = "net.fetch.response_headers.v1"
+	// HostFeatureNetFetchCookies 表示宿主 /host/v1/net/fetch 支持 NetFetchRequest.IncludeResponseCookies=true 显式 opt-in 返回响应 SetCookies 列表。
+	HostFeatureNetFetchCookies = "net.fetch.cookies.v1"
+	// HostFeatureNetFetchRedirectLocation 表示宿主 /host/v1/net/fetch 在 FollowRedirects=false 且返回 3xx 时返回清洗后的 Location 字段。
+	HostFeatureNetFetchRedirectLocation = "net.fetch.redirect_location.v1"
 	HostFeatureStorageBridge           = "storage.bridge.v1"
 	HostFeatureStorageDelete              = "storage.delete.v1"
 	// HostFeatureStorageMove 表示宿主支持 POST /host/v1/storage/move 受控本地文件/目录移动（需独立高危权限 storage:move）。
@@ -1073,13 +1086,14 @@ type MediaSearchResponse struct {
 
 // NetFetchRequest 请求宿主代发受控外网 HTTP 请求（SSRF 护栏，可选复用宿主全局代理，不携带站点 Cookie，需 net:fetch 权限）。
 type NetFetchRequest struct {
-	Method          string            `json:"method,omitempty"` // GET | POST | PUT（缺省为 GET）
-	URL             string            `json:"url"`
-	Headers         map[string]string `json:"headers,omitempty"`
-	Body            string            `json:"body,omitempty"`
-	UseProxy        bool              `json:"use_proxy,omitempty"`
-	TimeoutSeconds  int               `json:"timeout_seconds,omitempty"`
-	FollowRedirects *bool             `json:"follow_redirects,omitempty"` // nil 或 true 时跟随最多 5 次重定向；false 时不跟随并直接返回 3xx 响应
+	Method                 string            `json:"method,omitempty"` // GET | POST | PUT（缺省为 GET）
+	URL                    string            `json:"url"`
+	Headers                map[string]string `json:"headers,omitempty"`
+	Body                   string            `json:"body,omitempty"`
+	UseProxy               bool              `json:"use_proxy,omitempty"`
+	TimeoutSeconds         int               `json:"timeout_seconds,omitempty"`
+	FollowRedirects        *bool             `json:"follow_redirects,omitempty"`         // nil 或 true 时跟随最多 5 次重定向；false 时不跟随并直接返回 3xx 响应
+	IncludeResponseCookies bool              `json:"include_response_cookies,omitempty"` // 默认 false；显式为 true 时在响应 SetCookies 中逐条返回上游 Set-Cookie（绝不混入 Headers）
 }
 
 // ShouldFollowRedirects 返回本次外网代发请求是否跟随 HTTP 重定向（缺省或显式为 true 时跟随）。
@@ -1092,6 +1106,8 @@ type NetFetchResponse struct {
 	StatusCode  int               `json:"status_code"`
 	ContentType string            `json:"content_type,omitempty"`
 	Headers     map[string]string `json:"headers,omitempty"`
+	SetCookies  []string          `json:"set_cookies,omitempty"` // 仅在 req.IncludeResponseCookies=true 时按安全护栏逐条返回上游 Set-Cookie
+	Location    string            `json:"location,omitempty"`    // 仅在 req.FollowRedirects=false 且返回 3xx 时返回清洗后的 Location（剥离 userinfo）
 	Body        string            `json:"body"`
 }
 

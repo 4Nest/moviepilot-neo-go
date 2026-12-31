@@ -45,9 +45,29 @@ func (d *demo) Manifest() pluginsdk.Manifest {
 	}
 }
 
-func (d *demo) Init(_ context.Context, _ *pluginsdk.HostClient, req pluginsdk.InitRequest) (*pluginsdk.InitResponse, error) {
+func (d *demo) Init(ctx context.Context, host *pluginsdk.HostClient, req pluginsdk.InitRequest) (*pluginsdk.InitResponse, error) {
 	if req.Reason != pluginsdk.InitReasonStartup {
 		return &pluginsdk.InitResponse{OK: false, Message: "unexpected init reason: " + req.Reason}, nil
+	}
+	for _, feat := range []string{
+		pluginsdk.HostFeatureNetFetchCookies,
+		pluginsdk.HostFeatureNetFetchRedirectLocation,
+	} {
+		if !req.HasHostFeature(feat) {
+			return &pluginsdk.InitResponse{OK: false, Message: "missing init host feature: " + feat}, nil
+		}
+	}
+	caps, err := host.GetHostCapabilities(ctx)
+	if err != nil {
+		return &pluginsdk.InitResponse{OK: false, Message: "get capabilities failed: " + err.Error()}, nil
+	}
+	for _, feat := range []string{
+		pluginsdk.HostFeatureNetFetchCookies,
+		pluginsdk.HostFeatureNetFetchRedirectLocation,
+	} {
+		if !caps.HasFeature(feat) {
+			return &pluginsdk.InitResponse{OK: false, Message: "missing capabilities feature: " + feat}, nil
+		}
 	}
 	return &pluginsdk.InitResponse{OK: true, Enabled: true}, nil
 }
