@@ -178,6 +178,9 @@ const (
 	// Transmission、rTorrent 及 qBittorrent >= 5.1（Web API >= 2.11.4，经 /api/v2/torrents/info?includeTrackers=true）快照返回全量脱敏 trackers；
 	// 旧版 qBittorrent 快照平稳回退单条 info.tracker；GetDownloadContext 仅对命中下载历史行的任务按需补查全量 trackers。
 	HostFeatureDownloaderTrackers = "downloader.trackers.v1"
+	// HostFeatureDownloaderFileSelection 表示下载器快照零额外 RPC 暴露部分勾选与整包完整度字段（total_size / selected_size / has_unwanted_files / all_files_complete），
+	// 且 TransferTorrent 默认继承源下载器的未勾选文件状态。
+	HostFeatureDownloaderFileSelection = "downloader.file_selection.v1"
 	// HostFeatureEventDownloadAddedContext 表示 download.added 事件携带脱敏站点名、媒体类型、题材 ID 及规范媒体身份上下文（零额外阻塞 IO）。
 	HostFeatureEventDownloadAddedContext = "event.download_added.context.v1"
 	// HostFeatureEventDownloadAddedTitleFallback 表示 download.added 事件支持 title_is_fallback 标记，
@@ -443,6 +446,10 @@ type KVEntry struct {
 //   - infohash_v1 (string, 可选): 规范化小写 40 位 BitTorrent v1 InfoHash（空值省略）
 //   - infohash_v2 (string, 可选): 规范化小写 64 位 BitTorrent v2 SHA-256 InfoHash（空值省略）
 //   - name (string), size (int64), progress (float64, 0~100), ratio (float64)
+//   - total_size (int64, 可选, 整包字节总数；metadata 未就绪或未知时省略)
+//   - selected_size (int64, 可选, 已勾选文件字节数；0 表示全不选，未知时省略；能力位 downloader.file_selection.v1)
+//   - has_unwanted_files (bool, 可选, 是否存在未勾选的非零字节文件；未知时省略；能力位 downloader.file_selection.v1)
+//   - all_files_complete (bool, 可选, 整包所有文件是否均已完整下载；未知时省略；能力位 downloader.file_selection.v1)
 //   - state (string): 兼容归一化状态（downloading | seeding | paused | stalled；历史兼容下 qB stalledUP 仍映射为 stalled）
 //   - raw_state (string): 下载器原始状态字符串（如 qBittorrent 的 queuedDL/stalledUP/stalledDL/pausedDL/uploading，
 //     Transmission 的 download_pending/downloading/seed_pending/seeding/stopped，rTorrent 的 started/complete/stopped）

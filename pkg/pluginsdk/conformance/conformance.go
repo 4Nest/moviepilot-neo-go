@@ -156,6 +156,7 @@ func Run(ctx context.Context, pluginDir string, opts Options) (*Report, error) {
 	mockFeatures := []string{
 		pluginsdk.HostFeatureCapabilitiesEndpoint,
 		pluginsdk.HostFeatureCrossPluginRPC,
+		pluginsdk.HostFeatureDownloaderFileSelection,
 		pluginsdk.HostFeatureLibraryLite,
 		pluginsdk.HostFeatureMediaRecognize,
 		pluginsdk.HostFeatureMediaRecognizeIdentity,

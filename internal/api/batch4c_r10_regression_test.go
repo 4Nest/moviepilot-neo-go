@@ -177,6 +177,10 @@ func (d *batch4CStubDownloader) ExportTorrent(_ context.Context, _ string) ([]by
 	return []byte("d4:infod6:lengthi1e4:name1:aee"), nil
 }
 
+func (d *batch4CStubDownloader) GetTorrentFiles(_ context.Context, _ string) ([]downloader.TorrentFile, error) {
+	return []downloader.TorrentFile{{Index: 0, Name: "a", Size: 1, Progress: 100, Priority: 1, Wanted: true}}, nil
+}
+
 func (d *batch4CStubDownloader) StopTorrents(_ context.Context, hashes []string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()

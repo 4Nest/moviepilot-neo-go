@@ -17,7 +17,7 @@ import (
 const transmissionSessionHeader = "X-Transmission-Session-Id"
 
 var transmissionTorrentFields = []string{
-	"id", "name", "status", "labels", "hashString", "totalSize", "percentDone",
+	"id", "name", "status", "labels", "hashString", "totalSize", "sizeWhenDone", "percentDone",
 	"addedDate", "leftUntilDone", "rateDownload", "rateUpload", "uploadRatio",
 	"uploadedEver", "downloadedEver", "downloadDir", "error", "errorString",
 	"doneDate", "activityDate", "secondsSeeding", "trackerStats",
@@ -219,6 +219,7 @@ type trRawTorrent struct {
 	Labels             []string `json:"labels"`
 	HashString         string   `json:"hashString"`
 	TotalSize          int64    `json:"totalSize"`
+	SizeWhenDone       *int64   `json:"sizeWhenDone"`
 	LeftUntilDone      int64    `json:"leftUntilDone"`
 	PercentDone        float64  `json:"percentDone"`
 	AddedDate          int64    `json:"addedDate"`
@@ -269,7 +270,33 @@ func trStatusName(code int) string {
 func (t *TransmissionClient) rawToItem(r trRawTorrent) TorrentItem {
 	rawState := trStatusName(r.Status)
 	pct := progressRatioToPercent(r.PercentDone)
-	completedBytes := max(int64(0), r.TotalSize-r.LeftUntilDone)
+	var (
+		completedBytes   int64
+		totalSize        int64
+		selectedSize     *int64
+		hasUnwantedFiles *bool
+		allFilesComplete *bool
+	)
+	if r.TotalSize > 0 {
+		totalSize = r.TotalSize
+	}
+	if r.SizeWhenDone != nil {
+		sel := max(int64(0), *r.SizeWhenDone)
+		if sel > 0 {
+			completedBytes = max(int64(0), sel-r.LeftUntilDone)
+		} else {
+			completedBytes = 0
+		}
+		if r.TotalSize > 0 {
+			selectedSize = &sel
+			unwanted := sel < r.TotalSize
+			hasUnwantedFiles = &unwanted
+			allDone := !unwanted && r.LeftUntilDone == 0 && r.PercentDone >= 1.0
+			allFilesComplete = &allDone
+		}
+	} else {
+		completedBytes = max(int64(0), r.TotalSize-r.LeftUntilDone)
+	}
 	isPaused := r.Status == 0
 	isCompleted := r.Status == 5 || r.Status == 6 || (r.Status == 0 && r.PercentDone >= 1.0)
 	isStalled := !isCompleted && !isPaused && (r.Error != 0 || (r.Status == 4 && r.RateDownload == 0))
@@ -328,7 +355,11 @@ func (t *TransmissionClient) rawToItem(r trRawTorrent) TorrentItem {
 		Hash:          NormalizeHash(r.HashString),
 		Name:          r.Name,
 		Size:          r.TotalSize,
+		TotalSize:     totalSize,
+		SelectedSize:  selectedSize,
 		Completed:     completedBytes,
+		HasUnwantedFiles: hasUnwantedFiles,
+		AllFilesComplete: allFilesComplete,
 		Progress:      pct,
 		State:         normState,
 		RawState:      rawState,
@@ -425,6 +456,9 @@ func (t *TransmissionClient) AddTorrent(ctx context.Context, opts AddOptions) (*
 	}
 	if opts.Cookie != "" {
 		args["cookies"] = opts.Cookie
+	}
+	if unwanted := sanitizeTRFileIndices(opts.UnwantedFiles); len(unwanted) > 0 {
+		args["files-unwanted"] = unwanted
 	}
 
 	switch {
@@ -757,16 +791,35 @@ func (t *TransmissionClient) SetWantedFiles(ctx context.Context, hash string, wa
 		return &DriverError{Driver: TypeTransmission, Message: "缺少种子 hash"}
 	}
 	args := map[string]any{"ids": []string{nh}}
-	if len(wantedIDs) > 0 {
-		args["files-wanted"] = wantedIDs
+	if cleanWanted := sanitizeTRFileIndices(wantedIDs); len(cleanWanted) > 0 {
+		args["files-wanted"] = cleanWanted
 	}
-	if len(unwantedIDs) > 0 {
-		args["files-unwanted"] = unwantedIDs
+	if cleanUnwanted := sanitizeTRFileIndices(unwantedIDs); len(cleanUnwanted) > 0 {
+		args["files-unwanted"] = cleanUnwanted
 	}
 	if len(args) == 1 {
 		return nil
 	}
 	return t.callRPC(ctx, "torrent-set", args, nil)
+}
+
+func sanitizeTRFileIndices(raw []int) []int {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(raw))
+	out := make([]int, 0, len(raw))
+	for _, idx := range raw {
+		if idx < 0 {
+			continue
+		}
+		if _, dup := seen[idx]; dup {
+			continue
+		}
+		seen[idx] = struct{}{}
+		out = append(out, idx)
+	}
+	return out
 }
 
 // Reannounce 触发种子 Tracker 强制汇报。

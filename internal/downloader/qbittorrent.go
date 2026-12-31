@@ -449,6 +449,7 @@ type qbRawTorrent struct {
 	Name          string         `json:"name"`
 	Size          int64          `json:"size"`
 	TotalSize     int64          `json:"total_size"`
+	AmountLeft    int64          `json:"amount_left"`
 	Completed     int64          `json:"completed"`
 	Progress      float64        `json:"progress"`
 	State         string         `json:"state"`
@@ -562,6 +563,23 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 	if size <= 0 {
 		size = r.TotalSize
 	}
+	var (
+		totalSize        int64
+		selectedSize     *int64
+		hasUnwantedFiles *bool
+		allFilesComplete *bool
+	)
+	if r.TotalSize > 0 {
+		totalSize = r.TotalSize
+		if r.Size >= 0 {
+			sel := r.Size
+			selectedSize = &sel
+			unwanted := r.Size < r.TotalSize
+			hasUnwantedFiles = &unwanted
+			allDone := !unwanted && r.AmountLeft == 0 && r.Progress >= 1.0
+			allFilesComplete = &allDone
+		}
+	}
 	rawState := strings.TrimSpace(r.State)
 	paused := isQBPausedState(rawState)
 	completed := pct >= 100 || isQBSeedingState(rawState) || (r.CompletionOn > 0 && r.Progress >= 1.0)
@@ -588,7 +606,11 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 		InfoHashV2:           NormalizeHash(r.InfohashV2),
 		Name:                 r.Name,
 		Size:                 size,
+		TotalSize:            totalSize,
+		SelectedSize:         selectedSize,
 		Completed:            r.Completed,
+		HasUnwantedFiles:     hasUnwantedFiles,
+		AllFilesComplete:     allFilesComplete,
 		Progress:             pct,
 		State:                normState,
 		RawState:             rawState,

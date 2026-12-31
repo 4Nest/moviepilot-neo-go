@@ -694,29 +694,60 @@ func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([
 
 		isPaused := state == 0
 		isCompleted := complete == 1
-		// rTorrent 的 d.complete 仅在整包 100% 块全部下完时为 1；当部分文件被置为 priority=0 时，
-		// 若已有进度且下载速率归零，检查 f.multicall 中全部 Wanted 文件是否均已 100% 完成，避免部分选文件种子永久卡在未整理/死种状态。
-		if !isCompleted && completed > 0 && dlRate == 0 && hash != "" {
+		var (
+			totalSizeField   int64
+			selectedSize     *int64
+			hasUnwantedFiles *bool
+			allFilesComplete *bool
+		)
+		if totalSize > 0 {
+			totalSizeField = totalSize
+		}
+		if isCompleted && totalSize > 0 {
+			sel := totalSize
+			unwanted := false
+			allDone := true
+			selectedSize = &sel
+			hasUnwantedFiles = &unwanted
+			allFilesComplete = &allDone
+		} else if !isCompleted && completed > 0 && dlRate == 0 && hash != "" {
+			// rTorrent 的 d.complete 仅在整包 100% 块全部下完时为 1；当部分文件被置为 priority=0 时，
+			// 若已有进度且下载速率归零，检查 f.multicall 中全部 Wanted 文件是否均已 100% 完成，避免部分选文件种子永久卡在未整理/死种状态。
 			if files, ferr := r.GetTorrentFiles(ctx, hash); ferr == nil && len(files) > 0 {
 				hasWanted := false
 				hasUnwanted := false
 				allWantedDone := true
+				var wantedSize int64
 				for _, f := range files {
 					if !f.Wanted {
 						hasUnwanted = true
 						continue
 					}
 					hasWanted = true
+					if f.Size > 0 {
+						wantedSize += f.Size
+					}
 					if f.Size > 0 && f.Progress < 100 {
 						allWantedDone = false
-						break
 					}
 				}
 				if hasUnwanted && hasWanted && allWantedDone {
 					isCompleted = true
 					progress = 100
 				}
+				if totalSize > 0 {
+					sel := wantedSize
+					selectedSize = &sel
+					unwanted := hasUnwanted
+					hasUnwantedFiles = &unwanted
+					allDone := !hasUnwanted && completed >= totalSize
+					allFilesComplete = &allDone
+				}
 			}
+		}
+		if totalSize > 0 && allFilesComplete == nil {
+			allDone := false
+			allFilesComplete = &allDone
 		}
 		isStalled := !isCompleted && !isPaused && dlRate == 0
 
@@ -764,10 +795,14 @@ func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([
 		out = append(out, TorrentItem{
 			Downloader:    r.cfg.Name,
 			Hash:          hash,
-			Name:          name,
-			Size:          totalSize,
-			Completed:     completed,
-			Progress:      progress,
+			Name:             name,
+			Size:             totalSize,
+			TotalSize:        totalSizeField,
+			SelectedSize:     selectedSize,
+			Completed:        completed,
+			HasUnwantedFiles: hasUnwantedFiles,
+			AllFilesComplete: allFilesComplete,
+			Progress:         progress,
 			State:         normState,
 			RawState:      rawState,
 			SavePath:      directory,

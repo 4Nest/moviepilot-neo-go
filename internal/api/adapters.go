@@ -1153,6 +1153,18 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 				if infoHashV2 := downloader.NormalizeHash(t.InfoHashV2); infoHashV2 != "" {
 					row["infohash_v2"] = infoHashV2
 				}
+				if t.TotalSize > 0 {
+					row["total_size"] = t.TotalSize
+				}
+				if t.SelectedSize != nil {
+					row["selected_size"] = *t.SelectedSize
+				}
+				if t.HasUnwantedFiles != nil {
+					row["has_unwanted_files"] = *t.HasUnwantedFiles
+				}
+				if t.AllFilesComplete != nil {
+					row["all_files_complete"] = *t.AllFilesComplete
+				}
 				torrents = append(torrents, row)
 			}
 			snap.Torrents = torrents
@@ -2137,6 +2149,206 @@ func (a *pluginDownloaderAdapter) AddTorrent(ctx context.Context, req pluginsdk.
 	return out, nil
 }
 
+// transferTargetFilesPollDelays 控制跨下载器转种在临时暂停入种后等待目标种子文件清单就绪的短退避序列（包内变量便于单测加速）。
+var transferTargetFilesPollDelays = []time.Duration{
+	0,
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	800 * time.Millisecond,
+	1200 * time.Millisecond,
+}
+
+func pollTargetTorrentFiles(ctx context.Context, drv downloader.Downloader, hash string) ([]downloader.TorrentFile, error) {
+	if drv == nil || strings.TrimSpace(hash) == "" {
+		return nil, errors.New("缺少目标种子 hash")
+	}
+	var lastErr error
+	for _, delay := range transferTargetFilesPollDelays {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		files, err := drv.GetTorrentFiles(ctx, hash)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if len(files) > 0 {
+			return files, nil
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("等待目标下载器文件清单超时")
+}
+
+func normalizeTransferFilePath(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	s = strings.TrimLeft(s, "/")
+	if s == "" {
+		return ""
+	}
+	clean := path.Clean("/" + s)
+	clean = strings.TrimPrefix(clean, "/")
+	if clean == "" || clean == "." {
+		return ""
+	}
+	return clean
+}
+
+func stripFirstTransferPathSegment(norm string) string {
+	if idx := strings.IndexByte(norm, '/'); idx >= 0 && idx+1 < len(norm) {
+		return norm[idx+1:]
+	}
+	return ""
+}
+
+// mapSourceUnwantedFilesToTarget 将源下载器的未勾选文件安全映射到目标下载器的文件索引。
+// 优先按归一化相对路径（兼容首段顶层目录前缀差异）精确匹配；仅当存在路径未命中且双方文件总数与逐项 Size 完全一致时回退按顺序索引映射。
+func mapSourceUnwantedFilesToTarget(srcFiles []downloader.TorrentFile, srcUnwantedPositions []int, dstFiles []downloader.TorrentFile) ([]int, error) {
+	if len(srcUnwantedPositions) == 0 {
+		return nil, nil
+	}
+	if len(dstFiles) == 0 {
+		return nil, errors.New("目标种子文件清单为空")
+	}
+
+	type dstEntry struct {
+		pos     int
+		index   int
+		size    int64
+		norm    string
+		trimmed string
+	}
+	dstEntries := make([]dstEntry, len(dstFiles))
+	fullMap := make(map[string][]int, len(dstFiles))
+	trimMap := make(map[string][]int, len(dstFiles))
+	for i, f := range dstFiles {
+		norm := normalizeTransferFilePath(f.Name)
+		trimmed := stripFirstTransferPathSegment(norm)
+		dstEntries[i] = dstEntry{
+			pos:     i,
+			index:   f.Index,
+			size:    f.Size,
+			norm:    norm,
+			trimmed: trimmed,
+		}
+		if norm != "" {
+			fullMap[norm] = append(fullMap[norm], i)
+		}
+		if trimmed != "" {
+			trimMap[trimmed] = append(trimMap[trimmed], i)
+		}
+	}
+
+	usedDstPos := make(map[int]bool, len(srcUnwantedPositions))
+	pickCandidate := func(cands []int, wantSize int64) (int, bool) {
+		var avail []int
+		for _, p := range cands {
+			if !usedDstPos[p] {
+				avail = append(avail, p)
+			}
+		}
+		if len(avail) == 0 {
+			return -1, false
+		}
+		if len(avail) == 1 {
+			return avail[0], true
+		}
+		var sizeMatches []int
+		for _, p := range avail {
+			if dstEntries[p].size == wantSize {
+				sizeMatches = append(sizeMatches, p)
+			}
+		}
+		if len(sizeMatches) == 1 {
+			return sizeMatches[0], true
+		}
+		return -1, false
+	}
+
+	mapped := make([]int, 0, len(srcUnwantedPositions))
+	var unmatchedSrcPositions []int
+	for _, srcPos := range srcUnwantedPositions {
+		sf := srcFiles[srcPos]
+		normSrc := normalizeTransferFilePath(sf.Name)
+		trimSrc := stripFirstTransferPathSegment(normSrc)
+
+		matchedPos := -1
+		if normSrc != "" {
+			if p, ok := pickCandidate(fullMap[normSrc], sf.Size); ok {
+				matchedPos = p
+			} else if p, ok := pickCandidate(trimMap[normSrc], sf.Size); ok {
+				matchedPos = p
+			}
+		}
+		if matchedPos < 0 && trimSrc != "" {
+			if p, ok := pickCandidate(fullMap[trimSrc], sf.Size); ok {
+				matchedPos = p
+			} else if p, ok := pickCandidate(trimMap[trimSrc], sf.Size); ok {
+				matchedPos = p
+			}
+		}
+		if matchedPos >= 0 {
+			usedDstPos[matchedPos] = true
+			if dstEntries[matchedPos].index >= 0 {
+				mapped = append(mapped, dstEntries[matchedPos].index)
+			} else {
+				return nil, errors.New("目标文件索引非法")
+			}
+		} else {
+			unmatchedSrcPositions = append(unmatchedSrcPositions, srcPos)
+		}
+	}
+
+	if len(unmatchedSrcPositions) > 0 {
+		sameLayout := len(srcFiles) == len(dstFiles)
+		if sameLayout {
+			for i := range srcFiles {
+				if srcFiles[i].Size != dstFiles[i].Size {
+					sameLayout = false
+					break
+				}
+			}
+		}
+		if !sameLayout {
+			return nil, fmt.Errorf("目标文件清单与源端路径不匹配（源 %d 文件 / 目标 %d 文件），无法安全回退按索引映射", len(srcFiles), len(dstFiles))
+		}
+		for _, srcPos := range unmatchedSrcPositions {
+			if srcPos < 0 || srcPos >= len(dstFiles) || usedDstPos[srcPos] || dstFiles[srcPos].Index < 0 {
+				return nil, errors.New("目标文件索引回退对齐失败")
+			}
+			usedDstPos[srcPos] = true
+			mapped = append(mapped, dstFiles[srcPos].Index)
+		}
+	}
+
+	seen := make(map[int]struct{}, len(mapped))
+	out := make([]int, 0, len(mapped))
+	for _, idx := range mapped {
+		if idx < 0 {
+			continue
+		}
+		if _, dup := seen[idx]; dup {
+			continue
+		}
+		seen[idx] = struct{}{}
+		out = append(out, idx)
+	}
+	sort.Ints(out)
+	if len(out) == 0 {
+		return nil, errors.New("未能映射出有效的目标未勾选文件索引")
+	}
+	return out, nil
+}
+
 func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req pluginsdk.TransferTorrentRequest) (*pluginsdk.TransferTorrentResponse, error) {
 	if a.dl == nil {
 		return nil, pluginhost.ErrDownloaderUnavailable
@@ -2193,6 +2405,41 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 		return nil, errors.New("源下载器导出的种子数据格式无效")
 	}
 
+	// 在 StopSource 之前读取源端文件勾选状态；失败直接 Fail-Closed 中止，绝不误停源种或静默降级为整包全选。
+	srcFiles, ferr := srcDrv.GetTorrentFiles(ctx, srcActualHash)
+	if ferr != nil {
+		cleanErr := pluginhost.SanitizeDownloaderBridgeError(ferr.Error())
+		if cleanErr == "" {
+			cleanErr = "未知错误"
+		}
+		return nil, fmt.Errorf("读取源下载器 %s 文件列表失败: %s", srcName, cleanErr)
+	}
+	var (
+		srcUnwantedPositions []int
+		srcUnwantedIndices   []int
+		seenUnwantedIdx      map[int]struct{}
+	)
+	for i, f := range srcFiles {
+		if !f.Wanted || f.Priority == 0 {
+			srcUnwantedPositions = append(srcUnwantedPositions, i)
+			if f.Index >= 0 {
+				if seenUnwantedIdx == nil {
+					seenUnwantedIdx = make(map[int]struct{})
+				}
+				if _, dup := seenUnwantedIdx[f.Index]; !dup {
+					seenUnwantedIdx[f.Index] = struct{}{}
+					srcUnwantedIndices = append(srcUnwantedIndices, f.Index)
+				}
+			}
+		}
+	}
+	hasSourceUnwanted := len(srcUnwantedPositions) > 0
+	useAtomicTRUnwanted := hasSourceUnwanted &&
+		dstDrv.Type() == downloader.TypeTransmission &&
+		!downloader.TorrentHasPadFiles(rawTorrent) &&
+		len(srcUnwantedIndices) == len(srcUnwantedPositions)
+	needPostSelect := hasSourceUnwanted && !useAtomicTRUnwanted
+
 	sourceStopped := false
 	if req.StopSource {
 		if err := srcDrv.StopTorrents(ctx, []string{srcActualHash}); err != nil {
@@ -2201,7 +2448,7 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 		sourceStopped = true
 	}
 
-	addRes, err := dstDrv.AddTorrent(ctx, downloader.AddOptions{
+	addOpts := downloader.AddOptions{
 		TorrentBytes: rawTorrent,
 		FileName:     srcActualHash + ".torrent",
 		SavePath:     cleanSavePath,
@@ -2210,7 +2457,15 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 		Paused:       req.Paused,
 		SkipChecking: req.SkipChecking,
 		AutoTMM:      req.AutoTMM,
-	})
+	}
+	if useAtomicTRUnwanted {
+		addOpts.UnwantedFiles = srcUnwantedIndices
+	} else if needPostSelect {
+		// 非原子排除路径（qB/rT 或含 .pad 文件的 Hybrid 种子）强制临时暂停入种，先设文件优先级再校验/启动，杜绝抢跑重下与重复 leech。
+		addOpts.Paused = true
+	}
+
+	addRes, err := dstDrv.AddTorrent(ctx, addOpts)
 	if err != nil {
 		if sourceStopped {
 			resumeCtx := ctx
@@ -2247,8 +2502,37 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 		}
 	}
 
+	postSelectFailed := false
+	if hasSourceUnwanted && alreadyExists {
+		warnings = append(warnings, "目标种子已存在，未覆盖其现有文件勾选状态")
+	} else if needPostSelect {
+		dstFiles, pollErr := pollTargetTorrentFiles(ctx, dstDrv, targetHash)
+		if pollErr != nil {
+			postSelectFailed = true
+			cleanErr := pluginhost.SanitizeDownloaderBridgeError(pollErr.Error())
+			if cleanErr == "" {
+				cleanErr = "未知错误"
+			}
+			warnings = append(warnings, fmt.Sprintf("种子已添加至目标下载器 %s，但获取目标文件清单失败（%s），目标种子已保持暂停、未自动启动", dstName, cleanErr))
+		} else if dstUnwantedIDs, mapErr := mapSourceUnwantedFilesToTarget(srcFiles, srcUnwantedPositions, dstFiles); mapErr != nil {
+			postSelectFailed = true
+			cleanErr := pluginhost.SanitizeDownloaderBridgeError(mapErr.Error())
+			if cleanErr == "" {
+				cleanErr = "未知错误"
+			}
+			warnings = append(warnings, fmt.Sprintf("种子已添加至目标下载器 %s，但对齐源端未勾选文件失败（%s），目标种子已保持暂停、未自动启动", dstName, cleanErr))
+		} else if setErr := dstDrv.SetWantedFiles(ctx, targetHash, nil, dstUnwantedIDs); setErr != nil {
+			postSelectFailed = true
+			cleanErr := pluginhost.SanitizeDownloaderBridgeError(setErr.Error())
+			if cleanErr == "" {
+				cleanErr = "未知错误"
+			}
+			warnings = append(warnings, fmt.Sprintf("种子已添加至目标下载器 %s，但应用源端文件勾选失败（%s），目标种子已保持暂停、未自动启动", dstName, cleanErr))
+		}
+	}
+
 	rechecked := false
-	if req.Recheck && targetHash != "" {
+	if !postSelectFailed && req.Recheck && targetHash != "" {
 		if err := downloader.RecheckTorrents(ctx, dstDrv, []string{targetHash}); err != nil {
 			if errors.Is(err, downloader.ErrActionUnsupported) {
 				warnings = append(warnings, fmt.Sprintf("种子已添加至目标下载器 %s，但目标驱动不支持显式 recheck", dstName))
@@ -2264,6 +2548,17 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 			rechecked = true
 		}
 	}
+
+	if !postSelectFailed && needPostSelect && !alreadyExists && !req.Paused && targetHash != "" {
+		if startErr := dstDrv.StartTorrents(ctx, []string{targetHash}); startErr != nil {
+			cleanErr := pluginhost.SanitizeDownloaderBridgeError(startErr.Error())
+			if cleanErr == "" {
+				cleanErr = "未知错误"
+			}
+			warnings = append(warnings, fmt.Sprintf("种子已添加至目标下载器 %s 并已继承文件勾选，但恢复启动失败: %s", dstName, cleanErr))
+		}
+	}
+
 	if len(warnings) > 0 {
 		message = strings.Join(warnings, "；")
 	}

@@ -44,6 +44,10 @@ func (s *issue425NoRecheckStub) ExportTorrent(_ context.Context, _ string) ([]by
 	return []byte("d4:infod6:lengthi1024e4:name17:Sample.Movie.2026ee"), nil
 }
 
+func (s *issue425NoRecheckStub) GetTorrentFiles(_ context.Context, _ string) ([]downloader.TorrentFile, error) {
+	return []downloader.TorrentFile{{Index: 0, Name: "Sample.Movie.2026", Size: 1024, Progress: 100, Priority: 1, Wanted: true}}, nil
+}
+
 func (s *issue425NoRecheckStub) StopTorrents(_ context.Context, hashes []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

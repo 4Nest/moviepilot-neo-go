@@ -32,6 +32,9 @@ func (s *batch6cStubDriver) AddTorrent(_ context.Context, opts downloader.AddOpt
 func (s *batch6cStubDriver) ExportTorrent(_ context.Context, _ string) ([]byte, error) {
 	return s.exportBytes, nil
 }
+func (s *batch6cStubDriver) GetTorrentFiles(_ context.Context, _ string) ([]downloader.TorrentFile, error) {
+	return []downloader.TorrentFile{{Index: 0, Name: "tag-merge-test.mkv", Size: 2048, Progress: 100, Priority: 1, Wanted: true}}, nil
+}
 
 func TestBatch6C_H10R24_07_PluginAddAndTransferMergeRequiredTorrentTags(t *testing.T) {
 	srcHash := strings.Repeat("a", 40)

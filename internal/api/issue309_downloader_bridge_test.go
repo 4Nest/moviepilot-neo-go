@@ -95,6 +95,14 @@ func TestIssue309_FullCapabilitiesTransferControlTagsAndAdd(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/x-bittorrent")
 			_, _ = w.Write(torrentBytes)
+		case "/api/v2/torrents/files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"index":    0,
+				"name":     "CrossSeed.Movie.2026",
+				"size":     2048,
+				"progress": 1.0,
+				"priority": 1,
+			}})
 		case "/api/v2/torrents/stop":
 			_ = r.ParseForm()
 			qbStopped = append(qbStopped, r.FormValue("hashes"))

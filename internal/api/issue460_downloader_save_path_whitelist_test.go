@@ -593,6 +593,14 @@ func TestIssue460_EndToEndHostBridgeWithRealDownloaderAdapter(t *testing.T) {
 		case "/api/v2/torrents/export":
 			w.Header().Set("Content-Type", "application/x-bittorrent")
 			_, _ = w.Write(torrentBytes)
+		case "/api/v2/torrents/files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"index":    0,
+				"name":     "Issue460.E2E.2026",
+				"size":     2048,
+				"progress": 1.0,
+				"priority": 1,
+			}})
 		case "/api/v2/torrents/add":
 			_, _ = w.Write([]byte("Ok."))
 		default:
