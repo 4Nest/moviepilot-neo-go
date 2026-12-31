@@ -213,19 +213,20 @@ func executeSiteFetchTorrent(ctx context.Context, provider SiteProfileProvider, 
 	}
 
 	if !siteFetchAllowLoopbackForTest {
-		if verr := validateExternalFetchURL(ctx, targetURL.String()); verr != nil {
+		if verr := validateExternalFetchURLOpts(ctx, targetURL.String(), siteProfileUsesProxy(profile)); verr != nil {
 			return nil, &siteFetchError{status: http.StatusForbidden, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, secretList...)}
 		}
 	}
 
 	authCfg := torrentFetchAuthConfig{
-		originURL:     targetURL,
-		ua:            ua,
-		useAPIAuth:    useAPIAuth,
-		apiAuthHeader: apiAuthHeader,
-		apiAuthValue:  apiAuthValue,
-		cookie:        strings.TrimSpace(profile.Cookie),
-		referer:       webBase.Scheme + "://" + webBase.Host + "/",
+		originURL:       targetURL,
+		ua:              ua,
+		useAPIAuth:      useAPIAuth,
+		apiAuthHeader:   apiAuthHeader,
+		apiAuthValue:    apiAuthValue,
+		cookie:          strings.TrimSpace(profile.Cookie),
+		referer:         webBase.Scheme + "://" + webBase.Host + "/",
+		deferDNSToProxy: siteProfileUsesProxy(profile),
 	}
 	return downloadAndValidateSiteTorrent(ctx, limiter, profile, targetURL, torrentID, timeout, authCfg, secretList)
 }
@@ -530,18 +531,19 @@ func executeMTorrentSiteFetchTorrent(
 	}
 
 	if !siteFetchAllowLoopbackForTest {
-		if verr := validateExternalFetchURL(ctx, genEndpoint.String()); verr != nil {
+		if verr := validateExternalFetchURLOpts(ctx, genEndpoint.String(), siteProfileUsesProxy(profile)); verr != nil {
 			return nil, &siteFetchError{status: http.StatusForbidden, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, secretList...)}
 		}
 	}
 
 	// Step 1: POST /torrent/genDlToken（仅发 API 鉴权头，不发 Cookie；跨 Host 重定向强制剥离全部凭据）
 	step1Auth := torrentFetchAuthConfig{
-		originURL:     genEndpoint,
-		ua:            ua,
-		useAPIAuth:    true,
-		apiAuthHeader: apiAuthHeader,
-		apiAuthValue:  apiAuthValue,
+		originURL:       genEndpoint,
+		ua:              ua,
+		useAPIAuth:      true,
+		apiAuthHeader:   apiAuthHeader,
+		apiAuthValue:    apiAuthValue,
+		deferDNSToProxy: siteProfileUsesProxy(profile),
 	}
 	cli1, closeIdle1 := buildSiteFetchHTTPClient(timeout, profile, buildTorrentRedirectChecker(step1Auth))
 	if closeIdle1 != nil {
@@ -623,16 +625,17 @@ func executeMTorrentSiteFetchTorrent(
 		return nil, &siteFetchError{status: http.StatusForbidden, msg: "禁止换票下载链接从 HTTPS 降级为明文 HTTP"}
 	}
 	if !siteFetchAllowLoopbackForTest {
-		if verr := validateExternalFetchURL(ctx, dlParsed.String()); verr != nil {
+		if verr := validateExternalFetchURLOpts(ctx, dlParsed.String(), siteProfileUsesProxy(profile)); verr != nil {
 			return nil, &siteFetchError{status: http.StatusForbidden, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, allSecrets...)}
 		}
 	}
 
 	// Step 2: GET 一次性下载链接（严禁携带 API Key / Cookie / Authorization）
 	step2Auth := torrentFetchAuthConfig{
-		originURL: dlParsed,
-		ua:        ua,
-		noAuth:    true,
+		originURL:       dlParsed,
+		ua:              ua,
+		noAuth:          true,
+		deferDNSToProxy: siteProfileUsesProxy(profile),
 	}
 	return downloadAndValidateSiteTorrent(ctx, limiter, profile, dlParsed, torrentID, timeout, step2Auth, allSecrets)
 }
@@ -719,14 +722,15 @@ func extractExchangeDataURL(raw json.RawMessage) string {
 }
 
 type torrentFetchAuthConfig struct {
-	originURL     *url.URL
-	ua            string
-	noAuth        bool
-	useAPIAuth    bool
-	apiAuthHeader string
-	apiAuthValue  string
-	cookie        string
-	referer       string
+	originURL       *url.URL
+	ua              string
+	noAuth          bool
+	useAPIAuth      bool
+	apiAuthHeader   string
+	apiAuthValue    string
+	cookie          string
+	referer         string
+	deferDNSToProxy bool
 }
 
 func buildTorrentRedirectChecker(authCfg torrentFetchAuthConfig) func(r *http.Request, via []*http.Request) error {
@@ -750,7 +754,7 @@ func buildTorrentRedirectChecker(authCfg torrentFetchAuthConfig) func(r *http.Re
 			}
 		}
 		if !siteFetchAllowLoopbackForTest {
-			if err := validateExternalFetchURL(r.Context(), r.URL.String()); err != nil {
+			if err := validateExternalFetchURLOpts(r.Context(), r.URL.String(), authCfg.deferDNSToProxy); err != nil {
 				return err
 			}
 		}

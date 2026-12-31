@@ -33,6 +33,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/filter"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaproxy"
+	"github.com/4Nest/moviepilot-neo-go/internal/netguard"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo/extmodel"
@@ -296,6 +297,18 @@ func (s *Server) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		normalizedEnv[MPPublicURLConfigKey] = cleanPub
+	}
+	if rawRanges, exists := normalizedEnv["IMAGE_PROXY_ALLOWED_PRIVATE_RANGES"]; exists && rawRanges != nil {
+		cleanRanges, verr := validateAllowedPrivateRangesInput(rawRanges)
+		if verr != nil {
+			writeDetailError(w, http.StatusBadRequest, verr.Error())
+			return
+		}
+		normalizedEnv["IMAGE_PROXY_ALLOWED_PRIVATE_RANGES"] = cleanRanges
+	}
+	if rawNoProxy, exists := normalizedEnv["NO_PROXY"]; exists && rawNoProxy != nil {
+		tokens := domain.ExtractAllowedPrivateRangeTokens(rawNoProxy)
+		normalizedEnv["NO_PROXY"] = strings.Join(tokens, ",")
 	}
 	succeeded, blocked, ignoredDeprecated, err := s.deps.Config.UpdateEnv(ctx, normalizedEnv)
 	if len(blocked) > 0 {
@@ -727,9 +740,12 @@ var canonicalRuntimeEnvKeys = map[string]bool{
 	"MP_PUBLIC_URL":                    true,
 	"PUBLIC_URL":                       true,
 	"APP_DOMAIN":                       true,
-	"PROXY_HOST":                       true,
-	"GITHUB_PROXY":                     true,
-	"CORS_ALLOW_ORIGINS":               true,
+	"PROXY_HOST":                         true,
+	"NO_PROXY":                           true,
+	"GITHUB_PROXY":                       true,
+	"SECURITY_IMAGE_DOMAINS":             true,
+	"IMAGE_PROXY_ALLOWED_PRIVATE_RANGES": true,
+	"CORS_ALLOW_ORIGINS":                 true,
 	"TMDB_API_KEY":                     true,
 	"TMDB_API_DOMAIN":                  true,
 	"TMDB_IMAGE_DOMAIN":                true,
@@ -1812,7 +1828,7 @@ func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 		if s.deps.LexEngine != nil {
 			s.deps.LexEngine.UpdateOptions(LoadNeoLexOptions(ctx, s.deps.DB))
 		}
-	case "PROXY_HOST", "Env:PROXY_HOST":
+	case "PROXY_HOST", "Env:PROXY_HOST", "NO_PROXY", "Env:NO_PROXY":
 		if s.deps.CloudGDrive != nil {
 			s.deps.CloudGDrive.InvalidateProxyTransport()
 		}
@@ -3319,6 +3335,8 @@ func (s *Server) getImageProxyClientWithPolicy(ctx context.Context, requireTrust
 		// 代理切换或清空时立即淘汰并关闭旧 Transport 空闲连接，杜绝跨实例残留与连接泄漏；
 		// 非空但非法的 PROXY_HOST 严格 fail-closed，严禁静默降级直连。
 		proxyStr := strings.TrimSpace(s.resolveProxyURL(ctx))
+		noProxyStr := netguard.RuntimeNoProxy(ctx)
+		poolKey := proxyStr + "\x00" + noProxyStr
 		if proxyStr == "" {
 			if ctx.Err() == nil {
 				s.closeImageProxyPool()
@@ -3326,7 +3344,7 @@ func (s *Server) getImageProxyClientWithPolicy(ctx context.Context, requireTrust
 		} else {
 			var oldTr *http.Transport
 			s.imgProxyPoolMu.Lock()
-			if s.imgProxyPoolTr != nil && s.imgProxyPoolURL == proxyStr {
+			if s.imgProxyPoolTr != nil && s.imgProxyPoolURL == poolKey {
 				tr = s.imgProxyPoolTr
 				s.imgProxyPoolMu.Unlock()
 			} else {
@@ -3334,28 +3352,19 @@ func (s *Server) getImageProxyClientWithPolicy(ctx context.Context, requireTrust
 
 				candTr := http.DefaultTransport.(*http.Transport).Clone()
 				candTr.MaxIdleConnsPerHost = 16
-				candTr.IdleConnTimeout = 90 * time.Second
-				if pu, err := domain.ParseStrictProxyURL(proxyStr); err != nil || pu == nil {
-					if err == nil {
-						err = domain.ErrInvalidProxyURL
-					}
-					candTr.Proxy = func(*http.Request) (*url.URL, error) {
-						return nil, err
-					}
-				} else {
-					// 所有经图片代理的出站目标均已通过 ValidateExternalURL 校验，严禁将回环地址放行直连本机
-					candTr.Proxy = http.ProxyURL(pu)
-				}
+				candTr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
+				resolved := netguard.ResolveProxyContext(ctx, proxyStr, false)
+				candTr.Proxy = resolved.ProxyFunc
 
 				s.imgProxyPoolMu.Lock()
-				if s.imgProxyPoolTr != nil && s.imgProxyPoolURL == proxyStr {
+				if s.imgProxyPoolTr != nil && s.imgProxyPoolURL == poolKey {
 					tr = s.imgProxyPoolTr
 					s.imgProxyPoolMu.Unlock()
 					candTr.CloseIdleConnections()
 				} else {
 					oldTr = s.imgProxyPoolTr
 					s.imgProxyPoolTr = candTr
-					s.imgProxyPoolURL = proxyStr
+					s.imgProxyPoolURL = poolKey
 					tr = candTr
 					s.imgProxyPoolMu.Unlock()
 				}
@@ -3378,7 +3387,9 @@ func (s *Server) getImageProxyClientWithPolicy(ctx context.Context, requireTrust
 			if len(via) >= 5 {
 				return errors.New("重定向次数过多")
 			}
-			if err := notify.ValidateExternalURL(req.Context(), req.URL.String(), false); err != nil {
+			if err := netguard.ValidateURLForTransport(req.Context(), tr, req.URL.String(), netguard.URLCheckOptions{
+				EnforceStandardProxyPorts: true,
+			}); err != nil {
 				return err
 			}
 			if !s.isAllowedImageProxyDomain(req.Context(), req.URL.String()) {
@@ -3440,6 +3451,51 @@ func (s *Server) isAllowedImageProxyDomain(ctx context.Context, rawURL string) b
 		}
 	}
 	return false
+}
+
+func validateAllowedPrivateRangesInput(raw any) ([]string, error) {
+	tokens := domain.ExtractAllowedPrivateRangeTokens(raw)
+	if len(tokens) == 0 {
+		return []string{}, nil
+	}
+	seen := make(map[string]struct{}, len(tokens))
+	out := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		s := strings.TrimSpace(tok)
+		if s == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(s); err == nil {
+			addr := p.Addr()
+			bits := p.Bits()
+			if addr.Is4In6() {
+				addr = addr.Unmap()
+				bits -= 96
+			} else {
+				addr = addr.Unmap()
+			}
+			if bits <= 0 {
+				return nil, fmt.Errorf("IMAGE_PROXY_ALLOWED_PRIVATE_RANGES 禁止配置全通网段 %q（如 0.0.0.0/0 或 ::/0）", s)
+			}
+			norm := netip.PrefixFrom(addr, bits).Masked().String()
+			if _, dup := seen[norm]; !dup {
+				seen[norm] = struct{}{}
+				out = append(out, norm)
+			}
+			continue
+		}
+		if addr, err := netip.ParseAddr(s); err == nil {
+			u := addr.Unmap()
+			norm := netip.PrefixFrom(u, u.BitLen()).String()
+			if _, dup := seen[norm]; !dup {
+				seen[norm] = struct{}{}
+				out = append(out, norm)
+			}
+			continue
+		}
+		return nil, fmt.Errorf("IMAGE_PROXY_ALLOWED_PRIVATE_RANGES 包含无效的 IP 或 CIDR 网段：%q（示例：198.18.0.0/15）", s)
+	}
+	return out, nil
 }
 
 func parseSecurityImageDomains(raw any) []string {
@@ -3590,9 +3646,9 @@ func (s *Server) serveSystemImageProxy(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 
-	// 缓存未命中时再执行完整 SSRF + DNS 校验（避免每次热缓存命中都产生同步 DNS 往返）
+	// 缓存未命中时再执行完整 SSRF 校验（已配置有效 PROXY_HOST 时由 netguard 自动跳过外网域名本地 DNS，避免污染/::1 误拦）
 	if !needsPreCacheValidate {
-		if err := notify.ValidateExternalURL(r.Context(), imgURL, false); err != nil {
+		if err := s.validateExternalURLForProxy(r.Context(), imgURL, proxyStr != "", false); err != nil {
 			writeDetailError(w, http.StatusForbidden, "目标图片地址被安全策略拦截")
 			return
 		}
@@ -3617,7 +3673,9 @@ func (s *Server) serveSystemImageProxy(w http.ResponseWriter, r *http.Request, r
 
 		for _, candURL := range candidates {
 			if candURL != imgURL {
-				if err := notify.ValidateExternalURL(fetchCtx, candURL, false); err != nil {
+				if err := netguard.ValidateURLForTransport(fetchCtx, cli.Transport, candURL, netguard.URLCheckOptions{
+					EnforceStandardProxyPorts: true,
+				}); err != nil {
 					continue
 				}
 			}

@@ -826,4 +826,24 @@ describe('Google Drive 设置元数据与 CloudGDriveAuthPanel 回归测试', ()
     )
     expect(screen.getByText('已用 0 B / 无限制')).toBeInTheDocument()
   })
+
+  it('布局回归：CloudGDriveAuthPanel 在 StorageModal 两列栅格中声明 sm:col-span-2 铺满整宽', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue({
+      configured: false,
+      healthy: false,
+      config: { auth_mode: 'oauth2', proxy_mode: 'inherit', delivery_mode: 'proxy_stream', resolve_shortcuts: true },
+    } as any)
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider delayDuration={0}>
+          <CloudGDriveAuthPanel open isNew config={{}} onUpdateConfig={vi.fn()} />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+    await screen.findByText('Google Drive 原生直连与代理流')
+    const rootEl = container.firstElementChild as HTMLElement | null
+    expect(rootEl).not.toBeNull()
+    expect(rootEl?.className).toContain('sm:col-span-2')
+  })
 })

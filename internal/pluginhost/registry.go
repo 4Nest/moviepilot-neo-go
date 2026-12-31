@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/netguard"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 	"golang.org/x/net/http/httpproxy"
 )
@@ -232,7 +233,11 @@ func (m *Manager) ValidateRegistrySource(ctx context.Context, src RegistrySource
 	}
 	normURL := NormalizeRegistryURL(src.URL)
 	if m.shouldEnforceExternalSSRF() {
-		if err := validateExternalFetchURL(ctx, normURL); err != nil {
+		useProxy, perr := m.urlUsesHostProxy(ctx, normURL)
+		if perr != nil {
+			return RegistrySource{}, fmt.Errorf("插件源 URL 代理校验失败: %w", perr)
+		}
+		if err := validateExternalFetchURLOpts(ctx, normURL, useProxy); err != nil {
 			return RegistrySource{}, fmt.Errorf("插件源 URL 未通过安全校验: %w", err)
 		}
 	}
@@ -280,7 +285,11 @@ func (m *Manager) ValidateDownloadProxy(ctx context.Context, proxyPrefix string)
 		return "", errors.New("下载加速代理前缀禁止包含查询参数或锚点片段")
 	}
 	if m.shouldEnforceExternalSSRF() {
-		if err := validateExternalFetchURL(ctx, clean); err != nil {
+		useProxy, perr := m.urlUsesHostProxy(ctx, clean)
+		if perr != nil {
+			return "", fmt.Errorf("下载加速代理校验失败: %w", perr)
+		}
+		if err := validateExternalFetchURLOpts(ctx, clean, useProxy); err != nil {
 			return "", fmt.Errorf("下载加速代理地址未通过安全校验: %w", err)
 		}
 	}
@@ -667,7 +676,7 @@ func (m *Manager) RefreshProxyConfig() {
 
 func (m *Manager) resolveHostProxy(ctx context.Context) resolvedHostProxy {
 	envCfg := httpproxy.FromEnvironment()
-	noProxy := strings.TrimSpace(envCfg.NoProxy)
+	noProxy := netguard.RuntimeNoProxy(ctx)
 
 	rawExplicit := ""
 	if m.cfg.ProxyURLProvider != nil {
@@ -751,6 +760,21 @@ func (m *Manager) resolveHostProxy(ctx context.Context) resolvedHostProxy {
 	}
 }
 
+func (m *Manager) urlUsesHostProxy(ctx context.Context, rawURL string) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	resolved := m.resolveHostProxy(ctx)
+	if resolved.proxyFn == nil {
+		return false, nil
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return false, nil
+	}
+	return requestUsesProxy(resolved.proxyFn, &http.Request{URL: u})
+}
+
 func (m *Manager) httpClient(ctx context.Context) *http.Client {
 	if m.cfg.HTTPClient != nil {
 		return m.cfg.HTTPClient
@@ -807,7 +831,11 @@ func applyDownloadProxy(proxyPrefix, rawURL string) string {
 
 func (m *Manager) fetchBytesDirect(ctx context.Context, targetURL string, maxSize int64, forceRefresh bool) ([]byte, error) {
 	if m.shouldEnforceExternalSSRF() {
-		if err := validateExternalFetchURL(ctx, targetURL); err != nil {
+		useProxy, perr := m.urlUsesHostProxy(ctx, targetURL)
+		if perr != nil {
+			return nil, fmt.Errorf("安全拦截: %w", perr)
+		}
+		if err := validateExternalFetchURLOpts(ctx, targetURL, useProxy); err != nil {
 			return nil, fmt.Errorf("安全拦截: %w", err)
 		}
 	}
@@ -1638,7 +1666,11 @@ func (m *Manager) InstallFromArchiveWithOptions(ctx context.Context, archivePath
 func (m *Manager) downloadArtifactToTemp(ctx context.Context, primaryURL, fallbackURL string) (string, error) {
 	tryDownload := func(u string) (string, error) {
 		if m.shouldEnforceExternalSSRF() {
-			if err := validateExternalFetchURL(ctx, u); err != nil {
+			useProxy, perr := m.urlUsesHostProxy(ctx, u)
+			if perr != nil {
+				return "", fmt.Errorf("安全拦截: %w", perr)
+			}
+			if err := validateExternalFetchURLOpts(ctx, u, useProxy); err != nil {
 				return "", fmt.Errorf("安全拦截: %w", err)
 			}
 		}

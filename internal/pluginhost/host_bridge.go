@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/netguard"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
@@ -1055,8 +1056,14 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			}
 			req.Magnet = rawMagnet
 		case rawURL != "":
-			// 宿主先做 SSRF 强校验并通过受控 HTTP Client 限体下载 .torrent，严禁将 URL 透传给下载器引发间接 SSRF
-			if err := validateExternalFetchURL(r.Context(), rawURL); err != nil {
+			// 宿主先做 SSRF 强校验并通过受控 HTTP Client 限体下载 .torrent，严禁将 URL 透传给下载器引发间接 SSRF；
+			// 若宿主已配置有效代理且该 URL 走代理，域名解析延迟交由代理完成（仍严拦字面私网/回环 IP 与非标端口）。
+			useProxy, perr := m.urlUsesHostProxy(r.Context(), rawURL)
+			if perr != nil {
+				writeBridgePolicyDenied(w, sanitizeDownloaderBridgeError(perr.Error()))
+				return
+			}
+			if err := validateExternalFetchURLOpts(r.Context(), rawURL, useProxy); err != nil {
 				writeBridgePolicyDenied(w, sanitizeDownloaderBridgeError(err.Error()))
 				return
 			}
@@ -5047,76 +5054,18 @@ func writeSubscribeMutationBridgeError(w http.ResponseWriter, err error) {
 	}
 }
 
-func validateExternalIP(ctx context.Context, ip net.IP) error {
-	if ip == nil {
-		return errors.New("SSRF 安全策略拦截：禁止访问无效 IP")
-	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return errors.New("SSRF 安全策略拦截：禁止访问无效 IP")
-	}
-	addr = addr.Unmap()
-	if domain.IsBlockedExternalIP(ctx, ip) {
-		return fmt.Errorf("SSRF 安全策略拦截：目标地址 %s 属于受限内网/保留网段（如需放行内网或 FakeIP 网段，请配置 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES）", addr.String())
-	}
-	return nil
-}
-
-// validateExternalFetchURL 对插件委托宿主代发或插件源拉取的外网 HTTP 请求执行 SSRF 护栏校验：
-// 仅允许 http/https，禁止内嵌账密、localhost、非规范数字 IPv4 与未在 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES 白名单内的回环/RFC1918 私网/CGNAT/链路本地（含 IMDS 169.254.169.254）地址。
+// validateExternalFetchURL 对插件委托宿主代发或插件源拉取的外网 HTTP 请求执行 SSRF 护栏校验（统一委托 netguard）。
 func validateExternalFetchURL(ctx context.Context, rawURL string) error {
 	return validateExternalFetchURLOpts(ctx, rawURL, false)
 }
 
 // validateExternalFetchURLOpts 在 deferDNSToProxy=true 时对域名目标跳过本地 DNS 解析（交给显式 HTTP/SOCKS 代理），
-// 仍拦截字面私网/回环 IP、localhost 族域名与非规范数字 IP。
+// 仍拦截字面私网/回环 IP、localhost 族域名、非规范数字 IP 与非 80/443 非标端口。
 func validateExternalFetchURLOpts(ctx context.Context, rawURL string, deferDNSToProxy bool) error {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return fmt.Errorf("无效请求地址: %w", err)
-	}
-	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("仅允许 http/https 协议，拒绝 %q", u.Scheme)
-	}
-	if u.User != nil {
-		return errors.New("SSRF 安全策略拦截：禁止 URL 内嵌用户名/密码凭据")
-	}
-	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
-	if deferDNSToProxy {
-		// 代理路径仅放行协议默认端口或显式 80/443，拒绝非标端口（含字面 IP）。
-		if port := u.Port(); port != "" && port != "80" && port != "443" {
-			return fmt.Errorf("SSRF 安全策略拦截：代理请求仅允许默认端口或 80/443，拒绝端口 %s", port)
-		}
-	}
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
-		return errors.New("SSRF 安全策略拦截：禁止访问本机或内网域名")
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		unmapped := addr.Unmap()
-		return validateExternalIP(ctx, net.IP(unmapped.AsSlice()))
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return validateExternalIP(ctx, ip)
-	}
-	if domain.IsNonCanonicalNumericIPv4Host(host) {
-		return fmt.Errorf("SSRF 安全策略拦截：禁止非规范数字 IP 主机名 %q", u.Hostname())
-	}
-	if deferDNSToProxy {
-		return nil
-	}
-	resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	ips, rerr := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
-	if rerr != nil || len(ips) == 0 {
-		return fmt.Errorf("解析外网目标域名失败: %s", host)
-	}
-	for _, ipAddr := range ips {
-		if err := validateExternalIP(ctx, ipAddr.IP); err != nil {
-			return err
-		}
-	}
-	return nil
+	return netguard.ValidateURL(ctx, rawURL, netguard.URLCheckOptions{
+		DeferDNSToProxy:           deferDNSToProxy,
+		EnforceStandardProxyPorts: true,
+	})
 }
 
 // normalizeHostProxyURL 校验并规范化插件宿主网络代理地址。
@@ -5170,94 +5119,46 @@ func canonicalHostProxyAddr(u *url.URL) string {
 	return net.JoinHostPort(host, port)
 }
 
+func requestUsesProxy(proxyFn func(*http.Request) (*url.URL, error), req *http.Request) (bool, error) {
+	if proxyFn == nil || req == nil || req.URL == nil {
+		return false, nil
+	}
+	pu, err := proxyFn(req)
+	if err != nil {
+		return false, err
+	}
+	return pu != nil, nil
+}
+
 // newSSRFSafeHTTPClient 构造带连接期二次 IP 校验（防 DNS Rebinding）与重定向目标校验的安全 HTTP 客户端（纯直连）。
 func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
 	cli, _ := newSSRFSafeHTTPClientWithProxy(timeout, nil, nil)
 	return cli
 }
 
-// newSSRFSafeHTTPClientWithProxy 构造带 SSRF 护栏且支持受控代理拨号的安全 HTTP 客户端：
-// 1. CheckRedirect 每一跳均执行 validateExternalFetchURL，严格拦截跳转到回环/私网/云元数据目标；
+// newSSRFSafeHTTPClientWithProxy 构造带 SSRF 护栏且支持受控代理拨号的安全 HTTP 客户端（统一委托 netguard）：
+// 1. CheckRedirect 每一跳实时感知是否走代理（含 NO_PROXY），走代理时跳过本机 DNS 预检，直连时执行完整校验；
 // 2. 仅当拨号目标精确匹配用户显式配置（或环境变量配置）的代理服务器 host:port 时，放行标准 net.Dialer；
-// 3. 其余一切直连目标（无代理或命中 NO_PROXY）一律走连接期二次 IP 校验 DialContext，严防 DNS Rebinding。
+// 3. 其余一切直连目标一律走连接期全量 IP 预检 DialContext，严防 DNS Rebinding 与多 IP 绕过。
 func newSSRFSafeHTTPClientWithProxy(
 	timeout time.Duration,
 	proxyFn func(*http.Request) (*url.URL, error),
 	allowedProxyAddrs map[string]struct{},
 ) (*http.Client, *http.Transport) {
-	dialer := &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	transport := &http.Transport{
-		Proxy:                 proxyFn,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if len(allowedProxyAddrs) > 0 {
-				if _, ok := allowedProxyAddrs[strings.ToLower(strings.TrimSpace(addr))]; ok {
-					return dialer.DialContext(ctx, network, addr)
-				}
-			}
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("无效目标地址 %q: %w", addr, err)
-			}
-			cleanHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-			if cleanHost == "" || cleanHost == "localhost" || strings.HasSuffix(cleanHost, ".localhost") || strings.HasSuffix(cleanHost, ".local") || strings.HasSuffix(cleanHost, ".internal") {
-				return nil, errors.New("SSRF 安全策略拦截：禁止连接本机或内网域名")
-			}
-			if parsedAddr, perr := netip.ParseAddr(cleanHost); perr == nil {
-				unmapped := parsedAddr.Unmap()
-				if err := validateExternalIP(ctx, net.IP(unmapped.AsSlice())); err != nil {
-					return nil, err
-				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(unmapped.String(), port))
-			}
-			if ip := net.ParseIP(cleanHost); ip != nil {
-				if err := validateExternalIP(ctx, ip); err != nil {
-					return nil, err
-				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			}
-			if domain.IsNonCanonicalNumericIPv4Host(cleanHost) {
-				return nil, fmt.Errorf("SSRF 安全策略拦截：禁止连接非规范数字 IP 主机名 %q", host)
-			}
-			resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			ips, rerr := net.DefaultResolver.LookupIPAddr(resolveCtx, cleanHost)
-			cancel()
-			if rerr != nil || len(ips) == 0 {
-				return nil, fmt.Errorf("解析外网目标域名失败: %s", cleanHost)
-			}
-			for _, ipAddr := range ips {
-				if err := validateExternalIP(ctx, ipAddr.IP); err != nil {
-					return nil, err
-				}
-			}
-			var lastErr error
-			for _, ipAddr := range ips {
-				conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
-				if derr == nil {
-					return conn, nil
-				}
-				lastErr = derr
-			}
-			return nil, lastErr
+	return netguard.NewHTTPClient(
+		timeout,
+		netguard.TransportOptions{
+			Proxy: netguard.ResolvedProxy{
+				ProxyFunc:         proxyFn,
+				AllowedProxyAddrs: allowedProxyAddrs,
+			},
+			MaxIdleConns:        32,
+			MaxIdleConnsPerHost: 16,
 		},
-	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("超过最大允许重定向次数 (5)")
-			}
-			return validateExternalFetchURL(req.Context(), req.URL.String())
+		netguard.RedirectOptions{
+			EnforceStandardProxyPorts: true,
 		},
-	}, transport
+	)
 }
 
 const (

@@ -27,6 +27,8 @@ import (
 const (
 	defaultTelegramAPIBase       = "https://api.telegram.org"
 	defaultRichCooldown          = 10 * time.Minute
+	maxRichCooldown              = 6 * time.Hour
+	telegramIdleConnTimeout      = 25 * time.Second // 短于常见代理/NAT/反代 30-60s 空闲回收窗口，减少复用半关闭连接触发 unexpected EOF
 	coverFetchTimeout            = 8 * time.Second
 	coverMaxBytes                = 10 << 20 // 10MB 封面拉取上限
 	telegramCallbackDataMaxBytes = 64       // Telegram Bot API inline_keyboard callback_data 硬上限（字节）
@@ -53,6 +55,7 @@ type TelegramConfig struct {
 	DisablePolling     bool // 为 true 时禁用 getUpdates 长轮询（例如显式走 Webhook 模式）
 	AllowPrivateCover  bool // 默认 false 严防封面抓取 SSRF；仅单元测试本地 httptest 显式放行
 	HTTPClient         *http.Client
+	CoverHTTPClient    *http.Client // 可选独立封面抓图客户端（自定义 Telegram 反代直连时，封面抓图仍可按全局代理走代理）
 	Logger             *slog.Logger
 }
 
@@ -267,10 +270,13 @@ type TelegramClient struct {
 	allowPrivateCover bool
 	client            *http.Client
 	pollClient        *http.Client
+	coverClient       *http.Client
+	ssrfCoverClient   *http.Client
 	logger            *slog.Logger
 
 	mu                sync.RWMutex
 	richDisabledUntil time.Time
+	richConsecUnsup   int
 	nowFn             func() time.Time
 }
 
@@ -284,7 +290,12 @@ var (
 func NewTelegramClient(cfg TelegramConfig) *TelegramClient {
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 25 * time.Second}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.IdleConnTimeout = telegramIdleConnTimeout
+		hc = &http.Client{
+			Timeout:   25 * time.Second,
+			Transport: tr,
+		}
 	}
 	name := strings.TrimSpace(cfg.Name)
 	if name == "" {
@@ -339,8 +350,26 @@ func NewTelegramClient(cfg TelegramConfig) *TelegramClient {
 		}
 	}
 	pollTimeoutDur := time.Duration(pollSec+20) * time.Second
+	// 为长轮询 getUpdates 分配独立 Transport 连接池，避免与发送通道（sendPhoto/sendMessage）
+	// 复用同一条经代理/反代的 HTTP/2 长连接，在代理超时回收或断流时互相连带触发 unexpected EOF。
+	var pollTransport http.RoundTripper
+	switch tr := hc.Transport.(type) {
+	case *http.Transport:
+		cloned := tr.Clone()
+		if cloned.IdleConnTimeout == 0 || cloned.IdleConnTimeout > telegramIdleConnTimeout {
+			cloned.IdleConnTimeout = telegramIdleConnTimeout
+		}
+		pollTransport = cloned
+	case nil:
+		cloned := http.DefaultTransport.(*http.Transport).Clone()
+		cloned.IdleConnTimeout = telegramIdleConnTimeout
+		pollTransport = cloned
+	default:
+		// 单元测试注入自定义 RoundTripper 时原样复用，保持可测试性
+		pollTransport = tr
+	}
 	pollHC := &http.Client{
-		Transport:     hc.Transport,
+		Transport:     pollTransport,
 		CheckRedirect: hc.CheckRedirect,
 		Jar:           hc.Jar,
 		Timeout:       pollTimeoutDur,
@@ -362,6 +391,7 @@ func NewTelegramClient(cfg TelegramConfig) *TelegramClient {
 		allowPrivateCover: cfg.AllowPrivateCover,
 		client:            hc,
 		pollClient:        pollHC,
+		coverClient:       cfg.CoverHTTPClient,
 		logger:            cfg.Logger,
 		nowFn:             time.Now,
 	}
@@ -369,18 +399,33 @@ func NewTelegramClient(cfg TelegramConfig) *TelegramClient {
 
 func (t *TelegramClient) Name() string { return t.name }
 
-// CloseIdleConnections 释放 Telegram 发送与长轮询客户端的底层 HTTP 空闲连接池（不影响在途请求）。
+// CloseIdleConnections 释放 Telegram 发送、长轮询与封面抓取客户端的底层 HTTP 空闲连接池（不影响在途请求）。
 func (t *TelegramClient) CloseIdleConnections() {
 	if t == nil {
 		return
 	}
-	if t.client != nil {
-		t.client.CloseIdleConnections()
-	}
-	if t.pollClient != nil && t.pollClient != t.client {
-		if t.client == nil || t.pollClient.Transport != t.client.Transport {
-			t.pollClient.CloseIdleConnections()
+	t.mu.RLock()
+	ssrfCover := t.ssrfCoverClient
+	t.mu.RUnlock()
+
+	clients := []*http.Client{t.client, t.pollClient, t.coverClient, ssrfCover}
+	closed := make([]*http.Client, 0, len(clients))
+	for _, hc := range clients {
+		if hc == nil {
+			continue
 		}
+		dup := false
+		for _, prev := range closed {
+			if prev == hc || (hc.Transport != nil && prev.Transport == hc.Transport) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		closed = append(closed, hc)
+		hc.CloseIdleConnections()
 	}
 }
 
@@ -496,7 +541,34 @@ func (t *TelegramClient) IsRichCircuitOpen() bool {
 
 func (t *TelegramClient) tripRichCircuit() {
 	t.mu.Lock()
-	t.richDisabledUntil = t.nowFn().Add(t.richCooldown)
+	defer t.mu.Unlock()
+	t.richConsecUnsup++
+	// 首次触发保持 t.richCooldown（默认 10m）；若网关连续不支持 Rich，逐步拉长冷却
+	// （1x -> 3x -> 12x -> 36x，上限 6h），避免每 10 分钟重复上传封面探测再降级。
+	var mult time.Duration = 1
+	switch {
+	case t.richConsecUnsup == 2:
+		mult = 3
+	case t.richConsecUnsup == 3:
+		mult = 12
+	case t.richConsecUnsup >= 4:
+		mult = 36
+	}
+	dur := t.richCooldown * mult
+	maxCap := maxRichCooldown
+	if t.richCooldown > maxCap {
+		maxCap = t.richCooldown
+	}
+	if dur > maxCap {
+		dur = maxCap
+	}
+	t.richDisabledUntil = t.nowFn().Add(dur)
+}
+
+func (t *TelegramClient) resetRichCircuit() {
+	t.mu.Lock()
+	t.richConsecUnsup = 0
+	t.richDisabledUntil = time.Time{}
 	t.mu.Unlock()
 }
 
@@ -606,6 +678,10 @@ func (t *TelegramClient) callAPIMultipart(
 	return t.doAPIRequest(ctx, t.client, method, writer.FormDataContentType(), body.Bytes())
 }
 
+func isReadOnlyTelegramMethod(method string) bool {
+	return strings.EqualFold(strings.TrimSpace(method), "getUpdates")
+}
+
 func (t *TelegramClient) doAPIRequest(ctx context.Context, hc *http.Client, method, contentType string, body []byte) (json.RawMessage, error) {
 	if t.botToken == "" {
 		return nil, errors.New("Telegram bot_token 未配置")
@@ -632,10 +708,14 @@ func (t *TelegramClient) doAPIRequest(ctx context.Context, hc *http.Client, meth
 	resp, err := hc.Do(req)
 	if err != nil {
 		if wroteRequest.Load() {
+			cleanErr := unwrapSanitizedNetErr(err, t.botToken)
+			if isReadOnlyTelegramMethod(method) {
+				return nil, fmt.Errorf("Telegram %s 响应中断: %w", method, cleanErr)
+			}
 			return nil, &AmbiguousDeliveryError{
 				Channel: t.name,
 				Method:  method,
-				Err:     unwrapSanitizedNetErr(err, t.botToken),
+				Err:     cleanErr,
 			}
 		}
 		// 严禁直接包装 *url.Error，避免泄露 /bot<token>/
@@ -650,10 +730,14 @@ func (t *TelegramClient) parseAPIResponse(method string, resp *http.Response, wr
 	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if rerr != nil {
 		if wroteRequest && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			cleanErr := unwrapSanitizedNetErr(rerr, t.botToken)
+			if isReadOnlyTelegramMethod(method) {
+				return nil, fmt.Errorf("Telegram %s 读取响应中断: %w", method, cleanErr)
+			}
 			return nil, &AmbiguousDeliveryError{
 				Channel: t.name,
 				Method:  method,
-				Err:     unwrapSanitizedNetErr(rerr, t.botToken),
+				Err:     cleanErr,
 			}
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -680,7 +764,7 @@ func (t *TelegramClient) parseAPIResponse(method string, resp *http.Response, wr
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !envelope.OK {
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 && uerr != nil {
-			if wroteRequest {
+			if wroteRequest && !isReadOnlyTelegramMethod(method) {
 				return nil, &AmbiguousDeliveryError{
 					Channel: t.name,
 					Method:  method,
@@ -718,7 +802,27 @@ func (t *TelegramClient) parseAPIResponse(method string, resp *http.Response, wr
 	return envelope.Result, nil
 }
 
-// fetchCoverImage 复用当前客户端代理/传输层，在 8s 超时与 10MB 上限内抓取合法图片字节；
+func (t *TelegramClient) getSSRFCoverClient() *http.Client {
+	t.mu.RLock()
+	hc := t.ssrfCoverClient
+	t.mu.RUnlock()
+	if hc != nil {
+		return hc
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ssrfCoverClient == nil {
+		cli := NewSSRFSafeHTTPClient(coverFetchTimeout, false)
+		if tr, ok := cli.Transport.(*http.Transport); ok {
+			tr.IdleConnTimeout = telegramIdleConnTimeout
+		}
+		t.ssrfCoverClient = cli
+	}
+	return t.ssrfCoverClient
+}
+
+// fetchCoverImage 优先使用独立封面抓图客户端（未配置时复用当前客户端传输层），在 8s 超时与 10MB 上限内抓取合法图片字节；
+// 走显式代理时域名解析交由代理执行（同时严拦字面私网 IP/localhost/非标端口 SSRF），直连时强制走建连期复检 DNS 的 SSRF 安全客户端；
 // 失败或非图片时静默返回空字节，绝不阻塞消息发送。
 func (t *TelegramClient) fetchCoverImage(ctx context.Context, imageURL string) ([]byte, string, string) {
 	trimmed := strings.TrimSpace(imageURL)
@@ -728,35 +832,98 @@ func (t *TelegramClient) fetchCoverImage(ctx context.Context, imageURL string) (
 	fetchCtx, cancel := context.WithTimeout(ctx, coverFetchTimeout)
 	defer cancel()
 
-	if err := ValidateExternalURL(fetchCtx, trimmed, t.allowPrivateCover); err != nil {
-		return nil, "", ""
-	}
-
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, trimmed, nil)
 	if err != nil {
 		return nil, "", ""
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; MoviePilot-Neo-Go/1.0)")
 
-	var hc *http.Client
-	if !t.allowPrivateCover && (t.client == nil || t.client.Transport == nil) {
-		hc = NewSSRFSafeHTTPClient(coverFetchTimeout, false)
-	} else {
-		var tr http.RoundTripper
-		if t.client != nil {
-			tr = t.client.Transport
+	baseClient := t.coverClient
+	if baseClient == nil {
+		baseClient = t.client
+	}
+	var baseTr http.RoundTripper
+	if baseClient != nil {
+		baseTr = baseClient.Transport
+	}
+
+	proxyUsed := false
+	var proxyTransport *http.Transport
+	if tr, ok := baseTr.(*http.Transport); ok && tr.Proxy != nil {
+		pu, perr := tr.Proxy(req)
+		if perr != nil {
+			// 代理配置异常（如非法 PROXY_HOST Fail-Closed），严禁降级直连
+			return nil, "", ""
 		}
+		if pu != nil {
+			proxyUsed = true
+			proxyTransport = tr
+		}
+	}
+
+	if proxyUsed {
+		if err := ValidateExternalURLDeferDNS(fetchCtx, trimmed, t.allowPrivateCover); err != nil {
+			return nil, "", ""
+		}
+	} else {
+		if err := ValidateExternalURL(fetchCtx, trimmed, t.allowPrivateCover); err != nil {
+			return nil, "", ""
+		}
+	}
+
+	var hc *http.Client
+	if proxyUsed {
 		hc = &http.Client{
 			Timeout:   coverFetchTimeout,
-			Transport: tr,
+			Transport: proxyTransport,
 			CheckRedirect: func(r *http.Request, via []*http.Request) error {
 				if len(via) >= 5 {
 					return errors.New("重定向次数过多")
 				}
+				hopUsesProxy := false
+				if proxyTransport.Proxy != nil {
+					pu, perr := proxyTransport.Proxy(r)
+					if perr != nil {
+						return perr
+					}
+					hopUsesProxy = pu != nil
+				}
+				if hopUsesProxy {
+					return ValidateExternalURLDeferDNS(r.Context(), r.URL.String(), t.allowPrivateCover)
+				}
 				return ValidateExternalURL(r.Context(), r.URL.String(), t.allowPrivateCover)
 			},
 		}
+	} else if !t.allowPrivateCover {
+		// 直连非测试模式：当底层未配置自定义 RoundTripper（为 nil 或标准 *http.Transport）时，
+		// 统一走带建连期 DNS 复检的 SSRF 安全客户端，防范 DNS Rebinding。
+		if _, isStdTr := baseTr.(*http.Transport); baseTr == nil || isStdTr {
+			hc = t.getSSRFCoverClient()
+		} else {
+			hc = &http.Client{
+				Timeout:   coverFetchTimeout,
+				Transport: baseTr,
+				CheckRedirect: func(r *http.Request, via []*http.Request) error {
+					if len(via) >= 5 {
+						return errors.New("重定向次数过多")
+					}
+					return ValidateExternalURL(r.Context(), r.URL.String(), false)
+				},
+			}
+		}
+	} else {
+		hc = &http.Client{
+			Timeout:   coverFetchTimeout,
+			Transport: baseTr,
+			CheckRedirect: func(r *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return errors.New("重定向次数过多")
+				}
+				return ValidateExternalURL(r.Context(), r.URL.String(), true)
+			},
+		}
 	}
+
 	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, "", ""
@@ -1126,6 +1293,7 @@ func (t *TelegramClient) sendRichSegments(
 			}
 
 			if err == nil {
+				t.resetRichCircuit()
 				if id := extractTelegramMessageID(res); id != "" {
 					lastMsgID = id
 				}
@@ -1450,6 +1618,7 @@ func (t *TelegramClient) Edit(ctx context.Context, msg domain.NotificationMessag
 			_, rerr = t.callAPI(ctx, "editMessageText", richPayload)
 		}
 		if rerr == nil || ignoreNotModifiedError(rerr) == nil {
+			t.resetRichCircuit()
 			return nil
 		}
 		if isRateLimitErr(rerr) {

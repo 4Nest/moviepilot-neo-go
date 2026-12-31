@@ -33,6 +33,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/netguard"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
 	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
@@ -3290,11 +3291,6 @@ func (a *pluginMetadataAdapter) FetchRSS(ctx context.Context, req pluginsdk.RSSF
 	if err := validateRSSURLBase(parsed); err != nil {
 		return nil, err
 	}
-	if a.httpClient == nil {
-		if err := notify.ValidateExternalURL(ctx, rawURL, false); err != nil {
-			return nil, err
-		}
-	}
 
 	timeoutSec := req.TimeoutSec
 	if timeoutSec <= 0 {
@@ -3331,6 +3327,11 @@ func (a *pluginMetadataAdapter) FetchRSS(ctx context.Context, req pluginsdk.RSSF
 			proxyURL, noProxy, explicitEmpty, proxyErr = a.resolveProxySettingsFromDB(ctx)
 		}
 		tr := a.getOrCreateRSSTransport(req.UseProxy, proxyURL, noProxy, explicitEmpty, proxyErr)
+		if err := netguard.ValidateURLForTransport(ctx, tr, rawURL, netguard.URLCheckOptions{
+			EnforceStandardProxyPorts: true,
+		}); err != nil {
+			return nil, err
+		}
 		cli = &http.Client{
 			Transport: tr,
 			Timeout:   time.Duration(timeoutSec) * time.Second,
@@ -3341,7 +3342,9 @@ func (a *pluginMetadataAdapter) FetchRSS(ctx context.Context, req pluginsdk.RSSF
 				if err := validateRSSURLBase(r.URL); err != nil {
 					return err
 				}
-				return notify.ValidateExternalURL(r.Context(), r.URL.String(), false)
+				return netguard.ValidateURLForTransport(r.Context(), tr, r.URL.String(), netguard.URLCheckOptions{
+					EnforceStandardProxyPorts: true,
+				})
 			},
 		}
 	}

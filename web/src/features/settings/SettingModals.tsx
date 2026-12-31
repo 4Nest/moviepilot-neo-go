@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   ArrowRight,
   Check,
   CheckCircle2,
@@ -12,10 +13,12 @@ import {
   FileText,
   FlaskConical,
   Globe,
+  Plus,
   RefreshCw,
   Save,
   Send,
   Share2,
+  Shield,
   Sliders,
   Trash2,
   Tv,
@@ -2251,10 +2254,104 @@ export function NotificationChannelModal({
 
 // ==================== 8. 高级设置双栏弹窗（Antigravity IDE 范式 1:1 复刻） ====================
 
+const NETWORK_PRIVATE_RANGE_PRESETS: Array<{ label: string; cidr: string }> = [
+  { label: 'Clash / Mihomo IPv4 FakeIP (198.18.0.0/15)', cidr: '198.18.0.0/15' },
+  { label: 'Clash / Mihomo IPv6 FakeIP (fc00::/18)', cidr: 'fc00::/18' },
+  { label: 'Tailscale / CGNAT (100.64.0.0/10)', cidr: '100.64.0.0/10' },
+  { label: '局域网 192.168.0.0/16', cidr: '192.168.0.0/16' },
+  { label: '局域网 10.0.0.0/8', cidr: '10.0.0.0/8' },
+]
+
+const NO_PROXY_LAN_PRESET = ['localhost', '127.0.0.1', '192.168.0.0/16', '10.0.0.0/8', '.local']
+
+function parseCommaListTokens(raw: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of String(raw || '').split(/[,;\n\r\t\s]+/)) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(trimmed)
+  }
+  return out
+}
+
+function appendCommaTokens(current: string, additions: string[]): string {
+  const existing = parseCommaListTokens(current)
+  const seen = new Set(existing.map(x => x.toLowerCase()))
+  for (const item of additions) {
+    const trimmed = item.trim()
+    if (!trimmed) continue
+    const key = trimmed.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      existing.push(trimmed)
+    }
+  }
+  return existing.join(', ')
+}
+
+function isValidIPv4Literal(host: string): boolean {
+  const parts = host.split('.')
+  if (parts.length !== 4) return false
+  return parts.every(p => /^\d{1,3}$/.test(p) && Number(p) >= 0 && Number(p) <= 255)
+}
+
+function isValidIPv6Literal(host: string): boolean {
+  if (!host.includes(':')) return false
+  if (!/^[0-9a-fA-F:.]+$/.test(host)) return false
+  if (host.split('::').length > 2) return false
+  return true
+}
+
+function analyzePrivateRangeTokens(raw: string): {
+  invalid: string[]
+  wildcard: string[]
+  loopback: string[]
+} {
+  const invalid: string[] = []
+  const wildcard: string[] = []
+  const loopback: string[] = []
+  for (const tok of parseCommaListTokens(raw)) {
+    const slashIdx = tok.indexOf('/')
+    const ipPart = slashIdx >= 0 ? tok.slice(0, slashIdx) : tok
+    const prefixPart = slashIdx >= 0 ? tok.slice(slashIdx + 1) : ''
+    const isV4 = isValidIPv4Literal(ipPart)
+    const isV6 = !isV4 && isValidIPv6Literal(ipPart)
+    if (!isV4 && !isV6) {
+      invalid.push(tok)
+      continue
+    }
+    if (slashIdx >= 0) {
+      if (!/^\d{1,3}$/.test(prefixPart)) {
+        invalid.push(tok)
+        continue
+      }
+      const bits = Number(prefixPart)
+      const maxBits = isV4 ? 32 : 128
+      if (!Number.isInteger(bits) || bits < 0 || bits > maxBits) {
+        invalid.push(tok)
+        continue
+      }
+      if (bits === 0) {
+        wildcard.push(tok)
+        continue
+      }
+    }
+    const lowIP = ipPart.toLowerCase()
+    if ((isV4 && lowIP.startsWith('127.')) || lowIP === '::1' || lowIP === '0:0:0:0:0:0:0:1') {
+      loopback.push(tok)
+    }
+  }
+  return { invalid, wildcard, loopback }
+}
+
 const ADVANCED_NAV_ITEMS: Array<{ id: AdvancedSettingTabId; label: string; desc: string; icon: React.ReactNode }> = [
   { id: 'system', label: '系统', desc: '高阶模式与基础运行选项', icon: <Sliders className="h-4 w-4" /> },
   { id: 'media', label: '媒体', desc: 'TMDB、刮削语言、识别源与三态刮削', icon: <Tv className="h-4 w-4" /> },
-  { id: 'network', label: '网络', desc: '全局代理、GitHub 加速与图片白名单', icon: <Globe className="h-4 w-4" /> },
+  { id: 'network', label: '网络', desc: '全局代理、NO_PROXY 与 SSRF 白名单', icon: <Globe className="h-4 w-4" /> },
   { id: 'data', label: '数据', desc: '历史记录自动清理周期', icon: <Database className="h-4 w-4" /> },
   { id: 'log', label: '日志', desc: '单文件日志滚动上限', icon: <FileText className="h-4 w-4" /> },
   { id: 'lab', label: '实验室', desc: '信息密度与并发整理协程', icon: <FlaskConical className="h-4 w-4" /> },
@@ -2324,7 +2421,11 @@ export function AdvancedSettingsModal({
         TMDB_API_KEY: e.TMDB_API_KEY || '',
         TMDB_LOCALE: e.TMDB_LOCALE || 'zh-CN',
         PROXY_HOST: e.PROXY_HOST || '',
+        NO_PROXY: Array.isArray(e.NO_PROXY) ? e.NO_PROXY.join(', ') : e.NO_PROXY || '',
         GITHUB_PROXY: e.GITHUB_PROXY || '',
+        IMAGE_PROXY_ALLOWED_PRIVATE_RANGES: Array.isArray(e.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES)
+          ? e.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES.join(', ')
+          : e.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES || '',
         SECURITY_IMAGE_DOMAINS: Array.isArray(e.SECURITY_IMAGE_DOMAINS)
           ? e.SECURITY_IMAGE_DOMAINS.join(', ')
           : e.SECURITY_IMAGE_DOMAINS || '',
@@ -2373,6 +2474,8 @@ export function AdvancedSettingsModal({
 
   const setField = (k: string, v: any) => setForm(prev => ({ ...prev, [k]: v }))
   const activeMeta = ADVANCED_NAV_ITEMS.find(i => i.id === tab) || ADVANCED_NAV_ITEMS[0]
+  const privateRangeCheck = analyzePrivateRangeTokens(String(form.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES || ''))
+  const privateRangeBlocked = privateRangeCheck.invalid.length > 0 || privateRangeCheck.wildcard.length > 0
 
   return (
     <>
@@ -2541,34 +2644,141 @@ export function AdvancedSettingsModal({
 
               {tab === 'network' && (
                 <div className="space-y-4">
-                  <div className="mp-well p-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="sm:col-span-2">
-                      <Label htmlFor={`${idPrefix}-proxy-host`}>全局网络代理</Label>
-                      <Input
-                        id={`${idPrefix}-proxy-host`}
-                        value={form.PROXY_HOST || ''}
-                        onChange={e => setField('PROXY_HOST', e.target.value)}
-                        placeholder="http://127.0.0.1:7890"
-                        className="font-mono text-xs mp-privacy"
-                      />
+                  <div className="mp-well p-4 space-y-4">
+                    <div className="flex items-center gap-2 border-b border-[var(--mp-hairline)] pb-2.5">
+                      <Globe className="h-4 w-4 text-[var(--accent-primary)] shrink-0" />
+                      <div>
+                        <div className="text-[13px] font-semibold text-[var(--fg-primary)]">出站代理与路由</div>
+                        <div className="text-xs text-[var(--fg-muted)]">
+                          配置全局代理后，插件下载、图片代理、Telegram、刮削与站点请求统一由代理端解析域名，可规避本地 DNS 污染与 ::1 拦截。
+                        </div>
+                      </div>
                     </div>
-                    <div className="sm:col-span-2">
-                      <Label htmlFor={`${idPrefix}-github-proxy`}>GitHub 加速前缀（留空不启用；插件页未单独配置时自动沿用）</Label>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div className="sm:col-span-2">
+                        <Label htmlFor={`${idPrefix}-proxy-host`} className="flex items-center gap-1.5">
+                          <span>全局网络代理</span>
+                          <span className="font-mono text-[11px] text-[var(--fg-muted)] font-normal">PROXY_HOST</span>
+                        </Label>
+                        <Input
+                          id={`${idPrefix}-proxy-host`}
+                          value={form.PROXY_HOST || ''}
+                          onChange={e => setField('PROXY_HOST', e.target.value)}
+                          placeholder="http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080"
+                          className="font-mono text-xs mp-privacy"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <Label htmlFor={`${idPrefix}-no-proxy`} className="mb-0">
+                            代理跳过列表（NO_PROXY，逗号分隔域名后缀 / 主机名 / CIDR）
+                          </Label>
+                          <button
+                            type="button"
+                            onClick={() => setField('NO_PROXY', appendCommaTokens(String(form.NO_PROXY || ''), NO_PROXY_LAN_PRESET))}
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-0.5 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:border-[var(--border-default)] transition-colors cursor-pointer"
+                          >
+                            <Plus className="h-3 w-3" /> 填入局域网常用
+                          </button>
+                        </div>
+                        <Input
+                          id={`${idPrefix}-no-proxy`}
+                          value={form.NO_PROXY || ''}
+                          onChange={e => setField('NO_PROXY', e.target.value)}
+                          placeholder="localhost, 127.0.0.1, 192.168.0.0/16, .local"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <Label htmlFor={`${idPrefix}-github-proxy`}>
+                          GitHub 加速前缀（留空不启用；插件页未单独配置时自动沿用）
+                        </Label>
+                        <Input
+                          id={`${idPrefix}-github-proxy`}
+                          value={form.GITHUB_PROXY || ''}
+                          onChange={e => setField('GITHUB_PROXY', e.target.value)}
+                          placeholder="https://ghproxy.net/"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mp-well p-4 space-y-4">
+                    <div className="flex items-center gap-2 border-b border-[var(--mp-hairline)] pb-2.5">
+                      <Shield className="h-4 w-4 text-[var(--tone-emerald)] shrink-0" />
+                      <div>
+                        <div className="text-[13px] font-semibold text-[var(--fg-primary)]">SSRF 安全策略与白名单</div>
+                        <div className="text-xs text-[var(--fg-muted)]">
+                          透明代理 / 旁路由 FakeIP 或内网自建服务可在此按 CIDR 精确放行，保存后全站即时热生效并刷新图片缓存。
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <Label htmlFor={`${idPrefix}-allowed-private-ranges`}>
+                        SSRF 内网 / FakeIP 放行网段（IMAGE_PROXY_ALLOWED_PRIVATE_RANGES，逗号分隔 CIDR）
+                      </Label>
                       <Input
-                        id={`${idPrefix}-github-proxy`}
-                        value={form.GITHUB_PROXY || ''}
-                        onChange={e => setField('GITHUB_PROXY', e.target.value)}
-                        placeholder="https://ghproxy.net/"
+                        id={`${idPrefix}-allowed-private-ranges`}
+                        value={form.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES || ''}
+                        onChange={e => setField('IMAGE_PROXY_ALLOWED_PRIVATE_RANGES', e.target.value)}
+                        placeholder="198.18.0.0/15, 100.64.0.0/10"
                         className="font-mono text-xs"
                       />
+                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                        {NETWORK_PRIVATE_RANGE_PRESETS.map(preset => (
+                          <button
+                            key={preset.cidr}
+                            type="button"
+                            onClick={() =>
+                              setField(
+                                'IMAGE_PROXY_ALLOWED_PRIVATE_RANGES',
+                                appendCommaTokens(String(form.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES || ''), [preset.cidr]),
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-1 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:border-[var(--border-default)] transition-colors cursor-pointer"
+                          >
+                            <Plus className="h-3 w-3 shrink-0" />
+                            <span>{preset.label}</span>
+                          </button>
+                        ))}
+                      </div>
+
+                      {privateRangeCheck.wildcard.length > 0 && (
+                        <InlineNote tone="err">
+                          禁止配置全通网段（{privateRangeCheck.wildcard.join(', ')}），以免 SSRF 防护完全失效。
+                        </InlineNote>
+                      )}
+                      {privateRangeCheck.invalid.length > 0 && (
+                        <InlineNote tone="err">
+                          包含无效的 IP 或 CIDR 格式：{privateRangeCheck.invalid.join(', ')}（示例：198.18.0.0/15）。
+                        </InlineNote>
+                      )}
+                      {privateRangeCheck.loopback.length > 0 && (
+                        <InlineNote tone="warn">
+                          <span className="inline-flex items-center gap-1">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              检测到本机回环地址（{privateRangeCheck.loopback.join(', ')}）：不建议放行回环以免扩大 SSRF 风险；若因本地 DNS 返回 ::1 导致下载被拦，请优先配置上方全局代理或修正上游 DNS。
+                            </span>
+                          </span>
+                        </InlineNote>
+                      )}
                     </div>
-                    <div className="sm:col-span-2">
-                      <Label htmlFor={`${idPrefix}-security-image-domains`}>安全图片白名单域名（逗号分隔，留空不限域名）</Label>
+
+                    <div>
+                      <Label htmlFor={`${idPrefix}-security-image-domains`}>
+                        安全图片白名单域名（SECURITY_IMAGE_DOMAINS，逗号分隔，留空不限域名）
+                      </Label>
                       <Input
                         id={`${idPrefix}-security-image-domains`}
                         value={form.SECURITY_IMAGE_DOMAINS || ''}
                         onChange={e => setField('SECURITY_IMAGE_DOMAINS', e.target.value)}
-                        placeholder="image.tmdb.org,img1.doubanio.com"
+                        placeholder="image.tmdb.org, img1.doubanio.com"
                         className="font-mono text-xs"
                       />
                     </div>
@@ -2676,15 +2886,16 @@ export function AdvancedSettingsModal({
                 variant="primary"
                 size="sm"
                 loading={saving}
-                disabled={Boolean(saving) || scrapingBlocked}
+                disabled={Boolean(saving) || scrapingBlocked || privateRangeBlocked}
                 onClick={() => {
-                  if (scrapingBlocked) return
+                  if (scrapingBlocked || privateRangeBlocked) return
                   const envPayload = {
                     ...form,
-                    SECURITY_IMAGE_DOMAINS: String(form.SECURITY_IMAGE_DOMAINS || '')
-                      .split(',')
-                      .map(s => s.trim())
-                      .filter(Boolean),
+                    NO_PROXY: parseCommaListTokens(String(form.NO_PROXY || '')).join(','),
+                    IMAGE_PROXY_ALLOWED_PRIVATE_RANGES: parseCommaListTokens(
+                      String(form.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES || ''),
+                    ),
+                    SECURITY_IMAGE_DOMAINS: parseCommaListTokens(String(form.SECURITY_IMAGE_DOMAINS || '')),
                   }
                   onSave(envPayload, scraping)
                 }}

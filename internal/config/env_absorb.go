@@ -110,12 +110,15 @@ var defaultRuntimeEnv = map[string]any{
 	"COOKIECLOUD_HOST":          "https://movie-pilot.org/cookiecloud",
 	"COOKIECLOUD_INTERVAL":      1440,
 	"COOKIECLOUD_ENABLE_LOCAL":  false,
-	"LOG_MAX_FILE_SIZE":         10,
-	"TRANSFER_THREADS":          2,
-	"PROXY_HOST":                "",
-	"GITHUB_PROXY":              "",
-	"SUBSCRIBE_MODE":            "rss",
-	"SUBSCRIBE_SEARCH_INTERVAL": 24,
+	"LOG_MAX_FILE_SIZE":                  10,
+	"TRANSFER_THREADS":                   2,
+	"PROXY_HOST":                         "",
+	"NO_PROXY":                           "",
+	"GITHUB_PROXY":                       "",
+	"SECURITY_IMAGE_DOMAINS":             []string{},
+	"IMAGE_PROXY_ALLOWED_PRIVATE_RANGES": []string{},
+	"SUBSCRIBE_MODE":                     "rss",
+	"SUBSCRIBE_SEARCH_INTERVAL":          24,
 }
 
 // AbsorbReport 记录启动时只读吸收 app.env 旧业务配置与清理废弃项的审计摘要。
@@ -1167,7 +1170,7 @@ func SettingsDomainsMeta() []SettingDomainMeta {
 				{ID: "storage_115", Title: "云盘与存储实例", Description: "115 PKCE + 多端 Cookie 双通道、移动云盘(u139)、光鸭云盘(guangya)、QoS 限流与 CloudGuard 护盾、本地存储", ConfigKeys: []string{"Storages", "U115StrmConfig"}},
 				{ID: "downloaders", Title: "下载器与路径映射", Description: "qBittorrent / Transmission / rTorrent 实例管理、容器路径映射与排除标签", ConfigKeys: []string{"Downloaders", "TransferExcludeTags"}},
 				{ID: "mediaservers", Title: "媒体服务器", Description: "Emby / Jellyfin / Plex / 绿联影视多实例、防抖局部刷新策略与 Emby 删片二次确认总开关", ConfigKeys: []string{"MediaServers", "EmbyDeleteConfirmEnabled", "EMBY_REFRESH_DEBOUNCE_SEC"}},
-				{ID: "sites_network", Title: "站点认证、同步与网络代理", Description: "站点认证状态卡、CookieCloud、全局代理、GitHub 加速前缀与 SiteHealthSentinel 熔断阈值", ConfigKeys: []string{"UserSiteAuthParams", "COOKIECLOUD_HOST", "COOKIECLOUD_KEY", "PROXY_HOST", "GITHUB_PROXY"}},
+				{ID: "sites_network", Title: "站点认证、同步与网络代理", Description: "站点认证状态卡、CookieCloud、全局代理、NO_PROXY、GitHub 加速前缀、SSRF 内网/FakeIP 白名单与安全图片域名", ConfigKeys: []string{"UserSiteAuthParams", "COOKIECLOUD_HOST", "COOKIECLOUD_KEY", "PROXY_HOST", "NO_PROXY", "GITHUB_PROXY", "IMAGE_PROXY_ALLOWED_PRIVATE_RANGES", "SECURITY_IMAGE_DOMAINS"}},
 			},
 		},
 		{

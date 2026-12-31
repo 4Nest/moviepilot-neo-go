@@ -77,11 +77,29 @@ func TestTelegramProxyInjectionAndHotReload(t *testing.T) {
 		t.Fatalf("官方直连应装配 PROXY_HOST=http://127.0.0.1:7890，实际 proxy=%v err=%v", proxyURL, err)
 	}
 
-	// 2. 配置了自定义反代（apiURL != ""）时必须直连不走代理
+	// 2. 配置了自定义反代（apiURL != ""）时必须直连不走代理，且收紧空闲连接回收窗口为 25s
 	customCli := buildTelegramHTTPClient(ctx, app.DB, "https://my-proxy.example")
 	trCustom, ok := customCli.Transport.(*http.Transport)
 	if !ok || trCustom.Proxy != nil {
 		t.Fatalf("自定义反代应直连不走代理，实际 Proxy=%p", trCustom.Proxy)
+	}
+	if trCustom.IdleConnTimeout != 25*time.Second || trOfficial.IdleConnTimeout != 25*time.Second {
+		t.Fatalf("Telegram HTTPClient IdleConnTimeout 应为 25s，实际 official=%v custom=%v", trOfficial.IdleConnTimeout, trCustom.IdleConnTimeout)
+	}
+
+	// 2b. 独立封面抓取客户端始终遵循全局 PROXY_HOST，不受自定义反代直连设置影响
+	coverCli := buildTelegramCoverHTTPClient(ctx, app.DB)
+	trCover, ok := coverCli.Transport.(*http.Transport)
+	if !ok || trCover.Proxy == nil {
+		t.Fatalf("封面抓取客户端未配置代理 Transport")
+	}
+	if trCover.IdleConnTimeout != 25*time.Second {
+		t.Fatalf("封面抓取客户端 IdleConnTimeout 应为 25s，实际=%v", trCover.IdleConnTimeout)
+	}
+	coverReq, _ := http.NewRequest(http.MethodGet, "https://image.tmdb.org/t/p/w500/demo.jpg", nil)
+	coverProxy, cerr := trCover.Proxy(coverReq)
+	if cerr != nil || coverProxy == nil || coverProxy.String() != "http://127.0.0.1:7890" {
+		t.Fatalf("封面抓取客户端应遵循 PROXY_HOST=http://127.0.0.1:7890，实际 proxy=%v err=%v", coverProxy, cerr)
 	}
 
 	// 3. 验证通过 /api/v1/system/env 修改 PROXY_HOST 能触发 Telegram 通知器热重载

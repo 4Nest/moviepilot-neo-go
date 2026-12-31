@@ -41,6 +41,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo/extmodel"
+	"github.com/4Nest/moviepilot-neo-go/internal/netguard"
 	"github.com/4Nest/moviepilot-neo-go/internal/notify"
 	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
@@ -340,6 +341,7 @@ func (s *Server) sharedHTTPTransport(ctx context.Context, useProxy bool) *http.T
 		if s.directTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
+			tr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
 			// 显式直连（useProxy=false）严禁继承宿主机 HTTP_PROXY / HTTPS_PROXY 环境变量
 			tr.Proxy = nil
 			s.directTransport = tr
@@ -351,6 +353,7 @@ func (s *Server) sharedHTTPTransport(ctx context.Context, useProxy bool) *http.T
 	s.httpPoolMu.Unlock()
 
 	proxyStr := strings.TrimSpace(s.resolveProxyURL(ctx))
+	noProxyStr := netguard.RuntimeNoProxy(ctx)
 
 	var oldProxyTr *http.Transport
 	defer func() {
@@ -371,36 +374,53 @@ func (s *Server) sharedHTTPTransport(ctx context.Context, useProxy bool) *http.T
 		if s.envProxyTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
+			tr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
 			tr.Proxy = http.ProxyFromEnvironment
 			s.envProxyTransport = tr
 		}
 		return s.envProxyTransport
 	}
-	if s.proxyTransport != nil && s.proxyTransURL == proxyStr {
+	poolKey := proxyStr + "\x00" + noProxyStr
+	if s.proxyTransport != nil && s.proxyTransURL == poolKey {
 		return s.proxyTransport
 	}
-	pu, err := domain.ParseStrictProxyURL(proxyStr)
-	if err != nil || pu == nil {
-		if err == nil {
-			err = domain.ErrInvalidProxyURL
-		}
-		oldProxyTr = s.proxyTransport
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.MaxIdleConnsPerHost = 16
-		tr.Proxy = func(*http.Request) (*url.URL, error) {
-			return nil, err
-		}
-		s.proxyTransport = tr
-		s.proxyTransURL = proxyStr
-		return tr
-	}
+	resolved := netguard.ResolveProxyContext(ctx, proxyStr, false)
 	oldProxyTr = s.proxyTransport
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConnsPerHost = 16
-	tr.Proxy = http.ProxyURL(pu)
+	tr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
+	tr.Proxy = resolved.ProxyFunc
 	s.proxyTransport = tr
-	s.proxyTransURL = proxyStr
+	s.proxyTransURL = poolKey
 	return tr
+}
+
+// validateExternalURLForProxy 使用全仓统一的 netguard 校验外网 URL：
+// 当 useProxy=true 且目标 URL 实际经代理出站（或代理配置非法待下游 Fail-Closed 拦截）时，
+// 跳过本地 DNS 预检（避免本机 DNS 污染/::1/FakeIP 误杀），仍严拦字面私网/回环/元数据 IP、localhost、非规范数字 IP 与非标端口。
+func (s *Server) validateExternalURLForProxy(ctx context.Context, rawURL string, useProxy, allowEnvFallback bool) error {
+	deferDNS := false
+	if useProxy {
+		proxyStr := ""
+		if s != nil {
+			proxyStr = strings.TrimSpace(s.resolveProxyURL(ctx))
+		}
+		resolved := netguard.ResolveProxyContext(ctx, proxyStr, allowEnvFallback)
+		if resolved.Err != nil {
+			// 非法显式代理：跳过外网域名本地 DNS 预检，仍执行字面 SSRF 检查，随后由底层 Transport Fail-Closed 拦截
+			deferDNS = true
+		} else if resolved.ProxyFunc != nil {
+			if u, perr := url.Parse(strings.TrimSpace(rawURL)); perr == nil && u != nil {
+				if pu, err := resolved.ProxyFunc(&http.Request{URL: u}); err == nil && pu != nil {
+					deferDNS = true
+				}
+			}
+		}
+	}
+	return netguard.ValidateURL(ctx, rawURL, netguard.URLCheckOptions{
+		DeferDNSToProxy:           deferDNS,
+		EnforceStandardProxyPorts: true,
+	})
 }
 
 // closeImageProxyPool 回收当前 Server 实例缓存的图片代理 Transport 空闲连接池并清空槽位。
@@ -491,10 +511,10 @@ func (s *Server) SetOnConfigSaved(fn func(ctx context.Context, key string)) {
 
 func (s *Server) invokeOnConfigSaved(ctx context.Context, key string) {
 	norm := normalizeSettingKey(key)
-	if norm == "IMAGE_PROXY_ALLOWED_PRIVATE_RANGES" || norm == "SECURITY_IMAGE_DOMAINS" || norm == "PROXY_HOST" {
+	if norm == "IMAGE_PROXY_ALLOWED_PRIVATE_RANGES" || norm == "SECURITY_IMAGE_DOMAINS" || norm == "PROXY_HOST" || norm == "NO_PROXY" {
 		clearImageProxyMemCache()
 	}
-	if norm == "PROXY_HOST" {
+	if norm == "PROXY_HOST" || norm == "NO_PROXY" {
 		s.closeImageProxyPool()
 		s.closeSharedProxyTransport()
 	}

@@ -859,7 +859,7 @@ export const CloudGDriveAuthPanel = forwardRef<CloudGDriveAuthPanelHandle, Cloud
     })()
 
     return (
-      <div className="space-y-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)]/60 p-4">
+      <div className="sm:col-span-2 min-w-0 space-y-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)]/60 p-4">
         {/* 顶部连接状态横幅 */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
           <div className="flex items-center gap-2">
@@ -903,8 +903,8 @@ export const CloudGDriveAuthPanel = forwardRef<CloudGDriveAuthPanelHandle, Cloud
 
         {/* 1. 认证模式 */}
         <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <Label className="flex items-center gap-1.5 text-xs font-medium">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Label className="flex items-center gap-1.5 text-xs font-medium shrink-0">
               <KeyRound className="h-3.5 w-3.5" />
               认证模式
             </Label>
@@ -963,10 +963,11 @@ export const CloudGDriveAuthPanel = forwardRef<CloudGDriveAuthPanelHandle, Cloud
               </div>
 
               <div className="grid grid-cols-1 gap-3 border-t border-[var(--border-subtle)] pt-3 sm:grid-cols-2">
-                <div className="space-y-1">
+                <div className="space-y-1 min-w-0">
                   <Label className="text-xs">离线粘贴授权码（code）或完整回调 URL</Label>
-                  <div className="flex gap-1.5">
+                  <div className="flex items-center gap-1.5">
                     <Input
+                      className="min-w-0 flex-1"
                       value={oauthCodeOrUrl}
                       onChange={e => setOauthCodeOrUrl(e.target.value)}
                       placeholder="4/0A... 或 http://.../callback?code=..."
@@ -975,6 +976,7 @@ export const CloudGDriveAuthPanel = forwardRef<CloudGDriveAuthPanelHandle, Cloud
                       type="button"
                       size="sm"
                       variant="secondary"
+                      className="shrink-0 whitespace-nowrap"
                       loading={exchangeOAuthMut.isPending}
                       disabled={!oauthCodeOrUrl.trim() && !refreshToken.trim()}
                       onClick={() => exchangeOAuthMut.mutate()}
@@ -1048,8 +1050,8 @@ export const CloudGDriveAuthPanel = forwardRef<CloudGDriveAuthPanelHandle, Cloud
 
         {/* 2. 云端范围（My Drive / Shared Drives + RootID + 快捷方式） */}
         <div className="space-y-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-base)]/60 p-3">
-          <div className="flex items-center justify-between gap-2">
-            <Label className="flex items-center gap-1.5 text-xs font-medium">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Label className="flex items-center gap-1.5 text-xs font-medium shrink-0">
               <HardDrive className="h-3.5 w-3.5" />
               云端硬盘与目录范围
             </Label>
@@ -1057,6 +1059,7 @@ export const CloudGDriveAuthPanel = forwardRef<CloudGDriveAuthPanelHandle, Cloud
               type="button"
               size="sm"
               variant="ghost"
+              className="shrink-0 whitespace-nowrap"
               loading={listDrivesMut.isPending}
               onClick={() => listDrivesMut.mutate()}
             >

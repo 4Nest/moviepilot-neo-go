@@ -1707,14 +1707,13 @@ func validateScrapeImageURL(ctx context.Context, rawURL string, baseClient *http
 	}
 
 	usesProxy, customRT := scrapeClientUsesProxyOrCustomRT(baseClient, u)
-	if customRT {
+	// 走显式代理（或自定义测试 RoundTripper）时，字面回环/私网/云元数据 IP、localhost 与非规范数字 IP 已在上方拦截；
+	// 外网域名交由远端代理解析，跳过本地 DNS 预检以避免容器本地 DNS 污染 / ::1 / FakeIP 误拦合法海报下载。
+	if customRT || usesProxy {
 		return u, nil
 	}
 	ips, lerr := lookupScrapeImageIPAddrs(ctx, lowHost)
 	if lerr != nil || len(ips) == 0 {
-		if usesProxy {
-			return u, nil
-		}
 		return nil, fmt.Errorf("%w: 图片域名 %q 解析失败", ErrScrapeImageSSRFBlocked, host)
 	}
 	for _, item := range ips {

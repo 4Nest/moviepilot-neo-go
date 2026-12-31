@@ -47,6 +47,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo/extmodel"
+	"github.com/4Nest/moviepilot-neo-go/internal/netguard"
 	"github.com/4Nest/moviepilot-neo-go/internal/notify"
 	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
@@ -1137,7 +1138,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			syncTelegramClient(tgCli)
 		case "NotificationSwitchs":
 			reloadNotificationScopesLocked(c)
-		case "PROXY_HOST", "Env:PROXY_HOST":
+		case "PROXY_HOST", "Env:PROXY_HOST", "NO_PROXY", "Env:NO_PROXY":
 			tgCli := reloadNotifiersLocked(c)
 			syncTelegramClient(tgCli)
 			reloadMetadataLocked(c)
@@ -3599,6 +3600,7 @@ func buildMetadataHTTPClient(ctx context.Context, cfgMgr *config.Manager, databa
 		timeout = 20 * time.Second
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
 	proxyStr := resolveEffectiveProxyURL(ctx, cfgMgr, database)
 	if proxyStr != "" {
 		pu, err := domain.ParseStrictProxyURL(proxyStr)
@@ -3708,6 +3710,7 @@ func (p *downloadProxyClientPool) transport(ctx context.Context, useProxy bool) 
 		}
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.MaxIdleConnsPerHost = 16
+		tr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
 		tr.Proxy = func(*http.Request) (*url.URL, error) {
 			return nil, err
 		}
@@ -3720,6 +3723,7 @@ func (p *downloadProxyClientPool) transport(ctx context.Context, useProxy bool) 
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
 	tr.Proxy = http.ProxyURL(pu)
 	p.proxyTransport = tr
 	p.proxyTransURL = proxyStr
@@ -3817,9 +3821,12 @@ func applyMetadataHTTPAndDomainConfig(
 
 // buildTelegramHTTPClient 按 Telegram 接口地址构造 HTTP 客户端：
 // - 自定义反代（apiURL != ""）：默认直连不走代理，避免被环境代理劫持内网反代；
-// - 官方地址（apiURL == ""）：优先使用 DB 配置的 PROXY_HOST，否则兼容环境变量 http.ProxyFromEnvironment。
+// - 官方地址（apiURL == ""）：优先使用 DB 配置的 PROXY_HOST，否则兼容环境变量 http.ProxyFromEnvironment；
+// - 统一收紧 IdleConnTimeout=25s，避免复用被代理/NAT/反代提前半关闭的空闲连接触发 unexpected EOF。
 func buildTelegramHTTPClient(ctx context.Context, database *db.DB, apiURL string) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
+	tr.MaxIdleConnsPerHost = 8
 	if strings.TrimSpace(apiURL) != "" {
 		tr.Proxy = nil
 		return &http.Client{
@@ -3851,6 +3858,41 @@ func buildTelegramHTTPClient(ctx context.Context, database *db.DB, apiURL string
 	tr.Proxy = http.ProxyFromEnvironment
 	return &http.Client{
 		Timeout:   25 * time.Second,
+		Transport: tr,
+	}
+}
+
+// buildTelegramCoverHTTPClient 构造 Telegram 封面图抓取专用 HTTP 客户端：
+// 始终遵循全局 PROXY_HOST（或环境代理），不受 TELEGRAM_API_URL 自定义反代直连设置影响，
+// 避免配置自定义 Telegram 反代后直连 TMDB 图床超时。
+func buildTelegramCoverHTTPClient(ctx context.Context, database *db.DB) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
+	tr.MaxIdleConnsPerHost = 8
+	proxyStr := resolveProxyHostFromDB(ctx, database)
+	if proxyStr != "" {
+		pu, err := domain.ParseStrictProxyURL(proxyStr)
+		if err != nil || pu == nil {
+			if err == nil {
+				err = domain.ErrInvalidProxyURL
+			}
+			tr.Proxy = func(*http.Request) (*url.URL, error) {
+				return nil, err
+			}
+			return &http.Client{
+				Timeout:   8 * time.Second,
+				Transport: tr,
+			}
+		}
+		tr.Proxy = http.ProxyURL(pu)
+		return &http.Client{
+			Timeout:   8 * time.Second,
+			Transport: tr,
+		}
+	}
+	tr.Proxy = http.ProxyFromEnvironment
+	return &http.Client{
+		Timeout:   8 * time.Second,
 		Transport: tr,
 	}
 }
@@ -4085,6 +4127,7 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 						RichMessageEnabled: rich,
 						DisablePolling:     disablePolling,
 						HTTPClient:         buildTelegramHTTPClient(ctx, database, apiURL),
+						CoverHTTPClient:    buildTelegramCoverHTTPClient(ctx, database),
 						Logger:             notifLog,
 					})
 					regs = append(regs, notify.ChannelRegistration{
@@ -5004,7 +5047,7 @@ func bindConfigHotReload(
 				reloadNotifiers = true
 			case "NotificationSwitchs":
 				reloadNotifScopes = true
-			case "PROXY_HOST", "Env:PROXY_HOST":
+			case "PROXY_HOST", "Env:PROXY_HOST", "NO_PROXY", "Env:NO_PROXY":
 				reloadNotifiers = true
 				reloadMetadata = true
 				reloadPluginProxy = true
@@ -6081,6 +6124,10 @@ func isBlockedWorkflowRSSIP(ctx context.Context, ip net.IP, allowConfiguredPriva
 }
 
 func validateWorkflowRSSURL(ctx context.Context, rawURL, allowedHostPort string) (*url.URL, error) {
+	return validateWorkflowRSSURLOpts(ctx, rawURL, allowedHostPort, false)
+}
+
+func validateWorkflowRSSURLOpts(ctx context.Context, rawURL, allowedHostPort string, deferDNSToProxy bool) (*url.URL, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return nil, errors.New("RSS 地址为空")
@@ -6106,7 +6153,10 @@ func validateWorkflowRSSURL(ctx context.Context, rawURL, allowedHostPort string)
 	if allowedHostPort != "" && strings.EqualFold(normalizeWorkflowRSSHostPort(u), allowedHostPort) {
 		return u, nil
 	}
-	if err := notify.ValidateExternalURL(ctx, trimmed, false); err != nil {
+	if err := netguard.ValidateURL(ctx, trimmed, netguard.URLCheckOptions{
+		DeferDNSToProxy:           deferDNSToProxy,
+		EnforceStandardProxyPorts: true,
+	}); err != nil {
 		return nil, err
 	}
 	return u, nil
@@ -6222,6 +6272,7 @@ func (g *workflowRSSGateway) transportFor(ctx context.Context, useProxy bool) *h
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.Proxy = nil
 			tr.MaxIdleConnsPerHost = 16
+			tr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
 			tr.DialContext = makeWorkflowRSSDialContext(nil)
 			g.directTr = tr
 		}
@@ -6237,6 +6288,7 @@ func (g *workflowRSSGateway) transportFor(ctx context.Context, useProxy bool) *h
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.Proxy = http.ProxyFromEnvironment
 			tr.MaxIdleConnsPerHost = 16
+			tr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
 			tr.DialContext = makeWorkflowRSSDialContext(collectEnvProxyHostPorts())
 			g.envProxyTr = tr
 		}
@@ -6262,6 +6314,7 @@ func (g *workflowRSSGateway) transportFor(ctx context.Context, useProxy bool) *h
 			return nil, err
 		}
 		tr.MaxIdleConnsPerHost = 16
+		tr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
 		tr.DialContext = makeWorkflowRSSDialContext(nil)
 		g.proxyTr = tr
 		g.proxyTrKey = cand
@@ -6277,6 +6330,7 @@ func (g *workflowRSSGateway) transportFor(ctx context.Context, useProxy bool) *h
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = http.ProxyURL(pu)
 	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = netguard.DefaultIdleConnTimeout
 	tr.DialContext = makeWorkflowRSSDialContext(allowedProxyAddrs)
 	g.proxyTr = tr
 	g.proxyTrKey = cand
@@ -6293,13 +6347,19 @@ func (g *workflowRSSGateway) FetchRSS(ctx context.Context, req workflow.RSSReque
 		return nil, fmt.Errorf("%w: 无效 RSS 地址", notify.ErrSSRFBlocked)
 	}
 	allowedHostPort := g.matchConfiguredSiteHostPort(ctx, parsedInit)
-	if _, err := validateWorkflowRSSURL(ctx, rssURL, allowedHostPort); err != nil {
-		return nil, err
-	}
 
 	reqCtx := ctx
 	if allowedHostPort != "" {
 		reqCtx = context.WithValue(ctx, workflowRSSAllowedHostPortCtxKey{}, allowedHostPort)
+	}
+
+	tr := g.transportFor(reqCtx, req.Proxy)
+	initUsesProxy, proxyErr := netguard.URLUsesProxy(tr, rssURL)
+	if proxyErr != nil {
+		return nil, proxyErr
+	}
+	if _, err := validateWorkflowRSSURLOpts(ctx, rssURL, allowedHostPort, initUsesProxy); err != nil {
+		return nil, err
 	}
 
 	timeout := time.Duration(req.Timeout) * time.Second
@@ -6308,12 +6368,16 @@ func (g *workflowRSSGateway) FetchRSS(ctx context.Context, req workflow.RSSReque
 	}
 	cli := &http.Client{
 		Timeout:   timeout,
-		Transport: g.transportFor(reqCtx, req.Proxy),
+		Transport: tr,
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("RSS 重定向次数过多")
 			}
-			if _, err := validateWorkflowRSSURL(r.Context(), r.URL.String(), allowedHostPort); err != nil {
+			hopUsesProxy, hperr := netguard.RequestUsesProxy(tr, r)
+			if hperr != nil {
+				return hperr
+			}
+			if _, err := validateWorkflowRSSURLOpts(r.Context(), r.URL.String(), allowedHostPort, hopUsesProxy); err != nil {
 				return err
 			}
 			if len(via) > 0 && (!strings.EqualFold(r.URL.Host, via[0].URL.Host) || !strings.EqualFold(r.URL.Scheme, via[0].URL.Scheme)) {

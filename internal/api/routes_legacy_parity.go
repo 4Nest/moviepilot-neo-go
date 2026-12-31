@@ -33,6 +33,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
 	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
+	"github.com/4Nest/moviepilot-neo-go/internal/netguard"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
@@ -2796,7 +2797,7 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !isConfiguredInternalTarget {
-		if verr := notify.ValidateExternalURL(ctx, rawURL, false); verr != nil {
+		if verr := s.validateExternalURLForProxy(ctx, rawURL, useProxy, true); verr != nil {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "目标地址被 SSRF 安全策略拦截"})
 			return
 		}
@@ -2945,7 +2946,9 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 			return fmt.Errorf("%w: 禁止带密钥探测跨域重定向", notify.ErrSSRFBlocked)
 		}
 		if !isConfiguredInternalTarget {
-			if err := notify.ValidateExternalURL(req.Context(), req.URL.String(), false); err != nil {
+			if err := netguard.ValidateURLForTransport(req.Context(), cli.Transport, req.URL.String(), netguard.URLCheckOptions{
+				EnforceStandardProxyPorts: true,
+			}); err != nil {
 				return err
 			}
 		} else {
@@ -3898,7 +3901,7 @@ func (s *Server) fetchRemoteSiteFavicon(ctx context.Context, site *db.SiteRow) *
 
 	fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := notify.ValidateExternalURL(fetchCtx, faviconURL, false); err != nil {
+	if err := s.validateExternalURLForProxy(fetchCtx, faviconURL, site.Proxy > 0, true); err != nil {
 		return nil
 	}
 
@@ -3918,7 +3921,9 @@ func (s *Server) fetchRemoteSiteFavicon(ctx context.Context, site *db.SiteRow) *
 		if len(via) >= 5 {
 			return errors.New("重定向次数过多")
 		}
-		if err := notify.ValidateExternalURL(req.Context(), req.URL.String(), false); err != nil {
+		if err := netguard.ValidateURLForTransport(req.Context(), cli.Transport, req.URL.String(), netguard.URLCheckOptions{
+			EnforceStandardProxyPorts: true,
+		}); err != nil {
 			return err
 		}
 		// 跨域跳转时剥离站点 Cookie，防止凭据外泄至第三方或跳转目标

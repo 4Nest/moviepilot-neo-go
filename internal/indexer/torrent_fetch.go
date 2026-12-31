@@ -723,7 +723,7 @@ func transportHasActiveProxy(tr *http.Transport, targetURL *url.URL) bool {
 	return proxyURL != nil || err != nil
 }
 
-func hasExplicitProxyOrCustomTransport(baseClient *http.Client) (usesProxy bool, customRT bool) {
+func hasExplicitProxyOrCustomTransport(baseClient *http.Client, targetURL *url.URL) (usesProxy bool, customRT bool) {
 	if baseClient == nil || baseClient.Transport == nil {
 		return false, false
 	}
@@ -731,7 +731,7 @@ func hasExplicitProxyOrCustomTransport(baseClient *http.Client) (usesProxy bool,
 	if !ok {
 		return false, true
 	}
-	return transportHasActiveProxy(tr, nil), false
+	return transportHasActiveProxy(tr, targetURL), false
 }
 
 func validateTorrentTargetHost(ctx context.Context, rawHost string, baseClient *http.Client, allowConfiguredPrivate bool) error {
@@ -742,18 +742,19 @@ func validateTorrentTargetHost(ctx context.Context, rawHost string, baseClient *
 	if isAlwaysBlockedHost(lowHost) {
 		return fmt.Errorf("%w: 拒绝访问云元数据、链路本地、未指定或非规范数字 IP 地址", ErrTorrentRedirectBlocked)
 	}
+	probeURL := &url.URL{Scheme: "https", Host: lowHost}
 	if allowConfiguredPrivate {
-		// 已显式匹配管理员保存的站点配置 host:port，仍对域名解析结果检查永远阻断地址（IMDS/Link-Local/未指定）
+		// 已显式匹配管理员保存的站点配置 host:port，仍对直连域名解析结果检查永远阻断地址（IMDS/Link-Local/未指定）
 		if net.ParseIP(lowHost) == nil {
-			usesProxy, customRT := hasExplicitProxyOrCustomTransport(baseClient)
-			if !customRT {
+			usesProxy, customRT := hasExplicitProxyOrCustomTransport(baseClient, probeURL)
+			if !customRT && !usesProxy {
 				if ips, err := lookupTorrentIPAddrs(ctx, lowHost); err == nil {
 					for _, item := range ips {
 						if isAlwaysBlockedIP(item.IP) {
 							return fmt.Errorf("%w: 目标域名解析包含链路本地或未指定地址", ErrTorrentRedirectBlocked)
 						}
 					}
-				} else if !usesProxy {
+				} else {
 					return fmt.Errorf("目标域名解析失败: %v", err)
 				}
 			}
@@ -790,24 +791,21 @@ func validateTorrentHostSSRF(ctx context.Context, rawHost string, baseClient *ht
 	if domain.IsNonCanonicalNumericIPv4Host(lowHost) {
 		return fmt.Errorf("%w: 拒绝访问非规范数字 IPv4 地址", ErrTorrentRedirectBlocked)
 	}
-	usesProxy, customRT := hasExplicitProxyOrCustomTransport(baseClient)
-	if customRT {
+	probeURL := &url.URL{Scheme: "https", Host: lowHost}
+	usesProxy, customRT := hasExplicitProxyOrCustomTransport(baseClient, probeURL)
+	// 走显式代理（或自定义测试 RoundTripper）时，字面回环/私网/云元数据 IP、localhost 与非规范数字 IP 已拦截；
+	// 外网域名交由远端代理解析，跳过本地 DNS 预检以避免容器本地 DNS 污染 / ::1 / FakeIP 误拦合法站点与种子下载。
+	if customRT || usesProxy {
 		return nil
 	}
 	ips, err := lookupTorrentIPAddrs(ctx, lowHost)
 	if err != nil {
-		if usesProxy {
-			return nil
-		}
 		if strictDNSAsBlock {
 			return fmt.Errorf("%w: 目标域名解析失败", ErrTorrentRedirectBlocked)
 		}
 		return fmt.Errorf("目标域名解析失败: %v", err)
 	}
 	if len(ips) == 0 {
-		if usesProxy {
-			return nil
-		}
 		if strictDNSAsBlock {
 			return fmt.Errorf("%w: 目标域名无可用解析记录", ErrTorrentRedirectBlocked)
 		}

@@ -24,6 +24,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaproxy"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
+	"github.com/4Nest/moviepilot-neo-go/internal/netguard"
 	"github.com/4Nest/moviepilot-neo-go/internal/notify"
 	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
@@ -130,7 +131,7 @@ func (s *Server) registerCloudWarpNotifyRoutes() {
 	s.mux.HandleFunc("POST /api/v1/webhook/{$}", s.handleWebhook)
 	s.mux.HandleFunc("POST /api/v1/webhook/telegram", s.handleTelegramWebhook)
 
-	// 接线图片代理 / 外链校验私网白名单（兼容 systemconfig 与 app.env 中的 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES）
+	// 接线图片代理 / 外链校验私网白名单与运行期 NO_PROXY（兼容 systemconfig 与 app.env）
 	if s.deps.Config != nil {
 		notify.SetAllowedPrivateRangesResolver(func(ctx context.Context) []string {
 			if val, ok := s.deps.Config.GetRuntimeEnv(ctx, "IMAGE_PROXY_ALLOWED_PRIVATE_RANGES"); ok && val != nil {
@@ -142,6 +143,18 @@ func (s *Server) registerCloudWarpNotifyRoutes() {
 				}
 			}
 			return nil
+		})
+		netguard.SetRuntimeNoProxyResolver(func(ctx context.Context) string {
+			if val, ok := s.deps.Config.GetRuntimeEnv(ctx, "NO_PROXY"); ok && val != nil {
+				if tokens := domain.ExtractAllowedPrivateRangeTokens(val); len(tokens) > 0 {
+					return strings.Join(tokens, ",")
+				}
+				return ""
+			}
+			if s.deps.Config.Bootstrap != nil {
+				return strings.TrimSpace(s.deps.Config.Bootstrap.RawLegacyEnv["NO_PROXY"])
+			}
+			return ""
 		})
 	}
 }

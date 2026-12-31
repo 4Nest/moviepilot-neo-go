@@ -3028,13 +3028,22 @@ export default function SettingsPage() {
               dirty={dirtyFlags.basic}
               highlighted={pulseSectionId === 'sec-system-basic'}
               actions={
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setAdvancedModal({ open: true, tab: 'system' })}
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" /> 高级设置
-                </Button>
+                <div className="flex items-center gap-1">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setAdvancedModal({ open: true, tab: 'network' })}
+                  >
+                    <Globe className="h-3.5 w-3.5" /> 网络与安全
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setAdvancedModal({ open: true, tab: 'system' })}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" /> 高级设置
+                  </Button>
+                </div>
               }
             >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

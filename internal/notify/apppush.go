@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
-	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/netguard"
 )
 
 const (
@@ -32,8 +32,8 @@ const (
 )
 
 var (
-	// ErrSSRFBlocked 表示目标地址命中 SSRF 安全拦截规则。
-	ErrSSRFBlocked = errors.New("目标地址被 SSRF 安全策略拦截")
+	// ErrSSRFBlocked 表示目标地址命中 SSRF 安全拦截规则（复用全仓统一 netguard.ErrSSRFBlocked 哨兵）。
+	ErrSSRFBlocked = netguard.ErrSSRFBlocked
 )
 
 // SetAllowedPrivateRangesResolver 注入运行期私网/FakeIP 白名单读取器（例如读取 systemconfig / app.env 中的 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES）。
@@ -46,180 +46,47 @@ func ExtractAllowedPrivateRangeTokens(raw any) []string {
 	return domain.ExtractAllowedPrivateRangeTokens(raw)
 }
 
-func isAllowedPrivateIP(ctx context.Context, ip net.IP) bool {
-	return domain.IsAllowedPrivateIP(ctx, ip)
-}
-
-func isBlockedExternalIP(ctx context.Context, ip net.IP) bool {
-	return domain.IsBlockedExternalIP(ctx, ip)
-}
-
 // IsRestrictedIP 判断 IP 是否属于回环、内网私网、链路本地、云元数据、CGNAT 或未指定地址。
 func IsRestrictedIP(ip net.IP) bool {
 	return domain.IsRestrictedIP(ip)
 }
 
-func isNonCanonicalNumericIPv4Host(lowHost string) bool {
-	return domain.IsNonCanonicalNumericIPv4Host(lowHost)
-}
-
 // ValidateExternalURL 校验推送目标 URL 合法性并阻断内网/元数据/回环 SSRF 目标。
 func ValidateExternalURL(ctx context.Context, rawURL string, allowPrivate bool) error {
-	return validateExternalURL(ctx, rawURL, allowPrivate, false)
+	return netguard.ValidateURL(ctx, rawURL, netguard.URLCheckOptions{
+		AllowPrivate: allowPrivate,
+	})
 }
 
 // ValidateExternalURLDeferDNS 与 ValidateExternalURL 相同，但对域名目标跳过本地 DNS 解析。
-// 供 NetFetch 在 UseProxy=true 且将走显式代理时使用：字面私网/回环 IP、localhost 族域名与
-// 非规范数字 IP 仍拦截，域名解析交给远端代理，避免本地 DNS 污染或失败误杀代理请求；
-// 同时仅放行协议默认端口或显式 80/443 端口。
+// 供经由显式代理出站的链路使用：字面私网/回环 IP、localhost 族域名与非规范数字 IP 仍拦截，
+// 域名解析交给远端代理，避免本地 DNS 污染或失败误杀代理请求；同时仅放行协议默认端口或显式 80/443 端口。
 func ValidateExternalURLDeferDNS(ctx context.Context, rawURL string, allowPrivate bool) error {
-	return validateExternalURL(ctx, rawURL, allowPrivate, true)
+	return netguard.ValidateURL(ctx, rawURL, netguard.URLCheckOptions{
+		AllowPrivate:              allowPrivate,
+		DeferDNSToProxy:           true,
+		EnforceStandardProxyPorts: true,
+	})
 }
 
-// checkProxyDeferredPort 限制代理远端解析路径的目标端口：仅放行协议默认端口（未显式指定）或显式 80/443。
 func checkProxyDeferredPort(u *url.URL) error {
-	switch u.Port() {
-	case "", "80", "443":
-		return nil
-	}
-	return fmt.Errorf("%w: 代理请求仅允许默认端口或 80/443，拒绝端口 %s", ErrSSRFBlocked, u.Port())
-}
-
-func validateExternalURL(ctx context.Context, rawURL string, allowPrivate bool, deferDNSToProxy bool) error {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return errors.New("推送目标 URL 不能为空")
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return fmt.Errorf("无效 URL: %w", err)
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("%w: 仅允许 http/https 协议", ErrSSRFBlocked)
-	}
-	if u.User != nil {
-		return fmt.Errorf("%w: 禁止 URL 内嵌用户名/密码凭据", ErrSSRFBlocked)
-	}
-	host := strings.TrimSpace(u.Hostname())
-	if host == "" {
-		return fmt.Errorf("%w: 缺少主机名", ErrSSRFBlocked)
-	}
-	if allowPrivate {
-		return nil
-	}
-
-	if deferDNSToProxy {
-		// 代理路径由远端代理解析域名：仅放行协议默认端口或显式 80/443，拒绝非标端口（含字面 IP），收敛经本机代理探测宿主机非标服务的风险。
-		if err := checkProxyDeferredPort(u); err != nil {
-			return err
-		}
-	}
-
-	lowHost := strings.ToLower(strings.TrimRight(host, "."))
-	if lowHost == "" || lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") || strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal") {
-		return fmt.Errorf("%w: 禁止访问本机或内网域名 %q", ErrSSRFBlocked, host)
-	}
-
-	if addr, err := netip.ParseAddr(host); err == nil {
-		unmapped := addr.Unmap()
-		if isBlockedExternalIP(ctx, net.IP(unmapped.AsSlice())) {
-			return fmt.Errorf("%w: 禁止访问受限 IP %s", ErrSSRFBlocked, unmapped.String())
-		}
-		return nil
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if isBlockedExternalIP(ctx, ip) {
-			return fmt.Errorf("%w: 禁止访问受限 IP %s", ErrSSRFBlocked, ip.String())
-		}
-		return nil
-	}
-	// 显式阻断八进制/十六进制/十进制整数等非规范 IPv4 字面量（如 0177.0.0.1、2130706433、0x7f000001、127.1）
-	if isNonCanonicalNumericIPv4Host(lowHost) {
-		return fmt.Errorf("%w: 禁止非规范数字 IP 主机名 %q", ErrSSRFBlocked, host)
-	}
-
-	if deferDNSToProxy {
-		return nil
-	}
-
-	// DNS 解析后逐一校验全部返回 IP
-
-	resolver := net.DefaultResolver
-	addrs, err := resolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return fmt.Errorf("解析推送目标域名失败: %s", host)
-	}
-	if len(addrs) == 0 {
-		return fmt.Errorf("%w: 域名 %q 无可用解析记录", ErrSSRFBlocked, host)
-	}
-	for _, a := range addrs {
-		if isBlockedExternalIP(ctx, a.IP) {
-			return fmt.Errorf("%w: 域名 %q 解析到受限 IP", ErrSSRFBlocked, host)
-		}
-	}
-	return nil
+	return netguard.CheckProxyStandardPort(u)
 }
 
 // NewSSRFSafeHTTPClient 构造在建连阶段复检解析 IP（防 DNS Rebinding）的直连安全 HTTP 客户端。
 // 显式将 Proxy 设为 nil，避免宿主机 HTTP_PROXY/HTTPS_PROXY 指向本机回环或私网代理时触发 DialContext 的 SSRF 自拦截；
-// 需走显式代理的链路应由调用方自行构造带 http.ProxyURL 与 CheckRedirect 外网校验的客户端。
+// 需走显式代理的链路应使用 netguard.NewHTTPClient。
 func NewSSRFSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
-	if timeout <= 0 {
-		timeout = 15 * time.Second
-	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	transport := &http.Transport{
-		Proxy:                 nil,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			if !allowPrivate {
-				if ip := net.ParseIP(host); ip != nil {
-					if isBlockedExternalIP(ctx, ip) {
-						return nil, fmt.Errorf("%w: 拒绝连接受限 IP %s", ErrSSRFBlocked, ip.String())
-					}
-					return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-				}
-				ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-				if err != nil {
-					return nil, err
-				}
-				var safeIP net.IP
-				for _, item := range ips {
-					if isBlockedExternalIP(ctx, item.IP) {
-						return nil, fmt.Errorf("%w: 域名解析包含受限地址", ErrSSRFBlocked)
-					}
-					if safeIP == nil {
-						safeIP = item.IP
-					}
-				}
-				if safeIP == nil {
-					return nil, fmt.Errorf("%w: 无可用公网 IP", ErrSSRFBlocked)
-				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
-			}
-			return dialer.DialContext(ctx, network, addr)
+	cli, _ := netguard.NewHTTPClient(
+		timeout,
+		netguard.TransportOptions{
+			AllowPrivate: allowPrivate,
 		},
-	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("重定向次数过多")
-			}
-			return ValidateExternalURL(req.Context(), req.URL.String(), allowPrivate)
+		netguard.RedirectOptions{
+			AllowPrivate: allowPrivate,
 		},
-	}
+	)
+	return cli
 }
 
 // AppPushConfig 配置 Bark / Webhook / Gotify / PushPlus 通用推送适配器。

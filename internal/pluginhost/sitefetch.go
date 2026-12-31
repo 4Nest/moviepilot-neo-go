@@ -260,7 +260,7 @@ func executeSiteFetch(ctx context.Context, provider SiteProfileProvider, req plu
 			}
 		}
 		if !siteFetchAllowLoopbackForTest {
-			if err := validateExternalFetchURL(r.Context(), r.URL.String()); err != nil {
+			if err := validateExternalFetchURLOpts(r.Context(), r.URL.String(), siteProfileUsesProxy(profile)); err != nil {
 				return err
 			}
 		}
@@ -780,7 +780,7 @@ func resolveAndValidateSiteURL(ctx context.Context, profile *SiteFetchProfile, t
 		}
 	}
 	if !siteFetchAllowLoopbackForTest {
-		if err := validateExternalFetchURL(ctx, targetParsed.String()); err != nil {
+		if err := validateExternalFetchURLOpts(ctx, targetParsed.String(), siteProfileUsesProxy(profile)); err != nil {
 			return nil, nil, "", &siteFetchError{status: http.StatusForbidden, msg: err.Error()}
 		}
 	}
@@ -943,6 +943,14 @@ func effectivePort(u *url.URL) string {
 		return "443"
 	}
 	return "80"
+}
+
+func siteProfileUsesProxy(profile *SiteFetchProfile) bool {
+	if profile == nil || !profile.Proxy || strings.TrimSpace(profile.ProxyURL) == "" {
+		return false
+	}
+	pu, err := domain.ParseStrictProxyURL(profile.ProxyURL)
+	return err == nil && pu != nil
 }
 
 func buildSiteFetchHTTPClient(timeout time.Duration, profile *SiteFetchProfile, checkRedirect func(*http.Request, []*http.Request) error) (*http.Client, func()) {
