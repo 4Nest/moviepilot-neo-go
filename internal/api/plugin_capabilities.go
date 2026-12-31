@@ -5154,7 +5154,9 @@ type pluginNetFetchAdapter struct {
 }
 
 // netFetchResponseHeaderWhitelist 为 /host/v1/net/fetch 严格受控的响应头返回白名单。
-// 仅保留基础元信息与安全诊断头，严禁放开 Set-Cookie、Authorization、Location 等非白名单头。
+// 仅保留基础元信息与安全诊断头，严禁放开 Set-Cookie、Authorization、Proxy-Authorization、Location 等非白名单头；
+// Set-Cookie 仅在显式 opt-in（req.IncludeResponseCookies=true）时经独立字段 SetCookies 返回，
+// Location 仅在禁跟随重定向（req.FollowRedirects=false）且返回 3xx 时经独立字段 Location 清洗返回。
 var netFetchResponseHeaderWhitelist = []string{
 	"Content-Type",
 	"ETag",
@@ -5275,10 +5277,20 @@ func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetF
 			outHeaders[k] = v
 		}
 	}
+	var setCookies []string
+	if req.IncludeResponseCookies {
+		setCookies = pluginhost.SanitizeNetFetchSetCookies(resp.Header.Values("Set-Cookie"))
+	}
+	var location string
+	if !followRedirects && resp.StatusCode >= 300 && resp.StatusCode <= 399 {
+		location = pluginhost.SanitizeNetFetchLocation(resp.Header.Get("Location"))
+	}
 	return &pluginsdk.NetFetchResponse{
 		StatusCode:  resp.StatusCode,
 		ContentType: resp.Header.Get("Content-Type"),
 		Headers:     outHeaders,
+		SetCookies:  setCookies,
+		Location:    location,
 		Body:        string(raw),
 	}, nil
 }

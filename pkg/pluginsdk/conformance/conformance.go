@@ -167,6 +167,8 @@ func Run(ctx context.Context, pluginDir string, opts Options) (*Report, error) {
 		pluginsdk.HostFeatureNetFetchPut,
 		pluginsdk.HostFeatureNetFetchNoRedirect,
 		pluginsdk.HostFeatureNetFetchResponseHeaders,
+		pluginsdk.HostFeatureNetFetchCookies,
+		pluginsdk.HostFeatureNetFetchRedirectLocation,
 		pluginsdk.HostFeatureSiteFetch,
 		pluginsdk.HostFeatureSiteFetchAPI,
 		pluginsdk.HostFeatureSiteSummaryURL,
