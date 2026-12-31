@@ -3897,8 +3897,12 @@ func extractTorrentsDownloadLinkID(trimmedPath string) string {
 		return ""
 	}
 	id := strings.TrimSpace(before[idx+1:])
-	prefix := strings.TrimRight(strings.ToLower(before[:idx]), "/")
-	if id == "" || !strings.HasSuffix(prefix, "torrents") {
+	prefixLower := strings.ToLower(strings.TrimRight(before[:idx], "/"))
+	segment := prefixLower
+	if slash := strings.LastIndex(prefixLower, "/"); slash >= 0 {
+		segment = prefixLower[slash+1:]
+	}
+	if id == "" || segment != "torrents" {
 		return ""
 	}
 	for _, r := range id {

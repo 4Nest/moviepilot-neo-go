@@ -1177,7 +1177,8 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 	return out, nil
 }
 
-// ListDownloaderFiles 读取指定下载器种子的文件清单（仅 qBittorrent 支持，供插件只读核对路径独占/硬链接）。
+// ListDownloaderFiles 读取指定下载器种子的文件清单（qBittorrent / Transmission / rTorrent 均通过统一 GetTorrentFiles 接口支持，
+// 供插件只读核对路径独占/硬链接）。
 func (a *pluginDownloaderAdapter) ListDownloaderFiles(ctx context.Context, req pluginsdk.DownloaderFilesRequest) (*pluginsdk.DownloaderFilesResponse, error) {
 	if a.dl == nil {
 		return nil, pluginhost.ErrDownloaderUnavailable
@@ -1186,11 +1187,6 @@ func (a *pluginDownloaderAdapter) ListDownloaderFiles(ctx context.Context, req p
 	drv, err := a.dl.Get(dlName)
 	if err != nil || drv == nil {
 		return nil, fmt.Errorf("%w: 下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dlName)
-	}
-	// 下载器接口已通用定义 GetTorrentFiles，但当前仅 qBittorrent 驱动实现（/api/v2/torrents/files）；
-	// 其余驱动统一返回 501，由 SDK 包装为 ErrUnsupportedCapability，待驱动实现后再放开。
-	if drv.Type() != downloader.TypeQBittorrent {
-		return nil, pluginhost.ErrDownloaderUnsupported
 	}
 	hash := strings.ToLower(strings.TrimSpace(req.Hash))
 	if hash == "" {

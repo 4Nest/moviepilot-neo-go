@@ -162,8 +162,9 @@ func executeSiteFetchTorrent(ctx context.Context, provider SiteProfileProvider, 
 		return executeMTorrentSiteFetchTorrent(ctx, limiter, profile, torrentID, downloadURL, timeout, ua, secretList)
 	}
 	// 分支 1b：实验室 API 站点：下载端点仅接受 POST JSON 换票，返回的一次性签名地址再匿名 GET 拉取 .torrent。
-	// 仅在配置了可信 API 基址或 download_url 明确命中 /torrents/{id}/download-link 时走两步换票；
-	// 普通 Web 下载地址（非 API 场景）保持通用流程，避免把可直取的种子误送换票接口。
+	// 与 mtorrent 保持一致：未显式提供 download_url 且已配置可信 API 基址时按 torrent_id 换票，
+	// 或 download_url 明确命中 /torrents/{id}/download-link；普通 Web 下载地址保持通用流程，
+	// 避免把可直取的种子误送换票接口。
 	if schemaLower == "piggo" {
 		piggoHasAPI := strings.TrimSpace(profile.APIURL) != ""
 		piggoDownloadLink := false
@@ -174,7 +175,7 @@ func executeSiteFetchTorrent(ctx context.Context, provider SiteProfileProvider, 
 				}
 			}
 		}
-		if piggoHasAPI || piggoDownloadLink {
+		if (piggoHasAPI && downloadURL == "") || piggoDownloadLink {
 			return executePiggoSiteFetchTorrent(ctx, limiter, profile, torrentID, downloadURL, timeout, ua, secretList)
 		}
 	}

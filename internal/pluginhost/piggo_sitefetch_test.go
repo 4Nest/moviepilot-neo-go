@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -174,5 +175,67 @@ func TestPiggoSiteFetchTorrent_RejectsNonDownloadLinkRelativeURL(t *testing.T) {
 	ep, id, e2 := buildPiggoDownloadLinkEndpoint(apiBase, "/v1/api/torrents/57458/download-link", "")
 	if e2 != nil || id != "57458" || ep.Path != "/v1/api/torrents/57458/download-link" {
 		t.Fatalf("换票端点解析异常: ep=%v id=%q err=%v", ep, id, e2)
+	}
+}
+
+// TestPiggoSiteFetchTorrent_WebDownloadURLBypassesExchange 验证 Piggo 已配置 API 基址时，
+// 若 download_url 是普通 Web 下载地址（非 /torrents/{id}/download-link），仍走通用直取流程，
+// 不得被导入换票分支。
+func TestPiggoSiteFetchTorrent_WebDownloadURLBypassesExchange(t *testing.T) {
+	oldHook := siteFetchAllowLoopbackForTest
+	siteFetchAllowLoopbackForTest = true
+	defer func() { siteFetchAllowLoopbackForTest = oldHook }()
+
+	validTorrent := buildValidMockTorrentBytes()
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/download/57458.torrent" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-bittorrent")
+		w.Header().Set("Content-Disposition", `attachment; filename="web-57458.torrent"`)
+		_, _ = w.Write(validTorrent)
+	}))
+	defer webSrv.Close()
+
+	var exchangeCalls int
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		exchangeCalls++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer apiSrv.Close()
+
+	provider := &mockSiteFetchProvider{
+		profiles: map[int64]*SiteFetchProfile{
+			21: {
+				ID:      21,
+				Name:    "PiggoWeb",
+				Domain:  "piggo.example.test",
+				URL:     webSrv.URL + "/",
+				APIURL:  apiSrv.URL + "/v1/api",
+				Schema:  "Piggo",
+				APIKey:  "test-piggo-api-key",
+				UA:      "PiggoAgent/1.0",
+				Enabled: true,
+			},
+		},
+	}
+
+	resp, err := executeSiteFetchTorrent(context.Background(), provider, pluginsdk.SiteFetchTorrentRequest{
+		SiteID:      21,
+		DownloadURL: webSrv.URL + "/download/57458.torrent",
+	})
+	if err != nil {
+		t.Fatalf("Piggo 普通 Web download_url 应走通用流程，实际报错: %v", err)
+	}
+	decoded, derr := base64.StdEncoding.DecodeString(resp.DataBase64)
+	if derr != nil {
+		t.Fatalf("Piggo 普通 Web download_url 返回 Base64 解码失败: %v", derr)
+	}
+	if !bytes.Equal(decoded, validTorrent) {
+		t.Fatalf("Piggo 普通 Web download_url 返回种子内容不一致: gotLen=%d wantLen=%d filename=%q", len(decoded), len(validTorrent), resp.Filename)
+	}
+	if exchangeCalls != 0 {
+		t.Fatalf("普通 Web download_url 不应触发换票接口，实际调用 %d 次", exchangeCalls)
 	}
 }

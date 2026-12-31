@@ -184,7 +184,7 @@ const (
 	// HostFeatureDownloaderTransferWarningCode 表示 TransferTorrentResponse 通过可选 warning_code
 	// 结构化表达转种部分成功与文件勾选护栏告警语义。
 	HostFeatureDownloaderTransferWarningCode = "downloader.transfer.warning_code.v1"
-	// HostFeatureDownloaderFiles 表示宿主支持 POST /host/v1/downloaders/files 读取指定种子的文件清单（仅 qBittorrent，需 downloader:read）。
+	// HostFeatureDownloaderFiles 表示宿主支持 POST /host/v1/downloaders/files 读取指定种子的文件清单（qBittorrent / Transmission / rTorrent 通用，需 downloader:read）。
 	HostFeatureDownloaderFiles = "downloader.files.v1"
 	// HostFeatureDownloaderAddSkipSystemTags 表示宿主加种接口尊重 skip_system_tags 字段（为 true 时不追加系统必需标签 TORRENT_TAG）。
 	HostFeatureDownloaderAddSkipSystemTags = "downloader.add.skip_system_tags.v1"
