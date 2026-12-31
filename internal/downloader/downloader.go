@@ -144,7 +144,11 @@ type TorrentItem struct {
 	InfoHashV2        string   `json:"infohash_v2,omitempty"`
 	Name              string   `json:"name"`
 	Size              int64    `json:"size"`
+	TotalSize         int64    `json:"total_size,omitempty"`
+	SelectedSize      *int64   `json:"selected_size,omitempty"`
 	Completed         int64    `json:"completed,omitempty"`
+	HasUnwantedFiles  *bool    `json:"has_unwanted_files,omitempty"`
+	AllFilesComplete  *bool    `json:"all_files_complete,omitempty"`
 	Progress          float64  `json:"progress"` // 0 ~ 100
 	State             string   `json:"state"`
 	RawState          string   `json:"raw_state,omitempty"`
@@ -206,6 +210,7 @@ type AddOptions struct {
 	RatioLimit         float64       `json:"ratio_limit,omitempty"`
 	SeedingTimeLimit   int           `json:"seeding_time_limit,omitempty"` // 分钟
 	SuperSeeding       bool          `json:"super_seeding,omitempty"`
+	UnwantedFiles      []int         `json:"unwanted_files,omitempty"`
 	ActionDelay        time.Duration `json:"action_delay,omitempty"`
 	Cookie             string        `json:"-"` // 严禁序列化或日志输出
 }

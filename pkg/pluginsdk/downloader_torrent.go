@@ -14,9 +14,13 @@ type DownloaderTorrent struct {
 	Hash         string   `json:"hash"`
 	InfoHashV1   string   `json:"infohash_v1,omitempty"`
 	InfoHashV2   string   `json:"infohash_v2,omitempty"`
-	Name         string   `json:"name,omitempty"`
-	Size         int64    `json:"size,omitempty"`
-	Progress     float64  `json:"progress,omitempty"`
+	Name             string   `json:"name,omitempty"`
+	Size             int64    `json:"size,omitempty"`
+	TotalSize        int64    `json:"total_size,omitempty"`
+	SelectedSize     *int64   `json:"selected_size,omitempty"`
+	HasUnwantedFiles *bool    `json:"has_unwanted_files,omitempty"`
+	AllFilesComplete *bool    `json:"all_files_complete,omitempty"`
+	Progress         float64  `json:"progress,omitempty"`
 	Ratio        float64  `json:"ratio,omitempty"`
 	State        string   `json:"state,omitempty"`
 	RawState     string   `json:"raw_state,omitempty"`
