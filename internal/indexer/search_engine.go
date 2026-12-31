@@ -274,6 +274,61 @@ func (e *SearchEngine) cachedSearchSiteWithBypass(ctx context.Context, site *Res
 	return res, err
 }
 
+// BrowseSite 直接调用站点 Spider 获取单页原始候选（keyword 为空=浏览最新，非空=站内搜索）。
+// 与聚合搜索不同，这里不做识别/L1-L3 过滤，专供刷流/站点浏览类插件复用宿主全部站点 Schema 与去重缓存。
+// 复用与聚合搜索一致的 120s 站点缓存、Singleflight 合并、SiteHealthSentinel 熔断与站点流控。
+func (e *SearchEngine) BrowseSite(ctx context.Context, site *ResolvedSite, keyword, category string, page int) (SpiderResult, error) {
+	if e == nil || e.spiders == nil || site == nil {
+		return SpiderResult{}, fmt.Errorf("搜索蜘蛛未初始化")
+	}
+	if page < 0 {
+		page = 0
+	}
+	kw := strings.TrimSpace(keyword)
+	cat := strings.TrimSpace(category)
+	if e.sentinel != nil {
+		if open, _ := e.sentinel.IsCircuitOpen(site.Def.Domain, true); open {
+			if e.logger != nil {
+				e.logger.DebugContext(ctx, fmt.Sprintf("站点[%s]处于熔断冷却期，跳过站点浏览", site.Def.Domain),
+					"site", site.Def.Domain, "reason", "circuit_open")
+			}
+			return SpiderResult{}, &siteSearchRateLimitError{reason: "circuit_open"}
+		}
+	}
+	beforeLiveFetch := func() (bool, string) {
+		if e.sentinel == nil {
+			return false, ""
+		}
+		maxWait := computeRateLimitMaxWait(ctx, 30*time.Second, SearchRequest{})
+		return e.sentinel.WaitRateLimit(ctx, site.Def.Domain, site.Runtime.LimitInterval, site.Runtime.LimitCount, site.Runtime.LimitSeconds, maxWait)
+	}
+	res, fromCache, shared, err := e.cachedSearchSiteWithStatus(ctx, site, kw, "", cat, page, false, beforeLiveFetch)
+	if err != nil {
+		var rlErr *siteSearchRateLimitError
+		if errors.As(err, &rlErr) {
+			// 熔断与本地流控等待拒绝属于本地闸门，不重复计入站点失败统计
+			return res, err
+		}
+		if e.sentinel != nil && !shared {
+			isRL, retryAfter := IsRateLimitError(err)
+			if isRL {
+				e.sentinel.RecordRateLimit(context.WithoutCancel(ctx), site.Def.Domain, retryAfter, err.Error())
+			} else {
+				e.sentinel.RecordFailure(context.WithoutCancel(ctx), site.Def.Domain, err.Error(), res.AuthFailed)
+			}
+		}
+		return res, err
+	}
+	if e.sentinel != nil {
+		if !fromCache && !shared {
+			e.sentinel.RecordSuccess(site.Def.Domain)
+		} else {
+			e.sentinel.ReleaseHalfOpen(site.Def.Domain)
+		}
+	}
+	return res, nil
+}
+
 // cachedSearchSiteWithStatus 执行单站单页检索（缓存 → Singleflight 合并 → 可选流控回调 → 发起真实上游请求）。
 // 返回值：
 // - fromCache: 是否命中本地 120s 搜索缓存；

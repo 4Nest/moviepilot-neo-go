@@ -1124,6 +1124,8 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 					"size":          t.Size,
 					"progress":      t.Progress,
 					"ratio":         t.Ratio,
+					"uploaded":      t.Uploaded,
+					"downloaded":    t.Downloaded,
 					"state":         state,
 					"raw_state":     rawState,
 					"completed":     completed,
@@ -1135,6 +1137,7 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 					"added_on":      t.AddedOn,
 					"completion_on": t.CompletionOn,
 					"seeding_time":  t.SeedingTime,
+					"last_activity": t.LastActivity,
 					"upspeed":       t.UploadSpeed,
 					"dlspeed":       t.DownloadSpeed,
 					"tracker":       cleanTracker,
@@ -2092,6 +2095,8 @@ func (a *pluginDownloaderAdapter) AddTorrent(ctx context.Context, req pluginsdk.
 		Paused:       req.Paused,
 		SkipChecking: req.SkipChecking,
 		AutoTMM:      req.AutoTMM,
+		UploadLimitBytes:   max(int64(0), req.UploadLimitBytes),
+		DownloadLimitBytes: max(int64(0), req.DownloadLimitBytes),
 	}
 	switch {
 	case len(decodedTorrent) > 0:

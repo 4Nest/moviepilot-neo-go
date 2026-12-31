@@ -1400,6 +1400,19 @@ func (c *HostClient) RefreshSiteUserData(ctx context.Context, req SiteUserDataRe
 	return &out, nil
 }
 
+// BrowseSite 按站点 Schema 浏览最新候选（Keyword 为空）或站内搜索，返回脱敏候选项（能力位 site.browse.v1，权限 site:fetch）。
+// 候选项的 TorrentID 可直接传给 FetchSiteTorrent；宿主不向插件暴露 Cookie/passkey/原始 enclosure。
+func (c *HostClient) BrowseSite(ctx context.Context, req SiteBrowseRequest) (*SiteBrowseResponse, error) {
+	var out SiteBrowseResponse
+	if err := c.doJSONWithTimeout(ctx, 75*time.Second, http.MethodPost, "/host/v1/sites/browse", req, &out); err != nil {
+		return nil, err
+	}
+	if out.Items == nil {
+		out.Items = []SiteBrowseItem{}
+	}
+	return &out, nil
+}
+
 // SiteFetch 请求宿主代表指定站点发起受控 HTTP GET/POST 请求（按 target=web|api 自动注入站点 Cookie 或 API Key、UA 与代理，严格同源/路径边界与 SSRF 校验，凭据永不出宿主）。
 // 当 ctx 未设置 Deadline 时，按 req.TimeoutSeconds（未传则按宿主 30s 上限，兼容站点自定义超时与流控等待）预留 10s 余量（默认 40s，且不低于 SetTimeout）；
 // 手动/交互调用方如需自定义收紧或放宽，请显式传入带 Deadline 的 ctx。

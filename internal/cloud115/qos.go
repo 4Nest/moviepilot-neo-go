@@ -129,6 +129,10 @@ type QoSScheduler struct {
 	recoverTarget time.Time
 	recoverGrace  time.Duration
 
+	// 911 软告警（proapi 失败 + webapi 911）30 分钟节流
+	softRiskMu sync.Mutex
+	softRiskAt time.Time
+
 	// 非阻塞告警与异步防抖快照落盘，避免阻塞 P0 /redirect 热切路径
 	notifSem    chan struct{}
 	snapCh      chan struct{}
@@ -875,7 +879,6 @@ func (s *QoSScheduler) TripGuard(ctx context.Context, reason string, customCoold
 			})
 		}
 		s.sendNotificationAsync(domain.NotificationMessage{
-			Channel: "telegram",
 			MType:   "115风控",
 			Title:   "115 CloudGuard 风控护盾触发",
 			Text:    "存储 [" + s.storageSlug + "] 触发限流冷却（原因：" + reason + "），已自动冻结 P1/P2 后台任务保号，P0 播放优先使用直链缓存。",
@@ -921,7 +924,6 @@ func (s *QoSScheduler) TripGuard911(ctx context.Context, detail string) {
 			})
 		}
 		s.sendNotificationAsync(domain.NotificationMessage{
-			Channel: "telegram",
 			MType:   "115风控",
 			Title:   "🚨 115 触发 911 风控 · 115",
 			Text:    "📌 状态：触发 911 风控验证\n💡 建议：请打开 115 App 点击任意文件夹人工解除风控，或重新扫码登录",
@@ -931,6 +933,32 @@ func (s *QoSScheduler) TripGuard911(ctx context.Context, detail string) {
 		s.emitGuardSnapshot()
 	}
 	s.scheduleTransferGuardRecovery()
+}
+
+// NotifyRisk911Observed 发送「直链双通道失败且 webapi 明确返回 911」的软告警：
+// 仅 30 分钟节流发送 115风控 管理员通知，不置风险态、不冻结 P1/P2。
+func (s *QoSScheduler) NotifyRisk911Observed(ctx context.Context, detail string) {
+	if s == nil {
+		return
+	}
+	now := s.now()
+	s.softRiskMu.Lock()
+	if !s.softRiskAt.IsZero() && now.Sub(s.softRiskAt) < 30*time.Minute {
+		s.softRiskMu.Unlock()
+		return
+	}
+	s.softRiskAt = now
+	s.softRiskMu.Unlock()
+	if s.logger != nil {
+		s.logger.WarnContext(ctx, "115 直链双通道失败且 webapi 返回 911（软告警，不冻结）",
+			"storage", s.storageSlug, "detail", detail)
+	}
+	s.sendNotificationAsync(domain.NotificationMessage{
+		MType:     "115风控",
+		AdminOnly: true,
+		Title:     "⚠️ 115 风控告警 · 115",
+		Text:      "📌 状态：解析直链时 proapi 失败，webapi 返回 911（账号异常，请登录手机App验证激活）\n💡 建议：请打开 115 App 点击任意文件夹人工解除风控，或重新扫码登录\n说明：本次为软告警，不冻结后台任务。",
+	})
 }
 
 // ResetGuard 手动解除全局 CloudGuard 熔断及所有单通道冷却（用于管理台人工恢复或测试）。
@@ -1144,7 +1172,6 @@ func (s *QoSScheduler) RecordChannelRateLimit(ctx context.Context, channelKey, r
 	}
 	if shouldNotify {
 		s.sendNotificationAsync(domain.NotificationMessage{
-			Channel: "telegram",
 			MType:   "115风控",
 			Title:   fmt.Sprintf("115 通道[%s]阶梯冷却 L%d", channelKey, tier),
 			Text: fmt.Sprintf("通道：%s\n档位：L%d（冷却 %d 分钟）\n原因：%s\n说明：其他健康通道与 P0 播放缓存不受影响，恢复后自动降档。",

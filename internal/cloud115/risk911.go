@@ -32,6 +32,18 @@ func (c *Client) note115Risk911(ctx context.Context, code, msg string) {
 	c.qos.TripGuard911(ctx, "code="+strings.TrimSpace(code))
 }
 
+// notify115Risk911Soft 在 proapi 失败且 webapi 返回 911 时发送软告警（不冻结）。
+func (c *Client) notify115Risk911Soft(ctx context.Context, code, msg string, proapiErr error) {
+	if c == nil || c.qos == nil || !is115Risk911Code(code, msg) {
+		return
+	}
+	detail := "code=" + strings.TrimSpace(code)
+	if proapiErr != nil {
+		detail = proapiErr.Error() + "; " + detail
+	}
+	c.qos.NotifyRisk911Observed(ctx, detail)
+}
+
 // notify115CookieAuthExpired 首次进入 Cookie 确定性失效态时发 115风控 分类告警。
 func (c *Client) notify115CookieAuthExpired(code, msg string) {
 	if c == nil || c.qos == nil {
@@ -39,7 +51,6 @@ func (c *Client) notify115CookieAuthExpired(code, msg string) {
 	}
 	reason := sanitizeCookieAuthError(code, msg)
 	c.qos.sendNotificationAsync(domain.NotificationMessage{
-		Channel: "telegram",
 		MType:   "115风控",
 		Title:   "⚠️ 115 Cookie 失效 · 115",
 		Text:    "📌 状态：115 Cookie 已失效，自动任务已暂停\n💡 建议：请打开 115 App 重新扫码登录，或更新 115 Cookie 后重试\n原因：" + reason,

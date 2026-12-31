@@ -32,6 +32,7 @@ var capabilityExactEndpoints = map[capabilityEndpointKey]capabilityEndpointMeta{
 	{http.MethodPost, "/host/v1/sites/user-data/refresh"}: {feature: HostFeatureSiteUserDataRefresh, alwaysWrap404: true},
 	{http.MethodPost, "/host/v1/sites/fetch"}:            {feature: HostFeatureSiteFetch},
 	{http.MethodPost, "/host/v1/sites/fetch-torrent"}:    {feature: HostFeatureSiteFetchTorrent},
+	{http.MethodPost, "/host/v1/sites/browse"}:           {feature: HostFeatureSiteBrowse},
 
 	// 订阅受控控制 / 进度重算 / 回填 / 回退 / 洗版 / 缺集 / CRUD / 最近搜索
 	{http.MethodPost, "/host/v1/subscribes/state"}:             {feature: HostFeatureSubscribeControl},

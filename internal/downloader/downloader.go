@@ -155,6 +155,8 @@ type TorrentItem struct {
 	Category          string   `json:"category,omitempty"`
 	Tags              []string `json:"tags,omitempty"`
 	Ratio             float64  `json:"ratio"`
+	Uploaded             int64    `json:"uploaded,omitempty"`
+	Downloaded           int64    `json:"downloaded,omitempty"`
 	DownloadSpeed     int64    `json:"download_speed"`
 	UploadSpeed       int64    `json:"upload_speed"`
 	AddedOn           int64    `json:"added_on"`      // Unix 秒

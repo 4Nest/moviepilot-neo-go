@@ -2059,6 +2059,47 @@ func firstNonEmptyTip(vals ...string) string {
 	return ""
 }
 
+func cookieLinkCodeLabel(code string) string {
+	if strings.TrimSpace(code) == "" {
+		return "-"
+	}
+	return strings.TrimSpace(code)
+}
+
+// cookieLinkMeta 兼容 115 新旧两套错误字段：
+// 老接口返回 errno+msg/message，新接口（如 /files/download）返回 code+error。
+type cookieLinkMeta struct {
+	State   flexBool  `json:"state"`
+	Errno   flexInt64 `json:"errno"`
+	ErrNo   flexInt64 `json:"errNo"`
+	Code    flexInt64 `json:"code"`
+	MsgCode flexInt64 `json:"msg_code"`
+	Msg     string    `json:"msg"`
+	Message string    `json:"message"`
+	Error   string    `json:"error"`
+}
+
+func (m cookieLinkMeta) codeString() string {
+	code := int64(m.Errno)
+	if code == 0 {
+		code = int64(m.ErrNo)
+	}
+	if code == 0 {
+		code = int64(m.Code)
+	}
+	if code == 0 {
+		code = int64(m.MsgCode)
+	}
+	if code == 0 {
+		return ""
+	}
+	return strconv.FormatInt(code, 10)
+}
+
+func (m cookieLinkMeta) message() string {
+	return firstNonEmptyTip(m.Msg, m.Message, m.Error)
+}
+
 // ============================
 // 双通道直链解析、UA 亲和缓存与无感热切
 // ============================
@@ -2430,45 +2471,33 @@ func (c *Client) resolveViaCookieChrome(ctx context.Context, ck *CookieCredentia
 		return nil, false, err
 	}
 	var envelope struct {
-		State   any    `json:"state"`
-		Msg     string `json:"msg"`
-		Message string `json:"message"`
-		Errno   any    `json:"errno"`
-		Data    string `json:"data"`
+		cookieLinkMeta
+		Data string `json:"data"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("cookie proapi(%s)响应解析失败: %w", ck.App, err)
 	}
-	errMsg := strings.TrimSpace(envelope.Msg)
-	if errMsg == "" {
-		errMsg = strings.TrimSpace(envelope.Message)
-	}
-	if strings.Contains(errMsg, "已达到当前访问上限") {
-		c.tripCookieDownURLGuard(ctx, ck, "Cookie 通道访问上限风控")
-		return nil, true, errors.New("cookie 通道触发访问上限")
-	}
-	stateOK := false
-	switch sv := envelope.State.(type) {
-	case bool:
-		stateOK = sv
-	case float64:
-		stateOK = sv == 1
-	}
-	if !stateOK || strings.TrimSpace(envelope.Data) == "" {
-		codeStr := strings.TrimSpace(fmt.Sprintf("%v", envelope.Errno))
-		if codeStr == "<nil>" {
-			codeStr = ""
+	errMsg := envelope.message()
+	codeStr := envelope.codeString()
+	if !bool(envelope.State) || strings.TrimSpace(envelope.Data) == "" {
+		reason := firstNonEmptyTip(errMsg, "未返回有效直链")
+		if is115Risk911Code(codeStr, errMsg) {
+			c.note115Risk911(ctx, codeStr, errMsg)
+			return nil, true, fmt.Errorf("cookie proapi(%s)触发 115 风控 [code=%s]: %s", ck.App, cookieLinkCodeLabel(codeStr), reason)
 		}
-		c.note115Risk911(ctx, codeStr, errMsg)
+		if isCookieRateLimitCode(codeStr, errMsg) {
+			c.tripCookieDownURLGuard(ctx, ck, "Cookie 通道访问上限/限流")
+			return nil, true, fmt.Errorf("cookie proapi(%s)触发 115 限流 [code=%s]: %s", ck.App, cookieLinkCodeLabel(codeStr), reason)
+		}
 		if isCookieAuthExpiredCode(codeStr, errMsg) {
 			c.RecordCookieAuthExpired(ctx, codeStr, errMsg)
 			return nil, true, &cookieAuthExpiredError{
 				Code:    codeStr,
 				Message: errMsg,
-				Detail:  fmt.Sprintf("cookie proapi(%s)认证失效 (errno=%s): %s", ck.App, codeStr, errMsg),
+				Detail:  fmt.Sprintf("cookie proapi(%s)认证失效 (code=%s): %s", ck.App, cookieLinkCodeLabel(codeStr), reason),
 			}
 		}
-		return nil, false, fmt.Errorf("cookie proapi(%s)未返回有效直链: %s", ck.App, errMsg)
+		return nil, false, fmt.Errorf("cookie proapi(%s)未返回有效直链 [code=%s]: %s", ck.App, cookieLinkCodeLabel(codeStr), reason)
 	}
 	decrypted, err := DecryptChromeDownURLPayload(envelope.Data)
 	if err != nil {
@@ -2544,53 +2573,58 @@ func (c *Client) resolveViaCookie(ctx context.Context, ck *CookieCredential, req
 		}
 		defer resp.Body.Close()
 
+		combine := func(webErr error) error {
+			if chromeErr == nil {
+				return webErr
+			}
+			return fmt.Errorf("proapi: %v; webapi: %w", chromeErr, webErr)
+		}
 		if resp.StatusCode == http.StatusTooManyRequests {
 			c.tripCookieDownURLGuard(ctx, ck, "Cookie 通道触发 429 限流")
-			return nil, fmt.Errorf("cookie 通道(%s)触发 429 限流", ck.App)
+			return nil, combine(fmt.Errorf("cookie webapi(%s)触发 429 限流", ck.App))
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("cookie 通道(%s)获取直链 HTTP %d", ck.App, resp.StatusCode)
+			return nil, combine(fmt.Errorf("cookie webapi(%s)获取直链 HTTP %d", ck.App, resp.StatusCode))
 		}
 
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		if err != nil {
-			return nil, err
+			return nil, combine(fmt.Errorf("cookie webapi(%s)读取响应失败: %w", ck.App, err))
 		}
 		var parsed struct {
-			State    bool   `json:"state"`
-			Errno    any    `json:"errno"`
-			Msg      string `json:"msg"`
-			Message  string `json:"message"`
+			cookieLinkMeta
 			FileURL  string `json:"file_url"`
 			FileName string `json:"file_name"`
 			FileSize any    `json:"file_size"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			return nil, err
+			return nil, combine(fmt.Errorf("cookie webapi(%s)响应解析失败: %w", ck.App, err))
 		}
-		errMsg := parsed.Msg
-		if errMsg == "" {
-			errMsg = parsed.Message
-		}
-		if strings.Contains(errMsg, "已达到当前访问上限") {
-			c.tripCookieDownURLGuard(ctx, ck, "Cookie 通道访问上限风控")
-			return nil, errors.New("cookie 通道触发访问上限")
-		}
-		if !parsed.State || parsed.FileURL == "" {
-			codeStr := strings.TrimSpace(fmt.Sprintf("%v", parsed.Errno))
-			if codeStr == "<nil>" {
-				codeStr = ""
+		errMsg := parsed.message()
+		codeStr := parsed.codeString()
+		if !bool(parsed.State) || parsed.FileURL == "" {
+			reason := firstNonEmptyTip(errMsg, "未返回有效直链")
+			if isCookieRateLimitCode(codeStr, errMsg) {
+				c.tripCookieDownURLGuard(ctx, ck, "Cookie 通道访问上限/限流")
+				return nil, combine(fmt.Errorf("cookie webapi(%s)触发 115 限流 [code=%s]: %s", ck.App, cookieLinkCodeLabel(codeStr), reason))
 			}
-			c.note115Risk911(ctx, codeStr, errMsg)
 			if isCookieAuthExpiredCode(codeStr, errMsg) {
 				c.RecordCookieAuthExpired(ctx, codeStr, errMsg)
 				return nil, &cookieAuthExpiredError{
 					Code:    codeStr,
 					Message: errMsg,
-					Detail:  fmt.Sprintf("cookie 通道(%s)认证失效 (errno=%s): %s", ck.App, codeStr, errMsg),
+					Detail:  fmt.Sprintf("cookie webapi(%s)认证失效 (code=%s): %s", ck.App, cookieLinkCodeLabel(codeStr), reason),
 				}
 			}
-			return nil, fmt.Errorf("cookie 通道(%s)未返回有效直链: %s", ck.App, errMsg)
+			// 双通道失败（proapi 已失败）且 webapi 返回 911：
+			// web 终端 Cookie 仍按强风控进入全局冻结；其余终端仅发软告警，
+			// 因为 tv 等终端在该回退接口上可能长期返回 911。
+			if ck.App == AppWeb {
+				c.note115Risk911(ctx, codeStr, errMsg)
+			} else {
+				c.notify115Risk911Soft(ctx, codeStr, errMsg, chromeErr)
+			}
+			return nil, combine(fmt.Errorf("cookie webapi(%s)未返回有效直链 [code=%s]: %s", ck.App, cookieLinkCodeLabel(codeStr), reason))
 		}
 
 		now := time.Now()

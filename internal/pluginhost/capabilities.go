@@ -522,6 +522,18 @@ type SiteGateway interface {
 	ListSites(ctx context.Context) ([]pluginsdk.SiteSummary, error)
 }
 
+// SiteBrowseProvider 为 SiteGateway 的可选扩展接口，按站点 Schema 浏览候选种子（keyword 为空=浏览最新）。
+// 宿主内部复用 indexer Spider，返回强类型脱敏候选项（不含 Cookie/APIKey/passkey/带凭据链接）。
+type SiteBrowseProvider interface {
+	BrowseSite(ctx context.Context, req pluginsdk.SiteBrowseRequest) (*pluginsdk.SiteBrowseResponse, error)
+}
+
+// SiteBrowseDownloadTicketResolver 为 SiteBrowseProvider 的可选配套接口：
+// 将 BrowseSite 签发的短时票据解析为真实下载地址（可能带一次性签名/passkey），解析结果只在宿主内使用。
+type SiteBrowseDownloadTicketResolver interface {
+	ResolveSiteBrowseDownloadTicket(ticket string, siteID int64) (downloadURL string, ok bool)
+}
+
 // SiteUserDataProvider 为 SiteGateway 的可选扩展接口，向宿主能力桥提供当前受管站点脱敏后的最新每站点用户统计。
 type SiteUserDataProvider interface {
 	ListSiteUserData(ctx context.Context) ([]pluginsdk.SiteUserDataItem, error)

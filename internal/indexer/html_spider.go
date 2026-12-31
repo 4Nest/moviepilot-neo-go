@@ -487,6 +487,12 @@ func (s *HTMLSpider) parseHTMLDecoded(htmlBody string, browseMode bool) ([]domai
 				download = findFallbackDownloadHref(row, true)
 			}
 		}
+		if download == "" {
+			download = findFallbackDownloadHref(row, true)
+		}
+		if download == "" && !cardMatched {
+			download = findFallbackDownloadHref(row, false)
+		}
 		sizeStr := strings.TrimSpace(extractFieldValue(row, fields, "size"))
 		seedersStr := strings.TrimSpace(extractFieldValue(row, fields, "seeders"))
 		leechersStr := strings.TrimSpace(extractFieldValue(row, fields, "leechers"))
@@ -2902,6 +2908,19 @@ func findFallbackDownloadHref(row *html.Node, modernNexus bool) string {
 		if href := strings.TrimSpace(getAttr(a, "href")); href != "" {
 			return href
 		}
+	}
+	// 部分站点把下载按钮渲染为 <form action="download.php?id=...&t=...&sign=...">，
+	// 没有可用的 <a href>。这里回退解析表单 action，并把 ZIP 打包下载排除在外。
+	for _, form := range queryAllCSS(row, "form") {
+		action := strings.TrimSpace(getAttr(form, "action"))
+		low := strings.ToLower(action)
+		if action == "" || !strings.Contains(low, "download.php") {
+			continue
+		}
+		if strings.Contains(low, "type=zip") || strings.Contains(low, "zip=1") {
+			continue
+		}
+		return action
 	}
 	return ""
 }

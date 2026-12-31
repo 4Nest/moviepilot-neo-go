@@ -457,6 +457,8 @@ type qbRawTorrent struct {
 	Category      string         `json:"category"`
 	Tags          string         `json:"tags"`
 	Ratio         float64        `json:"ratio"`
+	Uploaded      int64          `json:"uploaded"`
+	Downloaded    int64          `json:"downloaded"`
 	Dlspeed       int64          `json:"dlspeed"`
 	Upspeed       int64          `json:"upspeed"`
 	AddedOn       int64          `json:"added_on"`
@@ -595,6 +597,8 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 		Category:             strings.TrimSpace(r.Category),
 		Tags:                 NormalizeTags([]string{r.Tags}),
 		Ratio:                r.Ratio,
+		Uploaded:             max(int64(0), r.Uploaded),
+		Downloaded:           max(int64(0), r.Downloaded),
 		DownloadSpeed:        max(int64(0), r.Dlspeed),
 		UploadSpeed:          max(int64(0), r.Upspeed),
 		AddedOn:              r.AddedOn,
