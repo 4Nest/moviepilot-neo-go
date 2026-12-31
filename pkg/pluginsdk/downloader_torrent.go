@@ -31,6 +31,9 @@ type DownloaderTorrent struct {
 	SeedingTime  int64    `json:"seeding_time,omitempty"`
 	UpSpeed      int64    `json:"upspeed,omitempty"`
 	DlSpeed      int64    `json:"dlspeed,omitempty"`
+	Uploaded     int64    `json:"uploaded,omitempty"`
+	Downloaded   int64    `json:"downloaded,omitempty"`
+	LastActivity int64    `json:"last_activity,omitempty"`
 	Tracker      string   `json:"tracker,omitempty"`
 	Trackers     []string `json:"trackers,omitempty"` // 已脱敏去重保序仅保留 scheme://host[:port]（TR/rTorrent 及 qB >= 5.1 返回全量，旧版 qB 回退单条 info.tracker）
 	TrackerMsg   string   `json:"tracker_msg,omitempty"`

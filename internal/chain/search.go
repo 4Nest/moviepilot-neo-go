@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -168,6 +169,29 @@ func (c *SearchChain) SearchStream(ctx context.Context, params SearchChainParams
 		)
 	}
 	return items, nil
+}
+
+// BrowseSite 返回单站一页原始候选（keyword 为空=浏览最新，非空=站内搜索），不做媒体识别与 L1-L3 过滤。
+// 供宿主插件桥（/host/v1/sites/browse）复用全部站点 Schema、访问哨兵与单飞缓存。
+func (c *SearchChain) BrowseSite(ctx context.Context, siteID int64, keyword, category string, page int) ([]domain.TorrentInfo, error) {
+	if c == nil || c.engine == nil || c.siteChain == nil {
+		return nil, fmt.Errorf("站点搜索未初始化")
+	}
+	if siteID <= 0 {
+		return nil, fmt.Errorf("site_id 必须为正整数")
+	}
+	sites, err := c.siteChain.ResolveActiveSites(ctx, []int64{siteID})
+	if err != nil {
+		return nil, err
+	}
+	if len(sites) == 0 || sites[0] == nil {
+		return nil, fmt.Errorf("站点 %d 不存在或未启用", siteID)
+	}
+	res, err := c.engine.BrowseSite(ctx, sites[0], keyword, category, page)
+	if err != nil {
+		return nil, err
+	}
+	return res.Torrents, nil
 }
 
 func buildSearchKeywords(params SearchChainParams) []string {

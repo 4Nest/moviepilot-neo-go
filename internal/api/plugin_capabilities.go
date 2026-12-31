@@ -3,9 +3,11 @@ package api
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +70,7 @@ type PluginCapabilitiesDeps struct {
 	SiteRegistry           *indexer.BundleRegistry
 	SiteSentinel           *indexer.SiteHealthSentinel
 	SiteChain              *chain.SiteChain
+	SearchChain            *chain.SearchChain
 	DefaultMediaRoot       string
 	DefaultStrmRoot        string
 	DefaultRedirectBaseURL string
@@ -181,6 +184,7 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 		siteRegistry:     deps.SiteRegistry,
 		sentinel:         siteSentinel,
 		proxyURLProvider: deps.ProxyURLProvider,
+		searchChain:      deps.SearchChain,
 	}
 	if deps.SiteChain != nil {
 		caps.Sites = &pluginSiteAdapterWithRefresh{
@@ -3486,6 +3490,16 @@ type pluginSiteAdapter struct {
 	siteRegistry     *indexer.BundleRegistry
 	sentinel         *indexer.SiteHealthSentinel
 	proxyURLProvider func(ctx context.Context) string
+	searchChain      *chain.SearchChain
+
+	ticketMu sync.Mutex
+	tickets  map[string]siteBrowseDownloadTicket
+}
+
+type siteBrowseDownloadTicket struct {
+	siteID    int64
+	url       string
+	expiresAt time.Time
 }
 
 func (a *pluginSiteAdapter) lookupSiteDef(domain, rawURL string) (indexer.SiteDefinition, bool) {
@@ -3552,6 +3566,205 @@ func (a *pluginSiteAdapter) ListSites(ctx context.Context) ([]pluginsdk.SiteSumm
 		})
 	}
 	return out, nil
+}
+
+// BrowseSite 按站点 Schema 浏览最新候选（req.Keyword 为空）或站内搜索，复用宿主 Spider 与站点定义。
+// 输出强类型脱敏投影，不暴露 Cookie/APIKey/passkey/UA/原始 enclosure。
+func (a *pluginSiteAdapter) BrowseSite(ctx context.Context, req pluginsdk.SiteBrowseRequest) (*pluginsdk.SiteBrowseResponse, error) {
+	if a == nil || a.searchChain == nil {
+		return nil, fmt.Errorf("站点浏览能力未配置")
+	}
+	if req.SiteID <= 0 {
+		return nil, fmt.Errorf("site_id 必须为正整数")
+	}
+	torrents, err := a.searchChain.BrowseSite(ctx, req.SiteID, req.Keyword, req.Category, req.Page)
+	if err != nil {
+		return nil, err
+	}
+	out := &pluginsdk.SiteBrowseResponse{
+		SiteID: req.SiteID,
+		Items:  make([]pluginsdk.SiteBrowseItem, 0, len(torrents)),
+	}
+	for _, t := range torrents {
+		item := pluginsdk.SiteBrowseItem{
+			SiteID:               req.SiteID,
+			Title:                t.Title,
+			Description:          t.Description,
+			Size:                 t.Size,
+			Seeders:              t.Seeders,
+			Peers:                t.Peers,
+			PubDate:              t.PubDate,
+			FreeDate:             t.FreeDate,
+			DownloadVolumeFactor: t.DownloadVolumeFactor,
+			UploadVolumeFactor:   t.UploadVolumeFactor,
+			HitAndRun:            t.HitAndRun,
+			Category:             t.Category,
+			Labels:               append([]string(nil), t.Labels...),
+			PageURL:              sanitizeSiteBrowsePageURL(t.PageURL),
+			TorrentID:            extractSiteBrowseTorrentID(t),
+		}
+		item.DownloadTicket = a.issueSiteBrowseDownloadTicket(req.SiteID, t.Enclosure)
+		out.Items = append(out.Items, item)
+	}
+	return out, nil
+}
+
+// issueSiteBrowseDownloadTicket 为 HTML 中解析出的真实下载地址（可能带一次性 sign / passkey）
+// 签发宿主内短时票据。插件只拿到不透明票据，凭据不离开宿主；插件回传票据后由宿主解析并执行同源校验。
+func (a *pluginSiteAdapter) issueSiteBrowseDownloadTicket(siteID int64, enclosure string) string {
+	raw := strings.TrimSpace(enclosure)
+	if raw == "" || siteID <= 0 {
+		return ""
+	}
+	low := strings.ToLower(raw)
+	if strings.HasPrefix(low, "magnet:") || strings.Contains(low, "/torrent/gendltoken") {
+		return ""
+	}
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return ""
+	}
+	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") && !strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "./") && !strings.HasPrefix(raw, "../") {
+		// 仍允许 download.php?... 这类相对路径
+		if !strings.Contains(low, "download.php") {
+			return ""
+		}
+	}
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return ""
+	}
+	token := hex.EncodeToString(buf)
+	now := time.Now()
+	a.ticketMu.Lock()
+	defer a.ticketMu.Unlock()
+	if a.tickets == nil {
+		a.tickets = make(map[string]siteBrowseDownloadTicket)
+	}
+	for k, v := range a.tickets {
+		if now.After(v.expiresAt) {
+			delete(a.tickets, k)
+		}
+	}
+	const maxSiteBrowseTickets = 2048
+	if len(a.tickets) >= maxSiteBrowseTickets {
+		// 按过期时间从早到晚驱逐最旧票据，避免全量清空误杀仍在有效期内的活跃票据。
+		type ticketRef struct {
+			key       string
+			expiresAt time.Time
+		}
+		refs := make([]ticketRef, 0, len(a.tickets))
+		for k, v := range a.tickets {
+			refs = append(refs, ticketRef{key: k, expiresAt: v.expiresAt})
+		}
+		sort.Slice(refs, func(i, j int) bool { return refs[i].expiresAt.Before(refs[j].expiresAt) })
+		evict := len(a.tickets) - maxSiteBrowseTickets + 1
+		for _, ref := range refs[:evict] {
+			delete(a.tickets, ref.key)
+		}
+	}
+	a.tickets[token] = siteBrowseDownloadTicket{siteID: siteID, url: raw, expiresAt: now.Add(15 * time.Minute)}
+	return token
+}
+
+// ResolveSiteBrowseDownloadTicket 实现 pluginhost.SiteBrowseDownloadTicketResolver。
+func (a *pluginSiteAdapter) ResolveSiteBrowseDownloadTicket(ticket string, siteID int64) (string, bool) {
+	ticket = strings.TrimSpace(ticket)
+	if ticket == "" || siteID <= 0 {
+		return "", false
+	}
+	a.ticketMu.Lock()
+	defer a.ticketMu.Unlock()
+	entry, ok := a.tickets[ticket]
+	if !ok {
+		return "", false
+	}
+	if time.Now().After(entry.expiresAt) {
+		delete(a.tickets, ticket)
+		return "", false
+	}
+	if entry.siteID != siteID {
+		return "", false
+	}
+	return entry.url, true
+}
+
+// sanitizeSiteBrowsePageURL 去掉 userinfo 与可能携带凭据的查询参数（passkey/rsskey/authkey/token/key/sign/signature/secret 等）。
+func sanitizeSiteBrowsePageURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil {
+		return ""
+	}
+	u.User = nil
+	q := u.Query()
+	for k := range q {
+		lk := strings.ToLower(k)
+		if strings.Contains(lk, "passkey") || strings.Contains(lk, "rsskey") ||
+			strings.Contains(lk, "authkey") || strings.Contains(lk, "token") || lk == "key" ||
+			strings.Contains(lk, "sign") || strings.Contains(lk, "secret") {
+			q.Del(k)
+		}
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// extractSiteBrowseTorrentID 从 seed 的 PageURL/Enclosure 提取站点种子 ID，供 FetchSiteTorrent 使用。
+func extractSiteBrowseTorrentID(t domain.TorrentInfo) string {
+	for _, raw := range []string{t.Enclosure, t.PageURL} {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u == nil {
+			continue
+		}
+		for _, k := range []string{"id", "tid"} {
+			if v := strings.TrimSpace(u.Query().Get(k)); isSafeSiteBrowseTorrentID(v) {
+				return v
+			}
+		}
+		p := strings.Trim(u.Path, "/")
+		if i := strings.LastIndex(p, "/"); i >= 0 {
+			p = p[i+1:]
+		}
+		if ext := path.Ext(p); ext != "" {
+			p = strings.TrimSuffix(p, ext)
+		}
+		if !isGenericSiteBrowsePathSegment(p) && isSafeSiteBrowseTorrentID(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+// isGenericSiteBrowsePathSegment 判断路径末段是否只是通用动作端点（如 download/dl/get），不可当作种子 ID。
+func isGenericSiteBrowsePathSegment(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "download", "downloads", "dl", "get", "file", "play", "stream", "view", "torrent", "torrents",
+		"attach", "attachment", "index", "detail", "details", "viewtopic", "topic", "post", "forum",
+		"search", "rss", "api", "ajax", "login", "logout", "register", "signup", "home", "page",
+		"profile", "user", "users":
+		return true
+	}
+	return false
+}
+
+func isSafeSiteBrowseTorrentID(v string) bool {
+	if v == "" || len(v) > 128 {
+		return false
+	}
+	for _, r := range v {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (a *pluginSiteAdapter) GetSiteFetchProfile(ctx context.Context, siteID int64) (*pluginhost.SiteFetchProfile, error) {

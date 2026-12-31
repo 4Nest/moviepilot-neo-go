@@ -228,6 +228,8 @@ type trRawTorrent struct {
 	RateDownload       int64    `json:"rateDownload"`
 	RateUpload         int64    `json:"rateUpload"`
 	UploadRatio        float64  `json:"uploadRatio"`
+	UploadedEver   int64    `json:"uploadedEver"`
+	DownloadedEver int64    `json:"downloadedEver"`
 	DownloadDir        string   `json:"downloadDir"`
 	Error              int      `json:"error"`
 	ErrorString        string   `json:"errorString"`
@@ -334,6 +336,8 @@ func (t *TransmissionClient) rawToItem(r trRawTorrent) TorrentItem {
 		ContentPath:   contentPath,
 		Tags:          NormalizeExactTags(r.Labels),
 		Ratio:         r.UploadRatio,
+		Uploaded:      max(int64(0), r.UploadedEver),
+		Downloaded:    max(int64(0), r.DownloadedEver),
 		DownloadSpeed: max(int64(0), r.RateDownload),
 		UploadSpeed:   max(int64(0), r.RateUpload),
 		AddedOn:       r.AddedDate,

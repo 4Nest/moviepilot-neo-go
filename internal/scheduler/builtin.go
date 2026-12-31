@@ -7,7 +7,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
-// 14 项内置核心定时任务唯一 ID 常量。
+// 15 项内置核心定时任务唯一 ID 常量。
 const (
 	JobCookieCloud          = "cookiecloud"
 	JobNewSubscribeSearch   = "new_subscribe_search"
@@ -38,7 +38,7 @@ type BuiltinJobSpec struct {
 	CoalesceTriggers bool
 }
 
-// BuiltinJobSpecs 返回全部 14 项内置核心定时任务的默认定义列表。
+// BuiltinJobSpecs 返回全部 15 项内置核心定时任务的默认定义列表。
 func BuiltinJobSpecs() []BuiltinJobSpec {
 	return []BuiltinJobSpec{
 		{

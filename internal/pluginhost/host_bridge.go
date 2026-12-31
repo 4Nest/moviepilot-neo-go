@@ -219,6 +219,12 @@ func (m *Manager) HostFeatures() []string {
 		if _, ok := m.caps.Sites.(SiteUserDataRefresher); ok {
 			features = append(features, pluginsdk.HostFeatureSiteUserDataRefresh)
 		}
+		if _, ok := m.caps.Sites.(SiteBrowseProvider); ok {
+			features = append(features, pluginsdk.HostFeatureSiteBrowse)
+		}
+		if _, ok := m.caps.Sites.(SiteBrowseDownloadTicketResolver); ok {
+			features = append(features, pluginsdk.HostFeatureSiteBrowseTicket)
+		}
 	}
 	if m.caps.Subscribes != nil {
 		features = append(features, pluginsdk.HostFeatureSubscribeSkipNotify)
@@ -3141,6 +3147,33 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		writeBridgeJSON(w, http.StatusOK, sanitizeSiteUserDataRefreshResponse(res, normSiteIDs))
 	}))
 
+	mux.HandleFunc("/host/v1/sites/browse", withAuth(pluginsdk.PermSiteFetch, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		provider, ok := m.caps.Sites.(SiteBrowseProvider)
+		if !ok || provider == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "站点浏览网关未配置"})
+			return
+		}
+		var req pluginsdk.SiteBrowseRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if req.SiteID <= 0 {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "site_id 必须为正整数"})
+			return
+		}
+		res, err := provider.BrowseSite(r.Context(), req)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{Success: false, Message: sanitizeBridgeErrorText(err.Error())})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
 	mux.HandleFunc("/host/v1/sites/fetch", withAuth(pluginsdk.PermSiteFetch, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
 		if r.Method != http.MethodPost {
 			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
@@ -3178,6 +3211,24 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
+		}
+		if ticket := strings.TrimSpace(req.DownloadTicket); ticket != "" {
+			if strings.TrimSpace(req.DownloadURL) != "" {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "download_ticket 与 download_url 不能同时提供"})
+				return
+			}
+			resolver, ok := provider.(SiteBrowseDownloadTicketResolver)
+			if !ok || resolver == nil {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "宿主不支持站点浏览下载票据"})
+				return
+			}
+			resolved, ok := resolver.ResolveSiteBrowseDownloadTicket(ticket, req.SiteID)
+			if !ok {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "下载票据无效或已过期，请重新浏览站点"})
+				return
+			}
+			req.DownloadURL = resolved
+			req.DownloadTicket = ""
 		}
 		res, err := executeSiteFetchTorrent(r.Context(), provider, req)
 		if err != nil {

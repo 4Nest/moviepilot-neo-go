@@ -687,6 +687,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			SiteRegistry:           siteReg,
 			SiteSentinel:           siteSentinel,
 			SiteChain:              siteChain,
+			SearchChain:            searchChain,
 			DefaultMediaRoot:       defaultMediaRoot,
 			DefaultStrmRoot:        defaultStrmRoot,
 			DefaultRedirectBaseURL: defaultRedirectBaseURL,

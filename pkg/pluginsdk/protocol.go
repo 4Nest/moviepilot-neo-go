@@ -81,6 +81,10 @@ const (
 	HostFeatureSiteFetchAPI         = "site.fetch.api.v1"
 	HostFeatureSiteFetchTorrent     = "site.fetch_torrent.v1"
 	HostFeatureSiteRateLimit        = "site.rate_limit.v1"
+	// HostFeatureSiteBrowse 表示宿主支持 POST /host/v1/sites/browse，按站点 Schema 浏览最新候选种子（空 keyword）或站内搜索。
+	HostFeatureSiteBrowse = "site.browse.v1"
+	// HostFeatureSiteBrowseTicket 表示 BrowseSite 候选项可携带短时 DownloadTicket，供 FetchSiteTorrent 安全解析（签名下载链接不出宿主）。
+	HostFeatureSiteBrowseTicket = "site.browse.ticket.v1"
 	// HostFeatureSiteUserData 表示宿主支持 GET /host/v1/sites/user-data 脱敏只读每站点最新用户统计接口（需独立只读权限 site:userdata:read）。
 	HostFeatureSiteUserData = "site.userdata.v1"
 	// HostFeatureSiteUserDataStatus 表示 SiteUserDataItem 暴露脱敏刷新状态（last_refresh_ok/last_refresh_at/last_error_code/seeding_size_known）、失败最小投影及 site.userdata.refreshed 事件。
@@ -583,6 +587,9 @@ type AddTorrentRequest struct {
 	Tags          []string `json:"tags,omitempty"`
 	Category      string   `json:"category,omitempty"`
 	AutoTMM       *bool    `json:"auto_tmm,omitempty"`
+	// UploadLimitBytes / DownloadLimitBytes 为单种限速（字节/秒，0 或省略=不限制）。
+	UploadLimitBytes   int64 `json:"upload_limit_bytes,omitempty"`
+	DownloadLimitBytes int64 `json:"download_limit_bytes,omitempty"`
 }
 
 // AddTorrentResponse 是添加种子后的响应摘要。
@@ -1897,6 +1904,7 @@ type SiteFetchTorrentRequest struct {
 	SiteID         int64  `json:"site_id"`
 	TorrentID      string `json:"torrent_id,omitempty"`      // 站点种子 ID（可选；API 换票 / UNIT3D 等通用模板站点适用）
 	DownloadURL    string `json:"download_url,omitempty"`    // 插件解析出的相对路径或同站下载 URL（可选；严格同站校验）
+	DownloadTicket string `json:"download_ticket,omitempty"` // 宿主 BrowseSite 签发的短时下载票据（可选；替代下载链接，避免向插件暴露签名/凭据）
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty"` // 单次抓取超时（秒，可选；同时尊重 ctx deadline）
 }
 
@@ -1908,6 +1916,43 @@ type SiteFetchTorrentResponse struct {
 	Filename    string `json:"filename,omitempty"`     // 安全脱敏后的文件名（不含路径分隔符或凭据）
 	ContentType string `json:"content_type,omitempty"` // 上游响应 Content-Type
 	StatusCode  int    `json:"status_code"`            // 上游响应 HTTP 状态码
+}
+
+// SiteBrowseRequest 请求宿主按站点 Schema 浏览候选项（keyword 为空表示浏览最新；非空表示站内搜索）。
+// 宿主复用自身 Spider 与站点流控/健康哨兵，返回脱敏候选项；凭据与带 passkey 的下载链接不会出宿主。
+type SiteBrowseRequest struct {
+	SiteID   int64  `json:"site_id"`
+	Keyword  string `json:"keyword,omitempty"`  // 为空=浏览最新；非空=站内搜索
+	Category string `json:"category,omitempty"` // 可选：站点分类过滤（schema 自己的分类参数）
+	Page     int    `json:"page,omitempty"`     // 从 0 开始
+}
+
+// SiteBrowseItem 是脱敏后的单个种子候选。不包含 Cookie、UA、APIKey、passkey 与原始 enclosure。
+// TorrentID 可直接传给 SiteFetchTorrent 取 .torrent（NexusPhp / MTorrent 等 schema 通用）。
+type SiteBrowseItem struct {
+	SiteID               int64    `json:"site_id"`
+	Title                string   `json:"title"`
+	Description          string   `json:"description,omitempty"`
+	Size                 int64    `json:"size,omitempty"`
+	Seeders              int      `json:"seeders,omitempty"`
+	Peers                int      `json:"peers,omitempty"`
+	PubDate              string   `json:"pubdate,omitempty"`
+	FreeDate             string   `json:"freedate,omitempty"`
+	DownloadVolumeFactor float64  `json:"downloadvolumefactor"`
+	UploadVolumeFactor   float64  `json:"uploadvolumefactor"`
+	HitAndRun            bool     `json:"hit_and_run,omitempty"`
+	Category             string   `json:"category,omitempty"`
+	Labels               []string `json:"labels,omitempty"`
+	PageURL              string   `json:"page_url,omitempty"`
+	TorrentID            string   `json:"torrent_id,omitempty"`
+	DownloadTicket       string   `json:"download_ticket,omitempty"` // 宿主侧短时下载票据，可传给 FetchSiteTorrent.DownloadTicket
+}
+
+// SiteBrowseResponse 是站点浏览响应。
+type SiteBrowseResponse struct {
+	SiteID  int64            `json:"site_id,omitempty"`
+	Items   []SiteBrowseItem `json:"items"`
+	HasMore bool             `json:"has_more,omitempty"`
 }
 
 // 媒体服刷新模式常量。
