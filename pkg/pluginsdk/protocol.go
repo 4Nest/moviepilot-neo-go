@@ -181,6 +181,9 @@ const (
 	// HostFeatureDownloaderFileSelection 表示下载器快照零额外 RPC 暴露部分勾选与整包完整度字段（total_size / selected_size / has_unwanted_files / all_files_complete），
 	// 且 TransferTorrent 默认继承源下载器的未勾选文件状态。
 	HostFeatureDownloaderFileSelection = "downloader.file_selection.v1"
+	// HostFeatureDownloaderTransferWarningCode 表示 TransferTorrentResponse 通过可选 warning_code
+	// 结构化表达转种部分成功与文件勾选护栏告警语义。
+	HostFeatureDownloaderTransferWarningCode = "downloader.transfer.warning_code.v1"
 	// HostFeatureEventDownloadAddedContext 表示 download.added 事件携带脱敏站点名、媒体类型、题材 ID 及规范媒体身份上下文（零额外阻塞 IO）。
 	HostFeatureEventDownloadAddedContext = "event.download_added.context.v1"
 	// HostFeatureEventDownloadAddedTitleFallback 表示 download.added 事件支持 title_is_fallback 标记，
@@ -638,6 +641,26 @@ type TransferTorrentRequest struct {
 	StopSource       bool     `json:"stop_source,omitempty"`
 }
 
+// TransferTorrentResponse.WarningCode 稳定告警码枚举。
+// 多类告警并发时，宿主按安全优先级收敛返回最关键的单个告警码：
+//
+//	selection_guard_failed > already_exists_selection_kept > start_failed > recheck_failed
+//
+// 普通成功（含源端全选的 already_exists）或仅存在下载器通用提示且无上述 4 类告警时，
+// WarningCode 保持为空字符串 ""（JSON omitempty 省略）。
+const (
+	// TransferWarningSelectionGuardFailed 表示非原子排除路径文件清单轮询、路径映射或应用未勾选任一环节失败，
+	// 目标种子保持暂停、未 recheck 且未自动启动（最高优先级，与 recheck/start 互斥）。
+	TransferWarningSelectionGuardFailed = "selection_guard_failed"
+	// TransferWarningAlreadyExistsSelectionKept 表示目标种子已存在且源端含未勾选文件，
+	// 宿主保留目标原有文件勾选状态未覆盖。
+	TransferWarningAlreadyExistsSelectionKept = "already_exists_selection_kept"
+	// TransferWarningStartFailed 表示非原子排除路径已完成入种与文件勾选继承，但恢复启动失败。
+	TransferWarningStartFailed = "start_failed"
+	// TransferWarningRecheckFailed 表示显式请求 recheck=true 时目标驱动不支持或触发 recheck 失败。
+	TransferWarningRecheckFailed = "recheck_failed"
+)
+
 // TransferTorrentResponse 是宿主内部跨下载器转种的结果摘要（不含原始 .torrent 字节或 tracker 凭据）。
 type TransferTorrentResponse struct {
 	Success          bool   `json:"success"`
@@ -649,6 +672,7 @@ type TransferTorrentResponse struct {
 	AlreadyExists    bool   `json:"already_exists,omitempty"`
 	SourceStopped    bool   `json:"source_stopped,omitempty"`
 	Rechecked        bool   `json:"rechecked,omitempty"`
+	WarningCode      string `json:"warning_code,omitempty"`
 	Message          string `json:"message,omitempty"`
 }
 

@@ -157,6 +157,7 @@ func Run(ctx context.Context, pluginDir string, opts Options) (*Report, error) {
 		pluginsdk.HostFeatureCapabilitiesEndpoint,
 		pluginsdk.HostFeatureCrossPluginRPC,
 		pluginsdk.HostFeatureDownloaderFileSelection,
+		pluginsdk.HostFeatureDownloaderTransferWarningCode,
 		pluginsdk.HostFeatureLibraryLite,
 		pluginsdk.HostFeatureMediaRecognize,
 		pluginsdk.HostFeatureMediaRecognizeIdentity,

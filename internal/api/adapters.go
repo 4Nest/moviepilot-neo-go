@@ -2503,7 +2503,11 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 	}
 
 	postSelectFailed := false
+	alreadyExistsSelectionKept := false
+	recheckFailed := false
+	startFailed := false
 	if hasSourceUnwanted && alreadyExists {
+		alreadyExistsSelectionKept = true
 		warnings = append(warnings, "目标种子已存在，未覆盖其现有文件勾选状态")
 	} else if needPostSelect {
 		dstFiles, pollErr := pollTargetTorrentFiles(ctx, dstDrv, targetHash)
@@ -2534,6 +2538,7 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 	rechecked := false
 	if !postSelectFailed && req.Recheck && targetHash != "" {
 		if err := downloader.RecheckTorrents(ctx, dstDrv, []string{targetHash}); err != nil {
+			recheckFailed = true
 			if errors.Is(err, downloader.ErrActionUnsupported) {
 				warnings = append(warnings, fmt.Sprintf("种子已添加至目标下载器 %s，但目标驱动不支持显式 recheck", dstName))
 			} else {
@@ -2551,6 +2556,7 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 
 	if !postSelectFailed && needPostSelect && !alreadyExists && !req.Paused && targetHash != "" {
 		if startErr := dstDrv.StartTorrents(ctx, []string{targetHash}); startErr != nil {
+			startFailed = true
 			cleanErr := pluginhost.SanitizeDownloaderBridgeError(startErr.Error())
 			if cleanErr == "" {
 				cleanErr = "未知错误"
@@ -2563,6 +2569,18 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 		message = strings.Join(warnings, "；")
 	}
 
+	warningCode := ""
+	switch {
+	case postSelectFailed:
+		warningCode = pluginsdk.TransferWarningSelectionGuardFailed
+	case alreadyExistsSelectionKept:
+		warningCode = pluginsdk.TransferWarningAlreadyExistsSelectionKept
+	case startFailed:
+		warningCode = pluginsdk.TransferWarningStartFailed
+	case recheckFailed:
+		warningCode = pluginsdk.TransferWarningRecheckFailed
+	}
+
 	return &pluginsdk.TransferTorrentResponse{
 		Success:          true,
 		SourceDownloader: srcName,
@@ -2573,6 +2591,7 @@ func (a *pluginDownloaderAdapter) TransferTorrent(ctx context.Context, req plugi
 		AlreadyExists:    alreadyExists,
 		SourceStopped:    sourceStopped,
 		Rechecked:        rechecked,
+		WarningCode:      warningCode,
 		Message:          message,
 	}, nil
 }
