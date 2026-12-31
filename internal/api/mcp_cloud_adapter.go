@@ -12,6 +12,7 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudgdrive"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -260,8 +261,8 @@ func matchOfflineTaskStatus(r db.OfflineTaskTrackRecord, statusCode int, want st
 
 func (a *mcpCloudAdapter) ListCloudFiles(ctx context.Context, storage, rawPath, rawFileID string, limit int) ([]mcp.CloudFileItem, error) {
 	storage = NormalizeCloudStorageSlug(storage)
-	if storage != "u115" && storage != "u139" && storage != "guangya" {
-		return nil, fmt.Errorf("不支持的云盘存储类型：%s（仅允许 u115、u139 或 guangya）", storage)
+	if storage != "u115" && storage != "u139" && storage != "guangya" && storage != "gdrive" {
+		return nil, fmt.Errorf("不支持的云盘存储类型：%s（仅允许 u115、u139、guangya 或 gdrive）", storage)
 	}
 	if hasCloudPathParentTraversal(rawPath) {
 		return nil, errors.New("云盘路径包含非法路径穿越片段（..）")
@@ -276,7 +277,142 @@ func (a *mcpCloudAdapter) ListCloudFiles(ctx context.Context, storage, rawPath, 
 	if storage == "guangya" {
 		return a.listCloudGuangyaFiles(ctx, rawPath, rawFileID, limit)
 	}
+	if storage == "gdrive" {
+		return a.listCloudGDriveFiles(ctx, rawPath, rawFileID, limit)
+	}
 	return a.listCloud115Files(ctx, rawPath, rawFileID, limit)
+}
+
+func (a *mcpCloudAdapter) listCloudGDriveFiles(ctx context.Context, rawPath, rawFileID string, limit int) ([]mcp.CloudFileItem, error) {
+	fid := strings.TrimSpace(rawFileID)
+	displayPath, parentPathResolved := resolveCloudGDriveListParentPath(ctx, a.deps.DB, a.deps.CloudGDrive, rawPath, fid)
+
+	if a.deps.CloudGDrive != nil && a.deps.CloudGDrive.HasAuth() {
+		listCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		remoteItems, err := a.deps.CloudGDrive.ListDir(listCtx, fid, displayPath)
+		cancel()
+		if err == nil {
+			now := time.Now()
+			out := make([]mcp.CloudFileItem, 0, min(len(remoteItems), limit))
+			for _, it := range remoteItems {
+				kind := "file"
+				if it.IsDir {
+					kind = "dir"
+				}
+				name := strings.TrimSpace(it.Name)
+				itemPath := ""
+				if parentPathResolved {
+					if strings.TrimSpace(it.Path) != "" {
+						itemPath = cleanCloudDisplayPath(it.Path)
+					} else if name != "" {
+						if displayPath == "/" {
+							itemPath = "/" + name
+						} else {
+							itemPath = cleanCloudDisplayPath(displayPath + "/" + name)
+						}
+					}
+					if name == "" && itemPath != "" {
+						name = filepath.Base(itemPath)
+					}
+				} else if name == "" && strings.TrimSpace(it.Path) != "" {
+					name = filepath.Base(cleanCloudDisplayPath(it.Path))
+				}
+				ext := ""
+				if !it.IsDir {
+					ext = strings.TrimPrefix(filepath.Ext(name), ".")
+				}
+				var modTS int64
+				if !it.ModifiedAt.IsZero() {
+					modTS = it.ModifiedAt.Unix()
+				}
+				if parentPathResolved && itemPath != "" && itemPath != "/" && a.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
+					_ = a.deps.DB.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
+						StorageSlug:  "gdrive",
+						RemoteFileID: strings.TrimSpace(it.FileID),
+						ParentCID:    it.ParentID,
+						CloudPath:    itemPath,
+						FileSize:     it.Size,
+						IsDir:        it.IsDir,
+						UpdatedAt:    now,
+					})
+				}
+				if len(out) < limit {
+					out = append(out, mcp.CloudFileItem{
+						Storage:    "gdrive",
+						Type:       kind,
+						FileID:     strings.TrimSpace(it.FileID),
+						Name:       name,
+						Path:       itemPath,
+						Extension:  ext,
+						Size:       it.Size,
+						ModifyTime: modTS,
+					})
+				}
+			}
+			return out, nil
+		}
+		if items, ok := a.listCloudGDriveCachedChildren(ctx, fid, displayPath, limit); ok && len(items) > 0 {
+			return items, nil
+		}
+		return nil, fmt.Errorf("读取 Google Drive 目录失败: %w", err)
+	}
+	if items, ok := a.listCloudGDriveCachedChildren(ctx, fid, displayPath, limit); ok {
+		return items, nil
+	}
+	return []mcp.CloudFileItem{}, nil
+}
+
+func (a *mcpCloudAdapter) listCloudGDriveCachedChildren(ctx context.Context, fid, displayPath string, limit int) ([]mcp.CloudFileItem, bool) {
+	if a.deps.DB == nil {
+		return nil, false
+	}
+	if fid != "" {
+		cached, err := a.deps.DB.ListCloudFileCacheChildren(ctx, "gdrive", fid)
+		if err != nil {
+			return nil, false
+		}
+		return mapCachedCloudFiles("gdrive", cached, limit), true
+	}
+	clean := cleanCloudDisplayPath(displayPath)
+	if clean == "/" {
+		rootCandidates := []string{"", "root"}
+		if a.deps.CloudGDrive != nil {
+			if rid := strings.TrimSpace(a.deps.CloudGDrive.SnapshotCredential().EffectiveRootID()); rid != "" && rid != "root" {
+				rootCandidates = append(rootCandidates, rid)
+			}
+		}
+		seen := make(map[string]struct{})
+		merged := make([]db.CloudFileCacheRecord, 0)
+		for _, parent := range rootCandidates {
+			rows, err := a.deps.DB.ListCloudFileCacheChildren(ctx, "gdrive", parent)
+			if err != nil {
+				continue
+			}
+			for _, row := range rows {
+				key := strings.TrimSpace(row.RemoteFileID)
+				if key == "" {
+					key = row.CloudPath
+				}
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+				merged = append(merged, row)
+			}
+		}
+		return mapCachedCloudFiles("gdrive", merged, limit), true
+	}
+	for _, cand := range []string{clean, clean + "/"} {
+		dirNode, err := a.deps.DB.GetCloudFileCacheByPath(ctx, "gdrive", cand)
+		if err == nil && dirNode != nil && strings.TrimSpace(dirNode.RemoteFileID) != "" {
+			cached, cerr := a.deps.DB.ListCloudFileCacheChildren(ctx, "gdrive", strings.TrimSpace(dirNode.RemoteFileID))
+			if cerr != nil {
+				return nil, false
+			}
+			return mapCachedCloudFiles("gdrive", cached, limit), true
+		}
+	}
+	return []mcp.CloudFileItem{}, true
 }
 
 func (a *mcpCloudAdapter) listCloudGuangyaFiles(ctx context.Context, rawPath, rawFileID string, limit int) ([]mcp.CloudFileItem, error) {
@@ -637,8 +773,8 @@ func mapCachedCloudFiles(storage string, nodes []db.CloudFileCacheRecord, limit 
 
 func (a *mcpCloudAdapter) PreviewDeleteCloudFile(ctx context.Context, storage, rawPath, rawFileID string, allowDir bool) (*mcp.CloudDeletePreview, error) {
 	storage = NormalizeCloudStorageSlug(storage)
-	if storage != "u115" && storage != "u139" && storage != "guangya" {
-		return nil, fmt.Errorf("不支持的云盘存储类型：%s（仅允许 u115、u139 或 guangya）", storage)
+	if storage != "u115" && storage != "u139" && storage != "guangya" && storage != "gdrive" {
+		return nil, fmt.Errorf("不支持的云盘存储类型：%s（仅允许 u115、u139、guangya 或 gdrive）", storage)
 	}
 	if hasCloudPathParentTraversal(rawPath) {
 		return nil, errors.New("云盘路径包含非法路径穿越片段（..）")
@@ -669,6 +805,8 @@ func (a *mcpCloudAdapter) PreviewDeleteCloudFile(ctx context.Context, storage, r
 		resolvedID, resolvedPath, resolvedName, isDir, size, err = a.resolveCloud115DeleteTarget(ctx, rawFID, rawTrimPath)
 	} else if storage == "guangya" {
 		resolvedID, resolvedPath, resolvedName, isDir, size, err = a.resolveCloudGuangyaDeleteTarget(ctx, rawFID, rawTrimPath)
+	} else if storage == "gdrive" {
+		resolvedID, resolvedPath, resolvedName, isDir, size, err = a.resolveCloudGDriveDeleteTarget(ctx, rawFID, rawTrimPath)
 	} else {
 		resolvedID, resolvedPath, resolvedName, isDir, size, err = a.resolveCloud139DeleteTarget(ctx, rawFID, rawTrimPath)
 	}
@@ -712,8 +850,8 @@ func (a *mcpCloudAdapter) PreviewDeleteCloudFile(ctx context.Context, storage, r
 
 func (a *mcpCloudAdapter) DeleteCloudFile(ctx context.Context, actor, keyID, storage, fileID, cloudPath string, isDir bool) (*mcp.CloudDeleteResult, error) {
 	storage = NormalizeCloudStorageSlug(storage)
-	if storage != "u115" && storage != "u139" && storage != "guangya" {
-		return nil, fmt.Errorf("不支持的云盘存储类型：%s（仅允许 u115、u139 或 guangya）", storage)
+	if storage != "u115" && storage != "u139" && storage != "guangya" && storage != "gdrive" {
+		return nil, fmt.Errorf("不支持的云盘存储类型：%s（仅允许 u115、u139、guangya 或 gdrive）", storage)
 	}
 	fileID = strings.TrimSpace(fileID)
 	if fileID == "" || fileID == "0" {
@@ -839,6 +977,37 @@ func (a *mcpCloudAdapter) DeleteCloudFile(ctx context.Context, actor, keyID, sto
 			_ = a.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "guangya", fileID, cleanPath)
 		}
 		msg = "已将光鸭云盘条目移入回收站并清理本地缓存"
+	} else if storage == "gdrive" {
+		if a.deps.CloudGDrive == nil {
+			return nil, errors.New("Google Drive 客户端未初始化")
+		}
+		if isCloudGDriveRootID(fileID, a.deps.CloudGDrive) {
+			return nil, errors.New("禁止删除 Google Drive 根目录")
+		}
+		if strings.TrimSpace(cloudPath) != "" && a.deps.CloudGDrive.HasAuth() {
+			gCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			item, gerr := a.deps.CloudGDrive.GetItemStrict(gCtx, cleanPath)
+			cancel()
+			if gerr != nil {
+				if errors.Is(gerr, cloudgdrive.ErrNotFound) {
+					return nil, fmt.Errorf("Google Drive 路径 %q 不存在，已拒绝按 fileid=%s 删除", cleanPath, fileID)
+				}
+				return nil, fmt.Errorf("核验 Google Drive 目标路径失败（Fail-Closed 已拒绝删除）: %w", gerr)
+			}
+			if item == nil {
+				return nil, fmt.Errorf("Google Drive 路径 %q 不存在，已拒绝按 fileid=%s 删除", cleanPath, fileID)
+			}
+			if strings.TrimSpace(item.FileID) != "" && strings.TrimSpace(item.FileID) != fileID {
+				return nil, fmt.Errorf("Google Drive 路径与 fileid 不一致（路径 %s 对应 %s，传入 %s），已拒绝删除", cleanPath, item.FileID, fileID)
+			}
+		}
+		if err := a.deps.CloudGDrive.Trash(ctx, []string{fileID}); err != nil {
+			return nil, err
+		}
+		if a.deps.DB != nil {
+			_ = a.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "gdrive", fileID, cleanPath)
+		}
+		msg = "已将 Google Drive 条目移入回收站并清理本地缓存"
 	}
 
 	// 第 5 层护栏：完整结构化审计日志
@@ -1122,6 +1291,65 @@ func (a *mcpCloudAdapter) resolveCloudGuangyaDeleteTarget(ctx context.Context, r
 	return "", "", "", false, 0, errors.New("未找到指定的光鸭云盘文件或目录（请先调用 cloud_files_list 确认 fileid 与路径）")
 }
 
+func (a *mcpCloudAdapter) resolveCloudGDriveDeleteTarget(ctx context.Context, rawFID, rawPath string) (fid, fullPath, name string, isDir bool, size int64, err error) {
+	if rawPath != "" {
+		clean := cleanCloudDisplayPath(rawPath)
+		if a.deps.CloudGDrive != nil && a.deps.CloudGDrive.HasAuth() {
+			pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			item, gerr := a.deps.CloudGDrive.GetItemStrict(pCtx, clean)
+			cancel()
+			if gerr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
+				cp := cleanCloudDisplayPath(item.Path)
+				if cp == "/" {
+					cp = clean
+				}
+				return strings.TrimSpace(item.FileID), cp, strings.TrimSpace(item.Name), item.IsDir, item.Size, nil
+			}
+		}
+		if a.deps.DB != nil {
+			for _, cand := range []string{clean, clean + "/"} {
+				if cached, cerr := a.deps.DB.GetCloudFileCacheByPath(ctx, "gdrive", cand); cerr == nil && cached != nil && cached.RemoteFileID != "" {
+					cp := cleanCloudDisplayPath(cached.CloudPath)
+					return strings.TrimSpace(cached.RemoteFileID), cp, filepath.Base(cp), cached.IsDir, cached.FileSize, nil
+				}
+			}
+		}
+	}
+	if rawFID != "" {
+		if a.deps.CloudGDrive != nil && a.deps.CloudGDrive.HasAuth() {
+			dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			det, derr := a.deps.CloudGDrive.GetFileDetail(dCtx, rawFID)
+			cancel()
+			if derr == nil && det != nil && strings.TrimSpace(det.FileID) != "" {
+				cp := cleanCloudDisplayPath(det.Path)
+				if cp == "/" && rawPath != "" {
+					cp = cleanCloudDisplayPath(rawPath)
+				}
+				return strings.TrimSpace(det.FileID), cp, strings.TrimSpace(det.Name), det.IsDir, det.Size, nil
+			}
+		}
+		if a.deps.DB != nil {
+			if cached, cerr := a.deps.DB.GetCloudFileCacheByID(ctx, "gdrive", rawFID); cerr == nil && cached != nil {
+				cp := cleanCloudDisplayPath(cached.CloudPath)
+				if cp == "/" && rawPath != "" {
+					cp = cleanCloudDisplayPath(rawPath)
+				}
+				return rawFID, cp, filepath.Base(cp), cached.IsDir, cached.FileSize, nil
+			}
+		}
+		if a.deps.CloudGDrive != nil {
+			if cached, ok := a.deps.CloudGDrive.LookupCachedItemByID(rawFID); ok {
+				cp := cleanCloudDisplayPath(cached.Path)
+				if cp == "/" && rawPath != "" {
+					cp = cleanCloudDisplayPath(rawPath)
+				}
+				return rawFID, cp, strings.TrimSpace(cached.Name), cached.IsDir, cached.Size, nil
+			}
+		}
+	}
+	return "", "", "", false, 0, errors.New("未找到指定的 Google Drive 文件或目录（请先调用 cloud_files_list 确认 fileid 与路径）")
+}
+
 func (a *mcpCloudAdapter) countCloudDirChildren(ctx context.Context, storage, dirID, dirPath string) (int, bool) {
 	const probeMax = 201
 	if storage == "u115" {
@@ -1152,6 +1380,18 @@ func (a *mcpCloudAdapter) countCloudDirChildren(ctx context.Context, storage, di
 		if a.deps.CloudGuangya != nil && a.deps.CloudGuangya.HasAuth() {
 			lCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			items, err := a.deps.CloudGuangya.ListDir(lCtx, dirID, dirPath)
+			cancel()
+			if err == nil {
+				if len(items) > 200 {
+					return 200, true
+				}
+				return len(items), false
+			}
+		}
+	} else if storage == "gdrive" {
+		if a.deps.CloudGDrive != nil && a.deps.CloudGDrive.HasAuth() {
+			lCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			items, err := a.deps.CloudGDrive.ListDir(lCtx, dirID, dirPath)
 			cancel()
 			if err == nil {
 				if len(items) > 200 {

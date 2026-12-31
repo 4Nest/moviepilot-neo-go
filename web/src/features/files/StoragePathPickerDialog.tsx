@@ -198,6 +198,7 @@ export function StoragePathPickerDialog({
         { value: 'u115', label: '115 网盘' },
         { value: 'u139', label: '中国移动云盘' },
         { value: 'guangya', label: '光鸭云盘' },
+        { value: 'gdrive', label: 'Google Drive' },
       ]
     }
     return list
@@ -628,7 +629,9 @@ export function StoragePathPickerDialog({
         ? '中国移动云盘'
         : activeStorage === 'guangya'
           ? '光鸭云盘'
-          : activeStorage)
+          : activeStorage === 'gdrive'
+            ? 'Google Drive'
+            : activeStorage)
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -636,7 +639,7 @@ export function StoragePathPickerDialog({
         <DialogHeader>
           <div className="flex items-center gap-2">
             <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
-              {activeStorage === 'u115' || activeStorage === 'u139' || activeStorage === 'guangya' ? <Cloud className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
+              {activeStorage === 'u115' || activeStorage === 'u139' || activeStorage === 'guangya' || activeStorage === 'gdrive' ? <Cloud className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
             </span>
             <div className="min-w-0">
               <DialogTitle>{title}</DialogTitle>
@@ -824,7 +827,7 @@ export function StoragePathPickerDialog({
                 <EmptyState
                   icon={<AlertTriangle className="h-7 w-7 text-[var(--status-warn)]" />}
                   title="该存储暂不支持目录浏览（迁移遗留）"
-                  description={`MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）、中国移动云盘（u139）与光鸭云盘（guangya），无法浏览「${STORAGE_TYPE_META[activeStorage]?.label || activeStorage}」。请切换至受支持存储。`}
+                  description={`MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）、中国移动云盘（u139）、光鸭云盘（guangya）与 Google Drive（gdrive），无法浏览「${STORAGE_TYPE_META[activeStorage]?.label || activeStorage}」。请切换至受支持存储。`}
                   action={
                     <Button
                       size="xs"
@@ -924,7 +927,7 @@ export function StoragePathPickerDialog({
             {/* 壳底一体化已选路径栏 */}
             <div className="px-3 py-2 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)]/45 flex items-center justify-between gap-2 text-xs">
               <div className="flex items-center gap-2 min-w-0">
-                {activeStorage === 'u115' || activeStorage === 'u139' || activeStorage === 'guangya' ? (
+                {activeStorage === 'u115' || activeStorage === 'u139' || activeStorage === 'guangya' || activeStorage === 'gdrive' ? (
                   <Cloud className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />
                 ) : (
                   <HardDrive className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />

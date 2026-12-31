@@ -56,15 +56,32 @@ export function getStageBadgeMeta(item: ActiveTransferQueueItem): { label: strin
   const dest = (item.dest_storage || '').trim().toLowerCase()
   const is139 = dest === 'u139'
   const isGuangya = dest === 'guangya'
+  const isGDrive = dest === 'gdrive' || dest === 'googledrive' || dest === 'google_drive' || dest === 'gd'
   switch (item.state) {
     case 'hashing':
       return {
-        label: item.stage_label || (is139 ? '计算 SHA256' : isGuangya ? '计算 MD5/GCID' : '计算 SHA1'),
+        label:
+          item.stage_label ||
+          (is139
+            ? '计算 SHA256'
+            : isGuangya
+              ? '计算 MD5/GCID'
+              : isGDrive
+                ? '准备断点续传校验'
+                : '计算 SHA1'),
         className: 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
       }
     case 'rapid_checking':
       return {
-        label: item.stage_label || (is139 ? '校验移动云盘秒传' : isGuangya ? '校验光鸭云盘秒传' : '校验 115 秒传'),
+        label:
+          item.stage_label ||
+          (is139
+            ? '校验移动云盘秒传'
+            : isGuangya
+              ? '校验光鸭云盘秒传'
+              : isGDrive
+                ? '准备 Google Drive 上传'
+                : '校验 115 秒传'),
         className: 'bg-[var(--status-info-soft)] text-[var(--status-info)]',
       }
     case 'waiting_rapid':
@@ -79,7 +96,15 @@ export function getStageBadgeMeta(item: ActiveTransferQueueItem): { label: strin
       }
     case 'uploading':
       return {
-        label: item.stage_label || (is139 ? '移动云盘上传中' : isGuangya ? '光鸭云盘上传中' : '115 上传中'),
+        label:
+          item.stage_label ||
+          (is139
+            ? '移动云盘上传中'
+            : isGuangya
+              ? '光鸭云盘上传中'
+              : isGDrive
+                ? 'Google Drive 上传中'
+                : '115 上传中'),
         className: 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
       }
     case 'moving':

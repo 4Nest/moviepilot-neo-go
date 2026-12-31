@@ -1998,6 +1998,7 @@ export default function SettingsPage() {
     void queryClient.invalidateQueries({ queryKey: ['storage', 'usage'] })
     void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'status'] })
     void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'offline'] })
+    void queryClient.invalidateQueries({ queryKey: ['cloud', 'gdrive', 'status'] })
     void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
   }, [queryClient])
 

@@ -2880,7 +2880,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 	mux.HandleFunc("/host/v1/metadata/options", withAuth(pluginsdk.PermConfigRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
 		if m.caps.MetadataOptions == nil {
 			writeBridgeJSON(w, http.StatusOK, pluginsdk.MetadataOptionsResponse{
-				TargetStorages: []string{"local", "u115", "u139", "guangya"},
+				TargetStorages: []string{"local", "u115", "u139", "guangya", "gdrive"},
 			})
 			return
 		}
@@ -3736,6 +3736,8 @@ func normalizeStorageSlug(storage string) string {
 		return "u139"
 	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
 		return "guangya"
+	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘":
+		return "gdrive"
 	default:
 		return s
 	}
@@ -5356,8 +5358,8 @@ func (m *Manager) loadFilteredSafetyItems(ctx context.Context) ([]pluginsdk.Tran
 		if !it.Status {
 			continue
 		}
-		ds := strings.ToLower(strings.TrimSpace(it.DestStorage))
-		if ds != "u115" && ds != "u139" && ds != "guangya" && !it.CloudUploaded {
+		ds := normalizeStorageSlug(it.DestStorage)
+		if ds != "u115" && ds != "u139" && ds != "guangya" && ds != "gdrive" && !it.CloudUploaded {
 			continue
 		}
 		safe = append(safe, it)

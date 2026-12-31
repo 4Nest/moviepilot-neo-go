@@ -46,9 +46,11 @@ type neoWarpController struct {
 	signingSecret  string
 	cloudResolver  domain.CloudLinkResolver
 	strmStore      domain.StrmMetaStore
-	mediaReader    domain.MediaServerReader
-	playHealHook   func(ctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error)
-	logs           *logging.Manager
+	mediaReader              domain.MediaServerReader
+	playHealHook             func(ctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error)
+	streamHTTPClientProvider func(ctx context.Context, storageSlug string) (*http.Client, error)
+	streamAuthRetryHook      func(ctx context.Context, storageSlug string, statusCode int) bool
+	logs                     *logging.Manager
 }
 
 func newNeoWarpController(
@@ -99,6 +101,17 @@ func (c *neoWarpController) SetCacheRegistry(reg *cache.Registry) {
 func (c *neoWarpController) SetPlayHealHook(fn func(ctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error)) {
 	c.mu.Lock()
 	c.playHealHook = fn
+	c.mu.Unlock()
+}
+
+// SetStreamProxyHooks 注入服务端流式代理网络客户端提供者与 401/403 透明重试钩子（供 Google Drive 等 ProxyStream 模式）。
+func (c *neoWarpController) SetStreamProxyHooks(
+	clientProvider func(ctx context.Context, storageSlug string) (*http.Client, error),
+	retryHook func(ctx context.Context, storageSlug string, statusCode int) bool,
+) {
+	c.mu.Lock()
+	c.streamHTTPClientProvider = clientProvider
+	c.streamAuthRetryHook = retryHook
 	c.mu.Unlock()
 }
 
@@ -221,6 +234,12 @@ func (c *neoWarpController) withDeps(cfg mediaproxy.Config) mediaproxy.Config {
 	c.mu.Lock()
 	if cfg.PlayHealHook == nil {
 		cfg.PlayHealHook = c.playHealHook
+	}
+	if cfg.StreamHTTPClientProvider == nil {
+		cfg.StreamHTTPClientProvider = c.streamHTTPClientProvider
+	}
+	if cfg.StreamAuthRetryHook == nil {
+		cfg.StreamAuthRetryHook = c.streamAuthRetryHook
 	}
 	c.mu.Unlock()
 	if c.logs != nil {

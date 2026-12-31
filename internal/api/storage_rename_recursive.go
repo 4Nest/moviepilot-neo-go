@@ -706,3 +706,41 @@ func (s *Server) autoRenameDirFilesCloudGuangya(ctx context.Context, rootFID, ro
 		},
 	)
 }
+
+func (s *Server) autoRenameDirFilesCloudGDrive(ctx context.Context, rootFID, rootDisplayPath, origDirName string) recursiveRenameSummary {
+	if s.deps.CloudGDrive == nil || !s.deps.CloudGDrive.HasAuth() || strings.TrimSpace(rootFID) == "" {
+		return recursiveRenameSummary{}
+	}
+	return s.autoRenameDirFilesCloud(
+		ctx,
+		"gdrive",
+		rootFID,
+		rootDisplayPath,
+		origDirName,
+		func(lctx context.Context, dirID, dirPath string) ([]cloudDirEntry, error) {
+			qCtx, cancel := context.WithTimeout(lctx, 20*time.Second)
+			defer cancel()
+			items, err := s.deps.CloudGDrive.ListDir(qCtx, dirID, dirPath)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]cloudDirEntry, 0, len(items))
+			for _, it := range items {
+				name := strings.TrimSpace(it.Name)
+				if name == "" {
+					name = path.Base(cleanCloudDisplayPath(it.Path))
+				}
+				out = append(out, cloudDirEntry{
+					FileID: strings.TrimSpace(it.FileID),
+					Name:   name,
+					Path:   cleanCloudDisplayPath(it.Path),
+					IsDir:  it.IsDir,
+				})
+			}
+			return out, nil
+		},
+		func(rctx context.Context, fileID, newName string) error {
+			return s.deps.CloudGDrive.Rename(rctx, fileID, newName)
+		},
+	)
+}

@@ -1936,6 +1936,7 @@ export function SubscribeFormDialog({
       ['u115', '115 网盘'],
       ['u139', '中国移动云盘'],
       ['guangya', '光鸭云盘'],
+      ['gdrive', 'Google Drive'],
     ])
     for (const s of storagesQuery.data || []) {
       const key = (s.type || '').trim().toLowerCase()

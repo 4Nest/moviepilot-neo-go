@@ -710,6 +710,7 @@ var canonicalSystemSettingKeys = map[string]string{
 	"CLOUD115CREDENTIALS":         cloud115CredsConfigKey,
 	"CLOUD139CREDENTIALS":         cloud139CredsConfigKey,
 	"GUANGYACREDENTIALS":          cloudGuangyaCredsConfigKey,
+	"GOOGLEDRIVECREDENTIALS":      cloudGDriveCredsConfigKey,
 	"USERSITEAUTHPARAMS":          "UserSiteAuthParams",
 	"SITEAUTHRECEIPT":             "SiteAuthReceipt",
 	"PLUGINREGISTRIES":            "PluginRegistries",
@@ -1639,7 +1640,7 @@ func (s *Server) validateStoragesSetting(ctx context.Context, arr []any) (int, s
 		itemID := strings.TrimSpace(stringVal(m, "id", ""))
 		if itemID != "" && existingSupportedIDs[itemID] {
 			return http.StatusBadRequest, fmt.Sprintf(
-				"当前仅原生支持本地存储(local)、115网盘(u115)、中国移动云盘(u139)与光鸭云盘(guangya)，不支持将已有存储修改为不支持的类型: %s",
+				"当前仅原生支持本地存储(local)、115网盘(u115)、中国移动云盘(u139)、光鸭云盘(guangya)与 Google Drive(gdrive)，不支持将已有存储修改为不支持的类型: %s",
 				rawType,
 			)
 		}
@@ -1649,7 +1650,7 @@ func (s *Server) validateStoragesSetting(ctx context.Context, arr []any) (int, s
 			continue
 		}
 		return http.StatusBadRequest, fmt.Sprintf(
-			"当前仅原生支持本地存储(local)、115网盘(u115)、中国移动云盘(u139)与光鸭云盘(guangya)，不支持新增存储类型: %s",
+			"当前仅原生支持本地存储(local)、115网盘(u115)、中国移动云盘(u139)、光鸭云盘(guangya)与 Google Drive(gdrive)，不支持新增存储类型: %s",
 			rawType,
 		)
 	}
@@ -1803,7 +1804,11 @@ func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 		if s.deps.LexEngine != nil {
 			s.deps.LexEngine.UpdateOptions(LoadNeoLexOptions(ctx, s.deps.DB))
 		}
-	case "Storages", "U115StrmConfig", cloud115CredsConfigKey, cloud139CredsConfigKey, cloudGuangyaCredsConfigKey,
+	case "PROXY_HOST", "Env:PROXY_HOST":
+		if s.deps.CloudGDrive != nil {
+			s.deps.CloudGDrive.InvalidateProxyTransport()
+		}
+	case "Storages", "U115StrmConfig", cloud115CredsConfigKey, cloud139CredsConfigKey, cloudGuangyaCredsConfigKey, cloudGDriveCredsConfigKey,
 		"U115_QPS_LIMIT", "Env:U115_QPS_LIMIT",
 		"U115_DOWNURL_QPS", "Env:U115_DOWNURL_QPS",
 		"U115_AUTH_MODE", "Env:U115_AUTH_MODE":
@@ -1811,9 +1816,13 @@ func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 			BackfillCloud115CredentialsToStorages(ctx, s.deps.DB)
 			BackfillCloud139CredentialsToStorages(ctx, s.deps.DB)
 			BackfillCloudGuangyaCredentialsToStorages(ctx, s.deps.DB)
+			BackfillCloudGDriveCredentialsToStorages(ctx, s.deps.DB)
 		}
 		if key == cloudGuangyaCredsConfigKey {
 			SyncCloudGuangyaCredentialsSettingToStorages(ctx, s.deps.DB)
+		}
+		if key == cloudGDriveCredsConfigKey {
+			SyncCloudGDriveCredentialsSettingToStorages(ctx, s.deps.DB)
 		}
 		if key == "U115_AUTH_MODE" || key == "Env:U115_AUTH_MODE" {
 			syncU115AuthModeToStrmConfig(ctx, s.deps.DB)
@@ -1826,6 +1835,9 @@ func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 		}
 		if s.deps.CloudGuangya != nil {
 			LoadCloudGuangyaCredentialsFromDB(ctx, s.deps.DB, s.deps.CloudGuangya)
+		}
+		if s.deps.CloudGDrive != nil {
+			LoadCloudGDriveCredentialsFromDB(ctx, s.deps.DB, s.deps.CloudGDrive)
 		}
 	case Cloud115UploadPolicyConfigKey:
 		if s.deps.TransferChain != nil {

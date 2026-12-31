@@ -425,7 +425,7 @@ func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkReques
 		c.flightMu.Lock()
 		coalesced := fl.coalesced
 		c.flightMu.Unlock()
-		link := *fl.link
+		link := cloneDirectLink(*fl.link)
 		return &link, coalesced, nil
 	case <-ctx.Done():
 		c.flightMu.Lock()
@@ -490,9 +490,20 @@ func (c *LinkCache) lookup(key string, now time.Time) (*domain.CloudDirectLink, 
 		return nil, false, false, false
 	}
 	needRefresh := !ent.refreshAt.IsZero() && now.After(ent.refreshAt)
-	cp := ent.link
+	cp := cloneDirectLink(ent.link)
 	cp.FromCache = true
 	return &cp, needRefresh, ent.fromPrewarm, true
+}
+
+func cloneDirectLink(in domain.CloudDirectLink) domain.CloudDirectLink {
+	cp := in
+	if len(in.Headers) > 0 {
+		cp.Headers = make(map[string]string, len(in.Headers))
+		for k, v := range in.Headers {
+			cp.Headers[k] = v
+		}
+	}
+	return cp
 }
 
 const maxLinkCacheEntries = 4096
@@ -560,7 +571,7 @@ func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.Cl
 		}
 	}
 	c.entries[key] = linkCacheEntry{
-		link:         *link,
+		link:         cloneDirectLink(*link),
 		refreshAt:    refreshAt,
 		fromPrewarm:  req.IsPrewarm,
 		pickCode:     pc,
@@ -568,7 +579,8 @@ func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.Cl
 		remoteFileID: rf,
 	}
 	c.mu.Unlock()
-	return link, nil
+	out := cloneDirectLink(*link)
+	return &out, nil
 }
 
 // Invalidate 按 pickCode 或 cloudPath 精准失效对应的直链缓存条目与在途 flight（含后台 bgRefreshSF），返回清除条目数。

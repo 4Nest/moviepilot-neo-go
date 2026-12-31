@@ -132,6 +132,7 @@ type MediaInfoProber struct {
 	CloudHeadBytes       int64         // 云端探测拉取开头字节数，默认 4 MiB
 	TransientBackoffBase time.Duration // 瞬时探测失败内存退避基准时长，默认 30s
 	HTTPClient           *http.Client
+	HTTPClientForStorage func(ctx context.Context, storageSlug string) (*http.Client, error)
 	Logger               *slog.Logger
 
 	backoffMu    sync.Mutex
@@ -961,6 +962,20 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 		return fail("resolve_link", sanitizeProbeHTTPError(err))
 	}
 
+	probeHTTPClient := p.HTTPClient
+	if p.HTTPClientForStorage != nil {
+		customCli, cerr := p.HTTPClientForStorage(ctx, normalizeRedirectStorageSlug(rec.StorageSlug))
+		if cerr != nil {
+			return fail("proxy_client", cerr)
+		}
+		if customCli != nil {
+			probeHTTPClient = customCli
+		}
+	}
+	if probeHTTPClient == nil {
+		probeHTTPClient = &http.Client{Timeout: 15 * time.Second}
+	}
+
 	headBytes := p.CloudHeadBytes
 	if headBytes <= 0 {
 		headBytes = 4 * 1024 * 1024
@@ -975,7 +990,7 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 		for k, v := range link.Headers {
 			req.Header.Set(k, v)
 		}
-		resp, derr := p.HTTPClient.Do(req)
+		resp, derr := probeHTTPClient.Do(req)
 		if derr != nil {
 			return "", cloudProbeDiag{}, "download_head", sanitizeProbeHTTPError(derr)
 		}
@@ -987,7 +1002,7 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 				for k, v := range link.Headers {
 					headReq.Header.Set(k, v)
 				}
-				if headResp, herr := p.HTTPClient.Do(headReq); herr == nil {
+				if headResp, herr := probeHTTPClient.Do(headReq); herr == nil {
 					headStatus := headResp.StatusCode
 					cl := headResp.ContentLength
 					_ = headResp.Body.Close()

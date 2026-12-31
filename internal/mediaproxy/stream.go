@@ -5,14 +5,36 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+)
+
+var (
+	neoWarpProxyStreamBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 64*1024)
+			return &buf
+		},
+	}
+	neoWarpDefaultProxyStreamClient = &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+		},
+	}
 )
 
 // handleVideoStream 处理 GET/HEAD (/emby)?/Videos/{id}/stream(\.\w+)? 与 original / Download：
@@ -387,6 +409,11 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 		return
 	}
 
+	if link.ProxyStream {
+		p.serveProxyStream(w, r, itemID, storageSlug, link, resolveReq, ipBucket, fromCache, start)
+		return
+	}
+
 	if r.Method == http.MethodHead {
 		p.metrics.headFastHandled.Add(1)
 	}
@@ -415,6 +442,179 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Location", link.URL)
 	w.WriteHeader(http.StatusFound)
+}
+
+var neoWarpProxyForwardReqHeaders = []string{
+	"Range",
+	"If-Range",
+	"If-Modified-Since",
+	"If-None-Match",
+}
+
+var neoWarpProxyForwardRespHeaders = []string{
+	"Content-Type",
+	"Content-Length",
+	"Content-Range",
+	"Accept-Ranges",
+	"ETag",
+	"Last-Modified",
+	"Content-Disposition",
+}
+
+// serveProxyStream 以零缓冲 Range 流式代理转发需要服务端代持鉴权头或代理网络的云盘流媒体（如 Google Drive），
+// 绝不向客户端或响应头泄露上游 OAuth Token，并在首包遇 401/403 时支持透明刷新/轮换重试一次。
+func (p *Proxy) serveProxyStream(
+	w http.ResponseWriter,
+	r *http.Request,
+	itemID, storageSlug string,
+	link *domain.CloudDirectLink,
+	resolveReq domain.CloudLinkRequest,
+	ipBucket string,
+	fromCache bool,
+	start time.Time,
+) {
+	httpClient := neoWarpDefaultProxyStreamClient
+	if p.cfg.StreamHTTPClientProvider != nil {
+		cli, err := p.cfg.StreamHTTPClientProvider(r.Context(), storageSlug)
+		if err != nil {
+			if p.cfg.Logger != nil {
+				p.cfg.Logger.WarnContext(r.Context(), "Neo-Warp 代理流获取云盘网络客户端失败",
+					"item_id", itemID, "storage", storageSlug, "error", err.Error())
+			}
+			http.Error(w, "upstream proxy unavailable", http.StatusBadGateway)
+			return
+		}
+		if cli != nil {
+			httpClient = cli
+		}
+	}
+
+	doUpstream := func(cur *domain.CloudDirectLink) (*http.Response, error) {
+		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, cur.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, hk := range neoWarpProxyForwardReqHeaders {
+			if v := r.Header.Get(hk); v != "" {
+				upReq.Header.Set(hk, v)
+			}
+		}
+		for k, v := range cur.Headers {
+			upReq.Header.Set(k, v)
+		}
+		return httpClient.Do(upReq)
+	}
+
+	curLink := link
+	resp, err := doUpstream(curLink)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		if p.cfg.Logger != nil {
+			var uerr *url.Error
+			errMsg := err.Error()
+			if errors.As(err, &uerr) && uerr.Err != nil {
+				errMsg = uerr.Op + ": " + uerr.Err.Error()
+			}
+			p.cfg.Logger.WarnContext(r.Context(), "Neo-Warp 代理流连接上游失败",
+				"item_id", itemID, "storage", storageSlug, "error", errMsg)
+		}
+		http.Error(w, "failed to connect upstream stream", http.StatusBadGateway)
+		return
+	}
+
+	// 首包前遇 401/403：驱逐旧链接缓存，通知底层刷新 Token 或轮换 SA 后透明重试一次
+	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && p.cfg.StreamAuthRetryHook != nil {
+		statusCode := resp.StatusCode
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		p.linkCache.InvalidateWithRemoteFileID(resolveReq.PickCode, resolveReq.CloudPath, resolveReq.RemoteFileID)
+		if p.cfg.StreamAuthRetryHook(r.Context(), storageSlug, statusCode) {
+			retryReq := resolveReq
+			retryReq.ForceRefresh = true
+			if newLink, _, rerr := p.linkCache.GetOrResolve(r.Context(), retryReq, ipBucket); rerr == nil && newLink != nil {
+				curLink = newLink
+				fromCache = false
+				resp, err = doUpstream(curLink)
+				if err != nil {
+					if r.Context().Err() != nil {
+						return
+					}
+					http.Error(w, "failed to reconnect upstream stream", http.StatusBadGateway)
+					return
+				}
+			} else {
+				http.Error(w, "upstream auth refresh failed", http.StatusBadGateway)
+				return
+			}
+		} else {
+			http.Error(w, "upstream stream forbidden", http.StatusBadGateway)
+			return
+		}
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusPartialContent, http.StatusNotModified, http.StatusRequestedRangeNotSatisfiable:
+		if r.Method == http.MethodHead {
+			p.metrics.headFastHandled.Add(1)
+		}
+		latencyUs := time.Since(start).Microseconds()
+		p.metrics.redirect302Total.Add(1)
+		p.metrics.redirectLatencyUsSum.Add(latencyUs)
+
+		for _, hk := range neoWarpProxyForwardRespHeaders {
+			if v := resp.Header.Get(hk); v != "" {
+				w.Header().Set(hk, v)
+			}
+		}
+		if w.Header().Get("Content-Type") == "" && curLink.MimeType != "" {
+			w.Header().Set("Content-Type", curLink.MimeType)
+		}
+		if (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) && w.Header().Get("Accept-Ranges") == "" {
+			w.Header().Set("Accept-Ranges", "bytes")
+		}
+		if fromCache {
+			w.Header().Set("X-Neo-Warp-Cache", "HIT")
+		} else {
+			w.Header().Set("X-Neo-Warp-Cache", "MISS")
+		}
+		w.Header().Set("X-Neo-Warp-Mode", "PROXY-STREAM")
+		w.Header().Set("X-Neo-Warp-Latency-Us", fmt.Sprintf("%d", latencyUs))
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(resp.StatusCode)
+
+		if r.Method != http.MethodHead && resp.StatusCode != http.StatusNotModified {
+			bufPtr := neoWarpProxyStreamBufPool.Get().(*[]byte)
+			fl, _ := w.(http.Flusher)
+			buf := *bufPtr
+			for {
+				nr, rerr := resp.Body.Read(buf)
+				if nr > 0 {
+					nw, werr := w.Write(buf[:nr])
+					if fl != nil {
+						fl.Flush()
+					}
+					if werr != nil || nw != nr {
+						break
+					}
+				}
+				if rerr != nil {
+					break
+				}
+			}
+			neoWarpProxyStreamBufPool.Put(bufPtr)
+		}
+	case http.StatusNotFound:
+		http.Error(w, "upstream file not found", http.StatusNotFound)
+	default:
+		if p.cfg.Logger != nil {
+			p.cfg.Logger.WarnContext(r.Context(), "Neo-Warp 代理流上游返回异常状态",
+				"item_id", itemID, "storage", storageSlug, "status", resp.StatusCode)
+		}
+		http.Error(w, "upstream stream error", http.StatusBadGateway)
+	}
 }
 
 type upstreamItemACLResult struct {

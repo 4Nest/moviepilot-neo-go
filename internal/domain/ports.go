@@ -45,12 +45,14 @@ type CloudLinkRequest struct {
 
 // CloudDirectLink 表示签发出的云端直链及其元信息（严禁将 URL 签名打印到日志）。
 type CloudDirectLink struct {
-	URL        string            `json:"url"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	FileSize   int64             `json:"file_size,omitempty"`
-	FileName   string            `json:"file_name,omitempty"`
-	ExpiresAt  time.Time         `json:"expires_at"`
-	Channel    string            `json:"channel,omitempty"` // openapi | cookie_web | cookie_tv | cookie_android | cache
+	URL               string            `json:"url"`
+	Headers           map[string]string `json:"headers,omitempty"`
+	ProxyStream       bool              `json:"proxy_stream,omitempty"` // 为 true 时由 /redirect 与 Neo-Warp 执行零缓冲 Range 流式代理，禁止 302 裸跳暴露鉴权头
+	FileSize          int64             `json:"file_size,omitempty"`
+	FileName          string            `json:"file_name,omitempty"`
+	MimeType          string            `json:"mime_type,omitempty"`
+	ExpiresAt         time.Time         `json:"expires_at"`
+	Channel           string            `json:"channel,omitempty"` // openapi | cookie_web | cookie_tv | cookie_android | gdrive_proxy | gdrive_worker | cache
 	FromCache         bool              `json:"from_cache,omitempty"`
 	PickCode          string            `json:"pick_code,omitempty"`
 	MultiPlaybackCopy bool              `json:"multi_playback_copy,omitempty"`

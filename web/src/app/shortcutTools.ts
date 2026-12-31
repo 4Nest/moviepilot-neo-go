@@ -79,9 +79,9 @@ export const SHORTCUT_TOOLS: ShortcutTool[] = [
   {
     id: 'cloud',
     label: '云盘 STRM',
-    desc: '多云盘（115 / 移动云盘 / 光鸭云盘）STRM 生成与 302 播放',
+    desc: '多云盘（115 / 移动云盘 / 光鸭云盘 / Google Drive）STRM 生成与流式 / 302 播放',
     icon: Cloud,
-    keywords: ['云盘', '115', '139', 'u139', '移动云盘', '光鸭', '光鸭云盘', 'guangya', 'strm', '302', '网盘'],
+    keywords: ['云盘', '115', '139', 'u139', '移动云盘', '光鸭', '光鸭云盘', 'guangya', 'gdrive', 'googledrive', 'google drive', '谷歌云盘', 'strm', '302', '网盘'],
     action: { kind: 'route', to: '/cloud' },
   },
 ]

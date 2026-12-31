@@ -60,6 +60,7 @@ import {
   isCloudStorageType,
   isSupportedStorageType,
   normalizeSupportedStorageType,
+  supportsCloudRapidUpload,
 } from '@/features/settings/settingsTypes'
 import { StoragePathPickerDialog } from './StoragePathPickerDialog'
 
@@ -328,6 +329,7 @@ function formatStorageDisplayName(slug?: string): string {
   if (k === 'u115' || k === '115') return '115 网盘'
   if (k === 'u139' || k === '139' || k === '139yun') return '中国移动云盘'
   if (k === 'guangya' || k === 'guangyapan' || k === 'uguangya') return '光鸭云盘'
+  if (k === 'gdrive' || k === 'googledrive' || k === 'google_drive' || k === 'gd') return 'Google Drive'
   if (k === 'alipan') return '阿里云盘'
   if (k === 'openlist') return 'OpenList'
   if (k === 'alist') return 'Alist'
@@ -598,7 +600,8 @@ export function ReorganizeDialog({
   )
   const targetIsCloud = isCloudStorageType(targetStorage)
   const involvesCloud = hasCloudSource || targetIsCloud
-  const showNonRapidStrategy = targetIsCloud && normalizedSrcStorage !== normalizeSupportedStorageType(targetStorage)
+  const showNonRapidStrategy =
+    supportsCloudRapidUpload(targetStorage) && normalizedSrcStorage !== normalizeSupportedStorageType(targetStorage)
 
   const storageSelectOptions = useMemo(() => {
     const byType = new Map<string, string>([
@@ -1876,7 +1879,7 @@ export function ReorganizeDialog({
                             源文件
                           </span>
                           <span className="inline-flex items-center gap-1 mp-text-ui">
-                            {['u115', 'u139', 'guangya'].includes((activeSampleItem?.storage || firstItem?.storage || 'local').toLowerCase()) ? (
+                            {['u115', 'u139', 'guangya', 'gdrive'].includes((activeSampleItem?.storage || firstItem?.storage || 'local').toLowerCase()) ? (
                               <Cloud className="h-3 w-3 text-[var(--accent-text)]" />
                             ) : (
                               <HardDrive className="h-3 w-3" />

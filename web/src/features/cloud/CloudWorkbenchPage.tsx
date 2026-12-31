@@ -67,6 +67,7 @@ import { formatPercentSafe, normalizeNeoWarpMetrics, type RawNeoWarpMetrics } fr
 import { resolveCloud115AvatarUrl } from '@/lib/mediaImage'
 import type {
   Cloud139StatusInfo,
+  CloudGDriveStatusInfo,
   CloudGuangyaStatusInfo,
   CloudGuardStatus,
   EmbyDeleteConfirmItem,
@@ -858,11 +859,13 @@ export default function CloudWorkbenchPage() {
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', '139', 'status'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'status'] })
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'gdrive', 'status'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'credentials'] })
       void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
       void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
       void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u139'] })
       void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'guangya'] })
+      void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'gdrive'] })
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
       return true
     } catch (err) {
@@ -919,6 +922,22 @@ export default function CloudWorkbenchPage() {
       openEditCloudStorage(existingIdx, allStorages[existingIdx])
     } else {
       openAddCloudStorage('guangya')
+    }
+  }
+
+  const openConfigureGDrive = () => {
+    if (!storagesReady) {
+      toast.error(storagesQ.isError ? '网盘存储列表加载失败，请刷新后重试' : '网盘存储列表正在加载，请稍候')
+      return
+    }
+    const existingIdx = allStorages.findIndex(s => {
+      const t = String(s.type || '').toLowerCase()
+      return t === 'gdrive' || t === 'googledrive' || t === 'google_drive' || t === 'gd'
+    })
+    if (existingIdx >= 0) {
+      openEditCloudStorage(existingIdx, allStorages[existingIdx])
+    } else {
+      openAddCloudStorage('gdrive')
     }
   }
 
@@ -1007,6 +1026,14 @@ export default function CloudWorkbenchPage() {
   const cloudGuangyaQ = useQuery({
     queryKey: ['cloud', 'guangya', 'status'],
     queryFn: () => api.get<CloudGuangyaStatusInfo>('cloud/guangya/status'),
+    enabled: cloudSuiteEnabled && (activeTab === 'cloud115' || activeTab === 'settings'),
+    staleTime: 30_000,
+    retry: false,
+  })
+
+  const cloudGDriveQ = useQuery({
+    queryKey: ['cloud', 'gdrive', 'status'],
+    queryFn: () => api.get<CloudGDriveStatusInfo>('cloud/gdrive/status'),
     enabled: cloudSuiteEnabled && (activeTab === 'cloud115' || activeTab === 'settings'),
     staleTime: 30_000,
     retry: false,
@@ -2322,6 +2349,7 @@ export default function CloudWorkbenchPage() {
       void credsQ.refetch()
       void cloud139Q.refetch()
       void cloudGuangyaQ.refetch()
+      void cloudGDriveQ.refetch()
       if (offlineProvider === 'guangya' && isGuangyaAuthorized) {
         void guangyaOfflineQ.refetch()
       }
@@ -2340,6 +2368,7 @@ export default function CloudWorkbenchPage() {
       void credsQ.refetch()
       void cloud139Q.refetch()
       void cloudGuangyaQ.refetch()
+      void cloudGDriveQ.refetch()
       void rateConfigQ.refetch()
       void uploadPolicyQ.refetch()
     }
@@ -2543,7 +2572,7 @@ export default function CloudWorkbenchPage() {
               <span className="mp-text-ui text-[var(--fg-muted)]">即时生效</span>
             </div>
             <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
-              统一配置 115 网盘、中国移动云盘与光鸭云盘账号授权
+              统一配置 115 网盘、中国移动云盘、光鸭云盘与 Google Drive 账号授权
             </p>
           </div>
         </div>
@@ -2566,6 +2595,7 @@ export default function CloudWorkbenchPage() {
             const stType = String(st.type || '').toLowerCase()
             const c139Data = cloud139Q.data
             const gyData = cloudGuangyaQ.data
+            const gdData = cloudGDriveQ.data
             const usage =
               stType === 'u115' && account?.total
                 ? { total: account.total, used: account.used }
@@ -2573,7 +2603,9 @@ export default function CloudWorkbenchPage() {
                   ? { total: c139Data.total, used: c139Data.used }
                   : stType === 'guangya' && gyData?.total
                     ? { total: gyData.total, used: gyData.used }
-                    : undefined
+                    : stType === 'gdrive' && gdData?.configured && (gdData.total || gdData.used || gdData.unlimited)
+                      ? { total: gdData.total || 0, used: gdData.used || 0 }
+                      : undefined
             const stAccount =
               stType === 'u115' && account
                 ? { user_name: account.user_name, vip_level: account.vip_level }
@@ -2581,7 +2613,9 @@ export default function CloudWorkbenchPage() {
                   ? { user_name: c139Data.phone_masked || c139Data.user_name }
                   : stType === 'guangya' && gyData?.configured
                     ? { user_name: gyData.user_name || gyData.user_id_masked }
-                    : undefined
+                    : stType === 'gdrive' && gdData?.configured
+                      ? { user_name: gdData.user_name || gdData.user_email_masked }
+                      : undefined
             return (
               <StorageCard
                 key={st.id || `${st.type}-${st.name}-${idx}`}
@@ -2597,7 +2631,7 @@ export default function CloudWorkbenchPage() {
           {cloudStorageEntries.length === 0 && storagesReady && (
             <AddInstanceCard
               label="添加网盘存储"
-              hint="115 网盘 / 中国移动云盘 / 光鸭云盘"
+              hint="115 网盘 / 中国移动云盘 / 光鸭云盘 / Google Drive"
               onClick={() => openAddCloudStorage('u115')}
             />
           )}
@@ -3497,6 +3531,226 @@ export default function CloudWorkbenchPage() {
                       onClick={openConfigureGuangya}
                     >
                       重新授权
+                    </Button>
+                  </div>
+                )}
+              </section>
+            )
+          })()}
+
+          {/* 1d. Google Drive（gdrive）概览条（与 115 / 移动 / 光鸭共用四列栅格） */}
+          {(() => {
+            const gd = cloudGDriveQ.data
+            const gdConfigured = Boolean(gd?.configured)
+            const gdHealthy = gdConfigured && gd?.healthy !== false
+            const gdUnlimited = Boolean(gd?.unlimited) || (gd?.total || 0) <= 0
+            const gdTotal = gd?.total || 0
+            const gdUsed =
+              typeof gd?.used === 'number'
+                ? gd.used
+                : gdTotal > 0 && typeof gd?.available === 'number'
+                  ? Math.max(0, gdTotal - gd.available)
+                  : 0
+            const gdAvail =
+              typeof gd?.available === 'number' && Number.isFinite(gd.available) && gd.available >= 0
+                ? gd.available
+                : Math.max(0, gdTotal - gdUsed)
+            const gdPct = !gdUnlimited && gdTotal > 0 ? Math.min(100, Math.round((gdUsed / gdTotal) * 1000) / 10) : 0
+            const gdAuthLabel =
+              gd?.auth_mode === 'service_account'
+                ? `SA 池 (${gd.sa_pool_status?.available ?? 0}/${gd.sa_pool_status?.total ?? 0})`
+                : 'OAuth 2.0'
+            const gdDeliveryLabel = gd?.delivery_mode === 'worker_302' ? 'Worker 302' : '流式代理'
+
+            return (
+              <section className="mp-card overflow-hidden">
+                {cloudGDriveQ.isLoading ? (
+                  <div className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4" aria-label="正在加载 Google Drive 状态">
+                    <div className="flex items-center gap-3">
+                      <Skeleton className="h-11 w-11 rounded-full shrink-0" />
+                      <div className="space-y-2">
+                        <Skeleton className="h-4 w-28" />
+                        <Skeleton className="h-3.5 w-40" />
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Skeleton className="h-8 w-44" />
+                      <Skeleton className="h-8 w-20" />
+                    </div>
+                  </div>
+                ) : cloudGDriveQ.isError ? (
+                  <div className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-xs text-[var(--status-err)]">
+                      <ShieldAlert className="h-4 w-4 shrink-0" />
+                      <span>
+                        加载 Google Drive 状态失败：
+                        {cloudGDriveQ.error instanceof Error ? cloudGDriveQ.error.message : '请检查服务连接后重试'}
+                      </span>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      className="mp-touch-target"
+                      loading={cloudGDriveQ.isFetching}
+                      onClick={() => void cloudGDriveQ.refetch()}
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      重试
+                    </Button>
+                  </div>
+                ) : !gdConfigured ? (
+                  <div className="px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className="mp-illus-box h-10 w-10 rounded-lg">
+                        <FrostCloud color="blue" label="Google Drive 未配置" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium text-[var(--fg-primary)]">Google Drive</div>
+                        <div className="text-[var(--fg-muted)] mt-1 leading-4">
+                          未配置 · 支持 OAuth 2.0 / 多 SA 轮换池、共享云端硬盘、断点续传、零缓冲流式代理与 STRM
+                        </div>
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="shrink-0"
+                      disabled={!storagesReady}
+                      onClick={openConfigureGDrive}
+                    >
+                      去配置
+                    </Button>
+                  </div>
+                ) : (
+                  <div className={CLOUD_HERO_GRID_CLASS}>
+                    {/* 第 1 列：Google Drive 身份与认证模式 */}
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="h-11 w-11 rounded-full bg-[var(--status-ok-soft)] text-[var(--status-ok)] flex items-center justify-center shrink-0">
+                        <Cloud className="h-5 w-5" />
+                      </div>
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] truncate">
+                            Google Drive
+                          </span>
+                          <Badge tone="info">{gdAuthLabel}</Badge>
+                        </div>
+                        <div className="text-xs tabular-nums text-[var(--fg-muted)] flex items-center gap-2 min-w-0">
+                          <span className="mp-privacy truncate">
+                            {gd?.user_name || gd?.user_email_masked || 'Google Drive 账号'}
+                          </span>
+                          {gd?.user_name && gd?.user_email_masked && gd.user_name !== gd.user_email_masked && (
+                            <>
+                              <span className="opacity-50 shrink-0">·</span>
+                              <span className="font-mono truncate mp-privacy">{gd.user_email_masked}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 中段：连接状态与能力遥测 */}
+                    <Well padding="none" className="flex flex-wrap items-center lg:justify-center gap-2 px-3 py-2">
+                      <button
+                        type="button"
+                        onClick={openConfigureGDrive}
+                        title="点击管理 Google Drive 授权与代理配置"
+                        className={cn(
+                          'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-3 h-6 mp-text-ui font-medium cursor-pointer transition-opacity hover:opacity-85',
+                          gdHealthy
+                            ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
+                            : 'bg-[var(--status-err-soft)] text-[var(--status-err)]',
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'h-1.5 w-1.5 rounded-full shrink-0',
+                            gdHealthy ? 'bg-[var(--status-ok)]' : 'bg-[var(--status-err)]',
+                          )}
+                        />
+                        <span>{gdHealthy ? '通道已连接' : '连接异常'}</span>
+                      </button>
+
+                      <span className="inline-flex items-center gap-1 rounded-full px-3 h-6 mp-text-ui text-[var(--fg-secondary)] bg-[var(--tile-bg)]">
+                        <Zap className="h-3 w-3 text-[var(--accent-text)] shrink-0" />
+                        <span className="hidden sm:inline">{gdDeliveryLabel} · 断点续传 · STRM</span>
+                        <span className="sm:hidden">{gdDeliveryLabel} · STRM</span>
+                      </span>
+                    </Well>
+
+                    {/* 第 3 列：空间容量（安全兼容 Shared Drive / Workspace 无限容量） */}
+                    <div className="min-w-0">
+                      {gdUnlimited ? (
+                        <div className="w-full space-y-1">
+                          <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
+                            <span className="text-[var(--fg-primary)] font-semibold mp-privacy">
+                              已用 {gd?.used_format || formatBytes(gdUsed)}
+                            </span>
+                            <Badge tone="ok">无限制</Badge>
+                          </div>
+                          <div className="mp-text-ui text-[var(--fg-muted)]">
+                            {gd?.drive_id ? '共享云端硬盘配额' : 'Workspace 无限容量'}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="w-full space-y-2">
+                          <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
+                            <span className="text-[var(--fg-primary)] font-semibold mp-privacy">
+                              {gd?.used_format || formatBytes(gdUsed)}
+                              <span className="text-[var(--fg-muted)] font-normal">
+                                {' '}
+                                / {gd?.total_format || formatBytes(gdTotal)}
+                              </span>
+                            </span>
+                            <span className="mp-text-ui text-[var(--fg-muted)] shrink-0">
+                              剩 <span className="mp-privacy">{gd?.remain_format || formatBytes(gdAvail)}</span>
+                            </span>
+                          </div>
+                          <ProgressBar value={gdPct} tone={gdPct > 90 ? 'warn' : 'accent'} />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 第 4 列：快捷操作 */}
+                    <div className="flex items-center lg:justify-start gap-2 shrink-0">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="mp-touch-target"
+                        loading={cloudGDriveQ.isFetching}
+                        onClick={() => void cloudGDriveQ.refetch()}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        刷新状态
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="mp-touch-target"
+                        onClick={openConfigureGDrive}
+                      >
+                        <Settings className="h-3.5 w-3.5" />
+                        管理配置
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {gdConfigured && !gdHealthy && (
+                  <div className="px-4 sm:px-5 py-2 border-t border-[color-mix(in_srgb,var(--status-err)_22%,transparent)] bg-[var(--status-err-soft)] text-[var(--status-err)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <ShieldAlert className="h-4 w-4 shrink-0" />
+                      <span className="font-medium truncate">
+                        Google Drive 连接异常：{gd?.error || '凭据或网络代理异常，请检查配置'}
+                      </span>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      className="mp-touch-target shrink-0"
+                      onClick={openConfigureGDrive}
+                    >
+                      检查配置
                     </Button>
                   </div>
                 )}

@@ -141,7 +141,7 @@ interface MoveResultModalState {
 
 function isCloudRecycleBinStorage(storageKey: string): boolean {
   const s = (storageKey || '').trim().toLowerCase()
-  return s === 'u115' || s === 'u139' || s === 'guangya'
+  return s === 'u115' || s === 'u139' || s === 'guangya' || s === 'gdrive' || s === 'googledrive' || s === 'google_drive' || s === 'gd'
 }
 
 function extractApiErrorStatusAndPayload(err: unknown): { status?: number; message: string; payload?: unknown } {
@@ -731,11 +731,16 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
 
   const normalizedStorage = normalizeSupportedStorageType(storage)
   const isUnsupportedLegacyStorage = !isSupportedStorageType(storage)
-  const isCloudStorage = normalizedStorage === 'u115' || normalizedStorage === 'u139' || normalizedStorage === 'guangya'
+  const isCloudStorage =
+    normalizedStorage === 'u115' ||
+    normalizedStorage === 'u139' ||
+    normalizedStorage === 'guangya' ||
+    normalizedStorage === 'gdrive'
 
   const u115UsageQ = useQuery({
     queryKey: ['storage', 'usage', normalizedStorage],
-    queryFn: () => api.get<Cloud115AccountInfo>(`storage/usage/${normalizedStorage}`).catch(() => null),
+    queryFn: () =>
+      api.get<Cloud115AccountInfo & { unlimited?: boolean }>(`storage/usage/${normalizedStorage}`).catch(() => null),
     enabled: isCloudStorage,
     staleTime: 60_000,
   })
@@ -2299,12 +2304,16 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                         {u115UsageQ.data.vip_level}
                       </span>
                     )}
-                    {(u115UsageQ.data.total || 0) > 0 && (
+                    {(u115UsageQ.data.total || 0) > 0 ? (
                       <span className="tabular-nums text-[var(--fg-muted)]">
                         剩余 {u115UsageQ.data.remain_format || formatBytes(u115UsageQ.data.available || 0)} /{' '}
                         {u115UsageQ.data.total_format || formatBytes(u115UsageQ.data.total || 0)}
                       </span>
-                    )}
+                    ) : u115UsageQ.data.unlimited ? (
+                      <span className="tabular-nums text-[var(--fg-muted)]">
+                        已用 {u115UsageQ.data.used_format || formatBytes(u115UsageQ.data.used || 0)} / 无限制
+                      </span>
+                    ) : null}
                   </div>
                 )}
               </div>
@@ -2340,7 +2349,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                 <EmptyState
                   icon={<AlertTriangle className="h-8 w-8 text-[var(--status-warn)]" />}
                   title="该存储类型暂不支持（迁移遗留）"
-                  description={`MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）、中国移动云盘（u139）与光鸭云盘（guangya）。此「${currentStorageMeta?.name || STORAGE_TYPE_META[storage]?.label || storage}」配置来自旧版 V2 迁移遗留，无法进行目录浏览，建议前往设置清理。`}
+                  description={`MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）、中国移动云盘（u139）、光鸭云盘（guangya）与 Google Drive（gdrive）。此「${currentStorageMeta?.name || STORAGE_TYPE_META[storage]?.label || storage}」配置来自旧版 V2 迁移遗留，无法进行目录浏览，建议前往设置清理。`}
                   action={
                     <div className="flex flex-wrap items-center justify-center gap-2">
                       <GoCloudAuthButton to="/settings?tab=directory" label="前往设置清理" />
@@ -2372,13 +2381,15 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                   <div className="flex flex-col items-center pt-6">
                     <div className="mp-illus-box h-24 w-24 rounded-2xl">
                       <FrostCloud
-                        color={storage === 'u139' ? 'blue' : 'orange'}
+                        color={storage === 'u139' || storage === 'gdrive' ? 'blue' : 'orange'}
                         label={
                           storage === 'u139'
                             ? '未配置中国移动云盘'
                             : storage === 'guangya'
                               ? '未完成光鸭云盘授权'
-                              : '未完成 115 网盘授权'
+                              : storage === 'gdrive'
+                                ? '未配置 Google Drive'
+                                : '未完成 115 网盘授权'
                         }
                       />
                     </div>
@@ -2389,20 +2400,26 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                           ? '尚未配置中国移动云盘凭据'
                           : storage === 'guangya'
                             ? '尚未完成光鸭云盘授权'
-                            : '尚未完成 115 网盘授权'
+                            : storage === 'gdrive'
+                              ? '尚未配置 Google Drive 凭据'
+                              : '尚未完成 115 网盘授权'
                       }
                       description={
                         storage === 'u139'
                           ? '请前往「云盘与 STRM」填写移动云盘 Authorization 凭据后再浏览目录'
                           : storage === 'guangya'
                             ? '请前往「云盘与 STRM」添加光鸭云盘并扫码授权后再浏览目录'
-                            : '请前往「云盘与 STRM」完成 115 Open 授权后再浏览云盘目录'
+                            : storage === 'gdrive'
+                              ? '请前往「云盘与 STRM」完成 Google Drive OAuth 2.0 授权或导入 Service Account 密钥后再浏览目录'
+                              : '请前往「云盘与 STRM」完成 115 Open 授权后再浏览云盘目录'
                       }
                       action={
                         storage === 'u139' ? (
                           <GoCloudAuthButton to="/cloud" label="前往配置移动云盘" />
                         ) : storage === 'guangya' ? (
                           <GoCloudAuthButton to="/cloud" label="前往授权光鸭云盘" />
+                        ) : storage === 'gdrive' ? (
+                          <GoCloudAuthButton to="/cloud" label="前往配置 Google Drive" />
                         ) : (
                           <GoCloudAuthButton />
                         )
@@ -3061,7 +3078,9 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
               ? '中国移动云盘'
               : targetStorageKey === 'guangya'
                 ? '光鸭云盘'
-                : currentStorageMeta.name
+                : targetStorageKey === 'gdrive'
+                  ? 'Google Drive'
+                  : currentStorageMeta.name
         const previewPaths = deleteTargets
           .slice(0, 3)
           .map(t => t.path)
@@ -3679,7 +3698,9 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
               ? '中国移动云盘'
               : moveStorageKey === 'guangya'
                 ? '光鸭云盘'
-                : currentStorageMeta.name)
+                : moveStorageKey === 'gdrive'
+                  ? 'Google Drive'
+                  : currentStorageMeta.name)
         const moveTitle =
           moveTargets.length === 1
             ? privacyMode

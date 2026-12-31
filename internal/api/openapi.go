@@ -405,6 +405,11 @@ var specialRouteAuthPolicies = map[string]specialRouteAuthPolicy{
 		Security:  []map[string][]string{},
 		Notes:     "内置本地 CookieCloud 拉取端点（/api/v1 别名）。",
 	},
+	"/api/v1/cloud/gdrive/oauth/callback": {
+		AuthLevel: authLevelSignedOrWebhook,
+		Security:  []map[string][]string{},
+		Notes:     "Google Drive OAuth 2.0 授权浏览器回调端点：强校验一次性随机 state 与 10 分钟有效期（不可复用），换取令牌后通过 postMessage 通知管理页。",
+	},
 }
 
 // resolveRouteAuth 将真实注册路由的中间件级别解析为标准 OpenAPI security、x-auth-level 与 x-auth-notes。
@@ -502,19 +507,19 @@ func buildOpenAPIOpOverrides(sb *openAPISchemaBuilder) map[string]openAPIOpOverr
 	storageBatchRespRef := sb.Ref(storageBatchResponse{})
 
 	storageListReqRef := sb.RegisterWithRequired(storageListRequest{}, []string{"storage"}, map[string]string{
-		"storage": "存储标识：local | u115 | u139 | guangya（支持别名 115 / 139 / guangyapan）",
+		"storage": "存储标识：local | u115 | u139 | guangya | gdrive（支持别名 115 / 139 / guangyapan / googledrive）",
 		"path":    "待浏览目录路径（默认根目录 /）",
-		"fileid":  "云盘目录 fileid（u115/u139/guangya 可选，优先于 path 定位）",
+		"fileid":  "云盘目录 fileid（u115/u139/guangya/gdrive 可选，优先于 path 定位）",
 	})
 	storageMkdirReqRef := sb.RegisterWithRequired(storageMkdirRequest{}, []string{"storage", "path"}, map[string]string{
-		"storage": "存储标识：local | u115 | u139 | guangya",
+		"storage": "存储标识：local | u115 | u139 | guangya | gdrive",
 		"path":    "父目录路径或完整新建目录路径",
 		"name":    "可选子目录名称（与 path 拼接）",
 	})
 	storageDeleteReqRef := sb.RegisterWithRequired(storageDeleteRequest{}, []string{"storage"}, map[string]string{
-		"storage":        "存储标识：local | u115 | u139 | guangya（API_TOKEN 模式下仅允许云盘存储）",
+		"storage":        "存储标识：local | u115 | u139 | guangya | gdrive（API_TOKEN 模式下仅允许云盘存储）",
 		"path":           "单条模式待删除路径（与 items 二选一）",
-		"fileid":         "云盘文件/目录 fileid（u115/u139/guangya 单条模式可选）",
+		"fileid":         "云盘文件/目录 fileid（u115/u139/guangya/gdrive 单条模式可选）",
 		"items":          "批量删除列表，单次最多 50 项，禁止跨存储",
 		"only_empty_dir": "仅允许删除文件或空目录；API_TOKEN 模式下服务端强制为 true",
 	})

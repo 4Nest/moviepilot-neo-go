@@ -120,6 +120,8 @@ func normalizeLibraryStorage(raw string) string {
 		return "u139"
 	case "guangya", "guangyapan", "uguangya", "gyp", "gy", "光鸭", "光鸭云盘":
 		return "guangya"
+	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘":
+		return "gdrive"
 	default:
 		return s
 	}

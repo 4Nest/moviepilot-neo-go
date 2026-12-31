@@ -47,6 +47,7 @@ import { normalizeNeoWarpMetrics, type RawNeoWarpMetrics } from '@/lib/formatMet
 import type {
   Cloud115AccountInfo,
   Cloud139StatusInfo,
+  CloudGDriveStatusInfo,
   CloudGuangyaStatusInfo,
   CloudGuardStatus,
   DownloaderInfo,
@@ -1289,6 +1290,14 @@ export default function DashboardPage() {
     staleTime: 60_000,
   })
 
+  const cloudGDriveUsageQ = useQuery({
+    queryKey: ['cloud', 'gdrive', 'status'],
+    queryFn: () => api.get<CloudGDriveStatusInfo>('cloud/gdrive/status'),
+    enabled: isSuperuser,
+    retry: false,
+    staleTime: 60_000,
+  })
+
   const cloudGuardQ = useQuery({
     queryKey: ['cloud', 'guard'],
     queryFn: async () => {
@@ -1533,7 +1542,7 @@ export default function DashboardPage() {
     if (!visibleSet.has('cloud115') || !visibleSet.has('neowarp')) return false
     if (cloud115UsageQ.isLoading || cloudGuardQ.isLoading || warpQ.isLoading) return false
     if (!cloud115UsageQ.isFetched || !cloudGuardQ.isFetched || !warpQ.isFetched) return false
-    if (cloud115UsageQ.isError || cloudGuardQ.isError || cloudGuangyaUsageQ.isError || warpQ.isError) return false
+    if (cloud115UsageQ.isError || cloudGuardQ.isError || cloudGuangyaUsageQ.isError || cloudGDriveUsageQ.isError || warpQ.isError) return false
 
     const effective115 = cloud115UsageQ.data?.configured
       ? cloud115UsageQ.data
@@ -1547,6 +1556,7 @@ export default function DashboardPage() {
     )
     const is139Configured = Boolean(cloud139UsageQ.data?.configured)
     const isGuangyaConfigured = Boolean(cloudGuangyaUsageQ.data?.configured)
+    const isGDriveConfigured = Boolean(cloudGDriveUsageQ.data?.configured)
     const warp = warpQ.data
     const isWarpInactive =
       !warp?.enabled &&
@@ -1555,7 +1565,7 @@ export default function DashboardPage() {
       (warp?.redirect_hit_rate ?? 0) === 0 &&
       (warp?.avg_latency_ms ?? 0) === 0
 
-    return !is115Configured && !is139Configured && !isGuangyaConfigured && isWarpInactive
+    return !is115Configured && !is139Configured && !isGuangyaConfigured && !isGDriveConfigured && isWarpInactive
   }, [
     editLayout,
     isSuperuser,
@@ -1571,6 +1581,8 @@ export default function DashboardPage() {
     cloud139UsageQ.data,
     cloudGuangyaUsageQ.data,
     cloudGuangyaUsageQ.isError,
+    cloudGDriveUsageQ.data,
+    cloudGDriveUsageQ.isError,
     warpQ.isLoading,
     warpQ.isFetched,
     warpQ.isError,
@@ -1589,6 +1601,7 @@ export default function DashboardPage() {
     cloud115UsageQ.dataUpdatedAt,
     cloud139UsageQ.dataUpdatedAt,
     cloudGuangyaUsageQ.dataUpdatedAt,
+    cloudGDriveUsageQ.dataUpdatedAt,
     cloudGuardQ.dataUpdatedAt,
     dlQ.dataUpdatedAt,
     statQ.dataUpdatedAt,
@@ -1632,8 +1645,19 @@ export default function DashboardPage() {
     const gy = cloudGuangyaUsageQ.data
     if (gy?.configured && gy.healthy === false) issues.push('光鸭云盘异常')
     else if (cloudGuangyaUsageQ.isError) issues.push('光鸭状态异常')
+    const gd = cloudGDriveUsageQ.data
+    if (gd?.configured && gd.healthy === false) issues.push('Google Drive 异常')
+    else if (cloudGDriveUsageQ.isError) issues.push('Google Drive 状态异常')
     return issues.length > 0 ? issues.join(' · ') : null
-  }, [cloudGuardQ.data, cloudGuardQ.isError, cloud139UsageQ.data, cloudGuangyaUsageQ.data, cloudGuangyaUsageQ.isError])
+  }, [
+    cloudGuardQ.data,
+    cloudGuardQ.isError,
+    cloud139UsageQ.data,
+    cloudGuangyaUsageQ.data,
+    cloudGuangyaUsageQ.isError,
+    cloudGDriveUsageQ.data,
+    cloudGDriveUsageQ.isError,
+  ])
 
   const navigate = useNavigate()
   const [dismissedDecisions, setDismissedDecisions] = useState<string[]>([])
@@ -1849,6 +1873,7 @@ export default function DashboardPage() {
         queryClient.invalidateQueries({ queryKey: ['mediaserver'] }),
         queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] }),
         queryClient.invalidateQueries({ queryKey: ['cloud', 'guangya', 'status'] }),
+        queryClient.invalidateQueries({ queryKey: ['cloud', 'gdrive', 'status'] }),
         queryClient.invalidateQueries({ queryKey: ['history', 'transfer', 'dashboard'] }),
         queryClient.invalidateQueries({ queryKey: ['storage', 'usage'] }),
         queryClient.invalidateQueries({ queryKey: ['download'] }),
@@ -1888,6 +1913,7 @@ export default function DashboardPage() {
             storage={storageQ.data}
             cloud115={cloud115UsageQ.data}
             cloud139={cloud139UsageQ.data}
+            cloudGDrive={cloudGDriveUsageQ.data}
             loading={subscribesQ.isLoading && activeDownloadsQ.isLoading}
             colSpan={span}
           />
@@ -1915,15 +1941,19 @@ export default function DashboardPage() {
             cloudGuangya={cloudGuangyaUsageQ.data}
             cloudGuangyaLoading={cloudGuangyaUsageQ.isLoading}
             cloudGuangyaError={cloudGuangyaUsageQ.isError ? cloudGuangyaUsageQ.error || true : null}
+            cloudGDrive={cloudGDriveUsageQ.data}
+            cloudGDriveLoading={cloudGDriveUsageQ.isLoading}
+            cloudGDriveError={cloudGDriveUsageQ.isError ? cloudGDriveUsageQ.error || true : null}
             loading={cloud115UsageQ.isLoading && !cloudGuardQ.data && !cloud115UsageQ.isError}
             error={cloud115UsageQ.isError ? cloud115UsageQ.error || true : null}
             guardError={cloudGuardQ.isError ? cloudGuardQ.error || true : null}
-            retrying={(cloud115UsageQ.isFetching || cloudGuardQ.isFetching || cloud139UsageQ.isFetching || cloudGuangyaUsageQ.isFetching) && !cloud115UsageQ.isLoading}
+            retrying={(cloud115UsageQ.isFetching || cloudGuardQ.isFetching || cloud139UsageQ.isFetching || cloudGuangyaUsageQ.isFetching || cloudGDriveUsageQ.isFetching) && !cloud115UsageQ.isLoading}
             onRetry={() => {
               void cloud115UsageQ.refetch()
               void cloudGuardQ.refetch()
               void cloud139UsageQ.refetch()
               void cloudGuangyaUsageQ.refetch()
+              void cloudGDriveUsageQ.refetch()
             }}
           />
         )

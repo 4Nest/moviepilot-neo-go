@@ -29,6 +29,11 @@ const ALLOWED_STORAGE_ALIASES: Record<string, string> = {
   uguangya: 'guangya',
   gyp: 'guangya',
   gy: 'guangya',
+  gdrive: 'gdrive',
+  googledrive: 'gdrive',
+  google_drive: 'gdrive',
+  'google-drive': 'gdrive',
+  gd: 'gdrive',
 }
 
 const PICKER_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
@@ -350,7 +355,9 @@ function PluginDirectoryPickerDialogInner({
         ? '中国移动云盘'
         : storage === 'guangya'
           ? '光鸭云盘'
-          : '本地存储')
+          : storage === 'gdrive'
+            ? 'Google Drive'
+            : '本地存储')
 
   const storageOptions = useMemo(() => [{ value: storage, label: storageLabel }], [storage, storageLabel])
 

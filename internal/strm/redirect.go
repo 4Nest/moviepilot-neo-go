@@ -3,6 +3,7 @@ package strm
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -17,18 +18,40 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
+var (
+	proxyStreamBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 64*1024)
+			return &buf
+		},
+	}
+	defaultProxyStreamClient = &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+		},
+		// 严禁设置整请求 Timeout，否则长视频播放会被强行掐断
+	}
+)
+
 // RedirectHandler 实现通用 /redirect 302 端点：
 // - 原生支持路径/参数中未编码的 + 与 &（如 Disney+ / HDR10+ / Apple.TV+ / Fast & Furious）双候选无损解码；
-// - 经 L0 domain.CloudLinkResolver 以 P0 最高优透传真实播放器 User-Agent 签发 302 直链；
+// - 经 L0 domain.CloudLinkResolver 以 P0 最高优透传真实播放器 User-Agent 签发 302 直链或零缓冲 Range 流式代理；
 // - 联动 StrmPlayHealth 记录播放健康指标。
 type RedirectHandler struct {
-	Resolver           domain.CloudLinkResolver
-	Store              domain.StrmMetaStore
-	Health             *PlayHealthMonitor
-	SigningSecret      string
-	DefaultSlug        string
-	Logger             *slog.Logger
-	FallbackByFilename func(ctx context.Context, storageSlug, filename string) (*domain.StrmRecord, error)
+	Resolver                 domain.CloudLinkResolver
+	Store                    domain.StrmMetaStore
+	Health                   *PlayHealthMonitor
+	SigningSecret            string
+	DefaultSlug              string
+	Logger                   *slog.Logger
+	FallbackByFilename       func(ctx context.Context, storageSlug, filename string) (*domain.StrmRecord, error)
+	StreamHTTPClientProvider func(ctx context.Context, storageSlug string) (*http.Client, error)
+	StreamAuthRetryHook      func(ctx context.Context, storageSlug string, statusCode int) bool
 }
 
 type strmFilenameFallbackStore interface {
@@ -47,6 +70,8 @@ func normalizeRedirectStorageSlug(raw string) string {
 		return "u139"
 	case "guangya", "guangyapan", "uguangya", "cloudguangya", "gyp", "gy", "光鸭", "光鸭云盘":
 		return "guangya"
+	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘":
+		return "gdrive"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
@@ -778,6 +803,13 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 服务端零缓冲 Range 流式代理模式（如 Google Drive ProxyStream）：
+	// 服务端代持 Authorization Header 与代理通道直透流媒体，绝不向客户端或响应头泄露 OAuth Token。
+	if link.ProxyStream {
+		h.serveProxyStream(w, r, storage, link, baseReq, matchedRec, startAt)
+		return
+	}
+
 	if h.Logger != nil {
 		h.Logger.DebugContext(r.Context(), "STRM 302 重定向成功",
 			"storage", storage, "pick_code", pickCode, "from_cache", link.FromCache,
@@ -793,6 +825,173 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusFound)
 	if h.Health != nil && matchedRec != nil {
 		h.Health.RecordOutcomeAsync(matchedRec.StrmPath, true)
+	}
+}
+
+var proxyStreamForwardReqHeaders = []string{
+	"Range",
+	"If-Range",
+	"If-Modified-Since",
+	"If-None-Match",
+}
+
+var proxyStreamForwardRespHeaders = []string{
+	"Content-Type",
+	"Content-Length",
+	"Content-Range",
+	"Accept-Ranges",
+	"ETag",
+	"Last-Modified",
+	"Content-Disposition",
+}
+
+func (h *RedirectHandler) serveProxyStream(
+	w http.ResponseWriter,
+	r *http.Request,
+	storage string,
+	link *domain.CloudDirectLink,
+	baseReq domain.CloudLinkRequest,
+	matchedRec *domain.StrmRecord,
+	startAt time.Time,
+) {
+	httpClient := defaultProxyStreamClient
+	if h.StreamHTTPClientProvider != nil {
+		cli, err := h.StreamHTTPClientProvider(r.Context(), storage)
+		if err != nil {
+			if h.Logger != nil {
+				h.Logger.WarnContext(r.Context(), "STRM 流式代理获取云端网络客户端失败",
+					"storage", storage, "span_ms", time.Since(startAt).Milliseconds(), "error", err.Error())
+			}
+			http.Error(w, "upstream proxy unavailable", http.StatusBadGateway)
+			return
+		}
+		if cli != nil {
+			httpClient = cli
+		}
+	}
+
+	doUpstream := func(cur *domain.CloudDirectLink) (*http.Response, error) {
+		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, cur.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, hk := range proxyStreamForwardReqHeaders {
+			if v := r.Header.Get(hk); v != "" {
+				upReq.Header.Set(hk, v)
+			}
+		}
+		for k, v := range cur.Headers {
+			upReq.Header.Set(k, v)
+		}
+		return httpClient.Do(upReq)
+	}
+
+	curLink := link
+	resp, err := doUpstream(curLink)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		if h.Logger != nil {
+			h.Logger.WarnContext(r.Context(), "STRM 流式代理连接上游失败",
+				"storage", storage, "span_ms", time.Since(startAt).Milliseconds(), "error", sanitizeProxyStreamErr(err))
+		}
+		http.Error(w, "failed to connect upstream stream", http.StatusBadGateway)
+		return
+	}
+
+	// 首包前遇 401/403：通知底层刷新 OAuth Token 或轮换 Service Account 后重新解析直链透明重试 1 次
+	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && h.StreamAuthRetryHook != nil {
+		statusCode := resp.StatusCode
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if h.StreamAuthRetryHook(r.Context(), storage, statusCode) {
+			retryReq := baseReq
+			retryReq.ForceRefresh = true
+			if newLink, rerr := h.Resolver.ResolveDirectLink(r.Context(), retryReq); rerr == nil && newLink != nil {
+				curLink = newLink
+				resp, err = doUpstream(curLink)
+				if err != nil {
+					if r.Context().Err() != nil {
+						return
+					}
+					http.Error(w, "failed to reconnect upstream stream", http.StatusBadGateway)
+					return
+				}
+			} else {
+				http.Error(w, "upstream auth refresh failed", http.StatusBadGateway)
+				return
+			}
+		} else {
+			http.Error(w, "upstream stream forbidden", http.StatusBadGateway)
+			return
+		}
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusPartialContent, http.StatusNotModified, http.StatusRequestedRangeNotSatisfiable:
+		for _, hk := range proxyStreamForwardRespHeaders {
+			if v := resp.Header.Get(hk); v != "" {
+				w.Header().Set(hk, v)
+			}
+		}
+		if w.Header().Get("Content-Type") == "" && curLink.MimeType != "" {
+			w.Header().Set("Content-Type", curLink.MimeType)
+		}
+		if (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) && w.Header().Get("Accept-Ranges") == "" {
+			w.Header().Set("Accept-Ranges", "bytes")
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-MP-Stream-Mode", "PROXY-STREAM")
+		w.WriteHeader(resp.StatusCode)
+
+		if r.Method != http.MethodHead && resp.StatusCode != http.StatusNotModified {
+			bufPtr := proxyStreamBufPool.Get().(*[]byte)
+			streamCopyZeroBuffer(w, resp.Body, *bufPtr)
+			proxyStreamBufPool.Put(bufPtr)
+		}
+		if h.Health != nil && matchedRec != nil && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) {
+			h.Health.RecordOutcomeAsync(matchedRec.StrmPath, true)
+		}
+	case http.StatusNotFound:
+		http.Error(w, "upstream file not found", http.StatusNotFound)
+	default:
+		if h.Logger != nil {
+			h.Logger.WarnContext(r.Context(), "STRM 流式代理上游返回异常状态",
+				"storage", storage, "status", resp.StatusCode, "span_ms", time.Since(startAt).Milliseconds())
+		}
+		http.Error(w, "upstream stream error", http.StatusBadGateway)
+	}
+}
+
+func sanitizeProxyStreamErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return urlErr.Op + ": " + urlErr.Err.Error()
+	}
+	return err.Error()
+}
+
+func streamCopyZeroBuffer(w http.ResponseWriter, src io.Reader, buf []byte) {
+	fl, _ := w.(http.Flusher)
+	for {
+		nr, rerr := src.Read(buf)
+		if nr > 0 {
+			nw, werr := w.Write(buf[:nr])
+			if fl != nil {
+				fl.Flush()
+			}
+			if werr != nil || nw != nr {
+				return
+			}
+		}
+		if rerr != nil {
+			return
+		}
 	}
 }
 

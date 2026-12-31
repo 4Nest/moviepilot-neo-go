@@ -2226,6 +2226,16 @@ function SystemHealthModal({
     retry: false,
   })
 
+  const cloudGDriveQ = useQuery({
+    queryKey: ['cloud', 'gdrive', 'status', 'modal'],
+    queryFn: () =>
+      api.get<{ configured?: boolean; healthy?: boolean; user_name?: string; user_email_masked?: string; auth_mode?: string }>(
+        'cloud/gdrive/status',
+      ),
+    enabled: open && tab === 'runtime',
+    retry: false,
+  })
+
   const sys = sysQ.data
   const guardStatus: 'ok' | 'warn' | 'idle' = guardQ.isLoading
     ? 'idle'
@@ -2278,6 +2288,25 @@ function SystemHealthModal({
         ? cloudGuangyaQ.data?.healthy !== false
           ? '已授权正常'
           : '凭据异常或待重登'
+        : '未配置'
+
+  const gdriveStatus: 'ok' | 'warn' | 'idle' = cloudGDriveQ.isLoading
+    ? 'idle'
+    : cloudGDriveQ.isError
+      ? 'warn'
+      : cloudGDriveQ.data?.configured
+        ? cloudGDriveQ.data?.healthy !== false
+          ? 'ok'
+          : 'warn'
+        : 'idle'
+  const gdriveLabel = cloudGDriveQ.isLoading
+    ? '检测中...'
+    : cloudGDriveQ.isError
+      ? '获取失败'
+      : cloudGDriveQ.data?.configured
+        ? cloudGDriveQ.data?.healthy !== false
+          ? '已授权正常'
+          : '凭据或代理异常'
         : '未配置'
 
   return (
@@ -2333,9 +2362,13 @@ function SystemHealthModal({
                   <span className="text-[var(--fg-secondary)]">移动云盘（u139）连通态</span>
                   <StatusDot status={u139Status} label={u139Label} />
                 </div>
-                <div className="py-1.5 last:pb-0 flex items-center justify-between gap-2">
+                <div className="py-1.5 flex items-center justify-between gap-2">
                   <span className="text-[var(--fg-secondary)]">光鸭云盘（guangya）连通态</span>
                   <StatusDot status={guangyaStatus} label={guangyaLabel} />
+                </div>
+                <div className="py-1.5 last:pb-0 flex items-center justify-between gap-2">
+                  <span className="text-[var(--fg-secondary)]">Google Drive（gdrive）连通态</span>
+                  <StatusDot status={gdriveStatus} label={gdriveLabel} />
                 </div>
               </Well>
             </TabsContent>
@@ -2355,6 +2388,7 @@ function SystemHealthModal({
                 void guardQ.refetch()
                 void cloud139Q.refetch()
                 void cloudGuangyaQ.refetch()
+                void cloudGDriveQ.refetch()
               }}
             >
               <RefreshCw className="h-3.5 w-3.5" />

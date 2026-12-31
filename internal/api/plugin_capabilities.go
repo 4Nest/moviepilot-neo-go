@@ -28,6 +28,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudgdrive"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
@@ -62,6 +63,7 @@ type PluginCapabilitiesDeps struct {
 	Cloud115               *cloud115.Client
 	Cloud139               *cloud139.Client
 	CloudGuangya           *cloudguangya.Client
+	CloudGDrive            *cloudgdrive.Client
 	StrmWriter             *strm.Writer
 	Recognizer             domain.MediaRecognizer
 	MediaChain             *chain.MediaChain
@@ -118,6 +120,7 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 		cloud115:               deps.Cloud115,
 		cloud139:               deps.Cloud139,
 		cloudGuangya:           deps.CloudGuangya,
+		cloudGDrive:            deps.CloudGDrive,
 		strmWriter:             deps.StrmWriter,
 		defaultStrmRoot:        deps.DefaultStrmRoot,
 		defaultRedirectBaseURL: deps.DefaultRedirectBaseURL,
@@ -603,6 +606,7 @@ type pluginStorageAdapter struct {
 	cloud115               *cloud115.Client
 	cloud139               *cloud139.Client
 	cloudGuangya           *cloudguangya.Client
+	cloudGDrive            *cloudgdrive.Client
 	strmWriter             *strm.Writer
 	defaultStrmRoot        string
 	defaultRedirectBaseURL string
@@ -626,6 +630,8 @@ func normalizePluginStorageSlug(storage string) string {
 		return "u139"
 	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
 		return "guangya"
+	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘":
+		return "gdrive"
 	default:
 		return s
 	}
@@ -738,6 +744,51 @@ func (a *pluginStorageAdapter) ListFiles(ctx context.Context, storage, dirPath s
 				Size:    it.Size,
 				ModTime: modTime,
 				Storage: "guangya",
+				FileID:  it.FileID,
+			})
+		}
+		return out, nil
+
+	case "gdrive":
+		if a.cloudGDrive == nil {
+			return nil, errors.New("Google Drive 客户端未配置")
+		}
+		cleanDir := path.Clean("/" + strings.TrimSpace(dirPath))
+		parentID := a.cloudGDrive.SnapshotCredential().EffectiveRootID()
+		if cleanDir != "/" {
+			item, err := a.cloudGDrive.GetItemStrict(ctx, cleanDir)
+			if err != nil {
+				return nil, fmt.Errorf("定位 Google Drive 目录 %s 失败: %w", cleanDir, err)
+			}
+			if item == nil {
+				return nil, fmt.Errorf("Google Drive 目录不存在: %s", cleanDir)
+			}
+			if !item.IsDir {
+				return nil, fmt.Errorf("Google Drive 路径不是目录: %s", cleanDir)
+			}
+			parentID = item.FileID
+		}
+		items, err := a.cloudGDrive.ListDir(ctx, parentID, cleanDir)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]pluginsdk.StorageEntry, 0, len(items))
+		for _, it := range items {
+			var modTime int64
+			if !it.ModifiedAt.IsZero() {
+				modTime = it.ModifiedAt.Unix()
+			}
+			itemPath := strings.TrimSpace(it.Path)
+			if itemPath == "" && strings.TrimSpace(it.Name) != "" {
+				itemPath = path.Join(cleanDir, it.Name)
+			}
+			out = append(out, pluginsdk.StorageEntry{
+				Name:    it.Name,
+				Path:    itemPath,
+				IsDir:   it.IsDir,
+				Size:    it.Size,
+				ModTime: modTime,
+				Storage: "gdrive",
 				FileID:  it.FileID,
 			})
 		}
@@ -919,6 +970,44 @@ func (a *pluginStorageAdapter) OpenRead(ctx context.Context, req pluginhost.Stor
 			return nil, fmt.Errorf("解析光鸭读取直链失败: %w", err)
 		}
 		return proxyCloudDirectLinkStream(ctx, a.httpClient, link, req.RangeHeader, fileName)
+
+	case "gdrive":
+		if a.cloudGDrive == nil {
+			return nil, errors.New("Google Drive 客户端未配置")
+		}
+		if strings.EqualFold(strings.TrimSpace(req.Mode), "url") {
+			return nil, errors.New("Google Drive 不支持 mode=url 裸直链，请使用 mode=stream")
+		}
+		rawPath := strings.TrimSpace(req.Path)
+		if rawPath == "" {
+			return nil, errors.New("Google Drive 存储读取缺少有效路径")
+		}
+		cloudPath := path.Clean("/" + rawPath)
+		item, err := a.cloudGDrive.GetItemStrict(ctx, cloudPath)
+		if err != nil {
+			return nil, fmt.Errorf("定位 Google Drive 文件失败: %w", err)
+		}
+		if item == nil || item.IsDir {
+			return nil, fmt.Errorf("Google Drive 文件不存在或为目录: %s", cloudPath)
+		}
+		fileName := strings.TrimSpace(item.Name)
+		if fileName == "" {
+			fileName = path.Base(cloudPath)
+		}
+		link, err := a.cloudGDrive.ResolveDirectLink(ctx, domain.CloudLinkRequest{
+			StorageSlug:  "gdrive",
+			RemoteFileID: item.FileID,
+			CloudPath:    cloudPath,
+			Priority:     domain.QoSP1Transfer,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("解析 Google Drive 读取流失败: %w", err)
+		}
+		cli, cerr := a.cloudGDrive.StreamHTTPClient(ctx)
+		if cerr != nil {
+			return nil, cerr
+		}
+		return proxyCloudDirectLinkStream(ctx, cli, link, req.RangeHeader, fileName)
 
 	case "u139":
 		if a.cloud139 == nil {
@@ -1168,6 +1257,39 @@ func (a *pluginStorageAdapter) WriteFile(ctx context.Context, req pluginhost.Sto
 				Target:  req.Target,
 				Size:    n,
 				Message: "已写入光鸭云盘",
+			}, nil
+
+		case "gdrive":
+			if a.cloudGDrive == nil {
+				return nil, errors.New("Google Drive 上传网关未配置")
+			}
+			tmpF, err := os.CreateTemp("", "mp-plugin-gdrive-up-*")
+			if err != nil {
+				return nil, err
+			}
+			tmpPath := tmpF.Name()
+			defer os.Remove(tmpPath)
+			n, copyErr := io.Copy(tmpF, content)
+			closeErr := tmpF.Close()
+			if copyErr != nil || closeErr != nil {
+				if copyErr != nil {
+					return nil, copyErr
+				}
+				return nil, closeErr
+			}
+			targetDir, err := a.cloudGDrive.EnsureFolder(ctx, cloudDir)
+			if err != nil {
+				return nil, fmt.Errorf("准备 Google Drive 目标目录 %s 失败: %w", cloudDir, err)
+			}
+			if _, err := a.cloudGDrive.UploadWithOptions(ctx, *targetDir, tmpPath, fileName, cloudgdrive.UploadOptions{Overwrite: req.Overwrite}); err != nil {
+				return nil, fmt.Errorf("上传文件至 Google Drive 失败: %w", err)
+			}
+			return &pluginsdk.StorageWriteResponse{
+				Success: true,
+				Path:    cleanCloudPath,
+				Target:  req.Target,
+				Size:    n,
+				Message: "已写入 Google Drive",
 			}, nil
 
 		case "u139":
@@ -4750,7 +4872,7 @@ type pluginMetadataOptionsAdapter struct {
 
 func (a *pluginMetadataOptionsAdapter) GetMetadataOptions(ctx context.Context) (*pluginsdk.MetadataOptionsResponse, error) {
 	out := &pluginsdk.MetadataOptionsResponse{
-		TargetStorages: []string{"local", "u115", "u139", "guangya"},
+		TargetStorages: []string{"local", "u115", "u139", "guangya", "gdrive"},
 	}
 	if a.db != nil {
 		seen := make(map[string]bool)

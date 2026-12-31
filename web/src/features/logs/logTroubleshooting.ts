@@ -54,6 +54,22 @@ export function resolveLogTroubleshootingHint(rec: NeoLogRecord): LogActionHint 
   }
 
   if (
+    scope === 'cloudgdrive' ||
+    combined.includes('gdrive') ||
+    combined.includes('cloudgdrive') ||
+    combined.includes('google drive') ||
+    combined.includes('oauth2.googleapis') ||
+    combined.includes('www.googleapis.com/drive') ||
+    combined.includes('service account')
+  ) {
+    return {
+      title: 'Google Drive（gdrive）授权、代理链路或 SA 配额池异常，请检查网络代理配置、OAuth 2.0 授权或 SA 密钥状态。',
+      actionLabel: '检查 Google Drive',
+      to: '/cloud',
+    }
+  }
+
+  if (
     combined.includes('115') ||
     combined.includes('refresh_token') ||
     combined.includes('pick_code') ||
@@ -68,9 +84,9 @@ export function resolveLogTroubleshootingHint(rec: NeoLogRecord): LogActionHint 
     }
   }
 
-  if (scope === 'cloud115' || scope === 'cloud139') {
+  if (scope === 'cloud115' || scope === 'cloud139' || scope === 'cloudguangya' || scope === 'cloudgdrive') {
     return {
-      title: '云盘通道授权、同步或风控状态异常，请检查 115 / 移动云盘连接状态与 STRM 配置。',
+      title: '云盘通道授权、同步或风控状态异常，请检查 115 / 移动云盘 / 光鸭云盘 / Google Drive 连接状态与 STRM 配置。',
       actionLabel: '检查云盘工作台',
       to: '/cloud',
     }

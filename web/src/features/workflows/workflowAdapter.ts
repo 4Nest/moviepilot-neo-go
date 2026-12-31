@@ -112,7 +112,7 @@ export const WORKFLOW_ACTION_CATALOG: WorkflowActionCatalogItem[] = [
     type: 'ScanFileAction',
     name: '扫描目录',
     category: 'source',
-    description: '扫描本地或云盘（115 / 移动云盘）目录生成待整理文件队列',
+    description: '扫描本地或云盘（115 / 移动云盘 / 光鸭云盘 / Google Drive）目录生成待整理文件队列',
     defaultData: { storage: 'local', directory: '' },
   },
   {
@@ -439,7 +439,17 @@ export function summarizeNodeParams(actionType: string, params?: Record<string, 
     case 'ScanFileAction': {
       const st = String(p.storage || 'local')
       const stLabel =
-        st === 'u115' ? '115 网盘' : st === 'u139' ? '移动云盘' : st === 'guangya' ? '光鸭云盘' : st === 'local' ? '本地' : st
+        st === 'u115'
+          ? '115 网盘'
+          : st === 'u139'
+            ? '移动云盘'
+            : st === 'guangya'
+              ? '光鸭云盘'
+              : st === 'gdrive'
+                ? 'Google Drive'
+                : st === 'local'
+                  ? '本地'
+                  : st
       chips.push({ label: stLabel, tone: 'info' })
       if (p.directory) {
         const dir = String(p.directory).trim()

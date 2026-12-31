@@ -81,7 +81,7 @@ func normalizeDirectoryPickerScope(raw string) (string, error) {
 func normalizeDirectoryPickerStorage(raw string) (string, error) {
 	slug := normalizeStorageSlug(raw)
 	switch slug {
-	case "local", "u115", "u139", "guangya":
+	case "local", "u115", "u139", "guangya", "gdrive":
 		return slug, nil
 	case "strm":
 		return "", fmt.Errorf("%w: 不支持 storage=strm，本地 STRM 目录已纳入 storage=local 范围", ErrDirectoryPickerBadRequest)

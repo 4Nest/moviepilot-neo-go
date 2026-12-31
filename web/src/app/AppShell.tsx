@@ -651,7 +651,7 @@ const NAV_ITEM_KEYWORDS: Record<string, string[]> = {
   '/downloads': ['下载', '下载管理', '下载器', '任务', 'download'],
   '/history': ['整理', '媒体整理', '整理历史', '历史', '转移', 'history'],
   '/files': ['文件', '文件管理', '目录', 'files'],
-  '/cloud': ['云盘', 'strm', '115', '139', 'u139', '移动云盘', '光鸭', '光鸭云盘', 'guangya', '网盘', 'cloud'],
+  '/cloud': ['云盘', 'strm', '115', '139', 'u139', '移动云盘', '光鸭', '光鸭云盘', 'guangya', 'google', 'gdrive', 'googledrive', 'google drive', '谷歌云盘', '网盘', 'cloud'],
   '/plugins': ['插件', '扩展', 'plugin'],
   '/sites': ['站点', '索引', 'pt', 'site'],
   '/settings': ['设定', '设置', '系统设置', '配置', '规则', 'setting'],
@@ -2173,6 +2173,8 @@ const ABOUT_ECOSYSTEM_LOGOS = [
   { name: 'Plex', svg: <Server className="h-4 w-4" />, color: '#E5A00D' },
   { name: '115 云盘', svg: <Cloud className="h-4 w-4" />, color: '#2777F8' },
   { name: '移动云盘', svg: <Cloud className="h-4 w-4" />, color: '#0EA5E9' },
+  { name: '光鸭云盘', svg: <Cloud className="h-4 w-4" />, color: '#F59E0B' },
+  { name: 'Google Drive', svg: <Cloud className="h-4 w-4" />, color: '#34A853' },
 ]
 
 /** 关于弹窗：读取系统运行信息、版本构建信息与生态矩阵 */

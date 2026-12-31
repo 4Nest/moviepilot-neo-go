@@ -11,6 +11,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudgdrive"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -37,6 +38,7 @@ type cloudDirExpandResult struct {
 	PreloadedU115    map[string][]cloud115.FileItem
 	PreloadedU139    map[string][]cloud139.FileItem
 	PreloadedGuangya map[string][]cloudguangya.FileItem
+	PreloadedGDrive  map[string][]cloudgdrive.FileItem
 	SkippedBlurays   int
 	ExcludedByWords  int
 }
@@ -62,6 +64,7 @@ func (s *Server) expandCloudManualTransferItem(
 		PreloadedU115:    make(map[string][]cloud115.FileItem),
 		PreloadedU139:    make(map[string][]cloud139.FileItem),
 		PreloadedGuangya: make(map[string][]cloudguangya.FileItem),
+		PreloadedGDrive:  make(map[string][]cloudgdrive.FileItem),
 	}
 
 	switch normStor {
@@ -204,6 +207,50 @@ func (s *Server) expandCloudManualTransferItem(
 		res.SkippedBlurays = skippedBD
 		matcher := chain.LoadTransferExcludeMatcher(ctx, s.deps.DB)
 		res.Items, res.ExcludedByWords = filterAndBuildCloudManualItems("guangya", normPath, collected, matcher)
+		return res, nil
+
+	case "gdrive":
+		if s.deps.CloudGDrive == nil {
+			if explicitDir || !hasVideoExt {
+				return nil, fmt.Errorf("Google Drive 未就绪，无法展开目录 %s（已阻止按单文件整理）", normPath)
+			}
+			return res, nil
+		}
+		dirID := strings.TrimSpace(it.FileID)
+		isDir := explicitDir
+		if !isDir || dirID == "" {
+			qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			statItem, err := s.deps.CloudGDrive.GetItemStrict(qCtx, normPath)
+			cancel()
+			if err != nil || statItem == nil {
+				if explicitDir {
+					if dirID == "" {
+						return nil, fmt.Errorf("无法读取 Google Drive 目录 %s 元数据（已阻止按单文件整理）: %v", normPath, err)
+					}
+				} else if !hasVideoExt {
+					return nil, fmt.Errorf("无法确认 Google Drive 路径 %s 是文件还是文件夹（已阻止按单文件整理）: %v", normPath, err)
+				} else {
+					return res, nil
+				}
+			} else {
+				isDir = statItem.IsDir
+				if dirID == "" {
+					dirID = strings.TrimSpace(statItem.FileID)
+				}
+			}
+		}
+		if !isDir {
+			return res, nil
+		}
+
+		res.Expanded = true
+		collected, skippedBD, err := s.walkCloudGDriveVideoFiles(ctx, dirID, normPath, res.PreloadedGDrive)
+		if err != nil {
+			return nil, fmt.Errorf("遍历 Google Drive 目录 %s 失败: %w", normPath, err)
+		}
+		res.SkippedBlurays = skippedBD
+		matcher := chain.LoadTransferExcludeMatcher(ctx, s.deps.DB)
+		res.Items, res.ExcludedByWords = filterAndBuildCloudManualItems("gdrive", normPath, collected, matcher)
 		return res, nil
 
 	default:
@@ -460,6 +507,97 @@ func (s *Server) walkCloudGuangyaVideoFiles(
 					continue
 				}
 				subDirs = append(subDirs, cloudguangya.FileItem{
+					FileID: strings.TrimSpace(ent.FileID),
+					Name:   name,
+					Path:   entPath,
+					IsDir:  true,
+				})
+				continue
+			}
+			if !chain.IsSupportedLocalVideoExt(path.Ext(name)) {
+				continue
+			}
+			out = append(out, rawCloudVideoCandidate{
+				FileID: strings.TrimSpace(ent.FileID),
+				Path:   entPath,
+				Name:   name,
+				Size:   ent.Size,
+			})
+			if len(out) >= maxCloudTransferExpandFiles {
+				return nil
+			}
+		}
+		sort.Slice(subDirs, func(i, j int) bool { return subDirs[i].Path < subDirs[j].Path })
+		for _, d := range subDirs {
+			if err := walk(d.FileID, d.Path, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := walk(rootID, rootPath, 0); err != nil {
+		return nil, skippedBlurays, err
+	}
+	return out, skippedBlurays, nil
+}
+
+func (s *Server) walkCloudGDriveVideoFiles(
+	ctx context.Context,
+	rootID, rootPath string,
+	cache map[string][]cloudgdrive.FileItem,
+) ([]rawCloudVideoCandidate, int, error) {
+	var out []rawCloudVideoCandidate
+	skippedBlurays := 0
+	visitedDirs := make(map[string]bool)
+
+	var walk func(dirID, dirPath string, depth int) error
+	walk = func(dirID, dirPath string, depth int) error {
+		if depth > maxCloudTransferExpandDepth || len(out) >= maxCloudTransferExpandFiles || ctx.Err() != nil {
+			return ctx.Err()
+		}
+		normDir := cleanCloudDisplayPath(dirPath)
+		visitKey := dirID + "|" + normDir
+		if visitedDirs[visitKey] {
+			return nil
+		}
+		visitedDirs[visitKey] = true
+
+		qCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		entries, err := s.deps.CloudGDrive.ListDir(qCtx, dirID, normDir)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if cache != nil {
+			cache[normDir] = entries
+		}
+
+		for _, ent := range entries {
+			if ent.IsDir && strings.EqualFold(strings.TrimSpace(ent.Name), "BDMV") {
+				skippedBlurays++
+				return nil
+			}
+		}
+
+		var subDirs []cloudgdrive.FileItem
+		for _, ent := range entries {
+			name := strings.TrimSpace(ent.Name)
+			if name == "" {
+				name = path.Base(cleanCloudDisplayPath(ent.Path))
+			}
+			if name == "" || strings.HasPrefix(name, ".") {
+				continue
+			}
+			entPath := cleanCloudDisplayPath(ent.Path)
+			if entPath == "/" || entPath == "" || path.Base(entPath) != name {
+				entPath = path.Join(normDir, name)
+			}
+			if ent.IsDir {
+				if strings.EqualFold(name, "BDMV") || strings.EqualFold(name, "CERTIFICATE") {
+					continue
+				}
+				subDirs = append(subDirs, cloudgdrive.FileItem{
 					FileID: strings.TrimSpace(ent.FileID),
 					Name:   name,
 					Path:   entPath,

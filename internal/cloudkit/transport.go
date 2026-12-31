@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,8 @@ type TransportOptions struct {
 	MaxConnsPerHost     int
 	IdleConnTimeout     time.Duration
 	DisableProxy        bool
+	// Proxy 可选自定义代理函数（非 nil 时优先于环境变量代理；DisableProxy=true 时强制直连）。
+	Proxy func(*http.Request) (*url.URL, error)
 	// CheckIP 可选的拨号前 IP 校验钩子（用于 139 等强 SSRF 护栏拦截私网/回环/元数据地址）。
 	CheckIP func(ip net.IP) error
 }
@@ -190,6 +193,8 @@ func NewHTTP2Transport(opts TransportOptions) *http.Transport {
 	proxyFn := http.ProxyFromEnvironment
 	if opts.DisableProxy {
 		proxyFn = nil
+	} else if opts.Proxy != nil {
+		proxyFn = opts.Proxy
 	}
 	return &http.Transport{
 		Proxy:                 proxyFn,

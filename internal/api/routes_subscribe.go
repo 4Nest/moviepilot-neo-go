@@ -1138,12 +1138,12 @@ func decodeSubscribeRecord(r *http.Request) (chain.SubscribeRecord, error) {
 func isCloudStorageSavePath(rawSavePath, targetStorage string) (string, bool) {
 	ts := strings.ToLower(strings.TrimSpace(targetStorage))
 	s := strings.TrimSpace(rawSavePath)
-	for _, pref := range []string{"u115:", "115:", "u139:", "139:", "guangya:", "guangyapan:"} {
+	for _, pref := range []string{"u115:", "115:", "u139:", "139:", "guangya:", "guangyapan:", "gdrive:", "googledrive:"} {
 		if len(s) >= len(pref) && strings.EqualFold(s[:len(pref)], pref) {
 			return strings.TrimSpace(s[len(pref):]), true
 		}
 	}
-	if ts == "u115" || ts == "115" || ts == "u139" || ts == "139" || ts == "guangya" || ts == "guangyapan" || ts == "uguangya" {
+	if ts == "u115" || ts == "115" || ts == "u139" || ts == "139" || ts == "guangya" || ts == "guangyapan" || ts == "uguangya" || ts == "gdrive" || ts == "googledrive" || ts == "google_drive" {
 		return s, true
 	}
 	return s, false
@@ -1165,6 +1165,9 @@ func (s *Server) isKnownStorageSlug(ctx context.Context, raw string) bool {
 		return true
 	}
 	if norm == "guangya" && s.deps.CloudGuangya != nil && s.deps.CloudGuangya.HasAuth() {
+		return true
+	}
+	if norm == "gdrive" && s.deps.CloudGDrive != nil && s.deps.CloudGDrive.HasAuth() {
 		return true
 	}
 	if s.deps.DB != nil {

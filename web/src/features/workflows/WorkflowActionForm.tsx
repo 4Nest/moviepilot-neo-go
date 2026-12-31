@@ -695,6 +695,7 @@ export function WorkflowActionForm({
       if (!seen.has('u115')) out.push({ value: 'u115', label: '115 网盘' })
       if (!seen.has('u139')) out.push({ value: 'u139', label: '移动云盘' })
       if (!seen.has('guangya')) out.push({ value: 'guangya', label: '光鸭云盘' })
+      if (!seen.has('gdrive')) out.push({ value: 'gdrive', label: 'Google Drive' })
       return out
     },
     enabled: needStorages,
@@ -1232,6 +1233,7 @@ export function WorkflowActionForm({
           { value: 'u115', label: '115 网盘' },
           { value: 'u139', label: '移动云盘' },
           { value: 'guangya', label: '光鸭云盘' },
+          { value: 'gdrive', label: 'Google Drive' },
         ]
         return (
           <div className="space-y-3">

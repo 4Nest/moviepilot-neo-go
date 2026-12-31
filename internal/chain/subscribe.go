@@ -2175,7 +2175,7 @@ func (c *SubscribeChain) BuildSubscribeFormPreset(ctx context.Context, media *do
 
 func stripStoragePrefixForChainCheck(raw string) string {
 	s := strings.TrimSpace(raw)
-	for _, pref := range []string{"local:", "u115:", "115:", "u139:", "139:", "guangya:", "guangyapan:"} {
+	for _, pref := range []string{"local:", "u115:", "115:", "u139:", "139:", "guangya:", "guangyapan:", "gdrive:", "googledrive:"} {
 		if len(s) >= len(pref) && strings.EqualFold(s[:len(pref)], pref) {
 			return strings.TrimSpace(s[len(pref):])
 		}

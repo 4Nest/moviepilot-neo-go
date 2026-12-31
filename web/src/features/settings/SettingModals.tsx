@@ -50,6 +50,7 @@ import { copyTextToClipboard } from '@/lib/clipboard'
 import { resolveCloud115AvatarUrl } from '@/lib/mediaImage'
 import type { Cloud115AccountInfo, Cloud139StatusInfo } from '@/lib/api/types'
 import { CloudGuangyaAuthPanel } from './CloudGuangyaAuthPanel'
+import { CloudGDriveAuthPanel } from './CloudGDriveAuthPanel'
 import { useUIStore } from '@/stores/uiStore'
 import {
   parsePathMappingLinesDetailed,
@@ -1342,12 +1343,13 @@ export function StorageModal({
     { value: 'u115', label: '115 网盘' },
     { value: 'u139', label: '中国移动云盘' },
     { value: 'guangya', label: '光鸭云盘' },
+    { value: 'gdrive', label: 'Google Drive' },
   ]
   const storageTypeOptions = isLegacyUnsupported
     ? [{ value: typeKey, label: `${STORAGE_TYPE_META[typeKey]?.label || draft.type}（暂不支持）` }]
     : allStorageOptions.filter(opt => {
         if (storageScope === 'local') return opt.value === 'local'
-        if (storageScope === 'cloud') return opt.value === 'u115' || opt.value === 'u139' || opt.value === 'guangya'
+        if (storageScope === 'cloud') return opt.value === 'u115' || opt.value === 'u139' || opt.value === 'guangya' || opt.value === 'gdrive'
         return true
       })
 
@@ -1370,7 +1372,7 @@ export function StorageModal({
               <div className="space-y-1">
                 <div className="font-semibold">暂不支持（迁移遗留）</div>
                 <p className="text-xs leading-5">
-                  MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）、中国移动云盘（u139）与光鸭云盘（guangya）。此
+                  MoviePilot-Neo-Go 当前仅原生支持本地存储（local）、115 网盘（u115）、中国移动云盘（u139）、光鸭云盘（guangya）与 Google Drive（gdrive）。此
                   「{STORAGE_TYPE_META[typeKey]?.label || draft.type}」配置为旧版迁移遗留项，当前仅供只读查看，建议直接在存储列表中删除或改用受支持存储。
                 </p>
               </div>
@@ -1772,6 +1774,53 @@ export function StorageModal({
                       delete nextCfg.refresh_token
                       delete nextCfg.access_token
                       delete nextCfg.user_id
+                      delete nextCfg.user_name
+                      parsed.config = nextCfg
+                      return JSON.stringify(parsed)
+                    } catch {
+                      return prevBase
+                    }
+                  })
+                  onCloudAuthorized?.()
+                }}
+              />
+            )}
+
+            {typeKey === 'gdrive' && (
+              <CloudGDriveAuthPanel
+                open={open}
+                isNew={isNew}
+                config={draft.config || {}}
+                onUpdateConfig={updateCfg}
+                onAuthorized={() => {
+                  setCloudAuthedHint('Google Drive 已连接')
+                  onCloudAuthorized?.()
+                }}
+                onCleared={() => {
+                  setCloudAuthedHint(null)
+                  setDraft(prev => {
+                    if (!prev) return prev
+                    const nextCfg = { ...(prev.config || {}) }
+                    delete nextCfg.client_secret
+                    delete nextCfg.refresh_token
+                    delete nextCfg.access_token
+                    delete nextCfg.service_accounts
+                    delete nextCfg.worker_sign_secret
+                    delete nextCfg.user_email
+                    delete nextCfg.user_name
+                    return { ...prev, config: nextCfg }
+                  })
+                  setBaselineJson(prevBase => {
+                    if (!prevBase) return prevBase
+                    try {
+                      const parsed = JSON.parse(prevBase) as StorageConf
+                      const nextCfg = { ...(parsed.config || {}) }
+                      delete nextCfg.client_secret
+                      delete nextCfg.refresh_token
+                      delete nextCfg.access_token
+                      delete nextCfg.service_accounts
+                      delete nextCfg.worker_sign_secret
+                      delete nextCfg.user_email
                       delete nextCfg.user_name
                       parsed.config = nextCfg
                       return JSON.stringify(parsed)

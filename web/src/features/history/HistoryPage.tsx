@@ -102,6 +102,7 @@ const MODE_LABELS: Record<string, string> = {
   upload_139: '移动云盘上传',
   rapid_guangya: '光鸭云盘秒传',
   upload_guangya: '光鸭云盘上传',
+  upload_gdrive: 'Google Drive 上传',
   cloud_rename_move: '云端整理',
 }
 
@@ -112,7 +113,7 @@ function isRapidTransferMode(mode?: string): boolean {
 
 function isCloudUploadTransferMode(mode?: string): boolean {
   const m = (mode || '').toLowerCase()
-  return m === 'upload_115' || m === 'upload_139' || m === 'upload_guangya'
+  return m === 'upload_115' || m === 'upload_139' || m === 'upload_guangya' || m === 'upload_gdrive'
 }
 
 const STORAGE_LABELS: Record<string, string> = {
@@ -122,6 +123,10 @@ const STORAGE_LABELS: Record<string, string> = {
   '139': '移动云盘',
   guangya: '光鸭云盘',
   guangyapan: '光鸭云盘',
+  gdrive: 'Google Drive',
+  googledrive: 'Google Drive',
+  google_drive: 'Google Drive',
+  gd: 'Google Drive',
   alipan: '阿里云盘',
   rclone: 'Rclone',
   alist: 'Alist',
@@ -395,6 +400,10 @@ function getModeLabel(mode?: string, destStorage?: string): string {
     if (m === 'upload_115') return '光鸭云盘上传'
     if (m === 'cloud_move') return '光鸭云盘整理'
   }
+  if (ds === 'gdrive' || ds === 'googledrive' || ds === 'google_drive' || ds === 'gd') {
+    if (m === 'upload_115' || m === 'upload_gdrive') return 'Google Drive 上传'
+    if (m === 'cloud_move') return 'Google Drive 整理'
+  }
   return MODE_LABELS[m] || mode
 }
 
@@ -562,7 +571,17 @@ export default function HistoryPage() {
         destCount += 1
         destStorages.add(getStorageLabel(item.dest_storage))
         const ds = (item.dest_storage || '').toLowerCase()
-        const isCloudDest = ds === 'u115' || ds === '115' || ds === 'u139' || ds === '139' || ds === 'guangya' || Boolean(item.cloud_path?.trim())
+        const isCloudDest =
+          ds === 'u115' ||
+          ds === '115' ||
+          ds === 'u139' ||
+          ds === '139' ||
+          ds === 'guangya' ||
+          ds === 'gdrive' ||
+          ds === 'googledrive' ||
+          ds === 'google_drive' ||
+          ds === 'gd' ||
+          Boolean(item.cloud_path?.trim())
         if (isCloudDest) {
           cloudDestCount += 1
         } else if (item.dest?.trim()) {
@@ -1646,7 +1665,9 @@ export default function HistoryPage() {
             ? '正在计算特征并探测移动云盘秒传'
             : qItem.dest_storage === 'guangya'
               ? '正在计算特征并探测光鸭云盘秒传'
-              : '正在计算特征并探测 115 秒传'),
+              : qItem.dest_storage === 'gdrive'
+                ? '正在准备断点续传上传至 Google Drive'
+                : '正在计算特征并探测 115 秒传'),
       )
     } else {
       metaSegments.push(qItem.stage_label || '正在处理中')

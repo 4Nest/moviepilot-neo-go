@@ -760,7 +760,7 @@ func IsSensitiveBusinessKey(key string) bool {
 	keywords := []string{
 		"PASSWORD", "PASSWD", "PASSKEY", "APIKEY", "API_KEY",
 		"SECRET", "TOKEN", "COOKIE", "CREDENTIAL", "AUTHORIZATION",
-		"SEID", "PRIVATE_KEY", "PROXY_HOST",
+		"SEID", "PRIVATE_KEY", "PROXY_HOST", "PROXY_URL",
 	}
 	for _, kw := range keywords {
 		if strings.Contains(upper, kw) {

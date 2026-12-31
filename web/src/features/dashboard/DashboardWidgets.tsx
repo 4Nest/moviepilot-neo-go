@@ -75,6 +75,7 @@ import { stripHtmlToPlainText } from '@/lib/plainText'
 import type {
   Cloud115AccountInfo,
   Cloud139StatusInfo,
+  CloudGDriveStatusInfo,
   CloudGuangyaStatusInfo,
   CloudGuardStatus,
   DownloaderInfo,
@@ -283,6 +284,7 @@ export interface OpsStatusStripProps {
   storage?: StorageStat
   cloud115?: { total?: number; available?: number; used?: number } | null
   cloud139?: { configured?: boolean; total?: number; available?: number; used?: number } | null
+  cloudGDrive?: CloudGDriveStatusInfo | null
   loading?: boolean
   /** 所在仪表板卡片列宽（12=单行四格，6/8=2×2 四宫格，4=单列纵向堆栈） */
   colSpan?: 4 | 6 | 8 | 12
@@ -299,6 +301,7 @@ export function OpsStatusStrip({
   storage,
   cloud115,
   cloud139,
+  cloudGDrive,
   loading = false,
   colSpan = 12,
 }: OpsStatusStripProps) {
@@ -331,6 +334,12 @@ export function OpsStatusStrip({
         ? Math.max(0, c139Total - cloud139.available)
         : 0
   const c139Pct = c139Total > 0 ? Math.min(100, Math.max(0, (c139Used / c139Total) * 100)) : null
+
+  const gdConfigured = Boolean(cloudGDrive?.configured)
+  const gdUnlimited = Boolean(cloudGDrive?.unlimited) || (cloudGDrive?.total || 0) <= 0
+  const gdTotal = gdConfigured && !gdUnlimited ? cloudGDrive?.total || 0 : 0
+  const gdUsed = gdConfigured && typeof cloudGDrive?.used === 'number' ? cloudGDrive.used : 0
+  const gdPct = gdTotal > 0 ? Math.min(100, Math.max(0, (gdUsed / gdTotal) * 100)) : null
 
   const alertSummary = useMemo(() => {
     if (alertCount === 0) return '站点与云盘通道正常'
@@ -471,6 +480,17 @@ export function OpsStatusStrip({
                 <span className="text-[var(--fg-muted)] font-sans">·</span>
                 <span className="text-[var(--fg-secondary)] whitespace-nowrap">
                   139 <span className="mp-privacy">{c139Pct.toFixed(1)}%</span>
+                </span>
+              </>
+            )}
+            {gdConfigured && (
+              <>
+                <span className="text-[var(--fg-muted)] font-sans">·</span>
+                <span className="text-[var(--fg-secondary)] whitespace-nowrap">
+                  GD{' '}
+                  <span className="mp-privacy">
+                    {gdPct !== null ? `${gdPct.toFixed(1)}%` : '无限制'}
+                  </span>
                 </span>
               </>
             )}
@@ -637,6 +657,9 @@ export function Cloud115Widget({
   cloudGuangya,
   cloudGuangyaLoading = false,
   cloudGuangyaError,
+  cloudGDrive,
+  cloudGDriveLoading = false,
+  cloudGDriveError,
   loading,
   error,
   guardError,
@@ -659,6 +682,9 @@ export function Cloud115Widget({
   cloudGuangya?: CloudGuangyaStatusInfo | null
   cloudGuangyaLoading?: boolean
   cloudGuangyaError?: unknown
+  cloudGDrive?: CloudGDriveStatusInfo | null
+  cloudGDriveLoading?: boolean
+  cloudGDriveError?: unknown
   loading: boolean
   guardError?: unknown
 } & WidgetQueryStateProps) {
@@ -677,11 +703,13 @@ export function Cloud115Widget({
   const c139HasError = Boolean(cloud139Error)
   const gyConfigured = Boolean(cloudGuangya?.configured)
   const gyHasError = Boolean(cloudGuangyaError)
+  const gdConfigured = Boolean(cloudGDrive?.configured)
+  const gdHasError = Boolean(cloudGDriveError)
 
-  const [selectedCloud, setSelectedCloud] = useState<'u115' | 'u139' | 'guangya'>(() => {
+  const [selectedCloud, setSelectedCloud] = useState<'u115' | 'u139' | 'guangya' | 'gdrive'>(() => {
     try {
       const saved = localStorage.getItem(DASHBOARD_CLOUD_TAB_KEY)
-      if (saved === 'u139' || saved === 'u115' || saved === 'guangya') return saved
+      if (saved === 'u139' || saved === 'u115' || saved === 'guangya' || saved === 'gdrive') return saved
     } catch {
       // ignore
     }
@@ -690,31 +718,38 @@ export function Cloud115Widget({
   // 区分「自动初始兜底」与「用户显式点击切换 Tab」：用户点击后严格遵循其选择，杜绝弹回串显示
   const [userPickedCloud, setUserPickedCloud] = useState(false)
 
-  const availableClouds: Array<'u115' | 'u139' | 'guangya'> = ['u115']
+  const availableClouds: Array<'u115' | 'u139' | 'guangya' | 'gdrive'> = ['u115']
   if (c139Configured || c139HasError) availableClouds.push('u139')
   if (gyConfigured || gyHasError) availableClouds.push('guangya')
+  if (gdConfigured || gdHasError) availableClouds.push('gdrive')
 
-  const fallbackCloud: 'u115' | 'u139' | 'guangya' = configured
+  const fallbackCloud: 'u115' | 'u139' | 'guangya' | 'gdrive' = configured
     ? 'u115'
     : c139Configured
       ? 'u139'
       : gyConfigured
         ? 'guangya'
-        : c139HasError
-          ? 'u139'
-          : gyHasError
-            ? 'guangya'
-            : 'u115'
+        : gdConfigured
+          ? 'gdrive'
+          : c139HasError
+            ? 'u139'
+            : gyHasError
+              ? 'guangya'
+              : gdHasError
+                ? 'gdrive'
+                : 'u115'
 
-  const activeCloud: 'u115' | 'u139' | 'guangya' = !availableClouds.includes(selectedCloud)
+  const activeCloud: 'u115' | 'u139' | 'guangya' | 'gdrive' = !availableClouds.includes(selectedCloud)
     ? fallbackCloud
-    : !userPickedCloud && selectedCloud === 'u115' && !configured && (c139Configured || gyConfigured)
+    : !userPickedCloud && selectedCloud === 'u115' && !configured && (c139Configured || gyConfigured || gdConfigured)
       ? c139Configured
         ? 'u139'
-        : 'guangya'
+        : gyConfigured
+          ? 'guangya'
+          : 'gdrive'
       : selectedCloud
 
-  const switchCloud = (next: 'u115' | 'u139' | 'guangya') => {
+  const switchCloud = (next: 'u115' | 'u139' | 'guangya' | 'gdrive') => {
     setUserPickedCloud(true)
     setSelectedCloud(next)
     try {
@@ -890,6 +925,40 @@ export function Cloud115Widget({
         ? '异常'
         : '正常'
 
+  const gdUnlimited = Boolean(cloudGDrive?.unlimited) || (cloudGDrive?.total || 0) <= 0
+  const gdTotal = cloudGDrive?.total || 0
+  const gdUsed =
+    typeof cloudGDrive?.used === 'number'
+      ? cloudGDrive.used
+      : gdTotal > 0 && typeof cloudGDrive?.available === 'number'
+        ? Math.max(0, gdTotal - cloudGDrive.available)
+        : 0
+  const gdAvail =
+    typeof cloudGDrive?.available === 'number' && Number.isFinite(cloudGDrive.available) && cloudGDrive.available >= 0
+      ? cloudGDrive.available
+      : Math.max(0, gdTotal - gdUsed)
+  const gdPct = !gdUnlimited && gdTotal > 0 ? Math.min(100, Math.max(0, (gdUsed / gdTotal) * 100)) : 0
+  const gdHealthy = gdConfigured && cloudGDrive?.healthy !== false && !gdHasError
+  const gdDotStatus: 'ok' | 'warn' | 'err' | 'idle' = gdHasError
+    ? 'err'
+    : !gdConfigured
+      ? 'idle'
+      : !gdHealthy
+        ? 'err'
+        : 'ok'
+  const gdStatusLabel = gdHasError
+    ? '加载失败'
+    : !gdConfigured
+      ? '未连接'
+      : !gdHealthy
+        ? '异常'
+        : '正常'
+  const gdAuthLabel =
+    cloudGDrive?.auth_mode === 'service_account'
+      ? `SA 池 (${cloudGDrive.sa_pool_status?.available ?? 0}/${cloudGDrive.sa_pool_status?.total ?? 0})`
+      : 'OAuth 2.0'
+  const gdDeliveryLabel = cloudGDrive?.delivery_mode === 'worker_302' ? 'Worker 302' : '流式代理'
+
   // 按当前选中云独立判定错误态，不让单云报错遮蔽另一健康云盘
   const cardError =
     activeCloud === 'u115'
@@ -900,21 +969,45 @@ export function Cloud115Widget({
         ? !gyConfigured && cloudGuangyaError
           ? cloudGuangyaError
           : null
-        : !c139Configured && cloud139Error
-          ? cloud139Error
-          : null
+        : activeCloud === 'gdrive'
+          ? !gdConfigured && cloudGDriveError
+            ? cloudGDriveError
+            : null
+          : !c139Configured && cloud139Error
+            ? cloud139Error
+            : null
   const cardErrorTitle =
-    activeCloud === 'guangya'
-      ? '光鸭云盘状态加载失败'
-      : activeCloud === 'u139'
-        ? '移动云盘状态加载失败'
-        : '115 网盘状态加载失败'
+    activeCloud === 'gdrive'
+      ? 'Google Drive 状态加载失败'
+      : activeCloud === 'guangya'
+        ? '光鸭云盘状态加载失败'
+        : activeCloud === 'u139'
+          ? '移动云盘状态加载失败'
+          : '115 网盘状态加载失败'
   const activeDotStatus =
-    activeCloud === 'u139' ? c139DotStatus : activeCloud === 'guangya' ? gyDotStatus : guardDotStatus
+    activeCloud === 'u139'
+      ? c139DotStatus
+      : activeCloud === 'guangya'
+        ? gyDotStatus
+        : activeCloud === 'gdrive'
+          ? gdDotStatus
+          : guardDotStatus
   const activeStatusLabel =
-    activeCloud === 'u139' ? c139StatusLabel : activeCloud === 'guangya' ? gyStatusLabel : guardLabel
+    activeCloud === 'u139'
+      ? c139StatusLabel
+      : activeCloud === 'guangya'
+        ? gyStatusLabel
+        : activeCloud === 'gdrive'
+          ? gdStatusLabel
+          : guardLabel
   const activeTitle =
-    activeCloud === 'u139' ? '中国移动云盘' : activeCloud === 'guangya' ? '光鸭云盘' : '115 网盘'
+    activeCloud === 'u139'
+      ? '中国移动云盘'
+      : activeCloud === 'guangya'
+        ? '光鸭云盘'
+        : activeCloud === 'gdrive'
+          ? 'Google Drive'
+          : '115 网盘'
   const hasMultipleClouds = availableClouds.length > 1
 
   return (
@@ -928,7 +1021,7 @@ export function Cloud115Widget({
       append={
         <div className="flex items-center gap-2">
           {hasMultipleClouds && (
-            <SegmentedControl<'u115' | 'u139' | 'guangya'>
+            <SegmentedControl<'u115' | 'u139' | 'guangya' | 'gdrive'>
               size="xs"
               roleMode="tab"
               ariaLabel="切换网盘"
@@ -998,6 +1091,27 @@ export function Cloud115Widget({
                       },
                     ]
                   : []),
+                ...(gdConfigured || gdHasError
+                  ? [
+                      {
+                        value: 'gdrive' as const,
+                        label: 'GD',
+                        icon: (
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              'h-1.5 w-1.5 rounded-full',
+                              gdDotStatus === 'ok'
+                                ? 'bg-[var(--status-ok)]'
+                                : gdDotStatus === 'err'
+                                  ? 'bg-[var(--status-err)]'
+                                  : 'bg-[var(--fg-muted)]/50',
+                            )}
+                          />
+                        ),
+                      },
+                    ]
+                  : []),
               ]}
             />
           )}
@@ -1017,7 +1131,126 @@ export function Cloud115Widget({
         </div>
       }
     >
-      {activeCloud === 'guangya' ? (
+      {activeCloud === 'gdrive' ? (
+        cloudGDriveLoading && !cloudGDrive ? (
+          <div className="space-y-3 my-auto">
+            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-5 w-40" />
+            <Skeleton className="h-2 w-full" />
+          </div>
+        ) : !gdConfigured ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-2 py-4 text-center">
+            <span className="h-9 w-9 rounded-xl bg-[var(--status-ok-soft)] text-[var(--status-ok)] flex items-center justify-center">
+              <Cloud className="h-4 w-4" />
+            </span>
+            <div className="text-xs font-medium text-[var(--fg-secondary)]">尚未连接 Google Drive</div>
+            <Link
+              to="/cloud"
+              className="mp-touch-target inline-flex items-center text-[12px] font-medium text-[var(--accent-text)] hover:underline"
+            >
+              前往云盘工作台配置授权
+            </Link>
+          </div>
+        ) : (
+          <div className="flex-1 flex flex-col justify-between gap-3">
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="h-9 w-9 rounded-full border border-[var(--border-subtle)] bg-[var(--status-ok-soft)] text-[var(--status-ok)] flex items-center justify-center shrink-0">
+                  <Cloud className="h-4 w-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
+                      {cloudGDrive?.user_name || cloudGDrive?.user_email_masked || 'Google Drive'}
+                    </span>
+                    <Badge tone={gdHealthy ? 'ok' : 'err'}>{gdHealthy ? '已授权' : '连接异常'}</Badge>
+                  </div>
+                  <div className="mt-1 mp-text-ui text-[var(--fg-muted)] tabular-nums truncate">
+                    {gdAuthLabel}
+                    {cloudGDrive?.user_email_masked && cloudGDrive?.user_name && cloudGDrive.user_email_masked !== cloudGDrive.user_name ? (
+                      <span className="ml-1.5 font-mono mp-privacy">{cloudGDrive.user_email_masked}</span>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+              <Badge tone="neutral" className="shrink-0">
+                {gdDeliveryLabel}
+              </Badge>
+            </div>
+            {gdUnlimited ? (
+              <div className="space-y-1.5">
+                <div className="flex items-baseline justify-between gap-2 tabular-nums">
+                  <div className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-tight">
+                    无限制
+                  </div>
+                  <span className="text-[12px] text-[var(--fg-muted)]">
+                    已用 <span className="mp-privacy">{cloudGDrive?.used_format || formatBytes(gdUsed)}</span>
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[12px] text-[var(--fg-secondary)] tabular-nums">
+                  <span>
+                    已用 <span className="mp-privacy">{cloudGDrive?.used_format || formatBytes(gdUsed)}</span> / 无限制
+                  </span>
+                  <span className="mp-text-ui text-[var(--fg-muted)]">
+                    {cloudGDrive?.drive_id ? '共享云端硬盘' : 'Workspace 配额'}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex items-baseline justify-between gap-2 tabular-nums">
+                  <div className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-tight mp-privacy">
+                    {cloudGDrive?.total_format || formatBytes(gdTotal)}
+                  </div>
+                  <span className="text-[12px] text-[var(--fg-muted)]">
+                    剩余 <span className="mp-privacy">{cloudGDrive?.remain_format || formatBytes(gdAvail)}</span>
+                  </span>
+                </div>
+                <div className="h-[6px] w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden">
+                  <div
+                    className={cn(
+                      'h-full rounded-full transition-[width] duration-300',
+                      gdPct > 90
+                        ? 'bg-[var(--status-err)]'
+                        : gdPct > 75
+                          ? 'bg-[var(--status-warn)]'
+                          : 'bg-[var(--status-ok)]',
+                    )}
+                    style={{ width: `${gdPct}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[12px] text-[var(--fg-secondary)] tabular-nums">
+                  <span>
+                    已用 <span className="mp-privacy">{cloudGDrive?.used_format || formatBytes(gdUsed)}</span>
+                  </span>
+                  <span className="font-medium mp-privacy">{gdPct.toFixed(1)}%</span>
+                </div>
+              </div>
+            )}
+            {!gdHealthy && (
+              <div
+                role="alert"
+                className="rounded-[9px] bg-[var(--status-err-soft)] px-2.5 py-2 flex items-center justify-between gap-2 mp-text-ui text-[var(--status-err)]"
+              >
+                <span className="inline-flex items-center gap-1.5 truncate font-medium">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    {cloudGDrive?.error ||
+                      (cloudGDriveError instanceof Error ? cloudGDriveError.message : 'Google Drive 连接异常，请检查凭据或代理')}
+                  </span>
+                </span>
+                <Link
+                  to="/cloud"
+                  className="mp-touch-target shrink-0 inline-flex items-center gap-0.5 font-semibold hover:underline whitespace-nowrap"
+                >
+                  前往处理
+                  <ArrowUpRight className="h-3 w-3" />
+                </Link>
+              </div>
+            )}
+          </div>
+        )
+      ) : activeCloud === 'guangya' ? (
         cloudGuangyaLoading && !cloudGuangya ? (
           <div className="space-y-3 my-auto">
             <Skeleton className="h-10 w-full" />

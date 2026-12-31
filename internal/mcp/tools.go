@@ -553,11 +553,11 @@ func (s *Server) registerAllTools() {
 		// 25. cloud_files_list
 		{
 			name:        "cloud_files_list",
-			description: "只读浏览 115（u115）、移动云盘（u139）或光鸭云盘（guangya）目录内容，返回脱敏 fileid、路径、类型与体积（严禁访问 local 本地文件系统）",
+			description: "只读浏览 115（u115）、移动云盘（u139）、光鸭云盘（guangya）或 Google Drive（gdrive）目录内容，返回脱敏 fileid、路径、类型与体积（严禁访问 local 本地文件系统）",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"storage": map[string]any{"type": "string", "enum": []string{"u115", "u139", "guangya"}, "default": "u115", "description": "云盘类型：仅允许 u115、u139 或 guangya"},
+					"storage": map[string]any{"type": "string", "enum": []string{"u115", "u139", "guangya", "gdrive"}, "default": "u115", "description": "云盘类型：仅允许 u115、u139、guangya 或 gdrive"},
 					"path":    map[string]any{"type": "string", "default": "/", "description": "云盘目录路径（严禁包含 ..）"},
 					"fileid":  map[string]any{"type": "string", "description": "可选云盘目录 CID/FileID"},
 					"limit":   map[string]any{"type": "integer", "default": 50, "minimum": 1, "maximum": 200, "description": "返回最大条数（1-200）"},
@@ -571,11 +571,11 @@ func (s *Server) registerAllTools() {
 		// 26. cloud_files_delete
 		{
 			name:        "cloud_files_delete",
-			description: "受控移入回收站删除单个 115（u115）、移动云盘（u139）或光鸭云盘（guangya）条目：强制两阶段确认（先 dry_run=true 获取 120s 一次性 confirm_token，再以 dry_run=false + 精确 fileid + confirm_token 执行），默认禁删目录且严禁删除根目录与配置媒体库/下载根",
+			description: "受控移入回收站删除单个 115（u115）、移动云盘（u139）、光鸭云盘（guangya）或 Google Drive（gdrive）条目：强制两阶段确认（先 dry_run=true 获取 120s 一次性 confirm_token，再以 dry_run=false + 精确 fileid + confirm_token 执行），默认禁删目录且严禁删除根目录与配置媒体库/下载根",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"storage":       map[string]any{"type": "string", "enum": []string{"u115", "u139", "guangya"}, "default": "u115", "description": "云盘类型：仅允许 u115、u139 或 guangya（严禁 local）"},
+					"storage":       map[string]any{"type": "string", "enum": []string{"u115", "u139", "guangya", "gdrive"}, "default": "u115", "description": "云盘类型：仅允许 u115、u139、guangya 或 gdrive（严禁 local）"},
 					"fileid":        map[string]any{"type": "string", "description": "目标云盘文件/目录 FileID（dry_run=false 时必填且须与令牌精确匹配）"},
 					"path":          map[string]any{"type": "string", "description": "目标云盘路径（dry_run=true 时与 fileid 至少提供一个）"},
 					"allow_dir":     map[string]any{"type": "boolean", "default": false, "description": "是否允许删除目录（默认 false 禁删目录）"},
@@ -1828,10 +1828,12 @@ func normalizeMCPCloudStorage(raw string) (string, error) {
 		return "u139", nil
 	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
 		return "guangya", nil
+	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘":
+		return "gdrive", nil
 	case "local":
-		return "", invalidArg("云盘工具严禁访问 local 本地存储，仅允许 u115、u139 或 guangya")
+		return "", invalidArg("云盘工具严禁访问 local 本地存储，仅允许 u115、u139、guangya 或 gdrive")
 	default:
-		return "", invalidArg("不支持的云盘存储类型：%s（仅允许 u115、u139 或 guangya）", raw)
+		return "", invalidArg("不支持的云盘存储类型：%s（仅允许 u115、u139、guangya 或 gdrive）", raw)
 	}
 }
 

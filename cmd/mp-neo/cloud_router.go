@@ -8,6 +8,7 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudgdrive"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -23,6 +24,7 @@ type multiCloudLinkResolver struct {
 	c115     *cloud115.Client
 	c139     *cloud139.Client
 	cGuangya *cloudguangya.Client
+	cGDrive  *cloudgdrive.Client
 	extra    map[string]domain.CloudDriver
 }
 
@@ -50,6 +52,11 @@ func (r *multiCloudLinkResolver) Driver(storageSlug string) (domain.CloudDriver,
 			return nil, errors.New("光鸭云盘客户端未初始化")
 		}
 		return r.cGuangya, nil
+	case domain.CloudSlugGDrive:
+		if r.cGDrive == nil {
+			return nil, errors.New("Google Drive 客户端未初始化")
+		}
+		return r.cGDrive, nil
 	case "", domain.CloudSlug115:
 		// 显式空 slug 兼容历史未填 storage_slug 的 115 调用；未知或非云存储一律 Fail-Closed 拒绝。
 		if r.c115 == nil {

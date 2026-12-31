@@ -151,6 +151,8 @@ func canonicalSyncStorageSlug(raw string) string {
 		return "u139"
 	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
 		return "guangya"
+	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘":
+		return "gdrive"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}

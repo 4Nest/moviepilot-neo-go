@@ -654,6 +654,8 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 						w.specsMap["移动云盘直链"] = struct{}{}
 					} else if stName == "guangya" {
 						w.specsMap["光鸭云盘直链"] = struct{}{}
+					} else if stName == "gdrive" {
+						w.specsMap["Google Drive 流式直链"] = struct{}{}
 					}
 				}
 

@@ -41,6 +41,7 @@ var internalPackageLayer = map[string]int{
 	"cloud115":     2,
 	"cloud139":     2,
 	"cloudguangya": 2,
+	"cloudgdrive":  2,
 	"strm":        2,
 	"mediaproxy":  2,
 	"mediaserver": 2,

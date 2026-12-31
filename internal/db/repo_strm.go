@@ -162,13 +162,15 @@ func (d *DB) ListStrmByPathPrefix(ctx context.Context, pathPrefix string) ([]dom
 	return out, rows.Err()
 }
 
-// normalizeStorageSlug 统一将云盘存储标识规范为小写去空白形式，并将光鸭云盘常见别名统一收敛为 "guangya"，
+// normalizeStorageSlug 统一将云盘存储标识规范为小写去空白形式，并将光鸭/Google Drive 常见别名统一收敛，
 // 确保写入与查询直接命中 (storage_slug, ...) 联合索引并避免多别名分裂。
 func normalizeStorageSlug(raw string) string {
 	low := strings.ToLower(strings.TrimSpace(raw))
 	switch low {
 	case "guangya", "guangyapan", "uguangya", "cloudguangya", "gyp", "gy", "光鸭", "光鸭云盘":
 		return "guangya"
+	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘":
+		return "gdrive"
 	default:
 		return low
 	}
@@ -186,6 +188,8 @@ func expandCloudStorageSlugAliases(storageSlug string) []string {
 		return []string{"u139", "139", "139yun", "cloud139", "mobile139"}
 	case "guangya":
 		return []string{"guangya", "guangyapan", "uguangya", "cloudguangya", "gyp", "gy", "光鸭", "光鸭云盘"}
+	case "gdrive":
+		return []string{"gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘"}
 	default:
 		return []string{low}
 	}

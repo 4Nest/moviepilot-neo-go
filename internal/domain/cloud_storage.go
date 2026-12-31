@@ -13,9 +13,11 @@ const (
 	CloudSlug139 = "u139"
 	// CloudSlugGuangya 是光鸭云盘规范存储标识。
 	CloudSlugGuangya = "guangya"
+	// CloudSlugGDrive 是 Google Drive 规范存储标识。
+	CloudSlugGDrive = "gdrive"
 )
 
-// NormalizeCloudStorageSlug 将各类云盘别名统一规范化为唯一标准存储标识（u115 / u139 / guangya / 其余保持小写）。
+// NormalizeCloudStorageSlug 将各类云盘别名统一规范化为唯一标准存储标识（u115 / u139 / guangya / gdrive / 其余保持小写）。
 // 全仓唯一真源，L1~L4 统一复用，消除多处重复别名映射。
 func NormalizeCloudStorageSlug(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
@@ -26,15 +28,17 @@ func NormalizeCloudStorageSlug(raw string) string {
 		return CloudSlug139
 	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
 		return CloudSlugGuangya
+	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive":
+		return CloudSlugGDrive
 	default:
 		return s
 	}
 }
 
-// IsCloudStorageSlug 判断给定存储标识是否为系统原生支持的云盘存储（u115 / u139 / guangya）。
+// IsCloudStorageSlug 判断给定存储标识是否为系统原生支持的云盘存储（u115 / u139 / guangya / gdrive）。
 func IsCloudStorageSlug(raw string) bool {
 	switch NormalizeCloudStorageSlug(raw) {
-	case CloudSlug115, CloudSlug139, CloudSlugGuangya:
+	case CloudSlug115, CloudSlug139, CloudSlugGuangya, CloudSlugGDrive:
 		return true
 	default:
 		return false

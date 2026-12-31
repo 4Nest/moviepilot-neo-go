@@ -271,7 +271,7 @@ export function StrmManagementTab({
 
   // 添加自定义监控目录弹窗
   const [addMappingOpen, setAddMappingOpen] = useState(false)
-  const [newMapStorage, setNewMapStorage] = useState<'u115' | 'u139' | 'guangya'>('u115')
+  const [newMapStorage, setNewMapStorage] = useState<'u115' | 'u139' | 'guangya' | 'gdrive'>('u115')
   const [newMapName, setNewMapName] = useState('')
   const [newMapCloudDir, setNewMapCloudDir] = useState('')
   const [newMapStrmDir, setNewMapStrmDir] = useState('')
@@ -911,7 +911,7 @@ export function StrmManagementTab({
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-medium text-[var(--fg-primary)]">{m.name}</span>
-                      <Badge tone={m.storage_slug === 'u139' ? 'info' : m.storage_slug === 'guangya' ? 'warn' : 'neutral'}>
+                      <Badge tone={m.storage_slug === 'gdrive' ? 'ok' : m.storage_slug === 'u139' ? 'info' : m.storage_slug === 'guangya' ? 'warn' : 'neutral'}>
                         {formatStorageLabel(m.storage_slug || 'u115')}
                       </Badge>
                       <Badge tone={m.source === 'directory' ? 'accent' : 'neutral'}>
@@ -1222,7 +1222,7 @@ export function StrmManagementTab({
         <DialogContent size="sm">
           <DialogHeader>
             <DialogTitle>添加云盘同步目录</DialogTitle>
-            <DialogDescription>仅补充未在整理目录中的存量云盘路径（115 / 移动云盘 / 光鸭云盘）</DialogDescription>
+            <DialogDescription>仅补充未在整理目录中的存量云盘路径（115 / 移动云盘 / 光鸭云盘 / Google Drive）</DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-4">
             <div>
@@ -1230,11 +1230,16 @@ export function StrmManagementTab({
               <Select
                 id={`${idPrefix}-map-storage`}
                 value={newMapStorage}
-                onValueChange={v => setNewMapStorage(v === 'u139' ? 'u139' : v === 'guangya' ? 'guangya' : 'u115')}
+                onValueChange={v =>
+                  setNewMapStorage(
+                    v === 'u139' ? 'u139' : v === 'guangya' ? 'guangya' : v === 'gdrive' ? 'gdrive' : 'u115',
+                  )
+                }
                 options={[
                   { value: 'u115', label: '115 网盘' },
                   { value: 'u139', label: '中国移动云盘' },
                   { value: 'guangya', label: '光鸭云盘' },
+                  { value: 'gdrive', label: 'Google Drive' },
                 ]}
               />
             </div>
@@ -1333,6 +1338,7 @@ export function StrmManagementTab({
                 { value: 'u115', label: '115 网盘' },
                 { value: 'u139', label: '中国移动云盘' },
                 { value: 'guangya', label: '光鸭云盘' },
+                { value: 'gdrive', label: 'Google Drive' },
               ]
             : [{ value: 'local', label: '本地存储' }]
         }
@@ -1345,7 +1351,7 @@ export function StrmManagementTab({
         allowClear={pathPickerTarget === 'local'}
         onSelect={({ storage, path }) => {
           if (pathPickerTarget === 'cloud') {
-            if (storage === 'u139' || storage === 'u115' || storage === 'guangya') {
+            if (storage === 'u139' || storage === 'u115' || storage === 'guangya' || storage === 'gdrive') {
               setNewMapStorage(storage)
             }
             setNewMapCloudDir(path)

@@ -161,6 +161,11 @@ const STORAGE_LABELS: Record<string, string> = {
   guangya: '光鸭云盘',
   guangyapan: '光鸭云盘',
   uguangya: '光鸭云盘',
+  gdrive: 'Google Drive',
+  googledrive: 'Google Drive',
+  google_drive: 'Google Drive',
+  'google-drive': 'Google Drive',
+  gd: 'Google Drive',
   alipan: '阿里云盘',
   aliyun: '阿里云盘',
   rclone: 'Rclone',
@@ -227,6 +232,7 @@ const STRM_SOURCE_LABELS: Record<string, string> = {
   u115: '115 网盘',
   u139: '移动云盘',
   guangya: '光鸭云盘',
+  gdrive: 'Google Drive',
 }
 
 export function formatStrmSourceLabel(raw?: string | null): string {

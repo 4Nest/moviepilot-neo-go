@@ -191,6 +191,7 @@ const STORAGE_LABELS: Record<string, string> = {
   u115: '115 网盘',
   u139: '中国移动云盘',
   guangya: '光鸭云盘',
+  gdrive: 'Google Drive',
 }
 
 function formatStorageLabel(storage: string): string {
@@ -2100,6 +2101,7 @@ export default function SetupWizardPage() {
                               { value: 'u115', label: '115 网盘' },
                               { value: 'u139', label: '中国移动云盘' },
                               { value: 'guangya', label: '光鸭云盘' },
+                              { value: 'gdrive', label: 'Google Drive' },
                             ]}
                           />
                         </div>
@@ -2136,6 +2138,7 @@ export default function SetupWizardPage() {
                               { value: 'u115', label: '115 网盘' },
                               { value: 'u139', label: '中国移动云盘' },
                               { value: 'guangya', label: '光鸭云盘' },
+                              { value: 'gdrive', label: 'Google Drive' },
                             ]}
                           />
                           <FieldError message={fieldErrors.dirLibraryStorage} />

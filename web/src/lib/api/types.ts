@@ -61,6 +61,64 @@ export interface CloudGuangyaStatusInfo {
   has_custom_client_id?: boolean
 }
 
+export interface CloudGDriveServiceAccountSummary {
+  client_email?: string
+  client_email_masked?: string
+  project_id?: string
+  private_key_id?: string
+}
+
+export interface CloudGDriveMaskedConfig {
+  auth_mode?: 'oauth2' | 'service_account' | string
+  client_id?: string
+  has_client_secret?: boolean
+  has_refresh_token?: boolean
+  service_account_count?: number
+  service_accounts_summary?: CloudGDriveServiceAccountSummary[]
+  drive_id?: string
+  drive_name?: string
+  root_id?: string
+  proxy_mode?: 'inherit' | 'custom' | 'direct' | string
+  proxy_url_masked?: string
+  has_custom_proxy?: boolean
+  delivery_mode?: 'proxy_stream' | 'worker_302' | string
+  worker_url_template?: string
+  has_worker_sign_secret?: boolean
+  resolve_shortcuts?: boolean
+  user_email_masked?: string
+  user_name?: string
+  updated_at?: string
+}
+
+export interface CloudGDriveStatusInfo {
+  configured?: boolean
+  healthy?: boolean
+  error?: string
+  auth_mode?: 'oauth2' | 'service_account' | string
+  user_email_masked?: string
+  user_name?: string
+  updated_at?: string
+  total?: number
+  available?: number
+  used?: number
+  unlimited?: boolean
+  total_format?: string
+  used_format?: string
+  remain_format?: string
+  drive_id?: string
+  drive_name?: string
+  root_id?: string
+  proxy_mode?: 'inherit' | 'custom' | 'direct' | string
+  delivery_mode?: 'proxy_stream' | 'worker_302' | string
+  resolve_shortcuts?: boolean
+  sa_pool_status?: {
+    total?: number
+    available?: number
+    cooling?: number
+  }
+  config?: CloudGDriveMaskedConfig
+}
+
 export interface GuangyaOfflineTask {
   task_id: string
   file_name: string

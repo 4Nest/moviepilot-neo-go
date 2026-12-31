@@ -26,6 +26,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudgdrive"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -3519,7 +3520,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			Warn:       true,
 			Reason:     "api_token_local_forbidden",
 		})
-		writeDetailError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya），禁止通过手动整理对本地存储执行读写或移动操作")
+		writeDetailError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya/gdrive），禁止通过手动整理对本地存储执行读写或移动操作")
 		return
 	}
 
@@ -3542,7 +3543,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					Warn:       true,
 					Reason:     "api_token_local_forbidden",
 				})
-				writeDetailError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya），禁止通过手动整理对本地存储执行读写或移动操作")
+				writeDetailError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya/gdrive），禁止通过手动整理对本地存储执行读写或移动操作")
 				return
 			}
 			// 非 dry_run 且非重新整理（无 2A 旧历史接管）时直接强制源文件真实存在；
@@ -3582,6 +3583,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	preloadedU115Dirs := make(map[string][]cloud115.FileItem)
 	preloadedU139Dirs := make(map[string][]cloud139.FileItem)
 	preloadedGuangyaDirs := make(map[string][]cloudguangya.FileItem)
+	preloadedGDriveDirs := make(map[string][]cloudgdrive.FileItem)
 	dirExpanded := false
 	skippedCloudBlurays := 0
 	excludedByWords := 0
@@ -3657,6 +3659,9 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			for k, v := range cloudRes.PreloadedGuangya {
 				preloadedGuangyaDirs[k] = v
 			}
+			for k, v := range cloudRes.PreloadedGDrive {
+				preloadedGDriveDirs[k] = v
+			}
 			expanded = append(expanded, cloudRes.Items...)
 			continue
 		}
@@ -3681,7 +3686,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		minBytes := int64(minFileSizeMB * 1024 * 1024)
 		kept := make([]manualFileItem, 0, len(items))
 		for _, it := range items {
-			sz, known := s.resolveManualItemFileSize(ctx, it, preloadedU115Dirs, preloadedU139Dirs, preloadedGuangyaDirs)
+			sz, known := s.resolveManualItemFileSize(ctx, it, preloadedU115Dirs, preloadedU139Dirs, preloadedGuangyaDirs, preloadedGDriveDirs)
 			if known && sz < minBytes {
 				filteredByMinSize++
 				continue
@@ -4307,6 +4312,10 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		for k, v := range preloadedGuangyaDirs {
 			cloudGuangyaDirItemsCache[k] = v
 		}
+		cloudGDriveDirItemsCache := make(map[string][]cloudgdrive.FileItem, len(preloadedGDriveDirs))
+		for k, v := range preloadedGDriveDirs {
+			cloudGDriveDirItemsCache[k] = v
+		}
 		loadCloudDirItems := func(cloudFilePath string) []cloud115.FileItem {
 			if s.deps.Cloud115 == nil || strings.TrimSpace(cloudFilePath) == "" {
 				return nil
@@ -4393,6 +4402,35 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				return nil
 			}
 			cloudGuangyaDirItemsCache[normDir] = list
+			return list
+		}
+		loadCloudGDriveDirItems := func(cloudFilePath string) []cloudgdrive.FileItem {
+			if s.deps.CloudGDrive == nil || strings.TrimSpace(cloudFilePath) == "" {
+				return nil
+			}
+			normFile := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(cloudFilePath), "/"))
+			normDir := path.Dir(normFile)
+			if normDir == "." || normDir == "" {
+				normDir = "/"
+			}
+			if cached, ok := cloudGDriveDirItemsCache[normDir]; ok {
+				return cached
+			}
+			dirID := ""
+			if normDir == "/" {
+				dirID = s.deps.CloudGDrive.SnapshotCredential().EffectiveRootID()
+			} else if dirItem, err := s.deps.CloudGDrive.GetItemStrict(runCtx, normDir); err == nil && dirItem != nil {
+				dirID = strings.TrimSpace(dirItem.FileID)
+			} else {
+				cloudGDriveDirItemsCache[normDir] = nil
+				return nil
+			}
+			list, err := s.deps.CloudGDrive.ListDir(runCtx, dirID, normDir)
+			if err != nil {
+				cloudGDriveDirItemsCache[normDir] = nil
+				return nil
+			}
+			cloudGDriveDirItemsCache[normDir] = list
 			return list
 		}
 		outcomes := make([]*chain.TransferOutcome, 0, len(items))
@@ -4580,6 +4618,20 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 							} else if oldFID != "" && oldCloud != "" {
 								cloudExists = true
 							}
+						} else if itemDestStorage == "gdrive" {
+							if s.deps.CloudGDrive != nil && oldCloud != "" {
+								if cItem, cerr := s.deps.CloudGDrive.GetItemStrict(itemCtx, oldCloud); cerr == nil && cItem != nil {
+									cloudExists = true
+									if oldFID == "" {
+										oldFID = strings.TrimSpace(cItem.FileID)
+									}
+									if fileSize <= 0 && cItem.Size > 0 {
+										fileSize = cItem.Size
+									}
+								}
+							} else if oldFID != "" && oldCloud != "" {
+								cloudExists = true
+							}
 						} else if s.deps.Cloud115 != nil && oldCloud != "" {
 							if cItem, cerr := s.deps.Cloud115.GetItemStrict(itemCtx, oldCloud); cerr == nil && cItem != nil {
 								cloudExists = true
@@ -4687,6 +4739,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			var cloudDirItems []cloud115.FileItem
 			var cloud139DirItems []cloud139.FileItem
 			var cloudGuangyaDirItems []cloudguangya.FileItem
+			var cloudGDriveDirItems []cloudgdrive.FileItem
 			cloudSrcIsDir := false
 			cloudSrcVerifyErr := ""
 			if srcStorage == "local" {
@@ -4780,6 +4833,38 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					metas,
 					func() (*cloudManualSrcMeta, error) {
 						item, ierr := s.deps.CloudGuangya.GetItemStrict(itemCtx, effectiveSrcPath)
+						if ierr != nil || item == nil {
+							return nil, ierr
+						}
+						return &cloudManualSrcMeta{
+							FileID: item.FileID,
+							Name:   item.Name,
+							Path:   item.Path,
+							Size:   item.Size,
+							IsDir:  item.IsDir,
+						}, nil
+					},
+				)
+			} else if srcStorage == "gdrive" && s.deps.CloudGDrive != nil && strings.TrimSpace(effectiveSrcPath) != "" {
+				cloudGDriveDirItems = loadCloudGDriveDirItems(effectiveSrcPath)
+				metas := make([]cloudManualSrcMeta, 0, len(cloudGDriveDirItems))
+				for _, ci := range cloudGDriveDirItems {
+					metas = append(metas, cloudManualSrcMeta{
+						FileID: ci.FileID,
+						Name:   ci.Name,
+						Path:   ci.Path,
+						Size:   ci.Size,
+						IsDir:  ci.IsDir,
+					})
+				}
+				remoteFileID, fileSize, cloudSrcIsDir, cloudSrcVerifyErr = verifyAndResolveCloudManualSrcItem(
+					"Google Drive",
+					effectiveSrcPath,
+					remoteFileID,
+					fileSize,
+					metas,
+					func() (*cloudManualSrcMeta, error) {
+						item, ierr := s.deps.CloudGDrive.GetItemStrict(itemCtx, effectiveSrcPath)
 						if ierr != nil || item == nil {
 							return nil, ierr
 						}
@@ -4951,6 +5036,18 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			} else if srcStorage == "guangya" && !isBlurayDir && len(cloudGuangyaDirItems) > 0 {
 				cloudEntries := make([]chain.CloudCompanionEntry, 0, len(cloudGuangyaDirItems))
 				for _, ci := range cloudGuangyaDirItems {
+					cloudEntries = append(cloudEntries, chain.CloudCompanionEntry{
+						Name:         ci.Name,
+						Path:         ci.Path,
+						RemoteFileID: ci.FileID,
+						Size:         ci.Size,
+						IsDir:        ci.IsDir,
+					})
+				}
+				companions = chain.CollectCloudCompanionFiles(effectiveSrcPath, relPath.Base(), cloudEntries, usedManualCompanions)
+			} else if srcStorage == "gdrive" && !isBlurayDir && len(cloudGDriveDirItems) > 0 {
+				cloudEntries := make([]chain.CloudCompanionEntry, 0, len(cloudGDriveDirItems))
+				for _, ci := range cloudGDriveDirItems {
 					cloudEntries = append(cloudEntries, chain.CloudCompanionEntry{
 						Name:         ci.Name,
 						Path:         ci.Path,
@@ -5330,6 +5427,8 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			return "移动云盘"
 		case "guangya":
 			return "光鸭云盘"
+		case "gdrive":
+			return "Google Drive"
 		case "u115":
 			return "115 "
 		default:
@@ -7034,6 +7133,45 @@ func (s *Server) cleanupCloudSiblingSubtitles(ctx context.Context, storage, targ
 				isDir:  it.IsDir,
 			})
 		}
+	case "gdrive":
+		if s.deps.CloudGDrive == nil {
+			return 0
+		}
+		parentID := ""
+		if parentDir == "/" {
+			parentID = s.deps.CloudGDrive.SnapshotCredential().EffectiveRootID()
+		} else {
+			if s.deps.DB != nil {
+				if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(listCtx, "gdrive", parentDir); cerr == nil && cached != nil {
+					parentID = strings.TrimSpace(cached.RemoteFileID)
+				}
+			}
+			if parentID == "" {
+				if pItem, gerr := s.deps.CloudGDrive.GetItemStrict(listCtx, parentDir); gerr == nil && pItem != nil {
+					parentID = strings.TrimSpace(pItem.FileID)
+				}
+			}
+		}
+		items, err := s.deps.CloudGDrive.ListDir(listCtx, parentID, parentDir)
+		if err != nil {
+			return 0
+		}
+		for _, it := range items {
+			name := strings.TrimSpace(it.Name)
+			if name == "" && it.Path != "" {
+				name = path.Base(cleanCloudDisplayPath(it.Path))
+			}
+			fullPath := cleanCloudDisplayPath(it.Path)
+			if fullPath == "/" && name != "" {
+				fullPath = cleanCloudDisplayPath(path.Join(parentDir, name))
+			}
+			entries = append(entries, cloudSibling{
+				fileID: strings.TrimSpace(it.FileID),
+				name:   name,
+				path:   fullPath,
+				isDir:  it.IsDir,
+			})
+		}
 	}
 	if len(entries) == 0 {
 		return 0
@@ -7124,6 +7262,11 @@ func (s *Server) cleanupCloudSiblingSubtitles(ctx context.Context, storage, targ
 		doneIDs, delErr = s.deps.Cloud139.TrashWithResult(ctx, ids, false)
 	case "guangya":
 		delErr = s.deps.CloudGuangya.Delete(ctx, ids)
+		if delErr == nil {
+			doneIDs = append([]string{}, ids...)
+		}
+	case "gdrive":
+		delErr = s.deps.CloudGDrive.Trash(ctx, ids)
 		if delErr == nil {
 			doneIDs = append([]string{}, ids...)
 		}
@@ -8216,6 +8359,55 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 									}
 								}
 							}
+						} else if srcStor == "gdrive" {
+							if s.deps.CloudGDrive == nil {
+								recordFileWarn("Google Drive 客户端未初始化，未删除云端源文件", "transfer_id", id, "storage", "gdrive")
+							} else {
+								cItem, gerr := s.deps.CloudGDrive.GetItemStrict(ctx, rawSrcCloud)
+								if gerr != nil {
+									if isHistoryCloudNotFound(gerr) {
+										if knownSrcFID != "" {
+											_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "gdrive", knownSrcFID, rawSrcCloud)
+										}
+									} else {
+										recordFileWarn("校验 Google Drive 源路径失败（Fail-Closed 已中止云端删除）: "+gerr.Error(),
+											"transfer_id", id, "storage", "gdrive", "file", filepath.Base(rawSrcCloud), "error", gerr.Error())
+									}
+								} else if cItem == nil {
+									if knownSrcFID != "" {
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "gdrive", knownSrcFID, rawSrcCloud)
+									}
+								} else if actualPath := strings.TrimSpace(cItem.Path); actualPath != "" && normalizeHistoryCloudPath(actualPath) != normSrcCloud {
+									recordFileWarn("Google Drive 源文件当前实际路径与历史源路径不符，已保护跳过云端删除",
+										"transfer_id", id, "storage", "gdrive", "expected_path", normSrcCloud, "actual_path", actualPath)
+								} else if knownSrcFID != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != knownSrcFID {
+									recordFileWarn("Google Drive 源路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
+										"transfer_id", id, "storage", "gdrive", "expected_fid", knownSrcFID, "actual_fid", cItem.FileID, "cloud_path", rawSrcCloud)
+								} else {
+									delID := strings.TrimSpace(cItem.FileID)
+									if delID == "" {
+										delID = knownSrcFID
+									}
+									if delID == "" {
+										recordFileWarn("未定位到 Google Drive 源文件 ID，未删除", "transfer_id", id, "storage", "gdrive", "file", filepath.Base(rawSrcCloud))
+									} else if reason, auditReason, blocked := s.checkHistoryCloudDeleteProtected(ctx, "gdrive", rawSrcCloud, knownSrcFID, delID, cItem.Path); blocked {
+										recordFileWarn(reason, "transfer_id", id, "storage", "gdrive", "target", "src", "cloud_path", rawSrcCloud, "remote_file_id", delID, "reason", auditReason)
+									} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
+										ctx, "gdrive", delID, rawSrcCloud, ignoreStrmForSrc,
+										selfDestCloudSlug, selfDestCloudPath, selfDestFID, !deleteDest,
+									); blocked {
+										recordFileWarn(reason, "transfer_id", id, "storage", "gdrive", "target", "src", "remote_file_id", delID, "active_strm_path", activeStrm, "active_cloud_path", activeCloud)
+									} else if err := s.deps.CloudGDrive.Trash(ctx, []string{delID}); err != nil && !isHistoryCloudNotFound(err) {
+										recordFileWarn("移入 Google Drive 回收站源文件失败: "+err.Error(), "transfer_id", id, "storage", "gdrive", "file", filepath.Base(rawSrcCloud), "error", err.Error())
+									} else {
+										srcDeleted = true
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "gdrive", delID, rawSrcCloud)
+										if transferLog != nil {
+											transferLog.InfoContext(ctx, fmt.Sprintf("已将 Google Drive 源文件移入回收站：%s", filepath.Base(rawSrcCloud)), "transfer_id", id, "storage", "gdrive")
+										}
+									}
+								}
+							}
 						} else {
 							if s.deps.Cloud115 == nil {
 								recordFileWarn("115 客户端未初始化，未删除云端源文件", "transfer_id", id, "storage", "u115")
@@ -8538,6 +8730,63 @@ func (s *Server) deleteTransferHistoryCore(ctx context.Context, id int64, opts t
 								}
 							} else {
 								recordFileWarn("光鸭云盘客户端未初始化，未删除云端目标文件", "transfer_id", id, "storage", "guangya")
+							}
+						} else if storageSlug == "gdrive" {
+							if s.deps.CloudGDrive != nil {
+								cItem, gerr := s.deps.CloudGDrive.GetItemStrict(ctx, targetCloudPath)
+								if gerr != nil {
+									if isHistoryCloudNotFound(gerr) {
+										destCloudConfirmedGone = true
+										if fid != "" {
+											_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "gdrive", fid, targetCloudPath)
+										}
+									} else {
+										recordFileWarn("校验 Google Drive 目标路径失败（Fail-Closed 已中止云端删除）: "+gerr.Error(),
+											"transfer_id", id, "storage", "gdrive", "file", filepath.Base(targetCloudPath), "error", gerr.Error())
+									}
+								} else if cItem == nil {
+									destCloudConfirmedGone = true
+									if fid != "" {
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "gdrive", fid, targetCloudPath)
+									}
+								} else if actualPath := strings.TrimSpace(cItem.Path); actualPath != "" && normalizeHistoryCloudPath(actualPath) != normTargetCloud {
+									destProtectedBlocked = true
+									recordFileWarn("Google Drive 目标文件当前实际路径与历史记录不符，已保护跳过云端删除",
+										"transfer_id", id, "storage", "gdrive", "expected_path", normTargetCloud, "actual_path", actualPath)
+								} else if fid != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != fid {
+									destProtectedBlocked = true
+									recordFileWarn("Google Drive 目标路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
+										"transfer_id", id, "storage", "gdrive", "expected_fid", fid, "actual_fid", cItem.FileID, "cloud_path", targetCloudPath)
+								} else {
+									delID := strings.TrimSpace(cItem.FileID)
+									if delID == "" {
+										delID = fid
+									}
+									if delID == "" {
+										recordFileWarn("未定位到 Google Drive 目标文件 ID，未删除", "transfer_id", id, "storage", "gdrive", "file", filepath.Base(targetCloudPath))
+									} else if reason, auditReason, blocked := s.checkHistoryCloudDeleteProtected(ctx, "gdrive", targetCloudPath, fid, delID, cItem.Path); blocked {
+										destProtectedBlocked = true
+										recordFileWarn(reason, "transfer_id", id, "storage", "gdrive", "target", "dest", "target_cloud_path", targetCloudPath, "remote_file_id", delID, "reason", auditReason)
+									} else if reason, activeStrm, activeCloud, blocked := s.checkHistoryCloudSharedFileIDProtected(
+										ctx, "gdrive", delID, targetCloudPath, cleanCurStrm, "", "", "", false,
+									); blocked {
+										destProtectedBlocked = true
+										recordFileWarn(reason, "transfer_id", id, "storage", "gdrive", "target", "dest", "remote_file_id", delID, "active_strm_path", activeStrm, "active_cloud_path", activeCloud)
+									} else if err := s.deps.CloudGDrive.Trash(ctx, []string{delID}); err != nil && !isHistoryCloudNotFound(err) {
+										recordFileWarn("移入 Google Drive 回收站目标文件失败: "+err.Error(), "transfer_id", id, "storage", "gdrive", "file", filepath.Base(targetCloudPath), "error", err.Error())
+									} else {
+										destDeleted = true
+										destCloudConfirmedGone = true
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "gdrive", delID, targetCloudPath)
+										cloudSubsRemoved := s.cleanupCloudSiblingSubtitles(ctx, "gdrive", targetCloudPath, delID)
+										if transferLog != nil {
+											transferLog.InfoContext(ctx, fmt.Sprintf("已将 Google Drive 目标文件移入回收站：%s", filepath.Base(targetCloudPath)),
+												"transfer_id", id, "storage", "gdrive", "removed_cloud_subtitles", cloudSubsRemoved)
+										}
+									}
+								}
+							} else {
+								recordFileWarn("Google Drive 客户端未初始化，未删除云端目标文件", "transfer_id", id, "storage", "gdrive")
 							}
 						} else if s.deps.Cloud115 != nil {
 							cItem, gerr := s.deps.Cloud115.GetItemStrict(ctx, targetCloudPath)
@@ -9187,6 +9436,110 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if storage == "gdrive" {
+		ctx := r.Context()
+		fid := strings.TrimSpace(req.FileID)
+		displayPath, parentPathResolved := resolveCloudGDriveListParentPath(ctx, s.deps.DB, s.deps.CloudGDrive, req.Path, fid)
+		if s.deps.CloudGDrive != nil && s.deps.CloudGDrive.HasAuth() {
+			listCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			if fid == "" && displayPath != "" && displayPath != "/" {
+				if dirItem, rerr := s.deps.CloudGDrive.GetItemStrict(listCtx, displayPath); rerr != nil {
+					cancel()
+					if s.deps.Logs != nil {
+						s.deps.Logs.Logger(domain.ScopeCloud115).WarnContext(ctx, "解析 Google Drive 目录失败",
+							"path", displayPath, "error", rerr.Error())
+					}
+					writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "读取 Google Drive 目录失败: " + rerr.Error(), Data: []any{}})
+					return
+				} else if dirItem != nil {
+					if !dirItem.IsDir {
+						cancel()
+						writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "读取 Google Drive 目录失败: 目标不是文件夹", Data: []any{}})
+						return
+					}
+					fid = strings.TrimSpace(dirItem.FileID)
+				}
+			}
+			remoteItems, err := s.deps.CloudGDrive.ListDir(listCtx, fid, displayPath)
+			cancel()
+			if err == nil {
+				items := make([]map[string]any, 0, len(remoteItems))
+				var cacheRecs []db.CloudFileCacheRecord
+				if s.deps.DB != nil && len(remoteItems) > 0 {
+					cacheRecs = make([]db.CloudFileCacheRecord, 0, len(remoteItems))
+				}
+				now := time.Now().UTC()
+				for _, it := range remoteItems {
+					kind := "file"
+					if it.IsDir {
+						kind = "dir"
+					}
+					name := strings.TrimSpace(it.Name)
+					itemPath := ""
+					if parentPathResolved {
+						if strings.TrimSpace(it.Path) != "" {
+							itemPath = cleanCloudDisplayPath(it.Path)
+						} else if name != "" {
+							if displayPath == "/" {
+								itemPath = "/" + name
+							} else {
+								itemPath = cleanCloudDisplayPath(displayPath + "/" + name)
+							}
+						}
+						if name == "" && itemPath != "" {
+							name = filepath.Base(itemPath)
+						}
+					} else if name == "" && strings.TrimSpace(it.Path) != "" {
+						name = filepath.Base(cleanCloudDisplayPath(it.Path))
+					}
+					ext := ""
+					if !it.IsDir {
+						ext = strings.TrimPrefix(filepath.Ext(name), ".")
+					}
+					var modTS int64
+					if !it.ModifiedAt.IsZero() {
+						modTS = it.ModifiedAt.Unix()
+					}
+					if parentPathResolved && itemPath != "" && itemPath != "/" && s.deps.DB != nil {
+						if fileID := strings.TrimSpace(it.FileID); fileID != "" {
+							cacheRecs = append(cacheRecs, db.CloudFileCacheRecord{
+								StorageSlug:  "gdrive",
+								RemoteFileID: fileID,
+								ParentCID:    it.ParentID,
+								CloudPath:    itemPath,
+								FileSize:     it.Size,
+								IsDir:        it.IsDir,
+								UpdatedAt:    now,
+							})
+						}
+					}
+					items = append(items, map[string]any{
+						"storage":     "gdrive",
+						"type":        kind,
+						"path":        itemPath,
+						"name":        name,
+						"basename":    name,
+						"extension":   ext,
+						"fileid":      it.FileID,
+						"size":        it.Size,
+						"modify_time": modTS,
+					})
+				}
+				s.flushCloudFileCacheBatch(ctx, "gdrive", cacheRecs)
+				writeJSON(w, http.StatusOK, items)
+				return
+			}
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeCloud115).WarnContext(ctx, "实时读取 Google Drive 目录失败",
+					"path", displayPath, "fileid", fid, "error", err.Error())
+			}
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "读取 Google Drive 目录失败: " + err.Error(), Data: []any{}})
+			return
+		}
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+
 	if storage == "u115" {
 		ctx := r.Context()
 		rawTrimPath := strings.TrimSpace(req.Path)
@@ -9591,6 +9944,22 @@ func (s *Server) handleStorageMkdir(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "光鸭云盘目录创建成功"})
 		return
 	}
+	if storage == "gdrive" {
+		if target == "" {
+			writeDetailError(w, http.StatusBadRequest, "非法目录路径")
+			return
+		}
+		if s.deps.CloudGDrive == nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "Google Drive 客户端未初始化"})
+			return
+		}
+		if _, err := s.deps.CloudGDrive.EnsureFolder(r.Context(), target); err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "Google Drive 目录创建成功"})
+		return
+	}
 	if storage == "u115" {
 		if target == "" {
 			writeDetailError(w, http.StatusBadRequest, "非法目录路径")
@@ -9618,7 +9987,7 @@ func (s *Server) handleStorageMkdir(w http.ResponseWriter, r *http.Request) {
 			Warn:       true,
 			Reason:     "api_token_local_forbidden",
 		})
-		writeStorageOpError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya），禁止对本地存储执行创建目录操作")
+		writeStorageOpError(w, http.StatusForbidden, "出于安全限制，API_TOKEN 仅允许操作云盘存储（u115/u139/guangya/gdrive），禁止对本地存储执行创建目录操作")
 		return
 	}
 	safeTarget, status, msg := s.validateSafeLocalStoragePath(target, false, false)
@@ -9841,6 +10210,8 @@ func (s *Server) handleStorageUsage(w http.ResponseWriter, r *http.Request) {
 		name = "u139"
 	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
 		name = "guangya"
+	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘":
+		name = "gdrive"
 	default:
 		cfgType, exists := s.lookupConfiguredStorageType(r.Context(), rawName)
 		if !exists {
@@ -9859,10 +10230,54 @@ func (s *Server) handleStorageUsage(w http.ResponseWriter, r *http.Request) {
 			name = "u139"
 		case "guangya", "guangyapan", "uguangya", "gyp", "gy":
 			name = "guangya"
+		case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘":
+			name = "gdrive"
 		default:
 			writeJSON(w, http.StatusOK, map[string]any{"total": 0, "available": 0, "used": 0, "configured": true})
 			return
 		}
+	}
+	if name == "gdrive" {
+		if s.deps.CloudGDrive != nil && s.deps.CloudGDrive.HasAuth() {
+			uCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			info, err := s.deps.CloudGDrive.QuotaCached(uCtx)
+			cancel()
+			if err == nil && info != nil {
+				snap := s.deps.CloudGDrive.SnapshotCredential()
+				email := info.UserEmail
+				if email == "" {
+					email = snap.UserEmail
+				}
+				uname := info.UserDisplayName
+				if uname == "" {
+					uname = snap.UserDisplayName
+				}
+				totalFmt := "无限制"
+				remainFmt := "无限制"
+				if !info.Unlimited && info.TotalBytes > 0 {
+					totalFmt = formatGuangyaBytes(info.TotalBytes)
+					remainFmt = formatGuangyaBytes(info.FreeBytes)
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"configured":        true,
+					"total":             info.TotalBytes,
+					"available":         info.FreeBytes,
+					"used":              info.UsedBytes,
+					"unlimited":         info.Unlimited,
+					"total_format":      totalFmt,
+					"used_format":       formatGuangyaBytes(info.UsedBytes),
+					"remain_format":     remainFmt,
+					"user_name":         uname,
+					"user_email_masked": cloudgdrive.MaskEmail(email),
+					"auth_mode":         snap.NormalizedAuthMode(),
+					"drive_name":        snap.DriveName,
+					"updated_at":        snap.UpdatedAt,
+				})
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"total": 0, "available": 0, "used": 0, "configured": false})
+		return
 	}
 	if name == "guangya" {
 		if s.deps.CloudGuangya != nil && s.deps.CloudGuangya.HasAuth() {
@@ -11393,6 +11808,7 @@ func (s *Server) resolveManualItemFileSize(
 	preloadedU115 map[string][]cloud115.FileItem,
 	preloadedU139 map[string][]cloud139.FileItem,
 	preloadedGuangya map[string][]cloudguangya.FileItem,
+	preloadedGDrive map[string][]cloudgdrive.FileItem,
 ) (int64, bool) {
 	stName := normalizeManualStorageSlug(it.Storage)
 	if stName == "" || stName == "local" {
@@ -11450,6 +11866,20 @@ func (s *Server) resolveManualItemFileSize(
 		if s.deps.CloudGuangya != nil {
 			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			ci, err := s.deps.CloudGuangya.GetItemStrict(qCtx, normPath)
+			cancel()
+			if err == nil && ci != nil && !ci.IsDir {
+				return ci.Size, true
+			}
+		}
+	} else if stName == "gdrive" {
+		for _, ci := range preloadedGDrive[normDir] {
+			if !ci.IsDir && (strings.EqualFold(ci.Name, base) || (it.FileID != "" && ci.FileID == it.FileID)) {
+				return ci.Size, true
+			}
+		}
+		if s.deps.CloudGDrive != nil {
+			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			ci, err := s.deps.CloudGDrive.GetItemStrict(qCtx, normPath)
 			cancel()
 			if err == nil && ci != nil && !ci.IsDir {
 				return ci.Size, true
@@ -11558,6 +11988,9 @@ func resolveManualTransferMode(srcStorage, destStorage, rawMode string) chain.Tr
 			}
 			return chain.TransferModeLocalUploadGuangya
 		}
+		if normDest == "gdrive" {
+			return chain.TransferModeLocalUploadGDrive
+		}
 		if rawMode == "rapid_115" {
 			return chain.TransferModeLocalRapid115
 		}
@@ -11582,6 +12015,8 @@ func resolveManualTransferMode(srcStorage, destStorage, rawMode string) chain.Tr
 		return chain.TransferModeLocalUploadGuangya
 	case "rapid_guangya":
 		return chain.TransferModeLocalRapidGuangya
+	case "upload_gdrive":
+		return chain.TransferModeLocalUploadGDrive
 	case "cloud_rename_move":
 		return chain.TransferModeCloud115Move
 	default:
@@ -11631,6 +12066,8 @@ func normalizeManualStorageSlug(raw string) string {
 		return "u139"
 	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
 		return "guangya"
+	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘":
+		return "gdrive"
 	default:
 		return s
 	}
@@ -12307,7 +12744,8 @@ func isManualCloudUploadOrRapidMode(mode chain.TransferMode) bool {
 	switch mode {
 	case chain.TransferModeLocalUpload115, chain.TransferModeLocalRapid115,
 		chain.TransferModeLocalUpload139, chain.TransferModeLocalRapid139,
-		chain.TransferModeLocalUploadGuangya, chain.TransferModeLocalRapidGuangya:
+		chain.TransferModeLocalUploadGuangya, chain.TransferModeLocalRapidGuangya,
+		chain.TransferModeLocalUploadGDrive:
 		return true
 	default:
 		return false
@@ -12322,6 +12760,8 @@ func cloudStorageSlugAliases(normSlug string) []string {
 		return []string{"u139", "139", "139yun", "cloud139", "mobile139"}
 	case "guangya":
 		return []string{"guangya", "guangyapan", "uguangya", "gyp", "gy"}
+	case "gdrive":
+		return []string{"gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘"}
 	default:
 		s := strings.ToLower(strings.TrimSpace(normSlug))
 		if s == "" {

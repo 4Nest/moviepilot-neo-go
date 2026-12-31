@@ -1034,7 +1034,7 @@ func applyMatchedStrmToTransferHistoryView(r *TransferHistoryView, rec *domain.S
 			r.Size = rec.FileSize
 		}
 	}
-	if ds := normalizeStorageSlug(r.DestStorage); ds == "u115" || ds == "u139" || ds == "guangya" {
+	if ds := normalizeStorageSlug(r.DestStorage); ds == "u115" || ds == "u139" || ds == "guangya" || ds == "gdrive" {
 		r.CloudUploaded = true
 	}
 }
@@ -1721,12 +1721,12 @@ type SucceededSrcTransferSummary struct {
 func isCloudTransferHistoryRow(mode, destStorage string) bool {
 	ds := normalizeStorageSlug(destStorage)
 	switch ds {
-	case "u115", "115", "cloud115", "u139", "139", "cloud139", "guangya", "alipan":
+	case "u115", "115", "cloud115", "u139", "139", "cloud139", "guangya", "gdrive", "alipan":
 		return true
 	}
 	m := strings.ToLower(strings.TrimSpace(mode))
 	switch m {
-	case "upload_115", "rapid_115", "upload_139", "rapid_139", "upload_guangya", "rapid_guangya", "cloud_rename_move":
+	case "upload_115", "rapid_115", "upload_139", "rapid_139", "upload_guangya", "rapid_guangya", "upload_gdrive", "cloud_rename_move":
 		return true
 	}
 	return false

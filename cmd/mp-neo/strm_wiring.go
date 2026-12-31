@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloudgdrive"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloudguangya"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -219,17 +221,26 @@ func normalizeAuditCloudPath(raw string) string {
 //   - 若旧 RemoteFileID 已迁往他处且原路径无文件 -> 返回 Exists=false, Reason="stale_moved"；
 //   - 若云端原路径存在合法非目录文件（含同路径覆盖上传导致 FileID / PickCode 变更）-> 返回 Exists=true 及最新 NewRemoteFileID / NewPickCode，
 //     触发 PlayHealth / Auditor 原地原子自愈重建 .strm，严禁把同路径覆写误删为死链。
-func firstGuangyaClient(extra []*cloudguangya.Client) *cloudguangya.Client {
-	for _, c := range extra {
-		if c != nil {
-			return c
+func extractExtraCloudClients(extra []any) (*cloudguangya.Client, *cloudgdrive.Client) {
+	var gy *cloudguangya.Client
+	var gd *cloudgdrive.Client
+	for _, item := range extra {
+		switch v := item.(type) {
+		case *cloudguangya.Client:
+			if v != nil && gy == nil {
+				gy = v
+			}
+		case *cloudgdrive.Client:
+			if v != nil && gd == nil {
+				gd = v
+			}
 		}
 	}
-	return nil
+	return gy, gd
 }
 
-func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool, guangyaClients ...*cloudguangya.Client) strm.CloudExistenceCheckerEx {
-	cloudGuangyaClient := firstGuangyaClient(guangyaClients)
+func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool, extraClouds ...any) strm.CloudExistenceCheckerEx {
+	cloudGuangyaClient, cloudGDriveClient := extractExtraCloudClients(extraClouds)
 	return func(ctx context.Context, rec *domain.StrmRecord) (strm.CloudExistenceResult, error) {
 		if rec == nil {
 			return strm.CloudExistenceResult{Exists: false}, nil
@@ -375,6 +386,73 @@ func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, c
 			return strm.CloudExistenceResult{Exists: true}, nil
 		}
 
+		// Google Drive 存在性核验：优先按 fileId O(1) 调 GetFileDetail，缺失或路径漂移时再回退 GetItemStrict
+		if slug == "gdrive" {
+			if cloudGDriveClient == nil || !cloudGDriveClient.HasAuth() {
+				if driftedInCache {
+					return strm.CloudExistenceResult{Exists: false, Reason: "stale_moved"}, nil
+				}
+				return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, nil
+			}
+			if rec.RemoteFileID != "" {
+				det, derr := cloudGDriveClient.GetFileDetail(ctx, rec.RemoteFileID)
+				if derr == nil && det != nil && !det.IsDir {
+					realPath := normalizeAuditCloudPath(det.Path)
+					if wantPath == "" || realPath == "" || realPath == wantPath {
+						if database != nil && rec.CloudPath != "" {
+							_ = database.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
+								StorageSlug:  "gdrive",
+								RemoteFileID: det.FileID,
+								ParentCID:    strings.TrimSpace(det.ParentID),
+								CloudPath:    rec.CloudPath,
+								IsDir:        false,
+								FileSize:     det.Size,
+							})
+						}
+						return strm.CloudExistenceResult{
+							Exists:          true,
+							NewRemoteFileID: det.FileID,
+						}, nil
+					}
+					driftedInCache = true
+				} else if errors.Is(derr, cloudgdrive.ErrNotFound) && rec.CloudPath == "" {
+					return strm.CloudExistenceResult{Exists: false}, nil
+				}
+			}
+			if rec.CloudPath != "" {
+				item, err := cloudGDriveClient.GetItemStrict(ctx, rec.CloudPath)
+				if err != nil {
+					if errors.Is(err, cloudgdrive.ErrNotFound) {
+						reason := ""
+						if driftedInCache {
+							reason = "stale_moved"
+						}
+						return strm.CloudExistenceResult{Exists: false, Reason: reason}, nil
+					}
+					return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, err
+				}
+				if item == nil || item.IsDir {
+					return strm.CloudExistenceResult{Exists: false}, nil
+				}
+				newFID := strings.TrimSpace(item.FileID)
+				if database != nil && newFID != "" {
+					_ = database.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
+						StorageSlug:  "gdrive",
+						RemoteFileID: newFID,
+						ParentCID:    strings.TrimSpace(item.ParentID),
+						CloudPath:    rec.CloudPath,
+						IsDir:        false,
+						FileSize:     item.Size,
+					})
+				}
+				return strm.CloudExistenceResult{
+					Exists:          true,
+					NewRemoteFileID: newFID,
+				}, nil
+			}
+			return strm.CloudExistenceResult{Exists: true}, nil
+		}
+
 		if cloudClient == nil || (!cloudClient.HasOpenAPIChannel() && !cloudClient.HasCookieChannel()) {
 			if driftedInCache {
 				return strm.CloudExistenceResult{Exists: false, Reason: "stale_moved"}, nil
@@ -442,8 +520,8 @@ func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, c
 	}
 }
 
-func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool, guangyaClients ...*cloudguangya.Client) strm.CloudExistenceChecker {
-	ex := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, cacheFirst, guangyaClients...)
+func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool, extraClouds ...any) strm.CloudExistenceChecker {
+	ex := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, cacheFirst, extraClouds...)
 	return func(ctx context.Context, rec *domain.StrmRecord) (bool, string, error) {
 		res, err := ex(ctx, rec)
 		return res.Exists, res.NewPickCode, err
@@ -453,8 +531,8 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, clo
 // newBatchCloudExistenceChecker 为全盘 STRM 审计构建按批次查询 cloud_file_cache 的云端存在性校验器：
 // 仅按当前批次（<=500 条）涉及的存储与 remote_file_id / cloud_path 分批查库，巡检完该批即释放，避免全量加载十万级大 map；
 // 同时校验 cloud_path 规范化一致性，精准识别共享 remote_file_id 的过期旧路径死链（stale_moved）以及同路径覆写更换 FileID 的原地自愈。
-func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, guangyaClients ...*cloudguangya.Client) strm.CloudBatchExistenceChecker {
-	fallbackEx := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, true, guangyaClients...)
+func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, extraClouds ...any) strm.CloudBatchExistenceChecker {
+	fallbackEx := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, true, extraClouds...)
 	return func(ctx context.Context, entries []domain.StrmAuditEntry) ([]strm.CloudBatchCheckResult, error) {
 		results := make([]strm.CloudBatchCheckResult, len(entries))
 		if len(entries) == 0 {
@@ -578,9 +656,40 @@ func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client
 	}
 }
 
-func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, logger *slog.Logger, guangyaClients ...*cloudguangya.Client) *strm.Generator {
-	cloudGuangyaClient := firstGuangyaClient(guangyaClients)
+func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, logger *slog.Logger, extraClouds ...any) *strm.Generator {
+	cloudGuangyaClient, cloudGDriveClient := extractExtraCloudClients(extraClouds)
 	lister := func(ctx context.Context, storageSlug, cid, cloudPath string) ([]strm.CloudEntry, error) {
+		if normalizeCloudStorageSlug(storageSlug) == "gdrive" {
+			if cloudGDriveClient == nil {
+				return nil, fmt.Errorf("Google Drive 客户端未初始化")
+			}
+			normPath := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(cloudPath), "/"))
+			if strings.TrimSpace(cid) == "0" && normPath == "/" {
+				cid = ""
+			}
+			items, err := cloudGDriveClient.ListDir(ctx, cid, cloudPath)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]strm.CloudEntry, 0, len(items))
+			for _, it := range items {
+				var modTS int64
+				if !it.ModifiedAt.IsZero() {
+					modTS = it.ModifiedAt.Unix()
+				}
+				out = append(out, strm.CloudEntry{
+					FileID:     it.FileID,
+					ParentCID:  it.ParentID,
+					Name:       it.Name,
+					Path:       it.Path,
+					SHA1:       it.MD5,
+					Size:       it.Size,
+					IsDir:      it.IsDir,
+					ModifyTime: modTS,
+				})
+			}
+			return out, nil
+		}
 		if normalizeCloudStorageSlug(storageSlug) == "guangya" {
 			if cloudGuangyaClient == nil {
 				return nil, fmt.Errorf("光鸭云盘客户端未初始化")
@@ -663,6 +772,19 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 		return out, nil
 	}
 	resolver := func(ctx context.Context, storageSlug, cloudPath string) (string, error) {
+		if normalizeCloudStorageSlug(storageSlug) == "gdrive" {
+			if cloudGDriveClient == nil {
+				return "", fmt.Errorf("Google Drive 客户端未初始化")
+			}
+			item, err := cloudGDriveClient.GetItemStrict(ctx, cloudPath)
+			if err != nil {
+				return "", err
+			}
+			if item == nil {
+				return "", fmt.Errorf("Google Drive 目录不存在: %s", cloudPath)
+			}
+			return item.FileID, nil
+		}
 		if normalizeCloudStorageSlug(storageSlug) == "guangya" {
 			if cloudGuangyaClient == nil {
 				return "", fmt.Errorf("光鸭云盘客户端未初始化")
@@ -793,8 +915,54 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 			}
 			return out, nil
 		}
+		if normSlug == domain.CloudSlugGDrive {
+			if cloudGDriveClient == nil || !cloudGDriveClient.HasAuth() {
+				return nil, fmt.Errorf("Google Drive 客户端未初始化或未授权")
+			}
+			items, err := cloudGDriveClient.ExportCloudTree(ctx, cid, cloudRoot)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]strm.CloudEntry, 0, len(items))
+			cacheRecs := make([]db.CloudFileCacheRecord, 0, len(items))
+			for _, it := range items {
+				out = append(out, strm.CloudEntry{
+					FileID:     it.FileID,
+					ParentCID:  it.ParentID,
+					Name:       it.Name,
+					Path:       it.Path,
+					SHA1:       it.SHA1,
+					Size:       it.Size,
+					IsDir:      it.IsDir,
+					ModifyTime: it.ModifyTime,
+				})
+				if it.FileID != "" && it.Path != "" {
+					cacheRecs = append(cacheRecs, db.CloudFileCacheRecord{
+						StorageSlug:  domain.CloudSlugGDrive,
+						RemoteFileID: it.FileID,
+						ParentCID:    it.ParentID,
+						CloudPath:    it.Path,
+						SHA1:         it.SHA1,
+						IsDir:        it.IsDir,
+						FileSize:     it.Size,
+					})
+				}
+			}
+			if database != nil && len(cacheRecs) > 0 {
+				const batchChunk = 500
+				for start := 0; start < len(cacheRecs); start += batchChunk {
+					end := min(start+batchChunk, len(cacheRecs))
+					_ = database.UpsertCloudFileCacheBatch(ctx, cacheRecs[start:end])
+				}
+			}
+			if logger != nil {
+				logger.InfoContext(ctx, fmt.Sprintf("Google Drive 目录树导出完成：items=%d cloudRoot=%s", len(out), cloudRoot),
+					"items", len(out), "cloud_root", cloudRoot)
+			}
+			return out, nil
+		}
 		if normSlug != domain.CloudSlug115 || cloudClient == nil {
-			return nil, fmt.Errorf("目录树同步当前仅支持 115 与光鸭云盘")
+			return nil, fmt.Errorf("目录树同步当前支持 115、光鸭云盘与 Google Drive")
 		}
 		paths, err := cloudClient.ExportDirTree(ctx, cid)
 		if err != nil {
@@ -1658,17 +1826,18 @@ func runPendingMediaInfoBackfill(
 	cloud139Client *cloud139.Client,
 	maxBatch int,
 	logger *slog.Logger,
-	guangyaClients ...*cloudguangya.Client,
+	extraClouds ...any,
 ) (probed int, failed int) {
 	if database == nil || prober == nil {
 		return 0, 0
 	}
-	cloudGuangyaClient := firstGuangyaClient(guangyaClients)
+	cloudGuangyaClient, cloudGDriveClient := extractExtraCloudClients(extraClouds)
 	has115 := cloudClient != nil && (cloudClient.HasOpenAPIChannel() || cloudClient.HasCookieChannel())
 	has139 := cloud139Client != nil && cloud139Client.HasAuth()
 	hasGuangya := cloudGuangyaClient != nil && cloudGuangyaClient.HasAuth()
+	hasGDrive := cloudGDriveClient != nil && cloudGDriveClient.HasAuth()
 
-	availableSlugs := make([]string, 0, 12)
+	availableSlugs := make([]string, 0, 20)
 	if has115 && !cloudClient.GuardState(ctx, "u115").Tripped {
 		availableSlugs = append(availableSlugs, "u115", "115")
 	}
@@ -1677,6 +1846,9 @@ func runPendingMediaInfoBackfill(
 	}
 	if hasGuangya && !cloudGuangyaClient.GuardState(ctx, "guangya").Tripped {
 		availableSlugs = append(availableSlugs, "guangya", "guangyapan", "uguangya", "gyp", "gy")
+	}
+	if hasGDrive && !cloudGDriveClient.GuardState(ctx, "gdrive").Tripped {
+		availableSlugs = append(availableSlugs, "gdrive", "googledrive", "google_drive", "google-drive", "gd")
 	}
 	if len(availableSlugs) == 0 {
 		return 0, 0
@@ -1687,8 +1859,8 @@ func runPendingMediaInfoBackfill(
 		return 0, 0
 	}
 
-	// 按云盘分池并发探测：115 保持单并发严格护风控，移动云盘(139)与光鸭云盘各启用最多 4 并发满速补全，三云互不阻塞
-	bySlug := make(map[string][]domain.StrmRecord, 3)
+	// 按云盘分池并发探测：115 保持单并发严格护风控，移动云盘(139)/光鸭/Google Drive 各启用最多 4 并发满速补全，四云互不阻塞
+	bySlug := make(map[string][]domain.StrmRecord, 4)
 	for i := range pending {
 		rec := pending[i]
 		slug := normalizeCloudStorageSlug(rec.StorageSlug)
@@ -1739,6 +1911,10 @@ func runPendingMediaInfoBackfill(
 							}
 						case domain.CloudSlugGuangya:
 							if !hasGuangya || cloudGuangyaClient.GuardState(ctx, domain.CloudSlugGuangya).Tripped {
+								return
+							}
+						case domain.CloudSlugGDrive:
+							if !hasGDrive || cloudGDriveClient.GuardState(ctx, domain.CloudSlugGDrive).Tripped {
 								return
 							}
 						default:

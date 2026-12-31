@@ -37,6 +37,7 @@ const (
 	TransferModeLocalUpload139    TransferMode = "upload_139"        // 本地文件分片上传移动云盘 + 5ms MediaInfo 缓存 + 原子 STRM
 	TransferModeLocalRapidGuangya TransferMode = "rapid_guangya"     // 本地文件命中光鸭云盘秒传 + 5ms MediaInfo 缓存 + 原子 STRM
 	TransferModeLocalUploadGuangya TransferMode = "upload_guangya"   // 本地文件分片上传光鸭云盘 + 5ms MediaInfo 缓存 + 原子 STRM
+	TransferModeLocalUploadGDrive  TransferMode = "upload_gdrive"    // 本地文件断点续传上传 Google Drive + 5ms MediaInfo 缓存 + 原子 STRM
 	TransferModeCloud115Move      TransferMode = "cloud_rename_move" // 云端中转目录：先云端改名(含伴生字幕) -> 后秒移 -> 原子 STRM
 )
 
@@ -63,6 +64,8 @@ func ParseTransferMode(raw string) (TransferMode, bool) {
 		return TransferModeLocalRapidGuangya, true
 	case "upload_guangya":
 		return TransferModeLocalUploadGuangya, true
+	case "upload_gdrive":
+		return TransferModeLocalUploadGDrive, true
 	case "cloud_rename_move":
 		return TransferModeCloud115Move, true
 	default:
@@ -70,13 +73,22 @@ func ParseTransferMode(raw string) (TransferMode, bool) {
 	}
 }
 
-// IsSupportedTransferStorage 判断存储标识是否属于已支持的本地或云盘存储（local / u115 / u139 / guangya 及官方别名）。
+// IsSupportedTransferStorage 判断存储标识是否属于已支持的本地或云盘存储（local / u115 / u139 / guangya / gdrive 及官方别名）。
 func IsSupportedTransferStorage(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" || s == "local" {
 		return true
 	}
 	return isCloudStorageName(s)
+}
+
+func cloudSupportsRapidUpload(storageSlug string) bool {
+	switch normalizeCloudStorageName(storageSlug) {
+	case "u115", "u139", "guangya":
+		return true
+	default:
+		return false
+	}
 }
 
 func cloudUploadModesForStorageStrict(storageSlug string) (uploadMode, rapidMode TransferMode, ok bool) {
@@ -87,6 +99,9 @@ func cloudUploadModesForStorageStrict(storageSlug string) (uploadMode, rapidMode
 		return TransferModeLocalUpload139, TransferModeLocalRapid139, true
 	case "guangya":
 		return TransferModeLocalUploadGuangya, TransferModeLocalRapidGuangya, true
+	case "gdrive":
+		// Google Drive 无秒传能力，统一收口到 resumable 上传管线
+		return TransferModeLocalUploadGDrive, TransferModeLocalUploadGDrive, true
 	default:
 		return "", "", false
 	}
@@ -107,6 +122,8 @@ func cloudStorageForUploadMode(mode TransferMode) string {
 		return "u139"
 	case TransferModeLocalUploadGuangya, TransferModeLocalRapidGuangya:
 		return "guangya"
+	case TransferModeLocalUploadGDrive:
+		return "gdrive"
 	default:
 		return ""
 	}
@@ -116,7 +133,8 @@ func isCloudUploadOrRapidMode(mode TransferMode) bool {
 	switch mode {
 	case TransferModeLocalUpload115, TransferModeLocalRapid115,
 		TransferModeLocalUpload139, TransferModeLocalRapid139,
-		TransferModeLocalUploadGuangya, TransferModeLocalRapidGuangya:
+		TransferModeLocalUploadGuangya, TransferModeLocalRapidGuangya,
+		TransferModeLocalUploadGDrive:
 		return true
 	default:
 		return false
@@ -1979,18 +1997,21 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		task.FileSize = fileSize
 
 		progressExec, supportsOpts := c.deps.CloudExec.(CloudProgressTransferExecutor)
-		shouldDelay := policy.NonRapidStrategy == domain.NonRapidDelayThenUpload &&
+		supportsRapid := cloudSupportsRapidUpload(storageSlug)
+		shouldDelay := supportsRapid &&
+			policy.NonRapidStrategy == domain.NonRapidDelayThenUpload &&
 			policy.DelayUploadSeconds > 0 &&
 			(policy.SmallFileThresholdMB <= 0 || fileSize >= int64(policy.SmallFileThresholdMB)*1024*1024)
-		rapidOnly := policy.NonRapidStrategy == domain.NonRapidRapidOnly
+		rapidOnly := supportsRapid && policy.NonRapidStrategy == domain.NonRapidRapidOnly
 
 		cloudName := cloudStorageDisplayName(storageSlug)
 		cloudPrefix := cloudStorageLabelPrefix(storageSlug)
 		progressCb := c.makeUploadProgressCallback(trackKey, trackToken, storageSlug)
 
 		// 支持秒传独立探测时：若配置了延迟上传、仅秒传或前端异步上传，则先同步极速检测秒传！
+		// Google Drive 不支持秒传，直接跳过秒传探测进入断点续传上传管线。
 		var syncUploadBackup *cloudUploadBackupState
-		if supportsOpts && (policy.CheckInstantUpload || rapidOnly || shouldDelay || task.AsyncUpload) {
+		if supportsOpts && supportsRapid && (policy.CheckInstantUpload || rapidOnly || shouldDelay || task.AsyncUpload) {
 			rapidStart := time.Now()
 			if c.deps.Logger != nil {
 				c.deps.Logger.InfoContext(ctx, fmt.Sprintf("开始校验%s秒传：%s → %s", cloudPrefix, srcBase, cloudPath),
@@ -3323,6 +3344,8 @@ func cloudStorageDisplayName(storage string) string {
 		return "移动云盘"
 	case "guangya":
 		return "光鸭云盘"
+	case "gdrive":
+		return "Google Drive"
 	default:
 		return "115"
 	}
@@ -3334,6 +3357,8 @@ func cloudStorageLeadLabel(storage string) string {
 		return "移动云盘"
 	case "guangya":
 		return "光鸭云盘"
+	case "gdrive":
+		return "Google Drive "
 	default:
 		return "115 "
 	}
@@ -3345,6 +3370,8 @@ func cloudStorageTailLabel(storage string) string {
 		return "移动云盘"
 	case "guangya":
 		return "光鸭云盘"
+	case "gdrive":
+		return " Google Drive"
 	default:
 		return " 115"
 	}
@@ -3356,6 +3383,8 @@ func cloudStorageLabelPrefix(storage string) string {
 		return "移动云盘"
 	case "guangya":
 		return "光鸭云盘"
+	case "gdrive":
+		return " Google Drive "
 	default:
 		return " 115 "
 	}
@@ -3384,12 +3413,17 @@ func formatTransferModeCN(mode TransferMode, storage ...string) string {
 		return "光鸭云盘秒传"
 	case TransferModeLocalUploadGuangya:
 		return "光鸭云盘上传"
+	case TransferModeLocalUploadGDrive:
+		return "Google Drive 上传"
 	case TransferModeLocalRapid115:
 		if norm == "u139" {
 			return "移动云盘秒传"
 		}
 		if norm == "guangya" {
 			return "光鸭云盘秒传"
+		}
+		if norm == "gdrive" {
+			return "Google Drive 上传"
 		}
 		return "115 秒传"
 	case TransferModeLocalUpload115:
@@ -3399,6 +3433,9 @@ func formatTransferModeCN(mode TransferMode, storage ...string) string {
 		if norm == "guangya" {
 			return "光鸭云盘上传"
 		}
+		if norm == "gdrive" {
+			return "Google Drive 上传"
+		}
 		return "115 上传"
 	case TransferModeCloud115Move:
 		if norm == "u139" {
@@ -3406,6 +3443,9 @@ func formatTransferModeCN(mode TransferMode, storage ...string) string {
 		}
 		if norm == "guangya" {
 			return "光鸭云盘整理"
+		}
+		if norm == "gdrive" {
+			return "Google Drive 整理"
 		}
 		return "115 云端整理"
 	default:
@@ -3427,6 +3467,8 @@ func (c *TransferChain) makeUploadProgressCallback(trackKey string, trackToken u
 					at.StageLabel = "计算 SHA256 摘要"
 				case "guangya":
 					at.StageLabel = "计算 MD5/GCID 摘要"
+				case "gdrive":
+					at.StageLabel = "准备断点续传校验"
 				default:
 					at.StageLabel = "计算 SHA1 摘要"
 				}
@@ -3456,6 +3498,8 @@ func (c *TransferChain) makeUploadProgressCallback(trackKey string, trackToken u
 				at.State = "uploading"
 				if norm == "u139" || norm == "guangya" {
 					at.StageLabel = "正在上传至" + cloudName
+				} else if norm == "gdrive" {
+					at.StageLabel = "正在上传至 Google Drive"
 				} else {
 					at.StageLabel = "正在上传至 115"
 				}
@@ -4012,6 +4056,8 @@ func (c *TransferChain) runAsyncCloud115Upload(
 				at.StageLabel = "正在上传至移动云盘"
 			case "guangya":
 				at.StageLabel = "正在上传至光鸭云盘"
+			case "gdrive":
+				at.StageLabel = "正在上传至 Google Drive"
 			default:
 				at.StageLabel = "正在上传至 115"
 			}
@@ -4277,7 +4323,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	if isCloudRapidMode(task.Mode) && task.NonRapidStrategyOverride == "" {
 		policy.NonRapidStrategy = domain.NonRapidRapidOnly
 	}
-	rapidOnly := policy.NonRapidStrategy == domain.NonRapidRapidOnly
+	rapidOnly := cloudSupportsRapidUpload(storageSlug) && policy.NonRapidStrategy == domain.NonRapidRapidOnly
 
 	cloudName := cloudStorageDisplayName(storageSlug)
 	task.FileSize = totalBytes
@@ -4600,7 +4646,7 @@ func (c *TransferChain) deleteReplacedHistoryIDs(ctx context.Context, replaceLog
 
 func isCloudStorageName(storage string) bool {
 	s := normalizeCloudStorageName(storage)
-	return s == "u115" || s == "u139" || s == "guangya"
+	return s == "u115" || s == "u139" || s == "guangya" || s == "gdrive"
 }
 
 func normalizeCloudStorageName(storage string) string {
@@ -4612,6 +4658,8 @@ func normalizeCloudStorageName(storage string) string {
 		return "u139"
 	case "guangya", "guangyapan", "uguangya", "gyp", "gy":
 		return "guangya"
+	case "gdrive", "googledrive", "google_drive", "google-drive", "google drive", "gd", "cloudgdrive", "谷歌云盘":
+		return "gdrive"
 	default:
 		return s
 	}
