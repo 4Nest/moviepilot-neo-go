@@ -184,6 +184,8 @@ const (
 	// HostFeatureDownloaderTransferWarningCode 表示 TransferTorrentResponse 通过可选 warning_code
 	// 结构化表达转种部分成功与文件勾选护栏告警语义。
 	HostFeatureDownloaderTransferWarningCode = "downloader.transfer.warning_code.v1"
+	// HostFeatureDownloaderFiles 表示宿主支持 POST /host/v1/downloaders/files 读取指定种子的文件清单（仅 qBittorrent，需 downloader:read）。
+	HostFeatureDownloaderFiles = "downloader.files.v1"
 	// HostFeatureEventDownloadAddedContext 表示 download.added 事件携带脱敏站点名、媒体类型、题材 ID 及规范媒体身份上下文（零额外阻塞 IO）。
 	HostFeatureEventDownloadAddedContext = "event.download_added.context.v1"
 	// HostFeatureEventDownloadAddedTitleFallback 表示 download.added 事件支持 title_is_fallback 标记，
@@ -480,6 +482,26 @@ type DownloaderSnapshot struct {
 	Error         string           `json:"error,omitempty"`
 }
 
+// DownloaderFilesRequest 请求宿主读取指定下载器种子的文件清单（仅用于路径独占/硬链接核对）。
+type DownloaderFilesRequest struct {
+	Downloader string `json:"downloader"`
+	Hash       string `json:"hash"`
+}
+
+// DownloaderFileItem 是下载器种子文件清单的受控投影，只保留索引、相对路径与大小。
+type DownloaderFileItem struct {
+	Index int    `json:"index"`
+	Name  string `json:"name"`
+	Size  int64  `json:"size"`
+}
+
+// DownloaderFilesResponse 是种子文件清单响应。
+type DownloaderFilesResponse struct {
+	Downloader string               `json:"downloader"`
+	Hash       string               `json:"hash"`
+	Files      []DownloaderFileItem `json:"files"`
+}
+
 // DeleteTorrentRequest 表示请求宿主通过下载器删除单个种子。
 //
 // AddedOn 为可选代际校验（能力标识 HostFeatureDownloaderDeleteGuard），用于避免扫描后同 hash 任务被删除重加时误删新任务：
@@ -613,6 +635,9 @@ type AddTorrentRequest struct {
 	// UploadLimitBytes / DownloadLimitBytes 为单种限速（字节/秒，0 或省略=不限制）。
 	UploadLimitBytes   int64 `json:"upload_limit_bytes,omitempty"`
 	DownloadLimitBytes int64 `json:"download_limit_bytes,omitempty"`
+	// SkipSystemTags 为 true 时宿主不向该种子附加系统必需标签（TORRENT_TAG）；
+	// 刷流 / 保种等不应进入自动整理与死种巡检的插件任务应置为 true。
+	SkipSystemTags bool `json:"skip_system_tags,omitempty"`
 }
 
 // AddTorrentResponse 是添加种子后的响应摘要。

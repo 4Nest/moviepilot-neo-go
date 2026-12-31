@@ -84,6 +84,12 @@ type DownloaderSyncChangesGateway interface {
 	SyncDownloaderChanges(ctx context.Context, req pluginsdk.SyncDownloaderChangesRequest) (*pluginsdk.SyncDownloaderChangesResponse, error)
 }
 
+// DownloaderFilesGateway 为 DownloaderGateway 的可选扩展子接口，
+// 提供下载器种子文件清单读取（仅 qBittorrent 支持，用于容量预演的文件路径独占核对）。
+type DownloaderFilesGateway interface {
+	ListDownloaderFiles(ctx context.Context, req pluginsdk.DownloaderFilesRequest) (*pluginsdk.DownloaderFilesResponse, error)
+}
+
 // DownloaderAwareSavePathValidator 为 DownloaderControlGateway 的可选标记接口：
 // 表示该实现内部自行承担下载器感知 save_path 完整校验（硬底线 + 默认 PathGuard + 白名单豁免），
 // Host Bridge 入口仅做基础词法与硬底线校验后交由实现结合下载器配置与快照裁决；

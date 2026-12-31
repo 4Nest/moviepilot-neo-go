@@ -617,6 +617,20 @@ func (c *HostClient) ListDownloaders(ctx context.Context) ([]DownloaderSnapshot,
 	return out.Downloaders, nil
 }
 
+// ListDownloaderFiles 读取指定下载器种子的文件清单（仅 qBittorrent 支持，需 downloader:read）。
+// 返回的只有索引、相对路径与大小，供刷流容量预演等场景做路径独占/硬链接核对。
+func (c *HostClient) ListDownloaderFiles(ctx context.Context, downloader, hash string) (*DownloaderFilesResponse, error) {
+	var out DownloaderFilesResponse
+	req := DownloaderFilesRequest{
+		Downloader: strings.TrimSpace(downloader),
+		Hash:       strings.TrimSpace(hash),
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/downloaders/files", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // requireHostFeature 探测宿主是否宣告指定静态能力特性，并在单次成功探测后于客户端生命周期内复用结果；
 // 探测失败（网络错误/5xx/不支持端点）时不缓存，并 fail-closed 返回错误，避免向旧宿主发出会触发危险默认行为的请求。
 func (c *HostClient) requireHostFeature(ctx context.Context, feature, actionDesc string) error {
@@ -1794,4 +1808,3 @@ func (c *HostClient) GetPlexAnnualStats(ctx context.Context, query PlexAnnualSta
 	}
 	return &out, nil
 }
-

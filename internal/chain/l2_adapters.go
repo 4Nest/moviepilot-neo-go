@@ -2456,7 +2456,8 @@ func (d *DownloaderDispatcherAdapter) ListActiveDownloads(ctx context.Context) (
 	var out []StalledDownloadItem
 	for _, name := range d.mgr.ListNames() {
 		items, err := d.mgr.ListTorrents(ctx, name, downloader.ListFilter{
-			Tags: d.mgr.RequiredTags(),
+			Tags:                d.mgr.RequiredTags(),
+			ExcludeTransferTags: true,
 		})
 		if err != nil {
 			continue

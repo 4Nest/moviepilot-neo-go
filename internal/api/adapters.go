@@ -955,6 +955,7 @@ var (
 	_ pluginhost.DownloaderAwareSavePathValidator = (*pluginDownloaderAdapter)(nil)
 	_ pluginhost.DownloaderHostPathBinder         = (*pluginDownloaderAdapter)(nil)
 	_ pluginhost.DownloaderLocalRootProvider      = (*pluginDownloaderAdapter)(nil)
+	_ pluginhost.DownloaderFilesGateway           = (*pluginDownloaderAdapter)(nil)
 )
 
 type pluginDownloaderAdapter struct {
@@ -1174,6 +1175,34 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 		out = append(out, snap)
 	}
 	return out, nil
+}
+
+// ListDownloaderFiles 读取指定下载器种子的文件清单（仅 qBittorrent 支持，供插件只读核对路径独占/硬链接）。
+func (a *pluginDownloaderAdapter) ListDownloaderFiles(ctx context.Context, req pluginsdk.DownloaderFilesRequest) (*pluginsdk.DownloaderFilesResponse, error) {
+	if a.dl == nil {
+		return nil, pluginhost.ErrDownloaderUnavailable
+	}
+	dlName := strings.TrimSpace(req.Downloader)
+	drv, err := a.dl.Get(dlName)
+	if err != nil || drv == nil {
+		return nil, fmt.Errorf("%w: 下载器 %s 不存在", pluginhost.ErrDownloaderNotFound, dlName)
+	}
+	if drv.Type() != downloader.TypeQBittorrent {
+		return nil, pluginhost.ErrDownloaderUnsupported
+	}
+	hash := strings.ToLower(strings.TrimSpace(req.Hash))
+	if hash == "" {
+		return nil, fmt.Errorf("缺少种子 hash")
+	}
+	files, err := drv.GetTorrentFiles(ctx, hash)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]pluginsdk.DownloaderFileItem, 0, len(files))
+	for _, f := range files {
+		out = append(out, pluginsdk.DownloaderFileItem{Index: f.Index, Name: f.Name, Size: f.Size})
+	}
+	return &pluginsdk.DownloaderFilesResponse{Downloader: dlName, Hash: hash, Files: out}, nil
 }
 
 // normalizePluginTorrentStateToken 将下载器状态字符串归一化为小写下划线形式，
@@ -2079,6 +2108,15 @@ func (a *pluginDownloaderAdapter) SyncDownloaderChanges(ctx context.Context, req
 	}, nil
 }
 
+// pluginAddTorrentTags 计算插件加种最终标签：默认合并系统必需标签（TORRENT_TAG）以便后续自动整理；
+// 插件声明 SkipSystemTags（如刷流 / 保种任务）时仅保留自身标签，避免被自动整理、死种巡检等系统任务接管。
+func pluginAddTorrentTags(dl *downloader.MultiManager, req pluginsdk.AddTorrentRequest) []string {
+	if req.SkipSystemTags {
+		return downloader.NormalizeTags(req.Tags)
+	}
+	return dl.MergeTorrentTags(req.Tags)
+}
+
 func (a *pluginDownloaderAdapter) AddTorrent(ctx context.Context, req pluginsdk.AddTorrentRequest, decodedTorrent []byte) (*pluginsdk.AddTorrentResponse, error) {
 	if a.dl == nil {
 		return nil, pluginhost.ErrDownloaderUnavailable
@@ -2103,7 +2141,7 @@ func (a *pluginDownloaderAdapter) AddTorrent(ctx context.Context, req pluginsdk.
 		FileName:     strings.TrimSpace(req.FileName),
 		SavePath:     cleanSavePath,
 		Category:     strings.TrimSpace(req.Category),
-		Tags:         a.dl.MergeTorrentTags(req.Tags),
+		Tags:         pluginAddTorrentTags(a.dl, req),
 		Paused:       req.Paused,
 		SkipChecking: req.SkipChecking,
 		AutoTMM:      req.AutoTMM,

@@ -65,6 +65,7 @@ var capabilityExactEndpoints = map[capabilityEndpointKey]capabilityEndpointMeta{
 	{http.MethodGet, "/host/v1/downloaders/changes"}:      {feature: HostFeatureDownloaderSyncChanges},
 	{http.MethodPost, "/host/v1/downloaders/add"}:         {feature: HostFeatureDownloaderControl},
 	{http.MethodPost, "/host/v1/downloaders/transfer"}:    {feature: HostFeatureDownloaderControl},
+	{http.MethodPost, "/host/v1/downloaders/files"}:       {feature: HostFeatureDownloaderFiles},
 	{http.MethodGet, "/host/v1/download/context"}:         {feature: HostFeatureDownloadContext},
 
 	// 外网代发 / 存储桥 / 受控存储删除

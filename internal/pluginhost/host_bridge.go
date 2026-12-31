@@ -352,6 +352,9 @@ func (m *Manager) HostFeatures() []string {
 		if _, ok := m.caps.Downloader.(DownloaderSyncChangesGateway); ok {
 			features = append(features, pluginsdk.HostFeatureDownloaderSyncChanges)
 		}
+		if _, ok := m.caps.Downloader.(DownloaderFilesGateway); ok {
+			features = append(features, pluginsdk.HostFeatureDownloaderFiles)
+		}
 	}
 	if m.caps.AnnualStats != nil {
 		features = append(features, pluginsdk.HostFeatureAnnualStats)
@@ -812,6 +815,52 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			Total:      total,
 			Truncated:  truncated,
 		})
+	}))
+
+	// 下载器种子文件清单（仅 qBittorrent 支持，复用 downloader:read 权限；只返回索引、相对路径与大小）
+	mux.HandleFunc("/host/v1/downloaders/files", withAuth(pluginsdk.PermDownloaderRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		if m.caps.Downloader == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: ErrDownloaderUnavailable.Error()})
+			return
+		}
+		gw, ok := m.caps.Downloader.(DownloaderFilesGateway)
+		if !ok || gw == nil {
+			writeDownloaderBridgeError(w, ErrDownloaderUnsupported)
+			return
+		}
+		var req pluginsdk.DownloaderFilesRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "请求体解析失败: " + err.Error()})
+			return
+		}
+		req.Downloader = strings.TrimSpace(req.Downloader)
+		req.Hash = strings.TrimSpace(req.Hash)
+		if req.Downloader == "" || req.Hash == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "downloader 与 hash 参数必填"})
+			return
+		}
+		resp, err := gw.ListDownloaderFiles(r.Context(), req)
+		if err != nil {
+			writeDownloaderBridgeError(w, err)
+			return
+		}
+		if resp == nil {
+			resp = &pluginsdk.DownloaderFilesResponse{Downloader: req.Downloader, Hash: strings.ToLower(req.Hash), Files: []pluginsdk.DownloaderFileItem{}}
+		}
+		if resp.Files == nil {
+			resp.Files = []pluginsdk.DownloaderFileItem{}
+		}
+		if strings.TrimSpace(resp.Downloader) == "" {
+			resp.Downloader = req.Downloader
+		}
+		if strings.TrimSpace(resp.Hash) == "" {
+			resp.Hash = strings.ToLower(req.Hash)
+		}
+		writeBridgeJSON(w, http.StatusOK, resp)
 	}))
 
 	// 下载器全局标签定义删除（仅 qBittorrent 支持，复用 downloader:write 权限，支持 unused_only 保护）

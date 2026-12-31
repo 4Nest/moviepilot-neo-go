@@ -161,6 +161,10 @@ func executeSiteFetchTorrent(ctx context.Context, provider SiteProfileProvider, 
 	if schemaLower == "mtorrent" && (downloadURL == "" || isMTorrentGenDlTokenPath(downloadURL)) {
 		return executeMTorrentSiteFetchTorrent(ctx, limiter, profile, torrentID, downloadURL, timeout, ua, secretList)
 	}
+	// 分支 1b：实验室 API 站点：下载端点仅接受 POST JSON 换票，返回的一次性签名地址再匿名 GET 拉取 .torrent
+	if schemaLower == "piggo" {
+		return executePiggoSiteFetchTorrent(ctx, limiter, profile, torrentID, downloadURL, timeout, ua, secretList)
+	}
 
 	// 解析站点 Web 主基址（以及可选的可信 API 基址）
 	webBase, err := parseValidatedSiteBaseURL(ctx, profile, false)
@@ -638,6 +642,263 @@ func executeMTorrentSiteFetchTorrent(
 		deferDNSToProxy: siteProfileUsesProxy(profile),
 	}
 	return downloadAndValidateSiteTorrent(ctx, limiter, profile, dlParsed, torrentID, timeout, step2Auth, allSecrets)
+}
+
+// executePiggoSiteFetchTorrent 处理 Piggo 实验室 API 站点的取种：
+// 1) 向 /v1/api/torrents/{id}/download-link 发起 POST JSON（仅携带 Authorization: Bearer API 令牌）；
+// 2) 解析响应 data.url（站点域名的一次性签名下载地址）；
+// 3) 匿名 GET 该地址拉取 .torrent（不复用换票凭据，临时链接与令牌均纳入脱敏列表）。
+func executePiggoSiteFetchTorrent(
+	ctx context.Context,
+	limiter SiteRateLimiter,
+	profile *SiteFetchProfile,
+	torrentID string,
+	downloadURL string,
+	timeout time.Duration,
+	ua string,
+	secretList []string,
+) (*pluginsdk.SiteFetchTorrentResponse, error) {
+	apiAuthHeader, apiAuthValue, authErr := resolveSiteAPIAuth(profile)
+	if authErr != nil {
+		return nil, authErr
+	}
+	apiBase, err := parseValidatedSiteBaseURL(ctx, profile, true)
+	if err != nil {
+		return nil, err
+	}
+	genEndpoint, resolvedID, endpointErr := buildPiggoDownloadLinkEndpoint(apiBase, downloadURL, torrentID)
+	if endpointErr != nil {
+		return nil, endpointErr
+	}
+	if !siteFetchAllowLoopbackForTest {
+		if verr := validateExternalFetchURLOpts(ctx, genEndpoint.String(), siteProfileUsesProxy(profile)); verr != nil {
+			return nil, &siteFetchError{status: http.StatusForbidden, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, secretList...)}
+		}
+	}
+
+	// Step 1: POST /torrents/{id}/download-link（仅发 API 鉴权头，不发 Cookie）
+	step1Auth := torrentFetchAuthConfig{
+		originURL:       genEndpoint,
+		ua:              ua,
+		useAPIAuth:      true,
+		apiAuthHeader:   apiAuthHeader,
+		apiAuthValue:    apiAuthValue,
+		deferDNSToProxy: siteProfileUsesProxy(profile),
+	}
+	cli1, closeIdle1 := buildSiteFetchHTTPClient(timeout, profile, buildTorrentRedirectChecker(step1Auth))
+	if closeIdle1 != nil {
+		defer closeIdle1()
+	}
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, genEndpoint.String(), strings.NewReader("{}"))
+	if err != nil {
+		return nil, &siteFetchError{status: http.StatusBadRequest, msg: sanitizeSiteFetchErrMsg(err.Error(), profile, secretList...)}
+	}
+	hreq.Header.Set("Content-Type", "application/json")
+	hreq.Header.Set("Accept", "application/json")
+	hreq.Header.Set("User-Agent", ua)
+	hreq.Header.Set(apiAuthHeader, apiAuthValue)
+
+	if rlErr := waitSiteRateLimitBeforeRequest(ctx, limiter, profile, genEndpoint, timeout); rlErr != nil {
+		return nil, rlErr
+	}
+	resp, err := cli1.Do(hreq)
+	if err != nil {
+		status := http.StatusBadGateway
+		if isSameSiteOrSSRFError(err) {
+			status = http.StatusForbidden
+		}
+		return nil, &siteFetchError{status: status, msg: sanitizeSiteFetchErrMsg(fmt.Sprintf("换取种子下载链接失败: %v", err), profile, secretList...)}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		sec := recordUpstreamSiteRateLimit(ctx, limiter, profile, genEndpoint, resp, "插件 FetchSiteTorrent 下载上游返回 HTTP 429 限流")
+		msg := "换取种子下载链接触发站点 HTTP 429 限流"
+		if sec > 0 {
+			msg = fmt.Sprintf("%s，请在 %d 秒后重试", msg, sec)
+		}
+		return nil, &siteFetchError{
+			status:        http.StatusTooManyRequests,
+			code:          pluginsdk.HostErrorCodeRateLimited,
+			retryAfterSec: sec,
+			msg:           msg,
+		}
+	}
+
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxMTorrentExchangeRespBytes+1))
+	if rerr != nil {
+		return nil, &siteFetchError{status: http.StatusBadGateway, msg: sanitizeSiteFetchErrMsg(fmt.Sprintf("读取换票响应失败: %v", rerr), profile, secretList...)}
+	}
+	if len(raw) > maxMTorrentExchangeRespBytes {
+		return nil, &siteFetchError{status: http.StatusBadGateway, msg: "换票响应体超过大小上限"}
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, &siteFetchError{status: http.StatusBadGateway, msg: fmt.Sprintf("换取种子下载链接鉴权失败 (HTTP %d)，请检查站点 API Key", resp.StatusCode)}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &siteFetchError{status: http.StatusBadGateway, msg: fmt.Sprintf("换取种子下载链接失败 (HTTP %d)", resp.StatusCode)}
+	}
+	dlURLStr, parseErr := parsePiggoDownloadLinkExchangeResponse(raw, profile, secretList)
+	if parseErr != nil {
+		return nil, parseErr
+	}
+
+	// 将一次性下载链接加入脱敏敏感词列表，确保任何后续错误均绝不泄露临时 token URL
+	allSecrets := append(append([]string(nil), secretList...), dlURLStr)
+	dlParsed, perr := url.Parse(dlURLStr)
+	if perr != nil || dlParsed == nil || dlParsed.Hostname() == "" {
+		return nil, &siteFetchError{status: http.StatusBadGateway, msg: "换取到的种子下载链接格式无效"}
+	}
+	dlScheme := strings.ToLower(strings.TrimSpace(dlParsed.Scheme))
+	if dlScheme != "http" && dlScheme != "https" {
+		return nil, &siteFetchError{status: http.StatusForbidden, msg: fmt.Sprintf("换票下载链接协议不受支持: %q", dlParsed.Scheme)}
+	}
+	if dlParsed.User != nil {
+		return nil, &siteFetchError{status: http.StatusForbidden, msg: "禁止换票下载链接内嵌凭据"}
+	}
+	if strings.EqualFold(genEndpoint.Scheme, "https") && dlScheme != "https" {
+		return nil, &siteFetchError{status: http.StatusForbidden, msg: "禁止换票下载链接从 HTTPS 降级为明文 HTTP"}
+	}
+	if !siteFetchAllowLoopbackForTest {
+		if verr := validateExternalFetchURLOpts(ctx, dlParsed.String(), siteProfileUsesProxy(profile)); verr != nil {
+			return nil, &siteFetchError{status: http.StatusForbidden, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, allSecrets...)}
+		}
+	}
+
+	// Step 2: GET 一次性下载链接（严禁携带 API Key / Cookie / Authorization）
+	step2Auth := torrentFetchAuthConfig{
+		originURL:       dlParsed,
+		ua:              ua,
+		noAuth:          true,
+		deferDNSToProxy: siteProfileUsesProxy(profile),
+	}
+	return downloadAndValidateSiteTorrent(ctx, limiter, profile, dlParsed, resolvedID, timeout, step2Auth, allSecrets)
+}
+
+// buildPiggoDownloadLinkEndpoint 解析或构造 Piggo 实验室 API 换票端点（.../torrents/{id}/download-link）。
+// 优先使用移动票据/票据解析出的 download-link URL；若 URL 不是换票端点，则按 torrent_id 用可信 API 基址构造。
+func buildPiggoDownloadLinkEndpoint(apiBase *url.URL, rawDownloadURL, torrentID string) (*url.URL, string, *siteFetchError) {
+	apiPrefix := normalizeAPIPathPrefix(apiBase.Path)
+	if raw := strings.TrimSpace(rawDownloadURL); raw != "" {
+		parsed, perr := url.Parse(raw)
+		if perr != nil || parsed == nil {
+			return nil, "", &siteFetchError{status: http.StatusBadRequest, msg: "download_url 格式无效"}
+		}
+		if id, ok := extractPiggoDownloadLinkID(parsed.Path); ok {
+			if parsed.Scheme == "" {
+				if parsed.Host != "" || parsed.User != nil || strings.HasPrefix(raw, "//") {
+					return nil, "", &siteFetchError{status: http.StatusForbidden, msg: "禁止使用协议相对 URL 跨站取种"}
+				}
+				cp := *apiBase
+				rel := parsed.Path
+				if rel == "" || !strings.HasPrefix(rel, "/") {
+					rel = "/" + rel
+				}
+				if apiPrefix != "" && rel != apiPrefix && !strings.HasPrefix(rel, apiPrefix+"/") {
+					rel = apiPrefix + "/" + strings.TrimLeft(rel, "/")
+				}
+				cp.Path = path.Clean("/" + rel)
+				cp.RawPath = ""
+				cp.RawQuery = ""
+				cp.Fragment = ""
+				return &cp, id, nil
+			}
+			if serr := validateSameSiteTarget(apiBase, parsed); serr != nil {
+				return nil, "", &siteFetchError{status: http.StatusForbidden, msg: serr.Error()}
+			}
+			if apiPrefix != "" {
+				if perr := validateAPIPathPrefix(apiPrefix, parsed); perr != nil {
+					return nil, "", &siteFetchError{status: http.StatusForbidden, msg: perr.Error()}
+				}
+			}
+			cp := *parsed
+			cp.RawQuery = ""
+			cp.Fragment = ""
+			return &cp, id, nil
+		}
+	}
+	id := strings.TrimSpace(torrentID)
+	if id == "" || !validSiteTorrentIDRe.MatchString(id) {
+		return nil, "", &siteFetchError{status: http.StatusBadRequest, msg: "实验室 API 取种缺少有效的 torrent_id"}
+	}
+	cp := *apiBase
+	cp.Path = path.Clean("/" + strings.TrimRight(cp.Path, "/") + "/torrents/" + id + "/download-link")
+	cp.RawPath = ""
+	cp.RawQuery = ""
+	cp.Fragment = ""
+	return &cp, id, nil
+}
+
+// extractPiggoDownloadLinkID 识别 .../torrents/{id}/download-link 路径并提取数字种子 ID。
+func extractPiggoDownloadLinkID(rawPath string) (string, bool) {
+	p := strings.TrimRight(strings.TrimSpace(rawPath), "/")
+	const suffix = "/download-link"
+	if !strings.HasSuffix(p, suffix) {
+		return "", false
+	}
+	before := strings.TrimSuffix(p, suffix)
+	idx := strings.LastIndex(before, "/")
+	if idx < 0 {
+		return "", false
+	}
+	id := strings.TrimSpace(before[idx+1:])
+	prefix := strings.TrimRight(strings.ToLower(before[:idx]), "/")
+	if id == "" || !strings.HasSuffix(prefix, "torrents") {
+		return "", false
+	}
+	for _, r := range id {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	return id, true
+}
+
+// parsePiggoDownloadLinkExchangeResponse 解析 Piggo 实验室 API 换票响应（{code, msg, data:{url}}）。
+func parsePiggoDownloadLinkExchangeResponse(raw []byte, profile *SiteFetchProfile, secretList []string) (string, *siteFetchError) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", &siteFetchError{status: http.StatusBadGateway, msg: "换票接口返回空响应"}
+	}
+	lowPrefix := strings.ToLower(string(trimmed[:min(64, len(trimmed))]))
+	if strings.HasPrefix(lowPrefix, "<!doctype") || strings.HasPrefix(lowPrefix, "<html") || strings.HasPrefix(lowPrefix, "<?xml") {
+		return "", &siteFetchError{status: http.StatusBadGateway, msg: "换票接口返回拦截页面而非 JSON"}
+	}
+
+	var parsed struct {
+		Code    any             `json:"code"`
+		Msg     string          `json:"msg"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return "", &siteFetchError{status: http.StatusBadGateway, msg: "换票接口响应不是合法 JSON"}
+	}
+
+	codeStr := normalizeExchangeCode(parsed.Code)
+	msg := strings.TrimSpace(parsed.Msg)
+	if msg == "" {
+		msg = strings.TrimSpace(parsed.Message)
+	}
+	safeMsg := sanitizeSiteFetchErrMsg(msg, profile, secretList...)
+	if len([]rune(safeMsg)) > 120 {
+		safeMsg = string([]rune(safeMsg)[:120]) + "..."
+	}
+	if codeStr != "" && codeStr != "0" {
+		if codeStr == "401" || codeStr == "403" {
+			return "", &siteFetchError{status: http.StatusBadGateway, msg: fmt.Sprintf("换取种子下载链接鉴权失败 (业务码 %s)", codeStr)}
+		}
+		if safeMsg != "" {
+			return "", &siteFetchError{status: http.StatusBadGateway, msg: fmt.Sprintf("换取种子下载链接失败 (业务码 %s: %s)", codeStr, safeMsg)}
+		}
+		return "", &siteFetchError{status: http.StatusBadGateway, msg: fmt.Sprintf("换取种子下载链接失败 (业务码 %s)", codeStr)}
+	}
+
+	dlURL := extractExchangeDataURL(parsed.Data)
+	if dlURL == "" {
+		return "", &siteFetchError{status: http.StatusBadGateway, msg: "换票接口未返回有效下载地址"}
+	}
+	return dlURL, nil
 }
 
 func parseMTorrentExchangeResponse(raw []byte, profile *SiteFetchProfile, secretList []string) (string, *siteFetchError) {
