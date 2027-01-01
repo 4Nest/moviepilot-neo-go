@@ -613,6 +613,13 @@ func extractCloudMappingsFromDirectories(ctx context.Context, database *db.DB, g
 		if !IsSupportedCloudStorage(libStorage) {
 			continue
 		}
+		// 目录规则显式关闭联动生成 STRM（generate_strm=false）时，不自动合成进 STRM 同步目录列表，
+		// 防止后台全量同步/定时巡检仍将该云盘目录扫出 .strm。
+		if v, exists := m["generate_strm"]; exists {
+			if b, ok := coerceFlexBool(v); ok && !b {
+				continue
+			}
+		}
 		cloudDir := normalizeCloudDir(firstNonEmptyMapStr(m, "library_path", "dir_dest_path"))
 		if cloudDir == "" {
 			continue

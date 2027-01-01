@@ -356,6 +356,7 @@ function sanitizeDirectoryForSave(source: TransferDirectoryConf, priority: numbe
     library_category_folder: Boolean(source.library_category_folder !== false),
     renaming: Boolean(source.renaming !== false),
     scraping: Boolean(source.scraping !== false),
+    generate_strm: Boolean(source.generate_strm !== false),
   }
   delete cleaned.monitor_mode
   delete cleaned.notify

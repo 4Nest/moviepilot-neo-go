@@ -47,6 +47,7 @@ type Client struct {
 	allowAnyHost        bool
 	sessionDir          string
 	uploadChunkSize     int64
+	retryBaseDelay      time.Duration
 	saCooldownDur       time.Duration
 	globalProxyProvider func(context.Context) string
 	onTokenRefreshed    func(Credential)
@@ -143,6 +144,11 @@ func NewClient(cfg Config) *Client {
 	if cfg.Clock != nil {
 		lc.SetNowFunc(cfg.Clock)
 	}
+	retryBase := cfg.RetryBaseDelay
+	if retryBase <= 0 {
+		retryBase = time.Second
+	}
+
 	return &Client{
 		apiBaseURL:          apiBase,
 		uploadBaseURL:       uploadBase,
@@ -150,6 +156,7 @@ func NewClient(cfg Config) *Client {
 		allowAnyHost:        cfg.AllowAnyHost,
 		sessionDir:          strings.TrimSpace(cfg.SessionDir),
 		uploadChunkSize:     chunkSize,
+		retryBaseDelay:      retryBase,
 		saCooldownDur:       defaultSACooldownDur,
 		globalProxyProvider: cfg.GlobalProxyProvider,
 		onTokenRefreshed:    cfg.OnTokenRefreshed,
@@ -172,6 +179,47 @@ func (c *Client) now() time.Time {
 		return c.clock()
 	}
 	return time.Now()
+}
+
+func (c *Client) rateLimitBackoff(attempt int) time.Duration {
+	base := time.Second
+	if c != nil && c.retryBaseDelay > 0 {
+		base = c.retryBaseDelay
+	}
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt > 4 {
+		attempt = 4
+	}
+	wait := base * time.Duration(1<<attempt)
+	maxWait := base * 16
+	if wait > maxWait {
+		wait = maxWait
+	}
+	return wait
+}
+
+func (c *Client) rateLimitThrottleCooldown() time.Duration {
+	base := time.Second
+	if c != nil && c.retryBaseDelay > 0 {
+		base = c.retryBaseDelay
+	}
+	return base * 2
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // SetRateLimits 热更新 API 与下载直链 QPS 限速（对齐三云统一限速入口）。
@@ -356,7 +404,7 @@ func (c *Client) doAPIJSON(ctx context.Context, bucket, method, endpoint string,
 	}
 
 	credSnap := c.SnapshotCredential()
-	maxAttempts := 3
+	maxAttempts := 4
 	if credSnap.NormalizedAuthMode() == AuthModeServiceAccount && len(credSnap.ServiceAccounts) > 1 {
 		maxAttempts = min(len(credSnap.ServiceAccounts)+2, 8)
 	}
@@ -394,12 +442,10 @@ func (c *Client) doAPIJSON(ctx context.Context, bucket, method, endpoint string,
 		if err != nil {
 			lastErr = err
 			if attempt < maxAttempts-1 && ctx.Err() == nil {
-				select {
-				case <-time.After(time.Duration(attempt+1) * 300 * time.Millisecond):
-					continue
-				case <-ctx.Done():
-					return ctx.Err()
+				if serr := sleepWithContext(ctx, time.Duration(attempt+1)*300*time.Millisecond); serr != nil {
+					return serr
 				}
+				continue
 			}
 			return err
 		}
@@ -427,29 +473,28 @@ func (c *Client) doAPIJSON(ctx context.Context, bucket, method, endpoint string,
 			continue
 		}
 		if apiErr.IsQuotaOrRateLimit() {
-			c.limiter.RecordThrottle(bucket, 2*time.Second)
+			c.limiter.RecordThrottle(bucket, c.rateLimitThrottleCooldown())
 			if cred.NormalizedAuthMode() == AuthModeServiceAccount && saIdx >= 0 {
 				if rotated := c.markSACooldownAndRotate(credGen, saIdx, apiErr.Reason); rotated {
 					continue
 				}
+				return apiErr
 			}
-			if resp.StatusCode == http.StatusTooManyRequests && attempt < maxAttempts-1 {
-				select {
-				case <-time.After(time.Duration(attempt+1) * time.Second):
-					continue
-				case <-ctx.Done():
-					return ctx.Err()
+			// OAuth2 模式下对 Google Drive 瞬时速率限流（HTTP 429 或 HTTP 403 userRateLimitExceeded / rateLimitExceeded）
+			// 执行可取消截断指数退避重试，避免瞬时速率抖动直接打断业务流程。
+			if apiErr.IsTransientRateLimit() && attempt < maxAttempts-1 {
+				if serr := sleepWithContext(ctx, c.rateLimitBackoff(attempt)); serr != nil {
+					return serr
 				}
+				continue
 			}
 			return apiErr
 		}
 		if apiErr.IsRetryableServerError() && attempt < maxAttempts-1 {
-			select {
-			case <-time.After(time.Duration(attempt+1) * 500 * time.Millisecond):
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
+			if serr := sleepWithContext(ctx, time.Duration(attempt+1)*500*time.Millisecond); serr != nil {
+				return serr
 			}
+			continue
 		}
 		if apiErr.IsNotFound() {
 			return ErrNotFound

@@ -3533,6 +3533,7 @@ type manualTransferRequest struct {
 	Part                  string                   `json:"part"`
 	MinFileSize           flexJSONFloat64          `json:"min_filesize,omitempty"`
 	Scrape                *bool                    `json:"scrape,omitempty"`
+	GenerateStrm          *bool                    `json:"generate_strm,omitempty"`
 	FromHistory           bool                     `json:"from_history,omitempty"`
 	DownloadHash          string                   `json:"download_hash"`
 	LibraryTypeFolder     *bool                    `json:"library_type_folder"`
@@ -3970,6 +3971,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		sourceRoot        string
 		transferType      string
 		scraping          bool
+		skipStrm          bool
 		episodeGroup      string
 		effectiveSeason   *int
 		effectiveEpisodes []int
@@ -4248,6 +4250,10 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		if req.Scrape != nil {
 			itemScraping = *req.Scrape
 		}
+		itemGenerateStrm := s.resolveManualItemGenerateStrmForStorage(runCtx, srcPath, srcStorage, mType, media.Category, itemDestStorage, itemDestRoot)
+		if req.GenerateStrm != nil {
+			itemGenerateStrm = *req.GenerateStrm
+		}
 
 		rawTarget := ""
 		if len(items) == 1 && explicitRelTarget != "" {
@@ -4309,6 +4315,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			sourceRoot:        itemSourceRoot,
 			transferType:      itemDirTransferType,
 			scraping:          itemScraping,
+			skipStrm:          !itemGenerateStrm,
 			episodeGroup:      itemEpisodeGroup,
 			effectiveSeason:   itemSeason,
 			effectiveEpisodes: itemEpisodes,
@@ -5291,6 +5298,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				DeleteSource:             execDeleteSource,
 				SourceRoot:               execSourceRoot,
 				Scraping:                 resolved.scraping,
+				SkipStrm:                 resolved.skipStrm,
 				Manual:                   true,
 				SkipBlacklist:            true,
 				OverwriteMode:            itemOverwriteMode,
@@ -6268,6 +6276,7 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 	var renderErr string
 	resolvedUseTypeDir := false
 	resolvedUseCatDir := true
+	resolvedGenerateStrm := true
 	resolvedDestRoot := destRoot
 	resolvedDestStorage := ""
 	if parsed != nil {
@@ -6360,6 +6369,9 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		resolvedDestStorage, resolvedDestRoot, _ = s.resolveManualItemTransferPolicyForStorage(
 			ctx, filename, srcStorQuery, mType, category, targetStorQuery, destRoot, previewOldSnap,
 		)
+		resolvedGenerateStrm = s.resolveManualItemGenerateStrmForStorage(
+			ctx, filename, srcStorQuery, mType, category, resolvedDestStorage, resolvedDestRoot,
+		)
 
 		tpl := customFmt
 		if tpl == "" {
@@ -6411,6 +6423,7 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 			"dest_storage":            resolvedDestStorage,
 			"library_type_folder":     resolvedUseTypeDir,
 			"library_category_folder": resolvedUseCatDir,
+			"generate_strm":           resolvedGenerateStrm,
 			"is_bluray_dir":           isBlurayPreview,
 			"is_dir":                  isDir,
 			"parsed":                  parsed,
@@ -12503,6 +12516,27 @@ func (s *Server) resolveManualItemDirectoryExtrasForStorage(
 		}
 	}
 	return sourceRoot, scraping
+}
+
+// resolveManualItemGenerateStrmForStorage 解析手动/重新整理命中目录规则的联动 STRM 开关（默认 true，仅显式配置 generate_strm=false 时返回 false）。
+func (s *Server) resolveManualItemGenerateStrmForStorage(
+	ctx context.Context,
+	srcPath string,
+	srcStorage string,
+	mediaType domain.MediaType,
+	mediaCategory string,
+	destStorage string,
+	destRoot string,
+) bool {
+	chosen := s.matchDirectoryRuleEntryForManualWithStorage(ctx, srcPath, srcStorage, mediaType, mediaCategory, destStorage, destRoot)
+	if chosen != nil {
+		if raw, ok := chosen["generate_strm"]; ok && raw != nil {
+			if b, okBool := coerceFlexBool(raw); okBool {
+				return b
+			}
+		}
+	}
+	return true
 }
 
 // resolveSafeFallbackManualSourceRoot 为不在已配置 Directories.download_path 内的手动 move 整理推导受限父目录清理边界（stopRoot）。

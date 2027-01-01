@@ -2202,6 +2202,7 @@ type resolvedDirectoryPolicy struct {
 	DeleteSource   bool
 	Renaming       bool
 	Scraping       bool
+	SkipStrm       bool
 	OverwriteMode  string
 	UseTypeFolder  bool
 	UseCatFolder   bool
@@ -2322,6 +2323,7 @@ func parseDirectoryEntryPolicyWithDefault(entry map[string]any, fallbackRoot, de
 	}
 	renaming := parseDirectoryBoolField(entry, "renaming", true)
 	scraping := parseDirectoryBoolField(entry, "scraping", true)
+	generateStrm := parseDirectoryBoolField(entry, "generate_strm", true)
 	return resolvedDirectoryPolicy{
 		DestStorage:    destStorage,
 		DestRoot:       destRoot,
@@ -2330,6 +2332,7 @@ func parseDirectoryEntryPolicyWithDefault(entry map[string]any, fallbackRoot, de
 		DeleteSource:   deleteSource,
 		Renaming:       renaming,
 		Scraping:       scraping,
+		SkipStrm:       !generateStrm,
 		OverwriteMode:  overwriteMode,
 		UseTypeFolder:  useType,
 		UseCatFolder:   useCat,
@@ -4104,6 +4107,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 					DeleteSource:             taskDeleteSrc,
 					SourceRoot:               taskSourceRoot,
 					Scraping:                 dirRule.Scraping,
+					SkipStrm:                 dirRule.SkipStrm,
 					OverwriteMode:            dirRule.OverwriteMode,
 					CompanionFiles:           companions,
 					Media:                    media,

@@ -2597,6 +2597,7 @@ func (m *u115DirectoryMonitor) flush(ctx context.Context, forceAll bool) (u115Mo
 			SourceRoot:      sourceRoot,
 			OverwriteMode:   pol.OverwriteMode,
 			Scraping:        pol.Scraping,
+			SkipStrm:        pol.SkipStrm,
 			CompanionFiles:  companions,
 			StagingPrefixes: stagingPrefixes,
 			Media:           media,

@@ -4829,6 +4829,7 @@ func mergeSetupDirectory(existing []map[string]any, in setupWizardDirectoryInput
 		"library_category_folder":  true,
 		"renaming":                 true,
 		"scraping":                 true,
+		"generate_strm":            true,
 		"overwrite_mode":           "size",
 	}
 	out = append(out, entry)

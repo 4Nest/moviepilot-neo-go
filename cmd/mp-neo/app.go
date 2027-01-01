@@ -8154,6 +8154,7 @@ func (g *workflowTransferGateway) transferSingleFileWithOutcome(ctx context.Cont
 		DeleteSource:    dirPol.DeleteSource,
 		SourceRoot:      dirPol.SourceRoot,
 		Scraping:        dirPol.Scraping,
+		SkipStrm:        dirPol.SkipStrm,
 		OverwriteMode:   dirPol.OverwriteMode,
 		Media:           media,
 		Parsed:          parsed,

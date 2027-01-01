@@ -1520,7 +1520,7 @@ export default function HistoryPage() {
         </td>
 
         {/* 4. 状态 / 大小与时间列（1:1 对齐老版紧凑双行） */}
-        <td className="w-[172px] px-3 py-2.5 whitespace-nowrap align-middle">
+        <td className="w-[212px] px-3 py-2.5 whitespace-nowrap align-middle overflow-hidden">
           <div className="flex flex-col gap-[5px]">
             <div className="flex items-center gap-1.5">
               {item.status ? (
@@ -1825,15 +1825,16 @@ export default function HistoryPage() {
           </div>
         </td>
 
-        {/* 4. 状态徽章 + 百分比 / 已传与总大小（172px 严格对齐） */}
-        <td className="w-[172px] px-3 py-2.5 whitespace-nowrap align-middle">
-          <div className="flex flex-col gap-[5px]">
-            <div className="flex items-center gap-1.5">
+        {/* 4. 状态徽章 + 已传/总大小与百分比（212px 与表头严格对齐，防长存储名挤压操作列） */}
+        <td className="w-[212px] px-3 py-2.5 whitespace-nowrap align-middle overflow-hidden">
+          <div className="flex flex-col gap-[5px] min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
               <span
                 className={cn(
-                  'h-[22px] px-2 rounded-[6px] mp-text-ui font-medium inline-flex items-center gap-1',
+                  'h-[22px] max-w-full px-2 rounded-[6px] mp-text-ui font-medium inline-flex items-center gap-1 truncate',
                   badge.className,
                 )}
+                title={badge.label}
               >
                 {isCloudUploading ? (
                   <CloudUpload className="h-3 w-3 shrink-0" />
@@ -1844,15 +1845,17 @@ export default function HistoryPage() {
                 ) : isChecking ? (
                   <Spinner size={12} className="shrink-0" />
                 ) : null}
-                {badge.label}
+                <span className="truncate">{badge.label}</span>
               </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 min-w-0 text-xs text-[var(--fg-muted)] tabular-nums leading-tight">
+              <span className="truncate">{sizeProgressText}</span>
               {hasByteProgress && (
-                <span className="text-[12px] font-semibold tabular-nums text-[var(--fg-primary)]">
+                <span className="font-semibold text-[var(--fg-primary)] shrink-0">
                   {pct.toFixed(1)}%
                 </span>
               )}
             </div>
-            <div className="text-[12px] text-[var(--fg-muted)] tabular-nums leading-tight">{sizeProgressText}</div>
           </div>
         </td>
 
@@ -2171,7 +2174,7 @@ export default function HistoryPage() {
                     {groupMode ? '季集' : '标题'}
                   </th>
                   <th className="px-3 font-medium min-w-[260px]">路径</th>
-                  <th className="w-[172px] px-3 font-medium">状态 / 大小</th>
+                  <th className="w-[212px] px-3 font-medium">状态 / 大小</th>
                   <th className="w-[44px] pl-1 pr-3" aria-label="行操作" />
                 </tr>
               </thead>

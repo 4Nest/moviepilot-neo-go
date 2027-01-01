@@ -270,7 +270,8 @@ type Config struct {
 	SessionDir          string
 	APIQPS              float64 // <= 0 使用默认 8 QPS；< 0 关闭限流（单测用）
 	UploadQPS           float64
-	UploadChunkSize     int64 // <= 0 默认 16 MiB
+	UploadChunkSize     int64         // <= 0 默认 16 MiB
+	RetryBaseDelay      time.Duration // <= 0 默认 1s；用于 403 userRateLimitExceeded / 429 截断指数退避基准时长
 	GlobalProxyProvider func(ctx context.Context) string
 	OnTokenRefreshed    func(cred Credential)
 	HTTPClient          *http.Client // 仅用于单测自定义注入；生产留空由动态代理 Transport 托管
@@ -390,6 +391,29 @@ func (e *APIError) IsQuotaOrRateLimit() bool {
 	default:
 		msg := strings.ToLower(e.Message)
 		return strings.Contains(msg, "quota") || strings.Contains(msg, "rate limit") || strings.Contains(msg, "limit exceeded")
+	}
+}
+
+// IsTransientRateLimit 判断是否为 Google Drive 文档规定的可截断指数退避重试速率限流
+// （HTTP 429 或 HTTP 403 userRateLimitExceeded / rateLimitExceeded / sharingRateLimitExceeded）。
+// 与永久存储配额耗尽（storageQuotaExceeded）区分，避免在空间已满时盲目重试。
+func (e *APIError) IsTransientRateLimit() bool {
+	if e == nil {
+		return false
+	}
+	if e.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+	if e.StatusCode != http.StatusForbidden {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(e.Reason)) {
+	case "userratelimitexceeded", "ratelimitexceeded", "sharingratelimitexceeded":
+		return true
+	case "":
+		return strings.Contains(strings.ToLower(e.Message), "rate limit")
+	default:
+		return false
 	}
 }
 
