@@ -369,6 +369,34 @@ func TestIssue651_TransGifArrowSeedingAnnouncementGuardAndAjaxSummary(t *testing
 				wantSeeding: 42,
 				wantSize:    ParseFileSizeBytes("512.50 GiB"),
 			},
+			{
+				name:        "separate chinese total count header without ascii boundary",
+				indexSeed:   "",
+				ajaxBody:    `<div>共 84 条记录</div><div>总大小：2.140 TB</div><table><tr><th>标题</th><th>大小</th></tr><tr><td>Row1</td><td>10 GB</td></tr></table>`,
+				wantSeeding: 84,
+				wantSize:    ParseFileSizeBytes("2.140 TB"),
+			},
+			{
+				name:        "chinese per-page hint must not overwrite index seeding count",
+				indexSeed:   `<img class="arrowup" title="当前做种" src="pic/trans.gif" />95`,
+				ajaxBody:    `<div>每页显示 20 条记录 | 总大小：1.500 TB</div><table><tr><th>标题</th><th>大小</th></tr><tr><td>Row1</td><td>10 GB</td></tr></table>`,
+				wantSeeding: 95,
+				wantSize:    ParseFileSizeBytes("1.500 TB"),
+			},
+			{
+				name:        "english per-page hint must not overwrite index seeding count",
+				indexSeed:   `<img class="arrowup" alt="Torrents seeding" src="pic/trans.gif" />64`,
+				ajaxBody:    `<div>Showing 20 records per page</div><table><tr><th>Title</th><th>Size</th></tr><tr><td>Row1</td><td>10 GB</td></tr><tr><td>Row2</td><td>15 GB</td></tr></table>`,
+				wantSeeding: 64,
+				wantSize:    ParseFileSizeBytes("25 GB"),
+			},
+			{
+				name:        "current-page total hint must not overwrite index seeding count",
+				indexSeed:   `<img class="arrowup" title="当前做种" src="pic/trans.gif" />72`,
+				ajaxBody:    `<div>本页共 20 条记录</div><table><tr><th>标题</th><th>大小</th></tr><tr><td>Row1</td><td>12 GB</td></tr></table>`,
+				wantSeeding: 72,
+				wantSize:    ParseFileSizeBytes("12 GB"),
+			},
 		}
 
 		for _, tc := range cases {

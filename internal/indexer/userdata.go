@@ -1154,14 +1154,13 @@ func (e *UserDataEngine) fetchNexusPHPSeedingSize(
 
 		// 若站点直接给出做种总体积汇总文本（如「121 条记录 | 总大小：3.271 TB」），直接采信精确总体积并按需同步总条数
 		if pageCount == 1 {
-			if sumBytes, cnt, hasCnt, ok := extractAjaxSeedingSummaryFromHTML(bodyStr); ok {
-				if hasCnt {
-					summaryCount = cnt
-					hasSummaryCount = true
-				}
-				if sumBytes > 0 || (hasCnt && cnt == 0) {
-					return sumBytes, nil, summaryCount, hasSummaryCount, ajaxSeedingOK
-				}
+			sumBytes, cnt, hasCnt, ok := extractAjaxSeedingSummaryFromHTML(bodyStr)
+			if hasCnt {
+				summaryCount = cnt
+				hasSummaryCount = true
+			}
+			if ok && (sumBytes > 0 || (hasCnt && cnt == 0)) {
+				return sumBytes, nil, summaryCount, hasSummaryCount, ajaxSeedingOK
 			}
 		}
 
@@ -1502,7 +1501,8 @@ var (
 	reAjaxSeedingCountAndSize     = regexp.MustCompile(`(?i)(?:共\s*)?([\d,]+)\s*(?:条记录|條記錄|条种子|條種子|个种子|個種子|条|條|records?|torrents?|items?)\s*[|｜/·•,，]?\s*(?:当前做种体积|當前做種體積|做种总体积|做種總體積|做种总大小|做種總大小|做种体积|做種體積|做种大小|做種大小|总大小|總大小|总体积|總體積|total\s*(?:seeding\s*)?size)\s*[:：]\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
 	reAjaxSeedingTotalLabelAndSz  = regexp.MustCompile(`(?i)total\s*[:：]\s*([\d,]+)\s*(?:records?|torrents?|items?)?\s*[|｜/·•,，]\s*total\s*(?:seeding\s*)?size\s*[:：]\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
 	reAjaxSeedingGenericTotalSize = regexp.MustCompile(`(?i)(?:总大小|總大小|总体积|總體積|total\s*size)\s*[:：]\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
-	reAjaxSeedingCountHeader      = regexp.MustCompile(`(?i)(?:共\s*)?([\d,]+)\s*(?:条记录|條記錄|条种子|條種子|个种子|個種子|records?|torrents?)\b`)
+	reAjaxSeedingCountHeader      = regexp.MustCompile(`(?i)(?:(?:共|总计|總計|合计|合計|总共有|總共有)\s*[:：]?\s*([\d,]+)\s*(?:条记录|條記錄|条种子|條種子|个种子|個種子|条|條)|total\s*[:：]?\s*([\d,]+)\s*(?:records?|torrents?|items?)\b)`)
+	reAjaxPagingHint              = regexp.MustCompile(`(?i)(?:每页|每頁|本页|本頁|当前页|當前頁|当页|當頁|显示|顯示|per\s*page|showing|page\s*size)`)
 )
 
 func extractSeedingSizeSummaryFromHTML(rawHTML string) (int64, bool) {
@@ -1537,11 +1537,16 @@ func extractSeedingSizeSummaryFromHTML(rawHTML string) (int64, bool) {
 func extractAjaxSeedingSummaryFromHTML(rawHTML string) (sizeBytes int64, totalCount int, hasCount bool, ok bool) {
 	cleaned := reScriptStyle.ReplaceAllString(rawHTML, " ")
 	plain := htmlToReadablePlain(cleaned)
-	if m := reAjaxSeedingCountAndSize.FindStringSubmatch(plain); len(m) > 2 {
-		cnt, cerr := strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
-		sz := ParseFileSizeBytes(m[2])
-		if cerr == nil && cnt >= 0 && (sz > 0 || cnt == 0) {
+	if loc := reAjaxSeedingCountAndSize.FindStringSubmatchIndex(plain); len(loc) >= 6 {
+		cnt, cerr := strconv.Atoi(strings.ReplaceAll(plain[loc[2]:loc[3]], ",", ""))
+		sz := ParseFileSizeBytes(plain[loc[4]:loc[5]])
+		prefixStart := max(0, loc[0]-24)
+		isPagingHint := reAjaxPagingHint.MatchString(plain[prefixStart:loc[4]])
+		if !isPagingHint && cerr == nil && cnt >= 0 && (sz > 0 || cnt == 0) {
 			return sz, cnt, true, true
+		}
+		if sz > 0 {
+			return sz, 0, false, true
 		}
 	}
 	if m := reAjaxSeedingTotalLabelAndSz.FindStringSubmatch(plain); len(m) > 2 {
@@ -1552,14 +1557,12 @@ func extractAjaxSeedingSummaryFromHTML(rawHTML string) (sizeBytes int64, totalCo
 		}
 	}
 
-	// 尝试单独从非表格顶部区域提取明确总条数（绝不统计 <tr> 行数）
+	// 尝试单独从非表格顶部区域提取明确总条数（绝不统计 <tr> 行数，且排除分页提示）
 	headerOnly := reNexusTableBlock.ReplaceAllString(cleaned, " ")
 	headerPlain := htmlToReadablePlain(headerOnly)
-	if cm := reAjaxSeedingCountHeader.FindStringSubmatch(headerPlain); len(cm) > 1 {
-		if cnt, cerr := strconv.Atoi(strings.ReplaceAll(cm[1], ",", "")); cerr == nil && cnt >= 0 {
-			totalCount = cnt
-			hasCount = true
-		}
+	if cnt, okCnt := extractAjaxTotalCountFromHeader(headerPlain); okCnt {
+		totalCount = cnt
+		hasCount = true
 	}
 
 	if sz, found := extractSeedingSizeSummaryFromHTML(rawHTML); found && sz > 0 {
@@ -1579,6 +1582,35 @@ func extractAjaxSeedingSummaryFromHTML(rawHTML string) (sizeBytes int64, totalCo
 		}
 	}
 	return 0, totalCount, hasCount, false
+}
+
+func extractAjaxTotalCountFromHeader(headerPlain string) (int, bool) {
+	if headerPlain == "" {
+		return 0, false
+	}
+	for _, loc := range reAjaxSeedingCountHeader.FindAllStringSubmatchIndex(headerPlain, 8) {
+		if len(loc) < 6 {
+			continue
+		}
+		ctxStart := max(0, loc[0]-24)
+		ctxEnd := min(len(headerPlain), loc[1]+24)
+		if reAjaxPagingHint.MatchString(headerPlain[ctxStart:ctxEnd]) {
+			continue
+		}
+		numStr := ""
+		if loc[2] >= 0 && loc[3] > loc[2] {
+			numStr = headerPlain[loc[2]:loc[3]]
+		} else if loc[4] >= 0 && loc[5] > loc[4] {
+			numStr = headerPlain[loc[4]:loc[5]]
+		}
+		if numStr == "" {
+			continue
+		}
+		if cnt, err := strconv.Atoi(strings.ReplaceAll(numStr, ",", "")); err == nil && cnt >= 0 {
+			return cnt, true
+		}
+	}
+	return 0, false
 }
 
 func isSeedingSizeLabel(label string) bool {
@@ -1994,6 +2026,7 @@ var (
 	reAfterLinkNum      = regexp.MustCompile(`(?is)(?:<a\b[^>]*\bhref\s*=\s*["'][^"']*(?:mybonus|bonus)\.php[^"']*["'][^>]*>.*?</a>)(?:\s*[|/·]\s*<a\b[^>]*>.*?</a>)*\s*(?:\]\s*[:：]?|[:：])\s*(?:<[^>]+>\s*)*([\d,]+(?:\.\d+)?)`)
 	reBonusLinkInner    = regexp.MustCompile(`(?is)<a\b[^>]*\bhref\s*=\s*["'][^"']*(?:mybonus|bonus)\.php[^"']*["'][^>]*>(.*?)</a>`)
 	rePureNumeric       = regexp.MustCompile(`^\s*([\d,]+(?:\.\d+)?)\s*$`)
+	reLeadingNumber     = regexp.MustCompile(`^([\d,]+(?:\.\d+)?)`)
 	reArrowTailNum      = regexp.MustCompile(`(?is)^(?:\s|&nbsp;|</?(?:font|span|b|strong|a|em|i)\b[^>]*>)*([\d,]+)`)
 	reBadNumberSuffix   = regexp.MustCompile(`(?i)^\s*(?:\.\d+|Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|\bB\b|%|小时|小時|天|日|周|月|年|分钟|分鐘|秒|hrs?|hours?|days?|倍|x\b|积分|積分|魔力|\(\s*\d+\s*(?:新|new|未读|未讀))`)
 	reBadBonusSuffix    = regexp.MustCompile(`(?i)^\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|\bB\b|%|小时|小時|天|日|周|月|年|/h\b|条|條|个|個|新|\(\s*\d+\s*(?:新|new|未读|未讀))`)
@@ -2425,8 +2458,7 @@ func extractBonusFromDetailsTable(rawHTML, bonusRegex, labelHint string) (float6
 		if !labelMatch {
 			continue
 		}
-		numRe := regexp.MustCompile(`^([\d,]+(?:\.\d+)?)`)
-		if nm := numRe.FindStringSubmatchIndex(valPlain); len(nm) >= 4 {
+		if nm := reLeadingNumber.FindStringSubmatchIndex(valPlain); len(nm) >= 4 {
 			after := valPlain[nm[3]:]
 			if !reBadBonusSuffix.MatchString(after) {
 				if v, err := strconv.ParseFloat(strings.ReplaceAll(valPlain[nm[2]:nm[3]], ",", ""), 64); err == nil {
