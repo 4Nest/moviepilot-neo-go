@@ -232,6 +232,17 @@ func (s *Server) handleGetEnv(w http.ResponseWriter, r *http.Request) {
 			proj[rk] = strings.ReplaceAll(s, `\'`, `'`)
 		}
 	}
+	// 统一归一化列表型网络配置：兼容 Docker env / app.env / 历史 DB 中的 JSON 数组字符串（如 `["198.18.0.0/15"]`），
+	// 避免前端文本框原样回显方括号与双引号触发校验阻塞。
+	for _, lk := range []string{"IMAGE_PROXY_ALLOWED_PRIVATE_RANGES", "SECURITY_IMAGE_DOMAINS"} {
+		if rawVal, exists := proj[lk]; exists && rawVal != nil {
+			proj[lk] = domain.ExtractAllowedPrivateRangeTokens(rawVal)
+		}
+	}
+	if rawNoProxy, exists := proj["NO_PROXY"]; exists && rawNoProxy != nil {
+		tokens := domain.ExtractAllowedPrivateRangeTokens(rawNoProxy)
+		proj["NO_PROXY"] = strings.Join(tokens, ",")
+	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: proj})
 }
 

@@ -2264,18 +2264,53 @@ const NETWORK_PRIVATE_RANGE_PRESETS: Array<{ label: string; cidr: string }> = [
 
 const NO_PROXY_LAN_PRESET = ['localhost', '127.0.0.1', '192.168.0.0/16', '10.0.0.0/8', '.local']
 
-function parseCommaListTokens(raw: string): string[] {
+function parseCommaListTokens(raw: unknown): string[] {
   const seen = new Set<string>()
   const out: string[] = []
-  for (const part of String(raw || '').split(/[,;\n\r\t\s]+/)) {
-    const trimmed = part.trim()
-    if (!trimmed) continue
+  const pushToken = (val: string) => {
+    const trimmed = val.trim()
+    if (!trimmed) return
     const key = trimmed.toLowerCase()
-    if (seen.has(key)) continue
+    if (seen.has(key)) return
     seen.add(key)
     out.push(trimmed)
   }
+  const collect = (input: unknown) => {
+    if (input == null) return
+    if (Array.isArray(input)) {
+      for (const item of input) {
+        collect(item)
+      }
+      return
+    }
+    const text = String(input).trim()
+    if (!text) return
+    // 兼容后端环境变量 / 历史 DB 中以 JSON 数组字符串保存的列表（如 '["198.18.0.0/15"]'）
+    if (text.startsWith('[') && text.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(text)
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (typeof item === 'string' || typeof item === 'number') {
+              collect(item)
+            }
+          }
+          return
+        }
+      } catch {
+        // 非合法 JSON 数组时回退普通文本切分，交由下游格式校验精确报错
+      }
+    }
+    for (const part of text.split(/[,;\n\r\t\s]+/)) {
+      pushToken(part)
+    }
+  }
+  collect(raw)
   return out
+}
+
+function formatListSettingForInput(raw: unknown): string {
+  return parseCommaListTokens(raw).join(', ')
 }
 
 function appendCommaTokens(current: string, additions: string[]): string {
@@ -2421,14 +2456,10 @@ export function AdvancedSettingsModal({
         TMDB_API_KEY: e.TMDB_API_KEY || '',
         TMDB_LOCALE: e.TMDB_LOCALE || 'zh-CN',
         PROXY_HOST: e.PROXY_HOST || '',
-        NO_PROXY: Array.isArray(e.NO_PROXY) ? e.NO_PROXY.join(', ') : e.NO_PROXY || '',
+        NO_PROXY: formatListSettingForInput(e.NO_PROXY),
         GITHUB_PROXY: e.GITHUB_PROXY || '',
-        IMAGE_PROXY_ALLOWED_PRIVATE_RANGES: Array.isArray(e.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES)
-          ? e.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES.join(', ')
-          : e.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES || '',
-        SECURITY_IMAGE_DOMAINS: Array.isArray(e.SECURITY_IMAGE_DOMAINS)
-          ? e.SECURITY_IMAGE_DOMAINS.join(', ')
-          : e.SECURITY_IMAGE_DOMAINS || '',
+        IMAGE_PROXY_ALLOWED_PRIVATE_RANGES: formatListSettingForInput(e.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES),
+        SECURITY_IMAGE_DOMAINS: formatListSettingForInput(e.SECURITY_IMAGE_DOMAINS),
         DATA_CLEANUP_ENABLE: Boolean(e.DATA_CLEANUP_ENABLE),
         DATA_CLEANUP_MESSAGE_DAYS: Number(e.DATA_CLEANUP_MESSAGE_DAYS || 90),
         DATA_CLEANUP_DOWNLOAD_HISTORY_DAYS: Number(e.DATA_CLEANUP_DOWNLOAD_HISTORY_DAYS || 180),
@@ -2476,6 +2507,11 @@ export function AdvancedSettingsModal({
   const activeMeta = ADVANCED_NAV_ITEMS.find(i => i.id === tab) || ADVANCED_NAV_ITEMS[0]
   const privateRangeCheck = analyzePrivateRangeTokens(String(form.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES || ''))
   const privateRangeBlocked = privateRangeCheck.invalid.length > 0 || privateRangeCheck.wildcard.length > 0
+  const networkValidationError = privateRangeCheck.wildcard.length > 0
+    ? `SSRF 放行网段禁止全通网段：${privateRangeCheck.wildcard.join(', ')}`
+    : privateRangeCheck.invalid.length > 0
+      ? `SSRF 放行网段格式无效：${privateRangeCheck.invalid.join(', ')}`
+      : ''
 
   return (
     <>
@@ -2491,11 +2527,13 @@ export function AdvancedSettingsModal({
             <nav className="p-2 max-md:pr-12 flex md:flex-col gap-1 overflow-x-auto mp-no-scrollbar">
               {ADVANCED_NAV_ITEMS.map(item => {
                 const active = item.id === tab
+                const hasTabError = item.id === 'network' && privateRangeBlocked
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => setTab(item.id)}
+                    title={hasTabError ? networkValidationError : undefined}
                     className={cn(
                       'flex items-center gap-2 px-3 py-2 rounded-lg text-[13px] whitespace-nowrap transition-colors cursor-pointer text-left',
                       active
@@ -2504,7 +2542,13 @@ export function AdvancedSettingsModal({
                     )}
                   >
                     <span className={active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-muted)]'}>{item.icon}</span>
-                    <span>{item.label}</span>
+                    <span className="flex-1 truncate">{item.label}</span>
+                    {hasTabError && (
+                      <span
+                        aria-label={`${item.label}分页存在配置错误`}
+                        className="h-2 w-2 rounded-full bg-[var(--status-err)] shrink-0"
+                      />
+                    )}
                   </button>
                 )
               })}
@@ -2878,30 +2922,51 @@ export function AdvancedSettingsModal({
               )}
             </div>
 
-            <div className="px-5 py-3 border-t border-[var(--mp-hairline)] flex items-center justify-end gap-2 shrink-0">
-              <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>
-                <X className="h-3.5 w-3.5" /> 取消
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                loading={saving}
-                disabled={Boolean(saving) || scrapingBlocked || privateRangeBlocked}
-                onClick={() => {
-                  if (scrapingBlocked || privateRangeBlocked) return
-                  const envPayload = {
-                    ...form,
-                    NO_PROXY: parseCommaListTokens(String(form.NO_PROXY || '')).join(','),
-                    IMAGE_PROXY_ALLOWED_PRIVATE_RANGES: parseCommaListTokens(
-                      String(form.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES || ''),
-                    ),
-                    SECURITY_IMAGE_DOMAINS: parseCommaListTokens(String(form.SECURITY_IMAGE_DOMAINS || '')),
-                  }
-                  onSave(envPayload, scraping)
-                }}
-              >
-                <Save className="h-3.5 w-3.5" /> 保存并热生效
-              </Button>
+            <div className="px-5 py-3 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0 flex-1">
+                {privateRangeBlocked && (
+                  tab !== 'network' ? (
+                    <button
+                      type="button"
+                      onClick={() => setTab('network')}
+                      className="inline-flex items-center gap-1.5 text-xs text-[var(--status-err)] hover:underline cursor-pointer text-left"
+                    >
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">「网络」分页存在格式错误，点击前往修正</span>
+                    </button>
+                  ) : (
+                    <div role="alert" className="inline-flex items-center gap-1.5 text-xs text-[var(--status-err)]">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{networkValidationError}</span>
+                    </div>
+                  )
+                )}
+              </div>
+              <div className="flex items-center justify-end gap-2 shrink-0">
+                <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>
+                  <X className="h-3.5 w-3.5" /> 取消
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={saving}
+                  disabled={Boolean(saving) || scrapingBlocked || privateRangeBlocked}
+                  onClick={() => {
+                    if (scrapingBlocked || privateRangeBlocked) return
+                    const envPayload = {
+                      ...form,
+                      NO_PROXY: parseCommaListTokens(String(form.NO_PROXY || '')).join(','),
+                      IMAGE_PROXY_ALLOWED_PRIVATE_RANGES: parseCommaListTokens(
+                        String(form.IMAGE_PROXY_ALLOWED_PRIVATE_RANGES || ''),
+                      ),
+                      SECURITY_IMAGE_DOMAINS: parseCommaListTokens(String(form.SECURITY_IMAGE_DOMAINS || '')),
+                    }
+                    onSave(envPayload, scraping)
+                  }}
+                >
+                  <Save className="h-3.5 w-3.5" /> 保存并热生效
+                </Button>
+              </div>
             </div>
           </div>
         </div>
