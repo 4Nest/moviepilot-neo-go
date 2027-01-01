@@ -1499,6 +1499,9 @@ func runDirectoryMonitorWithOptions(
 			}
 
 			dirRule := resolveDirectoryRuleForLocalMonitor(ctx, deps.DB, cand.path, media.Type, mediaCat, localRoot)
+			if strings.TrimSpace(dirRule.SourceRoot) == "" && strings.TrimSpace(cand.scanRoot) != "" {
+				dirRule.SourceRoot = cand.scanRoot
+			}
 			// 严禁本地 .strm 索引文件触发上传云盘或二次生成 .strm
 			if chain.IsStrmExt(filepath.Ext(cand.path)) &&
 				(isCloudStorageLabel(dirRule.DestStorage) || chain.IsCloudTransferMode(dirRule.Mode)) {

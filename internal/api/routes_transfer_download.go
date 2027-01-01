@@ -5987,6 +5987,9 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 	rawIsDir := strings.TrimSpace(getParam("is_dir"))
 	rawEntryType := strings.ToLower(strings.TrimSpace(getParam("entry_type")))
 	isDir := strings.EqualFold(rawIsDir, "true") || rawIsDir == "1" || rawEntryType == "dir" || rawEntryType == "directory"
+	expandDir := parseBoolParam(getParam("expand_dir"))
+	expandedFromDir := false
+	sampleSource := ""
 	destRoot := strings.TrimSpace(getParam("dest_root"))
 	targetStorQuery, okTargetStor := s.resolveAllowedStorageSlug(ctx, getParam("target_storage"), true)
 	if !okTargetStor {
@@ -6017,9 +6020,20 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		if cleanLocal, status, msg := s.validateManualLocalPath(filename, false, false); status != 0 {
 			writeDetailError(w, status, "非法的源文件路径: "+msg)
 			return
-		} else if !isDir && rawIsDir == "" && rawEntryType == "" {
-			// 调用方未显式传 is_dir 且本地路径确为普通目录（非 BDMV 原盘）时，自动按目录预览避免误拼 .mkv
-			if fi, serr := os.Stat(cleanLocal); serr == nil && fi.IsDir() && !chain.IsLocalBlurayDir(cleanLocal) {
+		} else if fi, serr := os.Stat(cleanLocal); serr == nil && fi.IsDir() && !chain.IsLocalBlurayDir(cleanLocal) {
+			if expandDir {
+				// 手动整理弹窗选中普通容器大目录（如「国产剧」「Tv」）时，抽样目录内首个真实正片视频做预览，
+				// 避免将容器目录名错当成单部电影识别并错误覆写「按类型/二级分类目录」开关。
+				if samplePath := chain.FindFirstLocalVideoFileForMedia(cleanLocal, domain.NormalizeMediaType(fileType)); samplePath != "" {
+					filename = samplePath
+					sampleSource = samplePath
+					expandedFromDir = true
+					isDir = false
+				} else {
+					isDir = true
+				}
+			} else if !isDir && rawIsDir == "" && rawEntryType == "" {
+				// 调用方未显式传 is_dir 且本地路径确为普通目录（非 BDMV 原盘）时，自动按目录预览避免误拼 .mkv
 				isDir = true
 			}
 		}
@@ -6389,6 +6403,9 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				DryRun: true,
 				Stage:  "preview",
 			})
+			useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(ctx, filename, srcStorQuery, mType, category, resolvedDestStorage, resolvedDestRoot, reqTypeDir, reqCatDir)
+			resolvedUseTypeDir = useTypeDir
+			resolvedUseCatDir = useCatDir
 			if isDir {
 				// 文件夹原地重命名预览：只取标准媒体目录名首段且不附加任何视频文件扩展名或库分类前缀
 				normOut := strings.Trim(strings.ReplaceAll(out, `\`, "/"), "/")
@@ -6401,9 +6418,6 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				}
 				rendered = dirName
 			} else {
-				useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(ctx, filename, srcStorQuery, mType, category, resolvedDestStorage, resolvedDestRoot, reqTypeDir, reqCatDir)
-				resolvedUseTypeDir = useTypeDir
-				resolvedUseCatDir = useCatDir
 				rendered = applyFolderPrefixesForRoot(resolvedDestRoot, out, mType, category, useTypeDir, useCatDir)
 				if isBlurayPreview {
 					if renderedRel, rerr := domain.NewMediaRelPath(rendered); rerr == nil {
@@ -6429,6 +6443,8 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 			"generate_strm":           resolvedGenerateStrm,
 			"is_bluray_dir":           isBlurayPreview,
 			"is_dir":                  isDir,
+			"expanded_from_dir":       expandedFromDir,
+			"sample_source":           sampleSource,
 			"parsed":                  parsed,
 			"media":                   media,
 		},

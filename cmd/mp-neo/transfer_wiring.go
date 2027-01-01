@@ -5565,9 +5565,66 @@ func extractEpisodesFromParsed(parsed *domain.ParsedMedia) []int {
 	return nil
 }
 
+// resolveNonRenamingRelPath 在目录规则关闭「重命名入库」(renaming=false) 时计算目标相对路径：
+// - 若 filePath 严格位于 sourceRoot 之下，保留源目录下原有子目录层级（如「淬火年代 (2025)/Season 1/文件名.mkv」），
+//   避免将大文件夹中多部剧/多季文件全部削平到同一分类根目录；
+// - 若 sourceRoot 为空、filePath 与 sourceRoot 相同或不在其下，则安全回退为裸文件名 filepath.Base(filePath)。
+func resolveNonRenamingRelPath(filePath, sourceRoot string, isCloud bool) string {
+	trimmedFile := strings.TrimSpace(filePath)
+	if trimmedFile == "" {
+		return ""
+	}
+	baseName := filepath.Base(strings.ReplaceAll(trimmedFile, `\`, "/"))
+	if baseName == "." || baseName == "/" {
+		baseName = ""
+	}
+	trimmedRoot := strings.TrimSpace(sourceRoot)
+	if trimmedRoot == "" {
+		return baseName
+	}
+
+	if isCloud {
+		normFile := normalizeWiringCloudPath(trimmedFile)
+		normRoot := normalizeWiringCloudPath(trimmedRoot)
+		if normFile == "" || normRoot == "" || normFile == normRoot {
+			return baseName
+		}
+		var rel string
+		if normRoot == "/" {
+			rel = strings.TrimLeft(normFile, "/")
+		} else if strings.HasPrefix(normFile, normRoot+"/") {
+			rel = strings.TrimPrefix(normFile, normRoot+"/")
+		}
+		if rel != "" && rel != "." && !domain.HasDotDotSegment(rel) {
+			return rel
+		}
+		return baseName
+	}
+
+	cleanFile := filepath.Clean(trimmedFile)
+	cleanRoot := filepath.Clean(trimmedRoot)
+	if rel, err := filepath.Rel(cleanRoot, cleanFile); err == nil {
+		slashRel := filepath.ToSlash(rel)
+		if slashRel != "" && slashRel != "." && slashRel != ".." && !strings.HasPrefix(slashRel, "../") && !domain.HasDotDotSegment(slashRel) {
+			return slashRel
+		}
+	}
+	canonFile := canonicalMonitorPath(cleanFile)
+	canonRoot := canonicalMonitorPath(cleanRoot)
+	if canonFile != "" && canonRoot != "" && (canonFile != cleanFile || canonRoot != cleanRoot) {
+		if rel, err := filepath.Rel(canonRoot, canonFile); err == nil {
+			slashRel := filepath.ToSlash(rel)
+			if slashRel != "" && slashRel != "." && slashRel != ".." && !strings.HasPrefix(slashRel, "../") && !domain.HasDotDotSegment(slashRel) {
+				return slashRel
+			}
+		}
+	}
+	return baseName
+}
+
 // buildMediaRelPathForPolicy 按目录规则的 renaming 开关生成目标相对路径：
 // - pol.Renaming == true：走标准 Jinja 模板渲染并应用分类/类型前缀；
-// - pol.Renaming == false：保留原文件/原目录名，仅按规则配置附加可选的媒体类型与二级分类前缀目录。
+// - pol.Renaming == false：保留原文件与相对源根目录的子目录结构，仅按规则配置附加可选的媒体类型与二级分类前缀目录（并自动去重重叠分类段）。
 func buildMediaRelPathForPolicy(
 	ctx context.Context,
 	database *db.DB,
@@ -5595,8 +5652,8 @@ func buildMediaRelPathForPolicyWithMeta(
 	if pol.Renaming {
 		return buildStandardMediaRelPathForRootWithMeta(ctx, database, catMatcher, mediaChain, parsed, media, filePath, pol.DestRoot, pol.HasFolderFlags, pol.UseTypeFolder, pol.UseCatFolder, renameHooks...)
 	}
-	baseName := filepath.Base(strings.TrimSpace(filePath))
-	if baseName == "" || baseName == "." || baseName == "/" {
+	relUnderSrc := resolveNonRenamingRelPath(filePath, pol.SourceRoot, false)
+	if relUnderSrc == "" || relUnderSrc == "." || relUnderSrc == "/" {
 		return "", fmt.Errorf("源文件名无效: %q", filePath)
 	}
 	mType := domain.MediaTypeMovie
@@ -5636,7 +5693,7 @@ func buildMediaRelPathForPolicyWithMeta(
 		}
 		prefixes = append(prefixes, catSegs...)
 	}
-	return domain.NewMediaRelPath(domain.AssembleLibraryRelPath(pol.DestRoot, prefixes, baseName))
+	return domain.NewMediaRelPath(domain.AssembleLibraryRelPath(pol.DestRoot, prefixes, relUnderSrc))
 }
 
 func buildStandardMediaRelPath(

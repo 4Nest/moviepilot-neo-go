@@ -3118,7 +3118,15 @@ func (m *u115DirectoryMonitor) buildTargetRelPath(
 		}
 		prefixes = append(prefixes, catSegs...)
 	}
-	return domain.NewMediaRelPath(domain.AssembleLibraryRelPath(pol.DestRoot, prefixes, cand.Name))
+	sourceRoot := strings.TrimSpace(pol.SourceRoot)
+	if sourceRoot == "" {
+		sourceRoot = strings.TrimSpace(cand.ScanRoot)
+	}
+	relUnderSrc := resolveNonRenamingRelPath(cand.Path, sourceRoot, true)
+	if relUnderSrc == "" {
+		relUnderSrc = cand.Name
+	}
+	return domain.NewMediaRelPath(domain.AssembleLibraryRelPath(pol.DestRoot, prefixes, relUnderSrc))
 }
 
 func (m *u115DirectoryMonitor) collectCloudCompanions(

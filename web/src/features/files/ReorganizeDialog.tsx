@@ -135,6 +135,9 @@ interface TransferNamePreviewResp {
     library_type_folder?: boolean
     library_category_folder?: boolean
     generate_strm?: boolean
+    is_dir?: boolean
+    expanded_from_dir?: boolean
+    sample_source?: string
     parsed?: ParsedMetaInfo
     media?: MediaItem
   }
@@ -450,6 +453,8 @@ export function ReorganizeDialog({
     category?: string
     destRoot?: string
     destStorage?: string
+    expandedFromDir?: boolean
+    sampleSource?: string
     parsed?: ParsedMetaInfo
     media?: MediaItem
     error?: string
@@ -758,6 +763,7 @@ export function ReorganizeDialog({
           src_storage: activeSampleItem?.storage || undefined,
           target_storage: targetStorage || undefined,
           is_dir: activeSampleItem?.type === 'dir' ? true : undefined,
+          expand_dir: activeSampleItem?.type === 'dir' ? true : undefined,
           dest_root: targetPath.trim() || undefined,
           filetype: mediaType || undefined,
           media_source: trimmedMediaId ? mediaSource : undefined,
@@ -780,7 +786,9 @@ export function ReorganizeDialog({
             return
           }
           setPosterBroken(false)
-          if (!folderFlagsTouched) {
+          // 若预览仍停留在未展开的容器文件夹（is_dir=true），不以目录名错识结果反向覆盖目录开关
+          const isUnexpandedDirPreview = res?.data?.is_dir === true
+          if (!folderFlagsTouched && !isUnexpandedDirPreview) {
             if (typeof res?.data?.library_type_folder === 'boolean') {
               setLibraryTypeFolder(res.data.library_type_folder)
             }
@@ -797,6 +805,8 @@ export function ReorganizeDialog({
             category: res?.data?.category,
             destRoot: res?.data?.dest_root || undefined,
             destStorage: res?.data?.dest_storage || undefined,
+            expandedFromDir: Boolean(res?.data?.expanded_from_dir),
+            sampleSource: res?.data?.sample_source || undefined,
             parsed: res?.data?.parsed,
             media: res?.data?.media,
           })
@@ -992,7 +1002,8 @@ export function ReorganizeDialog({
       : livePreview.name
   }, [livePreview.name, effectivePreviewRoot])
 
-  const sourceParts = useMemo(() => splitPathDisplay(sampleFileName), [sampleFileName])
+  const previewSourcePath = livePreview.expandedFromDir && livePreview.sampleSource ? livePreview.sampleSource : sampleFileName
+  const sourceParts = useMemo(() => splitPathDisplay(previewSourcePath), [previewSourcePath])
   const targetParts = useMemo(() => splitPathDisplay(fullLiveTargetPreview), [fullLiveTargetPreview])
 
   const targetDirCrumbs = useMemo(() => {
@@ -1914,7 +1925,7 @@ export function ReorganizeDialog({
                         <div className="flex items-center justify-between gap-2 mp-text-ui text-[var(--fg-muted)]">
                           <span className="inline-flex items-center gap-1.5 font-medium">
                             <FileVideo className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />
-                            源文件
+                            {livePreview.expandedFromDir ? '源文件（目录首个样本）' : '源文件'}
                           </span>
                           <span className="inline-flex items-center gap-1 mp-text-ui">
                             {['u115', 'u139', 'guangya', 'gdrive'].includes((activeSampleItem?.storage || firstItem?.storage || 'local').toLowerCase()) ? (
@@ -1936,9 +1947,9 @@ export function ReorganizeDialog({
                           )}
                           <div
                             className="text-[12px] font-mono text-[var(--fg-secondary)] leading-relaxed break-words [overflow-wrap:anywhere] mp-privacy"
-                            title={privacyMode ? undefined : sampleFileName}
+                            title={privacyMode ? undefined : previewSourcePath}
                           >
-                            {sourceParts.name || sampleFileName || '未选中文件'}
+                            {sourceParts.name || previewSourcePath || '未选中文件'}
                           </div>
                         </div>
                       </div>

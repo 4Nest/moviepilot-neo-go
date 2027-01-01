@@ -6897,6 +6897,69 @@ func CollectLocalVideoFilesForMedia(localPath string, hintType domain.MediaType)
 	return FilterFeatureVideoFiles(files, target)
 }
 
+// FindFirstLocalVideoFileForMedia 极速定位本地大文件夹内首个可整理的正片视频或 BDMV/VIDEO_TS 样本（供手动整理大目录实时预览使用）：
+// 与 CollectLocalVideoFilesForMedia 复用完全一致的隐藏目录、原盘与噪音过滤规则，命中首个样本即提前终止遍历。
+func FindFirstLocalVideoFileForMedia(localPath string, hintType domain.MediaType) string {
+	target := strings.TrimSpace(localPath)
+	if target == "" {
+		return ""
+	}
+	if bdRoot, ok := ResolveBlurayRootDir(target); ok {
+		return bdRoot
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		return ""
+	}
+	if !st.IsDir() {
+		if IsSupportedLocalVideoExt(filepath.Ext(target)) && !strings.HasPrefix(filepath.Base(target), ".") && !isLocalNoiseVideoFile(target, filepath.Dir(target)) {
+			return target
+		}
+		return ""
+	}
+	if strings.EqualFold(filepath.Base(target), "VIDEO_TS") {
+		if list := pickDiscMainVideoFiles(target, true, false); len(list) > 0 {
+			return list[0]
+		}
+		return ""
+	}
+
+	var first string
+	_ = filepath.WalkDir(target, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if strings.HasPrefix(name, ".") {
+				return filepath.SkipDir
+			}
+			if p != target && IsLocalBlurayDir(p) {
+				first = p
+				return filepath.SkipAll
+			}
+			if strings.EqualFold(name, "VIDEO_TS") {
+				if list := pickDiscMainVideoFiles(p, true, false); len(list) > 0 {
+					first = list[0]
+					return filepath.SkipAll
+				}
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") {
+			return nil
+		}
+		if IsSupportedLocalVideoExt(filepath.Ext(name)) && !isLocalNoiseVideoFile(p, target) {
+			first = p
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return first
+}
+
 // FilterFeatureVideoFiles 过滤 BDRip/BT 目录下的 NCOP/NCED/Menu/CM/PV/Preview/Sample 噪音文件；
 // BDMV 整盘目录直接放行；若全部文件均为噪音（例如纯 Sample 目录），返回空切片以确保释放租约并阻止噪音入库。
 func FilterFeatureVideoFiles(files []string, rootPath string) []string {
