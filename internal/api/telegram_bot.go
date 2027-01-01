@@ -464,6 +464,7 @@ func (rt *tgBotRuntime) replyViewWithID(ctx context.Context, chatID string, view
 }
 
 func (rt *tgBotRuntime) handleIngestLink(ctx context.Context, ev notify.IngestEvent) error {
+	mixedIntent, mixedBestVersion, mixedMediaRef, hasMixedMedia := extractRemainingMediaRefFromIngestText(ev.Text, ev.Links)
 	if !rt.isAdminUserID(ev.UserID, ev.Username) {
 		if rt.deps.Logs != nil {
 			rt.deps.Logs.Logger(domain.ScopeNotification).WarnContext(ctx, "拒绝非管理员提交 Telegram 入库链接",
@@ -474,7 +475,11 @@ func (rt *tgBotRuntime) handleIngestLink(ctx context.Context, ev notify.IngestEv
 			)
 		}
 		if ev.ChatID != "" && rt.client() != nil {
-			_ = rt.reply(ctx, ev.ChatID, "🔒 权限不足", "仅管理员可提交磁力/ed2k/网盘入库链接。", nil)
+			denyText := "仅管理员可提交磁力/ed2k/网盘入库链接。"
+			if hasMixedMedia {
+				denyText += "\n检测到消息中同时包含媒体链接，如需识别影片请单独发送 TMDB / IMDb / 豆瓣链接。"
+			}
+			_ = rt.reply(ctx, ev.ChatID, "🔒 权限不足", denyText, nil)
 		}
 		return nil
 	}
@@ -518,6 +523,15 @@ func (rt *tgBotRuntime) handleIngestLink(ctx context.Context, ev notify.IngestEv
 			lines = append(lines, "已广播入库链接事件，等待关联处理器接管。")
 		}
 		_ = rt.reply(ctx, ev.ChatID, "🔗 入库链接已接收", strings.Join(lines, "\n"), nil)
+	}
+	if hasMixedMedia && ev.ChatID != "" {
+		uid, _ := strconv.ParseInt(strings.TrimSpace(ev.UserID), 10, 64)
+		return rt.handleMediaLinkOrID(ctx, ev.ChatID, ev.Text, mixedMediaRef, tgSearchOptions{
+			intent:      mixedIntent,
+			bestVersion: mixedBestVersion,
+			userID:      uid,
+			username:    strings.TrimSpace(ev.Username),
+		})
 	}
 	return nil
 }
@@ -952,6 +966,8 @@ func (rt *tgBotRuntime) buildHelpView() tgBotView {
 		"• 订阅/洗版 片名 [年份/第N季] — 搜索并添加订阅（剧集未写季号时进入选季）",
 		"• 下载 片名 [年份/第N季] — 搜站点种子并一次性下载（不创建订阅）",
 		"• 搜索 片名 或直接发送片名 — 返回中性搜索卡片，可按需选择「订阅」或「下载」",
+		"• 直接发送 TMDB / IMDb / 豆瓣链接或 ID（如 tmdb:693134 / tt0133093）— 精准识别该作品",
+		"• 订阅/下载/洗版 https://www.themoviedb.org/tv/95559/season/2 — 按链接直达对应意图与季号",
 		"• 发送「退出」或「取消」可随时结束当前交互会话",
 		"• 直接发送磁力 / ed2k / 115 分享链接将自动提交入库（管理员）",
 	}
@@ -989,7 +1005,7 @@ func (rt *tgBotRuntime) buildHelpView() tgBotView {
 		}
 	}
 	rich.WriteString("</table>\n<hr/>\n")
-	rich.WriteString("<p><b>快捷交互</b><br/>发送 <code>订阅/洗版 片名 [第N季]</code> 订阅（剧集未写季号先选季）；发送 <code>下载 片名 [第N季]</code> 一次性搜种下载；发送 <code>搜索 片名</code> 或裸片名提供「订阅/下载」双入口；发送 <code>退出/取消</code> 结束会话；发送磁力 / ed2k / 115 链接自动入库。</p>")
+	rich.WriteString("<p><b>快捷交互</b><br/>发送 <code>订阅/洗版 片名 [第N季]</code> 订阅（剧集未写季号先选季）；发送 <code>下载 片名 [第N季]</code> 一次性搜种下载；发送 <code>搜索 片名</code> 或裸片名提供「订阅/下载」双入口；直接发送 TMDB / IMDb / 豆瓣链接或 <code>tmdb:693134</code> / <code>tt0133093</code>（也支持加 <code>订阅/下载/洗版</code> 前缀，如 <code>订阅 https://www.themoviedb.org/tv/95559/season/2</code>）精准识别作品；发送 <code>退出/取消</code> 结束会话；发送磁力 / ed2k / 115 链接自动入库。</p>")
 	btns := [][]domain.ActionButton{
 		{
 			{Text: "订阅列表", CallbackData: "tg_nav:sub"},
@@ -2251,6 +2267,9 @@ func (rt *tgBotRuntime) handleSearchText(ctx context.Context, chatID, query stri
 }
 
 func (rt *tgBotRuntime) handleSearchTextWithOptions(ctx context.Context, chatID, query string, opts tgSearchOptions) error {
+	if ref := parseTelegramMediaLinkOrID(query); ref.Kind != mediaRefNone {
+		return rt.handleMediaLinkOrID(ctx, chatID, query, ref, opts)
+	}
 	if rt.deps.Metadata == nil && rt.deps.MediaChain == nil {
 		return rt.reply(ctx, chatID, "🔍 影视搜索", "元数据搜索引擎未就绪，请先检查 TMDB / 豆瓣配置。", nil)
 	}

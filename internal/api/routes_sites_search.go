@@ -2396,22 +2396,11 @@ func parseSiteIDsParam(raw string) []int64 {
 }
 
 func looksLikeMediaIdentifier(raw string) bool {
+	if _, ok := parseTextMediaIdentifier(raw); ok {
+		return true
+	}
 	s := strings.ToLower(strings.TrimSpace(raw))
-	if s == "" {
-		return false
-	}
-	if strings.HasPrefix(s, "themoviedb:") || strings.HasPrefix(s, "tmdb:") || strings.HasPrefix(s, "douban:") || strings.HasPrefix(s, "bangumi:") || strings.HasPrefix(s, "anilist:") {
-		return true
-	}
-	if len(s) >= 7 && strings.HasPrefix(s, "tt") {
-		for _, ch := range s[2:] {
-			if ch < '0' || ch > '9' {
-				return false
-			}
-		}
-		return true
-	}
-	return false
+	return strings.HasPrefix(s, "themoviedb:") || strings.HasPrefix(s, "tmdb:") || strings.HasPrefix(s, "douban:") || strings.HasPrefix(s, "bangumi:") || strings.HasPrefix(s, "anilist:")
 }
 
 func (s *Server) resolveSearchMedia(ctx context.Context, mediaID string, mtype domain.MediaType, titleHint, yearHint string) *domain.MediaInfo {
@@ -2424,25 +2413,25 @@ func (s *Server) resolveSearchMedia(ctx context.Context, mediaID string, mtype d
 		Year:        strings.TrimSpace(yearHint),
 		Lightweight: true,
 	}
-	low := strings.ToLower(strings.TrimSpace(mediaID))
-	switch {
-	case strings.HasPrefix(low, "themoviedb:"):
-		q.TMDBID, _ = strconv.Atoi(strings.TrimPrefix(low, "themoviedb:"))
-	case strings.HasPrefix(low, "tmdb:"):
-		q.TMDBID, _ = strconv.Atoi(strings.TrimPrefix(low, "tmdb:"))
-	case strings.HasPrefix(low, "douban:"):
-		q.DoubanID = strings.TrimPrefix(strings.TrimSpace(mediaID), "douban:")
-	case strings.HasPrefix(low, "bangumi:"):
-		q.BangumiID, _ = strconv.Atoi(strings.TrimPrefix(low, "bangumi:"))
-	case strings.HasPrefix(low, "anilist:"):
-		q.AniListID, _ = strconv.Atoi(strings.TrimPrefix(low, "anilist:"))
-	case strings.HasPrefix(low, "tt"):
-		q.IMDBID = low
-	default:
-		if n, err := strconv.Atoi(low); err == nil && n > 0 {
-			q.TMDBID = n
-		} else {
-			q.Title = strings.TrimSpace(mediaID)
+	if ref, ok := parseTextMediaIdentifier(mediaID); ok {
+		q.TMDBID = ref.Query.TMDBID
+		q.IMDBID = ref.Query.IMDBID
+		q.DoubanID = ref.Query.DoubanID
+		q.BangumiID = ref.Query.BangumiID
+		q.AniListID = ref.Query.AniListID
+	} else {
+		low := strings.ToLower(strings.TrimSpace(mediaID))
+		switch {
+		case strings.HasPrefix(low, "douban:"):
+			q.DoubanID = strings.TrimPrefix(strings.TrimSpace(mediaID), "douban:")
+		case strings.HasPrefix(low, "tt"):
+			q.IMDBID = low
+		default:
+			if n, err := strconv.Atoi(low); err == nil && n > 0 {
+				q.TMDBID = n
+			} else {
+				q.Title = strings.TrimSpace(mediaID)
+			}
 		}
 	}
 	res, err := s.deps.Metadata.Scrape(ctx, q)
