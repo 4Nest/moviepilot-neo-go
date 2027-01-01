@@ -67,9 +67,10 @@ type tgInteractSession struct {
 	version    uint64
 	intent     tgActionIntent
 	chosenMode tgActionIntent
-	query      string
-	hintSeason int
-	stage      tgInteractStage
+	query       string
+	hintSeason  int
+	hintEpisode int
+	stage       tgInteractStage
 	createdAt  time.Time
 	expiresAt  time.Time
 
@@ -334,7 +335,11 @@ func (rt *tgBotRuntime) buildMediaSearchView(sess *tgInteractSession) tgBotView 
 			typeTag = "剧集"
 			tmdbPath = "tv"
 			if sess.hintSeason > 0 {
-				typeTag = fmt.Sprintf("剧集 S%02d", sess.hintSeason)
+				if sess.hintEpisode > 0 {
+					typeTag = fmt.Sprintf("剧集 S%02dE%02d", sess.hintSeason, sess.hintEpisode)
+				} else {
+					typeTag = fmt.Sprintf("剧集 S%02d", sess.hintSeason)
+				}
 			}
 		}
 		yearPart := ""
@@ -359,8 +364,13 @@ func (rt *tgBotRuntime) buildMediaSearchView(sess *tgInteractSession) tgBotView 
 			i+1, titleHTML, html.EscapeString(typeTag), richVote))
 
 		seasonSuffix := ""
+		downloadSuffix := ""
 		if m.Type == domain.MediaTypeTV && sess.hintSeason > 0 {
 			seasonSuffix = fmt.Sprintf(" S%02d", sess.hintSeason)
+			downloadSuffix = seasonSuffix
+			if sess.hintEpisode > 0 {
+				downloadSuffix = fmt.Sprintf(" S%02dE%02d", sess.hintSeason, sess.hintEpisode)
+			}
 		}
 
 		switch sess.intent {
@@ -381,7 +391,7 @@ func (rt *tgBotRuntime) buildMediaSearchView(sess *tgInteractSession) tgBotView 
 		case tgIntentDownload:
 			if m.TMDBID > 0 || strings.TrimSpace(m.Title) != "" {
 				singleActionRow = append(singleActionRow, domain.ActionButton{
-					Text:         fmt.Sprintf("下载 %d%s", i+1, seasonSuffix),
+					Text:         fmt.Sprintf("下载 %d%s", i+1, downloadSuffix),
 					CallbackData: fmt.Sprintf("tg_act:%s:m:%d:d", sess.token, i),
 				})
 			}
@@ -396,7 +406,7 @@ func (rt *tgBotRuntime) buildMediaSearchView(sess *tgInteractSession) tgBotView 
 			}
 			if m.TMDBID > 0 || strings.TrimSpace(m.Title) != "" {
 				pairRow = append(pairRow, domain.ActionButton{
-					Text:         fmt.Sprintf("%d. 下载%s", i+1, seasonSuffix),
+					Text:         fmt.Sprintf("%d. 下载%s", i+1, downloadSuffix),
 					CallbackData: fmt.Sprintf("tg_act:%s:m:%d:d", sess.token, i),
 				})
 			}
@@ -912,7 +922,7 @@ func (rt *tgBotRuntime) executeAllSeasonsSubscribe(
 	}, nil
 }
 
-func (rt *tgBotRuntime) buildSiteSearchParams(ctx context.Context, media *domain.MediaInfo, hasSeason bool, season int) chain.SearchChainParams {
+func (rt *tgBotRuntime) buildSiteSearchParams(ctx context.Context, media *domain.MediaInfo, hasSeason bool, season int, episode int) chain.SearchChainParams {
 	var siteIDs []int64
 	if defSites := loadDefaultIndexerSiteIDsFromDB(ctx, rt.deps.DB); len(defSites) > 0 {
 		if rt.deps.SiteChain == nil || rt.deps.SiteChain.HasAnyActiveSite(ctx, defSites) {
@@ -941,9 +951,14 @@ func (rt *tgBotRuntime) buildSiteSearchParams(ctx context.Context, media *domain
 	}
 
 	var seasonPtr *int
+	var episodePtr *int
 	if mtype == domain.MediaTypeTV && hasSeason && season >= 0 {
 		s := season
 		seasonPtr = &s
+		if episode > 0 {
+			ep := episode
+			episodePtr = &ep
+		}
 	}
 
 	var remapHook domain.EpisodeRemapHookInvoker
@@ -957,6 +972,7 @@ func (rt *tgBotRuntime) buildSiteSearchParams(ctx context.Context, media *domain
 		MediaType:        mtype,
 		MediaCategory:    mediaCat,
 		Season:           seasonPtr,
+		Episode:          episodePtr,
 		SiteIDs:          siteIDs,
 		DisableFilter:    false,
 		EpisodeGroup:     epGroup,
@@ -985,6 +1001,10 @@ func (rt *tgBotRuntime) startAsyncTorrentSearch(
 	}
 	hasChosenSeason := sess.hasChosenSeason
 	selectedSeason := sess.selectedSeason
+	selectedEpisode := 0
+	if sess.hintEpisode > 0 && hasChosenSeason && selectedSeason == sess.hintSeason {
+		selectedEpisode = sess.hintEpisode
+	}
 	userID := sess.userID
 	token := sess.token
 	ver := sess.version
@@ -1027,7 +1047,7 @@ func (rt *tgBotRuntime) startAsyncTorrentSearch(
 		cancel()
 	}
 
-	params := rt.buildSiteSearchParams(ctx, mediaCopy, hasChosenSeason, selectedSeason)
+	params := rt.buildSiteSearchParams(ctx, mediaCopy, hasChosenSeason, selectedSeason, selectedEpisode)
 	if blocked, _, msg := checkSiteAuthBlockedForSearch(ctx, rt.deps.SiteChain, rt.deps.SiteAuth, params.SiteIDs); blocked {
 		return &notify.CallbackResponse{ToastText: truncateRunes(msg, 120), ShowAlert: true}, nil
 	}
@@ -1097,7 +1117,7 @@ func (rt *tgBotRuntime) startAsyncTorrentSearch(
 		if err != nil {
 			view = rt.buildTorrentSearchErrorView(cur, err)
 		} else {
-			cur.torrents = filterValidTelegramTorrents(items)
+			cur.torrents = filterTorrentsForHintEpisode(filterValidTelegramTorrents(items), selectedEpisode)
 			cur.stage = tgStageTorrent
 			cur.torrentPage = 1
 			view = rt.buildTorrentListView(cur)
@@ -1174,6 +1194,54 @@ func filterValidTelegramTorrents(items []indexer.SearchResultItem) []indexer.Sea
 	return out
 }
 
+func torrentCoversEpisode(item indexer.SearchResultItem, ep int) (direct bool, pack bool) {
+	if ep <= 0 || item.Parsed == nil {
+		return false, false
+	}
+	p := item.Parsed
+	if len(p.EpisodeList) > 0 {
+		for _, e := range p.EpisodeList {
+			if e == ep {
+				return true, false
+			}
+		}
+		return false, false
+	}
+	if p.BeginEpisode != nil {
+		end := *p.BeginEpisode
+		if p.EndEpisode != nil && *p.EndEpisode >= end {
+			end = *p.EndEpisode
+		}
+		return ep >= *p.BeginEpisode && ep <= end, false
+	}
+	if p.BeginSeason != nil {
+		return false, true
+	}
+	return false, false
+}
+
+func filterTorrentsForHintEpisode(items []indexer.SearchResultItem, ep int) []indexer.SearchResultItem {
+	if ep <= 0 || len(items) == 0 {
+		return items
+	}
+	var directHits, packHits []indexer.SearchResultItem
+	for _, it := range items {
+		direct, pack := torrentCoversEpisode(it, ep)
+		if direct {
+			directHits = append(directHits, it)
+		} else if pack {
+			packHits = append(packHits, it)
+		}
+	}
+	if len(directHits) == 0 && len(packHits) == 0 {
+		return items
+	}
+	out := make([]indexer.SearchResultItem, 0, len(directHits)+len(packHits))
+	out = append(out, directHits...)
+	out = append(out, packHits...)
+	return out
+}
+
 func formatSessionMediaLabel(sess *tgInteractSession) string {
 	if sess == nil {
 		return ""
@@ -1196,7 +1264,11 @@ func formatSessionMediaLabel(sess *tgInteractSession) string {
 		sb.WriteString(")")
 	}
 	if isTV && sess.hasChosenSeason {
-		sb.WriteString(fmt.Sprintf(" S%02d", sess.selectedSeason))
+		if sess.chosenMode == tgIntentDownload && sess.hintEpisode > 0 && sess.selectedSeason == sess.hintSeason {
+			sb.WriteString(fmt.Sprintf(" S%02dE%02d", sess.selectedSeason, sess.hintEpisode))
+		} else {
+			sb.WriteString(fmt.Sprintf(" S%02d", sess.selectedSeason))
+		}
 	}
 	return sb.String()
 }
