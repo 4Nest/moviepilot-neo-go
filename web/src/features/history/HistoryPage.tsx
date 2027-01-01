@@ -77,6 +77,7 @@ import { api } from '@/lib/api/client'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import type { TransferHistoryItem } from '@/lib/api/types'
 import { formatEpisodeStringRange } from '@/lib/formatEpisodes'
+import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import { useUIStore } from '@/stores/uiStore'
 import { ReorganizeDialog, type ReorganizeHistorySeed } from '@/features/files/ReorganizeDialog'
 import {
@@ -114,6 +115,43 @@ function isRapidTransferMode(mode?: string): boolean {
 function isCloudUploadTransferMode(mode?: string): boolean {
   const m = (mode || '').toLowerCase()
   return m === 'upload_115' || m === 'upload_139' || m === 'upload_guangya' || m === 'upload_gdrive'
+}
+
+function HistoryPosterThumb({
+  image,
+  title,
+  privacyMode,
+  className,
+}: {
+  image?: string
+  title?: string
+  privacyMode: boolean
+  className?: string
+}) {
+  const src = useMemo(() => resolveMediaImageUrl(image, 'w185') || '', [image])
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    setFailed(false)
+  }, [src])
+  if (!src || failed) return null
+  return (
+    <span
+      className={cn(
+        'block shrink-0 w-[36px] aspect-[2/3] rounded-[6px] overflow-hidden bg-[var(--media-stage-bg)]',
+        className,
+      )}
+    >
+      <img
+        src={src}
+        alt={privacyMode ? '封面' : title ? `${title} 封面` : '封面'}
+        loading="lazy"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+        className="h-full w-full object-cover mp-privacy-media"
+      />
+    </span>
+  )
 }
 
 const STORAGE_LABELS: Record<string, string> = {
@@ -1005,6 +1043,7 @@ export default function HistoryPage() {
     return Array.from(map.entries()).map(([title, items]) => ({
       title,
       items,
+      image: items.find(i => Boolean(i.image?.trim()))?.image,
       failedCount: items.filter(i => !i.status).length,
     }))
   }, [rows])
@@ -1325,60 +1364,63 @@ export default function HistoryPage() {
           </div>
         </td>
 
-        {/* 2. 主信息列：无海报纯文本高密度排版，完整展示片名与季度集数 */}
+        {/* 2. 主信息列：小封面 + 片名与季度集数 */}
         <td
           className={cn(
             'px-3 py-2.5 min-w-0 align-middle',
             groupMode ? 'w-[200px] max-w-[200px]' : 'w-[260px] xl:w-[290px] max-w-[290px]',
           )}
         >
-          <div className="min-w-0 space-y-1">
-            {groupMode ? (
-              <div
-                className="text-[13px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words tabular-nums"
-                title={safeTitle(episodeMeta.full || item.title || '未识别')}
-              >
-                {episodeMeta.full ? (
-                  <span
-                    title={episodeBadgeTitle}
-                    className="inline-block max-w-[140px] truncate align-middle px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums"
-                  >
-                    {episodeMeta.short || episodeMeta.full}
-                  </span>
-                ) : (
-                  <span>{item.year || item.title || '单集'}</span>
-                )}
-              </div>
-            ) : (
-              <div
-                className="text-sm font-semibold text-[var(--fg-primary)] leading-[1.42] break-words"
-                title={[item.title, episodeMeta.full].filter(Boolean).join(' ') || '未识别'}
-              >
-                <span>{item.title || '未识别'}</span>
-                {episodeMeta.full && (
-                  <span
-                    title={episodeBadgeTitle}
-                    className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums"
-                  >
-                    {episodeMeta.short || episodeMeta.full}
-                  </span>
-                )}
-              </div>
-            )}
-            {(secondaryLine || qualityTag) && (
-              <div className="flex flex-wrap items-center gap-1.5 min-w-0 leading-[1.35]">
-                {secondaryLine && (
-                  <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium truncate max-w-[140px]">
-                    {secondaryLine}
-                  </span>
-                )}
-                {qualityTag && (
-                  <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums truncate min-w-0">
-                    {qualityTag}
-                  </span>
-                )}
-              </div>
-            )}
+          <div className={cn('min-w-0', !groupMode && 'flex items-center gap-3')}>
+            {!groupMode && <HistoryPosterThumb image={item.image} title={item.title} privacyMode={privacyMode} />}
+            <div className="min-w-0 flex-1 space-y-1">
+              {groupMode ? (
+                <div
+                  className="text-[13px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words tabular-nums"
+                  title={safeTitle(episodeMeta.full || item.title || '未识别')}
+                >
+                  {episodeMeta.full ? (
+                    <span
+                      title={episodeBadgeTitle}
+                      className="inline-block max-w-[140px] truncate align-middle px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums"
+                    >
+                      {episodeMeta.short || episodeMeta.full}
+                    </span>
+                  ) : (
+                    <span>{item.year || item.title || '单集'}</span>
+                  )}
+                </div>
+              ) : (
+                <div
+                  className="text-sm font-semibold text-[var(--fg-primary)] leading-[1.42] break-words"
+                  title={[item.title, episodeMeta.full].filter(Boolean).join(' ') || '未识别'}
+                >
+                  <span>{item.title || '未识别'}</span>
+                  {episodeMeta.full && (
+                    <span
+                      title={episodeBadgeTitle}
+                      className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums"
+                    >
+                      {episodeMeta.short || episodeMeta.full}
+                    </span>
+                  )}
+                </div>
+              )}
+              {(secondaryLine || qualityTag) && (
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0 leading-[1.35]">
+                  {secondaryLine && (
+                    <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium truncate max-w-[140px]">
+                      {secondaryLine}
+                    </span>
+                  )}
+                  {qualityTag && (
+                    <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums truncate min-w-0">
+                      {qualityTag}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </td>
 
@@ -2219,7 +2261,10 @@ export default function HistoryPage() {
                       const groupAllSelected = group.items.every(i => Boolean(selectedIds[i.id]))
                       return (
                         <React.Fragment key={group.title}>
-                          <tr className="bg-[var(--surface-recessed)] border-b border-[var(--border-hairline)]">
+                          <tr
+                            data-testid="history-group-header"
+                            className="bg-[var(--surface-recessed)] border-b border-[var(--border-hairline)]"
+                          >
                             <td colSpan={5} className="px-4 py-2">
                               <div className="flex items-center gap-2">
                                 <button
@@ -2242,6 +2287,12 @@ export default function HistoryPage() {
                                   checked={groupAllSelected}
                                   onCheckedChange={() => toggleGroupSelect(group.items)}
                                   aria-label={`选择分组 ${group.title} 全部记录`}
+                                />
+                                <HistoryPosterThumb
+                                  image={group.image}
+                                  title={group.title}
+                                  privacyMode={privacyMode}
+                                  className="w-[24px] rounded-[4px]"
                                 />
                                 <span
                                   className="text-[13px] font-semibold text-[var(--fg-primary)]"
@@ -2562,39 +2613,42 @@ export default function HistoryPage() {
               return (
                 <div key={item.id} className="mp-card p-3 space-y-2">
                   <div className="grid grid-cols-[1fr_40px] gap-2 items-start">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-sm font-semibold text-[var(--fg-primary)] leading-[1.4] break-words">
-                        <span className="min-w-0" title={item.title || undefined}>
-                          {item.title || '未识别'}
-                        </span>
-                        {episodeMeta.full && (
-                          <span
-                            title={episodeMeta.full}
-                            className="inline-flex items-center max-w-[140px] truncate px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums shrink-0"
-                          >
-                            {episodeMeta.short || episodeMeta.full}
+                    <div className="min-w-0 flex items-center gap-3">
+                      <HistoryPosterThumb image={item.image} title={item.title} privacyMode={privacyMode} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-sm font-semibold text-[var(--fg-primary)] leading-[1.4] break-words">
+                          <span className="min-w-0" title={item.title || undefined}>
+                            {item.title || '未识别'}
                           </span>
-                        )}
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5 min-w-0">
-                        {item.category && (
-                          <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium">
-                            {item.category}
+                          {episodeMeta.full && (
+                            <span
+                              title={episodeMeta.full}
+                              className="inline-flex items-center max-w-[140px] truncate px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums shrink-0"
+                            >
+                              {episodeMeta.short || episodeMeta.full}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 min-w-0">
+                          {item.category && (
+                            <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium">
+                              {item.category}
+                            </span>
+                          )}
+                          <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-muted)] mp-text-ui font-medium">
+                            {isTv ? '剧集' : '电影'}
                           </span>
-                        )}
-                        <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-muted)] mp-text-ui font-medium">
-                          {isTv ? '剧集' : '电影'}
-                        </span>
-                        {qualityTag && (
-                          <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
-                            {qualityTag}
-                          </span>
-                        )}
-                        {item.year && (
-                          <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
-                            {item.year}
-                          </span>
-                        )}
+                          {qualityTag && (
+                            <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
+                              {qualityTag}
+                            </span>
+                          )}
+                          {item.year && (
+                            <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
+                              {item.year}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
 

@@ -100,8 +100,11 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     expect(within(activeRow).getByText('44.3%')).toBeTruthy()
     expect(within(activeRow).getByText('115 上传中')).toBeTruthy()
     expect(within(activeRow).getByRole('progressbar')).toBeTruthy()
-    // 去海报高密度排版：不渲染海报 img，长日番片名与季集完整展示
-    expect(document.querySelectorAll('table img').length).toBe(0)
+    // 标题前展示小封面：有 image 的记录渲染 1 张缩略图，无 image 的记录不渲染空占位
+    const thumbs = document.querySelectorAll('table img')
+    expect(thumbs.length).toBe(1)
+    expect(thumbs[0].getAttribute('src')).toContain('example.jpg')
+    expect(thumbs[0].className).toContain('mp-privacy-media')
     expect(screen.getAllByText('不擅交际的未亡人雪女与诅咒戒指').length).toBeGreaterThanOrEqual(1)
     expect(screen.getAllByText('S01E05').length).toBeGreaterThanOrEqual(1)
 
@@ -1184,6 +1187,92 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     const lifelineLocal = await screen.findByTestId('transfer-lifeline-983')
     expect(within(lifelineLocal).getByText('STRM/入库')).toBeTruthy()
     expect(within(lifelineLocal).getByText(/已入库/)).toBeTruthy()
+
+    getSpy.mockRestore()
+  })
+
+  it('分组视图仅在分组头展示单张封面，子行不再重复渲染同剧缩略图', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation((url: string) => {
+      if (url === 'transfer/queue') return Promise.resolve([]) as never
+      if (url === 'history/transfer') {
+        return Promise.resolve({
+          data: {
+            list: [
+              {
+                id: 961,
+                title: '葬送的芙莉莲',
+                type: '电视剧',
+                seasons: 'S01',
+                episodes: 'E01',
+                src: '/media/Raw/Frieren.S01E01.mkv',
+                dest: '/media/Anime/葬送的芙莉莲/Season 01/S01E01.mkv',
+                status: true,
+                date: '2026-12-23 10:01:00',
+              },
+              {
+                id: 962,
+                title: '葬送的芙莉莲',
+                type: '电视剧',
+                seasons: 'S01',
+                episodes: 'E02',
+                image: 'https://image.tmdb.org/t/p/w500/frieren.jpg',
+                src: '/media/Raw/Frieren.S01E02.mkv',
+                dest: '/media/Anime/葬送的芙莉莲/Season 01/S01E02.mkv',
+                status: true,
+                date: '2026-12-23 10:02:00',
+              },
+              {
+                id: 963,
+                title: '葬送的芙莉莲',
+                type: '电视剧',
+                seasons: 'S01',
+                episodes: 'E03',
+                image: 'https://image.tmdb.org/t/p/w500/frieren.jpg',
+                src: '/media/Raw/Frieren.S01E03.mkv',
+                dest: '/media/Anime/葬送的芙莉莲/Season 01/S01E03.mkv',
+                status: true,
+                date: '2026-12-23 10:03:00',
+              },
+              {
+                id: 964,
+                title: '无封面电影',
+                type: '电影',
+                src: '/media/Raw/NoPoster.mkv',
+                dest: '/media/Movie/无封面电影.mkv',
+                status: true,
+                date: '2026-12-23 10:04:00',
+              },
+            ],
+            total: 4,
+          },
+        }) as never
+      }
+      return Promise.resolve([]) as never
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    await screen.findAllByText('葬送的芙莉莲')
+    // 列表视图：2 条带 image 的子行各渲染 1 张封面
+    expect(document.querySelectorAll('table img').length).toBe(2)
+
+    // 切换至分组视图：仅「葬送的芙莉莲」分组头渲染 1 张封面，3 条子行与无封面分组头均不渲染 img
+    fireEvent.click(screen.getByRole('button', { name: '切换分组视图' }))
+    await waitFor(() => {
+      const headers = screen.getAllByTestId('history-group-header')
+      expect(headers).toHaveLength(2)
+      expect(headers[0].querySelectorAll('img')).toHaveLength(1)
+      expect(headers[0].querySelector('img')?.getAttribute('src')).toContain('frieren.jpg')
+      expect(headers[1].querySelectorAll('img')).toHaveLength(0)
+      expect(document.querySelectorAll('table img')).toHaveLength(1)
+    })
 
     getSpy.mockRestore()
   })
