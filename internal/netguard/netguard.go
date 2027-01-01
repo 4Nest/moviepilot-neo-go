@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,10 @@ const (
 
 // ErrSSRFBlocked 表示目标 URL、重定向目标或连接 IP 被 SSRF 安全策略拦截。
 var ErrSSRFBlocked = errors.New("目标地址被 SSRF 安全策略拦截")
+
+// ErrDNSLookupFailed 表示外网目标域名 DNS 解析失败（NXDOMAIN、解析超时或无可用解析记录），
+// 属于上游网络/解析故障而非 SSRF 安全策略拦截。
+var ErrDNSLookupFailed = errors.New("解析外网目标域名失败")
 
 var (
 	runtimeNoProxyMu       sync.RWMutex
@@ -360,11 +365,11 @@ func CheckProxyStandardPort(u *url.URL) error {
 func ValidateURL(ctx context.Context, rawURL string, opts URLCheckOptions) error {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
-		return errors.New("目标 URL 不能为空")
+		return fmt.Errorf("%w: 目标 URL 不能为空", ErrSSRFBlocked)
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("无效 URL: %w", err)
+		return fmt.Errorf("%w: 无效 URL: %w", ErrSSRFBlocked, err)
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	if scheme != "http" && scheme != "https" {
@@ -376,6 +381,12 @@ func ValidateURL(ctx context.Context, rawURL string, opts URLCheckOptions) error
 	host := strings.TrimSpace(u.Hostname())
 	if host == "" {
 		return fmt.Errorf("%w: 缺少主机名", ErrSSRFBlocked)
+	}
+	if rawPort := u.Port(); rawPort != "" {
+		portNum, perr := strconv.Atoi(rawPort)
+		if perr != nil || portNum < 1 || portNum > 65535 {
+			return fmt.Errorf("%w: 非法目标端口 %q", ErrSSRFBlocked, rawPort)
+		}
 	}
 	if opts.AllowPrivate {
 		return nil
@@ -418,10 +429,10 @@ func ValidateURL(ctx context.Context, rawURL string, opts URLCheckOptions) error
 	defer cancel()
 	addrs, rerr := resolver.LookupIPAddr(resolveCtx, lowHost)
 	if rerr != nil {
-		return fmt.Errorf("解析外网目标域名失败: %s", host)
+		return fmt.Errorf("%w: %s", ErrDNSLookupFailed, host)
 	}
 	if len(addrs) == 0 {
-		return fmt.Errorf("%w: 域名 %q 无可用解析记录", ErrSSRFBlocked, host)
+		return fmt.Errorf("%w: 域名 %q 无可用解析记录", ErrDNSLookupFailed, host)
 	}
 	// 全量解析 IP 逐一检查（CK-05 铁律：含任一受限 IP 即整域名拒绝）
 	for _, a := range addrs {
@@ -510,7 +521,10 @@ func NewTransport(opts TransportOptions) *http.Transport {
 			}
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
-				return nil, fmt.Errorf("无效目标地址 %q: %w", addr, err)
+				return nil, fmt.Errorf("%w: 无效目标地址 %q: %w", ErrSSRFBlocked, addr, err)
+			}
+			if portNum, perr := strconv.Atoi(port); perr != nil || portNum < 1 || portNum > 65535 {
+				return nil, fmt.Errorf("%w: 非法目标端口 %q", ErrSSRFBlocked, port)
 			}
 			cleanHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 			if IsAlwaysBlockedHost(cleanHost) {
@@ -539,8 +553,11 @@ func NewTransport(opts TransportOptions) *http.Transport {
 			resolveCtx, cancel := context.WithTimeout(ctx, DefaultDNSLookupTimeout)
 			ips, rerr := resolver.LookupIPAddr(resolveCtx, cleanHost)
 			cancel()
-			if rerr != nil || len(ips) == 0 {
-				return nil, fmt.Errorf("解析外网目标域名失败: %s", cleanHost)
+			if rerr != nil {
+				return nil, fmt.Errorf("%w: %s", ErrDNSLookupFailed, cleanHost)
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("%w: 域名 %q 无可用解析记录", ErrDNSLookupFailed, cleanHost)
 			}
 			// CK-05 铁律：先全量检查全部解析 IP，全部通过后再逐一拨号
 			for _, ipAddr := range ips {
@@ -569,6 +586,8 @@ type RedirectOptions struct {
 	EnforceStandardProxyPorts bool
 	ForbidHTTPSDowngrade      bool
 	StripCrossOriginAuth      bool
+	// Resolver 可选自定义 DNS 解析器（nil 时使用 net.DefaultResolver）。
+	Resolver *net.Resolver
 	// ExtraCheck 可选业务附加检查（例如图片白名单或同域检查），在核心 SSRF 校验通过后执行。
 	ExtraCheck func(req *http.Request, via []*http.Request) error
 }
@@ -602,6 +621,7 @@ func MakeCheckRedirect(rt http.RoundTripper, opts RedirectOptions) func(req *htt
 			AllowPrivate:              opts.AllowPrivate,
 			EnforceStandardProxyPorts: opts.EnforceStandardProxyPorts,
 			AlwaysBlockCloudMeta:      opts.AlwaysBlockCloudMeta,
+			Resolver:                  opts.Resolver,
 		}); err != nil {
 			return err
 		}
@@ -649,6 +669,9 @@ func effectivePort(u *url.URL) string {
 func NewHTTPClient(timeout time.Duration, trOpts TransportOptions, redirOpts RedirectOptions) (*http.Client, *http.Transport) {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
+	}
+	if redirOpts.Resolver == nil && trOpts.Resolver != nil {
+		redirOpts.Resolver = trOpts.Resolver
 	}
 	tr := NewTransport(trOpts)
 	return &http.Client{
