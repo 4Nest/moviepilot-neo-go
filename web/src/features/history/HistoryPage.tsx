@@ -137,7 +137,7 @@ function HistoryPosterThumb({
   return (
     <span
       className={cn(
-        'block shrink-0 w-[36px] aspect-[2/3] rounded-[6px] overflow-hidden border border-[var(--border-hairline)] bg-[var(--media-stage-bg)] [box-shadow:var(--card-shadow)]',
+        'block shrink-0 w-[36px] aspect-[2/3] rounded-[6px] overflow-hidden bg-[var(--media-stage-bg)]',
         className,
       )}
     >
@@ -1337,7 +1337,7 @@ export default function HistoryPage() {
             groupMode ? 'w-[200px] max-w-[200px]' : 'w-[260px] xl:w-[290px] max-w-[290px]',
           )}
         >
-          <div className="flex items-start gap-2.5 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             <HistoryPosterThumb image={item.image} title={item.title} privacyMode={privacyMode} />
             <div className="min-w-0 flex-1 space-y-1">
               {groupMode ? (
@@ -2567,7 +2567,7 @@ export default function HistoryPage() {
               return (
                 <div key={item.id} className="mp-card p-3 space-y-2">
                   <div className="grid grid-cols-[1fr_40px] gap-2 items-start">
-                    <div className="min-w-0 flex items-start gap-2.5">
+                    <div className="min-w-0 flex items-center gap-2.5">
                       <HistoryPosterThumb image={item.image} title={item.title} privacyMode={privacyMode} />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-sm font-semibold text-[var(--fg-primary)] leading-[1.4] break-words">
