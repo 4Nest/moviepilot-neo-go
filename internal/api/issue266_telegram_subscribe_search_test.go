@@ -266,10 +266,33 @@ func TestIssue266_ParseTelegramNaturalAction(t *testing.T) {
 	}
 }
 
+func findCallbackWithSuffix(cbs []string, suffix string) string {
+	for _, cb := range cbs {
+		if strings.HasSuffix(cb, suffix) {
+			return cb
+		}
+	}
+	return ""
+}
+
 func TestIssue266_NaturalActionPrefixStripping(t *testing.T) {
-	inputs := []string{"订阅沙丘2", "订阅 沙丘2", "订阅：沙丘2", "搜索 沙丘2", "下载 沙丘2"}
-	for idx, text := range inputs {
-		t.Run(text, func(t *testing.T) {
+	tests := []struct {
+		name           string
+		input          string
+		wantSubBtn     bool
+		wantResubBtn   bool
+		wantDownloadBt bool
+	}{
+		{name: "订阅无空格", input: "订阅沙丘2", wantSubBtn: true},
+		{name: "订阅空格", input: "订阅 沙丘2", wantSubBtn: true},
+		{name: "订阅中文冒号", input: "订阅：沙丘2", wantSubBtn: true},
+		{name: "洗版空格", input: "洗版 沙丘2", wantResubBtn: true},
+		{name: "下载空格", input: "下载 沙丘2", wantDownloadBt: true},
+		{name: "搜索空格", input: "搜索 沙丘2", wantSubBtn: true, wantDownloadBt: true},
+		{name: "裸片名", input: "沙丘2", wantSubBtn: true, wantDownloadBt: true},
+	}
+	for idx, tc := range tests {
+		t.Run(tc.name+"_"+tc.input, func(t *testing.T) {
 			h := newIssue266TGHarness(t, "", func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				q := strings.TrimSpace(r.URL.Query().Get("query"))
@@ -280,19 +303,23 @@ func TestIssue266_NaturalActionPrefixStripping(t *testing.T) {
 				_, _ = w.Write([]byte(`{"results":[]}`))
 			}, nil)
 
-			h.sendText(int64(100+idx), text)
+			h.sendText(int64(100+idx), tc.input)
 
 			queries := h.recordedTMDBQueries()
 			if len(queries) == 0 || queries[0] != "沙丘2" {
-				t.Fatalf("输入 %q 应剥离前缀并检索 \"沙丘2\"，实际 queries=%v", text, queries)
+				t.Fatalf("输入 %q 应剥离前缀并检索 \"沙丘2\"，实际 queries=%v", tc.input, queries)
 			}
 			msg := h.lastCall("sendMessage")
 			if msg == nil || !strings.Contains(fmt.Sprint(msg.Payload["text"]), "沙丘2") {
-				t.Fatalf("输入 %q 未返回沙丘2卡片: %+v", text, msg)
+				t.Fatalf("输入 %q 未返回沙丘2卡片: %+v", tc.input, msg)
 			}
 			cbs := extractInlineCallbacks(msg.Payload)
-			if len(cbs) != 1 || cbs[0] != "tg_add:m:693134:0" {
-				t.Fatalf("输入 %q 期望按钮回调 tg_add:m:693134:0，实际=%v", text, cbs)
+			hasSub := findCallbackWithSuffix(cbs, ":m:0:s") != ""
+			hasResub := findCallbackWithSuffix(cbs, ":m:0:r") != ""
+			hasDL := findCallbackWithSuffix(cbs, ":m:0:d") != ""
+			if hasSub != tc.wantSubBtn || hasResub != tc.wantResubBtn || hasDL != tc.wantDownloadBt {
+				t.Fatalf("输入 %q 按钮意图不符: got(sub=%v,resub=%v,dl=%v) want(sub=%v,resub=%v,dl=%v), cbs=%v",
+					tc.input, hasSub, hasResub, hasDL, tc.wantSubBtn, tc.wantResubBtn, tc.wantDownloadBt, cbs)
 			}
 		})
 	}
@@ -313,19 +340,20 @@ func TestIssue266_BestVersionFlowAndLegacyCallbackCompat(t *testing.T) {
 		}
 	}, nil)
 
-	// 1. 洗版前缀搜片 → 卡片含「洗版订阅」，按钮回调为 5 段 tg_add:m:693134:0:1
+	// 1. 洗版前缀搜片 → 卡片含「洗版订阅」，按钮回调为 tg_act:<tok>:m:0:r
 	h.sendText(201, "洗版 沙丘2")
 	msg := h.lastCall("sendMessage")
 	if msg == nil || !strings.Contains(fmt.Sprint(msg.Payload["text"]), "洗版订阅") {
 		t.Fatalf("洗版搜片卡片应包含「洗版订阅」标识，实际=%+v", msg)
 	}
 	cbs := extractInlineCallbacks(msg.Payload)
-	if len(cbs) != 1 || cbs[0] != "tg_add:m:693134:0:1" {
-		t.Fatalf("洗版模式应生成 5 段回调 tg_add:m:693134:0:1，实际=%v", cbs)
+	resubCB := findCallbackWithSuffix(cbs, ":m:0:r")
+	if resubCB == "" {
+		t.Fatalf("洗版模式应生成洗版回调 :m:0:r，实际=%v", cbs)
 	}
 
-	// 2. 点击 5 段洗版回调 → BestVersion == true，回执含「洗版」
-	h.sendCallback(202, cbs[0])
+	// 2. 点击洗版回调 → BestVersion == true，回执含「洗版」
+	h.sendCallback(202, resubCB)
 	edit := h.lastCall("editMessageText")
 	if edit == nil || !strings.Contains(fmt.Sprint(edit.Payload["text"]), "洗版") {
 		t.Fatalf("洗版订阅回执应注明「洗版」，实际=%+v", edit)
@@ -342,7 +370,7 @@ func TestIssue266_BestVersionFlowAndLegacyCallbackCompat(t *testing.T) {
 		}
 	}
 	if dune2 == nil || !dune2.BestVersion {
-		t.Fatalf("5 段洗版回调创建的订阅应满足 BestVersion=true，实际=%+v", dune2)
+		t.Fatalf("洗版回调创建的订阅应满足 BestVersion=true，实际=%+v", dune2)
 	}
 
 	// 3. 旧 4 段回调仍保持 BestVersion == false 向后兼容
@@ -423,8 +451,8 @@ func TestIssue266_StandaloneActionBoundaryAndLiteralTitleFallback(t *testing.T) 
 		t.Fatalf("回退原串后应命中「搜索者」卡片，实际=%+v", msg)
 	}
 	cbs := extractInlineCallbacks(msg.Payload)
-	if len(cbs) != 1 || cbs[0] != "tg_add:m:3114:0" {
-		t.Fatalf("回退原串应生成正确订阅按钮 tg_add:m:3114:0，实际=%v", cbs)
+	if findCallbackWithSuffix(cbs, ":m:0:s") == "" || findCallbackWithSuffix(cbs, ":m:0:d") == "" {
+		t.Fatalf("回退原串应视为裸片名中性卡片并生成订阅与下载双入口，实际=%v", cbs)
 	}
 }
 
@@ -439,10 +467,12 @@ func TestIssue266_LexicalYearRankingAndSeasonPropagation(t *testing.T) {
 				{"id":438631,"media_type":"movie","title":"沙丘2 旧版","release_date":"2021-09-15","vote_average":7.8},
 				{"id":693134,"media_type":"movie","title":"沙丘2","release_date":"2024-02-27","vote_average":8.3}
 			]}`))
+		case strings.Contains(r.URL.Path, "/movie/693134"):
+			_, _ = w.Write([]byte(`{"id":693134,"title":"沙丘2","release_date":"2024-02-27","vote_average":8.3}`))
 		case strings.Contains(r.URL.Path, "/search/") && q == "庆余年":
 			_, _ = w.Write([]byte(`{"results":[{"id":95559,"media_type":"tv","name":"庆余年","first_air_date":"2019-11-26","vote_average":8.2}]}`))
 		case strings.Contains(r.URL.Path, "/tv/95559"):
-			_, _ = w.Write([]byte(`{"id":95559,"name":"庆余年","first_air_date":"2019-11-26","vote_average":8.2}`))
+			_, _ = w.Write([]byte(`{"id":95559,"name":"庆余年","first_air_date":"2019-11-26","vote_average":8.2,"number_of_seasons":2}`))
 		default:
 			_, _ = w.Write([]byte(`{"results":[]}`))
 		}
@@ -455,12 +485,24 @@ func TestIssue266_LexicalYearRankingAndSeasonPropagation(t *testing.T) {
 		t.Fatalf("「沙丘2 2024」应剥离年份后检索 \"沙丘2\"，实际 queries=%v", qs)
 	}
 	msg := h.lastCall("sendMessage")
+	msgText := fmt.Sprint(msg.Payload["text"])
+	idx2024 := strings.Index(msgText, "693134")
+	idx2021 := strings.Index(msgText, "438631")
+	if idx2024 < 0 || idx2021 < 0 || idx2024 >= idx2021 {
+		t.Fatalf("2024 年条目应排在第一位（693134 在 438631 前），实际 text=%s", msgText)
+	}
 	cbs := extractInlineCallbacks(msg.Payload)
-	if len(cbs) < 2 || cbs[0] != "tg_add:m:693134:0" || cbs[1] != "tg_add:m:438631:0" {
-		t.Fatalf("2024 年条目应排在第一位（tg_add:m:693134:0 在前），实际 callbacks=%v", cbs)
+	firstSubCB := findCallbackWithSuffix(cbs, ":m:0:s")
+	if firstSubCB == "" {
+		t.Fatalf("期望存在首位订阅按钮 :m:0:s，实际 callbacks=%v", cbs)
+	}
+	h.sendCallback(402, firstSubCB)
+	subs, _ := h.subRepo.ListAllSubscribes(h.ctx)
+	if len(subs) != 1 || subs[0].TMDBID != 693134 {
+		t.Fatalf("点击首位订阅按钮应落库 2024 条目 (TMDB=693134)，实际=%+v", subs)
 	}
 
-	// 2. 发送「订阅 庆余年 第2季」与「庆余年 S02」：搜索词为「庆余年」，回调携带 season=2
+	// 2. 发送「订阅 庆余年 第2季」与「庆余年 S02」：搜索词为「庆余年」，点击后直达落库 Season=2
 	tvMockHandler := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		q := strings.TrimSpace(r.URL.Query().Get("query"))
@@ -468,7 +510,7 @@ func TestIssue266_LexicalYearRankingAndSeasonPropagation(t *testing.T) {
 		case strings.Contains(r.URL.Path, "/search/") && q == "庆余年":
 			_, _ = w.Write([]byte(`{"results":[{"id":95559,"media_type":"tv","name":"庆余年","first_air_date":"2019-11-26","vote_average":8.2}]}`))
 		case strings.Contains(r.URL.Path, "/tv/95559"):
-			_, _ = w.Write([]byte(`{"id":95559,"name":"庆余年","first_air_date":"2019-11-26","vote_average":8.2}`))
+			_, _ = w.Write([]byte(`{"id":95559,"name":"庆余年","first_air_date":"2019-11-26","vote_average":8.2,"number_of_seasons":2}`))
 		default:
 			_, _ = w.Write([]byte(`{"results":[]}`))
 		}
@@ -485,12 +527,21 @@ func TestIssue266_LexicalYearRankingAndSeasonPropagation(t *testing.T) {
 			t.Fatalf("%q 展示卡片应体现目标季号 S02，实际=%+v", input, tvMsg)
 		}
 		tvCBs := extractInlineCallbacks(tvMsg.Payload)
-		if len(tvCBs) != 1 || tvCBs[0] != "tg_add:t:95559:2" {
-			t.Fatalf("%q 按钮回调应携带 season=2 (tg_add:t:95559:2)，实际=%v", input, tvCBs)
+		subCB := findCallbackWithSuffix(tvCBs, ":m:0:s")
+		if subCB == "" {
+			t.Fatalf("%q 应提供订阅入口 :m:0:s，实际=%v", input, tvCBs)
+		}
+		tvH.sendCallback(int64(415+idx), subCB)
+		tvSubs, err := tvH.subRepo.ListAllSubscribes(tvH.ctx)
+		if err != nil {
+			t.Fatalf("查询订阅失败: %v", err)
+		}
+		if len(tvSubs) != 1 || tvSubs[0].TMDBID != 95559 || tvSubs[0].Season != 2 {
+			t.Fatalf("%q 点击订阅应直达落库 Season=2，实际=%+v", input, tvSubs)
 		}
 	}
 
-	// 3. 点击 tg_add:t:95559:2 → 落库订阅 Season == 2
+	// 3. 兼容旧回调 tg_add:t:95559:2 → 落库订阅 Season == 2
 	h.sendCallback(420, "tg_add:t:95559:2")
 	subs, err := h.subRepo.ListAllSubscribes(h.ctx)
 	if err != nil {
@@ -565,21 +616,21 @@ func TestIssue266_NonTMDBSourceAutoEnrichTMDBIDAndSubscribeButton(t *testing.T) 
 		t.Fatalf("非 TMDB 主源返回结果应自动补齐 TMDBID 链接展示，实际 text=%s", text)
 	}
 	cbs := extractInlineCallbacks(msg.Payload)
-	if len(cbs) != 1 || cbs[0] != "tg_add:m:693134:0" {
-		t.Fatalf("补齐 TMDBID 后应生成可点击订阅按钮 tg_add:m:693134:0，实际 callbacks=%v", cbs)
+	if findCallbackWithSuffix(cbs, ":m:0:s") == "" {
+		t.Fatalf("补齐 TMDBID 后应生成可点击订阅按钮 :m:0:s，实际 callbacks=%v", cbs)
 	}
 
-	// 同时验证 /help 与 /subscribe 未命中空态提示
+	// 同时验证 /help 与 /subscribes 未命中空态提示
 	h.sendText(502, "/help")
 	helpMsg := h.lastCall("sendMessage")
 	if helpMsg == nil || !strings.Contains(fmt.Sprint(helpMsg.Payload["text"]), "订阅/洗版") {
 		t.Fatalf("/help 文案应包含自然语言 订阅/洗版 引导，实际=%+v", helpMsg)
 	}
-	h.sendText(503, "/subscribe 不存在的片名")
+	h.sendText(503, "/subscribes 不存在的片名")
 	emptySubMsg := h.lastCall("sendMessage")
 	if emptySubMsg == nil ||
 		!strings.Contains(fmt.Sprint(emptySubMsg.Payload["text"]), "未找到匹配「不存在的片名」的订阅") ||
 		!strings.Contains(fmt.Sprint(emptySubMsg.Payload["text"]), "订阅 不存在的片名") {
-		t.Fatalf("/subscribe 空态卡片应保留原提示并附带新增订阅引导，实际=%+v", emptySubMsg)
+		t.Fatalf("/subscribes 空态卡片应保留原提示并附带新增订阅引导，实际=%+v", emptySubMsg)
 	}
 }

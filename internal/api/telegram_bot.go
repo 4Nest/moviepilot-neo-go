@@ -88,40 +88,46 @@ func BuildTelegramCommands(pluginMgr *pluginhost.Manager) []notify.TelegramBotCo
 // DefaultTelegramCommands 返回需通过 Bot API setMyCommands 注册的内置斜杠命令菜单。
 func DefaultTelegramCommands() []notify.TelegramBotCommand {
 	return []notify.TelegramBotCommand{
-		{Command: "subscribes", Description: "查看与管理当前订阅列表"},
+		{Command: "subscribes", Description: "查看与管理已有订阅列表（支持关键词）"},
+		{Command: "subscribe", Description: "无参看订阅列表，带片名新增订阅"},
 		{Command: "downloading", Description: "查看正在下载的任务与速率"},
+		{Command: "download", Description: "无参看下载队列，带片名一次性下载"},
 		{Command: "sites", Description: "查看站点启用状态与概览"},
 		{Command: "cookiecloud", Description: "触发 CookieCloud 站点同步"},
 		{Command: "mediaserver_sync", Description: "触发媒体服务器数据同步"},
 		{Command: "transfer", Description: "触发下载文件立即整理"},
 		{Command: "clear_cache", Description: "清理系统运行缓存"},
 		{Command: "version", Description: "查看版本与运行状态"},
-		{Command: "help", Description: "查看交互命令帮助"},
+		{Command: "help", Description: "查看交互命令与自然语言帮助"},
 	}
 }
 
 // TelegramBotDeps 汇总 Telegram Bot 双向交互与命令管理所需的运行时依赖。
 type TelegramBotDeps struct {
-	ClientProvider  func() *notify.TelegramClient
-	DB              *db.DB
-	Config          *config.Manager
-	Logs            *logging.Manager
-	Cache           *cache.ShardedLRU
-	Bus             domain.EventPublisher
-	WebhookProc     *mediaserver.WebhookProcessor
-	Cloud115        *cloud115.Client
-	PluginMgr       *pluginhost.Manager
-	Downloader      *downloader.MultiManager
-	MediaServer     *mediaserver.Manager
-	Metadata        *metadata.Aggregator
-	Recognizer      domain.MediaRecognizer
-	MediaChain      *chain.MediaChain
-	SubscribeRepo   *chain.DBSubscribeRepository
-	SubscribeChain  *chain.SubscribeChain
-	SiteChain       *chain.SiteChain
+	ClientProvider       func() *notify.TelegramClient
+	DB                   *db.DB
+	Config               *config.Manager
+	Logs                 *logging.Manager
+	Cache                *cache.ShardedLRU
+	Bus                  domain.EventPublisher
+	WebhookProc          *mediaserver.WebhookProcessor
+	Cloud115             *cloud115.Client
+	PluginMgr            *pluginhost.Manager
+	Downloader           *downloader.MultiManager
+	MediaServer          *mediaserver.Manager
+	Metadata             *metadata.Aggregator
+	Recognizer           domain.MediaRecognizer
+	CategoryMatcher      *metainfo.CategoryMatcher
+	MediaChain           *chain.MediaChain
+	SearchChain          *chain.SearchChain
+	SubscribeRepo        *chain.DBSubscribeRepository
+	SubscribeChain       *chain.SubscribeChain
+	SiteChain            *chain.SiteChain
+	SiteAuth             domain.SiteAuthProvider
 	Scheduler            *scheduler.Scheduler
 	TriggerMediaSync     func()
 	RetryTransferHistory func(ctx context.Context, historyID int64) (string, error)
+	SubmitDownload       func(ctx context.Context, req TelegramDownloadSubmitRequest) (*TelegramDownloadSubmitResult, error)
 	OnClearCache         func() int
 	Superuser            string
 }
@@ -132,12 +138,19 @@ type tgSubFilterEntry struct {
 }
 
 type tgBotRuntime struct {
-	deps         TelegramBotDeps
-	subFilterMu  sync.Mutex
-	subFilters   map[string]tgSubFilterEntry
-	subFilterRev map[string]string
-	subFilterSeq uint64
-	nowFn        func() time.Time
+	deps            TelegramBotDeps
+	subFilterMu     sync.Mutex
+	subFilters      map[string]tgSubFilterEntry
+	subFilterRev    map[string]string
+	subFilterSeq    uint64
+	sessionMu       sync.Mutex
+	sessions        map[string]*tgInteractSession
+	userLatestVer   map[int64]uint64
+	userActiveToken map[int64]string
+	userSearching   map[int64]int
+	sessionSeq      uint64
+	searchTimeout   time.Duration
+	nowFn           func() time.Time
 }
 
 // NewTelegramBotHandler 构建完整的 Telegram Bot 双向交互分发器：
@@ -431,11 +444,16 @@ func (rt *tgBotRuntime) reply(ctx context.Context, chatID, title, text string, b
 }
 
 func (rt *tgBotRuntime) replyView(ctx context.Context, chatID string, view tgBotView) error {
+	_, err := rt.replyViewWithID(ctx, chatID, view)
+	return err
+}
+
+func (rt *tgBotRuntime) replyViewWithID(ctx context.Context, chatID string, view tgBotView) (string, error) {
 	cli := rt.client()
 	if cli == nil {
-		return nil
+		return "", nil
 	}
-	_, err := cli.Send(ctx, domain.NotificationMessage{
+	return cli.Send(ctx, domain.NotificationMessage{
 		Channel:  cli.Name(),
 		UserID:   chatID,
 		Title:    view.Title,
@@ -443,7 +461,6 @@ func (rt *tgBotRuntime) replyView(ctx context.Context, chatID string, view tgBot
 		RichHTML: view.RichHTML,
 		Buttons:  view.Buttons,
 	})
-	return err
 }
 
 func (rt *tgBotRuntime) handleIngestLink(ctx context.Context, ev notify.IngestEvent) error {
@@ -633,16 +650,49 @@ func (rt *tgBotRuntime) handleTextMessage(ctx context.Context, msg *notify.Teleg
 		)
 	}
 
+	var fromID int64
+	var fromUsername string
+	if msg.From != nil {
+		fromID = msg.From.ID
+		fromUsername = strings.TrimSpace(msg.From.Username)
+	}
+
 	if cmd, args, isCmd := parseTelegramCommand(text); isCmd {
 		switch cmd {
 		case "start", "help":
 			return rt.replyView(ctx, chatID, rt.buildHelpView())
+		case "cancel":
+			return rt.handleCancelSessionText(ctx, chatID, fromID)
 		case "version":
 			return rt.replyView(ctx, chatID, rt.buildVersionView(ctx))
-		case "subscribes", "subscribe", "subs":
+		case "subscribes", "subs":
 			return rt.replyView(ctx, chatID, rt.buildSubscribesView(ctx, 1, args, rt.isAdmin(msg.From)))
-		case "downloading", "download", "dl":
+		case "subscribe":
+			if strings.TrimSpace(args) == "" {
+				return rt.replyView(ctx, chatID, rt.buildSubscribesView(ctx, 1, "", rt.isAdmin(msg.From)))
+			}
+			if !rt.isAdmin(msg.From) {
+				return rt.reply(ctx, chatID, "🔒 权限不足", "仅管理员可执行新增订阅操作。", nil)
+			}
+			return rt.handleSearchTextWithOptions(ctx, chatID, args, tgSearchOptions{
+				intent:   tgIntentSubscribe,
+				userID:   fromID,
+				username: fromUsername,
+			})
+		case "downloading":
 			return rt.replyView(ctx, chatID, rt.buildDownloadingView(ctx))
+		case "download", "dl":
+			if strings.TrimSpace(args) == "" {
+				return rt.replyView(ctx, chatID, rt.buildDownloadingView(ctx))
+			}
+			if !rt.isAdmin(msg.From) {
+				return rt.reply(ctx, chatID, "🔒 权限不足", "仅管理员可执行一次性下载搜索与提交操作。", nil)
+			}
+			return rt.handleSearchTextWithOptions(ctx, chatID, args, tgSearchOptions{
+				intent:   tgIntentDownload,
+				userID:   fromID,
+				username: fromUsername,
+			})
 		case "sites", "site":
 			return rt.replyView(ctx, chatID, rt.buildSitesView(ctx))
 		case "cookiecloud":
@@ -739,13 +789,22 @@ func (rt *tgBotRuntime) handleTextMessage(ctx context.Context, msg *notify.Teleg
 		}
 	}
 
-	// 非斜杠自然文字：先解析自然语言动作前缀，再执行影视搜索并提供一键订阅内联按钮
+	// 主动退出/取消当前交互会话，不作为片名检索
+	if text == "退出" || text == "取消" {
+		return rt.handleCancelSessionText(ctx, chatID, fromID)
+	}
+
+	// 非斜杠自然文字：先解析自然语言动作前缀，区分订阅/洗版/下载/搜索/裸片名意图
 	action, query, bestVersion, hadSep := parseTelegramNaturalActionWithSep(text)
 	if action != "" && query == "" {
 		if action == "订阅" {
 			return rt.replyView(ctx, chatID, rt.buildSubscribesView(ctx, 1, "", rt.isAdmin(msg.From)))
 		}
-		return rt.reply(ctx, chatID, "🔍 影视搜索", "请附带片名，如：订阅 沙丘2 或 洗版 庆余年 第2季", nil)
+		return rt.reply(ctx, chatID, "🔍 影视交互", "请附带片名，如：订阅 沙丘2、洗版 庆余年 第2季、下载 沙丘2 或 搜索 庆余年", nil)
+	}
+	intent := tgIntentFromNaturalAction(action)
+	if (intent == tgIntentDownload || intent == tgIntentSubscribe || intent == tgIntentResubscribe) && !rt.isAdmin(msg.From) {
+		return rt.reply(ctx, chatID, "🔒 权限不足", "仅管理员可执行订阅、洗版或一次性下载操作。", nil)
 	}
 	searchQuery := query
 	if searchQuery == "" {
@@ -756,8 +815,11 @@ func (rt *tgBotRuntime) handleTextMessage(ctx context.Context, msg *notify.Teleg
 		rawFallback = text
 	}
 	return rt.handleSearchTextWithOptions(ctx, chatID, searchQuery, tgSearchOptions{
+		intent:      intent,
 		bestVersion: bestVersion,
 		rawFallback: rawFallback,
+		userID:      fromID,
+		username:    fromUsername,
 	})
 }
 
@@ -816,6 +878,12 @@ func (rt *tgBotRuntime) handleCallback(ctx context.Context, cb *notify.TelegramC
 		return rt.handleTransferRetryCallback(ctx, cb, data, &fromCopy)
 	}
 
+	// 6.5 意图驱动多步交互（选媒体 / 选季 / 搜种分页 / 选下载器与目录提交一次性下载）
+	// 严格注册在通用 EventBus 插件透传之前，且避开已占用的 tg_dl: 前缀
+	if strings.HasPrefix(data, "tg_act:") {
+		return rt.handleInteractCallback(ctx, cb, data, &fromCopy)
+	}
+
 	// 7. 其余回调透传给 EventBus / PluginHost（完整兼容 [PLUGIN]<PluginID>|<ActionText> 插件按钮协议）
 	actionText := data
 	pluginID := ""
@@ -869,8 +937,10 @@ func (rt *tgBotRuntime) handleCallback(ctx context.Context, cb *notify.TelegramC
 func (rt *tgBotRuntime) buildHelpView() tgBotView {
 	lines := []string{
 		"可用斜杠命令：",
-		"• /subscribes [关键词] — 查看与管理订阅（暂停/恢复/搜索）",
+		"• /subscribes [关键词] — 查看与管理已有订阅（暂停/恢复/搜索/删除）",
+		"• /subscribe [片名] — 无参看订阅列表，带片名进入新增订阅交互",
 		"• /downloading — 查看正在下载的任务与实时速率",
+		"• /download [片名]（或 /dl）— 无参看下载队列，带片名进入一次性下载交互",
 		"• /sites — 查看站点启用状态概览",
 		"• /cookiecloud — 立即触发 CookieCloud 同步（管理员）",
 		"• /mediaserver_sync — 触发媒体服务器数据同步（管理员）",
@@ -878,15 +948,20 @@ func (rt *tgBotRuntime) buildHelpView() tgBotView {
 		"• /clear_cache — 清理系统运行缓存（管理员）",
 		"• /version — 查看当前版本与系统运行概览",
 		"",
-		"快捷交互：",
-		"• 直接发送片名，或发送 订阅/洗版 片名 [年份/第N季] 一键搜片订阅",
+		"自然语言与快捷交互：",
+		"• 订阅/洗版 片名 [年份/第N季] — 搜索并添加订阅（剧集未写季号时进入选季）",
+		"• 下载 片名 [年份/第N季] — 搜站点种子并一次性下载（不创建订阅）",
+		"• 搜索 片名 或直接发送片名 — 返回中性搜索卡片，可按需选择「订阅」或「下载」",
+		"• 发送「退出」或「取消」可随时结束当前交互会话",
 		"• 直接发送磁力 / ed2k / 115 分享链接将自动提交入库（管理员）",
 	}
 	var rich strings.Builder
 	rich.WriteString("<p><b>MoviePilot-Neo-Go</b> · 交互指南</p>\n")
 	rich.WriteString("<table bordered striped compact>\n")
-	rich.WriteString("<tr><td><code>/subscribes</code></td><td>查看与管理当前订阅（支持关键词）</td></tr>\n")
+	rich.WriteString("<tr><td><code>/subscribes</code></td><td>查看与管理已有订阅（支持关键词筛选）</td></tr>\n")
+	rich.WriteString("<tr><td><code>/subscribe [片名]</code></td><td>无参看订阅列表，带片名新增订阅</td></tr>\n")
 	rich.WriteString("<tr><td><code>/downloading</code></td><td>查看下载任务、速率与批量启停</td></tr>\n")
+	rich.WriteString("<tr><td><code>/download [片名]</code></td><td>无参看下载队列，带片名一次性下载（支持 /dl）</td></tr>\n")
 	rich.WriteString("<tr><td><code>/sites</code></td><td>查看已启用站点状态</td></tr>\n")
 	rich.WriteString("<tr><td><code>/version</code></td><td>查看版本、运行环境与模块概览</td></tr>\n")
 	rich.WriteString("<tr><td><code>/cookiecloud</code></td><td>触发 CookieCloud 同步（管理员）</td></tr>\n")
@@ -914,7 +989,7 @@ func (rt *tgBotRuntime) buildHelpView() tgBotView {
 		}
 	}
 	rich.WriteString("</table>\n<hr/>\n")
-	rich.WriteString("<p><b>快捷交互</b><br/>直接发送片名，或发送 <code>订阅/洗版 片名 [年份/第N季]</code> 一键搜片订阅；发送磁力 / ed2k / 115 链接自动入库。</p>")
+	rich.WriteString("<p><b>快捷交互</b><br/>发送 <code>订阅/洗版 片名 [第N季]</code> 订阅（剧集未写季号先选季）；发送 <code>下载 片名 [第N季]</code> 一次性搜种下载；发送 <code>搜索 片名</code> 或裸片名提供「订阅/下载」双入口；发送 <code>退出/取消</code> 结束会话；发送磁力 / ed2k / 115 链接自动入库。</p>")
 	btns := [][]domain.ActionButton{
 		{
 			{Text: "订阅列表", CallbackData: "tg_nav:sub"},
@@ -1939,8 +2014,11 @@ func (rt *tgBotRuntime) performClearCache() int {
 }
 
 type tgSearchOptions struct {
+	intent      tgActionIntent
 	bestVersion bool
 	rawFallback string
+	userID      int64
+	username    string
 }
 
 type tgParsedSearchQuery struct {
@@ -2188,7 +2266,15 @@ func (rt *tgBotRuntime) handleSearchTextWithOptions(ctx context.Context, chatID,
 	}
 
 	displayQuery := strings.TrimSpace(query)
-	bestVersion := opts.bestVersion
+	intent := opts.intent
+	if intent == "" {
+		if opts.bestVersion {
+			intent = tgIntentResubscribe
+		} else {
+			intent = tgIntentBare
+		}
+	}
+	bestVersion := opts.bestVersion || intent == tgIntentResubscribe
 
 	items, err := rt.searchMediaOnce(searchCtx, source, searchKw, hints.hintType)
 	if len(items) == 0 && !strings.EqualFold(searchKw, displayQuery) {
@@ -2204,6 +2290,7 @@ func (rt *tgBotRuntime) handleSearchTextWithOptions(ctx context.Context, chatID,
 		if len(fbItems) > 0 {
 			items, err = fbItems, nil
 			displayQuery = opts.rawFallback
+			intent = tgIntentBare
 			bestVersion = false
 			hints = rt.parseSearchQueryHints(ctx, opts.rawFallback)
 		} else if err == nil && fbErr != nil {
@@ -2240,78 +2327,19 @@ func (rt *tgBotRuntime) handleSearchTextWithOptions(ctx context.Context, chatID,
 	copy(displayItems, items[:limit])
 	rt.enrichSearchItemsTMDBID(ctx, displayItems)
 
-	cardTitle := "影视搜索结果"
-	leadLine := fmt.Sprintf("关键词「%s」匹配前 %d 条结果，点击下方按钮一键添加订阅：", displayQuery, limit)
-	richHeader := fmt.Sprintf("<p><b>影视搜索</b> · %s</p>\n<table bordered striped compact>\n", html.EscapeString(displayQuery))
-	if bestVersion {
-		cardTitle = "影视搜索结果（洗版订阅）"
-		leadLine = fmt.Sprintf("关键词「%s」匹配前 %d 条结果，点击下方按钮一键添加洗版订阅：", displayQuery, limit)
-		richHeader = fmt.Sprintf("<p><b>洗版订阅 · 影视搜索</b> · %s</p>\n<table bordered striped compact>\n", html.EscapeString(displayQuery))
+	if bestVersion && intent != tgIntentResubscribe {
+		intent = tgIntentResubscribe
 	}
-
-	lines := []string{leadLine, ""}
-	var rich strings.Builder
-	rich.WriteString(richHeader)
-
-	var addRow []domain.ActionButton
-	for i := 0; i < limit; i++ {
-		m := displayItems[i]
-		typeTag := "电影"
-		typeCode := "m"
-		tmdbPath := "movie"
-		season := 0
-		if m.Type == domain.MediaTypeTV {
-			typeTag = "剧集"
-			typeCode = "t"
-			tmdbPath = "tv"
-			season = 1
-			if hints.hintSeason > 0 {
-				season = hints.hintSeason
-				typeTag = fmt.Sprintf("剧集 S%02d", season)
-			}
-		}
-		yearPart := ""
-		if strings.TrimSpace(m.Year) != "" {
-			yearPart = " (" + strings.TrimSpace(m.Year) + ")"
-		}
-		votePart := ""
-		richVote := "-"
-		if m.VoteAverage > 0 {
-			votePart = fmt.Sprintf(" · 评分 %.1f", m.VoteAverage)
-			richVote = fmt.Sprintf("<b>%.1f</b>", m.VoteAverage)
-		}
-		idPart := ""
-		titleHTML := "<b>" + html.EscapeString(truncateRunes(m.Title, 18)) + "</b>" + html.EscapeString(yearPart)
-		if m.TMDBID > 0 {
-			idPart = fmt.Sprintf(" · TMDB#%d", m.TMDBID)
-			titleHTML = fmt.Sprintf(`<a href="https://www.themoviedb.org/%s/%d"><b>%s</b></a>%s`,
-				tmdbPath, m.TMDBID, html.EscapeString(truncateRunes(m.Title, 18)), html.EscapeString(yearPart))
-		}
-		lines = append(lines, fmt.Sprintf("%d. %s%s\n   %s%s%s", i+1, m.Title, yearPart, typeTag, votePart, idPart))
-		rich.WriteString(fmt.Sprintf("<tr><td><code>%d</code></td><td>%s</td><td><code>%s</code></td><td>%s</td></tr>\n",
-			i+1, titleHTML, html.EscapeString(typeTag), richVote))
-		if m.TMDBID > 0 {
-			cbData := fmt.Sprintf("tg_add:%s:%d:%d", typeCode, m.TMDBID, season)
-			if bestVersion {
-				cbData += ":1"
-			}
-			addRow = append(addRow, domain.ActionButton{
-				Text:         fmt.Sprintf("+ %d", i+1),
-				CallbackData: cbData,
-			})
-		}
+	sess := rt.createInteractSession(opts.userID, opts.username, chatID, intent, displayQuery, hints.hintSeason, displayItems)
+	view := rt.buildMediaSearchView(sess)
+	msgID, sendErr := rt.replyViewWithID(ctx, chatID, view)
+	if sendErr != nil {
+		return sendErr
 	}
-	rich.WriteString("</table>")
-	var buttons [][]domain.ActionButton
-	if len(addRow) > 0 {
-		buttons = append(buttons, addRow)
+	if msgID != "" {
+		rt.bindSessionMessageID(sess.token, msgID)
 	}
-	return rt.replyView(ctx, chatID, tgBotView{
-		Title:    cardTitle,
-		Text:     strings.Join(lines, "\n"),
-		RichHTML: rich.String(),
-		Buttons:  buttons,
-	})
+	return nil
 }
 
 func (rt *tgBotRuntime) handleQuickSubscribeCallback(ctx context.Context, data string, from *notify.TelegramUser) (*notify.CallbackResponse, error) {

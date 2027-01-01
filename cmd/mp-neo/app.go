@@ -990,7 +990,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 
 	msSnapshotSyncer := newMediaServerSnapshotSyncer(msMgr, database, logMgr.Logger(domain.ScopeMediaServer))
 
-	// 16. 初始化 Telegram 双向交互与命令管理分发器（斜杠命令 + 搜片一键订阅 + 订阅/下载控制 + 删片/审批/入库链接）
+	// 16. 初始化 Telegram 双向交互与命令管理分发器（斜杠命令 + 意图识别 + 选季/一次性下载 + 订阅/下载控制 + 删片/审批/入库链接）
 	tgHandler := api.NewTelegramBotHandler(api.TelegramBotDeps{
 		ClientProvider: func() *notify.TelegramClient {
 			if srv := apiServerRef.Load(); srv != nil {
@@ -998,23 +998,26 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			}
 			return tgClient
 		},
-		DB:             database,
-		Config:         cfgMgr,
-		Logs:           logMgr,
-		Cache:          lruCache,
-		Bus:            bus,
-		WebhookProc:    webhookProc,
-		Cloud115:       cloudClient,
-		PluginMgr:      pluginMgr,
-		Downloader:     dlMgr,
-		MediaServer:    msMgr,
-		Metadata:       metaAgg,
-		Recognizer:     recognizer,
-		MediaChain:     mediaChain,
-		SubscribeRepo:  subRepo,
-		SubscribeChain: subChain,
-		SiteChain:      siteChain,
-		Scheduler:      sched,
+		DB:              database,
+		Config:          cfgMgr,
+		Logs:            logMgr,
+		Cache:           lruCache,
+		Bus:             bus,
+		WebhookProc:     webhookProc,
+		Cloud115:        cloudClient,
+		PluginMgr:       pluginMgr,
+		Downloader:      dlMgr,
+		MediaServer:     msMgr,
+		Metadata:        metaAgg,
+		Recognizer:      recognizer,
+		CategoryMatcher: catMatcher,
+		MediaChain:      mediaChain,
+		SearchChain:     searchChain,
+		SubscribeRepo:   subRepo,
+		SubscribeChain:  subChain,
+		SiteChain:       siteChain,
+		SiteAuth:        siteAuthMgr,
+		Scheduler:       sched,
 		TriggerMediaSync: func() {
 			if msSnapshotSyncer != nil {
 				msSnapshotSyncer.TriggerAsync(0)
@@ -1025,6 +1028,12 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				return srv.RetryTransferHistoryByID(rctx, historyID)
 			}
 			return "", errors.New("API 服务尚未就绪")
+		},
+		SubmitDownload: func(dctx context.Context, req api.TelegramDownloadSubmitRequest) (*api.TelegramDownloadSubmitResult, error) {
+			if srv := apiServerRef.Load(); srv != nil {
+				return srv.SubmitTelegramDownload(dctx, req)
+			}
+			return nil, errors.New("API 服务尚未就绪")
 		},
 		OnClearCache: func() int {
 			if srv := apiServerRef.Load(); srv != nil {

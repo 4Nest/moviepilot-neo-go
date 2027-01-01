@@ -2194,6 +2194,148 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	res := s.submitAddDownload(r.Context(), req, uploadedTorrentBytes, uploadedFileName, "Web")
+	if res.DetailErr {
+		writeDetailError(w, res.HTTPStatus, res.Message)
+		return
+	}
+	status := res.HTTPStatus
+	if status == 0 {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, APIResponse{
+		Success: res.Success,
+		Message: res.Message,
+		Data:    res.Data,
+	})
+}
+
+// TelegramDownloadSubmitRequest 描述 Telegram Bot 一次性下载提交入参（全部源自服务端缓存与受校验配置）。
+type TelegramDownloadSubmitRequest struct {
+	Torrent    domain.TorrentInfo
+	Media      *domain.MediaInfo
+	Season     int
+	HasSeason  bool
+	Downloader string
+	SavePath   string
+	Username   string
+}
+
+// TelegramDownloadSubmitResult 返回一次性下载提交后的归一化回执。
+type TelegramDownloadSubmitResult struct {
+	Downloader string
+	Hash       string
+	Name       string
+	SavePath   string
+	Message    string
+}
+
+type addDownloadResult struct {
+	HTTPStatus int
+	DetailErr  bool
+	Success    bool
+	Message    string
+	Downloader string
+	Hash       string
+	Name       string
+	SavePath   string
+	Data       map[string]any
+}
+
+// SubmitTelegramDownload 复用与 Web HTTP 完全一致的内部下载提交链路（无回环 HTTP），
+// 完整保留 ResolveTargetStrict、站点绑定下载器、PT Cookie/UA 预拉 .torrent、目录/分类解析与下载历史落库。
+func (s *Server) SubmitTelegramDownload(ctx context.Context, tgReq TelegramDownloadSubmitRequest) (*TelegramDownloadSubmitResult, error) {
+	if s == nil {
+		return nil, errors.New("下载服务未就绪")
+	}
+	tor := tgReq.Torrent
+	tin := &downloadTorrentInPayload{
+		Title:          flexJSONString(tor.Title),
+		Description:    flexJSONString(tor.Description),
+		Enclosure:      flexJSONString(tor.Enclosure),
+		PageURL:        flexJSONString(tor.PageURL),
+		SiteName:       flexJSONString(tor.SiteName),
+		SiteCookie:     flexJSONString(tor.SiteCookie),
+		SiteUA:         flexJSONString(tor.SiteUA),
+		SiteProxy:      flexJSONBool(tor.SiteProxy),
+		SitePublic:     flexJSONBool(tor.SitePublic),
+		SiteDownloader: flexJSONString(tor.SiteDownloader),
+		Size:           flexJSONFloat64(tor.Size),
+		Seeders:        flexJSONInt(tor.Seeders),
+		VolumeFactor:   flexJSONString(tor.Freeleech),
+		HitAndRun:      flexJSONBool(tor.HitAndRun),
+		Labels:         flexJSONStringSlice(append([]string(nil), tor.Labels...)),
+		PubDate:        flexJSONString(tor.PubDate),
+		FreeDate:       flexJSONString(tor.FreeDate),
+		Category:       flexJSONString(tor.Category),
+	}
+	if tor.SiteID > 0 {
+		tin.Site = tor.SiteID
+	}
+
+	var min *downloadMediaInPayload
+	if m := tgReq.Media; m != nil {
+		min = &downloadMediaInPayload{
+			Title:        flexJSONString(m.Title),
+			Year:         flexJSONString(m.Year),
+			Type:         flexJSONString(string(m.Type)),
+			Category:     flexJSONString(m.Category),
+			TMDBID:       flexJSONInt(m.TMDBID),
+			DoubanID:     flexJSONString(m.DoubanID),
+			BangumiID:    flexJSONInt(m.BangumiID),
+			IMDBID:       flexJSONString(m.IMDBID),
+			MediaSource:  flexJSONString(m.Source),
+			PosterPath:   flexJSONString(m.PosterPath),
+			BackdropPath: flexJSONString(m.BackdropPath),
+		}
+		if len(m.GenreIDs) > 0 {
+			gids := make([]flexJSONInt, 0, len(m.GenreIDs))
+			for _, g := range m.GenreIDs {
+				gids = append(gids, flexJSONInt(g))
+			}
+			min.GenreIDs = gids
+		}
+		if m.Type == domain.MediaTypeTV && tgReq.HasSeason && tgReq.Season >= 0 {
+			sv := flexJSONInt(tgReq.Season)
+			min.Season = &sv
+			min.Seasons = flexJSONString(fmt.Sprintf("S%02d", tgReq.Season))
+		}
+	}
+
+	req := downloadAddRequest{
+		Downloader: flexJSONString(strings.TrimSpace(tgReq.Downloader)),
+		Enclosure:  flexJSONString(strings.TrimSpace(tor.Enclosure)),
+		SavePath:   flexJSONString(strings.TrimSpace(tgReq.SavePath)),
+		TName:      flexJSONString(strings.TrimSpace(tor.Title)),
+		Username:   flexJSONString(strings.TrimSpace(tgReq.Username)),
+		TorrentIn:  tin,
+		MediaIn:    min,
+	}
+	res := s.submitAddDownload(ctx, req, nil, "", "Telegram")
+	if !res.Success {
+		msg := strings.TrimSpace(res.Message)
+		if msg == "" {
+			msg = "提交下载任务失败"
+		}
+		return nil, errors.New(msg)
+	}
+	return &TelegramDownloadSubmitResult{
+		Downloader: res.Downloader,
+		Hash:       res.Hash,
+		Name:       res.Name,
+		SavePath:   res.SavePath,
+		Message:    res.Message,
+	}, nil
+}
+
+func (s *Server) submitAddDownload(ctx context.Context, req downloadAddRequest, uploadedTorrentBytes []byte, uploadedFileName string, channel string) addDownloadResult {
+	if s.deps.Downloader == nil {
+		return addDownloadResult{HTTPStatus: http.StatusOK, Success: false, Message: "下载器未初始化"}
+	}
+	if strings.TrimSpace(channel) == "" {
+		channel = "Web"
+	}
+
 	// 支持 JSON torrent_content（或 torrent_in.torrent_content）Base64 编码上传 .torrent
 	if len(uploadedTorrentBytes) == 0 {
 		rawB64 := strings.TrimSpace(string(req.TorrentContent))
@@ -2204,10 +2346,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			decoded, derr := decodeTorrentBase64Payload(rawB64)
 			if derr != nil || len(decoded) == 0 {
 				if s.deps.Logs != nil {
-					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载 torrent_content 解码失败")
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送下载 torrent_content 解码失败")
 				}
-				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "torrent_content 解码失败，请提供有效的 Base64 .torrent 内容"})
-				return
+				return addDownloadResult{HTTPStatus: http.StatusOK, Success: false, Message: "torrent_content 解码失败，请提供有效的 Base64 .torrent 内容"}
 			}
 			uploadedTorrentBytes = decoded
 		}
@@ -2217,10 +2358,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		trimmed := bytes.TrimSpace(uploadedTorrentBytes)
 		if len(trimmed) == 0 || trimmed[0] != 'd' {
 			if s.deps.Logs != nil {
-				s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载上传内容非有效 Bencode 种子文件", "bytes", len(uploadedTorrentBytes))
+				s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送下载上传内容非有效 Bencode 种子文件", "bytes", len(uploadedTorrentBytes))
 			}
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "上传的内容不是有效的 .torrent 文件"})
-			return
+			return addDownloadResult{HTTPStatus: http.StatusOK, Success: false, Message: "上传的内容不是有效的 .torrent 文件"}
 		}
 	}
 
@@ -2237,10 +2377,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	if uri == "" && len(uploadedTorrentBytes) == 0 {
 		if s.deps.Logs != nil {
-			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载缺少种子链接或种子文件")
+			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送下载缺少种子链接或种子文件")
 		}
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少种子链接、磁力链接或 .torrent 文件"})
-		return
+		return addDownloadResult{HTTPStatus: http.StatusOK, Success: false, Message: "缺少种子链接、磁力链接或 .torrent 文件"}
 	}
 
 	// 2. 匹配站点信息（供站点专属下载器回退、PT Cookie/UA 预拉 .torrent 字节与下载历史记录）
@@ -2252,7 +2391,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		siteNameHint = string(req.TorrentIn.SiteName)
 		pageURLHint = string(req.TorrentIn.PageURL)
 	}
-	siteRow := s.matchSiteForDownload(r.Context(), uri, pageURLHint, siteIDRaw, siteNameHint)
+	siteRow := s.matchSiteForDownload(ctx, uri, pageURLHint, siteIDRaw, siteNameHint)
 
 	// 3. 解析目标下载器：显式指定 > 站点绑定下载器 > 公开 BT 站 bt_default (+bt_save_path) > 系统默认(default=true) > 首个可用
 	siteDownloader := ""
@@ -2274,27 +2413,24 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	if resolveErr != nil {
 		if explicitDL != "" {
 			if s.deps.Logs != nil {
-				s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载指定的下载器不存在",
+				s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送下载指定的下载器不存在",
 					"requested_downloader", explicitDL)
 			}
-			writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("指定的下载器不存在: %s", explicitDL))
-			return
+			return addDownloadResult{HTTPStatus: http.StatusBadRequest, DetailErr: true, Success: false, Message: fmt.Sprintf("指定的下载器不存在: %s", explicitDL)}
 		}
 		if s.deps.Logs != nil {
-			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载未找到可用下载器实例",
+			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送下载未找到可用下载器实例",
 				"requested_downloader", explicitDL)
 		}
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未找到可用下载器实例"})
-		return
+		return addDownloadResult{HTTPStatus: http.StatusOK, Success: false, Message: "未找到可用下载器实例"}
 	}
 	drv, err := s.deps.Downloader.Get(dlName)
 	if err != nil || drv == nil {
 		if s.deps.Logs != nil {
-			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载未找到可用下载器实例",
+			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送下载未找到可用下载器实例",
 				"requested_downloader", explicitDL, "resolved_downloader", dlName)
 		}
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未找到可用下载器实例"})
-		return
+		return addDownloadResult{HTTPStatus: http.StatusOK, Success: false, Message: "未找到可用下载器实例"}
 	}
 
 	// 3.5 前置提取种子与媒体上下文并在解析保存路径前补全媒体类型与二级分类（避免 mType 为空时跨类型误选下载目录，且与落库复用同一次识别结果）
@@ -2409,7 +2545,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	parsedTorrentAttempted := false
 	if (mType == "" || seasons == "" || episodes == "") && s.deps.Recognizer != nil && torrentName != "" {
 		parsedTorrentAttempted = true
-		if pm, perr := s.deps.Recognizer.Parse(r.Context(), torrentName, torrentDesc, nil, false); perr == nil && pm != nil {
+		if pm, perr := s.deps.Recognizer.Parse(ctx, torrentName, torrentDesc, nil, false); perr == nil && pm != nil {
 			parsedTorrent = pm
 			if mType == "" && pm.Type != "" && pm.Type != domain.MediaTypeUnknown {
 				mType = string(pm.Type)
@@ -2445,11 +2581,10 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	if rawSavePath != "" {
 		if _, spErr := validateSafeSavePathForDeps(s.deps, rawSavePath); spErr != nil {
 			if s.deps.Logs != nil {
-				s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载保存路径未通过安全校验",
+				s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送下载保存路径未通过安全校验",
 					"downloader", dlName, "save_path", rawSavePath, "error", spErr.Error())
 			}
-			writeDetailError(w, http.StatusBadRequest, spErr.Error())
-			return
+			return addDownloadResult{HTTPStatus: http.StatusBadRequest, DetailErr: true, Success: false, Message: spErr.Error()}
 		}
 		savePath = stripLocalStoragePrefix(rawSavePath)
 	}
@@ -2519,7 +2654,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		detailAttempted = true
 		var detail *domain.MediaInfo
 		if s.deps.MediaChain != nil {
-			dctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			d, derr := s.deps.MediaChain.GetDetail(dctx, lookupSource, lookupID, domain.NormalizeMediaType(mType))
 			cancel()
 			if derr == nil && d != nil {
@@ -2527,7 +2662,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if s.deps.Metadata != nil {
 			if q, ok := buildDownloadMetadataScrapeQuery(lookupSource, lookupID, domain.NormalizeMediaType(mType)); ok {
-				dctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+				dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				mRes, merr := s.deps.Metadata.Scrape(dctx, q)
 				cancel()
 				if merr == nil && mRes != nil && mRes.Media != nil {
@@ -2557,8 +2692,8 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 
 		if savePath == "" {
 			enrichMediaForDownloadDir(true, true)
-			savePath = stripLocalStoragePrefix(resolveDownloadPathFromDirectories(r.Context(), s.deps.DB, mType, mCat))
-		} else if dirRules := loadDirectoriesConfig(r.Context(), s.deps.DB); len(dirRules) > 0 {
+			savePath = stripLocalStoragePrefix(resolveDownloadPathFromDirectories(ctx, s.deps.DB, mType, mCat))
+		} else if dirRules := loadDirectoriesConfig(ctx, s.deps.DB); len(dirRules) > 0 {
 			// 显式指定 save_path 时，仅当精确匹配开启了子目录开关的目录规则根目录时，才按需补全分类并拼接子目录；
 			// 普通自定义路径或已含子目录的路径零额外 TMDB 请求、原样透传。
 			needType, needCat := domain.InspectExplicitDownloadRootSubdirNeeds(dirRules, savePath, domain.MediaType(strings.TrimSpace(mType)))
@@ -2616,13 +2751,12 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		if siteRow != nil {
 			// 同站凭据隔离：绑定了数据库站点时，HTTP(S) 链接主机必须归属该站点配置域名/地址，严禁跨站外泄站点 Cookie 或 x-api-key
 			if (strings.HasPrefix(strings.ToLower(uri), "http://") || strings.HasPrefix(strings.ToLower(uri), "https://")) &&
-				!indexer.TorrentURLMatchesSite(r.Context(), uri, siteRow.Domain, siteRow.URL) {
+				!indexer.TorrentURLMatchesSite(ctx, uri, siteRow.Domain, siteRow.URL) {
 				if s.deps.Logs != nil {
-					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载链接与指定站点域名不匹配，已拒绝发送站点凭据",
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送下载链接与指定站点域名不匹配，已拒绝发送站点凭据",
 						"downloader", dlName, "site", siteRow.Name, "site_id", siteRow.ID, "reason", "site_domain_mismatch")
 				}
-				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: indexer.ErrTorrentSiteMismatch.Error()})
-				return
+				return addDownloadResult{HTTPStatus: http.StatusOK, Success: false, Message: indexer.ErrTorrentSiteMismatch.Error()}
 			}
 			cookie = siteRow.Cookie
 			apiKey = strings.TrimSpace(siteRow.APIKey)
@@ -2657,7 +2791,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				isPublicSite = true
 			}
 		}
-		torrentBytes, magnetRedirect, fetchErr := s.fetchTorrentBytes(r.Context(), uri, cookie, apiKey, ua, referer, useProxy, siteName, allowedSiteDomain, allowedSiteURL)
+		torrentBytes, magnetRedirect, fetchErr := s.fetchTorrentBytes(ctx, uri, cookie, apiKey, ua, referer, useProxy, siteName, allowedSiteDomain, allowedSiteURL)
 		if fetchErr != nil {
 			// 仅无认证公开直链允许回退交由下载器直拉；私有站、API Key/Cookie 认证、genDlToken 换票接口或非法种子内容必须直接报错
 			if indexer.ShouldBlockDirectURLFallback(indexer.FallbackBlockCheck{
@@ -2673,11 +2807,10 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 					if logTitle == "" && req.TorrentIn != nil {
 						logTitle = strings.TrimSpace(string(req.TorrentIn.Title))
 					}
-					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载前预拉取种子失败",
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送下载前预拉取种子失败",
 						"downloader", dlName, "site", siteName, "title", logTitle, "reason", "fetch_torrent_failed", "error", fetchErr.Error())
 				}
-				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: fetchErr.Error()})
-				return
+				return addDownloadResult{HTTPStatus: http.StatusOK, Success: false, Message: fetchErr.Error()}
 			}
 			opts.URL = uri
 		} else if magnetRedirect != "" {
@@ -2712,7 +2845,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 
 	preVerifiedOwned := false
 	if len(preHashCandidates) > 0 {
-		preCheck := checkExistingTorrentOwnershipForAPI(r.Context(), s.deps.Downloader, drv, s.deps.DB, dlName, opts, preHashCandidates, false)
+		preCheck := checkExistingTorrentOwnershipForAPI(ctx, s.deps.Downloader, drv, s.deps.DB, dlName, opts, preHashCandidates, false)
 		if preCheck.Found {
 			if preCheck.ForeignOwned {
 				msg := "下载器中已存在相同任务但归属/保存路径不属于当前实例，已拒绝接管以免串扰原任务"
@@ -2721,7 +2854,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 					if logTitle == "" && req.TorrentIn != nil {
 						logTitle = strings.TrimSpace(string(req.TorrentIn.Title))
 					}
-					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载命中外部实例同 hash 任务，已拒绝接管且未修改原任务标签",
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送下载命中外部实例同 hash 任务，已拒绝接管且未修改原任务标签",
 						"downloader", dlName,
 						"title", logTitle,
 						"hash", preCheck.MatchedHash,
@@ -2731,35 +2864,34 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 						"reason", preCheck.Ownership.Reason,
 					)
 				}
-				writeJSON(w, http.StatusConflict, APIResponse{
-					Success: false,
-					Message: msg,
+				return addDownloadResult{
+					HTTPStatus: http.StatusConflict,
+					Success:    false,
+					Message:    msg,
 					Data: map[string]any{
 						"downloader":    dlName,
 						"hash":          preCheck.MatchedHash,
 						"foreign_owned": true,
 						"reason":        preCheck.Ownership.Reason,
 					},
-				})
-				return
+				}
 			}
 			preVerifiedOwned = true
 		}
 	}
 
 	startAt := time.Now()
-	res, err := drv.AddTorrent(r.Context(), opts)
+	res, err := drv.AddTorrent(ctx, opts)
 	if err != nil {
 		if s.deps.Logs != nil {
 			logTitle := strings.TrimSpace(string(req.TName))
 			if logTitle == "" && req.TorrentIn != nil {
 				logTitle = strings.TrimSpace(string(req.TorrentIn.Title))
 			}
-			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送种子到下载器失败",
+			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送种子到下载器失败",
 				"downloader", dlName, "title", logTitle, "save_path", savePath, "error", err.Error())
 		}
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
-		return
+		return addDownloadResult{HTTPStatus: http.StatusOK, Success: false, Message: err.Error()}
 	}
 	resHash := ""
 	resAlreadyExists := false
@@ -2782,7 +2914,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			} else if siteRow != nil {
 				logSite = siteRow.Name
 			}
-			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "下载链接已提交但未确认下载器创建任务，跳过历史落库与开始下载通知",
+			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "下载链接已提交但未确认下载器创建任务，跳过历史落库与开始下载通知",
 				"downloader", dlName,
 				"site", logSite,
 				"title", logTitle,
@@ -2790,15 +2922,15 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				"span_ms", time.Since(startAt).Milliseconds(),
 			)
 		}
-		writeJSON(w, http.StatusOK, APIResponse{
-			Success: false,
-			Message: msg,
+		return addDownloadResult{
+			HTTPStatus: http.StatusOK,
+			Success:    false,
+			Message:    msg,
 			Data: map[string]any{
 				"downloader":  dlName,
 				"unconfirmed": true,
 			},
-		})
-		return
+		}
 	}
 	if resAlreadyExists {
 		if !preVerifiedOwned {
@@ -2807,7 +2939,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				postHashes = append(postHashes, resHash)
 			}
 			postHashes = append(postHashes, preHashCandidates...)
-			postCheck := checkExistingTorrentOwnershipForAPI(r.Context(), s.deps.Downloader, drv, s.deps.DB, dlName, opts, postHashes, true)
+			postCheck := checkExistingTorrentOwnershipForAPI(ctx, s.deps.Downloader, drv, s.deps.DB, dlName, opts, postHashes, true)
 			if postCheck.Err != nil || !postCheck.Found {
 				verifyReason := "下载器未返回该已存在任务的详细信息，无法核验归属"
 				if postCheck.Err != nil {
@@ -2819,24 +2951,24 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 					if logTitle == "" && req.TorrentIn != nil {
 						logTitle = strings.TrimSpace(string(req.TorrentIn.Title))
 					}
-					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载返回已存在任务但 Post-Add 归属校验失败，已 Fail-Closed 拒绝修改标签与落库",
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送下载返回已存在任务但 Post-Add 归属校验失败，已 Fail-Closed 拒绝修改标签与落库",
 						"downloader", dlName,
 						"title", logTitle,
 						"hash", resHash,
 						"reason", verifyReason,
 					)
 				}
-				writeJSON(w, http.StatusConflict, APIResponse{
-					Success: false,
-					Message: msg,
+				return addDownloadResult{
+					HTTPStatus: http.StatusConflict,
+					Success:    false,
+					Message:    msg,
 					Data: map[string]any{
 						"downloader":           dlName,
 						"hash":                 resHash,
 						"ownership_unverified": true,
 						"reason":               verifyReason,
 					},
-				})
-				return
+				}
 			}
 			if postCheck.ForeignOwned {
 				msg := "下载器中已存在相同任务但归属/保存路径不属于当前实例，已拒绝接管以免串扰原任务"
@@ -2845,7 +2977,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 					if logTitle == "" && req.TorrentIn != nil {
 						logTitle = strings.TrimSpace(string(req.TorrentIn.Title))
 					}
-					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载返回已存在外部实例同 hash 任务，已拒绝修改标签与落库",
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "手动推送下载返回已存在外部实例同 hash 任务，已拒绝修改标签与落库",
 						"downloader", dlName,
 						"title", logTitle,
 						"hash", postCheck.MatchedHash,
@@ -2855,28 +2987,28 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 						"reason", postCheck.Ownership.Reason,
 					)
 				}
-				writeJSON(w, http.StatusConflict, APIResponse{
-					Success: false,
-					Message: msg,
+				return addDownloadResult{
+					HTTPStatus: http.StatusConflict,
+					Success:    false,
+					Message:    msg,
 					Data: map[string]any{
 						"downloader":    dlName,
 						"hash":          postCheck.MatchedHash,
 						"foreign_owned": true,
 						"reason":        postCheck.Ownership.Reason,
 					},
-				})
-				return
+				}
 			}
 		}
 		if resHash != "" {
 			if len(opts.Tags) > 0 {
-				_ = drv.SetTorrentTags(r.Context(), []string{resHash}, opts.Tags, true)
+				_ = drv.SetTorrentTags(ctx, []string{resHash}, opts.Tags, true)
 			}
 			if strings.TrimSpace(opts.Category) != "" {
-				_ = drv.SetTorrentCategory(r.Context(), []string{resHash}, opts.Category)
+				_ = drv.SetTorrentCategory(ctx, []string{resHash}, opts.Category)
 			}
 			// 已有种子重新下单时移除旧「已整理」标签，使自动整理巡检可重新接管入库
-			_ = downloader.RemoveTorrentTags(r.Context(), drv, []string{resHash}, []string{downloader.TransferredTag})
+			_ = downloader.RemoveTorrentTags(ctx, drv, []string{resHash}, []string{downloader.TransferredTag})
 		}
 	}
 
@@ -2888,7 +3020,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		// 仅当前置未拿到 torrentName（如裸链接仅在下载器返回后得知 res.Name）时，补充执行一次词法识别
 		if !parsedTorrentAttempted && (seasons == "" || episodes == "" || mType == "" || !hasRealMediaTitle) && s.deps.Recognizer != nil && torrentName != "" {
 			parsedTorrentAttempted = true
-			if pm, perr := s.deps.Recognizer.Parse(r.Context(), torrentName, torrentDesc, nil, false); perr == nil && pm != nil {
+			if pm, perr := s.deps.Recognizer.Parse(ctx, torrentName, torrentDesc, nil, false); perr == nil && pm != nil {
 				parsedTorrent = pm
 				if mType == "" && pm.Type != "" && pm.Type != domain.MediaTypeUnknown {
 					mType = string(pm.Type)
@@ -2916,7 +3048,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if posterURL == "" && !detailAttempted && tmdbID > 0 && s.deps.Metadata != nil {
-			qCtx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+			qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 			if mRes, merr := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
 				TMDBID:    tmdbID,
 				MediaType: domain.NormalizeMediaType(mediaType),
@@ -2926,7 +3058,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			cancel()
 		}
 		if !hasRealMediaTitle {
-			mediaTitle, parsedTorrent = resolveDownloadFallbackTitle(r.Context(), s.deps.Recognizer, parsedTorrent, torrentName, torrentDesc)
+			mediaTitle, parsedTorrent = resolveDownloadFallbackTitle(ctx, s.deps.Recognizer, parsedTorrent, torrentName, torrentDesc)
 			if mediaYear == "" && parsedTorrent != nil && strings.TrimSpace(parsedTorrent.Year) != "" {
 				mediaYear = strings.TrimSpace(parsedTorrent.Year)
 			}
@@ -2937,7 +3069,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		username := strings.TrimSpace(string(req.Username))
 		if username == "" {
-			if p, ok := PrincipalFromContext(r.Context()); ok && p != nil && p.User != nil {
+			if p, ok := PrincipalFromContext(ctx); ok && p != nil && p.User != nil {
 				username = p.User.Name
 			}
 		}
@@ -2974,7 +3106,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			histCheckHashes = append(histCheckHashes, hash)
 		}
 		histCheckHashes = append(histCheckHashes, preHashCandidates...)
-		skipHistInsert := hasExistingDownloadHistoryLocked(r.Context(), s.deps.DB, dlName, resAlreadyExists, histCheckHashes...)
+		skipHistInsert := hasExistingDownloadHistoryLocked(ctx, s.deps.DB, dlName, resAlreadyExists, histCheckHashes...)
 		if !skipHistInsert {
 			histRow := &db.DownloadHistoryRow{
 				Path:               histSavePath,
@@ -2998,13 +3130,13 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				TorrentDescription: torrentDesc,
 				TorrentSite:        torrentSite,
 				Username:           username,
-				Channel:            "Web",
+				Channel:            channel,
 			}
 			if subscribeID > 0 {
 				subIDCopy := subscribeID
 				histRow.SubscribeID = &subIDCopy
 			}
-			_, _ = s.deps.DB.InsertDownloadHistory(r.Context(), histRow)
+			_, _ = s.deps.DB.InsertDownloadHistory(ctx, histRow)
 		}
 		if s.deps.Bus != nil && !resAlreadyExists && !skipHistInsert {
 			titleYear := mediaTitle
@@ -3038,7 +3170,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			resEffect := ""
 			webSource := ""
 			if s.deps.Recognizer != nil && torrentName != "" {
-				if parsed, perr := s.deps.Recognizer.Parse(r.Context(), torrentName, "", nil, true); perr == nil && parsed != nil {
+				if parsed, perr := s.deps.Recognizer.Parse(ctx, torrentName, "", nil, true); perr == nil && parsed != nil {
 					resTerm = domain.FormatResourceTerm(parsed)
 					resEffect = strings.TrimSpace(parsed.ResourceEffect)
 					webSource = strings.TrimSpace(parsed.WebSource)
@@ -3113,10 +3245,14 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			if titleIsFallback {
 				dlPayload["title_is_fallback"] = true
 			}
-			s.deps.Bus.Publish(r.Context(), domain.EventDownloadAdded, dlPayload)
+			s.deps.Bus.Publish(ctx, domain.EventDownloadAdded, dlPayload)
 		}
 	}
 
+	resName := ""
+	if res != nil {
+		resName = res.Name
+	}
 	if s.deps.Logs != nil {
 		logSite := ""
 		if req.TorrentIn != nil && strings.TrimSpace(string(req.TorrentIn.SiteName)) != "" {
@@ -3134,26 +3270,31 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		if logTitle == "" && res != nil {
 			logTitle = strings.TrimSpace(res.Name)
 		}
-		s.deps.Logs.Logger(domain.ScopeDownload).InfoContext(r.Context(), fmt.Sprintf("已推送下载任务至 %s", dlName),
+		s.deps.Logs.Logger(domain.ScopeDownload).InfoContext(ctx, fmt.Sprintf("已推送下载任务至 %s", dlName),
 			"downloader", dlName,
 			"site", logSite,
 			"title", logTitle,
-			"hash", res.Hash,
+			"hash", resHash,
 			"save_path", opts.SavePath,
 			"category", opts.Category,
 			"tags", strings.Join(opts.Tags, ","),
 			"span_ms", time.Since(startAt).Milliseconds(),
 		)
 	}
-	writeJSON(w, http.StatusOK, APIResponse{
-		Success: true,
-		Message: "已推送下载任务到 " + dlName,
+	return addDownloadResult{
+		HTTPStatus: http.StatusOK,
+		Success:    true,
+		Message:    "已推送下载任务到 " + dlName,
+		Downloader: dlName,
+		Hash:       resHash,
+		Name:       resName,
+		SavePath:   stripLocalStoragePrefix(opts.SavePath),
 		Data: map[string]any{
 			"downloader": dlName,
-			"hash":       res.Hash,
-			"name":       res.Name,
+			"hash":       resHash,
+			"name":       resName,
 		},
-	})
+	}
 }
 
 var errTorrentNotBencodeHTML = indexer.ErrTorrentNotBencodeHTML
