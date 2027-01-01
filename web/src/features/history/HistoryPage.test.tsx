@@ -100,8 +100,11 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     expect(within(activeRow).getByText('44.3%')).toBeTruthy()
     expect(within(activeRow).getByText('115 上传中')).toBeTruthy()
     expect(within(activeRow).getByRole('progressbar')).toBeTruthy()
-    // 去海报高密度排版：不渲染海报 img，长日番片名与季集完整展示
-    expect(document.querySelectorAll('table img').length).toBe(0)
+    // 标题前展示小封面：有 image 的记录渲染 1 张缩略图，无 image 的记录不渲染空占位
+    const thumbs = document.querySelectorAll('table img')
+    expect(thumbs.length).toBe(1)
+    expect(thumbs[0].getAttribute('src')).toContain('example.jpg')
+    expect(thumbs[0].className).toContain('mp-privacy-media')
     expect(screen.getAllByText('不擅交际的未亡人雪女与诅咒戒指').length).toBeGreaterThanOrEqual(1)
     expect(screen.getAllByText('S01E05').length).toBeGreaterThanOrEqual(1)
 
