@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path"
 	"sort"
 	"strings"
@@ -800,6 +799,15 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
+		if isCloudLinkNotFoundErr(err) {
+			if h.Logger != nil {
+				h.Logger.WarnContext(r.Context(), "STRM 302 重定向解析云端直链失败",
+					"storage", storage, "pick_code", pickCode, "cloud_path", resolvedCloudPath,
+					"status", http.StatusNotFound, "span_ms", time.Since(startAt).Milliseconds(), "error", err.Error())
+			}
+			http.Error(w, "cloud file not found", http.StatusNotFound)
+			return
+		}
 		if h.Logger != nil {
 			h.Logger.WarnContext(r.Context(), "STRM 302 重定向解析云端直链失败",
 				"storage", storage, "pick_code", pickCode, "cloud_path", resolvedCloudPath,
@@ -934,6 +942,9 @@ func (h *RedirectHandler) serveProxyStream(
 					http.Error(w, "failed to reconnect upstream stream", http.StatusBadGateway)
 					return
 				}
+			} else if isCloudLinkNotFoundErr(rerr) {
+				http.Error(w, "upstream file not found", http.StatusNotFound)
+				return
 			} else {
 				http.Error(w, "upstream auth refresh failed", http.StatusBadGateway)
 				return
@@ -1012,16 +1023,7 @@ func streamCopyZeroBuffer(w http.ResponseWriter, src io.Reader, buf []byte) {
 }
 
 func isCloudLinkNotFoundErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not found") ||
-		strings.Contains(msg, "不存在") ||
-		strings.Contains(msg, "404")
+	return domain.IsCloudFileNotFound(err)
 }
 
 func extractRedirectClientIP(r *http.Request) string {

@@ -400,6 +400,15 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 	}
 
 	if err != nil {
+		if domain.IsCloudFileNotFound(err) {
+			if p.cfg.Logger != nil {
+				p.cfg.Logger.WarnContext(r.Context(), "Neo-Warp 302 重定向解析云端直链失败",
+					"item_id", itemID, "storage", storageSlug, "pick_code", pickCode,
+					"reason", "file_not_found", "status", http.StatusNotFound, "span_ms", time.Since(start).Milliseconds(), "error", err.Error())
+			}
+			http.Error(w, "cloud file not found", http.StatusNotFound)
+			return
+		}
 		if p.cfg.Logger != nil {
 			p.cfg.Logger.WarnContext(r.Context(), "Neo-Warp 302 重定向解析云端直链失败",
 				"item_id", itemID, "storage", storageSlug, "pick_code", pickCode,
@@ -554,6 +563,9 @@ func (p *Proxy) serveProxyStream(
 					http.Error(w, "failed to reconnect upstream stream", http.StatusBadGateway)
 					return
 				}
+			} else if domain.IsCloudFileNotFound(rerr) {
+				http.Error(w, "upstream file not found", http.StatusNotFound)
+				return
 			} else {
 				http.Error(w, "upstream auth refresh failed", http.StatusBadGateway)
 				return

@@ -1092,12 +1092,7 @@ func isOpenAPINotFoundError(err error) bool {
 	if errors.Is(err, ErrNotFound) {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "code=430004") ||
-		strings.Contains(msg, "code=50003") ||
-		strings.Contains(msg, "code=990009") ||
-		strings.Contains(msg, "不存在") ||
-		strings.Contains(msg, "not found")
+	return domain.IsCloudFileNotFound(err)
 }
 
 // AccountInfo 查询 115 账号身份、VIP 等级与空间容量（300s 短期缓存，风控冷却期间回退最后已知信息）。

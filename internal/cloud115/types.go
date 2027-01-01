@@ -69,6 +69,27 @@ func (e *OpenAPIError) Error() string {
 	return fmt.Sprintf("cloud115 %s 业务错误 code=%d msg=%s", e.Endpoint, e.Code, e.Message)
 }
 
+// multiChannelResolveError 在保持双通道拼接文案不变的前提下保留各通道原始错误链，
+// 供上游通过 Unwrap() []error 精确区分全通道不存在（404）与瞬时故障（502）。
+type multiChannelResolveError struct {
+	msg  string
+	errs []error
+}
+
+func (e *multiChannelResolveError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.msg
+}
+
+func (e *multiChannelResolveError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	return e.errs
+}
+
 // ChannelPriority 控制直链解析在 OpenAPI 与 Cookie 通道之间的优先级策略。
 type ChannelPriority string
 

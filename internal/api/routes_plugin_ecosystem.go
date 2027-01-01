@@ -391,6 +391,10 @@ func (s *Server) handlePluginStorageStream(w http.ResponseWriter, r *http.Reques
 		Priority:    domain.QoSP1Transfer,
 	})
 	if err != nil {
+		if domain.IsCloudFileNotFound(err) {
+			writeDetailError(w, http.StatusNotFound, "云端文件不存在或已删除")
+			return
+		}
 		writeDetailError(w, http.StatusBadGateway, "解析云端流失败")
 		return
 	}
