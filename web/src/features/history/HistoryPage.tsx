@@ -440,6 +440,32 @@ const STATUS_FILTER_OPTIONS: Array<{ value: HistoryStatusFilter; label: string }
 export default function HistoryPage() {
   const queryClient = useQueryClient()
   const openLogModal = useUIStore(s => s.openLogModal)
+
+  // 读取全局「云盘与 STRM」总开关（与 AppShell / SettingsPage 共享缓存，切换后立即生效；未配置默认 true）
+  const cloudSuiteQ = useQuery({
+    queryKey: ['system', 'setting', 'CloudSuiteEnabled'],
+    queryFn: async () => {
+      const res = await api.get<any>('system/setting/CloudSuiteEnabled').catch(() => null)
+      const val =
+        res && typeof res === 'object' && res.data && typeof res.data === 'object' && 'value' in res.data
+          ? res.data.value
+          : res && typeof res === 'object' && 'value' in res
+            ? res.value
+            : res && typeof res === 'object' && 'data' in res
+              ? res.data
+              : null
+      if (typeof val === 'boolean') return val
+      if (typeof val === 'string') {
+        const s = val.trim().toLowerCase()
+        if (s === 'false' || s === '0') return false
+        if (s === 'true' || s === '1') return true
+      }
+      return true
+    },
+    staleTime: 60_000,
+    retry: false,
+  })
+  const cloudSuiteEnabled = cloudSuiteQ.data !== false
   const privacyMode = useUIStore(s => s.privacyMode)
   const safeTitle = (val?: string | null) => (privacyMode || !val ? undefined : val)
 
@@ -566,7 +592,8 @@ export default function HistoryPage() {
         srcCount += 1
         srcStorages.add(getStorageLabel(item.src_storage))
       }
-      const hasDestFile = Boolean(item.dest?.trim() || item.cloud_path?.trim() || item.strm_path?.trim())
+      const hasItemStrm = cloudSuiteEnabled && Boolean(item.strm_path?.trim())
+      const hasDestFile = Boolean(item.dest?.trim() || item.cloud_path?.trim() || hasItemStrm)
       if (hasDestFile) {
         destCount += 1
         destStorages.add(getStorageLabel(item.dest_storage))
@@ -587,7 +614,7 @@ export default function HistoryPage() {
         } else if (item.dest?.trim()) {
           localDestCount += 1
         }
-        if (item.strm_path?.trim()) {
+        if (hasItemStrm) {
           strmCount += 1
         }
       }
@@ -602,7 +629,7 @@ export default function HistoryPage() {
       srcStorageText: Array.from(srcStorages).join(' / ') || '本地',
       destStorageText: Array.from(destStorages).join(' / ') || '媒体库',
     }
-  }, [deleteTargets])
+  }, [deleteTargets, cloudSuiteEnabled])
 
   // 搜索防抖 300ms：仅当规范化搜索词真正变化时才更新并重置回第 1 页，避免首屏挂载 300ms 内翻页被踢回第 1 页
   const trimmedSearchInput = searchInput.trim()
@@ -1122,7 +1149,8 @@ export default function HistoryPage() {
   const renderTransferLifeline = (item: TransferHistoryItem) => {
     const srcOk = Boolean(item.src)
     const transferOk = Boolean(item.status)
-    const hasStrm = Boolean(item.strm_path)
+    const hasStrm = cloudSuiteEnabled && Boolean(item.strm_path)
+    const showStrmStep = cloudSuiteEnabled && (Boolean(item.strm_path) || item.generate_strm !== false)
     const modeLabel = getModeLabel(item.mode, item.dest_storage)
     const srcName = splitPathDirAndName(item.src).name
     const logParams = new URLSearchParams({
@@ -1154,12 +1182,16 @@ export default function HistoryPage() {
         detail: transferOk ? modeLabel : `${modeLabel}失败`,
         tone: transferOk ? 'ok' : 'err',
       },
-      {
-        key: 'strm',
-        title: 'STRM/入库',
-        detail: !transferOk ? '跳过' : hasStrm ? '已生成 STRM' : '已入库',
-        tone: !transferOk ? 'skip' : 'ok',
-      },
+      ...(showStrmStep
+        ? [
+            {
+              key: 'strm',
+              title: 'STRM/入库',
+              detail: !transferOk ? '跳过' : hasStrm ? '已生成 STRM' : '已入库',
+              tone: (!transferOk ? 'skip' : 'ok') as 'ok' | 'err' | 'skip',
+            },
+          ]
+        : []),
     ]
 
     return (
@@ -1234,6 +1266,7 @@ export default function HistoryPage() {
     const cloudSplit = splitPathDirAndName(item.cloud_path)
     const strmSplit = splitPathDirAndName(item.strm_path)
     const showCloudPath = Boolean(item.cloud_path && item.cloud_path !== item.dest)
+    const showStrmPath = cloudSuiteEnabled && Boolean(item.strm_path)
     const timeMeta = formatCompactNaturalTime(item.date, item.date_ts)
     const fileSize = getHistoryFileSize(item)
     const episodeMeta = getSeasonEpisodeTagMeta(item)
@@ -1247,7 +1280,7 @@ export default function HistoryPage() {
     const qualityTag = getQualityTag(item)
     const secondaryLine = item.category || [item.year, item.type].filter(Boolean).join(' · ') || item.type || ''
     const pathExpanded = Boolean(desktopExpandedPaths[item.id])
-    const hasAnyPath = Boolean(item.src || item.dest || showCloudPath || item.strm_path)
+    const hasAnyPath = Boolean(item.src || item.dest || showCloudPath || showStrmPath)
     // 路径为次要信息：默认仅单行展示文件名（非隐私模式下 title 悬停可看全路径），展开后显示完整目录 + 文件名
     const renderPathText = (split: { dir: string; name: string }, nameClass: string) =>
       pathExpanded ? (
@@ -1428,7 +1461,7 @@ export default function HistoryPage() {
             )}
 
             {/* STRM 路径行 */}
-            {item.strm_path && (
+            {showStrmPath && (
               <div className="flex items-start gap-1.5 min-w-0">
                 <CornerDownRight className="h-3.5 w-3.5 text-[var(--fg-muted)]/75 shrink-0 mt-[2px]" />
                 <span className="inline-flex shrink-0 items-center gap-1 px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium leading-[1.4] whitespace-nowrap">
@@ -1657,7 +1690,7 @@ export default function HistoryPage() {
         metaSegments.push(`已校验 ${qItem.retry_count}/${qItem.max_retries} 次`)
       }
       if (qItem.upload_at) metaSegments.push(`预计上传 ${qItem.upload_at.slice(11, 16) || qItem.upload_at}`)
-      if (qItem.local_strm_ready) metaSegments.push('本地临时 STRM 可播')
+      if (cloudSuiteEnabled && qItem.local_strm_ready) metaSegments.push('本地临时 STRM 可播')
     } else if (isChecking) {
       metaSegments.push(
         qItem.stage_label ||
@@ -2715,7 +2748,7 @@ export default function HistoryPage() {
                         </button>
                       </div>
                     )}
-                    {expanded && item.strm_path && (
+                    {expanded && cloudSuiteEnabled && item.strm_path && (
                       <div className="pt-1 border-t border-[var(--border-hairline)] flex items-start justify-between gap-1.5 text-[var(--fg-secondary)]">
                         <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] mp-privacy" title={safeTitle(item.strm_path)}>
                           STRM：{item.strm_path}
@@ -2946,7 +2979,7 @@ export default function HistoryPage() {
                             </span>
                           </div>
                         )}
-                        {singleItem.strm_path && (
+                        {cloudSuiteEnabled && singleItem.strm_path && (
                           <div className="flex items-start gap-2 min-w-0">
                             <span className="px-1.5 py-[1px] rounded-md bg-[var(--bg-surface)] mp-text-ui font-medium text-[var(--fg-muted)] shrink-0">
                               STRM

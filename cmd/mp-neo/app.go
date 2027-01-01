@@ -671,6 +671,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			curCfg := api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL)
 			return api.ResolveCloudDestRootFromMappings(storageSlug, curCfg.EffectiveMappings, "", mediaType, mediaCategory)
 		},
+		CloudSuiteEnabled: func() bool {
+			return api.IsCloudSuiteEnabled(context.Background(), database)
+		},
 		StrmFollowSubtitles: func() bool {
 			return api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL).StrmFollowSubtitles
 		},
@@ -1180,6 +1183,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			syncNeoWarpFromConfig(c, database, neoWarpCtrl, sysLog)
 		case api.CloudSuiteEnabledKey:
 			syncNeoWarpFromConfig(c, database, neoWarpCtrl, sysLog)
+			localRootHot := resolveLocalLibraryRoot(c, database, defaultMediaRoot)
+			applyStrmRuntimeConfig(c, database, defaultStrmRoot, defaultRedirectBaseURL, localRootHot, strmWriter, strmAuditor, treeSync, transferChain)
 			syncStrmPathGuardsAndDeletePolicy(c, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc, catMatcher)
 		case "SiteNetwork", "SITE_MESSAGE_INTERVAL", "Env:SITE_MESSAGE_INTERVAL",
 			"FLARESOLVERR_URL", "Env:FLARESOLVERR_URL", "FLARESOLVERR_ENDPOINT", "Env:FLARESOLVERR_ENDPOINT",
@@ -5097,12 +5102,18 @@ func bindConfigHotReload(
 					}
 				}
 			case api.SyncDeleteConfigKey, "EmbyDeleteConfirmEnabled", api.CloudSuiteEnabledKey:
-				if database != nil && webhookProc != nil {
-					var activeCatMatcher *metainfo.CategoryMatcher
-					if apiServer != nil {
-						activeCatMatcher = apiServer.Deps().CategoryMatcher
+				if database != nil {
+					if key == api.CloudSuiteEnabledKey {
+						localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
+						applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, strmAuditor, treeSync, transferChain)
 					}
-					syncStrmPathGuardsAndDeletePolicy(ctx, database, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc, activeCatMatcher)
+					if webhookProc != nil {
+						var activeCatMatcher *metainfo.CategoryMatcher
+						if apiServer != nil {
+							activeCatMatcher = apiServer.Deps().CategoryMatcher
+						}
+						syncStrmPathGuardsAndDeletePolicy(ctx, database, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc, activeCatMatcher)
+					}
 				}
 			}
 		}

@@ -1027,4 +1027,164 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
 
     getSpy.mockRestore()
   })
+
+  it('Issue #655: 全局 CloudSuiteEnabled=false 时隐藏 STRM/入库 步骤、STRM 路径行与删除弹窗中的 STRM 计数', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url === 'system/setting/CloudSuiteEnabled') {
+        return { data: { value: false } }
+      }
+      if (url === 'transfer/queue') return []
+      if (url === 'history/transfer') {
+        return {
+          data: {
+            list: [
+              {
+                id: 971,
+                src: '/downloads/Spirit.Circle.S01E01.mkv',
+                src_storage: 'local',
+                dest: '/Aniup/Spirit Circle/S01E01.mkv',
+                dest_storage: 'gdrive',
+                cloud_path: '/Aniup/Spirit Circle/S01E01.mkv',
+                strm_path: '/config/strm/Aniup/Spirit Circle/S01E01.strm',
+                generate_strm: false,
+                mode: 'upload_gdrive',
+                type: '电视剧',
+                title: '全局关闭STRM演示剧',
+                seasons: 'S01',
+                episodes: 'E01',
+                status: true,
+                date: '2026-12-30 12:00:00',
+              },
+            ],
+            total: 1,
+          },
+        }
+      }
+      return []
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    await screen.findAllByText('全局关闭STRM演示剧')
+
+    // 桌面路径区与复制按钮不得渲染 STRM 路径行
+    expect(screen.queryByRole('button', { name: '复制 STRM 路径' })).toBeNull()
+
+    // 展开单条记录 -> 仅显示两步生命线（源文件 → 整理/移动），隐藏 STRM/入库
+    const expandButtons = screen.getAllByRole('button', { name: '展开完整路径' })
+    fireEvent.click(expandButtons[0])
+    const lifeline = await screen.findByTestId('transfer-lifeline-971')
+    expect(within(lifeline).getByText('源文件')).toBeTruthy()
+    expect(within(lifeline).getByText('整理/移动')).toBeTruthy()
+    expect(within(lifeline).queryByText('STRM/入库')).toBeNull()
+    expect(within(lifeline).queryByText(/已生成 STRM/)).toBeNull()
+
+    // 勾选记录并打开删除确认弹窗 -> 不展示 STRM 标签与本地 .strm 文件计数
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 全局关闭STRM演示剧' }))
+    fireEvent.click(screen.getByRole('button', { name: /删除/ }))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).queryByText('STRM')).toBeNull()
+    expect(within(dialog).queryByText(/本地 \.strm 文件/)).toBeNull()
+    expect(within(dialog).getAllByText(/含 1 个云盘远端文件/).length).toBeGreaterThan(0)
+
+    getSpy.mockRestore()
+  })
+
+  it('Issue #655: 全局开启且目录级 generate_strm=false（无 strm_path）时隐藏 STRM/入库，有 strm_path 与本地入库维持原有展示', { timeout: HEAVY_HISTORY_TEST_TIMEOUT_MS }, async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url === 'system/setting/CloudSuiteEnabled') {
+        return { data: { value: true } }
+      }
+      if (url === 'transfer/queue') return []
+      if (url === 'history/transfer') {
+        return {
+          data: {
+            list: [
+              {
+                id: 981,
+                src: '/downloads/GD.S01E01.mkv',
+                src_storage: 'local',
+                dest: '/Aniup/GDShow/S01E01.mkv',
+                dest_storage: 'gdrive',
+                generate_strm: false,
+                mode: 'upload_gdrive',
+                type: '电视剧',
+                title: '目录级关STRM剧',
+                seasons: 'S01',
+                episodes: 'E01',
+                status: true,
+                date: '2026-12-30 12:05:00',
+              },
+              {
+                id: 982,
+                src: '/downloads/U115.S01E01.mkv',
+                src_storage: 'local',
+                dest: '/media/Anime/U115Show/S01E01.mkv',
+                dest_storage: 'u115',
+                strm_path: '/strm/Anime/U115Show/S01E01.strm',
+                generate_strm: true,
+                mode: 'rapid_115',
+                type: '电视剧',
+                title: '正常生成STRM剧',
+                seasons: 'S01',
+                episodes: 'E01',
+                status: true,
+                date: '2026-12-30 12:04:00',
+              },
+              {
+                id: 983,
+                src: '/downloads/Local.2026.mkv',
+                src_storage: 'local',
+                dest: '/media/Movies/LocalMovie/Local.2026.mkv',
+                dest_storage: 'local',
+                generate_strm: true,
+                mode: 'move',
+                type: '电影',
+                title: '本地普通入库片',
+                status: true,
+                date: '2026-12-30 12:03:00',
+              },
+            ],
+            total: 3,
+          },
+        }
+      }
+      return []
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    await screen.findAllByText('目录级关STRM剧')
+    const expandButtons = screen.getAllByRole('button', { name: '展开完整路径' })
+    fireEvent.click(expandButtons[0])
+    fireEvent.click(expandButtons[1])
+    fireEvent.click(expandButtons[2])
+
+    const lifelineDirOff = await screen.findByTestId('transfer-lifeline-981')
+    expect(within(lifelineDirOff).queryByText('STRM/入库')).toBeNull()
+
+    const lifelineWithStrm = await screen.findByTestId('transfer-lifeline-982')
+    expect(within(lifelineWithStrm).getByText('STRM/入库')).toBeTruthy()
+    expect(within(lifelineWithStrm).getByText(/已生成 STRM/)).toBeTruthy()
+
+    const lifelineLocal = await screen.findByTestId('transfer-lifeline-983')
+    expect(within(lifelineLocal).getByText('STRM/入库')).toBeTruthy()
+    expect(within(lifelineLocal).getByText(/已入库/)).toBeTruthy()
+
+    getSpy.mockRestore()
+  })
 })

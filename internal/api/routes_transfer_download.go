@@ -4254,6 +4254,9 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		if req.GenerateStrm != nil {
 			itemGenerateStrm = *req.GenerateStrm
 		}
+		if !IsCloudSuiteEnabled(runCtx, s.deps.DB) {
+			itemGenerateStrm = false
+		}
 
 		rawTarget := ""
 		if len(items) == 1 && explicitRelTarget != "" {
@@ -6513,7 +6516,8 @@ func parseServerDateToUnixMilli(raw string) int64 {
 
 type transferHistoryAPIItem struct {
 	db.TransferHistoryView
-	DateTS int64 `json:"date_ts,omitempty"`
+	DateTS       int64 `json:"date_ts,omitempty"`
+	GenerateStrm *bool `json:"generate_strm,omitempty"`
 }
 
 type downloadHistoryAPIItem struct {
@@ -6534,16 +6538,28 @@ func (s *Server) handleHistoryTransferList(w http.ResponseWriter, r *http.Reques
 		}
 		statusFilter = &b
 	}
-	list, total, err := s.deps.DB.ListTransferHistory(r.Context(), title, statusFilter, page, count)
+	ctx := r.Context()
+	list, total, err := s.deps.DB.ListTransferHistory(ctx, title, statusFilter, page, count)
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询整理历史失败")
 		return
 	}
+	cloudSuiteEnabled := IsCloudSuiteEnabled(ctx, s.deps.DB)
+	var directories []any
+	if cloudSuiteEnabled && len(list) > 0 && s.deps.DB != nil {
+		if rawDirs, exists, derr := s.deps.DB.GetConfig(ctx, "Directories"); derr == nil && exists && rawDirs != nil {
+			if arr, ok := rawDirs.([]any); ok {
+				directories = arr
+			}
+		}
+	}
 	items := make([]transferHistoryAPIItem, len(list))
 	for i, row := range list {
+		genStrm := deriveHistoryItemGenerateStrm(row, cloudSuiteEnabled, directories)
 		items[i] = transferHistoryAPIItem{
 			TransferHistoryView: row,
 			DateTS:              parseServerDateToUnixMilli(row.Date),
+			GenerateStrm:        &genStrm,
 		}
 	}
 	writeJSON(w, http.StatusOK, APIResponse{
@@ -12518,7 +12534,7 @@ func (s *Server) resolveManualItemDirectoryExtrasForStorage(
 	return sourceRoot, scraping
 }
 
-// resolveManualItemGenerateStrmForStorage 解析手动/重新整理命中目录规则的联动 STRM 开关（默认 true，仅显式配置 generate_strm=false 时返回 false）。
+// resolveManualItemGenerateStrmForStorage 解析手动/重新整理命中目录规则的联动 STRM 开关（全局 CloudSuiteEnabled=false 时恒返回 false，否则默认 true，仅目录显式配置 generate_strm=false 时返回 false）。
 func (s *Server) resolveManualItemGenerateStrmForStorage(
 	ctx context.Context,
 	srcPath string,
@@ -12528,6 +12544,9 @@ func (s *Server) resolveManualItemGenerateStrmForStorage(
 	destStorage string,
 	destRoot string,
 ) bool {
+	if !IsCloudSuiteEnabled(ctx, s.deps.DB) {
+		return false
+	}
 	chosen := s.matchDirectoryRuleEntryForManualWithStorage(ctx, srcPath, srcStorage, mediaType, mediaCategory, destStorage, destRoot)
 	if chosen != nil {
 		if raw, ok := chosen["generate_strm"]; ok && raw != nil {
@@ -12537,6 +12556,197 @@ func (s *Server) resolveManualItemGenerateStrmForStorage(
 		}
 	}
 	return true
+}
+
+// deriveHistoryItemGenerateStrm 在不修改 transferhistory 表结构的前提下，结合全局开关与内存目录规则列表
+// 推导单条历史记录是否启用联动 STRM（只读展示语义，零 N+1 查询）。
+func deriveHistoryItemGenerateStrm(
+	row db.TransferHistoryView,
+	cloudSuiteEnabled bool,
+	directories []any,
+) bool {
+	if !cloudSuiteEnabled {
+		return false
+	}
+	if strings.TrimSpace(row.StrmPath) != "" {
+		return true
+	}
+	if len(directories) == 0 {
+		return true
+	}
+	destCandidate := strings.TrimSpace(row.CloudPath)
+	if destCandidate == "" {
+		destCandidate = strings.TrimSpace(row.Dest)
+	}
+	chosen := matchDirectoryRuleEntryForHistoryFromList(
+		directories,
+		row.Src,
+		row.SrcStorage,
+		domain.NormalizeMediaType(row.Type),
+		row.Category,
+		row.DestStorage,
+		destCandidate,
+	)
+	if chosen != nil {
+		if raw, ok := chosen["generate_strm"]; ok && raw != nil {
+			if b, okBool := coerceFlexBool(raw); okBool {
+				return b
+			}
+		}
+	}
+	return true
+}
+
+// matchDirectoryRuleEntryForHistoryFromList 在内存中按单条历史记录的目标路径（前缀匹配 library_path）
+// 与源路径（前缀匹配 download_path）推导命中的目录规则，不额外访问数据库。
+func matchDirectoryRuleEntryForHistoryFromList(
+	directories []any,
+	srcPath string,
+	srcStorage string,
+	mediaType domain.MediaType,
+	mediaCategory string,
+	destStorage string,
+	destPath string,
+) map[string]any {
+	if len(directories) == 0 {
+		return nil
+	}
+	normSlashPath := func(raw string) string {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return ""
+		}
+		s = strings.ReplaceAll(s, "\\", "/")
+		for strings.Contains(s, "//") {
+			s = strings.ReplaceAll(s, "//", "/")
+		}
+		if len(s) > 1 {
+			s = strings.TrimRight(s, "/")
+		}
+		return s
+	}
+	pathHasPrefixDir := func(fullPath, dirPrefix string) bool {
+		if fullPath == "" || dirPrefix == "" {
+			return false
+		}
+		if dirPrefix == "/" {
+			return strings.HasPrefix(fullPath, "/")
+		}
+		return fullPath == dirPrefix || strings.HasPrefix(fullPath, dirPrefix+"/")
+	}
+	strField := func(m map[string]any, keys ...string) string {
+		for _, k := range keys {
+			if v, has := m[k]; has && v != nil {
+				sv := strings.TrimSpace(fmt.Sprint(v))
+				if sv != "" && sv != "<nil>" {
+					return sv
+				}
+			}
+		}
+		return ""
+	}
+	intPriority := func(v any) int {
+		switch x := v.(type) {
+		case int:
+			return x
+		case int64:
+			return int(x)
+		case float64:
+			return int(x)
+		case string:
+			n, _ := strconv.Atoi(strings.TrimSpace(x))
+			return n
+		}
+		return 0
+	}
+
+	normSrc := normSlashPath(srcPath)
+	normDest := normSlashPath(destPath)
+	normSrcStor := normalizeManualStorageSlug(srcStorage)
+	normDestStor := normalizeManualStorageSlug(destStorage)
+
+	var (
+		bestDestEntry     map[string]any
+		bestDestLen       = -1
+		bestDestSpec      = -1
+		bestDestUnmatched = 0
+		bestDestPrio      = 0
+
+		bestSrcEntry     map[string]any
+		bestSrcLen       = -1
+		bestSrcSpec      = -1
+		bestSrcUnmatched = 0
+		bestSrcPrio      = 0
+
+		genericFallback  map[string]any
+		genericSpec      = -1
+		genericUnmatched = 0
+		genericPrio      = 0
+	)
+
+	for _, item := range directories {
+		m, isMap := item.(map[string]any)
+		if !isMap {
+			continue
+		}
+		if en, has := m["enabled"]; has {
+			if b, okB := coerceFlexBool(en); okB && !b {
+				continue
+			}
+		}
+		if !domain.IsDirectoryRuleEnabledForTransfer(strField(m, "monitor_type")) {
+			continue
+		}
+		if normDestStor != "" && directoryRuleDestStorage(m) != normDestStor {
+			continue
+		}
+		mediaOK, specScore, unmatched := domain.MatchDirectoryRuleMedia(m, mediaType, mediaCategory)
+		if !mediaOK {
+			continue
+		}
+		prio := intPriority(m["priority"])
+
+		lp := normSlashPath(strField(m, "library_path", "dir_dest_path"))
+		dl := normSlashPath(strField(m, "download_path", "dir_src_path"))
+
+		if normDest != "" && lp != "" && pathHasPrefixDir(normDest, lp) {
+			lpLen := len(lp)
+			if lpLen > bestDestLen ||
+				(lpLen == bestDestLen && domain.IsBetterDirectoryRuleCandidate(bestDestEntry != nil, specScore, unmatched, prio, bestDestSpec, bestDestUnmatched, bestDestPrio)) {
+				bestDestLen = lpLen
+				bestDestSpec = specScore
+				bestDestUnmatched = unmatched
+				bestDestPrio = prio
+				bestDestEntry = m
+			}
+		}
+		if normSrc != "" && dl != "" && (normSrcStor == "" || directoryRuleSrcStorage(m) == normSrcStor) && pathHasPrefixDir(normSrc, dl) {
+			dlLen := len(dl)
+			if dlLen > bestSrcLen ||
+				(dlLen == bestSrcLen && domain.IsBetterDirectoryRuleCandidate(bestSrcEntry != nil, specScore, unmatched, prio, bestSrcSpec, bestSrcUnmatched, bestSrcPrio)) {
+				bestSrcLen = dlLen
+				bestSrcSpec = specScore
+				bestSrcUnmatched = unmatched
+				bestSrcPrio = prio
+				bestSrcEntry = m
+			}
+		}
+		if lp == "" && dl == "" {
+			if domain.IsBetterDirectoryRuleCandidate(genericFallback != nil, specScore, unmatched, prio, genericSpec, genericUnmatched, genericPrio) {
+				genericSpec = specScore
+				genericUnmatched = unmatched
+				genericPrio = prio
+				genericFallback = m
+			}
+		}
+	}
+	if bestDestEntry != nil {
+		return bestDestEntry
+	}
+	if bestSrcEntry != nil {
+		return bestSrcEntry
+	}
+	return genericFallback
 }
 
 // resolveSafeFallbackManualSourceRoot 为不在已配置 Directories.download_path 内的手动 move 整理推导受限父目录清理边界（stopRoot）。
