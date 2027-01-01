@@ -31,10 +31,12 @@ type issue643RecordedAdd struct {
 }
 
 type issue643MockDownloader struct {
-	mu       sync.Mutex
-	name     string
-	added    []issue643RecordedAdd
-	torrents []downloader.TorrentItem
+	mu         sync.Mutex
+	name       string
+	added      []issue643RecordedAdd
+	torrents   []downloader.TorrentItem
+	addHitCh   chan struct{}
+	addBlockCh chan struct{}
 }
 
 func (d *issue643MockDownloader) Name() string { return d.name }
@@ -50,6 +52,19 @@ func (d *issue643MockDownloader) ListTorrents(context.Context, downloader.ListFi
 	return out, nil
 }
 func (d *issue643MockDownloader) AddTorrent(_ context.Context, opts downloader.AddOptions) (*downloader.AddResult, error) {
+	d.mu.Lock()
+	hitCh := d.addHitCh
+	blockCh := d.addBlockCh
+	d.mu.Unlock()
+	if hitCh != nil {
+		select {
+		case hitCh <- struct{}{}:
+		default:
+		}
+	}
+	if blockCh != nil {
+		<-blockCh
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.added = append(d.added, issue643RecordedAdd{DLName: d.name, Opts: opts})
@@ -932,6 +947,74 @@ func TestIssue643_SecurityGuardsExpiryVersionCancelAndConcurrency(t *testing.T) 
 	}
 	if h.dlMain.AddedCount() != 0 || h.dlSecond.AddedCount() != 0 {
 		t.Fatalf("安全拒绝用例不应提交任何下载，实际 main=%d second=%d", h.dlMain.AddedCount(), h.dlSecond.AddedCount())
+	}
+	h.assertAllOutboundSafe()
+}
+
+func TestIssue643_ConcurrentDoubleSubmitGuardedBySubmittingFlag(t *testing.T) {
+	h := newIssue643Harness(t)
+
+	// 1. 走到确认一次性下载卡片
+	h.sendTextAs(80, 10001, "owner", "下载 沙丘2")
+	pickDL := findCallbackWithSuffix(extractInlineCallbacks(h.lastCall("sendMessage").Payload), ":m:0:d")
+	if pickDL == "" {
+		t.Fatal("未找到下载媒体按钮 :m:0:d")
+	}
+	tok := strings.Split(pickDL, ":")[1]
+	h.sendCallbackAs(81, 10001, "owner", pickDL)
+	_ = h.waitForEditContains("选择种子", 3*time.Second)
+	h.sendCallbackAs(82, 10001, "owner", fmt.Sprintf("tg_act:%s:t:0", tok))
+	confirmEdit := h.lastCall("editMessageText")
+	if confirmEdit == nil || !strings.Contains(fmt.Sprint(confirmEdit.Payload["text"]), "确认一次性下载") {
+		t.Fatalf("应进入确认下载卡片，实际=%+v", confirmEdit)
+	}
+
+	// 2. 在默认下载器 MainQB 上安装阻塞钩子，模拟首次确认下载仍在执行 AddTorrent 期间用户连点第二次
+	hitCh := make(chan struct{}, 2)
+	blockCh := make(chan struct{})
+	h.dlMain.mu.Lock()
+	h.dlMain.addHitCh = hitCh
+	h.dlMain.addBlockCh = blockCh
+	h.dlMain.mu.Unlock()
+
+	goCB := fmt.Sprintf("tg_act:%s:go", tok)
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		h.sendCallbackAs(83, 10001, "owner", goCB)
+	}()
+
+	select {
+	case <-hitCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("首次确认下载未进入 AddTorrent")
+	}
+
+	// 并发连点第二次确认下载：应被 submitting 护栏立即拦截并返回 show_alert=true
+	h.sendCallbackAs(84, 10001, "owner", goCB)
+	dupAns := h.lastCall("answerCallbackQuery")
+	if dupAns == nil || dupAns.Payload["show_alert"] != true || !strings.Contains(fmt.Sprint(dupAns.Payload["text"]), "正在提交中") {
+		t.Fatalf("并发连点确认下载应被 submitting 护栏拦截，实际=%+v", dupAns)
+	}
+
+	// 放行首次 AddTorrent 并等待完成
+	close(blockCh)
+	select {
+	case <-firstDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("首次确认下载完成超时")
+	}
+
+	// 3. 断言仅提交了 1 次 AddTorrent、写入 1 条下载历史、未创建任何订阅
+	if h.dlMain.AddedCount() != 1 || h.dlSecond.AddedCount() != 0 {
+		t.Fatalf("并发连点确认下载应仅提交 1 次 AddTorrent，实际 main=%d second=%d", h.dlMain.AddedCount(), h.dlSecond.AddedCount())
+	}
+	hist, err := h.db.ListDownloadHistory(h.ctx, 1, 10)
+	if err != nil || len(hist) != 1 {
+		t.Fatalf("期望仅落库 1 条下载历史，实际 err=%v count=%d", err, len(hist))
+	}
+	if subs, _ := h.subRepo.ListAllSubscribes(h.ctx); len(subs) != 0 {
+		t.Fatalf("一次性下载不应创建订阅，实际=%+v", subs)
 	}
 	h.assertAllOutboundSafe()
 }

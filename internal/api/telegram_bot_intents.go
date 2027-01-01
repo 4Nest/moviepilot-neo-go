@@ -39,16 +39,23 @@ const (
 )
 
 const (
-	tgInteractSessionTTL          = 10 * time.Minute
-	tgInteractSessionMaxEntries   = 256
-	tgInteractTorrentPageSize     = 5
-	tgInteractDefaultSearchTimout = 75 * time.Second
-	tgInteractMaxUserSearches     = 1
+	tgInteractSessionTTL           = 10 * time.Minute
+	tgInteractSessionMaxEntries    = 256
+	tgInteractTorrentPageSize      = 5
+	tgInteractDefaultSearchTimeout = 75 * time.Second
+	tgInteractMaxUserSearches      = 1
 )
 
 type tgDownloadDirOption struct {
 	Label string
 	Path  string
+}
+
+type tgDownloadTargetsSnapshot struct {
+	downloaderOptions []string
+	dirOptions        []tgDownloadDirOption
+	autoDLHint        string
+	autoDirHint       string
 }
 
 type tgInteractSession struct {
@@ -79,6 +86,7 @@ type tgInteractSession struct {
 	torrentPage    int
 	selectedTorIdx int
 	searching      bool
+	submitting     bool
 
 	downloaderOptions []string
 	selectedDLIdx     int // -1 表示自动/默认（优先站点绑定或系统默认）
@@ -107,7 +115,7 @@ func (rt *tgBotRuntime) interactSearchTimeout() time.Duration {
 	if rt.searchTimeout > 0 {
 		return rt.searchTimeout
 	}
-	return tgInteractDefaultSearchTimout
+	return tgInteractDefaultSearchTimeout
 }
 
 func generateInteractToken(existing map[string]*tgInteractSession, seq uint64) string {
@@ -264,6 +272,19 @@ func (rt *tgBotRuntime) deleteSessionLocked(token string, bumpUserVer bool) {
 			rt.userLatestVer[sess.userID] = rt.sessionSeq
 		}
 	}
+}
+
+func (rt *tgBotRuntime) isSessionCurrentLocked(token string, userID int64, ver uint64) (*tgInteractSession, bool) {
+	now := rt.now()
+	rt.pruneExpiredSessionsLocked(now)
+	cur, ok := rt.sessions[token]
+	if !ok || cur == nil || cur.version != ver {
+		return nil, false
+	}
+	if userID != 0 && rt.userLatestVer[userID] != ver {
+		return nil, false
+	}
+	return cur, true
 }
 
 func (rt *tgBotRuntime) handleCancelSessionText(ctx context.Context, chatID string, userID int64) error {
@@ -633,6 +654,43 @@ func (rt *tgBotRuntime) executeSingleSubscribe(
 	if media.TMDBID <= 0 {
 		return &notify.CallbackResponse{ToastText: "缺少有效的 TMDB ID，无法创建订阅", ShowAlert: true}, nil
 	}
+
+	var (
+		token       string
+		userID      int64
+		ver         uint64
+		hasSession  bool
+		keepSession = true
+	)
+	if sess != nil {
+		rt.sessionMu.Lock()
+		token = sess.token
+		userID = sess.userID
+		ver = sess.version
+		cur, ok := rt.isSessionCurrentLocked(token, userID, ver)
+		if !ok {
+			rt.sessionMu.Unlock()
+			return &notify.CallbackResponse{ToastText: "该操作卡片已过期（已发起新搜索或已退出），请使用最新卡片", ShowAlert: true}, nil
+		}
+		if cur.submitting {
+			rt.sessionMu.Unlock()
+			return &notify.CallbackResponse{ToastText: "正在提交中，请稍候", ShowAlert: true}, nil
+		}
+		cur.submitting = true
+		hasSession = true
+		rt.sessionMu.Unlock()
+		defer func() {
+			if !hasSession || !keepSession {
+				return
+			}
+			rt.sessionMu.Lock()
+			if cur, ok := rt.sessions[token]; ok && cur != nil && cur.version == ver {
+				cur.submitting = false
+			}
+			rt.sessionMu.Unlock()
+		}()
+	}
+
 	detail := rt.enrichMediaDetailForSubscribe(ctx, media)
 	rec := &chain.SubscribeRecord{
 		Name:        detail.Title,
@@ -686,12 +744,18 @@ func (rt *tgBotRuntime) executeSingleSubscribe(
 	btnRow := []domain.ActionButton{
 		{Text: "查看订阅", CallbackData: "tg_nav:sub"},
 	}
-	if detail.Type == domain.MediaTypeTV && sess != nil {
-		// 剧集保留「更换季」入口（尤其在显式带季号直达创建后便于改订其他季）
+	if detail.Type == domain.MediaTypeTV && hasSession {
+		// 剧集保留「更换季」入口（尤其在显式带季号直达创建后便于改订其他季），defer 自动复位 submitting=false
 		btnRow = append(btnRow, domain.ActionButton{
 			Text:         "更换季",
-			CallbackData: fmt.Sprintf("tg_act:%s:cs", sess.token),
+			CallbackData: fmt.Sprintf("tg_act:%s:cs", token),
 		})
+	} else if hasSession {
+		// 电影单次订阅成功后清理会话
+		keepSession = false
+		rt.sessionMu.Lock()
+		rt.deleteSessionLocked(token, true)
+		rt.sessionMu.Unlock()
 	}
 	return &notify.CallbackResponse{
 		ToastText:       toastText,
@@ -711,20 +775,47 @@ func (rt *tgBotRuntime) executeAllSeasonsSubscribe(
 	if rt.deps.SubscribeChain == nil {
 		return &notify.CallbackResponse{ToastText: "订阅引擎未就绪", ShowAlert: true}, nil
 	}
+	if sess == nil {
+		return &notify.CallbackResponse{ToastText: "剧集信息缺失，请重新搜索", ShowAlert: true}, nil
+	}
 	rt.sessionMu.Lock()
-	if sess == nil || sess.selectedMedia == nil || sess.selectedMedia.TMDBID <= 0 {
+	token := sess.token
+	userID := sess.userID
+	ver := sess.version
+	cur, ok := rt.isSessionCurrentLocked(token, userID, ver)
+	if !ok {
+		rt.sessionMu.Unlock()
+		return &notify.CallbackResponse{ToastText: "该操作卡片已过期（已发起新搜索或已退出），请使用最新卡片", ShowAlert: true}, nil
+	}
+	if cur.submitting {
+		rt.sessionMu.Unlock()
+		return &notify.CallbackResponse{ToastText: "正在提交中，请稍候", ShowAlert: true}, nil
+	}
+	if cur.selectedMedia == nil || cur.selectedMedia.TMDBID <= 0 {
 		rt.sessionMu.Unlock()
 		return &notify.CallbackResponse{ToastText: "剧集信息缺失，请重新搜索", ShowAlert: true}, nil
 	}
-	if sess.chosenMode != tgIntentSubscribe && sess.chosenMode != tgIntentResubscribe {
+	if cur.chosenMode != tgIntentSubscribe && cur.chosenMode != tgIntentResubscribe {
 		rt.sessionMu.Unlock()
 		return &notify.CallbackResponse{ToastText: "仅订阅或洗版模式支持全部季订阅", ShowAlert: true}, nil
 	}
-	bestVersion := sess.chosenMode == tgIntentResubscribe
-	baseMedia := *sess.selectedMedia
-	regularSeasons := append([]int(nil), sess.regularSeasons...)
-	token := sess.token
+	cur.submitting = true
+	bestVersion := cur.chosenMode == tgIntentResubscribe
+	baseMedia := *cur.selectedMedia
+	regularSeasons := append([]int(nil), cur.regularSeasons...)
 	rt.sessionMu.Unlock()
+
+	deleted := false
+	defer func() {
+		if deleted {
+			return
+		}
+		rt.sessionMu.Lock()
+		if cur, ok := rt.sessions[token]; ok && cur != nil && cur.version == ver {
+			cur.submitting = false
+		}
+		rt.sessionMu.Unlock()
+	}()
 
 	detail := rt.enrichMediaDetailForSubscribe(ctx, baseMedia)
 	username := rt.resolveSubscribeUsername(from)
@@ -803,6 +894,7 @@ func (rt *tgBotRuntime) executeAllSeasonsSubscribe(
 	}
 	rich := buildSimpleRichCard(cardTitle, kvRows, paragraphs, "")
 
+	deleted = true
 	rt.sessionMu.Lock()
 	rt.deleteSessionLocked(token, true)
 	rt.sessionMu.Unlock()
@@ -926,7 +1018,7 @@ func (rt *tgBotRuntime) startAsyncTorrentSearch(
 			}
 			mediaCopy = &merged
 			rt.sessionMu.Lock()
-			if cur, ok := rt.sessions[token]; ok && cur != nil {
+			if cur, ok := rt.isSessionCurrentLocked(token, userID, ver); ok {
 				cp2 := merged
 				cur.selectedMedia = &cp2
 			}
@@ -945,8 +1037,13 @@ func (rt *tgBotRuntime) startAsyncTorrentSearch(
 		msgID = strconv.FormatInt(cb.Message.MessageID, 10)
 	}
 
-	// 单用户并发搜种上限保护，避免连点打爆索引器
+	// 单用户并发搜种上限保护，并在解锁元数据/站点 I/O 后重新校验会话有效性，防止用户取消/新搜后触发幽灵搜种
 	rt.sessionMu.Lock()
+	cur, ok := rt.isSessionCurrentLocked(token, userID, ver)
+	if !ok {
+		rt.sessionMu.Unlock()
+		return &notify.CallbackResponse{ToastText: "该操作卡片已过期（已发起新搜索或已退出），请使用最新卡片", ShowAlert: true}, nil
+	}
 	if rt.userSearching == nil {
 		rt.userSearching = make(map[int64]int)
 	}
@@ -955,17 +1052,17 @@ func (rt *tgBotRuntime) startAsyncTorrentSearch(
 		return &notify.CallbackResponse{ToastText: "已有站点搜种任务正在进行，请稍候完成后再试", ShowAlert: true}, nil
 	}
 	rt.userSearching[userID]++
-	sess.searching = true
-	sess.stage = tgStageTorrent
-	sess.torrents = nil
-	sess.torrentPage = 1
-	sess.selectedTorIdx = -1
-	sess.chatID = chatID
+	cur.searching = true
+	cur.stage = tgStageTorrent
+	cur.torrents = nil
+	cur.torrentPage = 1
+	cur.selectedTorIdx = -1
+	cur.chatID = chatID
 	if msgID != "" {
-		sess.messageID = msgID
+		cur.messageID = msgID
 	}
-	sess.expiresAt = rt.now().Add(tgInteractSessionTTL)
-	mediaLabel := formatSessionMediaLabel(sess)
+	cur.expiresAt = rt.now().Add(tgInteractSessionTTL)
+	mediaLabel := formatSessionMediaLabel(cur)
 	rt.sessionMu.Unlock()
 
 	timeout := rt.interactSearchTimeout()
@@ -1293,7 +1390,7 @@ func (rt *tgBotRuntime) buildTorrentListView(sess *tgInteractSession) tgBotView 
 	}
 }
 
-func (rt *tgBotRuntime) loadTelegramDownloadTargets(ctx context.Context, sess *tgInteractSession, item indexer.SearchResultItem) {
+func (rt *tgBotRuntime) computeTelegramDownloadTargets(ctx context.Context, selectedMedia *domain.MediaInfo, item indexer.SearchResultItem) tgDownloadTargetsSnapshot {
 	var dlNames []string
 	autoDL := "系统默认"
 	if rt.deps.Downloader != nil {
@@ -1306,9 +1403,6 @@ func (rt *tgBotRuntime) loadTelegramDownloadTargets(ctx context.Context, sess *t
 			autoDL = def
 		}
 	}
-	sess.downloaderOptions = dlNames
-	sess.selectedDLIdx = -1
-	sess.autoDLHint = autoDL
 
 	var dirOpts []tgDownloadDirOption
 	seenPath := make(map[string]struct{})
@@ -1359,18 +1453,21 @@ func (rt *tgBotRuntime) loadTelegramDownloadTargets(ctx context.Context, sess *t
 		}
 	}
 	autoDir := "下载器默认"
-	if rt.deps.DB != nil && sess.selectedMedia != nil {
-		mCat := strings.TrimSpace(sess.selectedMedia.Category)
+	if rt.deps.DB != nil && selectedMedia != nil {
+		mCat := strings.TrimSpace(selectedMedia.Category)
 		if mCat == "" && rt.deps.CategoryMatcher != nil {
-			mCat = strings.TrimSpace(rt.deps.CategoryMatcher.MatchMediaInfo(sess.selectedMedia))
+			mCat = strings.TrimSpace(rt.deps.CategoryMatcher.MatchMediaInfo(selectedMedia))
 		}
-		if resolvedDir := stripLocalStoragePrefix(resolveDownloadPathFromDirectories(ctx, rt.deps.DB, string(sess.selectedMedia.Type), mCat)); resolvedDir != "" {
+		if resolvedDir := stripLocalStoragePrefix(resolveDownloadPathFromDirectories(ctx, rt.deps.DB, string(selectedMedia.Type), mCat)); resolvedDir != "" {
 			autoDir = resolvedDir
 		}
 	}
-	sess.dirOptions = dirOpts
-	sess.selectedDirIdx = -1
-	sess.autoDirHint = autoDir
+	return tgDownloadTargetsSnapshot{
+		downloaderOptions: dlNames,
+		dirOptions:        dirOpts,
+		autoDLHint:        autoDL,
+		autoDirHint:       autoDir,
+	}
 }
 
 func (rt *tgBotRuntime) buildDownloadConfirmView(sess *tgInteractSession) tgBotView {
@@ -1509,44 +1606,71 @@ func (rt *tgBotRuntime) executeTelegramDownload(
 	if rt.deps.SubmitDownload == nil {
 		return &notify.CallbackResponse{ToastText: "下载提交服务未就绪", ShowAlert: true}, nil
 	}
+	if sess == nil {
+		return &notify.CallbackResponse{ToastText: "种子选项无效或已失效", ShowAlert: true}, nil
+	}
 	rt.sessionMu.Lock()
-	if sess == nil || sess.selectedTorIdx < 0 || sess.selectedTorIdx >= len(sess.torrents) {
+	token := sess.token
+	userID := sess.userID
+	ver := sess.version
+	cur, ok := rt.isSessionCurrentLocked(token, userID, ver)
+	if !ok {
+		rt.sessionMu.Unlock()
+		return &notify.CallbackResponse{ToastText: "该操作卡片已过期（已发起新搜索或已退出），请使用最新卡片", ShowAlert: true}, nil
+	}
+	if cur.submitting {
+		rt.sessionMu.Unlock()
+		return &notify.CallbackResponse{ToastText: "正在提交中，请稍候", ShowAlert: true}, nil
+	}
+	if cur.selectedTorIdx < 0 || cur.selectedTorIdx >= len(cur.torrents) {
 		rt.sessionMu.Unlock()
 		return &notify.CallbackResponse{ToastText: "种子选项无效或已失效", ShowAlert: true}, nil
 	}
-	if sess.selectedDLIdx < -1 || sess.selectedDLIdx >= len(sess.downloaderOptions) {
+	if cur.selectedDLIdx < -1 || cur.selectedDLIdx >= len(cur.downloaderOptions) {
 		rt.sessionMu.Unlock()
 		return &notify.CallbackResponse{ToastText: "下载器索引越界，已拒绝", ShowAlert: true}, nil
 	}
-	if sess.selectedDirIdx < -1 || sess.selectedDirIdx >= len(sess.dirOptions) {
+	if cur.selectedDirIdx < -1 || cur.selectedDirIdx >= len(cur.dirOptions) {
 		rt.sessionMu.Unlock()
 		return &notify.CallbackResponse{ToastText: "下载目录索引越界，已拒绝", ShowAlert: true}, nil
 	}
+	cur.submitting = true
 
-	item := sess.torrents[sess.selectedTorIdx]
+	item := cur.torrents[cur.selectedTorIdx]
 	dlName := ""
-	if sess.selectedDLIdx >= 0 {
-		dlName = sess.downloaderOptions[sess.selectedDLIdx]
+	if cur.selectedDLIdx >= 0 {
+		dlName = cur.downloaderOptions[cur.selectedDLIdx]
 	}
 	savePath := ""
-	if sess.selectedDirIdx >= 0 {
-		savePath = sess.dirOptions[sess.selectedDirIdx].Path
+	if cur.selectedDirIdx >= 0 {
+		savePath = cur.dirOptions[cur.selectedDirIdx].Path
 	}
 	var media *domain.MediaInfo
-	if sess.selectedMedia != nil {
-		cp := *sess.selectedMedia
+	if cur.selectedMedia != nil {
+		cp := *cur.selectedMedia
 		media = &cp
 	} else if item.Media != nil {
 		cp := *item.Media
 		media = &cp
 	}
-	selectedSeason := sess.selectedSeason
-	hasChosenSeason := sess.hasChosenSeason
-	autoDLHint := sess.autoDLHint
-	autoDirHint := sess.autoDirHint
-	label := formatSessionMediaLabel(sess)
-	token := sess.token
+	selectedSeason := cur.selectedSeason
+	hasChosenSeason := cur.hasChosenSeason
+	autoDLHint := cur.autoDLHint
+	autoDirHint := cur.autoDirHint
+	label := formatSessionMediaLabel(cur)
 	rt.sessionMu.Unlock()
+
+	deleted := false
+	defer func() {
+		if deleted {
+			return
+		}
+		rt.sessionMu.Lock()
+		if cur, ok := rt.sessions[token]; ok && cur != nil && cur.version == ver {
+			cur.submitting = false
+		}
+		rt.sessionMu.Unlock()
+	}()
 
 	res, err := rt.deps.SubmitDownload(ctx, TelegramDownloadSubmitRequest{
 		Torrent:    item.Torrent,
@@ -1611,6 +1735,7 @@ func (rt *tgBotRuntime) executeTelegramDownload(
 		"",
 	)
 
+	deleted = true
 	rt.sessionMu.Lock()
 	rt.deleteSessionLocked(token, true)
 	rt.sessionMu.Unlock()
@@ -1665,8 +1790,10 @@ func (rt *tgBotRuntime) handleInteractCallback(ctx context.Context, cb *notify.T
 		rt.sessionMu.Unlock()
 		return &notify.CallbackResponse{ToastText: "该操作卡片已过期（已发起新搜索或已退出），请使用最新卡片", ShowAlert: true}, nil
 	}
-	// 延长活跃会话有效期
+	// 延长活跃会话有效期并快照身份版本号供后续解锁 I/O 后重检
 	sess.expiresAt = now.Add(tgInteractSessionTTL)
+	sessUserID := sess.userID
+	sessVer := sess.version
 	rt.sessionMu.Unlock()
 
 	switch op {
@@ -1743,11 +1870,16 @@ func (rt *tgBotRuntime) handleInteractCallback(ctx context.Context, cb *notify.T
 
 		detail, regularSeasons, hasSpecial := rt.fetchTVDetailAndSeasons(ctx, chosenMedia)
 		rt.sessionMu.Lock()
-		sess.selectedMedia = detail
-		sess.regularSeasons = regularSeasons
-		sess.hasSpecial = hasSpecial
-		sess.stage = tgStageSeason
-		view := rt.buildSeasonPickerView(sess)
+		cur, ok := rt.isSessionCurrentLocked(token, sessUserID, sessVer)
+		if !ok {
+			rt.sessionMu.Unlock()
+			return &notify.CallbackResponse{ToastText: "该操作卡片已过期（已发起新搜索或已退出），请使用最新卡片", ShowAlert: true}, nil
+		}
+		cur.selectedMedia = detail
+		cur.regularSeasons = regularSeasons
+		cur.hasSpecial = hasSpecial
+		cur.stage = tgStageSeason
+		view := rt.buildSeasonPickerView(cur)
 		rt.sessionMu.Unlock()
 		return view.toCallbackResponse("请选择季号"), nil
 
@@ -1763,11 +1895,16 @@ func (rt *tgBotRuntime) handleInteractCallback(ctx context.Context, cb *notify.T
 
 		detail, regularSeasons, hasSpecial := rt.fetchTVDetailAndSeasons(ctx, base)
 		rt.sessionMu.Lock()
-		sess.selectedMedia = detail
-		sess.regularSeasons = regularSeasons
-		sess.hasSpecial = hasSpecial
-		sess.stage = tgStageSeason
-		view := rt.buildSeasonPickerView(sess)
+		cur, ok := rt.isSessionCurrentLocked(token, sessUserID, sessVer)
+		if !ok {
+			rt.sessionMu.Unlock()
+			return &notify.CallbackResponse{ToastText: "该操作卡片已过期（已发起新搜索或已退出），请使用最新卡片", ShowAlert: true}, nil
+		}
+		cur.selectedMedia = detail
+		cur.regularSeasons = regularSeasons
+		cur.hasSpecial = hasSpecial
+		cur.stage = tgStageSeason
+		view := rt.buildSeasonPickerView(cur)
 		rt.sessionMu.Unlock()
 		return view.toCallbackResponse("请选择目标季号"), nil
 
@@ -1844,10 +1981,35 @@ func (rt *tgBotRuntime) handleInteractCallback(ctx context.Context, cb *notify.T
 			return &notify.CallbackResponse{ToastText: "种子索引越界或已过期", ShowAlert: true}, nil
 		}
 		item := sess.torrents[torIdx]
-		sess.selectedTorIdx = torIdx
-		sess.stage = tgStageDir
-		rt.loadTelegramDownloadTargets(ctx, sess, item)
-		view := rt.buildDownloadConfirmView(sess)
+		var mediaCopy *domain.MediaInfo
+		if sess.selectedMedia != nil {
+			cp := *sess.selectedMedia
+			mediaCopy = &cp
+		}
+		rt.sessionMu.Unlock()
+
+		// 解锁执行 DB 目录规则与下载器配置查询，避免持锁阻塞其他会话
+		targets := rt.computeTelegramDownloadTargets(ctx, mediaCopy, item)
+
+		rt.sessionMu.Lock()
+		cur, ok := rt.isSessionCurrentLocked(token, sessUserID, sessVer)
+		if !ok {
+			rt.sessionMu.Unlock()
+			return &notify.CallbackResponse{ToastText: "该操作卡片已过期（已发起新搜索或已退出），请使用最新卡片", ShowAlert: true}, nil
+		}
+		if torIdx < 0 || torIdx >= len(cur.torrents) {
+			rt.sessionMu.Unlock()
+			return &notify.CallbackResponse{ToastText: "种子索引越界或已过期", ShowAlert: true}, nil
+		}
+		cur.selectedTorIdx = torIdx
+		cur.stage = tgStageDir
+		cur.downloaderOptions = targets.downloaderOptions
+		cur.selectedDLIdx = -1
+		cur.dirOptions = targets.dirOptions
+		cur.selectedDirIdx = -1
+		cur.autoDLHint = targets.autoDLHint
+		cur.autoDirHint = targets.autoDirHint
+		view := rt.buildDownloadConfirmView(cur)
 		rt.sessionMu.Unlock()
 		return view.toCallbackResponse("请确认下载器与保存目录"), nil
 
