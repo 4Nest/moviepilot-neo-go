@@ -660,6 +660,7 @@ export interface TransferHistoryItem {
   cloud_uploaded?: boolean
   strm_path?: string | null
   cloud_path?: string | null
+  generate_strm?: boolean
   trace_id?: string | null
 }
 

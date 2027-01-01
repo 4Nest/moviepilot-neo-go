@@ -1788,10 +1788,14 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
 }
 
 /* 桌面端 html 已通过 scrollbar-gutter: stable 固定预留滚动条槽位：
-   中和 Radix react-remove-scroll-bar 在 body[data-scroll-locked] 上重复注入的 margin/padding 补偿，
-   彻底消除点开 DropdownMenu（「更多」/「排序」/「工具」）或 Dialog 时整页向左挤压抖动。 */
+   1. 保持 body[data-scroll-locked] 为 overflow: visible，防止其向默认 overflow: visible 的 html 视口传播
+      overflow: hidden 而撤掉右侧 6px 滚动条（并避免把 body 变成 scroll container 破坏 sticky 顶栏/侧栏），
+      滚动锁定继续由 Radix react-remove-scroll 的 wheel/touchmove 拦截承担；
+   2. 同步中和 react-remove-scroll-bar 注入的 margin/padding 补偿，
+      彻底消除点开 DropdownMenu（「更多」/「排序」/「工具」）或 Dialog/Drawer 时整页左右横跳与滚动条闪烁。 */
 @media (min-width: 960px) {
   html body[data-scroll-locked] {
+    overflow: visible !important;
     margin-right: 0 !important;
     padding-right: 0 !important;
     --removed-body-scroll-bar-size: 0px !important;

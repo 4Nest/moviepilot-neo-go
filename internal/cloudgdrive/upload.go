@@ -228,11 +228,17 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 	}
 
 	sessKey := buildSessionKey(cred.IdentityFingerprint(), parentID, cleanName, localPath, localMD5, fileSize, mtimeNano)
-	maxRotations := 2
-	if cred.NormalizedAuthMode() == AuthModeServiceAccount && len(cred.ServiceAccounts) > 1 {
-		// GD-31：允许遍历全部 SA 池成员，不再硬编码截断为 6
-		maxRotations = len(cred.ServiceAccounts) + 1
+	maxRotations := 4
+	if cred.NormalizedAuthMode() == AuthModeServiceAccount {
+		if len(cred.ServiceAccounts) > 1 {
+			// GD-31：允许遍历全部 SA 池成员，不再硬编码截断为 6
+			maxRotations = len(cred.ServiceAccounts) + 1
+		} else {
+			maxRotations = 2
+		}
 	}
+	oauthRateRetries := 0
+	var lastErr error
 
 	for rot := 0; rot < maxRotations; rot++ {
 		if err := c.limiter.Wait(ctx, "upload"); err != nil {
@@ -295,6 +301,7 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 					c.deleteResumableSession(sessKey)
 				case probeStatus == http.StatusUnauthorized:
 					// GD-28：401 瞬时鉴权失效不删会话，刷新 Token 后进入下一轮重试
+					lastErr = &APIError{StatusCode: probeStatus, Message: "探测断点上传进度鉴权失效"}
 					_, _, _, _, _ = c.acquireAccessToken(ctx, true)
 					continue
 				case probeStatus == http.StatusForbidden && curCred.NormalizedAuthMode() == AuthModeServiceAccount && saIdx >= 0:
@@ -313,20 +320,31 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 		if sessionURI == "" {
 			uri, ierr := c.initResumableSession(ctx, curCred, token, parentID, existingFileID, cleanName, fileSize)
 			if ierr != nil {
+				lastErr = ierr
 				var apiErr *APIError
 				if errors.As(ierr, &apiErr) {
 					if apiErr.IsAuthError() {
 						_, _, _, _, _ = c.acquireAccessToken(ctx, true)
 						continue
 					}
-					if apiErr.IsQuotaOrRateLimit() && curCred.NormalizedAuthMode() == AuthModeServiceAccount && saIdx >= 0 {
-						if c.markSACooldownAndRotate(credGen, saIdx, apiErr.Reason) {
+					if apiErr.IsQuotaOrRateLimit() {
+						c.limiter.RecordThrottle("upload", c.rateLimitThrottleCooldown())
+						if curCred.NormalizedAuthMode() == AuthModeServiceAccount && saIdx >= 0 {
+							if c.markSACooldownAndRotate(credGen, saIdx, apiErr.Reason) {
+								continue
+							}
+						} else if apiErr.IsTransientRateLimit() && rot < maxRotations-1 && oauthRateRetries < 3 {
+							if serr := sleepWithContext(ctx, c.rateLimitBackoff(oauthRateRetries)); serr != nil {
+								return nil, serr
+							}
+							oauthRateRetries++
 							continue
 						}
 					}
 				}
 				return nil, ierr
 			}
+			c.limiter.RecordSuccess("upload")
 			sessionURI = uri
 			offset = 0
 			c.putResumableSession(sessKey, resumableSessionRecord{
@@ -343,6 +361,7 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 		// 4. 按 16 MiB 对齐块流式上传至 Google Drive
 		dto, uerr := c.uploadChunksToSession(ctx, curCred, token, sessionURI, localPath, fileSize, offset, opts.OnProgress)
 		if uerr != nil {
+			lastErr = uerr
 			var apiErr *APIError
 			if errors.As(uerr, &apiErr) {
 				if apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusGone {
@@ -381,6 +400,9 @@ func (c *Client) UploadWithOptions(ctx context.Context, parent FileItem, localPa
 			Resumed:        resumed,
 		}, nil
 	}
+	if cred.NormalizedAuthMode() != AuthModeServiceAccount && lastErr != nil {
+		return nil, lastErr
+	}
 	return nil, ErrAllServiceAccountsExhausted
 }
 
@@ -398,10 +420,16 @@ func (c *Client) uploadEmptyFile(ctx context.Context, parentID, existingFileID, 
 			return nil, err
 		}
 		cred := c.SnapshotCredential()
-		maxRotations := 2
-		if cred.NormalizedAuthMode() == AuthModeServiceAccount && len(cred.ServiceAccounts) > 1 {
-			maxRotations = len(cred.ServiceAccounts) + 1
+		maxRotations := 4
+		if cred.NormalizedAuthMode() == AuthModeServiceAccount {
+			if len(cred.ServiceAccounts) > 1 {
+				maxRotations = len(cred.ServiceAccounts) + 1
+			} else {
+				maxRotations = 2
+			}
 		}
+		oauthRateRetries := 0
+		var lastErr error
 		for rot := 0; rot < maxRotations; rot++ {
 			if err := c.limiter.Wait(ctx, "upload"); err != nil {
 				return nil, err
@@ -435,16 +463,29 @@ func (c *Client) uploadEmptyFile(ctx context.Context, parentID, existingFileID, 
 				return &dto, nil
 			}
 			apiErr := parseGoogleAPIError(resp.StatusCode, rawBody)
+			lastErr = apiErr
 			if apiErr.IsAuthError() && rot == 0 {
 				_, _, _, _, _ = c.acquireAccessToken(ctx, true)
 				continue
 			}
-			if apiErr.IsQuotaOrRateLimit() && curCred.NormalizedAuthMode() == AuthModeServiceAccount && saIdx >= 0 {
-				if c.markSACooldownAndRotate(credGen, saIdx, apiErr.Reason) {
+			if apiErr.IsQuotaOrRateLimit() {
+				c.limiter.RecordThrottle("upload", c.rateLimitThrottleCooldown())
+				if curCred.NormalizedAuthMode() == AuthModeServiceAccount && saIdx >= 0 {
+					if c.markSACooldownAndRotate(credGen, saIdx, apiErr.Reason) {
+						continue
+					}
+				} else if apiErr.IsTransientRateLimit() && rot < maxRotations-1 && oauthRateRetries < 3 {
+					if serr := sleepWithContext(ctx, c.rateLimitBackoff(oauthRateRetries)); serr != nil {
+						return nil, serr
+					}
+					oauthRateRetries++
 					continue
 				}
 			}
 			return nil, apiErr
+		}
+		if cred.NormalizedAuthMode() != AuthModeServiceAccount && lastErr != nil {
+			return nil, lastErr
 		}
 		return nil, ErrAllServiceAccountsExhausted
 	}
@@ -628,7 +669,11 @@ func (c *Client) uploadChunksToSession(
 			rawBody []byte
 			reqErr  error
 		)
-		for try := 0; try < 3; try++ {
+		const maxChunkTries = 4
+		for try := 0; try < maxChunkTries; try++ {
+			if err := c.limiter.Wait(ctx, "upload"); err != nil {
+				return nil, err
+			}
 			req, err := http.NewRequestWithContext(ctx, http.MethodPut, sessionURI, bytes.NewReader(buf[:readN]))
 			if err != nil {
 				return nil, err
@@ -640,8 +685,10 @@ func (c *Client) uploadChunksToSession(
 
 			resp, reqErr = hc.Do(req)
 			if reqErr != nil {
-				if try < 2 && ctx.Err() == nil {
-					time.Sleep(time.Duration(try+1) * 500 * time.Millisecond)
+				if try < maxChunkTries-1 && ctx.Err() == nil {
+					if serr := sleepWithContext(ctx, time.Duration(try+1)*500*time.Millisecond); serr != nil {
+						return nil, serr
+					}
 					continue
 				}
 				return nil, reqErr
@@ -655,15 +702,32 @@ func (c *Client) uploadChunksToSession(
 					continue
 				}
 			}
-			if (resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests) && try < 2 {
-				time.Sleep(time.Duration(try+1) * time.Second)
+			if resp.StatusCode >= 500 && try < maxChunkTries-1 {
+				if serr := sleepWithContext(ctx, c.rateLimitBackoff(try)); serr != nil {
+					return nil, serr
+				}
 				continue
+			}
+			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
+				apiErr := parseGoogleAPIError(resp.StatusCode, rawBody)
+				if apiErr.IsQuotaOrRateLimit() {
+					c.limiter.RecordThrottle("upload", c.rateLimitThrottleCooldown())
+				}
+				// OAuth2 模式下遇瞬时速率限流（429 / 403 userRateLimitExceeded / rateLimitExceeded）执行可取消指数退避重试；
+				// SA 池模式保持立即上抛给外层 UploadWithOptions 切换健康 SA。
+				if cred.NormalizedAuthMode() != AuthModeServiceAccount && apiErr.IsTransientRateLimit() && try < maxChunkTries-1 {
+					if serr := sleepWithContext(ctx, c.rateLimitBackoff(try)); serr != nil {
+						return nil, serr
+					}
+					continue
+				}
 			}
 			break
 		}
 
 		switch resp.StatusCode {
 		case http.StatusPermanentRedirect: // 308 Resume Incomplete
+			c.limiter.RecordSuccess("upload")
 			// GD-26：必须校验远端 308 确认的 Range 严格前推，严禁未确认增长时强行推进 offset 产生零空洞
 			rangeHdr := strings.TrimSpace(resp.Header.Get("Range"))
 			nextOff, parsedOK := parseGoogleUploadedRangeOffsetStrict(rangeHdr)
@@ -678,6 +742,7 @@ func (c *Client) uploadChunksToSession(
 				onProgress(offset, totalSize)
 			}
 		case http.StatusOK, http.StatusCreated:
+			c.limiter.RecordSuccess("upload")
 			if onProgress != nil {
 				onProgress(totalSize, totalSize)
 			}

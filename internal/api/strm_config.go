@@ -38,7 +38,7 @@ type RedirectBaseResolution struct {
 }
 
 // IsCloudSuiteEnabled 读取「云盘与 STRM」整套链路总开关。
-// 未显式配置时默认返回 true，确保已有云盘/STRM 用户无感升级；显式设为 false 时关闭后台巡检、离线同步、LifeEvent、302 反代与同步删除联动。
+// 未显式配置时默认返回 true，确保已有云盘/STRM 用户无感升级；显式设为 false 时停止整理链路生成 STRM，并关闭后台巡检、离线同步、LifeEvent、302 反代与同步删除联动。
 func IsCloudSuiteEnabled(ctx context.Context, database *db.DB) bool {
 	if database == nil {
 		return true
@@ -240,8 +240,14 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 	cfg.EffectiveRedirectBase = resolved.BaseURL
 	cfg.RedirectBaseSource = resolved.Source
 
-	// 自动同步「目录设置 Directories」中目标存储为云盘（115 / 移动云盘）的目录规则
-	dirMappings := extractCloudMappingsFromDirectories(ctx, database, cfg.StrmOutputDir)
+	cloudSuiteEnabled := IsCloudSuiteEnabled(ctx, database)
+
+	// 自动同步「目录设置 Directories」中目标存储为云盘（115 / 移动云盘）的目录规则；
+	// 当 CloudSuiteEnabled=false 时停止自动派生云盘同步目录与默认 /media 兜底映射，避免「STRM 维护」页继续派生未配置目录。
+	var dirMappings []strm.SyncMapping
+	if cloudSuiteEnabled {
+		dirMappings = extractCloudMappingsFromDirectories(ctx, database, cfg.StrmOutputDir)
+	}
 
 	// 合并目录继承映射 + 用户自定义补充映射（按 StorageSlug + CloudDir 联合去重，允许多云存在同名路径）
 	seenCloud := make(map[string]bool)
@@ -274,8 +280,8 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 		seenCloud[key] = true
 		effective = append(effective, dm)
 	}
-	// 若目录设置和自定义均未配置任何 115 目录，提供默认 /media -> StrmOutputDir 兜底映射
-	if len(effective) == 0 {
+	// 若全局总开关开启且目录设置和自定义均未配置任何 115 目录，提供默认 /media -> StrmOutputDir 兜底映射
+	if cloudSuiteEnabled && len(effective) == 0 {
 		effective = append(effective, strm.SyncMapping{
 			ID:          "default-media",
 			Name:        "默认 115 媒体库",
@@ -612,6 +618,13 @@ func extractCloudMappingsFromDirectories(ctx context.Context, database *db.DB, g
 		libStorage := NormalizeCloudStorageSlug(firstNonEmptyMapStr(m, "library_storage", "dir_dest_storage"))
 		if !IsSupportedCloudStorage(libStorage) {
 			continue
+		}
+		// 目录规则显式关闭联动生成 STRM（generate_strm=false）时，不自动合成进 STRM 同步目录列表，
+		// 防止后台全量同步/定时巡检仍将该云盘目录扫出 .strm。
+		if v, exists := m["generate_strm"]; exists {
+			if b, ok := coerceFlexBool(v); ok && !b {
+				continue
+			}
 		}
 		cloudDir := normalizeCloudDir(firstNonEmptyMapStr(m, "library_path", "dir_dest_path"))
 		if cloudDir == "" {

@@ -99,6 +99,7 @@ export interface TransferDirectoryConf {
   renaming?: boolean
   scraping?: boolean
   overwrite_mode?: 'never' | 'size' | 'always' | 'latest' | string
+  generate_strm?: boolean
   strm_output_dir?: string
   [key: string]: any
 }
@@ -1287,6 +1288,7 @@ export function createDefaultDirectory(existingCount = 0): TransferDirectoryConf
     renaming: true,
     scraping: true,
     overwrite_mode: 'size',
+    generate_strm: true,
     strm_output_dir: '/media/strm',
   }
 }

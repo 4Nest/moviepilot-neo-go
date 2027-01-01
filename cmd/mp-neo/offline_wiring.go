@@ -720,6 +720,7 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 			SourceRoot:      pol.SourceRoot,
 			OverwriteMode:   pol.OverwriteMode,
 			Scraping:        pol.Scraping,
+			SkipStrm:        pol.SkipStrm,
 			Media:           media,
 			Parsed:          parsed,
 			DownloadHash:    strings.ToLower(strings.TrimSpace(rec.InfoHash)),

@@ -95,6 +95,10 @@ function isRedundantTextTooltip(el: Element, tipText: string): boolean {
   return visible === normalizedTip || visible.includes(normalizedTip)
 }
 
+function isExpandedPopupTrigger(el: Element): boolean {
+  return el.getAttribute('aria-expanded') === 'true' || el.getAttribute('data-state') === 'open'
+}
+
 /**
  * 沿 composedPath（原生穿透任意深度 Shadow DOM，覆盖所有官方/ESM 插件）查找首个带提示的元素。
  */
@@ -109,8 +113,8 @@ function findTooltipCandidate(path: EventTarget[]): { el: Element; text: string 
     }
     const text = claimTooltipText(node)
     if (!text) continue
-    // 若该元素已由 Radix <Tooltip> 接管，则不弹出重复浮层（但已清理原生 title 避免双框）
-    if (isManagedByRadixTooltip(node)) return null
+    // 若该元素已由 Radix <Tooltip> 接管或正处于展开态弹层触发器，则不弹出重复浮层（但已清理原生 title 避免双框）
+    if (isManagedByRadixTooltip(node) || isExpandedPopupTrigger(node)) return null
     if (isRedundantTextTooltip(node, text)) continue
     return { el: node, text }
   }
@@ -156,6 +160,7 @@ export const GlobalTooltipHost: React.FC = () => {
   const openTimerRef = useRef<number | null>(null)
   const activeTargetRef = useRef<Element | null>(null)
   const lastClosedAtRef = useRef<number>(0)
+  const lastPointerDownRef = useRef<{ time: number; x: number; y: number } | null>(null)
   const measureGuardRef = useRef<{ target: Element | null; text: string; count: number }>({
     target: null,
     text: '',
@@ -203,7 +208,7 @@ export const GlobalTooltipHost: React.FC = () => {
           return
         }
         const latestText = claimTooltipText(el) || text
-        if (!latestText || isManagedByRadixTooltip(el)) {
+        if (!latestText || isManagedByRadixTooltip(el) || isExpandedPopupTrigger(el)) {
           hide(false)
           return
         }
@@ -246,6 +251,18 @@ export const GlobalTooltipHost: React.FC = () => {
         }
         return
       }
+      // 过滤点击关闭弹层解除 body pointer-events: none 后，鼠标未移动时由浏览器原地合成的伪 pointerover
+      const lastDown = lastPointerDownRef.current
+      if (lastDown && Date.now() - lastDown.time < 160) {
+        const hasCoords =
+          Number.isFinite(e.clientX) &&
+          Number.isFinite(e.clientY) &&
+          Number.isFinite(lastDown.x) &&
+          Number.isFinite(lastDown.y)
+        if (!hasCoords || (Math.abs(e.clientX - lastDown.x) <= 2 && Math.abs(e.clientY - lastDown.y) <= 2)) {
+          return
+        }
+      }
       scheduleShow(hit.el, hit.text)
     }
 
@@ -262,6 +279,9 @@ export const GlobalTooltipHost: React.FC = () => {
     }
 
     const handleFocusIn = (e: FocusEvent) => {
+      // 鼠标点击触发的程序化焦点还原（如 DropdownMenu/Dialog 关闭时的 onCloseAutoFocus）不立即弹出提示框
+      const lastDown = lastPointerDownRef.current
+      if (lastDown && Date.now() - lastDown.time < 400) return
       const target = e.target
       // 仅响应键盘聚焦（:focus-visible），避免鼠标点击按钮后残留提示框
       if (target instanceof Element) {
@@ -278,7 +298,10 @@ export const GlobalTooltipHost: React.FC = () => {
     }
 
     const handleFocusOut = () => hide(false)
-    const handlePointerDown = () => hide(false)
+    const handlePointerDown = (e: PointerEvent) => {
+      lastPointerDownRef.current = { time: Date.now(), x: e.clientX, y: e.clientY }
+      hide(false)
+    }
     const handleScrollOrResize = () => hide(false)
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') hide(false)

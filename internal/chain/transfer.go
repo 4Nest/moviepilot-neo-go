@@ -203,6 +203,7 @@ type TransferTask struct {
 	ReplaceReason            string                   `json:"-"`                            // 替旧原因："upgrade"（洗版自动替旧）| "latest"（overwrite_mode=latest 同集替旧）| "reorganize"（默认，手动重新整理）
 	SkipLatestSiblingCleanup bool                     `json:"-"`                            // 多版本共存等场景禁止 overwrite_mode=latest 扫描删除同目录其他版本文件
 	ForceStrmOverwrite       bool                     `json:"-"`                            // 同路径重新整理或覆写时强制重写 .strm 文件
+	SkipStrm                 bool                     `json:"skip_strm,omitempty"`          // 显式关闭云盘整理后自动生成本地 .strm 与写入 strm_record（默认 false 表示自动生成）
 	DeleteSource             bool                     `json:"delete_source,omitempty"`      // 跨存储移动模式：云盘上传成功后安全删除本地源文件及伴生文件
 	SourceRoot               string                   `json:"source_root,omitempty"`        // 可选：来源下载根目录（仅用于移动模式安全清理空子目录时的边界保护）
 	Scraping                 bool                     `json:"scraping,omitempty"`           // 是否在整理成功后按目录策略与 ScrapingSwitchs 触发本地元数据/封面刮削落盘
@@ -543,6 +544,8 @@ type TransferChainDeps struct {
 	StrmPathResolver           func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string
 	StrmPathResolverForStorage func(storageSlug, cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string
 	CloudDestRootResolver      func(storageSlug string, mediaType domain.MediaType, mediaCategory string) string
+	// CloudSuiteEnabled 动态判定全局「云盘与 STRM 链路」总开关是否开启（nil 时默认 true，保持既有单测向后兼容）。
+	CloudSuiteEnabled          func() bool
 	StrmFollowSubtitles        func() bool
 	StagingPrefixesResolver func() []string
 	SourceDirGuard          func(ctx context.Context) func(dir string) bool
@@ -1888,7 +1891,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 						outcome.TransferID = tid
 						outcome.Skipped = true
 						outcome.Status = true
-						if !isStagingPath(cloudPath, c.resolveStagingPrefixes(task.StagingPrefixes)) {
+						if !c.shouldSkipStrm(task) && !isStagingPath(cloudPath, c.resolveStagingPrefixes(task.StagingPrefixes)) {
 							if isBlurayDir {
 								if _, localMapped := c.resolveLocalBlurayMappedPath(storageSlug, cloudPath, rel, proj, task.StagingPrefixes); localMapped != "" {
 									outcome.StrmPath = localMapped
@@ -1973,7 +1976,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 
 		// Step A: 本地先 5ms 探测媒体头（不阻塞 115 播放，供 Neo-Warp 0 次 ffprobe 秒开与真实 MediaInfo 洗版）
 		var probedInfo *domain.StrmMediaInfo
-		if c.shouldProbeLocal(ctx) && strings.TrimSpace(task.SrcPath) != "" {
+		if !c.shouldSkipStrm(task) && c.shouldProbeLocal(ctx) && strings.TrimSpace(task.SrcPath) != "" {
 			if info, perr := c.deps.Prober.ProbeLocal(ctx, task.SrcPath); perr == nil && info != nil {
 				probedInfo = info
 			}
@@ -2073,7 +2076,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				}
 
 				localStrmReady := false
-				if shouldDelay && policy.PreUploadLocalStrm {
+				if !c.shouldSkipStrm(task) && shouldDelay && policy.PreUploadLocalStrm {
 					strmPath := c.resolveStrmPathForStorage(storageSlug, cloudPath, rel, proj)
 					if err := writeTempLocalStrm(strmPath, task.SrcPath); err == nil {
 						localStrmReady = true
@@ -2122,8 +2125,11 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 							"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "delay_sec", policy.DelayUploadSeconds,
 							"check_interval", policy.InstantCheckInterval, "check_count", policy.InstantCheckCount,
 							"local_strm", localStrmReady)
-					} else {
+					} else if supportsRapid {
 						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("未命中%s秒传，已转入后台分片上传队列：%s → %s", cloudPrefix, srcBase, cloudPath),
+							"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "size", fileSize)
+					} else {
+						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("已转入%s后台分片上传队列：%s → %s", cloudPrefix, srcBase, cloudPath),
 							"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "size", fileSize)
 					}
 				}
@@ -2285,9 +2291,11 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 							outcome.TransferID = tid
 							outcome.Skipped = true
 							outcome.Status = true
-							if strmPath := strings.TrimSpace(c.resolveStrmPathForStorage(storageSlug, normTargetCloud, rel, proj)); strmPath != "" && filepath.IsAbs(strmPath) {
-								if _, sErr := os.Stat(strmPath); sErr == nil {
-									outcome.StrmPath = strmPath
+							if !c.shouldSkipStrm(task) {
+								if strmPath := strings.TrimSpace(c.resolveStrmPathForStorage(storageSlug, normTargetCloud, rel, proj)); strmPath != "" && filepath.IsAbs(strmPath) {
+									if _, sErr := os.Stat(strmPath); sErr == nil {
+										outcome.StrmPath = strmPath
+									}
 								}
 							}
 							c.runTransferScrape(ctx, task, outcome)
@@ -2510,34 +2518,42 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 
 		// 先完成本地 .strm 落盘与 strm_record 入库，确认成功后再写成功历史、删旧历史与删旧云端备份文件；
 		// 若任一步骤失败则先原子回滚云端主文件/伴生文件移动与旧目标备份名，防止源消失且旧目标卡死 .mp_bak_*。
-		strmPath := c.resolveStrmPathForStorage(storageSlug, finalCloudPath, rel, proj)
-		rec := &domain.StrmRecord{
-			StrmPath:      strmPath,
-			MediaRelPath:  rel.String(),
-			StorageSlug:   storageSlug,
-			RemoteFileID:  outcome.RemoteFileID,
-			PickCode:      outcome.PickCode,
-			CloudPath:     finalCloudPath,
-			FileSize:      resolvedSize,
-			SHA1:          mvRes.SHA1,
-			Source:        transferSource,
-			CloudUploaded: true,
-			UpdatedAt:     time.Now().UTC(),
-		}
-		if c.deps.StrmWriter != nil {
-			if err := c.writeAtomicStrm(ctx, strmPath, rec, task.ForceStrmOverwrite); err != nil {
-				if rollbackCloudMove != nil {
-					rollbackCloudMove("strm_write_failed")
-				}
-				return c.failStrmPostCommit(ctx, task, outcome, storageSlug, err, startedAt)
+		// 当全局 CloudSuiteEnabled=false 或目录/手动整理显式关闭联动生成 STRM（task.SkipStrm=true）时，跳过 .strm 写入与 strm_record 入库。
+		skipStrm := c.shouldSkipStrm(task)
+		var (
+			strmPath string
+			rec      *domain.StrmRecord
+		)
+		if !skipStrm {
+			strmPath = c.resolveStrmPathForStorage(storageSlug, finalCloudPath, rel, proj)
+			rec = &domain.StrmRecord{
+				StrmPath:      strmPath,
+				MediaRelPath:  rel.String(),
+				StorageSlug:   storageSlug,
+				RemoteFileID:  outcome.RemoteFileID,
+				PickCode:      outcome.PickCode,
+				CloudPath:     finalCloudPath,
+				FileSize:      resolvedSize,
+				SHA1:          mvRes.SHA1,
+				Source:        transferSource,
+				CloudUploaded: true,
+				UpdatedAt:     time.Now().UTC(),
 			}
-		}
-		if c.deps.StrmStore != nil {
-			if err := c.deps.StrmStore.UpsertStrmRecord(ctx, rec); err != nil {
-				if rollbackCloudMove != nil {
-					rollbackCloudMove("strm_store_failed")
+			if c.deps.StrmWriter != nil {
+				if err := c.writeAtomicStrm(ctx, strmPath, rec, task.ForceStrmOverwrite); err != nil {
+					if rollbackCloudMove != nil {
+						rollbackCloudMove("strm_write_failed")
+					}
+					return c.failStrmPostCommit(ctx, task, outcome, storageSlug, err, startedAt)
 				}
-				return c.failStrmPostCommit(ctx, task, outcome, storageSlug, err, startedAt)
+			}
+			if c.deps.StrmStore != nil {
+				if err := c.deps.StrmStore.UpsertStrmRecord(ctx, rec); err != nil {
+					if rollbackCloudMove != nil {
+						rollbackCloudMove("strm_store_failed")
+					}
+					return c.failStrmPostCommit(ctx, task, outcome, storageSlug, err, startedAt)
+				}
 			}
 		}
 
@@ -2553,14 +2569,14 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			return c.failTask(ctx, task, outcome, herr, startedAt)
 		}
 		outcome.TransferID = tid
-		if c.deps.StrmStore != nil && tid > 0 {
+		if !skipStrm && rec != nil && c.deps.StrmStore != nil && tid > 0 {
 			rec.TransferID = &tid
 			if uerr := c.deps.StrmStore.UpsertStrmRecord(ctx, rec); uerr != nil && c.deps.Logger != nil {
 				c.deps.Logger.WarnContext(ctx, "回填 STRM 记录关联 transfer_id 失败",
 					"strm_path", strmPath, "transfer_id", tid, "error", uerr.Error())
 			}
 		}
-		if c.deps.StrmWriter != nil && c.deps.Logger != nil {
+		if !skipStrm && c.deps.StrmWriter != nil && c.deps.Logger != nil {
 			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("已生成 STRM：%s", strmPath),
 				"strm_path", strmPath, "cloud_path", finalCloudPath, "pick_code", outcome.PickCode, "transfer_id", tid)
 		}
@@ -2593,7 +2609,9 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			outcome.Status = false
 			outcome.Error = compErrMsg
 			c.runTransferScrape(ctx, task, outcome)
-			c.scheduleMediaServerRefresh(ctx, task, firstNonEmptyStr(outcome.StrmPath, outcome.DestPath), tid)
+			if !skipStrm || strings.TrimSpace(outcome.StrmPath) != "" {
+				c.scheduleMediaServerRefresh(ctx, task, firstNonEmptyStr(outcome.StrmPath, outcome.DestPath), tid)
+			}
 			c.publishFailureWithOutcome(ctx, task, outcome, tid, compErrMsg)
 			return outcome, errors.New(compErrMsg)
 		}
@@ -2773,7 +2791,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		outcome.CompanionErrors = compFailures
 		// .strm 本质是纯文本 URL 索引，严禁对其执行 mediainfo/ffprobe 二进制流探测（防报错、防 SSRF 与上游风控）
 		destIsStrm := IsStrmExt(filepath.Ext(strings.TrimSpace(destPath)))
-		if c.shouldProbeLocal(ctx) && c.deps.StrmStore != nil && !srcIsStrm && !destIsStrm {
+		if !c.shouldSkipStrm(task) && c.shouldProbeLocal(ctx) && c.deps.StrmStore != nil && !srcIsStrm && !destIsStrm {
 			probeTarget := destPath
 			if isBlurayDir {
 				probeTarget = FindBlurayMainStreamFile(destPath)
@@ -2831,8 +2849,12 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 
 	c.runTransferScrape(ctx, task, outcome)
 
-	// 触发媒体服精准局部刷新（Emby 30s 防抖 / Plex 最长前缀）
-	c.scheduleMediaServerRefresh(ctx, task, firstNonEmptyStr(outcome.StrmPath, outcome.DestPath), outcome.TransferID)
+	// 触发媒体服精准局部刷新（Emby 30s 防抖 / Plex 最长前缀）；云盘任务关闭 STRM 时不拿云端虚拟路径乱刷媒体服
+	refreshTarget := firstNonEmptyStr(outcome.StrmPath, outcome.DestPath)
+	if c.shouldSkipStrm(task) && outcome.CloudUploaded && strings.TrimSpace(outcome.StrmPath) == "" {
+		refreshTarget = ""
+	}
+	c.scheduleMediaServerRefresh(ctx, task, refreshTarget, outcome.TransferID)
 
 	if c.deps.Logger != nil {
 		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("整理入库完成：%s → %s", mediaTitle, outcome.DestPath),
@@ -3603,8 +3625,10 @@ func (c *TransferChain) finalizeCloud115Upload(
 	outcome.Rapid = upRes.Rapid
 	outcome.ActualMode = actualMode
 
+	skipStrm := c.shouldSkipStrm(task)
+
 	// Step C: 写入 strm_mediainfo_cache
-	if probedInfo != nil && c.deps.StrmStore != nil {
+	if !skipStrm && probedInfo != nil && c.deps.StrmStore != nil {
 		probedInfo.StorageSlug = storageSlug
 		mediaKey := strings.TrimSpace(upRes.PickCode)
 		if mediaKey == "" && strings.TrimSpace(upRes.RemoteFileID) != "" {
@@ -3629,31 +3653,39 @@ func (c *TransferChain) finalizeCloud115Upload(
 
 	// Step D: 前置落盘最终云盘 .strm 与 strm_record（覆盖任何临时本地 STRM），
 	// 确认成功后再写成功历史、删旧历史与删旧云端文件，确保 STRM 写入失败时不丢旧文件且不写假成功历史。
-	strmPath := c.resolveStrmPathForStorage(storageSlug, finalCloudPath, rel, proj)
-	rec := &domain.StrmRecord{
-		StrmPath:      strmPath,
-		MediaRelPath:  rel.String(),
-		StorageSlug:   storageSlug,
-		RemoteFileID:  upRes.RemoteFileID,
-		PickCode:      upRes.PickCode,
-		CloudPath:     finalCloudPath,
-		FileSize:      maxInt64(upRes.FileSize, task.FileSize),
-		SHA1:          upRes.SHA1,
-		Source:        transferSource,
-		CloudUploaded: true,
-		UpdatedAt:     time.Now().UTC(),
-	}
-	shouldWriteStrm := c.deps.StrmWriter != nil && !isStagingPath(finalCloudPath, c.resolveStagingPrefixes(task.StagingPrefixes))
-	if shouldWriteStrm {
-		if err := c.writeAtomicStrm(ctx, strmPath, rec, task.ForceStrmOverwrite); err != nil {
-			c.rollbackCloudUploadPostCommit(ctx, storageSlug, finalCloudPath, upRes, uploadBackup)
-			return c.failStrmPostCommit(ctx, task, outcome, storageSlug, err, startedAt)
+	// 当全局 CloudSuiteEnabled=false 或目录/手动整理显式关闭联动生成 STRM（task.SkipStrm=true）时，跳过 .strm 落盘、strm_record 入库与字幕复制。
+	var (
+		strmPath        string
+		rec             *domain.StrmRecord
+		shouldWriteStrm bool
+	)
+	if !skipStrm {
+		strmPath = c.resolveStrmPathForStorage(storageSlug, finalCloudPath, rel, proj)
+		rec = &domain.StrmRecord{
+			StrmPath:      strmPath,
+			MediaRelPath:  rel.String(),
+			StorageSlug:   storageSlug,
+			RemoteFileID:  upRes.RemoteFileID,
+			PickCode:      upRes.PickCode,
+			CloudPath:     finalCloudPath,
+			FileSize:      maxInt64(upRes.FileSize, task.FileSize),
+			SHA1:          upRes.SHA1,
+			Source:        transferSource,
+			CloudUploaded: true,
+			UpdatedAt:     time.Now().UTC(),
 		}
-	}
-	if c.deps.StrmStore != nil {
-		if err := c.deps.StrmStore.UpsertStrmRecord(ctx, rec); err != nil {
-			c.rollbackCloudUploadPostCommit(ctx, storageSlug, finalCloudPath, upRes, uploadBackup)
-			return c.failStrmPostCommit(ctx, task, outcome, storageSlug, err, startedAt)
+		shouldWriteStrm = c.deps.StrmWriter != nil && !isStagingPath(finalCloudPath, c.resolveStagingPrefixes(task.StagingPrefixes))
+		if shouldWriteStrm {
+			if err := c.writeAtomicStrm(ctx, strmPath, rec, task.ForceStrmOverwrite); err != nil {
+				c.rollbackCloudUploadPostCommit(ctx, storageSlug, finalCloudPath, upRes, uploadBackup)
+				return c.failStrmPostCommit(ctx, task, outcome, storageSlug, err, startedAt)
+			}
+		}
+		if c.deps.StrmStore != nil {
+			if err := c.deps.StrmStore.UpsertStrmRecord(ctx, rec); err != nil {
+				c.rollbackCloudUploadPostCommit(ctx, storageSlug, finalCloudPath, upRes, uploadBackup)
+				return c.failStrmPostCommit(ctx, task, outcome, storageSlug, err, startedAt)
+			}
 		}
 	}
 
@@ -3664,7 +3696,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 		return c.failTask(ctx, task, outcome, herr, startedAt)
 	}
 	outcome.TransferID = tid
-	if c.deps.StrmStore != nil && tid > 0 {
+	if !skipStrm && rec != nil && c.deps.StrmStore != nil && tid > 0 {
 		rec.TransferID = &tid
 		if uerr := c.deps.StrmStore.UpsertStrmRecord(ctx, rec); uerr != nil && c.deps.Logger != nil {
 			c.deps.Logger.WarnContext(ctx, "回填 STRM 记录关联 transfer_id 失败",
@@ -3750,8 +3782,8 @@ func (c *TransferChain) finalizeCloud115Upload(
 	c.cleanupMovedLocalSource(ctx, task, proj, strmPath, syncedCompanions)
 	c.runTransferScrape(ctx, task, outcome)
 
-	// 触发媒体服精准局部刷新
-	if c.deps.Refresher != nil {
+	// 触发媒体服精准局部刷新（关闭 STRM 时不拿云端虚拟路径刷新媒体服）
+	if c.deps.Refresher != nil && (!skipStrm || strings.TrimSpace(outcome.StrmPath) != "") {
 		refreshTarget := firstNonEmptyStr(outcome.StrmPath, outcome.DestPath)
 		mtype := domain.MediaTypeUnknown
 		if task.Media != nil {
@@ -4265,9 +4297,10 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	}
 
 	// Step A: 本地 5ms 探测 BDMV 主正片流，供入库 MediaInfo 缓存
+	skipStrm := c.shouldSkipStrm(task)
 	var probedInfo *domain.StrmMediaInfo
 	mainStreamLocal := FindBlurayMainStreamFile(task.SrcPath)
-	if c.shouldProbeLocal(ctx) && mainStreamLocal != "" {
+	if !skipStrm && c.shouldProbeLocal(ctx) && mainStreamLocal != "" {
 		if info, perr := c.deps.Prober.ProbeLocal(ctx, mainStreamLocal); perr == nil && info != nil {
 			probedInfo = info
 		}
@@ -4507,7 +4540,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 		outcome.RemoteFileID = mainRes.RemoteFileID
 	}
 
-	if probedInfo != nil && c.deps.StrmStore != nil {
+	if !skipStrm && probedInfo != nil && c.deps.StrmStore != nil {
 		probedInfo.StorageSlug = storageSlug
 		mediaKey := strings.TrimSpace(outcome.PickCode)
 		if mediaKey == "" && strings.TrimSpace(outcome.RemoteFileID) != "" {
@@ -4552,14 +4585,18 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, cloudPath, cloudPath, outcome.RemoteFileID, outcome.StrmPath)
 	c.cleanupMovedLocalSource(ctx, task, proj, outcome.StrmPath, nil)
 
-	// 若云盘 BDMV 原盘在本地存在对应的 STRM 文件或映射目录，回填至 outcome.StrmPath 以便触发本地刮削与媒体服刷新
-	refreshTarget, existingLocalPath := c.resolveLocalBlurayMappedPath(storageSlug, cloudPath, rel, proj, task.StagingPrefixes)
-	if strings.TrimSpace(outcome.StrmPath) == "" && existingLocalPath != "" {
-		outcome.StrmPath = existingLocalPath
+	// 若云盘 BDMV 原盘在本地存在对应的 STRM 文件或映射目录（且全局与任务均未关闭 STRM），回填至 outcome.StrmPath 以便触发本地刮削与媒体服刷新
+	var refreshTarget string
+	if !skipStrm {
+		var existingLocalPath string
+		refreshTarget, existingLocalPath = c.resolveLocalBlurayMappedPath(storageSlug, cloudPath, rel, proj, task.StagingPrefixes)
+		if strings.TrimSpace(outcome.StrmPath) == "" && existingLocalPath != "" {
+			outcome.StrmPath = existingLocalPath
+		}
 	}
 	c.runTransferScrape(ctx, task, outcome)
 
-	if c.deps.Refresher != nil {
+	if c.deps.Refresher != nil && !skipStrm {
 		// BDMV 上传云盘后仅传入本地 STRM 映射路径（若有），绝不把云端虚拟路径直接传给媒体服
 		if strings.TrimSpace(outcome.StrmPath) != "" {
 			refreshTarget = strings.TrimSpace(outcome.StrmPath)
@@ -4623,8 +4660,19 @@ func (c *TransferChain) resolveCloudDestRoot(storageSlug string, media *domain.M
 	return strings.TrimSpace(c.deps.CloudDestRootResolver(storageSlug, mType, mCat))
 }
 
+func (c *TransferChain) isCloudSuiteEnabled() bool {
+	if c == nil || c.deps.CloudSuiteEnabled == nil {
+		return true
+	}
+	return c.deps.CloudSuiteEnabled()
+}
+
+func (c *TransferChain) shouldSkipStrm(task TransferTask) bool {
+	return task.SkipStrm || !c.isCloudSuiteEnabled()
+}
+
 func (c *TransferChain) writeAtomicStrm(ctx context.Context, strmPath string, rec *domain.StrmRecord, forceOverwrite bool) error {
-	if c.deps.StrmWriter == nil {
+	if !c.isCloudSuiteEnabled() || c.deps.StrmWriter == nil {
 		return nil
 	}
 	if forceOverwrite {
@@ -6847,6 +6895,69 @@ func CollectLocalVideoFilesForMedia(localPath string, hintType domain.MediaType)
 	})
 	sort.Strings(files)
 	return FilterFeatureVideoFiles(files, target)
+}
+
+// FindFirstLocalVideoFileForMedia 极速定位本地大文件夹内首个可整理的正片视频或 BDMV/VIDEO_TS 样本（供手动整理大目录实时预览使用）：
+// 与 CollectLocalVideoFilesForMedia 复用完全一致的隐藏目录、原盘与噪音过滤规则，命中首个样本即提前终止遍历。
+func FindFirstLocalVideoFileForMedia(localPath string, hintType domain.MediaType) string {
+	target := strings.TrimSpace(localPath)
+	if target == "" {
+		return ""
+	}
+	if bdRoot, ok := ResolveBlurayRootDir(target); ok {
+		return bdRoot
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		return ""
+	}
+	if !st.IsDir() {
+		if IsSupportedLocalVideoExt(filepath.Ext(target)) && !strings.HasPrefix(filepath.Base(target), ".") && !isLocalNoiseVideoFile(target, filepath.Dir(target)) {
+			return target
+		}
+		return ""
+	}
+	if strings.EqualFold(filepath.Base(target), "VIDEO_TS") {
+		if list := pickDiscMainVideoFiles(target, true, false); len(list) > 0 {
+			return list[0]
+		}
+		return ""
+	}
+
+	var first string
+	_ = filepath.WalkDir(target, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if strings.HasPrefix(name, ".") {
+				return filepath.SkipDir
+			}
+			if p != target && IsLocalBlurayDir(p) {
+				first = p
+				return filepath.SkipAll
+			}
+			if strings.EqualFold(name, "VIDEO_TS") {
+				if list := pickDiscMainVideoFiles(p, true, false); len(list) > 0 {
+					first = list[0]
+					return filepath.SkipAll
+				}
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") {
+			return nil
+		}
+		if IsSupportedLocalVideoExt(filepath.Ext(name)) && !isLocalNoiseVideoFile(p, target) {
+			first = p
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return first
 }
 
 // FilterFeatureVideoFiles 过滤 BDRip/BT 目录下的 NCOP/NCED/Menu/CM/PV/Preview/Sample 噪音文件；

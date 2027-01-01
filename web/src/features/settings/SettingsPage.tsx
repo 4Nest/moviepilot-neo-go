@@ -356,6 +356,7 @@ function sanitizeDirectoryForSave(source: TransferDirectoryConf, priority: numbe
     library_category_folder: Boolean(source.library_category_folder !== false),
     renaming: Boolean(source.renaming !== false),
     scraping: Boolean(source.scraping !== false),
+    generate_strm: Boolean(source.generate_strm !== false),
   }
   delete cleaned.monitor_mode
   delete cleaned.notify
@@ -1245,12 +1246,13 @@ export default function SettingsPage() {
       const ok = await persistSettingKey(
         'CloudSuiteEnabled',
         nextEnabled,
-        nextEnabled ? '已启用云盘与 STRM 链路' : '已关闭云盘与 STRM 链路，侧边栏入口与后台云盘链路已暂停',
+        nextEnabled ? '已启用云盘与 STRM 链路' : '已关闭云盘与 STRM 链路，侧边栏入口、整理生成 STRM 与后台云盘链路已暂停',
       )
       if (ok) {
         setCloudSuiteEnabled(nextEnabled)
         void queryClient.invalidateQueries({ queryKey: ['cloud'] })
         void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
+        void queryClient.invalidateQueries({ queryKey: ['history', 'transfer'] })
       }
     } finally {
       setSavingCloudSuite(false)
@@ -3124,7 +3126,7 @@ export default function SettingsPage() {
                       <span className="mp-text-ui text-[var(--fg-muted)]">即时生效</span>
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
-                      关闭后隐藏侧边栏「云盘与 STRM」入口，并暂停网盘巡检、离线同步、302 反代与同步删除
+                      关闭后隐藏侧边栏「云盘与 STRM」入口、停止整理时生成 STRM，并暂停网盘巡检、离线同步、302 反代与同步删除
                     </p>
                   </div>
                   <Switch

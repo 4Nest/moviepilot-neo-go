@@ -109,6 +109,7 @@ interface DirectoryCandidate {
   storage?: string
   transferType?: string
   scraping?: boolean
+  generateStrm?: boolean
   libraryTypeFolder?: boolean
   libraryCategoryFolder?: boolean
 }
@@ -133,6 +134,10 @@ interface TransferNamePreviewResp {
     dest_storage?: string
     library_type_folder?: boolean
     library_category_folder?: boolean
+    generate_strm?: boolean
+    is_dir?: boolean
+    expanded_from_dir?: boolean
+    sample_source?: string
     parsed?: ParsedMetaInfo
     media?: MediaItem
   }
@@ -225,6 +230,7 @@ function extractTargetDirectoryCandidates(res: unknown): DirectoryCandidate[] {
           : undefined
     const transferType = typeof rec.transfer_type === 'string' ? rec.transfer_type.trim() : undefined
     const scraping = typeof rec.scraping === 'boolean' ? rec.scraping : undefined
+    const generateStrm = typeof rec.generate_strm === 'boolean' ? rec.generate_strm : undefined
     const libraryTypeFolder =
       typeof rec.library_type_folder === 'boolean' ? rec.library_type_folder : undefined
     const libraryCategoryFolder =
@@ -237,6 +243,7 @@ function extractTargetDirectoryCandidates(res: unknown): DirectoryCandidate[] {
         storage,
         transferType,
         scraping,
+        generateStrm,
         libraryTypeFolder,
         libraryCategoryFolder,
       })
@@ -248,6 +255,7 @@ function extractTargetDirectoryCandidates(res: unknown): DirectoryCandidate[] {
         storage: typeof rec.storage === 'string' ? rec.storage.trim() : storage,
         transferType,
         scraping,
+        generateStrm,
         libraryTypeFolder,
         libraryCategoryFolder,
       })
@@ -430,6 +438,8 @@ export function ReorganizeDialog({
   const [libraryTypeFolder, setLibraryTypeFolder] = useState(false)
   const [libraryCategoryFolder, setLibraryCategoryFolder] = useState(true)
   const [folderFlagsTouched, setFolderFlagsTouched] = useState(false)
+  const [generateStrm, setGenerateStrm] = useState(true)
+  const [generateStrmTouched, setGenerateStrmTouched] = useState(false)
   const [scrapeEnabled, setScrapeEnabled] = useState(true)
   const [fromHistory, setFromHistory] = useState(false)
   const [cleanupOldDest, setCleanupOldDest] = useState(true)
@@ -443,6 +453,8 @@ export function ReorganizeDialog({
     category?: string
     destRoot?: string
     destStorage?: string
+    expandedFromDir?: boolean
+    sampleSource?: string
     parsed?: ParsedMetaInfo
     media?: MediaItem
     error?: string
@@ -537,6 +549,8 @@ export function ReorganizeDialog({
       setLibraryTypeFolder(false)
       setLibraryCategoryFolder(true)
       setFolderFlagsTouched(false)
+      setGenerateStrm(true)
+      setGenerateStrmTouched(false)
       setScrapeEnabled(true)
       setFromHistory(true)
       setCleanupOldDest(true)
@@ -557,6 +571,8 @@ export function ReorganizeDialog({
       setLibraryTypeFolder(false)
       setLibraryCategoryFolder(true)
       setFolderFlagsTouched(false)
+      setGenerateStrm(true)
+      setGenerateStrmTouched(false)
       setScrapeEnabled(true)
       setFromHistory(false)
       setCleanupOldDest(false)
@@ -667,6 +683,7 @@ export function ReorganizeDialog({
         setTargetPath('')
       }
       setNonRapidStrategy('')
+      setGenerateStrmTouched(false)
     }
     if ((isCloudStorageType(next) || hasCloudSource) && isLocalOnlyTransferType(transferType)) {
       setTransferType('')
@@ -746,6 +763,7 @@ export function ReorganizeDialog({
           src_storage: activeSampleItem?.storage || undefined,
           target_storage: targetStorage || undefined,
           is_dir: activeSampleItem?.type === 'dir' ? true : undefined,
+          expand_dir: activeSampleItem?.type === 'dir' ? true : undefined,
           dest_root: targetPath.trim() || undefined,
           filetype: mediaType || undefined,
           media_source: trimmedMediaId ? mediaSource : undefined,
@@ -768,7 +786,9 @@ export function ReorganizeDialog({
             return
           }
           setPosterBroken(false)
-          if (!folderFlagsTouched) {
+          // 若预览仍停留在未展开的容器文件夹（is_dir=true），不以目录名错识结果反向覆盖目录开关
+          const isUnexpandedDirPreview = res?.data?.is_dir === true
+          if (!folderFlagsTouched && !isUnexpandedDirPreview) {
             if (typeof res?.data?.library_type_folder === 'boolean') {
               setLibraryTypeFolder(res.data.library_type_folder)
             }
@@ -776,12 +796,17 @@ export function ReorganizeDialog({
               setLibraryCategoryFolder(res.data.library_category_folder)
             }
           }
+          if (!generateStrmTouched && typeof res?.data?.generate_strm === 'boolean') {
+            setGenerateStrm(res.data.generate_strm)
+          }
           setLivePreview({
             loading: false,
             name: res?.data?.name || '',
             category: res?.data?.category,
             destRoot: res?.data?.dest_root || undefined,
             destStorage: res?.data?.dest_storage || undefined,
+            expandedFromDir: Boolean(res?.data?.expanded_from_dir),
+            sampleSource: res?.data?.sample_source || undefined,
             parsed: res?.data?.parsed,
             media: res?.data?.media,
           })
@@ -822,7 +847,10 @@ export function ReorganizeDialog({
     folderFlagsTouched,
     libraryTypeFolder,
     libraryCategoryFolder,
+    generateStrmTouched,
   ])
+
+  const showGenerateStrmSwitch = isCloudStorageType(targetStorage || livePreview.destStorage || '')
 
   const applyDirectoryPreset = (dir: DirectoryCandidate) => {
     setTargetPath(dir.value)
@@ -845,6 +873,10 @@ export function ReorganizeDialog({
       setTransferType('')
     }
     if (typeof dir.scraping === 'boolean') setScrapeEnabled(dir.scraping)
+    if (typeof dir.generateStrm === 'boolean') {
+      setGenerateStrm(dir.generateStrm)
+      setGenerateStrmTouched(false)
+    }
     if (typeof dir.libraryTypeFolder === 'boolean') setLibraryTypeFolder(dir.libraryTypeFolder)
     if (typeof dir.libraryCategoryFolder === 'boolean') setLibraryCategoryFolder(dir.libraryCategoryFolder)
     setFolderFlagsTouched(false)
@@ -907,6 +939,7 @@ export function ReorganizeDialog({
         min_filesize: Number.isFinite(parsedMinSize) && parsedMinSize > 0 ? parsedMinSize : 0,
         library_type_folder: folderFlagsTouched ? libraryTypeFolder : undefined,
         library_category_folder: folderFlagsTouched ? libraryCategoryFolder : undefined,
+        generate_strm: showGenerateStrmSwitch && generateStrmTouched ? generateStrm : undefined,
         non_rapid_strategy: showNonRapidStrategy && nonRapidStrategy ? nonRapidStrategy : undefined,
         scrape: scrapeEnabled,
         from_history: fromHistory,
@@ -969,7 +1002,8 @@ export function ReorganizeDialog({
       : livePreview.name
   }, [livePreview.name, effectivePreviewRoot])
 
-  const sourceParts = useMemo(() => splitPathDisplay(sampleFileName), [sampleFileName])
+  const previewSourcePath = livePreview.expandedFromDir && livePreview.sampleSource ? livePreview.sampleSource : sampleFileName
+  const sourceParts = useMemo(() => splitPathDisplay(previewSourcePath), [previewSourcePath])
   const targetParts = useMemo(() => splitPathDisplay(fullLiveTargetPreview), [fullLiveTargetPreview])
 
   const targetDirCrumbs = useMemo(() => {
@@ -1422,6 +1456,21 @@ export function ReorganizeDialog({
                     <span>从历史记录读取</span>
                     <Switch checked={fromHistory} onCheckedChange={setFromHistory} />
                   </label>
+                  {showGenerateStrmSwitch && (
+                    <label
+                      className="flex items-center justify-between gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer"
+                      title="关闭后仅上传/整理至云盘，不生成本地 .strm 文件"
+                    >
+                      <span>联动生成 STRM</span>
+                      <Switch
+                        checked={generateStrm}
+                        onCheckedChange={v => {
+                          setGenerateStrmTouched(true)
+                          setGenerateStrm(v)
+                        }}
+                      />
+                    </label>
+                  )}
                   {isFromHistory && (
                     <label
                       className="flex items-center justify-between gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer"
@@ -1876,7 +1925,7 @@ export function ReorganizeDialog({
                         <div className="flex items-center justify-between gap-2 mp-text-ui text-[var(--fg-muted)]">
                           <span className="inline-flex items-center gap-1.5 font-medium">
                             <FileVideo className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />
-                            源文件
+                            {livePreview.expandedFromDir ? '源文件（目录首个样本）' : '源文件'}
                           </span>
                           <span className="inline-flex items-center gap-1 mp-text-ui">
                             {['u115', 'u139', 'guangya', 'gdrive'].includes((activeSampleItem?.storage || firstItem?.storage || 'local').toLowerCase()) ? (
@@ -1898,9 +1947,9 @@ export function ReorganizeDialog({
                           )}
                           <div
                             className="text-[12px] font-mono text-[var(--fg-secondary)] leading-relaxed break-words [overflow-wrap:anywhere] mp-privacy"
-                            title={privacyMode ? undefined : sampleFileName}
+                            title={privacyMode ? undefined : previewSourcePath}
                           >
-                            {sourceParts.name || sampleFileName || '未选中文件'}
+                            {sourceParts.name || previewSourcePath || '未选中文件'}
                           </div>
                         </div>
                       </div>

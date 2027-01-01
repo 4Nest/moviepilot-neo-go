@@ -1375,6 +1375,7 @@ export function DirectoryCard({
         library_category_folder: Boolean(draft.library_category_folder !== false),
         renaming: Boolean(draft.renaming !== false),
         scraping: Boolean(draft.scraping !== false),
+        generate_strm: Boolean(draft.generate_strm !== false),
       }
       const ok = await onSave(normalizedDraft)
       if (ok) {
@@ -1476,6 +1477,11 @@ export function DirectoryCard({
           {draft.monitor_type && (
             <Badge tone="neutral" title={folderLayoutTitle}>
               {folderLayoutLabel}
+            </Badge>
+          )}
+          {isCloudStorageType(dstStorage) && draft.generate_strm === false && (
+            <Badge tone="neutral" title="已关闭云盘整理后自动生成本地 .strm">
+              不生成 STRM
             </Badge>
           )}
         </div>
@@ -1789,7 +1795,7 @@ export function DirectoryCard({
                     </Button>
                   </div>
                 </div>
-                {(draft.library_storage === 'u115' || draft.library_storage === 'u139' || draft.library_storage === 'guangya' || draft.library_storage === 'gdrive') && (
+                {isCloudStorageType(dstStorage) && draft.generate_strm !== false && (
                   <div className="sm:col-span-2">
                     <Label htmlFor={`dir-${index}-strm-dir`}>联动 STRM 输出目录</Label>
                     <div className="flex items-center gap-1.5">
@@ -1845,6 +1851,19 @@ export function DirectoryCard({
                   checked={draft.library_category_folder !== false}
                   onCheckedChange={v => updateDraft('library_category_folder', v)}
                 />
+                {isCloudStorageType(dstStorage) && (
+                  <SettingSwitchTile
+                    className="sm:col-span-2"
+                    label="联动生成 STRM"
+                    help={{
+                      summary:
+                        '开启后上传或整理至云盘时自动生成本地 .strm 文件并同步至 STRM 管理；若仅作云盘备份或使用外部挂载直连，可关闭此开关。',
+                      recommended: '配合 Emby/Jellyfin 走 STRM 播放时开启，纯云盘备份可关闭',
+                    }}
+                    checked={draft.generate_strm !== false}
+                    onCheckedChange={v => updateDraft('generate_strm', v)}
+                  />
+                )}
               </div>
             </div>
           </div>
