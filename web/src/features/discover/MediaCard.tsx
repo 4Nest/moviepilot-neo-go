@@ -645,7 +645,7 @@ function MediaCardInner({
     >
       <div
         className={cn(
-          'relative aspect-[2/3] w-full rounded-[12px] overflow-hidden border transition-[border-color,box-shadow] duration-200 has-[a[data-card-detail-link]:focus-visible]:ring-2 has-[a[data-card-detail-link]:focus-visible]:ring-[var(--accent-primary)]',
+          'relative aspect-[2/3] w-full rounded-[12px] overflow-hidden border transition-[translate,border-color,box-shadow] duration-200 has-[a[data-card-detail-link]:focus-visible]:ring-2 has-[a[data-card-detail-link]:focus-visible]:ring-[var(--accent-primary)]',
           isOverlayVisible
             ? '-translate-y-0.5 border-[var(--border-strong)] [box-shadow:var(--card-hover-shadow)]'
             : 'border-[var(--border-hairline)] [box-shadow:var(--card-shadow)]',
@@ -684,7 +684,7 @@ function MediaCardInner({
               setImgLoaded(false)
             }}
             className={cn(
-              'relative z-[1] w-full h-full object-cover transition-[transform,opacity] duration-300 ease-out',
+              'relative z-[1] w-full h-full object-cover transition-[transform,scale,opacity] duration-300 ease-out',
               imgLoaded ? 'opacity-100' : 'opacity-0',
               isOverlayVisible && 'scale-[1.035]',
             )}
