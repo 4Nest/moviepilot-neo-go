@@ -207,4 +207,50 @@ describe('GlobalTooltipHost', () => {
     })
     expect(screen.getByRole('tooltip')).toHaveTextContent('删除规则组')
   })
+
+  it('抑制已展开弹层触发器与点击关闭弹层后程序化焦点还原/原地伪 pointerover 引发的闪烁气泡', () => {
+    render(
+      <>
+        <GlobalTooltipHost />
+        <button type="button" data-testid="more-trigger" title="更多操作" aria-expanded="true" data-state="open">
+          更多
+        </button>
+      </>,
+    )
+
+    const btn = screen.getByTestId('more-trigger')
+    mockElementRect(btn, { left: 300, top: 120, width: 32, height: 32 })
+
+    // 1. 菜单展开状态下悬停触发按钮，剥离原生 title 但不弹出冗余提示框
+    fireEvent.pointerOver(btn, { bubbles: true, pointerType: 'mouse', clientX: 316, clientY: 136 })
+    expect(btn.getAttribute('title')).toBeNull()
+    act(() => {
+      vi.advanceTimersByTime(300)
+    })
+    expect(screen.queryByRole('tooltip')).toBeNull()
+
+    // 2. 点击关闭菜单后（onCloseAutoFocus 触发 focusin + 原地合成 pointerover），不得误弹气泡
+    btn.setAttribute('aria-expanded', 'false')
+    btn.setAttribute('data-state', 'closed')
+    const makePointerEv = (type: string, x: number, y: number) => {
+      const ev = new MouseEvent(type, { bubbles: true, clientX: x, clientY: y }) as PointerEvent
+      Object.defineProperty(ev, 'pointerType', { value: 'mouse' })
+      return ev
+    }
+    document.documentElement.dispatchEvent(makePointerEv('pointerdown', 316, 136))
+    btn.dispatchEvent(makePointerEv('pointerover', 316, 136))
+    vi.spyOn(btn, 'matches').mockReturnValue(true)
+    fireEvent.focusIn(btn, { bubbles: true })
+    act(() => {
+      vi.advanceTimersByTime(300)
+    })
+    expect(screen.queryByRole('tooltip')).toBeNull()
+
+    // 3. 鼠标随后实际移动悬停时恢复正常提示
+    btn.dispatchEvent(makePointerEv('pointerover', 322, 136))
+    act(() => {
+      vi.advanceTimersByTime(220)
+    })
+    expect(screen.getByRole('tooltip')).toHaveTextContent('更多操作')
+  })
 })
