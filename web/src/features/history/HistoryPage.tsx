@@ -1016,6 +1016,7 @@ export default function HistoryPage() {
     return Array.from(map.entries()).map(([title, items]) => ({
       title,
       items,
+      image: items.find(i => Boolean(i.image?.trim()))?.image,
       failedCount: items.filter(i => !i.status).length,
     }))
   }, [rows])
@@ -1337,8 +1338,8 @@ export default function HistoryPage() {
             groupMode ? 'w-[200px] max-w-[200px]' : 'w-[260px] xl:w-[290px] max-w-[290px]',
           )}
         >
-          <div className="flex items-center gap-3 min-w-0">
-            <HistoryPosterThumb image={item.image} title={item.title} privacyMode={privacyMode} />
+          <div className={cn('min-w-0', !groupMode && 'flex items-center gap-3')}>
+            {!groupMode && <HistoryPosterThumb image={item.image} title={item.title} privacyMode={privacyMode} />}
             <div className="min-w-0 flex-1 space-y-1">
               {groupMode ? (
                 <div
@@ -2224,7 +2225,10 @@ export default function HistoryPage() {
                       const groupAllSelected = group.items.every(i => Boolean(selectedIds[i.id]))
                       return (
                         <React.Fragment key={group.title}>
-                          <tr className="bg-[var(--surface-recessed)] border-b border-[var(--border-hairline)]">
+                          <tr
+                            data-testid="history-group-header"
+                            className="bg-[var(--surface-recessed)] border-b border-[var(--border-hairline)]"
+                          >
                             <td colSpan={5} className="px-4 py-2">
                               <div className="flex items-center gap-2">
                                 <button
@@ -2247,6 +2251,12 @@ export default function HistoryPage() {
                                   checked={groupAllSelected}
                                   onCheckedChange={() => toggleGroupSelect(group.items)}
                                   aria-label={`选择分组 ${group.title} 全部记录`}
+                                />
+                                <HistoryPosterThumb
+                                  image={group.image}
+                                  title={group.title}
+                                  privacyMode={privacyMode}
+                                  className="w-[24px] rounded-[4px]"
                                 />
                                 <span
                                   className="text-[13px] font-semibold text-[var(--fg-primary)]"
