@@ -8,9 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestResolveProxy_StrictFailClosedAndLiveEnv(t *testing.T) {
@@ -223,5 +226,211 @@ func TestRuntimeNoProxyMergesEnvAndDynamicResolver(t *testing.T) {
 	proxyReq, _ := http.NewRequest(http.MethodGet, "https://github.com/", nil)
 	if pu, err := res.ProxyFunc(proxyReq); err != nil || pu == nil || pu.String() != "http://127.0.0.1:7890" {
 		t.Fatalf("未命中 NO_PROXY 的外网域名应走显式代理，实际 pu=%v err=%v", pu, err)
+	}
+}
+
+func startMockDNSResolver(t *testing.T, handler func(name string, qtype dnsmessage.Type) (dnsmessage.RCode, []net.IP)) *net.Resolver {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock dns udp failed: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, rerr := pc.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			var req dnsmessage.Message
+			if err := req.Unpack(buf[:n]); err != nil || len(req.Questions) == 0 {
+				continue
+			}
+			q := req.Questions[0]
+			host := strings.ToLower(strings.TrimSuffix(q.Name.String(), "."))
+			rcode, ips := handler(host, q.Type)
+			resp := dnsmessage.Message{
+				Header: dnsmessage.Header{
+					ID:                 req.ID,
+					Response:           true,
+					RecursionDesired:   req.RecursionDesired,
+					RecursionAvailable: true,
+					RCode:              rcode,
+				},
+				Questions: req.Questions,
+			}
+			for _, ip := range ips {
+				if q.Type == dnsmessage.TypeA {
+					if v4 := ip.To4(); v4 != nil {
+						var body [4]byte
+						copy(body[:], v4)
+						resp.Answers = append(resp.Answers, dnsmessage.Resource{
+							Header: dnsmessage.ResourceHeader{
+								Name:  q.Name,
+								Type:  dnsmessage.TypeA,
+								Class: dnsmessage.ClassINET,
+								TTL:   1,
+							},
+							Body: &dnsmessage.AResource{A: body},
+						})
+					}
+				} else if q.Type == dnsmessage.TypeAAAA && ip.To4() == nil {
+					if v6 := ip.To16(); v6 != nil {
+						var body [16]byte
+						copy(body[:], v6)
+						resp.Answers = append(resp.Answers, dnsmessage.Resource{
+							Header: dnsmessage.ResourceHeader{
+								Name:  q.Name,
+								Type:  dnsmessage.TypeAAAA,
+								Class: dnsmessage.ClassINET,
+								TTL:   1,
+							},
+							Body: &dnsmessage.AAAAResource{AAAA: body},
+						})
+					}
+				}
+			}
+			if raw, perr := resp.Pack(); perr == nil {
+				_, _ = pc.WriteTo(raw, addr)
+			}
+		}
+	}()
+
+	dnsAddr := pc.LocalAddr().String()
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "udp", dnsAddr)
+		},
+	}
+}
+
+func TestIssue649_DNSFailureDistinctFromSSRFPolicy(t *testing.T) {
+	ctx := context.Background()
+
+	var rebindCalls atomic.Int32
+	var dialFailCalls atomic.Int32
+	resolver := startMockDNSResolver(t, func(name string, qtype dnsmessage.Type) (dnsmessage.RCode, []net.IP) {
+		switch name {
+		case "missing.example.invalid":
+			return dnsmessage.RCodeNameError, nil
+		case "nodata.example.invalid":
+			return dnsmessage.RCodeSuccess, nil
+		case "public.example.invalid":
+			return dnsmessage.RCodeSuccess, []net.IP{net.ParseIP("203.0.113.10")}
+		case "rebind.example.invalid":
+			// 仅对 A 查询计数，防止并发 A/AAAA 查询引起状态抖动
+			if qtype != dnsmessage.TypeA {
+				return dnsmessage.RCodeSuccess, nil
+			}
+			if rebindCalls.Add(1) == 1 {
+				return dnsmessage.RCodeSuccess, []net.IP{net.ParseIP("203.0.113.10")}
+			}
+			return dnsmessage.RCodeSuccess, []net.IP{net.ParseIP("127.0.0.1")}
+		case "dial-nxdomain.example.invalid":
+			if qtype != dnsmessage.TypeA {
+				return dnsmessage.RCodeSuccess, nil
+			}
+			if dialFailCalls.Add(1) == 1 {
+				return dnsmessage.RCodeSuccess, []net.IP{net.ParseIP("203.0.113.10")}
+			}
+			return dnsmessage.RCodeNameError, nil
+		default:
+			return dnsmessage.RCodeNameError, nil
+		}
+	})
+
+	timeoutResolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return nil, context.DeadlineExceeded
+		},
+	}
+
+	// 1. 预检 DNS 失败（NXDOMAIN / NODATA / 解析超时）必须命中 ErrDNSLookupFailed 且不得命中 ErrSSRFBlocked
+	for _, tc := range []struct {
+		name     string
+		rawURL   string
+		resolver *net.Resolver
+	}{
+		{"nxdomain", "https://missing.example.invalid/hook", resolver},
+		{"nodata", "https://nodata.example.invalid/hook", resolver},
+		{"timeout", "https://timeout.example.invalid/hook", timeoutResolver},
+	} {
+		err := ValidateURL(ctx, tc.rawURL, URLCheckOptions{Resolver: tc.resolver})
+		if err == nil {
+			t.Fatalf("%s: 期望返回 DNS 错误，实际 nil", tc.name)
+		}
+		if !errors.Is(err, ErrDNSLookupFailed) {
+			t.Fatalf("%s: 期望命中 ErrDNSLookupFailed，实际=%v", tc.name, err)
+		}
+		if errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("%s: DNS 失败绝不应命中 ErrSSRFBlocked，实际=%v", tc.name, err)
+		}
+	}
+
+	// 2. 真正的 SSRF 与策略违规必须统一命中 ErrSSRFBlocked 且不命中 ErrDNSLookupFailed
+	for _, bad := range []string{
+		"",
+		"://bad-url",
+		"file:///etc/passwd",
+		"ftp://example.com/a",
+		"http:///no-host",
+		"http://203.0.113.10:0/",
+		"http://203.0.113.10:99999/",
+		"http://127.0.0.1/admin",
+		"http://10.0.0.1/internal",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://localhost/secret",
+	} {
+		err := ValidateURL(ctx, bad, URLCheckOptions{Resolver: resolver})
+		if err == nil || !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("策略违规 URL %q 必须命中 ErrSSRFBlocked，实际=%v", bad, err)
+		}
+		if errors.Is(err, ErrDNSLookupFailed) {
+			t.Fatalf("策略违规 URL %q 不应命中 ErrDNSLookupFailed，实际=%v", bad, err)
+		}
+	}
+
+	// 3. DialContext 二次解析命中回环 IP（DNS Rebinding）-> ErrSSRFBlocked
+	if err := ValidateURL(ctx, "https://rebind.example.invalid/hook", URLCheckOptions{Resolver: resolver}); err != nil {
+		t.Fatalf("rebind 首检应放行公网 IP，实际=%v", err)
+	}
+	trRebind := NewTransport(TransportOptions{Resolver: resolver})
+	defer trRebind.CloseIdleConnections()
+	if _, err := trRebind.DialContext(ctx, "tcp", "rebind.example.invalid:443"); err == nil || !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("DialContext 二次解析命中 127.0.0.1 必须命中 ErrSSRFBlocked，实际=%v", err)
+	}
+
+	// 4. DialContext 二次解析遇 DNS NXDOMAIN -> ErrDNSLookupFailed 且非 ErrSSRFBlocked
+	if err := ValidateURL(ctx, "https://dial-nxdomain.example.invalid/hook", URLCheckOptions{Resolver: resolver}); err != nil {
+		t.Fatalf("dial-nxdomain 首检应放行公网 IP，实际=%v", err)
+	}
+	trFail := NewTransport(TransportOptions{Resolver: resolver})
+	defer trFail.CloseIdleConnections()
+	if _, err := trFail.DialContext(ctx, "tcp", "dial-nxdomain.example.invalid:443"); err == nil {
+		t.Fatal("DialContext 二次解析遇 NXDOMAIN 必须报错")
+	} else if !errors.Is(err, ErrDNSLookupFailed) || errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("DialContext 二次解析遇 NXDOMAIN 应命中 ErrDNSLookupFailed 而非 ErrSSRFBlocked，实际=%v", err)
+	}
+
+	// 5. MakeCheckRedirect：重定向目标 DNS 失败 -> ErrDNSLookupFailed；重定向到内网 -> ErrSSRFBlocked
+	directTr := NewTransport(TransportOptions{Resolver: resolver})
+	defer directTr.CloseIdleConnections()
+	checkRedir := MakeCheckRedirect(directTr, RedirectOptions{Resolver: resolver})
+
+	origReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://public.example.invalid/start", nil)
+	dnsFailRedirReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://missing.example.invalid/next", nil)
+	if err := checkRedir(dnsFailRedirReq, []*http.Request{origReq}); err == nil {
+		t.Fatal("重定向目标 DNS 失败必须返回错误")
+	} else if !errors.Is(err, ErrDNSLookupFailed) || errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("重定向目标 DNS 失败应命中 ErrDNSLookupFailed 而非 ErrSSRFBlocked，实际=%v", err)
+	}
+
+	ssrfRedirReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1/internal", nil)
+	if err := checkRedir(ssrfRedirReq, []*http.Request{origReq}); err == nil || !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("重定向目标命中内网 IP 必须命中 ErrSSRFBlocked，实际=%v", err)
 	}
 }

@@ -781,7 +781,11 @@ func resolveAndValidateSiteURL(ctx context.Context, profile *SiteFetchProfile, t
 	}
 	if !siteFetchAllowLoopbackForTest {
 		if err := validateExternalFetchURLOpts(ctx, targetParsed.String(), siteProfileUsesProxy(profile)); err != nil {
-			return nil, nil, "", &siteFetchError{status: http.StatusForbidden, msg: err.Error()}
+			status := http.StatusBadGateway
+			if isSameSiteOrSSRFError(err) {
+				status = http.StatusForbidden
+			}
+			return nil, nil, "", &siteFetchError{status: status, msg: err.Error()}
 		}
 	}
 	return baseParsed, targetParsed, apiPathPrefix, nil
@@ -814,15 +818,15 @@ func rejectSuspiciousAPIPath(rawTarget string, parsed *url.URL) error {
 		strings.Contains(rawLower, "%3b") ||
 		strings.Contains(rawLower, "%25") ||
 		strings.Contains(rawLower, "%00") {
-		return errors.New("同域校验拦截：API 路径包含禁止的编码、矩阵参数或穿越字符")
+		return fmt.Errorf("%w：API 路径包含禁止的编码、矩阵参数或穿越字符", errSameSitePolicyBlocked)
 	}
 	if parsed != nil {
 		if strings.Contains(parsed.Path, "//") || strings.Contains(parsed.Path, ";") || strings.Contains(parsed.Path, "\\") {
-			return errors.New("同域校验拦截：API 路径包含禁止的分隔或穿越字符")
+			return fmt.Errorf("%w：API 路径包含禁止的分隔或穿越字符", errSameSitePolicyBlocked)
 		}
 		for _, seg := range strings.Split(parsed.Path, "/") {
 			if seg == "." || seg == ".." {
-				return errors.New("同域校验拦截：禁止 API 路径穿越")
+				return fmt.Errorf("%w：禁止 API 路径穿越", errSameSitePolicyBlocked)
 			}
 		}
 	}
@@ -834,40 +838,40 @@ func validateAPIPathPrefix(apiPathPrefix string, targetParsed *url.URL) error {
 		return nil
 	}
 	if targetParsed == nil {
-		return errors.New("同域校验拦截：API 目标路径不能为空")
+		return fmt.Errorf("%w：API 目标路径不能为空", errSameSitePolicyBlocked)
 	}
 	if err := rejectSuspiciousAPIPath(targetParsed.EscapedPath(), targetParsed); err != nil {
 		return err
 	}
 	cleaned := path.Clean("/" + targetParsed.Path)
 	if cleaned != apiPathPrefix && !strings.HasPrefix(cleaned, apiPathPrefix+"/") {
-		return fmt.Errorf("同域校验拦截：目标路径 %q 超出站点 API 前缀 %q 边界", cleaned, apiPathPrefix)
+		return fmt.Errorf("%w：目标路径 %q 超出站点 API 前缀 %q 边界", errSameSitePolicyBlocked, cleaned, apiPathPrefix)
 	}
 	return nil
 }
 
 func validateSameSiteTarget(baseParsed, targetParsed *url.URL) error {
 	if targetParsed == nil {
-		return errors.New("目标 URL 不能为空")
+		return fmt.Errorf("%w：目标 URL 不能为空", errSameSitePolicyBlocked)
 	}
 	scheme := strings.ToLower(strings.TrimSpace(targetParsed.Scheme))
 	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("仅允许 http/https 协议，拒绝 %q", targetParsed.Scheme)
+		return fmt.Errorf("%w：仅允许 http/https 协议，拒绝 %q", errSameSitePolicyBlocked, targetParsed.Scheme)
 	}
 	if targetParsed.User != nil {
-		return errors.New("禁止 URL 内嵌用户名/密码凭据")
+		return fmt.Errorf("%w：禁止 URL 内嵌用户名/密码凭据", errSameSitePolicyBlocked)
 	}
 	baseScheme := strings.ToLower(strings.TrimSpace(baseParsed.Scheme))
 	if baseScheme == "https" && scheme != "https" {
-		return errors.New("同域校验拦截：禁止从 HTTPS 站点降级为明文 HTTP")
+		return fmt.Errorf("%w：禁止从 HTTPS 站点降级为明文 HTTP", errSameSitePolicyBlocked)
 	}
 	baseHost := normalizeSiteHost(baseParsed.Hostname())
 	targetHost := normalizeSiteHost(targetParsed.Hostname())
 	if baseHost == "" || targetHost == "" || baseHost != targetHost {
-		return fmt.Errorf("同域校验拦截：目标域名 %q 与站点配置域名 %q 不一致", targetHost, baseHost)
+		return fmt.Errorf("%w：目标域名 %q 与站点配置域名 %q 不一致", errSameSitePolicyBlocked, targetHost, baseHost)
 	}
 	if effectivePort(baseParsed) != effectivePort(targetParsed) {
-		return fmt.Errorf("同域校验拦截：目标端口与站点配置端口不一致")
+		return fmt.Errorf("%w：目标端口与站点配置端口不一致", errSameSitePolicyBlocked)
 	}
 	return nil
 }
@@ -1013,12 +1017,7 @@ func isSameSiteOrSSRFError(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "同域校验拦截") ||
-		strings.Contains(msg, "仅允许 http/https 协议") ||
-		strings.Contains(msg, "SSRF") ||
-		strings.Contains(msg, "禁止") ||
-		strings.Contains(msg, "拦截跨站")
+	return errors.Is(err, errExternalFetchPolicy) || errors.Is(err, errSameSitePolicyBlocked)
 }
 
 var (

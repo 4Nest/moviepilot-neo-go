@@ -1114,7 +1114,12 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				return
 			}
 			if err := validateExternalFetchURLOpts(r.Context(), rawURL, useProxy); err != nil {
-				writeBridgePolicyDenied(w, sanitizeDownloaderBridgeError(err.Error()))
+				cleanMsg := sanitizeDownloaderBridgeError(err.Error())
+				if isSameSiteOrSSRFError(err) {
+					writeBridgePolicyDenied(w, cleanMsg)
+				} else {
+					writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
+				}
 				return
 			}
 			fetched, fStatus, fErr := m.fetchPluginTorrentURL(r.Context(), rawURL)
@@ -3034,24 +3039,30 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			return
 		}
 		if err := validateExternalFetchURLOpts(r.Context(), req.URL, req.UseProxy); err != nil {
-			writeBridgePolicyDenied(w, err.Error())
+			cleanMsg := sanitizeBridgeErrorText(err.Error())
+			if isSameSiteOrSSRFError(err) {
+				writeBridgePolicyDenied(w, cleanMsg)
+				return
+			}
+			writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
 			return
 		}
 		res, err := m.caps.NetFetch.NetFetch(r.Context(), req)
 		if err != nil {
+			cleanMsg := sanitizeBridgeErrorText(err.Error())
 			if isSameSiteOrSSRFError(err) {
-				writeBridgePolicyDenied(w, err.Error())
+				writeBridgePolicyDenied(w, cleanMsg)
 				return
 			}
 			if errors.Is(err, pluginsdk.ErrResponseTooLarge) {
 				writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{
 					Success: false,
 					Code:    pluginsdk.HostErrorCodeResponseTooLarge,
-					Message: err.Error(),
+					Message: cleanMsg,
 				})
 				return
 			}
-			writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, sanitizeNetFetchResponse(req, res))
@@ -5045,7 +5056,7 @@ func fetchTorrentBytesWithClient(ctx context.Context, cli *http.Client, rawURL s
 	req.Header.Set("User-Agent", "MoviePilot-Neo-Go/1.0")
 	resp, err := cli.Do(req)
 	if err != nil {
-		if strings.Contains(err.Error(), "SSRF") {
+		if isSameSiteOrSSRFError(err) {
 			return nil, http.StatusForbidden, err
 		}
 		return nil, http.StatusBadGateway, errors.New("拉取远程种子文件失败")
@@ -5103,6 +5114,15 @@ func writeSubscribeMutationBridgeError(w http.ResponseWriter, err error) {
 		writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: cleanMsg})
 	}
 }
+
+var (
+	// errExternalFetchPolicy 表示目标 URL、重定向目标或连接 IP 命中 SSRF/安全策略拦截，返回 HTTP 403 policy。
+	errExternalFetchPolicy = netguard.ErrSSRFBlocked
+	// errExternalFetchDNS 表示外网目标域名 DNS 解析失败或无有效记录，返回 HTTP 502 而非 403 policy。
+	errExternalFetchDNS = netguard.ErrDNSLookupFailed
+	// errSameSitePolicyBlocked 表示站点代发/取种命中同域、跨站、协议降级或非法路径等安全策略拦截。
+	errSameSitePolicyBlocked = errors.New("同域校验拦截")
+)
 
 // validateExternalFetchURL 对插件委托宿主代发或插件源拉取的外网 HTTP 请求执行 SSRF 护栏校验（统一委托 netguard）。
 func validateExternalFetchURL(ctx context.Context, rawURL string) error {

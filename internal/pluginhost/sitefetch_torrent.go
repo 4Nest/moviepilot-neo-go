@@ -232,7 +232,11 @@ func executeSiteFetchTorrent(ctx context.Context, provider SiteProfileProvider, 
 
 	if !siteFetchAllowLoopbackForTest {
 		if verr := validateExternalFetchURLOpts(ctx, targetURL.String(), siteProfileUsesProxy(profile)); verr != nil {
-			return nil, &siteFetchError{status: http.StatusForbidden, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, secretList...)}
+			status := http.StatusBadGateway
+			if isSameSiteOrSSRFError(verr) {
+				status = http.StatusForbidden
+			}
+			return nil, &siteFetchError{status: status, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, secretList...)}
 		}
 	}
 
@@ -550,7 +554,11 @@ func executeMTorrentSiteFetchTorrent(
 
 	if !siteFetchAllowLoopbackForTest {
 		if verr := validateExternalFetchURLOpts(ctx, genEndpoint.String(), siteProfileUsesProxy(profile)); verr != nil {
-			return nil, &siteFetchError{status: http.StatusForbidden, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, secretList...)}
+			status := http.StatusBadGateway
+			if isSameSiteOrSSRFError(verr) {
+				status = http.StatusForbidden
+			}
+			return nil, &siteFetchError{status: status, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, secretList...)}
 		}
 	}
 
@@ -644,7 +652,11 @@ func executeMTorrentSiteFetchTorrent(
 	}
 	if !siteFetchAllowLoopbackForTest {
 		if verr := validateExternalFetchURLOpts(ctx, dlParsed.String(), siteProfileUsesProxy(profile)); verr != nil {
-			return nil, &siteFetchError{status: http.StatusForbidden, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, allSecrets...)}
+			status := http.StatusBadGateway
+			if isSameSiteOrSSRFError(verr) {
+				status = http.StatusForbidden
+			}
+			return nil, &siteFetchError{status: status, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, allSecrets...)}
 		}
 	}
 
@@ -686,7 +698,11 @@ func executePiggoSiteFetchTorrent(
 	}
 	if !siteFetchAllowLoopbackForTest {
 		if verr := validateExternalFetchURLOpts(ctx, genEndpoint.String(), siteProfileUsesProxy(profile)); verr != nil {
-			return nil, &siteFetchError{status: http.StatusForbidden, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, secretList...)}
+			status := http.StatusBadGateway
+			if isSameSiteOrSSRFError(verr) {
+				status = http.StatusForbidden
+			}
+			return nil, &siteFetchError{status: status, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, secretList...)}
 		}
 	}
 
@@ -775,7 +791,11 @@ func executePiggoSiteFetchTorrent(
 	}
 	if !siteFetchAllowLoopbackForTest {
 		if verr := validateExternalFetchURLOpts(ctx, dlParsed.String(), siteProfileUsesProxy(profile)); verr != nil {
-			return nil, &siteFetchError{status: http.StatusForbidden, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, allSecrets...)}
+			status := http.StatusBadGateway
+			if isSameSiteOrSSRFError(verr) {
+				status = http.StatusForbidden
+			}
+			return nil, &siteFetchError{status: status, msg: sanitizeSiteFetchErrMsg(verr.Error(), profile, allSecrets...)}
 		}
 	}
 
@@ -1019,18 +1039,18 @@ func buildTorrentRedirectChecker(authCfg torrentFetchAuthConfig) func(r *http.Re
 			return errors.New("超过最大允许重定向次数 (5)")
 		}
 		if r == nil || r.URL == nil {
-			return errors.New("禁止重定向至空地址")
+			return fmt.Errorf("%w：禁止重定向至空地址", errSameSitePolicyBlocked)
 		}
 		scheme := strings.ToLower(strings.TrimSpace(r.URL.Scheme))
 		if scheme != "http" && scheme != "https" {
-			return fmt.Errorf("仅允许 http/https 协议，拒绝 %q", r.URL.Scheme)
+			return fmt.Errorf("%w：仅允许 http/https 协议，拒绝 %q", errSameSitePolicyBlocked, r.URL.Scheme)
 		}
 		if r.URL.User != nil {
-			return errors.New("禁止重定向目标内嵌用户名/密码凭据")
+			return fmt.Errorf("%w：禁止重定向目标内嵌用户名/密码凭据", errSameSitePolicyBlocked)
 		}
 		for _, prev := range via {
 			if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") && scheme != "https" {
-				return errors.New("禁止从 HTTPS 降级重定向为明文 HTTP")
+				return fmt.Errorf("%w：禁止从 HTTPS 降级重定向为明文 HTTP", errSameSitePolicyBlocked)
 			}
 		}
 		if !siteFetchAllowLoopbackForTest {
