@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -275,6 +276,9 @@ type ActionButton struct {
 	URL          string `json:"url,omitempty"`
 	Style        string `json:"style,omitempty"` // 可选语义色：primary | success | danger
 }
+
+// ErrNotifyChannelNotFound 表示目标通知渠道未注册。
+var ErrNotifyChannelNotFound = errors.New("通知渠道未注册")
 
 // NotificationSender 跨 L2 窄接口：供各业务模块异步发信与回调原地更新。
 type NotificationSender interface {
