@@ -1276,22 +1276,35 @@ func (s *Server) siteAuthRequiredData(skippedPrivate int) map[string]any {
 	return data
 }
 
-func (s *Server) isSiteAuthBlockedForSearch(ctx context.Context, siteIDs []int64) (bool, int, string) {
-	authenticated, _, _, managed := s.siteAuthSummary(ctx)
+func checkSiteAuthBlockedForSearch(ctx context.Context, siteChain *chain.SiteChain, siteAuth domain.SiteAuthProvider, siteIDs []int64) (bool, int, string) {
+	authenticated := true
+	managed := false
+	if siteChain != nil && siteChain.HasAuthManager() {
+		st := siteChain.AuthStatus()
+		authenticated = st.Authenticated
+		managed = true
+	} else if siteAuth != nil {
+		authenticated = siteAuth.AuthLevel(ctx) >= 2
+		managed = true
+	}
 	if !managed || authenticated {
 		return false, 0, ""
 	}
-	if s.deps.SiteChain != nil && s.deps.SiteChain.HasAnyActiveSite(ctx, siteIDs) {
+	if siteChain != nil && siteChain.HasAnyActiveSite(ctx, siteIDs) {
 		return false, 0, ""
 	}
 	skipped := 0
-	if s.deps.SiteChain != nil {
-		skipped = s.deps.SiteChain.CountAuthSkippedSites(ctx, siteIDs, false)
+	if siteChain != nil {
+		skipped = siteChain.CountAuthSkippedSites(ctx, siteIDs, false)
 	}
 	if skipped > 0 {
 		return true, skipped, fmt.Sprintf("尚未完成站点认证，已跳过 %d 个私有站点，请先前往「站点 → 站点配置」完成站点认证", skipped)
 	}
 	return true, 0, "尚未完成站点认证，私有站点检索暂不可用，请先前往「站点 → 站点配置」完成站点认证"
+}
+
+func (s *Server) isSiteAuthBlockedForSearch(ctx context.Context, siteIDs []int64) (bool, int, string) {
+	return checkSiteAuthBlockedForSearch(ctx, s.deps.SiteChain, s.deps.SiteAuth, siteIDs)
 }
 
 func (s *Server) isTargetSitePublic(ctx context.Context, target string) bool {
@@ -2448,11 +2461,11 @@ func (s *Server) resolveSearchMedia(ctx context.Context, mediaID string, mtype d
 	return nil
 }
 
-func (s *Server) loadDefaultIndexerSiteIDs(ctx context.Context) []int64 {
-	if s.deps.DB == nil {
+func loadDefaultIndexerSiteIDsFromDB(ctx context.Context, database *db.DB) []int64 {
+	if database == nil {
 		return nil
 	}
-	raw, ok, err := s.deps.DB.GetConfig(ctx, "IndexerSites")
+	raw, ok, err := database.GetConfig(ctx, "IndexerSites")
 	if err != nil || !ok || raw == nil {
 		return nil
 	}
@@ -2465,6 +2478,10 @@ func (s *Server) loadDefaultIndexerSiteIDs(ctx context.Context) []int64 {
 		return ids
 	}
 	return nil
+}
+
+func (s *Server) loadDefaultIndexerSiteIDs(ctx context.Context) []int64 {
+	return loadDefaultIndexerSiteIDsFromDB(ctx, s.deps.DB)
 }
 
 func (s *Server) buildSearchParams(r *http.Request, mediaID string) chain.SearchChainParams {
