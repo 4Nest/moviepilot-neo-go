@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	xhtml "golang.org/x/net/html"
 )
 
 // SiteAPIError 表示站点 JSON API 在 HTTP 200 响应体中返回的业务错误，支持结构化鉴权失效判定。
@@ -86,17 +88,17 @@ var All24SiteSchemas = []string{
 
 // SiteUserData 对应存量 siteuserdata 表与前端展示投影。
 type SiteUserData struct {
-	Domain         string      `json:"domain"`
-	SiteName       string      `json:"name,omitempty"`
-	Schema         string      `json:"schema,omitempty"`
-	Username       string      `json:"username"`
-	UserID         string      `json:"userid"`
-	UserLevel      string      `json:"user_level"`
-	JoinAt         string      `json:"join_at"`
-	Bonus          float64     `json:"bonus"`
-	Upload         int64       `json:"upload"`
-	Download       int64       `json:"download"`
-	Ratio          float64     `json:"ratio"`
+	Domain                string      `json:"domain"`
+	SiteName              string      `json:"name,omitempty"`
+	Schema                string      `json:"schema,omitempty"`
+	Username              string      `json:"username"`
+	UserID                string      `json:"userid"`
+	UserLevel             string      `json:"user_level"`
+	JoinAt                string      `json:"join_at"`
+	Bonus                 float64     `json:"bonus"`
+	Upload                int64       `json:"upload"`
+	Download              int64       `json:"download"`
+	Ratio                 float64     `json:"ratio"`
 	Seeding               int         `json:"seeding"`
 	Leeching              int         `json:"leeching"`
 	SeedingSize           int64       `json:"seeding_size"`
@@ -271,29 +273,55 @@ func (e *UserDataEngine) RegisteredSchemas() []string {
 	return out
 }
 
+// htmlParseMeta 记录单次 HTML 用户数据解析的内部元数据，用于在不改变 SiteUserData 对外契约的前提下
+// 精确区分「未识别到字段」与「已确认字段值为 0」，并传递首页用户栏中提取的同源辅助链接。
+type htmlParseMeta struct {
+	bonusParsed      bool
+	bonusLabelHint   string
+	seedingParsed    bool
+	leechingParsed   bool
+	seedingListHrefs []string
+}
+
 // ParsePayload 直接对给定响应内容（HTML 或 JSON）执行指定 schema 的用户数据解析。
 func (e *UserDataEngine) ParsePayload(schema string, body []byte, site *ResolvedSite) (*SiteUserData, error) {
+	data, _, err := e.parsePayloadWithMeta(schema, body, site, "")
+	return data, err
+}
+
+func (e *UserDataEngine) parsePayloadWithMeta(schema string, body []byte, site *ResolvedSite, bonusLabelHint string) (*SiteUserData, htmlParseMeta, error) {
 	p, ok := e.parsers[strings.ToLower(strings.TrimSpace(schema))]
 	if !ok {
 		p = e.parsers["nexusphp"]
 	}
-	data, err := p.ParseHTMLOrJSON(body, site)
+	parseOne := func(target UserDataParser) (*SiteUserData, htmlParseMeta, error) {
+		switch tp := target.(type) {
+		case *htmlUserDataParser:
+			return tp.parseHTMLWithMeta(body, site, bonusLabelHint)
+		case *jsonOrHTMLUserDataParser:
+			return tp.parseHTMLOrJSONWithMeta(body, site, bonusLabelHint)
+		default:
+			d, err := target.ParseHTMLOrJSON(body, site)
+			return d, htmlParseMeta{}, err
+		}
+	}
+	data, meta, err := parseOne(p)
 	if err != nil {
 		// JSON 业务错误或结构化 API 错误严禁回退给 HTML 解析器吞掉
 		var apiErr *SiteAPIError
 		if errors.As(err, &apiErr) || strings.HasPrefix(strings.TrimSpace(string(body)), "{") {
-			return data, err
+			return data, meta, err
 		}
 		// 允许非 JSON 场景失败时回退通用 NexusPhp HTML 解析
 		if fallback, ok := e.parsers["nexusphp"]; ok && p != fallback {
-			if fbData, fbErr := fallback.ParseHTMLOrJSON(body, site); fbErr == nil {
+			if fbData, fbMeta, fbErr := parseOne(fallback); fbErr == nil {
 				fbData.Schema = p.Schema()
-				return fbData, nil
+				return fbData, fbMeta, nil
 			}
 		}
-		return data, err
+		return data, meta, err
 	}
-	return data, nil
+	return data, meta, nil
 }
 
 // FetchAndParse 请求站点用户页/API 并解析为 SiteUserData（含 MTorrent 等多端点做种统计补全）。
@@ -446,7 +474,7 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 			}, envErr
 		}
 	}
-	ud, perr := e.ParsePayload(schema, body, site)
+	ud, meta, perr := e.parsePayloadWithMeta(schema, body, site, "")
 	if perr != nil {
 		authFailed := (ud != nil && ud.AuthFailed) || IsAuthFailedError(perr)
 		logFail(resp.StatusCode, "解析用户数据失败", perr)
@@ -471,7 +499,7 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 	}
 	// TJUPT v2 等渐进迁移 SPA 站点：/index.php 或 /torrents.php 命中空壳 SPA 时自动回退 /torrents.php 及 /api/v2/me
 	if isEmptyUserData(ud) && (strings.HasSuffix(targetURL, "/index.php") || strings.HasSuffix(targetURL, "/torrents.php")) {
-		fbUD, fbAuthFailed := e.trySPAFallbackUserData(ctx, cli, site, schema, headers, targetURL)
+		fbUD, fbMeta, fbBody, fbAuthFailed := e.trySPAFallbackUserData(ctx, cli, site, schema, headers, targetURL)
 		if fbAuthFailed {
 			msg := "站点返回登录页，Cookie 可能已失效"
 			logFail(resp.StatusCode, msg, nil)
@@ -486,6 +514,10 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 		}
 		if fbUD != nil {
 			ud = fbUD
+			meta = fbMeta
+			if len(fbBody) > 0 {
+				body = fbBody
+			}
 		} else if looksLikeSPAShell(string(body)) {
 			msg := "站点返回新版 SPA 空壳页面，未解析到有效用户数据（请检查 Cookie 是否有效）"
 			logFail(resp.StatusCode, msg, nil)
@@ -519,7 +551,7 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 	// NexusPHP 等 HTML 站点首页（/index.php）通常不含注册日期（join_at）与做种总体积（seeding_size），
 	// 完整刷新模式下按需以最小补充请求补齐 userdetails.php 与 getusertorrentlistajax.php，测活探针（enrich=false）跳过。
 	if enrich && ud != nil && !ud.AuthFailed && !strings.HasPrefix(strings.TrimSpace(string(body)), "{") && e.isNexusPHPHTMLFamily(schema, body) {
-		e.enrichNexusPHPUserData(ctx, cli, site, schema, targetURL, headers, ud)
+		e.enrichNexusPHPUserData(ctx, cli, site, schema, targetURL, headers, ud, meta)
 	}
 	if l := e.getLogger(); l != nil && ud != nil {
 		l.DebugContext(ctx, fmt.Sprintf("站点[%s]用户数据刷新成功", siteName),
@@ -769,7 +801,16 @@ func (e *UserDataEngine) enrichMTorrentSeedingData(ctx context.Context, cli *htt
 }
 
 const (
-	nexusPHPMaxSeedingPages = 10
+	nexusPHPMaxSeedingPages     = 10
+	nexusPHPMaxSeedingListPages = 20
+)
+
+type ajaxSeedingStatus int
+
+const (
+	ajaxSeedingFailed ajaxSeedingStatus = iota
+	ajaxSeedingOK
+	ajaxSeedingFallback
 )
 
 var (
@@ -924,11 +965,12 @@ func (e *UserDataEngine) fetchSameOriginHTML(ctx context.Context, auxCli *http.C
 	return body, nil
 }
 
-// enrichNexusPHPUserData 按需为 NexusPHP HTML 站点补齐 join_at、user_level 与 seeding_size：
-//  1. 仅当缺少 join_at、user_level 或做种体积未知且存在有效 UserID 时才请求 userdetails.php?id=<uid>；
-//  2. 若 userdetails.php 仍未包含总做种体积且 ud.Seeding > 0，再分页抓取 getusertorrentlistajax.php?userid=<uid>&type=seeding；
-//  3. 遇到分页截断（超过 nexusPHPMaxSeedingPages）或中途请求失败时严禁将半截累加值写入 SeedingSize，而是标记 SeedingSizeUnknown=true。
-func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.Client, site *ResolvedSite, schema, primaryRawURL string, headers map[string]string, ud *SiteUserData) {
+// enrichNexusPHPUserData 按需为 NexusPHP HTML 站点补齐 join_at、user_level、bonus 与 seeding_size：
+//  1. 仅当缺少 join_at、user_level、首页未识别魔力字段或做种体积未知且存在有效 UserID 时才请求 userdetails.php?id=<uid>；
+//  2. 若 userdetails.php 仍未包含总做种体积且需要做种体积（或首页/详情均未识别做种数），再拉取 getusertorrentlistajax.php?userid=<uid>&type=seeding；
+//  3. 若 getusertorrentlistajax.php 返回 HTTP 200 空体或无可用结构且站点做种数 > 0，回退分页抓取同源做种列表页（torrents.php?...mytorrent=seeding...）；
+//  4. 遇到分页截断、页面非预期或中途请求失败时严禁将半截累加值写入 SeedingSize，而是标记 SeedingSizeUnknown=true。
+func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.Client, site *ResolvedSite, schema, primaryRawURL string, headers map[string]string, ud *SiteUserData, meta htmlParseMeta) {
 	if ud == nil || cli == nil || ctx.Err() != nil {
 		return
 	}
@@ -959,24 +1001,34 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 
 	needJoinAt := strings.TrimSpace(ud.JoinAt) == ""
 	needLevel := strings.TrimSpace(ud.UserLevel) == "" || isNumericString(ud.UserLevel)
+	needBonus := !meta.bonusParsed
 	needSeedingSize := ud.Seeding > 0 && ud.SeedingSize == 0
 
 	// 1. 仅在缺少任一字段且当前主页面不是 userdetails.php 时请求 userdetails.php?id=<uid>
-	if (needJoinAt || needLevel || needSeedingSize) && !strings.Contains(strings.ToLower(primaryURL.Path), "userdetails.php") {
+	if (needJoinAt || needLevel || needBonus || needSeedingSize) && !strings.Contains(strings.ToLower(primaryURL.Path), "userdetails.php") {
 		detailURL := base + "/userdetails.php?id=" + url.QueryEscape(uid)
 		if detailBody, derr := e.fetchSameOriginHTML(ctx, auxCli, site, primaryURL, detailURL, headers); derr == nil && len(detailBody) > 0 {
-			if extra, perr := e.ParsePayload(schema, detailBody, site); perr == nil && extra != nil {
+			if extra, extraMeta, perr := e.parsePayloadWithMeta(schema, detailBody, site, meta.bonusLabelHint); perr == nil && extra != nil {
 				if strings.TrimSpace(ud.JoinAt) == "" && strings.TrimSpace(extra.JoinAt) != "" {
 					ud.JoinAt = extra.JoinAt
 				}
 				if extra.UserLevel != "" && (strings.TrimSpace(ud.UserLevel) == "" || isNumericString(ud.UserLevel)) {
 					ud.UserLevel = extra.UserLevel
 				}
-				if ud.Seeding == 0 && extra.Seeding > 0 {
-					ud.Seeding = extra.Seeding
+				if !meta.bonusParsed && extraMeta.bonusParsed {
+					ud.Bonus = extra.Bonus
+					meta.bonusParsed = true
 				}
-				if ud.Leeching == 0 && extra.Leeching > 0 {
+				if !meta.seedingParsed && extraMeta.seedingParsed {
+					ud.Seeding = extra.Seeding
+					meta.seedingParsed = true
+				}
+				if !meta.leechingParsed && extraMeta.leechingParsed {
 					ud.Leeching = extra.Leeching
+					meta.leechingParsed = true
+				}
+				if len(meta.seedingListHrefs) == 0 && len(extraMeta.seedingListHrefs) > 0 {
+					meta.seedingListHrefs = extraMeta.seedingListHrefs
 				}
 				if ud.SeedingSize == 0 && extra.SeedingSize > 0 {
 					ud.SeedingSize = extra.SeedingSize
@@ -989,8 +1041,8 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 		}
 	}
 
-	// 若明确 0 做种，无需请求做种列表接口，明确标记 SeedingSizeKnown（即 SeedingSizeUnknown=false）
-	if ud.Seeding <= 0 {
+	// 若已明确解析到 0 做种，无需请求做种列表接口，明确标记 SeedingSizeKnown（即 SeedingSizeUnknown=false）
+	if meta.seedingParsed && ud.Seeding <= 0 {
 		ud.SeedingSizeUnknown = false
 		return
 	}
@@ -1000,23 +1052,60 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 	}
 
 	// 2. 分页拉取 getusertorrentlistajax.php?userid=<uid>&type=seeding 汇总真实做种体积
-	totalSize, seedingInfo, ok := e.fetchNexusPHPSeedingSize(ctx, auxCli, site, primaryURL, base, uid, headers)
-	if !ok {
+	totalSize, seedingInfo, summaryCount, hasSummaryCount, status := e.fetchNexusPHPSeedingSize(ctx, auxCli, site, primaryURL, base, uid, headers)
+	if hasSummaryCount && (!meta.seedingParsed || ud.Seeding != summaryCount) {
+		// 仅采信汇总行中明确给出的总条数，绝不将单页截断行数误作总数
+		ud.Seeding = summaryCount
+		meta.seedingParsed = true
+	}
+
+	switch status {
+	case ajaxSeedingOK:
+		if ud.Seeding <= 0 {
+			ud.SeedingSize = 0
+			ud.SeedingSizeUnknown = false
+			return
+		}
+		if totalSize == 0 && len(seedingInfo) == 0 {
+			ud.SeedingSize = 0
+			ud.SeedingSizeUnknown = true
+			return
+		}
+		ud.SeedingSize = totalSize
+		ud.SeedingSizeUnknown = false
+		if len(seedingInfo) > 0 {
+			ud.SeedingInfo = seedingInfo
+		}
+		return
+	case ajaxSeedingFallback:
+		if ud.Seeding <= 0 {
+			ud.SeedingSize = 0
+			ud.SeedingSizeUnknown = false
+			return
+		}
+		// 3. ajax 返回 HTTP 200 空体或无可用结构且站点做种数 > 0：回退抓取同源做种列表页
+		fbSize, fbInfo, ok := e.fetchNexusPHPSeedingListFallback(ctx, auxCli, site, primaryURL, base, meta.seedingListHrefs, ud.Seeding, headers)
+		if !ok || fbSize <= 0 {
+			ud.SeedingSize = 0
+			ud.SeedingSizeUnknown = true
+			return
+		}
+		ud.SeedingSize = fbSize
+		ud.SeedingSizeUnknown = false
+		if len(fbInfo) > 0 {
+			ud.SeedingInfo = fbInfo
+		}
+		return
+	default:
+		if ud.Seeding <= 0 && !meta.seedingParsed {
+			ud.SeedingSize = 0
+			ud.SeedingSizeUnknown = false
+			return
+		}
 		// 分页截断或中途失败：严禁写入半截累加值，保持 0 并显式标记未知
 		ud.SeedingSize = 0
 		ud.SeedingSizeUnknown = true
 		return
-	}
-	if totalSize == 0 && ud.Seeding > 0 && len(seedingInfo) == 0 {
-		// 站点声明在做种但 ajax 返回空/无法识别结构，避免伪造为 0
-		ud.SeedingSize = 0
-		ud.SeedingSizeUnknown = true
-		return
-	}
-	ud.SeedingSize = totalSize
-	ud.SeedingSizeUnknown = false
-	if len(seedingInfo) > 0 {
-		ud.SeedingInfo = seedingInfo
 	}
 }
 
@@ -1027,18 +1116,20 @@ func (e *UserDataEngine) fetchNexusPHPSeedingSize(
 	primaryURL *url.URL,
 	base, uid string,
 	headers map[string]string,
-) (int64, [][]float64, bool) {
+) (int64, [][]float64, int, bool, ajaxSeedingStatus) {
 	var (
-		totalSize   int64
-		seedingInfo = make([][]float64, 0, 32)
-		parsedAny   bool
-		curPage     = 0
-		visitedPage = make(map[int]bool)
+		totalSize       int64
+		seedingInfo     = make([][]float64, 0, 32)
+		parsedAny       bool
+		summaryCount    int
+		hasSummaryCount bool
+		curPage         = 0
+		visitedPage     = make(map[int]bool)
 	)
 
 	for pageCount := 1; pageCount <= nexusPHPMaxSeedingPages; pageCount++ {
 		if pageCount > 1 && !sleepWithContext(ctx, nexusPHPSeedingPageDelay) {
-			return 0, nil, false
+			return 0, nil, 0, false, ajaxSeedingFailed
 		}
 		visitedPage[curPage] = true
 
@@ -1053,50 +1144,365 @@ func (e *UserDataEngine) fetchNexusPHPSeedingSize(
 					firstNonEmpty(site.Runtime.Name, site.Def.Domain), pageCount, err),
 					"domain", site.Def.Domain, "page", curPage)
 			}
-			return 0, nil, false
+			return 0, nil, 0, false, ajaxSeedingFailed
 		}
 
-		// 若站点直接给出做种总体积汇总文本（常见于魔改 NexusPHP ajax 顶部汇总行），直接采信
+		bodyStr := string(body)
+		if pageCount == 1 && strings.TrimSpace(bodyStr) == "" {
+			return 0, nil, 0, false, ajaxSeedingFallback
+		}
+
+		// 若站点直接给出做种总体积汇总文本（如「121 条记录 | 总大小：3.271 TB」），直接采信精确总体积并按需同步总条数
 		if pageCount == 1 {
-			if sumBytes, ok := extractSeedingSizeSummaryFromHTML(string(body)); ok && sumBytes > 0 {
-				return sumBytes, nil, true
+			sumBytes, cnt, hasCnt, ok := extractAjaxSeedingSummaryFromHTML(bodyStr)
+			if hasCnt {
+				summaryCount = cnt
+				hasSummaryCount = true
+			}
+			if ok && (sumBytes > 0 || (hasCnt && cnt == 0)) {
+				return sumBytes, nil, summaryCount, hasSummaryCount, ajaxSeedingOK
 			}
 		}
 
-		pageSize, pageRows, pageInfo, emptyConfirmed := parseNexusPHPSeedingTableHTML(string(body))
+		pageSize, pageRows, pageInfo, emptyConfirmed := parseNexusPHPSeedingTableHTML(bodyStr)
 		if pageRows > 0 {
 			parsedAny = true
 			totalSize += pageSize
 			seedingInfo = append(seedingInfo, pageInfo...)
 		} else if pageCount == 1 && emptyConfirmed {
-			return 0, [][]float64{}, true
+			return 0, [][]float64{}, summaryCount, hasSummaryCount, ajaxSeedingOK
 		} else if pageCount == 1 {
-			// 首页既无汇总、无种子行也无明确空列表提示，判定为无法解析结构
-			return 0, nil, false
+			// HTTP 200 但首页既无汇总、无种子行也无明确空列表提示，允许进入通用做种列表页回退
+			return 0, nil, summaryCount, hasSummaryCount, ajaxSeedingFallback
 		}
 
-		nextPage, hasNext := detectNexusPHPNextSeedingPage(string(body), curPage, visitedPage)
+		nextPage, hasNext := detectNexusPHPNextSeedingPage(bodyStr, curPage, visitedPage)
 		if !hasNext {
-			return totalSize, seedingInfo, parsedAny
+			if !parsedAny {
+				return 0, nil, summaryCount, hasSummaryCount, ajaxSeedingFailed
+			}
+			return totalSize, seedingInfo, summaryCount, hasSummaryCount, ajaxSeedingOK
 		}
 		if pageCount == nexusPHPMaxSeedingPages {
 			// 达到最大分页上限但仍存在未读取的后续页：发生截断，严禁写入半截累加值！
-			return 0, nil, false
+			return 0, nil, summaryCount, hasSummaryCount, ajaxSeedingFailed
 		}
 		curPage = nextPage
+	}
+	return 0, nil, summaryCount, hasSummaryCount, ajaxSeedingFailed
+}
+
+// fetchNexusPHPSeedingListFallback 在 getusertorrentlistajax.php 返回 HTTP 200 空体或无可用结构时，
+// 回退抓取同源做种列表页（优先复用首页用户栏的 mytorrent=seeding 链接，否则回退标准路径），
+// 累加 tr[data-torrent-row="1"] 的 data-size-bytes 精确字节数并严格执行 Fail-Closed 保护。
+func (e *UserDataEngine) fetchNexusPHPSeedingListFallback(
+	ctx context.Context,
+	auxCli *http.Client,
+	site *ResolvedSite,
+	primaryURL *url.URL,
+	base string,
+	userbarSeedingHrefs []string,
+	expectedSeeding int,
+	headers map[string]string,
+) (int64, [][]float64, bool) {
+	startURL := resolveSeedingListEntryURL(primaryURL, base, userbarSeedingHrefs)
+	if startURL == nil {
+		return 0, nil, false
+	}
+
+	var (
+		totalSize    int64
+		seedingInfo  = make([][]float64, 0, 64)
+		seenIDs      = make(map[string]bool)
+		visitedPages = make(map[int]bool)
+		curPage      = extractURLPageNumber(startURL)
+		curURL       = startURL.String()
+		explicitMode bool
+		addedTotal   int
+	)
+
+	for pageCount := 1; pageCount <= nexusPHPMaxSeedingListPages; pageCount++ {
+		if pageCount > 1 && !sleepWithContext(ctx, nexusPHPSeedingPageDelay) {
+			return 0, nil, false
+		}
+		visitedPages[curPage] = true
+
+		body, err := e.fetchSameOriginHTML(ctx, auxCli, site, primaryURL, curURL, headers)
+		if err != nil {
+			if l := e.getLogger(); l != nil {
+				l.DebugContext(ctx, fmt.Sprintf("站点[%s]回退抓取做种列表第 %d 页失败: %v",
+					firstNonEmpty(site.Runtime.Name, site.Def.Domain), pageCount, err),
+					"domain", site.Def.Domain, "page", curPage)
+			}
+			return 0, nil, false
+		}
+
+		pageBytes, matchedRows, newAdded, pageInfo := parseStructuredSeedingListPage(body, seenIDs)
+		if pageCount == 1 && matchedRows == 0 {
+			// 首页无任何 data-torrent-row="1" 结构化行，属于非预期页面，严格 Fail-Closed
+			return 0, nil, false
+		}
+		if newAdded > 0 {
+			totalSize += pageBytes
+			addedTotal += newAdded
+			seedingInfo = append(seedingInfo, pageInfo...)
+		}
+
+		nextPage, nextURL, hasAnyPager, hasNext := detectStructuredSeedingListNextPage(body, primaryURL, curURL, curPage, visitedPages)
+		if pageCount == 1 && hasAnyPager {
+			explicitMode = true
+		}
+
+		if hasNext {
+			if pageCount == nexusPHPMaxSeedingListPages {
+				// 触及最大分页上限但仍有未读取的下一页：Fail-Closed，严禁写入半截体积
+				return 0, nil, false
+			}
+			curPage = nextPage
+			curURL = nextURL
+			continue
+		}
+
+		if explicitMode || hasAnyPager {
+			// 页面存在显式分页导航且已无更大页码，正常结束
+			if totalSize <= 0 || addedTotal == 0 {
+				return 0, nil, false
+			}
+			return totalSize, seedingInfo, true
+		}
+
+		// 页面未渲染显式 page= 分页链接时的递增探测策略：
+		// 若本页已无新增行，或已满足站点声明做种数，则正常收敛结束
+		if newAdded == 0 || (expectedSeeding > 0 && addedTotal >= expectedSeeding) {
+			if totalSize <= 0 || addedTotal == 0 {
+				return 0, nil, false
+			}
+			return totalSize, seedingInfo, true
+		}
+		if pageCount == nexusPHPMaxSeedingListPages {
+			// 触及分页上限仍有新增行且未收敛，Fail-Closed
+			return 0, nil, false
+		}
+		nextInc := curPage + 1
+		if visitedPages[nextInc] {
+			return 0, nil, false
+		}
+		incURL, ok := buildSeedingListPageURL(startURL, primaryURL, nextInc)
+		if !ok {
+			return 0, nil, false
+		}
+		curPage = nextInc
+		curURL = incURL
 	}
 	return 0, nil, false
 }
 
+func resolveSeedingListEntryURL(primaryURL *url.URL, base string, userbarHrefs []string) *url.URL {
+	for _, rawHref := range userbarHrefs {
+		if href := strings.TrimSpace(html.UnescapeString(rawHref)); href != "" && primaryURL != nil {
+			if ref, err := url.Parse(href); err == nil && ref != nil {
+				resolved := primaryURL.ResolveReference(ref)
+				if valid, verr := validateSameOriginAuxURL(resolved.String(), primaryURL); verr == nil {
+					if isSeedingListURL(valid) {
+						return valid
+					}
+				}
+			}
+		}
+	}
+	fallbackRaw := strings.TrimRight(base, "/") + "/torrents.php?mytorrent=seeding&incldead=0&spstate=0&page=0"
+	valid, err := validateSameOriginAuxURL(fallbackRaw, primaryURL)
+	if err != nil {
+		return nil
+	}
+	return valid
+}
+
+func isSeedingListURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(u.Path)), "/torrents.php") &&
+		!strings.EqualFold(strings.TrimSpace(u.Path), "torrents.php") {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(u.Query().Get("mytorrent")), "seeding")
+}
+
+func extractURLPageNumber(u *url.URL) int {
+	if u == nil {
+		return 0
+	}
+	p, err := strconv.Atoi(strings.TrimSpace(u.Query().Get("page")))
+	if err != nil || p < 0 {
+		return 0
+	}
+	return p
+}
+
+func buildSeedingListPageURL(baseEntry, primaryURL *url.URL, page int) (string, bool) {
+	if baseEntry == nil || page < 0 {
+		return "", false
+	}
+	cp := *baseEntry
+	q := cp.Query()
+	if q.Get("mytorrent") == "" {
+		q.Set("mytorrent", "seeding")
+	}
+	q.Set("page", strconv.Itoa(page))
+	cp.RawQuery = q.Encode()
+	cp.Fragment = ""
+	valid, err := validateSameOriginAuxURL(cp.String(), primaryURL)
+	if err != nil {
+		return "", false
+	}
+	return valid.String(), true
+}
+
+// parseStructuredSeedingListPage 解析新版做种列表页中的 tr[data-torrent-row="1"]，
+// 读取精确字节数 data-size-bytes，按 data-progress 过滤完成态，按 data-torrent-id 去重。
+func parseStructuredSeedingListPage(body []byte, seenIDs map[string]bool) (totalBytes int64, matchedRows int, newAdded int, seedingInfo [][]float64) {
+	doc, err := xhtml.Parse(bytes.NewReader(body))
+	if err != nil || doc == nil {
+		return 0, 0, 0, nil
+	}
+	var walk func(*xhtml.Node)
+	walk = func(n *xhtml.Node) {
+		if n.Type == xhtml.ElementNode && strings.EqualFold(n.Data, "tr") {
+			var (
+				rowFlag     string
+				torrentID   string
+				sizeBytes   string
+				seedersStr  string
+				progressStr string
+				hasProgress bool
+			)
+			for _, a := range n.Attr {
+				switch strings.ToLower(strings.TrimSpace(a.Key)) {
+				case "data-torrent-row":
+					rowFlag = strings.TrimSpace(a.Val)
+				case "data-torrent-id":
+					torrentID = strings.TrimSpace(a.Val)
+				case "data-size-bytes":
+					sizeBytes = strings.TrimSpace(a.Val)
+				case "data-seeders":
+					seedersStr = strings.TrimSpace(a.Val)
+				case "data-progress":
+					progressStr = strings.TrimSpace(a.Val)
+					hasProgress = true
+				}
+			}
+			if rowFlag == "1" {
+				matchedRows++
+				sz, perr := strconv.ParseInt(strings.ReplaceAll(sizeBytes, ",", ""), 10, 64)
+				if perr == nil && sz > 0 {
+					completed := true
+					if hasProgress && progressStr != "" {
+						cleanProg := strings.TrimSpace(strings.TrimSuffix(progressStr, "%"))
+						if prog, ferr := strconv.ParseFloat(cleanProg, 64); ferr != nil || prog < 99.999 {
+							completed = false
+						}
+					}
+					if completed {
+						if torrentID != "" {
+							if seenIDs[torrentID] {
+								goto nextChildren
+							}
+							seenIDs[torrentID] = true
+						}
+						seeders, _ := strconv.Atoi(strings.ReplaceAll(seedersStr, ",", ""))
+						totalBytes += sz
+						newAdded++
+						seedingInfo = append(seedingInfo, []float64{float64(seeders), float64(sz)})
+					}
+				}
+			}
+		}
+	nextChildren:
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return totalBytes, matchedRows, newAdded, seedingInfo
+}
+
+func detectStructuredSeedingListNextPage(body []byte, primaryURL *url.URL, curRawURL string, curPage int, visited map[int]bool) (nextPage int, nextURL string, hasAnyPager bool, hasNext bool) {
+	doc, err := xhtml.Parse(bytes.NewReader(body))
+	if err != nil || doc == nil {
+		return 0, "", false, false
+	}
+	curParsed, err := url.Parse(curRawURL)
+	if err != nil || curParsed == nil {
+		curParsed = primaryURL
+	}
+	bestPage := -1
+	bestURL := ""
+
+	var walk func(*xhtml.Node)
+	walk = func(n *xhtml.Node) {
+		if n.Type == xhtml.ElementNode && strings.EqualFold(n.Data, "a") {
+			for _, a := range n.Attr {
+				if !strings.EqualFold(a.Key, "href") {
+					continue
+				}
+				href := strings.TrimSpace(a.Val)
+				if href == "" || strings.HasPrefix(href, "#") || strings.HasPrefix(strings.ToLower(href), "javascript:") {
+					continue
+				}
+				ref, perr := url.Parse(href)
+				if perr != nil || ref == nil {
+					continue
+				}
+				resolved := curParsed.ResolveReference(ref)
+				valid, verr := validateSameOriginAuxURL(resolved.String(), primaryURL)
+				if verr != nil || !isSeedingListURL(valid) {
+					continue
+				}
+				pageStr := strings.TrimSpace(valid.Query().Get("page"))
+				if pageStr == "" {
+					continue
+				}
+				p, aerr := strconv.Atoi(pageStr)
+				if aerr != nil || p < 0 {
+					continue
+				}
+				hasAnyPager = true
+				if p <= curPage || visited[p] {
+					continue
+				}
+				if bestPage < 0 || p < bestPage {
+					bestPage = p
+					valid.Fragment = ""
+					bestURL = valid.String()
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	if bestPage >= 0 && bestURL != "" {
+		return bestPage, bestURL, hasAnyPager, true
+	}
+	return 0, "", hasAnyPager, false
+}
+
 var (
-	reNexusTableBlock   = regexp.MustCompile(`(?is)<table\b[^>]*>.*?</table>`)
-	reNexusTableRow     = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
-	reNexusTableCell    = regexp.MustCompile(`(?is)<t([hd])\b[^>]*>(.*?)</t[hd]>`)
-	reNexusPureSizeCell = regexp.MustCompile(`(?i)^\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))\s*$`)
-	reNexusAnySizeText  = regexp.MustCompile(`(?i)([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
-	reNexusAjaxPageParam = regexp.MustCompile(`(?i)(?:getusertorrentlistajax\.php[^"'<>\s]*|[?&])page=(\d+)`)
-	reNexusEmptySeeding  = regexp.MustCompile(`(?i)(?:没有记录|沒有記錄|暂无记录|暫無記錄|无做种|無做種|nothing\s+found|no\s+(?:seeding|torrents?)|共\s*0\s*条)`)
-	reSeedingSizeSummary = regexp.MustCompile(`(?i)(?:当前做种体积|當前做種體積|当前做种大小|當前做種大小|做种总体积|做種總體積|做种总大小|做種總大小|做种体积|做種體積|保种体积|保種體積|做种大小|做種大小|总做种体积|總做種體積|Total\s*Seeding\s*Size|Seeding\s*Size)\]?\s*[:：]?\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
+	reNexusTableBlock             = regexp.MustCompile(`(?is)<table\b[^>]*>.*?</table>`)
+	reNexusTableRow               = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
+	reNexusTableCell              = regexp.MustCompile(`(?is)<t([hd])\b[^>]*>(.*?)</t[hd]>`)
+	reNexusPureSizeCell           = regexp.MustCompile(`(?i)^\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))\s*$`)
+	reNexusAnySizeText            = regexp.MustCompile(`(?i)([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
+	reNexusAjaxPageParam          = regexp.MustCompile(`(?i)(?:getusertorrentlistajax\.php[^"'<>\s]*|[?&])page=(\d+)`)
+	reNexusEmptySeeding           = regexp.MustCompile(`(?i)(?:没有记录|沒有記錄|暂无记录|暫無記錄|无做种|無做種|nothing\s+found|no\s+(?:seeding|torrents?)|共\s*0\s*条)`)
+	reSeedingSizeSummary          = regexp.MustCompile(`(?i)(?:当前做种体积|當前做種體積|当前做种大小|當前做種大小|做种总体积|做種總體積|做种总大小|做種總大小|做种体积|做種體積|保种体积|保種體積|做种大小|做種大小|总做种体积|總做種體積|Total\s*Seeding\s*Size|Seeding\s*Size)\]?\s*[:：]?\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
+	reAjaxSeedingCountAndSize     = regexp.MustCompile(`(?i)(?:共\s*)?([\d,]+)\s*(?:条记录|條記錄|条种子|條種子|个种子|個種子|条|條|records?|torrents?|items?)\s*[|｜/·•,，]?\s*(?:当前做种体积|當前做種體積|做种总体积|做種總體積|做种总大小|做種總大小|做种体积|做種體積|做种大小|做種大小|总大小|總大小|总体积|總體積|total\s*(?:seeding\s*)?size)\s*[:：]\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
+	reAjaxSeedingTotalLabelAndSz  = regexp.MustCompile(`(?i)total\s*[:：]\s*([\d,]+)\s*(?:records?|torrents?|items?)?\s*[|｜/·•,，]\s*total\s*(?:seeding\s*)?size\s*[:：]\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
+	reAjaxSeedingGenericTotalSize = regexp.MustCompile(`(?i)(?:总大小|總大小|总体积|總體積|total\s*size)\s*[:：]\s*([\d,.]+\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|B))`)
+	reAjaxSeedingCountHeader      = regexp.MustCompile(`(?i)(?:(?:共|总计|總計|合计|合計|总共有|總共有)\s*[:：]?\s*([\d,]+)\s*(?:条记录|條記錄|条种子|條種子|个种子|個種子|条|條)|total\s*[:：]?\s*([\d,]+)\s*(?:records?|torrents?|items?)\b)`)
+	reAjaxPagingHint              = regexp.MustCompile(`(?i)(?:每页|每頁|本页|本頁|当前页|當前頁|当页|當頁|显示|顯示|per\s*page|showing|page\s*size)`)
 )
 
 func extractSeedingSizeSummaryFromHTML(rawHTML string) (int64, bool) {
@@ -1121,6 +1527,87 @@ func extractSeedingSizeSummaryFromHTML(rawHTML string) (int64, bool) {
 	if m := reSeedingSizeSummary.FindStringSubmatch(plain); len(m) > 1 {
 		if sz := ParseFileSizeBytes(m[1]); sz > 0 {
 			return sz, true
+		}
+	}
+	return 0, false
+}
+
+// extractAjaxSeedingSummaryFromHTML 专用于 getusertorrentlistajax.php?type=seeding 响应的顶部汇总行解析，
+// 兼容「121 条记录 | 总大小：3.271 TB」「84 條記錄 | 總大小: 2.140 TiB」「121 records | Total Size: 3.271 TB」等格式。
+func extractAjaxSeedingSummaryFromHTML(rawHTML string) (sizeBytes int64, totalCount int, hasCount bool, ok bool) {
+	cleaned := reScriptStyle.ReplaceAllString(rawHTML, " ")
+	plain := htmlToReadablePlain(cleaned)
+	if loc := reAjaxSeedingCountAndSize.FindStringSubmatchIndex(plain); len(loc) >= 6 {
+		cnt, cerr := strconv.Atoi(strings.ReplaceAll(plain[loc[2]:loc[3]], ",", ""))
+		sz := ParseFileSizeBytes(plain[loc[4]:loc[5]])
+		prefixStart := max(0, loc[0]-24)
+		isPagingHint := reAjaxPagingHint.MatchString(plain[prefixStart:loc[4]])
+		if !isPagingHint && cerr == nil && cnt >= 0 && (sz > 0 || cnt == 0) {
+			return sz, cnt, true, true
+		}
+		if sz > 0 {
+			return sz, 0, false, true
+		}
+	}
+	if m := reAjaxSeedingTotalLabelAndSz.FindStringSubmatch(plain); len(m) > 2 {
+		cnt, cerr := strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+		sz := ParseFileSizeBytes(m[2])
+		if cerr == nil && cnt >= 0 && (sz > 0 || cnt == 0) {
+			return sz, cnt, true, true
+		}
+	}
+
+	// 尝试单独从非表格顶部区域提取明确总条数（绝不统计 <tr> 行数，且排除分页提示）
+	headerOnly := reNexusTableBlock.ReplaceAllString(cleaned, " ")
+	headerPlain := htmlToReadablePlain(headerOnly)
+	if cnt, okCnt := extractAjaxTotalCountFromHeader(headerPlain); okCnt {
+		totalCount = cnt
+		hasCount = true
+	}
+
+	if sz, found := extractSeedingSizeSummaryFromHTML(rawHTML); found && sz > 0 {
+		return sz, totalCount, hasCount, true
+	}
+	// 在 type=seeding 接口上下文中，允许识别明确的「总大小：X TB / Total Size: X TB」汇总行
+	if m := reAjaxSeedingGenericTotalSize.FindStringSubmatch(headerPlain); len(m) > 1 {
+		sz := ParseFileSizeBytes(m[1])
+		if sz > 0 || (hasCount && totalCount == 0) {
+			return sz, totalCount, hasCount, true
+		}
+	}
+	if m := reAjaxSeedingGenericTotalSize.FindStringSubmatch(plain); len(m) > 1 {
+		sz := ParseFileSizeBytes(m[1])
+		if sz > 0 || (hasCount && totalCount == 0) {
+			return sz, totalCount, hasCount, true
+		}
+	}
+	return 0, totalCount, hasCount, false
+}
+
+func extractAjaxTotalCountFromHeader(headerPlain string) (int, bool) {
+	if headerPlain == "" {
+		return 0, false
+	}
+	for _, loc := range reAjaxSeedingCountHeader.FindAllStringSubmatchIndex(headerPlain, 8) {
+		if len(loc) < 6 {
+			continue
+		}
+		ctxStart := max(0, loc[0]-24)
+		ctxEnd := min(len(headerPlain), loc[1]+24)
+		if reAjaxPagingHint.MatchString(headerPlain[ctxStart:ctxEnd]) {
+			continue
+		}
+		numStr := ""
+		if loc[2] >= 0 && loc[3] > loc[2] {
+			numStr = headerPlain[loc[2]:loc[3]]
+		} else if loc[4] >= 0 && loc[5] > loc[4] {
+			numStr = headerPlain[loc[4]:loc[5]]
+		}
+		if numStr == "" {
+			continue
+		}
+		if cnt, err := strconv.Atoi(strings.ReplaceAll(numStr, ",", "")); err == nil && cnt >= 0 {
+			return cnt, true
 		}
 	}
 	return 0, false
@@ -1274,11 +1761,11 @@ func isEmptyUserData(ud *SiteUserData) bool {
 		ud.Seeding == 0
 }
 
-func (e *UserDataEngine) trySPAFallbackUserData(ctx context.Context, cli *http.Client, site *ResolvedSite, schema string, headers map[string]string, triedURL string) (*SiteUserData, bool) {
+func (e *UserDataEngine) trySPAFallbackUserData(ctx context.Context, cli *http.Client, site *ResolvedSite, schema string, headers map[string]string, triedURL string) (*SiteUserData, htmlParseMeta, []byte, bool) {
 	dom := firstNonEmpty(site.Def.Domain, site.Runtime.Domain)
 	base := normalizeSiteBaseURL(firstNonEmpty(site.Runtime.URL, site.Def.URL), dom)
 	if base == "" {
-		return nil, false
+		return nil, htmlParseMeta{}, nil, false
 	}
 	var authFailed bool
 	for _, suffix := range []string{"/torrents.php", "/api/v2/me"} {
@@ -1336,7 +1823,7 @@ func (e *UserDataEngine) trySPAFallbackUserData(ctx context.Context, cli *http.C
 					if parsed.UserID != "" && parsed.Upload == 0 && parsed.Bonus == 0 {
 						e.enrichUserDataFromDetailsPage(ctx, cli, base+"/userdetails.php?id="+url.QueryEscape(parsed.UserID), headers, schema, site, parsed)
 					}
-					return parsed, false
+					return parsed, htmlParseMeta{}, fbBody, false
 				}
 			}
 			continue
@@ -1345,11 +1832,11 @@ func (e *UserDataEngine) trySPAFallbackUserData(ctx context.Context, cli *http.C
 			authFailed = true
 			continue
 		}
-		if parsed, perr := e.ParsePayload(schema, fbBody, site); perr == nil && !isEmptyUserData(parsed) {
-			return parsed, false
+		if parsed, fbMeta, perr := e.parsePayloadWithMeta(schema, fbBody, site, ""); perr == nil && !isEmptyUserData(parsed) {
+			return parsed, fbMeta, fbBody, false
 		}
 	}
-	return nil, authFailed
+	return nil, htmlParseMeta{}, nil, authFailed
 }
 
 func (e *UserDataEngine) enrichUserDataFromDetailsPage(ctx context.Context, cli *http.Client, detailURL string, headers map[string]string, schema string, site *ResolvedSite, dst *SiteUserData) {
@@ -1505,29 +1992,45 @@ func buildUserDataRequest(site *ResolvedSite, schema string) (targetURL, method 
 }
 
 var (
-	reUserIDHref   = regexp.MustCompile(`userdetails\.php\?id=(\d+)`)
-	reUploadText   = regexp.MustCompile(`(?i)(?:上传量|上傳量|上传|上傳|Uploaded|UL)\]?\s*[:：]?\s*([\d,.]+\s*(?:PB|PiB|TB|TiB|GB|GiB|MB|MiB|KB|KiB|B))`)
-	reDownloadText = regexp.MustCompile(`(?i)(?:下载量|下載量|下载|下載|Downloaded|DL)\]?\s*[:：]?\s*([\d,.]+\s*(?:PB|PiB|TB|TiB|GB|GiB|MB|MiB|KB|KiB|B))`)
-	reRatioText    = regexp.MustCompile(`(?i)(?:分享率|比率|Ratio)\]?\s*[:：]?\s*(无限|無限|Inf|∞|[\d,.]+)`)
-	reSeedingText  = regexp.MustCompile(`(?i)(?:当前做种数|當前做種數|当前做种|當前做種|做种数|做種數|做种中|做種中|做种|做種|Torrents\s*seeding|Seeding|Active\s*Seed)\]?\s*[:：]?\s*([\d,]+)`)
-	reLeechingText = regexp.MustCompile(`(?i)(?:当前下载数|當前下載數|当前下载|當前下載|下载数|下載數|下载中|下載中|Torrents\s*leeching|Leeching)\]?\s*[:：]?\s*([\d,]+)`)
+	reUserIDHref        = regexp.MustCompile(`userdetails\.php\?id=(\d+)`)
+	reUploadText        = regexp.MustCompile(`(?i)(?:上传量|上傳量|上传|上傳|Uploaded|UL)\]?\s*[:：]?\s*([\d,.]+\s*(?:PB|PiB|TB|TiB|GB|GiB|MB|MiB|KB|KiB|B))`)
+	reDownloadText      = regexp.MustCompile(`(?i)(?:下载量|下載量|下载|下載|Downloaded|DL)\]?\s*[:：]?\s*([\d,.]+\s*(?:PB|PiB|TB|TiB|GB|GiB|MB|MiB|KB|KiB|B))`)
+	reRatioText         = regexp.MustCompile(`(?i)(?:分享率|比率|Ratio)\]?\s*[:：]?\s*(无限|無限|Inf|∞|[\d,.]+)`)
+	reSeedingText       = regexp.MustCompile(`(?i)(?:当前做种数|當前做種數|当前做种|當前做種|做种数|做種數|做种中|做種中|做种|做種|Torrents\s*seeding|Seeding|Active\s*Seed)\]?\s*[:：]?\s*([\d,]+)`)
+	reSeedingStrictText = regexp.MustCompile(`(?i)(?:(?:当前做种数|當前做種數|当前做种|當前做種|做种数|做種數|做种中|做種中|Torrents\s*seeding|Active\s*Seed)\]?\s*[:：]?|(?:做种|做種|Seeding)\]?\s*[:：])\s*([\d,]+)`)
+	reLeechingText      = regexp.MustCompile(`(?i)(?:当前下载数|當前下載數|当前下载|當前下載|下载数|下載數|下载中|下載中|Torrents\s*leeching|Leeching)\]?\s*[:：]?\s*([\d,]+)`)
 	reUnreadText        = regexp.MustCompile(`(?i)(?:未读消息|未讀消息|新短讯|新短訊|Unread)\]?\s*[:：]?\s*([\d,]+)`)
 	reUnreadInboxNew    = regexp.MustCompile(`(?i)(?:inbox|收件箱)[^()\r\n]{0,40}\(\s*([\d,]+)\s*(?:新|new|未读|未讀)`)
 	reUnreadInboxSlash  = regexp.MustCompile(`(?i)(?:收件箱|收件匣|inbox)\s*[:：]?\s*[\d,]+\s*/\s*([\d,]+)`)
 	reUnreadNoNew       = regexp.MustCompile(`(?i)(?:无新短讯|無新短訊|no\s+new\s+messages?)`)
 	reUnreadInbox       = regexp.MustCompile(`(?i)\binbox\s*[:：]?\s*([\d,]+)`)
-	reTTGArrowSeeding   = regexp.MustCompile(`(?i)<img\b[^>]*src=["']?/pic/arrowup\.gif["']?[^>]*>(?:(?:\s|&nbsp;|<[^>]+>)*?)([\d,]+)`)
-	reTTGArrowLeeching  = regexp.MustCompile(`(?i)<img\b[^>]*src=["']?/pic/arrowdown\.gif["']?[^>]*>(?:(?:\s|&nbsp;|<[^>]+>)*?)([\d,]+)`)
 	reLevelText         = regexp.MustCompile(`(?i)(?:用户等级|用戶等級|等级|等級|用户组|用戶組|级别|級別|User\s*Class|Class|Rank|Level)\]?\s*[:：]?\s*\[?([A-Za-z0-9_+\-\.\s\p{Han}]{1,40})`)
 	reLevelStopKeywords = regexp.MustCompile(`(?i)(?:\s+(?:上传量|上傳量|上传|上傳|下载量|下載量|下载|下載|分享率|比率|魔力值?|积分|積分|爆米花|胡萝卜|憨豆|当前做种|當前做種|做种|做種|当前|當前|邀请|邀請|加入日期|注册日期|註冊日期|入站|消息|短讯|短訊)|\s+(?:Uploaded|Downloaded|Ratio|Bonus|Karma|Seeding|Leeching|Join|Joined|Registered|UID|ID)(?:\b|[:：\s])).*$`)
-	reUserLinkClassA    = regexp.MustCompile(`(?i)<a\b[^>]*href=["'][^"']*userdetails\.php\?id=\d+[^"']*["'][^>]*class=["']([^"']+)["']`)
-	reUserLinkClassB    = regexp.MustCompile(`(?i)<a\b[^>]*class=["']([^"']+)["'][^>]*href=["'][^"']*userdetails\.php\?id=\d+[^"']*["']`)
+	reUserLinkClassA    = regexp.MustCompile(`(?i)<a\b[^>]*href\s*=\s*["'][^"']*userdetails\.php\?id=\d+[^"']*["'][^>]*class\s*=\s*["']([^"']+)["']`)
+	reUserLinkClassB    = regexp.MustCompile(`(?i)<a\b[^>]*class\s*=\s*["']([^"']+)["'][^>]*href\s*=\s*["'][^"']*userdetails\.php\?id=\d+[^"']*["']`)
 	reJoinAtText        = regexp.MustCompile(`(?i)(?:加入日期|注册日期|注册时间|註冊日期|註冊時間|入站日期|入站时间|Join\s*date|Joined|Registered|Member\s*since)\]?\s*[:：]?\s*(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}(?:[日\sT]+\d{1,2}:\d{2}(?::\d{2})?)?)`)
 	reDateTimeExtract   = regexp.MustCompile(`(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?`)
-	reUsernameHTML = regexp.MustCompile(`userdetails\.php\?id=\d+(?:["']|\s)[^>]*>(?:<[^>]+>)*([^<]{1,40})`)
-	reScriptStyle  = regexp.MustCompile(`(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>`)
-	reImgAltTitle  = regexp.MustCompile(`(?i)<img\b[^>]*?\b(?:title|alt)="([^"]{1,32})"[^>]*>`)
-	reHTMLTags     = regexp.MustCompile(`<[^>]+>`)
+	reUsernameHTML      = regexp.MustCompile(`(?is)<a\b([^>]*userdetails\.php\?id=\d+[^>]*)>(.*?)</a>`)
+	reUserDetailsHrefID = regexp.MustCompile(`(?i)userdetails\.php\?id=(\d+)(?:[&#\s]|$)`)
+	reScriptStyle       = regexp.MustCompile(`(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>`)
+	reImgAltTitle       = regexp.MustCompile(`(?i)<img\b[^>]*?\b(?:title|alt)="([^"]{1,32})"[^>]*>`)
+	reHTMLTags          = regexp.MustCompile(`<[^>]+>`)
+	reImgTag            = regexp.MustCompile(`(?is)<img\b[^>]*>`)
+	reHTMLAttr          = regexp.MustCompile(`(?i)\b([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>` + "`" + `]+))`)
+	reColorBonusOpen    = regexp.MustCompile(`(?is)<(font|span|div|b|strong)\b[^>]*\bclass\s*=\s*(?:"[^"]*\bcolor_bonus\b[^"]*"|'[^']*\bcolor_bonus\b[^']*')[^>]*>`)
+	reColorActiveMarker = regexp.MustCompile(`(?is)(?:class\s*=\s*(?:"[^"]*\bcolor_active\b[^"]*"|'[^']*\bcolor_active\b[^']*')|当前活动|當前活動|活动种子|活動種子|做种活动|做種活動)`)
+	reBonusBoundary     = regexp.MustCompile(`(?i)(?:<br\b|</td>|</tr>|</div>|</table>|<img\b|class\s*=\s*["'][^"']*\bcolor_)`)
+	reMyBonusLink       = regexp.MustCompile(`(?i)\b(?:mybonus|bonus)\.php\b`)
+	reNonBonusLink      = regexp.MustCompile(`(?i)\b(?:invite|messages?|classes|torrents|userdetails|attendance|login|signup|rules|faq|forums)\.php\b`)
+	reColonInlineNum    = regexp.MustCompile(`(?is)^\s*\]?\s*[:：]\s*(?:<[^>]+>\s*)*([\d,]+(?:\.\d+)?)`)
+	reAfterLinkNum      = regexp.MustCompile(`(?is)(?:<a\b[^>]*\bhref\s*=\s*["'][^"']*(?:mybonus|bonus)\.php[^"']*["'][^>]*>.*?</a>)(?:\s*[|/·]\s*<a\b[^>]*>.*?</a>)*\s*(?:\]\s*[:：]?|[:：])\s*(?:<[^>]+>\s*)*([\d,]+(?:\.\d+)?)`)
+	reBonusLinkInner    = regexp.MustCompile(`(?is)<a\b[^>]*\bhref\s*=\s*["'][^"']*(?:mybonus|bonus)\.php[^"']*["'][^>]*>(.*?)</a>`)
+	rePureNumeric       = regexp.MustCompile(`^\s*([\d,]+(?:\.\d+)?)\s*$`)
+	reLeadingNumber     = regexp.MustCompile(`^([\d,]+(?:\.\d+)?)`)
+	reArrowTailNum      = regexp.MustCompile(`(?is)^(?:\s|&nbsp;|</?(?:font|span|b|strong|a|em|i)\b[^>]*>)*([\d,]+)`)
+	reBadNumberSuffix   = regexp.MustCompile(`(?i)^\s*(?:\.\d+|Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|\bB\b|%|小时|小時|天|日|周|月|年|分钟|分鐘|秒|hrs?|hours?|days?|倍|x\b|积分|積分|魔力|\(\s*\d+\s*(?:新|new|未读|未讀))`)
+	reBadBonusSuffix    = regexp.MustCompile(`(?i)^\s*(?:Pi?B|Ti?B|Gi?B|Mi?B|Ki?B|\bB\b|%|小时|小時|天|日|周|月|年|/h\b|条|條|个|個|新|\(\s*\d+\s*(?:新|new|未读|未讀))`)
+	reSeedingLinkHref   = regexp.MustCompile(`(?i)<a\b[^>]*\bhref\s*=\s*(?:"([^"]*torrents\.php\?[^"]*mytorrent=seeding[^"]*)"|'([^']*torrents\.php\?[^']*mytorrent=seeding[^']*)')`)
 	// 适配新版 NexusPHP / Audiences 现代化顶部用户栏（指标封装在 data-uploader-* 属性与 mytorrent 链接中）
 	reDataUploaderStats = regexp.MustCompile(`(?i)data-uploader-stats="([^"]+)"`)
 	reDataUploaderLabel = regexp.MustCompile(`(?i)data-uploader-label="([^"]+)"`)
@@ -1538,17 +2041,92 @@ var (
 	reActiveUpDown      = regexp.MustCompile(`↑\s*([\d,]+)\s*/\s*↓\s*([\d,]+)`)
 )
 
+// extractBalancedElementAroundMarker 从命中标记所在的 HTML 开标签起，按同名标签嵌套深度精确截取至闭合标签，
+// 防止用户栏切片越界吞入紧随其后的正文公告、热门榜单或种子列表。
+func extractBalancedElementAroundMarker(cleanHTML string, markerIdx int) string {
+	if markerIdx < 0 || markerIdx >= len(cleanHTML) {
+		return ""
+	}
+	openStart := strings.LastIndexByte(cleanHTML[:markerIdx], '<')
+	if openStart < 0 || markerIdx-openStart > 300 {
+		return ""
+	}
+	i := openStart + 1
+	for i < len(cleanHTML) && (cleanHTML[i] == ' ' || cleanHTML[i] == '\t' || cleanHTML[i] == '\n' || cleanHTML[i] == '\r') {
+		i++
+	}
+	tagStart := i
+	for i < len(cleanHTML) && ((cleanHTML[i] >= 'a' && cleanHTML[i] <= 'z') || (cleanHTML[i] >= 'A' && cleanHTML[i] <= 'Z') || (cleanHTML[i] >= '0' && cleanHTML[i] <= '9')) {
+		i++
+	}
+	tagName := strings.ToLower(cleanHTML[tagStart:i])
+	if tagName == "" {
+		return ""
+	}
+	// 仅对块级容器元素做平衡扫描，避免自闭合或内联标签导致误判
+	switch tagName {
+	case "table", "div", "section", "header", "nav", "aside", "tbody", "tr", "td":
+	default:
+		return ""
+	}
+	low := strings.ToLower(cleanHTML[openStart:])
+	openPrefix := "<" + tagName
+	closeTag := "</" + tagName
+	depth := 0
+	pos := 0
+	limit := min(len(low), 32000)
+	for pos < limit {
+		nextLt := strings.IndexByte(low[pos:limit], '<')
+		if nextLt < 0 {
+			break
+		}
+		pos += nextLt
+		if strings.HasPrefix(low[pos:], closeTag) {
+			after := pos + len(closeTag)
+			if after < len(low) && (low[after] == '>' || low[after] == ' ' || low[after] == '\t' || low[after] == '\n' || low[after] == '\r') {
+				gt := strings.IndexByte(low[after:limit], '>')
+				if gt >= 0 {
+					depth--
+					pos = after + gt + 1
+					if depth <= 0 {
+						return cleanHTML[openStart : openStart+pos]
+					}
+					continue
+				}
+			}
+		} else if strings.HasPrefix(low[pos:], openPrefix) {
+			after := pos + len(openPrefix)
+			if after < len(low) && (low[after] == '>' || low[after] == '/' || low[after] == ' ' || low[after] == '\t' || low[after] == '\n' || low[after] == '\r') {
+				gt := strings.IndexByte(low[after:limit], '>')
+				if gt >= 0 {
+					selfClosing := after+gt > pos && low[after+gt-1] == '/'
+					if !selfClosing {
+						depth++
+					}
+					pos = after + gt + 1
+					continue
+				}
+			}
+		}
+		pos++
+	}
+	return ""
+}
+
 // extractUserbarSection 优先截取 NexusPHP / TTG / 现代站点顶部用户栏 HTML 片段，避免页面正文公告与种子列表数字误污染指标。
 func extractUserbarSection(cleanHTML string) string {
-	for _, marker := range []string{`id="info_block"`, `id='info_block'`, `id="user-info-scroll"`, `class="site-userbar`} {
+	for _, marker := range []string{`id="info_block"`, `id='info_block'`, `id="user-info-scroll"`, `id='user-info-scroll'`, `class="site-userbar`, `class='site-userbar`} {
 		if idx := strings.Index(cleanHTML, marker); idx >= 0 {
-			start := max(0, idx-1200)
+			if balanced := extractBalancedElementAroundMarker(cleanHTML, idx); balanced != "" {
+				return balanced
+			}
+			start := max(0, idx-200)
 			end := min(len(cleanHTML), idx+8000)
 			return cleanHTML[start:end]
 		}
 	}
-	// TTG (totheglory.im) 顶部用户信息栏无 info_block ID，使用多语言锚点（含全语言通用 /pic/arrowup.gif）
-	// 并将右边界收敛至所在 </td>/</table> 闭合处，杜绝正文热门种子做种数（如 1236/1248）污染用户指标
+	// TTG 顶部用户信息栏无 info_block ID，使用多语言锚点（含全语言通用 /pic/arrowup.gif）
+	// 并将右边界收敛至所在 </td>/</table> 闭合处，杜绝正文热门种子做种数污染用户指标
 	for _, marker := range []string{"/pic/arrowup.gif", "做种活动", "做種活動"} {
 		if idx := strings.Index(cleanHTML, marker); idx >= 0 {
 			start := max(0, idx-1600)
@@ -1568,7 +2146,7 @@ func extractUserbarSection(cleanHTML string) string {
 	return ""
 }
 
-// htmlToReadablePlain 将 HTML 转为可读纯文本，保留 <img alt/title> 图标语义标签（适配 HHanclub / OpenCD / TJUPT 等图标指标栏）并解码 &nbsp; 等实体。
+// htmlToReadablePlain 将 HTML 转为可读纯文本，保留 <img alt/title> 图标语义标签（适配图标指标栏）并解码 &nbsp; 等实体。
 func htmlToReadablePlain(raw string) string {
 	expanded := reImgAltTitle.ReplaceAllString(raw, " $1 ")
 	stripped := reHTMLTags.ReplaceAllString(expanded, " ")
@@ -1577,27 +2155,503 @@ func htmlToReadablePlain(raw string) string {
 	return strings.Join(strings.Fields(unescaped), " ")
 }
 
-func extractCleanUsernameFromHTML(cleanHTML string) string {
-	matches := reUsernameHTML.FindAllStringSubmatch(cleanHTML, 12)
-	for _, m := range matches {
-		if len(m) < 2 {
-			continue
-		}
-		name := strings.TrimSpace(html.UnescapeString(m[1]))
-		if name == "" {
-			continue
-		}
-		// 跳过明显为脚本碎片、标点或通用功能按钮文本的链接
-		if strings.ContainsAny(name, "{};()<>=") {
-			continue
-		}
-		switch name {
-		case "个人中心", "個人中心", "我的", "详情", "詳情", "查看", "访问网络":
-			continue
-		}
-		return name
+func htmlToPlainTextOnly(raw string) string {
+	stripped := reHTMLTags.ReplaceAllString(raw, " ")
+	unescaped := html.UnescapeString(stripped)
+	unescaped = strings.ReplaceAll(unescaped, "\u00a0", " ")
+	return strings.Join(strings.Fields(unescaped), " ")
+}
+
+func isNonProfileUserDetailsHref(rawHref string) bool {
+	decoded := html.UnescapeString(strings.TrimSpace(rawHref))
+	qIdx := strings.IndexByte(decoded, '?')
+	if qIdx < 0 {
+		return false
 	}
-	return ""
+	query := decoded[qIdx+1:]
+	if hashIdx := strings.IndexByte(query, '#'); hashIdx >= 0 {
+		query = query[:hashIdx]
+	}
+	vals, err := url.ParseQuery(query)
+	if err != nil {
+		return false
+	}
+	for _, k := range []string{"action", "type", "tab", "view", "page", "del", "edit", "pm", "sendmessage"} {
+		if strings.TrimSpace(vals.Get(k)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanCandidateUsername(innerHTML string) string {
+	name := htmlToPlainTextOnly(innerHTML)
+	if name == "" || len([]rune(name)) > 64 {
+		return ""
+	}
+	// 跳过明显为脚本碎片、标点或通用功能按钮文本的链接
+	if strings.ContainsAny(name, "{};()<>=") {
+		return ""
+	}
+	switch strings.ToLower(name) {
+	case "个人中心", "個人中心", "我的", "详情", "詳情", "查看", "访问网络", "profile", "user details":
+		return ""
+	}
+	return name
+}
+
+// extractUserIdentityFromHTML 从 HTML 片段中提取用户 ID 与纯文本用户名，
+// 支持 userdetails.php?id=<digits>&hash=... / #... 及内嵌 <b>/<span> 等标签，
+// 并跳过头像链接与 action=... 等功能子链接。
+func extractUserIdentityFromHTML(cleanHTML, expectedUID string) (uid, username string) {
+	if cleanHTML == "" {
+		return "", ""
+	}
+	matches := reUsernameHTML.FindAllStringSubmatch(cleanHTML, 24)
+	var firstUID string
+	for _, m := range matches {
+		if len(m) < 3 {
+			continue
+		}
+		attrs := parseHTMLTagAttrs(m[1])
+		href := strings.TrimSpace(attrs["href"])
+		if href == "" {
+			continue
+		}
+		idMatch := reUserDetailsHrefID.FindStringSubmatch(href)
+		if len(idMatch) < 2 {
+			continue
+		}
+		candUID := strings.TrimSpace(idMatch[1])
+		inner := m[2]
+		if expectedUID != "" && candUID != expectedUID {
+			continue
+		}
+		if firstUID == "" && candUID != "" {
+			firstUID = candUID
+		}
+		if isNonProfileUserDetailsHref(href) {
+			continue
+		}
+		if name := cleanCandidateUsername(inner); name != "" {
+			return candUID, name
+		}
+	}
+	if firstUID == "" && expectedUID == "" {
+		if m := reUserIDHref.FindStringSubmatch(cleanHTML); len(m) > 1 {
+			firstUID = strings.TrimSpace(m[1])
+		}
+	}
+	return firstUID, ""
+}
+
+func extractCleanUsernameFromHTML(cleanHTML string) string {
+	_, name := extractUserIdentityFromHTML(cleanHTML, "")
+	return name
+}
+
+func parseHTMLTagAttrs(tagHTML string) map[string]string {
+	attrs := make(map[string]string, 6)
+	for _, m := range reHTMLAttr.FindAllStringSubmatch(tagHTML, -1) {
+		if len(m) < 5 {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(m[1]))
+		v := m[2]
+		if v == "" && m[3] != "" {
+			v = m[3]
+		} else if v == "" && m[4] != "" {
+			v = m[4]
+		}
+		attrs[k] = html.UnescapeString(strings.TrimSpace(v))
+	}
+	return attrs
+}
+
+func hasCSSClass(classAttr, target string) bool {
+	for _, c := range strings.Fields(strings.ToLower(classAttr)) {
+		if c == target {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonBonusColorLabel(label string) bool {
+	low := strings.ToLower(strings.TrimSpace(strings.TrimRight(label, ":：")))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"等级", "等級", "用户组", "用戶組", "级别", "級別", "level", "class", "rank",
+		"做种积分", "做種積分", "保种积分", "保種積分", "seedbonus", "seeding bonus", "seeding points",
+		"时魔", "時魔", "每小时", "每小時", "/h", "per hour",
+		"邀请", "邀請", "invite",
+		"分享率", "比率", "ratio", "上传", "上傳", "upload", "下载", "下載", "download",
+		"活动", "活動", "active", "短讯", "短訊", "收件箱", "inbox", "消息",
+		"签到", "簽到", "打卡", "警告", "warn", "勋章", "勳章", "h&r",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractColorBonusFromHTML 通用解析 NexusPHP 标准 color_bonus 结构（如 <font class='color_bonus'>任意币名</font>[<a href="mybonus.php">使用</a>]: 50,754.9），
+// 天然兼容任意自定义魔力货币名称，同时返回提取到的货币标签供详情页兜底复用。
+func extractColorBonusFromHTML(snippet string) (val float64, labelHint string, ok bool) {
+	if snippet == "" {
+		return 0, "", false
+	}
+	locs := reColorBonusOpen.FindAllStringSubmatchIndex(snippet, 16)
+	var (
+		fallbackVal   float64
+		fallbackLabel string
+		hasFallback   bool
+	)
+	for _, loc := range locs {
+		if len(loc) < 4 {
+			continue
+		}
+		openEnd := loc[1]
+		tagName := strings.ToLower(snippet[loc[2]:loc[3]])
+		closeNeedle := "</" + tagName + ">"
+		searchEnd := min(len(snippet), openEnd+200)
+		closeRel := strings.Index(strings.ToLower(snippet[openEnd:searchEnd]), closeNeedle)
+		if closeRel < 0 {
+			continue
+		}
+		innerHTML := snippet[openEnd : openEnd+closeRel]
+		label := strings.TrimSpace(strings.TrimRight(htmlToPlainTextOnly(innerHTML), ":："))
+		if isNonBonusColorLabel(label) {
+			continue
+		}
+		tailStart := openEnd + closeRel + len(closeNeedle)
+		tailEnd := min(len(snippet), tailStart+260)
+		tail := snippet[tailStart:tailEnd]
+		if bLoc := reBonusBoundary.FindStringIndex(tail); bLoc != nil {
+			tail = tail[:bLoc[0]]
+		}
+		if reNonBonusLink.MatchString(tail) && !reMyBonusLink.MatchString(tail) {
+			continue
+		}
+
+		// 优先级 1：尾部含 mybonus.php / bonus.php 链接的典型 NexusPHP 魔力结构
+		if reMyBonusLink.MatchString(tail) {
+			if label != "" && labelHint == "" {
+				labelHint = label
+			}
+			if m := reAfterLinkNum.FindStringSubmatchIndex(tail); len(m) >= 4 {
+				numStr := tail[m[2]:m[3]]
+				after := tail[m[3]:]
+				if !reBadBonusSuffix.MatchString(after) {
+					if v, err := strconv.ParseFloat(strings.ReplaceAll(numStr, ",", ""), 64); err == nil {
+						return v, label, true
+					}
+				}
+			}
+			// 兼容 <font class="color_bonus">自定义币</font>: <a href="mybonus.php">50,754.9</a>
+			if m := reColonInlineNum.FindStringSubmatchIndex(tail); len(m) >= 4 {
+				numStr := tail[m[2]:m[3]]
+				after := tail[m[3]:]
+				if !reBadBonusSuffix.MatchString(after) {
+					if v, err := strconv.ParseFloat(strings.ReplaceAll(numStr, ",", ""), 64); err == nil {
+						return v, label, true
+					}
+				}
+			}
+			// 兼容无冒号形式 <font class="color_bonus">自定义币</font> <a href="mybonus.php">50,754.9</a>
+			if bm := reBonusLinkInner.FindStringSubmatch(tail); len(bm) > 1 {
+				innerPlain := htmlToPlainTextOnly(bm[1])
+				if nm := rePureNumeric.FindStringSubmatch(innerPlain); len(nm) > 1 {
+					if v, err := strconv.ParseFloat(strings.ReplaceAll(nm[1], ",", ""), 64); err == nil {
+						return v, label, true
+					}
+				}
+			}
+			continue
+		}
+
+		// 优先级 2：不含 mybonus.php 链接但紧跟冒号与数值（如 [<font class='color_bonus'>魔力值 </font>: 176,066.7]）
+		if !hasFallback {
+			if m := reColonInlineNum.FindStringSubmatchIndex(tail); len(m) >= 4 {
+				numStr := tail[m[2]:m[3]]
+				after := tail[m[3]:]
+				if !reBadBonusSuffix.MatchString(after) {
+					if v, err := strconv.ParseFloat(strings.ReplaceAll(numStr, ",", ""), 64); err == nil {
+						fallbackVal = v
+						fallbackLabel = label
+						hasFallback = true
+					}
+				}
+			}
+		}
+	}
+	if hasFallback {
+		return fallbackVal, fallbackLabel, true
+	}
+	return 0, labelHint, false
+}
+
+func extractBonusFromPlain(plain, bonusRegex string) (float64, bool) {
+	if plain == "" || strings.TrimSpace(bonusRegex) == "" {
+		return 0, false
+	}
+	bonusRe := regexp.MustCompile(`(?i)(?:` + bonusRegex + `)\]?\s*(?:\[[^\[\]\r\n]{1,32}\])?\s*[:：]?\s*([\d,]+(?:\.\d+)?)`)
+	for _, m := range bonusRe.FindAllStringSubmatchIndex(plain, 16) {
+		if len(m) < 4 {
+			continue
+		}
+		// 排除「做种积分 / 保种积分 / seeding bonus」前缀误匹配
+		prefixStart := max(0, m[0]-16)
+		prefix := strings.ToLower(plain[prefixStart:m[0]])
+		if strings.HasSuffix(prefix, "做种") || strings.HasSuffix(prefix, "做種") ||
+			strings.HasSuffix(prefix, "保种") || strings.HasSuffix(prefix, "保種") ||
+			strings.HasSuffix(strings.TrimSpace(prefix), "seeding") {
+			continue
+		}
+		between := strings.ToLower(plain[m[0]:m[2]])
+		if strings.Contains(between, "收件箱") || strings.Contains(between, "inbox") ||
+			strings.Contains(between, "短讯") || strings.Contains(between, "短訊") ||
+			strings.Contains(between, "上传") || strings.Contains(between, "下载") {
+			continue
+		}
+		numStr := plain[m[2]:m[3]]
+		after := plain[m[3]:min(len(plain), m[3]+32)]
+		if reBadBonusSuffix.MatchString(after) {
+			continue
+		}
+		if v, err := strconv.ParseFloat(strings.ReplaceAll(numStr, ",", ""), 64); err == nil {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func extractBonusFromDetailsTable(rawHTML, bonusRegex, labelHint string) (float64, bool) {
+	if rawHTML == "" {
+		return 0, false
+	}
+	var kwRe *regexp.Regexp
+	if strings.TrimSpace(bonusRegex) != "" {
+		kwRe = regexp.MustCompile(`(?i)^(?:` + bonusRegex + `)$`)
+	}
+	hintLow := strings.ToLower(strings.TrimSpace(strings.TrimRight(labelHint, ":：")))
+	for _, rm := range reNexusTableRow.FindAllStringSubmatch(rawHTML, -1) {
+		cells := reNexusTableCell.FindAllStringSubmatch(rm[1], -1)
+		if len(cells) < 2 {
+			continue
+		}
+		label := strings.TrimSpace(strings.TrimRight(htmlToPlainTextOnly(cells[0][2]), ":："))
+		if label == "" || isNonBonusColorLabel(label) {
+			continue
+		}
+		valHTML := cells[1][2]
+		valPlain := strings.TrimSpace(htmlToPlainTextOnly(valHTML))
+		if valPlain == "" {
+			continue
+		}
+		labelMatch := (hintLow != "" && strings.EqualFold(label, hintLow)) ||
+			(kwRe != nil && kwRe.MatchString(label)) ||
+			reMyBonusLink.MatchString(rm[1])
+		if !labelMatch {
+			continue
+		}
+		if nm := reLeadingNumber.FindStringSubmatchIndex(valPlain); len(nm) >= 4 {
+			after := valPlain[nm[3]:]
+			if !reBadBonusSuffix.MatchString(after) {
+				if v, err := strconv.ParseFloat(strings.ReplaceAll(valPlain[nm[2]:nm[3]], ",", ""), 64); err == nil {
+					return v, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func isSeedingArrowImg(attrs map[string]string) bool {
+	if hasCSSClass(attrs["class"], "arrowup") {
+		return true
+	}
+	src := strings.ToLower(attrs["src"])
+	if strings.Contains(src, "arrowup") {
+		return true
+	}
+	for _, k := range []string{"alt", "title"} {
+		v := strings.ToLower(strings.TrimSpace(attrs[k]))
+		if v == "" {
+			continue
+		}
+		if strings.Contains(v, "积分") || strings.Contains(v, "積分") || strings.Contains(v, "bonus") ||
+			strings.Contains(v, "体积") || strings.Contains(v, "體積") || strings.Contains(v, "size") ||
+			strings.Contains(v, "上传量") || strings.Contains(v, "上傳量") {
+			continue
+		}
+		switch {
+		case strings.Contains(v, "torrents seeding"),
+			strings.Contains(v, "当前做种"), strings.Contains(v, "當前做種"),
+			strings.Contains(v, "做种中"), strings.Contains(v, "做種中"),
+			strings.Contains(v, "做种数"), strings.Contains(v, "做種數"),
+			v == "seeding", v == "active seeding":
+			return true
+		}
+	}
+	return false
+}
+
+func isLeechingArrowImg(attrs map[string]string) bool {
+	if hasCSSClass(attrs["class"], "arrowdown") {
+		return true
+	}
+	src := strings.ToLower(attrs["src"])
+	if strings.Contains(src, "arrowdown") {
+		return true
+	}
+	for _, k := range []string{"alt", "title"} {
+		v := strings.ToLower(strings.TrimSpace(attrs[k]))
+		if v == "" {
+			continue
+		}
+		if strings.Contains(v, "下载量") || strings.Contains(v, "下載量") ||
+			strings.Contains(v, "downloaded") || strings.Contains(v, "size") {
+			continue
+		}
+		switch {
+		case strings.Contains(v, "torrents leeching"),
+			strings.Contains(v, "当前下载"), strings.Contains(v, "當前下載"),
+			strings.Contains(v, "下载中"), strings.Contains(v, "下載中"),
+			strings.Contains(v, "下载数"), strings.Contains(v, "下載數"),
+			v == "leeching", v == "active leeching":
+			return true
+		}
+	}
+	return false
+}
+
+// extractActiveArrowCountsFromHTML 解析用户栏中活跃做种/下载图标后的数字，
+// 兼容 src="pic/trans.gif" + class="arrowup"/"arrowdown" / title="当前做种"/"当前下载" 以及 /pic/arrowup.gif 等变体。
+func extractActiveArrowCountsFromHTML(userbarHTML string) (seeding int, gotSeeding bool, leeching int, gotLeeching bool) {
+	if userbarHTML == "" {
+		return 0, false, 0, false
+	}
+	scanSnippet := func(snippet string) {
+		for _, loc := range reImgTag.FindAllStringIndex(snippet, 32) {
+			tag := snippet[loc[0]:loc[1]]
+			attrs := parseHTMLTagAttrs(tag)
+			seedHit := !gotSeeding && isSeedingArrowImg(attrs)
+			leechHit := !gotLeeching && isLeechingArrowImg(attrs)
+			if !seedHit && !leechHit {
+				continue
+			}
+			tailEnd := min(len(snippet), loc[1]+140)
+			tail := snippet[loc[1]:tailEnd]
+			if bLoc := reBonusBoundary.FindStringIndex(tail); bLoc != nil {
+				tail = tail[:bLoc[0]]
+			}
+			if nm := reArrowTailNum.FindStringSubmatchIndex(tail); len(nm) >= 4 {
+				after := tail[nm[3]:min(len(tail), nm[3]+24)]
+				if reBadNumberSuffix.MatchString(after) {
+					continue
+				}
+				if val, err := strconv.Atoi(strings.ReplaceAll(tail[nm[2]:nm[3]], ",", "")); err == nil {
+					if seedHit {
+						seeding = val
+						gotSeeding = true
+					} else if leechHit {
+						leeching = val
+						gotLeeching = true
+					}
+				}
+			}
+			if gotSeeding && gotLeeching {
+				return
+			}
+		}
+	}
+
+	// 优先从「当前活动 / color_active」锚点之后扫描，避免命中用户栏前部的其他箭头图标
+	if actLoc := reColorActiveMarker.FindStringIndex(userbarHTML); actLoc != nil {
+		scanSnippet(userbarHTML[actLoc[0]:])
+	}
+	if !gotSeeding || !gotLeeching {
+		scanSnippet(userbarHTML)
+	}
+	return seeding, gotSeeding, leeching, gotLeeching
+}
+
+func extractSeedingCountFromPlain(plain string, strict bool) (int, bool) {
+	if plain == "" {
+		return 0, false
+	}
+	re := reSeedingText
+	if strict {
+		re = reSeedingStrictText
+	}
+	for _, m := range re.FindAllStringSubmatchIndex(plain, 16) {
+		if len(m) < 4 {
+			continue
+		}
+		prefixStart := max(0, m[0]-12)
+		prefix := strings.ToLower(plain[prefixStart:m[0]])
+		badPrefix := false
+		for _, kw := range []string{"积极", "積極", "连续", "連續", "坚持", "堅持", "保持", "奖励", "獎勵", "累计", "累計", "平均", "禁止"} {
+			if strings.HasSuffix(prefix, kw) {
+				badPrefix = true
+				break
+			}
+		}
+		if badPrefix {
+			continue
+		}
+		after := plain[m[3]:min(len(plain), m[3]+28)]
+		if reBadNumberSuffix.MatchString(after) {
+			continue
+		}
+		if v, err := strconv.Atoi(strings.ReplaceAll(plain[m[2]:m[3]], ",", "")); err == nil {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func extractLeechingCountFromPlain(plain string) (int, bool) {
+	if plain == "" {
+		return 0, false
+	}
+	for _, m := range reLeechingText.FindAllStringSubmatchIndex(plain, 16) {
+		if len(m) < 4 {
+			continue
+		}
+		after := plain[m[3]:min(len(plain), m[3]+28)]
+		if reBadNumberSuffix.MatchString(after) {
+			continue
+		}
+		if v, err := strconv.Atoi(strings.ReplaceAll(plain[m[2]:m[3]], ",", "")); err == nil {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func extractSeedingListHrefsFromHTML(snippet string) []string {
+	if snippet == "" {
+		return nil
+	}
+	matches := reSeedingLinkHref.FindAllStringSubmatch(snippet, 4)
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if len(m) <= 2 {
+			continue
+		}
+		if href := strings.TrimSpace(html.UnescapeString(firstNonEmpty(m[1], m[2]))); href != "" {
+			out = append(out, href)
+		}
+	}
+	return out
 }
 
 type htmlUserDataParser struct {
@@ -1608,6 +2662,11 @@ type htmlUserDataParser struct {
 func (p *htmlUserDataParser) Schema() string { return p.schemaName }
 
 func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*SiteUserData, error) {
+	ud, _, err := p.parseHTMLWithMeta(body, site, "")
+	return ud, err
+}
+
+func (p *htmlUserDataParser) parseHTMLWithMeta(body []byte, site *ResolvedSite, bonusLabelHint string) (*SiteUserData, htmlParseMeta, error) {
 	siteEnc := ""
 	if site != nil {
 		siteEnc = site.Def.Encoding
@@ -1640,8 +2699,8 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 		out.SiteName = firstNonEmpty(site.Runtime.Name, site.Def.Name)
 	}
 
-	// 优先解析新版 NexusPHP / Audiences 顶部栏结构化属性（避免标签剥离导致上传/下载归零及页面正文数字误污染爆米花/做种数）
 	var (
+		meta        htmlParseMeta
 		gotUpload   bool
 		gotDownload bool
 		gotRatio    bool
@@ -1649,6 +2708,11 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 		gotSeeding  bool
 		gotLeeching bool
 	)
+	if userbarHTML != "" {
+		meta.seedingListHrefs = extractSeedingListHrefsFromHTML(userbarHTML)
+	}
+
+	// 优先解析新版现代化顶部用户栏结构化属性（避免标签剥离导致上传/下载归零及页面正文数字误污染魔力/做种数）
 	if m := reDataUploaderUID.FindStringSubmatch(rawHTML); len(m) > 1 {
 		out.UserID = strings.TrimSpace(m[1])
 	}
@@ -1700,39 +2764,83 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 		}
 	}
 	if !gotSeeding {
-		if m := reMyTorrentSeeding.FindStringSubmatch(rawHTML); len(m) > 1 {
+		targetHTML := userbarHTML
+		if targetHTML == "" {
+			targetHTML = rawHTML
+		}
+		if m := reMyTorrentSeeding.FindStringSubmatch(targetHTML); len(m) > 1 {
 			out.Seeding, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
 			gotSeeding = true
-		} else if userbarHTML != "" {
-			if m := reTTGArrowSeeding.FindStringSubmatch(userbarHTML); len(m) > 1 {
+		} else if targetHTML != rawHTML {
+			if m := reMyTorrentSeeding.FindStringSubmatch(rawHTML); len(m) > 1 {
 				out.Seeding, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
 				gotSeeding = true
 			}
 		}
 	}
 	if !gotLeeching {
-		if m := reMyTorrentLeeching.FindStringSubmatch(rawHTML); len(m) > 1 {
+		targetHTML := userbarHTML
+		if targetHTML == "" {
+			targetHTML = rawHTML
+		}
+		if m := reMyTorrentLeeching.FindStringSubmatch(targetHTML); len(m) > 1 {
 			out.Leeching, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
 			gotLeeching = true
-		} else if userbarHTML != "" {
-			if m := reTTGArrowLeeching.FindStringSubmatch(userbarHTML); len(m) > 1 {
+		} else if targetHTML != rawHTML {
+			if m := reMyTorrentLeeching.FindStringSubmatch(rawHTML); len(m) > 1 {
 				out.Leeching, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
 				gotLeeching = true
 			}
 		}
 	}
-
-	if out.UserID == "" {
-		if m := reUserIDHref.FindStringSubmatch(rawHTML); len(m) > 1 {
-			out.UserID = m[1]
+	if (!gotSeeding || !gotLeeching) && userbarHTML != "" {
+		arrowSeed, okSeed, arrowLeech, okLeech := extractActiveArrowCountsFromHTML(userbarHTML)
+		if !gotSeeding && okSeed {
+			out.Seeding = arrowSeed
+			gotSeeding = true
+		}
+		if !gotLeeching && okLeech {
+			out.Leeching = arrowLeech
+			gotLeeching = true
 		}
 	}
-	if out.Username == "" {
+
+	// 优先在用户栏切片内提取当前用户的 UserID 与 Username，避免正文种子列表/榜单中其他用户链接污染
+	if out.UserID == "" || out.Username == "" {
 		if userbarHTML != "" {
-			out.Username = extractCleanUsernameFromHTML(userbarHTML)
+			ubUID, ubName := extractUserIdentityFromHTML(userbarHTML, out.UserID)
+			if out.UserID == "" && ubUID != "" {
+				out.UserID = ubUID
+			}
+			if out.Username == "" && ubName != "" {
+				out.Username = ubName
+			}
 		}
-		if out.Username == "" {
-			out.Username = extractCleanUsernameFromHTML(rawHTML)
+		if out.Username == "" && out.UserID != "" {
+			// 用户栏仅含带 UID 的统计链接、用户名链接在用户栏外侧时，按已确认 UID 精准定位用户名
+			if _, matchedName := extractUserIdentityFromHTML(rawHTML, out.UserID); matchedName != "" {
+				out.Username = matchedName
+			}
+		}
+		if out.UserID == "" || out.Username == "" {
+			if userbarHTML == "" {
+				rawUID, rawName := extractUserIdentityFromHTML(rawHTML, out.UserID)
+				if out.UserID == "" && rawUID != "" {
+					out.UserID = rawUID
+				}
+				if out.Username == "" && rawName != "" {
+					out.Username = rawName
+				}
+			} else if out.UserID == "" {
+				// 有用户栏但用户栏未命中 UID 时谨慎回退整页
+				rawUID, rawName := extractUserIdentityFromHTML(rawHTML, "")
+				if rawUID != "" {
+					out.UserID = rawUID
+				}
+				if out.Username == "" && rawName != "" {
+					out.Username = rawName
+				}
+			}
 		}
 	}
 	if !gotUpload {
@@ -1769,21 +2877,77 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 	}
 
 	if !gotBonus {
-		bonusRe := regexp.MustCompile(`(?i)(?:` + p.bonusRegex + `)\]?\s*(?:\[[^\]]*\])?\s*[:：]?\s*([\d,.]+)`)
-		if m := findMetric(bonusRe); len(m) > 1 {
-			out.Bonus, _ = strconv.ParseFloat(strings.ReplaceAll(m[1], ",", ""), 64)
+		// 1. 优先从用户栏解析标准 NexusPHP color_bonus 结构（天然支持任意自定义魔力货币名）
+		if userbarHTML != "" {
+			if v, hint, ok := extractColorBonusFromHTML(userbarHTML); ok {
+				out.Bonus = v
+				meta.bonusLabelHint = hint
+				gotBonus = true
+			} else if hint != "" {
+				meta.bonusLabelHint = hint
+			}
+		}
+	}
+	if !gotBonus {
+		// 2. 在用户栏内执行严格文本回退（存在用户栏时不回退正文 fullPlain 防止误抓收件箱/公告数字）
+		if userbarPlain != "" {
+			if v, ok := extractBonusFromPlain(userbarPlain, p.bonusRegex); ok {
+				out.Bonus = v
+				gotBonus = true
+			}
+		}
+	}
+	if !gotBonus {
+		// 3. 检查详情页标准双列表格（兼容 userdetails.php 含自定义货币名或 mybonus.php 链接）
+		hint := firstNonEmpty(meta.bonusLabelHint, bonusLabelHint)
+		if v, ok := extractBonusFromDetailsTable(rawHTML, p.bonusRegex, hint); ok {
+			out.Bonus = v
+			gotBonus = true
+		}
+	}
+	if !gotBonus && userbarHTML == "" {
+		// 4. 无用户栏页面（如精简模板或详情页）最后尝试整页 color_bonus 与严格文本回退
+		if v, hint, ok := extractColorBonusFromHTML(rawHTML); ok {
+			out.Bonus = v
+			if meta.bonusLabelHint == "" {
+				meta.bonusLabelHint = hint
+			}
+			gotBonus = true
+		} else if v, ok := extractBonusFromPlain(fullPlain, p.bonusRegex); ok {
+			out.Bonus = v
+			gotBonus = true
 		}
 	}
 	if !gotSeeding {
-		if m := findMetric(reSeedingText); len(m) > 1 {
-			out.Seeding, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+		// 存在用户栏时仅在用户栏内文本回退，禁止回退整页 fullPlain 误抓公告中的「做种积分/做种时间/积极做种」数字
+		if userbarPlain != "" {
+			if v, ok := extractSeedingCountFromPlain(userbarPlain, false); ok {
+				out.Seeding = v
+				gotSeeding = true
+			}
+		} else {
+			if v, ok := extractSeedingCountFromPlain(fullPlain, true); ok {
+				out.Seeding = v
+				gotSeeding = true
+			}
 		}
 	}
 	if !gotLeeching {
-		if m := findMetric(reLeechingText); len(m) > 1 {
-			out.Leeching, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+		if userbarPlain != "" {
+			if v, ok := extractLeechingCountFromPlain(userbarPlain); ok {
+				out.Leeching = v
+				gotLeeching = true
+			}
+		} else {
+			if v, ok := extractLeechingCountFromPlain(fullPlain); ok {
+				out.Leeching = v
+				gotLeeching = true
+			}
 		}
 	}
+	meta.bonusParsed = gotBonus
+	meta.seedingParsed = gotSeeding
+	meta.leechingParsed = gotLeeching
 	if m := findMetric(reUnreadText); len(m) > 1 {
 		out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
 	} else if userbarHTML != "" && reUnreadInboxSlash.MatchString(userbarHTML) {
@@ -1810,7 +2974,7 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 			out.SeedingSize = sz
 		}
 	}
-	return out, nil
+	return out, meta, nil
 }
 
 var nexusPHPClassCSSMap = map[string]string{
@@ -2019,35 +3183,40 @@ type jsonOrHTMLUserDataParser struct {
 func (p *jsonOrHTMLUserDataParser) Schema() string { return p.schemaName }
 
 func (p *jsonOrHTMLUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*SiteUserData, error) {
+	ud, _, err := p.parseHTMLOrJSONWithMeta(body, site, "")
+	return ud, err
+}
+
+func (p *jsonOrHTMLUserDataParser) parseHTMLOrJSONWithMeta(body []byte, site *ResolvedSite, bonusLabelHint string) (*SiteUserData, htmlParseMeta, error) {
 	trimmed := strings.TrimSpace(string(body))
 	if !strings.HasPrefix(trimmed, "{") {
-		fb, err := p.fallback.ParseHTMLOrJSON(body, site)
+		fb, meta, err := p.fallback.parseHTMLWithMeta(body, site, bonusLabelHint)
 		if err != nil {
-			return fb, err
+			return fb, meta, err
 		}
 		if isEmptyUserData(fb) {
 			msg := "站点返回非 JSON 页面且未解析到有效用户数据"
 			if fb != nil {
 				fb.ErrMsg = msg
 			}
-			return fb, fmt.Errorf("%s", msg)
+			return fb, meta, fmt.Errorf("%s", msg)
 		}
-		return fb, nil
+		return fb, meta, nil
 	}
 	var root map[string]any
 	if err := json.Unmarshal(body, &root); err != nil {
-		fb, fbErr := p.fallback.ParseHTMLOrJSON(body, site)
+		fb, meta, fbErr := p.fallback.parseHTMLWithMeta(body, site, bonusLabelHint)
 		if fbErr != nil {
-			return fb, fbErr
+			return fb, meta, fbErr
 		}
 		if isEmptyUserData(fb) {
 			msg := fmt.Sprintf("解析站点 JSON 用户数据失败: %v", err)
 			if fb != nil {
 				fb.ErrMsg = msg
 			}
-			return fb, fmt.Errorf("%s", msg)
+			return fb, meta, fmt.Errorf("%s", msg)
 		}
-		return fb, nil
+		return fb, meta, nil
 	}
 
 	if apiErr := checkJSONUserDataEnvelope(p.schemaName, root); apiErr != nil {
@@ -2062,7 +3231,7 @@ func (p *jsonOrHTMLUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSi
 			out.Domain = site.Def.Domain
 			out.SiteName = firstNonEmpty(site.Runtime.Name, site.Def.Name)
 		}
-		return out, apiErr
+		return out, htmlParseMeta{}, apiErr
 	}
 
 	// 定位有效用户信息节点（兼容 {data: {...}}, {response: {...}}, {user: {...}}, 顶层）
@@ -2116,7 +3285,7 @@ func (p *jsonOrHTMLUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSi
 	out.SeedingSize = parseBytesOrNum(firstAny(countNode["seedingSize"], countNode["seeding_size"], node["seeding_size"]))
 	out.LeechingSize = parseBytesOrNum(firstAny(countNode["leechingSize"], countNode["leeching_size"], node["leeching_size"]))
 	out.MessageUnread = jsonInt(firstAny(node["unread"], node["unread_messages"], node["message_unread"], node["notifications"]))
-	return out, nil
+	return out, htmlParseMeta{}, nil
 }
 
 func parseBytesOrNum(v any) int64 {
