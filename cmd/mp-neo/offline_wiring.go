@@ -450,7 +450,118 @@ type offlineVideoCandidate struct {
 	ParentDir string
 }
 
-var errOfflineTargetCIDInvalid = errors.New("offline target_cid invalid")
+var (
+	errOfflineTargetCIDInvalid = errors.New("offline target_cid invalid")
+	errOfflineUnsafeParentDir  = errors.New("offline root resolved to unsafe shared/parent directory")
+)
+
+// defaultOfflineProtectedRootDirs 定义 115 常见的共享离线/接收根目录。
+// 仅对目录路径精确相等生效，绝不影响其下的任务专属子目录（如 /云下载/Show.S01）。
+var defaultOfflineProtectedRootDirs = []string{
+	"/",
+	"/最近接收",
+	"/云下载",
+	"/离线下载",
+}
+
+// collectOfflineProtectedDirRoots 汇总严禁作为单个离线任务整目录递归扫描的共享根目录集合。
+// 涵盖根目录、内置共享接收目录、中转前缀以及已配置 u115 目录规则的下载/媒体库根目录本身。
+func collectOfflineProtectedDirRoots(ctx context.Context, database *db.DB, stagingPrefixes []string) map[string]struct{} {
+	roots := make(map[string]struct{}, len(defaultOfflineProtectedRootDirs)+len(stagingPrefixes)+8)
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		norm := normalizeWiringCloudPath(trimmed)
+		if norm == "" {
+			return
+		}
+		roots[strings.ToLower(norm)] = struct{}{}
+	}
+	for _, p := range defaultOfflineProtectedRootDirs {
+		add(p)
+	}
+	for _, p := range stagingPrefixes {
+		add(p)
+	}
+	if database != nil {
+		if raw, ok, err := database.GetConfig(ctx, "Directories"); err == nil && ok && raw != nil {
+			if arr, isArr := raw.([]any); isArr {
+				for _, item := range arr {
+					m, isMap := item.(map[string]any)
+					if !isMap {
+						continue
+					}
+					if normalizeCloudStorageSlug(firstMapString(m, "storage", "download_storage")) == offlineTransferStorageSlug {
+						add(firstMapString(m, "download_path", "dir_src_path"))
+					}
+					if normalizeCloudStorageSlug(firstMapString(m, "library_storage", "dir_dest_storage")) == offlineTransferStorageSlug {
+						add(firstMapString(m, "library_path", "dir_dest_path"))
+					}
+				}
+			}
+		}
+	}
+	return roots
+}
+
+// isProtectedOfflineDirRoot 仅按精确路径（大小写不敏感）判断是否命中受保护的共享根目录本身。
+func isProtectedOfflineDirRoot(cloudPath string, protectedRoots map[string]struct{}) bool {
+	norm := normalizeWiringCloudPath(cloudPath)
+	if norm == "" || norm == "/" {
+		return true
+	}
+	_, ok := protectedRoots[strings.ToLower(norm)]
+	return ok
+}
+
+// isSingleVideoOfflineTaskName 判断离线任务名是否显式携带受支持的单视频文件扩展名。
+func isSingleVideoOfflineTaskName(taskName string) bool {
+	name := strings.TrimSpace(taskName)
+	if name == "" || strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	return chain.IsSupportedLocalVideoExt(path.Ext(name))
+}
+
+// dirNameMatchesSingleVideoTask 判断 115 目录名是否与单文件任务名匹配（允许同名目录或去后缀包裹目录）。
+func dirNameMatchesSingleVideoTask(dirName, taskName string) bool {
+	dn := strings.TrimSpace(dirName)
+	tn := strings.TrimSpace(taskName)
+	if dn == "" || tn == "" {
+		return false
+	}
+	if strings.EqualFold(dn, tn) {
+		return true
+	}
+	stem := strings.TrimSuffix(tn, path.Ext(tn))
+	return stem != "" && strings.EqualFold(dn, stem)
+}
+
+// checkUnsafeOfflineDirWalk 在进入递归扫描目录前的终极 Fail-Closed 护栏，
+// 防止因 115 返回共享保存目录 CID（如 file_id == wp_path_id）导致将目录内其他无关影片整目录误整理。
+func checkUnsafeOfflineDirWalk(rootItem *cloud115.FileItem, rec cloud115.OfflineTaskRecord, protectedRoots map[string]struct{}) string {
+	if rootItem == nil || !rootItem.IsDir {
+		return ""
+	}
+	fid := strings.TrimSpace(rootItem.FileID)
+	wp := strings.TrimSpace(rec.WPPathID)
+	normPath := normalizeWiringCloudPath(rootItem.Path)
+	if fid == "" || fid == "0" || normPath == "" || normPath == "/" {
+		return fmt.Sprintf("115 离线目录安全护栏拦截：目录(%s, file_id=%s)指向根路径或无效 CID，已禁止整目录遍历", normPath, fid)
+	}
+	if wp != "" && wp != "0" && fid == wp {
+		return fmt.Sprintf("115 离线目录安全护栏拦截：file_id(%s) 与保存目录 wp_path_id 相同(%s)，已禁止整目录遍历", fid, normPath)
+	}
+	if isProtectedOfflineDirRoot(normPath, protectedRoots) {
+		return fmt.Sprintf("115 离线目录安全护栏拦截：目录 %s 为共享下载/中转/媒体库根目录，已禁止整目录遍历", normPath)
+	}
+	if isSingleVideoOfflineTaskName(rec.Name) && !dirNameMatchesSingleVideoTask(rootItem.Name, rec.Name) {
+		return fmt.Sprintf("115 离线目录安全护栏拦截：单文件任务(%s)解析为无关目录 %s，已禁止整目录遍历", strings.TrimSpace(rec.Name), normPath)
+	}
+	return ""
+}
 
 // parsePositiveCloud115CID 校验非根正整数 115 目录 CID（拒绝空值、"0"、负数及非数字）。
 func parsePositiveCloud115CID(raw string) (string, bool) {
@@ -547,10 +658,21 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 		return recordOfflineTransferFailure(ctx, deps, rec, "整理引擎未就绪")
 	}
 
-	rootItem, parentCID, lookupErr := resolveOfflineRootItem(ctx, deps.Cloud115, rec)
+	protectedRoots := collectOfflineProtectedDirRoots(ctx, deps.Transfer.DB, stagingPrefixes)
+	preloadedDirEntries := make(map[string][]cloud115.FileItem)
+	rootItem, parentCID, lookupErr := resolveOfflineRootItem(ctx, deps.Cloud115, rec, protectedRoots, preloadedDirEntries)
 	if lookupErr != nil {
 		if isCloud115GuardError(lookupErr) {
 			return "deferred"
+		}
+		if errors.Is(lookupErr, errOfflineUnsafeParentDir) {
+			if deps.Logger != nil {
+				deps.Logger.WarnContext(ctx, "115 离线落地定位触发共享父目录安全护栏，已安全跳过",
+					"mode", "offline_transfer", "hash", rec.InfoHash, "task_name", rec.Name,
+					"file_id", rec.FileID, "wp_path_id", rec.WPPathID, "error", lookupErr.Error())
+			}
+			_, _ = deps.Cloud115.UpdateOfflineTaskState(ctx, rec.InfoHash, "skipped", lookupErr.Error(), false)
+			return "skipped"
 		}
 		return recordOfflineTransferFailure(ctx, deps, rec, "定位离线落地路径失败: "+lookupErr.Error())
 	}
@@ -559,7 +681,6 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 		return "skipped"
 	}
 
-	preloadedDirEntries := make(map[string][]cloud115.FileItem)
 	var candidates []offlineVideoCandidate
 	var skippedBlurays int
 	var excludedByWords int
@@ -572,6 +693,15 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 	}
 
 	if rootItem.IsDir {
+		if guardReason := checkUnsafeOfflineDirWalk(rootItem, rec, protectedRoots); guardReason != "" {
+			if deps.Logger != nil {
+				deps.Logger.WarnContext(ctx, "115 离线整理触发遍历前共享目录安全护栏，已拒绝整目录扫描",
+					"mode", "offline_transfer", "hash", rec.InfoHash, "task_name", rec.Name,
+					"file_id", rootItem.FileID, "wp_path_id", rec.WPPathID, "path", rootItem.Path, "reason", guardReason)
+			}
+			_, _ = deps.Cloud115.UpdateOfflineTaskState(ctx, rec.InfoHash, "skipped", guardReason, false)
+			return "skipped"
+		}
 		rawList, bdSkipped, walkErr := walkCloud115OfflineVideoFiles(ctx, deps.Cloud115, rootItem.FileID, rootItem.Path, preloadedDirEntries)
 		if walkErr != nil {
 			if isCloud115GuardError(walkErr) {
@@ -605,8 +735,10 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 		}
 		parentDir := normalizeWiringCloudPath(path.Dir(rootItem.Path))
 		if parentCID != "" && parentCID != "0" {
-			if entries, lerr := deps.Cloud115.ListDirLimited(ctx, domain.QoSP1Transfer, parentCID, parentDir, maxOfflineDirExpandFiles); lerr == nil {
-				preloadedDirEntries[parentDir] = entries
+			if _, alreadyLoaded := preloadedDirEntries[parentDir]; !alreadyLoaded {
+				if entries, lerr := deps.Cloud115.ListDirLimited(ctx, domain.QoSP1Transfer, parentCID, parentDir, maxOfflineDirExpandFiles); lerr == nil {
+					preloadedDirEntries[parentDir] = entries
+				}
 			}
 		}
 		candidates = append(candidates, offlineVideoCandidate{
@@ -787,8 +919,149 @@ func recordOfflineTransferFailure(ctx context.Context, deps offlineSyncJobDeps, 
 	return "deferred"
 }
 
-func resolveOfflineRootItem(ctx context.Context, cli *cloud115.Client, rec cloud115.OfflineTaskRecord) (*cloud115.FileItem, string, error) {
-	if fid := strings.TrimSpace(rec.FileID); fid != "" && fid != "0" {
+// locateOfflineEntryInParentDir 在已识别为父保存目录（如 /最近接收、/云下载）的目录内，
+// 严格按离线任务名精准定位单任务产物（单文件或专属子目录），绝不将整个父目录作为任务产物返回。
+func locateOfflineEntryInParentDir(
+	ctx context.Context,
+	cli *cloud115.Client,
+	parentCID string,
+	parentPath string,
+	taskName string,
+	protectedRoots map[string]struct{},
+	preloadedDirEntries map[string][]cloud115.FileItem,
+	fromUnsafeParent bool,
+) (*cloud115.FileItem, string, error) {
+	normParent := normalizeWiringCloudPath(parentPath)
+	parentCID = strings.TrimSpace(parentCID)
+	if parentCID == "" || parentCID == "0" || normParent == "" || normParent == "/" {
+		return nil, "", fmt.Errorf("%w: 父目录路径(%s)或 CID(%s)无效，拒绝回退扫描", errOfflineUnsafeParentDir, normParent, parentCID)
+	}
+
+	wantName := strings.TrimSpace(taskName)
+	if wantName == "" || wantName == "." || wantName == ".." || strings.ContainsAny(wantName, `/\`) {
+		return nil, "", fmt.Errorf("%w: 115 返回共享父目录 %s，且离线任务名(%q)无法精确定位子项，为防误整理目录内其他文件已安全跳过", errOfflineUnsafeParentDir, normParent, wantName)
+	}
+
+	entries, err := cli.ListDirLimited(ctx, domain.QoSP1Transfer, parentCID, normParent, maxOfflineDirExpandFiles)
+	if err != nil {
+		return nil, "", err
+	}
+	if preloadedDirEntries != nil {
+		preloadedDirEntries[normParent] = entries
+	}
+
+	pickMatched := func(items []cloud115.FileItem) (*cloud115.FileItem, bool, error) {
+		var exact, fold []cloud115.FileItem
+		seenExact := make(map[string]struct{})
+		seenFold := make(map[string]struct{})
+		for _, ent := range items {
+			entName := strings.TrimSpace(ent.Name)
+			if entName == "" {
+				entName = path.Base(normalizeWiringCloudPath(ent.Path))
+			}
+			entID := strings.TrimSpace(ent.FileID)
+			if entName == "" || entID == "" || entID == "0" || entID == parentCID {
+				continue
+			}
+			if entName == wantName {
+				if _, dup := seenExact[entID]; !dup {
+					seenExact[entID] = struct{}{}
+					exact = append(exact, ent)
+				}
+			} else if strings.EqualFold(entName, wantName) {
+				if _, dup := seenFold[entID]; !dup {
+					seenFold[entID] = struct{}{}
+					fold = append(fold, ent)
+				}
+			}
+		}
+		candidates := exact
+		if len(candidates) == 0 {
+			candidates = fold
+		}
+		if len(candidates) == 0 {
+			return nil, false, nil
+		}
+		if len(candidates) > 1 && isSingleVideoOfflineTaskName(wantName) {
+			var filesOnly []cloud115.FileItem
+			for _, c := range candidates {
+				if !c.IsDir {
+					filesOnly = append(filesOnly, c)
+				}
+			}
+			if len(filesOnly) == 1 {
+				candidates = filesOnly
+			}
+		}
+		if len(candidates) > 1 {
+			return nil, true, fmt.Errorf("%w: 父目录 %s 下存在 %d 个同名子项(%q)，存在歧义已安全跳过", errOfflineUnsafeParentDir, normParent, len(candidates), wantName)
+		}
+		picked := candidates[0]
+		pickedName := strings.TrimSpace(picked.Name)
+		if pickedName == "" {
+			pickedName = wantName
+		}
+		pickedPath := normalizeWiringCloudPath(path.Join(normParent, pickedName))
+		if pickedPath == "" || pickedPath == "/" || strings.EqualFold(pickedPath, normParent) {
+			return nil, true, fmt.Errorf("%w: 定位到的子项路径异常(%s)", errOfflineUnsafeParentDir, pickedPath)
+		}
+		picked.Storage = offlineTransferStorageSlug
+		picked.Name = pickedName
+		picked.Path = pickedPath
+		if picked.IsDir && isProtectedOfflineDirRoot(picked.Path, protectedRoots) {
+			return nil, true, fmt.Errorf("%w: 定位到的子目录 %s 命中受保护共享根目录，已安全跳过", errOfflineUnsafeParentDir, picked.Path)
+		}
+		return &picked, true, nil
+	}
+
+	if picked, found, matchErr := pickMatched(entries); matchErr != nil {
+		return nil, "", matchErr
+	} else if found && picked != nil {
+		return picked, parentCID, nil
+	}
+
+	// 父目录未返回项或命中列举上限截断时，补充一次按精确路径查询兜底（仅接受明确子项）
+	if len(entries) == 0 || len(entries) >= maxOfflineDirExpandFiles {
+		candidatePath := normalizeWiringCloudPath(path.Join(normParent, wantName))
+		item, serr := cli.GetItemStrict(ctx, candidatePath)
+		if serr != nil {
+			return nil, "", serr
+		}
+		if item != nil {
+			itemID := strings.TrimSpace(item.FileID)
+			itemPath := normalizeWiringCloudPath(item.Path)
+			if itemID == "" || itemID == "0" || itemID == parentCID || itemPath == "" || itemPath == "/" || strings.EqualFold(itemPath, normParent) {
+				return nil, "", fmt.Errorf("%w: 精确路径查询(%s)返回了父目录本身或无效节点，已安全跳过", errOfflineUnsafeParentDir, candidatePath)
+			}
+			if item.IsDir && isProtectedOfflineDirRoot(itemPath, protectedRoots) {
+				return nil, "", fmt.Errorf("%w: 精确路径查询(%s)命中受保护共享根目录，已安全跳过", errOfflineUnsafeParentDir, itemPath)
+			}
+			item.Path = itemPath
+			if strings.TrimSpace(item.Name) == "" {
+				item.Name = path.Base(itemPath)
+			}
+			return item, parentCID, nil
+		}
+	}
+
+	if fromUnsafeParent {
+		return nil, "", fmt.Errorf("%w: 115 返回的 file_id 指向共享父目录 %s，且目录内未找到名为 %q 的目标子项，为防误整理目录内其他文件已安全跳过", errOfflineUnsafeParentDir, normParent, wantName)
+	}
+	return nil, "", nil
+}
+
+func resolveOfflineRootItem(
+	ctx context.Context,
+	cli *cloud115.Client,
+	rec cloud115.OfflineTaskRecord,
+	protectedRoots map[string]struct{},
+	preloadedDirEntries map[string][]cloud115.FileItem,
+) (*cloud115.FileItem, string, error) {
+	fid := strings.TrimSpace(rec.FileID)
+	wp := strings.TrimSpace(rec.WPPathID)
+	taskName := strings.TrimSpace(rec.Name)
+
+	if fid != "" && fid != "0" {
 		info, err := cli.GetInfoByID(ctx, domain.QoSP1Transfer, fid)
 		if err != nil {
 			return nil, "", err
@@ -796,6 +1069,7 @@ func resolveOfflineRootItem(ctx context.Context, cli *cloud115.Client, rec cloud
 		if info == nil {
 			return nil, "", nil
 		}
+		isDir := strings.TrimSpace(info.FileCategory.String()) == "0"
 		var segs []string
 		var parentCID string
 		for _, p := range info.Paths {
@@ -807,17 +1081,31 @@ func resolveOfflineRootItem(ctx context.Context, cli *cloud115.Client, rec cloud
 				segs = append(segs, strings.TrimSpace(p.Name))
 			}
 		}
+		// 目录节点严禁用 rec.Name 冒充目录名，避免掩盖共享父目录或绕过单文件目录名校验
 		name := strings.TrimSpace(info.FileName)
-		if name == "" {
-			name = strings.TrimSpace(rec.Name)
+		if name == "" && !isDir {
+			name = taskName
 		}
 		if name != "" {
 			segs = append(segs, name)
 		}
-		fullPath := "/" + strings.Join(segs, "/")
-		fullPath = normalizeWiringCloudPath(fullPath)
+		fullPath := normalizeWiringCloudPath("/" + strings.Join(segs, "/"))
+		resolvedID := firstNonEmptyWiring(strings.TrimSpace(info.FileID.String()), fid)
+
+		if isDir {
+			sameAsWP := wp != "" && wp != "0" && (fid == wp || resolvedID == wp)
+			hitProtectedRoot := isProtectedOfflineDirRoot(fullPath, protectedRoots)
+			singleFileDirMismatch := isSingleVideoOfflineTaskName(taskName) && !dirNameMatchesSingleVideoTask(info.FileName, taskName)
+			if sameAsWP || hitProtectedRoot || singleFileDirMismatch {
+				return locateOfflineEntryInParentDir(ctx, cli, resolvedID, fullPath, taskName, protectedRoots, preloadedDirEntries, true)
+			}
+		}
+
 		if fullPath == "" || fullPath == "/" {
 			return nil, "", fmt.Errorf("无法从 115 元数据还原有效路径(file_id=%s)", fid)
+		}
+		if !isDir && (parentCID == "" || parentCID == "0") && wp != "" && wp != "0" && wp != resolvedID {
+			parentCID = wp
 		}
 		sz := parseOfflineAnyInt64(info.SizeByte)
 		if sz <= 0 {
@@ -825,18 +1113,21 @@ func resolveOfflineRootItem(ctx context.Context, cli *cloud115.Client, rec cloud
 		}
 		return &cloud115.FileItem{
 			Storage:  offlineTransferStorageSlug,
-			FileID:   firstNonEmptyWiring(strings.TrimSpace(info.FileID.String()), fid),
+			FileID:   resolvedID,
 			PickCode: strings.TrimSpace(info.PickCode),
 			Name:     name,
 			Path:     fullPath,
 			Size:     sz,
 			SHA1:     strings.TrimSpace(info.SHA1),
-			IsDir:    info.FileCategory.String() == "0",
+			IsDir:    isDir,
 		}, parentCID, nil
 	}
 
-	// 兜底：无 file_id 时尝试基于 wp_path_id + name 还原路径查询一次
-	if wp := strings.TrimSpace(rec.WPPathID); wp != "" && wp != "0" && strings.TrimSpace(rec.Name) != "" {
+	// 兜底：无 file_id 时基于 wp_path_id + name 在父目录内精确查找目标子项
+	if wp != "" && wp != "0" {
+		if taskName == "" {
+			return nil, "", fmt.Errorf("%w: 离线任务缺少 file_id 且任务名为空，拒绝按父目录 wp_path_id(%s) 扫描", errOfflineUnsafeParentDir, wp)
+		}
 		parentInfo, err := cli.GetInfoByID(ctx, domain.QoSP1Transfer, wp)
 		if err != nil {
 			return nil, "", err
@@ -854,12 +1145,8 @@ func resolveOfflineRootItem(ctx context.Context, cli *cloud115.Client, rec cloud
 		if pn := strings.TrimSpace(parentInfo.FileName); pn != "" {
 			segs = append(segs, pn)
 		}
-		candidatePath := normalizeWiringCloudPath("/" + strings.Join(append(segs, strings.TrimSpace(rec.Name)), "/"))
-		item, err := cli.GetItemStrict(ctx, candidatePath)
-		if err != nil {
-			return nil, "", err
-		}
-		return item, wp, nil
+		parentPath := normalizeWiringCloudPath("/" + strings.Join(segs, "/"))
+		return locateOfflineEntryInParentDir(ctx, cli, wp, parentPath, taskName, protectedRoots, preloadedDirEntries, false)
 	}
 	return nil, "", nil
 }

@@ -773,3 +773,487 @@ func TestCloud115OfflineSync_SingleFileExcludedAfterCompanionListMarksSkipped(t 
 		t.Fatalf("skipped 原因应明确说明命中屏蔽词过滤，实际=%q", row.LastError)
 	}
 }
+
+func TestCloud115OfflineSync_FileIDEqualsWPPathIDOnlyTransfersExactSingleFile(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeOfflineCloudServer()
+	database, _, deps, _ := setupOfflineWiringFixture(t, fake)
+
+	_ = database.SetConfig(ctx, "Directories", []any{
+		map[string]any{
+			"name":                    "115 电影库",
+			"storage":                 "u115",
+			"download_path":           "/最近接收",
+			"media_type":              "电影",
+			"library_storage":         "u115",
+			"library_path":            "/media/Movie",
+			"monitor_type":            "downloader",
+			"library_type_folder":     false,
+			"library_category_folder": false,
+		},
+		map[string]any{
+			"name":                    "115 剧集库",
+			"storage":                 "u115",
+			"download_path":           "/最近接收",
+			"media_type":              "电视剧",
+			"library_storage":         "u115",
+			"library_path":            "/media/TV",
+			"monitor_type":            "downloader",
+			"library_type_folder":     false,
+			"library_category_folder": false,
+		},
+	})
+
+	// 100% 复现生产事故：单文件 ed2k 离线完成时，115 返回 file_id == wp_path_id（父共享目录 /最近接收）
+	const (
+		hashED2K     = "6030b3d680fd1195ade4e09deb67f001"
+		sharedDirCID = "3422993923003385567"
+		targetName   = "Avengers.Doomsday.2026.2160p.DCP.H265.DD5.1-BiVerse.mkv"
+	)
+	_ = database.UpsertOfflineTaskTrack(ctx, db.OfflineTaskTrackRecord{
+		StorageSlug:   "u115",
+		InfoHash:      hashED2K,
+		Name:          targetName,
+		WPPathID:      sharedDirCID,
+		Status:        "0",
+		Percent:       0,
+		TransferState: "pending",
+	})
+	fake.tasks = []map[string]any{
+		{
+			"info_hash":   hashED2K,
+			"name":        targetName,
+			"status":      2,
+			"percentDone": 100,
+			"file_id":     sharedDirCID,
+			"wp_path_id":  sharedDirCID,
+		},
+	}
+	fake.infoByID[sharedDirCID] = map[string]any{
+		"file_id":       sharedDirCID,
+		"file_name":     "最近接收",
+		"file_category": "0",
+		"paths":         []map[string]any{{"file_id": "0", "file_name": "根目录"}},
+	}
+	fake.dirChildren[sharedDirCID] = []map[string]any{
+		{"fid": "vid-target", "fn": targetName, "fc": "1", "fs": 209715200, "pc": "pc-target", "sha1": "SHA1TARGET"},
+		{"fid": "sub-target", "fn": "Avengers.Doomsday.2026.2160p.DCP.H265.DD5.1-BiVerse.zh.ass", "fc": "1", "fs": 32768, "pc": "pc-sub"},
+		{"fid": "vid-other-movie", "fn": "Avengers.Doomsday.2026.OtherRelease.mkv", "fc": "1", "fs": 209715200, "pc": "pc-other"},
+		{"fid": "dir-hayate", "fn": "旋风管家 (2007)", "fc": "0"},
+	}
+	fake.dirChildren["dir-hayate"] = []map[string]any{
+		{"fid": "vid-hayate-ep1", "fn": "旋风管家(2007)-S01E01.mkv", "fc": "1", "fs": 104857600, "pc": "pc-hayate"},
+	}
+	fake.infoByID["vid-target"] = map[string]any{
+		"file_id":       "vid-target",
+		"file_name":     targetName,
+		"file_category": "1",
+		"pick_code":     "pc-target",
+		"size_byte":     209715200,
+		"sha1":          "SHA1TARGET",
+	}
+	fake.infoByID["sub-target"] = map[string]any{
+		"file_id":       "sub-target",
+		"file_name":     "Avengers.Doomsday.2026.2160p.DCP.H265.DD5.1-BiVerse.zh.ass",
+		"file_category": "1",
+		"pick_code":     "pc-sub",
+		"size_byte":     32768,
+	}
+
+	var sharedListCalls, hayateListCalls atomic.Int32
+	fake.onListFiles = func(cid string) {
+		if cid == sharedDirCID {
+			sharedListCalls.Add(1)
+		}
+		if cid == "dir-hayate" {
+			hayateListCalls.Add(1)
+		}
+	}
+
+	if err := runCloud115OfflineSyncJob(ctx, deps, nil); err != nil {
+		t.Fatalf("离线巡检异常: %v", err)
+	}
+
+	row, _ := database.GetOfflineTaskTrack(ctx, "u115", hashED2K)
+	if row == nil || row.TransferState != "transferred" {
+		t.Fatalf("目标单文件应精准定位并标记 transferred，实际=%+v", row)
+	}
+	if _, ok := fake.moved["vid-target"]; !ok {
+		t.Fatalf("目标单文件 vid-target 未被整理移动")
+	}
+	if _, ok := fake.moved["sub-target"]; !ok {
+		t.Fatalf("目标伴生字幕 sub-target 应复用已预加载父目录一并移动")
+	}
+	if _, ok := fake.moved["vid-other-movie"]; ok {
+		t.Fatalf("共享目录内无关电影 vid-other-movie 严禁被误整理")
+	}
+	if _, ok := fake.moved["vid-hayate-ep1"]; ok {
+		t.Fatalf("共享目录内无关子目录影片 vid-hayate-ep1 严禁被误整理")
+	}
+	if hayateListCalls.Load() != 0 {
+		t.Fatalf("绝不能递归进入共享目录下的无关子目录 dir-hayate，实际列举=%d 次", hayateListCalls.Load())
+	}
+	if sharedListCalls.Load() != 1 {
+		t.Fatalf("父目录 /最近接收 应仅列举 1 次（定位与伴生字幕复用），实际=%d 次", sharedListCalls.Load())
+	}
+}
+
+func TestCloud115OfflineSync_FileIDEqualsWPPathIDMissingTargetFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeOfflineCloudServer()
+	database, _, deps, _ := setupOfflineWiringFixture(t, fake)
+
+	_ = database.SetConfig(ctx, "Directories", []any{
+		map[string]any{
+			"name":            "115 电影库",
+			"storage":         "u115",
+			"download_path":   "/最近接收",
+			"library_storage": "u115",
+			"library_path":    "/media/Movie",
+			"monitor_type":    "downloader",
+		},
+	})
+
+	const (
+		hashMissing  = "7030b3d680fd1195ade4e09deb67f002"
+		sharedDirCID = "3422993923003385567"
+	)
+	_ = database.UpsertOfflineTaskTrack(ctx, db.OfflineTaskTrackRecord{
+		StorageSlug:   "u115",
+		InfoHash:      hashMissing,
+		Name:          "Vanished.Movie.2026.2160p.mkv",
+		WPPathID:      sharedDirCID,
+		Status:        "0",
+		Percent:       0,
+		TransferState: "pending",
+	})
+	fake.tasks = []map[string]any{
+		{
+			"info_hash":   hashMissing,
+			"name":        "Vanished.Movie.2026.2160p.mkv",
+			"status":      2,
+			"percentDone": 100,
+			"file_id":     sharedDirCID,
+			"wp_path_id":  sharedDirCID,
+		},
+	}
+	fake.infoByID[sharedDirCID] = map[string]any{
+		"file_id":       sharedDirCID,
+		"file_name":     "最近接收",
+		"file_category": "0",
+		"paths":         []map[string]any{{"file_id": "0", "file_name": "根目录"}},
+	}
+	fake.dirChildren[sharedDirCID] = []map[string]any{
+		{"fid": "vid-unrelated", "fn": "Unrelated.Film.2025.1080p.mkv", "fc": "1", "fs": 209715200, "pc": "pc-u1"},
+		{"fid": "dir-unrelated", "fn": "OtherShow.S01", "fc": "0"},
+	}
+	fake.dirChildren["dir-unrelated"] = []map[string]any{
+		{"fid": "vid-sub-unrelated", "fn": "OtherShow.S01E01.mkv", "fc": "1", "fs": 104857600, "pc": "pc-u2"},
+	}
+
+	var subDirListCalls atomic.Int32
+	fake.onListFiles = func(cid string) {
+		if cid == "dir-unrelated" {
+			subDirListCalls.Add(1)
+		}
+	}
+
+	if err := runCloud115OfflineSyncJob(ctx, deps, nil); err != nil {
+		t.Fatalf("离线巡检异常: %v", err)
+	}
+
+	row, _ := database.GetOfflineTaskTrack(ctx, "u115", hashMissing)
+	if row == nil || row.TransferState != "skipped" || row.Retries != 0 {
+		t.Fatalf("找不到精确目标子项时必须立刻 Fail-Closed 标记 skipped 且不消耗 retries，实际=%+v", row)
+	}
+	if !strings.Contains(row.LastError, "共享父目录") {
+		t.Fatalf("skipped 原因应明确提示共享父目录护栏，实际=%q", row.LastError)
+	}
+	if len(fake.moved) != 0 || len(fake.renamed) != 0 {
+		t.Fatalf("Fail-Closed 时严禁移动或改名任何无关文件: moved=%v renamed=%v", fake.moved, fake.renamed)
+	}
+	if subDirListCalls.Load() != 0 {
+		t.Fatalf("Fail-Closed 时严禁递归进入无关子目录，实际=%d", subDirListCalls.Load())
+	}
+}
+
+func TestCloud115OfflineSync_ProtectedRootAndCustomParentGuards(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("wp_path_id 缺失但 file_id 指向 /最近接收 且无任务名时 Fail-Closed 拦截", func(t *testing.T) {
+		fake := newFakeOfflineCloudServer()
+		database, _, deps, _ := setupOfflineWiringFixture(t, fake)
+		_ = database.SetConfig(ctx, "Directories", []any{
+			map[string]any{
+				"name":            "115 电影库",
+				"storage":         "u115",
+				"download_path":   "/云下载",
+				"library_storage": "u115",
+				"library_path":    "/media/Movie",
+				"monitor_type":    "downloader",
+			},
+		})
+		const h = "8030b3d680fd1195ade4e09deb67f003"
+		_ = database.UpsertOfflineTaskTrack(ctx, db.OfflineTaskTrackRecord{
+			StorageSlug:   "u115",
+			InfoHash:      h,
+			Name:          "",
+			FileID:        "cid-recent",
+			Status:        "2",
+			Percent:       100,
+			TransferState: "pending",
+		})
+		fake.infoByID["cid-recent"] = map[string]any{
+			"file_id":       "cid-recent",
+			"file_name":     "最近接收",
+			"file_category": "0",
+			"paths":         []map[string]any{{"file_id": "0", "file_name": "根目录"}},
+		}
+		fake.dirChildren["cid-recent"] = []map[string]any{
+			{"fid": "vid-other", "fn": "Innocent.Movie.2025.mkv", "fc": "1", "fs": 209715200, "pc": "pc-inn"},
+		}
+
+		outcome := processCompletedOfflineTask(ctx, deps, cloud115.OfflineTaskRecord{
+			StorageSlug: "u115",
+			InfoHash:    h,
+			Name:        "",
+			FileID:      "cid-recent",
+			WPPathID:    "",
+			Status:      2,
+			Percent:     100,
+		})
+		if outcome != "skipped" {
+			t.Fatalf("指向 /最近接收 且无任务名时必须 skipped，实际=%q", outcome)
+		}
+		if len(fake.moved) != 0 {
+			t.Fatalf("严禁移动 /最近接收 下任何无关文件: %v", fake.moved)
+		}
+	})
+
+	t.Run("wp_path_id 缺失且指向未登记自定义目录，但单文件任务名与目录名不匹配时精准下钻仅移单文件", func(t *testing.T) {
+		fake := newFakeOfflineCloudServer()
+		database, _, deps, _ := setupOfflineWiringFixture(t, fake)
+		_ = database.SetConfig(ctx, "Directories", []any{
+			map[string]any{
+				"name":                    "115 电影库",
+				"storage":                 "u115",
+				"download_path":           "/云下载",
+				"media_type":              "电影",
+				"library_storage":         "u115",
+				"library_path":            "/media/Movie",
+				"monitor_type":            "downloader",
+				"library_type_folder":     false,
+				"library_category_folder": false,
+			},
+		})
+		const h = "8030b3d680fd1195ade4e09deb67f004"
+		const targetFile = "Dune.Part.Three.2026.2160p.mkv"
+		_ = database.UpsertOfflineTaskTrack(ctx, db.OfflineTaskTrackRecord{
+			StorageSlug:   "u115",
+			InfoHash:      h,
+			Name:          targetFile,
+			FileID:        "cid-custom-inbox",
+			Status:        "2",
+			Percent:       100,
+			TransferState: "pending",
+		})
+		fake.infoByID["cid-custom-inbox"] = map[string]any{
+			"file_id":       "cid-custom-inbox",
+			"file_name":     "我的私有临时目录",
+			"file_category": "0",
+			"paths":         []map[string]any{{"file_id": "0", "file_name": "根目录"}},
+		}
+		fake.dirChildren["cid-custom-inbox"] = []map[string]any{
+			{"fid": "vid-dune3", "fn": targetFile, "fc": "1", "fs": 209715200, "pc": "pc-dune3"},
+			{"fid": "vid-bystander", "fn": "Bystander.Film.2025.1080p.mkv", "fc": "1", "fs": 209715200, "pc": "pc-by"},
+		}
+		fake.infoByID["vid-dune3"] = map[string]any{
+			"file_id":       "vid-dune3",
+			"file_name":     targetFile,
+			"file_category": "1",
+			"pick_code":     "pc-dune3",
+			"size_byte":     209715200,
+		}
+
+		outcome := processCompletedOfflineTask(ctx, deps, cloud115.OfflineTaskRecord{
+			StorageSlug: "u115",
+			InfoHash:    h,
+			Name:        targetFile,
+			FileID:      "cid-custom-inbox",
+			WPPathID:    "",
+			Status:      2,
+			Percent:     100,
+		})
+		if outcome != "transferred" {
+			t.Fatalf("自定义目录下精准定位目标单文件应 transferred，实际=%q", outcome)
+		}
+		if _, ok := fake.moved["vid-dune3"]; !ok {
+			t.Fatalf("目标单文件 vid-dune3 应被整理")
+		}
+		if _, ok := fake.moved["vid-bystander"]; ok {
+			t.Fatalf("自定义目录内无关文件 vid-bystander 严禁被误整理")
+		}
+	})
+
+	t.Run("file_id==wp_path_id 指向 /最近接收 的多文件 BT 任务精准下钻专属子目录且不误伤旁邻文件", func(t *testing.T) {
+		fake := newFakeOfflineCloudServer()
+		database, _, deps, _ := setupOfflineWiringFixture(t, fake)
+		_ = database.SetConfig(ctx, "Directories", []any{
+			map[string]any{
+				"name":                    "115 剧集库",
+				"storage":                 "u115",
+				"download_path":           "/最近接收",
+				"media_type":              "电视剧",
+				"library_storage":         "u115",
+				"library_path":            "/media/TV",
+				"monitor_type":            "downloader",
+				"library_type_folder":     false,
+				"library_category_folder": false,
+			},
+		})
+		const h = "8030b3d680fd1195ade4e09deb67f005"
+		_ = database.UpsertOfflineTaskTrack(ctx, db.OfflineTaskTrackRecord{
+			StorageSlug:   "u115",
+			InfoHash:      h,
+			Name:          "Nova.Chronicles.S01.1080p",
+			FileID:        "cid-recent",
+			WPPathID:      "cid-recent",
+			Status:        "2",
+			Percent:       100,
+			TransferState: "pending",
+		})
+		fake.infoByID["cid-recent"] = map[string]any{
+			"file_id":       "cid-recent",
+			"file_name":     "最近接收",
+			"file_category": "0",
+			"paths":         []map[string]any{{"file_id": "0", "file_name": "根目录"}},
+		}
+		fake.dirChildren["cid-recent"] = []map[string]any{
+			{"fid": "dir-nova", "fn": "Nova.Chronicles.S01.1080p", "fc": "0"},
+			{"fid": "vid-neighbor", "fn": "Neighbor.Movie.2025.1080p.mkv", "fc": "1", "fs": 209715200, "pc": "pc-nb"},
+		}
+		fake.dirChildren["dir-nova"] = []map[string]any{
+			{"fid": "vid-nova-e1", "fn": "Nova.Chronicles.S01E01.1080p.mkv", "fc": "1", "fs": 104857600, "pc": "pc-n1"},
+		}
+		fake.infoByID["vid-nova-e1"] = map[string]any{
+			"file_id":       "vid-nova-e1",
+			"file_name":     "Nova.Chronicles.S01E01.1080p.mkv",
+			"file_category": "1",
+			"pick_code":     "pc-n1",
+			"size_byte":     104857600,
+		}
+
+		outcome := processCompletedOfflineTask(ctx, deps, cloud115.OfflineTaskRecord{
+			StorageSlug: "u115",
+			InfoHash:    h,
+			Name:        "Nova.Chronicles.S01.1080p",
+			FileID:      "cid-recent",
+			WPPathID:    "cid-recent",
+			Status:      2,
+			Percent:     100,
+		})
+		if outcome != "transferred" {
+			t.Fatalf("应精准下钻子目录 Nova.Chronicles.S01.1080p 并整理成功，实际=%q", outcome)
+		}
+		if _, ok := fake.moved["vid-nova-e1"]; !ok {
+			t.Fatalf("专属子目录内正片 vid-nova-e1 应被整理")
+		}
+		if _, ok := fake.moved["vid-neighbor"]; ok {
+			t.Fatalf("/最近接收 下无关旁邻电影 vid-neighbor 严禁被误整理")
+		}
+	})
+
+	t.Run("父目录下存在多个同名不同 FileID 子项时 Fail-Closed 跳过", func(t *testing.T) {
+		fake := newFakeOfflineCloudServer()
+		database, _, deps, _ := setupOfflineWiringFixture(t, fake)
+		_ = database.SetConfig(ctx, "Directories", []any{
+			map[string]any{
+				"name":            "115 电影库",
+				"storage":         "u115",
+				"download_path":   "/最近接收",
+				"library_storage": "u115",
+				"library_path":    "/media/Movie",
+				"monitor_type":    "downloader",
+			},
+		})
+		const h = "8030b3d680fd1195ade4e09deb67f006"
+		const dupName = "Duplicate.Film.2026.mkv"
+		_ = database.UpsertOfflineTaskTrack(ctx, db.OfflineTaskTrackRecord{
+			StorageSlug:   "u115",
+			InfoHash:      h,
+			Name:          dupName,
+			FileID:        "cid-recent",
+			WPPathID:      "cid-recent",
+			Status:        "2",
+			Percent:       100,
+			TransferState: "pending",
+		})
+		fake.infoByID["cid-recent"] = map[string]any{
+			"file_id":       "cid-recent",
+			"file_name":     "最近接收",
+			"file_category": "0",
+			"paths":         []map[string]any{{"file_id": "0", "file_name": "根目录"}},
+		}
+		fake.dirChildren["cid-recent"] = []map[string]any{
+			{"fid": "vid-dup-1", "fn": dupName, "fc": "1", "fs": 209715200, "pc": "pc-d1"},
+			{"fid": "vid-dup-2", "fn": dupName, "fc": "1", "fs": 209715200, "pc": "pc-d2"},
+		}
+
+		outcome := processCompletedOfflineTask(ctx, deps, cloud115.OfflineTaskRecord{
+			StorageSlug: "u115",
+			InfoHash:    h,
+			Name:        dupName,
+			FileID:      "cid-recent",
+			WPPathID:    "cid-recent",
+			Status:      2,
+			Percent:     100,
+		})
+		if outcome != "skipped" {
+			t.Fatalf("同名歧义时必须 Fail-Closed 跳过，实际=%q", outcome)
+		}
+		if len(fake.moved) != 0 {
+			t.Fatalf("同名歧义时严禁移动任一文件: %v", fake.moved)
+		}
+	})
+}
+
+func TestCloud115OfflineSync_Status1Percent100WithParentFileIDWaitsForStatus2(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeOfflineCloudServer()
+	database, cli, _, _ := setupOfflineWiringFixture(t, fake)
+
+	const (
+		h     = "9030b3d680fd1195ade4e09deb67f007"
+		wpCID = "3422993923003385567"
+	)
+	_ = database.UpsertOfflineTaskTrack(ctx, db.OfflineTaskTrackRecord{
+		StorageSlug:   "u115",
+		InfoHash:      h,
+		Name:          "Waiting.Finish.2026.mkv",
+		WPPathID:      wpCID,
+		Status:        "1",
+		Percent:       90,
+		TransferState: "pending",
+	})
+	// status=1 且 file_id==wp_path_id（115 尚未切换至 status=2 完成态）不应提前触发整理
+	fake.tasks = []map[string]any{
+		{"info_hash": h, "name": "Waiting.Finish.2026.mkv", "status": 1, "percentDone": 100, "file_id": wpCID, "wp_path_id": wpCID},
+	}
+	ready1, err := cli.PollOfflineTasks(ctx)
+	if err != nil {
+		t.Fatalf("PollOfflineTasks 失败: %v", err)
+	}
+	if len(ready1) != 0 {
+		t.Fatalf("status=1 且 file_id==wp_path_id 时不应提前判为完成，实际 ready=%+v", ready1)
+	}
+
+	// 远端切换为 status=2 后正常就绪
+	fake.tasks[0]["status"] = 2
+	ready2, err := cli.PollOfflineTasks(ctx)
+	if err != nil {
+		t.Fatalf("第二次 PollOfflineTasks 失败: %v", err)
+	}
+	if len(ready2) != 1 || ready2[0].InfoHash != h {
+		t.Fatalf("status=2 后应进入 readyToTransfer，实际 ready=%+v", ready2)
+	}
+}

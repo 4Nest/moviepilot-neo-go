@@ -880,13 +880,14 @@ func (c *Client) adoptExistingRemoteOfflineTask(
 		Retries:     0,
 		UpdatedAt:   time.Now().UTC(),
 	}
+	hasDistinctFileID := rec.FileID != "" && (rec.WPPathID == "" || rec.FileID != rec.WPPathID)
 	switch {
 	case st == -1:
 		rec.Status = -1
 		rec.Percent = pct
 		rec.TransferState = "failed"
 		rec.LastError = parseRemoteOfflineErrorMsg(*matched)
-	case st == 2 || (pct >= 100 && rec.FileID != ""):
+	case st == 2 || (pct >= 100 && hasDistinctFileID):
 		rec.Status = 2
 		rec.Percent = 100
 		rec.TransferState = "pending"
@@ -1131,6 +1132,7 @@ func (c *Client) PollOfflineTasks(ctx context.Context) ([]OfflineTaskRecord, err
 				WPPathID:    nextWPPathID,
 			}
 			isReady := false
+			hasDistinctFileID := nextFileID != "" && (nextWPPathID == "" || nextFileID != nextWPPathID)
 			switch {
 			case st == -1:
 				upd.Status = -1
@@ -1140,7 +1142,7 @@ func (c *Client) PollOfflineTasks(ctx context.Context) ([]OfflineTaskRecord, err
 				upd.LastError = parseRemoteOfflineErrorMsg(t)
 				upd.UpdateUpdatedAt = true
 				upd.UpdatedAt = now
-			case st == 2 || (pct >= 100 && nextFileID != ""):
+			case st == 2 || (pct >= 100 && hasDistinctFileID):
 				upd.Status = 2
 				upd.Percent = 100
 				upd.TransferState = "pending"
