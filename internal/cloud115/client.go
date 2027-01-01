@@ -2326,6 +2326,7 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 	var (
 		lastErr       error
 		channelErrs   []string
+		rawErrs       []error
 		failedChannel string
 		skippedCoolCh string
 	)
@@ -2366,6 +2367,7 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 			}
 			lastErr = err
 			channelErrs = append(channelErrs, err.Error())
+			rawErrs = append(rawErrs, err)
 		case "openapi":
 			if !c.HasOpenAPIChannel() || c.qos.IsChannelCooling("openapi") {
 				if idx == 0 && c.HasOpenAPIChannel() && c.qos.IsChannelCooling("openapi") {
@@ -2397,6 +2399,7 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 			}
 			lastErr = err
 			channelErrs = append(channelErrs, err.Error())
+			rawErrs = append(rawErrs, err)
 		}
 	}
 	if lastErr != nil {
@@ -2405,7 +2408,10 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 			logger.WarnContext(ctx, "115 直链双通道解析失败",
 				"storage", c.cfg.StorageSlug, "pick_code", req.PickCode, "reason", "resolve_failed", "error", joined)
 		}
-		return nil, errors.New(joined)
+		if len(rawErrs) == 1 {
+			return nil, rawErrs[0]
+		}
+		return nil, &multiChannelResolveError{msg: joined, errs: rawErrs}
 	}
 	if lastErr == nil && c.HasCookieChannel() && c.IsCookieAuthExpired() && !c.canUseOpenAPI() {
 		return nil, ErrCookieAuthExpired
@@ -2567,7 +2573,7 @@ func (c *Client) resolveViaCookie(ctx context.Context, ck *CookieCredential, req
 		resp, err := c.httpClient.Do(httpReq)
 		if err != nil {
 			if chromeErr != nil {
-				return nil, fmt.Errorf("%v; webapi: %w", chromeErr, err)
+				return nil, fmt.Errorf("%w; webapi: %w", chromeErr, err)
 			}
 			return nil, err
 		}
@@ -2577,7 +2583,7 @@ func (c *Client) resolveViaCookie(ctx context.Context, ck *CookieCredential, req
 			if chromeErr == nil {
 				return webErr
 			}
-			return fmt.Errorf("proapi: %v; webapi: %w", chromeErr, webErr)
+			return fmt.Errorf("proapi: %w; webapi: %w", chromeErr, webErr)
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {
 			c.tripCookieDownURLGuard(ctx, ck, "Cookie 通道触发 429 限流")
