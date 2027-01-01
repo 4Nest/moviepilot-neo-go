@@ -38,8 +38,8 @@ var (
 	ErrQueueFull = errors.New("通知队列已满")
 	// ErrDispatcherClosed 表示分发器正在关闭或已停止接受新消息。
 	ErrDispatcherClosed = errors.New("通知分发器已关闭")
-	// ErrChannelNotFound 表示目标通知渠道未注册。
-	ErrChannelNotFound = errors.New("通知渠道未注册")
+	// ErrChannelNotFound 表示目标通知渠道未注册（与 L0 domain.ErrNotifyChannelNotFound 为同一哨兵实例）。
+	ErrChannelNotFound = domain.ErrNotifyChannelNotFound
 )
 
 type nonRetryableNotifyError string
@@ -1303,16 +1303,23 @@ func (d *Dispatcher) Send(ctx context.Context, msg domain.NotificationMessage) (
 
 // SendWithStats 同步发送通知消息并返回实际送达的渠道数量（供测试端点区分"全部被过滤"与"成功送达"）。
 func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationMessage) (string, int, error) {
+	id, delivered, _, err := d.SendWithDispatchStats(ctx, msg)
+	return id, delivered, err
+}
+
+// SendWithDispatchStats 同步发送通知消息，并返回实际送达的内置渠道数以及策略上是否允许交由
+// notice.message 外部转发插件承接（与 shouldDispatchNotice 判定保持完全一致）。
+func (d *Dispatcher) SendWithDispatchStats(ctx context.Context, msg domain.NotificationMessage) (string, int, bool, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return "", 0, err
+			return "", 0, false, err
 		}
 	}
 
 	d.mu.RLock()
 	if d.closed {
 		d.mu.RUnlock()
-		return "", 0, ErrDispatcherClosed
+		return "", 0, false, ErrDispatcherClosed
 	}
 	onDispatch := d.opts.OnDispatch
 	onError := d.opts.OnError
@@ -1320,7 +1327,8 @@ func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationM
 	resolver := d.adminResolver
 	targetKeys, scope, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType, msg.AdminOnly)
 	dispatchMsg := d.prepareDispatchMsgLocked(msg)
-	fireDispatch := onDispatch != nil && shouldDispatchNotice(dispatchMsg, err, scope)
+	noticeDispatchable := shouldDispatchNotice(dispatchMsg, err, scope)
+	fireDispatch := onDispatch != nil && noticeDispatchable
 	var plans []channelDeliveryPlan
 	if err == nil && len(targetKeys) > 0 {
 		plans = make([]channelDeliveryPlan, 0, len(targetKeys))
@@ -1336,13 +1344,13 @@ func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationM
 		if fireDispatch {
 			onDispatch(dispatchMsg)
 		}
-		return "", 0, err
+		return "", 0, noticeDispatchable, err
 	}
 	if len(plans) == 0 {
 		if fireDispatch {
 			onDispatch(dispatchMsg)
 		}
-		return "", 0, nil
+		return "", 0, noticeDispatchable, nil
 	}
 
 	if scope == NotificationScopeAdmin {
@@ -1369,7 +1377,7 @@ func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationM
 			plans = filtered
 		}
 		if len(plans) == 0 {
-			return "", 0, nil
+			return "", 0, false, nil
 		}
 	} else {
 		for i := range plans {
@@ -1383,9 +1391,9 @@ func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationM
 	if len(plans) == 1 && len(plans[0].msgs) == 1 {
 		id, serr := d.sendWithRetry(ctx, plans[0].driver, plans[0].msgs[0])
 		if serr != nil {
-			return id, 0, serr
+			return id, 0, noticeDispatchable, serr
 		}
-		return id, 1, nil
+		return id, 1, noticeDispatchable, nil
 	}
 
 	var (
@@ -1424,9 +1432,9 @@ func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationM
 	wg.Wait()
 
 	if succeeded == 0 && firstErr != nil {
-		return "", 0, firstErr
+		return "", 0, noticeDispatchable, firstErr
 	}
-	return firstID, succeeded, nil
+	return firstID, succeeded, noticeDispatchable, nil
 }
 
 // Edit 原地更新已发送消息（实现 domain.NotificationSender）。

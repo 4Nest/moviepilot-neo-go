@@ -766,6 +766,24 @@ type notificationStatsSender interface {
 	SendWithStats(ctx context.Context, msg domain.NotificationMessage) (string, int, error)
 }
 
+type notificationDispatchStatsSender interface {
+	SendWithDispatchStats(ctx context.Context, msg domain.NotificationMessage) (string, int, bool, error)
+}
+
+// channelSupportsExternalNoticeForwarder 判定在内置渠道未注册时，当前目标渠道是否可交由
+// notice.message 外部转发插件承接（与 internal/notify shouldDispatchNotice 语义对齐）。
+func channelSupportsExternalNoticeForwarder(channel string) bool {
+	ch := strings.ToLower(strings.TrimSpace(channel))
+	return ch == "" || ch == "wechat" || ch == "wecom"
+}
+
+func canFallbackToExternalNoticeForwarder(ctx context.Context, nmsg domain.NotificationMessage, noticeDispatchable bool, err error) bool {
+	if !hasExternalNoticeForwarder(ctx) || nmsg.SkipDispatchHook || nmsg.CommandReply || !noticeDispatchable {
+		return false
+	}
+	return errors.Is(err, domain.ErrNotifyChannelNotFound)
+}
+
 const maxPluginNotifyCallbackDataBytes = 64
 
 func sanitizePluginNotifyButtons(rows [][]pluginsdk.NotifyButton) ([][]domain.ActionButton, int) {
@@ -918,12 +936,18 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 	if commandReply && targetChat != "" {
 		respChatID = targetChat
 	}
-	if statsSender, ok := a.Sender.(notificationStatsSender); ok {
-		msgID, delivered, err = statsSender.SendWithStats(ctx, nmsg)
+	switch sender := a.Sender.(type) {
+	case notificationDispatchStatsSender:
+		var noticeDispatchable bool
+		msgID, delivered, noticeDispatchable, err = sender.SendWithDispatchStats(ctx, nmsg)
 		if err != nil {
-			return &pluginsdk.NotifySendResponse{Success: false, Message: err.Error()}, err
-		}
-		if delivered == 0 && !hasExternalNoticeForwarder(ctx) {
+			if canFallbackToExternalNoticeForwarder(ctx, nmsg, noticeDispatchable, err) {
+				err = nil
+				delivered = 0
+			} else {
+				return &pluginsdk.NotifySendResponse{Success: false, Message: err.Error()}, err
+			}
+		} else if delivered == 0 && !(hasExternalNoticeForwarder(ctx) && noticeDispatchable) {
 			return &pluginsdk.NotifySendResponse{
 				Success: false,
 				Source:  req.Source,
@@ -931,12 +955,35 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 				Message: "没有匹配的可发送通知渠道（目标渠道未启用或未勾选对应消息分类开关）",
 			}, nil
 		}
-	} else {
+	case notificationStatsSender:
+		msgID, delivered, err = sender.SendWithStats(ctx, nmsg)
+		if err != nil {
+			if canFallbackToExternalNoticeForwarder(ctx, nmsg, channelSupportsExternalNoticeForwarder(req.Channel), err) {
+				err = nil
+				delivered = 0
+			} else {
+				return &pluginsdk.NotifySendResponse{Success: false, Message: err.Error()}, err
+			}
+		} else if delivered == 0 && !(hasExternalNoticeForwarder(ctx) && !nmsg.SkipDispatchHook && !nmsg.CommandReply) {
+			return &pluginsdk.NotifySendResponse{
+				Success: false,
+				Source:  req.Source,
+				ChatID:  respChatID,
+				Message: "没有匹配的可发送通知渠道（目标渠道未启用或未勾选对应消息分类开关）",
+			}, nil
+		}
+	default:
 		msgID, err = a.Sender.Send(ctx, nmsg)
 		if err != nil {
-			return &pluginsdk.NotifySendResponse{Success: false, Message: err.Error()}, err
+			if canFallbackToExternalNoticeForwarder(ctx, nmsg, channelSupportsExternalNoticeForwarder(req.Channel), err) {
+				err = nil
+				delivered = 0
+			} else {
+				return &pluginsdk.NotifySendResponse{Success: false, Message: err.Error()}, err
+			}
+		} else {
+			delivered = 1
 		}
-		delivered = 1
 	}
 	resp := &pluginsdk.NotifySendResponse{
 		Success:   true,
