@@ -1051,14 +1051,23 @@ type channelDeliveryPlan struct {
 	msgs   []domain.NotificationMessage
 }
 
+type adminResolveFailureKind int
+
+const (
+	adminResolveOK adminResolveFailureKind = iota
+	adminResolveChannelUnsupported
+	adminResolveNoValidRecipients
+	adminResolveNonAdminTarget
+)
+
 func resolveAdminMessagesForDriver(
 	drv ChannelDriver,
 	msg domain.NotificationMessage,
 	extra AdminRecipients,
 	logger *slog.Logger,
-) []domain.NotificationMessage {
+) ([]domain.NotificationMessage, adminResolveFailureKind) {
 	if drv == nil {
-		return nil
+		return nil, adminResolveChannelUnsupported
 	}
 	targeted, ok := drv.(AdminTargetedDriver)
 	if !ok {
@@ -1071,7 +1080,7 @@ func resolveAdminMessagesForDriver(
 				"reason", "admin_only_channel_unsupported",
 			)
 		}
-		return nil
+		return nil, adminResolveChannelUnsupported
 	}
 	adminTargets := targeted.ResolveAdminTargets(extra)
 	if len(adminTargets) == 0 {
@@ -1084,7 +1093,7 @@ func resolveAdminMessagesForDriver(
 				"reason", "admin_only_no_valid_recipients",
 			)
 		}
-		return nil
+		return nil, adminResolveNoValidRecipients
 	}
 
 	explicitUser := strings.TrimSpace(msg.UserID)
@@ -1114,12 +1123,12 @@ func resolveAdminMessagesForDriver(
 					"reason", "admin_only_non_admin_target",
 				)
 			}
-			return nil
+			return nil, adminResolveNonAdminTarget
 		}
 		clone := msg
 		clone.UserID = matchedID
 		clone.ChatID = ""
-		return []domain.NotificationMessage{clone}
+		return []domain.NotificationMessage{clone}, adminResolveOK
 	}
 
 	out := make([]domain.NotificationMessage, 0, len(adminTargets))
@@ -1129,7 +1138,29 @@ func resolveAdminMessagesForDriver(
 		clone.ChatID = ""
 		out = append(out, clone)
 	}
-	return out
+	return out, adminResolveOK
+}
+
+func formatNotificationCategorySubject(normCat string) string {
+	if normCat == "" {
+		return "当前通知"
+	}
+	return fmt.Sprintf("通知分类「%s」", normCat)
+}
+
+func formatAdminNoTargetMessage(normCat string, sawNonAdmin, sawNoRecipients, sawUnsupported bool) string {
+	subject := formatNotificationCategorySubject(normCat)
+	const policyNote = "作用域为「仅管理员」（按安全策略不向 notice.message 外部插件转发）"
+	switch {
+	case sawNonAdmin:
+		return fmt.Sprintf("%s%s，指定接收目标不是有效管理员", subject, policyNote)
+	case sawNoRecipients:
+		return fmt.Sprintf("%s%s，当前内置通知渠道未配置有效的管理员接收目标", subject, policyNote)
+	case sawUnsupported:
+		return fmt.Sprintf("%s%s，当前内置通知渠道均不支持管理员定向投递", subject, policyNote)
+	default:
+		return fmt.Sprintf("%s%s，缺少可用内置通知渠道或有效管理员接收目标", subject, policyNote)
+	}
 }
 
 func (d *Dispatcher) resolveAdminRecipients(ctx context.Context, resolver AdminRecipientsResolver) AdminRecipients {
@@ -1237,7 +1268,7 @@ func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 			extra := d.resolveAdminRecipients(nil, resolver)
 			plans = make([]channelDeliveryPlan, 0, len(candidates))
 			for _, cand := range candidates {
-				msgs := resolveAdminMessagesForDriver(cand.drv, msg, extra, logger)
+				msgs, _ := resolveAdminMessagesForDriver(cand.drv, msg, extra, logger)
 				if len(msgs) > 0 {
 					plans = append(plans, channelDeliveryPlan{key: cand.key, driver: cand.drv, msgs: msgs})
 				}
@@ -1310,24 +1341,39 @@ func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationM
 // SendWithDispatchStats 同步发送通知消息，并返回实际送达的内置渠道数以及策略上是否允许交由
 // notice.message 外部转发插件承接（与 shouldDispatchNotice 判定保持完全一致）。
 func (d *Dispatcher) SendWithDispatchStats(ctx context.Context, msg domain.NotificationMessage) (string, int, bool, error) {
+	outcome, err := d.SendWithOutcome(ctx, msg)
+	return outcome.MessageID, outcome.Delivered, outcome.NoticeDispatchable, err
+}
+
+// SendWithOutcome 同步发送通知消息，并返回细化的投递结果、策略转发标记及面向调用方的中文诊断说明。
+func (d *Dispatcher) SendWithOutcome(ctx context.Context, msg domain.NotificationMessage) (domain.NotificationSendOutcome, error) {
+	normCat := normalizeNotificationCategory(msg.MType)
+	rawChannel := strings.TrimSpace(msg.Channel)
+	outcome := domain.NotificationSendOutcome{
+		Category: normCat,
+		Channel:  rawChannel,
+	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return "", 0, false, err
+			return outcome, err
 		}
 	}
 
 	d.mu.RLock()
 	if d.closed {
 		d.mu.RUnlock()
-		return "", 0, false, ErrDispatcherClosed
+		return outcome, ErrDispatcherClosed
 	}
 	onDispatch := d.opts.OnDispatch
 	onError := d.opts.OnError
 	logger := d.opts.Logger
 	resolver := d.adminResolver
-	targetKeys, scope, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType, msg.AdminOnly)
+	targetKeys, scope, reason, reasonMsg, err := d.resolveTargetsDetailedLocked(msg.Channel, msg.MType, msg.AdminOnly, msg.CommandReply)
 	dispatchMsg := d.prepareDispatchMsgLocked(msg)
 	noticeDispatchable := shouldDispatchNotice(dispatchMsg, err, scope)
+	outcome.NoticeDispatchable = noticeDispatchable
+	outcome.Reason = reason
+	outcome.Message = reasonMsg
 	fireDispatch := onDispatch != nil && noticeDispatchable
 	var plans []channelDeliveryPlan
 	if err == nil && len(targetKeys) > 0 {
@@ -1344,13 +1390,16 @@ func (d *Dispatcher) SendWithDispatchStats(ctx context.Context, msg domain.Notif
 		if fireDispatch {
 			onDispatch(dispatchMsg)
 		}
-		return "", 0, noticeDispatchable, err
+		if outcome.Message == "" {
+			outcome.Message = err.Error()
+		}
+		return outcome, err
 	}
 	if len(plans) == 0 {
 		if fireDispatch {
 			onDispatch(dispatchMsg)
 		}
-		return "", 0, noticeDispatchable, nil
+		return outcome, nil
 	}
 
 	if scope == NotificationScopeAdmin {
@@ -1364,20 +1413,43 @@ func (d *Dispatcher) SendWithDispatchStats(ctx context.Context, msg domain.Notif
 				}
 			}
 			plans = filtered
+			if len(plans) == 0 {
+				outcome.NoticeDispatchable = false
+				outcome.Reason = domain.NotifyReasonAdminNoTarget
+				outcome.Message = "命令会话回执未匹配支持会话定向的内置通知渠道（按安全策略不向 notice.message 外部插件转发）"
+				return outcome, nil
+			}
 		} else {
 			extra := d.resolveAdminRecipients(ctx, resolver)
 			filtered := plans[:0]
+			var (
+				sawNonAdmin     bool
+				sawNoRecipients bool
+				sawUnsupported  bool
+			)
 			for _, plan := range plans {
-				msgs := resolveAdminMessagesForDriver(plan.driver, msg, extra, logger)
+				msgs, failKind := resolveAdminMessagesForDriver(plan.driver, msg, extra, logger)
 				if len(msgs) > 0 {
 					plan.msgs = msgs
 					filtered = append(filtered, plan)
+					continue
+				}
+				switch failKind {
+				case adminResolveNonAdminTarget:
+					sawNonAdmin = true
+				case adminResolveNoValidRecipients:
+					sawNoRecipients = true
+				case adminResolveChannelUnsupported:
+					sawUnsupported = true
 				}
 			}
 			plans = filtered
-		}
-		if len(plans) == 0 {
-			return "", 0, false, nil
+			if len(plans) == 0 {
+				outcome.NoticeDispatchable = false
+				outcome.Reason = domain.NotifyReasonAdminNoTarget
+				outcome.Message = formatAdminNoTargetMessage(normCat, sawNonAdmin, sawNoRecipients, sawUnsupported)
+				return outcome, nil
+			}
 		}
 	} else {
 		for i := range plans {
@@ -1390,10 +1462,15 @@ func (d *Dispatcher) SendWithDispatchStats(ctx context.Context, msg domain.Notif
 	}
 	if len(plans) == 1 && len(plans[0].msgs) == 1 {
 		id, serr := d.sendWithRetry(ctx, plans[0].driver, plans[0].msgs[0])
+		outcome.MessageID = id
 		if serr != nil {
-			return id, 0, noticeDispatchable, serr
+			outcome.Message = serr.Error()
+			return outcome, serr
 		}
-		return id, 1, noticeDispatchable, nil
+		outcome.Delivered = 1
+		outcome.Reason = domain.NotifyReasonDelivered
+		outcome.Message = ""
+		return outcome, nil
 	}
 
 	var (
@@ -1432,9 +1509,16 @@ func (d *Dispatcher) SendWithDispatchStats(ctx context.Context, msg domain.Notif
 	wg.Wait()
 
 	if succeeded == 0 && firstErr != nil {
-		return "", 0, noticeDispatchable, firstErr
+		outcome.Message = firstErr.Error()
+		return outcome, firstErr
 	}
-	return firstID, succeeded, noticeDispatchable, nil
+	outcome.MessageID = firstID
+	outcome.Delivered = succeeded
+	if succeeded > 0 {
+		outcome.Reason = domain.NotifyReasonDelivered
+		outcome.Message = ""
+	}
+	return outcome, nil
 }
 
 // Edit 原地更新已发送消息（实现 domain.NotificationSender）。
@@ -1453,19 +1537,36 @@ func (d *Dispatcher) Edit(ctx context.Context, msg domain.NotificationMessage) e
 }
 
 func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string, adminOnly bool) ([]string, NotificationScope, error) {
+	keys, scope, _, _, err := d.resolveTargetsDetailedLocked(channel, mtype, adminOnly, false)
+	return keys, scope, err
+}
+
+func (d *Dispatcher) resolveTargetsDetailedLocked(
+	channel, mtype string,
+	adminOnly bool,
+	commandReply bool,
+) ([]string, NotificationScope, domain.NotificationDeliveryReason, string, error) {
 	normCat := normalizeNotificationCategory(mtype)
+	subject := formatNotificationCategorySubject(normCat)
 	scope := effectiveNotificationScope(d.resolveGlobalScopeLocked(normCat), adminOnly)
 	if scope == NotificationScopeOff {
-		return nil, NotificationScopeOff, nil
+		return nil, NotificationScopeOff, domain.NotifyReasonScopeOff,
+			fmt.Sprintf("%s已在「场景通知开关」中关闭", subject), nil
 	}
 
-	ch := strings.ToLower(strings.TrimSpace(channel))
+	rawCh := strings.TrimSpace(channel)
+	ch := strings.ToLower(rawCh)
 	if ch != "" {
 		if _, ok := d.channels[ch]; ok {
 			if !channelAllowsCategory(d.channelSwitchs[ch], normCat) {
-				return nil, scope, nil
+				if scope == NotificationScopeAdmin {
+					return nil, scope, domain.NotifyReasonAdminNoChannel,
+						fmt.Sprintf("指定内置通知渠道「%s」未启用或未勾选对应分类开关，且%s作用域为「仅管理员」（按安全策略不向 notice.message 外部插件转发）", rawCh, subject), nil
+				}
+				return nil, scope, domain.NotifyReasonChannelFiltered,
+					formatChannelFilteredMessage(rawCh, normCat), nil
 			}
-			return []string{ch}, scope, nil
+			return []string{ch}, scope, "", "", nil
 		}
 		names := make([]string, 0)
 		matchedByType := false
@@ -1486,12 +1587,34 @@ func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string, adminOnly bo
 					out = append(out, k)
 				}
 			}
-			return out, scope, nil
+			if len(out) == 0 {
+				if scope == NotificationScopeAdmin {
+					return nil, scope, domain.NotifyReasonAdminNoChannel,
+						fmt.Sprintf("指定内置通知渠道「%s」未启用或未勾选对应分类开关，且%s作用域为「仅管理员」（按安全策略不向 notice.message 外部插件转发）", rawCh, subject), nil
+				}
+				return nil, scope, domain.NotifyReasonChannelFiltered,
+					formatChannelFilteredMessage(rawCh, normCat), nil
+			}
+			return out, scope, "", "", nil
 		}
-		return nil, scope, fmt.Errorf("%w: %s", ErrChannelNotFound, channel)
+		if scope == NotificationScopeAdmin && !commandReply {
+			err := fmt.Errorf("指定通知渠道「%s」未注册或未启用，且%s作用域为「仅管理员」（按安全策略不向 notice.message 外部插件转发）（%w）", rawCh, subject, ErrChannelNotFound)
+			return nil, scope, domain.NotifyReasonExplicitChannelNotFound, err.Error(), err
+		}
+		err := fmt.Errorf("指定通知渠道「%s」未注册或未启用（%w）", rawCh, ErrChannelNotFound)
+		return nil, scope, domain.NotifyReasonExplicitChannelNotFound, err.Error(), err
 	}
 	if len(d.channels) == 0 {
-		return nil, scope, ErrChannelNotFound
+		if commandReply {
+			err := fmt.Errorf("未配置可用内置通知渠道，命令回执不向 notice.message 外部插件转发（%w）", ErrChannelNotFound)
+			return nil, scope, domain.NotifyReasonNoChannel, err.Error(), err
+		}
+		if scope == NotificationScopeAdmin {
+			err := fmt.Errorf("%s作用域为「仅管理员」（按安全策略不向 notice.message 外部插件转发），当前未配置可用内置通知渠道（%w）", subject, ErrChannelNotFound)
+			return nil, scope, domain.NotifyReasonAdminNoChannel, err.Error(), err
+		}
+		err := fmt.Errorf("未配置可用内置通知渠道（%w）", ErrChannelNotFound)
+		return nil, scope, domain.NotifyReasonNoChannel, err.Error(), err
 	}
 	names := make([]string, 0, len(d.channels))
 	for k := range d.channels {
@@ -1505,7 +1628,28 @@ func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string, adminOnly bo
 		}
 		out = append(out, k)
 	}
-	return out, scope, nil
+	if len(out) == 0 {
+		if scope == NotificationScopeAdmin {
+			return nil, scope, domain.NotifyReasonAdminNoChannel,
+				fmt.Sprintf("%s作用域为「仅管理员」（按安全策略不向 notice.message 外部插件转发），已配置内置通知渠道均未启用或未勾选该分类开关", subject), nil
+		}
+		return nil, scope, domain.NotifyReasonChannelFiltered,
+			formatChannelFilteredMessage("", normCat), nil
+	}
+	return out, scope, "", "", nil
+}
+
+func formatChannelFilteredMessage(rawChannel, normCat string) string {
+	switch {
+	case rawChannel != "" && normCat != "":
+		return fmt.Sprintf("没有匹配的可发送通知渠道：指定内置通知渠道「%s」未启用或未勾选「%s」分类开关", rawChannel, normCat)
+	case rawChannel != "":
+		return fmt.Sprintf("没有匹配的可发送通知渠道：指定内置通知渠道「%s」未启用", rawChannel)
+	case normCat != "":
+		return fmt.Sprintf("没有匹配的可发送通知渠道：已配置内置通知渠道均未启用或未勾选「%s」分类开关", normCat)
+	default:
+		return "没有匹配的可发送通知渠道（目标渠道未启用或未勾选对应消息分类开关）"
+	}
 }
 
 func (d *Dispatcher) resolveTargetsForMessage(channel, mtype string) ([]ChannelDriver, error) {

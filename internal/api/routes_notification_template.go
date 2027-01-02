@@ -502,6 +502,7 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 
 	var sentChannels []string
 	var skippedChannels []string
+	var skippedReasons []string
 	var errMsgs []string
 	for _, target := range targets {
 		msg := domain.NotificationMessage{
@@ -518,13 +519,16 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 			ForcePlain:       forcePlain,
 			SkipDispatchHook: true,
 		}
-		_, delivered, sendErr := s.deps.Notifier.SendWithStats(ctx, msg)
+		outcome, sendErr := s.deps.Notifier.SendWithOutcome(ctx, msg)
 		if sendErr != nil {
 			errMsgs = append(errMsgs, fmt.Sprintf("%s：%s", target.displayName, sendErr.Error()))
 			continue
 		}
-		if delivered <= 0 {
+		if outcome.Delivered <= 0 {
 			skippedChannels = append(skippedChannels, target.displayName)
+			if detail := strings.TrimSpace(outcome.Message); detail != "" {
+				skippedReasons = append(skippedReasons, fmt.Sprintf("%s：%s", target.displayName, detail))
+			}
 			continue
 		}
 		sentChannels = append(sentChannels, target.displayName)
@@ -552,7 +556,11 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 	}
 
 	if len(skippedChannels) > 0 {
-		errMsgs = append(errMsgs, fmt.Sprintf("渠道 %s 未实际投递（当前场景通知范围已关闭、仅限管理员且无可用管理员目标，或被分类开关过滤）", strings.Join(skippedChannels, "、")))
+		if len(skippedReasons) > 0 {
+			errMsgs = append(errMsgs, fmt.Sprintf("渠道 %s 未实际投递（%s）", strings.Join(skippedChannels, "、"), strings.Join(skippedReasons, "；")))
+		} else {
+			errMsgs = append(errMsgs, fmt.Sprintf("渠道 %s 未实际投递（当前场景通知范围已关闭、仅限管理员且无可用管理员目标，或被分类开关过滤）", strings.Join(skippedChannels, "、")))
+		}
 	}
 	errText := strings.Join(errMsgs, "；")
 	if errText == "" {

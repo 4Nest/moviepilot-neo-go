@@ -360,6 +360,11 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
         '测试通知仅验证当前原生通知渠道连通性，不触发插件转发（notice.message）；验证插件转发请使用对应插件自带的测试功能。',
       ),
     ).toBeTruthy()
+    expect(
+      screen.getByText(
+        '设为「仅管理员」的分类按安全策略不会通过 notice.message 等外部插件转发，需配置内置通知渠道及对应管理员接收目标才能送达。',
+      ),
+    ).toBeTruthy()
     fireEvent.click(screen.getByLabelText('发送测试消息'))
 
     await waitFor(() => {
