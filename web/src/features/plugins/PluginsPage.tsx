@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight,
+  ArrowUpCircle,
   History,
   MoreHorizontal,
   PackagePlus,
@@ -40,6 +41,7 @@ import {
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import {
+  fetchPluginCatalog,
   isPluginPendingGrant,
   listInstalledPlugins,
   listPluginDiscoveryDiagnostics,
@@ -54,6 +56,12 @@ import { PluginPermissionDialog } from './PluginPermissionDialog'
 import { PluginRegistryDrawer } from './PluginRegistryDrawer'
 import { PluginTrustBadge } from './PluginTrustBadge'
 import { PluginUninstallDialog } from './PluginUninstallDialog'
+import {
+  PLUGIN_CATALOG_QUERY_KEY,
+  PLUGIN_CATALOG_STALE_TIME_MS,
+  buildPluginUpdatesMap,
+  usePluginUpgradeFlow,
+} from './pluginUpdates'
 
 function getPluginSortOrder(plugin: InstalledPlugin): number {
   if (
@@ -191,7 +199,7 @@ export default function PluginsPage() {
   const [search, setSearch] = useState('')
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   useSearchShortcut(searchInputRef)
-  const [stateFilter, setStateFilter] = useState<'all' | 'enabled' | 'disabled' | 'attention'>('all')
+  const [stateFilter, setStateFilter] = useState<'all' | 'enabled' | 'disabled' | 'upgradable' | 'attention'>('all')
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [reloadingId, setReloadingId] = useState<string | null>(null)
   const [rescanningDiagnostics, setRescanningDiagnostics] = useState(false)
@@ -207,6 +215,8 @@ export default function PluginsPage() {
   // 重置状态二次确认（会清空插件配置与存储数据）
   const [resetTarget, setResetTarget] = useState<InstalledPlugin | null>(null)
 
+  const upgradeFlow = usePluginUpgradeFlow()
+
   const listQ = useQuery({
     queryKey: ['plugin', 'installed'],
     queryFn: listInstalledPlugins,
@@ -219,19 +229,47 @@ export default function PluginsPage() {
     retry: false,
   })
 
+  const installedCount = listQ.data?.length ?? 0
+
+  // 进入插件页自动静默检测可更新插件，复用 10 分钟缓存避免切页频刷远端；离线/失败静默降级
+  const catalogQ = useQuery({
+    queryKey: PLUGIN_CATALOG_QUERY_KEY,
+    queryFn: () => fetchPluginCatalog({ silent: true }),
+    enabled: isSuperuser && installedCount > 0,
+    staleTime: PLUGIN_CATALOG_STALE_TIME_MS,
+    retry: false,
+  })
+
   const handleRefreshAll = async () => {
-    if (isSuperuser) {
-      setRescanningDiagnostics(true)
-      try {
-        const nextDiagnostics = await listPluginDiscoveryDiagnostics({ refresh: true })
-        queryClient.setQueryData(['plugin', 'diagnostics'], nextDiagnostics)
-      } catch {
-        // 诊断接口异常时静默忽略，不弹错误提示、不阻塞已安装插件列表刷新
-      } finally {
-        setRescanningDiagnostics(false)
+    setRescanningDiagnostics(true)
+    try {
+      const tasks: Promise<unknown>[] = [listQ.refetch()]
+      if (isSuperuser) {
+        tasks.push(
+          listPluginDiscoveryDiagnostics({ refresh: true })
+            .then(nextDiagnostics => {
+              queryClient.setQueryData(['plugin', 'diagnostics'], nextDiagnostics)
+            })
+            .catch(() => {
+              // 诊断接口异常时静默忽略，不弹错误提示、不阻塞已安装插件列表刷新
+            }),
+        )
+        tasks.push(
+          queryClient
+            .fetchQuery({
+              queryKey: PLUGIN_CATALOG_QUERY_KEY,
+              queryFn: () => fetchPluginCatalog({ refresh: true, silent: true }),
+              staleTime: 0,
+            })
+            .catch(() => {
+              // 插件源拉取异常或离线时静默降级，不打断主页面刷新
+            }),
+        )
       }
+      await Promise.all(tasks)
+    } finally {
+      setRescanningDiagnostics(false)
     }
-    await listQ.refetch()
   }
 
   const reloadMut = useMutation({
@@ -301,6 +339,24 @@ export default function PluginsPage() {
     () => (isSuperuser ? diagnosticsQ.data || [] : []),
     [isSuperuser, diagnosticsQ.data],
   )
+  const upgradableById = useMemo(
+    () => (isSuperuser ? buildPluginUpdatesMap(catalogQ.data?.items, plugins) : new Map()),
+    [isSuperuser, catalogQ.data?.items, plugins],
+  )
+  const upgradableEntries = useMemo(() => {
+    if (upgradableById.size === 0) return []
+    const sortedInstalled = [...plugins].sort((a, b) => {
+      const oa = getPluginSortOrder(a)
+      const ob = getPluginSortOrder(b)
+      if (oa !== ob) return oa - ob
+      return (a.name || a.id).localeCompare(b.name || b.id, 'zh-CN')
+    })
+    return sortedInstalled
+      .map(p => upgradableById.get(p.id))
+      .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
+  }, [plugins, upgradableById])
+  const upgradableCount = upgradableEntries.length
+
   const enabledCount = useMemo(() => plugins.filter(p => p.running && p.enabled).length, [plugins])
   const disabledCount = useMemo(() => plugins.length - enabledCount, [plugins.length, enabledCount])
   const attentionCount = useMemo(
@@ -318,17 +374,20 @@ export default function PluginsPage() {
   useEffect(() => {
     if (stateFilter === 'attention' && attentionCount === 0) {
       setStateFilter('all')
+    } else if (stateFilter === 'upgradable' && upgradableCount === 0) {
+      setStateFilter('all')
     }
-  }, [stateFilter, attentionCount])
+  }, [stateFilter, attentionCount, upgradableCount])
 
   const headerTabItems: HeaderTabItem[] = useMemo(
     () => [
       { value: 'all', label: '全部', badge: plugins.length || undefined },
       { value: 'enabled', label: '已启用', badge: enabledCount || undefined },
       { value: 'disabled', label: '未启用', badge: disabledCount || undefined },
+      ...(upgradableCount > 0 ? [{ value: 'upgradable', label: '可更新', badge: upgradableCount }] : []),
       ...(attentionCount > 0 ? [{ value: 'attention', label: '待处理', badge: attentionCount }] : []),
     ],
-    [plugins.length, enabledCount, disabledCount, attentionCount],
+    [plugins.length, enabledCount, disabledCount, upgradableCount, attentionCount],
   )
 
   const filteredPlugins = useMemo(() => {
@@ -338,6 +397,7 @@ export default function PluginsPage() {
         const active = p.running && p.enabled
         if (stateFilter === 'enabled' && !active) return false
         if (stateFilter === 'disabled' && active) return false
+        if (stateFilter === 'upgradable' && !upgradableById.has(p.id)) return false
         if (
           stateFilter === 'attention' &&
           !isPendingGrant(p) &&
@@ -356,16 +416,16 @@ export default function PluginsPage() {
         if (oa !== ob) return oa - ob
         return (a.name || a.id).localeCompare(b.name || b.id, 'zh-CN')
       })
-  }, [plugins, search, stateFilter])
+  }, [plugins, search, stateFilter, upgradableById])
 
   return (
     <div className="space-y-4">
-      {/* 全站统一 HeaderTab 顶栏：左侧凹槽状态分组，右侧固定搜索框 + 主动作 + 刷新（消除阈值跳跃） */}
+      {/* 全站统一 HeaderTab 顶栏：左侧凹槽状态分组，右侧固定搜索框 + 可更新操作 + 主动作 + 刷新 */}
       <HeaderTab
         title="插件"
         items={headerTabItems}
         value={stateFilter}
-        onChange={val => setStateFilter(val as 'all' | 'enabled' | 'disabled' | 'attention')}
+        onChange={val => setStateFilter(val as 'all' | 'enabled' | 'disabled' | 'upgradable' | 'attention')}
         append={
           <div className="flex items-center gap-1.5 flex-wrap sm:flex-nowrap justify-end">
             <SearchInput
@@ -378,6 +438,32 @@ export default function PluginsPage() {
               aria-label="搜索插件"
               className="w-40 sm:w-48"
             />
+
+            {(upgradableCount > 0 || upgradeFlow.batchProgress) && (
+              <Button
+                size="sm"
+                variant="tonal"
+                loading={Boolean(upgradeFlow.batchProgress)}
+                disabled={upgradeFlow.isUpgrading}
+                title={
+                  upgradeFlow.batchProgress
+                    ? `正在升级 ${upgradeFlow.batchProgress.currentPluginName}（${upgradeFlow.batchProgress.current}/${upgradeFlow.batchProgress.total}）`
+                    : `一键升级全部 ${upgradableCount} 个可更新插件`
+                }
+                aria-label={
+                  upgradeFlow.batchProgress
+                    ? `正在更新 ${upgradeFlow.batchProgress.current}/${upgradeFlow.batchProgress.total}`
+                    : `全部更新 (${upgradableCount})`
+                }
+                onClick={() => void upgradeFlow.upgradeAllPlugins(upgradableEntries)}
+                className="tabular-nums"
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5" />
+                {upgradeFlow.batchProgress
+                  ? `更新中 ${upgradeFlow.batchProgress.current}/${upgradeFlow.batchProgress.total}`
+                  : `全部更新 (${upgradableCount})`}
+              </Button>
+            )}
 
             <Button
               size="sm"
@@ -464,6 +550,8 @@ export default function PluginsPage() {
             const hasMissingBins = plugin.missing_binaries.length > 0
             const isActive = plugin.running
             const hasIssue = pendingGrant || hasMissingBins
+            const updateEntry = upgradableById.get(plugin.id)
+            const isThisUpgrading = upgradeFlow.upgradingPluginId === plugin.id
 
             return (
               <div key={plugin.id} className="mp-hover-area h-full">
@@ -521,6 +609,18 @@ export default function PluginsPage() {
                           </button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end">
+                          {updateEntry && (
+                            <>
+                              <DropdownMenuItem
+                                disabled={upgradeFlow.isUpgrading}
+                                onSelect={() => upgradeFlow.upgradePlugin(updateEntry)}
+                              >
+                                <ArrowUpCircle className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                                升级至 v{updateEntry.version}
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                            </>
+                          )}
                           {pendingGrant && (
                             <>
                               <DropdownMenuItem onSelect={() => setGrantTarget(plugin)}>
@@ -622,7 +722,7 @@ export default function PluginsPage() {
                   )}
                 </div>
 
-                {/* 底段：发丝分隔统一状态栏，保证所有卡片底线齐平 */}
+                {/* 底段：发丝分隔统一状态栏，保证所有卡片底线齐平；可更新时右侧就地呈现克制升级按钮 */}
                 <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 mp-text-ui">
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap">
@@ -631,10 +731,36 @@ export default function PluginsPage() {
                     </span>
                     <PluginTrustBadge level={plugin.trust_level} author={plugin.publisher || plugin.author} />
                   </div>
-                  <ArrowRight
-                    className="h-3.5 w-3.5 text-[var(--fg-muted)] opacity-45 group-hover:opacity-100 group-hover:text-[var(--accent-text)] group-hover:translate-x-0.5 transition-[transform,opacity,color] shrink-0"
-                    aria-hidden="true"
-                  />
+                  {updateEntry ? (
+                    <div className="relative z-10 shrink-0">
+                      <Button
+                        size="xs"
+                        variant="tonal"
+                        loading={isThisUpgrading}
+                        disabled={upgradeFlow.isUpgrading && !isThisUpgrading}
+                        title={
+                          updateEntry.addedPermissions.length > 0
+                            ? `可更新 v${plugin.version} → v${updateEntry.version}（新增 ${updateEntry.addedPermissions.length} 项权限）`
+                            : `可更新 v${plugin.version} → v${updateEntry.version}`
+                        }
+                        aria-label={`升级 ${displayName}（v${plugin.version} → v${updateEntry.version}）`}
+                        onClick={e => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          upgradeFlow.upgradePlugin(updateEntry)
+                        }}
+                        className="h-6 px-2 mp-text-ui tabular-nums"
+                      >
+                        <ArrowUpCircle className="h-3 w-3" />
+                        {isThisUpgrading ? '升级中...' : `升级 v${updateEntry.version}`}
+                      </Button>
+                    </div>
+                  ) : (
+                    <ArrowRight
+                      className="h-3.5 w-3.5 text-[var(--fg-muted)] opacity-45 group-hover:opacity-100 group-hover:text-[var(--accent-text)] group-hover:translate-x-0.5 transition-[transform,opacity,color] shrink-0"
+                      aria-hidden="true"
+                    />
+                  )}
                 </div>
                 </div>
               </div>
@@ -659,6 +785,15 @@ export default function PluginsPage() {
         }}
         grantPlugin={grantTarget}
         onCompleted={() => void queryClient.invalidateQueries({ queryKey: ['plugin'] })}
+      />
+
+      {/* 插件直接升级 / 全部更新时的权限审批弹窗 */}
+      <PluginPermissionDialog
+        open={upgradeFlow.dialogState.open}
+        onOpenChange={upgradeFlow.handleDialogOpenChange}
+        inspectRequest={upgradeFlow.dialogState.inspectRequest}
+        initialInspect={upgradeFlow.dialogState.initialInspect}
+        onCompleted={upgradeFlow.handleDialogCompleted}
       />
 
       {/* 回滚上一版本二次确认 */}

@@ -3,6 +3,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { toast } from '@/design-system'
 import { api } from '@/lib/api/client'
 import {
   compareSemver,
@@ -10,11 +11,13 @@ import {
   findPluginWorkflowReferences,
   installPlugin,
   type InstalledPlugin,
+  type PluginCatalogEntry,
 } from '@/api/plugins'
 import { PluginPermissionDialog } from '@/features/plugins/PluginPermissionDialog'
 import PluginDetailPage from '@/features/plugins/PluginDetailPage'
 import { PluginUninstallDialog } from '@/features/plugins/PluginUninstallDialog'
 import PluginsPage from '@/features/plugins/PluginsPage'
+import { buildPluginUpdatesMap } from '@/features/plugins/pluginUpdates'
 import { DeclarativeRenderer, type DeclarativeSchema } from '@/plugin-runtime/DeclarativeRenderer'
 import { EsmPluginMount, type EsmModuleExports } from '@/plugin-runtime/EsmPluginMount'
 import { MP_PLUGIN_BRIDGE_CHANNEL, MP_PLUGIN_BRIDGE_VERSION, extractBridgeNonceFromUrl } from '@/plugin-runtime/hostBridge'
@@ -2094,6 +2097,778 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
           }),
         )
       })
+    })
+  })
+
+  describe('Issue #660: 插件页可更新提示、卡片直接升级与批量更新', () => {
+    it('进入插件页自动检测更新，渲染顶部「可更新」筛选与卡片升级按钮，且点击卡片升级不误触整卡跳转', async () => {
+      let installedVersion = '1.0.0'
+      const qc = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false },
+          mutations: { retry: false },
+        },
+      })
+      // 预热插件详情缓存，验证升级成功后自动失效同步
+      qc.setQueryData(['plugin', 'detail', 'AutoSignIn'], { id: 'AutoSignIn', version: '1.0.0' })
+
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/installed') {
+          return [
+            {
+              id: 'AutoSignIn',
+              name: '自动签到助手',
+              version: installedVersion,
+              author: 'Official',
+              description: '定时签到扩展',
+              enabled: true,
+              state: 'running',
+              trust_level: 'official',
+              grant_status: 'granted',
+              permissions: ['metadata:read'],
+              granted_permissions: ['metadata:read'],
+              pending_permissions: [],
+              missing_binaries: [],
+            },
+            {
+              id: 'UpToDatePlugin',
+              name: '已是最新插件',
+              version: '2.0.0',
+              author: 'Official',
+              description: '无需更新的插件',
+              enabled: true,
+              state: 'running',
+              trust_level: 'official',
+              grant_status: 'granted',
+              permissions: [],
+              granted_permissions: [],
+              pending_permissions: [],
+              missing_binaries: [],
+            },
+            {
+              id: 'IncompatPlugin',
+              name: '不兼容版本插件',
+              version: '1.0.0',
+              author: 'Official',
+              description: '远端新版不兼容',
+              enabled: true,
+              state: 'running',
+              trust_level: 'official',
+              grant_status: 'granted',
+              permissions: [],
+              granted_permissions: [],
+              pending_permissions: [],
+              missing_binaries: [],
+            },
+          ]
+        }
+        if (path === 'plugin/registries/catalog') {
+          return {
+            registries: [],
+            plugins: [
+              {
+                id: 'AutoSignIn',
+                name: '自动签到助手',
+                version: '1.1.0',
+                author: 'Official',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: true,
+                platform_supported: true,
+                installed: true,
+                installed_version: installedVersion,
+                upgradable: installedVersion !== '1.1.0',
+                permissions: ['metadata:read'],
+                current_granted: ['metadata:read'],
+              },
+              {
+                id: 'UpToDatePlugin',
+                name: '已是最新插件',
+                version: '2.0.0',
+                author: 'Official',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: true,
+                platform_supported: true,
+                installed: true,
+                installed_version: '2.0.0',
+                upgradable: false,
+                permissions: [],
+              },
+              {
+                id: 'IncompatPlugin',
+                name: '不兼容版本插件',
+                version: '3.0.0',
+                author: 'Official',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: false,
+                platform_supported: true,
+                installed: true,
+                installed_version: '1.0.0',
+                upgradable: true,
+                permissions: [],
+              },
+              {
+                id: 'NotInstalledYet',
+                name: '未安装插件',
+                version: '1.0.0',
+                author: 'Official',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: true,
+                platform_supported: true,
+                installed: false,
+                permissions: [],
+              },
+            ],
+          }
+        }
+        return []
+      })
+
+      let resolveInspect!: (val: unknown) => void
+      const postSpy = vi.spyOn(api, 'post').mockImplementation((path: string) => {
+        if (path === 'plugin/install/inspect') {
+          return new Promise(resolve => {
+            resolveInspect = resolve
+          })
+        }
+        if (path === 'plugin/install') {
+          installedVersion = '1.1.0'
+          return Promise.resolve({ success: true })
+        }
+        return Promise.resolve({ success: true })
+      })
+
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={['/plugins']}>
+            <Routes>
+              <Route path="/plugins" element={<PluginsPage />} />
+              <Route path="/plugins/:id" element={<div data-testid="plugin-detail-marker">详情页</div>} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+
+      // 1. 自动检测到 1 个可更新插件：顶部展示「可更新」Tab 与「全部更新 (1)」按钮，卡片展示升级按钮
+      const upgradableTab = await screen.findByRole('tab', { name: /可更新.*1/ })
+      expect(upgradableTab).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '全部更新 (1)' })).toBeInTheDocument()
+      const cardUpgradeBtn = screen.getByRole('button', { name: '升级 自动签到助手（v1.0.0 → v1.1.0）' })
+      expect(cardUpgradeBtn).toHaveTextContent('升级 v1.1.0')
+
+      // 2. 点击「可更新」筛选仅保留可升级插件
+      fireEvent.click(upgradableTab)
+      expect(screen.getByText('自动签到助手')).toBeInTheDocument()
+      expect(screen.queryByText('已是最新插件')).toBeNull()
+      expect(screen.queryByText('不兼容版本插件')).toBeNull()
+
+      // 3. 点击卡片升级按钮：不会误触整卡链接跳转详情，且升级期间禁用防重复点击
+      fireEvent.click(cardUpgradeBtn)
+      expect(screen.queryByTestId('plugin-detail-marker')).toBeNull()
+      await waitFor(() => {
+        expect(cardUpgradeBtn).toBeDisabled()
+      })
+      fireEvent.click(cardUpgradeBtn)
+      expect(postSpy.mock.calls.filter(([p]) => p === 'plugin/install/inspect')).toHaveLength(1)
+
+      // 4. 完成 inspect（无新增权限）→ 静默一键升级并同步列表、计数与详情页缓存
+      resolveInspect({
+        plugin_id: 'AutoSignIn',
+        name: '自动签到助手',
+        version: '1.1.0',
+        installed_version: '1.0.0',
+        is_upgrade: true,
+        trust_level: 'official',
+        registry_id: 'official',
+        compatible: true,
+        platform_supported: true,
+        permissions: ['metadata:read'],
+        added_permissions: [],
+        current_granted: ['metadata:read'],
+      })
+
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith(
+          'plugin/install',
+          expect.objectContaining({
+            plugin_id: 'AutoSignIn',
+            version: '1.1.0',
+            confirmed_permissions: ['metadata:read'],
+          }),
+        )
+      })
+      expect(screen.queryByText('升级插件与新增权限审批')).toBeNull()
+      expect(await screen.findByText('v1.1.0')).toBeInTheDocument()
+      await waitFor(() => {
+        expect(screen.queryByRole('tab', { name: /可更新/ })).toBeNull()
+        expect(screen.queryByRole('button', { name: /全部更新/ })).toBeNull()
+      })
+      expect(qc.getQueryState(['plugin', 'detail', 'AutoSignIn'])?.isInvalidated).toBe(true)
+    })
+
+    it('卡片直接升级遇到新增高危权限时弹出 PluginPermissionDialog，支持取消与「仅更新，暂不授权」语义', async () => {
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/installed') {
+          return [
+            {
+              id: 'MoverHelper',
+              name: '文件移动助手',
+              version: '1.0.0',
+              author: 'Official',
+              enabled: true,
+              state: 'running',
+              trust_level: 'official',
+              grant_status: 'granted',
+              permissions: ['storage:read'],
+              granted_permissions: ['storage:read'],
+              pending_permissions: [],
+              missing_binaries: [],
+            },
+          ]
+        }
+        if (path === 'plugin/registries/catalog') {
+          return {
+            registries: [],
+            plugins: [
+              {
+                id: 'MoverHelper',
+                name: '文件移动助手',
+                version: '2.0.0',
+                author: 'Official',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: true,
+                platform_supported: true,
+                installed: true,
+                installed_version: '1.0.0',
+                upgradable: true,
+                permissions: ['storage:read', 'storage:move'],
+                added_permissions: ['storage:move'],
+                current_granted: ['storage:read'],
+              },
+            ],
+          }
+        }
+        return []
+      })
+
+      const postSpy = vi.spyOn(api, 'post').mockImplementation(async (path: string) => {
+        if (path === 'plugin/install/inspect') {
+          return {
+            plugin_id: 'MoverHelper',
+            name: '文件移动助手',
+            version: '2.0.0',
+            installed_version: '1.0.0',
+            is_upgrade: true,
+            trust_level: 'official',
+            registry_id: 'official',
+            compatible: true,
+            platform_supported: true,
+            permissions: ['storage:read', 'storage:move'],
+            added_permissions: ['storage:move'],
+            current_granted: ['storage:read'],
+          }
+        }
+        if (path === 'plugin/install') {
+          return { success: true }
+        }
+        return {}
+      })
+
+      renderWithProviders(<PluginsPage />)
+
+      const cardUpgradeBtn = await screen.findByRole('button', { name: '升级 文件移动助手（v1.0.0 → v2.0.0）' })
+      fireEvent.click(cardUpgradeBtn)
+
+      // 弹出权限审批弹窗，高危新增权限默认未勾选，同意并升级禁用
+      expect(await screen.findByText('升级插件与新增权限审批')).toBeInTheDocument()
+      expect(screen.getByText('本次新增权限（1）')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '同意并升级' })).toBeDisabled()
+
+      // 点击取消不触发安装
+      fireEvent.click(screen.getByRole('button', { name: '取消' }))
+      await waitFor(() => {
+        expect(screen.queryByText('升级插件与新增权限审批')).toBeNull()
+      })
+      expect(postSpy).not.toHaveBeenCalledWith('plugin/install', expect.anything())
+
+      // 再次点击升级并选择「仅更新，暂不授权」
+      fireEvent.click(cardUpgradeBtn)
+      expect(await screen.findByText('升级插件与新增权限审批')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '仅更新，暂不授权' }))
+
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith(
+          'plugin/install',
+          expect.objectContaining({
+            plugin_id: 'MoverHelper',
+            version: '2.0.0',
+            confirmed_permissions: ['storage:read'],
+            allow_partial_grants: true,
+          }),
+        )
+      })
+    })
+
+    it('点击「全部更新」按序串行 inspect：无新增权限静默升级，遇新增权限弹窗支持同意与跳过并输出汇总 toast', async () => {
+      const successToastSpy = vi.spyOn(toast, 'success')
+      const callOrder: string[] = []
+
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/installed') {
+          return [
+            {
+              id: 'AlphaQuiet',
+              name: 'Alpha 静默插件',
+              version: '1.0.0',
+              author: 'Official',
+              enabled: true,
+              state: 'running',
+              trust_level: 'official',
+              grant_status: 'granted',
+              permissions: ['metadata:read'],
+              granted_permissions: ['metadata:read'],
+              pending_permissions: [],
+              missing_binaries: [],
+            },
+            {
+              id: 'BetaGrant',
+              name: 'Beta 新增权限插件',
+              version: '1.0.0',
+              author: 'Official',
+              enabled: true,
+              state: 'running',
+              trust_level: 'official',
+              grant_status: 'granted',
+              permissions: ['metadata:read'],
+              granted_permissions: ['metadata:read'],
+              pending_permissions: [],
+              missing_binaries: [],
+            },
+            {
+              id: 'GammaSkip',
+              name: 'Gamma 待跳过插件',
+              version: '1.0.0',
+              author: 'Official',
+              enabled: true,
+              state: 'running',
+              trust_level: 'official',
+              grant_status: 'granted',
+              permissions: ['storage:read'],
+              granted_permissions: ['storage:read'],
+              pending_permissions: [],
+              missing_binaries: [],
+            },
+          ]
+        }
+        if (path === 'plugin/registries/catalog') {
+          return {
+            registries: [],
+            plugins: [
+              {
+                id: 'AlphaQuiet',
+                name: 'Alpha 静默插件',
+                version: '1.1.0',
+                author: 'Official',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: true,
+                platform_supported: true,
+                installed: true,
+                installed_version: '1.0.0',
+                upgradable: true,
+                permissions: ['metadata:read'],
+                current_granted: ['metadata:read'],
+              },
+              {
+                id: 'BetaGrant',
+                name: 'Beta 新增权限插件',
+                version: '1.2.0',
+                author: 'Official',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: true,
+                platform_supported: true,
+                installed: true,
+                installed_version: '1.0.0',
+                upgradable: true,
+                permissions: ['metadata:read', 'net:fetch'],
+                added_permissions: ['net:fetch'],
+                current_granted: ['metadata:read'],
+              },
+              {
+                id: 'GammaSkip',
+                name: 'Gamma 待跳过插件',
+                version: '1.3.0',
+                author: 'Official',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: true,
+                platform_supported: true,
+                installed: true,
+                installed_version: '1.0.0',
+                upgradable: true,
+                permissions: ['storage:read', 'storage:move'],
+                added_permissions: ['storage:move'],
+                current_granted: ['storage:read'],
+              },
+            ],
+          }
+        }
+        return []
+      })
+
+      const postSpy = vi.spyOn(api, 'post').mockImplementation(async (path: string, body?: unknown) => {
+        const payload = (body || {}) as Record<string, unknown>
+        const pid = String(payload.plugin_id || '')
+        if (path === 'plugin/install/inspect') {
+          callOrder.push(`inspect:${pid}`)
+          if (pid === 'AlphaQuiet') {
+            return {
+              plugin_id: 'AlphaQuiet',
+              name: 'Alpha 静默插件',
+              version: '1.1.0',
+              installed_version: '1.0.0',
+              is_upgrade: true,
+              trust_level: 'official',
+              registry_id: 'official',
+              compatible: true,
+              platform_supported: true,
+              permissions: ['metadata:read'],
+              added_permissions: [],
+              current_granted: ['metadata:read'],
+            }
+          }
+          if (pid === 'BetaGrant') {
+            return {
+              plugin_id: 'BetaGrant',
+              name: 'Beta 新增权限插件',
+              version: '1.2.0',
+              installed_version: '1.0.0',
+              is_upgrade: true,
+              trust_level: 'official',
+              registry_id: 'official',
+              compatible: true,
+              platform_supported: true,
+              permissions: ['metadata:read', 'net:fetch'],
+              added_permissions: ['net:fetch'],
+              current_granted: ['metadata:read'],
+            }
+          }
+          return {
+            plugin_id: 'GammaSkip',
+            name: 'Gamma 待跳过插件',
+            version: '1.3.0',
+            installed_version: '1.0.0',
+            is_upgrade: true,
+            trust_level: 'official',
+            registry_id: 'official',
+            compatible: true,
+            platform_supported: true,
+            permissions: ['storage:read', 'storage:move'],
+            added_permissions: ['storage:move'],
+            current_granted: ['storage:read'],
+          }
+        }
+        if (path === 'plugin/install') {
+          callOrder.push(`install:${pid}`)
+          return { success: true }
+        }
+        return {}
+      })
+
+      renderWithProviders(<PluginsPage />)
+
+      const upgradeAllBtn = await screen.findByRole('button', { name: '全部更新 (3)' })
+      fireEvent.click(upgradeAllBtn)
+
+      // 1. AlphaQuiet 静默升级完成后，暂停并弹出 BetaGrant 的权限审批弹窗
+      expect(await screen.findByText('Beta 新增权限插件', { selector: 'span.font-medium' })).toBeInTheDocument()
+      expect(callOrder).toEqual(['inspect:AlphaQuiet', 'install:AlphaQuiet', 'inspect:BetaGrant'])
+
+      // 同意 BetaGrant 升级
+      fireEvent.click(screen.getByRole('button', { name: '同意并升级' }))
+
+      // 2. BetaGrant 升级后自动推进到 GammaSkip 并弹窗，选择取消跳过
+      expect(await screen.findByText('Gamma 待跳过插件', { selector: 'span.font-medium' })).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '取消' }))
+
+      await waitFor(() => {
+        expect(successToastSpy).toHaveBeenCalledWith('批量更新完成：成功 2 个，跳过 1 个')
+      })
+      expect(callOrder).toEqual([
+        'inspect:AlphaQuiet',
+        'install:AlphaQuiet',
+        'inspect:BetaGrant',
+        'install:BetaGrant',
+        'inspect:GammaSkip',
+      ])
+      expect(postSpy).not.toHaveBeenCalledWith(
+        'plugin/install',
+        expect.objectContaining({ plugin_id: 'GammaSkip' }),
+      )
+    })
+
+    it('点击右上角「刷新插件列表」按钮联动发起 refresh=true 的 catalog 刷新并即时更新可更新提示', async () => {
+      let catalogRefreshed = false
+      const getSpy = vi.spyOn(api, 'get').mockImplementation(async (path: string, params?: Record<string, unknown>) => {
+        if (path === 'plugin/installed') {
+          return [
+            {
+              id: 'SyncPlugin',
+              name: '同步插件',
+              version: '1.0.0',
+              author: 'Official',
+              enabled: true,
+              state: 'running',
+              trust_level: 'official',
+              grant_status: 'granted',
+              permissions: [],
+              granted_permissions: [],
+              pending_permissions: [],
+              missing_binaries: [],
+            },
+          ]
+        }
+        if (path === 'plugin/registries/catalog') {
+          if (params?.refresh === 'true') {
+            catalogRefreshed = true
+          }
+          return {
+            registries: [],
+            plugins: [
+              {
+                id: 'SyncPlugin',
+                name: '同步插件',
+                version: catalogRefreshed ? '1.2.0' : '1.0.0',
+                author: 'Official',
+                registry_id: 'official',
+                registry_name: '官方插件源',
+                trust_level: 'official',
+                compatible: true,
+                platform_supported: true,
+                installed: true,
+                installed_version: '1.0.0',
+                upgradable: catalogRefreshed,
+                permissions: [],
+              },
+            ],
+          }
+        }
+        return []
+      })
+
+      renderWithProviders(<PluginsPage />)
+
+      expect(await screen.findByText('同步插件')).toBeInTheDocument()
+      expect(screen.queryByRole('tab', { name: /可更新/ })).toBeNull()
+
+      fireEvent.click(screen.getByRole('button', { name: '刷新插件列表' }))
+
+      expect(await screen.findByRole('tab', { name: /可更新.*1/ })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '升级 同步插件（v1.0.0 → v1.2.0）' })).toBeInTheDocument()
+      expect(getSpy).toHaveBeenCalledWith(
+        'plugin/registries/catalog',
+        { refresh: 'true', registry_id: undefined },
+        expect.objectContaining({
+          cache: 'no-store',
+          skipForbiddenToast: true,
+          skipAuthRedirect: true,
+        }),
+      )
+    })
+
+    it('catalog 拉取失败或离线时完全静默降级，不弹错误 toast 且已安装插件列表正常展示', async () => {
+      const errToastSpy = vi.spyOn(toast, 'error')
+      const warnToastSpy = vi.spyOn(toast, 'warning')
+
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/installed') {
+          return [
+            {
+              id: 'OfflinePlugin',
+              name: '离线可用插件',
+              version: '1.0.0',
+              author: 'Official',
+              description: '断网环境仍可管理',
+              enabled: true,
+              state: 'running',
+              trust_level: 'official',
+              grant_status: 'granted',
+              permissions: [],
+              granted_permissions: [],
+              pending_permissions: [],
+              missing_binaries: [],
+            },
+          ]
+        }
+        if (path === 'plugin/registries/catalog') {
+          throw new Error('network timeout')
+        }
+        return []
+      })
+
+      renderWithProviders(<PluginsPage />)
+
+      expect(await screen.findByText('离线可用插件')).toBeInTheDocument()
+      expect(screen.queryByText('加载插件列表失败')).toBeNull()
+      expect(screen.queryByRole('tab', { name: /可更新/ })).toBeNull()
+      expect(screen.queryByRole('button', { name: /全部更新/ })).toBeNull()
+      expect(errToastSpy).not.toHaveBeenCalled()
+      expect(warnToastSpy).not.toHaveBeenCalled()
+    })
+
+    it('buildPluginUpdatesMap 多注册源去重：同源优先、次选更高信任等级与更高 semver，并过滤不兼容条目', () => {
+      const installed: InstalledPlugin[] = [
+        {
+          id: 'MultiSrc',
+          name: '多源插件',
+          description: '',
+          version: '1.0.0',
+          author: 'Author',
+          registry_id: 'verified-src',
+          enabled: true,
+          running: true,
+          health: 'healthy',
+          state_raw: 'running',
+          render_mode: 'declarative',
+          trust_level: 'verified',
+          grant_status: 'granted',
+          permissions: [],
+          granted_permissions: [],
+          pending_permissions: [],
+          missing_binaries: [],
+          can_rollback: false,
+          backup_versions: [],
+          hooks: [],
+        },
+        {
+          id: 'TrustRankPlugin',
+          name: '信任优先级插件',
+          description: '',
+          version: '1.0.0',
+          author: 'Author',
+          enabled: true,
+          running: true,
+          health: 'healthy',
+          state_raw: 'running',
+          render_mode: 'declarative',
+          trust_level: 'official',
+          grant_status: 'granted',
+          permissions: [],
+          granted_permissions: [],
+          pending_permissions: [],
+          missing_binaries: [],
+          can_rollback: false,
+          backup_versions: [],
+          hooks: [],
+        },
+      ]
+
+      const catalogItems: PluginCatalogEntry[] = [
+        {
+          id: 'MultiSrc',
+          name: '多源插件',
+          description: '',
+          author: 'Author',
+          version: '2.0.0',
+          registry_id: 'community-src',
+          registry_name: '社区源',
+          trust_level: 'community',
+          fetched_via_proxy: false,
+          compatible: true,
+          platform_supported: true,
+          installed: true,
+          installed_version: '1.0.0',
+          upgradable: true,
+          permissions: [],
+        },
+        {
+          id: 'MultiSrc',
+          name: '多源插件',
+          description: '',
+          author: 'Author',
+          version: '1.5.0',
+          registry_id: 'verified-src',
+          registry_name: '认证源',
+          trust_level: 'verified',
+          fetched_via_proxy: false,
+          compatible: true,
+          platform_supported: true,
+          installed: true,
+          installed_version: '1.0.0',
+          upgradable: true,
+          permissions: [],
+        },
+        {
+          id: 'TrustRankPlugin',
+          name: '信任优先级插件',
+          description: '',
+          author: 'Author',
+          version: '9.0.0',
+          registry_id: 'community-src',
+          registry_name: '社区源',
+          trust_level: 'community',
+          fetched_via_proxy: false,
+          compatible: true,
+          platform_supported: true,
+          installed: true,
+          installed_version: '1.0.0',
+          upgradable: true,
+          permissions: [],
+        },
+        {
+          id: 'TrustRankPlugin',
+          name: '信任优先级插件',
+          description: '',
+          author: 'Author',
+          version: '1.2.0',
+          registry_id: 'official',
+          registry_name: '官方源',
+          trust_level: 'official',
+          fetched_via_proxy: false,
+          compatible: true,
+          platform_supported: true,
+          installed: true,
+          installed_version: '1.0.0',
+          upgradable: true,
+          permissions: [],
+        },
+        {
+          id: 'TrustRankPlugin',
+          name: '信任优先级插件',
+          description: '',
+          author: 'Author',
+          version: '1.3.0',
+          registry_id: 'official',
+          registry_name: '官方源',
+          trust_level: 'official',
+          fetched_via_proxy: false,
+          compatible: true,
+          platform_supported: true,
+          installed: true,
+          installed_version: '1.0.0',
+          upgradable: true,
+          permissions: [],
+        },
+      ]
+
+      const updates = buildPluginUpdatesMap(catalogItems, installed)
+      expect(updates.get('MultiSrc')?.registry_id).toBe('verified-src')
+      expect(updates.get('MultiSrc')?.version).toBe('1.5.0')
+      expect(updates.get('TrustRankPlugin')?.registry_id).toBe('official')
+      expect(updates.get('TrustRankPlugin')?.version).toBe('1.3.0')
     })
   })
 })
