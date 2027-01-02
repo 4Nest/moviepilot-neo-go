@@ -840,6 +840,48 @@ func (d *DB) ListLatestSiteUserData(ctx context.Context) ([]SiteUserDataRow, err
 	return out, rows.Err()
 }
 
+const getLatestSiteUserDataByDomainSQL = `
+		SELECT u.id, COALESCE(u.domain,''), COALESCE(u.name,''), COALESCE(u.username,''), COALESCE(CAST(u.userid AS TEXT),''),
+		       COALESCE(u.user_level,''), COALESCE(CAST(u.join_at AS TEXT),''), COALESCE(u.bonus,0), COALESCE(u.upload,0),
+		       COALESCE(u.download,0), COALESCE(u.ratio,0), COALESCE(u.seeding,0), COALESCE(u.leeching,0),
+		       COALESCE(u.seeding_size,0), COALESCE(u.leeching_size,0), CAST(u.seeding_info AS TEXT),
+		       COALESCE(u.message_unread,0), CAST(u.message_unread_contents AS TEXT), COALESCE(u.err_msg,''),
+		       COALESCE(CAST(u.updated_day AS TEXT),''), COALESCE(CAST(u.updated_time AS TEXT),'')
+		FROM siteuserdata u
+		WHERE u.domain = ?
+		  AND (u.err_msg IS NULL OR u.err_msg = '')
+		ORDER BY u.updated_day DESC, u.updated_time DESC, u.id DESC
+		LIMIT 1
+	`
+
+// GetLatestSiteUserDataByDomain 获取指定站点最近一次成功保存的用户数据快照（忽略失败行），
+// 双引擎兼容 SQLite 与 PostgreSQL 17，复用 (domain, updated_day, updated_time) 复合索引。
+func (d *DB) GetLatestSiteUserDataByDomain(ctx context.Context, domain string) (*SiteUserDataRow, bool, error) {
+	dom := strings.TrimSpace(domain)
+	if d == nil || dom == "" {
+		return nil, false, nil
+	}
+	var r SiteUserDataRow
+	var seedInfoRaw, msgRaw sql.NullString
+	err := d.QueryRow(ctx, getLatestSiteUserDataByDomainSQL, dom).Scan(
+		&r.ID, &r.Domain, &r.Name, &r.Username, &r.UserID,
+		&r.UserLevel, &r.JoinAt, &r.Bonus, &r.Upload,
+		&r.Download, &r.Ratio, &r.Seeding, &r.Leeching,
+		&r.SeedingSize, &r.LeechingSize, &seedInfoRaw,
+		&r.MessageUnread, &msgRaw, &r.ErrMsg,
+		&r.UpdatedDay, &r.UpdatedTime,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	r.SeedingInfo = projectSeedingInfoMatrix(decodeJSONValue(seedInfoRaw))
+	r.MessageUnreadContents = decodeJSONValue(msgRaw)
+	return &r, true, nil
+}
+
 // SiteUserDataAttemptRow 表示 siteuserdata 表中某站点最新一次刷新尝试（成功或失败）的轻量脱敏源行。
 type SiteUserDataAttemptRow struct {
 	ID          int64
