@@ -3190,12 +3190,13 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 			msg.ForcePlain = true
 		}
 	}
-	msgID, delivered, err := s.deps.Notifier.SendWithStats(ctx, msg)
+	outcome, err := s.deps.Notifier.SendWithOutcome(ctx, msg)
 	if err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeNotification).WarnContext(ctx, "通知渠道测试发送失败",
 				"channel", req.Channel,
 				"mtype", mtype,
+				"reason", string(outcome.Reason),
 				"actor", actorFromContext(ctx),
 				"error", err.Error(),
 			)
@@ -3203,29 +3204,34 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
-	if delivered == 0 {
+	if outcome.Delivered == 0 {
+		reasonMsg := strings.TrimSpace(outcome.Message)
+		if reasonMsg == "" {
+			reasonMsg = "没有匹配的可发送通知渠道（目标渠道未启用或被消息分类开关过滤）"
+		}
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeNotification).WarnContext(ctx, "通知渠道测试未匹配任何可发送目标",
 				"channel", req.Channel,
 				"mtype", mtype,
+				"reason", string(outcome.Reason),
 				"actor", actorFromContext(ctx),
 			)
 		}
 		writeJSON(w, http.StatusOK, APIResponse{
 			Success: false,
-			Message: "没有匹配的可发送通知渠道（目标渠道未启用或被消息分类开关过滤）",
+			Message: reasonMsg,
 		})
 		return
 	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeNotification).InfoContext(ctx, "通知渠道测试发送成功",
 			"channel", req.Channel,
-			"message_id", msgID,
-			"delivered", delivered,
+			"message_id", outcome.MessageID,
+			"delivered", outcome.Delivered,
 			"actor", actorFromContext(ctx),
 		)
 	}
-	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "测试通知已发送", Data: map[string]any{"message_id": msgID, "delivered": delivered}})
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "测试通知已发送", Data: map[string]any{"message_id": outcome.MessageID, "delivered": outcome.Delivered}})
 }
 
 func isTrustedPosterCDN(rawURL string) bool {

@@ -770,6 +770,54 @@ type notificationDispatchStatsSender interface {
 	SendWithDispatchStats(ctx context.Context, msg domain.NotificationMessage) (string, int, bool, error)
 }
 
+type notificationOutcomeSender interface {
+	SendWithOutcome(ctx context.Context, msg domain.NotificationMessage) (domain.NotificationSendOutcome, error)
+}
+
+// enrichNotifyOutcomeFailure 为未走外部转发兜底的失败/零投递结果补充外部转发插件上下文说明，
+// 同时严格保留 domain.ErrNotifyChannelNotFound 哨兵包装（errors.Is 兼容）。
+func enrichNotifyOutcomeFailure(
+	ctx context.Context,
+	nmsg domain.NotificationMessage,
+	outcome domain.NotificationSendOutcome,
+	err error,
+) (string, error) {
+	if err != nil {
+		if errors.Is(err, domain.ErrNotifyChannelNotFound) {
+			switch outcome.Reason {
+			case domain.NotifyReasonNoChannel:
+				if !nmsg.CommandReply {
+					if nmsg.SkipDispatchHook {
+						e := fmt.Errorf("未配置可用内置通知渠道，且本次调用已跳过 notice.message 外部插件转发（%w）", domain.ErrNotifyChannelNotFound)
+						return e.Error(), e
+					}
+					if !hasExternalNoticeForwarder(ctx) {
+						e := fmt.Errorf("未配置可用内置通知渠道，且当前无运行中的 notice.message 外部转发插件（%w）", domain.ErrNotifyChannelNotFound)
+						return e.Error(), e
+					}
+				}
+			case domain.NotifyReasonExplicitChannelNotFound:
+				if channelSupportsExternalNoticeForwarder(nmsg.Channel) && outcome.NoticeDispatchable && !hasExternalNoticeForwarder(ctx) {
+					e := fmt.Errorf("指定通知渠道「%s」未注册或未启用，且当前无运行中的 notice.message 外部转发插件（%w）", strings.TrimSpace(nmsg.Channel), domain.ErrNotifyChannelNotFound)
+					return e.Error(), e
+				}
+			}
+		}
+		return err.Error(), err
+	}
+	msg := strings.TrimSpace(outcome.Message)
+	if msg == "" {
+		msg = "没有匹配的可发送通知渠道（目标渠道未启用或未勾选对应消息分类开关）"
+	}
+	if outcome.Reason == domain.NotifyReasonChannelFiltered &&
+		channelSupportsExternalNoticeForwarder(nmsg.Channel) &&
+		outcome.NoticeDispatchable &&
+		!hasExternalNoticeForwarder(ctx) {
+		msg += "，且当前无运行中的 notice.message 外部转发插件"
+	}
+	return msg, nil
+}
+
 // channelSupportsExternalNoticeForwarder 判定在内置渠道未注册时，当前目标渠道是否可交由
 // notice.message 外部转发插件承接（与 internal/notify shouldDispatchNotice 语义对齐）。
 func channelSupportsExternalNoticeForwarder(channel string) bool {
@@ -937,6 +985,33 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 		respChatID = targetChat
 	}
 	switch sender := a.Sender.(type) {
+	case notificationOutcomeSender:
+		var outcome domain.NotificationSendOutcome
+		outcome, err = sender.SendWithOutcome(ctx, nmsg)
+		msgID = outcome.MessageID
+		delivered = outcome.Delivered
+		if err != nil {
+			if canFallbackToExternalNoticeForwarder(ctx, nmsg, outcome.NoticeDispatchable, err) {
+				err = nil
+				delivered = 0
+			} else {
+				failMsg, failErr := enrichNotifyOutcomeFailure(ctx, nmsg, outcome, err)
+				return &pluginsdk.NotifySendResponse{
+					Success: false,
+					Source:  req.Source,
+					ChatID:  respChatID,
+					Message: failMsg,
+				}, failErr
+			}
+		} else if delivered == 0 && !(hasExternalNoticeForwarder(ctx) && outcome.NoticeDispatchable) {
+			failMsg, _ := enrichNotifyOutcomeFailure(ctx, nmsg, outcome, nil)
+			return &pluginsdk.NotifySendResponse{
+				Success: false,
+				Source:  req.Source,
+				ChatID:  respChatID,
+				Message: failMsg,
+			}, nil
+		}
 	case notificationDispatchStatsSender:
 		var noticeDispatchable bool
 		msgID, delivered, noticeDispatchable, err = sender.SendWithDispatchStats(ctx, nmsg)

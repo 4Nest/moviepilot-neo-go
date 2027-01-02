@@ -280,6 +280,37 @@ type ActionButton struct {
 // ErrNotifyChannelNotFound 表示目标通知渠道未注册。
 var ErrNotifyChannelNotFound = errors.New("通知渠道未注册")
 
+// NotificationDeliveryReason 描述通知发送结果为 0 送达或失败时的细化原因码（供 L2 notify、L2 pluginhost 与 L4 api 跨层诊断）。
+type NotificationDeliveryReason string
+
+const (
+	// NotifyReasonDelivered 表示至少有一个内置通知渠道成功送达。
+	NotifyReasonDelivered NotificationDeliveryReason = "delivered"
+	// NotifyReasonScopeOff 表示对应通知分类在全局「场景通知开关」中已关闭（off）。
+	NotifyReasonScopeOff NotificationDeliveryReason = "scope_off"
+	// NotifyReasonAdminNoChannel 表示分类作用域为「仅管理员」（Fail-Closed 不向外部插件转发），且缺少可用内置通知渠道。
+	NotifyReasonAdminNoChannel NotificationDeliveryReason = "admin_no_channel"
+	// NotifyReasonAdminNoTarget 表示分类作用域为「仅管理员」（Fail-Closed 不向外部插件转发），未解析到有效管理员接收目标或内置渠道不支持管理员定向。
+	NotifyReasonAdminNoTarget NotificationDeliveryReason = "admin_no_target"
+	// NotifyReasonNoChannel 表示未配置任何可用内置通知渠道。
+	NotifyReasonNoChannel NotificationDeliveryReason = "no_channel"
+	// NotifyReasonExplicitChannelNotFound 表示显式指定的通知渠道未注册或未启用。
+	NotifyReasonExplicitChannelNotFound NotificationDeliveryReason = "explicit_channel_not_found"
+	// NotifyReasonChannelFiltered 表示已配置内置通知渠道均未启用或未勾选对应通知分类开关。
+	NotifyReasonChannelFiltered NotificationDeliveryReason = "channel_filtered"
+)
+
+// NotificationSendOutcome 描述单次同步发送的详细结果与未送达诊断信息。
+type NotificationSendOutcome struct {
+	MessageID          string
+	Delivered          int
+	NoticeDispatchable bool
+	Reason             NotificationDeliveryReason
+	Category           string // 归一化后的通知分类（如「站点」「插件」「订阅」）
+	Channel            string // 调用方显式指定的渠道名（若有）
+	Message            string // 面向日志与调用方的清晰中文诊断说明
+}
+
 // NotificationSender 跨 L2 窄接口：供各业务模块异步发信与回调原地更新。
 type NotificationSender interface {
 	Send(ctx context.Context, msg NotificationMessage) (string, error)

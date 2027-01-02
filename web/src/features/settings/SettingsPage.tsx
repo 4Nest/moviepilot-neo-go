@@ -4449,6 +4449,9 @@ export default function SettingsPage() {
               <p className="mt-2.5 text-xs leading-relaxed text-[var(--fg-muted)]">
                 设为「仅管理员」时仅定向私聊给管理员，不会发送到群组或频道；请在 Telegram 渠道填写「管理员用户 ID」或在个人资料绑定 Telegram 用户 ID。
               </p>
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--fg-muted)]">
+                设为「仅管理员」的分类按安全策略不会通过 notice.message 等外部插件转发，需配置内置通知渠道及对应管理员接收目标才能送达。
+              </p>
             </SettingSectionCard>
           </div>
         </div>

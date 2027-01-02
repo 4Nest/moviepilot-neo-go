@@ -173,8 +173,8 @@ func TestIssue657_DomainNotifyAdapterExternalForwarderAndBoundaries(t *testing.T
 	if errOff != nil {
 		t.Fatalf("全局关闭分类不应返回硬错误，实际 err=%v", errOff)
 	}
-	if resOff == nil || resOff.Success || !strings.Contains(resOff.Message, "没有匹配的可发送通知渠道") {
-		t.Fatalf("全局关闭分类应返回 Success=false，实际 res=%+v", resOff)
+	if resOff == nil || resOff.Success || !strings.Contains(resOff.Message, "已在「场景通知开关」中关闭") {
+		t.Fatalf("全局关闭分类应返回 Success=false 并明确说明分类已关闭，实际 res=%+v", resOff)
 	}
 	if observedCount() != 0 {
 		t.Fatalf("全局关闭分类不应触发 OnDispatch，实际=%d", observedCount())
