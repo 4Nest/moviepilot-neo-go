@@ -292,6 +292,69 @@ func (r *DBSiteRepository) SaveSiteUserDataFailure(ctx context.Context, domain, 
 	return err
 }
 
+// GetLatestSiteUserData 读取指定站点最近一次成功保存的用户数据快照（忽略失败行），供入库前字段级残缺保护使用。
+func (r *DBSiteRepository) GetLatestSiteUserData(ctx context.Context, domain string) (*indexer.SiteUserData, bool, error) {
+	if r == nil || r.db == nil || strings.TrimSpace(domain) == "" {
+		return nil, false, nil
+	}
+	row, ok, err := r.db.GetLatestSiteUserDataByDomain(ctx, domain)
+	if err != nil || !ok || row == nil {
+		return nil, false, err
+	}
+	out := &indexer.SiteUserData{
+		Domain:        strings.TrimSpace(row.Domain),
+		SiteName:      strings.TrimSpace(row.Name),
+		Username:      strings.TrimSpace(row.Username),
+		UserID:        strings.TrimSpace(row.UserID),
+		UserLevel:     strings.TrimSpace(row.UserLevel),
+		JoinAt:        strings.TrimSpace(row.JoinAt),
+		Bonus:         row.Bonus,
+		Upload:        int64(row.Upload),
+		Download:      int64(row.Download),
+		Ratio:         row.Ratio,
+		Seeding:       int(row.Seeding),
+		Leeching:      int(row.Leeching),
+		SeedingSize:   int64(row.SeedingSize),
+		LeechingSize:  int64(row.LeechingSize),
+		MessageUnread: row.MessageUnread,
+	}
+	if len(row.SeedingInfo) > 0 {
+		out.SeedingInfo = make([][]float64, 0, len(row.SeedingInfo))
+		for _, pair := range row.SeedingInfo {
+			if len(pair) < 2 {
+				continue
+			}
+			f0, ok0 := anyToFloat64(pair[0])
+			f1, ok1 := anyToFloat64(pair[1])
+			if ok0 && ok1 {
+				out.SeedingInfo = append(out.SeedingInfo, []float64{f0, f1})
+			}
+		}
+	}
+	return out, true, nil
+}
+
+func anyToFloat64(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case float32:
+		return float64(x), true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
 const siteMessageStateConfigKey = "SiteMessageSentState"
 
 // LoadSiteMessageState 从 systemconfig 读取持久化的站点站内信去重基线状态。

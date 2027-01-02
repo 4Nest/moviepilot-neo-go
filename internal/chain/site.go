@@ -61,6 +61,12 @@ type SiteUserDataFailureRepository interface {
 	SaveSiteUserDataFailure(ctx context.Context, domain, siteName, errMsg string, at time.Time) error
 }
 
+// SiteUserDataSnapshotRepository 为 SiteRepository 的可选扩展接口：
+// 读取指定站点最近一次成功保存的用户数据快照，供入库前字段级残缺保护使用。
+type SiteUserDataSnapshotRepository interface {
+	GetLatestSiteUserData(ctx context.Context, domain string) (*indexer.SiteUserData, bool, error)
+}
+
 // SiteUserDataRefreshItemResult 描述单站点本次刷新尝试的严格脱敏结果摘要。
 type SiteUserDataRefreshItemResult struct {
 	SiteID    int64
@@ -2070,6 +2076,7 @@ func (c *SiteChain) executeSingleSiteUserDataRefresh(ctx context.Context, site *
 		c.sentinel.RecordSuccess(site.Def.Domain)
 	}
 	if c.repo != nil && ud != nil {
+		c.applySiteUserDataFieldGuard(ctx, site, siteLabel, ud)
 		_ = c.repo.SaveSiteUserData(ctx, ud)
 	}
 	return ud, "", nil

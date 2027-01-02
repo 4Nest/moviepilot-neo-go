@@ -9,6 +9,7 @@ import (
 	"html"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -86,30 +87,117 @@ var All24SiteSchemas = []string{
 	"ColaPT",
 }
 
+// UserDataFieldMask 以位图记录单次用户数据解析中实际匹配到的字段集合（仅内存态，不序列化）。
+// 用于精确区分「明确解析出 0 / 空」与「页面结构变化/未匹配到该字段」，支撑入库前字段级残缺保护。
+type UserDataFieldMask uint32
+
+const (
+	UserDataFieldUsername UserDataFieldMask = 1 << iota
+	UserDataFieldUserID
+	UserDataFieldUserLevel
+	UserDataFieldJoinAt
+	UserDataFieldBonus
+	UserDataFieldUpload
+	UserDataFieldDownload
+	UserDataFieldRatio
+	UserDataFieldSeeding
+	UserDataFieldSeedingSize
+	UserDataFieldLeeching
+	UserDataFieldLeechingSize
+	UserDataFieldMessageUnread
+)
+
+const (
+	allUserDataFields UserDataFieldMask = UserDataFieldUsername |
+		UserDataFieldUserID |
+		UserDataFieldUserLevel |
+		UserDataFieldJoinAt |
+		UserDataFieldBonus |
+		UserDataFieldUpload |
+		UserDataFieldDownload |
+		UserDataFieldRatio |
+		UserDataFieldSeeding |
+		UserDataFieldSeedingSize |
+		UserDataFieldLeeching |
+		UserDataFieldLeechingSize |
+		UserDataFieldMessageUnread
+
+	// HTML 解析路径不提取 LeechingSize，排除不支持字段避免无意义回退与日志刷屏。
+	htmlSupportedUserDataFields = allUserDataFields &^ UserDataFieldLeechingSize
+
+	// MTorrent API 路径不返回 LeechingSize 与 MessageUnread（若响应意外包含则自动并入 SupportedFields）。
+	mtorrentSupportedUserDataFields = allUserDataFields &^ (UserDataFieldLeechingSize | UserDataFieldMessageUnread)
+)
+
 // SiteUserData 对应存量 siteuserdata 表与前端展示投影。
 type SiteUserData struct {
-	Domain                string      `json:"domain"`
-	SiteName              string      `json:"name,omitempty"`
-	Schema                string      `json:"schema,omitempty"`
-	Username              string      `json:"username"`
-	UserID                string      `json:"userid"`
-	UserLevel             string      `json:"user_level"`
-	JoinAt                string      `json:"join_at"`
-	Bonus                 float64     `json:"bonus"`
-	Upload                int64       `json:"upload"`
-	Download              int64       `json:"download"`
-	Ratio                 float64     `json:"ratio"`
-	Seeding               int         `json:"seeding"`
-	Leeching              int         `json:"leeching"`
-	SeedingSize           int64       `json:"seeding_size"`
-	SeedingSizeUnknown    bool        `json:"seeding_size_unknown,omitempty"`
-	LeechingSize          int64       `json:"leeching_size"`
-	SeedingInfo           [][]float64 `json:"seeding_info"` // API 投影二维数组 [[seeders, size], ...]
-	MessageUnread         int         `json:"message_unread"`
-	MessageUnreadContents [][]string  `json:"message_unread_contents,omitempty"` // 存量表契约 [[title, date, content], ...]
-	ErrMsg                string      `json:"err_msg,omitempty"`
-	AuthFailed            bool        `json:"auth_failed,omitempty"`
-	UpdatedAt             time.Time   `json:"updated_at"`
+	Domain                string            `json:"domain"`
+	SiteName              string            `json:"name,omitempty"`
+	Schema                string            `json:"schema,omitempty"`
+	Username              string            `json:"username"`
+	UserID                string            `json:"userid"`
+	UserLevel             string            `json:"user_level"`
+	JoinAt                string            `json:"join_at"`
+	Bonus                 float64           `json:"bonus"`
+	Upload                int64             `json:"upload"`
+	Download              int64             `json:"download"`
+	Ratio                 float64           `json:"ratio"`
+	Seeding               int               `json:"seeding"`
+	Leeching              int               `json:"leeching"`
+	SeedingSize           int64             `json:"seeding_size"`
+	SeedingSizeUnknown    bool              `json:"seeding_size_unknown,omitempty"`
+	LeechingSize          int64             `json:"leeching_size"`
+	SeedingInfo           [][]float64       `json:"seeding_info"` // API 投影二维数组 [[seeders, size], ...]
+	MessageUnread         int               `json:"message_unread"`
+	MessageUnreadContents [][]string        `json:"message_unread_contents,omitempty"` // 存量表契约 [[title, date, content], ...]
+	ErrMsg                string            `json:"err_msg,omitempty"`
+	AuthFailed            bool              `json:"auth_failed,omitempty"`
+	UpdatedAt             time.Time         `json:"updated_at"`
+	ParsedFields          UserDataFieldMask `json:"-"` // 本次解析明确匹配到的字段位图（仅内存态）
+	SupportedFields       UserDataFieldMask `json:"-"` // 当前解析路径支持产出的字段位图（仅内存态）
+	FieldPresenceKnown    bool              `json:"-"` // 标记是否启用了字段存在性追踪（解析器自动置 true）
+}
+
+// MarkParsedField 标记指定字段在本次解析中被明确匹配到（同时启用存在性追踪并纳入支持字段集合）。
+func (u *SiteUserData) MarkParsedField(mask UserDataFieldMask) {
+	if u == nil || mask == 0 {
+		return
+	}
+	u.FieldPresenceKnown = true
+	u.ParsedFields |= mask
+	u.SupportedFields |= mask
+}
+
+// ClearParsedField 清除指定字段的已匹配标记（例如做种体积分页截断/失败回落未知态时）。
+func (u *SiteUserData) ClearParsedField(mask UserDataFieldMask) {
+	if u == nil || mask == 0 {
+		return
+	}
+	u.ParsedFields &^= mask
+}
+
+// HasParsedField 判断指定字段是否在本次解析中被明确匹配到。
+func (u *SiteUserData) HasParsedField(mask UserDataFieldMask) bool {
+	if u == nil || mask == 0 {
+		return false
+	}
+	return u.ParsedFields&mask == mask
+}
+
+// HasParsedPresence 返回当前结构体是否携带解析阶段产出的字段存在性信息。
+func (u *SiteUserData) HasParsedPresence() bool {
+	return u != nil && (u.FieldPresenceKnown || u.ParsedFields != 0)
+}
+
+// SupportsField 返回当前解析路径是否支持产出指定字段；未显式声明 SupportedFields 时默认视为支持全部字段。
+func (u *SiteUserData) SupportsField(mask UserDataFieldMask) bool {
+	if u == nil || mask == 0 {
+		return false
+	}
+	if u.SupportedFields == 0 {
+		return true
+	}
+	return u.SupportedFields&mask == mask
 }
 
 // SeedingInfoDBMap 兼容存量数据库 siteuserdata.seeding_info JSON 对象 `{}` 存储约束。
@@ -697,11 +785,17 @@ func (e *UserDataEngine) enrichMTorrentSeedingData(ctx context.Context, cli *htt
 	}
 	if data, err := e.postMTorrentJSON(ctx, cli, site, apiBase+"/tracker/myPeerStatus", headers, peerReq); err == nil && data != nil {
 		if v := firstAny(data["seeder"], data["seederCount"]); v != nil {
-			ud.Seeding = jsonInt(v)
-			peerStatusOK = true
+			if sv, ok := parseJSONIntChecked(v); ok {
+				ud.Seeding = sv
+				ud.MarkParsedField(UserDataFieldSeeding)
+				peerStatusOK = true
+			}
 		}
 		if v := firstAny(data["leecher"], data["leecherCount"]); v != nil {
-			ud.Leeching = jsonInt(v)
+			if lv, ok := parseJSONIntChecked(v); ok {
+				ud.Leeching = lv
+				ud.MarkParsedField(UserDataFieldLeeching)
+			}
 		}
 	} else if err != nil {
 		if l := e.getLogger(); l != nil {
@@ -709,8 +803,11 @@ func (e *UserDataEngine) enrichMTorrentSeedingData(ctx context.Context, cli *htt
 		}
 	}
 
-	// 若实时做种状态明确返回 0，则无需再拉取做种明细列表
+	// 若实时做种状态明确返回 0，则无需再拉取做种明细列表，且可确认为 0 做种体积
 	if peerStatusOK && ud.Seeding == 0 {
+		ud.SeedingSize = 0
+		ud.SeedingSizeUnknown = false
+		ud.MarkParsedField(UserDataFieldSeedingSize)
 		return
 	}
 	uidStr := strings.TrimSpace(ud.UserID)
@@ -787,16 +884,27 @@ func (e *UserDataEngine) enrichMTorrentSeedingData(ctx context.Context, cli *htt
 	if !peerStatusOK || ud.Seeding == 0 {
 		if reportedTot > 0 {
 			ud.Seeding = reportedTot
+			ud.MarkParsedField(UserDataFieldSeeding)
 		} else if completed && rowCount > 0 {
 			ud.Seeding = rowCount
+			ud.MarkParsedField(UserDataFieldSeeding)
+		} else if completed && !peerStatusOK && reportedTot == 0 && rowCount == 0 {
+			ud.Seeding = 0
+			ud.MarkParsedField(UserDataFieldSeeding)
 		}
 	}
 	if completed && (totalSize > 0 || len(seedingInfo) > 0) {
 		ud.SeedingSize = totalSize
 		ud.SeedingInfo = seedingInfo
 		ud.SeedingSizeUnknown = false
+		ud.MarkParsedField(UserDataFieldSeedingSize)
+	} else if completed && ud.HasParsedField(UserDataFieldSeeding) && ud.Seeding == 0 {
+		ud.SeedingSize = 0
+		ud.SeedingSizeUnknown = false
+		ud.MarkParsedField(UserDataFieldSeedingSize)
 	} else if !completed && ud.Seeding > 0 && ud.SeedingSize == 0 {
 		ud.SeedingSizeUnknown = true
+		ud.ClearParsedField(UserDataFieldSeedingSize)
 	}
 }
 
@@ -978,6 +1086,7 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 	if uid == "" {
 		if ud.Seeding > 0 && ud.SeedingSize == 0 {
 			ud.SeedingSizeUnknown = true
+			ud.ClearParsedField(UserDataFieldSeedingSize)
 		}
 		return
 	}
@@ -985,6 +1094,7 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 	if err != nil || primaryURL == nil || primaryURL.Host == "" {
 		if ud.Seeding > 0 && ud.SeedingSize == 0 {
 			ud.SeedingSizeUnknown = true
+			ud.ClearParsedField(UserDataFieldSeedingSize)
 		}
 		return
 	}
@@ -1011,21 +1121,26 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 			if extra, extraMeta, perr := e.parsePayloadWithMeta(schema, detailBody, site, meta.bonusLabelHint); perr == nil && extra != nil {
 				if strings.TrimSpace(ud.JoinAt) == "" && strings.TrimSpace(extra.JoinAt) != "" {
 					ud.JoinAt = extra.JoinAt
+					ud.MarkParsedField(UserDataFieldJoinAt)
 				}
 				if extra.UserLevel != "" && (strings.TrimSpace(ud.UserLevel) == "" || isNumericString(ud.UserLevel)) {
 					ud.UserLevel = extra.UserLevel
+					ud.MarkParsedField(UserDataFieldUserLevel)
 				}
 				if !meta.bonusParsed && extraMeta.bonusParsed {
 					ud.Bonus = extra.Bonus
 					meta.bonusParsed = true
+					ud.MarkParsedField(UserDataFieldBonus)
 				}
 				if !meta.seedingParsed && extraMeta.seedingParsed {
 					ud.Seeding = extra.Seeding
 					meta.seedingParsed = true
+					ud.MarkParsedField(UserDataFieldSeeding)
 				}
 				if !meta.leechingParsed && extraMeta.leechingParsed {
 					ud.Leeching = extra.Leeching
 					meta.leechingParsed = true
+					ud.MarkParsedField(UserDataFieldLeeching)
 				}
 				if len(meta.seedingListHrefs) == 0 && len(extraMeta.seedingListHrefs) > 0 {
 					meta.seedingListHrefs = extraMeta.seedingListHrefs
@@ -1033,6 +1148,7 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 				if ud.SeedingSize == 0 && extra.SeedingSize > 0 {
 					ud.SeedingSize = extra.SeedingSize
 					ud.SeedingSizeUnknown = false
+					ud.MarkParsedField(UserDataFieldSeedingSize)
 				}
 				if len(ud.SeedingInfo) == 0 && len(extra.SeedingInfo) > 0 {
 					ud.SeedingInfo = extra.SeedingInfo
@@ -1043,11 +1159,14 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 
 	// 若已明确解析到 0 做种，无需请求做种列表接口，明确标记 SeedingSizeKnown（即 SeedingSizeUnknown=false）
 	if meta.seedingParsed && ud.Seeding <= 0 {
+		ud.SeedingSize = 0
 		ud.SeedingSizeUnknown = false
+		ud.MarkParsedField(UserDataFieldSeedingSize)
 		return
 	}
 	if ud.SeedingSize > 0 {
 		ud.SeedingSizeUnknown = false
+		ud.MarkParsedField(UserDataFieldSeedingSize)
 		return
 	}
 
@@ -1057,6 +1176,7 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 		// 仅采信汇总行中明确给出的总条数，绝不将单页截断行数误作总数
 		ud.Seeding = summaryCount
 		meta.seedingParsed = true
+		ud.MarkParsedField(UserDataFieldSeeding)
 	}
 
 	switch status {
@@ -1064,15 +1184,18 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 		if ud.Seeding <= 0 {
 			ud.SeedingSize = 0
 			ud.SeedingSizeUnknown = false
+			ud.MarkParsedField(UserDataFieldSeedingSize)
 			return
 		}
 		if totalSize == 0 && len(seedingInfo) == 0 {
 			ud.SeedingSize = 0
 			ud.SeedingSizeUnknown = true
+			ud.ClearParsedField(UserDataFieldSeedingSize)
 			return
 		}
 		ud.SeedingSize = totalSize
 		ud.SeedingSizeUnknown = false
+		ud.MarkParsedField(UserDataFieldSeedingSize)
 		if len(seedingInfo) > 0 {
 			ud.SeedingInfo = seedingInfo
 		}
@@ -1081,6 +1204,7 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 		if ud.Seeding <= 0 {
 			ud.SeedingSize = 0
 			ud.SeedingSizeUnknown = false
+			ud.MarkParsedField(UserDataFieldSeedingSize)
 			return
 		}
 		// 3. ajax 返回 HTTP 200 空体或无可用结构且站点做种数 > 0：回退抓取同源做种列表页
@@ -1088,10 +1212,12 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 		if !ok || fbSize <= 0 {
 			ud.SeedingSize = 0
 			ud.SeedingSizeUnknown = true
+			ud.ClearParsedField(UserDataFieldSeedingSize)
 			return
 		}
 		ud.SeedingSize = fbSize
 		ud.SeedingSizeUnknown = false
+		ud.MarkParsedField(UserDataFieldSeedingSize)
 		if len(fbInfo) > 0 {
 			ud.SeedingInfo = fbInfo
 		}
@@ -1100,11 +1226,13 @@ func (e *UserDataEngine) enrichNexusPHPUserData(ctx context.Context, cli *http.C
 		if ud.Seeding <= 0 && !meta.seedingParsed {
 			ud.SeedingSize = 0
 			ud.SeedingSizeUnknown = false
+			ud.ClearParsedField(UserDataFieldSeedingSize)
 			return
 		}
 		// 分页截断或中途失败：严禁写入半截累加值，保持 0 并显式标记未知
 		ud.SeedingSize = 0
 		ud.SeedingSizeUnknown = true
+		ud.ClearParsedField(UserDataFieldSeedingSize)
 		return
 	}
 }
@@ -1865,33 +1993,47 @@ func (e *UserDataEngine) enrichUserDataFromDetailsPage(ctx context.Context, cli 
 	if perr != nil || extra == nil {
 		return
 	}
-	if dst.Upload == 0 && extra.Upload > 0 {
+	dst.SupportedFields |= extra.SupportedFields
+	if (!dst.HasParsedField(UserDataFieldUpload) && extra.HasParsedField(UserDataFieldUpload)) || (dst.Upload == 0 && extra.Upload > 0) {
 		dst.Upload = extra.Upload
+		dst.MarkParsedField(UserDataFieldUpload)
 	}
-	if dst.Download == 0 && extra.Download > 0 {
+	if (!dst.HasParsedField(UserDataFieldDownload) && extra.HasParsedField(UserDataFieldDownload)) || (dst.Download == 0 && extra.Download > 0) {
 		dst.Download = extra.Download
+		dst.MarkParsedField(UserDataFieldDownload)
 	}
-	if dst.Ratio == 0 && extra.Ratio > 0 {
+	if (!dst.HasParsedField(UserDataFieldRatio) && extra.HasParsedField(UserDataFieldRatio)) || (dst.Ratio == 0 && extra.Ratio > 0) {
 		dst.Ratio = extra.Ratio
+		dst.MarkParsedField(UserDataFieldRatio)
 	}
-	if dst.Bonus == 0 && extra.Bonus > 0 {
+	if (!dst.HasParsedField(UserDataFieldBonus) && extra.HasParsedField(UserDataFieldBonus)) || (dst.Bonus == 0 && extra.Bonus > 0) {
 		dst.Bonus = extra.Bonus
+		dst.MarkParsedField(UserDataFieldBonus)
 	}
-	if dst.Seeding == 0 && extra.Seeding > 0 {
+	if (!dst.HasParsedField(UserDataFieldSeeding) && extra.HasParsedField(UserDataFieldSeeding)) || (dst.Seeding == 0 && extra.Seeding > 0) {
 		dst.Seeding = extra.Seeding
+		dst.MarkParsedField(UserDataFieldSeeding)
 	}
-	if dst.Leeching == 0 && extra.Leeching > 0 {
+	if (!dst.HasParsedField(UserDataFieldLeeching) && extra.HasParsedField(UserDataFieldLeeching)) || (dst.Leeching == 0 && extra.Leeching > 0) {
 		dst.Leeching = extra.Leeching
+		dst.MarkParsedField(UserDataFieldLeeching)
 	}
 	if dst.JoinAt == "" && extra.JoinAt != "" {
 		dst.JoinAt = extra.JoinAt
+		dst.MarkParsedField(UserDataFieldJoinAt)
 	}
-	if dst.SeedingSize == 0 && extra.SeedingSize > 0 {
+	if (!dst.HasParsedField(UserDataFieldSeedingSize) && extra.HasParsedField(UserDataFieldSeedingSize)) || (dst.SeedingSize == 0 && extra.SeedingSize > 0) {
 		dst.SeedingSize = extra.SeedingSize
 		dst.SeedingSizeUnknown = false
+		dst.MarkParsedField(UserDataFieldSeedingSize)
 	}
 	if extra.UserLevel != "" && (dst.UserLevel == "" || isNumericString(dst.UserLevel)) {
 		dst.UserLevel = extra.UserLevel
+		dst.MarkParsedField(UserDataFieldUserLevel)
+	}
+	if !dst.HasParsedField(UserDataFieldMessageUnread) && extra.HasParsedField(UserDataFieldMessageUnread) {
+		dst.MessageUnread = extra.MessageUnread
+		dst.MarkParsedField(UserDataFieldMessageUnread)
 	}
 }
 
@@ -2690,9 +2832,11 @@ func (p *htmlUserDataParser) parseHTMLWithMeta(body []byte, site *ResolvedSite, 
 	}
 
 	out := &SiteUserData{
-		Schema:      p.schemaName,
-		SeedingInfo: [][]float64{},
-		UpdatedAt:   time.Now(),
+		Schema:             p.schemaName,
+		SeedingInfo:        [][]float64{},
+		UpdatedAt:          time.Now(),
+		SupportedFields:    htmlSupportedUserDataFields,
+		FieldPresenceKnown: true,
 	}
 	if site != nil {
 		out.Domain = site.Def.Domain
@@ -2714,13 +2858,22 @@ func (p *htmlUserDataParser) parseHTMLWithMeta(body []byte, site *ResolvedSite, 
 
 	// 优先解析新版现代化顶部用户栏结构化属性（避免标签剥离导致上传/下载归零及页面正文数字误污染魔力/做种数）
 	if m := reDataUploaderUID.FindStringSubmatch(rawHTML); len(m) > 1 {
-		out.UserID = strings.TrimSpace(m[1])
+		if uid := strings.TrimSpace(m[1]); uid != "" {
+			out.UserID = uid
+			out.MarkParsedField(UserDataFieldUserID)
+		}
 	}
 	if m := reDataUploaderLabel.FindStringSubmatch(rawHTML); len(m) > 1 {
-		out.Username = strings.TrimSpace(html.UnescapeString(m[1]))
+		if name := strings.TrimSpace(html.UnescapeString(m[1])); name != "" {
+			out.Username = name
+			out.MarkParsedField(UserDataFieldUsername)
+		}
 	}
 	if m := reDataUploaderBadge.FindStringSubmatch(rawHTML); len(m) > 1 {
-		out.UserLevel = strings.TrimSpace(html.UnescapeString(m[1]))
+		if badge := strings.TrimSpace(html.UnescapeString(m[1])); badge != "" {
+			out.UserLevel = badge
+			out.MarkParsedField(UserDataFieldUserLevel)
+		}
 	}
 	if m := reDataUploaderStats.FindStringSubmatch(rawHTML); len(m) > 1 {
 		var stats []struct {
@@ -2735,29 +2888,47 @@ func (p *htmlUserDataParser) parseHTMLWithMeta(body []byte, site *ResolvedSite, 
 				val := strings.TrimSpace(st.Value)
 				switch {
 				case tone == "uploaded" || strings.Contains(label, "上传"):
-					out.Upload = ParseFileSizeBytes(val)
-					gotUpload = true
-				case tone == "downloaded" || strings.Contains(label, "下载"):
-					out.Download = ParseFileSizeBytes(val)
-					gotDownload = true
-				case tone == "ratio" || strings.Contains(label, "分享率"):
-					if val == "无限" || strings.EqualFold(val, "inf") || val == "∞" {
-						out.Ratio = 999.0
-					} else {
-						out.Ratio, _ = strconv.ParseFloat(strings.ReplaceAll(val, ",", ""), 64)
+					if sz, ok := parseFileSizeBytesChecked(val); ok {
+						out.Upload = sz
+						gotUpload = true
+						out.MarkParsedField(UserDataFieldUpload)
 					}
-					gotRatio = true
+				case tone == "downloaded" || strings.Contains(label, "下载"):
+					if sz, ok := parseFileSizeBytesChecked(val); ok {
+						out.Download = sz
+						gotDownload = true
+						out.MarkParsedField(UserDataFieldDownload)
+					}
+				case tone == "ratio" || strings.Contains(label, "分享率"):
+					if val == "无限" || val == "無限" || strings.EqualFold(val, "inf") || val == "∞" {
+						out.Ratio = 999.0
+						gotRatio = true
+						out.MarkParsedField(UserDataFieldRatio)
+					} else if f, err := strconv.ParseFloat(strings.ReplaceAll(val, ",", ""), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+						out.Ratio = f
+						gotRatio = true
+						out.MarkParsedField(UserDataFieldRatio)
+					}
 				case tone == "bonus" || strings.Contains(label, "爆米花") || strings.Contains(label, "魔力"):
 					if !strings.Contains(label, "做种积分") {
-						out.Bonus, _ = strconv.ParseFloat(strings.ReplaceAll(val, ",", ""), 64)
-						gotBonus = true
+						if f, err := strconv.ParseFloat(strings.ReplaceAll(val, ",", ""), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+							out.Bonus = f
+							gotBonus = true
+							out.MarkParsedField(UserDataFieldBonus)
+						}
 					}
 				case tone == "active" || strings.Contains(label, "活跃"):
 					if am := reActiveUpDown.FindStringSubmatch(val); len(am) > 2 {
-						out.Seeding, _ = strconv.Atoi(strings.ReplaceAll(am[1], ",", ""))
-						out.Leeching, _ = strconv.Atoi(strings.ReplaceAll(am[2], ",", ""))
-						gotSeeding = true
-						gotLeeching = true
+						if sv, err := strconv.Atoi(strings.ReplaceAll(am[1], ",", "")); err == nil {
+							out.Seeding = sv
+							gotSeeding = true
+							out.MarkParsedField(UserDataFieldSeeding)
+						}
+						if lv, err := strconv.Atoi(strings.ReplaceAll(am[2], ",", "")); err == nil {
+							out.Leeching = lv
+							gotLeeching = true
+							out.MarkParsedField(UserDataFieldLeeching)
+						}
 					}
 				}
 			}
@@ -2769,12 +2940,18 @@ func (p *htmlUserDataParser) parseHTMLWithMeta(body []byte, site *ResolvedSite, 
 			targetHTML = rawHTML
 		}
 		if m := reMyTorrentSeeding.FindStringSubmatch(targetHTML); len(m) > 1 {
-			out.Seeding, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
-			gotSeeding = true
+			if sv, err := strconv.Atoi(strings.ReplaceAll(m[1], ",", "")); err == nil {
+				out.Seeding = sv
+				gotSeeding = true
+				out.MarkParsedField(UserDataFieldSeeding)
+			}
 		} else if targetHTML != rawHTML {
 			if m := reMyTorrentSeeding.FindStringSubmatch(rawHTML); len(m) > 1 {
-				out.Seeding, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
-				gotSeeding = true
+				if sv, err := strconv.Atoi(strings.ReplaceAll(m[1], ",", "")); err == nil {
+					out.Seeding = sv
+					gotSeeding = true
+					out.MarkParsedField(UserDataFieldSeeding)
+				}
 			}
 		}
 	}
@@ -2784,12 +2961,18 @@ func (p *htmlUserDataParser) parseHTMLWithMeta(body []byte, site *ResolvedSite, 
 			targetHTML = rawHTML
 		}
 		if m := reMyTorrentLeeching.FindStringSubmatch(targetHTML); len(m) > 1 {
-			out.Leeching, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
-			gotLeeching = true
+			if lv, err := strconv.Atoi(strings.ReplaceAll(m[1], ",", "")); err == nil {
+				out.Leeching = lv
+				gotLeeching = true
+				out.MarkParsedField(UserDataFieldLeeching)
+			}
 		} else if targetHTML != rawHTML {
 			if m := reMyTorrentLeeching.FindStringSubmatch(rawHTML); len(m) > 1 {
-				out.Leeching, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
-				gotLeeching = true
+				if lv, err := strconv.Atoi(strings.ReplaceAll(m[1], ",", "")); err == nil {
+					out.Leeching = lv
+					gotLeeching = true
+					out.MarkParsedField(UserDataFieldLeeching)
+				}
 			}
 		}
 	}
@@ -2798,10 +2981,12 @@ func (p *htmlUserDataParser) parseHTMLWithMeta(body []byte, site *ResolvedSite, 
 		if !gotSeeding && okSeed {
 			out.Seeding = arrowSeed
 			gotSeeding = true
+			out.MarkParsedField(UserDataFieldSeeding)
 		}
 		if !gotLeeching && okLeech {
 			out.Leeching = arrowLeech
 			gotLeeching = true
+			out.MarkParsedField(UserDataFieldLeeching)
 		}
 	}
 
@@ -2843,37 +3028,58 @@ func (p *htmlUserDataParser) parseHTMLWithMeta(body []byte, site *ResolvedSite, 
 			}
 		}
 	}
+	if strings.TrimSpace(out.UserID) != "" {
+		out.MarkParsedField(UserDataFieldUserID)
+	}
+	if strings.TrimSpace(out.Username) != "" {
+		out.MarkParsedField(UserDataFieldUsername)
+	}
 	if !gotUpload {
 		if m := findMetric(reUploadText); len(m) > 1 {
-			out.Upload = ParseFileSizeBytes(m[1])
+			if sz, ok := parseFileSizeBytesChecked(m[1]); ok {
+				out.Upload = sz
+				out.MarkParsedField(UserDataFieldUpload)
+			}
 		}
 	}
 	if !gotDownload {
 		if m := findMetric(reDownloadText); len(m) > 1 {
-			out.Download = ParseFileSizeBytes(m[1])
+			if sz, ok := parseFileSizeBytesChecked(m[1]); ok {
+				out.Download = sz
+				out.MarkParsedField(UserDataFieldDownload)
+			}
 		}
+	}
+	parseRatioVal := func(raw string) (float64, bool) {
+		r := strings.TrimSpace(raw)
+		if r == "无限" || r == "無限" || strings.EqualFold(r, "inf") || r == "∞" {
+			return 999.0, true
+		}
+		if f, err := strconv.ParseFloat(strings.ReplaceAll(r, ",", ""), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
+		return 0, false
 	}
 	if !gotRatio {
 		if m := findMetric(reRatioText); len(m) > 1 && !gotUpload && !gotDownload {
-			r := strings.TrimSpace(m[1])
-			if r == "无限" || r == "無限" || strings.EqualFold(r, "inf") || r == "∞" {
-				out.Ratio = 999.0
-			} else {
-				out.Ratio, _ = strconv.ParseFloat(strings.ReplaceAll(r, ",", ""), 64)
+			if r, ok := parseRatioVal(m[1]); ok {
+				out.Ratio = r
+				out.MarkParsedField(UserDataFieldRatio)
 			}
-		} else if out.Download > 0 {
+		} else if out.Download > 0 && out.HasParsedField(UserDataFieldUpload) && out.HasParsedField(UserDataFieldDownload) {
 			out.Ratio = float64(out.Upload) / float64(out.Download)
+			out.MarkParsedField(UserDataFieldRatio)
 		} else if m := findMetric(reRatioText); len(m) > 1 {
-			r := strings.TrimSpace(m[1])
-			if r == "无限" || r == "無限" || strings.EqualFold(r, "inf") || r == "∞" {
-				out.Ratio = 999.0
-			} else {
-				out.Ratio, _ = strconv.ParseFloat(strings.ReplaceAll(r, ",", ""), 64)
+			if r, ok := parseRatioVal(m[1]); ok {
+				out.Ratio = r
+				out.MarkParsedField(UserDataFieldRatio)
 			}
 		}
 	}
-	if out.Ratio == 0 && out.Download > 0 && out.Upload > 0 {
+	if !out.HasParsedField(UserDataFieldRatio) && out.Ratio == 0 && out.Download > 0 && out.Upload > 0 &&
+		out.HasParsedField(UserDataFieldUpload) && out.HasParsedField(UserDataFieldDownload) {
 		out.Ratio = float64(out.Upload) / float64(out.Download)
+		out.MarkParsedField(UserDataFieldRatio)
 	}
 
 	if !gotBonus {
@@ -2918,6 +3124,9 @@ func (p *htmlUserDataParser) parseHTMLWithMeta(body []byte, site *ResolvedSite, 
 			gotBonus = true
 		}
 	}
+	if gotBonus {
+		out.MarkParsedField(UserDataFieldBonus)
+	}
 	if !gotSeeding {
 		// 存在用户栏时仅在用户栏内文本回退，禁止回退整页 fullPlain 误抓公告中的「做种积分/做种时间/积极做种」数字
 		if userbarPlain != "" {
@@ -2932,6 +3141,9 @@ func (p *htmlUserDataParser) parseHTMLWithMeta(body []byte, site *ResolvedSite, 
 			}
 		}
 	}
+	if gotSeeding {
+		out.MarkParsedField(UserDataFieldSeeding)
+	}
 	if !gotLeeching {
 		if userbarPlain != "" {
 			if v, ok := extractLeechingCountFromPlain(userbarPlain); ok {
@@ -2945,34 +3157,61 @@ func (p *htmlUserDataParser) parseHTMLWithMeta(body []byte, site *ResolvedSite, 
 			}
 		}
 	}
+	if gotLeeching {
+		out.MarkParsedField(UserDataFieldLeeching)
+	}
 	meta.bonusParsed = gotBonus
 	meta.seedingParsed = gotSeeding
 	meta.leechingParsed = gotLeeching
 	if m := findMetric(reUnreadText); len(m) > 1 {
-		out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+		if v, err := strconv.Atoi(strings.ReplaceAll(m[1], ",", "")); err == nil {
+			out.MessageUnread = v
+			out.MarkParsedField(UserDataFieldMessageUnread)
+		}
 	} else if userbarHTML != "" && reUnreadInboxSlash.MatchString(userbarHTML) {
 		if m := reUnreadInboxSlash.FindStringSubmatch(userbarHTML); len(m) > 1 {
-			out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+			if v, err := strconv.Atoi(strings.ReplaceAll(m[1], ",", "")); err == nil {
+				out.MessageUnread = v
+				out.MarkParsedField(UserDataFieldMessageUnread)
+			}
 		}
 	} else if userbarPlain != "" {
 		if m := reUnreadInboxNew.FindStringSubmatch(userbarPlain); len(m) > 1 {
-			out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+			if v, err := strconv.Atoi(strings.ReplaceAll(m[1], ",", "")); err == nil {
+				out.MessageUnread = v
+				out.MarkParsedField(UserDataFieldMessageUnread)
+			}
 		} else if reUnreadNoNew.MatchString(userbarPlain) {
 			out.MessageUnread = 0
+			out.MarkParsedField(UserDataFieldMessageUnread)
 		} else if m := reUnreadInbox.FindStringSubmatch(userbarPlain); len(m) > 1 {
-			out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+			if v, err := strconv.Atoi(strings.ReplaceAll(m[1], ",", "")); err == nil {
+				out.MessageUnread = v
+				out.MarkParsedField(UserDataFieldMessageUnread)
+			}
 		}
 	}
 	if out.UserLevel == "" {
 		out.UserLevel = extractHTMLUserLevel(userbarHTML, rawHTML, userbarPlain, fullPlain)
 	}
+	if strings.TrimSpace(out.UserLevel) != "" {
+		out.MarkParsedField(UserDataFieldUserLevel)
+	}
 	if out.JoinAt == "" {
 		out.JoinAt = extractHTMLJoinAt(rawHTML, fullPlain)
+	}
+	if strings.TrimSpace(out.JoinAt) != "" {
+		out.MarkParsedField(UserDataFieldJoinAt)
 	}
 	if out.SeedingSize == 0 {
 		if sz, ok := extractSeedingSizeSummaryFromHTML(rawHTML); ok && sz > 0 {
 			out.SeedingSize = sz
+			out.MarkParsedField(UserDataFieldSeedingSize)
+		} else if gotSeeding && out.Seeding == 0 {
+			out.MarkParsedField(UserDataFieldSeedingSize)
 		}
+	} else {
+		out.MarkParsedField(UserDataFieldSeedingSize)
 	}
 	return out, meta, nil
 }
@@ -3249,53 +3488,288 @@ func (p *jsonOrHTMLUserDataParser) parseHTMLOrJSONWithMeta(body []byte, site *Re
 		countNode = stats
 	}
 
+	supported := allUserDataFields
+	if strings.EqualFold(p.schemaName, "mtorrent") {
+		supported = mtorrentSupportedUserDataFields
+	}
 	out := &SiteUserData{
-		Schema:      p.schemaName,
-		SeedingInfo: [][]float64{},
-		UpdatedAt:   time.Now(),
+		Schema:             p.schemaName,
+		SeedingInfo:        [][]float64{},
+		UpdatedAt:          time.Now(),
+		SupportedFields:    supported,
+		FieldPresenceKnown: true,
 	}
 	if site != nil {
 		out.Domain = site.Def.Domain
 		out.SiteName = firstNonEmpty(site.Runtime.Name, site.Def.Name)
 	}
 
-	out.UserID = jsonStr(node, "id", "uid", "user_id")
-	out.Username = jsonStr(node, "username", "name", "nick")
-	out.UserLevel = jsonStr(node, "roleName", "level", "role", "group", "class", "user_level")
-	if strings.EqualFold(p.schemaName, "mtorrent") {
-		if mapped, ok := mteamSysRoleNames[strings.TrimSpace(out.UserLevel)]; ok {
-			out.UserLevel = mapped
+	if v, ok := lookupJSONString(node, "id", "uid", "user_id"); ok {
+		out.UserID = v
+		out.MarkParsedField(UserDataFieldUserID)
+	}
+	if v, ok := lookupJSONString(node, "username", "name", "nick"); ok {
+		out.Username = v
+		out.MarkParsedField(UserDataFieldUsername)
+	}
+	if v, ok := lookupJSONString(node, "roleName", "level", "role", "group", "class", "user_level"); ok {
+		out.UserLevel = v
+		if strings.EqualFold(p.schemaName, "mtorrent") {
+			if mapped, mappedOK := mteamSysRoleNames[strings.TrimSpace(out.UserLevel)]; mappedOK {
+				out.UserLevel = mapped
+			}
+		}
+		out.MarkParsedField(UserDataFieldUserLevel)
+	}
+	if v, ok := lookupJSONString(node, "createdDate", "created_at", "registered_at", "added", "join_at"); ok {
+		out.JoinAt = v
+		out.MarkParsedField(UserDataFieldJoinAt)
+	} else if ms, ok := node["memberStatus"].(map[string]any); ok {
+		if mv, mok := lookupJSONString(ms, "createdDate", "created_at"); mok {
+			out.JoinAt = mv
+			out.MarkParsedField(UserDataFieldJoinAt)
 		}
 	}
-	out.JoinAt = jsonStr(node, "createdDate", "created_at", "registered_at", "added", "join_at")
-	if out.JoinAt == "" {
-		if ms, ok := node["memberStatus"].(map[string]any); ok {
-			out.JoinAt = jsonStr(ms, "createdDate", "created_at")
-		}
+	if v, ok := parseBytesOrNumChecked(firstAny(countNode["uploaded"], countNode["upload"], node["uploaded"], node["upload"])); ok {
+		out.Upload = v
+		out.MarkParsedField(UserDataFieldUpload)
 	}
-	out.Upload = parseBytesOrNum(firstAny(countNode["uploaded"], countNode["upload"], node["uploaded"], node["upload"]))
-	out.Download = parseBytesOrNum(firstAny(countNode["downloaded"], countNode["download"], node["downloaded"], node["download"]))
-	out.Bonus = toFloat64(firstAny(countNode["bonus"], node["bonus"], node["seedbonus"], node["karma"]), 0)
-	out.Ratio = toFloat64(firstAny(countNode["shareRate"], countNode["ratio"], node["ratio"]), 0)
-	if out.Ratio == 0 && out.Download > 0 {
+	if v, ok := parseBytesOrNumChecked(firstAny(countNode["downloaded"], countNode["download"], node["downloaded"], node["download"])); ok {
+		out.Download = v
+		out.MarkParsedField(UserDataFieldDownload)
+	}
+	if v, ok := parseJSONFloatChecked(firstAny(countNode["bonus"], node["bonus"], node["seedbonus"], node["karma"])); ok {
+		out.Bonus = v
+		out.MarkParsedField(UserDataFieldBonus)
+	}
+	if v, ok := parseJSONRatioChecked(firstAny(countNode["shareRate"], countNode["ratio"], node["ratio"])); ok {
+		out.Ratio = v
+		out.MarkParsedField(UserDataFieldRatio)
+	} else if out.Download > 0 && out.HasParsedField(UserDataFieldUpload) && out.HasParsedField(UserDataFieldDownload) {
 		out.Ratio = float64(out.Upload) / float64(out.Download)
+		out.MarkParsedField(UserDataFieldRatio)
 	}
-	out.Seeding = jsonInt(firstAny(countNode["seeding"], node["seeding"], node["seeding_count"]))
-	out.Leeching = jsonInt(firstAny(countNode["leeching"], node["leeching"], node["leeching_count"]))
-	out.SeedingSize = parseBytesOrNum(firstAny(countNode["seedingSize"], countNode["seeding_size"], node["seeding_size"]))
-	out.LeechingSize = parseBytesOrNum(firstAny(countNode["leechingSize"], countNode["leeching_size"], node["leeching_size"]))
-	out.MessageUnread = jsonInt(firstAny(node["unread"], node["unread_messages"], node["message_unread"], node["notifications"]))
+	if v, ok := parseJSONIntChecked(firstAny(countNode["seeding"], node["seeding"], node["seeding_count"])); ok {
+		out.Seeding = v
+		out.MarkParsedField(UserDataFieldSeeding)
+	}
+	if v, ok := parseJSONIntChecked(firstAny(countNode["leeching"], node["leeching"], node["leeching_count"])); ok {
+		out.Leeching = v
+		out.MarkParsedField(UserDataFieldLeeching)
+	}
+	if v, ok := parseBytesOrNumChecked(firstAny(countNode["seedingSize"], countNode["seeding_size"], node["seeding_size"])); ok {
+		out.SeedingSize = v
+		out.MarkParsedField(UserDataFieldSeedingSize)
+	} else if !strings.EqualFold(p.schemaName, "mtorrent") && out.HasParsedField(UserDataFieldSeeding) && out.Seeding == 0 {
+		out.MarkParsedField(UserDataFieldSeedingSize)
+	}
+	if v, ok := parseBytesOrNumChecked(firstAny(countNode["leechingSize"], countNode["leeching_size"], node["leeching_size"])); ok {
+		out.LeechingSize = v
+		out.MarkParsedField(UserDataFieldLeechingSize)
+	}
+	if v, ok := parseJSONIntChecked(firstAny(node["unread"], node["unread_messages"], node["message_unread"], node["notifications"])); ok {
+		out.MessageUnread = v
+		out.MarkParsedField(UserDataFieldMessageUnread)
+	}
 	return out, htmlParseMeta{}, nil
 }
 
-func parseBytesOrNum(v any) int64 {
-	if v == nil {
-		return 0
+func parseFileSizeBytesChecked(raw string) (int64, bool) {
+	s := strings.TrimSpace(normalizeFileSizeSpaces(raw))
+	if s == "" {
+		return 0, false
 	}
-	if n := jsonInt64(v); n > 0 {
+	m := reFileSizeNum.FindStringSubmatch(s)
+	if len(m) < 2 {
+		return 0, false
+	}
+	numStr := strings.ReplaceAll(m[1], ",", "")
+	val, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+		return 0, false
+	}
+	return ParseFileSizeBytes(s), true
+}
+
+func lookupJSONString(m map[string]any, keys ...string) (string, bool) {
+	if len(m) == 0 {
+		return "", false
+	}
+	if s := jsonStr(m, keys...); s != "" {
+		return s, true
+	}
+	// 仅在全部候选键均无非空值时，检查是否存在显式空字符串（区分「键缺失/null」与「API 明确返回空串」）
+	for _, k := range keys {
+		if v, exists := m[k]; exists && v != nil {
+			if s, ok := v.(string); ok {
+				return strings.TrimSpace(s), true
+			}
+		}
+	}
+	return "", false
+}
+
+func parseJSONFloatChecked(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		if !math.IsNaN(x) && !math.IsInf(x, 0) {
+			return x, true
+		}
+	case float32:
+		f := float64(x)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
+	case int:
+		return float64(x), true
+	case int32:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case uint:
+		return float64(x), true
+	case uint64:
+		return float64(x), true
+	case json.Number:
+		s := strings.ReplaceAll(strings.TrimSpace(normalizeFileSizeSpaces(x.String())), ",", "")
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
+	case string:
+		s := strings.ReplaceAll(strings.TrimSpace(normalizeFileSizeSpaces(x)), ",", "")
+		if s == "" {
+			return 0, false
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
+	}
+	return 0, false
+}
+
+func parseJSONRatioChecked(v any) (float64, bool) {
+	if s, ok := v.(string); ok {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "无限" || trimmed == "無限" || strings.EqualFold(trimmed, "inf") || trimmed == "∞" {
+			return 999.0, true
+		}
+	}
+	return parseJSONFloatChecked(v)
+}
+
+func parseJSONIntChecked(v any) (int, bool) {
+	switch x := v.(type) {
+	case float64:
+		if !math.IsNaN(x) && !math.IsInf(x, 0) {
+			return int(x), true
+		}
+	case float32:
+		f := float64(x)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return int(f), true
+		}
+	case int:
+		return x, true
+	case int32:
+		return int(x), true
+	case int64:
+		return int(x), true
+	case uint:
+		return int(x), true
+	case uint64:
+		if x > math.MaxInt {
+			return math.MaxInt, true
+		}
+		return int(x), true
+	case json.Number:
+		s := strings.ReplaceAll(strings.TrimSpace(x.String()), ",", "")
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return int(f), true
+		}
+	case string:
+		s := strings.ReplaceAll(strings.TrimSpace(x), ",", "")
+		if s == "" {
+			return 0, false
+		}
+		if n, err := strconv.Atoi(s); err == nil {
+			return n, true
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return int(f), true
+		}
+	}
+	return 0, false
+}
+
+func parseBytesOrNumChecked(v any) (int64, bool) {
+	if v == nil {
+		return 0, false
+	}
+	switch x := v.(type) {
+	case float64:
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && x >= 0 {
+			return int64(x), true
+		}
+		return 0, false
+	case float32:
+		f := float64(x)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 {
+			return int64(f), true
+		}
+		return 0, false
+	case int:
+		if x >= 0 {
+			return int64(x), true
+		}
+		return 0, false
+	case int32:
+		if x >= 0 {
+			return int64(x), true
+		}
+		return 0, false
+	case int64:
+		if x >= 0 {
+			return x, true
+		}
+		return 0, false
+	case uint:
+		return int64(x), true
+	case uint64:
+		if x > math.MaxInt64 {
+			return math.MaxInt64, true
+		}
+		return int64(x), true
+	case json.Number:
+		s := strings.ReplaceAll(strings.TrimSpace(x.String()), ",", "")
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n >= 0 {
+			return n, true
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 {
+			return int64(f), true
+		}
+		return 0, false
+	case string:
+		s := strings.TrimSpace(normalizeFileSizeSpaces(x))
+		if s == "" {
+			return 0, false
+		}
+		cleanNum := strings.ReplaceAll(s, ",", "")
+		if n, err := strconv.ParseInt(cleanNum, 10, 64); err == nil && n >= 0 {
+			return n, true
+		}
+		if f, err := strconv.ParseFloat(cleanNum, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 {
+			return int64(f), true
+		}
+		return parseFileSizeBytesChecked(s)
+	}
+	return 0, false
+}
+
+func parseBytesOrNum(v any) int64 {
+	if n, ok := parseBytesOrNumChecked(v); ok {
 		return n
 	}
-	return ParseFileSizeBytes(fmt.Sprintf("%v", v))
+	return 0
 }
 
 func isAuthFailedCode(code string) bool {
