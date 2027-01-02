@@ -1019,14 +1019,25 @@ export async function deletePluginRegistry(idOrUrl: string): Promise<unknown> {
   return assertApiSuccess(res, '移除插件源失败')
 }
 
-export async function fetchPluginCatalog(opts?: { refresh?: boolean; registryId?: string }): Promise<PluginCatalogResponse> {
+export async function fetchPluginCatalog(opts?: {
+  refresh?: boolean
+  registryId?: string
+  silent?: boolean
+}): Promise<PluginCatalogResponse> {
+  const reqOpts =
+    opts?.refresh || opts?.silent
+      ? {
+          ...(opts?.refresh ? { cache: 'no-store' as const } : {}),
+          ...(opts?.silent ? { skipForbiddenToast: true, skipAuthRedirect: true } : {}),
+        }
+      : undefined
   const res = await api.get<unknown>(
     'plugin/registries/catalog',
     {
       refresh: opts?.refresh ? 'true' : undefined,
       registry_id: opts?.registryId || undefined,
     },
-    opts?.refresh ? { cache: 'no-store' } : undefined,
+    reqOpts,
   )
   const unwrapped = unwrapData<unknown>(res)
   if (Array.isArray(unwrapped)) {

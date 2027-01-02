@@ -37,28 +37,29 @@ import {
 } from '@/design-system'
 import {
   addPluginRegistry,
-  compareSemver,
-  computeCatalogAddedPermissions,
   deletePluginRegistry,
   fetchPluginCatalog,
-  inspectPluginInstall,
   inspectUploadedPluginArchive,
-  installPlugin,
   listPluginRegistries,
   savePluginDownloadProxy,
   type InstalledPlugin,
   type PluginCatalogEntry,
-  type PluginInstallInspectRequest,
   type PluginInstallInspectResult,
-  type PluginPermissionDescriptor,
   type PluginRegistrySource,
 } from '@/api/plugins'
 import type { PluginTrustLevel } from '@/plugin-runtime/hostBridge'
 import { PluginPermissionDialog } from './PluginPermissionDialog'
 import { PluginTrustBadge } from './PluginTrustBadge'
+import {
+  PLUGIN_CATALOG_QUERY_KEY,
+  PLUGIN_CATALOG_STALE_TIME_MS,
+  getCatalogEntryKey,
+  resolveCatalogEntries,
+  usePluginUpgradeFlow,
+  type PluginVersionRelation,
+} from './pluginUpdates'
 
 type DrawerTab = 'catalog' | 'sources' | 'upload'
-type VersionRelation = 'install' | 'upgrade' | 'same' | 'switch'
 
 function resolveSafeExternalUrl(raw?: string): string | undefined {
   const trimmed = (raw || '').trim()
@@ -72,23 +73,6 @@ function resolveSafeExternalUrl(raw?: string): string | undefined {
   } catch {
     return undefined
   }
-}
-
-function classifyVersionRelation(installed: boolean, targetVersion?: string, installedVersion?: string): VersionRelation {
-  if (!installed) return 'install'
-  const target = (targetVersion || '').trim()
-  const current = (installedVersion || '').trim()
-  if (!target || !current) return 'same'
-
-  const cmp = compareSemver(target, current)
-  if (cmp !== null) {
-    if (cmp > 0) return 'upgrade'
-    if (cmp === 0) return 'same'
-    return 'switch'
-  }
-  const normTarget = target.replace(/^v/i, '')
-  const normCurrent = current.replace(/^v/i, '')
-  return normTarget === normCurrent ? 'same' : 'switch'
 }
 
 export interface PluginRegistryDrawerProps {
@@ -122,12 +106,12 @@ export function PluginRegistryDrawer({
   // 移除自定义源二次确认
   const [deleteSourceTarget, setDeleteSourceTarget] = useState<PluginRegistrySource | null>(null)
 
-  // 权限审批弹窗状态
-  const [permDialogOpen, setPermDialogOpen] = useState(false)
-  const [inspectReq, setInspectReq] = useState<PluginInstallInspectRequest | null>(null)
+  // 本地归档上传审批弹窗状态
+  const [uploadDialogOpen, setUploadDialogOpen] = useState(false)
   const [uploadInspect, setUploadInspect] = useState<PluginInstallInspectResult | null>(null)
   const [uploadPendingFile, setUploadPendingFile] = useState<File | null>(null)
-  const [upgradingKey, setUpgradingKey] = useState<string | null>(null)
+
+  const upgradeFlow = usePluginUpgradeFlow({ onUpgraded: onInstalledChange })
 
   const registriesQ = useQuery({
     queryKey: ['plugin', 'registries'],
@@ -136,9 +120,10 @@ export function PluginRegistryDrawer({
   })
 
   const catalogQ = useQuery({
-    queryKey: ['plugin', 'registries', 'catalog'],
+    queryKey: PLUGIN_CATALOG_QUERY_KEY,
     queryFn: () => fetchPluginCatalog(),
     enabled: open,
+    staleTime: PLUGIN_CATALOG_STALE_TIME_MS,
   })
 
   useEffect(() => {
@@ -162,41 +147,23 @@ export function PluginRegistryDrawer({
   }, [installedPlugins])
 
   const mergedCatalog = useMemo(() => {
-    const items = catalogQ.data?.items || []
-    return items.map(item => {
+    const resolved = resolveCatalogEntries(catalogQ.data?.items, installedPlugins)
+    return resolved.map(item => {
       const local = installedById.get(item.id)
-      const installed = item.installed || Boolean(local)
-      const installedVersion = item.installed_version || local?.version
-      const versionRelation = classifyVersionRelation(installed, item.version, installedVersion)
-      const upgradable = versionRelation === 'upgrade'
-      const addedPermissions: PluginPermissionDescriptor[] = upgradable
-        ? computeCatalogAddedPermissions(
-            {
-              ...item,
-              installed,
-            },
-            local,
-          )
-        : []
       const sourceLink =
         resolveSafeExternalUrl(item.homepage) ||
         resolveSafeExternalUrl(item.author_url) ||
         resolveSafeExternalUrl(local?.author_url)
       return {
         ...item,
-        installed,
-        installed_version: installedVersion,
-        upgradable,
-        versionRelation,
-        addedPermissions,
         sourceLink,
       }
     })
-  }, [catalogQ.data, installedById])
+  }, [catalogQ.data, installedPlugins, installedById])
 
   const filteredCatalog = useMemo(() => {
     const q = search.trim().toLowerCase()
-    const orderRank = (rel: VersionRelation) => {
+    const orderRank = (rel: PluginVersionRelation) => {
       if (rel === 'upgrade') return 0
       if (rel === 'install') return 1
       if (rel === 'switch') return 2
@@ -251,81 +218,18 @@ export function PluginRegistryDrawer({
   const uploadInspectMut = useMutation({
     mutationFn: (file: File) => inspectUploadedPluginArchive(file),
     onSuccess: (result, file) => {
-      setInspectReq(null)
       setUploadInspect(result)
       setUploadPendingFile(file)
-      setPermDialogOpen(true)
+      setUploadDialogOpen(true)
     },
     onError: err => toast.error(err instanceof Error ? err.message : '插件归档包预检失败'),
   })
 
-  const openCatalogInstall = (entry: PluginCatalogEntry, preloadedInspect?: PluginInstallInspectResult | null) => {
-    setUploadInspect(preloadedInspect || null)
+  const openCatalogInstall = (entry: PluginCatalogEntry) => {
+    setUploadDialogOpen(false)
+    setUploadInspect(null)
     setUploadPendingFile(null)
-    setInspectReq({
-      plugin_id: entry.id,
-      registry_id: entry.registry_id || undefined,
-      version: entry.version || undefined,
-      package_url: entry.package_url,
-    })
-    setPermDialogOpen(true)
-  }
-
-  const directUpgradeMut = useMutation({
-    mutationFn: async (entry: PluginCatalogEntry & { addedPermissions: PluginPermissionDescriptor[] }) => {
-      const key = `${entry.registry_id}:${entry.id}:${entry.version}`
-      setUpgradingKey(key)
-      const inspect = await inspectPluginInstall({
-        plugin_id: entry.id,
-        registry_id: entry.registry_id || undefined,
-        version: entry.version || undefined,
-        package_url: entry.package_url,
-      })
-      const needsApproval =
-        inspect.trust_level === 'community' ||
-        !inspect.is_upgrade ||
-        !inspect.compatible ||
-        !inspect.platform_supported ||
-        inspect.added_permissions.length > 0 ||
-        inspect.missing_binaries.length > 0 ||
-        Boolean(inspect.fetched_via_proxy) ||
-        Boolean(inspect.warnings && inspect.warnings.length > 0)
-
-      if (needsApproval) {
-        return { mode: 'dialog' as const, entry, inspect }
-      }
-
-      await installPlugin({
-        plugin_id: inspect.plugin_id,
-        registry_id: inspect.registry_id || entry.registry_id || undefined,
-        version: inspect.version || entry.version || undefined,
-        confirmed_permissions: inspect.declared_permissions,
-        granted_permissions: inspect.declared_permissions,
-        upload_token: inspect.upload_token,
-      })
-      return { mode: 'upgraded' as const, entry, inspect }
-    },
-    onSuccess: result => {
-      if (result.mode === 'dialog') {
-        openCatalogInstall(result.entry, result.inspect)
-        return
-      }
-      toast.success(`已升级插件 ${result.inspect.name || result.entry.name} 至 v${result.inspect.version || result.entry.version}`)
-      void queryClient.invalidateQueries({ queryKey: ['plugin'] })
-      onInstalledChange?.()
-    },
-    onError: err => {
-      toast.error(err instanceof Error ? err.message : '升级插件失败，请检查网络或插件包后重试')
-    },
-    onSettled: () => setUpgradingKey(null),
-  })
-
-  const handleUpgradeClick = (entry: PluginCatalogEntry & { addedPermissions: PluginPermissionDescriptor[] }) => {
-    if (entry.trust_level === 'community' || entry.addedPermissions.length > 0) {
-      openCatalogInstall(entry)
-      return
-    }
-    directUpgradeMut.mutate(entry)
+    upgradeFlow.openPermissionDialog(entry)
   }
 
   const handleFileChange = (file?: File | null) => {
@@ -344,7 +248,7 @@ export function PluginRegistryDrawer({
   const refreshCatalog = async () => {
     try {
       await queryClient.fetchQuery({
-        queryKey: ['plugin', 'registries', 'catalog'],
+        queryKey: PLUGIN_CATALOG_QUERY_KEY,
         queryFn: () => fetchPluginCatalog({ refresh: true }),
         staleTime: 0,
       })
@@ -471,8 +375,8 @@ export function PluginRegistryDrawer({
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {filteredCatalog.map(entry => {
-                      const entryKey = `${entry.registry_id}:${entry.id}:${entry.version}`
-                      const isDirectUpgrading = upgradingKey === entryKey
+                      const entryKey = getCatalogEntryKey(entry)
+                      const isDirectUpgrading = upgradeFlow.upgradingKey === entryKey
                       return (
                         <div
                           key={entryKey}
@@ -504,8 +408,8 @@ export function PluginRegistryDrawer({
                                     size="xs"
                                     variant="primary"
                                     loading={isDirectUpgrading}
-                                    disabled={Boolean(upgradingKey && !isDirectUpgrading)}
-                                    onClick={() => handleUpgradeClick(entry)}
+                                    disabled={upgradeFlow.isUpgrading && !isDirectUpgrading}
+                                    onClick={() => upgradeFlow.upgradePlugin(entry)}
                                   >
                                     <ArrowUpCircle className="h-3.5 w-3.5" />
                                     升级
@@ -795,22 +699,29 @@ export function PluginRegistryDrawer({
       />
 
       <PluginPermissionDialog
-        open={permDialogOpen}
+        open={uploadDialogOpen || upgradeFlow.dialogState.open}
         onOpenChange={nextOpen => {
-          setPermDialogOpen(nextOpen)
-          if (!nextOpen) {
-            setInspectReq(null)
-            setUploadInspect(null)
-            setUploadPendingFile(null)
+          if (uploadDialogOpen) {
+            setUploadDialogOpen(nextOpen)
+            if (!nextOpen) {
+              setUploadInspect(null)
+              setUploadPendingFile(null)
+            }
+          } else {
+            upgradeFlow.handleDialogOpenChange(nextOpen)
           }
         }}
-        inspectRequest={inspectReq}
-        initialInspect={uploadInspect}
-        uploadFile={uploadPendingFile}
+        inspectRequest={uploadDialogOpen ? null : upgradeFlow.dialogState.inspectRequest}
+        initialInspect={uploadDialogOpen ? uploadInspect : upgradeFlow.dialogState.initialInspect}
+        uploadFile={uploadDialogOpen ? uploadPendingFile : null}
         onCompleted={() => {
-          setSelectedFile(null)
-          void queryClient.invalidateQueries({ queryKey: ['plugin'] })
-          onInstalledChange?.()
+          if (uploadDialogOpen) {
+            setSelectedFile(null)
+            void queryClient.invalidateQueries({ queryKey: ['plugin'] })
+            onInstalledChange?.()
+          } else {
+            upgradeFlow.handleDialogCompleted()
+          }
         }}
       />
     </>
